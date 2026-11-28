@@ -1334,6 +1334,7 @@ mod seed {
                 .insert_deployment(
                     &c,
                     NewDeployment {
+                        image_digest: None,
                         id: deployment,
                         app_node_id: app,
                         environment: Environment::Live,
@@ -1725,6 +1726,7 @@ mod seed {
                 .insert_deployment(
                     &c,
                     NewDeployment {
+                        image_digest: None,
                         id: uuid::Uuid::now_v7(),
                         app_node_id: app,
                         environment: Environment::Preview,
