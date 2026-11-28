@@ -2,7 +2,7 @@
 # mutation pushes to another repository of the tenant.
 DESCRIPTION="the builder pushes to another repository"
 FILE="crates/ruum-runtime/src/builder/mod.rs"
-PERL="s/            repository\\(&input\\.identity\\),/            format!(\"ruum\\/{}\\/other\", input.identity.tenant.0),/"
+PERL="s/        repository\\(&input\\.identity\\),/        format!(\"ruum\\/{}\\/other\", input.identity.tenant.0),/"
 TESTS="-p ruum-runtime --test build -- --nocapture the_builder_holds"
 ENV="RUUM_BUILD_CASES=image"
 PLACEHOLDER=0
