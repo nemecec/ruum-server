@@ -1040,6 +1040,31 @@ if has helm; then
     grep -qF 'check ruum-server "$out" "$T_REG" open' "$np" && grep -qF 'talosctl -n "$ip" image pull "$NODE22_BASE"' "$np" &&
     grep -qF '"hostNetwork":true' "$np" && grep -qF -- '--ignore-not-found -o name' "$np" &&
     ok "netpol-probe.sh checks the registry's paths (every node, edge, sandbox, ruum-server, node pulls, host network)" || bad "netpol-probe.sh lacks a registry path"
+  # ops/node-snapshot.sh (the probe's node list) fails closed, with a fake kubectl (Kimi, node22-on
+  # netpol review round 2): a read error, an empty list, a node without or with two InternalIPs.
+  NSB="$TMP/nodesnap"; mkdir -p "$NSB"
+  cat >"$NSB/kubectl" <<'FK'
+#!/usr/bin/env bash
+[[ "$*" == "get nodes -o json" ]] || { echo "fake kubectl: unexpected $*" >&2; exit 9; }
+case "$NS_CASE" in
+  fail) echo "connection refused" >&2; exit 1 ;;
+  ok) echo '{"items":[{"metadata":{"name":"stg-1"},"status":{"addresses":[{"type":"InternalIP","address":"10.20.1.11"},{"type":"Hostname","address":"stg-1"}]}},{"metadata":{"name":"stg-2"},"status":{"addresses":[{"type":"InternalIP","address":"10.20.1.12"}]}}]}' ;;
+  empty) echo '{"items":[]}' ;;
+  noip) echo '{"items":[{"metadata":{"name":"stg-1"},"status":{"addresses":[{"type":"InternalIP","address":"10.20.1.11"}]}},{"metadata":{"name":"stg-2"},"status":{"addresses":[{"type":"Hostname","address":"stg-2"}]}}]}' ;;
+  twoip) echo '{"items":[{"metadata":{"name":"stg-1"},"status":{"addresses":[{"type":"InternalIP","address":"10.20.1.11"},{"type":"InternalIP","address":"10.20.1.21"}]}}]}' ;;
+esac
+FK
+  chmod +x "$NSB/kubectl"
+  snap() { env PATH="$NSB:$PATH" NS_CASE="$1" bash "$STG/ops/node-snapshot.sh"; }
+  [[ "$(snap ok 2>/dev/null | tr '\n' ';')" == "stg-1 10.20.1.11;stg-2 10.20.1.12;" ]] &&
+    ok "node-snapshot.sh lists every node with its InternalIP" || bad "node-snapshot.sh does not list every node"
+  expect 1 "node-snapshot.sh fails when the nodes cannot be read" snap fail
+  expect 1 "node-snapshot.sh fails on an empty node list" snap empty
+  expect 1 "node-snapshot.sh fails on a node without an InternalIP" snap noip
+  expect 1 "node-snapshot.sh fails on a node with two InternalIPs" snap twoip
+  [[ -z "$(snap noip 2>/dev/null)" ]] && ok "node-snapshot.sh prints no partial list on failure" || bad "node-snapshot.sh prints a partial list on failure"
+  grep -qF 'node-snapshot.sh")"; then' "$np" && grep -qF 'cannot read the live release (deployment ruum/ruum-server)' "$np" &&
+    ok "netpol-probe.sh fails (not skips) when the nodes or the live release cannot be read" || bad "netpol-probe.sh can skip nodes or the builder check on a read error"
   grep -qF "$(sed -n 's/^NODE22_BASE=//p' "$np")" "$STG/README.md" && ok "the netpol probe pulls the base image of README node22 step 5" || bad "NODE22_BASE of netpol-probe.sh differs from the README's base image"
   grep -qF 'jq -ce -f "$HERE/registry-node-sources.jq"' "$STG/k8s/apply.sh" && grep -qF 'nodeSources: {{ requiredEnv "REGISTRY_NODE_SOURCES" }}' "$STG/k8s/helmfile.yaml.gotmpl" &&
     ok "the platform step derives the node sources (apply.sh) and the platform release requires them (helmfile)" || bad "the node sources are not derived in apply.sh or not required in the helmfile"

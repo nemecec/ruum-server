@@ -162,11 +162,19 @@ elif [[ -z "$svc" ]]; then
   echo "SKIP the cluster registry: no Service ruum-registry/ruum-registry (registry.enabled false)"
 else
   T_REG="$(kubectl -n ruum-registry get service ruum-registry -o jsonpath='{.spec.clusterIP}'):5000"
-  for node in $(kubectl get nodes -o jsonpath='{.items[*].metadata.name}'); do
+  # Every node, read once and checked (ops/node-snapshot.sh): a failed read, an empty list or a
+  # node without one InternalIP fails the probe instead of skipping nodes.
+  if ! nodes_snap="$(bash "$(dirname "${BASH_SOURCE[0]}")/node-snapshot.sh")"; then
+    echo "FAIL the cluster registry: the nodes could not be read, so the per-node paths were not checked"; fail=1
+    nodes_snap=""
+  fi
+  [[ "$T_REG" =~ ^[0-9.]+:5000$ ]] || { echo "FAIL the cluster registry: odd Service address '$T_REG'"; fail=1; }
+  while read -r node _; do
+    [[ -n "$node" ]] || continue
     out="$(kubectl -n netpol-probe run "probe-reg-$node" --image=$IMG --restart=Never --rm -i --quiet \
       --overrides='{"spec":{"nodeName":"'"$node"'","securityContext":{"runAsNonRoot":true,"runAsUser":65534,"seccompProfile":{"type":"RuntimeDefault"}},"containers":[{"name":"probe","image":"'$IMG'","command":["sh","-c","'"$(probe_cmd "$T_REG")"'"],"securityContext":{"allowPrivilegeEscalation":false,"capabilities":{"drop":["ALL"]}}}]}}' 2>&1)"
     check "unknown-pod@$node" "$out" "$T_REG" closed
-  done
+  done <<<"$nodes_snap"
   out="$(inside edge app=ruum-edge "$T_REG")"
   check edge "$out" "$T_REG" closed
   out="$(inside ruum app=ruum-server "$T_REG")"
@@ -193,18 +201,25 @@ else
   fi
   # The node rule: every node's containerd pulls the base image the builder mirrors (only while
   # the release runs the builder; it mirrors the image at start).
-  builder="$(kubectl -n ruum get deployment ruum-server -o json 2>/dev/null | jq -r '[.spec.template.spec.containers[].env[]? | select(.name == "RUUM_BUILDER") | .value] | first // empty')"
-  if [[ "$builder" != kubernetes ]]; then
+  # A failed read or parse fails; only a release that answers without RUUM_BUILDER=kubernetes
+  # skips.
+  if ! dep="$(kubectl -n ruum get deployment ruum-server -o json 2>&1)"; then
+    echo "FAIL cannot read the live release (deployment ruum/ruum-server): $dep"; fail=1
+  elif ! builder="$(jq -er '.spec.template.spec.containers | if type == "array" then ([.[].env[]? | select(.name == "RUUM_BUILDER") | .value] | first // "") else error("no containers") end' <<<"$dep" 2>&1)"; then
+    echo "FAIL cannot read the live release's settings: $builder"; fail=1
+  elif [[ "$builder" != kubernetes ]]; then
     echo "SKIP the nodes' pulls from the registry: the live release runs no Kubernetes builder (no base image to pull)"
   else
     export TALOSCONFIG="${TALOSCONFIG:-${RUUM_STAGING_WORK:-$HOME/.config/ruum/staging}/talosconfig}"
-    for ip in $(kubectl get nodes -o jsonpath='{range .items[*]}{.status.addresses[?(@.type=="InternalIP")].address}{" "}{end}'); do
+    [[ -n "$nodes_snap" ]] || { echo "FAIL the nodes' pulls from the registry: no node snapshot"; fail=1; }
+    while read -r node ip; do
+      [[ -n "$node" ]] || continue
       if out="$(talosctl -n "$ip" image pull "$NODE22_BASE" 2>&1)"; then
-        echo "PASS node $ip pulls from the registry (containerd mirror, ruum-pull)"
+        echo "PASS node $node ($ip) pulls from the registry (containerd mirror, ruum-pull)"
       else
-        echo "FAIL node $ip cannot pull from the registry: $(tail -n 1 <<<"$out")"; fail=1
+        echo "FAIL node $node ($ip) cannot pull from the registry: $(tail -n 1 <<<"$out")"; fail=1
       fi
-    done
+    done <<<"$nodes_snap"
   fi
 fi
 
