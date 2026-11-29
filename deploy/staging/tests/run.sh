@@ -1022,6 +1022,25 @@ if has helm; then
   expect 5 "registry-node-sources.jq refuses a node without a pod range" jq -ce -f "$STG/k8s/registry-node-sources.jq" "$TMP/nodes-none.json"
   expect 5 "registry-node-sources.jq refuses an empty node list" jq -ce -f "$STG/k8s/registry-node-sources.jq" "$TMP/nodes-empty.json"
   expect 5 "registry-node-sources.jq refuses a pod range that is not a network address" jq -ce -f "$STG/k8s/registry-node-sources.jq" "$TMP/nodes-odd.json"
+  printf '%s' '{"items":[{"metadata":{"name":"stg-1"},"spec":{"podCIDR":"10.244.1.0/23"}}]}' >"$TMP/nodes-23.json"
+  printf '%s' '{"items":[{"metadata":{"name":"stg-1"},"spec":{"podCIDR":"10.244.1.0/16"}}]}' >"$TMP/nodes-16.json"
+  expect 5 "registry-node-sources.jq refuses a misaligned /23 (10.244.1.0/23 is not a network address)" jq -ce -f "$STG/k8s/registry-node-sources.jq" "$TMP/nodes-23.json"
+  expect 5 "registry-node-sources.jq refuses a /16 pod range" jq -ce -f "$STG/k8s/registry-node-sources.jq" "$TMP/nodes-16.json"
+  # helmfile renders the whole file (requiredEnv) for every selector, so apply.sh exports the
+  # node sources before its first helmfile call (Kimi, node22-on netpol review, finding 2).
+  ns_line="$(grep -n '^export REGISTRY_NODE_SOURCES$' "$STG/k8s/apply.sh" | head -1 | cut -d: -f1)"
+  hf_line="$(grep -n '^helmfile ' "$STG/k8s/apply.sh" | head -1 | cut -d: -f1)"
+  [[ -n "$ns_line" && -n "$hf_line" && "$ns_line" -lt "$hf_line" ]] &&
+    ok "apply.sh exports REGISTRY_NODE_SOURCES before its first helmfile call" || bad "apply.sh calls helmfile before it exports REGISTRY_NODE_SOURCES (line ${ns_line:-none} vs ${hf_line:-none})"
+  # The netpol probe covers the registry (an unknown pod on every node, the edge, a sandbox; the
+  # ruum-server and node pulls as positive controls; host-network pods refused) and fails, not
+  # skips, when the Service cannot be read.
+  np="$STG/ops/netpol-probe.sh"
+  grep -qF '"nodeName":"' "$np" && grep -qF 'check edge "$out" "$T_REG" closed' "$np" && grep -qF 'check sandbox "$out" "$T_REG" closed' "$np" &&
+    grep -qF 'check ruum-server "$out" "$T_REG" open' "$np" && grep -qF 'talosctl -n "$ip" image pull "$NODE22_BASE"' "$np" &&
+    grep -qF '"hostNetwork":true' "$np" && grep -qF -- '--ignore-not-found -o name' "$np" &&
+    ok "netpol-probe.sh checks the registry's paths (every node, edge, sandbox, ruum-server, node pulls, host network)" || bad "netpol-probe.sh lacks a registry path"
+  grep -qF "$(sed -n 's/^NODE22_BASE=//p' "$np")" "$STG/README.md" && ok "the netpol probe pulls the base image of README node22 step 5" || bad "NODE22_BASE of netpol-probe.sh differs from the README's base image"
   grep -qF 'jq -ce -f "$HERE/registry-node-sources.jq"' "$STG/k8s/apply.sh" && grep -qF 'nodeSources: {{ requiredEnv "REGISTRY_NODE_SOURCES" }}' "$STG/k8s/helmfile.yaml.gotmpl" &&
     ok "the platform step derives the node sources (apply.sh) and the platform release requires them (helmfile)" || bad "the node sources are not derived in apply.sh or not required in the helmfile"
   grep -qF 'clusterIP: 10.96.0.50' "$TMP/registry.yaml" && grep -qF '"anonymousPolicy": []' "$TMP/registry.yaml" &&

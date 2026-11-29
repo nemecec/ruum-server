@@ -809,8 +809,12 @@ chart values `registry.enabled`, `runtime.builder` and `runtime.registry`):
   Only ruum-server, the node subnet and each node's flannel.1 address (one /32 per node, the
   network address of its `spec.podCIDR`; `k8s/apply.sh` derives them with
   `k8s/registry-node-sources.jq` at every platform step: a pull from another node arrives from
-  it) reach it; never the pod range. `ops/netpol-probe.sh` checks that an unknown pod on every
-  node, the edge and a sandbox cannot reach it.
+  it) reach it; never the pod range. A host-network pod shares its node's addresses, so it
+  counts as the node (as with the node subnet); Pod Security allows host-network pods only in
+  `kube-system` and `local-path-storage` (the node's system components), every other namespace
+  enforces restricted. `ops/netpol-probe.sh` checks that an unknown pod on every node, the edge
+  and a sandbox cannot reach it, that ruum-server and every node's containerd can, that a
+  host-network pod is refused and that no other namespace enforces less than restricted.
 - **The containerd mirror** (`talos/registry-mirror.yaml.tmpl`, in `config_patches` of
   `tofu/cluster/talos.tf` with the sensitive variable `registry_pull_password` from
   `STG_REGISTRY_PULL_PASSWORD`): the image name `registry.ruum.internal:5000` goes to

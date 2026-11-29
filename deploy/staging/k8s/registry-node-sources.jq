@@ -8,11 +8,11 @@
 #
 #   kubectl get nodes -o json | jq -ce -f registry-node-sources.jq
 #
-# Fails (jq error, exit 5) for a node without a pod range, a range that is not an IPv4 network
-# with a .0 address and a prefix from /16 to /24, or no node.
+# Fails (jq error, exit 5) for a node without a pod range, a range that is not an IPv4 /24 with a
+# .0 address (the network address; Talos gives every node a /24 of 10.244.0.0/16), or no node.
 [ .items[]
   | (.spec.podCIDR // error("node \(.metadata.name) has no spec.podCIDR"))
-  | if test("^(25[0-5]|2[0-4][0-9]|1?[0-9]?[0-9])\\.(25[0-5]|2[0-4][0-9]|1?[0-9]?[0-9])\\.(25[0-5]|2[0-4][0-9]|1?[0-9]?[0-9])\\.0/(1[6-9]|2[0-4])$")
+  | if test("^(25[0-5]|2[0-4][0-9]|1?[0-9]?[0-9])\\.(25[0-5]|2[0-4][0-9]|1?[0-9]?[0-9])\\.(25[0-5]|2[0-4][0-9]|1?[0-9]?[0-9])\\.0/24$")
     then (split("/")[0] + "/32")
     else error("unexpected spec.podCIDR \(.)") end ]
 | unique

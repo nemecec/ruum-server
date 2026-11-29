@@ -157,7 +157,11 @@ spec:
           podSelector:
             matchLabels: { app: ruum-server }
         - ipBlock: { cidr: {{ .Values.nodeSubnet }} }
-        # A pull from another node arrives from that node's flannel.1 address (one /32 each).
+        # A pull from another node arrives from that node's flannel.1 address (one /32 each). Only
+        # the node's own network namespace has it: containerd and host-network pods, which Pod
+        # Security (restricted in every namespace but kube-system and local-path-storage, checked
+        # by ops/netpol-probe.sh) allows only to the node's system components. They count as the
+        # node, as the node subnet above already does; the registry still asks for a password.
         {{- range .Values.registry.nodeSources }}
         - ipBlock: { cidr: {{ . }} }
         {{- end }}

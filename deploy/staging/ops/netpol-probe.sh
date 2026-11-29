@@ -40,6 +40,32 @@ check() { # check <who> <output> <target> <want>
   if [[ "$got" == "$4" ]]; then echo "PASS $1 -> $3 $got"; else echo "FAIL $1 -> $3: got '${got:-nothing}', want $4"; fail=1; fi
 }
 
+# sandbox_spec <shell command>: the pod overrides of a sandbox probe in ruum-apps. The admission
+# rules of ruum-apps (k8s/manifests/apps-admission.yaml, I6-20) admit only the shape of a sandbox
+# with its supervisor, so the probe pod has the shape of the positive control of
+# ops/gvisor-check.sh (pod_spec): the ServiceAccount ruum-sandbox, the init container
+# ruum-supervisor (here only `true`) that mounts only ruum-bin, ruum-bin read-only in the app
+# container, and the one projected token of the audience ruum-supervisor (600 s). The app
+# container runs the probe. The network policies of ruum-apps select every pod ({}), so this
+# pod gets the same rules as a real sandbox.
+sandbox_spec() {
+  jq -cn --arg img "$IMG" --arg cmd "$1" '{spec: {
+  restartPolicy: "Never",
+  runtimeClassName: "gvisor",
+  serviceAccountName: "ruum-sandbox",
+  automountServiceAccountToken: false,
+  securityContext: { runAsNonRoot: true, runAsUser: 65534, runAsGroup: 65534, seccompProfile: { type: "RuntimeDefault" } },
+  volumes: [{name: "ruum-bin", emptyDir: {medium: "Memory"}},
+    {name: "ruum-id", projected: {sources: [{serviceAccountToken: {path: "token", audience: "ruum-supervisor", expirationSeconds: 600}}]}}],
+  containers: [{
+    name: "sandbox-probe", image: $img, command: ["sh", "-c", $cmd],
+    resources: { requests: { cpu: "10m", memory: "16Mi" }, limits: { memory: "32Mi" } },
+    securityContext: { allowPrivilegeEscalation: false, readOnlyRootFilesystem: true, capabilities: { drop: ["ALL"] } },
+    volumeMounts: [{name: "ruum-bin", mountPath: "/ruum/bin", readOnly: true}, {name: "ruum-id", mountPath: "/ruum/id", readOnly: true}]
+  }]
+}} | .spec.initContainers = [.spec.containers[0] | .name = "ruum-supervisor" | .command = ["true"] | .volumeMounts = [{name: "ruum-bin", mountPath: "/ruum/bin"}]]'
+}
+
 ALL=("$T_PG" "$T_SPICE_HTTP" "$T_SPICE_GRPC" "$T_ZITADEL" "$T_NATS" "$T_MAIL" "$T_SERVER" "$T_SERVER_INT" "$T_EDGE")
 
 # 1. An unknown pod: every platform port is closed to it.
@@ -116,38 +142,23 @@ else
   S_INT="$(ip ruum ruum-server-internal):8493" S_PG="$(ip data pg-rw):5432" S_SPICE="$(ip authz spicedb):8443"
   S_DNS="$(ip kube-system kube-dns):53" S_META=169.254.169.254:80 S_NET=1.1.1.1:443
   SB=("$S_EG" "$S_GW" "$S_SRV" "$S_INT" "$S_PG" "$S_SPICE" "$S_DNS" "$S_META" "$S_NET")
-  # The admission rules of ruum-apps (k8s/manifests/apps-admission.yaml, I6-20) admit only the
-  # shape of a sandbox with its supervisor, so the probe pod has the shape of the positive control
-  # of ops/gvisor-check.sh (pod_spec): the ServiceAccount ruum-sandbox, the init container
-  # ruum-supervisor (here only `true`) that mounts only ruum-bin, ruum-bin read-only in the app
-  # container, and the one projected token of the audience ruum-supervisor (600 s). The app
-  # container runs the probe. The network policies of ruum-apps select every pod ({}), so this
-  # pod gets the same rules as a real sandbox.
-  sb_spec="$(jq -cn --arg img "$IMG" --arg cmd "$(probe_cmd "${SB[@]}")" '{spec: {
-    restartPolicy: "Never",
-    runtimeClassName: "gvisor",
-    serviceAccountName: "ruum-sandbox",
-    automountServiceAccountToken: false,
-    securityContext: { runAsNonRoot: true, runAsUser: 65534, runAsGroup: 65534, seccompProfile: { type: "RuntimeDefault" } },
-    volumes: [{name: "ruum-bin", emptyDir: {medium: "Memory"}},
-      {name: "ruum-id", projected: {sources: [{serviceAccountToken: {path: "token", audience: "ruum-supervisor", expirationSeconds: 600}}]}}],
-    containers: [{
-      name: "sandbox-probe", image: $img, command: ["sh", "-c", $cmd],
-      resources: { requests: { cpu: "10m", memory: "16Mi" }, limits: { memory: "32Mi" } },
-      securityContext: { allowPrivilegeEscalation: false, readOnlyRootFilesystem: true, capabilities: { drop: ["ALL"] } },
-      volumeMounts: [{name: "ruum-bin", mountPath: "/ruum/bin", readOnly: true}, {name: "ruum-id", mountPath: "/ruum/id", readOnly: true}]
-    }]
-  }} | .spec.initContainers = [.spec.containers[0] | .name = "ruum-supervisor" | .command = ["true"] | .volumeMounts = [{name: "ruum-bin", mountPath: "/ruum/bin"}]]')"
+  sb_spec="$(sandbox_spec "$(probe_cmd "${SB[@]}")")"
   out="$(kubectl -n ruum-apps run sandbox-probe --image=$IMG --restart=Never --rm -i --quiet --overrides="$sb_spec" 2>&1)"
   check sandbox "$out" "$S_EG" open
   for t in "$S_GW" "$S_SRV" "$S_INT" "$S_PG" "$S_SPICE" "$S_DNS" "$S_META" "$S_NET"; do check sandbox "$out" "$t" closed; done
 fi
 
 # 5. The cluster registry (card I6-13), when the platform has it: only ruum-server and the nodes
-# (registry-clients) reach it. An unknown pod on every node (also the registry's own node, and the
-# nodes whose flannel.1 address registry-clients lets in) finds it closed; so do the edge and a
-# sandbox. ruum-server is the positive control.
-if [[ -z "$(kubectl -n ruum-registry get service ruum-registry -o name 2>/dev/null)" ]]; then
+# (registry-clients: the node subnet and each node's flannel.1 address) reach it. An unknown pod
+# on every node (also the registry's own) finds it closed; so do the edge and a sandbox.
+# ruum-server is the positive control of the pod rule; each node's containerd pulling the node22
+# base image (talosctl, through the admin tunnel) is the positive control of the node rule.
+# The node addresses are the node's: only host-network pods share them, and Pod Security forbids
+# those everywhere but in kube-system and local-path-storage (checked here).
+NODE22_BASE=registry.ruum.internal:5000/ruum-base/node22@sha256:12f54cafa58d0e96554ae05871e29663ff7241836377dc9a7916449b8adb062c
+if ! svc="$(kubectl -n ruum-registry get service ruum-registry --ignore-not-found -o name 2>&1)"; then
+  echo "FAIL the cluster registry: cannot read the Service ruum-registry/ruum-registry: $svc"; fail=1
+elif [[ -z "$svc" ]]; then
   echo "SKIP the cluster registry: no Service ruum-registry/ruum-registry (registry.enabled false)"
 else
   T_REG="$(kubectl -n ruum-registry get service ruum-registry -o jsonpath='{.spec.clusterIP}'):5000"
@@ -160,10 +171,40 @@ else
   check edge "$out" "$T_REG" closed
   out="$(inside ruum app=ruum-server "$T_REG")"
   check ruum-server "$out" "$T_REG" open
-  if [[ -n "${sb_spec:-}" ]]; then
-    sb_reg="$(jq -c --arg cmd "$(probe_cmd "$T_REG")" '.spec.containers[0].command = ["sh", "-c", $cmd]' <<<"$sb_spec")"
-    out="$(kubectl -n ruum-apps run sandbox-probe-reg --image=$IMG --restart=Never --rm -i --quiet --overrides="$sb_reg" 2>&1)"
-    check sandbox "$out" "$T_REG" closed
+  out="$(kubectl -n ruum-apps run sandbox-probe-reg --image=$IMG --restart=Never --rm -i --quiet --overrides="$(sandbox_spec "$(probe_cmd "$T_REG")")" 2>&1)"
+  check sandbox "$out" "$T_REG" closed
+  # No ordinary pod may take the node's addresses: a host-network pod is refused (server-side dry
+  # run in the restricted namespace netpol-probe), and only kube-system and local-path-storage
+  # enforce less than restricted (no label: the cluster default, restricted).
+  if out="$(kubectl -n netpol-probe run probe-hostnet --image=$IMG --restart=Never --dry-run=server \
+    --overrides='{"spec":{"hostNetwork":true,"containers":[{"name":"probe-hostnet","image":"'$IMG'"}]}}' 2>&1)"; then
+    echo "FAIL a host-network pod is admitted in an ordinary namespace (it would share the node's registry access)"; fail=1
+  elif grep -q 'PodSecurity' <<<"$out"; then
+    echo "PASS Pod Security refuses a host-network pod in an ordinary namespace"
+  else
+    echo "FAIL the host-network dry run failed for another reason: $out"; fail=1
+  fi
+  if ! weak="$(kubectl get namespaces -o json 2>&1 | jq -r '.items[] | select((.metadata.labels["pod-security.kubernetes.io/enforce"] // "restricted") != "restricted") | .metadata.name' 2>&1)"; then
+    echo "FAIL cannot read the namespaces' Pod Security levels: $weak"; fail=1
+  elif [[ "$(grep -vxE 'kube-system|local-path-storage' <<<"$weak" | grep -c .)" != 0 ]]; then
+    echo "FAIL namespaces below Pod Security restricted (host-network pods possible): $(grep -vxE 'kube-system|local-path-storage' <<<"$weak" | tr '\n' ' ')"; fail=1
+  else
+    echo "PASS only kube-system and local-path-storage may run host-network pods (every other namespace enforces restricted)"
+  fi
+  # The node rule: every node's containerd pulls the base image the builder mirrors (only while
+  # the release runs the builder; it mirrors the image at start).
+  builder="$(kubectl -n ruum get deployment ruum-server -o json 2>/dev/null | jq -r '[.spec.template.spec.containers[].env[]? | select(.name == "RUUM_BUILDER") | .value] | first // empty')"
+  if [[ "$builder" != kubernetes ]]; then
+    echo "SKIP the nodes' pulls from the registry: the live release runs no Kubernetes builder (no base image to pull)"
+  else
+    export TALOSCONFIG="${TALOSCONFIG:-${RUUM_STAGING_WORK:-$HOME/.config/ruum/staging}/talosconfig}"
+    for ip in $(kubectl get nodes -o jsonpath='{range .items[*]}{.status.addresses[?(@.type=="InternalIP")].address}{" "}{end}'); do
+      if out="$(talosctl -n "$ip" image pull "$NODE22_BASE" 2>&1)"; then
+        echo "PASS node $ip pulls from the registry (containerd mirror, ruum-pull)"
+      else
+        echo "FAIL node $ip cannot pull from the registry: $(tail -n 1 <<<"$out")"; fail=1
+      fi
+    done
   fi
 fi
 

@@ -156,6 +156,13 @@ printf 'ruum-password=%s\n' "$STG_NATS_RUUM_PASSWORD" | secret nats nats-auth
 # `helmfile sync`, not `apply`: apply needs the helm-diff plugin, which the tools image does not
 # carry (every tool there is pinned by SHA-256; a plugin would be one more download).
 log "platform charts (helmfile)"
+# The registry's node sources: one /32 per node from its pod range (registry-node-sources.jq),
+# so the nodes' containerd reaches the registry across nodes; never the whole pod range. Before
+# the first helmfile call: helmfile renders the whole file (requiredEnv) for every selector.
+REGISTRY_NODE_SOURCES="$(k get nodes -o json | jq -ce -f "$HERE/registry-node-sources.jq")" ||
+  die "cannot derive the registry's node sources from the nodes' spec.podCIDR (registry-node-sources.jq)"
+export REGISTRY_NODE_SOURCES
+log "registry node sources: $REGISTRY_NODE_SOURCES"
 export PG_GENERATION="$generation" PG_RESTORE_FROM="$restore_from"
 export ZITADEL_PAT_EXPIRY
 ZITADEL_PAT_EXPIRY="$(date -u -d '+90 days' +%Y-%m-%dT00:00:00Z)"
@@ -163,12 +170,6 @@ ZITADEL_PAT_EXPIRY="$(date -u -d '+90 days' +%Y-%m-%dT00:00:00Z)"
 # cluster makes it, so the first pass installs the operators and the cluster, then copies it.
 helmfile --file "$HERE/helmfile.yaml.gotmpl" --selector name=cert-manager --selector name=cnpg \
   --selector name=barman-cloud sync
-# The registry's node sources: one /32 per node from its pod range (registry-node-sources.jq),
-# so the nodes' containerd reaches the registry across nodes; never the whole pod range.
-REGISTRY_NODE_SOURCES="$(k get nodes -o json | jq -ce -f "$HERE/registry-node-sources.jq")" ||
-  die "cannot derive the registry's node sources from the nodes' spec.podCIDR (registry-node-sources.jq)"
-export REGISTRY_NODE_SOURCES
-log "registry node sources: $REGISTRY_NODE_SOURCES"
 helmfile --file "$HERE/helmfile.yaml.gotmpl" --selector name=platform sync --skip-deps
 log "waiting for the CNPG cluster pg"
 k -n data wait --for=condition=Ready cluster/pg --timeout=20m >/dev/null
