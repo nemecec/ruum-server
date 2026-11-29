@@ -786,7 +786,8 @@ The orchestrator (the platform first, then the checks, then the switch):
     normal operation neither line appears. (`kill -9 1` from the app ends the sandbox under
     gVisor, I620-15: not a check.)
 
-Going back: `runtime.kubernetes: false` and a deploy. The ServiceAccounts, the Role, the
+Going back: `runtime.kubernetes: false` with `runtime.builder: false` (the chart refuses the
+builder without the driver) and a deploy. The ServiceAccounts, the Role, the
 ClusterRole, the admission policy and the record key stay; they are harmless (nothing else
 makes pods in `ruum-apps`).
 
@@ -797,7 +798,8 @@ chart value `runtime.builder`): the stages `build` (a gVisor build pod in `ruum-
 `crates/ruum-runtime` `src/builder/kube.rs`), `image` (the digest on the deployment, migration
 0019), `start` (the instance must be healthy, then it scales to zero) and `check`; a publish
 copies the image digest. The sandbox directory starts an instance on the first request with the
-node22 spec maker. The pieces on staging, all **off** (decision 0008-5):
+node22 spec maker. The pieces on staging, all **on since 2026-11-29** (decision 0008-5; the
+chart values `registry.enabled`, `runtime.builder` and `runtime.registry`):
 
 - **The cluster registry** (`charts/platform` `registry.yaml`, value `registry.enabled`): zot by
   digest in `ruum-registry`, a local-path volume, the fixed Service address `10.96.0.50:5000`.

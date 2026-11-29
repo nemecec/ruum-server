@@ -23,10 +23,13 @@
 {{- $askPerReplica := max 1 (div (int .Values.server.tlsAskNewHostsPerHour) (int .Values.server.replicas)) }}
 {{- /* The Kubernetes runtime driver (backlog I6-1): with the app runtime only. */}}
 {{- $kube := and (include "ruum.apps" .) .Values.runtime.kubernetes }}
-{{- /* The node22 builder (card I6-13): only with the driver and a registry. */}}
+{{- /* The node22 builder (card I6-13): only with the driver and a registry. Like the driver, it
+       is on only with the app runtime (on by default since decision 0008-5, so a render
+       without the app runtime has neither); with the app runtime and the driver off it is
+       refused. */}}
 {{- $builder := and $kube .Values.runtime.builder }}
-{{- if and .Values.runtime.builder (not $kube) }}
-{{- fail "runtime.builder needs runtime.kubernetes and the app runtime (the images it builds run there)" }}
+{{- if and .Values.runtime.builder (include "ruum.apps" .) (not .Values.runtime.kubernetes) }}
+{{- fail "runtime.builder needs runtime.kubernetes (the images it builds run there)" }}
 {{- end }}
 {{- if and $builder (not .Values.runtime.registry) }}
 {{- fail "runtime.builder needs runtime.registry (the name the nodes pull from: registry.ruum.internal:5000)" }}

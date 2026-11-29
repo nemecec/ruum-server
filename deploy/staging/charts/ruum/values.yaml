@@ -121,14 +121,16 @@ runtime:
   # required only with supervisorNetwork encrypted (decision 0006 I point 4). Set it only after
   # the README's check passed. Staging does not use it (tls).
   nodeNetworkEncrypted: false
-  # The registry the nodes pull app images from (host:port, RUUM_REGISTRY). Empty: none yet, so
-  # every app image is image_not_found (fails closed). With the cluster registry of charts/platform
-  # (card I6-13): registry.ruum.internal:5000, the name of the Talos containerd mirror.
-  registry: ""
+  # The registry the nodes pull app images from (host:port, RUUM_REGISTRY). Empty: none, so every
+  # app image is image_not_found (fails closed). The cluster registry of charts/platform (card
+  # I6-13, on since decision 0008-5): registry.ruum.internal:5000, the name of the Talos
+  # containerd mirror (tofu/cluster/talos.tf).
+  registry: registry.ruum.internal:5000
   # node22 deployments (card I6-13): the Kubernetes builder in ruum-server (RUUM_BUILDER), its
   # build channel on port 8092 and the push credential (Secret ruum-registry-push). Needs
-  # kubernetes and registry; off on staging until the README's "node22 apps" steps.
-  builder: false
+  # kubernetes and registry. On since 2026-11-29 (decision 0008-5, README "node22 apps on
+  # staging" step 5). Going back: builder: false and a deploy.
+  builder: true
   # The cluster registry as ruum-server pushes to it (charts/platform registry.yaml).
   registryPushUrl: http://ruum-registry.ruum-registry.svc.cluster.local:5000
   # The builder's caps (RUUM_BUILD_OUTPUT_MAX, RUUM_BUILD_MAX_PARALLEL): a build's output and its

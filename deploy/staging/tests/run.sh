@@ -1231,8 +1231,12 @@ YAML
   rc_mem="$(awk '/podFixed:/ { f = 1; next } f && /memory:/ { print $2; exit }' "$STG/k8s/manifests/runtimeclass.yaml")"
   [[ -n "$rc_cpu" && -n "$rc_mem" ]] && grep -qF "{ name: RUUM_KUBE_RUNTIME_CLASS_OVERHEAD, value: \"cpu=$rc_cpu,memory=$rc_mem\" }" "$TMP/srv-apps.yaml" &&
     ok "the driver knows the runtime class overhead of runtimeclass.yaml" || bad "RUUM_KUBE_RUNTIME_CLASS_OVERHEAD differs from runtimeclass.yaml's overhead.podFixed"
-  grep -qF 'name: RUUM_REGISTRY' "$TMP/srv-apps.yaml" && bad "a registry is set although none is given" || ok "no registry unless one is given (app images fail closed)"
+  # Decision 0008-5: the registry is the cluster registry's mirror name by default; empty, none.
+  grep -qF '{ name: RUUM_REGISTRY, value: "registry.ruum.internal:5000" }' "$TMP/srv-apps.yaml" && ok "the registry is registry.ruum.internal:5000 by default (the nodes' containerd mirror)" || bad "the default registry is not registry.ruum.internal:5000"
+  expect 0 "render charts/ruum with no registry and no builder" helm template ruum "$STG/charts/ruum" "${A[@]}" "${KD[@]}" --set runtime.builder=false --set runtime.registry=
+  grep -qF 'name: RUUM_REGISTRY' "$TMP/out" && bad "a registry is set although none is given" || ok "no registry when runtime.registry is empty (app images fail closed)"
   grep -qF 'RUUM_RUNTIME_DRIVER' "$TMP/ruum.yaml" && bad "the Kubernetes driver renders without the app runtime" || ok "without the app runtime no Kubernetes driver"
+  grep -qF 'RUUM_BUILDER' "$TMP/ruum.yaml" && bad "the builder renders without the app runtime" || ok "without the app runtime no builder"
   expect 0 "the server env with the app runtime is what the server reads" bash "$HERE/server-env.sh" "$TMP/ruum-apps.yaml"
   expect 0 "render charts/ruum with a registry" helm template ruum "$STG/charts/ruum" "${A[@]}" "${KD[@]}" --set runtime.registry=registry.ruum-apps.svc:5000
   grep -qF '{ name: RUUM_REGISTRY, value: "registry.ruum-apps.svc:5000" }' "$TMP/out" && ok "the registry reaches the server" || bad "runtime.registry is not RUUM_REGISTRY"
@@ -1240,7 +1244,7 @@ YAML
   # The node22 builder (card I6-13): only with the driver and a registry, its own port and
   # Service, the push password as a file.
   expect 1 "charts/ruum refuses the builder without the driver (I6-13)" helm template ruum "$STG/charts/ruum" "${AD[@]}" --set runtime.kubernetes=false --set runtime.builder=true --set runtime.registry=registry.ruum.internal:5000
-  expect 1 "charts/ruum refuses the builder without a registry (I6-13)" helm template ruum "$STG/charts/ruum" "${A[@]}" "${KD[@]}" --set runtime.builder=true
+  expect 1 "charts/ruum refuses the builder without a registry (I6-13)" helm template ruum "$STG/charts/ruum" "${A[@]}" "${KD[@]}" --set runtime.builder=true --set runtime.registry=
   expect 1 "charts/ruum refuses a push URL with a path (P-84)" helm template ruum "$STG/charts/ruum" "${A[@]}" "${KD[@]}" --set runtime.builder=true --set runtime.registry=registry.ruum.internal:5000 --set runtime.registryPushUrl=http://r:5000/x
   expect 0 "render charts/ruum with the builder on (I6-13)" helm template ruum "$STG/charts/ruum" "${A[@]}" "${KD[@]}" --set runtime.builder=true --set runtime.registry=registry.ruum.internal:5000
   cp "$TMP/out" "$TMP/ruum-builder.yaml"
@@ -1250,9 +1254,13 @@ YAML
   grep -qF '{ name: RUUM_BUILDER, value: kubernetes }' "$TMP/srv-builder.yaml" && grep -qF 'secretName: ruum-registry-push' "$TMP/srv-builder.yaml" &&
     grep -qF '{ name: RUUM_BUILD_CHANNEL_LISTEN, value: "0.0.0.0:8092" }' "$TMP/srv-builder.yaml" &&
     ok "with the builder the server gets RUUM_BUILDER, the channel and the push password file" || bad "the builder settings do not reach the server"
-  grep -qF 'RUUM_BUILDER' "$TMP/srv-apps.yaml" && bad "the builder renders without runtime.builder" || ok "the builder is off unless runtime.builder is set"
+  # Decision 0008-5: the builder is on by default with the driver; runtime.builder=false turns it off.
+  grep -qF '{ name: RUUM_BUILDER, value: kubernetes }' "$TMP/srv-apps.yaml" && ok "the builder is on by default with the driver (decision 0008-5)" || bad "the builder is not on by default"
+  expect 0 "render charts/ruum with the builder off" helm template ruum "$STG/charts/ruum" "${A[@]}" "${KD[@]}" --set runtime.builder=false
+  doc_of "$TMP/out" Deployment ruum-server | grep -qE 'RUUM_BUILDER|ruum-registry-push|RUUM_BUILD_CHANNEL' && bad "runtime.builder=false still renders the builder" || ok "runtime.builder=false renders no builder, channel or push password (going back)"
   expect 0 "the server env with the builder is what the server reads" bash "$HERE/server-env.sh" "$TMP/ruum-builder.yaml"
-  expect 0 "render charts/ruum with the driver off" helm template ruum "$STG/charts/ruum" "${A[@]}" --set runtime.kubernetes=false
+  expect 1 "charts/ruum refuses the driver off with the default builder on (going back turns off both)" helm template ruum "$STG/charts/ruum" "${A[@]}" --set runtime.kubernetes=false
+  expect 0 "render charts/ruum with the driver off" helm template ruum "$STG/charts/ruum" "${A[@]}" --set runtime.kubernetes=false --set runtime.builder=false
   grep -qF 'RUUM_RUNTIME_DRIVER' "$TMP/out" && bad "runtime.kubernetes=false still renders the driver" || ok "runtime.kubernetes=false keeps the in-memory driver"
   doc_of "$TMP/out" Deployment ruum-server >"$TMP/srv-off.yaml"
   # S-89: with the driver off the server gets no token of ruum/ruum-server (going back).
