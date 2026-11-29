@@ -807,7 +807,9 @@ if has helm; then
   expect 0 "helm lint charts/ruum" helm lint "$STG/charts/ruum" --set "images.server=$d" --set "images.edge=$e"
   PCI="ghcr.io/nemecec/ruum-deploy-controller@sha256:$(printf '%064d' 2)"
   PCC=0123456789abcdef0123456789abcdef01234567
-  expect 0 "helm lint charts/platform" helm lint "$STG/charts/platform" --set generation=202611111200 --set "deployController.image=$PCI" --set-string "deployController.commit=$PCC"
+  # The registry's node sources (k8s/apply.sh, registry-node-sources.jq): one /32 per node.
+  PNS=(--set 'registry.nodeSources={10.244.1.0/32,10.244.2.0/32}')
+  expect 0 "helm lint charts/platform" helm lint "$STG/charts/platform" "${PNS[@]}" --set generation=202611111200 --set "deployController.image=$PCI" --set-string "deployController.commit=$PCC"
   expect 0 "render charts/ruum by digest" helm template ruum "$STG/charts/ruum" --set "images.server=$d" --set "images.edge=$e"
   cp "$TMP/out" "$TMP/ruum.yaml"
   # The server and the chart agree on the settings (tests/server-env.sh, crates/ruum-server/env-names.txt).
@@ -842,17 +844,17 @@ if has helm; then
   expect 1 "charts/ruum refuses an odd acme email" helm template ruum "$STG/charts/ruum" --set "images.server=$d" --set "images.edge=$e" --set acme.issuer=zerossl --set-string "acme.email=a b@c.io"
   expect 1 "charts/ruum refuses production Let's Encrypt" helm template ruum "$STG/charts/ruum" --set "images.server=$d" --set "images.edge=$e" --set acme.issuer=letsencrypt
   expect 1 "charts/ruum refuses ZeroSSL without an email" helm template ruum "$STG/charts/ruum" --set "images.server=$d" --set "images.edge=$e" --set acme.issuer=zerossl
-  expect 0 "render charts/platform" helm template platform "$STG/charts/platform" --set generation=202611111200 --set "deployController.image=$PCI" --set-string "deployController.commit=$PCC"
+  expect 0 "render charts/platform" helm template platform "$STG/charts/platform" "${PNS[@]}" --set generation=202611111200 --set "deployController.image=$PCI" --set-string "deployController.commit=$PCC"
   grep -q "serverName: pg-202611111200" "$TMP/out" && ok "the backup path carries the generation (review 2 R-2)" || bad "backup path generation"
   grep -q "retentionPolicy" "$TMP/out" && bad "barman retention is set (the in-cluster key must need no delete)" || ok "no barman retention (review 1 B-3)"
-  expect 0 "render charts/platform in restore mode" helm template platform "$STG/charts/platform" --set generation=202612010000 --set restoreFrom=202611111200 --set "deployController.image=$PCI" --set-string "deployController.commit=$PCC"
+  expect 0 "render charts/platform in restore mode" helm template platform "$STG/charts/platform" "${PNS[@]}" --set generation=202612010000 --set restoreFrom=202611111200 --set "deployController.image=$PCI" --set-string "deployController.commit=$PCC"
   grep -q "serverName: pg-202611111200" "$TMP/out" && grep -q "recovery:" "$TMP/out" && ok "restore mode bootstraps from the old generation" || bad "restore mode"
-  expect 1 "charts/platform refuses an empty generation" helm template platform "$STG/charts/platform" --set "deployController.image=$PCI" --set-string "deployController.commit=$PCC"
-  expect 1 "charts/platform refuses a missing deploy controller image (O-34)" helm template platform "$STG/charts/platform" --set generation=202611111200
-  expect 1 "charts/platform refuses the controller by tag" helm template platform "$STG/charts/platform" --set generation=202611111200 --set "deployController.image=ghcr.io/nemecec/ruum-deploy-controller:main"
-  expect 1 "charts/platform refuses a server image as the controller" helm template platform "$STG/charts/platform" --set generation=202611111200 --set "deployController.image=$d" --set-string "deployController.commit=$PCC"
-  expect 1 "charts/platform refuses a missing controller commit (review of O-34, change 4)" helm template platform "$STG/charts/platform" --set generation=202611111200 --set "deployController.image=$PCI"
-  expect 1 "charts/platform refuses a short controller commit" helm template platform "$STG/charts/platform" --set generation=202611111200 --set "deployController.image=$PCI" --set-string deployController.commit=0123456
+  expect 1 "charts/platform refuses an empty generation" helm template platform "$STG/charts/platform" "${PNS[@]}" --set "deployController.image=$PCI" --set-string "deployController.commit=$PCC"
+  expect 1 "charts/platform refuses a missing deploy controller image (O-34)" helm template platform "$STG/charts/platform" "${PNS[@]}" --set generation=202611111200
+  expect 1 "charts/platform refuses the controller by tag" helm template platform "$STG/charts/platform" "${PNS[@]}" --set generation=202611111200 --set "deployController.image=ghcr.io/nemecec/ruum-deploy-controller:main"
+  expect 1 "charts/platform refuses a server image as the controller" helm template platform "$STG/charts/platform" "${PNS[@]}" --set generation=202611111200 --set "deployController.image=$d" --set-string "deployController.commit=$PCC"
+  expect 1 "charts/platform refuses a missing controller commit (review of O-34, change 4)" helm template platform "$STG/charts/platform" "${PNS[@]}" --set generation=202611111200 --set "deployController.image=$PCI"
+  expect 1 "charts/platform refuses a short controller commit" helm template platform "$STG/charts/platform" "${PNS[@]}" --set generation=202611111200 --set "deployController.image=$PCI" --set-string deployController.commit=0123456
   # Updates without downtime (design 12.7, backlog O-25 and O-26).
   echo "== updates without downtime (O-25, O-26)"
   has_line() { grep -qF -- "$2" "$1"; }
@@ -945,7 +947,7 @@ if has helm; then
     ok "the public site answers the ready path itself (no upstream)" || bad "the public site does not answer /_edge/ready itself"
   [[ "$(site http://)" == *$'\nhandle /_edge/alive {\nrespond "alive" 200\n}\nhandle {\nredir https://{host}{uri} 308\n}\n'* ]] &&
     ok "port 80 answers the alive path without a certificate, and redirects the rest" || bad "the port 80 site does not answer /_edge/alive"
-  expect 0 "render the platform for the edge and deployer rights" helm template platform "$STG/charts/platform" --set generation=202611111200 --set "deployController.image=$PCI" --set-string "deployController.commit=$PCC"
+  expect 0 "render the platform for the edge and deployer rights" helm template platform "$STG/charts/platform" "${PNS[@]}" --set generation=202611111200 --set "deployController.image=$PCI" --set-string "deployController.commit=$PCC"
   cp "$TMP/out" "$TMP/platform.yaml"
   # Backlog O-55: finished blob-copy Jobs do not stay.
   awk '/^# Source: [a-z-]*\/templates\/blob-copy.yaml/ {on=1; next} /^# Source:/ {on=0} on' "$TMP/platform.yaml" >"$TMP/blob-copy.yaml"
@@ -996,11 +998,32 @@ if has helm; then
   # Decision 0008-5 (2026-11-29): the cluster registry is on by default; off renders none.
   grep -q 'kind: Deployment' <(awk '/^# Source: [a-z-]*\/templates\/registry.yaml/ {on=1; next} /^# Source:/ {on=0} on' "$TMP/platform.yaml") &&
     ok "the cluster registry is on by default (card I6-13, decision 0008-5)" || bad "the cluster registry does not render by default"
-  expect 0 "render charts/platform with the cluster registry off" helm template platform "$STG/charts/platform" --set generation=202611111200 --set "deployController.image=$PCI" --set-string "deployController.commit=$PCC" --set registry.enabled=false
+  expect 0 "render charts/platform with the cluster registry off" helm template platform "$STG/charts/platform" "${PNS[@]}" --set generation=202611111200 --set "deployController.image=$PCI" --set-string "deployController.commit=$PCC" --set registry.enabled=false
   ! grep -q '^# Source: [a-z-]*/templates/registry.yaml' "$TMP/out" &&
     ok "registry.enabled=false renders no registry (going back)" || bad "registry.enabled=false still renders the registry"
-  expect 0 "render charts/platform with the cluster registry (I6-13)" helm template platform "$STG/charts/platform" --set generation=202611111200 --set "deployController.image=$PCI" --set-string "deployController.commit=$PCC" --set registry.enabled=true
+  expect 0 "render charts/platform with the cluster registry (I6-13)" helm template platform "$STG/charts/platform" "${PNS[@]}" --set generation=202611111200 --set "deployController.image=$PCI" --set-string "deployController.commit=$PCC" --set registry.enabled=true
   awk '/^# Source: [a-z-]*\/templates\/registry.yaml/ {on=1; next} /^# Source:/ {on=0} on' "$TMP/out" >"$TMP/registry.yaml"
+  # registry-clients: ruum-server, the node subnet and one /32 per node (the flannel.1 address a
+  # pull from another node arrives from), never the pod range.
+  awk '/^  name: registry-clients$/ {on=1} on && /^---/ {exit} on' "$TMP/registry.yaml" >"$TMP/registry-clients.yaml"
+  [[ "$(grep -oE 'cidr: [0-9./]+' "$TMP/registry-clients.yaml" | sort | tr '\n' ' ')" == "cidr: 10.20.1.0/24 cidr: 10.244.1.0/32 cidr: 10.244.2.0/32 " ]] &&
+    ok "registry-clients lets in the node subnet and one /32 per node (two nodes), no pod range" || bad "registry-clients has other address blocks: $(grep -oE 'cidr: [0-9./]+' "$TMP/registry-clients.yaml" | tr '\n' ' ')"
+  expect 1 "charts/platform refuses the registry without node sources" helm template platform "$STG/charts/platform" --set generation=202611111200 --set "deployController.image=$PCI" --set-string "deployController.commit=$PCC" --set 'registry.nodeSources={}'
+  expect 1 "charts/platform refuses a node source wider than a /32 (the pod range)" helm template platform "$STG/charts/platform" --set generation=202611111200 --set "deployController.image=$PCI" --set-string "deployController.commit=$PCC" --set 'registry.nodeSources={10.244.0.0/16}'
+  expect 1 "charts/platform refuses a node source that is not an IPv4 /32" helm template platform "$STG/charts/platform" --set generation=202611111200 --set "deployController.image=$PCI" --set-string "deployController.commit=$PCC" --set 'registry.nodeSources={10.244.1.0/32,any}'
+  expect 0 "charts/platform renders no registry and needs no node sources when it is off" helm template platform "$STG/charts/platform" --set generation=202611111200 --set "deployController.image=$PCI" --set-string "deployController.commit=$PCC" --set registry.enabled=false
+  # The derivation of k8s/apply.sh (registry-node-sources.jq) from the nodes' pod ranges.
+  printf '%s' '{"items":[{"metadata":{"name":"stg-1"},"spec":{"podCIDR":"10.244.1.0/24"}},{"metadata":{"name":"stg-2"},"spec":{"podCIDR":"10.244.2.0/24"}}]}' >"$TMP/nodes.json"
+  [[ "$(jq -ce -f "$STG/k8s/registry-node-sources.jq" "$TMP/nodes.json")" == '["10.244.1.0/32","10.244.2.0/32"]' ]] &&
+    ok "registry-node-sources.jq gives one /32 per node from spec.podCIDR" || bad "registry-node-sources.jq does not give one /32 per node"
+  printf '%s' '{"items":[{"metadata":{"name":"stg-1"},"spec":{}}]}' >"$TMP/nodes-none.json"
+  printf '%s' '{"items":[]}' >"$TMP/nodes-empty.json"
+  printf '%s' '{"items":[{"metadata":{"name":"stg-1"},"spec":{"podCIDR":"10.244.1.7/24"}}]}' >"$TMP/nodes-odd.json"
+  expect 5 "registry-node-sources.jq refuses a node without a pod range" jq -ce -f "$STG/k8s/registry-node-sources.jq" "$TMP/nodes-none.json"
+  expect 5 "registry-node-sources.jq refuses an empty node list" jq -ce -f "$STG/k8s/registry-node-sources.jq" "$TMP/nodes-empty.json"
+  expect 5 "registry-node-sources.jq refuses a pod range that is not a network address" jq -ce -f "$STG/k8s/registry-node-sources.jq" "$TMP/nodes-odd.json"
+  grep -qF 'jq -ce -f "$HERE/registry-node-sources.jq"' "$STG/k8s/apply.sh" && grep -qF 'nodeSources: {{ requiredEnv "REGISTRY_NODE_SOURCES" }}' "$STG/k8s/helmfile.yaml.gotmpl" &&
+    ok "the platform step derives the node sources (apply.sh) and the platform release requires them (helmfile)" || bad "the node sources are not derived in apply.sh or not required in the helmfile"
   grep -qF 'clusterIP: 10.96.0.50' "$TMP/registry.yaml" && grep -qF '"anonymousPolicy": []' "$TMP/registry.yaml" &&
     grep -qF '{ "users": ["ruum-pull"], "actions": ["read"] }' "$TMP/registry.yaml" && grep -qF '{ "users": ["ruum-push"], "actions": ["read", "create"] }' "$TMP/registry.yaml" &&
     ok "the registry: a fixed address, no anonymous access, pull reads, push reads and creates" || bad "the registry's address or access rules differ"

@@ -70,6 +70,11 @@ registry:
   # Talos mirror of registry.ruum.internal:5000 points here (talos/patches, tofu var
   # registry_pull_password). Inside 10.96.0.0/12, the Talos default service subnet.
   clusterIP: 10.96.0.50
+  # The nodes' addresses as the registry sees a pull from another node: one /32 per node, the
+  # network address of its pod range (flannel.1). k8s/apply.sh derives them from spec.podCIDR
+  # (registry-node-sources.jq). Required with enabled; never a wider range (any pod would reach
+  # the registry).
+  nodeSources: []
   size: 20Gi
   storageClass: local-path
   resources:

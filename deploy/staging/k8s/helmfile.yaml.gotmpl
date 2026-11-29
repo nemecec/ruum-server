@@ -60,6 +60,9 @@ releases:
         deployController:
           image: {{ requiredEnv "DEPLOY_CONTROLLER_IMAGE" }}
           commit: {{ requiredEnv "DEPLOY_CONTROLLER_COMMIT" | quote }}
+        # One /32 per node (apply.sh, registry-node-sources.jq): a JSON list.
+        registry:
+          nodeSources: {{ requiredEnv "REGISTRY_NODE_SOURCES" }}
 
   - name: nats
     namespace: nats

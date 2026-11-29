@@ -5,7 +5,8 @@
 #
 # Tests TCP reachability from an unknown pod in a temporary namespace, from ephemeral containers
 # inside the real ruum-server, edge and (card I-6) gateway pods (same network identity, no fake pod
-# behind their Services), and from a sandbox: a pod of the runtime class gvisor in ruum-apps. Prints PASS/FAIL per path; exit 1 on any FAIL.
+# behind their Services), and from a sandbox: a pod of the runtime class gvisor in ruum-apps; and
+# the cluster registry from an unknown pod on every node. Prints PASS/FAIL per path; exit 1 on any FAIL.
 # Not read-only: it creates the namespace netpol-probe (deleted on exit), a short sandbox pod in
 # ruum-apps, and adds an ephemeral container to one ruum-server pod, one edge pod and one gateway
 # pod (Kubernetes keeps finished ephemeral
@@ -140,6 +141,30 @@ else
   out="$(kubectl -n ruum-apps run sandbox-probe --image=$IMG --restart=Never --rm -i --quiet --overrides="$sb_spec" 2>&1)"
   check sandbox "$out" "$S_EG" open
   for t in "$S_GW" "$S_SRV" "$S_INT" "$S_PG" "$S_SPICE" "$S_DNS" "$S_META" "$S_NET"; do check sandbox "$out" "$t" closed; done
+fi
+
+# 5. The cluster registry (card I6-13), when the platform has it: only ruum-server and the nodes
+# (registry-clients) reach it. An unknown pod on every node (also the registry's own node, and the
+# nodes whose flannel.1 address registry-clients lets in) finds it closed; so do the edge and a
+# sandbox. ruum-server is the positive control.
+if [[ -z "$(kubectl -n ruum-registry get service ruum-registry -o name 2>/dev/null)" ]]; then
+  echo "SKIP the cluster registry: no Service ruum-registry/ruum-registry (registry.enabled false)"
+else
+  T_REG="$(kubectl -n ruum-registry get service ruum-registry -o jsonpath='{.spec.clusterIP}'):5000"
+  for node in $(kubectl get nodes -o jsonpath='{.items[*].metadata.name}'); do
+    out="$(kubectl -n netpol-probe run "probe-reg-$node" --image=$IMG --restart=Never --rm -i --quiet \
+      --overrides='{"spec":{"nodeName":"'"$node"'","securityContext":{"runAsNonRoot":true,"runAsUser":65534,"seccompProfile":{"type":"RuntimeDefault"}},"containers":[{"name":"probe","image":"'$IMG'","command":["sh","-c","'"$(probe_cmd "$T_REG")"'"],"securityContext":{"allowPrivilegeEscalation":false,"capabilities":{"drop":["ALL"]}}}]}}' 2>&1)"
+    check "unknown-pod@$node" "$out" "$T_REG" closed
+  done
+  out="$(inside edge app=ruum-edge "$T_REG")"
+  check edge "$out" "$T_REG" closed
+  out="$(inside ruum app=ruum-server "$T_REG")"
+  check ruum-server "$out" "$T_REG" open
+  if [[ -n "${sb_spec:-}" ]]; then
+    sb_reg="$(jq -c --arg cmd "$(probe_cmd "$T_REG")" '.spec.containers[0].command = ["sh", "-c", $cmd]' <<<"$sb_spec")"
+    out="$(kubectl -n ruum-apps run sandbox-probe-reg --image=$IMG --restart=Never --rm -i --quiet --overrides="$sb_reg" 2>&1)"
+    check sandbox "$out" "$T_REG" closed
+  fi
 fi
 
 [[ $fail == 0 ]] && echo "netpol probe: all paths as expected" || echo "netpol probe: FAILED"

@@ -1,4 +1,13 @@
 {{- if .Values.registry.enabled }}
+{{- /* The nodes' flannel addresses (k8s/apply.sh): at least one, each one IPv4 /32. */}}
+{{- if not .Values.registry.nodeSources }}
+{{- fail "registry.nodeSources must list one /32 per node (k8s/apply.sh derives them from spec.podCIDR)" }}
+{{- end }}
+{{- range .Values.registry.nodeSources }}
+{{- if not (regexMatch "^(25[0-5]|2[0-4][0-9]|1?[0-9]?[0-9])(\\.(25[0-5]|2[0-4][0-9]|1?[0-9]?[0-9])){3}/32$" (toString .)) }}
+{{- fail (printf "registry.nodeSources: %v is not one IPv4 address as a /32" .) }}
+{{- end }}
+{{- end }}
 # The cluster registry of app images (card I6-13): zot by digest, one replica on a local-path
 # volume. Two users from the Secret ruum-registry-auth (k8s/apply.sh, bcrypt): ruum-pull may
 # read (the nodes' containerd, Talos RegistryAuthConfig), ruum-push may read and create (the
@@ -148,6 +157,10 @@ spec:
           podSelector:
             matchLabels: { app: ruum-server }
         - ipBlock: { cidr: {{ .Values.nodeSubnet }} }
+        # A pull from another node arrives from that node's flannel.1 address (one /32 each).
+        {{- range .Values.registry.nodeSources }}
+        - ipBlock: { cidr: {{ . }} }
+        {{- end }}
       ports:
         - { protocol: TCP, port: 5000 }
 {{- end }}

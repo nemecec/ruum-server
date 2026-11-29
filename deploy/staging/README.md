@@ -806,7 +806,11 @@ chart values `registry.enabled`, `runtime.builder` and `runtime.registry`):
   Users from the Secret `ruum-registry/ruum-registry-auth` (`k8s/apply.sh`, bcrypt): `ruum-pull`
   reads (the nodes), `ruum-push` reads and creates (the builder); no anonymous access. Garbage
   collection removes blobs that no manifest names after a day; manifests stay (backlog I613-4).
-  Only ruum-server and the node subnet reach it.
+  Only ruum-server, the node subnet and each node's flannel.1 address (one /32 per node, the
+  network address of its `spec.podCIDR`; `k8s/apply.sh` derives them with
+  `k8s/registry-node-sources.jq` at every platform step: a pull from another node arrives from
+  it) reach it; never the pod range. `ops/netpol-probe.sh` checks that an unknown pod on every
+  node, the edge and a sandbox cannot reach it.
 - **The containerd mirror** (`talos/registry-mirror.yaml.tmpl`, in `config_patches` of
   `tofu/cluster/talos.tf` with the sensitive variable `registry_pull_password` from
   `STG_REGISTRY_PULL_PASSWORD`): the image name `registry.ruum.internal:5000` goes to
@@ -875,9 +879,10 @@ serving). The driver's steps 4 to 9 above come first, or with step 5 below.
      registry or Docker Hub is not reachable).
    - The nodes pull from the registry: `deploy/staging/tool.sh talosctl -n 10.20.1.11 image pull
      registry.ruum.internal:5000/ruum-base/node22@sha256:12f54cafa58d0e96554ae05871e29663ff7241836377dc9a7916449b8adb062c`
-     succeeds (and for `10.20.1.12`, `10.20.1.13`). If a node's pull is refused by the network
-     policy (its address after the Service hop is not in the node subnet), add that address
-     range to `registry-clients` in a card.
+     succeeds (and for `10.20.1.12`, `10.20.1.13`). A pull from a node other than the
+     registry's arrives from that node's flannel.1 address (`talosctl -n <node> get addresses`
+     shows `flannel.1/10.244.N.0/32`); `registry-clients` lets in exactly those /32s (the platform
+     step derives them). If a node joins, run the platform step again.
 6. **The smoke app**: sign in at `https://staging.ruum.space` with a test account, ask the platform
    admin to approve public apps for the test tenant (decision 22), upload the folder
    `deploy/staging/testapps/node22-smoke` and deploy it (web UI, MCP `createAppDeployment` with
