@@ -16,6 +16,7 @@ trap 'rm -rf "$T"' EXIT
 provider="$(sed -n '/siderolabs\/talos"/{n;s/.*version *= *"\([^"]*\)".*/\1/p;}' "$STG/tofu/cluster/versions.tf")"
 [[ -n "$provider" ]] || { echo "no talos provider version in tofu/cluster/versions.tf" >&2; exit 1; }
 
+PULL_TEST=talosvalidatepullpasswordtestvalue0001
 cat >"$T/main.tf" <<TF
 terraform {
   required_providers {
@@ -25,6 +26,12 @@ terraform {
 variable "talos_version" { default = "$TALOS_VERSION" }
 variable "kubernetes_version" { default = "$KUBERNETES_VERSION" }
 variable "talos_installer_image" { default = "$TALOS_INSTALLER_IMAGE" }
+# A test value of the registry pull password (card I6-13), letters and digits as secrets-init.sh
+# makes them; the rendered config must hold it once, as the RegistryAuthConfig password.
+variable "registry_pull_password" {
+  default   = "$PULL_TEST"
+  sensitive = true
+}
 locals {
   path_module      = "$STG/tofu/cluster"
   nodes            = { for i in range($NODE_COUNT) : "stg-\${i + 1}" => { private_ip = "10.20.1.\${11 + i}" } }
@@ -89,6 +96,17 @@ for n in $(jq -r 'keys[]' mc.json); do
   grep -q '"paths":\["/var/mnt/local-path"\]' "$STG/k8s/manifests/local-path-storage.yaml" &&
     echo "ok   $n: local-path-provisioner uses /var/mnt/local-path" ||
     { echo "FAIL $n: local-path-provisioner uses /var/mnt/local-path"; failed=1; }
+  # The containerd mirror of the cluster registry (card I6-13, talos/registry-mirror.yaml.tmpl).
+  doc RegistryMirrorConfig registry.ruum.internal:5000 | grep -qE '^ +- url: http://10\.96\.0\.50:5000$' &&
+    echo "ok   $n: registry.ruum.internal:5000 is mirrored to the registry Service 10.96.0.50:5000" ||
+    { echo "FAIL $n: registry.ruum.internal:5000 is mirrored to the registry Service 10.96.0.50:5000"; failed=1; }
+  auth="$(doc RegistryAuthConfig 10.96.0.50:5000)"
+  grep -qx 'username: ruum-pull' <<<"$auth" && grep -qxE "password: \"?$PULL_TEST\"?" <<<"$auth" &&
+    echo "ok   $n: the mirror logs in as ruum-pull with the pull password" ||
+    { echo "FAIL $n: the mirror logs in as ruum-pull with the pull password"; failed=1; }
+  [[ "$(grep -c "$PULL_TEST" "$n.yaml")" == 1 ]] && ! grep -q '__PULL_PASSWORD__' "$n.yaml" &&
+    echo "ok   $n: the pull password is in the config once and the placeholder is gone" ||
+    { echo "FAIL $n: the pull password is in the config once and the placeholder is gone"; failed=1; }
   never 'node-role.kubernetes.io/control-plane: NoSchedule' "workloads may run on the control plane nodes"
   never '^    (kubelet|install|network):' "no v1alpha1 machine.kubelet/install/network"
   never '^    (apiServer|network|discovery|allowSchedulingOnControlPlanes):' "no v1alpha1 cluster.apiServer/network/discovery"

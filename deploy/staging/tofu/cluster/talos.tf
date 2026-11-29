@@ -49,6 +49,12 @@ data "talos_machine_configuration" "node" {
     file("${path.module}/../../talos/patches/cluster.yaml"),
     file("${path.module}/../../talos/patches/schedule-on-control-planes.yaml"),
     file("${path.module}/../../talos/patches/local-path-volume.yaml"),
+    # The containerd mirror of the cluster registry (card I6-13, README "node22 apps on staging"
+    # step 3) with the pull user's password, a sensitive variable: the rendered config is
+    # sensitive, plan-scrub.jq redacts every talos_* value and data source, check-plan.sh refuses
+    # a plan JSON that holds the value, and the state is encrypted (versions.tf). jsonencode
+    # quotes the value as a YAML string.
+    replace(file("${path.module}/../../talos/registry-mirror.yaml.tmpl"), "__PULL_PASSWORD__", jsonencode(var.registry_pull_password)),
     join("---\n", [
       yamlencode({
         machine = {

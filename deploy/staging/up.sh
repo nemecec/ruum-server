@@ -51,6 +51,7 @@ missing_tofu="$(stg_missing "${STG_NAMES_TOFU[@]}")"
 if [[ -n "$missing_tofu" ]]; then
   printf 'STOP: these names are missing from %s:\n%s\n' "$STG_SECRETS" "$missing_tofu" >&2
   printf 'TOFU_STATE_PASSPHRASE: run deploy/staging/secrets-init.sh (it generates it once, never prints it).\n' >&2
+  printf 'STG_REGISTRY_PULL_PASSWORD: run deploy/staging/secrets-init.sh as well (the registry mirror of the nodes, card I6-13).\n' >&2
   exit 4
 fi
 

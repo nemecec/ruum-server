@@ -80,12 +80,16 @@ read_secrets() {
   done
 }
 
-TOFU_NAMES="RUUM_STAGING_DESTROY HCLOUD_TOKEN HETZNER_S3_ACCESS_KEY HETZNER_S3_SECRET_KEY SCW_ACCESS_KEY SCW_SECRET_KEY SCW_DEFAULT_PROJECT_ID SCW_DEFAULT_ORGANIZATION_ID TOFU_STATE_PASSPHRASE"
+TOFU_NAMES="RUUM_STAGING_DESTROY HCLOUD_TOKEN HETZNER_S3_ACCESS_KEY HETZNER_S3_SECRET_KEY SCW_ACCESS_KEY SCW_SECRET_KEY SCW_DEFAULT_PROJECT_ID SCW_DEFAULT_ORGANIZATION_ID TOFU_STATE_PASSPHRASE STG_REGISTRY_PULL_PASSWORD"
 
 tofu_env() {
   [[ -n "${TOFU_STATE_PASSPHRASE:-}" ]] || die "TOFU_STATE_PASSPHRASE is missing (secrets.env); OpenTofu state is never written unencrypted"
   [[ -n "${HCLOUD_TOKEN:-}" ]] || die "HCLOUD_TOKEN is missing"
   export TF_VAR_state_passphrase="$TOFU_STATE_PASSPHRASE"
+  # The registry pull password goes into every node's containerd mirror (card I6-13); sensitive
+  # in tofu/cluster, never on a command line.
+  [[ -n "${STG_REGISTRY_PULL_PASSWORD:-}" ]] || die "STG_REGISTRY_PULL_PASSWORD is missing (run deploy/staging/secrets-init.sh)"
+  export TF_VAR_registry_pull_password="$STG_REGISTRY_PULL_PASSWORD"
   export AWS_ACCESS_KEY_ID="${SCW_ACCESS_KEY:-}" AWS_SECRET_ACCESS_KEY="${SCW_SECRET_KEY:-}"
   export MINIO_USER="${HETZNER_S3_ACCESS_KEY:-}" MINIO_PASSWORD="${HETZNER_S3_SECRET_KEY:-}"
   export TF_IN_AUTOMATION=1 TF_INPUT=0

@@ -33,7 +33,9 @@
 #     the build server, STG_BUILDBOX_ID), or uses a label selector other than env=staging,role=node;
 #   - sets an object lock other than COMPLIANCE for BACKUP_LOCK_DAYS days, or removes one.
 # It reads only the plan; it never contacts a provider. The plan JSON must not hold the
-# variables or the prior state (steps.sh pipes it through plan-scrub.jq before it writes it).
+# variables or the prior state (steps.sh pipes it through plan-scrub.jq before it writes it), nor
+# the value of a sensitive variable that is set in the environment (TF_VAR_state_passphrase,
+# TF_VAR_registry_pull_password) in any string.
 set -euo pipefail
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 # shellcheck source=versions.env
@@ -80,6 +82,15 @@ done
 command -v jq >/dev/null || die "jq is required"
 jq -e 'has("variables") | not' "$plan" >/dev/null || die "the plan JSON holds the variables (with the passphrase); scrub it first (jq -f plan-scrub.jq)"
 jq -e 'has("prior_state") | not' "$plan" >/dev/null || die "the plan JSON holds the prior state (Talos secrets after the first apply); scrub it first (jq -f plan-scrub.jq)"
+# The sensitive variables (the state passphrase, the registry pull password of card I6-13) must
+# not appear anywhere in the scrubbed plan, also not inside a longer string (a rendered machine
+# config). jq reads the values from the environment (steps.sh tofu_env), never from argv, and
+# prints only the variable's name.
+for var in TF_VAR_state_passphrase TF_VAR_registry_pull_password; do
+  [[ -n "${!var:-}" ]] || continue
+  jq -e --arg n "$var" '[.. | strings | select(contains(env[$n]))] | length == 0' "$plan" >/dev/null ||
+    die "the plan JSON holds the value of $var; scrub it first (plan-scrub.jq) and check that the variable is sensitive"
+done
 
 # The staging DNS names (zone, name, type). Plan section 7. One list for check-plan and sweep.
 ALLOWED_RRSETS="$(jq -c . "$HERE/rrsets.json")"

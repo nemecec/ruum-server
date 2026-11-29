@@ -804,8 +804,11 @@ node22 spec maker. The pieces on staging, all **off** (decision 0008-5):
   reads (the nodes), `ruum-push` reads and creates (the builder); no anonymous access. Garbage
   collection removes blobs that no manifest names after a day; manifests stay (backlog I613-4).
   Only ruum-server and the node subnet reach it.
-- **The containerd mirror** (`talos/registry-mirror.yaml.tmpl`, not wired yet): the image name
-  `registry.ruum.internal:5000` goes to `http://10.96.0.50:5000` with the pull user.
+- **The containerd mirror** (`talos/registry-mirror.yaml.tmpl`, in `config_patches` of
+  `tofu/cluster/talos.tf` with the sensitive variable `registry_pull_password` from
+  `STG_REGISTRY_PULL_PASSWORD`): the image name `registry.ruum.internal:5000` goes to
+  `http://10.96.0.50:5000` with the pull user. `check-plan.sh` refuses a plan JSON that holds the
+  value; `tests/talos-validate.sh` validates the documents with a test value.
 - **The builder** in ruum-server (`runtime.builder`): build pods in `ruum-builds` (its Role:
   pods and `pods/log` there, `charts/platform` `builder-rbac.yaml`; the account `ruum-build` has
   no right and no token; `k8s/manifests/builds-admission.yaml` admits only the build pod's shape

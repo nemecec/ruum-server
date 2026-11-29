@@ -8,6 +8,16 @@ variable "state_passphrase" {
   }
 }
 
+variable "registry_pull_password" {
+  description = "Password of the cluster registry's read-only user ruum-pull, for the containerd mirror of every node (STG_REGISTRY_PULL_PASSWORD, card I6-13)."
+  type        = string
+  sensitive   = true
+  validation {
+    condition     = can(regex("^[A-Za-z0-9]{32,}$", var.registry_pull_password))
+    error_message = "STG_REGISTRY_PULL_PASSWORD must be 32 or more letters and digits (secrets-init.sh)."
+  }
+}
+
 variable "location" {
   description = "Hetzner location. Ruum starts in Helsinki (DESIGN 13)."
   type        = string

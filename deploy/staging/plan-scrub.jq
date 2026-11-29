@@ -5,12 +5,15 @@
 #
 # After the first apply, a plan holds the prior state and the "before" values: the Talos machine
 # secrets (cluster CA, etcd CA, bootstrap token), the talosconfig and the kubeconfig. This filter:
-#   - removes .variables (the state passphrase), .prior_state and .configuration;
+#   - removes .variables (the sensitive variables: the state passphrase and the registry pull
+#     password of card I6-13), .prior_state and .configuration;
 #   - replaces each value that a *_sensitive mask marks with "(sensitive)";
 #   - replaces all values of the talos_* resources and of every data source with
 #     {"redacted": true}, whether the provider marks them sensitive or not;
 #   - replaces every output value with "(redacted)".
-# check-plan.sh refuses a plan JSON that still holds .variables or .prior_state.
+# check-plan.sh refuses a plan JSON that still holds .variables or .prior_state, or the value of
+# a sensitive variable anywhere (the machine configs that hold the pull password are values of
+# talos_* resources and data sources, redacted above).
 
 # mask(value; sensitive-mask): the value with every part that the mask marks true replaced.
 def mask($v; $m):

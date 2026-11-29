@@ -80,7 +80,7 @@ stg_secret_stream() {
 # The names each step needs. Nothing else is ever sent.
 # shellcheck disable=SC2034 # used by the scripts that source this file
 STG_NAMES_TOFU=(HCLOUD_TOKEN HETZNER_S3_ACCESS_KEY HETZNER_S3_SECRET_KEY SCW_ACCESS_KEY SCW_SECRET_KEY
-  SCW_DEFAULT_PROJECT_ID SCW_DEFAULT_ORGANIZATION_ID TOFU_STATE_PASSPHRASE)
+  SCW_DEFAULT_PROJECT_ID SCW_DEFAULT_ORGANIZATION_ID TOFU_STATE_PASSPHRASE STG_REGISTRY_PULL_PASSWORD)
 
 # The work folder on the Mac: 0700, owned by the person.
 stg_work() {

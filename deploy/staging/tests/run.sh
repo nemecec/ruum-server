@@ -262,6 +262,24 @@ if grep -q SCRUB-PROBE "$TMP/scrubbed.json"; then bad "plan-scrub.jq leaves a pr
 jq -e '[.resource_changes[] | select(.type == "terraform_data") | .change.after.input.b] | index("keep")' "$TMP/scrubbed.json" >/dev/null && ok "plan-scrub.jq keeps the values that are not sensitive" || bad "plan-scrub.jq drops plain values"
 expect 0 "check-plan.sh accepts the scrubbed plan" bash "$cp" "$TMP/scrubbed.json"
 expect 1 "check-plan.sh refuses the unscrubbed plan" bash "$cp" "$TMP/probe-plan.json"
+# A sensitive variable's value anywhere in the plan JSON (card I6-13: the registry pull password
+# inside a rendered machine config that a provider did not mark sensitive) is refused.
+jq '.resource_changes += [{"address":"terraform_data.y","mode":"managed","type":"terraform_data","change":{"actions":["update"],"before":{"input":"a"},"after":{"input":"password: pullprobevalue0123456789abcdefghij\nkind: X"}}}]' \
+  "$TMP/scrubbed.json" >"$TMP/pull-leak.json"
+expect 1 "check-plan.sh refuses a plan that holds the registry pull password in a string" env TF_VAR_registry_pull_password=pullprobevalue0123456789abcdefghij bash "$cp" "$TMP/pull-leak.json"
+expect 1 "check-plan.sh refuses a plan that holds the state passphrase in a string" env TF_VAR_state_passphrase=pullprobevalue0123456789abcdefghij bash "$cp" "$TMP/pull-leak.json"
+expect 0 "check-plan.sh accepts that plan when the value is another one" env TF_VAR_registry_pull_password=otherprobevalue0123456789abcdefghi bash "$cp" "$TMP/pull-leak.json"
+expect 0 "check-plan.sh accepts the scrubbed plan with the pull password set" env TF_VAR_registry_pull_password=pullprobevalue0123456789abcdefghij bash "$cp" "$TMP/scrubbed.json"
+# The containerd mirror is wired with the sensitive variable (README "node22 apps on staging" 3).
+grep -qF 'replace(file("${path.module}/../../talos/registry-mirror.yaml.tmpl"), "__PULL_PASSWORD__", jsonencode(var.registry_pull_password))' "$STG/tofu/cluster/talos.tf" &&
+  awk '/^variable "registry_pull_password"/,/^}/' "$STG/tofu/cluster/variables.tf" | grep -qE '^ +sensitive += true$' &&
+  ok "talos.tf puts the registry mirror into every node's config with the sensitive variable registry_pull_password" ||
+  bad "the registry mirror is not wired with a sensitive registry_pull_password"
+grep -qE '^TOFU_NAMES=".* STG_REGISTRY_PULL_PASSWORD( |")' "$STG/steps.sh" &&
+  grep -qF 'export TF_VAR_registry_pull_password="$STG_REGISTRY_PULL_PASSWORD"' "$STG/steps.sh" &&
+  grep -A1 '^STG_NAMES_TOFU=' "$STG/lib.sh" | grep -qw STG_REGISTRY_PULL_PASSWORD &&
+  ok "the pull password reaches OpenTofu only as TF_VAR_registry_pull_password (TOFU_NAMES, STG_NAMES_TOFU, tofu_env)" ||
+  bad "the pull password is not in TOFU_NAMES, STG_NAMES_TOFU and tofu_env"
 if grep -nE 'tofu show -json "' "$STG/steps.sh" "$STG/ops/destroy-steps.sh" | grep -v 'jq -f "$HERE/plan-scrub.jq"' | grep -q .; then
   bad "a 'tofu show -json' in steps.sh or destroy-steps.sh does not pipe through plan-scrub.jq"
 else
