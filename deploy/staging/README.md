@@ -597,8 +597,9 @@ key set of user tokens for apps (P-97).
 
 ruum-server starts app sandboxes as pods with `RUUM_RUNTIME_DRIVER=kubernetes`
 (`crates/ruum-runtime` `src/kube`, the same trait, spec and limits as the Docker driver of the
-laptop; its README "Kubernetes driver" lists every API call). **Off on staging** (decision
-0008-5): `charts/ruum` sets it only with the app runtime and `runtime.kubernetes=true`, and then
+laptop; its README "Kubernetes driver" lists every API call). **On, on staging, since 2026-11-29**
+(decision 0008-5): `charts/ruum` sets it only with the app runtime and `runtime.kubernetes=true`
+(the default since then), and then
 it also needs `runtime.supervisorImage` (by digest; `ops/deploy-chart.sh` pins the image of the
 deployed commit, backlog I620-1) and a launch channel: `runtime.supervisorNetwork: tls` (the
 default, backlog I620-2) or `encrypted` with `runtime.nodeNetworkEncrypted=true`, or the chart

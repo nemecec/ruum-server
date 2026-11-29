@@ -1174,25 +1174,33 @@ YAML
   g="ghcr.io/nemecec/ruum-gateway@sha256:$(printf '%064d' 3)"
   x="ghcr.io/nemecec/ruum-egress@sha256:$(printf '%064d' 4)"
   A=(--set "images.server=$d" --set "images.edge=$e" --set "images.gateway=$g" --set "images.egress=$x")
-  expect 0 "helm lint charts/ruum with the app runtime" helm lint "$STG/charts/ruum" "${A[@]}"
-  expect 0 "render charts/ruum with the app runtime" helm template ruum "$STG/charts/ruum" "${A[@]}"
+  # The driver is on by default (decision 0008-5, 2026-11-29): a render with the app runtime needs
+  # the supervisor's image, as ops/deploy-chart.sh gives it.
+  SUP="ghcr.io/nemecec/ruum-supervisor@sha256:$(printf '%064d' 5)"
+  AD=("${A[@]}" --set "runtime.supervisorImage=$SUP")
+  expect 1 "charts/ruum refuses the app runtime with the default driver but no supervisor image (fails closed)" helm template ruum "$STG/charts/ruum" "${A[@]}"
+  expect 0 "helm lint charts/ruum with the app runtime" helm lint "$STG/charts/ruum" "${AD[@]}"
+  expect 0 "render charts/ruum with the app runtime" helm template ruum "$STG/charts/ruum" "${AD[@]}"
   cp "$TMP/out" "$TMP/ruum-apps.yaml"
   doc_of() { # doc_of <file> <kind> <name>: the one document of that kind and name
     awk -v kind="kind: $2" -v name="  name: $3" 'function out() { if (index(doc, "\n" kind "\n") && index(doc, "\n" name "\n")) printf "%s", doc; doc = "\n" }
       BEGIN { doc = "\n" } /^---/ { out(); next } { doc = doc $0 "\n" } END { out() }' "$1"
   }
-  # S-89 (decision 2026-11-25): the driver is off by default, and then the server has no token.
+  # Decision 0008-5 (2026-11-29): the driver is on by default with the app runtime, and the server
+  # gets only the projected token (S-89; driver off and no token: "the driver off" below).
   doc_of "$TMP/ruum-apps.yaml" Deployment ruum-server >"$TMP/srv-default.yaml"
-  ! grep -qE 'RUUM_RUNTIME_DRIVER|serviceAccountToken' "$TMP/srv-default.yaml" && grep -qF 'automountServiceAccountToken: false' "$TMP/srv-default.yaml" &&
-    ok "the Kubernetes driver is off by default and the server gets no ServiceAccount token (S-89)" || bad "the default chart runs the Kubernetes driver or gives the server a token (S-89)"
+  grep -qF '{ name: RUUM_RUNTIME_DRIVER, value: kubernetes }' "$TMP/srv-default.yaml" && grep -qF 'serviceAccountName: ruum-server' "$TMP/srv-default.yaml" &&
+    grep -qF 'serviceAccountToken: { path: token, expirationSeconds: 3600 }' "$TMP/srv-default.yaml" && grep -qF 'automountServiceAccountToken: false' "$TMP/srv-default.yaml" &&
+    grep -qF "{ name: RUUM_KUBE_SUPERVISOR_IMAGE, value: \"$SUP\" }" "$TMP/srv-default.yaml" &&
+    ok "the Kubernetes driver is on by default with the app runtime, with the given supervisor and a projected token only (decision 0008-5)" || bad "the default chart with the app runtime does not run the Kubernetes driver with a projected token only"
   # S-93: with the driver off the server names the ServiceAccount default. Left out, Kubernetes
   # keeps the deprecated serviceAccount field of a release with the driver on (ruum-server).
   sa_is_default() { # sa_is_default <server Deployment>: one serviceAccountName, and it is default
     [[ "$(grep -cE '^ *serviceAccountName:' "$1")" == 1 ]] && grep -qxE ' *serviceAccountName: default' "$1"
   }
   doc_of "$TMP/ruum.yaml" Deployment ruum-server >"$TMP/srv-noapps.yaml"
-  sa_is_default "$TMP/srv-default.yaml" && sa_is_default "$TMP/srv-noapps.yaml" &&
-    ok "with the driver off the server runs as the ServiceAccount default, with or without the app runtime (S-93)" || bad "with the driver off the server does not name the ServiceAccount default (S-93)"
+  sa_is_default "$TMP/srv-noapps.yaml" && ! grep -qE 'RUUM_RUNTIME_DRIVER|serviceAccountToken' "$TMP/srv-noapps.yaml" &&
+    ok "without the app runtime the server runs as the ServiceAccount default, without the driver or a token (S-93)" || bad "without the app runtime the server does not name the ServiceAccount default, or has the driver (S-93)"
   # The Kubernetes runtime driver (I6-1) when turned on: with the app runtime only, its account and
   # token, and the sandbox supervisor (I6-20, S-89): its pinned image and its launch channel (TLS
   # with a pinned certificate by default, backlog I620-2; plain HTTP only over encrypted node
@@ -1227,7 +1235,7 @@ YAML
   expect 1 "charts/ruum refuses a registry that is not host:port" helm template ruum "$STG/charts/ruum" "${A[@]}" "${KD[@]}" --set 'runtime.registry=http://x/y'
   # The node22 builder (card I6-13): only with the driver and a registry, its own port and
   # Service, the push password as a file.
-  expect 1 "charts/ruum refuses the builder without the driver (I6-13)" helm template ruum "$STG/charts/ruum" "${A[@]}" --set runtime.builder=true
+  expect 1 "charts/ruum refuses the builder without the driver (I6-13)" helm template ruum "$STG/charts/ruum" "${AD[@]}" --set runtime.kubernetes=false --set runtime.builder=true --set runtime.registry=registry.ruum.internal:5000
   expect 1 "charts/ruum refuses the builder without a registry (I6-13)" helm template ruum "$STG/charts/ruum" "${A[@]}" "${KD[@]}" --set runtime.builder=true
   expect 1 "charts/ruum refuses a push URL with a path (P-84)" helm template ruum "$STG/charts/ruum" "${A[@]}" "${KD[@]}" --set runtime.builder=true --set runtime.registry=registry.ruum.internal:5000 --set runtime.registryPushUrl=http://r:5000/x
   expect 0 "render charts/ruum with the builder on (I6-13)" helm template ruum "$STG/charts/ruum" "${A[@]}" "${KD[@]}" --set runtime.builder=true --set runtime.registry=registry.ruum.internal:5000
@@ -1243,6 +1251,9 @@ YAML
   expect 0 "render charts/ruum with the driver off" helm template ruum "$STG/charts/ruum" "${A[@]}" --set runtime.kubernetes=false
   grep -qF 'RUUM_RUNTIME_DRIVER' "$TMP/out" && bad "runtime.kubernetes=false still renders the driver" || ok "runtime.kubernetes=false keeps the in-memory driver"
   doc_of "$TMP/out" Deployment ruum-server >"$TMP/srv-off.yaml"
+  # S-89: with the driver off the server gets no token of ruum/ruum-server (going back).
+  ! grep -qE 'RUUM_RUNTIME_DRIVER|serviceAccountToken' "$TMP/srv-off.yaml" && grep -qF 'automountServiceAccountToken: false' "$TMP/srv-off.yaml" &&
+    ok "runtime.kubernetes=false gives the server no ServiceAccount token (S-89)" || bad "runtime.kubernetes=false still gives the server a token (S-89)"
   sa_is_default "$TMP/srv-off.yaml" && ok "runtime.kubernetes=false names the ServiceAccount default (S-93)" || bad "runtime.kubernetes=false does not name the ServiceAccount default (S-93)"
   [[ "$(grep -cE '^ *serviceAccountName:' "$TMP/srv-apps.yaml")" == 1 ]] && ok "with the driver on the server names one ServiceAccount (ruum-server)" || bad "the server Deployment names more than one ServiceAccount with the driver on"
   doc_of "$TMP/ruum-apps.yaml" Deployment ruum-gateway >"$TMP/gw.yaml"
@@ -1255,10 +1266,10 @@ YAML
   grep -qF '*.*.apps.staging.ruumapps.net' "$TMP/ruum.yaml" && bad "the apps site renders without the app runtime" || ok "without the gateway and egress images: no gateway, no egress, no apps site (a commit before I-6)"
   expect 1 "charts/ruum refuses the gateway without the egress proxy" helm template ruum "$STG/charts/ruum" --set "images.server=$d" --set "images.edge=$e" --set "images.gateway=$g"
   expect 1 "charts/ruum refuses the egress proxy without the gateway" helm template ruum "$STG/charts/ruum" --set "images.server=$d" --set "images.edge=$e" --set "images.egress=$x"
-  expect 1 "charts/ruum refuses the gateway by tag" helm template ruum "$STG/charts/ruum" --set "images.server=$d" --set "images.edge=$e" --set "images.gateway=ghcr.io/nemecec/ruum-gateway:main" --set "images.egress=$x"
-  expect 1 "charts/ruum refuses the egress image as the gateway" helm template ruum "$STG/charts/ruum" --set "images.server=$d" --set "images.edge=$e" --set "images.gateway=$x" --set "images.egress=$x"
-  expect 1 "charts/ruum refuses a server image as the egress proxy" helm template ruum "$STG/charts/ruum" --set "images.server=$d" --set "images.edge=$e" --set "images.gateway=$g" --set "images.egress=$d"
-  expect 1 "charts/ruum refuses one gateway replica (design 12.7)" helm template ruum "$STG/charts/ruum" "${A[@]}" --set gateway.replicas=1
+  expect 1 "charts/ruum refuses the gateway by tag" helm template ruum "$STG/charts/ruum" --set "runtime.supervisorImage=$SUP" --set "images.server=$d" --set "images.edge=$e" --set "images.gateway=ghcr.io/nemecec/ruum-gateway:main" --set "images.egress=$x"
+  expect 1 "charts/ruum refuses the egress image as the gateway" helm template ruum "$STG/charts/ruum" --set "runtime.supervisorImage=$SUP" --set "images.server=$d" --set "images.edge=$e" --set "images.gateway=$x" --set "images.egress=$x"
+  expect 1 "charts/ruum refuses a server image as the egress proxy" helm template ruum "$STG/charts/ruum" --set "runtime.supervisorImage=$SUP" --set "images.server=$d" --set "images.edge=$e" --set "images.gateway=$g" --set "images.egress=$d"
+  expect 1 "charts/ruum refuses one gateway replica (design 12.7)" helm template ruum "$STG/charts/ruum" "${AD[@]}" --set gateway.replicas=1
   # Settings: every RUUM_* name of the gateway is one the gateway reads, and the required ones
   # are set (crates/ruum-gateway/src/main.rs); the same for the egress proxy (config.rs).
   grep -ohE '"(RUUM_[A-Z0-9_]+)"' "$ROOT/crates/ruum-gateway/src/main.rs" | tr -d '"' | sort -u >"$TMP/gw-reads"
