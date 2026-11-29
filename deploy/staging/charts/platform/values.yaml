@@ -56,14 +56,15 @@ deployController:
   # The commit of main the image was built from (40 hex); k8s/apply.sh sets it.
   commit: ""
 
-# The cluster registry of app images (card I6-13; templates/registry.yaml): zot, by digest. Off
-# until the README's "node22 apps" steps turn it on. Pull for the nodes (user ruum-pull, Talos
+# The cluster registry of app images (card I6-13; templates/registry.yaml): zot, by digest. On
+# since 2026-11-29 (decision 0008-5, README "node22 apps on staging" step 4; going back:
+# enabled: false removes the registry but not its volume). Pull for the nodes (user ruum-pull, Talos
 # RegistryAuthConfig), push for the builder (ruum-push), no anonymous access. Images are pushed
 # and run by digest only; garbage collection removes blobs that no manifest names (failed
 # pushes). Manifests are kept: only the platform knows which deployments can still serve or roll
 # back (backlog I613-4).
 registry:
-  enabled: false
+  enabled: true
   image: ghcr.io/project-zot/zot-linux-amd64:v2.1.20@sha256:95a837a0afacf5b7edc0c92493f04beee6891989b8d2fd50a00cf65a1e6d4fd5
   # A fixed address in the service range: containerd on the nodes has no cluster DNS, so the
   # Talos mirror of registry.ruum.internal:5000 points here (talos/patches, tofu var

@@ -993,8 +993,12 @@ if has helm; then
     ok "the build pods' account mounts no token" || bad "the account ruum-build mounts a token"
   awk 'BEGIN{RS="---"} /name: builds-only-to-egress-and-channel\n/' "$TMP/builder-rbac.yaml" | grep -cE 'port: (3128|8092) \}' | grep -qx 2 &&
     ok "build pods reach only the egress proxy and the build channel" || bad "the build pods' egress policy differs"
-  ! grep -q 'kind: Deployment' <(awk '/^# Source: [a-z-]*\/templates\/registry.yaml/ {on=1; next} /^# Source:/ {on=0} on' "$TMP/platform.yaml") &&
-    ok "the cluster registry is off by default (card I6-13)" || bad "the cluster registry renders by default"
+  # Decision 0008-5 (2026-11-29): the cluster registry is on by default; off renders none.
+  grep -q 'kind: Deployment' <(awk '/^# Source: [a-z-]*\/templates\/registry.yaml/ {on=1; next} /^# Source:/ {on=0} on' "$TMP/platform.yaml") &&
+    ok "the cluster registry is on by default (card I6-13, decision 0008-5)" || bad "the cluster registry does not render by default"
+  expect 0 "render charts/platform with the cluster registry off" helm template platform "$STG/charts/platform" --set generation=202611111200 --set "deployController.image=$PCI" --set-string "deployController.commit=$PCC" --set registry.enabled=false
+  ! grep -q '^# Source: [a-z-]*/templates/registry.yaml' "$TMP/out" &&
+    ok "registry.enabled=false renders no registry (going back)" || bad "registry.enabled=false still renders the registry"
   expect 0 "render charts/platform with the cluster registry (I6-13)" helm template platform "$STG/charts/platform" --set generation=202611111200 --set "deployController.image=$PCI" --set-string "deployController.commit=$PCC" --set registry.enabled=true
   awk '/^# Source: [a-z-]*\/templates\/registry.yaml/ {on=1; next} /^# Source:/ {on=0} on' "$TMP/out" >"$TMP/registry.yaml"
   grep -qF 'clusterIP: 10.96.0.50' "$TMP/registry.yaml" && grep -qF '"anonymousPolicy": []' "$TMP/registry.yaml" &&
