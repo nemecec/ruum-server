@@ -42,18 +42,30 @@ echo "raw-$S" > /proc/1/fd/1 2>/dev/null && echo fd1-open || echo fd1-refused
 ( : < /proc/1/mem ) 2>/dev/null && echo mem-open || echo mem-refused
 ( : < /proc/self/mem ) 2>/dev/null && echo mem-control-open || echo mem-control-refused
 cat /proc/1/environ >/dev/null 2>&1 && echo environ-read || echo environ-refused
+# 40 idle processes hold 40 of the 64 tasks of RLIMIT_NPROC, so Node.js reaches the limit after a
+# few workers: each worker needs about 10 MiB, and the 50 or so that 64 tasks allow do not fit the
+# sandbox's 256 MiB (the kernel kills Node.js instead of refusing a thread). No V8 heap limits on
+# the workers: a worker that hits one fails for memory, not for the thread limit.
+holders=""; n=0; while [ $n -lt 40 ]; do sleep 120 & holders="$holders $!"; n=$((n+1)); done
 node -e '
 const { Worker } = require("worker_threads");
-let online = 0, failed = 0;
+const fs = require("fs");
+let online = 0, failed = 0, eagain = 0;
 for (let i = 0; i < 200; i++) {
   let settled = false;
-  const settle = (ok) => { if (!settled) { settled = true; if (ok) online++; else failed++; } };
+  const settle = (ok, e) => {
+    if (settled) return;
+    settled = true;
+    if (ok) { online++; return; }
+    failed++;
+    if (e && e.code === "ERR_WORKER_INIT_FAILED" && /EAGAIN/.test(String(e.message))) eagain++;
+  };
   try {
     const w = new Worker("setTimeout(() => {}, 60000)", { eval: true });
     w.on("online", () => settle(true));
-    w.on("error", () => settle(false));
+    w.on("error", (e) => settle(false, e));
     w.on("exit", () => settle(false));
-  } catch (e) { settle(false); }
+  } catch (e) { settle(false, e); }
 }
 const start = Date.now();
 const wait = setInterval(() => {
@@ -61,11 +73,20 @@ const wait = setInterval(() => {
   clearInterval(wait);
   console.log("workers=" + online);
   console.log("worker-failures=" + failed);
-  console.log("threads=" + require("fs").readdirSync("/proc/self/task").length);
+  console.log("worker-eagain=" + eagain);
+  console.log("threads=" + fs.readdirSync("/proc/self/task").length);
+  let tasks = 0;
+  for (const p of fs.readdirSync("/proc")) {
+    if (/^[0-9]+$/.test(p)) { try { tasks += fs.readdirSync("/proc/" + p + "/task").length; } catch (e) {} }
+  }
+  console.log("tasks=" + tasks);
   process.exit(0);
 }, 100);
 ' 2>/dev/null || echo threads-failed
-( n=0; while [ $n -lt 200 ]; do sleep 2 & n=$((n+1)); echo "started=$n"; done ) 2>/dev/null | tail -n 1
+kill $holders 2>/dev/null; wait 2>/dev/null
+# The sleeps outlive the loop (a slow sandbox must not free slots while it forks), then end.
+( n=0; while [ $n -lt 200 ]; do sleep 30 & n=$((n+1)); echo "started=$n"; done ) 2>/dev/null | tail -n 1
+pkill -x sleep 2>/dev/null
 echo done
 sleep 1
 kill -STOP 1 2>/dev/null
@@ -274,5 +295,19 @@ fn the_supervisor_holds_as_pid1_of_a_sandbox() {
     assert!(
         threads <= PIDS,
         "{threads} threads past RLIMIT_NPROC {PIDS}: {ctx}"
+    );
+    // Every refusal is the thread limit's: thread creation failed with EAGAIN (not a memory or
+    // V8 limit, nor an exit), and the sandbox's tasks (all processes and threads in /proc, the
+    // 40 holders among them) stand at the limit, at most 8 below it for threads that ended
+    // since (Kimi, node22-on review; the same check as deploy/staging/ops/gvisor-check.sh).
+    let eagain = num("worker-eagain=").expect("no EAGAIN count");
+    assert_eq!(
+        eagain, failures,
+        "{failures} worker refusals, only {eagain} with EAGAIN: {ctx}"
+    );
+    let tasks = num("tasks=").expect("no task count");
+    assert!(
+        tasks <= PIDS && tasks + 8 >= PIDS,
+        "{tasks} tasks in the sandbox at the refusals, not at RLIMIT_NPROC {PIDS}: {ctx}"
     );
 }

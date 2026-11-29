@@ -46,7 +46,9 @@
 #    must show the value only as "<hidden secret>", the app could not open /proc/1/fd/1,
 #    /proc/1/mem or /proc/1/environ (but its own /proc/self/mem: the control), and the app
 #    started fewer than 64 processes and threads (all 200 Node.js worker attempts settled, at
-#    least one started and at least one was refused).
+#    least one started and at least one was refused, every refusal with EAGAIN while the
+#    sandbox's tasks stood at the limit; 40 idle processes hold part of the 64 tasks first, so
+#    the few workers that start fit the sample pod's 256 MiB).
 #    Last the app sends PID 1 SIGSTOP and SIGKILL: on Linux PID 1 ignores both; gVisor delivers
 #    them (backlog I620-15), and then the whole sandbox must end (137) with nothing written after
 #    the SIGSTOP in the log. The same script runs on the build server under
@@ -284,18 +286,30 @@ echo "raw-$S" > /proc/1/fd/1 2>/dev/null && echo fd1-open || echo fd1-refused
 ( : < /proc/1/mem ) 2>/dev/null && echo mem-open || echo mem-refused
 ( : < /proc/self/mem ) 2>/dev/null && echo mem-control-open || echo mem-control-refused
 cat /proc/1/environ >/dev/null 2>&1 && echo environ-read || echo environ-refused
+# 40 idle processes hold 40 of the 64 tasks of RLIMIT_NPROC, so Node.js reaches the limit after a
+# few workers: each worker needs about 10 MiB, and the 50 or so that 64 tasks allow do not fit the
+# sandbox's 256 MiB (the kernel kills Node.js instead of refusing a thread). No V8 heap limits on
+# the workers: a worker that hits one fails for memory, not for the thread limit.
+holders=""; n=0; while [ $n -lt 40 ]; do sleep 120 & holders="$holders $!"; n=$((n+1)); done
 node -e '
 const { Worker } = require("worker_threads");
-let online = 0, failed = 0;
+const fs = require("fs");
+let online = 0, failed = 0, eagain = 0;
 for (let i = 0; i < 200; i++) {
   let settled = false;
-  const settle = (ok) => { if (!settled) { settled = true; if (ok) online++; else failed++; } };
+  const settle = (ok, e) => {
+    if (settled) return;
+    settled = true;
+    if (ok) { online++; return; }
+    failed++;
+    if (e && e.code === "ERR_WORKER_INIT_FAILED" && /EAGAIN/.test(String(e.message))) eagain++;
+  };
   try {
     const w = new Worker("setTimeout(() => {}, 60000)", { eval: true });
     w.on("online", () => settle(true));
-    w.on("error", () => settle(false));
+    w.on("error", (e) => settle(false, e));
     w.on("exit", () => settle(false));
-  } catch (e) { settle(false); }
+  } catch (e) { settle(false, e); }
 }
 const start = Date.now();
 const wait = setInterval(() => {
@@ -303,11 +317,20 @@ const wait = setInterval(() => {
   clearInterval(wait);
   console.log("workers=" + online);
   console.log("worker-failures=" + failed);
-  console.log("threads=" + require("fs").readdirSync("/proc/self/task").length);
+  console.log("worker-eagain=" + eagain);
+  console.log("threads=" + fs.readdirSync("/proc/self/task").length);
+  let tasks = 0;
+  for (const p of fs.readdirSync("/proc")) {
+    if (/^[0-9]+$/.test(p)) { try { tasks += fs.readdirSync("/proc/" + p + "/task").length; } catch (e) {} }
+  }
+  console.log("tasks=" + tasks);
   process.exit(0);
 }, 100);
 ' 2>/dev/null || echo threads-failed
-( n=0; while [ $n -lt 200 ]; do sleep 2 & n=$((n+1)); echo "started=$n"; done ) 2>/dev/null | tail -n 1
+kill $holders 2>/dev/null; wait 2>/dev/null
+# The sleeps outlive the loop (a slow sandbox must not free slots while it forks), then end.
+( n=0; while [ $n -lt 200 ]; do sleep 30 & n=$((n+1)); echo "started=$n"; done ) 2>/dev/null | tail -n 1
+pkill -x sleep 2>/dev/null
 echo done
 sleep 1
 kill -STOP 1 2>/dev/null
@@ -397,15 +420,20 @@ else
       pass "under gVisor RLIMIT_NPROC bounds the app's processes ($started started of 200 tried, limit $SUP_PIDS)" || bad "the fork check: '${started:-none}' processes started under RLIMIT_NPROC $SUP_PIDS"
     # Node.js ran, all 200 worker attempts settled, at least one started and at least one was
     # refused (Kimi, run 17, finding 6 and its re-check: no pass when Node.js did not run or
-    # the attempts had not settled).
+    # the attempts had not settled). Every refusal must be the thread limit's: the worker's
+    # thread creation failed with EAGAIN (not a memory or V8 limit, nor an exit), and the
+    # sandbox's tasks (all processes and threads in /proc, the 40 holders among them) stand at
+    # the limit, at most 8 below it for threads that ended since (Kimi, node22-on review).
     workers="$(sed -n 's/^workers=//p' <<<"$logs")"
     wfail="$(sed -n 's/^worker-failures=//p' <<<"$logs")"
+    weagain="$(sed -n 's/^worker-eagain=//p' <<<"$logs")"
     threads="$(sed -n 's/^threads=//p' <<<"$logs")"
-    if [[ "$workers" =~ ^[0-9]+$ && "$wfail" =~ ^[0-9]+$ && "$threads" =~ ^[0-9]+$ ]] &&
-      ((workers + wfail == 200 && workers >= 1 && wfail >= 1 && threads <= SUP_PIDS)); then
-      pass "under gVisor RLIMIT_NPROC bounds the app's threads ($workers of 200 workers started, $wfail refused, $threads threads)"
+    tasks="$(sed -n 's/^tasks=//p' <<<"$logs")"
+    if [[ "$workers" =~ ^[0-9]+$ && "$wfail" =~ ^[0-9]+$ && "$weagain" =~ ^[0-9]+$ && "$threads" =~ ^[0-9]+$ && "$tasks" =~ ^[0-9]+$ ]] &&
+      ((workers + wfail == 200 && workers >= 1 && wfail >= 1 && weagain == wfail && threads <= SUP_PIDS && tasks <= SUP_PIDS && tasks >= SUP_PIDS - 8)); then
+      pass "under gVisor RLIMIT_NPROC bounds the app's threads ($workers of 200 workers started, $wfail refused with EAGAIN, $threads threads, $tasks tasks in the sandbox)"
     else
-      bad "the thread check: '${workers:-none}' workers, '${wfail:-none}' refused and '${threads:-none}' threads under RLIMIT_NPROC $SUP_PIDS"
+      bad "the thread check: '${workers:-none}' workers, '${wfail:-none}' refused ('${weagain:-none}' with EAGAIN), '${threads:-none}' threads and '${tasks:-none}' tasks under RLIMIT_NPROC $SUP_PIDS"
     fi
   fi
 fi
