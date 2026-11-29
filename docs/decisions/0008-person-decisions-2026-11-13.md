@@ -38,3 +38,13 @@ Decided by the person after the run 9 digest. Not provisional.
    `ruum/ruum-server`. It is turned on again only with an ownership binding that the creator
    cannot forge (backlog S-89; likely the in-sandbox supervisor that also fixes I6-20). Nothing
    is lost today: staging has no builder or registry, so node22 deploys are refused anyway.
+   **Turned on (2026-11-29, the person: "Yes, turn them on").** The binding S-89 asked for exists
+   (card I6-20), and the gate rows of cards I620-G and I620-R are built and Kimi-approved. The
+   person turns on, on staging, the Kubernetes runtime driver, the cluster registry and the
+   Kubernetes builder for node22 apps, following `deploy/staging/README.md` "Turning the
+   Kubernetes runtime driver on" and "node22 apps on staging". Accepted while only test apps and
+   test values run: the open rows of `docs/backlog/2026-11-26-i620.md` "Open after card I620-R"
+   (I620-4, I620-5, I620-7, and I620-6 and I620-15, a hostile app's harm to its own run only) and
+   of `docs/backlog/2026-11-28-i613.md` (among them I613-4, the registry keeps every image, and
+   I613-5, plain HTTP to the registry on the private node network). Going back:
+   `runtime.kubernetes: false` (and `runtime.builder: false`) and a deploy.
