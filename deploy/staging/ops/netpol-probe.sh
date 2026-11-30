@@ -169,12 +169,17 @@ else
     nodes_snap=""
   fi
   [[ "$T_REG" =~ ^[0-9.]+:5000$ ]] || { echo "FAIL the cluster registry: odd Service address '$T_REG'"; fail=1; }
-  while read -r node _; do
+  # The node list comes on fd 3: kubectl run -i reads stdin and would eat the rest of the list.
+  probed=0
+  while read -r node _ <&3; do
     [[ -n "$node" ]] || continue
+    probed=$((probed + 1))
     out="$(kubectl -n netpol-probe run "probe-reg-$node" --image=$IMG --restart=Never --rm -i --quiet \
       --overrides='{"spec":{"nodeName":"'"$node"'","securityContext":{"runAsNonRoot":true,"runAsUser":65534,"seccompProfile":{"type":"RuntimeDefault"}},"containers":[{"name":"probe","image":"'$IMG'","command":["sh","-c","'"$(probe_cmd "$T_REG")"'"],"securityContext":{"allowPrivilegeEscalation":false,"capabilities":{"drop":["ALL"]}}}]}}' 2>&1)"
     check "unknown-pod@$node" "$out" "$T_REG" closed
-  done <<<"$nodes_snap"
+  done 3<<<"$nodes_snap"
+  [[ -z "$nodes_snap" || "$probed" == "$(grep -c . <<<"$nodes_snap")" ]] ||
+    { echo "FAIL the cluster registry: probed $probed of $(grep -c . <<<"$nodes_snap") nodes"; fail=1; }
   out="$(inside edge app=ruum-edge "$T_REG")"
   check edge "$out" "$T_REG" closed
   out="$(inside ruum app=ruum-server "$T_REG")"
@@ -212,14 +217,14 @@ else
   else
     export TALOSCONFIG="${TALOSCONFIG:-${RUUM_STAGING_WORK:-$HOME/.config/ruum/staging}/talosconfig}"
     [[ -n "$nodes_snap" ]] || { echo "FAIL the nodes' pulls from the registry: no node snapshot"; fail=1; }
-    while read -r node ip; do
+    while read -r node ip <&3; do
       [[ -n "$node" ]] || continue
-      if out="$(talosctl -n "$ip" image pull "$NODE22_BASE" 2>&1)"; then
+      if out="$(talosctl -n "$ip" image pull "$NODE22_BASE" 2>&1 </dev/null)"; then
         echo "PASS node $node ($ip) pulls from the registry (containerd mirror, ruum-pull)"
       else
         echo "FAIL node $node ($ip) cannot pull from the registry: $(tail -n 1 <<<"$out")"; fail=1
       fi
-    done <<<"$nodes_snap"
+    done 3<<<"$nodes_snap"
   fi
 fi
 

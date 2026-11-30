@@ -1065,6 +1065,10 @@ FK
   [[ -z "$(snap noip 2>/dev/null)" ]] && ok "node-snapshot.sh prints no partial list on failure" || bad "node-snapshot.sh prints a partial list on failure"
   grep -qF 'node-snapshot.sh")"; then' "$np" && grep -qF 'cannot read the live release (deployment ruum/ruum-server)' "$np" &&
     ok "netpol-probe.sh fails (not skips) when the nodes or the live release cannot be read" || bad "netpol-probe.sh can skip nodes or the builder check on a read error"
+  # Every node is probed: the node list is read on fd 3, since kubectl run -i reads stdin (the
+  # first live run probed only stg-1), and the count of probed nodes is checked.
+  [[ "$(grep -c 'while read -r node .* <&3; do' "$np")" == 2 && "$(grep -c 'done 3<<<"$nodes_snap"' "$np")" == 2 ]] && grep -qF 'probed $probed of' "$np" &&
+    ok "netpol-probe.sh reads the node list on fd 3 and checks that every node was probed" || bad "netpol-probe.sh may stop after the first node (kubectl run -i reads stdin)"
   grep -qF "$(sed -n 's/^NODE22_BASE=//p' "$np")" "$STG/README.md" && ok "the netpol probe pulls the base image of README node22 step 5" || bad "NODE22_BASE of netpol-probe.sh differs from the README's base image"
   grep -qF 'jq -ce -f "$HERE/registry-node-sources.jq"' "$STG/k8s/apply.sh" && grep -qF 'nodeSources: {{ requiredEnv "REGISTRY_NODE_SOURCES" }}' "$STG/k8s/helmfile.yaml.gotmpl" &&
     ok "the platform step derives the node sources (apply.sh) and the platform release requires them (helmfile)" || bad "the node sources are not derived in apply.sh or not required in the helmfile"
