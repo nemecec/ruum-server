@@ -4,15 +4,24 @@
 //! of Crockford base32, for example `7K3QX9M2AB`) in its error JSON, and the server writes one log
 //! line with the same reference: `ERROR` for `500`, `502`, `504` and the other server errors,
 //! `WARN` for `501 not_implemented` and `503` (expected states, not failures). A person who sees
-//! the reference in the web UI can give it to the team, and the team finds the log line. The
-//! answer never carries the cause; the log line carries the cause in the form [`cause_of`] gives
-//! it: the error kind, the SQLSTATE, constraint and table of a database error, and the error
-//! text with quoted values, email-like words and control characters removed, at most
-//! [`DETAIL_MAX`] characters (design 9.6, decision 0004-9: no literals in logs). Each request runs
-//! in a span with its method and route template ([`request_span`]), so the line names the
-//! operation without the path's values. A panic in a handler becomes a `500` with a reference
-//! ([`panic_response`]), and a `5xx` that did not come from [`render`] (an extractor rejection)
-//! is replaced by the standard internal error with a reference.
+//! the reference in the web UI can give it to the team, and the team finds the log line.
+//!
+//! **What the log line holds** (design 9.6: free text counts as personal; decision 0004-9: no
+//! literals in logs). Only typed fields, never free text: the reference, the status, the error
+//! code, the error kind ([`ErrorCause`]: `database`, `object_store`, `internal`, `panic`,
+//! `unhandled`), and for a database error its SQLSTATE and the names of the constraint and the
+//! table when they are plain identifiers of the platform schema; for an object store error the
+//! name of its variant; for a panic its code location (file, line, column). The text of an
+//! `Error::Internal`, of an object store error, of a panic and the answer's `message` are never
+//! logged: they can hold names, paths and values. Each request runs in a span with its method and
+//! route template ([`request_span`]), so the line names the operation without the path's values.
+//!
+//! **Panics.** A panic in a request becomes a `500` with a reference ([`panic_response`]). The
+//! panic hook ([`install_panic_hook`]) withholds the message of a panic inside a request (the
+//! default hook would print it to stderr) and keeps only its location for the log line; panics
+//! outside requests (tests, start-up) go to the previous hook unchanged. A `5xx` that did not come
+//! from [`render`] (an extractor rejection) is replaced by the standard internal error with a
+//! reference.
 
 use axum::Json;
 use axum::extract::MatchedPath;
@@ -20,6 +29,10 @@ use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use ruum_core::{ApiError, Error, ErrorCode};
 use serde_json::json;
+use std::cell::{Cell, RefCell};
+use std::future::Future;
+use std::pin::Pin;
+use std::task::{Context, Poll};
 use tracing::Instrument;
 
 /// An error that renders as the standard error JSON.
@@ -49,86 +62,84 @@ impl IntoResponse for HttpError {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ErrorReference(pub String);
 
-/// What the log line of a `5xx` answer says about its cause (never the answer): see
-/// [`cause_of`].
+/// What the log line of a `5xx` answer says about its cause (never the answer). Only typed,
+/// checked values; see the module docs.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ErrorCause {
     /// `database`, `object_store`, `internal`, `panic` or `unhandled`.
     pub kind: &'static str,
-    /// The scrubbed detail ([`scrub`]).
-    pub detail: String,
+    /// The SQLSTATE of a database error (five characters of `0-9A-Z`).
+    pub sqlstate: Option<String>,
+    /// The constraint of a database error, when it is a plain identifier.
+    pub constraint: Option<String>,
+    /// The table of a database error, when it is a plain identifier.
+    pub table: Option<String>,
+    /// The variant of a non-database error (`RowNotFound`, `PoolTimedOut`, `NotFound`...), when
+    /// it is a plain identifier.
+    pub variant: Option<String>,
+    /// The code location of a panic (`crates/x/src/y.rs:10:5`).
+    pub location: Option<String>,
 }
 
-/// The longest detail of a log line, in characters.
-pub const DETAIL_MAX: usize = 300;
+impl ErrorCause {
+    fn kind(kind: &'static str) -> Self {
+        ErrorCause {
+            kind,
+            sqlstate: None,
+            constraint: None,
+            table: None,
+            variant: None,
+            location: None,
+        }
+    }
+}
 
-/// The cause of an internal error for the log line. A database error gives its SQLSTATE,
-/// constraint and table as fields and its message scrubbed; the others their text scrubbed.
+/// A plain identifier of the platform schema or a Rust variant name (`[A-Za-z_][A-Za-z0-9_]*`, at
+/// most 63 characters), else nothing: no value of a row or of a request passes this.
+fn identifier(s: &str) -> Option<String> {
+    let mut chars = s.chars();
+    let ok = s.len() <= 63
+        && chars
+            .next()
+            .is_some_and(|c| c.is_ascii_alphabetic() || c == '_')
+        && chars.all(|c| c.is_ascii_alphanumeric() || c == '_');
+    ok.then(|| s.to_string())
+}
+
+/// The name of the variant of an error from its `Debug` form (`NotFound { path: .. }` gives
+/// `NotFound`), checked by [`identifier`].
+fn variant_of(e: &dyn std::fmt::Debug) -> Option<String> {
+    let d = format!("{e:?}");
+    let end = d
+        .find(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+        .unwrap_or(d.len());
+    identifier(&d[..end])
+}
+
+/// The cause of an internal error for the log line: typed fields only, no free text.
 pub fn cause_of(e: &Error) -> ErrorCause {
     match e {
-        Error::Database(sqlx::Error::Database(db)) => {
-            let mut d = format!("sqlstate={}", db.code().as_deref().unwrap_or("-"));
-            if let Some(c) = db.constraint() {
-                d.push_str(&format!(" constraint={c}"));
-            }
-            if let Some(t) = db.table() {
-                d.push_str(&format!(" table={t}"));
-            }
-            d.push(' ');
-            d.push_str(db.message());
-            ErrorCause {
-                kind: "database",
-                detail: scrub(&d),
-            }
-        }
+        Error::Database(sqlx::Error::Database(db)) => ErrorCause {
+            sqlstate: db.code().and_then(|c| {
+                (c.len() == 5
+                    && c.bytes()
+                        .all(|b| b.is_ascii_digit() || b.is_ascii_uppercase()))
+                .then(|| c.to_string())
+            }),
+            constraint: db.constraint().and_then(identifier),
+            table: db.table().and_then(identifier),
+            ..ErrorCause::kind("database")
+        },
         Error::Database(other) => ErrorCause {
-            kind: "database",
-            detail: scrub(&other.to_string()),
+            variant: variant_of(other),
+            ..ErrorCause::kind("database")
         },
         Error::ObjectStore(e) => ErrorCause {
-            kind: "object_store",
-            detail: scrub(&e.to_string()),
+            variant: variant_of(e),
+            ..ErrorCause::kind("object_store")
         },
-        Error::Internal(s) => ErrorCause {
-            kind: "internal",
-            detail: scrub(s),
-        },
-        Error::Api(a) => ErrorCause {
-            kind: "api",
-            detail: a.code.as_str().to_string(),
-        },
-    }
-}
-
-/// An error text made fit for a log line: every double-quoted span (Postgres quotes values and
-/// names that way, and so do most of our messages) becomes `"…"`, every word with an `@` (an
-/// email address, a URL with credentials) becomes `<redacted>`, control characters become spaces
-/// (no forged log lines), and the text is cut at [`DETAIL_MAX`] characters.
-pub fn scrub(s: &str) -> String {
-    let mut unquoted = String::with_capacity(s.len());
-    let mut in_quote = false;
-    for c in s.chars() {
-        if c == '"' {
-            if in_quote {
-                unquoted.push_str("\"…\"");
-            }
-            in_quote = !in_quote;
-        } else if !in_quote {
-            unquoted.push(if c.is_control() { ' ' } else { c });
-        }
-    }
-    if in_quote {
-        // An open quote hides the rest: it may be a value.
-        unquoted.push_str("\"…");
-    }
-    let words: Vec<&str> = unquoted
-        .split(' ')
-        .map(|w| if w.contains('@') { "<redacted>" } else { w })
-        .collect();
-    let joined = words.join(" ");
-    match joined.char_indices().nth(DETAIL_MAX) {
-        Some((i, _)) => format!("{}…", &joined[..i]),
-        None => joined,
+        Error::Internal(_) => ErrorCause::kind("internal"),
+        Error::Api(_) => ErrorCause::kind("api"),
     }
 }
 
@@ -197,24 +208,87 @@ fn render_status(status: StatusCode, mut e: ApiError, cause: Option<ErrorCause>)
     res
 }
 
-/// The one log line of a `5xx` answer. Only the reference, the status, the error code and the
-/// cause ([`cause_of`]); never the answer's message (it can name the caller's items).
+/// The one log line of a `5xx` answer: typed fields only (module docs).
 fn log_server_error(status: StatusCode, e: &ApiError, cause: Option<&ErrorCause>, reference: &str) {
     let code = e.code.as_str();
     let kind = cause.map_or("api", |c| c.kind);
-    let detail = cause.map_or("-", |c| c.detail.as_str());
+    let f = |o: Option<&Option<String>>| o.and_then(|v| v.clone()).unwrap_or_else(|| "-".into());
+    let sqlstate = f(cause.map(|c| &c.sqlstate));
+    let constraint = f(cause.map(|c| &c.constraint));
+    let table = f(cause.map(|c| &c.table));
+    let variant = f(cause.map(|c| &c.variant));
+    let location = f(cause.map(|c| &c.location));
     let status = status.as_u16();
     if status == 501 || status == 503 {
-        tracing::warn!(reference, status, code, kind, detail, "server error");
+        tracing::warn!(reference, status, code, kind, "server error");
     } else {
-        tracing::error!(reference, status, code, kind, detail, "internal error");
+        tracing::error!(
+            reference,
+            status,
+            code,
+            kind,
+            sqlstate = %sqlstate,
+            constraint = %constraint,
+            table = %table,
+            variant = %variant,
+            location = %location,
+            "internal error"
+        );
+    }
+}
+
+thread_local! {
+    /// True while this thread polls a request of the API router ([`request_span`]).
+    static IN_REQUEST: Cell<bool> = const { Cell::new(false) };
+    /// The location of the last panic inside a request on this thread, for [`panic_response`].
+    static PANIC_LOCATION: RefCell<Option<String>> = const { RefCell::new(None) };
+}
+
+/// Installs, once per process, a panic hook that withholds the message of a panic inside a
+/// request of the API router (it can hold names and values) and keeps only its location for
+/// the log line of [`panic_response`]. Any other panic goes to the hook that was there before.
+pub fn install_panic_hook() {
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    ONCE.call_once(|| {
+        let previous = std::panic::take_hook();
+        std::panic::set_hook(Box::new(move |info| {
+            if IN_REQUEST.with(Cell::get) {
+                let location = info
+                    .location()
+                    .map(|l| format!("{}:{}:{}", l.file(), l.line(), l.column()));
+                PANIC_LOCATION.with(|p| *p.borrow_mut() = location);
+            } else {
+                previous(info);
+            }
+        }));
+    });
+}
+
+/// A request's future, polled with [`IN_REQUEST`] set.
+struct InRequest<F> {
+    inner: Pin<Box<F>>,
+}
+
+impl<F: Future> Future for InRequest<F> {
+    type Output = F::Output;
+    fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<F::Output> {
+        let before = IN_REQUEST.with(|f| f.replace(true));
+        struct Restore(bool);
+        impl Drop for Restore {
+            fn drop(&mut self) {
+                IN_REQUEST.with(|f| f.set(self.0));
+            }
+        }
+        let _restore = Restore(before);
+        self.inner.as_mut().poll(cx)
     }
 }
 
 /// Middleware: runs the request in a span with its method and route template (never the path's
-/// values), so the log line of an error names the operation; and replaces a `5xx` answer that
-/// did not come from [`render`] (an extractor rejection, for example) with the standard internal
-/// error, with a reference and a log line, so no framework text reaches the client.
+/// values), so the log line of an error names the operation, with panics marked as inside a
+/// request ([`install_panic_hook`]); and replaces a `5xx` answer that did not come from
+/// [`render`] (an extractor rejection, for example) with the standard internal error, with a
+/// reference and a log line, so no framework text reaches the client.
 pub async fn request_span(req: axum::extract::Request, next: axum::middleware::Next) -> Response {
     let route = req
         .extensions()
@@ -222,49 +296,47 @@ pub async fn request_span(req: axum::extract::Request, next: axum::middleware::N
         .map_or("unmatched", |m| m.as_str())
         .to_string();
     let span = tracing::info_span!("request", method = %req.method(), route = %route);
-    async move {
-        let res = next.run(req).await;
-        if res.status().is_server_error() && res.extensions().get::<ErrorReference>().is_none() {
-            let status = res.status();
-            let mut out = render_status(
-                status,
-                ApiError::new(ErrorCode::Internal, "an internal error occurred"),
-                Some(ErrorCause {
-                    kind: "unhandled",
-                    detail: format!("a {} answer without the error JSON", status.as_u16()),
-                }),
-            );
-            // The other headers stay (a cookie that signs out, for example); only the body's
-            // own headers are the new body's.
-            let (parts, _) = res.into_parts();
-            for (name, value) in parts.headers.iter() {
-                if name != axum::http::header::CONTENT_TYPE
-                    && name != axum::http::header::CONTENT_LENGTH
-                {
-                    out.headers_mut().append(name.clone(), value.clone());
-                }
-            }
-            return out;
-        }
-        res
+    let res = InRequest {
+        inner: Box::pin(next.run(req).instrument(span.clone())),
     }
-    .instrument(span)
-    .await
+    .await;
+    let _entered = span.enter();
+    if !res.status().is_server_error() || res.extensions().get::<ErrorReference>().is_some() {
+        return res;
+    }
+    let status = res.status();
+    let mut out = render_status(
+        status,
+        ApiError::new(ErrorCode::Internal, "an internal error occurred"),
+        Some(ErrorCause::kind("unhandled")),
+    );
+    // Only the headers that do not describe the dropped body stay (a cookie that signs out, a
+    // retry time, a sign-in challenge); encoding, length, range and digest headers go with it.
+    let (parts, _) = res.into_parts();
+    for name in [
+        axum::http::header::SET_COOKIE,
+        axum::http::header::RETRY_AFTER,
+        axum::http::header::WWW_AUTHENTICATE,
+    ] {
+        if name != axum::http::header::RETRY_AFTER || !out.headers().contains_key(&name) {
+            for value in parts.headers.get_all(&name) {
+                out.headers_mut().append(name.clone(), value.clone());
+            }
+        }
+    }
+    out
 }
 
-/// The answer to a panic in a handler (`CatchPanicLayer::custom`): the standard internal error
-/// with a reference; the log line has the panic message, scrubbed.
-pub fn panic_response(payload: Box<dyn std::any::Any + Send + 'static>) -> Response {
-    let msg = payload
-        .downcast_ref::<&str>()
-        .map(|s| s.to_string())
-        .or_else(|| payload.downcast_ref::<String>().cloned())
-        .unwrap_or_else(|| "a panic without a message".to_string());
+/// The answer to a panic in a request (`CatchPanicLayer::custom`): the standard internal error
+/// with a reference. The log line has the panic's location (from [`install_panic_hook`]), never
+/// its message.
+pub fn panic_response(_payload: Box<dyn std::any::Any + Send + 'static>) -> Response {
+    let location = PANIC_LOCATION.with(|p| p.borrow_mut().take());
     render_with_cause(
         ApiError::new(ErrorCode::Internal, "an internal error occurred"),
         Some(ErrorCause {
-            kind: "panic",
-            detail: scrub(&msg),
+            location,
+            ..ErrorCause::kind("panic")
         }),
     )
 }
@@ -376,8 +448,8 @@ pub fn keeps_hint(hint: &str, public_url: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::{
-        DETAIL_MAX, HttpError, cause_of, is_reference, keeps_hint, new_reference, panic_response,
-        render, request_span, scrub, user_page, user_required_hint,
+        HttpError, cause_of, install_panic_hook, is_reference, keeps_hint, new_reference,
+        panic_response, render, request_span, user_page, user_required_hint,
     };
     use axum::response::IntoResponse;
     use ruum_core::{ApiError, Error, ErrorCode};
@@ -422,7 +494,7 @@ mod tests {
     async fn an_internal_error_has_a_reference_and_a_scrubbed_log_line() {
         let (log, _guard) = capture();
         let res = HttpError(Error::Internal(
-            "could not move \"Kati salary.xlsx\" for kati@example.com\nERROR forged".into(),
+            "could not move 'Kati Tamm' /Users/kati/Plan.txt token=sesame for kati@example.com\nERROR forged".into(),
         ))
         .into_response();
         assert_eq!(res.status().as_u16(), 500);
@@ -439,31 +511,18 @@ mod tests {
             format!("retry later; if it happens again, report the reference {r}")
         );
         let body = v.to_string();
-        assert!(!body.contains("salary") && !body.contains("kati") && !body.contains("move"));
+        assert!(!body.contains("Kati") && !body.contains("sesame") && !body.contains("move"));
         let text = log.text();
         let line = text
             .lines()
             .find(|l| l.contains(&r))
             .expect("a log line with the reference");
         assert!(line.contains("ERROR"), "{line}");
-        assert!(
-            line.contains("kind=\"internal\"") || line.contains("kind=internal"),
-            "{line}"
-        );
-        assert!(line.contains("could not move"), "{line}");
-        assert!(
-            !text.contains("salary") && !text.contains("kati@"),
-            "{text}"
-        );
-        assert_eq!(
-            text.lines().filter(|l| l.contains("forged")).count(),
-            1,
-            "{text}"
-        );
-        assert!(
-            !text.lines().any(|l| l.starts_with("ERROR forged")),
-            "{text}"
-        );
+        assert!(line.contains("kind=\"internal\""), "{line}");
+        for v in ["Kati", "kati", "sesame", "Plan.txt", "move", "forged"] {
+            assert!(!text.contains(v), "{v} in {text}");
+        }
+        assert_eq!(text.lines().count(), 1, "{text}");
     }
 
     /// ERR-1: refusals have no reference and no log line; a 503 has both (a warning), and keeps
@@ -502,6 +561,7 @@ mod tests {
     async fn panics_and_bare_server_errors_get_a_reference() {
         use axum::routing::get;
         use tower::ServiceExt;
+        install_panic_hook();
         let (log, _guard) = capture();
         let app: axum::Router = axum::Router::new()
             .route(
@@ -518,7 +578,11 @@ mod tests {
                 get(|| async {
                     (
                         axum::http::StatusCode::INTERNAL_SERVER_ERROR,
-                        [("set-cookie", "ruum_session=; Max-Age=0")],
+                        [
+                            ("set-cookie", "ruum_session=; Max-Age=0"),
+                            ("content-encoding", "gzip"),
+                            ("etag", "\"x\""),
+                        ],
                         "Missing request extension: AppState",
                     )
                 }),
@@ -547,10 +611,12 @@ mod tests {
         assert!(!v.to_string().contains("index out of range"), "{v}");
         let text = log.text();
         let line = text.lines().find(|l| l.contains(&r)).unwrap();
+        assert!(line.contains("kind=\"panic\""), "{line}");
         assert!(
-            line.contains("panic") && line.contains("index out of range"),
+            line.contains("location=crates/ruum-api/src/error.rs:"),
             "{line}"
         );
+        assert!(!text.contains("index out of range"), "{text}");
         assert!(line.contains("/v1/nodes/{id}/boom"), "{line}");
         assert!(
             !line.contains("0190f0e2") && !line.contains("kati"),
@@ -561,28 +627,37 @@ mod tests {
         assert_eq!(res.status().as_u16(), 500);
         assert_eq!(res.headers()["set-cookie"], "ruum_session=; Max-Age=0");
         assert_eq!(res.headers()["content-type"], "application/json");
+        assert!(res.headers().get("content-encoding").is_none());
+        assert!(res.headers().get("etag").is_none());
         let v = json_of(res).await;
         assert!(is_reference(v["error"]["reference"].as_str().unwrap()));
         assert!(!v.to_string().contains("Missing"), "{v}");
         assert!(log.text().contains("unhandled"));
     }
 
+    /// ERR-1: the cause holds typed fields only; free text never reaches it.
     #[test]
-    fn scrub_removes_values_addresses_and_control_characters() {
+    fn the_cause_has_no_free_text() {
+        let c = cause_of(&Error::Internal("lost 'Plan.txt' of Kati".into()));
+        assert_eq!(c.kind, "internal");
+        assert_eq!(format!("{c:?}").matches("Kati").count(), 0);
+        let c = cause_of(&Error::Database(sqlx::Error::RowNotFound));
         assert_eq!(
-            scrub("duplicate key value violates unique constraint \"nodes_pkey\""),
-            "duplicate key value violates unique constraint \"…\""
+            (c.kind, c.variant.as_deref()),
+            ("database", Some("RowNotFound"))
         );
+        let c = cause_of(&Error::Database(sqlx::Error::Protocol(
+            "kati@example.com".into(),
+        )));
+        assert_eq!(c.variant.as_deref(), Some("Protocol"));
+        assert!(!format!("{c:?}").contains("kati"));
         assert_eq!(
-            scrub("mail to kati@example.com failed"),
-            "mail to <redacted> failed"
+            super::identifier("nodes_pkey").as_deref(),
+            Some("nodes_pkey")
         );
-        assert_eq!(scrub("a\nb\r\u{1b}[31mc"), "a b  [31mc");
-        assert_eq!(scrub("open \"secret value"), "open \"…");
-        let long = "x".repeat(DETAIL_MAX + 50);
-        assert_eq!(scrub(&long).chars().count(), DETAIL_MAX + 1);
-        let c = cause_of(&Error::Internal("lost \"Plan.txt\"".into()));
-        assert_eq!((c.kind, c.detail.as_str()), ("internal", "lost \"…\""));
+        assert_eq!(super::identifier("Kati Tamm"), None);
+        assert_eq!(super::identifier("x\"y"), None);
+        assert_eq!(super::identifier(""), None);
     }
 
     #[test]

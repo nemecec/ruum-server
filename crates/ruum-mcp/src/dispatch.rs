@@ -246,8 +246,15 @@ async fn to_result(spec: &ToolSpec, res: axum::response::Response) -> CallToolRe
         }
     };
     if !status.is_success() && status != StatusCode::NOT_MODIFIED {
-        let api = serde_json::from_slice::<Value>(&bytes)
-            .ok()
+        let parsed = serde_json::from_slice::<Value>(&bytes).ok();
+        // The reference of a server error (card ERR-1): `ApiError` has no field for it, so it is
+        // carried over from the body when it is well formed.
+        let reference = parsed
+            .as_ref()
+            .and_then(|v| v["error"]["reference"].as_str())
+            .filter(|r| ruum_api::error::is_reference(r))
+            .map(str::to_string);
+        let api = parsed
             .and_then(|v| serde_json::from_value::<ApiError>(v.get("error")?.clone()).ok())
             .unwrap_or_else(|| {
                 ApiError::new(
@@ -259,7 +266,12 @@ async fn to_result(spec: &ToolSpec, res: axum::response::Response) -> CallToolRe
             .get(header::RETRY_AFTER)
             .and_then(|v| v.to_str().ok())
             .and_then(|v| v.trim().parse::<u64>().ok());
-        return error_result_retry(&api, status, retry_after.or(api.retry_after));
+        return error_result_with(
+            &api,
+            status,
+            retry_after.or(api.retry_after),
+            reference.as_deref(),
+        );
     }
     if spec.operation == "downloadContent" {
         return file_result(status, &headers, &bytes);
@@ -329,19 +341,25 @@ fn success(v: Value) -> CallToolResult {
 
 /// A tool error: the Ruum error body and the HTTP status, as text and as structured content.
 pub fn error_result(e: &ApiError, status: StatusCode) -> CallToolResult {
-    error_result_retry(e, status, e.retry_after)
+    error_result_with(e, status, e.retry_after, None)
 }
 
-/// [`error_result`] with the seconds of `Retry-After` (for example `503 database_not_ready`).
-fn error_result_retry(
+/// [`error_result`] with the seconds of `Retry-After` (for example `503 database_not_ready`) and
+/// the reference of a server error (card ERR-1), in the structured error and in the text.
+fn error_result_with(
     e: &ApiError,
     status: StatusCode,
     retry_after: Option<u64>,
+    reference: Option<&str>,
 ) -> CallToolResult {
     let mut body = json!({ "error": e, "status": status.as_u16() });
     let mut text = format!("{}: {}", e.code.as_str(), e.message);
     if let Some(h) = &e.hint {
         text.push_str(&format!("\nhint: {h}"));
+    }
+    if let Some(r) = reference {
+        body["error"]["reference"] = json!(r);
+        text.push_str(&format!("\nreference: {r}"));
     }
     if let Some(secs) = retry_after {
         body["retry_after"] = json!(secs);
@@ -366,6 +384,33 @@ mod tests {
 
     fn args(v: Value) -> JsonObject {
         v.as_object().cloned().unwrap()
+    }
+
+    /// ERR-1: a server error's reference reaches the tool result, structured and in the text;
+    /// a malformed one does not.
+    #[tokio::test]
+    async fn a_server_errors_reference_reaches_the_tool_result() {
+        let c = Catalog::load();
+        let spec = c.get("rename_node").unwrap();
+        let answer = |reference: &str| {
+            axum::http::Response::builder()
+                .status(503)
+                .header("content-type", "application/json")
+                .body(axum::body::Body::from(
+                    json!({"error": {"code": "unavailable", "message": "down", "hint": "retry", "reference": reference}})
+                        .to_string(),
+                ))
+                .unwrap()
+        };
+        let r = to_result(spec, answer("7K3QX9M2AB")).await;
+        let body = r.structured_content.clone().unwrap();
+        assert_eq!(body["error"]["reference"], "7K3QX9M2AB");
+        assert_eq!(body["status"], 503);
+        assert!(format!("{:?}", r.content).contains("reference: 7K3QX9M2AB"));
+        let r = to_result(spec, answer("<b>x</b>")).await;
+        let body = r.structured_content.clone().unwrap();
+        assert!(body["error"].get("reference").is_none(), "{body}");
+        assert!(!format!("{:?}", r.content).contains("reference"));
     }
 
     #[test]

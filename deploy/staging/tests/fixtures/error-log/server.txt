@@ -6,3 +6,5 @@
 2026-12-01T08:02:00.000000Z ERROR ruum_core::mail: could not send the invitation to kati@example.com via smtp://user:hunter2@mail.example:587 token="s3cr3t-value" after 3 tries
 2026-12-01T08:02:01.000000Z ERROR ruum_core::jobs: job 0190f0e2-aaaa-7bbb-8ccc-123456789abc failed secret=hunter2
 thread 'tokio-runtime-worker' panicked at crates/ruum-core/src/x.rs:10:5: called unwrap on "kati@example.com"
+2026-12-01T08:02:02.000000Z ERROR ruum_core::x: Kati Tamm token=sesame path=/Users/kati/Plan.txt 'sesame'
+2026-12-01T08:02:03.000000Z ERROR ruum_core::y: `sesame` /Users/kati/Plan.txt

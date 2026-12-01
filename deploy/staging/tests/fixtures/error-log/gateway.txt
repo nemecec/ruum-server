@@ -3,3 +3,5 @@
 {"timestamp":"2026-12-01T08:03:01Z","level":"ERROR","fields":{"message":"upstream failed for host c3d4.ruumapps.net: connection refused","code":"BAD Code; rm -rf"},"target":"ruum_gateway::proxy"}
 {"level":"ERROR","fields":{"message":"evil \u001b[31m line"},"target":"ruum_gateway"}
 not json at all ERROR
+{"level":"ERROR","fields":"bad","target":"ruum_gateway::x"}
+{"level":"ERROR","fields":{"message":"Kati Tamm"} broken
