@@ -59,8 +59,15 @@ pub fn router(state: AppState) -> Router {
             limits::RateLimiter::new(),
             limits::rate_limit,
         ))
-        // Outermost: each request gets its own freshness floor (decision 0002-4).
+        // Each request gets its own freshness floor (decision 0002-4).
         .layer(axum::middleware::from_fn(request_freshness))
+        // Outermost (card ERR-1): a panic anywhere inside becomes a `500` with a reference, and
+        // each request runs in a span with its method and route template, so the log line of a
+        // `5xx` names the operation.
+        .layer(tower_http::catch_panic::CatchPanicLayer::custom(
+            error::panic_response,
+        ))
+        .layer(axum::middleware::from_fn(error::request_span))
         .with_state(state)
 }
 

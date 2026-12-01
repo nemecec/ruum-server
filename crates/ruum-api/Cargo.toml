@@ -18,6 +18,8 @@ futures.workspace = true
 http.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+# The SQLSTATE, constraint and table of a database error for the log line of a 5xx (card ERR-1).
+sqlx.workspace = true
 time.workspace = true
 tokio.workspace = true
 tower.workspace = true
@@ -30,6 +32,8 @@ uuid.workspace = true
 async-trait.workspace = true
 hex.workspace = true
 sha2.workspace = true
+# Captures the log line of a 5xx in a test (card ERR-1).
+tracing-subscriber.workspace = true
 http-body-util.workspace = true
 jsonschema.workspace = true
 # `#[sqlx::test]` (one database per test) needs the `macros` feature. No `query!` macros are used.

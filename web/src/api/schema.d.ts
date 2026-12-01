@@ -4616,6 +4616,15 @@ export interface components {
                 };
                 /** @description The SQLSTATE of a `query_failed` or `migration_failed` error (step 2). SQLite errors map to the nearest SQLSTATE. */
                 sqlstate?: string;
+                /**
+                 * @description The reference of a server error (card ERR-1): every `5xx` answer has one, other
+                 *     answers never do. Ten characters of Crockford base32 (no I, L, O, U). The server
+                 *     writes one log line with the same reference and the cause; the answer never
+                 *     carries the cause. Clients show it to people so they can give it to the team
+                 *     ("Something went wrong on our side. Reference: 7K3QX9M2AB"), and agents put it in
+                 *     a report. It is no secret and grants nothing.
+                 */
+                reference?: string;
             };
         };
         /**
