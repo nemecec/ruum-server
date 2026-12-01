@@ -97,27 +97,41 @@ export function durationChoices(asked: number | null): number[] {
 const HIDDEN_ALL = /[\p{Default_Ignorable_Code_Point}\p{Cf}\p{Cc}\p{Zl}\p{Zp}\p{Zs}\u27E8]/gu
 const HIDDEN_ONE = /[\p{Default_Ignorable_Code_Point}\p{Cf}\p{Cc}\p{Zl}\p{Zp}\p{Zs}\u27E8]/u
 const KEEP = new Set([' ', '\n', '\t'])
+/** In a name (`strict`), only a single space between other characters stays as it is. */
+const KEEP_NAME = new Set([' '])
+const MARKER = (c: string) => `\u27E8U+${c.codePointAt(0)!.toString(16).toUpperCase().padStart(4, '0')}\u27E9` // i18n-ignore
+/** Spaces a page would collapse or hide in a name: all but the last of a run, a leading or trailing one. */
+const LOOSE_SPACE = / (?= )|^ | $/g
 
 /**
  * Agent text as it is shown: each hidden character (see `HIDDEN_ALL`) as a visible marker
  * "⟨U+200B⟩", so that two names that differ only in such a character look different and the
- * shown SQL reads in the order it is stored. For display only: requests send the server's values.
+ * shown SQL reads in the order it is stored. A carriage return is marked too: inside a quoted SQL
+ * string it is part of the value. For display only: requests send the server's values.
  */
-export function revealHidden(text: string): string {
-  return text.replace(/\r\n/g, '\n').replace(HIDDEN_ALL, (c) =>
-    KEEP.has(c) ? c : `\u27E8U+${c.codePointAt(0)!.toString(16).toUpperCase().padStart(4, '0')}\u27E9`, // i18n-ignore
-  )
+export function revealHidden(text: string, strict = false): string {
+  const keep = strict ? KEEP_NAME : KEEP
+  const shown = text.replace(HIDDEN_ALL, (c) => (keep.has(c) ? c : MARKER(c)))
+  // A name shows in one line of normal text, where tabs, line breaks and runs of spaces collapse:
+  // there they are marked too, so `a<TAB>b`, `a  b` and `a b` look different.
+  return strict ? shown.replace(LOOSE_SPACE, MARKER) : shown
 }
 
-/** True when `revealHidden` would mark something in `text`. */
-export function hasHidden(text: string | null | undefined): boolean {
+/** True when `revealHidden(text, strict)` would mark something in `text`. */
+export function hasHidden(text: string | null | undefined, strict = false): boolean {
   if (!text) return false
-  return [...text.replace(/\r\n/g, '\n')].some((c) => !KEEP.has(c) && HIDDEN_ONE.test(c))
+  const keep = strict ? KEEP_NAME : KEEP
+  return [...text].some((c) => !keep.has(c) && HIDDEN_ONE.test(c)) || (strict && new RegExp(LOOSE_SPACE.source).test(text))
+}
+
+/** A name written by an agent or its user, as shown: hidden characters and loose spaces marked. */
+export function shownName(name: string): string {
+  return revealHidden(name, true)
 }
 
 /** The agent's name of a request, from the server's names (never an ID), hidden characters shown. */
 export function agentName(a: Approval): string {
-  return revealHidden(a.requested_by.actor.display_name ?? t('actor.anAgent'))
+  return shownName(a.requested_by.actor.display_name ?? t('actor.anAgent'))
 }
 
 /** The person the agent of a request acts for. */
@@ -141,7 +155,7 @@ export function requestWhat(a: Approval, dbName: string): string {
   return t('database.request.what', {
     reason: mainReason(a),
     db: dbName,
-    migration: revealHidden(a.migration_name ?? ''),
+    migration: shownName(a.migration_name ?? ''),
     kind: a.grant_request?.kind ?? 'write_live',
     duration: durationText(a.grant_request?.duration_minutes ?? 0),
   })
@@ -198,7 +212,7 @@ export function canDecide(a: Approval, db: Database, meId: string, ctx?: AgentCo
   if (a.subject === 'grant') {
     const kind = a.grant_request?.kind ?? 'write_live'
     if (!own) return { ok: false, key: 'database.review.cannot.grant', values }
-    const right = kind === 'read_personal' ? p?.query_read : p?.query_write
+    const right = kind === 'read_personal' ? p?.query_read && p.read_personal : p?.query_write
     if (!right) return { ok: false, key: 'database.review.cannot.right', values: { ...values, role: kind === 'read_personal' ? 'view' : 'edit' } }
     // Until the agents load, a grant request shows no buttons: they could be for a paused agent.
     if (ctx && !ctx.agentsLoaded) return { ok: false, key: 'database.review.checkingAgent', values }
@@ -227,10 +241,10 @@ export function decidable(items: Approval[], db: Database, meId: string, ctx?: A
 
 /**
  * The name of a column as SQL would write it: plain when it needs no quotes, else in double quotes,
- * with hidden characters shown (`revealHidden`). For display only.
+ * with hidden characters and loose spaces shown (`shownName`). For display only.
  */
 export function sqlName(name: string): string {
-  return /^[a-z_][a-z0-9_]*$/.test(name) ? name : `"${revealHidden(name).replace(/"/g, '""')}"`
+  return /^[a-z_][a-z0-9_]*$/.test(name) ? name : `"${shownName(name).replace(/"/g, '""')}"`
 }
 
 /** True while a grant is in force (not ended, not run out). */

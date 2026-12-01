@@ -24,7 +24,7 @@ import {
   type BadgeTone,
 } from '../../ui'
 import { listApprovals, listGrants, revokeGrant, type Agent, type Approval, type Database, type Grant } from './api'
-import { agentBlock, canDecide, durationText, isActive, revealHidden, timeLeft, useNow, type AgentContext } from './helpers'
+import { agentBlock, canDecide, durationText, isActive, revealHidden, shownName, timeLeft, useNow, type AgentContext } from './helpers'
 import { RequestCard } from './RequestCard'
 
 const statusTone: Record<Approval['status'], BadgeTone> = {
@@ -37,7 +37,7 @@ const statusTone: Record<Approval['status'], BadgeTone> = {
 
 /** The agent of a grant with its mark and its user: "Claude Code for Jonas". */
 function GrantAgent({ g }: { g: Grant }) {
-  const name = revealHidden(g.agent_display_name ?? t('actor.anAgent'))
+  const name = shownName(g.agent_display_name ?? t('actor.anAgent'))
   return (
     <AgentName srText={t('actor.agentSr')}>
       {g.granted_by_display_name ? t('agent.for', { name, person: g.granted_by_display_name }) : name}
@@ -71,7 +71,7 @@ export function AgentAccess(props: {
   const approvals = usePagedApi((cursor) => listApprovals(tenantId, nodeId, cursor), [tenantId, nodeId, version])
   // Give access needs the right to view the database (`my_permissions` is optional: without it,
   // nothing is offered) and an own agent that can get at least one kind of access here.
-  const mayGive = db.my_permissions?.query_read === true
+  const mayGive = db.my_permissions?.query_read === true && db.my_permissions.read_personal === true
   const canGive = mayGive && props.ownAgents.some((a) => !agentBlock(a, 'read_personal', props.ctx.ancestors, now))
   const name = db.node.name
 
@@ -81,7 +81,7 @@ export function AgentAccess(props: {
 
   async function end(g: Grant) {
     await revokeGrant(tenantId, nodeId, g.id)
-    toast(t('database.grant.ended', { kind: g.kind, agent: revealHidden(g.agent_display_name ?? t('actor.anAgent')) }))
+    toast(t('database.grant.ended', { kind: g.kind, agent: shownName(g.agent_display_name ?? t('actor.anAgent')) }))
     props.onChanged()
   }
 
@@ -137,7 +137,7 @@ export function AgentAccess(props: {
                 {live.length === 0 && <ListEmpty>{t('database.empty.grants', { name })}</ListEmpty>}
                 {live.map((g) => {
                   const kind = t('database.grant.kind', { kind: g.kind })
-                  const agent = revealHidden(g.agent_display_name ?? t('actor.anAgent'))
+                  const agent = shownName(g.agent_display_name ?? t('actor.anAgent'))
                   return (
                     <ListRow key={g.id}>
                       <Grow>
@@ -234,19 +234,22 @@ export function AgentAccess(props: {
 function EndedText({ g }: { g: Grant }) {
   if (!g.revoked_at) return <>{t('database.grant.endedAt', { time: formatDate(g.expires_at) })}</>
   const time = formatDate(g.revoked_at)
-  if (g.revoked_by?.kind === 'agent') return <>{t('database.grant.gaveBack', { agent: g.revoked_by.display_name ?? t('actor.anAgent'), time })}</>
-  return <>{t('database.grant.endedBy', { name: g.revoked_by?.display_name ?? t('actor.someone'), time })}</>
+  if (g.revoked_by?.kind === 'agent') return <>{t('database.grant.gaveBack', { agent: shownName(g.revoked_by.display_name ?? t('actor.anAgent')), time })}</>
+  return <>{t('database.grant.endedBy', { name: shownName(g.revoked_by?.display_name ?? t('actor.someone')), time })}</>
 }
 
 /** The first words of a decided request: the statement (untrusted, as text), the migration or the grant. */
 function DecidedWhat({ a }: { a: Approval }) {
   if (a.subject === 'grant' && a.grant_request)
     return <>{t('database.decided.grant', { kind: a.grant_request.kind, duration: durationText(a.grant_request.duration_minutes) })}</>
-  if (a.subject === 'migration') return <>{t('database.decided.migration', { name: revealHidden(a.migration_name ?? '') })}</>
-  const s = (a.statement ?? '').replace(/\s+/g, ' ').trim()
+  if (a.subject === 'migration') return <>{t('database.decided.migration', { name: shownName(a.migration_name ?? '') })}</>
+  // Hidden characters first become markers; a cut never splits a marker.
+  const s = revealHidden(a.statement ?? '').replace(/\s+/g, ' ').trim()
+  let cut = s.slice(0, 80)
+  if (cut.lastIndexOf('\u27E8') > cut.lastIndexOf('\u27E9')) cut = cut.slice(0, cut.lastIndexOf('\u27E8'))
   return (
     <Text as="span" mono>
-      {s.length > 80 ? `${s.slice(0, 80)}…` : s}
+      {s.length > 80 ? `${cut}…` : s}
     </Text>
   )
 }
