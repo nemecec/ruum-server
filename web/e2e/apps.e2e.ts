@@ -137,12 +137,21 @@ test('a folder upload becomes an app: preview, publish, a second version and goi
   const anyone = page.getByRole('radio', { name: 'Anyone on the internet' })
   await expect(anyone).toBeVisible()
   const message = /^Ruum's team must turn on apps for everyone on the internet for .* first\. Ask Ruum's support\.$/
-  if (await anyone.isEnabled()) {
+  // The space's approval says it before the person tries (the laptop server sends
+  // `app_approval`); a server without it answers the save with `public_apps_not_allowed`.
+  const said = await page
+    .getByText(message)
+    .waitFor({ timeout: 5_000 })
+    .then(() => true)
+    .catch(() => false)
+  if (said) {
+    await expect(anyone).toBeDisabled()
+  } else {
     await anyone.check()
     await page.getByRole('button', { name: 'Save' }).click()
     await page.getByRole('dialog', { name: /to everyone on the internet\?$/ }).getByRole('button', { name: 'Open to everyone' }).click()
+    await expect(page.getByText(message)).toBeVisible()
   }
-  await expect(page.getByText(message)).toBeVisible()
   await expect(page.getByText('This app needs no secrets.')).toBeVisible()
 })
 
