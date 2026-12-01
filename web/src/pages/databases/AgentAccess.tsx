@@ -23,7 +23,7 @@ import {
   type BadgeTone,
 } from '../../ui'
 import { listApprovals, listGrants, revokeGrant, type Agent, type Approval, type Database, type Grant } from './api'
-import { canDecide, durationText, isActive, timeLeft, useNow } from './helpers'
+import { agentBlock, canDecide, durationText, isActive, timeLeft, useNow, type AgentContext } from './helpers'
 import { RequestCard } from './RequestCard'
 
 const statusTone: Record<Approval['status'], BadgeTone> = {
@@ -52,6 +52,7 @@ export function AgentAccess(props: {
   db: Database
   tenantId: string
   meId: string
+  ctx: AgentContext
   pending: PagedState<Approval>
   ownAgents: Agent[]
   agentsLoading: boolean
@@ -67,12 +68,13 @@ export function AgentAccess(props: {
   const active = usePagedApi((cursor) => listGrants(tenantId, nodeId, cursor, true), [tenantId, nodeId, version])
   const all = usePagedApi((cursor) => listGrants(tenantId, nodeId, cursor), [tenantId, nodeId, version])
   const approvals = usePagedApi((cursor) => listApprovals(tenantId, nodeId, cursor), [tenantId, nodeId, version])
-  const canGive = props.ownAgents.some((a) => !a.disabled_at)
+  // Give access needs an own agent that can get at least one kind of access here.
+  const canGive = props.ownAgents.some((a) => !agentBlock(a, 'read_personal', props.ctx.ancestors, now))
   const name = db.node.name
 
   const pendingItems = pending.data?.items ?? []
-  const mine = pendingItems.filter((a) => canDecide(a, db, meId).ok)
-  const others = pendingItems.filter((a) => !canDecide(a, db, meId).ok)
+  const mine = pendingItems.filter((a) => canDecide(a, db, meId, props.ctx).ok)
+  const others = pendingItems.filter((a) => !canDecide(a, db, meId, props.ctx).ok)
 
   async function end(g: Grant) {
     await revokeGrant(tenantId, nodeId, g.id)

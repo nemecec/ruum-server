@@ -3,11 +3,8 @@ import { useNames } from '../../app/useNames'
 import { formatTime } from '../../components/format'
 import { t } from '../../i18n'
 import { Actions, Button, Dialog, ErrorNote, Field, Fieldset, Indent, Note, Radio, Select, Skeleton, Stack, Text, TextArea, useToast } from '../../ui'
-import { createGrant, type Agent, type Database, type GrantKind } from './api'
-import { DEFAULT_MINUTES, DURATIONS, durationText, maxMinutes, REASON_MAX, useNow, type GivePrefill } from './helpers'
-
-/** An agent whose access is below Can edit cannot change data (`write_live` needs `edit` in its scope). */
-const canWrite = (a: Agent | undefined) => !!a && (a.scope.max_role === 'edit' || a.scope.max_role === 'manage')
+import { createGrant, type Database, type GrantKind } from './api'
+import { agentBlock, DEFAULT_MINUTES, DURATIONS, durationText, maxMinutes, REASON_MAX, useNow, type AgentContext, type GivePrefill } from './helpers'
 
 /**
  * The give-access prompt (design-system 4.23, journeys J11): an agent of the person's own, the kind
@@ -18,8 +15,8 @@ export function GiveAccessDialog(props: {
   tenantId: string
   db: Database
   meId: string
-  /** The agents the person may list (an admin sees all; only their own can get access). */
-  agents: Agent[]
+  /** The agents the person may list (an admin sees all; only their own can get access) and the folders. */
+  ctx: AgentContext
   agentsLoading: boolean
   prefill: GivePrefill | null
   onClose: () => void
@@ -30,9 +27,13 @@ export function GiveAccessDialog(props: {
   const { toast } = useToast()
   const names = useNames()
   const now = useNow()
-  const own = props.agents.filter((a) => a.owner_id === props.meId && !a.disabled_at)
-  const linked = prefill?.agentId ? props.agents.find((a) => a.id === prefill.agentId) : undefined
+  const { agents, ancestors } = props.ctx
+  // The person's own agents that can get at least one kind of access to this database now.
+  const own = agents.filter((a) => a.owner_id === props.meId && !agentBlock(a, 'read_personal', ancestors, now))
+  const linked = prefill?.agentId ? agents.find((a) => a.id === prefill.agentId) : undefined
   const otherOwner = linked && linked.owner_id !== props.meId ? linked : undefined
+  // The link names an own agent that cannot get access now: say why, never pick another agent.
+  const linkedBlock = linked && !otherOwner ? agentBlock(linked, 'read_personal', ancestors, now) : null
   const [agentId, setAgentId] = useState<string | null>(null)
   const [kind, setKind] = useState<GrantKind>(prefill?.kind ?? 'write_live')
   const [minutes, setMinutes] = useState(prefill?.minutes ?? DEFAULT_MINUTES)
@@ -47,7 +48,7 @@ export function GiveAccessDialog(props: {
   const agent = own.find((a) => a.id === chosenId)
   const agentLabel = agent?.name ?? ''
   const viewerOnly = !db.my_permissions?.query_write
-  const agentViewOnly = agent ? !canWrite(agent) : false
+  const agentViewOnly = agent ? agentBlock(agent, 'write_live', ancestors, now) !== null : false
   const writeBlocked = viewerOnly || agentViewOnly
   const effectiveMinutes = Math.min(minutes, maxMinutes(kind))
   const until = new Date(now + effectiveMinutes * 60000)
@@ -87,6 +88,13 @@ export function GiveAccessDialog(props: {
             <Button onClick={props.onClose}>{t('ui.close')}</Button>
           </Actions>
         </Stack>
+      ) : linked && linkedBlock ? (
+        <Stack>
+          <Note>{t('database.review.cannot.agent', { why: linkedBlock, agent: linked.name, db: name })}</Note>
+          <Actions>
+            <Button onClick={props.onClose}>{t('ui.close')}</Button>
+          </Actions>
+        </Stack>
       ) : props.agentsLoading ? (
         <Skeleton lines={3} />
       ) : own.length === 0 ? (
@@ -98,7 +106,7 @@ export function GiveAccessDialog(props: {
         </Stack>
       ) : (
         <Stack as="form" gap={4} onSubmit={submit}>
-          {prefill?.fromLink && fromLink && (
+          {prefill?.fromLink && prefill.minutesFromLink && fromLink && (
             <Note>{t('database.review.grantAsks', { agent: fromLink.name, kind: prefill.kind, duration: durationText(prefill.minutes) })}</Note>
           )}
           <Field label={t('database.give.agent')}>
@@ -124,7 +132,7 @@ export function GiveAccessDialog(props: {
                 {viewerOnly
                   ? t('database.give.viewerNoWrite', { name })
                   : agentViewOnly
-                    ? t('database.give.agentView', { agent: agentLabel })
+                    ? t('database.review.cannot.agent', { why: agentBlock(agent!, 'write_live', ancestors, now) ?? 'view', agent: agentLabel, db: name })
                     : t('database.give.write.help', { name })}
               </Text>
             </Indent>

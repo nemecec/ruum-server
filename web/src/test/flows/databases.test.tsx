@@ -5,6 +5,7 @@ import axe from 'axe-core'
 import { http, HttpResponse } from 'msw'
 import { describe, expect, it } from 'vitest'
 import { databaseState, dbIds } from '../../mocks/databases'
+import { db } from '../../mocks/db'
 import { server } from '../../mocks/node'
 import { dialog, ids, personal, renderApp } from '../render'
 import { recordRequests, type Seen } from '../requests'
@@ -83,7 +84,7 @@ describe('database Overview', () => {
     expect(screen.getByText('120 MB of 1.0 GB')).toBeInTheDocument()
     expect(screen.getByText(/^You can go back to any time since /)).toBeInTheDocument()
     expect(screen.getByText('You can read and change data, change the tables and see secret values.')).toBeInTheDocument()
-    expect(screen.getByText(/Claude Desktop \(agent of Ada Lovelace\)/, { selector: '*' })).toBeInTheDocument()
+    expect(screen.getAllByText(/Claude Desktop \(agent of Ada Lovelace\)/).length).toBeGreaterThan(0)
     const migrations = screen.getByRole('region', { name: 'Migrations' })
     expect(await within(migrations).findByText('0002_add_tags')).toBeInTheDocument()
     expect(within(migrations).getAllByText('Applied')).toHaveLength(2)
@@ -355,7 +356,7 @@ describe('give access and end a grant', () => {
     const seen = recordRequests()
     const { user, router } = renderApp(`${access}?give=read_personal&agent=${ids.agentClaude}&minutes=240`)
     const d = await dialog('Give an agent access to garden')
-    expect(within(d).getByText('Claude Desktop asks for: See personal data, 4 hours.')).toBeInTheDocument()
+    expect(await within(d).findByText('Claude Desktop asks for: See personal data, 4 hours.')).toBeInTheDocument()
     expect(within(d).getByRole('radio', { name: 'See personal data' })).toBeChecked()
     expect(within(d).getByRole('combobox', { name: 'For' })).toHaveDisplayValue('4 hours')
     await user.click(within(d).getByRole('button', { name: 'Cancel' }))
@@ -367,7 +368,7 @@ describe('give access and end a grant', () => {
   it('ignores link values outside the allowed set', async () => {
     renderApp(`${access}?give=read_personal&agent=${ids.agentClaude}&minutes=1440`)
     const d = await dialog('Give an agent access to garden')
-    expect(within(d).getByRole('combobox', { name: 'For' })).toHaveDisplayValue('1 hour')
+    expect(await within(d).findByRole('combobox', { name: 'For' })).toHaveDisplayValue('1 hour')
   })
 
   it('ends a grant after one confirm, and the row moves to Earlier', async () => {
@@ -384,5 +385,80 @@ describe('give access and end a grant', () => {
     const earlier = screen.getByRole('region', { name: 'Earlier' })
     expect(await within(earlier).findByText(/Ended by Ada Lovelace at/)).toBeInTheDocument()
     expect(await within(now).findByText(/No agent has extra access to garden/)).toBeInTheDocument()
+  })
+})
+
+describe('who may decide, and which agents can get access (review U-2a)', () => {
+  it('lets the agent\'s user with Can edit decide a TRUNCATE; a viewer reads who can', async () => {
+    const s = databaseState()
+    s.databases[0].my_permissions = { ...s.databases[0].my_permissions!, change_schema: false, read_secret: false }
+    s.approvals[0].reasons = ['truncate']
+    s.approvals[0].statement = 'TRUNCATE plants'
+    const editor = renderApp(`${access}?request=${dbIds.statement}`)
+    const d = await dialog('Review the change from Claude Desktop')
+    expect(within(d).getByRole('button', { name: 'Approve' })).toBeInTheDocument()
+    editor.unmount()
+    s.databases[0].my_permissions = { ...s.databases[0].my_permissions!, query_write: false }
+    s.approvals[0].reasons = ['delete_without_where']
+    renderApp(`${access}?request=${dbIds.statement}`)
+    const v = await dialog('Review the change from Claude Desktop')
+    expect(within(v).getByText('Only people who can edit garden can decide this.')).toBeInTheDocument()
+    expect(within(v).queryByRole('button', { name: 'Approve' })).toBeNull()
+  })
+
+  it('keeps columns apart whose names hold dots, and sends each class to its own column', async () => {
+    const seen = recordRequests()
+    const m = databaseState().approvals[1]
+    m.planned_columns = [
+      { schema: 'public', table: 'a.b', column: 'c', change: 'added', type: 'text', suggested_class: 'secret' },
+      { schema: 'public', table: 'a', column: 'b.c', change: 'added', type: 'text', suggested_class: 'secret' },
+    ]
+    const { user } = renderApp(`${access}?request=${dbIds.migration}`)
+    const d = await dialog('Review the change from Claude Desktop')
+    const first = within(d).getByRole('group', { name: '"a.b".c' })
+    const second = within(d).getByRole('group', { name: 'a."b.c"' })
+    await user.click(within(first).getByRole('radio', { name: 'Normal' }))
+    expect(within(second).getByRole('radio', { name: 'Secret' })).toBeChecked()
+    await user.click(within(d).getByRole('button', { name: 'Approve and confirm 2 columns' }))
+    await within(d).findByText(/approved this at/)
+    expect(decisions(seen)[0].body).toEqual({
+      decision: 'approve',
+      classes: [
+        { schema: 'public', table: 'a.b', column: 'c', class: 'normal' },
+        { schema: 'public', table: 'a', column: 'b.c', class: 'secret' },
+      ],
+    })
+  })
+
+  it('offers no agent whose access ended, and shows a paused agent\'s grant request read-only', async () => {
+    db.agents[0].scope = { ...db.agents[0].scope, expires_at: '2020-01-01T00:00:00Z' }
+    const { user } = renderApp(`${access}?request=${dbIds.grantRequest}`)
+    const d = await dialog('Review the request from Claude Desktop')
+    expect(
+      await within(d).findByText('The access of Claude Desktop has ended, so it can\'t get this access. Change its access on the Agents page first.'),
+    ).toBeInTheDocument()
+    expect(within(d).queryByRole('button', { name: 'Approve' })).toBeNull()
+    expect(within(d).queryByRole('button', { name: 'Deny' })).toBeNull()
+    await user.click(closeButton(d))
+    // No own agent can get access: no "Give access", the way to connect one instead.
+    expect(await screen.findByRole('link', { name: 'Connect an agent' })).toBeInTheDocument()
+    expect(screen.queryByRole('button', { name: 'Give access' })).toBeNull()
+  })
+
+  it('says why a link names an own agent that cannot get access, and picks no other agent', async () => {
+    const seen = recordRequests()
+    renderApp(`${access}?give=write_live&agent=${ids.agentBackup}&minutes=60`)
+    const d = await dialog('Give an agent access to garden')
+    expect(await within(d).findByText("Nightly backup is paused, so it can't get this access. Resume it on the Agents page first.")).toBeInTheDocument()
+    expect(within(d).queryByRole('combobox', { name: 'Agent' })).toBeNull()
+    expect(writes(seen)).toEqual([])
+  })
+
+  it('opens the prompt from the server\'s grant link (/item/<id>?give=...)', async () => {
+    databaseState()
+    const { router } = renderApp(`${personal}/item/${dbIds.garden}?give=write_live&agent=${ids.agentClaude}&minutes=60`)
+    const d = await dialog('Give an agent access to garden')
+    expect(await within(d).findByText('Claude Desktop asks for: Change data, 1 hour.')).toBeInTheDocument()
+    expect(router.state.location.pathname).toBe(access)
   })
 })

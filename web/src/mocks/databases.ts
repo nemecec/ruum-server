@@ -312,6 +312,9 @@ export function databaseHandlers() {
         const agent = db.agents.find((a) => a.id === body.agent_id && a.tenant_id === tenant)
         if (!agent) throw new Fail(404, 'not_found', 'Agent not found.')
         if (agent.owner_id !== ids.ada) throw new Fail(403, 'permission_denied', 'Only the user the agent acts for may give it access.')
+        if (agent.disabled_at) throw new Fail(403, 'agent_disabled', 'The agent is paused.')
+        if (agent.scope.expires_at && Date.parse(agent.scope.expires_at) <= Date.now())
+          throw new Fail(403, 'scope_exceeded', 'The access of the agent has ended.')
         if (body.kind === 'read_personal' && body.duration_minutes > 480)
           throw new Fail(422, 'validation_failed', 'read_personal lasts at most 480 minutes.')
         if (body.kind === 'write_live' && !d.my_permissions?.query_write) throw new Fail(403, 'permission_denied', 'write_live needs edit.')
@@ -367,6 +370,11 @@ export function databaseHandlers() {
       const a = databaseState().approvals.find((x) => x.id === params.approval_id && x.node_id === params.node_id)
       if (!a) throw new Fail(404, 'not_found', 'Approval not found.')
       if (a.status !== 'pending') throw new Fail(409, 'conflict', `The approval is ${a.status}, not pending.`)
+      if (a.subject === 'grant') {
+        // The server checks the agent again on Approve and Deny.
+        const agent = db.agents.find((x) => x.id === a.requested_by.actor.id)
+        if (!agent || agent.disabled_at) throw new Fail(403, 'agent_disabled', 'The agent is paused.')
+      }
       if (body.classes && (a.subject !== 'migration' || !d.my_permissions?.change_schema))
         throw new Fail(403, 'permission_denied', 'Confirming classes needs manage on a migration request.')
       const now = Date.now()
