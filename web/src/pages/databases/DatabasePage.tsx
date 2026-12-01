@@ -83,7 +83,12 @@ function DatabaseView({ db, tab, tenantId, reloadDatabase }: { db: Database; tab
     setSearch(next, { replace: true })
   }
 
-  const ctx: AgentContext = { agents: agents.data ?? [], agentsLoaded: agents.data !== undefined || agents.error !== undefined, agentsError: agents.error, ancestors: ancestors.data?.map((n) => n.id) ?? null, now }
+  const ctx: AgentContext = { // A failed reload drops what an earlier load knew: the agent checks fail closed.
+    agents: agents.error ? [] : (agents.data ?? []),
+    agentsLoaded: agents.data !== undefined || agents.error !== undefined,
+    agentsError: agents.error,
+    ancestors: ancestors.error ? null : (ancestors.data?.map((n) => n.id) ?? null),
+    ancestorsError: ancestors.error, now }
   const waiting = decidable(pending.data?.items ?? [], db, meId, ctx)
   const own = (agents.data ?? []).filter((a) => a.owner_id === meId)
   return (

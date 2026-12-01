@@ -484,8 +484,31 @@ describe('agent checks fail closed (review U-2a, round 2)', () => {
 
   it('does not offer an agent limited to a folder that does not hold the database', async () => {
     db.agents[0].scope = { ...db.agents[0].scope, subtree: ids.photos }
-    renderApp(access)
-    expect(await screen.findByRole('link', { name: 'Connect an agent' })).toBeInTheDocument()
+    renderApp(`${access}?give=write_live&agent=${ids.agentClaude}&minutes=60`)
+    // The folders are known (the breadcrumbs show them): the agent is outside, not "checking".
+    await within(await screen.findByRole('navigation', { name: 'Breadcrumbs' })).findByRole('link', { name: 'Documents' })
+    const d = await dialog('Give an agent access to garden')
+    expect(await within(d).findByText("garden is outside the folder Claude Desktop may use. Change its access on the Agents page first.")).toBeInTheDocument()
+    expect(within(d).queryByRole('combobox', { name: 'Agent' })).toBeNull()
+    expect(screen.getByRole('link', { name: 'Connect an agent' })).toBeInTheDocument()
     expect(screen.queryByRole('button', { name: 'Give access' })).toBeNull()
+  })
+  it('does not swap a malformed agent of a link for another agent', async () => {
+    renderApp(`${access}?give=write_live&agent=not-a-uuid&minutes=60`)
+    const d = await dialog('Give an agent access to garden')
+    expect(await within(d).findByText(/^This link names an agent that isn't in your list\./)).toBeInTheDocument()
+    expect(within(d).queryByRole('combobox', { name: 'Agent' })).toBeNull()
+  })
+
+  it('drops what it knew about the agents when a reload of them fails', async () => {
+    const { user } = renderApp(`${access}?request=${dbIds.grantRequest}`)
+    const d = await dialog('Review the request from Claude Desktop')
+    expect(await within(d).findByRole('button', { name: 'Approve' })).toBeInTheDocument()
+    server.use(http.get('/v1/agents', () => HttpResponse.json({ error: { code: 'internal', message: 'Down.' } }, { status: 500 })))
+    // A window focus reloads the lists, the agents among them; that reload fails.
+    fireEvent(window, new Event('focus'))
+    expect(await within(d).findByText(/^Ruum couldn't check Claude Desktop/)).toBeInTheDocument()
+    expect(within(d).queryByRole('button', { name: 'Approve' })).toBeNull()
+    await user.click(closeButton(d))
   })
 })
