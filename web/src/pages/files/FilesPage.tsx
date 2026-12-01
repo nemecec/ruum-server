@@ -239,11 +239,14 @@ export function FilesPage() {
     // A dropped folder: the entries must be taken before the first await (card UI-APPS).
     const tree = dropEntries(e.dataTransfer)
     if (tree) {
+      // One folder upload at a time: `null` while another one runs (the page says so).
+      const signal = folderUpload.reading()
+      if (!signal) return
       try {
-        const { files, emptyDirs } = await entriesFromDrop(tree, folderUpload.reading())
-        await folderUpload.start(files, emptyDirs, target, folderLabel(target))
+        const { files, emptyDirs } = await entriesFromDrop(tree, signal)
+        await folderUpload.start(files, emptyDirs, target, folderLabel(target), signal)
       } catch (err) {
-        folderUpload.fail(err)
+        folderUpload.fail(err, signal)
       }
       return
     }

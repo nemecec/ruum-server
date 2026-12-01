@@ -1,6 +1,8 @@
 import { screen, waitFor, within } from '@testing-library/react'
+import { http } from 'msw'
 import { describe, expect, it } from 'vitest'
 import { db } from '../../mocks/db'
+import { server } from '../../mocks/node'
 import { dialog, ids, personal, renderApp } from '../render'
 import { recordRequests } from '../requests'
 
@@ -95,5 +97,56 @@ describe('folder upload (card UI-APPS)', () => {
     await user.upload(screen.getByLabelText('Upload a folder'), [picked(`${deep}/x.txt`)])
     expect((await screen.findAllByText('This folder has more than 32 levels of folders inside. Upload a part of it instead.')).length).toBeGreaterThan(0)
     expect(seen.some((r) => r.method === 'POST')).toBe(false)
+  })
+
+  /** Holds every folder POST until `release` (the folder being made while the person acts). */
+  function holdFolders() {
+    let release = () => {}
+    const held = new Promise<void>((resolve) => (release = resolve))
+    let started = 0
+    server.use(
+      http.post('*/v1/nodes', async () => {
+        started++
+        await held
+        return undefined
+      }),
+    )
+    return { release, started: () => started }
+  }
+
+  it('queues no file when Stop is pressed while the last folder is made (Kimi re-check)', async () => {
+    const hold = holdFolders()
+    const seen = recordRequests()
+    const { user } = renderApp(`${personal}/files`)
+    await screen.findByRole('link', { name: 'Documents' })
+    await user.upload(screen.getByLabelText('Upload a folder'), [picked('one/a.txt'), picked('one/b.txt')])
+    // "one" is the only (and so the last) folder: Stop while its POST runs.
+    await waitFor(() => expect(hold.started()).toBe(1))
+    await user.click(await screen.findByRole('button', { name: 'Stop' }))
+    hold.release()
+    await waitFor(() => expect(screen.queryByRole('button', { name: 'Stop' })).not.toBeInTheDocument())
+    // The folder stays (it was made), but no file is uploaded into it.
+    await waitFor(() => expect(child(ids.personalRoot, 'one')).toBeDefined())
+    expect(seen.some((r) => r.method === 'POST' && r.path.startsWith('/v1/uploads'))).toBe(false)
+    expect(child(child(ids.personalRoot, 'one')!.id, 'a.txt')).toBeUndefined()
+    expect(screen.queryByRole('region', { name: 'Uploads' })).not.toBeInTheDocument()
+  })
+
+  it('refuses a second folder while one upload still makes its folders (Kimi re-check)', async () => {
+    const hold = holdFolders()
+    const seen = recordRequests()
+    const { user } = renderApp(`${personal}/files`)
+    await screen.findByRole('link', { name: 'Documents' })
+    await user.upload(screen.getByLabelText('Upload a folder'), [picked('first/a.txt')])
+    await waitFor(() => expect(hold.started()).toBe(1))
+    await user.upload(screen.getByLabelText('Upload a folder'), [picked('second/b.txt')])
+    expect((await screen.findAllByText('Another folder upload is still running. Wait for it, or stop it first.')).length).toBeGreaterThan(0)
+    // The first upload keeps its Stop and its progress line.
+    expect(screen.getByRole('button', { name: 'Stop' })).toBeInTheDocument()
+    hold.release()
+    expect(await screen.findByText('Uploaded a.txt.')).toBeInTheDocument()
+    const makes = seen.filter((r) => r.method === 'POST' && r.path === '/v1/nodes').map((r) => (r.body as { name: string }).name)
+    expect(makes).toEqual(['first'])
+    expect(child(ids.personalRoot, 'second')).toBeUndefined()
   })
 })

@@ -16,12 +16,13 @@ export type PreparedFolders = {
   existing: Map<string, Map<string, Node>>
 }
 
-/** All children of a folder, every page. */
-async function allChildren(folder: Node): Promise<Node[]> {
+/** All children of a folder, every page; `signal` stops before the next page. */
+async function allChildren(folder: Node, signal?: AbortSignal): Promise<Node[]> {
   const out: Node[] = []
   let cursor: string | undefined
   // A folder has a bounded number of pages; the limit only stops a loop on bad data.
   for (let i = 0; i < 1000; i++) {
+    signal?.throwIfAborted()
     const page = await unwrap(
       client.GET('/v1/nodes/{node_id}/children', {
         params: { path: { node_id: folder.id }, query: cursor ? { cursor } : {}, header: { 'Ruum-Tenant': folder.tenant_id } },
@@ -51,7 +52,7 @@ export async function prepareFolders(
   const existing = new Map<string, Map<string, Node>>()
   const children = new Map<string, Node[]>()
   const childrenOf = async (key: string) => {
-    if (!children.has(key)) children.set(key, await allChildren(folders.get(key)!))
+    if (!children.has(key)) children.set(key, await allChildren(folders.get(key)!, signal))
     return children.get(key)!
   }
   const paths = folderPaths(files, emptyDirs)
@@ -84,6 +85,7 @@ export async function prepareFolders(
     done++
     onProgress?.(done, paths.length)
   }
+  signal?.throwIfAborted()
   // Files at the top of the upload go straight into the target: its files can clash too.
   if (files.some((f) => f.dirs.length === 0)) {
     const top = new Map<string, Node>()

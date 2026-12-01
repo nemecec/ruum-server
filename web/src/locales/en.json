@@ -773,6 +773,7 @@
     "files.welcome.title": "Welcome to Ruum, {name}",
     "files.welcome.upload": "Bring your files: upload them from any device, or drag them onto a folder on a computer.",
     "files.welcome.versions": "Changed your mind? Ruum keeps every change as a version, so you can always go back.",
+    "folderUpload.busy": "Another folder upload is still running. Wait for it, or stop it first.",
     "folderUpload.full.text": "This folder needs {size}, and your space has {free} free. Make room in the trash, or an admin can change the plan.",
     "folderUpload.full.title": "Not enough room",
     "folderUpload.limit.continue": "Upload the other {n, plural, one {# file} other {# files}}",

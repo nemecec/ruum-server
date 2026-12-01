@@ -5,7 +5,14 @@
 // untrusted: a preview can quietly give a harmless-looking role the power to give every app role,
 // so the person who publishes sees each such change in words before the button works.
 
+import type { Schemas } from '../../api/client'
 import type { Deployment } from './api'
+
+/**
+ * Database branch -> the database it copies (`branch_of`), for the branches that a preview's
+ * bindings name; `null` when that could not be read. The live version binds the database itself.
+ */
+export type BranchParents = ReadonlyMap<string, string | null>
 
 export type ChangeSign = 'added' | 'removed' | 'changed'
 
@@ -49,6 +56,29 @@ function targetName(d: Deployment | null, name: string, spec: Obj): string {
   return typeof spec.node === 'string' ? spec.node : name
 }
 
+/**
+ * What a binding resolved to, as one comparable value: the kind (a preview's masked branch counts as
+ * its database), the target node, the role, the API and the scopes. `undefined` without a resolved
+ * binding of that name, `null` when a branch's database is not known.
+ */
+function resolved(d: Deployment | null, name: string, parents: BranchParents): string | null | undefined {
+  const b: Schemas['AppBinding'] | undefined = d?.bindings.find((x) => x.name === name)
+  if (!b) return undefined
+  let target: string | null = b.target_node_id
+  if (b.kind === 'database_branch') target = parents.get(b.target_node_id) ?? null
+  if (target === null) return null
+  const kind = b.kind === 'database_branch' ? 'node' : b.kind
+  return JSON.stringify([kind, target, b.role, b.api, [...b.scopes].sort()])
+}
+
+/** Both deployments resolved the binding `name` to the same target, role and scopes (or neither resolved it). */
+function sameTarget(next: Deployment, live: Deployment | null, name: string, parents: BranchParents): boolean {
+  const a = resolved(next, name, parents)
+  const b = resolved(live, name, parents)
+  if (a === undefined && b === undefined) return true
+  return a !== null && b !== null && a === b
+}
+
 function scopesOf(spec: Obj): string[] {
   return Array.isArray(spec.scopes) ? spec.scopes.filter((x): x is string => typeof x === 'string') : []
 }
@@ -57,18 +87,19 @@ function scopesOf(spec: Obj): string[] {
  * The changes from `live` (the live version, or `null` before the first publish) to `next`. `null`
  * when `next` has no parsed app.yaml yet: then nothing can be said, and nothing may be published.
  */
-export function deploymentChanges(next: Deployment, live: Deployment | null): Change[] | null {
+export function deploymentChanges(next: Deployment, live: Deployment | null, parents: BranchParents = new Map()): Change[] | null {
   if (!next.manifest) return null
   const now = next.manifest as Obj
   const before = (live?.manifest ?? {}) as Obj
   const out: Change[] = []
 
-  // Access: the bindings of app.yaml, by name.
+  // Access: the bindings of app.yaml, by name. The same spec can still reach another node (the path
+  // names a new node now, or the app moved): the resolved targets are compared too (Kimi re-check).
   const oldBindings = new Map(entries(before.bindings))
   const newBindings = new Map(entries(now.bindings))
   for (const [name, spec] of newBindings) {
     const old = oldBindings.get(name)
-    if (old && same(old, spec)) continue
+    if (old && same(old, spec) && sameTarget(next, live, name, parents)) continue
     const target = targetName(next, name, spec)
     if (typeof spec.api === 'string') {
       out.push({ sign: old ? 'changed' : 'added', warn: true, kind: old ? 'api.changed' : 'api.new', target, api: spec.api, scopes: scopesOf(spec) })
@@ -102,11 +133,14 @@ export function deploymentChanges(next: Deployment, live: Deployment | null): Ch
     if (!newRoles.has(role)) out.push({ sign: 'removed', warn: true, kind: 'role.removed', role })
   }
 
-  // Tables: the migrations that the live version has not run, per database binding.
-  const ran = new Set((live?.migrations ?? []).map((m) => `${m.binding}/${m.name}`))
+  // Tables: the migrations that the live version has not run on the same database, per database
+  // binding (a preview's branch counts as its database; an unknown one as not run).
+  const dbOf = (id: string): string | null => (parents.has(id) ? (parents.get(id) ?? null) : id)
+  const ran = new Set((live?.migrations ?? []).map((m) => `${m.binding}/${dbOf(m.database_id)}/${m.name}`))
   const byBinding = new Map<string, string[]>()
   for (const m of next.migrations) {
-    if (ran.has(`${m.binding}/${m.name}`)) continue
+    const db = dbOf(m.database_id)
+    if (db !== null && ran.has(`${m.binding}/${db}/${m.name}`)) continue
     byBinding.set(m.binding, [...(byBinding.get(m.binding) ?? []), m.name])
   }
   for (const [binding, names] of byBinding) out.push({ sign: 'changed', warn: true, kind: 'tables', binding, names })

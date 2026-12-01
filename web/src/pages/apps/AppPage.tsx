@@ -37,7 +37,8 @@ import {
   useToast,
 } from '../../ui'
 import { t } from '../../i18n'
-import { canDeployAgain, deployAgain, deployFolder, publish, type App, type Deployment } from './api'
+import { useApi } from '../../api/useApi'
+import { canDeployAgain, databaseOfBranch, deployAgain, deployFolder, publish, type App, type Deployment } from './api'
 import { AppErrorNote, appErrorText } from './AppError'
 import { AppSettingsTab } from './AppSettings'
 import { ChangeSummary } from './ChangeSummary'
@@ -299,7 +300,15 @@ export function PublishDialog(props: {
   // The new live deployment is a new version of the app node: the next number.
   const next = Math.max(0, ...numbers.values()) + 1
   const name = deploymentTitle(d, numbers)
-  const changes = deploymentChanges(d, live)
+  // A preview binds masked branches: the summary compares them by their database (read first; the
+  // button stays off until then).
+  const branchIds = [...new Set(d.bindings.filter((b) => b.kind === 'database_branch').map((b) => b.target_node_id))]
+  const branchKey = branchIds.join(',')
+  const parents = useApi(
+    async () => new Map(await Promise.all(branchIds.map(async (id) => [id, await databaseOfBranch(tenant.id, id)] as const))),
+    [tenant.id, branchKey],
+  )
+  const changes = branchIds.length && !parents.data ? null : deploymentChanges(d, live, parents.data ?? new Map())
   const title = back ? t('apps.back.title', { name }) : t('apps.publish.title', { name })
   const message = back
     ? force

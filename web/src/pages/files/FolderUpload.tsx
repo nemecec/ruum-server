@@ -24,58 +24,87 @@ function uploadName(files: FolderEntry[], emptyDirs: string[][], fallback: strin
 /**
  * The folder upload of a page: `start` runs it, `ui` holds its dialogs and its progress line, and
  * `onDone` reloads the page's list when the folders are made (the files follow in the queue).
+ *
+ * One folder upload runs at a time (Kimi re-check of UI-APPS): a second drop or pick while one
+ * reads or makes folders is refused with a message, so Stop always belongs to the upload it shows,
+ * and an older upload can never clear the progress of a newer one.
  */
 export function useFolderUpload(onFoldersMade: () => void): {
-  /** Starts reading a dropped folder: the progress line shows "Reading the folder..." with Stop. */
-  reading: () => AbortSignal
-  start: (files: FolderEntry[], emptyDirs: string[][], folder: Node, fallbackLabel: string) => Promise<void>
-  fail: (e: unknown) => void
+  /**
+   * Starts reading a dropped folder: the progress line shows "Reading the folder..." with Stop.
+   * `null` when another folder upload still runs (the page then says so and does nothing).
+   */
+  reading: () => AbortSignal | null
+  /** `signal`: the one `reading` gave for a drop; a picked folder starts without one. */
+  start: (files: FolderEntry[], emptyDirs: string[][], folder: Node, fallbackLabel: string, signal?: AbortSignal) => Promise<void>
+  /** `signal`: the upload the error belongs to; without it (a picked folder refused before it starts) only the message is shown. */
+  fail: (e: unknown, signal?: AbortSignal) => void
   ui: ReactNode
 } {
   const uploads = useUploads()
   const [error, setError] = useState<unknown>()
   const [making, setMaking] = useState<{ done: number; total: number } | null>(null)
-  // Stop: reading a dropped folder and making the folders can take a while for a large tree.
-  const stopper = useRef<AbortController | null>(null)
+  // The running upload (reading a dropped folder, or making the folders): Stop aborts it.
+  const active = useRef<AbortController | null>(null)
 
-  function newStopper(): AbortSignal {
-    stopper.current?.abort()
+  /** A new upload, or `null` (with the busy message) while another one runs. */
+  function begin(): AbortSignal | null {
+    if (active.current) {
+      setError(new Error(t('folderUpload.busy')))
+      return null
+    }
+    setError(undefined)
     const c = new AbortController()
-    stopper.current = c
+    active.current = c
     return c.signal
   }
 
-  function reading(): AbortSignal {
-    setError(undefined)
-    setMaking({ done: 0, total: 0 })
-    return newStopper()
+  function current(signal: AbortSignal): boolean {
+    return active.current?.signal === signal
+  }
+
+  /** The upload of `signal` has left the running part (done, failed, stopped, or waits in a dialog). */
+  function finish(signal: AbortSignal) {
+    if (!current(signal)) return
+    active.current = null
+    setMaking(null)
+  }
+
+  function reading(): AbortSignal | null {
+    const signal = begin()
+    if (signal) setMaking({ done: 0, total: 0 })
+    return signal
   }
   const [limits, setLimits] = useState<{ job: Started; check: LimitCheck } | null>(null)
   const [conflicts, setConflicts] = useState<{ job: Started; prepared: PreparedFolders; names: string[] } | null>(null)
 
-  async function start(files: FolderEntry[], emptyDirs: string[][], folder: Node, fallbackLabel: string) {
-    setError(undefined)
-    setMaking(null)
-    // The one check before any write: the picker's list and a drop's tree alike.
-    if (entryCount(files, emptyDirs) > MAX_ENTRIES) {
-      fail(new FolderTooLarge())
-      return
+  async function start(files: FolderEntry[], emptyDirs: string[][], folder: Node, fallbackLabel: string, given?: AbortSignal) {
+    const signal = given ?? begin()
+    if (!signal || !current(signal)) return
+    try {
+      // The one check before any write: the picker's list and a drop's tree alike.
+      if (entryCount(files, emptyDirs) > MAX_ENTRIES) throw new FolderTooLarge()
+      const job: Started = { files, emptyDirs, folder, label: uploadName(files, emptyDirs, fallbackLabel) }
+      const check = checkLimits(files, await uploadLimits(folder.tenant_id))
+      signal.throwIfAborted()
+      if (check.tooLarge.length || !check.fits) {
+        finish(signal)
+        setLimits({ job, check })
+        return
+      }
+      await make(job, signal)
+    } catch (e) {
+      fail(e, signal)
     }
-    const job: Started = { files, emptyDirs, folder, label: uploadName(files, emptyDirs, fallbackLabel) }
-    const check = checkLimits(files, await uploadLimits(folder.tenant_id))
-    if (check.tooLarge.length || !check.fits) {
-      setLimits({ job, check })
-      return
-    }
-    await make(job)
   }
 
-  async function make(job: Started) {
+  async function make(job: Started, signal: AbortSignal) {
     try {
       setMaking({ done: 0, total: 0 })
-      const signal = newStopper()
-      const prepared = await prepareFolders(job.folder, job.files, job.emptyDirs, (done, total) => setMaking({ done, total }), signal)
-      setMaking(null)
+      const prepared = await prepareFolders(job.folder, job.files, job.emptyDirs, (done, total) => current(signal) && setMaking({ done, total }), signal)
+      // Stop during the last folder: nothing is queued (Kimi re-check of UI-APPS).
+      signal.throwIfAborted()
+      finish(signal)
       onFoldersMade()
       const names = conflictsOf(job.files, prepared)
       if (names.length) {
@@ -84,8 +113,7 @@ export function useFolderUpload(onFoldersMade: () => void): {
       }
       queue(job, prepared, 'keep')
     } catch (e) {
-      setMaking(null)
-      fail(e)
+      fail(e, signal)
       onFoldersMade()
     }
   }
@@ -95,8 +123,12 @@ export function useFolderUpload(onFoldersMade: () => void): {
     if (plans.length) uploads.add(plans, job.folder.tenant_id, job.label)
   }
 
-  function fail(e: unknown) {
-    setMaking(null)
+  function fail(e: unknown, signal?: AbortSignal) {
+    if (signal) {
+      // An upload that is no longer the running one says nothing (it cannot clear another's line).
+      if (active.current && !current(signal)) return
+      finish(signal)
+    }
     // Stop was pressed: nothing to say.
     if (e instanceof DOMException && e.name === 'AbortError') return
     if (e instanceof FolderTooDeep) setError(new Error(t('folderUpload.tooDeep', { n: MAX_DEPTH })))
@@ -111,7 +143,7 @@ export function useFolderUpload(onFoldersMade: () => void): {
         <Note
           role="status"
           action={
-            <Button size="sm" onClick={() => stopper.current?.abort()}>
+            <Button size="sm" onClick={() => active.current?.abort()}>
               {t('folderUpload.stop')}
             </Button>
           }
@@ -126,7 +158,8 @@ export function useFolderUpload(onFoldersMade: () => void): {
           onContinue={() => {
             const { job, check } = limits
             setLimits(null)
-            void make({ ...job, files: check.ok })
+            const signal = begin()
+            if (signal) void make({ ...job, files: check.ok }, signal)
           }}
         />
       )}

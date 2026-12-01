@@ -1,6 +1,7 @@
 // The API calls of the app pages (card UI-APPS). Only existing operations of contracts/openapi.yaml:
 // createApp, getApp, updateAppSettings, list/create/get/publishAppDeployment, searchAppLogs,
-// listAppRoles, list/add/removeAppRoleGrant, searchNodes (type `webapp`) and getTenant. Every call
+// listAppRoles, list/add/removeAppRoleGrant, searchNodes (type `webapp`), getTenant and getDatabase
+// (the database of a preview's branch binding). Every call
 // under /v1/apps carries the tenant header (src/api/client.ts).
 
 import { client, unwrap, type Schemas } from '../../api/client'
@@ -112,25 +113,37 @@ export function listRoles(appId: string) {
   return unwrap(client.GET('/v1/apps/{node_id}/roles', { params: { path: { node_id: appId } } }))
 }
 
-/** The pages of role grants that the Settings tab reads at most (1000 grants each): a stop on bad data. */
-export const MAX_GRANT_PAGES = 50
-
 /**
- * Every app role grant, all pages: a holder that the page does not list could not be removed here.
- * `complete` is false only when the page stopped at `MAX_GRANT_PAGES`.
+ * Every app role grant, all pages, to the end: a holder that the page does not list could not be
+ * removed here (Kimi re-check of UI-APPS: no page cap). `complete` is false only on bad data, when
+ * the server sends a cursor it sent before (the read would never end).
  */
 export async function listRoleGrants(appId: string): Promise<{ items: RoleGrant[]; complete: boolean }> {
   const items: RoleGrant[] = []
+  const seen = new Set<string>()
   let cursor: string | undefined
-  for (let i = 0; i < MAX_GRANT_PAGES; i++) {
+  for (;;) {
     const page = await unwrap(
       client.GET('/v1/apps/{node_id}/role-grants', { params: { path: { node_id: appId }, query: { limit: 1000, ...(cursor ? { cursor } : {}) } } }),
     )
     items.push(...page.items)
     if (!page.next_cursor) return { items, complete: true }
+    if (seen.has(page.next_cursor)) return { items, complete: false }
+    seen.add(page.next_cursor)
     cursor = page.next_cursor
   }
-  return { items, complete: false }
+}
+
+/**
+ * The database that a database branch copies (`getDatabase`, `branch_of`): a preview binds a masked
+ * branch where the live version binds the database itself, so the change summary compares the two
+ * by the database. `null` when the branch cannot be read or names none (the summary then shows the
+ * binding as changed).
+ */
+export function databaseOfBranch(tenantId: string, branchId: string): Promise<string | null> {
+  return unwrap(client.GET('/v1/databases/{node_id}', { params: { path: { node_id: branchId }, header: { 'Ruum-Tenant': tenantId } } }))
+    .then((db) => db.branch_of ?? null)
+    .catch(() => null)
 }
 
 /**

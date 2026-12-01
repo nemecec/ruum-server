@@ -3844,6 +3844,11 @@
       "tone": "playful",
       "maxLength": 110
     },
+    "folderUpload.busy": {
+      "description": "Files page: folder upload (a folder with its subfolders and files). Error when the person drops or picks a folder while another folder upload still reads the folder or makes its folders.",
+      "tone": "calm",
+      "maxLength": 120
+    },
     "folderUpload.full.text": {
       "description": "Files page: folder upload (a folder with its subfolders and files). Text when the folder does not fit. {size} and {free} are sizes.",
       "tone": "calm",
