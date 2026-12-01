@@ -22,7 +22,7 @@ import {
   useToast,
 } from '../../ui'
 import { decideApproval, getApproval, type Approval, type DataClass, type Database } from './api'
-import { agentName, canDecide, durationText, hasHidden, REASON_MAX, revealHidden, sqlName, timeLeft, useNow, type AgentContext } from './helpers'
+import { agentName, canDecide, durationText, hasHidden, REASON_MAX, revealHidden, shownName, sqlName, timeLeft, useNow, type AgentContext } from './helpers'
 import { RequestAgent, RequestSentence } from './RequestCard'
 
 const CLASSES: DataClass[] = ['normal', 'personal', 'secret']
@@ -124,13 +124,11 @@ function RequestBody(props: {
   const classOf = (c: Column): DataClass => chosen[columnKey(c)] ?? c.suggested_class ?? 'personal'
   const readOnly = !pending || !decide.ok
   // The agent's text holds characters that are not seen: they show as markers, and a note says so.
-  const hidden = [
-    a.requested_by.actor.display_name,
-    a.statement,
-    a.migration_name,
-    a.grant_request?.reason,
-    ...columns.flatMap((c) => [c.schema, c.table, c.column]),
-  ].some(hasHidden)
+  const hidden =
+    [a.statement, a.grant_request?.reason].some((x) => hasHidden(x)) ||
+    [a.requested_by.actor.display_name, a.migration_name, ...columns.flatMap((c) => [c.schema, c.table, c.column, c.type])].some((x) =>
+      hasHidden(x, true),
+    )
 
   async function send(decision: 'approve' | 'deny') {
     if (sending.current) return
@@ -190,7 +188,7 @@ function RequestBody(props: {
           <Text>{t('database.review.migrationBody', { n: columns.length })}</Text>
           <details>
             <summary>{t('database.review.migrationShow')}</summary>
-            <Statement label={t('database.review.migrationLabel', { name: revealHidden(a.migration_name ?? ''), agent })} sql={a.statement ?? ''} />
+            <Statement label={t('database.review.migrationLabel', { name: shownName(a.migration_name ?? ''), agent })} sql={a.statement ?? ''} />
           </details>
           <Note>{t('database.review.migrationEffect')}</Note>
           {columns.length > 0 && (
@@ -335,7 +333,7 @@ function ColumnChoice(props: { c: Column; agent: string; value: DataClass; disab
   return (
     <Fieldset legend={columnLabel(c)}>
       <Text size="sm" tone="muted">
-        {c.type ? `${c.type} · ` : ''}
+        {c.type ? `${shownName(c.type)} · ` : ''}
         {t('database.column.change', { change: c.change })}
       </Text>
       <Row gap={4}>

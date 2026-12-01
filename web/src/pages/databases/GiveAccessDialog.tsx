@@ -4,7 +4,7 @@ import { formatTime } from '../../components/format'
 import { t } from '../../i18n'
 import { Actions, Button, Dialog, ErrorNote, Field, Fieldset, Indent, Note, Radio, Select, Skeleton, Stack, Text, TextArea, useToast } from '../../ui'
 import { createGrant, type Database, type GrantKind } from './api'
-import { agentBlock, DEFAULT_MINUTES, durationChoices, durationText, maxMinutes, REASON_MAX, useNow, type AgentContext, type GivePrefill } from './helpers'
+import { agentBlock, DEFAULT_MINUTES, durationChoices, durationText, maxMinutes, REASON_MAX, shownName, useNow, type AgentContext, type GivePrefill } from './helpers'
 
 /**
  * The give-access prompt (design-system 4.23, journeys J11): an agent of the person's own, the kind
@@ -48,10 +48,12 @@ export function GiveAccessDialog(props: {
   const fromLink = own.find((a) => a.id === prefill?.agentId)
   const chosenId = agentId ?? fromLink?.id ?? own[0]?.id ?? ''
   const agent = own.find((a) => a.id === chosenId)
-  const agentLabel = agent?.name ?? ''
-  // `my_permissions` is optional in the contract: without `query_read` the person may give
-  // nothing, without `query_write` no write access (fail closed; the server checks it again).
-  const noRead = db.my_permissions?.query_read !== true
+  // Agent names show with hidden characters marked: two agents never look the same (review U-2a).
+  const agentLabel = agent ? shownName(agent.name) : ''
+  // `my_permissions` is optional in the contract: without `query_read` and `read_personal` (for a
+  // person both follow from Can view) the person may give nothing, without `query_write` no write
+  // access (fail closed; the server checks it again).
+  const noRead = db.my_permissions?.query_read !== true || db.my_permissions.read_personal !== true
   const viewerOnly = db.my_permissions?.query_write !== true
   const agentViewOnly = agent ? agentBlock(agent, 'write_live', ancestors, now) !== null : false
   const writeBlocked = viewerOnly || agentViewOnly
@@ -73,7 +75,7 @@ export function GiveAccessDialog(props: {
         duration_minutes: effectiveMinutes,
         ...(text ? { reason: text } : {}),
       })
-      toast(t('database.give.toast', { kind, agent: agent.name, name, time: formatTime(res.grant.expires_at) }))
+      toast(t('database.give.toast', { kind, agent: shownName(agent.name), name, time: formatTime(res.grant.expires_at) }))
       props.onGiven()
       props.onClose()
     } catch (err) {
@@ -112,8 +114,8 @@ export function GiveAccessDialog(props: {
         <Stack>
           <Note>
             {linkedBlock === 'checking'
-              ? t('database.review.checkingAgent', { agent: linked.name })
-              : t('database.review.cannot.agent', { why: linkedBlock, agent: linked.name, db: name })}
+              ? t('database.review.checkingAgent', { agent: shownName(linked.name) })
+              : t('database.review.cannot.agent', { why: linkedBlock, agent: shownName(linked.name), db: name })}
           </Note>
           <Actions>
             <Button onClick={props.onClose}>{t('ui.close')}</Button>
@@ -131,13 +133,13 @@ export function GiveAccessDialog(props: {
       ) : (
         <Stack as="form" gap={4} onSubmit={submit}>
           {prefill?.fromLink && prefill.minutesFromLink && fromLink && (
-            <Note>{t('database.review.grantAsks', { agent: fromLink.name, kind: prefill.kind, duration: durationText(prefill.minutes) })}</Note>
+            <Note>{t('database.review.grantAsks', { agent: shownName(fromLink.name), kind: prefill.kind, duration: durationText(prefill.minutes) })}</Note>
           )}
           <Field label={t('database.give.agent')}>
             <Select value={chosenId} disabled={busy} onChange={(e) => setAgentId(e.target.value)}>
               {own.map((a) => (
                 <option key={a.id} value={a.id}>
-                  {a.name}
+                  {shownName(a.name)}
                 </option>
               ))}
             </Select>
@@ -209,8 +211,8 @@ export function GiveAccessDialog(props: {
           {agent && !(kind === 'write_live' && writeBlocked) && (
             <Text>
               {kind === 'write_live'
-                ? t('database.give.summary.write', { agent: agent.name, name, time: formatTime(until), now: formatTime(new Date(now)) })
-                : t('database.give.summary.personal', { agent: agent.name, name, time: formatTime(until) })}
+                ? t('database.give.summary.write', { agent: agentLabel, name, time: formatTime(until), now: formatTime(new Date(now)) })
+                : t('database.give.summary.personal', { agent: agentLabel, name, time: formatTime(until) })}
             </Text>
           )}
           <ErrorNote error={error} />

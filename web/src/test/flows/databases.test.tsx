@@ -580,4 +580,38 @@ describe('hidden characters, link durations and missing permissions (review U-2a
     expect(within(d).queryByRole('button', { name: /^Give access for/ })).toBeNull()
     expect(writes(seen)).toEqual([])
   })
+
+  it('marks tabs and runs of spaces in names, and hidden characters in a column type', async () => {
+    const seen = recordRequests()
+    const m = databaseState().approvals[1]
+    m.statement = 'CREATE TABLE t (a text)'
+    m.planned_columns = [
+      { schema: 'public', table: 'customers', column: 'a\tb', change: 'added', type: 'text', suggested_class: 'secret' },
+      { schema: 'public', table: 'customers', column: 'a  b', change: 'added', type: 'text\u202E', suggested_class: 'secret' },
+      { schema: 'public', table: 'customers', column: 'a b', change: 'added', type: 'text', suggested_class: 'secret' },
+    ]
+    const { user } = renderApp(`${access}?request=${dbIds.migration}`)
+    const d = await dialog('Review the change from Claude Desktop')
+    expect(within(d).getByText(/^Some of the agent's text has characters that you can't see\./)).toBeInTheDocument()
+    expect(within(d).getByRole('group', { name: 'customers."a\u27E8U+0009\u27E9b"' })).toBeInTheDocument()
+    const double = within(d).getByRole('group', { name: 'customers."a\u27E8U+0020\u27E9 b"' })
+    expect(within(double).getByText(/^text\u27E8U\+202E\u27E9 · /)).toBeInTheDocument()
+    expect(within(d).getByRole('group', { name: 'customers."a b"' })).toBeInTheDocument()
+    await user.click(within(d).getByRole('button', { name: 'Approve and confirm 3 columns' }))
+    await within(d).findByText(/approved this at/)
+    expect((decisions(seen)[0].body as { classes: { column: string }[] }).classes.map((c) => c.column)).toEqual(['a\tb', 'a  b', 'a b'])
+  })
+
+  it('shows agent names with hidden characters marked in the give prompt, and sends the real ID', async () => {
+    const seen = recordRequests()
+    databaseState().grants.length = 0
+    db.agents[0].name = 'Claude\u200B Desktop'
+    const { user } = renderApp(`${access}?give=write_live&agent=${ids.agentClaude}&minutes=60`)
+    const d = await dialog('Give an agent access to garden')
+    const agent = await within(d).findByRole('combobox', { name: 'Agent' })
+    expect(within(agent).getAllByRole('option').map((o) => o.textContent)).toEqual(['Claude\u27E8U+200B\u27E9 Desktop'])
+    await user.click(within(d).getByRole('button', { name: 'Give access for 1 hour' }))
+    await waitFor(() => expect(screen.queryByRole('dialog')).toBeNull())
+    expect(writes(seen).map((r) => r.body)).toEqual([{ kind: 'write_live', agent_id: ids.agentClaude, duration_minutes: 60 }])
+  })
 })

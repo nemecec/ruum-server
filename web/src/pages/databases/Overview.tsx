@@ -5,7 +5,7 @@ import { formatBytes, formatDate, formatDay, formatShortDate, formatWhen } from 
 import { t, tr } from '../../i18n'
 import { Badge, Card, Fact, Facts, Grow, List, ListEmpty, ListRow, Loaded, Meter, Note, Stack, Text } from '../../ui'
 import { listBranches, listMigrations, type Approval, type Database } from './api'
-import { accessSentence, databasePath } from './helpers'
+import { accessSentence, databasePath, shownName } from './helpers'
 import { RequestCard } from './RequestCard'
 
 /** How many migrations and branches the Overview lists (journeys J8 step 4). */
@@ -61,7 +61,7 @@ function Migrations({ db, tenantId, version }: { db: Database; tenantId: string;
               <ListRow key={m.id}>
                 <Grow>
                   <Text as="span" mono>
-                    {m.name}
+                    {shownName(m.name)}
                   </Text>{' '}
                   <Badge tone={m.status === 'failed' ? 'danger' : m.status === 'applied' ? 'success' : 'neutral'}>
                     {t('database.migration.status', { status: m.status })}
