@@ -158,7 +158,11 @@ spec:
             # Static app files in a bucket of their own (decision 0008-4; tofu/cluster). Only the
             # server writes; the gateway gets short-lived links that the server signs.
             - { name: RUUM_STATIC_S3_BUCKET, value: ruum-staging-static-768usm }
-            - { name: RUUM_S3_FORCE_PATH_STYLE, value: "false" }
+            # Path-style requests (https://<endpoint>/<bucket>/<key>). With virtual-hosted requests
+            # the object store client takes the endpoint as given and expects the bucket in its host
+            # name; ours has none, so every PUT went to /<tenant>/... and Hetzner answered 404
+            # (2026-12-01: no blob upload had ever worked on staging). tests/run.sh pins it.
+            - { name: RUUM_S3_FORCE_PATH_STYLE, value: "true" }
             - { name: SMTP_URL, value: "smtp://mailpit.ops.svc.cluster.local:1025" }
             - { name: RUUM_MAIL_FROM, value: "no-reply@notify.staging.ruum.space" }
             # PUT bodies of the WebDAV host (ruum_webdav::SPOOL_DIR_ENV).
