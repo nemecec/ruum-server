@@ -8,8 +8,8 @@ import { AgentPage } from '../pages/agents/AgentPage'
 import { AgentsPage } from '../pages/agents/AgentsPage'
 import { ConnectAgentPage } from '../pages/agents/ConnectAgentPage'
 import { DatabasePage } from '../pages/databases/DatabasePage'
+import { ItemRoute } from '../pages/databases/ItemRoute'
 import { FilesPage } from '../pages/files/FilesPage'
-import { ItemPage } from '../pages/files/ItemPage'
 import { SearchPage } from '../pages/files/SearchPage'
 import { SharedPage } from '../pages/files/SharedPage'
 import { TrashPage } from '../pages/files/TrashPage'
@@ -56,7 +56,7 @@ export const routes: RouteObject[] = [
               { index: true, element: <Navigate to="files" replace /> },
               { path: 'files', element: <FilesPage /> },
               { path: 'files/:folderId', element: <FilesPage /> },
-              { path: 'item/:nodeId', element: <ItemPage /> },
+              { path: 'item/:nodeId', element: <ItemRoute /> },
               { path: 'databases/:nodeId', element: <DatabasePage tab="overview" /> },
               { path: 'databases/:nodeId/access', element: <DatabasePage tab="access" /> },
               { path: 'shared', element: <SharedPage /> },

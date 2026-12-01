@@ -5,7 +5,7 @@ import { useEffect, useState } from 'react'
 import type { Schemas } from '../../api/client'
 import { tenantPath } from '../../app/tenant'
 import { t, type MessageKey } from '../../i18n'
-import type { Approval, Database, Grant, GrantKind } from './api'
+import type { Agent, Approval, Database, Grant, GrantKind } from './api'
 
 /** True for a node that the database page shows (`kind: typed`, `type: database`). */
 export function isDatabaseNode(node: { kind: string; type?: string | null }): boolean {
@@ -50,7 +50,7 @@ export function useNow(ms = 30_000): number {
 }
 
 /** The prefill of `?give=<kind>&agent=<id>&minutes=<n>`. Values outside the allowed set are dropped. */
-export type GivePrefill = { kind: GrantKind; agentId: string | null; minutes: number; fromLink: boolean }
+export type GivePrefill = { kind: GrantKind; agentId: string | null; minutes: number; fromLink: boolean; minutesFromLink: boolean }
 
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i
 
@@ -64,6 +64,7 @@ export function readGivePrefill(params: URLSearchParams): GivePrefill {
     kind,
     agentId: agent && UUID.test(agent) ? agent : null,
     minutes: allowed ? asked : DEFAULT_MINUTES,
+    minutesFromLink: allowed,
     fromLink: give === 'write_live' || give === 'read_personal',
   }
 }
@@ -78,7 +79,8 @@ export function agentPerson(a: Approval): string | null {
   return a.requested_by.on_behalf_of_display_name ?? null
 }
 
-const SCHEMA_REASONS = new Set(['drop', 'truncate', 'schema_change', 'migration'])
+/** The reasons that need `manage` (`ApprovalReason::changes_schema` of the server); `truncate` is a data write. */
+const SCHEMA_REASONS = new Set(['drop', 'schema_change', 'migration'])
 
 /** The first reason of a request, in the order that matters most to a person. */
 export function mainReason(a: Approval): string {
@@ -101,32 +103,63 @@ export function requestWhat(a: Approval, dbName: string): string {
 
 export type Decide = { ok: true } | { ok: false; key: MessageKey; values: Record<string, string> }
 
+/** What the page knows about the agents and the database's folders, for the agent's side of a grant. */
+export type AgentContext = { agents: Agent[]; agentsLoaded: boolean; ancestors: string[] | null; now: number }
+
+/**
+ * Why an agent cannot get a grant of `kind` on the database now, or `null` when it can: paused,
+ * its access ended, the database is outside its folder, or (`write_live`) its access is below Can
+ * edit. The server checks the same (`createDatabaseAccessGrant`); `ancestors` is `null` while the
+ * folders load, and the folder check waits for them.
+ */
+export function agentBlock(agent: Agent, kind: GrantKind, ancestors: string[] | null, now: number): 'paused' | 'ended' | 'outside' | 'view' | null {
+  if (agent.disabled_at) return 'paused'
+  if (agent.scope.expires_at && new Date(agent.scope.expires_at).getTime() <= now) return 'ended'
+  if (agent.scope.subtree && ancestors && !ancestors.includes(agent.scope.subtree)) return 'outside'
+  if (kind === 'write_live' && agent.scope.max_role !== 'edit' && agent.scope.max_role !== 'manage') return 'view'
+  return null
+}
+
 /**
  * Whether the signed-in person may decide this request (the rules of `decideDatabaseApproval`):
  * the agent's user or a person with `manage`, and in both cases the right the change needs
- * (`edit` for data, `manage` for tables and migrations). A grant request only the agent's user,
- * with the right of `createDatabaseAccessGrant`. The server checks it again; the page only leaves
- * out buttons that would fail.
+ * (`edit` for data and `truncate`, `manage` for tables and migrations). A grant request only the
+ * agent's user, with the right of `createDatabaseAccessGrant`, and only while the agent can get
+ * the grant (the server checks the agent again on both Approve and Deny). The server checks it
+ * all again; the page only leaves out buttons that would fail.
  */
-export function canDecide(a: Approval, db: Database, meId: string): Decide {
+export function canDecide(a: Approval, db: Database, meId: string, ctx?: AgentContext): Decide {
   const p = db.my_permissions
   const own = a.requested_by.on_behalf_of === meId
   const person = agentPerson(a) ?? t('actor.someone')
-  const values = { person, db: db.node.name }
+  const values = { person, db: db.node.name, agent: agentName(a) }
   if (a.subject === 'grant') {
-    const right = a.grant_request?.kind === 'read_personal' ? p?.query_read : p?.query_write
-    return own && right ? { ok: true } : { ok: false, key: 'database.review.cannot.grant', values }
+    const kind = a.grant_request?.kind ?? 'write_live'
+    if (!own) return { ok: false, key: 'database.review.cannot.grant', values }
+    const right = kind === 'read_personal' ? p?.query_read : p?.query_write
+    if (!right) return { ok: false, key: 'database.review.cannot.right', values: { ...values, role: kind === 'read_personal' ? 'view' : 'edit' } }
+    // Until the agents load, a grant request shows no buttons: they could be for a paused agent.
+    if (ctx && !ctx.agentsLoaded) return { ok: false, key: 'database.review.checkingAgent', values }
+    const agent = ctx?.agents.find((x) => x.id === a.requested_by.actor.id)
+    const block = agent && agentBlock(agent, kind, ctx!.ancestors, ctx!.now)
+    if (block) return { ok: false, key: 'database.review.cannot.agent', values: { ...values, why: block } }
+    return { ok: true }
   }
-  const schema = a.reasons.some((r) => SCHEMA_REASONS.has(r))
+  const schema = a.subject === 'migration' || a.reasons.some((r) => SCHEMA_REASONS.has(r))
   const right = schema ? p?.change_schema : p?.query_write
   if (!own && !p?.change_schema) return { ok: false, key: 'database.review.cannot.user', values }
-  if (!right) return { ok: false, key: 'database.review.cannot.manage', values }
+  if (!right) return { ok: false, key: 'database.review.cannot.right', values: { ...values, role: schema ? 'manage' : 'edit' } }
   return { ok: true }
 }
 
 /** Pending requests that this person may decide (the tab count and "Waiting for you"). */
-export function decidable(items: Approval[], db: Database, meId: string): Approval[] {
-  return items.filter((a) => a.status === 'pending' && canDecide(a, db, meId).ok)
+export function decidable(items: Approval[], db: Database, meId: string, ctx?: AgentContext): Approval[] {
+  return items.filter((a) => a.status === 'pending' && canDecide(a, db, meId, ctx).ok)
+}
+
+/** The name of a column as SQL would write it: plain when it needs no quotes, else in double quotes. */
+export function sqlName(name: string): string {
+  return /^[a-z_][a-z0-9_]*$/.test(name) ? name : `"${name.replace(/"/g, '""')}"`
 }
 
 /** True while a grant is in force (not ended, not run out). */
