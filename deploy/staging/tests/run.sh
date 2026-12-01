@@ -1327,6 +1327,16 @@ YAML
   grep -qF '{ name: RUUM_BUILDER, value: kubernetes }' "$TMP/srv-builder.yaml" && grep -qF 'secretName: ruum-registry-push' "$TMP/srv-builder.yaml" &&
     grep -qF '{ name: RUUM_BUILD_CHANNEL_LISTEN, value: "0.0.0.0:8092" }' "$TMP/srv-builder.yaml" &&
     ok "with the builder the server gets RUUM_BUILDER, the channel and the push password file" || bad "the builder settings do not reach the server"
+  # The build pod's CPU and memory (requests = limits) fit staging's nodes (2026-12-01: a 1000m
+  # build never fit a cx23 node); out of the server's bounds the chart refuses them.
+  grep -qF '{ name: RUUM_BUILD_CPU_MILLIS, value: "500" }' "$TMP/srv-builder.yaml" && grep -qF '{ name: RUUM_BUILD_MEMORY_MIB, value: "768" }' "$TMP/srv-builder.yaml" &&
+    ok "the build pod's CPU and memory reach the server (500m, 768 MiB)" || bad "RUUM_BUILD_CPU_MILLIS or RUUM_BUILD_MEMORY_MIB do not reach the server"
+  expect 0 "render charts/ruum with a larger build pod" helm template ruum "$STG/charts/ruum" "${A[@]}" "${KD[@]}" --set runtime.buildCpuMillis=1500 --set runtime.buildMemoryMib=2048
+  doc_of "$TMP/out" Deployment ruum-server | grep -qF '{ name: RUUM_BUILD_CPU_MILLIS, value: "1500" }' && ok "runtime.buildCpuMillis sets RUUM_BUILD_CPU_MILLIS" || bad "runtime.buildCpuMillis does not reach the server"
+  expect 1 "charts/ruum refuses a build pod under 100m" helm template ruum "$STG/charts/ruum" "${A[@]}" "${KD[@]}" --set runtime.buildCpuMillis=50
+  expect 1 "charts/ruum refuses a build pod over 16000m" helm template ruum "$STG/charts/ruum" "${A[@]}" "${KD[@]}" --set runtime.buildCpuMillis=16001
+  expect 1 "charts/ruum refuses a build pod under 256 MiB" helm template ruum "$STG/charts/ruum" "${A[@]}" "${KD[@]}" --set runtime.buildMemoryMib=128
+  expect 1 "charts/ruum refuses a build pod over 64 GiB" helm template ruum "$STG/charts/ruum" "${A[@]}" "${KD[@]}" --set runtime.buildMemoryMib=65537
   # Decision 0008-5: the builder is on by default with the driver; runtime.builder=false turns it off.
   grep -qF '{ name: RUUM_BUILDER, value: kubernetes }' "$TMP/srv-apps.yaml" && ok "the builder is on by default with the driver (decision 0008-5)" || bad "the builder is not on by default"
   expect 0 "render charts/ruum with the builder off" helm template ruum "$STG/charts/ruum" "${A[@]}" "${KD[@]}" --set runtime.builder=false

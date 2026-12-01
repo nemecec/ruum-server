@@ -37,6 +37,13 @@
 {{- if and $builder (not (regexMatch "^https?://[a-z0-9.-]+(:[0-9]{1,5})?$" .Values.runtime.registryPushUrl)) }}
 {{- fail "runtime.registryPushUrl must be http(s)://host[:port] without a path" }}
 {{- end }}
+{{- /* The build pod's CPU and memory: the server's bounds (crates/ruum-server src/config.rs). */}}
+{{- if and $builder (or (lt (int .Values.runtime.buildCpuMillis) 100) (gt (int .Values.runtime.buildCpuMillis) 16000)) }}
+{{- fail "runtime.buildCpuMillis must be from 100 to 16000 (millicores)" }}
+{{- end }}
+{{- if and $builder (or (lt (int .Values.runtime.buildMemoryMib) 256) (gt (int .Values.runtime.buildMemoryMib) 65536)) }}
+{{- fail "runtime.buildMemoryMib must be from 256 to 65536 (MiB)" }}
+{{- end }}
 {{- if and .Values.runtime.registry (not (regexMatch "^[a-z0-9.-]+(:[0-9]{1,5})?$" .Values.runtime.registry)) }}
 {{- fail "runtime.registry must be host or host:port" }}
 {{- end }}
@@ -218,6 +225,9 @@ spec:
             - { name: RUUM_BUILD_OUTPUT_MAX, value: {{ .Values.runtime.buildOutputMax | int64 | quote }} }
             - { name: RUUM_BUILD_MAX_PARALLEL, value: {{ .Values.runtime.buildMaxParallel | int | quote }} }
             - { name: RUUM_BUILD_TENANT_MAX, value: "1" }
+            # The build pod's CPU and memory (requests = limits): they must fit a node's free room.
+            - { name: RUUM_BUILD_CPU_MILLIS, value: {{ .Values.runtime.buildCpuMillis | int | quote }} }
+            - { name: RUUM_BUILD_MEMORY_MIB, value: {{ .Values.runtime.buildMemoryMib | int | quote }} }
             {{- end }}
             {{- end }}
           ports:

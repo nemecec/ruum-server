@@ -137,6 +137,13 @@ runtime:
   # layer are in the server's memory (limit server.resources) until the push.
   buildOutputMax: 67108864
   buildMaxParallel: 1
+  # The CPU and memory of a build pod (RUUM_BUILD_CPU_MILLIS, RUUM_BUILD_MEMORY_MIB; the server's
+  # defaults are 1000 and 1024, its bounds 100..16000 and 256..65536). Requests = limits, plus the
+  # gVisor overhead of 50m and 64Mi (k8s/manifests runtime class): a build needs a node with that
+  # much free. Staging's cx23 nodes have 1950m and 3190Mi allocatable with 910-1000m and
+  # 1716-2142Mi requested (2026-12-01), so 1050m never fit; 550m and 832Mi fit every node.
+  buildCpuMillis: 500
+  buildMemoryMib: 768
   # RUUM_KUBE_SPLIT_LOG_STREAMS: read stdout and stderr apart (the API server's feature gate
   # PodLogsQuerySplitStreams). Off: one stream, reported as stdout.
   splitLogStreams: false

@@ -12,11 +12,14 @@
 //!    image `node22` by digest from the cluster registry with the hardening of a sandbox:
 //!    runtime class `gvisor`, a service account with no rights and no token, user 10001,
 //!    read-only root, `drop: [ALL]`, no privilege escalation, `RuntimeDefault` seccomp, CPU and
-//!    memory limits (requests = limits), two size-limited `emptyDir` folders (`/work`, `/tmp`),
+//!    memory limits of the build's input (requests = limits, so Guaranteed QoS; the server's
+//!    `RUUM_BUILD_CPU_MILLIS` and `RUUM_BUILD_MEMORY_MIB`), two size-limited `emptyDir` folders (`/work`, `/tmp`),
 //!    no DNS (an `/etc/hosts` line for the egress proxy), `restartPolicy: Never` and
 //!    `activeDeadlineSeconds` of the build's timeout. Its only routes are the egress proxy (the
 //!    npm registry) and the **build channel** of this process (the network policies of the
-//!    namespace allow nothing else);
+//!    namespace allow nothing else). A pod that no node has room for (its `PodScheduled`
+//!    condition says `Unschedulable`) for [`KubeBuilderConfig::schedule_wait`] (2 minutes) fails
+//!    the build as unavailable, "not enough capacity to build", long before its deadline;
 //! 4. the pod's fixed program ([`BUILD_SCRIPT`], `node -e`) fetches the source tar from the
 //!    build channel (`GET /v1/builds/<build>/source`), runs `npm ci` with the install scripts
 //!    and the manifest's `build` command (from `RUUM_BUILD_COMMAND`, never part of a script
@@ -84,6 +87,10 @@ pub const BUILD_SLOTS_BUSY: &str = "every build slot is busy; try again in a few
 /// How long a build waits for a build slot ([`KubeBuilderConfig::slot_wait`]), then fails as
 /// unavailable with "try again" (review I6-13, 1; backlog P-84).
 pub const KUBE_SLOT_WAIT: Duration = Duration::from_secs(120);
+/// How long a build pod may stay unschedulable ([`KubeBuilderConfig::schedule_wait`]): then
+/// the build fails as unavailable, "not enough capacity to build", instead of waiting for its
+/// deadline (no node has room for the pod's requests).
+pub const KUBE_SCHEDULE_WAIT: Duration = Duration::from_secs(120);
 /// The most bytes of a token or manifest answer of Docker Hub while mirroring the base.
 const MIRROR_SMALL_MAX: usize = 1024 * 1024;
 /// How often the builder reads the pod while the build runs.
@@ -223,6 +230,9 @@ pub struct KubeBuilderConfig {
     /// How long a build waits for a slot ([`KUBE_SLOT_WAIT`]); then it fails with
     /// [`RuntimeError::Unavailable`] and its deployment frees its deploy slot.
     pub slot_wait: Duration,
+    /// How long the build pod may stay unschedulable ([`KUBE_SCHEDULE_WAIT`]); then the build
+    /// fails with [`RuntimeError::Unavailable`] ("not enough capacity to build").
+    pub schedule_wait: Duration,
     pub npm_registry: String,
     /// The allow list of a build at the egress proxy: the npm registry hosts.
     pub npm_hosts: Vec<String>,
@@ -269,6 +279,7 @@ impl KubeBuilderConfig {
             max_parallel: 1,
             per_tenant: 1,
             slot_wait: KUBE_SLOT_WAIT,
+            schedule_wait: KUBE_SCHEDULE_WAIT,
             npm_registry: super::NPM_REGISTRY.to_owned(),
             npm_hosts: vec!["registry.npmjs.org".to_owned()],
             egress_proxy: None,
@@ -293,6 +304,9 @@ impl KubeBuilderConfig {
         }
         if self.slot_wait.is_zero() {
             return bad("the wait for a build slot must be above zero");
+        }
+        if self.schedule_wait.is_zero() {
+            return bad("the wait for an unschedulable build pod must be above zero");
         }
         if self.output_max == 0 {
             return bad("the output cap must be above zero");
@@ -564,6 +578,55 @@ fn broken_reason(pod: &Value) -> Option<String> {
         }
     }
     None
+}
+
+/// Why the scheduler cannot place a pod that has not started: the message of its
+/// `PodScheduled` condition with the reason `Unschedulable` (the `FailedScheduling` event's
+/// text, such as "0/3 nodes are available: 3 Insufficient cpu.").
+fn unschedulable(pod: &Value) -> Option<String> {
+    if pod.pointer("/status/phase").and_then(Value::as_str) != Some("Pending") {
+        return None;
+    }
+    pod.pointer("/status/conditions")?
+        .as_array()?
+        .iter()
+        .find(|c| {
+            c.get("type").and_then(Value::as_str) == Some("PodScheduled")
+                && c.get("status").and_then(Value::as_str) == Some("False")
+                && c.get("reason").and_then(Value::as_str) == Some("Unschedulable")
+        })
+        .map(|c| {
+            c.get("message")
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .to_owned()
+        })
+}
+
+/// The reason of a build whose pod stayed unschedulable: the resources the scheduler found
+/// short ("Insufficient cpu"), not its whole message, which counts the platform's nodes.
+fn capacity_reason(message: &str) -> String {
+    let mut short: Vec<&str> = Vec::new();
+    let mut rest = message;
+    while let Some(at) = rest.find("Insufficient ") {
+        let tail = &rest[at + "Insufficient ".len()..];
+        let end = tail
+            .find(|c: char| !(c.is_ascii_alphanumeric() || matches!(c, '.' | '/' | '-' | '_')))
+            .unwrap_or(tail.len());
+        let name = tail[..end].trim_end_matches('.');
+        if !name.is_empty() && !short.contains(&name) && short.len() < 4 {
+            short.push(name);
+        }
+        rest = &tail[end..];
+    }
+    if short.is_empty() {
+        "not enough capacity to build: no node can take the build pod now".to_owned()
+    } else {
+        format!(
+            "not enough capacity to build: no node has enough free {} for the build pod now",
+            short.join(" and ")
+        )
+    }
 }
 
 /// The exit code of the build container of an ended pod.
@@ -1065,6 +1128,8 @@ impl KubeBuilder {
         }
         let mut output: Option<Bytes> = None;
         let mut ended_at: Option<Instant> = None;
+        // Since when the scheduler has found no node for the pod (reset once it has one).
+        let mut unschedulable_since: Option<Instant> = None;
         loop {
             if output.is_none() {
                 tokio::select! {
@@ -1121,6 +1186,26 @@ impl KubeBuilder {
                 return Err(RuntimeError::Unavailable {
                     reason: format!("the build pod cannot start: {reason}"),
                 });
+            }
+            // A pod no node has room for fails after a short wait, not at the build's deadline.
+            match unschedulable(&p) {
+                Some(message) => {
+                    let since = *unschedulable_since.get_or_insert_with(Instant::now);
+                    if since.elapsed() >= self.cfg.schedule_wait {
+                        tracing::warn!(
+                            target: "ruum::runtime",
+                            pod = %pod,
+                            cpu_millis = input.limits.cpu_millis,
+                            memory_bytes = input.limits.memory_bytes,
+                            scheduler = %message,
+                            "a build pod stayed unschedulable; the build fails (RUUM_BUILD_CPU_MILLIS, RUUM_BUILD_MEMORY_MIB or more nodes)"
+                        );
+                        return Err(RuntimeError::Unavailable {
+                            reason: capacity_reason(&message),
+                        });
+                    }
+                }
+                None => unschedulable_since = None,
             }
             match p.pointer("/status/phase").and_then(Value::as_str) {
                 Some("Succeeded") => {

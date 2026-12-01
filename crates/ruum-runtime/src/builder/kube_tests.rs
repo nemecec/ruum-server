@@ -646,6 +646,135 @@ async fn a_build_without_a_free_slot_fails_after_the_slot_wait() {
     task_c.abort();
 }
 
+/// The build pod asks for the CPU and memory of the build's input (the server's
+/// `RUUM_BUILD_CPU_MILLIS` and `RUUM_BUILD_MEMORY_MIB`), requests equal to limits.
+#[tokio::test]
+async fn the_build_pod_asks_for_the_cpu_and_memory_of_its_input() {
+    let (f, api) = fake().await;
+    let b = builder(cfg(&api));
+    let task = {
+        let b = b.clone();
+        let mut i = input(archive(None));
+        i.limits.cpu_millis = 500;
+        i.limits.memory_bytes = 768 * 1024 * 1024;
+        tokio::spawn(async move { b.build(i).await })
+    };
+    let (_, _, pod) = wait_pod(&f).await;
+    let r = &pod["spec"]["containers"][0]["resources"];
+    assert_eq!(r["limits"]["cpu"], "500m");
+    assert_eq!(r["limits"]["memory"], (768u64 * 1024 * 1024).to_string());
+    assert_eq!(
+        r["requests"], r["limits"],
+        "Guaranteed QoS: requests = limits"
+    );
+    task.abort();
+}
+
+fn unschedulable_status() -> Value {
+    json!({ "phase": "Pending", "conditions": [{
+        "type": "PodScheduled", "status": "False", "reason": "Unschedulable",
+        "message": "0/3 nodes are available: 1 Insufficient memory, 3 Insufficient cpu. preemption: 0/3 nodes are available: 3 No preemption victims found for incoming pod.",
+    }] })
+}
+
+/// A build pod that no node has room for fails the build after the schedule wait, as
+/// unavailable with "not enough capacity to build", long before the build's deadline; its pod
+/// is deleted. The reason names the short resources, not the scheduler's node counts.
+#[tokio::test]
+async fn an_unschedulable_build_pod_fails_fast_with_not_enough_capacity() {
+    let (f, api) = fake().await;
+    let mut c = cfg(&api);
+    c.schedule_wait = Duration::from_millis(1500);
+    let b = builder(c);
+    let begun = Instant::now();
+    let task = {
+        let b = b.clone();
+        tokio::spawn(async move { b.build(input(archive(None))).await })
+    };
+    wait_pod(&f).await;
+    set_status(&f, unschedulable_status());
+    let err = tokio::time::timeout(Duration::from_secs(10), task)
+        .await
+        .expect("the build ends before its 20 s deadline")
+        .unwrap()
+        .unwrap_err();
+    assert!(begun.elapsed() >= Duration::from_millis(1500), "it waited");
+    let RuntimeError::Unavailable { reason } = &err else {
+        panic!("{err:?}");
+    };
+    assert_eq!(
+        reason,
+        "not enough capacity to build: no node has enough free memory and cpu for the build pod now"
+    );
+    assert!(
+        !reason.contains("0/3"),
+        "no node count reaches the app's owner"
+    );
+    assert!(f.pods.lock().unwrap().is_empty(), "the pod is deleted");
+}
+
+/// A pod that was unschedulable for a moment and then found a node does not fail: the wait
+/// starts again when it is unschedulable again.
+#[tokio::test]
+async fn a_build_pod_that_finds_a_node_in_time_goes_on() {
+    let (f, api) = fake().await;
+    let mut c = cfg(&api);
+    c.schedule_wait = Duration::from_secs(3);
+    let b = builder(c);
+    let task = {
+        let b = b.clone();
+        tokio::spawn(async move { b.build(input(archive(None))).await })
+    };
+    wait_pod(&f).await;
+    set_status(&f, unschedulable_status());
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    set_status(&f, json!({ "phase": "Running", "podIP": POD_IP }));
+    tokio::time::sleep(Duration::from_millis(2500)).await;
+    set_status(&f, unschedulable_status());
+    tokio::time::sleep(Duration::from_millis(2000)).await;
+    assert!(
+        !task.is_finished(),
+        "4.5 s unschedulable in all, but never 3 s at once: the build goes on"
+    );
+    task.abort();
+}
+
+#[test]
+fn the_capacity_reason_names_the_short_resources_only() {
+    assert_eq!(
+        capacity_reason("0/3 nodes are available: 3 Insufficient cpu."),
+        "not enough capacity to build: no node has enough free cpu for the build pod now"
+    );
+    assert_eq!(
+        capacity_reason(
+            "0/2 nodes are available: 1 Insufficient cpu, 1 Insufficient cpu, 2 Insufficient ephemeral-storage."
+        ),
+        "not enough capacity to build: no node has enough free cpu and ephemeral-storage for the build pod now"
+    );
+    assert_eq!(
+        capacity_reason("0/3 nodes are available: 3 node(s) had untolerated taint."),
+        "not enough capacity to build: no node can take the build pod now"
+    );
+    assert_eq!(
+        capacity_reason(""),
+        "not enough capacity to build: no node can take the build pod now"
+    );
+    // Only Pending pods with the condition count.
+    let pod = |status: Value| json!({ "status": status });
+    assert_eq!(
+        unschedulable(&pod(unschedulable_status())).as_deref(),
+        Some(
+            "0/3 nodes are available: 1 Insufficient memory, 3 Insufficient cpu. preemption: 0/3 nodes are available: 3 No preemption victims found for incoming pod."
+        )
+    );
+    let mut running = unschedulable_status();
+    running["phase"] = json!("Running");
+    assert_eq!(unschedulable(&pod(running)), None);
+    let mut scheduled = unschedulable_status();
+    scheduled["conditions"][0]["status"] = json!("True");
+    assert_eq!(unschedulable(&pod(scheduled)), None);
+}
+
 #[test]
 fn the_settings_are_checked() {
     let ok = cfg("https://k");
@@ -669,6 +798,10 @@ fn the_settings_are_checked() {
         },
         KubeBuilderConfig {
             slot_wait: Duration::ZERO,
+            ..cfg("https://k")
+        },
+        KubeBuilderConfig {
+            schedule_wait: Duration::ZERO,
             ..cfg("https://k")
         },
         KubeBuilderConfig {

@@ -828,6 +828,14 @@ chart values `registry.enabled`, `runtime.builder` and `runtime.registry`):
   key; only `ruum-builds` reaches it), the push password as a
   file (Secret `ruum/ruum-registry-push`). At start it copies the node22 base image from Docker
   Hub into the registry (`ruum-base/node22`, by digest).
+- **The build pod's size** (`runtime.buildCpuMillis` and `runtime.buildMemoryMib`, the server's
+  `RUUM_BUILD_CPU_MILLIS` and `RUUM_BUILD_MEMORY_MIB`; requests = limits): staging sets 500m and
+  768 MiB. With the gVisor overhead (50m, 64Mi) a build needs 550m and 832 MiB free on one node;
+  a cx23 node has 1950m and 3190 MiB allocatable, and 910 to 1000m and 1716 to 2142 MiB were
+  requested on 2026-12-01, so the first build at 1000m stayed Pending. A build pod that no node
+  can take for 2 minutes fails the stage `build` with "not enough capacity to build" (the
+  server log has the scheduler's message). Check the room with
+  `deploy/staging/tool.sh kubectl describe nodes` ("Allocated resources") before a change.
 - **No internet for builds yet**: the egress proxy refuses every pod until the egress control is
   allowed (backlog S-86, I6-17), so only apps whose `package-lock.json` has no dependency build
   (`testapps/node22-smoke`).

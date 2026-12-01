@@ -294,7 +294,9 @@ pub fn install_apps(
                 .apps
                 .set_node22(ruum_core::apps::deployments::node22::Node22 {
                     builder: b.builder.clone(),
-                    settings: Default::default(),
+                    // The build pod's CPU and memory of RUUM_BUILD_CPU_MILLIS and
+                    // RUUM_BUILD_MEMORY_MIB; the rest are the defaults.
+                    settings: b.node22.clone(),
                     tokens: services.workload_tokens.clone(),
                 });
             if services.workload_tokens.is_none() {
@@ -491,6 +493,7 @@ pub fn kube_driver(
             builder,
             listen: b.channel_listen,
             tls: crate::supervisor::tls_acceptor(&identity)?,
+            node22: b.node22(),
         });
     }
     // The supervisor listener of this process serves this driver (main.rs starts it).
@@ -519,6 +522,8 @@ pub struct BuildChannel {
     pub builder: Arc<ruum_runtime::builder::kube::KubeBuilder>,
     pub listen: std::net::SocketAddr,
     pub tls: tokio_rustls::TlsAcceptor,
+    /// The settings of node22 deployments with this builder (the build pod's CPU and memory).
+    pub node22: ruum_core::apps::deployments::node22::Node22Settings,
 }
 
 /// Set once by [`kube_driver`] with `RUUM_BUILDER=kubernetes`; `main` serves

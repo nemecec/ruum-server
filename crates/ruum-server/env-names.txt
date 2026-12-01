@@ -150,6 +150,8 @@ RUUM_BUILD_NAMESPACE optional
 RUUM_BUILD_OUTPUT_MAX optional
 RUUM_BUILD_MAX_PARALLEL optional
 RUUM_BUILD_TENANT_MAX optional
+RUUM_BUILD_CPU_MILLIS optional
+RUUM_BUILD_MEMORY_MIB optional
 RUUM_BUILD_SCRIPT_E2E test
 # Names in the build pod's environment (card I6-13, crates/ruum-runtime src/builder/kube.rs),
 # never ruum-server's own settings, and a binding name of a core test.

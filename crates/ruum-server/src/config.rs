@@ -278,7 +278,11 @@ pub struct KubeSettings {
 /// - `RUUM_BUILD_NAMESPACE` (default `ruum-builds`), `RUUM_BUILD_OUTPUT_MAX` (bytes, default
 ///   64 MiB), `RUUM_BUILD_MAX_PARALLEL` (default 1) and `RUUM_BUILD_TENANT_MAX` (default 1,
 ///   at most the former). The defaults are those of `KubeBuilderConfig::new`: an output is in
-///   the server's memory until its push.
+///   the server's memory until its push;
+/// - `RUUM_BUILD_CPU_MILLIS` (default 1000, [`BUILD_CPU_MILLIS`]) and `RUUM_BUILD_MEMORY_MIB`
+///   (default 1024, [`BUILD_MEMORY_MIB`]): the CPU and memory of a build pod, its requests and
+///   its limits (equal: a build has Guaranteed QoS). The scheduler places the pod only on a node
+///   with that much free next to the runtime class overhead, so a small node needs lower values.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct BuildSettings {
     pub registry_url: String,
@@ -290,7 +294,27 @@ pub struct BuildSettings {
     pub output_max: Option<u64>,
     pub max_parallel: Option<usize>,
     pub tenant_max: Option<usize>,
+    /// `RUUM_BUILD_CPU_MILLIS`: the CPU of a build pod in millicores.
+    pub cpu_millis: u32,
+    /// `RUUM_BUILD_MEMORY_MIB`: the memory of a build pod in MiB.
+    pub memory_mib: u32,
 }
+
+impl BuildSettings {
+    /// The node22 settings of these builder settings: the defaults with the build pod's CPU and
+    /// memory of `RUUM_BUILD_CPU_MILLIS` and `RUUM_BUILD_MEMORY_MIB`.
+    pub fn node22(&self) -> ruum_core::apps::deployments::node22::Node22Settings {
+        let mut s = ruum_core::apps::deployments::node22::Node22Settings::default();
+        s.build_limits.cpu_millis = self.cpu_millis;
+        s.build_limits.memory_bytes = u64::from(self.memory_mib) * 1024 * 1024;
+        s
+    }
+}
+
+/// The bounds of `RUUM_BUILD_CPU_MILLIS`: from a tenth of a core to 16 cores.
+pub const BUILD_CPU_MILLIS: std::ops::RangeInclusive<u32> = 100..=16_000;
+/// The bounds of `RUUM_BUILD_MEMORY_MIB`: npm needs about 256 MiB; at most 64 GiB.
+pub const BUILD_MEMORY_MIB: std::ops::RangeInclusive<u32> = 256..=65_536;
 
 /// The builder settings of `get` (see [`BuildSettings`]); `None` without `RUUM_BUILDER`.
 fn build_settings(
@@ -336,6 +360,32 @@ fn build_settings(
             "RUUM_BUILD_TENANT_MAX must be at most RUUM_BUILD_MAX_PARALLEL"
         );
     }
+    // The defaults are those of the node22 settings (1 core, 1 GiB).
+    let defaults = ruum_core::apps::deployments::node22::Node22Settings::default().build_limits;
+    let bounded = |name: &str, range: std::ops::RangeInclusive<u32>, default: u32| match get(name) {
+        None => Ok(default),
+        Some(v) => v
+            .parse::<u32>()
+            .ok()
+            .filter(|n| range.contains(n))
+            .with_context(|| {
+                format!(
+                    "{name} must be a number from {} to {}",
+                    range.start(),
+                    range.end()
+                )
+            }),
+    };
+    let cpu_millis = bounded(
+        "RUUM_BUILD_CPU_MILLIS",
+        BUILD_CPU_MILLIS,
+        defaults.cpu_millis,
+    )?;
+    let memory_mib = bounded(
+        "RUUM_BUILD_MEMORY_MIB",
+        BUILD_MEMORY_MIB,
+        u32::try_from(defaults.memory_bytes / (1024 * 1024)).unwrap_or(1024),
+    )?;
     Ok(Some(BuildSettings {
         registry_url: registry_url.trim_end_matches('/').to_owned(),
         push_user: need("RUUM_BUILD_PUSH_USER")?,
@@ -351,6 +401,8 @@ fn build_settings(
         output_max: num("RUUM_BUILD_OUTPUT_MAX")?,
         max_parallel,
         tenant_max,
+        cpu_millis,
+        memory_mib,
     }))
 }
 
@@ -654,6 +706,35 @@ mod tests {
         assert_eq!(b.namespace, "ruum-builds");
         assert_eq!(b.channel_listen.port(), 8092);
         assert_eq!(b.output_max, None);
+        // The build pod's CPU and memory: 1 core and 1 GiB unless set.
+        assert_eq!((b.cpu_millis, b.memory_mib), (1000, 1024));
+        let mut small = full.clone();
+        small.extend([
+            ("RUUM_BUILD_CPU_MILLIS", "500"),
+            ("RUUM_BUILD_MEMORY_MIB", "768"),
+        ]);
+        let RuntimeSettings::Kubernetes(k) = runtime(&small).unwrap() else {
+            panic!("not kubernetes");
+        };
+        let b = k.builder.expect("the builder");
+        assert_eq!((b.cpu_millis, b.memory_mib), (500, 768));
+        // They reach the limits of every build; the rest stays the default.
+        let n = b.node22();
+        let d = ruum_core::apps::deployments::node22::Node22Settings::default();
+        assert_eq!(n.build_limits.cpu_millis, 500);
+        assert_eq!(n.build_limits.memory_bytes, 768 * 1024 * 1024);
+        assert_eq!(n.build_limits.disk_bytes, d.build_limits.disk_bytes);
+        assert_eq!(n.build_timeout, d.build_timeout);
+        for (k, v) in [
+            ("RUUM_BUILD_CPU_MILLIS", "100"),
+            ("RUUM_BUILD_CPU_MILLIS", "16000"),
+            ("RUUM_BUILD_MEMORY_MIB", "256"),
+            ("RUUM_BUILD_MEMORY_MIB", "65536"),
+        ] {
+            let mut edge = full.clone();
+            edge.push((k, v));
+            assert!(runtime(&edge).is_ok(), "{k}={v} is in the bounds");
+        }
         // Each required setting, and the bad shapes.
         for drop in [
             "RUUM_REGISTRY",
@@ -671,6 +752,14 @@ mod tests {
             ("RUUM_BUILD_REGISTRY_URL", "http://r:5000/prefix"),
             ("RUUM_BUILDER", "docker"),
             ("RUUM_BUILD_OUTPUT_MAX", "0"),
+            ("RUUM_BUILD_CPU_MILLIS", "0"),
+            ("RUUM_BUILD_CPU_MILLIS", "99"),
+            ("RUUM_BUILD_CPU_MILLIS", "16001"),
+            ("RUUM_BUILD_CPU_MILLIS", "500m"),
+            ("RUUM_BUILD_MEMORY_MIB", "255"),
+            ("RUUM_BUILD_MEMORY_MIB", "65537"),
+            ("RUUM_BUILD_MEMORY_MIB", "768Mi"),
+            ("RUUM_BUILD_MEMORY_MIB", "-1"),
         ] {
             let mut bad: Vec<_> = full.iter().copied().filter(|(n, _)| *n != k).collect();
             bad.push((k, v));
