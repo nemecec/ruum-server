@@ -12,7 +12,7 @@ type Method = 'get' | 'post' | 'put' | 'patch' | 'delete'
 type Op<P extends keyof paths, M extends Method> = NonNullable<paths[P][M]>
 type Responses<P extends keyof paths, M extends Method> = Op<P, M> extends { responses: infer R } ? R : never
 type Json<X> = X extends { content: { 'application/json': infer B } } ? B : never
-type Ok<P extends keyof paths, M extends Method> = Json<Responses<P, M>[Extract<keyof Responses<P, M>, 200 | 201>]>
+type Ok<P extends keyof paths, M extends Method> = Json<Responses<P, M>[Extract<keyof Responses<P, M>, 200 | 201 | 202>]>
 type Body<P extends keyof paths, M extends Method> = Op<P, M> extends {
   requestBody?: { content: { 'application/json': infer B } }
 }
@@ -35,7 +35,7 @@ type Ctx<P extends keyof paths, M extends Method> = {
 }
 
 /** An error answer with the standard error body. Throw it from a resolver. */
-class Fail {
+export class Fail {
   readonly status: number
   readonly code: Schemas['ErrorCode']
   readonly message: string
@@ -94,7 +94,7 @@ function cookie(name: string): string | undefined {
     ?.slice(name.length + 1)
 }
 
-function route<P extends keyof paths, M extends Method>(
+export function route<P extends keyof paths, M extends Method>(
   method: M,
   path: P,
   resolve: (ctx: Ctx<P, M>) => Ok<P, M> | void | Promise<Ok<P, M> | void>,
@@ -150,27 +150,27 @@ function route<P extends keyof paths, M extends Method>(
   })
 }
 
-const now = () => new Date().toISOString()
+export const now = () => new Date().toISOString()
 
 /** Random characters of an API key secret (`[A-Za-z0-9_-]`). */
 function secretChars(n: number): string {
   const alphabet = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_-'
   return Array.from(crypto.getRandomValues(new Uint8Array(n)), (b) => alphabet[b % 64]).join('')
 }
-const newId = () => crypto.randomUUID()
+export const newId = () => crypto.randomUUID()
 
 function change(): Schemas['Change'] {
   db.seq += 1
   return { seq: db.seq, actor: userRef(), on_behalf_of: null, at: now() }
 }
 
-function record(type: Schemas['EventType'], nodeId: string | null, tenant: string, data: Record<string, unknown> = {}) {
+export function record(type: Schemas['EventType'], nodeId: string | null, tenant: string, data: Record<string, unknown> = {}) {
   const c = change()
   db.journal.push({ tenant_id: tenant, seq: c.seq!, node_id: nodeId, revision: null, type, actor: c.actor, on_behalf_of: null, at: c.at, data })
   return c
 }
 
-function findNode(id: string, tenant: string): Schemas['Node'] {
+export function findNode(id: string, tenant: string): Schemas['Node'] {
   const n = db.nodes.find((x) => x.id === id && x.tenant_id === tenant && !db.hidden.has(x.id))
   if (!n) throw notFound('Node')
   return n
@@ -185,7 +185,7 @@ function checkLink(link: Schemas['ShareLink'] | undefined, n: Schemas['Node']) {
   throw notFound('Node')
 }
 
-function membership(tenant: string) {
+export function membership(tenant: string) {
   const m = db.tenants.find((t) => t.tenant.id === tenant)
   if (!m) throw new Fail(404, 'not_found', 'Tenant not found.')
   return m
@@ -203,7 +203,7 @@ function requireTenantHeader(tenant: string) {
 }
 
 /** One page of `items`, by the `limit` and `cursor` of the query. The cursor of the mock is an offset. */
-function page<T>(items: T[], query?: URLSearchParams): { items: T[]; next_cursor: string | null } {
+export function page<T>(items: T[], query?: URLSearchParams): { items: T[]; next_cursor: string | null } {
   const limit = Math.min(Math.max(Number(query?.get('limit') ?? 100) || 100, 1), 1000)
   const start = Number(query?.get('cursor') ?? 0) || 0
   const end = start + limit
@@ -227,7 +227,7 @@ function nameTaken(parentId: string | null, name: string, tenant: string, except
   )
 }
 
-function placeName(parentId: string, name: string, tenant: string, onConflict: string | undefined, except?: string) {
+export function placeName(parentId: string, name: string, tenant: string, onConflict: string | undefined, except?: string) {
   if (!nameTaken(parentId, name, tenant, except)) return name
   if (onConflict !== 'rename') throw new Fail(409, 'name_taken', `A node named "${name}" already exists here.`)
   const dot = name.lastIndexOf('.')
@@ -1202,10 +1202,13 @@ export const handlers: HttpHandler[] = [
   // ------------------------------------------------------------------ search
   route('get', '/v1/search', ({ query, tenant }) => {
     const q = (query.get('q') ?? '').toLowerCase()
-    if (!q) throw new Fail(422, 'validation_failed', 'Enter a search term.')
+    // `type` (decision 0003-7) finds typed nodes too, such as web apps (card UI-APPS).
+    const type = query.get('type')?.toLowerCase()
+    if (!q && !type) throw new Fail(422, 'validation_failed', 'Enter a search term.')
     const tag = query.get('tag')
     const hits = db.nodes
       .filter((n) => n.tenant_id === tenant && n.parent_id && !n.trashed_at && !db.hidden.has(n.id) && n.name.toLowerCase().includes(q))
+      .filter((n) => !type || (type.endsWith('/') ? (n.type ?? '').toLowerCase().startsWith(type) : (n.type ?? '').toLowerCase() === type))
       .filter((n) => !tag || db.nodeTags.some((x) => x.node_id === n.id && x.tag_id === tag))
       .map((node) => ({ node, path: pathOf(node, tenant) }))
     return page(hits, query)

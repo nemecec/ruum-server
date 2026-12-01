@@ -210,7 +210,7 @@ function Header({
   function switchTenant(id: string) {
     // Keep the same section (files, agents, account) when it exists in the other space.
     const section = location.pathname.split('/')[3] ?? 'files'
-    const keep = ['files', 'shared', 'trash', 'agents', 'account', 'search'].includes(section) ? section : 'files'
+    const keep = ['files', 'shared', 'trash', 'agents', 'account', 'search', 'apps'].includes(section) ? section : 'files'
     navigate(tenantPath(id, keep))
   }
 
@@ -279,6 +279,7 @@ function Header({
           <NavList>
             {link('files', t('shell.nav.files'))}
             {link('shared', t('shell.nav.shared'))}
+            {link('apps', t('shell.nav.apps'))}
             {link('trash', t('shell.nav.trash'))}
             {link('agents', t('shell.nav.agents'))}
             {isAdmin && link('admin', t('shell.nav.admin'))}

@@ -117,7 +117,7 @@ technical words.
 | Term | Meaning | Never | Estonian |
 |---|---|---|---|
 | draft | The changes being worked on, not visible to the app's users | staging, dev environment | mustand (mustand-) |
-| preview | A private, working copy of the app with the draft's changes | staging site, test environment | eelvaade (eelvaade-) |
+| preview | A private, working copy of the app with the draft's changes | staging site, test environment | eelvaade (eelvaade-, eelvaat-) |
 | publish | Make the draft live for the app's users | deploy, release, promote, ship | avalda (avalda-) |
 | live | What the app's users use now | production, prod, environment | avaldatud (avaldatud-) |
 | go back to the previous version | Undo a publish | rollback, revert, redeploy | mine tagasi eelmisele versioonile |

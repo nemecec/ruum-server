@@ -719,6 +719,841 @@
       "tone": "neutral",
       "maxLength": 40
     },
+    "apps.address": {
+      "description": "Apps page and app pages (web apps of a space: previews, versions, settings). Label of the app's address (URL).",
+      "tone": "neutral",
+      "maxLength": 20
+    },
+    "apps.address.later": {
+      "description": "Apps page and app pages (web apps of a space: previews, versions, settings). Shown before the app is live.",
+      "tone": "neutral",
+      "maxLength": 80
+    },
+    "apps.back": {
+      "description": "Apps page and app pages (web apps of a space: previews, versions, settings). Button: make an older version live again (a rollback).",
+      "tone": "calm",
+      "maxLength": 16
+    },
+    "apps.back.anyway": {
+      "description": "Apps page and app pages (web apps of a space: previews, versions, settings). Confirm button after the table change warning.",
+      "tone": "calm",
+      "maxLength": 24
+    },
+    "apps.back.done": {
+      "description": "Apps page and app pages (web apps of a space: previews, versions, settings). Toast after going back.",
+      "tone": "calm",
+      "maxLength": 50
+    },
+    "apps.back.migration": {
+      "description": "Apps page and app pages (web apps of a space: previews, versions, settings). Go back dialog when a table change ran since that version.",
+      "tone": "calm",
+      "maxLength": 200
+    },
+    "apps.back.named": {
+      "description": "Apps page and app pages (web apps of a space: previews, versions, settings). Accessible name of the Go back button of one version row. {name} is \"Version 11\".",
+      "tone": "calm",
+      "maxLength": 40
+    },
+    "apps.back.text": {
+      "description": "Apps page and app pages (web apps of a space: previews, versions, settings). Go back dialog text.",
+      "tone": "calm",
+      "maxLength": 160
+    },
+    "apps.back.title": {
+      "description": "Apps page and app pages (web apps of a space: previews, versions, settings). Go back dialog title. {name} is \"Version 11\".",
+      "tone": "calm",
+      "maxLength": 40
+    },
+    "apps.badge.ended": {
+      "description": "Apps page and app pages (web apps of a space: previews, versions, settings). Badge of an ended preview.",
+      "tone": "neutral",
+      "maxLength": 16
+    },
+    "apps.badge.failed": {
+      "description": "Apps page and app pages (web apps of a space: previews, versions, settings). Badge of a failed preview.",
+      "tone": "calm",
+      "maxLength": 20
+    },
+    "apps.badge.failed.step": {
+      "description": "Apps page and app pages (web apps of a space: previews, versions, settings). Badge of a failed preview with the failed step.",
+      "tone": "calm",
+      "maxLength": 40
+    },
+    "apps.badge.gettingReady": {
+      "description": "Apps page and app pages (web apps of a space: previews, versions, settings). Badge while a preview's steps run.",
+      "tone": "neutral",
+      "maxLength": 20
+    },
+    "apps.badge.gettingReady.step": {
+      "description": "Apps page and app pages (web apps of a space: previews, versions, settings). Badge with the step that runs.",
+      "tone": "neutral",
+      "maxLength": 40
+    },
+    "apps.badge.live": {
+      "description": "Apps page and app pages (web apps of a space: previews, versions, settings). Badge of the live version and of a live app.",
+      "tone": "neutral",
+      "maxLength": 16
+    },
+    "apps.badge.ready": {
+      "description": "Apps page and app pages (web apps of a space: previews, versions, settings). Badge of a ready preview.",
+      "tone": "playful",
+      "maxLength": 24
+    },
+    "apps.badge.takenBack": {
+      "description": "Apps page and app pages (web apps of a space: previews, versions, settings). Badge of a version that Ruum took back (errors went up).",
+      "tone": "calm",
+      "maxLength": 20
+    },
+    "apps.check": {
+      "description": "Apps page and app pages (web apps of a space: previews, versions, settings). Section heading: the post-deploy browser check.",
+      "tone": "neutral",
+      "maxLength": 24
+    },
+    "apps.check.passed": {
+      "description": "Apps page and app pages (web apps of a space: previews, versions, settings). Browser check passed.",
+      "tone": "playful",
+      "maxLength": 80
+    },
+    "apps.check.problems": {
+      "description": "Apps page and app pages (web apps of a space: previews, versions, settings). Browser check with problems.",
+      "tone": "calm",
+      "maxLength": 160
+    },
+    "apps.domains": {
+      "description": "Apps page and app pages (web apps of a space: previews, versions, settings). Heading.",
+      "tone": "neutral",
+      "maxLength": 24
+    },
+    "apps.domains.later": {
+      "description": "Apps page and app pages (web apps of a space: previews, versions, settings). Own domains are approved, but the page cannot add one yet.",
+      "tone": "neutral",
+      "maxLength": 60
+    },
+    "apps.domains.notApproved": {
+      "description": "Apps page and app pages (web apps of a space: previews, versions, settings). Own domains are not approved for the space.",
+      "tone": "calm",
+      "maxLength": 80
+    },
+    "apps.empty.text": {
+      "description": "Apps page and app pages (web apps of a space: previews, versions, settings). Empty state text.",
+      "tone": "playful",
+      "maxLength": 160
+    },
+    "apps.empty.title": {
+      "description": "Apps page and app pages (web apps of a space: previews, versions, settings). Empty state title.",
+      "tone": "playful",
+      "maxLength": 40
+    },
+    "apps.error.bindingNotAllowed": {
+      "description": "Apps page and app pages (web apps of a space: previews, versions, settings). Error: a binding asks for more than the deployer has.",
+      "tone": "calm",
+      "maxLength": 140
+    },
+    "apps.error.manifest": {
+      "description": "Apps page and app pages (web apps of a space: previews, versions, settings). Error: app.yaml or the source is not valid. {message} is the server's text (English).",
+      "tone": "calm",
+      "maxLength": 200
+    },
+    "apps.error.planLimit": {
+      "description": "Apps page and app pages (web apps of a space: previews, versions, settings). Error: plan limit of apps.",
+      "tone": "calm",
+      "maxLength": 160
+    },
+    "apps.error.publicNotApproved": {
+      "description": "Apps page and app pages (web apps of a space: previews, versions, settings). Settings: public apps are not approved for the space (decision 22). {space} is the space name.",
+      "tone": "calm",
+      "maxLength": 140
+    },
+    "apps.error.publicNotOwner": {
+      "description": "Apps page and app pages (web apps of a space: previews, versions, settings). Settings: only owners and admins may make an app public.",
+      "tone": "calm",
+      "maxLength": 120
+    },
+    "apps.error.secretMissing": {
+      "description": "Apps page and app pages (web apps of a space: previews, versions, settings). Error: a secret has no value.",
+      "tone": "calm",
+      "maxLength": 120
+    },
+    "apps.error.slugRetired": {
+      "description": "Apps page and app pages (web apps of a space: previews, versions, settings). Error: the app address was used before.",
+      "tone": "calm",
+      "maxLength": 120
+    },
+    "apps.error.stale": {
+      "description": "Apps page and app pages (web apps of a space: previews, versions, settings). Error: the approval is stale.",
+      "tone": "calm",
+      "maxLength": 100
+    },
+    "apps.error.tooLarge": {
+      "description": "Apps page and app pages (web apps of a space: previews, versions, settings). Error: the archive is too large.",
+      "tone": "calm",
+      "maxLength": 140
+    },
+    "apps.fact.access": {
+      "description": "Apps page and app pages (web apps of a space: previews, versions, settings). Fact label.",
+      "tone": "neutral",
+      "maxLength": 24
+    },
+    "apps.fact.code": {
+      "description": "Apps page and app pages (web apps of a space: previews, versions, settings). Fact label on a preview: where its files come from.",
+      "tone": "neutral",
+      "maxLength": 16
+    },
+    "apps.fact.code.file": {
+      "description": "Apps page and app pages (web apps of a space: previews, versions, settings). Code fact: from a .zip or .tar.gz file.",
+      "tone": "neutral",
+      "maxLength": 30
+    },
+    "apps.fact.code.folder": {
+      "description": "Apps page and app pages (web apps of a space: previews, versions, settings). Code fact: from a folder.",
+      "tone": "neutral",
+      "maxLength": 30
+    },
+    "apps.fact.code.folderFiles": {
+      "description": "Apps page and app pages (web apps of a space: previews, versions, settings). Code fact: from a folder with {n} files.",
+      "tone": "neutral",
+      "maxLength": 40
+    },
+    "apps.fact.live": {
+      "description": "Apps page and app pages (web apps of a space: previews, versions, settings). Fact label: the live version.",
+      "tone": "neutral",
+      "maxLength": 16
+    },
+    "apps.fact.notYet": {
+      "description": "Apps page and app pages (web apps of a space: previews, versions, settings). Fact value before the first publish.",
+      "tone": "neutral",
+      "maxLength": 30
+    },
+    "apps.fact.published": {
+      "description": "Apps page and app pages (web apps of a space: previews, versions, settings). After the version: when it was published. {when} is a relative time.",
+      "tone": "neutral",
+      "maxLength": 40
+    },
+    "apps.fact.runtime": {
+      "description": "Apps page and app pages (web apps of a space: previews, versions, settings). Fact label: the runtime (static, node22) in mono.",
+      "tone": "neutral",
+      "maxLength": 20
+    },
+    "apps.fact.version": {
+      "description": "Apps page and app pages (web apps of a space: previews, versions, settings). A live version by its number.",
+      "tone": "neutral",
+      "maxLength": 20
+    },
+    "apps.intro": {
+      "description": "Apps page and app pages (web apps of a space: previews, versions, settings). Intro line under the title.",
+      "tone": "neutral",
+      "maxLength": 160
+    },
+    "apps.log": {
+      "description": "Apps page and app pages (web apps of a space: previews, versions, settings). Section heading: the build and start log of a preview.",
+      "tone": "neutral",
+      "maxLength": 30
+    },
+    "apps.log.empty": {
+      "description": "Apps page and app pages (web apps of a space: previews, versions, settings). Empty log.",
+      "tone": "neutral",
+      "maxLength": 40
+    },
+    "apps.log.level.debug": {
+      "description": "Apps page and app pages (web apps of a space: previews, versions, settings). Log level.",
+      "tone": "neutral",
+      "maxLength": 10
+    },
+    "apps.log.level.error": {
+      "description": "Apps page and app pages (web apps of a space: previews, versions, settings). Log level.",
+      "tone": "neutral",
+      "maxLength": 10
+    },
+    "apps.log.level.info": {
+      "description": "Apps page and app pages (web apps of a space: previews, versions, settings). Log level.",
+      "tone": "neutral",
+      "maxLength": 10
+    },
+    "apps.log.level.warn": {
+      "description": "Apps page and app pages (web apps of a space: previews, versions, settings). Log level.",
+      "tone": "neutral",
+      "maxLength": 10
+    },
+    "apps.log.unavailable": {
+      "description": "Apps page and app pages (web apps of a space: previews, versions, settings). The log could not be read.",
+      "tone": "calm",
+      "maxLength": 60
+    },
+    "apps.log.waiting": {
+      "description": "Apps page and app pages (web apps of a space: previews, versions, settings). Empty log while the steps run.",
+      "tone": "neutral",
+      "maxLength": 60
+    },
+    "apps.new": {
+      "description": "Apps page and app pages (web apps of a space: previews, versions, settings). Button: make a new app.",
+      "tone": "neutral",
+      "maxLength": 24
+    },
+    "apps.new.access": {
+      "description": "Apps page and app pages (web apps of a space: previews, versions, settings). New app dialog: who can use it and what happens.",
+      "tone": "calm",
+      "maxLength": 160
+    },
+    "apps.new.change": {
+      "description": "Apps page and app pages (web apps of a space: previews, versions, settings). New app dialog: link to pick another folder.",
+      "tone": "neutral",
+      "maxLength": 16
+    },
+    "apps.new.from": {
+      "description": "Apps page and app pages (web apps of a space: previews, versions, settings). New app dialog, step 2: the picked folder.",
+      "tone": "neutral",
+      "maxLength": 80
+    },
+    "apps.new.name": {
+      "description": "Apps page and app pages (web apps of a space: previews, versions, settings). Field label.",
+      "tone": "neutral",
+      "maxLength": 24
+    },
+    "apps.new.nameHint": {
+      "description": "Apps page and app pages (web apps of a space: previews, versions, settings). Hint under the name field.",
+      "tone": "calm",
+      "maxLength": 120
+    },
+    "apps.new.pick": {
+      "description": "Apps page and app pages (web apps of a space: previews, versions, settings). New app dialog, step 1.",
+      "tone": "neutral",
+      "maxLength": 120
+    },
+    "apps.new.placeholder": {
+      "description": "Apps page and app pages (web apps of a space: previews, versions, settings). Placeholder of the name field: an example app name.",
+      "tone": "playful",
+      "maxLength": 30
+    },
+    "apps.new.retry": {
+      "description": "Apps page and app pages (web apps of a space: previews, versions, settings). New app dialog: the app exists, its first preview failed; try again.",
+      "tone": "calm",
+      "maxLength": 30
+    },
+    "apps.new.started": {
+      "description": "Apps page and app pages (web apps of a space: previews, versions, settings). Toast after New app.",
+      "tone": "playful",
+      "maxLength": 80
+    },
+    "apps.new.submit": {
+      "description": "Apps page and app pages (web apps of a space: previews, versions, settings). New app dialog: submit button (creates the app and its first preview).",
+      "tone": "neutral",
+      "maxLength": 30
+    },
+    "apps.new.title": {
+      "description": "Apps page and app pages (web apps of a space: previews, versions, settings). Title of the New app dialog.",
+      "tone": "neutral",
+      "maxLength": 24
+    },
+    "apps.new.useFolder": {
+      "description": "Apps page and app pages (web apps of a space: previews, versions, settings). New app dialog: button that picks the current folder.",
+      "tone": "neutral",
+      "maxLength": 30
+    },
+    "apps.notLive": {
+      "description": "Apps page and app pages (web apps of a space: previews, versions, settings). Overview note before the first publish. {name} is the app name.",
+      "tone": "neutral",
+      "maxLength": 100
+    },
+    "apps.open": {
+      "description": "Apps page and app pages (web apps of a space: previews, versions, settings). Button: open the live app in a new tab.",
+      "tone": "neutral",
+      "maxLength": 20
+    },
+    "apps.preview.address": {
+      "description": "Apps page and app pages (web apps of a space: previews, versions, settings). Label of the preview's address.",
+      "tone": "neutral",
+      "maxLength": 24
+    },
+    "apps.preview.label": {
+      "description": "Apps page and app pages (web apps of a space: previews, versions, settings). Field label: a short label for the preview.",
+      "tone": "neutral",
+      "maxLength": 30
+    },
+    "apps.preview.labelHint": {
+      "description": "Apps page and app pages (web apps of a space: previews, versions, settings). Field hint.",
+      "tone": "neutral",
+      "maxLength": 80
+    },
+    "apps.preview.labelPlaceholder": {
+      "description": "Apps page and app pages (web apps of a space: previews, versions, settings). Field placeholder: an example label.",
+      "tone": "playful",
+      "maxLength": 30
+    },
+    "apps.preview.make": {
+      "description": "Apps page and app pages (web apps of a space: previews, versions, settings). Button: make a new preview from the app's folder.",
+      "tone": "neutral",
+      "maxLength": 24
+    },
+    "apps.preview.make.text": {
+      "description": "Apps page and app pages (web apps of a space: previews, versions, settings). Dialog text.",
+      "tone": "calm",
+      "maxLength": 160
+    },
+    "apps.preview.make.title": {
+      "description": "Apps page and app pages (web apps of a space: previews, versions, settings). Dialog title.",
+      "tone": "neutral",
+      "maxLength": 60
+    },
+    "apps.preview.of": {
+      "description": "Apps page and app pages (web apps of a space: previews, versions, settings). Line under a preview's title.",
+      "tone": "neutral",
+      "maxLength": 60
+    },
+    "apps.preview.open": {
+      "description": "Apps page and app pages (web apps of a space: previews, versions, settings). Button: open the preview in a new tab.",
+      "tone": "neutral",
+      "maxLength": 20
+    },
+    "apps.preview.open.named": {
+      "description": "Apps page and app pages (web apps of a space: previews, versions, settings). Accessible name of the Open preview button of one row.",
+      "tone": "neutral",
+      "maxLength": 60
+    },
+    "apps.preview.readyNote": {
+      "description": "Apps page and app pages (web apps of a space: previews, versions, settings). Note on a ready preview.",
+      "tone": "playful",
+      "maxLength": 140
+    },
+    "apps.preview.retry": {
+      "description": "Apps page and app pages (web apps of a space: previews, versions, settings). Button on a failed preview: make a new preview from the same files.",
+      "tone": "neutral",
+      "maxLength": 20
+    },
+    "apps.preview.unnamed": {
+      "description": "Apps page and app pages (web apps of a space: previews, versions, settings). Name of a preview without a label. {time} is a time (\"14:05\").",
+      "tone": "neutral",
+      "maxLength": 30
+    },
+    "apps.previews": {
+      "description": "Apps page and app pages (web apps of a space: previews, versions, settings). Section heading: previews of the app.",
+      "tone": "neutral",
+      "maxLength": 20
+    },
+    "apps.previews.empty": {
+      "description": "Apps page and app pages (web apps of a space: previews, versions, settings). Empty previews list.",
+      "tone": "neutral",
+      "maxLength": 50
+    },
+    "apps.previews.ended": {
+      "description": "Apps page and app pages (web apps of a space: previews, versions, settings). Section heading.",
+      "tone": "neutral",
+      "maxLength": 30
+    },
+    "apps.publish": {
+      "description": "Apps page and app pages (web apps of a space: previews, versions, settings). Button: make a preview live.",
+      "tone": "calm",
+      "maxLength": 16
+    },
+    "apps.publish.done": {
+      "description": "Apps page and app pages (web apps of a space: previews, versions, settings). Toast after publishing.",
+      "tone": "playful",
+      "maxLength": 60
+    },
+    "apps.publish.first": {
+      "description": "Apps page and app pages (web apps of a space: previews, versions, settings). Publish dialog text for the first publish.",
+      "tone": "calm",
+      "maxLength": 160
+    },
+    "apps.publish.named": {
+      "description": "Apps page and app pages (web apps of a space: previews, versions, settings). Accessible name of the Publish button of one row.",
+      "tone": "calm",
+      "maxLength": 50
+    },
+    "apps.publish.text": {
+      "description": "Apps page and app pages (web apps of a space: previews, versions, settings). Publish dialog text.",
+      "tone": "calm",
+      "maxLength": 160
+    },
+    "apps.publish.title": {
+      "description": "Apps page and app pages (web apps of a space: previews, versions, settings). Publish dialog title. {name} is the preview name.",
+      "tone": "calm",
+      "maxLength": 60
+    },
+    "apps.publishing": {
+      "description": "Apps page and app pages (web apps of a space: previews, versions, settings). Overview note while a publish runs.",
+      "tone": "calm",
+      "maxLength": 120
+    },
+    "apps.roles": {
+      "description": "Apps page and app pages (web apps of a space: previews, versions, settings). Settings section heading: roles that the app defines.",
+      "tone": "neutral",
+      "maxLength": 24
+    },
+    "apps.roles.default": {
+      "description": "Apps page and app pages (web apps of a space: previews, versions, settings). Badge of the default role.",
+      "tone": "neutral",
+      "maxLength": 40
+    },
+    "apps.roles.defaultHelp": {
+      "description": "Apps page and app pages (web apps of a space: previews, versions, settings). Under the default role.",
+      "tone": "neutral",
+      "maxLength": 80
+    },
+    "apps.roles.email": {
+      "description": "Apps page and app pages (web apps of a space: previews, versions, settings). Field label.",
+      "tone": "neutral",
+      "maxLength": 16
+    },
+    "apps.roles.emailPlaceholder": {
+      "description": "Apps page and app pages (web apps of a space: previews, versions, settings). Placeholder.",
+      "tone": "neutral",
+      "maxLength": 30
+    },
+    "apps.roles.everyone": {
+      "description": "Apps page and app pages (web apps of a space: previews, versions, settings). Choice and grantee name: all members of the space.",
+      "tone": "neutral",
+      "maxLength": 40
+    },
+    "apps.roles.fromApp": {
+      "description": "Apps page and app pages (web apps of a space: previews, versions, settings). Tooltip of a role description: the text comes from the app.",
+      "tone": "neutral",
+      "maxLength": 20
+    },
+    "apps.roles.give": {
+      "description": "Apps page and app pages (web apps of a space: previews, versions, settings). Form heading and accessible name.",
+      "tone": "neutral",
+      "maxLength": 30
+    },
+    "apps.roles.giveButton": {
+      "description": "Apps page and app pages (web apps of a space: previews, versions, settings). Submit button.",
+      "tone": "neutral",
+      "maxLength": 16
+    },
+    "apps.roles.given": {
+      "description": "Apps page and app pages (web apps of a space: previews, versions, settings). Toast.",
+      "tone": "neutral",
+      "maxLength": 60
+    },
+    "apps.roles.holders": {
+      "description": "Apps page and app pages (web apps of a space: previews, versions, settings). Accessible name of the list of holders.",
+      "tone": "neutral",
+      "maxLength": 40
+    },
+    "apps.roles.inactive": {
+      "description": "Apps page and app pages (web apps of a space: previews, versions, settings). Badge of an inactive role: grants stay.",
+      "tone": "calm",
+      "maxLength": 30
+    },
+    "apps.roles.includesUse": {
+      "description": "Apps page and app pages (web apps of a space: previews, versions, settings). Hint.",
+      "tone": "neutral",
+      "maxLength": 60
+    },
+    "apps.roles.intro": {
+      "description": "Apps page and app pages (web apps of a space: previews, versions, settings). Intro of app roles.",
+      "tone": "neutral",
+      "maxLength": 120
+    },
+    "apps.roles.noLive": {
+      "description": "Apps page and app pages (web apps of a space: previews, versions, settings). No live version yet.",
+      "tone": "neutral",
+      "maxLength": 80
+    },
+    "apps.roles.none": {
+      "description": "Apps page and app pages (web apps of a space: previews, versions, settings). No app roles.",
+      "tone": "neutral",
+      "maxLength": 60
+    },
+    "apps.roles.remove": {
+      "description": "Apps page and app pages (web apps of a space: previews, versions, settings). Button: take the role away.",
+      "tone": "neutral",
+      "maxLength": 16
+    },
+    "apps.roles.remove.named": {
+      "description": "Apps page and app pages (web apps of a space: previews, versions, settings). Accessible name of the Remove button.",
+      "tone": "neutral",
+      "maxLength": 60
+    },
+    "apps.roles.removed": {
+      "description": "Apps page and app pages (web apps of a space: previews, versions, settings). Toast.",
+      "tone": "neutral",
+      "maxLength": 60
+    },
+    "apps.roles.role": {
+      "description": "Apps page and app pages (web apps of a space: previews, versions, settings). Field label.",
+      "tone": "neutral",
+      "maxLength": 16
+    },
+    "apps.roles.someone": {
+      "description": "Apps page and app pages (web apps of a space: previews, versions, settings). A grantee without a name.",
+      "tone": "neutral",
+      "maxLength": 16
+    },
+    "apps.roles.who": {
+      "description": "Apps page and app pages (web apps of a space: previews, versions, settings). Legend: who gets the role.",
+      "tone": "neutral",
+      "maxLength": 16
+    },
+    "apps.roles.who.email": {
+      "description": "Apps page and app pages (web apps of a space: previews, versions, settings). Choice.",
+      "tone": "neutral",
+      "maxLength": 40
+    },
+    "apps.secrets": {
+      "description": "Apps page and app pages (web apps of a space: previews, versions, settings). Settings section heading.",
+      "tone": "neutral",
+      "maxLength": 16
+    },
+    "apps.secrets.entered": {
+      "description": "Apps page and app pages (web apps of a space: previews, versions, settings). Secret kind.",
+      "tone": "neutral",
+      "maxLength": 24
+    },
+    "apps.secrets.generated": {
+      "description": "Apps page and app pages (web apps of a space: previews, versions, settings). Secret kind.",
+      "tone": "neutral",
+      "maxLength": 20
+    },
+    "apps.secrets.namesOnly": {
+      "description": "Apps page and app pages (web apps of a space: previews, versions, settings). Note under the secrets.",
+      "tone": "calm",
+      "maxLength": 120
+    },
+    "apps.secrets.noLive": {
+      "description": "Apps page and app pages (web apps of a space: previews, versions, settings). No live version yet.",
+      "tone": "neutral",
+      "maxLength": 70
+    },
+    "apps.secrets.none": {
+      "description": "Apps page and app pages (web apps of a space: previews, versions, settings). No secrets in app.yaml.",
+      "tone": "neutral",
+      "maxLength": 50
+    },
+    "apps.settings.access": {
+      "description": "Apps page and app pages (web apps of a space: previews, versions, settings). Settings section heading.",
+      "tone": "neutral",
+      "maxLength": 24
+    },
+    "apps.settings.access.legend": {
+      "description": "Apps page and app pages (web apps of a space: previews, versions, settings). Legend of the access choices.",
+      "tone": "neutral",
+      "maxLength": 30
+    },
+    "apps.settings.access.platform": {
+      "description": "Apps page and app pages (web apps of a space: previews, versions, settings). Access choice: platform.",
+      "tone": "neutral",
+      "maxLength": 60
+    },
+    "apps.settings.access.public": {
+      "description": "Apps page and app pages (web apps of a space: previews, versions, settings). Access choice: public.",
+      "tone": "calm",
+      "maxLength": 30
+    },
+    "apps.settings.public.confirm": {
+      "description": "Apps page and app pages (web apps of a space: previews, versions, settings). Confirm button.",
+      "tone": "calm",
+      "maxLength": 24
+    },
+    "apps.settings.public.text": {
+      "description": "Apps page and app pages (web apps of a space: previews, versions, settings). Confirm dialog text.",
+      "tone": "calm",
+      "maxLength": 100
+    },
+    "apps.settings.public.title": {
+      "description": "Apps page and app pages (web apps of a space: previews, versions, settings). Confirm dialog title.",
+      "tone": "calm",
+      "maxLength": 60
+    },
+    "apps.settings.readOnly": {
+      "description": "Apps page and app pages (web apps of a space: previews, versions, settings). Settings for a person who may not change them.",
+      "tone": "calm",
+      "maxLength": 80
+    },
+    "apps.settings.saved": {
+      "description": "Apps page and app pages (web apps of a space: previews, versions, settings). Toast after saving settings.",
+      "tone": "neutral",
+      "maxLength": 20
+    },
+    "apps.status.attention": {
+      "description": "Apps page and app pages (web apps of a space: previews, versions, settings). Status badge of an app with a problem.",
+      "tone": "calm",
+      "maxLength": 24
+    },
+    "apps.status.failed": {
+      "description": "Apps page and app pages (web apps of a space: previews, versions, settings). Status badge of an app that failed.",
+      "tone": "calm",
+      "maxLength": 20
+    },
+    "apps.status.notLive": {
+      "description": "Apps page and app pages (web apps of a space: previews, versions, settings). Status badge of an app before its first publish.",
+      "tone": "neutral",
+      "maxLength": 24
+    },
+    "apps.status.paused": {
+      "description": "Apps page and app pages (web apps of a space: previews, versions, settings). Status badge of a paused app (in the trash, over a limit or blocked).",
+      "tone": "calm",
+      "maxLength": 16
+    },
+    "apps.status.publishing": {
+      "description": "Apps page and app pages (web apps of a space: previews, versions, settings). Status badge while a publish runs.",
+      "tone": "neutral",
+      "maxLength": 20
+    },
+    "apps.step.bindings": {
+      "description": "Apps page and app pages (web apps of a space: previews, versions, settings). Step name (bindings).",
+      "tone": "neutral",
+      "maxLength": 30
+    },
+    "apps.step.build": {
+      "description": "Apps page and app pages (web apps of a space: previews, versions, settings). Step name (build, node22 apps).",
+      "tone": "neutral",
+      "maxLength": 30
+    },
+    "apps.step.check": {
+      "description": "Apps page and app pages (web apps of a space: previews, versions, settings). Step name (check).",
+      "tone": "neutral",
+      "maxLength": 30
+    },
+    "apps.step.code": {
+      "description": "Apps page and app pages (web apps of a space: previews, versions, settings). Under a failed step: the machine-readable reason. {code} is a snake_case code.",
+      "tone": "neutral",
+      "maxLength": 60
+    },
+    "apps.step.image": {
+      "description": "Apps page and app pages (web apps of a space: previews, versions, settings). Step name (image).",
+      "tone": "neutral",
+      "maxLength": 30
+    },
+    "apps.step.migrations": {
+      "description": "Apps page and app pages (web apps of a space: previews, versions, settings). Step name (migrations).",
+      "tone": "neutral",
+      "maxLength": 30
+    },
+    "apps.step.start": {
+      "description": "Apps page and app pages (web apps of a space: previews, versions, settings). Step name (start).",
+      "tone": "neutral",
+      "maxLength": 30
+    },
+    "apps.step.switch": {
+      "description": "Apps page and app pages (web apps of a space: previews, versions, settings). Step name (switch).",
+      "tone": "neutral",
+      "maxLength": 30
+    },
+    "apps.step.test": {
+      "description": "Apps page and app pages (web apps of a space: previews, versions, settings). Step name (test).",
+      "tone": "neutral",
+      "maxLength": 30
+    },
+    "apps.step.unpack": {
+      "description": "Apps page and app pages (web apps of a space: previews, versions, settings). Step name (unpack).",
+      "tone": "neutral",
+      "maxLength": 30
+    },
+    "apps.step.validate": {
+      "description": "Apps page and app pages (web apps of a space: previews, versions, settings). Step name (validate).",
+      "tone": "neutral",
+      "maxLength": 40
+    },
+    "apps.stepHelp.build": {
+      "description": "Apps page and app pages (web apps of a space: previews, versions, settings). Failed build step.",
+      "tone": "calm",
+      "maxLength": 80
+    },
+    "apps.stepHelp.check": {
+      "description": "Apps page and app pages (web apps of a space: previews, versions, settings). Failed check step.",
+      "tone": "calm",
+      "maxLength": 100
+    },
+    "apps.stepHelp.migration": {
+      "description": "Apps page and app pages (web apps of a space: previews, versions, settings). Failed migrations step.",
+      "tone": "calm",
+      "maxLength": 80
+    },
+    "apps.stepHelp.other": {
+      "description": "Apps page and app pages (web apps of a space: previews, versions, settings). Failed step without more copy.",
+      "tone": "calm",
+      "maxLength": 100
+    },
+    "apps.stepHelp.start": {
+      "description": "Apps page and app pages (web apps of a space: previews, versions, settings). Failed start step.",
+      "tone": "calm",
+      "maxLength": 80
+    },
+    "apps.stepState.done": {
+      "description": "Apps page and app pages (web apps of a space: previews, versions, settings). State of a done step.",
+      "tone": "neutral",
+      "maxLength": 16
+    },
+    "apps.stepState.failed": {
+      "description": "Apps page and app pages (web apps of a space: previews, versions, settings). State of a failed step.",
+      "tone": "calm",
+      "maxLength": 20
+    },
+    "apps.stepState.pending": {
+      "description": "Apps page and app pages (web apps of a space: previews, versions, settings). State of a step.",
+      "tone": "neutral",
+      "maxLength": 16
+    },
+    "apps.stepState.running": {
+      "description": "Apps page and app pages (web apps of a space: previews, versions, settings). State of a running step.",
+      "tone": "neutral",
+      "maxLength": 16
+    },
+    "apps.stepState.skipped": {
+      "description": "Apps page and app pages (web apps of a space: previews, versions, settings). State of a skipped step.",
+      "tone": "neutral",
+      "maxLength": 20
+    },
+    "apps.steps": {
+      "description": "Apps page and app pages (web apps of a space: previews, versions, settings). Section heading: the steps of a preview.",
+      "tone": "neutral",
+      "maxLength": 16
+    },
+    "apps.tab.overview": {
+      "description": "Apps page and app pages (web apps of a space: previews, versions, settings). Tab.",
+      "tone": "neutral",
+      "maxLength": 16
+    },
+    "apps.tab.settings": {
+      "description": "Apps page and app pages (web apps of a space: previews, versions, settings). Tab.",
+      "tone": "neutral",
+      "maxLength": 16
+    },
+    "apps.tab.versions": {
+      "description": "Apps page and app pages (web apps of a space: previews, versions, settings). Tab: previews and live versions.",
+      "tone": "neutral",
+      "maxLength": 16
+    },
+    "apps.table.caption": {
+      "description": "Apps page and app pages (web apps of a space: previews, versions, settings). Caption of the table of apps (for screen readers).",
+      "tone": "neutral",
+      "maxLength": 40
+    },
+    "apps.table.where": {
+      "description": "Apps page and app pages (web apps of a space: previews, versions, settings). Column header: the folder the app is in.",
+      "tone": "neutral",
+      "maxLength": 20
+    },
+    "apps.tabs": {
+      "description": "Apps page and app pages (web apps of a space: previews, versions, settings). Accessible name of the tab bar of an app.",
+      "tone": "neutral",
+      "maxLength": 30
+    },
+    "apps.title": {
+      "description": "Apps page and app pages (web apps of a space: previews, versions, settings). Page title (h1) of the list of apps.",
+      "tone": "neutral",
+      "maxLength": 24
+    },
+    "apps.version.isLive": {
+      "description": "Apps page and app pages (web apps of a space: previews, versions, settings). Note on the page of the live version.",
+      "tone": "playful",
+      "maxLength": 80
+    },
+    "apps.version.of": {
+      "description": "Apps page and app pages (web apps of a space: previews, versions, settings). Line under a version's title.",
+      "tone": "neutral",
+      "maxLength": 60
+    },
+    "apps.versions": {
+      "description": "Apps page and app pages (web apps of a space: previews, versions, settings). Section heading: versions that were live.",
+      "tone": "neutral",
+      "maxLength": 30
+    },
+    "apps.versions.empty": {
+      "description": "Apps page and app pages (web apps of a space: previews, versions, settings). Empty versions list.",
+      "tone": "neutral",
+      "maxLength": 50
+    },
     "audit.aMember": {
       "description": "Activity log of the space (Space settings): one line per event, \"<who> <verb phrase> <object>\". Neutral and exact: it is a security record. Stand-in for a member whose name Ruum cannot show, inside a sentence (lower case).",
       "tone": "calm",
@@ -2824,6 +3659,11 @@
       "tone": "neutral",
       "maxLength": 40
     },
+    "files.uploadFolder": {
+      "description": "Files page: folder upload (a folder with its subfolders and files). Button and accessible name of the folder picker.",
+      "tone": "neutral",
+      "maxLength": 24
+    },
     "files.welcome.agent": {
       "description": "Files page: the list of items in a folder, the selection bar, the welcome card and the empty states. Welcome card point 3: connect an AI agent, limited to chosen folders. Friendly, but exact about the limit.",
       "tone": "playful",
@@ -2848,6 +3688,46 @@
       "description": "Files page: the list of items in a folder, the selection bar, the welcome card and the empty states. Welcome card point 2: every change is kept as a version. Friendly.",
       "tone": "playful",
       "maxLength": 110
+    },
+    "folderUpload.full.text": {
+      "description": "Files page: folder upload (a folder with its subfolders and files). Text when the folder does not fit. {size} and {free} are sizes.",
+      "tone": "calm",
+      "maxLength": 160
+    },
+    "folderUpload.full.title": {
+      "description": "Files page: folder upload (a folder with its subfolders and files). Title of the dialog when the folder is larger than the free storage. \"Room\" means storage space here, not a Ruum space.",
+      "tone": "calm",
+      "maxLength": 40
+    },
+    "folderUpload.limit.continue": {
+      "description": "Files page: folder upload (a folder with its subfolders and files). Button: upload the files that fit.",
+      "tone": "neutral",
+      "maxLength": 40
+    },
+    "folderUpload.limit.text": {
+      "description": "Files page: folder upload (a folder with its subfolders and files). Text above the list of files that are too large. {max} is a size (\"5 GB\").",
+      "tone": "calm",
+      "maxLength": 120
+    },
+    "folderUpload.limit.title": {
+      "description": "Files page: folder upload (a folder with its subfolders and files). Title of the dialog when files are over the plan's file size limit.",
+      "tone": "calm",
+      "maxLength": 50
+    },
+    "folderUpload.making": {
+      "description": "Files page: folder upload (a folder with its subfolders and files). Status while Ruum makes the folders of the upload. {done} and {total} are numbers.",
+      "tone": "neutral",
+      "maxLength": 50
+    },
+    "folderUpload.reading": {
+      "description": "Files page: folder upload (a folder with its subfolders and files). Status while the browser reads the folder.",
+      "tone": "neutral",
+      "maxLength": 40
+    },
+    "folderUpload.tooDeep": {
+      "description": "Files page: folder upload (a folder with its subfolders and files). Error when a dropped folder nests too deep. {n} is a number (32).",
+      "tone": "calm",
+      "maxLength": 120
     },
     "format.size.b": {
       "description": "Units and relative times, filled in by code. Keep them short. A size in bytes. {n} is a formatted number. Keep the non-breaking space.",
@@ -4133,6 +5013,11 @@
       "description": "App frame on every page: top bar, navigation, space switcher, banners, window title. Navigation item: Agents.",
       "tone": "neutral",
       "maxLength": 30
+    },
+    "shell.nav.apps": {
+      "description": "Main navigation: the apps of this space (web apps).",
+      "tone": "neutral",
+      "maxLength": 16
     },
     "shell.nav.files": {
       "description": "App frame on every page: top bar, navigation, space switcher, banners, window title. Navigation item: Files.",

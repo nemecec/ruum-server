@@ -59,6 +59,8 @@ const TENANT_PATHS = [
   /^\/v1\/changes(\/|$)/,
   /^\/v1\/share-links\/(?!resolve$)[^/]+$/,
   /^\/v1\/me\/app-passwords(\/|$)/,
+  // Web apps (step 3): every operation under /v1/apps takes the tenant header (card UI-APPS).
+  /^\/v1\/apps(\/|$)/,
 ]
 
 /** True when the operation at this path takes the `Ruum-Tenant` header. */

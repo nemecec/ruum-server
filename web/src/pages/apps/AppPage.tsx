@@ -1,0 +1,371 @@
+// The page of one app (card UI-APPS; docs/ux/apps/screens.md A3, A4, A15): its status and address,
+// and the tabs Overview, Versions and Settings. A person does here what an agent does over MCP:
+// make a preview from the app's folder, publish it, go back to an older version, and change who
+// can use the app.
+
+import { useState } from 'react'
+import { Link, useNavigate, useParams } from 'react-router'
+import { RuumApiError } from '../../api/client'
+import { Actor } from '../../app/names'
+import { tenantPath, useTenant } from '../../app/tenant'
+import { formatDate, formatWhen } from '../../components/format'
+import {
+  Actions,
+  Badge,
+  Breadcrumbs,
+  ButtonAnchor,
+  Button,
+  ConfirmDialog,
+  CopyField,
+  Crumb,
+  CurrentCrumb,
+  Dialog,
+  Fact,
+  Facts,
+  Field,
+  List,
+  ListEmpty,
+  ListRow,
+  Loaded,
+  Note,
+  Row,
+  Stack,
+  Tabs,
+  Text,
+  TextInput,
+  Toolbar,
+  useToast,
+} from '../../ui'
+import { t } from '../../i18n'
+import { deployAgain, deployFolder, publish, type App, type Deployment } from './api'
+import { AppErrorNote, appErrorText } from './AppError'
+import { AppSettingsTab } from './AppSettings'
+import { appBadge, deploymentBadge, isRunning, versionNumbers } from './status'
+import { deploymentTitle, useAppData, type AppData } from './useAppData'
+
+export function AppPage() {
+  const { appId = '', tab = 'overview' } = useParams()
+  const { tenant } = useTenant()
+  const state = useAppData(appId)
+  return (
+    <Loaded state={state} skeleton={4}>
+      {(data) => <AppView data={data} tab={tab} tenantId={tenant.id} reload={state.reload} />}
+    </Loaded>
+  )
+}
+
+function AppView({ data, tab, tenantId, reload }: { data: AppData; tab: string; tenantId: string; reload: () => void }) {
+  const { app, deployments } = data
+  const id = app.node.id
+  const badge = appBadge(app)
+  const base = tenantPath(tenantId, 'apps', id)
+  const [deploying, setDeploying] = useState(false)
+  const perms = app.my_permissions
+  return (
+    <Stack gap={4}>
+      <Breadcrumbs>
+        <Crumb>
+          <Link to={tenantPath(tenantId, 'apps')}>{t('apps.title')}</Link>
+        </Crumb>
+        <CurrentCrumb>{app.node.name}</CurrentCrumb>
+      </Breadcrumbs>
+      <Toolbar>
+        <Row gap={3}>
+          <h1>{app.node.name}</h1>
+          <span role="status">
+            <Badge tone={badge.tone}>{badge.text}</Badge>
+          </span>
+        </Row>
+        <Actions>
+          {perms?.deploy && <Button onClick={() => setDeploying(true)}>{t('apps.preview.make')}</Button>}
+          {app.live_deployment && (
+            <ButtonAnchor variant="primary" href={app.url} target="_blank" rel="noopener noreferrer">
+              {t('apps.open')}
+            </ButtonAnchor>
+          )}
+        </Actions>
+      </Toolbar>
+      {app.live_deployment ? (
+        <CopyField label={t('apps.address')} value={app.url} />
+      ) : (
+        <Text tone="muted">{t('apps.address.later')}</Text>
+      )}
+      <Tabs
+        label={t('apps.tabs')}
+        items={[
+          { to: base, label: t('apps.tab.overview'), end: true },
+          { to: `${base}/versions`, label: t('apps.tab.versions'), end: true },
+          { to: `${base}/settings`, label: t('apps.tab.settings') },
+        ]}
+      />
+      {tab === 'versions' ? (
+        <VersionsTab app={app} deployments={deployments} tenantId={tenantId} onChanged={reload} />
+      ) : tab === 'settings' ? (
+        <AppSettingsTab app={app} onChanged={reload} />
+      ) : (
+        <OverviewTab app={app} deployments={deployments} tenantId={tenantId} onChanged={reload} onDeploy={() => setDeploying(true)} />
+      )}
+      {deploying && <MakePreviewDialog app={app} deployments={deployments} onClose={() => setDeploying(false)} />}
+    </Stack>
+  )
+}
+
+/** The link to the page of a preview or a version. */
+function deploymentPath(tenantId: string, d: Deployment): string {
+  return tenantPath(tenantId, 'apps', d.app_id, 'versions', d.id)
+}
+
+function OverviewTab(props: { app: App; deployments: Deployment[]; tenantId: string; onChanged: () => void; onDeploy: () => void }) {
+  const { app, deployments, tenantId } = props
+  const numbers = versionNumbers(deployments)
+  const live = app.live_deployment
+  const previews = deployments.filter((d) => d.environment === 'preview' && (d.state === 'ready' || isRunning(d)))
+  return (
+    <Stack gap={4}>
+      {!live && (
+        <Note>
+          {t('apps.notLive', { name: app.node.name })}
+          {app.my_permissions?.deploy && previews.length === 0 && (
+            <>
+              {' '}
+              <Button variant="link" onClick={props.onDeploy}>
+                {t('apps.preview.make')}
+              </Button>
+            </>
+          )}
+        </Note>
+      )}
+      {app.status.state === 'updating' && <Note role="status">{t('apps.publishing', { name: app.node.name })}</Note>}
+      <Facts>
+        <Fact label={t('apps.fact.live')}>
+          {live ? (
+            <>
+              {t('apps.fact.version', { n: numbers.get(live.id) ?? 1 })}
+              {live.published_at && (
+                <>
+                  {', '}
+                  <span title={formatDate(live.published_at)}>{t('apps.fact.published', { when: formatWhen(live.published_at) })}</span>
+                  {' · '}
+                  <Actor pair={live.created_by} />
+                </>
+              )}
+            </>
+          ) : (
+            t('apps.fact.notYet')
+          )}
+        </Fact>
+        <Fact label={t('apps.fact.access')}>
+          {app.settings.access === 'public' ? t('apps.settings.access.public') : t('apps.settings.access.platform')}
+        </Fact>
+      </Facts>
+      <section aria-labelledby="previews-title">
+        <Stack gap={2}>
+          <h2 id="previews-title">{t('apps.previews')}</h2>
+          <DeploymentList items={previews} numbers={numbers} app={app} tenantId={tenantId} onChanged={props.onChanged} empty={t('apps.previews.empty')} />
+        </Stack>
+      </section>
+    </Stack>
+  )
+}
+
+function VersionsTab(props: { app: App; deployments: Deployment[]; tenantId: string; onChanged: () => void }) {
+  const { app, deployments, tenantId } = props
+  const numbers = versionNumbers(deployments)
+  const previews = deployments.filter((d) => d.environment === 'preview' && d.state !== 'expired' && d.state !== 'superseded')
+  const ended = deployments.filter((d) => d.environment === 'preview' && (d.state === 'expired' || d.state === 'superseded'))
+  const live = deployments.filter((d) => d.environment === 'live')
+  return (
+    <Stack gap={5}>
+      <section aria-labelledby="previews-title">
+        <Stack gap={2}>
+          <h2 id="previews-title">{t('apps.previews')}</h2>
+          <DeploymentList items={previews} numbers={numbers} app={app} tenantId={tenantId} onChanged={props.onChanged} empty={t('apps.previews.empty')} />
+        </Stack>
+      </section>
+      <section aria-labelledby="versions-title">
+        <Stack gap={2}>
+          <h2 id="versions-title">{t('apps.versions')}</h2>
+          <DeploymentList items={live} numbers={numbers} app={app} tenantId={tenantId} onChanged={props.onChanged} empty={t('apps.versions.empty')} />
+        </Stack>
+      </section>
+      {ended.length > 0 && (
+        <section aria-labelledby="ended-title">
+          <Stack gap={2}>
+            <h2 id="ended-title">{t('apps.previews.ended')}</h2>
+            <DeploymentList items={ended} numbers={numbers} app={app} tenantId={tenantId} onChanged={props.onChanged} empty="" />
+          </Stack>
+        </section>
+      )}
+    </Stack>
+  )
+}
+
+function DeploymentList(props: { items: Deployment[]; numbers: Map<string, number>; app: App; tenantId: string; onChanged: () => void; empty: string }) {
+  const { items, numbers, app, tenantId } = props
+  return (
+    <List>
+      {items.length === 0 && <ListEmpty>{props.empty}</ListEmpty>}
+      {items.map((d) => {
+        const badge = deploymentBadge(d)
+        return (
+          <ListRow key={d.id} block>
+            <Row justify="between">
+              <Row gap={2}>
+                <Link to={deploymentPath(tenantId, d)}>{deploymentTitle(d, numbers)}</Link>
+                {badge && <Badge tone={badge.tone}>{badge.text}</Badge>}
+              </Row>
+              <DeploymentActions d={d} app={app} numbers={numbers} onChanged={props.onChanged} />
+            </Row>
+            <Text tone="muted" size="sm">
+              {d.environment === 'live' && d.label ? `${d.label} · ` : ''}
+              <span title={formatDate(d.published_at ?? d.created_at)}>
+                {d.environment === 'live' && d.published_at ? t('apps.fact.published', { when: formatWhen(d.published_at) }) : formatWhen(d.created_at)}
+              </span>
+              {' · '}
+              <Actor pair={d.created_by} />
+            </Text>
+          </ListRow>
+        )
+      })}
+    </List>
+  )
+}
+
+/** Open, Publish (a ready preview) and Go back (an older version). */
+export function DeploymentActions({ d, app, numbers, onChanged }: { d: Deployment; app: App; numbers: Map<string, number>; onChanged: () => void }) {
+  const [asking, setAsking] = useState<'publish' | 'back' | null>(null)
+  const canPublish = Boolean(app.my_permissions?.publish)
+  const preview = d.environment === 'preview'
+  return (
+    <Actions>
+      {preview && d.state === 'ready' && d.url && (
+        <ButtonAnchor size="sm" href={d.url} target="_blank" rel="noopener noreferrer" aria-label={t('apps.preview.open.named', { name: deploymentTitle(d, numbers) })}>
+          {t('apps.preview.open')}
+        </ButtonAnchor>
+      )}
+      {canPublish && preview && d.state === 'ready' && (
+        <Button size="sm" variant="primary" onClick={() => setAsking('publish')} aria-label={t('apps.publish.named', { name: deploymentTitle(d, numbers) })}>
+          {t('apps.publish')}
+        </Button>
+      )}
+      {canPublish && !preview && (d.state === 'superseded' || d.state === 'rolled_back') && (
+        <Button size="sm" onClick={() => setAsking('back')} aria-label={t('apps.back.named', { name: deploymentTitle(d, numbers) })}>
+          {t('apps.back')}
+        </Button>
+      )}
+      {asking && <PublishDialog d={d} app={app} numbers={numbers} back={asking === 'back'} onClose={() => setAsking(null)} onDone={onChanged} />}
+    </Actions>
+  )
+}
+
+/**
+ * Publish a preview, or go back to an older version (copy.md 3.9, "Publish, requests and going
+ * back"). The dialog is the confirmation; a person publishes at once. Going back across a table
+ * change asks once more ("Go back anyway", `force`): the tables stay as they are.
+ */
+export function PublishDialog(props: {
+  d: Deployment
+  app: App
+  numbers: Map<string, number>
+  back: boolean
+  onClose: () => void
+  /** With the new live deployment (each publish and each Go back is a new version). */
+  onDone: (live: Deployment | null) => void
+}) {
+  const { d, app, numbers, back } = props
+  const { toast } = useToast()
+  const { tenant } = useTenant()
+  const [force, setForce] = useState(false)
+  const live = app.live_deployment
+  const liveNumber = live ? (numbers.get(live.id) ?? 1) : null
+  // The new live deployment is a new version of the app node: the next number.
+  const next = Math.max(0, ...numbers.values()) + 1
+  const name = deploymentTitle(d, numbers)
+  const title = back ? t('apps.back.title', { name }) : t('apps.publish.title', { name })
+  const message = back
+    ? force
+      ? t('apps.back.migration')
+      : t('apps.back.text', { name, live: liveNumber ?? 0 })
+    : liveNumber
+      ? t('apps.publish.text', { n: next, app: app.node.name, live: liveNumber })
+      : t('apps.publish.first', { n: next, app: app.node.name })
+  return (
+    <ConfirmDialog
+      title={title}
+      message={message}
+      confirmLabel={back ? (force ? t('apps.back.anyway') : t('apps.back')) : t('apps.publish')}
+      onClose={props.onClose}
+      onConfirm={async () => {
+        let live: Deployment | null = null
+        try {
+          const res = await publish(app.node.id, d.id, force)
+          live = 'id' in res ? res : null
+        } catch (e) {
+          // A rollback across a table change needs `force` (publishAppDeployment).
+          if (back && !force && e instanceof RuumApiError && e.status === 409 && /migration/i.test(e.message)) {
+            setForce(true)
+            throw new Error(t('apps.back.migration'))
+          }
+          if (e instanceof RuumApiError && e.hint) {
+            const text = appErrorText(e, tenant.name)
+            if (text) throw new Error(text)
+          }
+          throw e
+        }
+        props.onClose()
+        props.onDone(live)
+        toast(back ? t('apps.back.done', { name }) : t('apps.publish.done', { app: app.node.name, n: next }))
+      }}
+    />
+  )
+}
+
+/**
+ * Make a preview (copy.md 3.9): from the folder of the newest deployment, or from the folder the app
+ * is in. An optional label names it in the lists ("Sortable plant list").
+ */
+function MakePreviewDialog({ app, deployments, onClose }: { app: App; deployments: Deployment[]; onClose: () => void }) {
+  const navigate = useNavigate()
+  const { tenant } = useTenant()
+  const [label, setLabel] = useState('')
+  const [busy, setBusy] = useState(false)
+  const [error, setError] = useState<unknown>()
+  const last = deployments[0]
+  return (
+    <Dialog title={t('apps.preview.make.title', { name: app.node.name })} open onClose={() => !busy && onClose()}>
+      <Stack
+        as="form"
+        gap={4}
+        onSubmit={async (e) => {
+          e.preventDefault()
+          setBusy(true)
+          setError(undefined)
+          try {
+            const text = label.trim() || undefined
+            const d = last ? await deployAgain(app.node.id, last, text) : await deployFolder(app.node.id, app.node.parent_id!, text)
+            onClose()
+            navigate(deploymentPath(tenant.id, d))
+          } catch (err) {
+            setError(err)
+            setBusy(false)
+          }
+        }}
+      >
+        <Text>{t('apps.preview.make.text')}</Text>
+        <Field label={t('apps.preview.label')} hint={t('apps.preview.labelHint')}>
+          <TextInput maxLength={200} value={label} onChange={(e) => setLabel(e.target.value)} placeholder={t('apps.preview.labelPlaceholder')} />
+        </Field>
+        <AppErrorNote error={error} space={tenant.name} deploy />
+        <Actions>
+          <Button onClick={onClose} disabled={busy}>
+            {t('common.cancel')}
+          </Button>
+          <Button type="submit" variant="primary" busy={busy} disabled={busy}>
+            {t('apps.preview.make')}
+          </Button>
+        </Actions>
+      </Stack>
+    </Dialog>
+  )
+}
+
