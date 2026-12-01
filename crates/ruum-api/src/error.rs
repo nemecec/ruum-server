@@ -2,15 +2,18 @@
 //!
 //! **Reference IDs (card ERR-1).** Every `5xx` answer carries a short `reference` (ten characters
 //! of Crockford base32, for example `7K3QX9M2AB`) in its error JSON, and the server writes one log
-//! line with the same reference: `ERROR` for `500`, `502`, `504` and the other server errors,
-//! `WARN` for `501 not_implemented` and `503` (expected states, not failures). A person who sees
+//! line with the same reference. The level follows the error code, not only the status: `WARN`
+//! for `501 not_implemented`, `503 database_not_ready`, `503 unavailable` and `504
+//! statement_timeout` (expected states or a tenant's own slow query, not faults of the platform),
+//! `ERROR` for every other server error (`500 internal`, a bare `502`...). A person who sees
 //! the reference in the web UI can give it to the team, and the team finds the log line.
 //!
 //! **What the log line holds** (design 9.6: free text counts as personal; decision 0004-9: no
 //! literals in logs). Only typed fields, never free text: the reference, the status, the error
 //! code, the error kind ([`ErrorCause`]: `database`, `object_store`, `internal`, `panic`,
 //! `unhandled`), and for a database error its SQLSTATE and the names of the constraint and the
-//! table when they are plain identifiers of the platform schema; for an object store error the
+//! table when they are plain identifiers (only the shape is checked: on a tenant database this
+//! can be the tenant's own table or constraint name, never a value); for an object store error the
 //! name of its variant; for a panic its code location (file, line, column). The text of an
 //! `Error::Internal`, of an object store error, of a panic and the answer's `message` are never
 //! logged: they can hold names, paths and values. Each request runs in a span with its method and
@@ -94,8 +97,9 @@ impl ErrorCause {
     }
 }
 
-/// A plain identifier of the platform schema or a Rust variant name (`[A-Za-z_][A-Za-z0-9_]*`, at
-/// most 63 characters), else nothing: no value of a row or of a request passes this.
+/// A plain identifier (a table, a constraint) or a Rust variant name (`[A-Za-z_][A-Za-z0-9_]*`, at
+/// most 63 characters), else nothing: no value of a row or of a request passes this. Only the
+/// shape is checked: on a tenant database the name can be the tenant's own (backlog ERR1-D2).
 fn identifier(s: &str) -> Option<String> {
     let mut chars = s.chars();
     let ok = s.len() <= 63
@@ -146,8 +150,10 @@ pub fn cause_of(e: &Error) -> ErrorCause {
 /// The Crockford base32 alphabet (no I, L, O, U): easy to read aloud and to type.
 const CROCKFORD: &[u8; 32] = b"0123456789ABCDEFGHJKMNPQRSTVWXYZ";
 
-/// A new reference: 50 random bits as ten Crockford base32 characters. It only has to be rare
-/// enough to find one log line among a day's errors; it is no secret and no capability.
+/// A new reference: the lower 50 bits of a UUIDv7 as ten Crockford base32 characters (with uuid
+/// 1.x `now_v7` that is at least 32 random bits plus bits of its per-millisecond counter). It only
+/// has to be rare enough to find one log line among a day's errors; it is no secret and no
+/// capability.
 pub fn new_reference() -> String {
     let bytes = uuid::Uuid::now_v7().into_bytes();
     // The last eight bytes of a UUIDv7 are its random part (with the two variant bits on top).
@@ -208,6 +214,18 @@ fn render_status(status: StatusCode, mut e: ApiError, cause: Option<ErrorCause>)
     res
 }
 
+/// True for the codes of a `5xx` that are expected states or a tenant's own doing, not faults of
+/// the platform: their line is a `WARN` (the staging check counts only `ERROR` lines).
+fn is_expected_server_error(code: ErrorCode) -> bool {
+    matches!(
+        code,
+        ErrorCode::NotImplemented
+            | ErrorCode::DatabaseNotReady
+            | ErrorCode::Unavailable
+            | ErrorCode::StatementTimeout
+    )
+}
+
 /// The one log line of a `5xx` answer: typed fields only (module docs).
 fn log_server_error(status: StatusCode, e: &ApiError, cause: Option<&ErrorCause>, reference: &str) {
     let code = e.code.as_str();
@@ -219,7 +237,7 @@ fn log_server_error(status: StatusCode, e: &ApiError, cause: Option<&ErrorCause>
     let variant = f(cause.map(|c| &c.variant));
     let location = f(cause.map(|c| &c.location));
     let status = status.as_u16();
-    if status == 501 || status == 503 {
+    if is_expected_server_error(e.code) {
         tracing::warn!(reference, status, code, kind, "server error");
     } else {
         tracing::error!(
@@ -531,8 +549,8 @@ mod tests {
         assert_eq!(text.lines().count(), 1, "{text}");
     }
 
-    /// ERR-1: refusals have no reference and no log line; a 503 has both (a warning), and keeps
-    /// its Retry-After.
+    /// ERR-1: refusals have no reference and no log line; a 503 and a 504 statement_timeout have
+    /// both (a warning), the 503 keeps its Retry-After, and a 500 is an ERROR line.
     #[tokio::test(flavor = "current_thread")]
     async fn only_server_errors_have_a_reference() {
         let (log, _guard) = capture();
@@ -558,6 +576,26 @@ mod tests {
             line.contains("WARN") && line.contains("database_not_ready"),
             "{line}"
         );
+        // A tenant's slow query (504 statement_timeout) is a warning with a reference, never an
+        // ERROR line (the staging check counts those).
+        let res = render(ApiError::new(ErrorCode::StatementTimeout, "too slow"));
+        assert_eq!(res.status().as_u16(), 504);
+        let v = json_of(res).await;
+        let r = v["error"]["reference"].as_str().unwrap();
+        assert!(is_reference(r));
+        let text = log.text();
+        let line = text.lines().find(|l| l.contains(r)).unwrap();
+        assert!(
+            line.contains("WARN") && line.contains("statement_timeout"),
+            "{line}"
+        );
+        assert!(!line.contains("internal error"), "{line}");
+        // A 500 stays an ERROR line.
+        let v = json_of(render(ApiError::new(ErrorCode::Internal, "boom"))).await;
+        let r = v["error"]["reference"].as_str().unwrap();
+        let text = log.text();
+        let line = text.lines().find(|l| l.contains(r)).unwrap();
+        assert!(line.contains("ERROR"), "{line}");
     }
 
     /// ERR-1: a panic and a 5xx without the error JSON become the standard internal error with
