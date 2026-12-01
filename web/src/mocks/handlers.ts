@@ -1217,5 +1217,3 @@ export const handlers: HttpHandler[] = [
   // ------------------------------------------------------------------ databases (src/mocks/databases.ts, card U-2a)
   ...databaseHandlers(),
 ]
-
-export { Fail, page, route }
