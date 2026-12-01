@@ -5,3 +5,4 @@
 not json at all ERROR
 {"level":"ERROR","fields":"bad","target":"ruum_gateway::x"}
 {"level":"ERROR","fields":{"message":"Kati Tamm"} broken
+{"level":"ERROR","fields":{"message":"internal error","code":"sesame","kind":"kati"},"target":"ruum_gateway::y"}
