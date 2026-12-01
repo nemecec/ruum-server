@@ -1097,8 +1097,8 @@ report. Public apps limit reports per visitor and per app, to stop spam.
 **References of server errors (card ERR-1, provisional).** Errors are surfaced, not left for people
 to report. Every `5xx` answer of Ruum's own API carries a short `reference` in its error JSON (ten
 Crockford base32 characters); the server writes one log line with the same reference and the
-scrubbed cause (no quoted values, no addresses; section 9.6), and the answer never carries the
-cause. The web UI says "Something went wrong on our side" and shows the reference with a copy
+cause as typed fields only (error kind, SQLSTATE, route template; no free text, section 9.6),
+and the answer never carries the cause. The web UI says "Something went wrong on our side" and shows the reference with a copy
 button. `deploy/staging/status.sh --checks` counts the ERROR lines since the last deploy per kind,
 without values, and fails above a threshold; the digest of each run reports it. The report widget
 and issues (M4: cards X-1, X-2, O-3) attach the reference of a failed answer to the report, so the

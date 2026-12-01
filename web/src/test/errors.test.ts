@@ -74,5 +74,15 @@ describe('error copy (copy.md section 4)', () => {
     expect(errorReference(e)).toBeNull()
     expect(errorText(e)).not.toMatch(/Reference|img/)
     expect(errorReference(new RuumApiError(404, { code: 'not_found', message: 'x' }))).toBeNull()
+    expect(errorReference(new RuumApiError(409, { code: 'conflict', message: 'x', reference: 'ABCDEFGHJK' }))).toBeNull()
+  })
+
+  it('never shows the message of a server error without a reference', () => {
+    const e = new RuumApiError(500, { code: 'internal', message: 'database error at /srv/x', hint: 'see the pool' })
+    expect(errorText(e)).toBe('Something went wrong on our side. Try again in a moment. If it keeps happening, send the reference to support.')
+    expect(errorDetails(e)).toBe('Code: internal (500)')
+    const u = new RuumApiError(502, { code: 'upstream_broke' as never, message: 'the upstream at 10.0.0.1 broke' })
+    expect(errorText(u)).not.toMatch(/upstream|10\.0/)
+    expect(errorDetails(u)).toBe('Code: upstream_broke (502)')
   })
 })

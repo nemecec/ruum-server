@@ -1,76 +1,108 @@
 #!/usr/bin/env bash
 # The ERROR lines of ruum-server, ruum-gateway and ruum-egress since the last deploy (card ERR-1).
-# status.sh --checks runs it in the tools container (tool.sh, through the admin tunnel); it reads
-# only pods and pod logs in the namespace ruum, with the observer's kubeconfig (backlog O-51:
-# read-only, no Secrets) when it exists, else $KUBECONFIG.
+# status.sh --checks runs it in the tools container (tool.sh, through the admin tunnel). It reads
+# only pods and pod logs in the namespace ruum, and only with the observer's kubeconfig (backlog
+# O-51: read-only, no Secrets); without that file it stops (exit 2) and never falls back to the
+# admin kubeconfig.
 #
 #   ops/error-log-check.sh                      the report; exit 1 above the threshold, 2 when
-#                                               the logs cannot be read
+#                                               something could not be read
 #   ops/error-log-check.sh --summarize NAME     read log lines on stdin, print the report of one
 #                                               component (the tests use it)
 #
 # "Since the last deploy": the logs of the current containers of each Deployment's pods (a
 # rollout starts new containers), plus the previous instance of a container that restarted.
 #
-# Values never reach the terminal. Each ERROR line becomes its kind: the log target and the
-# message template, plus the fields `code` and `kind` when they are short snake_case words (the
-# error code and the error kind of a 5xx, crates/ruum-api/src/error.rs). Everything else goes:
-# the time, span fields (route, method), every other field from the first `name=` on, quoted
-# text, words with `@`, URLs and every word with a digit (IDs, numbers, the reference); control
-# characters too. Both log formats are read: the text format (ruum-server, ruum-egress; ANSI
+# No value reaches the terminal. Each ERROR line becomes its kind: the log target (a module path),
+# the message only when it is a message template of the code (a string literal without
+# placeholders inside an error!/warn! call of a .rs file under crates/, outside tests/ folders;
+# else "unclassified message"), and the fields `code` and
+# `kind` only when they are short snake_case words (the error code and the error kind of a 5xx,
+# crates/ruum-api/src/error.rs). Times, spans, every other field and any message built at run
+# time are dropped. Both log formats are read: the text format (ruum-server, ruum-egress; ANSI
 # colours removed) and JSON (ruum-gateway). A panic outside a request ("thread ... panicked")
-# counts as kind "panic outside a request", without its message.
+# counts as "panic outside a request", without its message. A line that has ERROR in it but
+# cannot be parsed counts as "unparsable ERROR line".
+#
+# Fails closed: a failed kubectl call, an unreadable pod list, a log over the size limit (it may
+# be cut) or a jq failure is exit 2, never a count of zero.
 #
 # Settings: RUUM_STAGING_ERRORS_MAX (default 10): more ERROR lines than this, in all three
-# components together, fail the check. RUUM_STAGING_ERRORS_TOP (default 5): kinds shown per
-# component.
+# components together, fail the check. RUUM_STAGING_ERRORS_TOP (default 5): kinds per component.
+# RUUM_STAGING_ERRORS_LIMIT (default 52428800): bytes read per container log.
+# RUUM_STAGING_ERRORS_TEMPLATES: a file of message templates, one per line, instead of the
+# literals of crates/ (the tests use it).
 set -uo pipefail
+HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+ROOT="$(cd "$HERE/../../.." && pwd)"
 MAX="${RUUM_STAGING_ERRORS_MAX:-10}"
 TOP="${RUUM_STAGING_ERRORS_TOP:-5}"
-[[ "$MAX" =~ ^[0-9]{1,6}$ ]] || { echo "error-log-check: RUUM_STAGING_ERRORS_MAX must be a number" >&2; exit 2; }
-[[ "$TOP" =~ ^[0-9]{1,3}$ ]] || { echo "error-log-check: RUUM_STAGING_ERRORS_TOP must be a number" >&2; exit 2; }
+LIMIT="${RUUM_STAGING_ERRORS_LIMIT:-52428800}"
+for v in MAX TOP LIMIT; do
+  [[ "${!v}" =~ ^[0-9]{1,10}$ ]] || { echo "error-log-check: RUUM_STAGING_ERRORS_$v must be a number" >&2; exit 2; }
+done
 APPS=(ruum-server ruum-gateway ruum-egress)
+TMP="$(mktemp -d)"
+trap 'rm -rf "$TMP"' EXIT
 
 # printable: drops control characters (ESC included) from stdin.
 printable() { LC_ALL=C tr -d '\000-\010\013-\037\177'; }
 
-# The kind of each ERROR line on stdin, one per line (jq; the regexes are Oniguruma).
+# The message templates: string literals of the code, without placeholders or escapes.
+TEMPLATES="${RUUM_STAGING_ERRORS_TEMPLATES:-}"
+if [[ -z "$TEMPLATES" ]]; then
+  TEMPLATES="$TMP/templates"
+  # Only the text inside an error!/warn! call (from the macro to the line with ");"), not in
+  # tests/ folders: a literal elsewhere (test data) is no template.
+  find "$ROOT/crates" -name '*.rs' -type f ! -path '*/tests/*' -exec cat {} + 2>/dev/null |
+    awk '/(error|warn)!\(/ { on = 1 } on { print } on && /\);/ { on = 0 }' |
+    grep -oE '"[A-Za-z][^"\\{}]{2,119}"' | sed -e 's/^"//' -e 's/"$//' | sort -u >"$TEMPLATES"
+fi
+[[ -s "$TEMPLATES" ]] || { echo "error-log-check: no message templates (crates/ not found)" >&2; exit 2; }
+
+# The kind of each ERROR line on stdin, one per line (jq; the regexes are Oniguruma). Exit status
+# non-zero when jq fails.
 kinds() {
-  jq -R -r '
-    def clean: gsub("\u001b\\[[0-9;]*m"; "") | gsub("[[:cntrl:]]"; " ");
+  jq -R -r --rawfile tpl "$TEMPLATES" '
     def word: if type == "string" and test("^[a-z_]{1,40}$") then . else null end;
-    def scrubbed:
-      gsub("\"([^\"\\\\]|\\\\.)*\"?"; "\"…\"")
-      | gsub("[a-zA-Z][a-zA-Z0-9+.-]*://\\S*"; "<url>")
-      | gsub("\\S*@\\S*"; "<redacted>")
-      | gsub("\\S*[0-9]\\S*"; "N")
-      | gsub("\\s+"; " ") | sub("^ "; "") | sub(" $"; "")
-      | if length > 100 then .[0:100] + "…" else . end;
-    def kind($target; $msg; $code; $kind):
-      ($target | clean | scrubbed) + ": " + ($msg | clean | scrubbed)
+    def target: if type == "string" and length <= 100 and test("^[A-Za-z_][A-Za-z0-9_]*(::[A-Za-z0-9_]+)*$") then . else "?" end;
+    def kind($t; $m; $code; $kind; $T):
+      ($t | target) + ": "
+      + (if ($m | type) == "string" and ($T[$m] // false) then $m else "unclassified message" end)
       + (if $code then " code=" + $code else "" end)
       + (if $kind then " kind=" + $kind else "" end);
-    gsub("\u001b\\[[0-9;]*m"; "")
-    | if startswith("{") then
-        (try fromjson catch null) as $j
-        | select($j != null and ($j | type) == "object" and ($j.level // "") == "ERROR")
-        | kind(($j.target // "?") | tostring; ($j.fields.message // "") | tostring;
-               ($j.fields.code | word); ($j.fields.kind | word))
-      elif test("^thread .* panicked") then
-        "panic outside a request"
-      else
-        capture("^\\S*\\s*ERROR\\s+(?:[A-Za-z_]\\w*\\{(?:[^{}]|\\{[^{}]*\\})*\\}:\\s)*(?<target>[A-Za-z_]\\w*(?:::\\w+)*):\\s(?<rest>.*)$")
-        | (.rest | capture("(?:^|\\s)code=\"?(?<v>[a-z_]{1,40})\"?(?:\\s|$)").v // null) as $code
-        | (.rest | capture("(?:^|\\s)kind=\"?(?<v>[a-z_]{1,40})\"?(?:\\s|$)").v // null) as $kind
-        | kind(.target; .rest | sub("\\s+[A-Za-z_][\\w.]*=.*$"; ""); $code; $kind)
-      end' | printable
+    ($tpl | split("\n") | map(select(length > 0) | {key: ., value: true}) | from_entries) as $T
+    | . as $line
+    | try (
+        gsub("\u001b\\[[0-9;]*m"; "")
+        | if startswith("{") then
+            fromjson
+            | select(type == "object" and (.level // "") == "ERROR")
+            | (if (.fields | type) == "object" then .fields else {} end) as $f
+            | kind(.target; $f.message; ($f.code | word); ($f.kind | word); $T)
+          elif test("^thread .* panicked") then
+            "panic outside a request"
+          elif test("^\\S*\\s*ERROR\\s") then
+            ([capture("^\\S*\\s*ERROR\\s+(?:[A-Za-z_]\\w*\\{(?:[^{}]|\\{[^{}]*\\})*\\}:\\s)*(?<target>[A-Za-z_]\\w*(?:::\\w+)*):\\s(?<rest>.*)$")]
+             | .[0] // {target: "?", rest: ""})
+            | ([.rest | capture("(?:^|\\s)code=\"?(?<v>[a-z_]{1,40})\"?(?:\\s|$)")] | .[0].v // null) as $code
+            | ([.rest | capture("(?:^|\\s)kind=\"?(?<v>[a-z_]{1,40})\"?(?:\\s|$)")] | .[0].v // null) as $kind
+            | kind(.target; .rest | sub("\\s+[A-Za-z_][\\w.]*=.*$"; ""); $code; $kind; $T)
+          else
+            empty
+          end
+      ) catch (if ($line | test("ERROR")) then "unparsable ERROR line" else empty end)' | printable
 }
 
 # summarize NAME: the report of one component from its log lines on stdin; the last line of the
-# output is "COUNT <n>".
+# output is "COUNT <n>", or "COUNT ERR" when the lines could not be read.
 summarize() {
   local name="$1" k n
-  k="$(kinds)"
+  if ! k="$(kinds)"; then
+    printf '  %s: FAIL the log lines could not be read (jq)\n' "$name"
+    printf 'COUNT ERR\n'
+    return 0
+  fi
   if [[ -z "$k" ]]; then
     n=0
   else
@@ -90,58 +122,88 @@ if [[ "${1:-}" == --summarize ]]; then
   exit 0
 fi
 
-kc=()
-obs="${RUUM_STAGING_WORK:-$HOME/.config/ruum/staging}/observer.kubeconfig"
-[[ -s "$obs" ]] && kc=(--kubeconfig "$obs")
-k() { kubectl ${kc[@]+"${kc[@]}"} -n ruum "$@"; }
-
 echo "== Errors since the last deploy (card ERR-1: ERROR lines per kind, values removed)"
+obs="${RUUM_STAGING_WORK:-$HOME/.config/ruum/staging}/observer.kubeconfig"
+if [[ ! -s "$obs" ]]; then
+  echo "  FAIL: no observer kubeconfig ($obs; the platform step writes it, backlog O-51)"
+  exit 2
+fi
+k() { kubectl --kubeconfig "$obs" --request-timeout=60s -n ruum "$@"; }
+
+# fetch FILE ARGS...: one container log into FILE, at most LIMIT bytes; non-zero when the read
+# failed or reached the limit (the log may be cut).
+fetch() {
+  local file="$1" size
+  shift
+  k logs "$@" --limit-bytes="$LIMIT" >"$file" 2>/dev/null || return 1
+  size="$(wc -c <"$file" | tr -d ' ')"
+  [[ "$size" -lt "$LIMIT" ]]
+}
+
 total=0 unreadable=0
 for app in "${APPS[@]}"; do
-  if ! pods="$(k get pods -l "app=$app" -o json 2>/dev/null)"; then
+  if ! k get pods -l "app=$app" -o json >"$TMP/pods.json" 2>/dev/null; then
     echo "  $app: FAIL the pods could not be listed"
     unreadable=1
     continue
   fi
+  if ! jq -e '.items | type == "array"' "$TMP/pods.json" >/dev/null 2>&1; then
+    echo "  $app: FAIL the pod list could not be read"
+    unreadable=1
+    continue
+  fi
   # NAME START CONTAINER:RESTARTS... per pod; only checked values (DNS names, RFC 3339 times).
-  rows="$(printf '%s' "$pods" | jq -r '.items[]
+  if ! rows="$(jq -r '.items[]
     | select((.metadata.name // "") | test("^[a-z0-9][a-z0-9.-]{0,252}$"))
     | [ .metadata.name,
         ((.status.startTime // "") | if test("^[0-9TZ:.-]{1,40}$") then . else "?" end),
         ((.status.containerStatuses // [])[]
           | select((.name // "") | test("^[a-z0-9][a-z0-9-]{0,62}$"))
-          | "\(.name):\(.restartCount // 0 | tostring)") ] | join(" ")' 2>/dev/null)"
+          | "\(.name):\(.restartCount // 0 | tostring)") ] | join(" ")' "$TMP/pods.json" 2>/dev/null)"; then
+    echo "  $app: FAIL the pod list could not be read"
+    unreadable=1
+    continue
+  fi
   if [[ -z "$rows" ]]; then
     echo "  $app: no pods"
     continue
   fi
   since="$(printf '%s\n' "$rows" | awk '{ print $2 }' | sort | head -n 1)"
-  restarts=0
-  out="$(
-    while read -r pod _ containers; do
-      k logs "$pod" --all-containers=true 2>/dev/null || echo "__UNREADABLE__"
-      for c in $containers; do
-        r="${c##*:}"
-        if [[ "$r" =~ ^[0-9]+$ && "$r" -gt 0 ]]; then
-          k logs "$pod" -c "${c%%:*}" --previous 2>/dev/null || true
+  restarts=0 failed_read=0 pods_n=0
+  : >"$TMP/all.log"
+  while read -r pod _ containers; do
+    pods_n=$((pods_n + 1))
+    if fetch "$TMP/cur.log" "$pod" --all-containers=true; then
+      cat "$TMP/cur.log" >>"$TMP/all.log"
+    else
+      failed_read=1
+    fi
+    for c in $containers; do
+      r="${c##*:}"
+      [[ "$r" =~ ^[0-9]+$ ]] || continue
+      restarts=$((restarts + r))
+      if [[ "$r" -gt 0 ]]; then
+        if fetch "$TMP/prev.log" "$pod" -c "${c%%:*}" --previous; then
+          cat "$TMP/prev.log" >>"$TMP/all.log"
+        else
+          failed_read=1
         fi
-      done
-    done <<<"$rows"
-  )"
-  for c in $(printf '%s\n' "$rows" | cut -d' ' -f3-); do
-    r="${c##*:}"
-    [[ "$r" =~ ^[0-9]+$ ]] && restarts=$((restarts + r))
-  done
-  if [[ "$out" == *__UNREADABLE__* ]]; then
-    echo "  $app: FAIL the logs of a pod could not be read"
+      fi
+    done
+  done <<<"$rows"
+  if [[ $failed_read == 1 ]]; then
+    echo "  $app: FAIL the log of a pod could not be read in full (failed, or over $LIMIT bytes)"
     unreadable=1
   fi
-  pods_n="$(printf '%s\n' "$rows" | wc -l | tr -d ' ')"
-  report="$(printf '%s\n' "$out" | grep -v '^__UNREADABLE__$' | summarize "$app")"
+  report="$(summarize "$app" <"$TMP/all.log")"
   n="$(printf '%s\n' "$report" | sed -n 's/^COUNT //p')"
+  if ! [[ "$n" =~ ^[0-9]+$ ]]; then
+    unreadable=1
+    n=0
+  fi
   printf '%s\n' "$report" | sed '/^COUNT /d' |
     sed "1s|\$| ($pods_n pods since $since, $restarts restarts)|"
-  total=$((total + ${n:-0}))
+  total=$((total + n))
 done
 if [[ $unreadable == 1 ]]; then
   echo "  FAIL: some logs could not be read ($total ERROR lines in what was read)"

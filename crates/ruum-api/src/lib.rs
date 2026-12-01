@@ -25,6 +25,7 @@ pub const IDEMPOTENCY_HEADER: &str = "idempotency-key";
 /// The full API router: all areas, plus the JSON 404 fallback, the idempotency layer and the
 /// rate limits of the operations that need no sign-in ([`limits`]).
 pub fn router(state: AppState) -> Router {
+    error::install_panic_hook();
     Router::new()
         .merge(routes::system::router())
         .merge(routes::auth::router())
@@ -68,6 +69,10 @@ pub fn router(state: AppState) -> Router {
             error::panic_response,
         ))
         .layer(axum::middleware::from_fn(error::request_span))
+        // A last catcher for a panic in the span middleware itself.
+        .layer(tower_http::catch_panic::CatchPanicLayer::custom(
+            error::panic_response,
+        ))
         .with_state(state)
 }
 

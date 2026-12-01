@@ -88,7 +88,7 @@ export const errorCopy: Record<Code, (e: { message: string }, ctx: ErrorContext)
  * give it to the team; the server's log line has the same reference and the cause.
  */
 export function errorReference(e: unknown): string | null {
-  if (e instanceof RuumApiError && typeof e.reference === 'string' && /^[0-9A-HJKMNP-TV-Z]{10}$/.test(e.reference)) {
+  if (e instanceof RuumApiError && e.status >= 500 && typeof e.reference === 'string' && /^[0-9A-HJKMNP-TV-Z]{10}$/.test(e.reference)) {
     return e.reference
   }
   return null
@@ -112,9 +112,10 @@ export type ErrorTextOptions = {
 export function errorText(e: unknown, ctx: ErrorContext = {}, opts: ErrorTextOptions = {}): string {
   if (e instanceof RuumApiError) {
     const reference = errorReference(e)
-    if (reference && (e.code === 'internal' || !(e.code in errorCopy))) {
+    // A server error never shows the server's message, with or without a reference.
+    if (e.status >= 500 && (e.code === 'internal' || !(e.code in errorCopy))) {
       const text = t('error.serverSide')
-      return opts.withReference === false ? text : `${text} ${t('ui.error.reference', { reference })}`
+      return reference && opts.withReference !== false ? `${text} ${t('ui.error.reference', { reference })}` : text
     }
     const copy = (errorCopy as Partial<Record<string, (typeof errorCopy)[Code]>>)[e.code]
     const text = copy ? copy(e, ctx) : e.message ? sentence(e.message) : t('error.try_again')
@@ -136,9 +137,9 @@ function sentence(message: string): string {
 /** The facts for the "Details" disclosure: code, the API's message and hint. */
 export function errorDetails(e: unknown): string | null {
   if (e instanceof RuumApiError) {
-    // A server error's message and hint say nothing that helps a person, and the hint repeats
-    // the reference: only the code line.
-    if (errorReference(e)) return t('error.details.code', { code: e.code, status: e.status })
+    // A server error's message and hint say nothing that helps a person (and may say too
+    // much), and the hint repeats the reference: only the code line, for every 5xx.
+    if (e.status >= 500) return t('error.details.code', { code: e.code, status: e.status })
     return [t('error.details.code', { code: e.code, status: e.status }), e.message, e.hint].filter(Boolean).join('\n')
   }
   if (e instanceof Error) return e.message
