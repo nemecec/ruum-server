@@ -62,6 +62,8 @@
 # - with tofu: fmt and validate of both roots; the Talos endpoints of tofu/cluster
 #   (tests/talos-endpoints.sh); with tofu and talosctl: the machine config of
 #   every node, rendered by the Talos provider, passes talosctl validate (tests/talos-validate.sh).
+# - (card ERR-1) ops/error-log-check.sh: kinds of ERROR lines without values, counts, the
+#   threshold, a fake kubectl (tests/error-log.sh);
 # helm and tofu come from PATH (CI: setup.sh) or, when they are not there and Docker is, from the
 # tools image (tools-image.sh, the same pins).
 set -uo pipefail
@@ -2741,6 +2743,10 @@ if [[ $have_docker == 1 ]]; then
 else
   echo "== gateway role grants: skipped (no docker)"
 fi
+
+# Card ERR-1: the ERROR lines since the last deploy (ops/error-log-check.sh, status.sh --checks).
+echo "== error log check (card ERR-1)"
+bash "$HERE/error-log.sh" || bad "error-log: tests/error-log.sh failed (above)"
 
 if [[ $failed == 0 ]]; then echo "staging tests: all passed"; else echo "staging tests: FAILED"; fi
 exit "$failed"

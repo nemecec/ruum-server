@@ -1854,6 +1854,11 @@
       "tone": "calm",
       "maxLength": 160
     },
+    "error.serverSide": {
+      "description": "Error note for people, shown where the problem is (field, row, dialog). A server error (5xx) with a reference (card ERR-1): the fault is on our side, not the person's. The reference follows on its own line (\"Reference: ...\") with a copy button. Calm and exact. No jokes, no blame.",
+      "tone": "calm",
+      "maxLength": 160
+    },
     "error.statement_not_allowed": {
       "description": "Error note for people, shown where the problem is (field, row, dialog). It maps an API error code. Calm and exact: say what happened, then what to do. No jokes, no blame. Ruum does not run this kind of query. WHERE and LIMIT-like SQL words are not in this message.",
       "tone": "calm",
@@ -3839,10 +3844,20 @@
       "tone": "neutral",
       "maxLength": 25
     },
+    "ui.error.copyReference": {
+      "description": "Shared components of the design system (dialogs, toasts, menus, lists). Accessible name of the button that copies the reference of a server error to the clipboard.",
+      "tone": "neutral",
+      "maxLength": 30
+    },
     "ui.error.details": {
       "description": "Shared components of the design system (dialogs, toasts, menus, lists). Disclosure of an error note: details (code and request).",
       "tone": "neutral",
       "maxLength": 25
+    },
+    "ui.error.reference": {
+      "description": "Shared components of the design system (dialogs, toasts, menus, lists). Line in an error note: the reference of a server error (card ERR-1), ten letters and digits that the person gives to support. {reference} is the code, do not translate.",
+      "tone": "neutral",
+      "maxLength": 40
     },
     "ui.error.retry": {
       "description": "Shared components of the design system (dialogs, toasts, menus, lists). Button in an error note: try again.",

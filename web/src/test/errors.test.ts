@@ -2,7 +2,7 @@ import { describe, expect, it } from 'vitest'
 import { parse } from 'yaml'
 import spec from '../../../contracts/openapi.yaml?raw'
 import { RuumApiError } from '../api/client'
-import { errorCopy, errorText } from '../api/errors'
+import { errorCopy, errorDetails, errorReference, errorText } from '../api/errors'
 
 const codes = (parse(spec) as { components: { schemas: { ErrorCode: { enum: string[] } } } }).components.schemas.ErrorCode.enum
 
@@ -49,5 +49,30 @@ describe('error copy (copy.md section 4)', () => {
     } finally {
       setCurrentIntl(before)
     }
+  })
+
+  // Card ERR-1: a server error names its reference in plain words, never its cause.
+  it('says a server error is on our side and names its reference', () => {
+    const e = new RuumApiError(500, { code: 'internal', message: 'database error: relation "nodes" broke', hint: 'retry later; if it happens again, report the reference 7K3QX9M2AB', reference: '7K3QX9M2AB' })
+    expect(errorReference(e)).toBe('7K3QX9M2AB')
+    expect(errorText(e)).toBe('Something went wrong on our side. Try again in a moment. If it keeps happening, send the reference to support. Reference: 7K3QX9M2AB')
+    expect(errorText(e, {}, { withReference: false })).toBe('Something went wrong on our side. Try again in a moment. If it keeps happening, send the reference to support.')
+    expect(errorDetails(e)).toBe('Code: internal (500)')
+    expect(`${errorText(e)} ${errorDetails(e)}`).not.toMatch(/database|relation|nodes|retry later/)
+  })
+
+  it('adds the reference to the copy of another server error, and to an unknown code', () => {
+    const e = new RuumApiError(503, { code: 'unavailable', message: 'spicedb is down', reference: 'ABCDEFGHJK' })
+    expect(errorText(e)).toMatch(/ Reference: ABCDEFGHJK$/)
+    expect(errorText(e)).not.toMatch(/spicedb/)
+    const u = new RuumApiError(502, { code: 'upstream_broke' as never, message: 'the upstream at 10.0.0.1 broke', reference: 'ABCDEFGHJK' })
+    expect(errorText(u)).toBe('Something went wrong on our side. Try again in a moment. If it keeps happening, send the reference to support. Reference: ABCDEFGHJK')
+  })
+
+  it('ignores a malformed reference', () => {
+    const e = new RuumApiError(500, { code: 'internal', message: 'x', reference: '<img src=x>' })
+    expect(errorReference(e)).toBeNull()
+    expect(errorText(e)).not.toMatch(/Reference|img/)
+    expect(errorReference(new RuumApiError(404, { code: 'not_found', message: 'x' }))).toBeNull()
   })
 })

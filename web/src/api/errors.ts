@@ -84,14 +84,41 @@ export const errorCopy: Record<Code, (e: { message: string }, ctx: ErrorContext)
 }
 
 /**
+ * The reference of a server error (card ERR-1), when the answer has a well-formed one. People
+ * give it to the team; the server's log line has the same reference and the cause.
+ */
+export function errorReference(e: unknown): string | null {
+  if (e instanceof RuumApiError && typeof e.reference === 'string' && /^[0-9A-HJKMNP-TV-Z]{10}$/.test(e.reference)) {
+    return e.reference
+  }
+  return null
+}
+
+/** Options of {@link errorText}. */
+export type ErrorTextOptions = {
+  /**
+   * Add "Reference: ..." to the text of a server error (default). The error note shows the
+   * reference on its own line with a copy button, so it passes `false`.
+   */
+  withReference?: boolean
+}
+
+/**
  * The text of an error for people: the localised copy of its code. Never the API's message or
  * hint, except for a code the UI does not know: then the server's message is the best there is.
+ * A server error with a reference (card ERR-1) says in plain words that the fault is on Ruum's
+ * side, and names the reference (unless `withReference` is false); never the cause.
  */
-export function errorText(e: unknown, ctx: ErrorContext = {}): string {
+export function errorText(e: unknown, ctx: ErrorContext = {}, opts: ErrorTextOptions = {}): string {
   if (e instanceof RuumApiError) {
+    const reference = errorReference(e)
+    if (reference && (e.code === 'internal' || !(e.code in errorCopy))) {
+      const text = t('error.serverSide')
+      return opts.withReference === false ? text : `${text} ${t('ui.error.reference', { reference })}`
+    }
     const copy = (errorCopy as Partial<Record<string, (typeof errorCopy)[Code]>>)[e.code]
-    if (copy) return copy(e, ctx)
-    return e.message ? sentence(e.message) : t('error.try_again')
+    const text = copy ? copy(e, ctx) : e.message ? sentence(e.message) : t('error.try_again')
+    return reference && opts.withReference !== false ? `${text} ${t('ui.error.reference', { reference })}` : text
   }
   if (e instanceof DOMException && e.name === 'AbortError') return t('error.cancelled')
   if (e instanceof TypeError) return t('error.network')
@@ -108,7 +135,12 @@ function sentence(message: string): string {
 
 /** The facts for the "Details" disclosure: code, the API's message and hint. */
 export function errorDetails(e: unknown): string | null {
-  if (e instanceof RuumApiError) return [t('error.details.code', { code: e.code, status: e.status }), e.message, e.hint].filter(Boolean).join('\n')
+  if (e instanceof RuumApiError) {
+    // A server error's message and hint say nothing that helps a person, and the hint repeats
+    // the reference: only the code line.
+    if (errorReference(e)) return t('error.details.code', { code: e.code, status: e.status })
+    return [t('error.details.code', { code: e.code, status: e.status }), e.message, e.hint].filter(Boolean).join('\n')
+  }
   if (e instanceof Error) return e.message
   return null
 }

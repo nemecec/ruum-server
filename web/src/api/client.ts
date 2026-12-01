@@ -13,6 +13,8 @@ export class RuumApiError extends Error {
   readonly status: number
   readonly code: ApiError['code']
   readonly hint?: string
+  /** The reference of a server error (`5xx`, card ERR-1): people give it to the team. */
+  readonly reference?: string
 
   constructor(status: number, body: ApiError) {
     super(body.message)
@@ -20,6 +22,7 @@ export class RuumApiError extends Error {
     this.status = status
     this.code = body.code
     this.hint = body.hint
+    this.reference = body.reference
   }
 }
 

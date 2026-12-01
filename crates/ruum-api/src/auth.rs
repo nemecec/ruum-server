@@ -561,7 +561,7 @@ pub async fn idempotency(
         Err(e) => return AuthRejection::new(&state, e).into_response(),
     };
     if let Err(e) = check_key(&key) {
-        return render(e.to_api());
+        return crate::error::HttpError(e).into_response();
     }
     let requested = match tenant_header(req.headers()) {
         Ok(t) => t.or_else(|| path_tenant(req.uri().path())),
@@ -588,7 +588,7 @@ pub async fn idempotency(
                 None if requested.is_some() => return next.run(req).await,
                 None => match state.services.identity.get_user(u).await {
                     Ok(user) => user.home_tenant_id,
-                    Err(e) => return render(e.to_api()),
+                    Err(e) => return crate::error::HttpError(e).into_response(),
                 },
             }
         }
@@ -636,7 +636,7 @@ pub async fn idempotency(
             return res;
         }
         Ok(Begin::Fresh) => {}
-        Err(e) => return render(e.to_api()),
+        Err(e) => return crate::error::HttpError(e).into_response(),
     }
     let mut guard = AbandonOnDrop {
         store: store.clone(),
@@ -648,7 +648,10 @@ pub async fn idempotency(
     let rbytes = match axum::body::to_bytes(rbody, usize::MAX).await {
         Ok(b) => b,
         // The body failed: the guard gives the key up.
-        Err(_) => return render(ruum_core::Error::Internal("the response failed".into()).to_api()),
+        Err(_) => {
+            return crate::error::HttpError(Error::Internal("the response failed".into()))
+                .into_response();
+        }
     };
     guard.disarm();
     if rparts.status.is_server_error() {

@@ -1,5 +1,5 @@
 import { useEffect, useState, type ReactNode } from 'react'
-import { errorDetails, errorText, type ErrorContext } from '../../api/errors'
+import { errorDetails, errorReference, errorText, type ErrorContext } from '../../api/errors'
 import { Button } from '../button/Button'
 import { cx } from '../cx'
 import { Icon, type IconName } from '../icon/Icon'
@@ -33,18 +33,21 @@ export function Note(props: { tone?: NoteTone; role?: 'alert' | 'status' | 'note
 
 /**
  * An error note in plain words: what happened and what to do (journeys, common states). With
- * `onRetry` it offers "Try again" when a new try can help (network, server errors). The code and
- * the API's message are under "Details".
+ * `onRetry` it offers "Try again" when a new try can help (network, server errors). A server
+ * error shows its reference with a copy button (card ERR-1), so the person can give it to the
+ * team. The code and the API's message are under "Details".
  */
 export function ErrorNote({ error, context, onRetry }: { error: unknown; context?: ErrorContext; onRetry?: () => void }) {
   if (!error) return null
   const details = errorDetails(error)
   const retry = onRetry && retryable(error)
+  const reference = errorReference(error)
   return (
     <div className="ui-note ui-note-danger ui-error-note" role="alert">
       <Icon name="error" />
       <div className="ui-note-body">
-        <p className="ui-error-text">{errorText(error, context)}</p>
+        <p className="ui-error-text">{errorText(error, context, { withReference: false })}</p>
+        {reference && <ErrorReference reference={reference} />}
         {retry && (
           <div className="ui-error-retry">
             <Button size="sm" icon="refresh" onClick={onRetry}>
@@ -60,6 +63,31 @@ export function ErrorNote({ error, context, onRetry }: { error: unknown; context
         )}
       </div>
     </div>
+  )
+}
+
+/** The reference of a server error and a button that copies it (card ERR-1). */
+function ErrorReference({ reference }: { reference: string }) {
+  const [copied, setCopied] = useState(false)
+  return (
+    <p className="ui-error-reference">
+      <span>{t('ui.error.reference', { reference })}</span>
+      <Button
+        size="sm"
+        icon={copied ? 'check' : 'copy'}
+        aria-label={t('ui.error.copyReference')}
+        onClick={async () => {
+          try {
+            await navigator.clipboard.writeText(reference)
+            setCopied(true)
+          } catch {
+            setCopied(false)
+          }
+        }}
+      >
+        {copied ? t('ui.copy.done') : t('ui.copy')}
+      </Button>
+    </p>
   )
 }
 

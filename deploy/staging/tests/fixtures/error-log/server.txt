@@ -1,0 +1,8 @@
+2026-12-01T08:00:01.000001Z  INFO ruum_server: listening on 0.0.0.0:8080
+[2m2026-12-01T08:01:02.123456Z[0m [31mERROR[0m [1mrequest[0m[1m{[0m[3mmethod[0m[2m=[0mGET [3mroute[0m[2m=[0m/v1/nodes/{node_id}/children[1m}[0m[2m:[0m [2mruum_api::error[0m[2m:[0m internal error [3mreference[0m[2m=[0m"7K3QX9M2AB" [3mstatus[0m[2m=[0m500 [3mcode[0m[2m=[0m"internal" [3mkind[0m[2m=[0m"database" [3mdetail[0m[2m=[0m"sqlstate=23505 constraint=nodes_pkey duplicate key value violates unique constraint \"…\""
+2026-12-01T08:01:03.000000Z ERROR request{method=POST route=/v1/nodes}: ruum_api::error: internal error reference="ABCDEFGHJK" status=500 code="internal" kind="database" detail="pool timed out"
+2026-12-01T08:01:04.000000Z ERROR request{method=GET route=/v1/me}: ruum_api::error: internal error reference="ABCDEFGHJ0" status=500 code="internal" kind="object_store" detail="Object at location tenants/0190f0e2-aaaa-7bbb-8ccc-123456789abc/x not found"
+2026-12-01T08:01:05.000000Z  WARN request{method=GET route=/v1/apps}: ruum_api::error: server error reference="ABCDEFGHJ1" status=501 code="not_implemented" kind="api" detail="-"
+2026-12-01T08:02:00.000000Z ERROR ruum_core::mail: could not send the invitation to kati@example.com via smtp://user:hunter2@mail.example:587 token="s3cr3t-value" after 3 tries
+2026-12-01T08:02:01.000000Z ERROR ruum_core::jobs: job 0190f0e2-aaaa-7bbb-8ccc-123456789abc failed secret=hunter2
+thread 'tokio-runtime-worker' panicked at crates/ruum-core/src/x.rs:10:5: called unwrap on "kati@example.com"
