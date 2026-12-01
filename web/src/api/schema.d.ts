@@ -4617,8 +4617,10 @@ export interface components {
                 /** @description The SQLSTATE of a `query_failed` or `migration_failed` error (step 2). SQLite errors map to the nearest SQLSTATE. */
                 sqlstate?: string;
                 /**
-                 * @description The reference of a server error (card ERR-1): every `5xx` answer has one, other
-                 *     answers never do. Ten characters of Crockford base32 (no I, L, O, U). The server
+                 * @description The reference of a server error (card ERR-1): every `5xx` answer of the API server
+                 *     has one, other answers never do; a `5xx` from a proxy in front of it (for example a
+                 *     `502` or `504` while the server is down) may have none, so clients keep it
+                 *     optional. Ten characters of Crockford base32 (no I, L, O, U). The server
                  *     writes one log line with the same reference and the cause; the answer never
                  *     carries the cause. Clients show it to people so they can give it to the team
                  *     ("Something went wrong on our side. Reference: 7K3QX9M2AB"), and agents put it in

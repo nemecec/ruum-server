@@ -69,6 +69,15 @@ describe('error copy (copy.md section 4)', () => {
     expect(errorText(u)).toBe('Something went wrong on our side. Try again in a moment. If it keeps happening, send the reference to support. Reference: ABCDEFGHJK')
   })
 
+  it('treats a code that is a name on the prototype of an object as unknown', () => {
+    for (const code of ['constructor', 'toString', '__proto__']) {
+      const e = new RuumApiError(500, { code: code as never, message: 'the upstream at 10.0.0.1 broke', reference: 'ABCDEFGHJK' })
+      expect(errorText(e)).toBe('Something went wrong on our side. Try again in a moment. If it keeps happening, send the reference to support. Reference: ABCDEFGHJK')
+      const c = new RuumApiError(400, { code: code as never, message: 'Not a Ruum code' })
+      expect(errorText(c)).toBe('Not a Ruum code.')
+    }
+  })
+
   it('ignores a malformed reference', () => {
     const e = new RuumApiError(500, { code: 'internal', message: 'x', reference: '<img src=x>' })
     expect(errorReference(e)).toBeNull()

@@ -113,11 +113,13 @@ export function errorText(e: unknown, ctx: ErrorContext = {}, opts: ErrorTextOpt
   if (e instanceof RuumApiError) {
     const reference = errorReference(e)
     // A server error never shows the server's message, with or without a reference.
-    if (e.status >= 500 && (e.code === 'internal' || !(e.code in errorCopy))) {
+    if (e.status >= 500 && (e.code === 'internal' || !Object.hasOwn(errorCopy, e.code))) {
       const text = t('error.serverSide')
       return reference && opts.withReference !== false ? `${text} ${t('ui.error.reference', { reference })}` : text
     }
-    const copy = (errorCopy as Partial<Record<string, (typeof errorCopy)[Code]>>)[e.code]
+    const copy = Object.hasOwn(errorCopy, e.code)
+      ? (errorCopy as Partial<Record<string, (typeof errorCopy)[Code]>>)[e.code]
+      : undefined
     // The copy of a 5xx never reads the server's message (a name in it, for example).
     const text = copy ? copy(e.status >= 500 ? { message: '' } : e, ctx) : e.message ? sentence(e.message) : t('error.try_again')
     return reference && opts.withReference !== false ? `${text} ${t('ui.error.reference', { reference })}` : text
