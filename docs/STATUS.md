@@ -19,7 +19,7 @@ the operations policy and the product direction), the integration of run 8 (2026
 (2026-11-11: the privacy filter of Postgres queries for agents), the integration of run 9 (2026-11-12 to
 11-13: decision 0004-40, cards A-2 and D-3a, step 3 wave 1 with T-4a, W-1, R-1 and spike S-2, and
 updates without downtime O-25), the Kimi re-review fixes of O-25, T-4a and S-2 (2026-11-13), the integration of run 10 (2026-11-13 to
-11-14: card S-35 of decision 0008-1, step 3 wave 2 with T-6, W-2s, B-2 and G-1a), the Kimi review fixes of run 10 (2026-11-14: T-6, G-1a, backlog S-43 and the deploy controller O-34), the integration of run 11 (2026-11-17: step 3 wave 3 with the egress proxy R-2e, the Docker runtime driver R-2a and the laptop telemetry stack I-5), the integration of run 12 (2026-11-18: step 3 wave 4 with the gateway in front of sandboxes G-1b and the node22 builder R-2b, and the follow-ups K11, FU-1, P-57, W2S-1 and O-1a), the Kimi review fixes of run 12 (2026-11-19: P-57, K11, G-1b, O-1a and R-2b), the integration of run 13 (2026-11-20: step 3 wave 5 with the telemetry processor O-1b, bindings B-1 and the Node SDK O-5, the site purge at scale W2S-4 and the staging admin tunnel for Talos O-21), the Kimi review fixes of run 13 (2026-11-21: B-1, O-5, W2S-4 and O-21), the integration of run 14 (2026-11-21: step 3 wave 6 with the runtime API R-3 and the telemetry reads O-2, and the app runtime on staging I-6), the Kimi review fixes of run 14 (2026-11-22: R-3, O-2 and I6-3D, decision 0008-4: static app files in their own bucket, no object store key in the gateway), the integration of run 15 (2026-11-24: the edge fixes O-53 to O-55, the app role kinds of a binding D-5 and the Kubernetes runtime driver I6-1 with S-83), the staging object storage endpoint O-56 and the Kimi re-check fixes of run 15 (2026-11-25: D-5 and O-53; the I6-1 fix landed later, I6-22), the integration of run 16 (2026-11-26: the nightly fix T-79 with T-80 and S-93, masked and full branches D-3b, templates and the gallery L-1, and the sandbox supervisor I6-20 with S-89 and S-91; D-2 not merged, T-81), the Kimi re-check fixes of run 16 (2026-11-27: I6-20 with T-85 and the supervisor listener caps; the D-3b and L-1 fixes not merged, no Kimi verdict on their heads), the integration of run 17 (2026-11-27: the sharded nightly mutation check T-82 with T-83 and T-88, and the database bindings of web apps B-1d, merged without a Kimi review, S-101; D-2 and the enable gate I620-G not merged), the Kimi gate of run 17 (2026-11-28: the B-1d Kimi fixes, the migrations of a database D-2 with T-97, and the enable gate of the Kubernetes driver I620-G, each with a Kimi APPROVE), the integration of run 18 (2026-11-29: the Kubernetes driver test fixes and the shared build-server check T-104 with B-62 and B-63, approvals of agents' publishes W-3b, the last driver rows of the Kubernetes gate I620-R, and node22 apps with the Kubernetes builder and the cluster registry I6-13, each with a Kimi APPROVE except T-104, which needed none), how to run it, the test counts and the known gaps. The work areas are in `docs/STEP1.md`. The foundation and wave A are in
+11-14: card S-35 of decision 0008-1, step 3 wave 2 with T-6, W-2s, B-2 and G-1a), the Kimi review fixes of run 10 (2026-11-14: T-6, G-1a, backlog S-43 and the deploy controller O-34), the integration of run 11 (2026-11-17: step 3 wave 3 with the egress proxy R-2e, the Docker runtime driver R-2a and the laptop telemetry stack I-5), the integration of run 12 (2026-11-18: step 3 wave 4 with the gateway in front of sandboxes G-1b and the node22 builder R-2b, and the follow-ups K11, FU-1, P-57, W2S-1 and O-1a), the Kimi review fixes of run 12 (2026-11-19: P-57, K11, G-1b, O-1a and R-2b), the integration of run 13 (2026-11-20: step 3 wave 5 with the telemetry processor O-1b, bindings B-1 and the Node SDK O-5, the site purge at scale W2S-4 and the staging admin tunnel for Talos O-21), the Kimi review fixes of run 13 (2026-11-21: B-1, O-5, W2S-4 and O-21), the integration of run 14 (2026-11-21: step 3 wave 6 with the runtime API R-3 and the telemetry reads O-2, and the app runtime on staging I-6), the Kimi review fixes of run 14 (2026-11-22: R-3, O-2 and I6-3D, decision 0008-4: static app files in their own bucket, no object store key in the gateway), the integration of run 15 (2026-11-24: the edge fixes O-53 to O-55, the app role kinds of a binding D-5 and the Kubernetes runtime driver I6-1 with S-83), the staging object storage endpoint O-56 and the Kimi re-check fixes of run 15 (2026-11-25: D-5 and O-53; the I6-1 fix landed later, I6-22), the integration of run 16 (2026-11-26: the nightly fix T-79 with T-80 and S-93, masked and full branches D-3b, templates and the gallery L-1, and the sandbox supervisor I6-20 with S-89 and S-91; D-2 not merged, T-81), the Kimi re-check fixes of run 16 (2026-11-27: I6-20 with T-85 and the supervisor listener caps; the D-3b and L-1 fixes not merged, no Kimi verdict on their heads), the integration of run 17 (2026-11-27: the sharded nightly mutation check T-82 with T-83 and T-88, and the database bindings of web apps B-1d, merged without a Kimi review, S-101; D-2 and the enable gate I620-G not merged), the Kimi gate of run 17 (2026-11-28: the B-1d Kimi fixes, the migrations of a database D-2 with T-97, and the enable gate of the Kubernetes driver I620-G, each with a Kimi APPROVE), the integration of run 18 (2026-11-29: the Kubernetes driver test fixes and the shared build-server check T-104 with B-62 and B-63, approvals of agents' publishes W-3b, the last driver rows of the Kubernetes gate I620-R, and node22 apps with the Kubernetes builder and the cluster registry I6-13, each with a Kimi APPROVE except T-104, which needed none), the integration of run 19 (2026-12-01 to 12-02: the object storage endpoint fix S3-EP with its start check and `ruum-server storage-check`, references of server errors and the staging error check ERR-1, the database page of the web UI U-2a, and the Apps area and folder upload of the web UI UI-APPS, each with a Kimi APPROVE), how to run it, the test counts and the known gaps. The work areas are in `docs/STEP1.md`. The foundation and wave A are in
 `docs/FOUNDATION.md`.
 
 ## What is merged
@@ -884,6 +884,39 @@ npm run dev:server                # proxies the API to the server on 8490 (see w
 
 For Zitadel sign-in through Vite, start the server with
 `RUUM_OIDC_REDIRECT_URI=http://localhost:5173/auth/callback`.
+
+## Checks (2026-12-01 to 12-02, `main` after the integration of run 19, on the build server)
+
+`main` is `000f06aa` before this documentation commit: `fix/s3-endpoint` (`0f0e7602`, no
+rebase), `f/err-1` (rebased, `1951a71f`), `ui/u-2a-r9` (rebased, `55876a19`), then `ui/apps`
+(rebased, with the integration's three commits: one export of the mock helpers, own IDs for the
+apps mock's nodes, and the fixes of the UI-APPS Kimi re-check, `000f06aa`); every step a
+fast-forward. New on `main`: object storage requests in both styles with a start check and
+`ruum-server storage-check` (staging back to virtual-hosted, `RUUM_S3_FORCE_PATH_STYLE: "false"`),
+`error.reference` on every 5xx answer of the API server with typed log lines and the staging
+error check `ops/error-log-check.sh`, the database page of the web UI (`/t/<space>/databases/<id>`,
+the request dialog at `review_url`), and the Apps area (`/t/<space>/apps`) with folder upload in
+Files. No migration. Details: `docs/digests/2026-12-02-run19.md`.
+
+| Tip | Workspace (passed / failed / ignored, with `ruum-dbengine` and `ruum-core`) | Isolation (memory = Postgres) | Permission matrix (memory = Postgres) | Privacy (memory / Postgres) | Trashed | e2e |
+|---|---|---|---|---|---|---|
+| S3-EP (`0f0e7602`) | **1780 / 0 / 6** (624 + 978 `ruum-core` + 178 `ruum-dbengine`) | **424 passed, 79 planned** | **2272 passed, 384 planned** | **99 planned / 47 passed, 52 planned** | **112** | **browser 172 passed, 1 skipped** |
+| UI-APPS (`000f06aa`, final code) | **1786 / 0 / 6** (630 + 978 + 178) | **424 passed, 79 planned** | **2272 passed, 384 planned** | **99 planned / 47 passed, 52 planned** | **112** | **browser 200 passed, 3 skipped; smoke PASSED 59 checks** |
+
+On both tips: `cargo fmt --all -- --check` and `cargo clippy --workspace --all-targets --locked
+-- -D warnings` clean; the test kit with `RUUM_REQUIRE_IMPLEMENTED=1` passes on memory and
+Postgres (96 tests each, 0 operations without a case). Also:
+
+- Strict mutation check: the sharded `nightly` on `integ19/apps` (run 46667263926): 469 KILLED;
+  `dbengine-mask-copy-stats-kept` SURVIVED once (T-64, timing under load) and was KILLED alone
+  (run 46687096911). **470 mutations, 470 KILLED.**
+- `deploy/staging/tests/run.sh` on the Mac: 954 passed on the S3-EP tip, 992 on the final tip, 0
+  failed.
+- Web on the combined tip (local): `tsc -b`, lint, build, `e2e:typecheck` pass; Vitest 442
+  passed, 3 failed in `sharelink.test.tsx` (fails the same on `main` on this Mac; CI runs no web
+  Vitest, T-115).
+- GitHub CI green at the first attempt (all nine jobs): `integ19/s3-endpoint` 46662722000,
+  `integ19/err-1` 46662728274, `integ19/u-2a` 46662735760, `integ19/apps` 46665319421.
 
 ## Checks (2026-11-29, `main` after the integration of run 18, on the build server)
 
