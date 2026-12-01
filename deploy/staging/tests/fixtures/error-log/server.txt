@@ -8,3 +8,4 @@
 thread 'tokio-runtime-worker' panicked at crates/ruum-core/src/x.rs:10:5: called unwrap on "kati@example.com"
 2026-12-01T08:02:02.000000Z ERROR ruum_core::x: Kati Tamm token=sesame path=/Users/kati/Plan.txt 'sesame'
 2026-12-01T08:02:03.000000Z ERROR ruum_core::y: `sesame` /Users/kati/Plan.txt
+2026-12-01T08:02:04.000000Z ERROR ruum_core::z: code=sesame kind=kati internal error

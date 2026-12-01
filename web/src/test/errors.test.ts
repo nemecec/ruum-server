@@ -77,6 +77,12 @@ describe('error copy (copy.md section 4)', () => {
     expect(errorReference(new RuumApiError(409, { code: 'conflict', message: 'x', reference: 'ABCDEFGHJK' }))).toBeNull()
   })
 
+  it.each(codes)('never reads the message of a 500 with code %s', (code) => {
+    const e = new RuumApiError(500, { code: code as never, message: 'the folder already has a node named "Kati Tamm" and a limit of 3 members', hint: 'x' })
+    expect(errorText(e)).not.toMatch(/Kati|Tamm/)
+    expect(errorDetails(e)).not.toMatch(/Kati|Tamm/)
+  })
+
   it('never shows the message of a server error without a reference', () => {
     const e = new RuumApiError(500, { code: 'internal', message: 'database error at /srv/x', hint: 'see the pool' })
     expect(errorText(e)).toBe('Something went wrong on our side. Try again in a moment. If it keeps happening, send the reference to support.')

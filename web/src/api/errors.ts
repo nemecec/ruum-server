@@ -118,7 +118,8 @@ export function errorText(e: unknown, ctx: ErrorContext = {}, opts: ErrorTextOpt
       return reference && opts.withReference !== false ? `${text} ${t('ui.error.reference', { reference })}` : text
     }
     const copy = (errorCopy as Partial<Record<string, (typeof errorCopy)[Code]>>)[e.code]
-    const text = copy ? copy(e, ctx) : e.message ? sentence(e.message) : t('error.try_again')
+    // The copy of a 5xx never reads the server's message (a name in it, for example).
+    const text = copy ? copy(e.status >= 500 ? { message: '' } : e, ctx) : e.message ? sentence(e.message) : t('error.try_again')
     return reference && opts.withReference !== false ? `${text} ${t('ui.error.reference', { reference })}` : text
   }
   if (e instanceof DOMException && e.name === 'AbortError') return t('error.cancelled')

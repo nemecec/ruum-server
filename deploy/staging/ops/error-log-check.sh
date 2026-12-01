@@ -17,8 +17,8 @@
 # the message only when it is a message template of the code (a string literal without
 # placeholders inside an error!/warn! call of a .rs file under crates/, outside tests/ folders;
 # else "unclassified message"), and the fields `code` and
-# `kind` only when they are short snake_case words (the error code and the error kind of a 5xx,
-# crates/ruum-api/src/error.rs). Times, spans, every other field and any message built at run
+# `kind` only when they are an error code of the contract (ErrorCode) or an error kind of
+# crates/ruum-api/src/error.rs. Times, spans, every other field and any message built at run
 # time are dropped. Both log formats are read: the text format (ruum-server, ruum-egress; ANSI
 # colours removed) and JSON (ruum-gateway). A panic outside a request ("thread ... panicked")
 # counts as "panic outside a request", without its message. A line that has ERROR in it but
@@ -60,18 +60,31 @@ if [[ -z "$TEMPLATES" ]]; then
 fi
 [[ -s "$TEMPLATES" ]] || { echo "error-log-check: no message templates (crates/ not found)" >&2; exit 2; }
 
+# The values of `code` that are printed: the error codes of the contract (ErrorCode); of `kind`:
+# the error kinds of crates/ruum-api/src/error.rs. Any other value is dropped.
+CODES="${RUUM_STAGING_ERRORS_CODES:-}"
+if [[ -z "$CODES" ]]; then
+  CODES="$TMP/codes"
+  awk '/^    ErrorCode:/ { on = 1; next } on && /^    [A-Za-z]/ { on = 0 } on && /^        - [a-z_]+$/ { print $2 }' \
+    "$ROOT/contracts/openapi.yaml" >"$CODES" 2>/dev/null
+fi
+[[ -s "$CODES" ]] || { echo "error-log-check: no error codes (contracts/openapi.yaml not found)" >&2; exit 2; }
+
 # The kind of each ERROR line on stdin, one per line (jq; the regexes are Oniguruma). Exit status
 # non-zero when jq fails.
 kinds() {
-  jq -R -r --rawfile tpl "$TEMPLATES" '
-    def word: if type == "string" and test("^[a-z_]{1,40}$") then . else null end;
+  jq -R -r --rawfile tpl "$TEMPLATES" --rawfile codes "$CODES" '
+    def known($set): if type == "string" and ($set[.] // false) then . else null end;
     def target: if type == "string" and length <= 100 and test("^[A-Za-z_][A-Za-z0-9_]*(::[A-Za-z0-9_]+)*$") then . else "?" end;
     def kind($t; $m; $code; $kind; $T):
       ($t | target) + ": "
       + (if ($m | type) == "string" and ($T[$m] // false) then $m else "unclassified message" end)
       + (if $code then " code=" + $code else "" end)
       + (if $kind then " kind=" + $kind else "" end);
-    ($tpl | split("\n") | map(select(length > 0) | {key: ., value: true}) | from_entries) as $T
+    def set: split("\n") | map(select(length > 0) | {key: ., value: true}) | from_entries;
+    ($tpl | set) as $T
+    | ($codes | set) as $C
+    | ({database: true, object_store: true, internal: true, panic: true, unhandled: true, api: true}) as $K
     | . as $line
     | try (
         gsub("\u001b\\[[0-9;]*m"; "")
@@ -79,14 +92,14 @@ kinds() {
             fromjson
             | select(type == "object" and (.level // "") == "ERROR")
             | (if (.fields | type) == "object" then .fields else {} end) as $f
-            | kind(.target; $f.message; ($f.code | word); ($f.kind | word); $T)
+            | kind(.target; $f.message; ($f.code | known($C)); ($f.kind | known($K)); $T)
           elif test("^thread .* panicked") then
             "panic outside a request"
           elif test("^\\S*\\s*ERROR\\s") then
             ([capture("^\\S*\\s*ERROR\\s+(?:[A-Za-z_]\\w*\\{(?:[^{}]|\\{[^{}]*\\})*\\}:\\s)*(?<target>[A-Za-z_]\\w*(?:::\\w+)*):\\s(?<rest>.*)$")]
              | .[0] // {target: "?", rest: ""})
-            | ([.rest | capture("(?:^|\\s)code=\"?(?<v>[a-z_]{1,40})\"?(?:\\s|$)")] | .[0].v // null) as $code
-            | ([.rest | capture("(?:^|\\s)kind=\"?(?<v>[a-z_]{1,40})\"?(?:\\s|$)")] | .[0].v // null) as $kind
+            | ([.rest | capture("(?:^|\\s)code=\"?(?<v>[a-z_]{1,40})\"?(?:\\s|$)")] | .[0].v // null | known($C)) as $code
+            | ([.rest | capture("(?:^|\\s)kind=\"?(?<v>[a-z_]{1,40})\"?(?:\\s|$)")] | .[0].v // null | known($K)) as $kind
             | kind(.target; .rest | sub("\\s+[A-Za-z_][\\w.]*=.*$"; ""); $code; $kind; $T)
           else
             empty
@@ -147,7 +160,14 @@ for app in "${APPS[@]}"; do
     unreadable=1
     continue
   fi
-  if ! jq -e '.items | type == "array"' "$TMP/pods.json" >/dev/null 2>&1; then
+  # Every pod must have a checked name and well-formed container statuses; only an empty list
+  # means "no pods".
+  if ! jq -e '(.items | type == "array") and all(.items[];
+      (.metadata.name // "" | test("^[a-z0-9][a-z0-9.-]{0,252}$"))
+      and ((.status.containerStatuses // []) | type == "array")
+      and all((.status.containerStatuses // [])[];
+        (.name // "" | test("^[a-z0-9][a-z0-9-]{0,62}$")) and ((.restartCount // 0) | type == "number")))' \
+    "$TMP/pods.json" >/dev/null 2>&1; then
     echo "  $app: FAIL the pod list could not be read"
     unreadable=1
     continue

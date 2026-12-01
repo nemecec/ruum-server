@@ -290,16 +290,22 @@ impl<F: Future> Future for InRequest<F> {
 /// [`render`] (an extractor rejection, for example) with the standard internal error, with a
 /// reference and a log line, so no framework text reaches the client.
 pub async fn request_span(req: axum::extract::Request, next: axum::middleware::Next) -> Response {
+    // The whole middleware runs marked as inside a request, so a panic in its own
+    // post-processing keeps its message out of the log too.
+    InRequest {
+        inner: Box::pin(request_span_inner(req, next)),
+    }
+    .await
+}
+
+async fn request_span_inner(req: axum::extract::Request, next: axum::middleware::Next) -> Response {
     let route = req
         .extensions()
         .get::<MatchedPath>()
         .map_or("unmatched", |m| m.as_str())
         .to_string();
     let span = tracing::info_span!("request", method = %req.method(), route = %route);
-    let res = InRequest {
-        inner: Box::pin(next.run(req).instrument(span.clone())),
-    }
-    .await;
+    let res = next.run(req).instrument(span.clone()).await;
     let _entered = span.enter();
     if !res.status().is_server_error() || res.extensions().get::<ErrorReference>().is_some() {
         return res;

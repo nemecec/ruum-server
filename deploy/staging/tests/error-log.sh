@@ -16,22 +16,23 @@ has() { [[ "$1" == *"$2"* ]] && ok "error-log: $3" || bad "error-log: $3: $1"; }
 lacks() { [[ "$1" != *"$2"* ]] || bad "error-log: '$2' reached the report: $1"; }
 
 out="$(bash "$CHECK" --summarize ruum-server <"$FIX/server.txt")"
-has "$out" "ruum-server: 8 ERROR lines" "counts the ERROR lines of the text format (not INFO, not WARN)"
+has "$out" "ruum-server: 9 ERROR lines" "counts the ERROR lines of the text format (not INFO, not WARN)"
 has "$out" "     2  ruum_api::error: internal error code=internal kind=database" "one kind per template, with code and kind; ANSI colours and spans removed"
 has "$out" "ruum_api::error: internal error code=internal kind=object_store" "the error kind of a 5xx is kept"
 has "$out" "panic outside a request" "a panic outside a request counts, without its message"
 has "$out" "unclassified message" "a message built at run time is not printed"
-for v in hunter2 kati Kati Tamm sesame Plan.txt invitation 7K3QX9M2AB ABCDEFGHJK s3cr3t 0190f0e2 23505 nodes_pkey route= /v1/ /Users $'\033'; do
+for v in hunter2 kati Kati Tamm sesame code=s kind=k Plan.txt invitation 7K3QX9M2AB ABCDEFGHJK s3cr3t 0190f0e2 23505 nodes_pkey route= /v1/ /Users $'\033'; do
   lacks "$out" "$v"
 done
 ok "error-log: no name, path, token, reference, ID, route or escape sequence in the text report"
 
 out="$(bash "$CHECK" --summarize ruum-gateway <"$FIX/gateway.txt")"
-has "$out" "ruum-gateway: 5 ERROR lines" "counts the ERROR lines of the JSON format, malformed ones too"
+has "$out" "ruum-gateway: 6 ERROR lines" "counts the ERROR lines of the JSON format, malformed ones too"
 has "$out" "     2  ruum_gateway::proxy: unclassified message" "JSON kinds; a code that is no snake_case word is dropped"
 has "$out" "ruum_gateway::x: unclassified message" "fields that are no object"
 has "$out" "unparsable ERROR line" "a broken JSON line with ERROR counts"
-for v in hunter2 a1b2 rm Kati $'\033' '[31m' BAD; do
+has "$out" "ruum_gateway::y: internal error"$'\n' "a code or kind that is not an error code or kind is dropped"
+for v in hunter2 a1b2 rm Kati sesame kati $'\033' '[31m' BAD; do
   lacks "$out" "$v"
 done
 ok "error-log: no value in the JSON report"
@@ -54,7 +55,7 @@ fake() {
 echo "\$*" >>"$TMP/calls"
 args="\$*"
 case "\$args" in
-  *"get pods -l app=ruum-server"*) echo '{"items":[{"metadata":{"name":"ruum-server-abc"},"status":{"startTime":"2026-12-01T08:00:00Z","containerStatuses":[{"name":"server","restartCount":1}]}},{"metadata":{"name":"bad;name"},"status":{}}]}' ;;
+  *"get pods -l app=ruum-server"*) echo '{"items":[{"metadata":{"name":"ruum-server-abc"},"status":{"startTime":"2026-12-01T08:00:00Z","containerStatuses":[{"name":"server","restartCount":1}]}}]}' ;;
   *"get pods -l app=ruum-gateway"*) echo '$gw' ;;
   *"get pods -l app=ruum-egress"*) echo '{"items":[]}' ;;
   *"logs ruum-server-abc -c server --previous"*) $prev ;;
@@ -72,15 +73,14 @@ out="$(run)"; rc=$?
 [[ ! -e "$TMP/calls" ]] && ok "error-log: ... and kubectl is not called" || bad "error-log: kubectl called without the observer"
 echo x >"$TMP/work/observer.kubeconfig"
 out="$(RUUM_STAGING_ERRORS_MAX=12 run)"; rc=$?
-has "$out" "FAIL: 14 ERROR lines since the last deploy (threshold 12" "fails above the threshold (with the previous instance of a restarted container)"
+has "$out" "FAIL: 16 ERROR lines since the last deploy (threshold 12" "fails above the threshold (with the previous instance of a restarted container)"
 [[ $rc == 1 ]] || bad "error-log: exit $rc above the threshold"
-has "$out" "ruum-server: 9 ERROR lines (1 pods since 2026-12-01T08:00:00Z, 1 restarts)" "pods, start time and restarts per component"
+has "$out" "ruum-server: 10 ERROR lines (1 pods since 2026-12-01T08:00:00Z, 1 restarts)" "pods, start time and restarts per component"
 has "$out" "ruum-egress: no pods" "a component without pods"
-! grep -q 'bad;name' "$TMP/calls" && ok "error-log: an unchecked pod name never reaches kubectl" || bad "error-log: bad pod name used"
 ! grep -qE 'secret|configmap|exec' "$TMP/calls" && ok "error-log: only pods and logs are read" || bad "error-log: other reads: $(cat "$TMP/calls")"
 grep -v -- "--kubeconfig $TMP/work/observer.kubeconfig --request-timeout=60s" "$TMP/calls" | grep -q . && bad "error-log: a call without the observer kubeconfig: $(cat "$TMP/calls")" || ok "error-log: every call uses the observer kubeconfig and a timeout"
 out="$(RUUM_STAGING_ERRORS_MAX=20 run)"; rc=$?
-[[ $rc == 0 && "$out" == *"PASS: 14 ERROR lines"* ]] && ok "error-log: passes under the threshold" || bad "error-log: pass ($rc): $out"
+[[ $rc == 0 && "$out" == *"PASS: 16 ERROR lines"* ]] && ok "error-log: passes under the threshold" || bad "error-log: pass ($rc): $out"
 out="$(RUUM_STAGING_ERRORS_MAX=99 RUUM_STAGING_ERRORS_LIMIT=200 run)"; rc=$?
 [[ $rc == 2 && "$out" == *"ruum-server: FAIL the log of a pod could not be read in full"* ]] && ok "error-log: a log over the size limit fails (it may be cut)" || bad "error-log: limit ($rc): $out"
 fake "$GW" 'exit 1'
@@ -89,6 +89,13 @@ out="$(RUUM_STAGING_ERRORS_MAX=99 run)"; rc=$?
 fake 'not json'
 out="$(RUUM_STAGING_ERRORS_MAX=99 run)"; rc=$?
 [[ $rc == 2 && "$out" == *"ruum-gateway: FAIL the pod list could not be read"* ]] && ok "error-log: a malformed pod list fails, not 'no pods'" || bad "error-log: pod list ($rc): $out"
+for bad_list in '{"items":[{}]}' '{"items":[{"metadata":{"name":"bad;name"},"status":{}}]}' '{"items":[{"metadata":{"name":"g"},"status":{"containerStatuses":[{"name":"x y","restartCount":1}]}}]}' '{"items":{}}'; do
+  : >"$TMP/calls"
+  fake "$bad_list"
+  out="$(RUUM_STAGING_ERRORS_MAX=99 run)"; rc=$?
+  [[ $rc == 2 && "$out" == *"ruum-gateway: FAIL the pod list could not be read"* ]] && ok "error-log: a pod list with an unusable entry fails: $bad_list" || bad "error-log: pod entry $bad_list ($rc): $out"
+  ! grep -qE 'bad;name|x y' "$TMP/calls" || bad "error-log: an unchecked name reached kubectl"
+done
 fake '{"items":[{"metadata":{"name":"nope"},"status":{}}]}'
 out="$(RUUM_STAGING_ERRORS_MAX=99 run)"; rc=$?
 [[ $rc == 2 && "$out" == *"ruum-gateway: FAIL the log of a pod could not be read"* ]] && ok "error-log: unreadable logs fail (no pass on silence)" || bad "error-log: unreadable ($rc): $out"
