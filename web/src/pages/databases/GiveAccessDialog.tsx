@@ -34,6 +34,8 @@ export function GiveAccessDialog(props: {
   const otherOwner = linked && linked.owner_id !== props.meId ? linked : undefined
   // The link names an own agent that cannot get access now: say why, never pick another agent.
   const linkedBlock = linked && !otherOwner ? agentBlock(linked, 'read_personal', ancestors, now) : null
+  // The link names an agent that is not in the list: never pick another one in its place.
+  const linkedUnknown = !!prefill?.agentId && !linked && props.ctx.agentsLoaded
   const [agentId, setAgentId] = useState<string | null>(null)
   const [kind, setKind] = useState<GrantKind>(prefill?.kind ?? 'write_live')
   const [minutes, setMinutes] = useState(prefill?.minutes ?? DEFAULT_MINUTES)
@@ -88,9 +90,21 @@ export function GiveAccessDialog(props: {
             <Button onClick={props.onClose}>{t('ui.close')}</Button>
           </Actions>
         </Stack>
+      ) : linkedUnknown || props.ctx.agentsError ? (
+        <Stack>
+          <ErrorNote error={props.ctx.agentsError} />
+          {linkedUnknown && !props.ctx.agentsError && <Note>{t('database.give.unknownAgent')}</Note>}
+          <Actions>
+            <Button onClick={props.onClose}>{t('ui.close')}</Button>
+          </Actions>
+        </Stack>
       ) : linked && linkedBlock ? (
         <Stack>
-          <Note>{t('database.review.cannot.agent', { why: linkedBlock, agent: linked.name, db: name })}</Note>
+          <Note>
+            {linkedBlock === 'checking'
+              ? t('database.review.checkingAgent', { agent: linked.name })
+              : t('database.review.cannot.agent', { why: linkedBlock, agent: linked.name, db: name })}
+          </Note>
           <Actions>
             <Button onClick={props.onClose}>{t('ui.close')}</Button>
           </Actions>

@@ -10,6 +10,7 @@ import {
   Button,
   Card,
   ConfirmButton,
+  ErrorNote,
   Grow,
   List,
   ListEmpty,
@@ -92,7 +93,8 @@ export function AgentAccess(props: {
           </Button>
         )}
       </Toolbar>
-      {!canGive && !props.agentsLoading && (
+      <ErrorNote error={props.ctx.agentsError} />
+      {!canGive && !props.agentsLoading && !props.ctx.agentsError && (
         <Text tone="muted">
           {t('database.noAgent', { name })} <Link to={tenantPath(tenantId, 'agents', 'connect')}>{t('database.connectAgent')}</Link>
         </Text>
