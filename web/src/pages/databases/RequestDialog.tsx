@@ -22,7 +22,7 @@ import {
   useToast,
 } from '../../ui'
 import { decideApproval, getApproval, type Approval, type DataClass, type Database } from './api'
-import { agentName, canDecide, durationText, REASON_MAX, sqlName, timeLeft, useNow, type AgentContext } from './helpers'
+import { agentName, canDecide, durationText, hasHidden, REASON_MAX, revealHidden, sqlName, timeLeft, useNow, type AgentContext } from './helpers'
 import { RequestAgent, RequestSentence } from './RequestCard'
 
 const CLASSES: DataClass[] = ['normal', 'personal', 'secret']
@@ -123,6 +123,14 @@ function RequestBody(props: {
   // U2A-D1: a column without a suggestion starts as Personal, never lower than the server's default.
   const classOf = (c: Column): DataClass => chosen[columnKey(c)] ?? c.suggested_class ?? 'personal'
   const readOnly = !pending || !decide.ok
+  // The agent's text holds characters that are not seen: they show as markers, and a note says so.
+  const hidden = [
+    a.requested_by.actor.display_name,
+    a.statement,
+    a.migration_name,
+    a.grant_request?.reason,
+    ...columns.flatMap((c) => [c.schema, c.table, c.column]),
+  ].some(hasHidden)
 
   async function send(decision: 'approve' | 'deny') {
     if (sending.current) return
@@ -167,6 +175,7 @@ function RequestBody(props: {
         <RequestSentence a={a} dbName={db.node.name} />
       </Text>
       {a.estimated_rows != null && <Text weight="strong">{t('database.request.rows', { n: a.estimated_rows })}</Text>}
+      {hidden && <Note tone="warning">{t('database.review.hiddenChars')}</Note>}
 
       {a.subject === 'statement' && (
         <>
@@ -181,7 +190,7 @@ function RequestBody(props: {
           <Text>{t('database.review.migrationBody', { n: columns.length })}</Text>
           <details>
             <summary>{t('database.review.migrationShow')}</summary>
-            <Statement label={t('database.review.migrationLabel', { name: a.migration_name ?? '', agent })} sql={a.statement ?? ''} />
+            <Statement label={t('database.review.migrationLabel', { name: revealHidden(a.migration_name ?? ''), agent })} sql={a.statement ?? ''} />
           </details>
           <Note>{t('database.review.migrationEffect')}</Note>
           {columns.length > 0 && (
@@ -218,7 +227,7 @@ function RequestBody(props: {
                 {t('database.review.reason', { agent })}
               </Text>
               <Text as="blockquote" italic>
-                {a.grant_request.reason}
+                {revealHidden(a.grant_request.reason)}
               </Text>
             </Stack>
           )}
@@ -278,12 +287,14 @@ function RequestBody(props: {
 
 /**
  * The agent's SQL in a read-only, scrolling text field, labelled as written by the agent. A text
- * field shows the text as it is: never HTML, never markdown.
+ * field shows the text as it is: never HTML, never markdown. Hidden characters (direction
+ * controls, zero-width characters) show as markers, so the SQL reads in the order it is stored.
  */
 function Statement({ label, sql }: { label: string; sql: string }) {
+  const shown = revealHidden(sql)
   return (
     <Field label={label}>
-      <TextArea readOnly mono rows={Math.min(10, Math.max(2, sql.split('\n').length))} value={sql} />
+      <TextArea readOnly mono rows={Math.min(10, Math.max(2, shown.split('\n').length))} value={shown} />
     </Field>
   )
 }

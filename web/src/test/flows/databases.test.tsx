@@ -512,3 +512,72 @@ describe('agent checks fail closed (review U-2a, round 2)', () => {
     await user.click(closeButton(d))
   })
 })
+
+describe('hidden characters, link durations and missing permissions (review U-2a, Kimi)', () => {
+  it('shows direction controls and zero-width characters as markers, and sends the exact column names', async () => {
+    const seen = recordRequests()
+    const m = databaseState().approvals[1]
+    // U+202E turns the rest of the line around; U+200B and U+200D are not seen at all.
+    m.statement = 'CREATE TABLE t (a text); -- ‮ok‬'
+    m.planned_columns = [
+      { schema: 'public', table: 'customers', column: 'email​', change: 'added', type: 'text', suggested_class: 'secret' },
+      { schema: 'public', table: 'customers', column: 'email‍', change: 'added', type: 'text', suggested_class: 'secret' },
+      // A literal marker in a name cannot pass for a hidden character: its bracket is marked too.
+      { schema: 'public', table: 'customers', column: 'email⟨U+200B⟩', change: 'added', type: 'text', suggested_class: 'secret' },
+    ]
+    const { user } = renderApp(`${access}?request=${dbIds.migration}`)
+    const d = await dialog('Review the change from Claude Desktop')
+    expect(within(d).getByText(/^Some of the agent's text has characters that you can't see\./)).toBeInTheDocument()
+    await user.click(within(d).getByText('Show the migration (SQL)'))
+    expect(within(d).getByRole('textbox', { name: /0003_add_customers/ })).toHaveValue('CREATE TABLE t (a text); -- ⟨U+202E⟩ok⟨U+202C⟩')
+    const zwsp = within(d).getByRole('group', { name: 'customers."email⟨U+200B⟩"' })
+    const zwj = within(d).getByRole('group', { name: 'customers."email⟨U+200D⟩"' })
+    expect(within(d).getByRole('group', { name: 'customers."email⟨U+27E8⟩U+200B⟩"' })).toBeInTheDocument()
+    await user.click(within(zwj).getByRole('radio', { name: 'Normal' }))
+    expect(within(zwj).getByText('Agents will see the real values of "email⟨U+200D⟩".')).toBeInTheDocument()
+    expect(within(zwsp).getByRole('radio', { name: 'Secret' })).toBeChecked()
+    await user.click(within(d).getByRole('button', { name: 'Approve and confirm 3 columns' }))
+    await within(d).findByText(/approved this at/)
+    expect(decisions(seen)[0].body).toEqual({
+      decision: 'approve',
+      classes: [
+        { schema: 'public', table: 'customers', column: 'email​', class: 'secret' },
+        { schema: 'public', table: 'customers', column: 'email‍', class: 'normal' },
+        { schema: 'public', table: 'customers', column: 'email⟨U+200B⟩', class: 'secret' },
+      ],
+    })
+  })
+
+  it('shows no note when the agent text has no hidden characters', async () => {
+    renderApp(`${access}?request=${dbIds.statement}`)
+    const d = await dialog('Review the change from Claude Desktop')
+    expect(within(d).queryByText(/characters that you can't see/)).toBeNull()
+  })
+
+  it('offers exactly the time a link asks for, never a longer one from the list', async () => {
+    const seen = recordRequests()
+    databaseState().grants.length = 0
+    const { user } = renderApp(`${access}?give=write_live&agent=${ids.agentClaude}&minutes=30`)
+    const d = await dialog('Give an agent access to garden')
+    expect(await within(d).findByText('Claude Desktop asks for: Change data, 30 minutes.')).toBeInTheDocument()
+    expect(within(d).getByRole('combobox', { name: 'For' })).toHaveDisplayValue('30 minutes')
+    await user.click(within(d).getByRole('button', { name: 'Give access for 30 minutes' }))
+    await waitFor(() => expect(screen.queryByRole('dialog')).toBeNull())
+    expect(writes(seen).map((r) => r.body)).toEqual([{ kind: 'write_live', agent_id: ids.agentClaude, duration_minutes: 30 }])
+  })
+
+  it('offers no access to give when the database has no permissions in its answer', async () => {
+    const seen = recordRequests()
+    const s = databaseState()
+    delete s.databases[0].my_permissions
+    const tab = renderApp(access)
+    expect(await screen.findByRole('region', { name: 'Access now' })).toBeInTheDocument()
+    expect(screen.queryByRole('button', { name: 'Give access' })).toBeNull()
+    tab.unmount()
+    renderApp(`${access}?give=read_personal&agent=${ids.agentClaude}&minutes=60`)
+    const d = await dialog('Give an agent access to garden')
+    expect(await within(d).findByText("You can't view garden, so you can't give an agent access to it.")).toBeInTheDocument()
+    expect(within(d).queryByRole('button', { name: /^Give access for/ })).toBeNull()
+    expect(writes(seen)).toEqual([])
+  })
+})

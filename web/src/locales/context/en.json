@@ -1784,6 +1784,11 @@
       "tone": "neutral",
       "maxLength": 23
     },
+    "database.give.noRead": {
+      "description": "Database page (Overview and Agent access tabs, request dialog, give-access prompt). Shown in the give-access prompt instead of the form when the person may not view the database (or Ruum does not know their rights).",
+      "tone": "neutral",
+      "maxLength": 130
+    },
     "database.give.otherOwner": {
       "description": "Database page (Overview and Agent access tabs, request dialog, give-access prompt). Give-access link that names an agent of another person. {name} is a person.",
       "tone": "neutral",
@@ -2088,6 +2093,11 @@
       "description": "Database page (Overview and Agent access tabs, request dialog, give-access prompt). What approving a grant request does.",
       "tone": "calm",
       "maxLength": 394
+    },
+    "database.review.hiddenChars": {
+      "description": "Database page (Overview and Agent access tabs, request dialog, give-access prompt). Warning in the request dialog when the agent's SQL, names or reason hold invisible characters (direction controls, zero-width characters); each shows as a code such as ⟨U+200B⟩. Keep the example code as it is.",
+      "tone": "neutral",
+      "maxLength": 230
     },
     "database.review.hiddenPersonal": {
       "description": "Database page (Overview and Agent access tabs, request dialog, give-access prompt). Chip for a hidden parameter value of a statement.",

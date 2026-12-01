@@ -24,7 +24,7 @@ import {
   type BadgeTone,
 } from '../../ui'
 import { listApprovals, listGrants, revokeGrant, type Agent, type Approval, type Database, type Grant } from './api'
-import { agentBlock, canDecide, durationText, isActive, timeLeft, useNow, type AgentContext } from './helpers'
+import { agentBlock, canDecide, durationText, isActive, revealHidden, timeLeft, useNow, type AgentContext } from './helpers'
 import { RequestCard } from './RequestCard'
 
 const statusTone: Record<Approval['status'], BadgeTone> = {
@@ -37,7 +37,7 @@ const statusTone: Record<Approval['status'], BadgeTone> = {
 
 /** The agent of a grant with its mark and its user: "Claude Code for Jonas". */
 function GrantAgent({ g }: { g: Grant }) {
-  const name = g.agent_display_name ?? t('actor.anAgent')
+  const name = revealHidden(g.agent_display_name ?? t('actor.anAgent'))
   return (
     <AgentName srText={t('actor.agentSr')}>
       {g.granted_by_display_name ? t('agent.for', { name, person: g.granted_by_display_name }) : name}
@@ -69,8 +69,10 @@ export function AgentAccess(props: {
   const active = usePagedApi((cursor) => listGrants(tenantId, nodeId, cursor, true), [tenantId, nodeId, version])
   const all = usePagedApi((cursor) => listGrants(tenantId, nodeId, cursor), [tenantId, nodeId, version])
   const approvals = usePagedApi((cursor) => listApprovals(tenantId, nodeId, cursor), [tenantId, nodeId, version])
-  // Give access needs an own agent that can get at least one kind of access here.
-  const canGive = props.ownAgents.some((a) => !agentBlock(a, 'read_personal', props.ctx.ancestors, now))
+  // Give access needs the right to view the database (`my_permissions` is optional: without it,
+  // nothing is offered) and an own agent that can get at least one kind of access here.
+  const mayGive = db.my_permissions?.query_read === true
+  const canGive = mayGive && props.ownAgents.some((a) => !agentBlock(a, 'read_personal', props.ctx.ancestors, now))
   const name = db.node.name
 
   const pendingItems = pending.data?.items ?? []
@@ -79,7 +81,7 @@ export function AgentAccess(props: {
 
   async function end(g: Grant) {
     await revokeGrant(tenantId, nodeId, g.id)
-    toast(t('database.grant.ended', { kind: g.kind, agent: g.agent_display_name ?? t('actor.anAgent') }))
+    toast(t('database.grant.ended', { kind: g.kind, agent: revealHidden(g.agent_display_name ?? t('actor.anAgent')) }))
     props.onChanged()
   }
 
@@ -94,7 +96,7 @@ export function AgentAccess(props: {
         )}
       </Toolbar>
       <ErrorNote error={props.ctx.agentsError ?? props.ctx.ancestorsError} />
-      {!canGive && !props.agentsLoading && props.ctx.ancestors && !props.ctx.agentsError && (
+      {mayGive && !canGive && !props.agentsLoading && props.ctx.ancestors && !props.ctx.agentsError && (
         <Text tone="muted">
           {t('database.noAgent', { name })} <Link to={tenantPath(tenantId, 'agents', 'connect')}>{t('database.connectAgent')}</Link>
         </Text>
@@ -135,7 +137,7 @@ export function AgentAccess(props: {
                 {live.length === 0 && <ListEmpty>{t('database.empty.grants', { name })}</ListEmpty>}
                 {live.map((g) => {
                   const kind = t('database.grant.kind', { kind: g.kind })
-                  const agent = g.agent_display_name ?? t('actor.anAgent')
+                  const agent = revealHidden(g.agent_display_name ?? t('actor.anAgent'))
                   return (
                     <ListRow key={g.id}>
                       <Grow>
@@ -240,7 +242,7 @@ function EndedText({ g }: { g: Grant }) {
 function DecidedWhat({ a }: { a: Approval }) {
   if (a.subject === 'grant' && a.grant_request)
     return <>{t('database.decided.grant', { kind: a.grant_request.kind, duration: durationText(a.grant_request.duration_minutes) })}</>
-  if (a.subject === 'migration') return <>{t('database.decided.migration', { name: a.migration_name ?? '' })}</>
+  if (a.subject === 'migration') return <>{t('database.decided.migration', { name: revealHidden(a.migration_name ?? '') })}</>
   const s = (a.statement ?? '').replace(/\s+/g, ' ').trim()
   return (
     <Text as="span" mono>

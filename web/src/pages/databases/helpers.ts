@@ -49,7 +49,7 @@ export function useNow(ms = 30_000): number {
   return now
 }
 
-/** The prefill of `?give=<kind>&agent=<id>&minutes=<n>`. Values outside the allowed set are dropped. */
+/** The prefill of `?give=<kind>&agent=<id>&minutes=<n>`. Values outside the allowed range are dropped. */
 export type GivePrefill = {
   kind: GrantKind
   agentId: string | null
@@ -67,7 +67,9 @@ export function readGivePrefill(params: URLSearchParams): GivePrefill {
   const kind: GrantKind = give === 'read_personal' ? 'read_personal' : 'write_live'
   const agent = params.get('agent')
   const asked = Number(params.get('minutes'))
-  const allowed = (DURATIONS as readonly number[]).includes(asked) && asked <= maxMinutes(kind)
+  // Any whole number of minutes the server allows: the prompt offers exactly what the agent asked,
+  // never a longer time from the fixed list (least privilege, review U-2a).
+  const allowed = Number.isInteger(asked) && asked >= 1 && asked <= maxMinutes(kind)
   return {
     kind,
     agentId: agent && UUID.test(agent) ? agent : null,
@@ -78,9 +80,44 @@ export function readGivePrefill(params: URLSearchParams): GivePrefill {
   }
 }
 
-/** The agent's name of a request, from the server's names (never an ID). */
+/** The durations the prompt offers: the fixed list and, when it is not in it, the time a link asked for. */
+export function durationChoices(asked: number | null): number[] {
+  const list: number[] = [...DURATIONS]
+  if (asked !== null && !list.includes(asked)) list.push(asked)
+  return list.sort((x, y) => x - y)
+}
+
+/**
+ * Characters that change how text reads without being seen (Trojan Source, review U-2a): format
+ * and direction controls (U+202A..U+202E, U+2066..U+2069, U+200E/F), zero-width characters and
+ * the other default-ignorable characters (fillers, variation selectors), control characters,
+ * separators, and spaces other than U+0020.
+ * U+27E8, the bracket of the marker below, is in the list so that agent text cannot fake a marker.
+ */
+const HIDDEN_ALL = /[\p{Default_Ignorable_Code_Point}\p{Cf}\p{Cc}\p{Zl}\p{Zp}\p{Zs}\u27E8]/gu
+const HIDDEN_ONE = /[\p{Default_Ignorable_Code_Point}\p{Cf}\p{Cc}\p{Zl}\p{Zp}\p{Zs}\u27E8]/u
+const KEEP = new Set([' ', '\n', '\t'])
+
+/**
+ * Agent text as it is shown: each hidden character (see `HIDDEN_ALL`) as a visible marker
+ * "⟨U+200B⟩", so that two names that differ only in such a character look different and the
+ * shown SQL reads in the order it is stored. For display only: requests send the server's values.
+ */
+export function revealHidden(text: string): string {
+  return text.replace(/\r\n/g, '\n').replace(HIDDEN_ALL, (c) =>
+    KEEP.has(c) ? c : `\u27E8U+${c.codePointAt(0)!.toString(16).toUpperCase().padStart(4, '0')}\u27E9`, // i18n-ignore
+  )
+}
+
+/** True when `revealHidden` would mark something in `text`. */
+export function hasHidden(text: string | null | undefined): boolean {
+  if (!text) return false
+  return [...text.replace(/\r\n/g, '\n')].some((c) => !KEEP.has(c) && HIDDEN_ONE.test(c))
+}
+
+/** The agent's name of a request, from the server's names (never an ID), hidden characters shown. */
 export function agentName(a: Approval): string {
-  return a.requested_by.actor.display_name ?? t('actor.anAgent')
+  return revealHidden(a.requested_by.actor.display_name ?? t('actor.anAgent'))
 }
 
 /** The person the agent of a request acts for. */
@@ -104,7 +141,7 @@ export function requestWhat(a: Approval, dbName: string): string {
   return t('database.request.what', {
     reason: mainReason(a),
     db: dbName,
-    migration: a.migration_name ?? '',
+    migration: revealHidden(a.migration_name ?? ''),
     kind: a.grant_request?.kind ?? 'write_live',
     duration: durationText(a.grant_request?.duration_minutes ?? 0),
   })
@@ -188,9 +225,12 @@ export function decidable(items: Approval[], db: Database, meId: string, ctx?: A
   return items.filter((a) => a.status === 'pending' && canDecide(a, db, meId, ctx).ok)
 }
 
-/** The name of a column as SQL would write it: plain when it needs no quotes, else in double quotes. */
+/**
+ * The name of a column as SQL would write it: plain when it needs no quotes, else in double quotes,
+ * with hidden characters shown (`revealHidden`). For display only.
+ */
 export function sqlName(name: string): string {
-  return /^[a-z_][a-z0-9_]*$/.test(name) ? name : `"${name.replace(/"/g, '""')}"`
+  return /^[a-z_][a-z0-9_]*$/.test(name) ? name : `"${revealHidden(name).replace(/"/g, '""')}"`
 }
 
 /** True while a grant is in force (not ended, not run out). */
