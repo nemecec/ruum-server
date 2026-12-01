@@ -7,6 +7,7 @@ import { AdminLayout, AuditPage, InvitationsPage, LimitsPage, MembersPage, Polic
 import { AgentPage } from '../pages/agents/AgentPage'
 import { AgentsPage } from '../pages/agents/AgentsPage'
 import { ConnectAgentPage } from '../pages/agents/ConnectAgentPage'
+import { DatabasePage } from '../pages/databases/DatabasePage'
 import { FilesPage } from '../pages/files/FilesPage'
 import { ItemPage } from '../pages/files/ItemPage'
 import { SearchPage } from '../pages/files/SearchPage'
@@ -56,6 +57,8 @@ export const routes: RouteObject[] = [
               { path: 'files', element: <FilesPage /> },
               { path: 'files/:folderId', element: <FilesPage /> },
               { path: 'item/:nodeId', element: <ItemPage /> },
+              { path: 'databases/:nodeId', element: <DatabasePage tab="overview" /> },
+              { path: 'databases/:nodeId/access', element: <DatabasePage tab="access" /> },
               { path: 'shared', element: <SharedPage /> },
               { path: 'trash', element: <TrashPage /> },
               { path: 'search', element: <SearchPage /> },

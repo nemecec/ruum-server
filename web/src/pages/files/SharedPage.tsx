@@ -105,7 +105,9 @@ export function SharedTable({ items, showSpace }: { items: Schemas['SharedItem']
                         : t('shared.meta', { access: roleLabels[role], who: sharer })
                     }
                   >
-                    <Link to={sharedItemPath(node)}>{node.name}</Link>
+                    <Link to={node.kind === 'typed' && node.type === 'database' ? `/t/${node.tenant_id}/databases/${node.id}` : sharedItemPath(node)}>
+                      {node.name}
+                    </Link>
                   </NameCell>
                 </Th>
                 {showSpace && <Td hideNarrow>{spaceName(item)}</Td>}
