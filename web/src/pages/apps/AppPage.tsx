@@ -3,7 +3,7 @@
 // make a preview from the app's folder, publish it, go back to an older version, and change who
 // can use the app.
 
-import { useState } from 'react'
+import { useId, useState } from 'react'
 import { Link, useNavigate, useParams } from 'react-router'
 import { RuumApiError } from '../../api/client'
 import { Actor } from '../../app/names'
@@ -15,11 +15,11 @@ import {
   Breadcrumbs,
   ButtonAnchor,
   Button,
-  ConfirmDialog,
   CopyField,
   Crumb,
   CurrentCrumb,
   Dialog,
+  ErrorNote,
   Fact,
   Facts,
   Field,
@@ -37,9 +37,11 @@ import {
   useToast,
 } from '../../ui'
 import { t } from '../../i18n'
-import { deployAgain, deployFolder, publish, type App, type Deployment } from './api'
+import { canDeployAgain, deployAgain, deployFolder, publish, type App, type Deployment } from './api'
 import { AppErrorNote, appErrorText } from './AppError'
 import { AppSettingsTab } from './AppSettings'
+import { ChangeSummary } from './ChangeSummary'
+import { deploymentChanges } from './changes'
 import { appBadge, deploymentBadge, isRunning, versionNumbers } from './status'
 import { deploymentTitle, useAppData, type AppData } from './useAppData'
 
@@ -49,7 +51,13 @@ export function AppPage() {
   const state = useAppData(appId)
   return (
     <Loaded state={state} skeleton={4}>
-      {(data) => <AppView data={data} tab={tab} tenantId={tenant.id} reload={state.reload} />}
+      {(data) => (
+        <>
+          {/* A failed reload keeps the page and any open dialog; the note offers a new try. */}
+          {Boolean(state.staleError) && <ErrorNote error={state.staleError} onRetry={state.reload} />}
+          <AppView data={data} tab={tab} tenantId={tenant.id} reload={state.reload} />
+        </>
+      )}
     </Loaded>
   )
 }
@@ -61,6 +69,9 @@ function AppView({ data, tab, tenantId, reload }: { data: AppData; tab: string; 
   const base = tenantPath(tenantId, 'apps', id)
   const [deploying, setDeploying] = useState(false)
   const perms = app.my_permissions
+  // A new preview comes from the source of the newest deployment, or from the app's folder; a
+  // source kind that this page does not know (`build`, step 4) is not sent back as another kind.
+  const canMakePreview = Boolean(perms?.deploy) && (deployments.length === 0 || canDeployAgain(deployments[0]))
   return (
     <Stack gap={4}>
       <Breadcrumbs>
@@ -77,7 +88,7 @@ function AppView({ data, tab, tenantId, reload }: { data: AppData; tab: string; 
           </span>
         </Row>
         <Actions>
-          {perms?.deploy && <Button onClick={() => setDeploying(true)}>{t('apps.preview.make')}</Button>}
+          {canMakePreview && <Button onClick={() => setDeploying(true)}>{t('apps.preview.make')}</Button>}
           {app.live_deployment && (
             <ButtonAnchor variant="primary" href={app.url} target="_blank" rel="noopener noreferrer">
               {t('apps.open')}
@@ -103,7 +114,7 @@ function AppView({ data, tab, tenantId, reload }: { data: AppData; tab: string; 
       ) : tab === 'settings' ? (
         <AppSettingsTab app={app} onChanged={reload} />
       ) : (
-        <OverviewTab app={app} deployments={deployments} tenantId={tenantId} onChanged={reload} onDeploy={() => setDeploying(true)} />
+        <OverviewTab app={app} deployments={deployments} tenantId={tenantId} onChanged={reload} onDeploy={canMakePreview ? () => setDeploying(true) : undefined} />
       )}
       {deploying && <MakePreviewDialog app={app} deployments={deployments} onClose={() => setDeploying(false)} />}
     </Stack>
@@ -115,7 +126,7 @@ function deploymentPath(tenantId: string, d: Deployment): string {
   return tenantPath(tenantId, 'apps', d.app_id, 'versions', d.id)
 }
 
-function OverviewTab(props: { app: App; deployments: Deployment[]; tenantId: string; onChanged: () => void; onDeploy: () => void }) {
+function OverviewTab(props: { app: App; deployments: Deployment[]; tenantId: string; onChanged: () => void; onDeploy?: () => void }) {
   const { app, deployments, tenantId } = props
   const numbers = versionNumbers(deployments)
   const live = app.live_deployment
@@ -125,7 +136,7 @@ function OverviewTab(props: { app: App; deployments: Deployment[]; tenantId: str
       {!live && (
         <Note>
           {t('apps.notLive', { name: app.node.name })}
-          {app.my_permissions?.deploy && previews.length === 0 && (
+          {props.onDeploy && previews.length === 0 && (
             <>
               {' '}
               <Button variant="link" onClick={props.onDeploy}>
@@ -260,8 +271,12 @@ export function DeploymentActions({ d, app, numbers, onChanged }: { d: Deploymen
 
 /**
  * Publish a preview, or go back to an older version (copy.md 3.9, "Publish, requests and going
- * back"). The dialog is the confirmation; a person publishes at once. Going back across a table
- * change asks once more ("Go back anyway", `force`): the tables stay as they are.
+ * back"). The dialog is the confirmation; a person publishes at once. It shows what changes against
+ * the live version first (components.md 4.31): new access, app roles and their powers, tables and
+ * secrets, from the deployment's own app.yaml, so a preview that an agent or another member made
+ * cannot change who may do what unseen. Going back across a table change asks once more ("Go back
+ * anyway", `force`): the tables stay as they are. While the request runs, nothing closes the
+ * dialog: the publish goes on at the server, and the dialog says how it ended.
  */
 export function PublishDialog(props: {
   d: Deployment
@@ -276,11 +291,15 @@ export function PublishDialog(props: {
   const { toast } = useToast()
   const { tenant } = useTenant()
   const [force, setForce] = useState(false)
+  const [busy, setBusy] = useState(false)
+  const [error, setError] = useState<unknown>()
+  const messageId = useId()
   const live = app.live_deployment
   const liveNumber = live ? (numbers.get(live.id) ?? 1) : null
   // The new live deployment is a new version of the app node: the next number.
   const next = Math.max(0, ...numbers.values()) + 1
   const name = deploymentTitle(d, numbers)
+  const changes = deploymentChanges(d, live)
   const title = back ? t('apps.back.title', { name }) : t('apps.publish.title', { name })
   const message = back
     ? force
@@ -289,34 +308,48 @@ export function PublishDialog(props: {
     : liveNumber
       ? t('apps.publish.text', { n: next, app: app.node.name, live: liveNumber })
       : t('apps.publish.first', { n: next, app: app.node.name })
+
+  async function confirm() {
+    setBusy(true)
+    setError(undefined)
+    let res: Deployment | null = null
+    try {
+      const answer = await publish(app.node.id, d.id, force)
+      res = 'id' in answer ? answer : null
+    } catch (e) {
+      setBusy(false)
+      // A rollback across a table change needs `force` (publishAppDeployment).
+      if (back && !force && e instanceof RuumApiError && e.status === 409 && /migration/i.test(e.message)) {
+        setForce(true)
+        setError(new Error(t('apps.back.migration')))
+        return
+      }
+      const text = e instanceof RuumApiError && e.hint ? appErrorText(e, tenant.name) : null
+      setError(text ? new Error(text) : e)
+      return
+    }
+    props.onClose()
+    props.onDone(res)
+    toast(back ? t('apps.back.done', { name }) : t('apps.publish.done', { app: app.node.name, n: next }))
+  }
+
   return (
-    <ConfirmDialog
-      title={title}
-      message={message}
-      confirmLabel={back ? (force ? t('apps.back.anyway') : t('apps.back')) : t('apps.publish')}
-      onClose={props.onClose}
-      onConfirm={async () => {
-        let live: Deployment | null = null
-        try {
-          const res = await publish(app.node.id, d.id, force)
-          live = 'id' in res ? res : null
-        } catch (e) {
-          // A rollback across a table change needs `force` (publishAppDeployment).
-          if (back && !force && e instanceof RuumApiError && e.status === 409 && /migration/i.test(e.message)) {
-            setForce(true)
-            throw new Error(t('apps.back.migration'))
-          }
-          if (e instanceof RuumApiError && e.hint) {
-            const text = appErrorText(e, tenant.name)
-            if (text) throw new Error(text)
-          }
-          throw e
-        }
-        props.onClose()
-        props.onDone(live)
-        toast(back ? t('apps.back.done', { name }) : t('apps.publish.done', { app: app.node.name, n: next }))
-      }}
-    />
+    // Escape and the close button do nothing while the request runs (design-system 4.12).
+    <Dialog title={title} open onClose={() => !busy && props.onClose()} describedBy={messageId}>
+      <Stack gap={4}>
+        <ChangeSummary d={d} changes={changes} />
+        <Text id={messageId}>{message}</Text>
+        <ErrorNote error={error} />
+        <Actions>
+          <Button onClick={props.onClose} disabled={busy}>
+            {t('common.cancel')}
+          </Button>
+          <Button variant="primary" disabled={busy || changes === null} busy={busy} onClick={() => void confirm()}>
+            {back ? (force ? t('apps.back.anyway') : t('apps.back')) : t('apps.publish')}
+          </Button>
+        </Actions>
+      </Stack>
+    </Dialog>
   )
 }
 

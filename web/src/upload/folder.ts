@@ -12,13 +12,17 @@ export function dirKey(dirs: string[]): string {
 
 /**
  * The files of a folder picker (`<input webkitdirectory>`): each `File` carries its path from the
- * picked folder in `webkitRelativePath` ("site/assets/app.css").
+ * picked folder in `webkitRelativePath` ("site/assets/app.css"). The same limits as a drop: a
+ * folder deeper than `MAX_DEPTH` throws `FolderTooDeep`, one with more than `MAX_ENTRIES` files
+ * throws `FolderTooLarge` (the browser has listed the files already; nothing is written yet).
  */
 export function entriesFromPicker(files: ArrayLike<File>): FolderEntry[] {
+  if (files.length > MAX_ENTRIES) throw new FolderTooLarge()
   const out: FolderEntry[] = []
   for (const file of Array.from(files)) {
     const parts = (file.webkitRelativePath || file.name).split('/').filter(Boolean)
     parts.pop()
+    if (parts.length > MAX_DEPTH) throw new FolderTooDeep()
     out.push({ dirs: parts, file })
   }
   return out
@@ -35,6 +39,14 @@ type Entry = {
 
 /** The deepest folder nesting that a folder upload reads (the app packer stops at 32, too). */
 export const MAX_DEPTH = 32
+
+/**
+ * The most files and folders, together, that one folder upload takes. Each folder is one request
+ * and each file one upload, one after the other: a tree of many thousands (empty folders included,
+ * which the storage check does not see) would hold the tab for a long time and flood the space with
+ * writes. A drop stops reading at this count; nothing is written before the check.
+ */
+export const MAX_ENTRIES = 10_000
 
 /**
  * The entries of a drop, read at once: the browser empties `DataTransfer` after the event, so the
@@ -56,22 +68,34 @@ function readFile(e: Entry): Promise<File> {
   return new Promise((ok, fail) => e.file!(ok, fail))
 }
 
-/** All entries of a folder: `readEntries` answers in batches until an empty one. */
-async function readAll(e: Entry): Promise<Entry[]> {
+/**
+ * All entries of a folder: `readEntries` answers in batches until an empty one. One folder with more
+ * than `MAX_ENTRIES` children stops the read (`FolderTooLarge`).
+ */
+async function readAll(e: Entry, signal?: AbortSignal): Promise<Entry[]> {
   const reader = e.createReader!()
   const all: Entry[] = []
   for (;;) {
+    signal?.throwIfAborted()
     const batch = await new Promise<Entry[]>((ok, fail) => reader.readEntries(ok, fail))
     if (!batch.length) return all
     all.push(...batch)
+    if (all.length > MAX_ENTRIES) throw new FolderTooLarge()
   }
 }
 
-/** Walks dropped folders and files into folder entries. Folders without files are kept as empty folders. */
-export async function entriesFromDrop(entries: Entry[]): Promise<{ files: FolderEntry[]; emptyDirs: string[][] }> {
+/**
+ * Walks dropped folders and files into folder entries. Folders without files are kept as empty
+ * folders. Stops with `FolderTooDeep` or `FolderTooLarge` (more than `MAX_ENTRIES` files and
+ * folders) as soon as it sees one, and with the signal's reason when `signal` aborts.
+ */
+export async function entriesFromDrop(entries: Entry[], signal?: AbortSignal): Promise<{ files: FolderEntry[]; emptyDirs: string[][] }> {
   const files: FolderEntry[] = []
   const emptyDirs: string[][] = []
+  let seen = 0
   async function walk(e: Entry, dirs: string[]) {
+    signal?.throwIfAborted()
+    if (++seen > MAX_ENTRIES) throw new FolderTooLarge()
     if (e.isFile) {
       files.push({ dirs, file: await readFile(e) })
       return
@@ -79,12 +103,25 @@ export async function entriesFromDrop(entries: Entry[]): Promise<{ files: Folder
     if (!e.isDirectory) return
     const here = [...dirs, e.name]
     if (here.length > MAX_DEPTH) throw new FolderTooDeep()
-    const children = await readAll(e)
+    const children = await readAll(e, signal)
     if (!children.length) emptyDirs.push(here)
     for (const c of children) await walk(c, here)
   }
   for (const e of entries) await walk(e, [])
   return { files, emptyDirs }
+}
+
+/** A folder holds more than `MAX_ENTRIES` files and folders. */
+export class FolderTooLarge extends Error {
+  constructor() {
+    super('folder has too many entries')
+    this.name = 'FolderTooLarge'
+  }
+}
+
+/** The files and folders of an upload, together (the count that `MAX_ENTRIES` limits). */
+export function entryCount(files: FolderEntry[], emptyDirs: string[][] = []): number {
+  return files.length + folderPaths(files, emptyDirs).length
 }
 
 /** A folder nests deeper than `MAX_DEPTH`. */

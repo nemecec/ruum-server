@@ -26,7 +26,11 @@ type AppState = {
   grants: Schemas['AppRoleGrant'][]
   /** The log records of each deployment, oldest first. */
   logs: Map<string, Schemas['AppLogRecord'][]>
+  /** What the signed-in person may do; tests narrow it (a person who only uses the app). */
+  perms: Schemas['AppPermissions']
 }
+
+const ALL_PERMS: Schemas['AppPermissions'] = { use: true, deploy: true, publish: true, read_telemetry: true, configure: true, share: true }
 
 export const appIds = {
   site: '0190a000-0000-7000-8000-000000000601',
@@ -166,6 +170,7 @@ function seed(): Map<string, AppState> {
       },
     ],
     logs: new Map(),
+    perms: { ...ALL_PERMS },
   }
   const preview = deployment(app, { id: appIds.preview, environment: 'preview', state: 'ready', label: 'Sortable plant list', created_at: t2 })
   const live2 = deployment(app, { id: appIds.live2, environment: 'live', state: 'live', version_id: appIds.version2, label: 'Plant list', created_at: t1, published_at: t1 })
@@ -195,6 +200,13 @@ function apps(): Map<string, AppState> {
     states.set(db, m)
   }
   return m
+}
+
+/** The mock state of an app, for tests that change it (permissions, roles, app.yaml of a deployment). */
+export function appState(id: string): AppState {
+  const s = apps().get(id)
+  if (!s) throw new Error(`no mock app ${id}`)
+  return s
 }
 
 function findApp(id: string, tenant: string): { node: Node; s: AppState } {
@@ -250,7 +262,7 @@ function view(node: Node, s: AppState): App {
     status: { state, reason: live ? null : 'no_deployment', message: null, at: live?.published_at ?? node.created_at },
     live_deployment: live,
     previews: s.deployments.filter((d) => d.environment === 'preview' && d.state === 'ready'),
-    my_permissions: { use: true, deploy: true, publish: true, read_telemetry: true, configure: true, share: true },
+    my_permissions: { ...s.perms },
   }
 }
 
@@ -333,6 +345,7 @@ export const appHandlers: HttpHandler[] = [
         roles: [],
         grants: [],
         logs: new Map(),
+        perms: { ...ALL_PERMS },
       }
       apps().set(node.id, s)
       return { app: view(node, s), change: record('node.created', node.id, tenant, { name }) }
@@ -424,6 +437,7 @@ export const appHandlers: HttpHandler[] = [
   }),
   route('get', '/v1/apps/{node_id}/logs', ({ params, query, tenant }) => {
     const { s } = findApp(params.node_id, tenant)
+    if (!s.perms.read_telemetry) throw new Fail(403, 'permission_denied', 'Reading logs needs edit on the app.')
     const dep = query.get('deployment_id')
     const all = dep ? (s.logs.get(dep) ?? []) : [...s.logs.values()].flat()
     const items = [...all].sort((a, b) => b.at.localeCompare(a.at))

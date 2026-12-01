@@ -150,8 +150,9 @@ MCP field names.
 | Receipt page | `/r#<token>` (platform origin, no sign-in) | anybody with the link | Your report |
 | Gateway pages | on the app's own address (`<app>.<space>.ruumapps.net`) | anybody | copy.md 3.9, "Pages on the app's address" |
 
-**Navigation.** No new rail item. Apps and issues are items in Files (an app row opens the app
-page, an issue row opens the issue page). "New" in a folder gets "App from template..." and
+**Navigation.** An "Apps" rail item opens the apps of the space (`/t/<space>/apps`): card UI-APPS,
+from the person's request of 2026-12-01 for an apps area per space. Keep it. Apps and issues are
+still items in Files too (an app row opens the app page, an issue row opens the issue page). "New" in a folder gets "App from template..." and
 "Issue"; the Agents page gets a "Waiting for you" section with publish requests (C-24). A
 team may add a smart folder "Issues"; the gallery templates make one.
 

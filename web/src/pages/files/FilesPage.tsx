@@ -217,8 +217,16 @@ export function FilesPage() {
 
   /** A folder from the folder picker (`webkitdirectory`): its files with their paths. */
   function onUploadFolder(e: ChangeEvent<HTMLInputElement>) {
-    const entries = entriesFromPicker(e.target.files ?? [])
-    e.target.value = ''
+    let entries: ReturnType<typeof entriesFromPicker>
+    try {
+      entries = entriesFromPicker(e.target.files ?? [])
+    } catch (err) {
+      // Too deep or too many files: said before anything is written.
+      folderUpload.fail(err)
+      return
+    } finally {
+      e.target.value = ''
+    }
     const folder = state.data?.folder
     if (!entries.length || !folder || stale || addressFolderChanged(folder)) return
     void folderUpload.start(entries, [], folder, folderLabel(folder))
@@ -232,7 +240,7 @@ export function FilesPage() {
     const tree = dropEntries(e.dataTransfer)
     if (tree) {
       try {
-        const { files, emptyDirs } = await entriesFromDrop(tree)
+        const { files, emptyDirs } = await entriesFromDrop(tree, folderUpload.reading())
         await folderUpload.start(files, emptyDirs, target, folderLabel(target))
       } catch (err) {
         folderUpload.fail(err)

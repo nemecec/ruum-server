@@ -3,10 +3,10 @@
 // storage), then the folders are made, then the files go into the session's upload queue, which
 // shows the progress of each file (uploads.tsx).
 
-import { useState, type ReactNode } from 'react'
+import { useRef, useState, type ReactNode } from 'react'
 import { formatBytes } from '../../components/format'
 import { Actions, Button, Dialog, ErrorNote, Note, ProseList, Stack, Text } from '../../ui'
-import { checkLimits, entryPath, FolderTooDeep, MAX_DEPTH, type FolderEntry, type LimitCheck } from '../../upload/folder'
+import { checkLimits, entryCount, entryPath, FolderTooDeep, FolderTooLarge, MAX_DEPTH, MAX_ENTRIES, type FolderEntry, type LimitCheck } from '../../upload/folder'
 import { t } from '../../i18n'
 import type { Node } from './api'
 import { conflictsOf, folderPlans, prepareFolders, uploadLimits, type PreparedFolders } from './folderUploadPlan'
@@ -26,6 +26,8 @@ function uploadName(files: FolderEntry[], emptyDirs: string[][], fallback: strin
  * `onDone` reloads the page's list when the folders are made (the files follow in the queue).
  */
 export function useFolderUpload(onFoldersMade: () => void): {
+  /** Starts reading a dropped folder: the progress line shows "Reading the folder..." with Stop. */
+  reading: () => AbortSignal
   start: (files: FolderEntry[], emptyDirs: string[][], folder: Node, fallbackLabel: string) => Promise<void>
   fail: (e: unknown) => void
   ui: ReactNode
@@ -33,11 +35,32 @@ export function useFolderUpload(onFoldersMade: () => void): {
   const uploads = useUploads()
   const [error, setError] = useState<unknown>()
   const [making, setMaking] = useState<{ done: number; total: number } | null>(null)
+  // Stop: reading a dropped folder and making the folders can take a while for a large tree.
+  const stopper = useRef<AbortController | null>(null)
+
+  function newStopper(): AbortSignal {
+    stopper.current?.abort()
+    const c = new AbortController()
+    stopper.current = c
+    return c.signal
+  }
+
+  function reading(): AbortSignal {
+    setError(undefined)
+    setMaking({ done: 0, total: 0 })
+    return newStopper()
+  }
   const [limits, setLimits] = useState<{ job: Started; check: LimitCheck } | null>(null)
   const [conflicts, setConflicts] = useState<{ job: Started; prepared: PreparedFolders; names: string[] } | null>(null)
 
   async function start(files: FolderEntry[], emptyDirs: string[][], folder: Node, fallbackLabel: string) {
     setError(undefined)
+    setMaking(null)
+    // The one check before any write: the picker's list and a drop's tree alike.
+    if (entryCount(files, emptyDirs) > MAX_ENTRIES) {
+      fail(new FolderTooLarge())
+      return
+    }
     const job: Started = { files, emptyDirs, folder, label: uploadName(files, emptyDirs, fallbackLabel) }
     const check = checkLimits(files, await uploadLimits(folder.tenant_id))
     if (check.tooLarge.length || !check.fits) {
@@ -50,7 +73,8 @@ export function useFolderUpload(onFoldersMade: () => void): {
   async function make(job: Started) {
     try {
       setMaking({ done: 0, total: 0 })
-      const prepared = await prepareFolders(job.folder, job.files, job.emptyDirs, (done, total) => setMaking({ done, total }))
+      const signal = newStopper()
+      const prepared = await prepareFolders(job.folder, job.files, job.emptyDirs, (done, total) => setMaking({ done, total }), signal)
       setMaking(null)
       onFoldersMade()
       const names = conflictsOf(job.files, prepared)
@@ -61,7 +85,7 @@ export function useFolderUpload(onFoldersMade: () => void): {
       queue(job, prepared, 'keep')
     } catch (e) {
       setMaking(null)
-      setError(e)
+      fail(e)
       onFoldersMade()
     }
   }
@@ -71,13 +95,27 @@ export function useFolderUpload(onFoldersMade: () => void): {
     if (plans.length) uploads.add(plans, job.folder.tenant_id, job.label)
   }
 
-  const fail = (e: unknown) => setError(e instanceof FolderTooDeep ? new Error(t('folderUpload.tooDeep', { n: MAX_DEPTH })) : e)
+  function fail(e: unknown) {
+    setMaking(null)
+    // Stop was pressed: nothing to say.
+    if (e instanceof DOMException && e.name === 'AbortError') return
+    if (e instanceof FolderTooDeep) setError(new Error(t('folderUpload.tooDeep', { n: MAX_DEPTH })))
+    else if (e instanceof FolderTooLarge) setError(new Error(t('folderUpload.tooMany', { n: MAX_ENTRIES })))
+    else setError(e)
+  }
 
   const ui = (
     <>
       <ErrorNote error={error} />
       {making && (
-        <Note role="status">
+        <Note
+          role="status"
+          action={
+            <Button size="sm" onClick={() => stopper.current?.abort()}>
+              {t('folderUpload.stop')}
+            </Button>
+          }
+        >
           {making.total ? t('folderUpload.making', { done: making.done, total: making.total }) : t('folderUpload.reading')}
         </Note>
       )}
@@ -105,7 +143,7 @@ export function useFolderUpload(onFoldersMade: () => void): {
       )}
     </>
   )
-  return { start, fail, ui }
+  return { reading, start, fail, ui }
 }
 
 /** Files over the plan's file limit, or a folder larger than the free storage (copy: folderUpload.*). */
