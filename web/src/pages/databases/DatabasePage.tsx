@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useState } from 'react'
 import { Link, Navigate, useParams, useSearchParams } from 'react-router'
-import { RuumApiError } from '../../api/client'
+import { RuumApiError, type Schemas } from '../../api/client'
 import { useApi } from '../../api/useApi'
 import { usePagedApi } from '../../api/usePagedApi'
 import { Actor } from '../../app/names'
@@ -14,7 +14,7 @@ import { loadAncestors } from '../files/api'
 import { AgentAccess } from './AgentAccess'
 import { getDatabase, getNode, listAllAgents, listApprovals, type Database } from './api'
 import { GiveAccessDialog } from './GiveAccessDialog'
-import { databasePath, decidable, readGivePrefill, statusWord } from './helpers'
+import { databasePath, decidable, readGivePrefill, statusWord, useNow, type AgentContext } from './helpers'
 import { Overview } from './Overview'
 import { RequestDialog } from './RequestDialog'
 
@@ -37,16 +37,32 @@ const statusTone: Record<Database['status']['state'], BadgeTone> = {
 export function DatabasePage({ tab }: { tab: 'overview' | 'access' }) {
   const { nodeId = '' } = useParams()
   const { tenant } = useTenant()
+  const database = useApi(() => getDatabase(tenant.id, nodeId), [tenant.id, nodeId])
+
+  if (database.error instanceof RuumApiError && database.error.status === 404) return <NotADatabase tenantId={tenant.id} nodeId={nodeId} />
+  if (database.error instanceof RuumApiError && database.error.status === 403) return <NoPermission />
+
+  return (
+    <PageBody>
+      <Loaded state={database} skeleton={4}>
+        {(db) => <DatabaseView key={db.node.id} db={db} tab={tab} tenantId={tenant.id} reloadDatabase={database.reload} />}
+      </Loaded>
+    </PageBody>
+  )
+}
+
+function DatabaseView({ db, tab, tenantId, reloadDatabase }: { db: Database; tab: 'overview' | 'access'; tenantId: string; reloadDatabase: () => void }) {
+  const nodeId = db.node.id
   const { me } = useSession()
   const meId = me.user.id
   const [search, setSearch] = useSearchParams()
   const [giving, setGiving] = useState(false)
   // Lists of the tabs load again when this changes (after each action and on window focus, U2A-D3).
   const [version, setVersion] = useState(0)
-  const database = useApi(() => getDatabase(tenant.id, nodeId), [tenant.id, nodeId])
-  const pending = usePagedApi((cursor) => listApprovals(tenant.id, nodeId, cursor, 'pending'), [tenant.id, nodeId, version])
-  const agents = useApi(() => listAllAgents(tenant.id).catch(() => []), [tenant.id])
-  const reloadDatabase = database.reload
+  const pending = usePagedApi((cursor) => listApprovals(tenantId, nodeId, cursor, 'pending'), [tenantId, nodeId, version])
+  const agents = useApi(() => listAllAgents(tenantId).catch(() => []), [tenantId, version])
+  const ancestors = useApi(() => loadAncestors(db.node), [nodeId, db.node.parent_id])
+  const now = useNow()
 
   const reloadAll = useCallback(() => {
     reloadDatabase()
@@ -67,89 +83,79 @@ export function DatabasePage({ tab }: { tab: 'overview' | 'access' }) {
     setSearch(next, { replace: true })
   }
 
-  if (database.error instanceof RuumApiError && database.error.status === 404) return <NotADatabase tenantId={tenant.id} nodeId={nodeId} />
-  if (database.error instanceof RuumApiError && database.error.status === 403) return <NoPermission />
-
+  const ctx: AgentContext = { agents: agents.data ?? [], agentsLoaded: agents.data !== undefined, ancestors: ancestors.data?.map((n) => n.id) ?? null, now }
+  const waiting = decidable(pending.data?.items ?? [], db, meId, ctx)
+  const own = (agents.data ?? []).filter((a) => a.owner_id === meId)
   return (
-    <PageBody>
-      <Loaded state={database} skeleton={4}>
-        {(db) => {
-          const waiting = decidable(pending.data?.items ?? [], db, meId)
-          const own = (agents.data ?? []).filter((a) => a.owner_id === meId)
-          return (
-            <>
-              <DatabaseCrumbs db={db} />
-              <Toolbar>
-                <h1>{db.node.name}</h1>
-                <Badge tone={statusTone[db.status.state]}>{statusWord(db.status.state)}</Badge>
-              </Toolbar>
-              <Text tone="muted">{t('database.engine', { engine: db.manifest.engine, version: db.manifest.version })}</Text>
-              <Tabs
-                label={t('database.tabs')}
-                items={[
-                  { to: databasePath(tenant.id, db.node.id), label: t('database.tab.overview'), end: true },
-                  {
-                    to: databasePath(tenant.id, db.node.id, 'access'),
-                    label: waiting.length ? t('database.tab.accessCount', { n: waiting.length }) : t('database.tab.access'),
-                  },
-                ]}
-              />
-              <StatusLine db={db} />
-              {db.branch_of && <BranchBanner db={db} tenantId={tenant.id} />}
-              {tab === 'overview' ? (
-                <Overview db={db} tenantId={tenant.id} waiting={waiting} onReview={(id) => setSearch({ request: id })} version={version} />
-              ) : (
-                <AgentAccess
-                  db={db}
-                  tenantId={tenant.id}
-                  meId={meId}
-                  pending={pending}
-                  ownAgents={own}
-                  agentsLoading={agents.loading}
-                  onReview={(id) => setSearch({ request: id })}
-                  onGive={() => setGiving(true)}
-                  onChanged={reloadAll}
-                  version={version}
-                />
-              )}
-              {requestId && (
-                <RequestDialog
-                  key={requestId}
-                  tenantId={tenant.id}
-                  db={db}
-                  approvalId={requestId}
-                  meId={meId}
-                  onClose={() => closeParams('request')}
-                  onDecided={reloadAll}
-                />
-              )}
-              {(giving || giveFromLink) && (
-                <GiveAccessDialog
-                  tenantId={tenant.id}
-                  db={db}
-                  meId={meId}
-                  agents={agents.data ?? []}
-                  agentsLoading={agents.loading}
-                  prefill={giveFromLink ? readGivePrefill(search) : null}
-                  onClose={() => {
-                    setGiving(false)
-                    if (giveFromLink) closeParams('give', 'agent', 'minutes')
-                  }}
-                  onGiven={reloadAll}
-                />
-              )}
-            </>
-          )
-        }}
-      </Loaded>
-    </PageBody>
+    <>
+      <DatabaseCrumbs chain={ancestors.data ?? []} />
+      <Toolbar>
+        <h1>{db.node.name}</h1>
+        <Badge tone={statusTone[db.status.state]}>{statusWord(db.status.state)}</Badge>
+      </Toolbar>
+      <Text tone="muted">{t('database.engine', { engine: db.manifest.engine, version: db.manifest.version })}</Text>
+      <Tabs
+        label={t('database.tabs')}
+        items={[
+          { to: databasePath(tenantId, nodeId), label: t('database.tab.overview'), end: true },
+          {
+            to: databasePath(tenantId, nodeId, 'access'),
+            label: waiting.length ? t('database.tab.accessCount', { n: waiting.length }) : t('database.tab.access'),
+          },
+        ]}
+      />
+      <StatusLine db={db} />
+      {db.branch_of && <BranchBanner db={db} tenantId={tenantId} />}
+      {tab === 'overview' ? (
+        <Overview db={db} tenantId={tenantId} waiting={waiting} onReview={(id) => setSearch({ request: id })} version={version} />
+      ) : (
+        <AgentAccess
+          db={db}
+          tenantId={tenantId}
+          meId={meId}
+          ctx={ctx}
+          pending={pending}
+          ownAgents={own}
+          agentsLoading={agents.loading && !agents.data}
+          onReview={(id) => setSearch({ request: id })}
+          onGive={() => setGiving(true)}
+          onChanged={reloadAll}
+          version={version}
+        />
+      )}
+      {requestId && (
+        <RequestDialog
+          key={requestId}
+          tenantId={tenantId}
+          db={db}
+          approvalId={requestId}
+          meId={meId}
+          ctx={ctx}
+          onClose={() => closeParams('request')}
+          onDecided={reloadAll}
+        />
+      )}
+      {(giving || giveFromLink) && (
+        <GiveAccessDialog
+          tenantId={tenantId}
+          db={db}
+          meId={meId}
+          ctx={ctx}
+          agentsLoading={agents.loading && !agents.data}
+          prefill={giveFromLink ? readGivePrefill(search) : null}
+          onClose={() => {
+            setGiving(false)
+            if (giveFromLink) closeParams('give', 'agent', 'minutes')
+          }}
+          onGiven={reloadAll}
+        />
+      )}
+    </>
   )
 }
 
 /** The folders above the database, then the database itself (design-system 4.3). */
-function DatabaseCrumbs({ db }: { db: Database }) {
-  const ancestors = useApi(() => loadAncestors(db.node), [db.node.id, db.node.parent_id])
-  const chain = ancestors.data ?? []
+function DatabaseCrumbs({ chain }: { chain: Schemas['Node'][] }) {
   return (
     <Breadcrumbs hidden={chain.length < 2}>
       {chain.map((a, i) => {

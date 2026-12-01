@@ -1769,11 +1769,6 @@
       "tone": "neutral",
       "maxLength": 26
     },
-    "database.give.agentView": {
-      "description": "Database page (Overview and Agent access tabs, request dialog, give-access prompt). Why Change data is disabled: the agent can only view. {agent} is the agent name.",
-      "tone": "neutral",
-      "maxLength": 122
-    },
     "database.give.button": {
       "description": "Database page (Overview and Agent access tabs, request dialog, give-access prompt). Submit button of the give-access prompt. {duration} is \"1 hour\".",
       "tone": "neutral",
@@ -2009,20 +2004,30 @@
       "tone": "calm",
       "maxLength": 43
     },
+    "database.review.cannot.agent": {
+      "description": "Database page (Overview and Agent access tabs, request dialog, give-access prompt). Why an agent cannot get the access it asks for or that the person wants to give.",
+      "tone": "calm",
+      "maxLength": 660
+    },
     "database.review.cannot.grant": {
       "description": "Database page (Overview and Agent access tabs, request dialog, give-access prompt). A grant request the person may not decide. {person} is the agent's user.",
       "tone": "calm",
       "maxLength": 67
     },
-    "database.review.cannot.manage": {
-      "description": "Database page (Overview and Agent access tabs, request dialog, give-access prompt). A request that needs Can manage.",
+    "database.review.cannot.right": {
+      "description": "Database page (Overview and Agent access tabs, request dialog, give-access prompt). A request that needs a role the person does not have on the database.",
       "tone": "calm",
-      "maxLength": 90
+      "maxLength": 312
     },
     "database.review.cannot.user": {
       "description": "Database page (Overview and Agent access tabs, request dialog, give-access prompt). A request the person may not decide. {person} is the agent's user.",
       "tone": "calm",
       "maxLength": 114
+    },
+    "database.review.checkingAgent": {
+      "description": "Database page (Overview and Agent access tabs, request dialog, give-access prompt). Shown for a moment in a grant request while the page loads the agents.",
+      "tone": "calm",
+      "maxLength": 99
     },
     "database.review.comment": {
       "description": "Database page (Overview and Agent access tabs, request dialog, give-access prompt). Label of the optional comment of a decision.",

@@ -22,13 +22,14 @@ import {
   useToast,
 } from '../../ui'
 import { decideApproval, getApproval, type Approval, type DataClass, type Database } from './api'
-import { agentName, canDecide, durationText, REASON_MAX, timeLeft, useNow } from './helpers'
+import { agentName, canDecide, durationText, REASON_MAX, sqlName, timeLeft, useNow, type AgentContext } from './helpers'
 import { RequestAgent, RequestSentence } from './RequestCard'
 
 const CLASSES: DataClass[] = ['normal', 'personal', 'secret']
 
 type Column = Approval['planned_columns'][number]
-const columnKey = (c: Column) => `${c.schema}.${c.table}.${c.column}`
+/** An unambiguous key of a column: names may hold dots and quotes, so the parts are never joined with a dot. */
+const columnKey = (c: Column) => JSON.stringify([c.schema, c.table, c.column])
 
 /**
  * The request dialog (S5, design-system 4.24): what an agent asks, exactly as the server sent it.
@@ -41,6 +42,7 @@ export function RequestDialog(props: {
   db: Database
   approvalId: string
   meId: string
+  ctx: AgentContext
   onClose: () => void
   onDecided: () => void
 }) {
@@ -71,6 +73,7 @@ export function RequestDialog(props: {
                 db={db}
                 tenantId={tenantId}
                 meId={props.meId}
+                ctx={props.ctx}
                 busy={busy}
                 setBusy={setBusy}
                 onDecided={(res) => {
@@ -96,6 +99,7 @@ function RequestBody(props: {
   db: Database
   tenantId: string
   meId: string
+  ctx: AgentContext
   busy: boolean
   setBusy: (b: boolean) => void
   onDecided: (a: Approval) => void
@@ -114,7 +118,7 @@ function RequestBody(props: {
   const sending = useRef(false)
   const agent = agentName(a)
   const pending = a.status === 'pending'
-  const decide = canDecide(a, db, props.meId)
+  const decide = canDecide(a, db, props.meId, props.ctx)
   const columns = a.subject === 'migration' ? a.planned_columns : []
   // U2A-D1: a column without a suggestion starts as Personal, never lower than the server's default.
   const classOf = (c: Column): DataClass => chosen[columnKey(c)] ?? c.suggested_class ?? 'personal'
@@ -307,12 +311,18 @@ function Params({ a }: { a: Approval }) {
   )
 }
 
+/** "customers.email", or `"a.b".c` when a name needs quotes; the schema shows when it is not `public`. */
+function columnLabel(c: Column): string {
+  const parts = c.schema === 'public' ? [c.table, c.column] : [c.schema, c.table, c.column]
+  return parts.map(sqlName).join('.')
+}
+
 /** One planned column: its class as a radio group, the suggestion and the warning when lowered. */
 function ColumnChoice(props: { c: Column; agent: string; value: DataClass; disabled: boolean; onChange: (v: DataClass) => void }) {
   const { c, value } = props
   const name = `class-${columnKey(c)}`
   return (
-    <Fieldset legend={`${c.table}.${c.column}`}>
+    <Fieldset legend={columnLabel(c)}>
       <Text size="sm" tone="muted">
         {c.type ? `${c.type} · ` : ''}
         {t('database.column.change', { change: c.change })}
@@ -334,9 +344,9 @@ function ColumnChoice(props: { c: Column; agent: string; value: DataClass; disab
           ? t('database.column.suggested', { agent: props.agent, cls: c.suggested_class })
           : t('database.column.noSuggestion')}
       </Text>
-      {value === 'normal' && <Note tone="warning">{t('database.column.warnNormal', { column: c.column })}</Note>}
+      {value === 'normal' && <Note tone="warning">{t('database.column.warnNormal', { column: sqlName(c.column) })}</Note>}
       {value === 'personal' && c.suggested_class === 'secret' && (
-        <Note tone="warning">{t('database.column.warnPersonal', { column: c.column })}</Note>
+        <Note tone="warning">{t('database.column.warnPersonal', { column: sqlName(c.column) })}</Note>
       )}
     </Fieldset>
   )
