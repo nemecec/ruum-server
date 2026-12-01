@@ -24,7 +24,9 @@
 # colours removed) and JSON (ruum-gateway). A panic outside a request ("thread ... panicked")
 # counts as "panic outside a request", without its message. Any other line that has ERROR in it
 # (broken JSON, no known format, a broken colour code) counts as "unparsable ERROR line", never
-# as nothing; only a text line of another level (TRACE, DEBUG, INFO, WARN) is skipped.
+# as nothing (also JSON without a known level and "error" in any case: {"severity":"ERROR"},
+# {"level":"error"}); only a text or JSON line of
+# another level (TRACE, DEBUG, INFO, WARN) is skipped.
 #
 # Fails closed: a failed kubectl call, an unreadable pod list, a log over the size limit (it may
 # be cut) or a jq failure is exit 2, never a count of zero.
@@ -92,10 +94,18 @@ kinds() {
         gsub("\u001b\\[[0-9;]*m"; "")
         | sub("^\\s+"; "")
         | if startswith("{") then
-            fromjson
-            | select(type == "object" and (.level // "") == "ERROR")
-            | (if (.fields | type) == "object" then .fields else {} end) as $f
-            | kind(.target; $f.message; ($f.code | known($C)); ($f.kind | known($K)); $T)
+            . as $c
+            | fromjson
+            | if type == "object" and .level == "ERROR" then
+                (if (.fields | type) == "object" then .fields else {} end) as $f
+                | kind(.target; $f.message; ($f.code | known($C)); ($f.kind | known($K)); $T)
+              elif type == "object" and (.level | IN("TRACE", "DEBUG", "INFO", "WARN")) then
+                empty
+              elif ($c | test("error"; "i")) then
+                "unparsable ERROR line"
+              else
+                empty
+              end
           elif test("^thread .* panicked") then
             "panic outside a request"
           elif test("^\\S*\\s*ERROR\\s") then
