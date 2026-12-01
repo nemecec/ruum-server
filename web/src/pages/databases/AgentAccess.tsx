@@ -93,8 +93,8 @@ export function AgentAccess(props: {
           </Button>
         )}
       </Toolbar>
-      <ErrorNote error={props.ctx.agentsError} />
-      {!canGive && !props.agentsLoading && !props.ctx.agentsError && (
+      <ErrorNote error={props.ctx.agentsError ?? props.ctx.ancestorsError} />
+      {!canGive && !props.agentsLoading && props.ctx.ancestors && !props.ctx.agentsError && (
         <Text tone="muted">
           {t('database.noAgent', { name })} <Link to={tenantPath(tenantId, 'agents', 'connect')}>{t('database.connectAgent')}</Link>
         </Text>

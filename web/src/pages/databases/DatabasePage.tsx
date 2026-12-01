@@ -90,7 +90,7 @@ function DatabaseView({ db, tab, tenantId, reloadDatabase }: { db: Database; tab
     ancestors: ancestors.error ? null : (ancestors.data?.map((n) => n.id) ?? null),
     ancestorsError: ancestors.error, now }
   const waiting = decidable(pending.data?.items ?? [], db, meId, ctx)
-  const own = (agents.data ?? []).filter((a) => a.owner_id === meId)
+  const own = ctx.agents.filter((a) => a.owner_id === meId)
   return (
     <>
       <DatabaseCrumbs chain={ancestors.data ?? []} />
