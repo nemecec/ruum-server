@@ -2470,10 +2470,15 @@ lbsvc https | grep -qE '^ +protocol += "tcp"$' && [[ "$(lbsvc https | grep -cE '
 grep -qF 'minio_server = "${var.location}.your-objectstorage.com"' "$STG/tofu/cluster/versions.tf" && grep -qF 'TF_VAR_location="$HCLOUD_LOCATION"' "$STG/steps.sh" &&
   grep -qxF "  sourceEndpoint: https://$HCLOUD_LOCATION.your-objectstorage.com" "$STG/charts/platform/values.yaml" &&
   ok "blob-copy's source endpoint is the location of the tofu buckets ($HCLOUD_LOCATION, backlog O-55)" || bad "blob-copy's source endpoint is not the location where tofu makes the blob bucket"
-# 2026-12-01: the endpoint has no bucket in its host name, so the server must use path-style requests.
-grep -qF '{ name: RUUM_S3_FORCE_PATH_STYLE, value: "true" }' "$STG/charts/ruum/templates/server.yaml" &&
-  ok "the server uses path-style object storage requests (the endpoint names no bucket)" ||
-  bad "the server uses virtual-hosted requests with an endpoint that names no bucket (every PUT answers 404)"
+# Card S3-EP: virtual-hosted requests, the style Hetzner documents for presigned URLs; the server
+# builds the bucket host from the endpoint (2026-12-01: before that every PUT answered 404).
+grep -qF '{ name: RUUM_S3_FORCE_PATH_STYLE, value: "false" }' "$STG/charts/ruum/templates/server.yaml" &&
+  grep -qF 'url.set_host(Some(&format!("{}.{host}", self.bucket)))' "$ROOT/crates/ruum-core/src/blobs/object.rs" &&
+  ok "the server uses virtual-hosted object storage requests with the bucket in the host (card S3-EP)" ||
+  bad "the server's object storage request style is not the virtual-hosted one with a bucket host"
+grep -qF -- '/app/ruum-server storage-check' "$STG/ops/status-steps.sh" &&
+  ok "status.sh --checks writes and reads one blob and one static file through the server (card S3-EP)" ||
+  bad "no object storage check through the server in status.sh --checks"
 # Backlog O-56: the server reads and writes both buckets at the endpoint of their location.
 sv="$STG/charts/ruum/templates/server.yaml"
 grep -qF "{ name: RUUM_S3_ENDPOINT, value: \"https://$HCLOUD_LOCATION.your-objectstorage.com\" }" "$sv" &&

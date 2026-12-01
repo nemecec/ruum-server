@@ -84,6 +84,20 @@ if [[ "${1:-}" == --checks ]]; then
   else
     echo "  PASS: no HCLOUD or Stripe key in any Secret"
   fi
+  # Card S3-EP: one blob and one static file through the server's own code and settings (the
+  # start check alone does not read through a signed link). Writes, reads and deletes objects
+  # of a new random tenant; needs the admin kubeconfig (pods/exec), not the deployer's.
+  echo "== Object storage through the server (ruum-server storage-check)"
+  if [[ -s "${KUBECONFIG_FILE:-}" ]]; then
+    if out="$(kubectl "${kc[@]}" -n ruum exec deploy/ruum-server -c server -- /app/ruum-server storage-check 2>&1)"; then
+      printf '%s\n' "$out" | grep '^PASS' | ruum_printable | sed 's/^/  /'
+    else
+      echo "  FAIL: ruum-server storage-check (blob or static file upload, read or signed link)"
+      printf '%s\n' "$out" | ruum_printable | tail -5 | sed 's/^/  /'
+    fi
+  else
+    echo "  SKIP: no admin kubeconfig (the deployer may not exec into pods)"
+  fi
   echo "== Zitadel drift"
   bash "$HERE/zitadel-bootstrap.sh" check 2>&1 | sed 's/^/  /'
 fi

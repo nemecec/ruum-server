@@ -642,6 +642,52 @@ pub fn static_sites(
         .with_legacy_links(blobs))
 }
 
+/// The start check of object storage (card S3-EP): writes, reads back and deletes one small
+/// object in the blob bucket and, when set, the static bucket, so a wrong endpoint, region,
+/// request style, bucket or key stops the server at start instead of failing the first upload
+/// (2026-12-01: no blob upload had ever worked on staging). Nothing to check without S3.
+pub async fn check_object_storage() -> anyhow::Result<()> {
+    use ruum_core::blobs::object::S3Settings;
+    let Some(s3) = S3Settings::from_env() else {
+        return Ok(());
+    };
+    s3.check_bucket("RUUM_S3_BUCKET")
+        .await
+        .map_err(|e| anyhow::anyhow!("{e}"))?;
+    tracing::info!(bucket = %s3.bucket, url = %s3.bucket_url(), "object storage: the blob bucket answers");
+    if let Some(bucket) = S3Settings::static_bucket_from_env() {
+        let st = s3.with_bucket(&bucket);
+        st.check_bucket("RUUM_STATIC_S3_BUCKET")
+            .await
+            .map_err(|e| anyhow::anyhow!("{e}"))?;
+        tracing::info!(bucket = %st.bucket, url = %st.bucket_url(), "object storage: the static bucket answers");
+    }
+    Ok(())
+}
+
+/// `ruum-server storage-check` (card S3-EP; `ops/status-steps.sh --checks` runs it in the
+/// server pod through the admin tunnel): the start check of every bucket, then
+/// [`ruum_core::blobs::object::storage_check`] with the server's own settings and static sites.
+/// Prints one PASS line per step; an error ends it with a non-zero exit.
+pub async fn storage_check() -> anyhow::Result<()> {
+    use ruum_core::blobs::object::S3Settings;
+    let s3 = S3Settings::from_env()
+        .context("no object storage settings (RUUM_S3_BUCKET and the key)")?;
+    let static_bucket = S3Settings::static_bucket_from_env();
+    check_object_storage().await?;
+    println!("PASS object storage: write, read and delete in every bucket");
+    let sites = static_sites(&s3, static_bucket.as_deref())?;
+    let static_url =
+        static_bucket.map_or_else(|| s3.bucket_url(), |b| s3.with_bucket(&b).bucket_url());
+    for line in ruum_core::blobs::object::storage_check(&s3, &sites, &static_url)
+        .await
+        .map_err(|e| anyhow::anyhow!("{e}"))?
+    {
+        println!("PASS {line}");
+    }
+    Ok(())
+}
+
 /// The workload token issuer (card R-3; `ruum_core::apps::workload_tokens`), with the key of
 /// `RUUM_WORKLOAD_TOKEN_KEY_FILE`; its public key set goes to `RUUM_WORKLOAD_JWKS_FILE` for the
 /// runtime API. `None` without a key file. The renewal (`TokenRenewal`) needs the runtime
@@ -763,6 +809,18 @@ mod tests {
         assert!(shared.links_enabled());
         assert!(!shared.has_legacy());
         assert!(format!("{shared:?}").contains("ruum-blobs"), "{shared:?}");
+    }
+
+    /// Card S3-EP on Garage (skipped without `RUUM_S3_*`): the start check and
+    /// `ruum-server storage-check` pass with the stack's settings.
+    #[tokio::test]
+    async fn the_storage_check_passes_on_garage() {
+        if ruum_core::blobs::object::S3Settings::from_env().is_none() {
+            eprintln!("skipped: no RUUM_S3_* settings (Garage)");
+            return;
+        }
+        check_object_storage().await.unwrap();
+        storage_check().await.unwrap();
     }
 
     /// On Garage (the laptop stack and the build server; skipped without `RUUM_S3_*`): the

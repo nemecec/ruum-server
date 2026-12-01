@@ -3,8 +3,10 @@
 #
 #   deploy/staging/status.sh            resources by label and their monthly price, nodes, pods,
 #                                       backups, deployed commit
-#   deploy/staging/status.sh --checks   also the smoke checks (ops/smoke.sh, ops/smoke-apps.sh) and
-#                                       Zitadel drift
+#   deploy/staging/status.sh --checks   also the smoke checks (ops/smoke.sh, ops/smoke-apps.sh),
+#                                       Zitadel drift and the object storage check (ruum-server
+#                                       storage-check in the server pod: writes, reads back and
+#                                       deletes one blob and one static file of a random tenant)
 #   deploy/staging/status.sh --netpol   only the network policy probe (ops/netpol-probe.sh; not
 #                                       read-only: a temporary namespace and ephemeral containers)
 set -euo pipefail

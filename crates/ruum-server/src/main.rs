@@ -11,6 +11,9 @@
 //! `ruum-server telemetry` runs only the telemetry role: the OTLP receiver, the driver log
 //! shipper and the real telemetry store (card O-1b, see `telemetry.rs`). The serving process
 //! starts the same role next to the API only with `RUUM_TELEMETRY=on` (default `off`).
+//!
+//! `ruum-server storage-check` writes and reads back one blob chunk and one static file with
+//! the server's object storage settings and exits (card S3-EP, see `wiring::storage_check`).
 
 mod app;
 mod build_channel;
@@ -52,12 +55,20 @@ async fn main() -> anyhow::Result<()> {
     let mut seed_out = None;
     let mut migrate_only = false;
     let mut telemetry_only = false;
+    let mut storage_check = false;
     match args.as_slice() {
         [] => {}
         [cmd, out] if cmd == "seed-dev" => seed_out = Some(out.clone()),
         [cmd] if cmd == "migrate" => migrate_only = true,
         [cmd] if cmd == "telemetry" => telemetry_only = true,
-        _ => anyhow::bail!("usage: ruum-server [seed-dev <file> | migrate | telemetry]"),
+        [cmd] if cmd == "storage-check" => storage_check = true,
+        _ => anyhow::bail!(
+            "usage: ruum-server [seed-dev <file> | migrate | telemetry | storage-check]"
+        ),
+    }
+    if storage_check {
+        // Object storage only, with the server's settings (card S3-EP, see wiring.rs).
+        return wiring::storage_check().await;
     }
 
     // RUUM_MIGRATE=false without DATABASE_URL refuses to start (Kimi review of O-25, finding 6).
@@ -104,6 +115,9 @@ async fn main() -> anyhow::Result<()> {
         });
         return telemetry::run(&config.telemetry, &services, stop).await;
     }
+    // A wrong object storage setting stops a serving process here, not at the first upload
+    // (card S3-EP).
+    wiring::check_object_storage().await?;
     // The delivery worker and the reconciler of typed nodes (card D-1).
     wiring::start_typed_node_tasks(&services);
     // The scheduled catalog sync of the column classes (card K-1).
