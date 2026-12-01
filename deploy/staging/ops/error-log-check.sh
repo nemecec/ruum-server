@@ -8,7 +8,8 @@
 #   ops/error-log-check.sh                      the report; exit 1 above the threshold, 2 when
 #                                               something could not be read
 #   ops/error-log-check.sh --summarize NAME     read log lines on stdin, print the report of one
-#                                               component (the tests use it)
+#                                               component (the tests use it); exit 2 when the
+#                                               lines could not be read
 #
 # "Since the last deploy": the logs of the current containers of each Deployment's pods (a
 # rollout starts new containers), plus the previous instance of a container that restarted.
@@ -21,8 +22,9 @@
 # crates/ruum-api/src/error.rs. Times, spans, every other field and any message built at run
 # time are dropped. Both log formats are read: the text format (ruum-server, ruum-egress; ANSI
 # colours removed) and JSON (ruum-gateway). A panic outside a request ("thread ... panicked")
-# counts as "panic outside a request", without its message. A line that has ERROR in it but
-# cannot be parsed counts as "unparsable ERROR line".
+# counts as "panic outside a request", without its message. Any other line that has ERROR in it
+# (broken JSON, no known format, a broken colour code) counts as "unparsable ERROR line", never
+# as nothing; only a text line of another level (TRACE, DEBUG, INFO, WARN) is skipped.
 #
 # Fails closed: a failed kubectl call, an unreadable pod list, a log over the size limit (it may
 # be cut) or a jq failure is exit 2, never a count of zero.
@@ -88,6 +90,7 @@ kinds() {
     | . as $line
     | try (
         gsub("\u001b\\[[0-9;]*m"; "")
+        | sub("^\\s+"; "")
         | if startswith("{") then
             fromjson
             | select(type == "object" and (.level // "") == "ERROR")
@@ -101,6 +104,10 @@ kinds() {
             | ([.rest | capture("(?:^|\\s)code=\"?(?<v>[a-z_]{1,40})\"?(?:\\s|$)")] | .[0].v // null | known($C)) as $code
             | ([.rest | capture("(?:^|\\s)kind=\"?(?<v>[a-z_]{1,40})\"?(?:\\s|$)")] | .[0].v // null | known($K)) as $kind
             | kind(.target; .rest | sub("\\s+[A-Za-z_][\\w.]*=.*$"; ""); $code; $kind; $T)
+          elif test("^\\S*\\s*(TRACE|DEBUG|INFO|WARN)\\s") then
+            empty
+          elif test("ERROR") then
+            "unparsable ERROR line"
           else
             empty
           end
@@ -131,7 +138,10 @@ summarize() {
 
 if [[ "${1:-}" == --summarize ]]; then
   [[ "${2:-}" =~ ^[a-z][a-z0-9-]{0,40}$ ]] || { echo "usage: error-log-check.sh --summarize NAME" >&2; exit 2; }
-  summarize "$2"
+  out="$(summarize "$2")"
+  printf '%s\n' "$out"
+  # A log that could not be read is no pass, in this mode too (Kimi review 5, finding 4).
+  [[ "${out##*$'\n'}" == "COUNT ERR" ]] && exit 2
   exit 0
 fi
 

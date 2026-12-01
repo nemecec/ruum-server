@@ -11,10 +11,8 @@
 //! **What the log line holds** (design 9.6: free text counts as personal; decision 0004-9: no
 //! literals in logs). Only typed fields, never free text: the reference, the status, the error
 //! code, the error kind ([`ErrorCause`]: `database`, `object_store`, `internal`, `panic`,
-//! `unhandled`), and for a database error its SQLSTATE and the names of the constraint and the
-//! table when they are plain identifiers (only the shape is checked: on a tenant database this
-//! can be the tenant's own table or constraint name, never a value); for an object store error the
-//! name of its variant; for a panic its code location (file, line, column). The text of an
+//! `unhandled`), and for a database error its SQLSTATE; for another database or object store
+//! error the name of its variant; for a panic its code location (file, line, column). The text of an
 //! `Error::Internal`, of an object store error, of a panic and the answer's `message` are never
 //! logged: they can hold names, paths and values. Each request runs in a span with its method and
 //! route template ([`request_span`]), so the line names the operation without the path's values.
@@ -73,10 +71,6 @@ pub struct ErrorCause {
     pub kind: &'static str,
     /// The SQLSTATE of a database error (five characters of `0-9A-Z`).
     pub sqlstate: Option<String>,
-    /// The constraint of a database error, when it is a plain identifier.
-    pub constraint: Option<String>,
-    /// The table of a database error, when it is a plain identifier.
-    pub table: Option<String>,
     /// The variant of a non-database error (`RowNotFound`, `PoolTimedOut`, `NotFound`...), when
     /// it is a plain identifier.
     pub variant: Option<String>,
@@ -89,17 +83,14 @@ impl ErrorCause {
         ErrorCause {
             kind,
             sqlstate: None,
-            constraint: None,
-            table: None,
             variant: None,
             location: None,
         }
     }
 }
 
-/// A plain identifier (a table, a constraint) or a Rust variant name (`[A-Za-z_][A-Za-z0-9_]*`, at
-/// most 63 characters), else nothing: no value of a row or of a request passes this. Only the
-/// shape is checked: on a tenant database the name can be the tenant's own (backlog ERR1-D2).
+/// A Rust variant name (`[A-Za-z_][A-Za-z0-9_]*`, at most 63 characters), else nothing: no value
+/// of a row or of a request passes this.
 fn identifier(s: &str) -> Option<String> {
     let mut chars = s.chars();
     let ok = s.len() <= 63
@@ -130,8 +121,9 @@ pub fn cause_of(e: &Error) -> ErrorCause {
                         .all(|b| b.is_ascii_digit() || b.is_ascii_uppercase()))
                 .then(|| c.to_string())
             }),
-            constraint: db.constraint().and_then(identifier),
-            table: db.table().and_then(identifier),
+            // No constraint or table name: on a tenant database these are names the tenant
+            // chose (`customer_kati_tamm`), and a shape check cannot tell them from the
+            // platform's (backlog ERR1-D2; Kimi review 5, finding 2).
             ..ErrorCause::kind("database")
         },
         Error::Database(other) => ErrorCause {
@@ -150,14 +142,12 @@ pub fn cause_of(e: &Error) -> ErrorCause {
 /// The Crockford base32 alphabet (no I, L, O, U): easy to read aloud and to type.
 const CROCKFORD: &[u8; 32] = b"0123456789ABCDEFGHJKMNPQRSTVWXYZ";
 
-/// A new reference: the lower 50 bits of a UUIDv7 as ten Crockford base32 characters (with uuid
-/// 1.x `now_v7` that is at least 32 random bits plus bits of its per-millisecond counter). It only
-/// has to be rare enough to find one log line among a day's errors; it is no secret and no
-/// capability.
+/// A new reference: 50 bits from the thread's CSPRNG (`rand`) as ten Crockford base32 characters.
+/// No timestamp and no shared counter, so references do not show the order or the amount of
+/// other requests (Kimi review 5, finding 3). It only has to be rare enough to find one log line
+/// among a day's errors; it is no secret and no capability.
 pub fn new_reference() -> String {
-    let bytes = uuid::Uuid::now_v7().into_bytes();
-    // The last eight bytes of a UUIDv7 are its random part (with the two variant bits on top).
-    let mut n = u64::from_be_bytes(bytes[8..16].try_into().unwrap_or([0; 8]));
+    let mut n = rand::random::<u64>() & ((1u64 << 50) - 1);
     let mut out = [0u8; 10];
     for slot in out.iter_mut().rev() {
         *slot = CROCKFORD[(n & 31) as usize];
@@ -232,8 +222,6 @@ fn log_server_error(status: StatusCode, e: &ApiError, cause: Option<&ErrorCause>
     let kind = cause.map_or("api", |c| c.kind);
     let f = |o: Option<&Option<String>>| o.and_then(|v| v.clone()).unwrap_or_else(|| "-".into());
     let sqlstate = f(cause.map(|c| &c.sqlstate));
-    let constraint = f(cause.map(|c| &c.constraint));
-    let table = f(cause.map(|c| &c.table));
     let variant = f(cause.map(|c| &c.variant));
     let location = f(cause.map(|c| &c.location));
     let status = status.as_u16();
@@ -246,8 +234,6 @@ fn log_server_error(status: StatusCode, e: &ApiError, cause: Option<&ErrorCause>
             code,
             kind,
             sqlstate = %sqlstate,
-            constraint = %constraint,
-            table = %table,
             variant = %variant,
             location = %location,
             "internal error"
@@ -679,6 +665,46 @@ mod tests {
         assert!(log.text().contains("unhandled"));
     }
 
+    /// A database error of a tenant's own schema: its table and constraint names are the
+    /// tenant's.
+    #[derive(Debug)]
+    struct TenantDbError;
+
+    impl std::fmt::Display for TenantDbError {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str("duplicate key in customer_kati_tamm")
+        }
+    }
+
+    impl std::error::Error for TenantDbError {}
+
+    impl sqlx::error::DatabaseError for TenantDbError {
+        fn message(&self) -> &str {
+            "duplicate key in customer_kati_tamm"
+        }
+        fn code(&self) -> Option<std::borrow::Cow<'_, str>> {
+            Some("23505".into())
+        }
+        fn constraint(&self) -> Option<&str> {
+            Some("token_hunter2_key")
+        }
+        fn table(&self) -> Option<&str> {
+            Some("customer_kati_tamm")
+        }
+        fn as_error(&self) -> &(dyn std::error::Error + Send + Sync + 'static) {
+            self
+        }
+        fn as_error_mut(&mut self) -> &mut (dyn std::error::Error + Send + Sync + 'static) {
+            self
+        }
+        fn into_error(self: Box<Self>) -> Box<dyn std::error::Error + Send + Sync + 'static> {
+            self
+        }
+        fn kind(&self) -> sqlx::error::ErrorKind {
+            sqlx::error::ErrorKind::UniqueViolation
+        }
+    }
+
     /// ERR-1: the cause holds typed fields only; free text never reaches it.
     #[test]
     fn the_cause_has_no_free_text() {
@@ -695,6 +721,14 @@ mod tests {
         )));
         assert_eq!(c.variant.as_deref(), Some("Protocol"));
         assert!(!format!("{c:?}").contains("kati"));
+        // A database error never logs a constraint or table name: on a tenant database the
+        // tenant chose them.
+        let c = cause_of(&Error::Database(sqlx::Error::Database(Box::new(
+            TenantDbError,
+        ))));
+        assert_eq!((c.kind, c.sqlstate.as_deref()), ("database", Some("23505")));
+        assert!(!format!("{c:?}").contains("kati"), "{c:?}");
+        assert!(!format!("{c:?}").contains("hunter2"), "{c:?}");
         assert_eq!(
             super::identifier("nodes_pkey").as_deref(),
             Some("nodes_pkey")

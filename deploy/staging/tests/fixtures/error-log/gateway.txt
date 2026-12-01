@@ -6,3 +6,6 @@ not json at all ERROR
 {"level":"ERROR","fields":"bad","target":"ruum_gateway::x"}
 {"level":"ERROR","fields":{"message":"Kati Tamm"} broken
 {"level":"ERROR","fields":{"message":"internal error","code":"sesame","kind":"kati"},"target":"ruum_gateway::y"}
+   {"level":"ERROR","fields":{"message":"internal error","code":"internal","kind":"database"},"target":"ruum_gateway::z"}
+[31ERROR broken colour code
+2026-12-01T08:04:00Z  INFO ruum_gateway: retried after an ERROR
