@@ -38,7 +38,10 @@ async function newApp(page: Page, folder: string, name: string) {
   await page.getByRole('button', { name: 'New app' }).first().click()
   const d = page.getByRole('dialog', { name: 'New app' })
   await d.getByRole('button', { name: folder, exact: true }).click()
+  // The picker opens the folder: wait until it is the current place before picking it.
+  await expect(d.getByRole('navigation', { name: 'Folder path' }).locator('[aria-current="location"]')).toHaveText(folder)
   await d.getByRole('button', { name: 'Use this folder' }).click()
+  await expect(d.getByText(`From the folder ${folder}.`)).toBeVisible()
   await d.getByLabel('App name').fill(name)
   await d.getByRole('button', { name: 'Make the app' }).click()
   return d
