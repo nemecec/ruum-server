@@ -166,7 +166,8 @@ for app in "${APPS[@]}"; do
       (.metadata.name // "" | test("^[a-z0-9][a-z0-9.-]{0,252}$"))
       and ((.status.containerStatuses // []) | type == "array")
       and all((.status.containerStatuses // [])[];
-        (.name // "" | test("^[a-z0-9][a-z0-9-]{0,62}$")) and ((.restartCount // 0) | type == "number")))' \
+        (.name // "" | test("^[a-z0-9][a-z0-9-]{0,62}$"))
+        and (.restartCount | type == "number" and . >= 0 and . == floor and . < 1000000)))' \
     "$TMP/pods.json" >/dev/null 2>&1; then
     echo "  $app: FAIL the pod list could not be read"
     unreadable=1
@@ -179,7 +180,7 @@ for app in "${APPS[@]}"; do
         ((.status.startTime // "") | if test("^[0-9TZ:.-]{1,40}$") then . else "?" end),
         ((.status.containerStatuses // [])[]
           | select((.name // "") | test("^[a-z0-9][a-z0-9-]{0,62}$"))
-          | "\(.name):\(.restartCount // 0 | tostring)") ] | join(" ")' "$TMP/pods.json" 2>/dev/null)"; then
+          | "\(.name):\(.restartCount | tostring)") ] | join(" ")' "$TMP/pods.json" 2>/dev/null)"; then
     echo "  $app: FAIL the pod list could not be read"
     unreadable=1
     continue
@@ -200,7 +201,10 @@ for app in "${APPS[@]}"; do
     fi
     for c in $containers; do
       r="${c##*:}"
-      [[ "$r" =~ ^[0-9]+$ ]] || continue
+      if ! [[ "$r" =~ ^[0-9]{1,6}$ ]]; then
+        failed_read=1
+        continue
+      fi
       restarts=$((restarts + r))
       if [[ "$r" -gt 0 ]]; then
         if fetch "$TMP/prev.log" "$pod" -c "${c%%:*}" --previous; then

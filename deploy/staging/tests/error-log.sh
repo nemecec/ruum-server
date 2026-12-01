@@ -89,7 +89,10 @@ out="$(RUUM_STAGING_ERRORS_MAX=99 run)"; rc=$?
 fake 'not json'
 out="$(RUUM_STAGING_ERRORS_MAX=99 run)"; rc=$?
 [[ $rc == 2 && "$out" == *"ruum-gateway: FAIL the pod list could not be read"* ]] && ok "error-log: a malformed pod list fails, not 'no pods'" || bad "error-log: pod list ($rc): $out"
-for bad_list in '{"items":[{}]}' '{"items":[{"metadata":{"name":"bad;name"},"status":{}}]}' '{"items":[{"metadata":{"name":"g"},"status":{"containerStatuses":[{"name":"x y","restartCount":1}]}}]}' '{"items":{}}'; do
+for bad_list in '{"items":[{}]}' '{"items":[{"metadata":{"name":"bad;name"},"status":{}}]}' '{"items":[{"metadata":{"name":"g"},"status":{"containerStatuses":[{"name":"x y","restartCount":1}]}}]}' '{"items":{}}' \
+  '{"items":[{"metadata":{"name":"g"},"status":{"containerStatuses":[{"name":"g","restartCount":-1}]}}]}' \
+  '{"items":[{"metadata":{"name":"g"},"status":{"containerStatuses":[{"name":"g","restartCount":1.5}]}}]}' \
+  '{"items":[{"metadata":{"name":"g"},"status":{"containerStatuses":[{"name":"g"}]}}]}'; do
   : >"$TMP/calls"
   fake "$bad_list"
   out="$(RUUM_STAGING_ERRORS_MAX=99 run)"; rc=$?
