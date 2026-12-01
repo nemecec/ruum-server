@@ -6,6 +6,9 @@ import { AccountPage } from '../pages/Account'
 import { AdminLayout, AuditPage, InvitationsPage, LimitsPage, MembersPage, PolicyPage } from '../pages/admin/AdminPages'
 import { AgentPage } from '../pages/agents/AgentPage'
 import { AgentsPage } from '../pages/agents/AgentsPage'
+import { AppPage } from '../pages/apps/AppPage'
+import { AppsPage } from '../pages/apps/AppsPage'
+import { DeploymentPage } from '../pages/apps/DeploymentPage'
 import { ConnectAgentPage } from '../pages/agents/ConnectAgentPage'
 import { FilesPage } from '../pages/files/FilesPage'
 import { ItemPage } from '../pages/files/ItemPage'
@@ -59,6 +62,11 @@ export const routes: RouteObject[] = [
               { path: 'shared', element: <SharedPage /> },
               { path: 'trash', element: <TrashPage /> },
               { path: 'search', element: <SearchPage /> },
+              // Web apps (card UI-APPS): the list, an app with its tabs, one preview or version.
+              { path: 'apps', element: <AppsPage /> },
+              { path: 'apps/:appId', element: <AppPage /> },
+              { path: 'apps/:appId/:tab', element: <AppPage /> },
+              { path: 'apps/:appId/versions/:deploymentId', element: <DeploymentPage /> },
               { path: 'agents', element: <AgentsPage /> },
               { path: 'agents/connect', element: <ConnectAgentPage /> },
               { path: 'agents/:agentId', element: <AgentPage /> },

@@ -1,0 +1,466 @@
+// The web app operations of the mock API (card UI-APPS): createApp, getApp, updateAppSettings, the
+// deployments (a preview goes one step further on each read, so the steps are visible), publish and
+// go back, the deployment log, app roles and their grants. Typed by the contract like handlers.ts.
+//
+// The state lives next to the seed data of `db` (a new `resetDb()` starts it again), and the seed
+// adds one app, "Garden planner", in the folder "Garden site" of the team space (the personal
+// space stays as the file tests know it).
+
+import { http, type HttpHandler } from 'msw'
+import type { Schemas } from '../api/client'
+import { byUser, db, ids, userRef } from './db'
+import { Fail, findNode, membership, newId, now, page, placeName, record, route } from './handlers'
+
+type App = Schemas['App']
+type Deployment = Schemas['AppDeployment']
+type Node = Schemas['Node']
+
+type AppState = {
+  /** The app node's tenant. */
+  tenant: string
+  settings: Schemas['AppSettings']
+  slug: string
+  deployments: Deployment[]
+  liveId: string | null
+  roles: Schemas['AppRole'][]
+  grants: Schemas['AppRoleGrant'][]
+  /** The log records of each deployment, oldest first. */
+  logs: Map<string, Schemas['AppLogRecord'][]>
+}
+
+export const appIds = {
+  site: '0190a000-0000-7000-8000-000000000601',
+  siteIndex: '0190a000-0000-7000-8000-000000000602',
+  siteYaml: '0190a000-0000-7000-8000-000000000603',
+  app: '0190a000-0000-7000-8000-000000000604',
+  live1: '0190a000-0000-7000-8000-000000000611',
+  live2: '0190a000-0000-7000-8000-000000000612',
+  preview: '0190a000-0000-7000-8000-000000000613',
+  version1: '0190a000-0000-7000-8000-000000000621',
+  version2: '0190a000-0000-7000-8000-000000000622',
+}
+
+const t0 = '2026-11-05T12:00:00Z'
+const t1 = '2026-11-06T08:30:00Z'
+const t2 = '2026-11-06T09:55:00Z'
+
+/** The stages in their order (`AppDeploymentStage.name`); `build` and `test` are skipped for a static app. */
+const ORDER = ['unpack', 'validate', 'build', 'test', 'bindings', 'image', 'start', 'check'] as const
+
+function stage(name: (typeof ORDER)[number], state: Schemas['AppDeploymentStage']['state'], at: string | null): Schemas['AppDeploymentStage'] {
+  return { name, state, message: null, error: null, started_at: state === 'pending' || state === 'skipped' ? null : at, finished_at: state === 'done' ? at : null }
+}
+
+function doneStages(at: string): Schemas['AppDeploymentStage'][] {
+  return ORDER.map((n) => stage(n, n === 'build' || n === 'test' ? 'skipped' : 'done', at))
+}
+
+function passed(routes = 3): Schemas['AppCheckResult'] {
+  return { passed: true, routes, console_errors: 0, failed_requests: 0, server_errors: 0, new_issue_ids: [], details: [] }
+}
+
+function address(s: AppState, d?: { id: string; environment: string }): string {
+  const space = s.tenant === ids.personal ? 'ws-7k2m9q' : 'linn'
+  if (!d || d.environment === 'live') return `https://${s.slug}.${space}.ruumapps.net`
+  return `https://${d.id.replace(/-/g, '').slice(-8)}--${s.slug}.${space}.ruumapps.net`
+}
+
+function deployment(app: string, p: Partial<Deployment> & Pick<Deployment, 'id' | 'environment' | 'state'>): Deployment {
+  return {
+    app_id: app,
+    version_id: null,
+    label: null,
+    draft: null,
+    source: {
+      kind: 'folder',
+      node_id: appIds.site,
+      version_id: null,
+      files: [
+        { node_id: appIds.siteYaml, version_id: appIds.version1, path: 'app.yaml' },
+        { node_id: appIds.siteIndex, version_id: appIds.version1, path: 'index.html' },
+      ],
+    },
+    url: null,
+    manifest: { runtime: 'static' },
+    bindings: [],
+    migrations: [],
+    stages: doneStages(t0),
+    check: passed(),
+    created_by: byUser(),
+    created_at: t0,
+    published_at: null,
+    ...p,
+  }
+}
+
+function logLine(d: Deployment, at: string, message: string, level: Schemas['LogLevel'] = 'info'): Schemas['AppLogRecord'] {
+  return { at, level, origin: 'platform', deployment_id: d.id, template: null, message, fields: {}, trace_id: null, route: null }
+}
+
+/** The lines that a step writes to the deployment log when it is done (or failed). */
+const stepLines: Partial<Record<(typeof ORDER)[number], string>> = {
+  unpack: 'unpacked 2 files (1.2 kB)',
+  validate: 'app.yaml: runtime static',
+  build: 'built the image with node 22 (npm ci, npm run build)',
+  bindings: 'no bindings',
+  image: 'uploaded 2 static files',
+  start: 'the site answers on /',
+  check: 'opened 3 pages in a headless browser: no errors',
+}
+
+function file(id: string, parent: string, name: string, type: string, size: number): Node {
+  return {
+    id,
+    tenant_id: ids.team,
+    parent_id: parent,
+    name,
+    kind: 'file',
+    type,
+    link_kind: null,
+    link_target: null,
+    head_version: newId(),
+    owner_id: ids.ada,
+    size_bytes: size,
+    revision: 1,
+    trashed_at: null,
+    created_at: t0,
+    updated_at: t0,
+    created_by: byUser(),
+    updated_by: byUser(),
+    my_role: 'manage',
+    my_can_share: true,
+    editors_can_share: null,
+    editors_can_share_effective: true,
+  }
+}
+
+/** The seed: the folder "Garden site" with its files, and the app "Garden planner" in it. */
+function seed(): Map<string, AppState> {
+  const folder: Node = { ...file(appIds.site, ids.teamRoot, 'Garden site', '', 0), kind: 'folder', type: null, head_version: null }
+  const appNode: Node = { ...file(appIds.app, appIds.site, 'Garden planner', 'webapp', 0), kind: 'typed', head_version: appIds.version2, updated_at: t1 }
+  db.nodes.push(
+    folder,
+    file(appIds.siteYaml, appIds.site, 'app.yaml', 'application/yaml', 16),
+    file(appIds.siteIndex, appIds.site, 'index.html', 'text/html', 1200),
+    appNode,
+  )
+  const app = appIds.app
+  const s: AppState = {
+    tenant: ids.team,
+    settings: { access: 'platform', telemetry_mode: 'privacy', raw_copy_days: 0, report_widget: { enabled: true, position: 'bottom_right' }, auto_rollback: { enabled: true, error_rate_factor: 3 } },
+    slug: 'garden-planner',
+    deployments: [],
+    liveId: appIds.live2,
+    roles: [
+      { name: 'member', description: 'Can log hours.', default: true, grants_roles: false, active: true, holders: 0 },
+      { name: 'approver', description: 'Can approve hours.', default: false, grants_roles: false, active: true, holders: 1 },
+    ],
+    grants: [
+      {
+        id: '0190a000-0000-7000-8000-000000000631',
+        app_id: app,
+        role: 'approver',
+        grantee: { type: 'user', id: ids.charles, display_name: 'Charles Babbage' },
+        granted_by: byUser(),
+        created_at: t1,
+      },
+    ],
+    logs: new Map(),
+  }
+  const preview = deployment(app, { id: appIds.preview, environment: 'preview', state: 'ready', label: 'Sortable plant list', created_at: t2 })
+  const live2 = deployment(app, { id: appIds.live2, environment: 'live', state: 'live', version_id: appIds.version2, label: 'Plant list', created_at: t1, published_at: t1 })
+  const live1 = deployment(app, { id: appIds.live1, environment: 'live', state: 'superseded', version_id: appIds.version1, label: 'First page', published_at: t0 })
+  s.deployments = [preview, live2, live1]
+  for (const d of s.deployments) {
+    d.url = address(s, d)
+    s.logs.set(d.id, logsOf(d, d.created_at))
+  }
+  return new Map([[app, s]])
+}
+
+function logsOf(d: Deployment, at: string): Schemas['AppLogRecord'][] {
+  return d.stages.filter((x) => x.state === 'done' && stepLines[x.name as (typeof ORDER)[number]]).map((x) => logLine(d, at, stepLines[x.name as (typeof ORDER)[number]]!))
+}
+
+const states = new WeakMap<object, Map<string, AppState>>()
+
+/** Previews whose folder holds `crash.js`: their start step fails (a failed preview in the tests). */
+const crashing = new WeakSet<Deployment>()
+
+/** The apps of the current seed copy (a `resetDb()` makes a new one). */
+function apps(): Map<string, AppState> {
+  let m = states.get(db)
+  if (!m) {
+    m = seed()
+    states.set(db, m)
+  }
+  return m
+}
+
+function findApp(id: string, tenant: string): { node: Node; s: AppState } {
+  const s = apps().get(id)
+  if (!s || s.tenant !== tenant) throw new Fail(404, 'not_found', 'App not found.')
+  const node = findNode(id, tenant)
+  return { node, s }
+}
+
+/** A running deployment goes one step further on each read, so the UI shows each step. */
+function advance(s: AppState) {
+  for (const d of s.deployments) {
+    if (d.state !== 'running' && d.state !== 'pending') continue
+    d.state = 'running'
+    const next = d.stages.find((x) => x.state === 'running' || x.state === 'pending')
+    if (!next) continue
+    const at = now()
+    if (next.state === 'pending') {
+      next.state = 'running'
+      next.started_at = at
+      continue
+    }
+    if (next.name === 'start' && crashing.has(d)) {
+      next.state = 'failed'
+      next.finished_at = at
+      next.message = 'the app exited with code 1 before it answered on /'
+      next.error = { code: 'internal', hint: 'start_failed', details: {} }
+      d.state = 'failed'
+      s.logs.get(d.id)!.push(logLine(d, at, 'the app exited with code 1', 'error'))
+      continue
+    }
+    next.state = 'done'
+    next.finished_at = at
+    const line = stepLines[next.name as (typeof ORDER)[number]]
+    if (line) s.logs.get(d.id)!.push(logLine(d, at, line))
+    if (!d.stages.some((x) => x.state === 'pending' || x.state === 'running')) {
+      d.state = 'ready'
+      d.url = address(s, d)
+      d.check = passed()
+    }
+  }
+}
+
+function view(node: Node, s: AppState): App {
+  const live = s.deployments.find((d) => d.id === s.liveId) ?? null
+  const updating = s.deployments.some((d) => d.environment === 'live' && d.state === 'running')
+  const state: Schemas['AppState'] = updating ? 'updating' : live ? 'ready' : 'provisioning'
+  return {
+    node,
+    settings: s.settings,
+    slug: s.slug,
+    url: address(s),
+    status: { state, reason: live ? null : 'no_deployment', message: null, at: live?.published_at ?? node.created_at },
+    live_deployment: live,
+    previews: s.deployments.filter((d) => d.environment === 'preview' && d.state === 'ready'),
+    my_permissions: { use: true, deploy: true, publish: true, read_telemetry: true, configure: true, share: true },
+  }
+}
+
+function slugOf(name: string): string {
+  // i18n-ignore: a DNS label, never shown as text
+  const s = name.normalize('NFKD').toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-+|-+$/g, '').slice(0, 53)
+  return s.length >= 2 ? s : `app-${s || 'x'}`
+}
+
+function childrenOf(folder: string, tenant: string): Node[] {
+  return db.nodes.filter((n) => n.tenant_id === tenant && n.parent_id === folder && !n.trashed_at)
+}
+
+/** A copy of `from` that goes live: a new version of the app node (publish or go back). */
+function goLive(node: Node, s: AppState, from: Deployment): Deployment {
+  const at = now()
+  for (const d of s.deployments) if (d.id === s.liveId) d.state = 'superseded'
+  const version = newId()
+  const live: Deployment = {
+    ...structuredClone(from),
+    id: newId(),
+    environment: 'live',
+    state: 'live',
+    version_id: version,
+    stages: doneStages(at),
+    created_by: byUser(),
+    created_at: at,
+    published_at: at,
+  }
+  live.url = address(s, live)
+  s.deployments.unshift(live)
+  s.logs.set(live.id, [logLine(live, at, 'switched the address to this version')])
+  s.liveId = live.id
+  node.head_version = version
+  node.revision += 1
+  node.updated_at = at
+  return live
+}
+
+export const appHandlers: HttpHandler[] = [
+  // Seeds the apps before any call, so Files lists the app node too; then the next handler answers.
+  http.all('/v1/*', () => {
+    apps()
+  }),
+  route(
+    'post',
+    '/v1/apps',
+    ({ body, tenant }) => {
+      const parent = findNode(body.parent_id, tenant)
+      if (parent.kind !== 'folder') throw new Fail(422, 'validation_failed', 'The parent is not a folder.')
+      if (body.settings?.access === 'public' && !membership(tenant).tenant.app_approval?.public_apps) {
+        throw new Fail(403, 'permission_denied', 'Public apps are not approved for this tenant.', 'public_apps_not_allowed')
+      }
+      const name = placeName(parent.id, body.name, tenant, body.on_conflict)
+      const at = now()
+      const node: Node = {
+        ...parent,
+        id: newId(),
+        parent_id: parent.id,
+        name,
+        kind: 'typed',
+        type: 'webapp',
+        head_version: null,
+        size_bytes: 0,
+        revision: 1,
+        created_at: at,
+        updated_at: at,
+        created_by: byUser(),
+        updated_by: byUser(),
+        my_role: 'manage',
+        my_can_share: true,
+      }
+      db.nodes.push(node)
+      const s: AppState = {
+        tenant,
+        settings: { access: 'platform', telemetry_mode: 'privacy', raw_copy_days: 0, report_widget: { enabled: true, position: 'bottom_right' }, auto_rollback: { enabled: true, error_rate_factor: 3 }, ...body.settings },
+        slug: slugOf(name),
+        deployments: [],
+        liveId: null,
+        roles: [],
+        grants: [],
+        logs: new Map(),
+      }
+      apps().set(node.id, s)
+      return { app: view(node, s), change: record('node.created', node.id, tenant, { name }) }
+    },
+    { status: 202 },
+  ),
+  route('get', '/v1/apps/{node_id}', ({ params, tenant }) => {
+    const { node, s } = findApp(params.node_id, tenant)
+    advance(s)
+    return view(node, s)
+  }),
+  route('patch', '/v1/apps/{node_id}/settings', ({ params, body, tenant }) => {
+    const { node, s } = findApp(params.node_id, tenant)
+    if (body.access === 'public' && !membership(tenant).tenant.app_approval?.public_apps) {
+      throw new Fail(403, 'permission_denied', 'Public apps need the approval of a Ruum platform admin for this tenant.', 'public_apps_not_allowed')
+    }
+    s.settings = {
+      ...s.settings,
+      ...body,
+      report_widget: { ...s.settings.report_widget, ...body.report_widget },
+      auto_rollback: { ...s.settings.auto_rollback, ...body.auto_rollback },
+    }
+    return { app: view(node, s), change: record('app.settings_changed', node.id, tenant) }
+  }),
+  route('get', '/v1/apps/{node_id}/deployments', ({ params, query, tenant }) => {
+    const { s } = findApp(params.node_id, tenant)
+    advance(s)
+    const env = query.get('environment')
+    return page(
+      s.deployments.filter((d) => !env || d.environment === env),
+      query,
+    )
+  }),
+  route(
+    'post',
+    '/v1/apps/{node_id}/deployments',
+    ({ params, body, tenant }) => {
+      const { s } = findApp(params.node_id, tenant)
+      const source = findNode(body.source.node_id, tenant)
+      if (source.kind !== body.source.kind) throw new Fail(422, 'validation_failed', `the source is not a ${body.source.kind}`, '/source/kind')
+      const files = body.source.kind === 'folder' ? childrenOf(source.id, tenant).filter((n) => n.kind === 'file') : [source]
+      if (body.source.kind === 'folder' && !files.some((n) => n.name === 'app.yaml')) {
+        throw new Fail(422, 'validation_failed', 'the archive has no app.yaml at its root', '/')
+      }
+      // A folder with package.json is a node22 app in the mock: its build step runs.
+      const server = files.some((n) => n.name === 'package.json')
+      const at = now()
+      const d: Deployment = {
+        ...deployment(params.node_id, { id: newId(), environment: 'preview', state: 'running' }),
+        label: body.label ?? null,
+        draft: body.draft ?? null,
+        source: {
+          kind: body.source.kind,
+          node_id: source.id,
+          version_id: body.source.kind === 'file' ? source.head_version : null,
+          ...(body.source.kind === 'folder' ? { files: files.map((n) => ({ node_id: n.id, version_id: n.head_version ?? newId(), path: n.name })) } : {}),
+        },
+        manifest: { runtime: server ? 'node22' : 'static' },
+        stages: ORDER.map((n) =>
+          stage(n, n === 'unpack' || n === 'validate' ? 'done' : n === 'test' || (n === 'build' && !server) ? 'skipped' : 'pending', at),
+        ),
+        check: null,
+        created_at: at,
+      }
+      if (files.some((n) => n.name === 'crash.js')) crashing.add(d)
+      s.deployments.unshift(d)
+      s.logs.set(d.id, logsOf(d, at))
+      return d
+    },
+    { status: 202 },
+  ),
+  route('get', '/v1/apps/{node_id}/deployments/{deployment_id}', ({ params, tenant }) => {
+    const { s } = findApp(params.node_id, tenant)
+    advance(s)
+    const d = s.deployments.find((x) => x.id === params.deployment_id)
+    if (!d) throw new Fail(404, 'not_found', 'Deployment not found.')
+    return d
+  }),
+  route('post', '/v1/apps/{node_id}/deployments/{deployment_id}/publish', ({ params, tenant }) => {
+    const { node, s } = findApp(params.node_id, tenant)
+    const d = s.deployments.find((x) => x.id === params.deployment_id)
+    if (!d) throw new Fail(404, 'not_found', 'Deployment not found.')
+    if (d.id === s.liveId) return d
+    const ok = (d.environment === 'preview' && d.state === 'ready') || (d.environment === 'live' && (d.state === 'superseded' || d.state === 'rolled_back'))
+    if (!ok) throw new Fail(409, 'conflict', `a ${d.environment} deployment in state ${d.state} cannot go live`, 'publish a ready preview, or an earlier live deployment')
+    const live = goLive(node, s, d)
+    record('app.deployed', node.id, tenant)
+    return live
+  }),
+  route('get', '/v1/apps/{node_id}/logs', ({ params, query, tenant }) => {
+    const { s } = findApp(params.node_id, tenant)
+    const dep = query.get('deployment_id')
+    const all = dep ? (s.logs.get(dep) ?? []) : [...s.logs.values()].flat()
+    const items = [...all].sort((a, b) => b.at.localeCompare(a.at))
+    return { ...page(items, query), content_trust: 'untrusted' as const }
+  }),
+  route('get', '/v1/apps/{node_id}/roles', ({ params, tenant }) => {
+    const { s } = findApp(params.node_id, tenant)
+    return { items: s.roles.map((r) => ({ ...r, holders: s.grants.filter((g) => g.role === r.name).length })) }
+  }),
+  route('get', '/v1/apps/{node_id}/role-grants', ({ params, query, tenant }) => {
+    const { s } = findApp(params.node_id, tenant)
+    const role = query.get('role')
+    return page(
+      s.grants.filter((g) => !role || g.role === role),
+      query,
+    )
+  }),
+  route(
+    'post',
+    '/v1/apps/{node_id}/role-grants',
+    ({ params, body, tenant }) => {
+      const { s } = findApp(params.node_id, tenant)
+      if (!s.roles.some((r) => r.name === body.role && r.active)) throw new Fail(422, 'validation_failed', 'the role is not in the live manifest', 'role')
+      const grantee: Schemas['Grantee'] =
+        body.grantee.type === 'user'
+          ? { ...body.grantee, display_name: userRef(body.grantee.id).display_name ?? undefined }
+          : body.grantee
+      const g: Schemas['AppRoleGrant'] = { id: newId(), app_id: params.node_id, role: body.role, grantee, granted_by: byUser(), created_at: now() }
+      s.grants.push(g)
+      return g
+    },
+    { status: 201 },
+  ),
+  route('delete', '/v1/apps/{node_id}/role-grants/{role_grant_id}', ({ params, tenant }) => {
+    const { s } = findApp(params.node_id, tenant)
+    const i = s.grants.findIndex((g) => g.id === params.role_grant_id)
+    if (i < 0) throw new Fail(404, 'not_found', 'Grant not found.')
+    s.grants.splice(i, 1)
+  }),
+]

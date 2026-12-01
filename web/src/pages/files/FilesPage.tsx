@@ -45,10 +45,12 @@ import { focusPageHeading } from '../../components/dom'
 import { EmailShareCheck } from './EmailShareCheck'
 import { NodeDetails } from './NodeDetails'
 import { SharedTable } from './SharedPage'
+import { useFolderUpload } from './FolderUpload'
 import { ConflictDialog, type ConflictChoice } from './uploads'
 import { useUploads, useUploadsDone, type UploadPlan } from './useUploads'
 import { VersionsPanel } from './VersionsPanel'
 import { currentIntl, t } from '../../i18n'
+import { dropEntries, entriesFromDrop, entriesFromPicker } from '../../upload/folder'
 
 /**
  * Files whose names are taken, and the folder they go to, while the conflict dialog is open.
@@ -73,6 +75,7 @@ export function FilesPage() {
   const [pending, setPending] = useState<Pending | null>(null)
   const [dropTarget, setDropTarget] = useState<string | null>(null)
   const fileInput = useRef<HTMLInputElement>(null)
+  const folderInput = useRef<HTMLInputElement>(null)
   const uploads = useUploads()
 
   const state = useApi(() => loadFolder(folderId), [folderId])
@@ -86,6 +89,7 @@ export function FilesPage() {
     children.reload()
   }
   useUploadsDone(reload)
+  const folderUpload = useFolderUpload(reload)
 
   // While another folder loads, the page must not keep the toolbar of the one before: an upload
   // started then would land in the wrong folder.
@@ -211,10 +215,30 @@ export function FilesPage() {
     void startUploads(files, folder, children.data.items)
   })
 
+  /** A folder from the folder picker (`webkitdirectory`): its files with their paths. */
+  function onUploadFolder(e: ChangeEvent<HTMLInputElement>) {
+    const entries = entriesFromPicker(e.target.files ?? [])
+    e.target.value = ''
+    const folder = state.data?.folder
+    if (!entries.length || !folder || stale || addressFolderChanged(folder)) return
+    void folderUpload.start(entries, [], folder, folderLabel(folder))
+  }
+
   async function onDropInto(e: DragEvent, target: Node) {
     e.preventDefault()
     e.stopPropagation()
     setDropTarget(null)
+    // A dropped folder: the entries must be taken before the first await (card UI-APPS).
+    const tree = dropEntries(e.dataTransfer)
+    if (tree) {
+      try {
+        const { files, emptyDirs } = await entriesFromDrop(tree)
+        await folderUpload.start(files, emptyDirs, target, folderLabel(target))
+      } catch (err) {
+        folderUpload.fail(err)
+      }
+      return
+    }
     const files = Array.from(e.dataTransfer.files ?? [])
     if (!files.length) return
     if (target.id === state.data?.folder?.id) {
@@ -345,6 +369,19 @@ export function FilesPage() {
                         {t('files.upload')}
                       </Button>
                       <FileInput ref={fileInput} multiple label={t('files.upload')} onChange={onUpload} />
+                      <Button onClick={() => folderInput.current?.click()}>
+                        {t('files.uploadFolder')}
+                      </Button>
+                      <FileInput
+                        ref={(el) => {
+                          folderInput.current = el
+                          // A folder picker; React has no prop for it.
+                          el?.setAttribute('webkitdirectory', '')
+                        }}
+                        multiple
+                        label={t('files.uploadFolder')}
+                        onChange={onUploadFolder}
+                      />
                     </Actions>
                   )}
                 </Toolbar>
@@ -356,6 +393,7 @@ export function FilesPage() {
                   />
                 )}
                 <ErrorNote error={error} />
+                {folderUpload.ui}
                 {checkedNodes.length > 0 && (
                   <SelectionBar label={t('files.selection')}>
                     <span>{t('files.selected', { n: checkedNodes.length })}</span>
@@ -547,6 +585,11 @@ function GuestHome({ tenantId, spaceName }: { tenantId: string; spaceName: strin
 
 type SortKey = 'name' | 'size' | 'changed'
 
+/** A web app node (`createApp`: a typed node of type `webapp`). */
+function isApp(n: Node): boolean {
+  return n.kind === 'typed' && n.type === 'webapp'
+}
+
 /** Folders first, then by the key; names in natural order ("photo 2" before "photo 10"), in the UI's locale. */
 function sortNodes(nodes: Node[], key: SortKey, dir: 1 | -1): Node[] {
   const collator = new Intl.Collator(currentIntl().locale, { numeric: true, sensitivity: 'base' })
@@ -650,6 +693,9 @@ function FileTable(props: {
                 >
                   {n.kind === 'folder' ? (
                     <Link to={tenantPath(props.tenantId, 'files', n.id)}>{n.name}</Link>
+                  ) : isApp(n) ? (
+                    // A web app opens its own page (card UI-APPS, APP-1).
+                    <Link to={tenantPath(props.tenantId, 'apps', n.id)}>{n.name}</Link>
                   ) : (
                     <Button variant="link" onClick={() => props.onSelect(n)}>
                       {n.name}
