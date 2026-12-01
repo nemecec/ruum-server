@@ -28,8 +28,8 @@ done
 ok "error-log: no name, path, token, reference, ID, route or escape sequence in the text report"
 
 out="$(bash "$CHECK" --summarize ruum-gateway <"$FIX/gateway.txt")"
-has "$out" "ruum-gateway: 9 ERROR lines" "counts the ERROR lines of the JSON format, malformed ones too, not an INFO line with ERROR in it"
-has "$out" "     2  unparsable ERROR line" "a line with ERROR in no known format and broken JSON are unparsable, never nothing"
+has "$out" "ruum-gateway: 12 ERROR lines" "counts the ERROR lines of the JSON format, malformed ones and ones without a known level too, not an INFO or WARN line with ERROR in it"
+has "$out" "     5  unparsable ERROR line" "a line with ERROR in no known format, broken JSON and JSON without a known level are unparsable, never nothing"
 has "$out" "     1  ?: unclassified message" "an ERROR line behind a broken colour code counts, without its text"
 has "$out" "ruum_gateway::z: internal error code=internal kind=database" "a JSON line with leading spaces is read"
 has "$out" "     2  ruum_gateway::proxy: unclassified message" "JSON kinds; a code that is no snake_case word is dropped"
@@ -78,14 +78,14 @@ out="$(run)"; rc=$?
 [[ ! -e "$TMP/calls" ]] && ok "error-log: ... and kubectl is not called" || bad "error-log: kubectl called without the observer"
 echo x >"$TMP/work/observer.kubeconfig"
 out="$(RUUM_STAGING_ERRORS_MAX=12 run)"; rc=$?
-has "$out" "FAIL: 20 ERROR lines since the last deploy (threshold 12" "fails above the threshold (with the previous instance of a restarted container)"
+has "$out" "FAIL: 23 ERROR lines since the last deploy (threshold 12" "fails above the threshold (with the previous instance of a restarted container)"
 [[ $rc == 1 ]] || bad "error-log: exit $rc above the threshold"
 has "$out" "ruum-server: 11 ERROR lines (1 pods since 2026-12-01T08:00:00Z, 1 restarts)" "pods, start time and restarts per component"
 has "$out" "ruum-egress: no pods" "a component without pods"
 ! grep -qE 'secret|configmap|exec' "$TMP/calls" && ok "error-log: only pods and logs are read" || bad "error-log: other reads: $(cat "$TMP/calls")"
 grep -v -- "--kubeconfig $TMP/work/observer.kubeconfig --request-timeout=60s" "$TMP/calls" | grep -q . && bad "error-log: a call without the observer kubeconfig: $(cat "$TMP/calls")" || ok "error-log: every call uses the observer kubeconfig and a timeout"
 out="$(RUUM_STAGING_ERRORS_MAX=25 run)"; rc=$?
-[[ $rc == 0 && "$out" == *"PASS: 20 ERROR lines"* ]] && ok "error-log: passes under the threshold" || bad "error-log: pass ($rc): $out"
+[[ $rc == 0 && "$out" == *"PASS: 23 ERROR lines"* ]] && ok "error-log: passes under the threshold" || bad "error-log: pass ($rc): $out"
 out="$(RUUM_STAGING_ERRORS_MAX=99 RUUM_STAGING_ERRORS_LIMIT=200 run)"; rc=$?
 [[ $rc == 2 && "$out" == *"ruum-server: FAIL the log of a pod could not be read in full"* ]] && ok "error-log: a log over the size limit fails (it may be cut)" || bad "error-log: limit ($rc): $out"
 fake "$GW" 'exit 1'
