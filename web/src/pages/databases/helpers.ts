@@ -50,7 +50,15 @@ export function useNow(ms = 30_000): number {
 }
 
 /** The prefill of `?give=<kind>&agent=<id>&minutes=<n>`. Values outside the allowed set are dropped. */
-export type GivePrefill = { kind: GrantKind; agentId: string | null; minutes: number; fromLink: boolean; minutesFromLink: boolean }
+export type GivePrefill = {
+  kind: GrantKind
+  agentId: string | null
+  /** The link has an `agent` parameter, valid or not: a bad one is never replaced by another agent. */
+  agentGiven: boolean
+  minutes: number
+  fromLink: boolean
+  minutesFromLink: boolean
+}
 
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i
 
@@ -63,6 +71,7 @@ export function readGivePrefill(params: URLSearchParams): GivePrefill {
   return {
     kind,
     agentId: agent && UUID.test(agent) ? agent : null,
+    agentGiven: agent !== null,
     minutes: allowed ? asked : DEFAULT_MINUTES,
     minutesFromLink: allowed,
     fromLink: give === 'write_live' || give === 'read_personal',
@@ -104,7 +113,16 @@ export function requestWhat(a: Approval, dbName: string): string {
 export type Decide = { ok: true } | { ok: false; key: MessageKey; values: Record<string, string> }
 
 /** What the page knows about the agents and the database's folders, for the agent's side of a grant. */
-export type AgentContext = { agents: Agent[]; agentsLoaded: boolean; agentsError: unknown; ancestors: string[] | null; now: number }
+export type AgentContext = {
+  agents: Agent[]
+  agentsLoaded: boolean
+  /** The last load of the agents failed: nothing about them is known (fail closed, also after an earlier success). */
+  agentsError: unknown
+  /** The database's folders, or `null` while they load or when their load failed. */
+  ancestors: string[] | null
+  ancestorsError: unknown
+  now: number
+}
 
 /**
  * Why an agent cannot get a grant of `kind` on the database now, or `null` when it can: paused,
@@ -148,11 +166,13 @@ export function canDecide(a: Approval, db: Database, meId: string, ctx?: AgentCo
     // Until the agents load, a grant request shows no buttons: they could be for a paused agent.
     if (ctx && !ctx.agentsLoaded) return { ok: false, key: 'database.review.checkingAgent', values }
     if (!ctx) return { ok: true }
+    if (ctx.agentsError) return { ok: false, key: 'database.review.agentUnknown', values }
     const agent = ctx.agents.find((x) => x.id === a.requested_by.actor.id)
     // The agent's own user lists it; when it is not in the list, nothing can be checked (fail closed).
     if (!agent) return { ok: false, key: 'database.review.agentUnknown', values }
     const block = agentBlock(agent, kind, ctx.ancestors, ctx.now)
-    if (block === 'checking') return { ok: false, key: 'database.review.checkingAgent', values }
+    if (block === 'checking')
+      return { ok: false, key: ctx.ancestorsError ? 'database.review.agentUnknown' : 'database.review.checkingAgent', values }
     if (block) return { ok: false, key: 'database.review.cannot.agent', values: { ...values, why: block } }
     return { ok: true }
   }
