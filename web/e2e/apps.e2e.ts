@@ -30,8 +30,14 @@ async function uploadFolder(page: Page, dir: string, files: number) {
   await page.getByLabel('Upload a folder').setInputFiles(dir)
   await expect(toast(page, `Uploaded ${files} files to ${path.basename(dir)}.`)).toBeVisible({ timeout: 60_000 })
   // The upload panel sits at the bottom right over the page: clear it once the files are in.
-  await page.getByRole('region', { name: 'Uploads' }).getByRole('button', { name: 'Clear finished uploads' }).click()
-  await expect(page.getByRole('region', { name: 'Uploads' })).toHaveCount(0)
+  // It folds to its header after a moment; open it again when it did.
+  const panel = page.getByRole('region', { name: 'Uploads' })
+  await expect(async () => {
+    const show = panel.getByRole('button', { name: 'Show uploads' })
+    if (await show.isVisible()) await show.click()
+    await panel.getByRole('button', { name: 'Clear finished uploads' }).click({ timeout: 2_000 })
+    await expect(panel).toHaveCount(0, { timeout: 1_000 })
+  }).toPass({ timeout: 20_000 })
 }
 
 /** Apps > New app: picks the folder at the top of Files and makes the app with this name. */
