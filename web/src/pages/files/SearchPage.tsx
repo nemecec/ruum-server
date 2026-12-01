@@ -96,7 +96,9 @@ export function SearchPage() {
                           to={
                             node.kind === 'folder'
                               ? tenantPath(tenant.id, 'files', node.id)
-                              : `${tenantPath(tenant.id, 'files', node.parent_id ?? '')}?node=${node.id}`
+                              : node.kind === 'typed' && node.type === 'database'
+                                ? tenantPath(tenant.id, 'databases', node.id)
+                                : `${tenantPath(tenant.id, 'files', node.parent_id ?? '')}?node=${node.id}`
                           }
                         >
                           {node.name}
