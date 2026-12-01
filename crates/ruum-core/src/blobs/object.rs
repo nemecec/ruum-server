@@ -157,20 +157,58 @@ impl S3Settings {
     /// endpoint as given. `RUUM_S3_ENDPOINT` is always the service endpoint, never a bucket host:
     /// the static bucket (decision 0008-4) shares it. `None` without an endpoint (AWS defaults).
     pub fn client_endpoint(&self) -> Result<Option<String>> {
+        let bad = |why: &str| {
+            let hint = if self.force_path_style {
+                ""
+            } else {
+                "; set RUUM_S3_FORCE_PATH_STYLE=true for path-style requests"
+            };
+            Error::Internal(format!("S3 settings: {why}{hint}"))
+        };
+        // The region and the bucket become part of a host name or a path (also in the AWS
+        // defaults of `object_store`), so they are checked before anything uses them.
+        if !is_region(&self.region) {
+            return Err(bad(&format!(
+                "RUUM_S3_REGION {:?} is not a region name (lower-case letters, digits, hyphens)",
+                self.region
+            )));
+        }
+        let bucket_ok = if self.force_path_style {
+            is_bucket_name(&self.bucket)
+        } else {
+            is_dns_label(&self.bucket)
+        };
+        if !bucket_ok {
+            return Err(bad(&format!(
+                "the bucket {:?} is not valid{} (lower-case letters, digits and hyphens, 3 to 63 \
+                 characters)",
+                self.bucket,
+                if self.force_path_style {
+                    ""
+                } else {
+                    " as a host name label: no dots"
+                }
+            )));
+        }
         let Some(raw) = &self.endpoint else {
             return Ok(None);
         };
         let raw = raw.trim().trim_end_matches('/');
+        let mut url = url::Url::parse(raw)
+            .map_err(|e| bad(&format!("RUUM_S3_ENDPOINT is not a URL ({e})")))?;
+        if !matches!(url.scheme(), "http" | "https") {
+            return Err(bad("RUUM_S3_ENDPOINT must be an http or https URL"));
+        }
+        // SigV4 signs requests; user info in the URL is never needed and would reach logs.
+        if !url.username().is_empty() || url.password().is_some() {
+            return Err(bad("RUUM_S3_ENDPOINT must have no user name or password"));
+        }
+        if url.query().is_some() || url.fragment().is_some() {
+            return Err(bad("RUUM_S3_ENDPOINT must have no query or fragment"));
+        }
         if self.force_path_style {
             return Ok(Some(raw.to_string()));
         }
-        let bad = |why: &str| {
-            Error::Internal(format!(
-                "S3 settings: {why}; set RUUM_S3_FORCE_PATH_STYLE=true for path-style requests"
-            ))
-        };
-        let mut url = url::Url::parse(raw)
-            .map_err(|e| bad(&format!("RUUM_S3_ENDPOINT is not a URL ({e})")))?;
         let host = match url.host() {
             Some(url::Host::Domain(h)) => h.to_string(),
             Some(_) => {
@@ -180,17 +218,10 @@ impl S3Settings {
             }
             None => return Err(bad("RUUM_S3_ENDPOINT has no host")),
         };
-        if url.path() != "/" || url.query().is_some() {
+        if url.path() != "/" {
             return Err(bad(
-                "with virtual-hosted requests RUUM_S3_ENDPOINT must have no path or query",
+                "with virtual-hosted requests RUUM_S3_ENDPOINT must have no path",
             ));
-        }
-        if !is_dns_label(&self.bucket) {
-            return Err(bad(&format!(
-                "the bucket {:?} cannot be a host name label (lower-case letters, digits and \
-                 hyphens, 3 to 63 characters, no dots)",
-                self.bucket
-            )));
         }
         url.set_host(Some(&format!("{}.{host}", self.bucket)))
             .map_err(|e| bad(&format!("the bucket host is not valid ({e})")))?;
@@ -207,10 +238,8 @@ impl S3Settings {
                 format!("https://s3.{}.amazonaws.com/{}", self.region, self.bucket)
             }
             Ok(None) => format!("https://{}.s3.{}.amazonaws.com", self.bucket, self.region),
-            Err(_) => format!(
-                "(not valid) {}",
-                self.endpoint.as_deref().unwrap_or_default()
-            ),
+            // Never the raw endpoint: it may hold user info.
+            Err(_) => "(the S3 settings are not valid)".to_string(),
         }
     }
 
@@ -249,11 +278,8 @@ impl S3Settings {
 
     /// [`S3Settings::check_bucket`] on a store built from these settings.
     pub async fn check_store(&self, store: &dyn ObjectStore, setting: &str) -> Result<()> {
-        let r = tokio::time::timeout(CHECK_TIMEOUT, probe(store)).await;
-        let why = match r {
-            Ok(Ok(())) => return Ok(()),
-            Ok(Err(e)) => e.to_string(),
-            Err(_) => format!("no answer in {} s", CHECK_TIMEOUT.as_secs()),
+        let Err(why) = probe(store).await else {
+            return Ok(());
         };
         Err(Error::Internal(format!(
             "object storage: cannot write and read back an object in {setting}={} at {} \
@@ -270,29 +296,55 @@ impl S3Settings {
 /// sweep reads it.
 pub const CHECK_PREFIX: &str = ".ruum-start-check";
 
-/// How long the start check of one bucket may take.
-const CHECK_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(60);
+/// The limit of each half (the write and read, then the delete) of the start check of one
+/// bucket. Two buckets take at most 3 minutes, within the server's startup probe (300 s).
+const CHECK_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(45);
 
-/// Writes, reads back and deletes one object.
+/// Writes, reads back and deletes one object. The delete runs after every outcome of the
+/// write and the read (a failed write may still have stored the object), with a limit of its
+/// own, so a failed check leaves nothing behind when the store still takes deletes.
 async fn probe(store: &dyn ObjectStore) -> std::result::Result<(), String> {
     let key = Path::from(format!("{CHECK_PREFIX}/{}", uuid::Uuid::now_v7()));
     let body = Bytes::from_static(b"ruum start check");
-    store
-        .put(&key, PutPayload::from_bytes(body.clone()))
-        .await
-        .map_err(|e| format!("write: {e}"))?;
-    let got = match store.get(&key).await {
-        Ok(r) => r.bytes().await.map_err(|e| format!("read: {e}"))?,
-        Err(e) => return Err(format!("read: {e}")),
+    let op = async {
+        store
+            .put(&key, PutPayload::from_bytes(body.clone()))
+            .await
+            .map_err(|e| format!("write: {e}"))?;
+        let got = match store.get(&key).await {
+            Ok(r) => r.bytes().await.map_err(|e| format!("read: {e}"))?,
+            Err(e) => return Err(format!("read: {e}")),
+        };
+        if got != body {
+            return Err("read: other bytes than were written".to_string());
+        }
+        Ok(())
     };
-    if got != body {
-        return Err("read: other bytes than were written".into());
+    let op = match tokio::time::timeout(CHECK_TIMEOUT, op).await {
+        Ok(r) => r,
+        Err(_) => Err(format!("no answer in {} s", CHECK_TIMEOUT.as_secs())),
+    };
+    let cleanup = match tokio::time::timeout(CHECK_TIMEOUT, delete_objects(store, &[key])).await {
+        Ok(r) => r.map_err(|e| format!("delete: {e}")),
+        Err(_) => Err(format!(
+            "delete: no answer in {} s",
+            CHECK_TIMEOUT.as_secs()
+        )),
+    };
+    combine(op, cleanup)
+}
+
+/// The result of an operation and of its clean-up: the operation's error first, the clean-up's
+/// error too when both failed.
+fn combine(
+    op: std::result::Result<(), String>,
+    cleanup: std::result::Result<(), String>,
+) -> std::result::Result<(), String> {
+    match (op, cleanup) {
+        (Ok(()), Ok(())) => Ok(()),
+        (Err(e), Ok(())) | (Ok(()), Err(e)) => Err(e),
+        (Err(e), Err(c)) => Err(format!("{e}; and the clean-up failed: {c}")),
     }
-    store
-        .delete(&key)
-        .await
-        .map_err(|e| format!("delete: {e}"))?;
-    Ok(())
 }
 
 /// The storage check of `ruum-server storage-check` (card S3-EP), after the start check:
@@ -307,99 +359,144 @@ pub async fn storage_check(
     static_url: &str,
 ) -> Result<Vec<String>> {
     use crate::apps::static_site::{file_key, index_key};
-    let fail = |what: &str| Error::Internal(format!("storage check: {what}"));
+    let fail = |what: String| Error::Internal(format!("storage check: {what}"));
     let mut lines = Vec::new();
-
     let tenant = TenantId::new();
+
+    // One chunk through the blob store.
     let data = Bytes::from(format!("ruum storage check {}", uuid::Uuid::now_v7()));
     let hash = Hash::of(&data);
     let blobs = ObjectBlobStore::s3(s3)?;
-    let blob = async {
-        blobs.put_chunk(tenant, hash, data.clone()).await?;
-        let has = blobs.has_chunks(tenant, &[hash]).await?;
-        let got = blobs.get_chunk(tenant, hash).await?;
-        Ok::<_, Error>((has, got))
+    let op = async {
+        blobs
+            .put_chunk(tenant, hash, data.clone())
+            .await
+            .map_err(|e| format!("write: {e}"))?;
+        let has = blobs
+            .has_chunks(tenant, &[hash])
+            .await
+            .map_err(|e| format!("HEAD: {e}"))?;
+        if has != [true] {
+            return Err("the chunk was written, but HEAD does not find it".to_string());
+        }
+        let got = blobs
+            .get_chunk(tenant, hash)
+            .await
+            .map_err(|e| format!("read: {e}"))?;
+        if got != data {
+            return Err("the chunk read back has other bytes".to_string());
+        }
+        Ok(())
     }
     .await;
-    let cleanup = blobs.delete_chunk(tenant, hash).await;
-    let (has, got) = blob.map_err(|e| fail(&format!("blob chunk in RUUM_S3_BUCKET: {e}")))?;
-    if has != [true] {
-        return Err(fail("the chunk was written, but HEAD does not find it"));
-    }
-    if got != data {
-        return Err(fail("the chunk read back has other bytes"));
-    }
-    cleanup.map_err(|e| fail(&format!("delete the test chunk: {e}")))?;
+    let cleanup = blobs
+        .delete_chunk(tenant, hash)
+        .await
+        .map_err(|e| format!("delete: {e}"));
+    combine(op, cleanup).map_err(|e| fail(format!("blob chunk in RUUM_S3_BUCKET: {e}")))?;
     lines.push(format!(
         "blob chunk: written, found, read back and deleted ({})",
         s3.bucket_url()
     ));
 
+    // One static site through the static sites: the file read back directly, then through a
+    // link that the core signs for the gateway.
     let deployment = uuid::Uuid::now_v7();
     let page = Bytes::from(format!("<p>ruum storage check {deployment}</p>"));
     let files = vec![("index.html".to_string(), page.clone())];
-    let site = async {
-        sites.write_site(tenant, deployment, &files, None).await?;
-        sites.link(tenant, deployment, "", false).await
-    }
-    .await;
-    let fetched = match &site {
-        Ok(Some((_, url))) => Some(fetch_link(url.clone()).await),
-        _ => None,
-    };
-    // Clean up before any verdict: the index and the file of the test tenant.
-    let cleanup = delete_objects(
-        sites.object_store().as_ref(),
-        &[
-            index_key(tenant, deployment),
-            file_key(tenant, &Hash::of(&page)),
-        ],
-    )
-    .await;
-    let site = site.map_err(|e| fail(&format!("static file: {e}")))?;
-    if site.is_none() {
-        return Err(fail("the static site was written, but has no file for /"));
-    }
-    let body = match fetched {
-        Some(r) => {
-            r.map_err(|e| fail(&format!("read the static file through a signed link: {e}")))?
+    let store = sites.object_store();
+    let file = file_key(tenant, &Hash::of(&page));
+    let op = async {
+        sites
+            .write_site(tenant, deployment, &files, None)
+            .await
+            .map_err(|e| format!("write: {e}"))?;
+        let direct = match store.get(&file).await {
+            Ok(r) => r.bytes().await.map_err(|e| format!("read: {e}"))?,
+            Err(e) => return Err(format!("read: {e}")),
+        };
+        if direct != page {
+            return Err("the file read back has other bytes".to_string());
         }
-        None => return Err(fail("no signed link")),
-    };
-    if body != page {
-        return Err(fail("the signed link read other bytes"));
+        let Some((_, url)) = sites
+            .link(tenant, deployment, "", false)
+            .await
+            .map_err(|e| format!("sign a link: {e}"))?
+        else {
+            return Err("the site was written, but has no file for /".to_string());
+        };
+        let linked = fetch_link(url)
+            .await
+            .map_err(|e| format!("read through a signed link: {e}"))?;
+        if linked != page {
+            return Err("the signed link read other bytes".to_string());
+        }
+        Ok(())
     }
-    cleanup.map_err(|e| fail(&format!("delete the test site: {e}")))?;
+    .await;
+    let cleanup = delete_objects(store.as_ref(), &[index_key(tenant, deployment), file])
+        .await
+        .map_err(|e| format!("delete: {e}"));
+    combine(op, cleanup).map_err(|e| fail(format!("static file: {e}")))?;
     lines.push(format!(
-        "static file: written, read back through a signed link and deleted ({static_url})"
+        "static file: written, read back directly and through a signed link, and deleted \
+         ({static_url})"
     ));
     Ok(lines)
 }
 
-/// The bytes behind a signed link, as the gateway reads them (no proxy, 2xx only).
+/// The bytes behind a signed link, as the gateway reads them (`ruum_gateway::static_files`): no
+/// proxy, no redirects, `200 OK` only. Errors never carry the URL (it holds the signature).
 async fn fetch_link(url: url::Url) -> std::result::Result<Bytes, String> {
     let client = reqwest::Client::builder()
         .no_proxy()
+        .redirect(reqwest::redirect::Policy::none())
         .timeout(std::time::Duration::from_secs(30))
         .build()
-        .map_err(|e| e.to_string())?;
-    let r = client.get(url).send().await.map_err(|e| e.to_string())?;
+        .map_err(|e| e.without_url().to_string())?;
+    let r = client
+        .get(url)
+        .send()
+        .await
+        .map_err(|e| e.without_url().to_string())?;
     let status = r.status();
-    if !status.is_success() {
+    if status != reqwest::StatusCode::OK {
         return Err(format!("the link answered {status}"));
     }
-    r.bytes().await.map_err(|e| e.to_string())
+    r.bytes().await.map_err(|e| e.without_url().to_string())
 }
 
 /// Deletes objects (a missing one is no error): the clean-up of `ruum-server storage-check`.
 pub async fn delete_objects(store: &dyn ObjectStore, keys: &[Path]) -> Result<()> {
+    let mut first = None;
     for k in keys {
         match store.delete(k).await {
             Ok(()) | Err(object_store::Error::NotFound { .. }) => {}
-            Err(e) => return Err(e.into()),
+            Err(e) => {
+                first.get_or_insert(e);
+            }
         }
     }
-    Ok(())
+    match first {
+        None => Ok(()),
+        Some(e) => Err(e.into()),
+    }
+}
+
+/// Whether a region name is safe in a host name (`fsn1`, `eu-central-1`, `garage`).
+fn is_region(s: &str) -> bool {
+    (1..=63).contains(&s.len())
+        && s.bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+}
+
+/// Whether a bucket name is valid for path-style requests (S3 rules: dots allowed).
+fn is_bucket_name(s: &str) -> bool {
+    (3..=63).contains(&s.len())
+        && s.bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-' || b == b'.')
+        && s.as_bytes()[0].is_ascii_alphanumeric()
+        && s.as_bytes()[s.len() - 1].is_ascii_alphanumeric()
 }
 
 /// Whether a bucket name can be the first label of a host name (also under TLS: no dots).
@@ -517,6 +614,46 @@ mod tests {
         }
     }
 
+    /// Kimi review of S3-EP, findings 1 and 5: a region or bucket that would change the host
+    /// (also in the AWS defaults, without an endpoint), and user info, a fragment or another
+    /// scheme in the endpoint, are refused in both styles.
+    #[test]
+    fn settings_that_could_change_the_host_are_refused() {
+        for path_style in [false, true] {
+            let mut cases = Vec::new();
+            for (region, bucket) in [
+                ("fsn1", "attacker.example/"),
+                ("attacker.example/", "ruum-blobs"),
+                ("fsn1", "ruum-blobs@attacker.example"),
+                ("FSN1", "ruum-blobs"),
+                ("", "ruum-blobs"),
+            ] {
+                let mut s = settings(HETZNER, bucket, path_style);
+                s.region = region.into();
+                cases.push(s.clone());
+                s.endpoint = None;
+                cases.push(s);
+            }
+            for endpoint in [
+                "https://user:secret@fsn1.your-objectstorage.com",
+                "https://fsn1.your-objectstorage.com/#x",
+                "https://fsn1.your-objectstorage.com/?x=1",
+                "ftp://fsn1.your-objectstorage.com",
+            ] {
+                cases.push(settings(endpoint, "ruum-blobs", path_style));
+            }
+            for s in cases {
+                let err = s.build().unwrap_err().to_string();
+                assert!(err.contains("S3 settings"), "{s:?}: {err}");
+                assert!(!err.contains("secret"), "{err}");
+                assert!(!s.bucket_url().contains("secret"));
+            }
+        }
+        // Path-style buckets may have dots (S3 rules); virtual-hosted ones may not.
+        assert!(settings(HETZNER, "ruum.blobs", true).build().is_ok());
+        assert!(settings(HETZNER, "ruum.blobs", false).build().is_err());
+    }
+
     #[test]
     fn without_an_endpoint_the_aws_defaults_stay() {
         let mut s = settings(HETZNER, "ruum-blobs", false);
@@ -534,39 +671,47 @@ mod tests {
         assert!(left.is_empty(), "{left:?}");
     }
 
-    /// A one-request HTTP proxy that answers 404 and returns the request line and `Host`.
-    async fn proxy_404() -> (String, tokio::task::JoinHandle<(String, String)>) {
+    /// An HTTP proxy that answers 404 to every request and returns the request line and `Host`
+    /// of the first one.
+    async fn proxy_404() -> (String, tokio::sync::oneshot::Receiver<(String, String)>) {
         let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = format!("http://{}", l.local_addr().unwrap());
-        let h = tokio::spawn(async move {
-            let (mut c, _) = l.accept().await.unwrap();
-            let mut buf = Vec::new();
-            let mut chunk = [0u8; 4096];
-            while !buf.windows(4).any(|w| w == b"\r\n\r\n") {
-                let n = c.read(&mut chunk).await.unwrap();
-                if n == 0 {
-                    break;
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        tokio::spawn(async move {
+            let mut tx = Some(tx);
+            loop {
+                let Ok((mut c, _)) = l.accept().await else {
+                    return;
+                };
+                let mut buf = Vec::new();
+                let mut chunk = [0u8; 4096];
+                while !buf.windows(4).any(|w| w == b"\r\n\r\n") {
+                    match c.read(&mut chunk).await {
+                        Ok(0) | Err(_) => break,
+                        Ok(n) => buf.extend_from_slice(&chunk[..n]),
+                    }
                 }
-                buf.extend_from_slice(&chunk[..n]);
+                let _ = c
+                    .write_all(
+                        b"HTTP/1.1 404 Not Found\r\ncontent-length: 0\r\nconnection: close\r\n\r\n",
+                    )
+                    .await;
+                if let Some(tx) = tx.take() {
+                    let text = String::from_utf8_lossy(&buf).to_string();
+                    let line = text.lines().next().unwrap_or_default().to_string();
+                    let host = text
+                        .lines()
+                        .find_map(|l| {
+                            l.split_once(':')
+                                .filter(|(k, _)| k.eq_ignore_ascii_case("host"))
+                                .map(|(_, v)| v.trim().to_string())
+                        })
+                        .unwrap_or_default();
+                    let _ = tx.send((line, host));
+                }
             }
-            let _ = c
-                .write_all(
-                    b"HTTP/1.1 404 Not Found\r\ncontent-length: 0\r\nconnection: close\r\n\r\n",
-                )
-                .await;
-            let text = String::from_utf8_lossy(&buf).to_string();
-            let line = text.lines().next().unwrap_or_default().to_string();
-            let host = text
-                .lines()
-                .find_map(|l| {
-                    l.split_once(':')
-                        .filter(|(k, _)| k.eq_ignore_ascii_case("host"))
-                        .map(|(_, v)| v.trim().to_string())
-                })
-                .unwrap_or_default();
-            (line, host)
         });
-        (addr, h)
+        (addr, rx)
     }
 
     /// The request that a write sends, in both styles (through a proxy, so no name has to
