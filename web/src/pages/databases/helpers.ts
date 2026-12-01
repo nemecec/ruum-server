@@ -104,17 +104,24 @@ export function requestWhat(a: Approval, dbName: string): string {
 export type Decide = { ok: true } | { ok: false; key: MessageKey; values: Record<string, string> }
 
 /** What the page knows about the agents and the database's folders, for the agent's side of a grant. */
-export type AgentContext = { agents: Agent[]; agentsLoaded: boolean; ancestors: string[] | null; now: number }
+export type AgentContext = { agents: Agent[]; agentsLoaded: boolean; agentsError: unknown; ancestors: string[] | null; now: number }
 
 /**
  * Why an agent cannot get a grant of `kind` on the database now, or `null` when it can: paused,
  * its access ended, the database is outside its folder, or (`write_live`) its access is below Can
- * edit. The server checks the same (`createDatabaseAccessGrant`); `ancestors` is `null` while the
- * folders load, and the folder check waits for them.
+ * edit, or `checking` while the folders of the database are not known. The server checks the same
+ * (`createDatabaseAccessGrant`); the page fails closed.
  */
-export function agentBlock(agent: Agent, kind: GrantKind, ancestors: string[] | null, now: number): 'paused' | 'ended' | 'outside' | 'view' | null {
+export function agentBlock(
+  agent: Agent,
+  kind: GrantKind,
+  ancestors: string[] | null,
+  now: number,
+): 'paused' | 'ended' | 'outside' | 'view' | 'checking' | null {
   if (agent.disabled_at) return 'paused'
   if (agent.scope.expires_at && new Date(agent.scope.expires_at).getTime() <= now) return 'ended'
+  // An agent limited to a folder waits until the folders of the database are known (fail closed).
+  if (agent.scope.subtree && !ancestors) return 'checking'
   if (agent.scope.subtree && ancestors && !ancestors.includes(agent.scope.subtree)) return 'outside'
   if (kind === 'write_live' && agent.scope.max_role !== 'edit' && agent.scope.max_role !== 'manage') return 'view'
   return null
@@ -140,8 +147,12 @@ export function canDecide(a: Approval, db: Database, meId: string, ctx?: AgentCo
     if (!right) return { ok: false, key: 'database.review.cannot.right', values: { ...values, role: kind === 'read_personal' ? 'view' : 'edit' } }
     // Until the agents load, a grant request shows no buttons: they could be for a paused agent.
     if (ctx && !ctx.agentsLoaded) return { ok: false, key: 'database.review.checkingAgent', values }
-    const agent = ctx?.agents.find((x) => x.id === a.requested_by.actor.id)
-    const block = agent && agentBlock(agent, kind, ctx!.ancestors, ctx!.now)
+    if (!ctx) return { ok: true }
+    const agent = ctx.agents.find((x) => x.id === a.requested_by.actor.id)
+    // The agent's own user lists it; when it is not in the list, nothing can be checked (fail closed).
+    if (!agent) return { ok: false, key: 'database.review.agentUnknown', values }
+    const block = agentBlock(agent, kind, ctx.ancestors, ctx.now)
+    if (block === 'checking') return { ok: false, key: 'database.review.checkingAgent', values }
     if (block) return { ok: false, key: 'database.review.cannot.agent', values: { ...values, why: block } }
     return { ok: true }
   }
