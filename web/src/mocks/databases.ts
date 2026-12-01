@@ -277,6 +277,20 @@ function findDatabase(id: string, tenant: string): Database {
 
 const newest = <T extends { created_at: string }>(items: T[]) => [...items].sort((a, b) => b.created_at.localeCompare(a.created_at))
 
+/** The checks of `createDatabaseAccessGrant` on the agent: paused, ended, outside its folder, Can view for writes. */
+function checkAgentScope(agent: Schemas['Agent'], kind: Schemas['DatabaseAccessGrantKind'], node: Node) {
+  if (agent.disabled_at) throw new Fail(403, 'agent_disabled', 'The agent is paused.')
+  if (agent.scope.expires_at && Date.parse(agent.scope.expires_at) <= Date.now())
+    throw new Fail(403, 'scope_exceeded', 'The access of the agent has ended.')
+  if (agent.scope.subtree) {
+    let cur: Node | undefined = node
+    while (cur && cur.id !== agent.scope.subtree) cur = db.nodes.find((n) => n.id === cur!.parent_id)
+    if (!cur) throw new Fail(403, 'scope_exceeded', 'The database is outside the folder of the agent.')
+  }
+  if (kind === 'write_live' && agent.scope.max_role !== 'edit' && agent.scope.max_role !== 'manage')
+    throw new Fail(403, 'scope_exceeded', 'write_live needs edit in the scope of the agent.')
+}
+
 /** The handlers; `src/mocks/handlers.ts` spreads them into its list. */
 export function databaseHandlers() {
   return [
@@ -312,9 +326,7 @@ export function databaseHandlers() {
         const agent = db.agents.find((a) => a.id === body.agent_id && a.tenant_id === tenant)
         if (!agent) throw new Fail(404, 'not_found', 'Agent not found.')
         if (agent.owner_id !== ids.ada) throw new Fail(403, 'permission_denied', 'Only the user the agent acts for may give it access.')
-        if (agent.disabled_at) throw new Fail(403, 'agent_disabled', 'The agent is paused.')
-        if (agent.scope.expires_at && Date.parse(agent.scope.expires_at) <= Date.now())
-          throw new Fail(403, 'scope_exceeded', 'The access of the agent has ended.')
+        checkAgentScope(agent, body.kind, d.node)
         if (body.kind === 'read_personal' && body.duration_minutes > 480)
           throw new Fail(422, 'validation_failed', 'read_personal lasts at most 480 minutes.')
         if (body.kind === 'write_live' && !d.my_permissions?.query_write) throw new Fail(403, 'permission_denied', 'write_live needs edit.')
@@ -373,7 +385,10 @@ export function databaseHandlers() {
       if (a.subject === 'grant') {
         // The server checks the agent again on Approve and Deny.
         const agent = db.agents.find((x) => x.id === a.requested_by.actor.id)
-        if (!agent || agent.disabled_at) throw new Fail(403, 'agent_disabled', 'The agent is paused.')
+        if (!agent) throw new Fail(403, 'agent_disabled', 'The agent is gone.')
+        if (body.decision === 'deny') {
+          if (agent.disabled_at) throw new Fail(403, 'agent_disabled', 'The agent is paused.')
+        } else checkAgentScope(agent, a.grant_request?.kind ?? 'write_live', d.node)
       }
       if (body.classes && (a.subject !== 'migration' || !d.my_permissions?.change_schema))
         throw new Fail(403, 'permission_denied', 'Confirming classes needs manage on a migration request.')

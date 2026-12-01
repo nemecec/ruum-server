@@ -1819,6 +1819,11 @@
       "tone": "neutral",
       "maxLength": 271
     },
+    "database.give.unknownAgent": {
+      "description": "Database page (Overview and Agent access tabs, request dialog, give-access prompt). A give-access link that names an agent the person cannot find.",
+      "tone": "neutral",
+      "maxLength": 181
+    },
     "database.give.viewerNoWrite": {
       "description": "Database page (Overview and Agent access tabs, request dialog, give-access prompt). Why Change data is disabled for a person with Can view.",
       "tone": "neutral",
@@ -1978,6 +1983,11 @@
       "description": "Database page (Overview and Agent access tabs, request dialog, give-access prompt). What an agent asks, after \"wants to\". {db}: the database name.",
       "tone": "neutral",
       "maxLength": 752
+    },
+    "database.review.agentUnknown": {
+      "description": "Database page (Overview and Agent access tabs, request dialog, give-access prompt). A grant request whose agent is not in the person's list of agents.",
+      "tone": "calm",
+      "maxLength": 159
     },
     "database.review.approve": {
       "description": "Database page (Overview and Agent access tabs, request dialog, give-access prompt). Approve button of the request dialog.",

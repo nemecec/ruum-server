@@ -462,3 +462,30 @@ describe('who may decide, and which agents can get access (review U-2a)', () => 
     expect(router.state.location.pathname).toBe(access)
   })
 })
+
+describe('agent checks fail closed (review U-2a, round 2)', () => {
+  it('shows no decision on a grant request when the agents cannot be loaded', async () => {
+    server.use(http.get('/v1/agents', () => HttpResponse.json({ error: { code: 'internal', message: 'Down.' } }, { status: 500 })))
+    renderApp(`${access}?request=${dbIds.grantRequest}`)
+    const d = await dialog('Review the request from Claude Desktop')
+    expect(await within(d).findByText(/^Ruum couldn't check Claude Desktop/)).toBeInTheDocument()
+    expect(within(d).queryByRole('button', { name: 'Approve' })).toBeNull()
+    expect(within(d).queryByRole('button', { name: 'Deny' })).toBeNull()
+  })
+
+  it('does not swap an unknown agent of a link for another agent', async () => {
+    const seen = recordRequests()
+    renderApp(`${access}?give=write_live&agent=0190a000-0000-7000-8000-00000000abcd&minutes=60`)
+    const d = await dialog('Give an agent access to garden')
+    expect(await within(d).findByText(/^This link names an agent that isn't in your list\./)).toBeInTheDocument()
+    expect(within(d).queryByRole('combobox', { name: 'Agent' })).toBeNull()
+    expect(writes(seen)).toEqual([])
+  })
+
+  it('does not offer an agent limited to a folder that does not hold the database', async () => {
+    db.agents[0].scope = { ...db.agents[0].scope, subtree: ids.photos }
+    renderApp(access)
+    expect(await screen.findByRole('link', { name: 'Connect an agent' })).toBeInTheDocument()
+    expect(screen.queryByRole('button', { name: 'Give access' })).toBeNull()
+  })
+})

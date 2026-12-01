@@ -60,7 +60,7 @@ function DatabaseView({ db, tab, tenantId, reloadDatabase }: { db: Database; tab
   // Lists of the tabs load again when this changes (after each action and on window focus, U2A-D3).
   const [version, setVersion] = useState(0)
   const pending = usePagedApi((cursor) => listApprovals(tenantId, nodeId, cursor, 'pending'), [tenantId, nodeId, version])
-  const agents = useApi(() => listAllAgents(tenantId).catch(() => []), [tenantId, version])
+  const agents = useApi(() => listAllAgents(tenantId), [tenantId, version])
   const ancestors = useApi(() => loadAncestors(db.node), [nodeId, db.node.parent_id])
   const now = useNow()
 
@@ -83,7 +83,7 @@ function DatabaseView({ db, tab, tenantId, reloadDatabase }: { db: Database; tab
     setSearch(next, { replace: true })
   }
 
-  const ctx: AgentContext = { agents: agents.data ?? [], agentsLoaded: agents.data !== undefined, ancestors: ancestors.data?.map((n) => n.id) ?? null, now }
+  const ctx: AgentContext = { agents: agents.data ?? [], agentsLoaded: agents.data !== undefined || agents.error !== undefined, agentsError: agents.error, ancestors: ancestors.data?.map((n) => n.id) ?? null, now }
   const waiting = decidable(pending.data?.items ?? [], db, meId, ctx)
   const own = (agents.data ?? []).filter((a) => a.owner_id === meId)
   return (
