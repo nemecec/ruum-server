@@ -650,6 +650,8 @@ function FileTable(props: {
                 >
                   {n.kind === 'folder' ? (
                     <Link to={tenantPath(props.tenantId, 'files', n.id)}>{n.name}</Link>
+                  ) : n.kind === 'typed' && n.type === 'database' ? (
+                    <Link to={tenantPath(props.tenantId, 'databases', n.id)}>{n.name}</Link>
                   ) : (
                     <Button variant="link" onClick={() => props.onSelect(n)}>
                       {n.name}

@@ -5,6 +5,7 @@ import { http, HttpResponse, type HttpHandler } from 'msw'
 import { blake3Hex } from '../upload/chunker'
 import type { paths, Schemas } from '../api/client'
 import { type CreateUploadRequest, type Upload } from '../api/uploads'
+import { databaseHandlers } from './databases'
 import { byUser, db, ids, userRef } from './db'
 
 type Method = 'get' | 'post' | 'put' | 'patch' | 'delete'
@@ -1209,4 +1210,9 @@ export const handlers: HttpHandler[] = [
       .map((node) => ({ node, path: pathOf(node, tenant) }))
     return page(hits, query)
   }),
+
+  // ------------------------------------------------------------------ databases (src/mocks/databases.ts, card U-2a)
+  ...databaseHandlers(),
 ]
+
+export { Fail, page, route }

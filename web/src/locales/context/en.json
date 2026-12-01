@@ -1574,6 +1574,646 @@
       "tone": "neutral",
       "maxLength": 160
     },
+    "database.access.edit": {
+      "description": "Database page (Overview and Agent access tabs, request dialog, give-access prompt). Your access fact: a person with Can edit.",
+      "tone": "neutral",
+      "maxLength": 57
+    },
+    "database.access.intro": {
+      "description": "Database page (Overview and Agent access tabs, request dialog, give-access prompt). Intro of the Agent access tab. {name} is the database name.",
+      "tone": "neutral",
+      "maxLength": 206
+    },
+    "database.access.manage": {
+      "description": "Database page (Overview and Agent access tabs, request dialog, give-access prompt). Your access fact: a person with Can manage.",
+      "tone": "neutral",
+      "maxLength": 111
+    },
+    "database.access.secretHidden": {
+      "description": "Database page (Overview and Agent access tabs, request dialog, give-access prompt). Your access fact, second sentence for a person without Can manage. {name} is the database name.",
+      "tone": "neutral",
+      "maxLength": 129
+    },
+    "database.access.view": {
+      "description": "Database page (Overview and Agent access tabs, request dialog, give-access prompt). Your access fact: a person with Can view. {name} is the database name.",
+      "tone": "neutral",
+      "maxLength": 54
+    },
+    "database.backups.none": {
+      "description": "Database page (Overview and Agent access tabs, request dialog, give-access prompt). Backups fact when there is no backup yet.",
+      "tone": "neutral",
+      "maxLength": 160
+    },
+    "database.backups.since": {
+      "description": "Database page (Overview and Agent access tabs, request dialog, give-access prompt). Backups fact. {time} is a short date and time (\"30 Oct, 14:05\").",
+      "tone": "neutral",
+      "maxLength": 81
+    },
+    "database.branchBanner": {
+      "description": "Database page (Overview and Agent access tabs, request dialog, give-access prompt). Banner on every tab of a database branch. {name}: the source database; {who}: a person or agent; {time}: a time of day.",
+      "tone": "neutral",
+      "maxLength": 418
+    },
+    "database.branchBanner.parent": {
+      "description": "Database page (Overview and Agent access tabs, request dialog, give-access prompt). Stand-in for the source database name in the branch banner when the person cannot see it.",
+      "tone": "neutral",
+      "maxLength": 40
+    },
+    "database.branches": {
+      "description": "Database page (Overview and Agent access tabs, request dialog, give-access prompt). Heading of the branches list on the database Overview.",
+      "tone": "neutral",
+      "maxLength": 30
+    },
+    "database.branches.none": {
+      "description": "Database page (Overview and Agent access tabs, request dialog, give-access prompt). Empty branches list on the database Overview.",
+      "tone": "neutral",
+      "maxLength": 40
+    },
+    "database.class": {
+      "description": "Database page (Overview and Agent access tabs, request dialog, give-access prompt). Privacy class radio label of a planned column in the request dialog.",
+      "tone": "neutral",
+      "maxLength": 136
+    },
+    "database.column.change": {
+      "description": "Database page (Overview and Agent access tabs, request dialog, give-access prompt). What a migration does to a column, after its SQL type, in the request dialog.",
+      "tone": "neutral",
+      "maxLength": 144
+    },
+    "database.column.noSuggestion": {
+      "description": "Database page (Overview and Agent access tabs, request dialog, give-access prompt). Under a planned column that has no suggested class.",
+      "tone": "neutral",
+      "maxLength": 73
+    },
+    "database.column.suggested": {
+      "description": "Database page (Overview and Agent access tabs, request dialog, give-access prompt). Under a planned column: the class the agent suggested. {agent} is the agent name.",
+      "tone": "neutral",
+      "maxLength": 174
+    },
+    "database.column.warnNormal": {
+      "description": "Database page (Overview and Agent access tabs, request dialog, give-access prompt). Warning when a person picks Normal for a column. Security text: exact. {column} is a column name.",
+      "tone": "calm",
+      "maxLength": 85
+    },
+    "database.column.warnPersonal": {
+      "description": "Database page (Overview and Agent access tabs, request dialog, give-access prompt). Warning when a person lowers a suggested Secret column to Personal. {column} is a column name.",
+      "tone": "neutral",
+      "maxLength": 106
+    },
+    "database.columns.heading": {
+      "description": "Database page (Overview and Agent access tabs, request dialog, give-access prompt). Heading above the column classes of a migration request.",
+      "tone": "neutral",
+      "maxLength": 55
+    },
+    "database.columns.intro": {
+      "description": "Database page (Overview and Agent access tabs, request dialog, give-access prompt). Explains the three privacy classes above the column list of a migration request.",
+      "tone": "neutral",
+      "maxLength": 163
+    },
+    "database.connectAgent": {
+      "description": "Database page (Overview and Agent access tabs, request dialog, give-access prompt). Link to the Connect an agent page when the person has no agent.",
+      "tone": "neutral",
+      "maxLength": 40
+    },
+    "database.created": {
+      "description": "Database page (Overview and Agent access tabs, request dialog, give-access prompt). Created fact of a database. {date} is a date; {who} a person or agent with the agent mark.",
+      "tone": "neutral",
+      "maxLength": 55
+    },
+    "database.data": {
+      "description": "Database page (Overview and Agent access tabs, request dialog, give-access prompt). The data a branch took, in the branches list.",
+      "tone": "neutral",
+      "maxLength": 153
+    },
+    "database.decided.by": {
+      "description": "Database page (Overview and Agent access tabs, request dialog, give-access prompt). Under a decided request: who decided and when. {time} is a relative time.",
+      "tone": "neutral",
+      "maxLength": 68
+    },
+    "database.decided.grant": {
+      "description": "Database page (Overview and Agent access tabs, request dialog, give-access prompt). A decided grant request in the list. {duration} is \"1 hour\".",
+      "tone": "calm",
+      "maxLength": 175
+    },
+    "database.decided.migration": {
+      "description": "Database page (Overview and Agent access tabs, request dialog, give-access prompt). A decided migration request in the list. {name} is the migration name.",
+      "tone": "neutral",
+      "maxLength": 48
+    },
+    "database.duration": {
+      "description": "Database page (Overview and Agent access tabs, request dialog, give-access prompt). A time left, short: \"23 h 57 min\", \"58 min\".",
+      "tone": "neutral",
+      "maxLength": 186
+    },
+    "database.empty.decided": {
+      "description": "Database page (Overview and Agent access tabs, request dialog, give-access prompt). Empty list of decided requests on the Agent access tab.",
+      "tone": "neutral",
+      "maxLength": 51
+    },
+    "database.empty.earlier": {
+      "description": "Database page (Overview and Agent access tabs, request dialog, give-access prompt). Empty list of ended grants on the Agent access tab.",
+      "tone": "neutral",
+      "maxLength": 43
+    },
+    "database.empty.grants": {
+      "description": "Database page (Overview and Agent access tabs, request dialog, give-access prompt). Empty list of grants in force on the Agent access tab. {name} is the database name.",
+      "tone": "calm",
+      "maxLength": 143
+    },
+    "database.empty.waiting": {
+      "description": "Database page (Overview and Agent access tabs, request dialog, give-access prompt). Empty list of requests that wait for the person.",
+      "tone": "neutral",
+      "maxLength": 48
+    },
+    "database.engine": {
+      "description": "Database page (Overview and Agent access tabs, request dialog, give-access prompt). Kind of database under the database name: \"Postgres 17\" or \"SQLite\". Product names, not translated.",
+      "tone": "neutral",
+      "maxLength": 132
+    },
+    "database.fact.access": {
+      "description": "Database page (Overview and Agent access tabs, request dialog, give-access prompt). Label of a fact on the database Overview.",
+      "tone": "neutral",
+      "maxLength": 34
+    },
+    "database.fact.backups": {
+      "description": "Database page (Overview and Agent access tabs, request dialog, give-access prompt). Label of a fact on the database Overview.",
+      "tone": "neutral",
+      "maxLength": 29
+    },
+    "database.fact.created": {
+      "description": "Database page (Overview and Agent access tabs, request dialog, give-access prompt). Label of a fact on the database Overview.",
+      "tone": "neutral",
+      "maxLength": 29
+    },
+    "database.fact.size": {
+      "description": "Database page (Overview and Agent access tabs, request dialog, give-access prompt). Label of a fact on the database Overview.",
+      "tone": "neutral",
+      "maxLength": 25
+    },
+    "database.forDuration": {
+      "description": "Database page (Overview and Agent access tabs, request dialog, give-access prompt). A duration of agent access: an option of the For select and inside sentences.",
+      "tone": "neutral",
+      "maxLength": 250
+    },
+    "database.give": {
+      "description": "Database page (Overview and Agent access tabs, request dialog, give-access prompt). Button on the Agent access tab that opens the give-access prompt.",
+      "tone": "neutral",
+      "maxLength": 34
+    },
+    "database.give.access": {
+      "description": "Database page (Overview and Agent access tabs, request dialog, give-access prompt). Legend of the access kind radio group in the give-access prompt.",
+      "tone": "neutral",
+      "maxLength": 27
+    },
+    "database.give.agent": {
+      "description": "Database page (Overview and Agent access tabs, request dialog, give-access prompt). Label of the agent select in the give-access prompt.",
+      "tone": "neutral",
+      "maxLength": 26
+    },
+    "database.give.agentView": {
+      "description": "Database page (Overview and Agent access tabs, request dialog, give-access prompt). Why Change data is disabled: the agent can only view. {agent} is the agent name.",
+      "tone": "neutral",
+      "maxLength": 122
+    },
+    "database.give.button": {
+      "description": "Database page (Overview and Agent access tabs, request dialog, give-access prompt). Submit button of the give-access prompt. {duration} is \"1 hour\".",
+      "tone": "neutral",
+      "maxLength": 61
+    },
+    "database.give.capPersonal": {
+      "description": "Database page (Overview and Agent access tabs, request dialog, give-access prompt). Hint under the For select when See personal data is chosen.",
+      "tone": "neutral",
+      "maxLength": 81
+    },
+    "database.give.for": {
+      "description": "Database page (Overview and Agent access tabs, request dialog, give-access prompt). Label of the duration select in the give-access prompt.",
+      "tone": "neutral",
+      "maxLength": 23
+    },
+    "database.give.otherOwner": {
+      "description": "Database page (Overview and Agent access tabs, request dialog, give-access prompt). Give-access link that names an agent of another person. {name} is a person.",
+      "tone": "neutral",
+      "maxLength": 297
+    },
+    "database.give.personal.help": {
+      "description": "Database page (Overview and Agent access tabs, request dialog, give-access prompt). Explains the See personal data choice in the give-access prompt.",
+      "tone": "neutral",
+      "maxLength": 146
+    },
+    "database.give.reason": {
+      "description": "Database page (Overview and Agent access tabs, request dialog, give-access prompt). Label of the optional reason field of the give-access prompt.",
+      "tone": "neutral",
+      "maxLength": 42
+    },
+    "database.give.summary.personal": {
+      "description": "Database page (Overview and Agent access tabs, request dialog, give-access prompt). Summary in the give-access prompt for See personal data. {time} is a time of day.",
+      "tone": "neutral",
+      "maxLength": 148
+    },
+    "database.give.summary.write": {
+      "description": "Database page (Overview and Agent access tabs, request dialog, give-access prompt). Summary in the give-access prompt for Change data. {time} and {now} are times of day.",
+      "tone": "neutral",
+      "maxLength": 197
+    },
+    "database.give.title": {
+      "description": "Database page (Overview and Agent access tabs, request dialog, give-access prompt). Title of the give-access prompt. {name} is the database name.",
+      "tone": "neutral",
+      "maxLength": 67
+    },
+    "database.give.toast": {
+      "description": "Database page (Overview and Agent access tabs, request dialog, give-access prompt). Toast after giving access. {time} is a time of day.",
+      "tone": "neutral",
+      "maxLength": 271
+    },
+    "database.give.viewerNoWrite": {
+      "description": "Database page (Overview and Agent access tabs, request dialog, give-access prompt). Why Change data is disabled for a person with Can view.",
+      "tone": "neutral",
+      "maxLength": 102
+    },
+    "database.give.write.help": {
+      "description": "Database page (Overview and Agent access tabs, request dialog, give-access prompt). Explains the Change data choice in the give-access prompt.",
+      "tone": "neutral",
+      "maxLength": 147
+    },
+    "database.grant.end": {
+      "description": "Database page (Overview and Agent access tabs, request dialog, give-access prompt). Button of a grant in force, and the confirm button of its dialog.",
+      "tone": "calm",
+      "maxLength": 29
+    },
+    "database.grant.end.message": {
+      "description": "Database page (Overview and Agent access tabs, request dialog, give-access prompt). Body of the confirm before ending a grant.",
+      "tone": "calm",
+      "maxLength": 113
+    },
+    "database.grant.end.title": {
+      "description": "Database page (Overview and Agent access tabs, request dialog, give-access prompt). Title of the confirm before ending a grant.",
+      "tone": "calm",
+      "maxLength": 165
+    },
+    "database.grant.endNamed": {
+      "description": "Database page (Overview and Agent access tabs, request dialog, give-access prompt). Screen reader name of End now. {kind} is Change data or See personal data.",
+      "tone": "calm",
+      "maxLength": 64
+    },
+    "database.grant.ended": {
+      "description": "Database page (Overview and Agent access tabs, request dialog, give-access prompt). Toast after ending a grant.",
+      "tone": "calm",
+      "maxLength": 200
+    },
+    "database.grant.endedAt": {
+      "description": "Database page (Overview and Agent access tabs, request dialog, give-access prompt). An ended grant that ran out. {time} is a date and time.",
+      "tone": "calm",
+      "maxLength": 47
+    },
+    "database.grant.endedBy": {
+      "description": "Database page (Overview and Agent access tabs, request dialog, give-access prompt). A grant a person ended early. {time} is a date and time.",
+      "tone": "calm",
+      "maxLength": 68
+    },
+    "database.grant.gaveBack": {
+      "description": "Database page (Overview and Agent access tabs, request dialog, give-access prompt). A grant the agent gave back early. {time} is a date and time.",
+      "tone": "calm",
+      "maxLength": 75
+    },
+    "database.grant.kind": {
+      "description": "Database page (Overview and Agent access tabs, request dialog, give-access prompt). The kind of an agent grant: a radio label and a badge.",
+      "tone": "calm",
+      "maxLength": 129
+    },
+    "database.grant.restorePoint": {
+      "description": "Database page (Overview and Agent access tabs, request dialog, give-access prompt). Under a write grant: the restore point made before it. {time} is a time of day.",
+      "tone": "calm",
+      "maxLength": 54
+    },
+    "database.grant.until": {
+      "description": "Database page (Overview and Agent access tabs, request dialog, give-access prompt). End of a grant in force. {time}: time of day; {left}: \"58 min\".",
+      "tone": "calm",
+      "maxLength": 69
+    },
+    "database.line.degraded": {
+      "description": "Database page (Overview and Agent access tabs, request dialog, give-access prompt). Status line of a database with a problem. {reason} is a reason in words.",
+      "tone": "neutral",
+      "maxLength": 78
+    },
+    "database.line.failed": {
+      "description": "Database page (Overview and Agent access tabs, request dialog, give-access prompt). Status line of a database that failed. {reason} is a reason in words.",
+      "tone": "neutral",
+      "maxLength": 75
+    },
+    "database.line.overLimit": {
+      "description": "Database page (Overview and Agent access tabs, request dialog, give-access prompt). Status line of a database paused over its size limit. {limit} is a size.",
+      "tone": "neutral",
+      "maxLength": 202
+    },
+    "database.line.provisioning": {
+      "description": "Database page (Overview and Agent access tabs, request dialog, give-access prompt). Status line of a database being made.",
+      "tone": "neutral",
+      "maxLength": 95
+    },
+    "database.line.trash": {
+      "description": "Database page (Overview and Agent access tabs, request dialog, give-access prompt). Status line of a database in the trash.",
+      "tone": "neutral",
+      "maxLength": 143
+    },
+    "database.line.updating": {
+      "description": "Database page (Overview and Agent access tabs, request dialog, give-access prompt). Status line of a database that is updating.",
+      "tone": "neutral",
+      "maxLength": 80
+    },
+    "database.migration.status": {
+      "description": "Database page (Overview and Agent access tabs, request dialog, give-access prompt). Status badge of a migration in the list.",
+      "tone": "neutral",
+      "maxLength": 191
+    },
+    "database.migrations": {
+      "description": "Database page (Overview and Agent access tabs, request dialog, give-access prompt). Heading of the migrations list on the database Overview.",
+      "tone": "neutral",
+      "maxLength": 33
+    },
+    "database.migrations.none": {
+      "description": "Database page (Overview and Agent access tabs, request dialog, give-access prompt). Empty migrations list on the database Overview.",
+      "tone": "neutral",
+      "maxLength": 43
+    },
+    "database.noAgent": {
+      "description": "Database page (Overview and Agent access tabs, request dialog, give-access prompt). The person has no enabled agent of their own.",
+      "tone": "neutral",
+      "maxLength": 80
+    },
+    "database.noPermission": {
+      "description": "Database page (Overview and Agent access tabs, request dialog, give-access prompt). The No permission state of the database page.",
+      "tone": "neutral",
+      "maxLength": 117
+    },
+    "database.reason": {
+      "description": "Database page (Overview and Agent access tabs, request dialog, give-access prompt). Status reason in words, inside the status line after a colon.",
+      "tone": "neutral",
+      "maxLength": 401
+    },
+    "database.request.facts": {
+      "description": "Database page (Overview and Agent access tabs, request dialog, give-access prompt). Facts of a request card. {asked}: relative time; {left}: \"23 h 57 min\".",
+      "tone": "neutral",
+      "maxLength": 75
+    },
+    "database.request.review": {
+      "description": "Database page (Overview and Agent access tabs, request dialog, give-access prompt). Button of a request card that opens the request dialog.",
+      "tone": "calm",
+      "maxLength": 27
+    },
+    "database.request.reviewNamed": {
+      "description": "Database page (Overview and Agent access tabs, request dialog, give-access prompt). Screen reader name of the Review button.",
+      "tone": "calm",
+      "maxLength": 68
+    },
+    "database.request.rows": {
+      "description": "Database page (Overview and Agent access tabs, request dialog, give-access prompt). How many rows a statement of an agent touches.",
+      "tone": "neutral",
+      "maxLength": 112
+    },
+    "database.request.status": {
+      "description": "Database page (Overview and Agent access tabs, request dialog, give-access prompt). Status badge of a request.",
+      "tone": "neutral",
+      "maxLength": 222
+    },
+    "database.request.wants": {
+      "description": "Database page (Overview and Agent access tabs, request dialog, give-access prompt). A request of an agent. {who}: the agent and its user; {what}: database.request.what.",
+      "tone": "neutral",
+      "maxLength": 64
+    },
+    "database.request.what": {
+      "description": "Database page (Overview and Agent access tabs, request dialog, give-access prompt). What an agent asks, after \"wants to\". {db}: the database name.",
+      "tone": "neutral",
+      "maxLength": 752
+    },
+    "database.review.approve": {
+      "description": "Database page (Overview and Agent access tabs, request dialog, give-access prompt). Approve button of the request dialog.",
+      "tone": "calm",
+      "maxLength": 29
+    },
+    "database.review.approveColumns": {
+      "description": "Database page (Overview and Agent access tabs, request dialog, give-access prompt). Approve button of a migration request that also confirms the column classes.",
+      "tone": "calm",
+      "maxLength": 154
+    },
+    "database.review.approved": {
+      "description": "Database page (Overview and Agent access tabs, request dialog, give-access prompt). Toast after approving a request.",
+      "tone": "calm",
+      "maxLength": 82
+    },
+    "database.review.approvedGrant": {
+      "description": "Database page (Overview and Agent access tabs, request dialog, give-access prompt). Toast after approving a grant request.",
+      "tone": "calm",
+      "maxLength": 76
+    },
+    "database.review.asked": {
+      "description": "Database page (Overview and Agent access tabs, request dialog, give-access prompt). Inline fact after the agent in the request dialog. {time} is a relative time.",
+      "tone": "calm",
+      "maxLength": 43
+    },
+    "database.review.cannot.grant": {
+      "description": "Database page (Overview and Agent access tabs, request dialog, give-access prompt). A grant request the person may not decide. {person} is the agent's user.",
+      "tone": "calm",
+      "maxLength": 67
+    },
+    "database.review.cannot.manage": {
+      "description": "Database page (Overview and Agent access tabs, request dialog, give-access prompt). A request that needs Can manage.",
+      "tone": "calm",
+      "maxLength": 90
+    },
+    "database.review.cannot.user": {
+      "description": "Database page (Overview and Agent access tabs, request dialog, give-access prompt). A request the person may not decide. {person} is the agent's user.",
+      "tone": "calm",
+      "maxLength": 114
+    },
+    "database.review.comment": {
+      "description": "Database page (Overview and Agent access tabs, request dialog, give-access prompt). Label of the optional comment of a decision.",
+      "tone": "calm",
+      "maxLength": 67
+    },
+    "database.review.commentCount": {
+      "description": "Database page (Overview and Agent access tabs, request dialog, give-access prompt). Character count under a text field with a limit.",
+      "tone": "calm",
+      "maxLength": 65
+    },
+    "database.review.commentShown": {
+      "description": "Database page (Overview and Agent access tabs, request dialog, give-access prompt). Before the comment of a decided request.",
+      "tone": "calm",
+      "maxLength": 30
+    },
+    "database.review.decided": {
+      "description": "Database page (Overview and Agent access tabs, request dialog, give-access prompt). Who decided a request and when. {time} is a time of day.",
+      "tone": "calm",
+      "maxLength": 394
+    },
+    "database.review.denied": {
+      "description": "Database page (Overview and Agent access tabs, request dialog, give-access prompt). Toast after denying a request.",
+      "tone": "calm",
+      "maxLength": 60
+    },
+    "database.review.deny": {
+      "description": "Database page (Overview and Agent access tabs, request dialog, give-access prompt). Deny button of the request dialog.",
+      "tone": "calm",
+      "maxLength": 25
+    },
+    "database.review.ended": {
+      "description": "Database page (Overview and Agent access tabs, request dialog, give-access prompt). A request that expired.",
+      "tone": "calm",
+      "maxLength": 87
+    },
+    "database.review.ends": {
+      "description": "Database page (Overview and Agent access tabs, request dialog, give-access prompt). Inline fact in the request dialog. {left} is \"23 h 57 min\".",
+      "tone": "calm",
+      "maxLength": 46
+    },
+    "database.review.grantAsks": {
+      "description": "Database page (Overview and Agent access tabs, request dialog, give-access prompt). What an agent asks for in a grant request or a give-access link.",
+      "tone": "calm",
+      "maxLength": 186
+    },
+    "database.review.grantEffect": {
+      "description": "Database page (Overview and Agent access tabs, request dialog, give-access prompt). What approving a grant request does.",
+      "tone": "calm",
+      "maxLength": 394
+    },
+    "database.review.hiddenPersonal": {
+      "description": "Database page (Overview and Agent access tabs, request dialog, give-access prompt). Chip for a hidden parameter value of a statement.",
+      "tone": "calm",
+      "maxLength": 40
+    },
+    "database.review.hiddenSecret": {
+      "description": "Database page (Overview and Agent access tabs, request dialog, give-access prompt). Chip for a hidden secret parameter value.",
+      "tone": "calm",
+      "maxLength": 38
+    },
+    "database.review.loadingTitle": {
+      "description": "Database page (Overview and Agent access tabs, request dialog, give-access prompt). Title of the request dialog while it loads.",
+      "tone": "calm",
+      "maxLength": 43
+    },
+    "database.review.migrationBody": {
+      "description": "Database page (Overview and Agent access tabs, request dialog, give-access prompt). What a migration request does, in words.",
+      "tone": "calm",
+      "maxLength": 243
+    },
+    "database.review.migrationEffect": {
+      "description": "Database page (Overview and Agent access tabs, request dialog, give-access prompt). Note in a migration request.",
+      "tone": "calm",
+      "maxLength": 114
+    },
+    "database.review.migrationLabel": {
+      "description": "Database page (Overview and Agent access tabs, request dialog, give-access prompt). Label of the SQL of a migration: text written by the agent.",
+      "tone": "calm",
+      "maxLength": 117
+    },
+    "database.review.migrationShow": {
+      "description": "Database page (Overview and Agent access tabs, request dialog, give-access prompt). Disclosure that shows the SQL of a migration request.",
+      "tone": "calm",
+      "maxLength": 51
+    },
+    "database.review.notFound": {
+      "description": "Database page (Overview and Agent access tabs, request dialog, give-access prompt). Request dialog for a request that is not found.",
+      "tone": "calm",
+      "maxLength": 122
+    },
+    "database.review.null": {
+      "description": "Database page (Overview and Agent access tabs, request dialog, give-access prompt). Chip for a NULL parameter of a statement. An SQL word, not translated.",
+      "tone": "calm",
+      "maxLength": 25
+    },
+    "database.review.reason": {
+      "description": "Database page (Overview and Agent access tabs, request dialog, give-access prompt). Before the agent's own reason, quoted. Security text: the reason is untrusted.",
+      "tone": "calm",
+      "maxLength": 86
+    },
+    "database.review.statementEffect": {
+      "description": "Database page (Overview and Agent access tabs, request dialog, give-access prompt). What approving a statement does. Security text: exact.",
+      "tone": "calm",
+      "maxLength": 169
+    },
+    "database.review.statementLabel": {
+      "description": "Database page (Overview and Agent access tabs, request dialog, give-access prompt). Label of the SQL of a statement request: text written by the agent.",
+      "tone": "calm",
+      "maxLength": 95
+    },
+    "database.review.title": {
+      "description": "Database page (Overview and Agent access tabs, request dialog, give-access prompt). Title of the request dialog of a statement or migration.",
+      "tone": "calm",
+      "maxLength": 67
+    },
+    "database.review.titleGrant": {
+      "description": "Database page (Overview and Agent access tabs, request dialog, give-access prompt). Title of the request dialog of a grant request.",
+      "tone": "calm",
+      "maxLength": 68
+    },
+    "database.review.values": {
+      "description": "Database page (Overview and Agent access tabs, request dialog, give-access prompt). Before the parameter chips of a statement.",
+      "tone": "calm",
+      "maxLength": 29
+    },
+    "database.section.decided": {
+      "description": "Database page (Overview and Agent access tabs, request dialog, give-access prompt). Heading on the Agent access tab.",
+      "tone": "neutral",
+      "maxLength": 42
+    },
+    "database.section.earlier": {
+      "description": "Database page (Overview and Agent access tabs, request dialog, give-access prompt). Heading of ended grants on the Agent access tab.",
+      "tone": "neutral",
+      "maxLength": 29
+    },
+    "database.section.now": {
+      "description": "Database page (Overview and Agent access tabs, request dialog, give-access prompt). Heading of grants in force on the Agent access tab.",
+      "tone": "neutral",
+      "maxLength": 33
+    },
+    "database.size": {
+      "description": "Database page (Overview and Agent access tabs, request dialog, give-access prompt). Size fact: \"120 MB of 1 GB\".",
+      "tone": "neutral",
+      "maxLength": 58
+    },
+    "database.size.meter": {
+      "description": "Database page (Overview and Agent access tabs, request dialog, give-access prompt). Screen reader name of the size meter.",
+      "tone": "neutral",
+      "maxLength": 48
+    },
+    "database.status": {
+      "description": "Database page (Overview and Agent access tabs, request dialog, give-access prompt). Status badge of a database.",
+      "tone": "neutral",
+      "maxLength": 292
+    },
+    "database.tab.access": {
+      "description": "Database page (Overview and Agent access tabs, request dialog, give-access prompt). Tab of the database page.",
+      "tone": "neutral",
+      "maxLength": 35
+    },
+    "database.tab.accessCount": {
+      "description": "Database page (Overview and Agent access tabs, request dialog, give-access prompt). Tab of the database page with the count of requests the person may decide.",
+      "tone": "neutral",
+      "maxLength": 51
+    },
+    "database.tab.overview": {
+      "description": "Database page (Overview and Agent access tabs, request dialog, give-access prompt). Tab of the database page.",
+      "tone": "neutral",
+      "maxLength": 30
+    },
+    "database.tabs": {
+      "description": "Database page (Overview and Agent access tabs, request dialog, give-access prompt). Screen reader name of the tabs of the database page.",
+      "tone": "neutral",
+      "maxLength": 42
+    },
+    "database.unconfirmed": {
+      "description": "Database page (Overview and Agent access tabs, request dialog, give-access prompt). Note on the database Overview about unconfirmed column classes.",
+      "tone": "neutral",
+      "maxLength": 268
+    },
+    "database.waiting": {
+      "description": "Database page (Overview and Agent access tabs, request dialog, give-access prompt). Heading of the requests the person may decide.",
+      "tone": "neutral",
+      "maxLength": 39
+    },
+    "database.waitingOthers": {
+      "description": "Database page (Overview and Agent access tabs, request dialog, give-access prompt). Heading of pending requests that other people decide.",
+      "tone": "neutral",
+      "maxLength": 43
+    },
     "details.close": {
       "description": "Details panel of an item (file or folder). Button: close the details panel.",
       "tone": "neutral",

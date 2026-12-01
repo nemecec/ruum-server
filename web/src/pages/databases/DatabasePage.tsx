@@ -1,0 +1,236 @@
+import { useCallback, useEffect, useState } from 'react'
+import { Link, Navigate, useParams, useSearchParams } from 'react-router'
+import { RuumApiError } from '../../api/client'
+import { useApi } from '../../api/useApi'
+import { usePagedApi } from '../../api/usePagedApi'
+import { Actor } from '../../app/names'
+import { tenantPath, useTenant } from '../../app/tenant'
+import { useSession } from '../../app/useSession'
+import { formatBytes, formatTime } from '../../components/format'
+import { t, tr } from '../../i18n'
+import { Badge, Breadcrumbs, Crumb, CurrentCrumb, EmptyState, Loaded, Loading, Note, PageBody, Tabs, Text, Toolbar, type BadgeTone } from '../../ui'
+import { NotFoundPage } from '../NotFound'
+import { loadAncestors } from '../files/api'
+import { AgentAccess } from './AgentAccess'
+import { getDatabase, getNode, listAllAgents, listApprovals, type Database } from './api'
+import { GiveAccessDialog } from './GiveAccessDialog'
+import { databasePath, decidable, readGivePrefill, statusWord } from './helpers'
+import { Overview } from './Overview'
+import { RequestDialog } from './RequestDialog'
+
+const statusTone: Record<Database['status']['state'], BadgeTone> = {
+  provisioning: 'primary',
+  ready: 'success',
+  updating: 'primary',
+  degraded: 'warning',
+  suspended: 'warning',
+  failed: 'danger',
+  deleted: 'neutral',
+}
+
+/**
+ * A database (`/t/<space>/databases/<id>`, screens S2 and S6): the header, the breadcrumbs of its
+ * folder and the tabs Overview and Agent access. `?request=<id>` opens a request of an agent (the
+ * `review_url` of the server), `?give=<kind>&agent=<id>&minutes=<n>` the give-access prompt,
+ * prefilled. Neither decides or gives anything without the person's click.
+ */
+export function DatabasePage({ tab }: { tab: 'overview' | 'access' }) {
+  const { nodeId = '' } = useParams()
+  const { tenant } = useTenant()
+  const { me } = useSession()
+  const meId = me.user.id
+  const [search, setSearch] = useSearchParams()
+  const [giving, setGiving] = useState(false)
+  // Lists of the tabs load again when this changes (after each action and on window focus, U2A-D3).
+  const [version, setVersion] = useState(0)
+  const database = useApi(() => getDatabase(tenant.id, nodeId), [tenant.id, nodeId])
+  const pending = usePagedApi((cursor) => listApprovals(tenant.id, nodeId, cursor, 'pending'), [tenant.id, nodeId, version])
+  const agents = useApi(() => listAllAgents(tenant.id).catch(() => []), [tenant.id])
+  const reloadDatabase = database.reload
+
+  const reloadAll = useCallback(() => {
+    reloadDatabase()
+    setVersion((v) => v + 1)
+  }, [reloadDatabase])
+
+  useEffect(() => {
+    window.addEventListener('focus', reloadAll)
+    return () => window.removeEventListener('focus', reloadAll)
+  }, [reloadAll])
+
+  const requestId = search.get('request')
+  const giveFromLink = search.has('give')
+
+  function closeParams(...names: string[]) {
+    const next = new URLSearchParams(search)
+    for (const n of names) next.delete(n)
+    setSearch(next, { replace: true })
+  }
+
+  if (database.error instanceof RuumApiError && database.error.status === 404) return <NotADatabase tenantId={tenant.id} nodeId={nodeId} />
+  if (database.error instanceof RuumApiError && database.error.status === 403) return <NoPermission />
+
+  return (
+    <PageBody>
+      <Loaded state={database} skeleton={4}>
+        {(db) => {
+          const waiting = decidable(pending.data?.items ?? [], db, meId)
+          const own = (agents.data ?? []).filter((a) => a.owner_id === meId)
+          return (
+            <>
+              <DatabaseCrumbs db={db} />
+              <Toolbar>
+                <h1>{db.node.name}</h1>
+                <Badge tone={statusTone[db.status.state]}>{statusWord(db.status.state)}</Badge>
+              </Toolbar>
+              <Text tone="muted">{t('database.engine', { engine: db.manifest.engine, version: db.manifest.version })}</Text>
+              <Tabs
+                label={t('database.tabs')}
+                items={[
+                  { to: databasePath(tenant.id, db.node.id), label: t('database.tab.overview'), end: true },
+                  {
+                    to: databasePath(tenant.id, db.node.id, 'access'),
+                    label: waiting.length ? t('database.tab.accessCount', { n: waiting.length }) : t('database.tab.access'),
+                  },
+                ]}
+              />
+              <StatusLine db={db} />
+              {db.branch_of && <BranchBanner db={db} tenantId={tenant.id} />}
+              {tab === 'overview' ? (
+                <Overview db={db} tenantId={tenant.id} waiting={waiting} onReview={(id) => setSearch({ request: id })} version={version} />
+              ) : (
+                <AgentAccess
+                  db={db}
+                  tenantId={tenant.id}
+                  meId={meId}
+                  pending={pending}
+                  ownAgents={own}
+                  agentsLoading={agents.loading}
+                  onReview={(id) => setSearch({ request: id })}
+                  onGive={() => setGiving(true)}
+                  onChanged={reloadAll}
+                  version={version}
+                />
+              )}
+              {requestId && (
+                <RequestDialog
+                  key={requestId}
+                  tenantId={tenant.id}
+                  db={db}
+                  approvalId={requestId}
+                  meId={meId}
+                  onClose={() => closeParams('request')}
+                  onDecided={reloadAll}
+                />
+              )}
+              {(giving || giveFromLink) && (
+                <GiveAccessDialog
+                  tenantId={tenant.id}
+                  db={db}
+                  meId={meId}
+                  agents={agents.data ?? []}
+                  agentsLoading={agents.loading}
+                  prefill={giveFromLink ? readGivePrefill(search) : null}
+                  onClose={() => {
+                    setGiving(false)
+                    if (giveFromLink) closeParams('give', 'agent', 'minutes')
+                  }}
+                  onGiven={reloadAll}
+                />
+              )}
+            </>
+          )
+        }}
+      </Loaded>
+    </PageBody>
+  )
+}
+
+/** The folders above the database, then the database itself (design-system 4.3). */
+function DatabaseCrumbs({ db }: { db: Database }) {
+  const ancestors = useApi(() => loadAncestors(db.node), [db.node.id, db.node.parent_id])
+  const chain = ancestors.data ?? []
+  return (
+    <Breadcrumbs hidden={chain.length < 2}>
+      {chain.map((a, i) => {
+        const label = a.parent_id ? a.name : t('shell.nav.files')
+        return i === chain.length - 1 ? (
+          <CurrentCrumb key={a.id}>{label}</CurrentCrumb>
+        ) : (
+          <Crumb key={a.id}>
+            <Link to={a.parent_id ? tenantPath(a.tenant_id, 'files', a.id) : tenantPath(a.tenant_id, 'files')}>{label}</Link>
+          </Crumb>
+        )
+      })}
+    </Breadcrumbs>
+  )
+}
+
+/** What a state other than Ready means, in words (copy.md 3.8, "Status"). */
+function StatusLine({ db }: { db: Database }) {
+  const name = db.node.name
+  const reason = db.status.reason ?? 'other'
+  switch (db.status.state) {
+    case 'provisioning':
+      return <Note>{t('database.line.provisioning', { name })}</Note>
+    case 'updating':
+      return <Note>{t('database.line.updating', { name })}</Note>
+    case 'suspended':
+      return (
+        <Note tone="warning">
+          {db.node.trashed_at
+            ? t('database.line.trash', { name })
+            : t('database.line.overLimit', { name, limit: formatBytes(db.limits.max_size_bytes) })}
+        </Note>
+      )
+    case 'degraded':
+      return <Note tone="warning">{t('database.line.degraded', { name, reason: t('database.reason', { reason }) })}</Note>
+    case 'failed':
+      return <Note tone="danger">{t('database.line.failed', { name, reason: t('database.reason', { reason }) })}</Note>
+    default:
+      return null
+  }
+}
+
+/** The branch banner of S7, on every tab of a branch. */
+function BranchBanner({ db, tenantId }: { db: Database; tenantId: string }) {
+  const parentId = db.branch_of ?? ''
+  const parent = useApi(() => getNode(tenantId, parentId).catch(() => null), [tenantId, parentId])
+  return (
+    <Note>
+      {tr('database.branchBanner', {
+        name: parent.data?.name ?? t('database.branchBanner.parent'),
+        data: db.branch_data ?? 'masked',
+        who: <Actor pair={db.node.created_by} />,
+        time: formatTime(db.node.created_at),
+      })}
+    </Note>
+  )
+}
+
+/** A node that is not a database: a folder goes to Files, a file to its own page. */
+function NotADatabase({ tenantId, nodeId }: { tenantId: string; nodeId: string }) {
+  const node = useApi(() => getNode(tenantId, nodeId), [tenantId, nodeId])
+  if (node.data) {
+    const n = node.data
+    return <Navigate to={n.kind === 'folder' ? tenantPath(n.tenant_id, 'files', n.id) : tenantPath(n.tenant_id, 'item', n.id)} replace />
+  }
+  if (node.error instanceof RuumApiError && node.error.status === 403) return <NoPermission />
+  if (node.error) return <NotFoundPage inShell />
+  return (
+    <PageBody>
+      <Loading />
+    </PageBody>
+  )
+}
+
+/** The common "No permission" state (journeys, common states). */
+function NoPermission() {
+  return (
+    <PageBody>
+      <EmptyState icon="info" title={t('database.noPermission')}>
+        <Link to="/">{t('common.goToFiles')}</Link>
+      </EmptyState>
+    </PageBody>
+  )
+}
