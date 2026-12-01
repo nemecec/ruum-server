@@ -4,7 +4,7 @@ import { formatTime } from '../../components/format'
 import { t } from '../../i18n'
 import { Actions, Button, Dialog, ErrorNote, Field, Fieldset, Indent, Note, Radio, Select, Skeleton, Stack, Text, TextArea, useToast } from '../../ui'
 import { createGrant, type Database, type GrantKind } from './api'
-import { agentBlock, DEFAULT_MINUTES, DURATIONS, durationText, maxMinutes, REASON_MAX, useNow, type AgentContext, type GivePrefill } from './helpers'
+import { agentBlock, DEFAULT_MINUTES, durationChoices, durationText, maxMinutes, REASON_MAX, useNow, type AgentContext, type GivePrefill } from './helpers'
 
 /**
  * The give-access prompt (design-system 4.23, journeys J11): an agent of the person's own, the kind
@@ -49,12 +49,15 @@ export function GiveAccessDialog(props: {
   const chosenId = agentId ?? fromLink?.id ?? own[0]?.id ?? ''
   const agent = own.find((a) => a.id === chosenId)
   const agentLabel = agent?.name ?? ''
-  const viewerOnly = !db.my_permissions?.query_write
+  // `my_permissions` is optional in the contract: without `query_read` the person may give
+  // nothing, without `query_write` no write access (fail closed; the server checks it again).
+  const noRead = db.my_permissions?.query_read !== true
+  const viewerOnly = db.my_permissions?.query_write !== true
   const agentViewOnly = agent ? agentBlock(agent, 'write_live', ancestors, now) !== null : false
   const writeBlocked = viewerOnly || agentViewOnly
   const effectiveMinutes = Math.min(minutes, maxMinutes(kind))
   const until = new Date(now + effectiveMinutes * 60000)
-  const disabled = busy || !agent || (kind === 'write_live' && writeBlocked)
+  const disabled = busy || !agent || noRead || (kind === 'write_live' && writeBlocked)
 
   async function submit(e: FormEvent) {
     e.preventDefault()
@@ -83,7 +86,14 @@ export function GiveAccessDialog(props: {
 
   return (
     <Dialog title={t('database.give.title', { name })} open onClose={() => !busy && props.onClose()}>
-      {otherOwner ? (
+      {noRead ? (
+        <Stack>
+          <Note>{t('database.give.noRead', { name })}</Note>
+          <Actions>
+            <Button onClick={props.onClose}>{t('ui.close')}</Button>
+          </Actions>
+        </Stack>
+      ) : otherOwner ? (
         <Stack>
           <Note>{t('database.give.otherOwner', { name: names.person(otherOwner.owner_id)?.name ?? '', hasName: names.person(otherOwner.owner_id) ? 'yes' : 'no' })}</Note>
           <Actions>
@@ -175,7 +185,7 @@ export function GiveAccessDialog(props: {
               aria-describedby={kind === 'read_personal' ? 'give-for-hint' : undefined}
               onChange={(e) => setMinutes(Number(e.target.value))}
             >
-              {DURATIONS.map((m) => (
+              {durationChoices(prefill?.minutesFromLink ? prefill.minutes : null).map((m) => (
                 <option key={m} value={m} disabled={m > maxMinutes(kind)}>
                   {durationText(m)}
                 </option>

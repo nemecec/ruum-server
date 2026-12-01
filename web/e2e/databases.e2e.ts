@@ -136,10 +136,11 @@ test('an agent asks to delete every row; Ann reviews it from the review_url and 
   // card A-2w: until it lands the server answers 501 and nothing ran (backlog U2A-9).
   const asked = await asAgent('POST', `/v1/databases/${dbId}/query`, { sql: 'DELETE FROM plants', mode: 'write' })
   if (asked.status === 501) {
-    test.info().annotations.push({ type: 'skip-rest', description: 'agent statement approvals wait for card A-2w (501); backlog U2A-9' })
     const rows = await api<{ rows: unknown[][] }>(page, 'POST', `/v1/databases/${dbId}/query`, { tenant, body: { sql: 'SELECT count(*) FROM plants' } })
     expect(String(rows.body.rows[0][0])).toBe('12')
-    return
+    // The statement review is not tested yet: the run reports this test as skipped, not passed
+    // (review U-2a). The steps above ran and passed; the rest runs once the server answers 202.
+    test.skip(true, 'agent statement approvals wait for card A-2w (the server answers 501); backlog U2A-9')
   }
   expect(asked.status).toBe(202)
   const approval = ((await asked.json()) as { approval: { id: string; review_url: string; status: string } }).approval
