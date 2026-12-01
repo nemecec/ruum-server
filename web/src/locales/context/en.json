@@ -804,6 +804,121 @@
       "tone": "calm",
       "maxLength": 20
     },
+    "apps.changes.access.changed": {
+      "description": "App page: publish or Go back dialog, the change summary (\"What changes\", components.md 4.31). The app's access to {target} changes. {access} is 'can read' or 'can change data'.",
+      "tone": "calm",
+      "maxLength": 90
+    },
+    "apps.changes.access.edit": {
+      "description": "App page: publish or Go back dialog, the change summary (\"What changes\", components.md 4.31). Inserted as {access}: the app may change the target's data.",
+      "tone": "calm",
+      "maxLength": 30
+    },
+    "apps.changes.access.new": {
+      "description": "App page: publish or Go back dialog, the change summary (\"What changes\", components.md 4.31). The app gets access to a file, folder or database. {target} is its name; {access} is 'can read' or 'can change data'.",
+      "tone": "calm",
+      "maxLength": 90
+    },
+    "apps.changes.access.read": {
+      "description": "App page: publish or Go back dialog, the change summary (\"What changes\", components.md 4.31). Inserted as {access}: the app may read the target.",
+      "tone": "calm",
+      "maxLength": 30
+    },
+    "apps.changes.access.removed": {
+      "description": "App page: publish or Go back dialog, the change summary (\"What changes\", components.md 4.31). The app loses its access to {target} (a file, folder or database).",
+      "tone": "calm",
+      "maxLength": 80
+    },
+    "apps.changes.api.changed": {
+      "description": "App page: publish or Go back dialog, the change summary (\"What changes\", components.md 4.31). The permissions for calling the API {api} of the app {target} change; {scopes} is the new list of codes.",
+      "tone": "calm",
+      "maxLength": 120
+    },
+    "apps.changes.api.new": {
+      "description": "App page: publish or Go back dialog, the change summary (\"What changes\", components.md 4.31). The app may call the API {api} of the app {target} with these permissions ({scopes}, a list of codes).",
+      "tone": "calm",
+      "maxLength": 120
+    },
+    "apps.changes.api.removed": {
+      "description": "App page: publish or Go back dialog, the change summary (\"What changes\", components.md 4.31). The app stops calling the API {api} of the app {target}.",
+      "tone": "calm",
+      "maxLength": 90
+    },
+    "apps.changes.nothing": {
+      "description": "App page: publish or Go back dialog, the change summary (\"What changes\", components.md 4.31). When nothing but the code changes.",
+      "tone": "calm",
+      "maxLength": 90
+    },
+    "apps.changes.role.defaultOff": {
+      "description": "App page: publish or Go back dialog, the change summary (\"What changes\", components.md 4.31). app.yaml stops making {role} the default role.",
+      "tone": "calm",
+      "maxLength": 100
+    },
+    "apps.changes.role.defaultOn": {
+      "description": "App page: publish or Go back dialog, the change summary (\"What changes\", components.md 4.31). app.yaml makes {role} the default role: everyone who can use the app has it.",
+      "tone": "calm",
+      "maxLength": 100
+    },
+    "apps.changes.role.grantsOff": {
+      "description": "App page: publish or Go back dialog, the change summary (\"What changes\", components.md 4.31). app.yaml takes from the role {role} the power to give app roles.",
+      "tone": "calm",
+      "maxLength": 90
+    },
+    "apps.changes.role.grantsOn": {
+      "description": "App page: publish or Go back dialog, the change summary (\"What changes\", components.md 4.31). app.yaml gives the role {role} the power to give and remove every app role (a security-relevant change).",
+      "tone": "calm",
+      "maxLength": 100
+    },
+    "apps.changes.role.new": {
+      "description": "App page: publish or Go back dialog, the change summary (\"What changes\", components.md 4.31). app.yaml adds an app role named {role}.",
+      "tone": "calm",
+      "maxLength": 70
+    },
+    "apps.changes.role.removed": {
+      "description": "App page: publish or Go back dialog, the change summary (\"What changes\", components.md 4.31). app.yaml no longer has the role {role}.",
+      "tone": "calm",
+      "maxLength": 160
+    },
+    "apps.changes.secret.new": {
+      "description": "App page: publish or Go back dialog, the change summary (\"What changes\", components.md 4.31). app.yaml names a new secret (a password or key the app needs). {name} is its name, never its value.",
+      "tone": "calm",
+      "maxLength": 70
+    },
+    "apps.changes.secret.removed": {
+      "description": "App page: publish or Go back dialog, the change summary (\"What changes\", components.md 4.31). app.yaml no longer names the secret {name}.",
+      "tone": "calm",
+      "maxLength": 70
+    },
+    "apps.changes.sign.added": {
+      "description": "App page: publish or Go back dialog, the change summary (\"What changes\", components.md 4.31). Hidden word for screen readers before a line that adds something (the screen shows +).",
+      "tone": "neutral",
+      "maxLength": 15
+    },
+    "apps.changes.sign.changed": {
+      "description": "App page: publish or Go back dialog, the change summary (\"What changes\", components.md 4.31). Hidden word for screen readers before a line that changes something (the screen shows ~).",
+      "tone": "neutral",
+      "maxLength": 15
+    },
+    "apps.changes.sign.removed": {
+      "description": "App page: publish or Go back dialog, the change summary (\"What changes\", components.md 4.31). Hidden word for screen readers before a line that removes something (the screen shows a minus).",
+      "tone": "neutral",
+      "maxLength": 15
+    },
+    "apps.changes.tables": {
+      "description": "App page: publish or Go back dialog, the change summary (\"What changes\", components.md 4.31). Table changes (migrations) run on the database that app.yaml names {binding}; {names} is a list of migration file names.",
+      "tone": "calm",
+      "maxLength": 120
+    },
+    "apps.changes.title": {
+      "description": "App page: publish or Go back dialog, the change summary (\"What changes\", components.md 4.31). Heading above the list of changes.",
+      "tone": "neutral",
+      "maxLength": 30
+    },
+    "apps.changes.unknown": {
+      "description": "App page: publish or Go back dialog, the change summary (\"What changes\", components.md 4.31). When the app.yaml of the deployment is not read yet; the Publish button stays off.",
+      "tone": "calm",
+      "maxLength": 130
+    },
     "apps.check": {
       "description": "Apps page and app pages (web apps of a space: previews, versions, settings). Section heading: the post-deploy browser check.",
       "tone": "neutral",
@@ -872,7 +987,7 @@
     "apps.error.secretMissing": {
       "description": "Apps page and app pages (web apps of a space: previews, versions, settings). Error: a secret has no value.",
       "tone": "calm",
-      "maxLength": 120
+      "maxLength": 180
     },
     "apps.error.slugRetired": {
       "description": "Apps page and app pages (web apps of a space: previews, versions, settings). Error: the app address was used before.",
@@ -1028,6 +1143,11 @@
       "description": "Apps page and app pages (web apps of a space: previews, versions, settings). New app dialog: the app exists, its first preview failed; try again.",
       "tone": "calm",
       "maxLength": 30
+    },
+    "apps.new.rootWarning": {
+      "description": "Apps page, New app dialog. Warning when the person picked the top folder of the space {space}.",
+      "tone": "calm",
+      "maxLength": 150
     },
     "apps.new.started": {
       "description": "Apps page and app pages (web apps of a space: previews, versions, settings). Toast after New app.",
@@ -1224,10 +1344,40 @@
       "tone": "neutral",
       "maxLength": 60
     },
+    "apps.roles.grantsRoles": {
+      "description": "App page, Settings tab, app roles (roles that the app defines in app.yaml). Badge next to a role whose holders may give and take away every app role. Said by Ruum, not by the app.",
+      "tone": "calm",
+      "maxLength": 30
+    },
+    "apps.roles.grantsRoles.everyone": {
+      "description": "App page, Settings tab, app roles (roles that the app defines in app.yaml). Confirm dialog text when the role goes to everyone in the space {space}.",
+      "tone": "calm",
+      "maxLength": 120
+    },
+    "apps.roles.grantsRoles.person": {
+      "description": "App page, Settings tab, app roles (roles that the app defines in app.yaml). Confirm dialog text when the role goes to one person ({who}, an email address).",
+      "tone": "calm",
+      "maxLength": 110
+    },
+    "apps.roles.grantsRoles.title": {
+      "description": "App page, Settings tab, app roles (roles that the app defines in app.yaml). Title of the confirm dialog before giving a role that may give every app role.",
+      "tone": "calm",
+      "maxLength": 60
+    },
+    "apps.roles.grantsRolesHelp": {
+      "description": "App page, Settings tab, app roles (roles that the app defines in app.yaml). Line under a role whose holders may give every app role. 'Ruum:' marks it as the platform's words, not the app's.",
+      "tone": "calm",
+      "maxLength": 110
+    },
     "apps.roles.holders": {
       "description": "Apps page and app pages (web apps of a space: previews, versions, settings). Accessible name of the list of holders.",
       "tone": "neutral",
       "maxLength": 40
+    },
+    "apps.roles.holdersMissing": {
+      "description": "App page, Settings tab, app roles (roles that the app defines in app.yaml). When the page could not list every holder of a role.",
+      "tone": "calm",
+      "maxLength": 110
     },
     "apps.roles.inactive": {
       "description": "Apps page and app pages (web apps of a space: previews, versions, settings). Badge of an inactive role: grants stay.",
@@ -1252,6 +1402,11 @@
     "apps.roles.none": {
       "description": "Apps page and app pages (web apps of a space: previews, versions, settings). No app roles.",
       "tone": "neutral",
+      "maxLength": 60
+    },
+    "apps.roles.option.grantsRoles": {
+      "description": "App page, Settings tab, app roles (roles that the app defines in app.yaml). An option in the Role list for the role whose holders may give every app role.",
+      "tone": "calm",
       "maxLength": 60
     },
     "apps.roles.remove": {
@@ -3724,10 +3879,20 @@
       "tone": "neutral",
       "maxLength": 40
     },
+    "folderUpload.stop": {
+      "description": "Files page: folder upload. Button next to 'Reading the folder...' or 'Making folders' that stops the upload before more folders are made.",
+      "tone": "neutral",
+      "maxLength": 15
+    },
     "folderUpload.tooDeep": {
       "description": "Files page: folder upload (a folder with its subfolders and files). Error when a dropped folder nests too deep. {n} is a number (32).",
       "tone": "calm",
       "maxLength": 120
+    },
+    "folderUpload.tooMany": {
+      "description": "Files page: folder upload. Error when the folder holds too many files and folders together; {n} is the limit.",
+      "tone": "calm",
+      "maxLength": 110
     },
     "format.size.b": {
       "description": "Units and relative times, filled in by code. Keep them short. A size in bytes. {n} is a formatted number. Keep the non-breaking space.",

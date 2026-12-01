@@ -40,9 +40,19 @@ export function deployFolder(appId: string, folderId: string, label?: string) {
   )
 }
 
+/**
+ * True when the page can make a new preview from the source of `d`: a folder or an archive file.
+ * Answers may carry kinds that this client does not know (`build` in step 4); those are never
+ * sent back as another kind.
+ */
+export function canDeployAgain(d: Deployment): boolean {
+  return d.source.kind === 'file' || d.source.kind === 'folder'
+}
+
 /** A new preview from the same source as an older deployment (the same folder or archive file, its head version). */
 export function deployAgain(appId: string, from: Deployment, label?: string) {
-  const kind = from.source.kind === 'file' ? 'file' : 'folder'
+  if (!canDeployAgain(from)) throw new Error(`unknown source kind ${from.source.kind}`)
+  const kind = from.source.kind as 'file' | 'folder'
   return unwrap(
     client.POST('/v1/apps/{node_id}/deployments', {
       params: { path: { node_id: appId } },
@@ -51,10 +61,14 @@ export function deployAgain(appId: string, from: Deployment, label?: string) {
   )
 }
 
-export function listDeployments(appId: string, cursor?: string) {
-  return unwrap(
-    client.GET('/v1/apps/{node_id}/deployments', { params: { path: { node_id: appId }, query: cursor ? { cursor } : {} } }),
-  )
+/** One page of deployments, newest first; `environment` reads only the live versions or only the previews. */
+export function listDeployments(appId: string, opts: { environment?: Schemas['AppEnvironment']; cursor?: string; limit?: number } = {}) {
+  const query = {
+    ...(opts.environment ? { environment: opts.environment } : {}),
+    ...(opts.cursor ? { cursor: opts.cursor } : {}),
+    ...(opts.limit ? { limit: opts.limit } : {}),
+  }
+  return unwrap(client.GET('/v1/apps/{node_id}/deployments', { params: { path: { node_id: appId }, query } }))
 }
 
 /** One deployment. With `wait`, the server holds the answer until its state changes (at most 30 s). */
@@ -98,12 +112,34 @@ export function listRoles(appId: string) {
   return unwrap(client.GET('/v1/apps/{node_id}/roles', { params: { path: { node_id: appId } } }))
 }
 
-export function listRoleGrants(appId: string) {
-  return unwrap(client.GET('/v1/apps/{node_id}/role-grants', { params: { path: { node_id: appId }, query: { limit: 200 } } }))
+/** The pages of role grants that the Settings tab reads at most (1000 grants each): a stop on bad data. */
+export const MAX_GRANT_PAGES = 50
+
+/**
+ * Every app role grant, all pages: a holder that the page does not list could not be removed here.
+ * `complete` is false only when the page stopped at `MAX_GRANT_PAGES`.
+ */
+export async function listRoleGrants(appId: string): Promise<{ items: RoleGrant[]; complete: boolean }> {
+  const items: RoleGrant[] = []
+  let cursor: string | undefined
+  for (let i = 0; i < MAX_GRANT_PAGES; i++) {
+    const page = await unwrap(
+      client.GET('/v1/apps/{node_id}/role-grants', { params: { path: { node_id: appId }, query: { limit: 1000, ...(cursor ? { cursor } : {}) } } }),
+    )
+    items.push(...page.items)
+    if (!page.next_cursor) return { items, complete: true }
+    cursor = page.next_cursor
+  }
+  return { items, complete: false }
 }
 
+/**
+ * Gives an app role. A person gets a mail, as in the share dialog (notify on); a grant to everyone
+ * in the space sends none.
+ */
 export function addRoleGrant(appId: string, role: string, grantee: Schemas['Grantee']) {
-  return unwrap(client.POST('/v1/apps/{node_id}/role-grants', { params: { path: { node_id: appId } }, body: { role, grantee, notify: false } }))
+  const notify = grantee.type !== 'tenant_members'
+  return unwrap(client.POST('/v1/apps/{node_id}/role-grants', { params: { path: { node_id: appId } }, body: { role, grantee, notify } }))
 }
 
 export function removeRoleGrant(appId: string, grantId: string) {

@@ -37,13 +37,15 @@ async function allChildren(folder: Node): Promise<Node[]> {
 /**
  * Makes the folders of the upload under `target`, parents first. A folder whose name is already a
  * folder there is reused (an upload of a newer copy of the same folder adds versions); a name that a
- * file holds gets a new name (" (2)"). `onProgress` counts the folders done.
+ * file holds gets a new name (" (2)"). `onProgress` counts the folders done; `signal` stops before
+ * the next folder.
  */
 export async function prepareFolders(
   target: Node,
   files: FolderEntry[],
   emptyDirs: string[][],
   onProgress?: (done: number, total: number) => void,
+  signal?: AbortSignal,
 ): Promise<PreparedFolders> {
   const folders = new Map<string, Node>([['', target]])
   const existing = new Map<string, Map<string, Node>>()
@@ -56,6 +58,8 @@ export async function prepareFolders(
   let done = 0
   onProgress?.(done, paths.length)
   for (const dirs of paths) {
+    // Stop: the folders made so far stay (each is a plain folder), no file is queued.
+    signal?.throwIfAborted()
     const key = dirKey(dirs)
     const parentKey = dirKey(dirs.slice(0, -1))
     const parent = folders.get(parentKey)!

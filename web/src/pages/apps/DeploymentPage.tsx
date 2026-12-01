@@ -33,7 +33,7 @@ import {
   Toolbar,
 } from '../../ui'
 import { t, type MessageKey } from '../../i18n'
-import { deployAgain, deploymentLog, getDeployment, type App, type Deployment, type Stage } from './api'
+import { canDeployAgain, deployAgain, deploymentLog, getDeployment, type App, type Deployment, type Stage } from './api'
 import { AppErrorNote } from './AppError'
 import { PublishDialog } from './AppPage'
 import { deploymentTitle, useAppData } from './useAppData'
@@ -42,12 +42,15 @@ import { deploymentBadge, isRunning, stepName, versionNumbers, visibleSteps } fr
 export function DeploymentPage() {
   const { appId = '', deploymentId = '' } = useParams()
   const { tenant } = useTenant()
-  const app = useAppData(appId)
+  // This page follows its deployment with a waiting read (`useLiveDeployment`): no 3 s reload of
+  // the app and its deployments on top.
+  const app = useAppData(appId, { poll: false })
   const live = useLiveDeployment(appId, deploymentId)
   return (
     <Loaded state={app} skeleton={4}>
       {({ app: a, deployments }) => (
         <>
+        {Boolean(app.staleError) && <ErrorNote error={app.staleError} onRetry={app.reload} />}
         <ErrorNote error={live.error} />
         <Loaded state={live.state} skeleton={6}>
           {(d) => (
@@ -166,7 +169,7 @@ function DeploymentView(props: { d: Deployment; app: App; deployments: Deploymen
               {t('apps.preview.open')}
             </ButtonAnchor>
           )}
-          {d.state === 'failed' && app.my_permissions?.deploy && (
+          {d.state === 'failed' && app.my_permissions?.deploy && canDeployAgain(d) && (
             <Button onClick={retry} busy={retrying} disabled={retrying}>
               {t('apps.preview.retry')}
             </Button>
@@ -221,7 +224,8 @@ function DeploymentView(props: { d: Deployment; app: App; deployments: Deploymen
           </Stack>
         </section>
       )}
-      <DeploymentLog appId={app.node.id} d={d} />
+      {/* The log needs `edit` (searchAppLogs, read_telemetry): people who only use the app get no section. */}
+      {app.my_permissions?.read_telemetry && <DeploymentLog appId={app.node.id} d={d} />}
       {publishing && (
         <PublishDialog
           d={d}

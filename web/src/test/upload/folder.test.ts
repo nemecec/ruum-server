@@ -1,5 +1,18 @@
 import { describe, expect, it } from 'vitest'
-import { checkLimits, dirKey, dropEntries, entriesFromDrop, entriesFromPicker, entryPath, folderPaths, FolderTooDeep, MAX_DEPTH } from '../../upload/folder'
+import {
+  checkLimits,
+  dirKey,
+  dropEntries,
+  entriesFromDrop,
+  entriesFromPicker,
+  entryCount,
+  entryPath,
+  folderPaths,
+  FolderTooDeep,
+  FolderTooLarge,
+  MAX_DEPTH,
+  MAX_ENTRIES,
+} from '../../upload/folder'
 
 /** A file as the folder picker gives it: its path from the picked folder in `webkitRelativePath`. */
 function picked(path: string, body = 'x'): File {
@@ -80,5 +93,33 @@ describe('folder uploads', () => {
     expect(check.fits).toBe(false)
     expect(check.freeBytes).toBe(1)
     expect(checkLimits(entries, null)).toMatchObject({ tooLarge: [], fits: true, maxFileBytes: null })
+  })
+
+  it('stops a picked folder deeper than the nesting limit, as a drop', () => {
+    const deep = Array.from({ length: MAX_DEPTH + 1 }, (_, i) => `d${i}`).join('/')
+    expect(() => entriesFromPicker([picked(`${deep}/x.txt`)])).toThrow(FolderTooDeep)
+    const ok = Array.from({ length: MAX_DEPTH }, (_, i) => `d${i}`).join('/')
+    expect(entriesFromPicker([picked(`${ok}/x.txt`)])).toHaveLength(1)
+  })
+
+  it('stops a picked folder with more files than one upload takes', () => {
+    const many = { length: MAX_ENTRIES + 1 } as ArrayLike<File>
+    expect(() => entriesFromPicker(many)).toThrow(FolderTooLarge)
+  })
+
+  it('stops reading a drop at the entry limit, also with empty folders only', async () => {
+    // Empty folders carry no bytes: only the count stops them.
+    const empties = Array.from({ length: MAX_ENTRIES + 5 }, (_, i) => dirEntry(`e${i}`, []))
+    await expect(entriesFromDrop([dirEntry('site', empties) as never])).rejects.toBeInstanceOf(FolderTooLarge)
+    const wide = Array.from({ length: MAX_ENTRIES + 1 }, (_, i) => dirEntry(`e${i}`, []))
+    await expect(entriesFromDrop(wide as never[])).rejects.toBeInstanceOf(FolderTooLarge)
+  })
+
+  it('counts files and folders together, and stops a drop when asked', async () => {
+    const entries = entriesFromPicker([picked('site/assets/a.css'), picked('site/b.txt')])
+    expect(entryCount(entries, [['site', 'empty']])).toBe(5)
+    const stop = new AbortController()
+    stop.abort()
+    await expect(entriesFromDrop([dirEntry('site', [fileEntry('a')]) as never], stop.signal)).rejects.toMatchObject({ name: 'AbortError' })
   })
 })

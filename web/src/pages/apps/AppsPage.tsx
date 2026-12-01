@@ -18,6 +18,7 @@ import {
   Loaded,
   LoadMore,
   NameCell,
+  Note,
   Stack,
   Table,
   TBody,
@@ -40,7 +41,7 @@ export function AppsPage() {
   const { tenant } = useTenant()
   const [params, setParams] = useSearchParams()
   const apps = usePagedApi(listApps, [tenant.id])
-  // `?new=<folder id>` opens "New app" with that folder (the Files page links here).
+  // `?new=<folder id>` opens "New app" with that folder: a deep link for agents and docs (no page links here yet).
   const startFolder = params.get('new')
   const [creating, setCreating] = useState(startFolder !== null)
 
@@ -185,6 +186,8 @@ export function NewAppDialog(props: { startFolderId?: string; onClose: () => voi
           <Field label={t('apps.new.name')} hint={t('apps.new.nameHint')}>
             <TextInput required maxLength={255} value={name} disabled={Boolean(made)} onChange={(e) => setName(e.target.value)} placeholder={t('apps.new.placeholder')} />
           </Field>
+          {/* The space's top folder: the preview packs every file of the space (review note 4). */}
+          {!folder.parent_id && <Note tone="warning">{t('apps.new.rootWarning', { space: tenant.name })}</Note>}
           <Text tone="muted" size="sm">
             {t('apps.new.access')}
           </Text>

@@ -86,4 +86,14 @@ describe('folder upload (card UI-APPS)', () => {
     await user.click(within(d).getByRole('button', { name: 'Cancel' }))
     expect(seen.some((r) => r.method === 'POST')).toBe(false)
   })
+
+  it('stops a picked folder deeper than 32 levels before it writes anything', async () => {
+    const seen = recordRequests()
+    const { user } = renderApp(`${personal}/files`)
+    await screen.findByRole('link', { name: 'Documents' })
+    const deep = Array.from({ length: 33 }, (_, i) => `d${i}`).join('/')
+    await user.upload(screen.getByLabelText('Upload a folder'), [picked(`${deep}/x.txt`)])
+    expect((await screen.findAllByText('This folder has more than 32 levels of folders inside. Upload a part of it instead.')).length).toBeGreaterThan(0)
+    expect(seen.some((r) => r.method === 'POST')).toBe(false)
+  })
 })

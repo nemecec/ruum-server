@@ -1,7 +1,9 @@
 import { screen, waitFor, within } from '@testing-library/react'
 import { describe, expect, it } from 'vitest'
 import type { Schemas } from '../../api/client'
-import { appIds } from '../../mocks/apps'
+import { setTenant } from '../../api/client'
+import { listRoleGrants } from '../../pages/apps/api'
+import { appIds, appState } from '../../mocks/apps'
 import { byUser, db, ids } from '../../mocks/db'
 import { dialog, renderApp, team } from '../render'
 import { recordRequests } from '../requests'
@@ -128,6 +130,7 @@ describe('apps (card UI-APPS)', () => {
     await user.click(await screen.findByRole('button', { name: 'Go back to Version 1' }))
     const d = await dialog('Go back to Version 1?')
     expect(within(d).getByText('Version 1 becomes live again as a new version. Version 2 stays in Versions; you can publish it again later.')).toBeInTheDocument()
+    expect(within(d).getByText('Nothing changes in access, roles or tables. Only the code is new.')).toBeInTheDocument()
     await user.click(within(d).getByRole('button', { name: 'Go back' }))
     expect(await screen.findByText('Version 1 is live again.')).toBeInTheDocument()
     // Each publish is a version: going back makes version 3, live, from version 1's files.
@@ -176,5 +179,138 @@ describe('apps (card UI-APPS)', () => {
     expect(await screen.findByText('Removed approver for Charles Babbage.')).toBeInTheDocument()
     // Secrets: names only.
     expect(screen.getByText('This app needs no secrets.')).toBeInTheDocument()
+  })
+
+  it('reads every live version for the numbers, and only one bounded page of previews', async () => {
+    const seen = recordRequests()
+    renderApp(app)
+    expect(await screen.findByText(/^Version 2/)).toBeInTheDocument()
+    const lists = seen.filter((r) => r.method === 'GET' && r.path.startsWith(`/v1/apps/${appIds.app}/deployments?`))
+    expect(lists.some((r) => r.path.includes('environment=live'))).toBe(true)
+    expect(lists.some((r) => r.path.includes('environment=preview') && r.path.includes('limit=200'))).toBe(true)
+    expect(lists.every((r) => r.path.includes('environment='))).toBe(true)
+  })
+
+  it('shows a person who only uses the app no actions and no log', async () => {
+    appState(appIds.app).perms = { use: true, deploy: false, publish: false, read_telemetry: false, configure: false, share: false }
+    const seen = recordRequests()
+    const { user } = renderApp(app)
+    expect(await screen.findByRole('heading', { name: 'Garden planner', level: 1 })).toBeInTheDocument()
+    expect(screen.queryByRole('button', { name: 'Make a preview' })).not.toBeInTheDocument()
+    expect(screen.queryByRole('button', { name: /^Publish/ })).not.toBeInTheDocument()
+    await user.click(screen.getByRole('link', { name: 'Versions' }))
+    await screen.findByRole('heading', { name: 'Live versions' })
+    expect(screen.queryByRole('button', { name: /^Go back/ })).not.toBeInTheDocument()
+    // A version's page: no Publish, and no log section (searchAppLogs needs edit).
+    await user.click(screen.getByRole('link', { name: 'Version 1' }))
+    expect(await screen.findByRole('heading', { name: 'Version 1', level: 1 })).toBeInTheDocument()
+    expect(screen.getByRole('heading', { name: 'Steps' })).toBeInTheDocument()
+    expect(screen.queryByRole('heading', { name: 'Log of the steps' })).not.toBeInTheDocument()
+    expect(screen.queryByRole('button', { name: 'Publish' })).not.toBeInTheDocument()
+    // Settings: read only, no Save and no role controls.
+    await user.click(screen.getByRole('link', { name: 'Garden planner' }))
+    await user.click(await screen.findByRole('link', { name: 'Settings' }))
+    expect(await screen.findByRole('list', { name: 'Holders of approver' })).toBeInTheDocument()
+    expect(screen.queryByRole('button', { name: 'Save' })).not.toBeInTheDocument()
+    expect(screen.queryByRole('form', { name: 'Give an app role' })).not.toBeInTheDocument()
+    expect(screen.queryByRole('button', { name: /^Remove/ })).not.toBeInTheDocument()
+    expect(seen.some((r) => r.path.includes('/logs'))).toBe(false)
+  })
+
+  it('shows what a publish changes in access, roles and secrets before it publishes', async () => {
+    const s = appState(appIds.app)
+    const live = s.deployments.find((d) => d.id === appIds.live2)!
+    live.manifest = { runtime: 'static', roles: { member: { description: 'Can log hours.', default: true }, approver: { description: 'Can approve hours.' } } }
+    const preview = s.deployments.find((d) => d.id === appIds.preview)!
+    preview.manifest = {
+      runtime: 'static',
+      bindings: { garden: { node: '../garden.db', role: 'edit' } },
+      roles: { member: { description: 'Can log hours.', default: true }, approver: { description: 'Can approve hours.', grants_roles: true } },
+      secrets: ['STRIPE_KEY'],
+    }
+    preview.bindings = [{ name: 'garden', kind: 'database_branch', target_node_id: appIds.site, target_name: 'garden.db', role: 'view', api: null, scopes: [], granted_by: byUser() }]
+    preview.migrations = [{ binding: 'garden', database_id: appIds.site, name: '0001_favourites', status: 'applied' }]
+    const { user } = renderApp(app)
+    await user.click(await screen.findByRole('button', { name: 'Publish Sortable plant list' }))
+    const d = await dialog('Publish Sortable plant list?')
+    const changes = within(d).getByRole('list', { name: 'What changes' })
+    expect(within(changes).getByText('New access: garden.db, can change data')).toBeInTheDocument()
+    expect(within(changes).getByText('approver can give and take away every app role.')).toBeInTheDocument()
+    expect(within(changes).getByText('Changes tables in garden: 0001_favourites')).toBeInTheDocument()
+    expect(within(changes).getByText('New secret: STRIPE_KEY')).toBeInTheDocument()
+    expect(within(changes).getAllByText('Added:').length).toBeGreaterThan(0)
+    expect(within(d).getByText('Ruum opened 3 pages in a browser: no errors.')).toBeInTheDocument()
+    await user.click(within(d).getByRole('button', { name: 'Publish' }))
+    expect(await screen.findByText('Garden planner is live! Version 3.')).toBeInTheDocument()
+  })
+
+  it('keeps Publish off while the preview\'s app.yaml is not read', async () => {
+    appState(appIds.app).deployments.find((d) => d.id === appIds.preview)!.manifest = null
+    const { user } = renderApp(app)
+    await user.click(await screen.findByRole('button', { name: 'Publish Sortable plant list' }))
+    const d = await dialog('Publish Sortable plant list?')
+    expect(within(d).getByText(/^Ruum can't say yet what changes/)).toBeInTheDocument()
+    expect(within(d).getByRole('button', { name: 'Publish' })).toBeDisabled()
+  })
+
+  it('marks the role that gives roles, and asks before it goes to everyone', async () => {
+    appState(appIds.app).roles[1].grants_roles = true
+    const seen = recordRequests()
+    const { user } = renderApp(`${app}/settings`)
+    expect(await screen.findByText('Can give app roles')).toBeInTheDocument()
+    const form = screen.getByRole('form', { name: 'Give an app role' })
+    await user.selectOptions(within(form).getByLabelText('Role'), 'approver (can give app roles)')
+    await user.click(within(form).getByRole('radio', { name: 'Everyone in Analytical Engines' }))
+    await user.click(within(form).getByRole('button', { name: 'Give role' }))
+    const d = await dialog('Give approver, a role that gives roles?')
+    expect(within(d).getByText('Everyone in Analytical Engines can then give and take away every app role, also for other people.')).toBeInTheDocument()
+    expect(seen.some((r) => r.method === 'POST' && r.path.endsWith('/role-grants'))).toBe(false)
+    await user.click(within(d).getByRole('button', { name: 'Give role' }))
+    expect(await screen.findByText('Everyone in Analytical Engines is now approver in the app.')).toBeInTheDocument()
+    expect(seen.find((r) => r.method === 'POST' && r.path.endsWith('/role-grants'))?.body).toEqual({
+      role: 'approver',
+      grantee: { type: 'tenant_members' },
+      notify: false,
+    })
+  })
+
+  it('mails a person given a role by email', async () => {
+    const seen = recordRequests()
+    const { user } = renderApp(`${app}/settings`)
+    const form = await screen.findByRole('form', { name: 'Give an app role' })
+    await user.type(within(form).getByLabelText('Email'), 'kathleen@example.com')
+    await user.click(within(form).getByRole('button', { name: 'Give role' }))
+    await screen.findByText('kathleen@example.com is now member in the app.')
+    expect(seen.find((r) => r.method === 'POST' && r.path.endsWith('/role-grants'))?.body).toMatchObject({ notify: true })
+  })
+
+  it('lets a holder of the role that gives roles manage app roles without share', async () => {
+    const s = appState(appIds.app)
+    s.perms = { ...s.perms, share: false }
+    s.roles[1].grants_roles = true
+    s.grants.push({ id: crypto.randomUUID(), app_id: appIds.app, role: 'approver', grantee: { type: 'user', id: ids.ada, display_name: 'Ada Lovelace' }, granted_by: byUser(), created_at: '2026-11-06T08:30:00Z' })
+    renderApp(`${app}/settings`)
+    expect(await screen.findByRole('form', { name: 'Give an app role' })).toBeInTheDocument()
+    expect(screen.getByRole('button', { name: 'Remove approver for Charles Babbage' })).toBeInTheDocument()
+  })
+
+  it('gives no role controls without share or the role that gives roles', async () => {
+    const s = appState(appIds.app)
+    s.perms = { ...s.perms, share: false }
+    renderApp(`${app}/settings`)
+    expect(await screen.findByRole('list', { name: 'Holders of approver' })).toBeInTheDocument()
+    expect(screen.queryByRole('form', { name: 'Give an app role' })).not.toBeInTheDocument()
+  })
+
+  it('reads every page of role grants', async () => {
+    const s = appState(appIds.app)
+    for (let i = 0; i < 1500; i++) {
+      s.grants.push({ id: crypto.randomUUID(), app_id: appIds.app, role: 'member', grantee: { type: 'email', email: `p${i}@example.com` }, granted_by: byUser(), created_at: '2026-11-06T08:30:00Z' })
+    }
+    setTenant(ids.team)
+    const { items, complete } = await listRoleGrants(appIds.app)
+    expect(complete).toBe(true)
+    expect(items).toHaveLength(1501)
+    expect(items.some((g) => g.grantee.type === 'email' && g.grantee.email === 'p1499@example.com')).toBe(true)
   })
 })
