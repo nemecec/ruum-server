@@ -30,7 +30,7 @@ const documents = '0190a000-0000-7000-8000-000000000201'
 const photos = '0190a000-0000-7000-8000-000000000202'
 const claude = '0190a000-0000-7000-8000-000000000301'
 // The app of the mock API (src/mocks/apps.ts) and its ready preview.
-const gardenApp = '0190a000-0000-7000-8000-000000000604'
+const gardenApp = '0190a000-0000-7000-8000-000000000e04'
 const gardenPreview = '0190a000-0000-7000-8000-000000000613'
 
 /** Waits until no region says "Loading..." and the mock API's latency has passed. */

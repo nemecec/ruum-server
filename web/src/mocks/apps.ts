@@ -32,11 +32,13 @@ type AppState = {
 
 const ALL_PERMS: Schemas['AppPermissions'] = { use: true, deploy: true, publish: true, read_telemetry: true, configure: true, share: true }
 
+// The node IDs (site, siteIndex, siteYaml, app) are a block of their own: the database mock
+// (src/mocks/databases.ts) uses 0601 and 0602 for its nodes.
 export const appIds = {
-  site: '0190a000-0000-7000-8000-000000000601',
-  siteIndex: '0190a000-0000-7000-8000-000000000602',
-  siteYaml: '0190a000-0000-7000-8000-000000000603',
-  app: '0190a000-0000-7000-8000-000000000604',
+  site: '0190a000-0000-7000-8000-000000000e01',
+  siteIndex: '0190a000-0000-7000-8000-000000000e02',
+  siteYaml: '0190a000-0000-7000-8000-000000000e03',
+  app: '0190a000-0000-7000-8000-000000000e04',
   live1: '0190a000-0000-7000-8000-000000000611',
   live2: '0190a000-0000-7000-8000-000000000612',
   preview: '0190a000-0000-7000-8000-000000000613',
