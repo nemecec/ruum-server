@@ -130,7 +130,10 @@ test('a folder upload becomes an app: preview, publish, a second version and goi
   await expect(page.getByRole('link', { name: 'Version 3' })).toBeVisible({ timeout: 30_000 })
 
   // Settings: anyone on the internet needs Ruum's approval for the space, said in words.
+  // The tab reads the space (getTenant): its approval decides whether the choice is open.
+  const spaceRead = page.waitForResponse((r) => /^\/v1\/tenants\/[0-9a-f-]{36}$/.test(new URL(r.url()).pathname))
   await page.getByRole('navigation', { name: 'App pages' }).getByRole('link', { name: 'Settings' }).click()
+  await spaceRead
   const anyone = page.getByRole('radio', { name: 'Anyone on the internet' })
   await expect(anyone).toBeVisible()
   const message = /^Ruum's team must turn on apps for everyone on the internet for .* first\. Ask Ruum's support\.$/
