@@ -351,8 +351,8 @@ fn combine(
 /// through the blob store and the static sites of the server, writes one chunk and one static
 /// site of a new random tenant, reads both back, reads the static file again through a link
 /// that the core signs for the gateway (decision 0008-4, as the gateway reads it: no proxy,
-/// 2xx only) and deletes what it wrote, also when a step fails. The lines of the steps that
-/// passed; the first failure is the error.
+/// no redirects, `200 OK` only) and deletes what it wrote, also when a step fails. The lines
+/// of the steps that passed; the first failure is the error.
 pub async fn storage_check(
     s3: &S3Settings,
     sites: &crate::apps::static_site::StaticSites,
