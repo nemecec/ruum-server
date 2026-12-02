@@ -36,6 +36,8 @@ type Job = UploadPlan & {
   controller: AbortController
   folderName?: string
   uploaded?: { id: string; name: string }
+  /** The round the job belongs to: "Stop uploads" ends a round early. */
+  round: Round
 }
 
 export function UploadsProvider({ children }: { children: ReactNode }) {
@@ -70,12 +72,54 @@ export function UploadsProvider({ children }: { children: ReactNode }) {
 
   const update = (id: string, patch: Partial<UploadItem>) => setItems((list) => list.map((i) => (i.id === id ? { ...i, ...patch } : i)))
 
+  /** The end of a round: questions, the one notice, and the listeners. */
+  const finish = useCallback(
+    (r: Round) => {
+      // A round the person stopped ends quietly: no question about taken names and no toast. The
+      // pages still get the files that did go up, so their lists show them.
+      if (r.stopped) {
+        listeners.current.forEach((l) => l(r.nodes))
+        return
+      }
+      // Files whose name was taken after the page read its list go back to the page, which asks
+      // the person (copy.md 3.2). When it cannot ask, they fail with the server's answer.
+      const byPage = new Map<(files: File[]) => boolean, { job: Job; error: unknown }[]>()
+      for (const x of r.nameTaken) byPage.set(x.job.onNameTaken!, [...(byPage.get(x.job.onNameTaken!) ?? []), x])
+      for (const [ask, taken] of byPage) {
+        const ids = new Set(taken.map((x) => x.job.item.id))
+        if (ask(taken.map((x) => x.job.file))) {
+          setItems((list) => list.filter((i) => !ids.has(i.id)))
+        } else {
+          for (const x of taken) {
+            update(x.job.item.id, { status: 'failed', error: x.error })
+            failedJobs.current.set(x.job.item.id, x.job)
+          }
+          r.failed += taken.length
+        }
+      }
+      // One notice per round (rule R6): when all went well, the toast, with "Show" when the files
+      // went to one folder; the panel closes by itself. A failure keeps the panel open and the panel
+      // says it, so there is no toast.
+      if (r.nodes.length && !r.failed) {
+        const place = r.places.size === 1 ? [...r.places][0]!.split('/') : null
+        const show = place && place[1] ? { label: t('uploads.toast.show'), run: () => navigate(`/t/${place[0]}/files/${place[1]}`) } : undefined
+        toast(summary(r), show ? { action: show } : {})
+      }
+      listeners.current.forEach((l) => l(r.nodes))
+    },
+    [toast, navigate],
+  )
+
   const run = useCallback(async () => {
     if (running.current) return
     running.current = true
+    // The rounds this loop ran jobs of, in order: one, or two when "Stop uploads" ended one.
+    const rounds = new Set<Round>()
     while (queue.current.length) {
       const job = queue.current.shift()!
       if (job.controller.signal.aborted) continue
+      const r = job.round
+      rounds.add(r)
       update(job.item.id, { status: 'active' })
       try {
         const res = await uploadBlob(job.file, job.target, {
@@ -85,52 +129,27 @@ export function UploadsProvider({ children }: { children: ReactNode }) {
         })
         // A new version from the web UI never joins the version before (`coalesce: false`, C-8).
         update(job.item.id, { status: 'done', node: res.node, progress: { phase: 'completing', done: 1, total: 1 } })
-        round.current.nodes.push(res.node)
-        round.current.places.add(`${res.node.tenant_id}/${job.uploaded?.id ?? res.node.parent_id ?? ''}`)
-        if (job.folderName) round.current.folders.add(job.folderName)
+        r.nodes.push(res.node)
+        r.places.add(`${res.node.tenant_id}/${job.uploaded?.id ?? res.node.parent_id ?? ''}`)
+        if (job.folderName) r.folders.add(job.folderName)
       } catch (error) {
         if (job.onNameTaken && error instanceof RuumApiError && error.code === 'name_taken' && !job.controller.signal.aborted) {
-          round.current.nameTaken.push({ job, error })
+          r.nameTaken.push({ job, error })
         } else if (job.controller.signal.aborted) {
           update(job.item.id, { status: 'canceled' })
         } else {
           update(job.item.id, { status: 'failed', error })
           failedJobs.current.set(job.item.id, job)
-          round.current.failed++
+          r.failed++
         }
       } finally {
         controllers.current.delete(job.item.id)
       }
     }
     running.current = false
-    const r = round.current
     round.current = newRound()
-    // Files whose name was taken after the page read its list go back to the page, which asks
-    // the person (copy.md 3.2). When it cannot ask, they fail with the server's answer.
-    const byPage = new Map<(files: File[]) => boolean, { job: Job; error: unknown }[]>()
-    for (const x of r.nameTaken) byPage.set(x.job.onNameTaken!, [...(byPage.get(x.job.onNameTaken!) ?? []), x])
-    for (const [ask, taken] of byPage) {
-      const ids = new Set(taken.map((x) => x.job.item.id))
-      if (ask(taken.map((x) => x.job.file))) {
-        setItems((list) => list.filter((i) => !ids.has(i.id)))
-      } else {
-        for (const x of taken) {
-          update(x.job.item.id, { status: 'failed', error: x.error })
-          failedJobs.current.set(x.job.item.id, x.job)
-        }
-        r.failed += taken.length
-      }
-    }
-    // One notice per round (rule R6): when all went well, the toast, with "Show" when the files
-    // went to one folder; the panel closes by itself. A failure keeps the panel open and the panel
-    // says it, so there is no toast.
-    if (r.nodes.length && !r.failed) {
-      const place = r.places.size === 1 ? [...r.places][0]!.split('/') : null
-      const show = place && place[1] ? { label: t('uploads.toast.show'), run: () => navigate(`/t/${place[0]}/files/${place[1]}`) } : undefined
-      toast(summary(r), show ? { action: show } : {})
-    }
-    listeners.current.forEach((l) => l(r.nodes))
-  }, [toast, navigate])
+    for (const r of rounds) finish(r)
+  }, [finish])
 
   const add = useCallback(
     (plans: UploadPlan[], tenantId: string, folderName?: string, uploaded?: { id: string; name: string }) => {
@@ -145,7 +164,7 @@ export function UploadsProvider({ children }: { children: ReactNode }) {
         }
         const controller = new AbortController()
         controllers.current.set(item.id, controller)
-        return { ...p, item, tenantId, controller, folderName, uploaded }
+        return { ...p, item, tenantId, controller, folderName, uploaded, round: round.current }
       })
       // Finished items of an earlier round leave the list when a new round starts.
       if (!running.current) failedJobs.current.clear()
@@ -174,17 +193,23 @@ export function UploadsProvider({ children }: { children: ReactNode }) {
       const job = failedJobs.current.get(id)
       if (!job) return
       failedJobs.current.delete(id)
+      // While its round still runs, the failure no longer counts: the round can end with the toast.
+      if (job.round.failed > 0) job.round.failed--
       const controller = new AbortController()
       controllers.current.set(id, controller)
       const item: UploadItem = { ...job.item, status: 'waiting', error: undefined, progress: { phase: 'hashing', done: 0, total: job.file.size } }
       setItems((list) => list.map((i) => (i.id === id ? item : i)))
-      queue.current.push({ ...job, item, controller })
+      queue.current.push({ ...job, item, controller, round: round.current })
       void run()
     },
     [run],
   )
 
   const cancelAll = useCallback(() => {
+    // The running round ends quietly (see `finish`); uploads added after this start a new one.
+    round.current.stopped = true
+    round.current.nameTaken = []
+    round.current = newRound()
     queue.current = []
     controllers.current.forEach((c) => c.abort(new DOMException(t('uploads.cancelled.reason'), 'AbortError')))
     failedJobs.current.clear()
@@ -214,10 +239,12 @@ type Round = {
   /** Where the files went, as `tenant/folder`: "Show" opens the folder when there is one. */
   places: Set<string>
   nameTaken: { job: Job; error: unknown }[]
+  /** The person chose "Stop uploads": the round ends without a question or a toast. */
+  stopped: boolean
 }
 
 function newRound(): Round {
-  return { nodes: [], failed: 0, folders: new Set(), places: new Set(), nameTaken: [] }
+  return { nodes: [], failed: 0, folders: new Set(), places: new Set(), nameTaken: [], stopped: false }
 }
 
 /** The toast at the end of a round where every file went up (copy.md 3.2). */

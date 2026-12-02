@@ -318,6 +318,18 @@ export function FloatingPanel(props: {
     onAuto.current = auto?.onClose
   })
   const ms = auto ? (auto.ms ?? NOTICE_MS.panelDone) : null
+  // A focused button that leaves the panel (a row's "Try again" when the row waits again) takes
+  // the focus with it, and not every browser sends a blur event then: watch the panel's content.
+  const section = useRef<HTMLElement>(null)
+  useEffect(() => {
+    const el = section.current
+    if (!focus || !el) return
+    const watch = new MutationObserver(() => {
+      if (!el.contains(document.activeElement)) setFocus(false)
+    })
+    watch.observe(el, { childList: true, subtree: true })
+    return () => watch.disconnect()
+  }, [focus])
   useEffect(() => {
     if (ms === null || paused) return
     const timer = setTimeout(() => onAuto.current?.(), ms)
@@ -325,6 +337,7 @@ export function FloatingPanel(props: {
   }, [ms, paused])
   return (
     <section
+      ref={section}
       className="ui-floating-panel"
       aria-label={props.label}
       onMouseEnter={() => setHover(true)}
