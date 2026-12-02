@@ -10,9 +10,17 @@
 #    endpoint answers 404 for it).
 # 3. A static app (RUUM_STAGING_SMOKE_STATIC, or STG_SMOKE_STATIC_HOST in secrets.env: the host of
 #    a live static app, for example site.<tenant slug>.apps.staging.ruumapps.net, deployed once by
-#    the person over MCP or the UI): it has a certificate, no HSTS and no Server header; a request
-#    without a session goes to the gateway's sign-in (/.ruum/v1/auth/start) and from there to the
+#    the person over MCP or the UI): it has a certificate and no Server header; a request without
+#    a session goes to the gateway's sign-in (/.ruum/v1/auth/start) and from there to the
 #    platform's /v1/auth/login; a public app answers 200 at once. Not set: SKIP.
+#    HSTS: the gateway (crates/ruum-gateway proxy.rs security_headers, card G-1a) sends
+#    `max-age=31536000` on every answer of an app host, for that host only. The check wants HSTS
+#    with a max-age and without includeSubDomains or preload: those would pin every tenant's and
+#    app's name under ruumapps.net, and preload cannot be taken back. (The rule "no HSTS on
+#    ruumapps.net" of stgsec S-6 dates from the untrusted Let's Encrypt staging CA; it still holds
+#    for the edge and the content host, ops/smoke.sh.) The gateway does not know the edge's ACME
+#    issuer, so with the staging CA it still sends a year; a browser ignores HSTS over a
+#    certificate it does not trust (RFC 6797 section 8.1), and the check prints a NOTE.
 # 4. A node22 app (RUUM_STAGING_SMOKE_NODE22, or STG_SMOKE_NODE22_HOST): the same checks. Only with
 #    RUUM_STAGING_SMOKE_NODE22_READY=1, after README "node22 apps on staging" (card I6-13): the
 #    deploy pipeline builds node22 apps when the server has the Kubernetes builder, but the
@@ -65,16 +73,35 @@ else
   pass "no certificate for an unknown app host"
 fi
 
+# hsts_app VALUE: nothing when VALUE is the HSTS an app host must send (a max-age, neither
+# includeSubDomains nor preload), else the problem. tests/run.sh runs it.
+hsts_app() {
+  local v="$1"
+  if [[ -z "$v" ]]; then
+    echo "no HSTS (the gateway sets it per app host)"
+  elif ! grep -qiE '(^|;)[[:space:]]*max-age=[0-9]+[[:space:]]*(;|$)' <<<"$v"; then
+    echo "HSTS without a max-age: '$v'"
+  elif grep -qiE 'includesubdomains|preload' <<<"$v"; then
+    echo "HSTS with includeSubDomains or preload: '$v'"
+  fi
+}
+
 # app_checks KIND HOST: the checks of a live app host without a session.
 app_checks() {
-  local kind="$1" host="$2" cert head code loc hsts
+  local kind="$1" host="$2" cert head code loc hsts problem
   cert="$(echo | openssl s_client -connect "$PUBLIC:443" -servername "$host" 2>/dev/null | openssl x509 -noout -text 2>/dev/null || true)"
   if [[ "$cert" == *"DNS:$host"* ]]; then pass "$kind: $host has its own certificate"; else fail "$kind: no certificate for $host (is the app live? ask endpoint)"; return; fi
   head="$(c -o /dev/null -D - "https://$host/" 2>/dev/null | tr -d '\r')"
   code="$(awk 'NR == 1 {print $2}' <<<"$head")"
   loc="$(awk -F': ' 'tolower($1) == "location" {print $2}' <<<"$head")"
-  hsts="$(awk -F': ' 'tolower($1) == "strict-transport-security"' <<<"$head")"
-  [[ -z "$hsts" ]] && pass "$kind: no HSTS (ruumapps.net)" || fail "$kind: HSTS on $host"
+  hsts="$(awk -F': ' 'tolower($1) == "strict-transport-security" {print $2}' <<<"$head")"
+  problem="$(hsts_app "$hsts")"
+  if [[ -n "$problem" ]]; then
+    fail "$kind: $host: $problem"
+  else
+    pass "$kind: HSTS for $host only ($hsts)"
+    case "$issuer" in *STAGING* | *"Fake LE"*) echo "NOTE $kind: the edge uses the Let's Encrypt staging CA, but the gateway does not know the issuer and sends '$hsts'; browsers ignore HSTS over an untrusted certificate (backlog KEK-3)" ;; esac
+  fi
   grep -qi '^server:' <<<"$head" && fail "$kind: a Server header on $host" || pass "$kind: no Server header"
   case "$code" in
     200) pass "$kind: $host answers 200 (a public app)" ;;

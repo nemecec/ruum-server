@@ -208,6 +208,7 @@ check the files).
 | `authz/spicedb` | preshared key, DSN | SpiceDB |
 | `ruum/ruum-server-env` | DSN of `ruum_app` (data rights only: no DDL, read-only `_sqlx_migrations`), Hetzner S3 key, SpiceDB key, token and content keys, allow-list | ruum-server (serving pods) |
 | `ruum/ruum-migrate-db` | DSN of the owner `ruum` (DDL) | the migration Job only (created by the deploy controller; the deployer cannot reach it, backlog O-34) |
+| `ruum/ruum-local-kek` | the key-encryption key of the tenant keys (`kek`: 32 raw bytes, decoded from `STG_RUUM_LOCAL_KEK` of `secrets-init.sh`); `apply.sh` never replaces it with another value, because the tenant keys it wraps would be lost (backlog KEK-1: OpenBao) | ruum-server (a read-only file, `RUUM_LOCAL_KEK_FILE`) |
 | `ruum/ruum-oidc` | OIDC client ID (`client-id`) and the Zitadel IdP IDs of Google and Microsoft (`idp-google`, `idp-microsoft`, for `RUUM_OIDC_IDP_*`), made by `ops/zitadel-bootstrap.sh` | ruum-server |
 | `ops/blob-copy` | Hetzner S3 key, backup writer key, rclone crypt password and salt | the nightly copy |
 | `nats/nats-auth` | the ruum user's password | NATS |

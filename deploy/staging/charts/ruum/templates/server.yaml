@@ -119,9 +119,11 @@ spec:
           # - RUUM_OIDC_CLIENT_SECRET: ruum-web is a public client with PKCE (zitadel-bootstrap.sh);
           # - RUUM_OIDC_REDIRECT_URI: the default <RUUM_PUBLIC_URL>/v1/auth/callback is the URI
           #   that zitadel-bootstrap.sh registers;
-          # - RUUM_DBHOST_URL and a KEK (RUUM_LOCAL_KEK_FILE, RUUM_OPENBAO_*): staging runs step 1
-          #   (decision 0007) and has no data cluster, so createDatabase answers 422 and no tenant
-          #   key is made. Add them together with a data cluster.
+          # - RUUM_DBHOST_URL: staging runs step 1 (decision 0007) and has no data cluster, so
+          #   createDatabase answers 422. Add it with a data cluster.
+          # RUUM_LOCAL_KEK_FILE is set (below), although staging has no databases: app sign-in,
+          # the runtime API and telemetry make tenant keys too, and the server refuses to start
+          # with Postgres but without a KEK (staging 2026-12-02: two replicas with random KEKs).
           envFrom:
             # DATABASE_URL (the role ruum_app: data rights only, no DDL, read-only
             # _sqlx_migrations; the owner's DSN is only in the migration Job), RUUM_S3_ACCESS_KEY_ID, RUUM_S3_SECRET_ACCESS_KEY,
@@ -177,6 +179,10 @@ spec:
             # PUT bodies of the WebDAV host (ruum_webdav::SPOOL_DIR_ENV).
             - { name: RUUM_DAV_SPOOL_DIR, value: /spool }
             - { name: TMPDIR, value: /tmp }
+            # The KEK of the tenant keys: a file of 32 bytes from the Secret ruum-local-kek
+            # (k8s/apply.sh, secrets-init.sh STG_RUUM_LOCAL_KEK), the same on every replica.
+            # The value is a path; the key is never in an env value. Backlog KEK-1: OpenBao.
+            - { name: RUUM_LOCAL_KEK_FILE, value: /var/run/secrets/ruum-kek/kek }
             {{- if $kube }}
             # The runtime driver of the sandboxes (backlog I6-1): gVisor pods in ruum-apps; the
             # egress proxy's Service is their only way out (network policies). No egress control
@@ -265,6 +271,7 @@ spec:
             - { name: pg-ca, mountPath: /pg-ca, readOnly: true }
             - { name: spool, mountPath: /spool }
             - { name: tmp, mountPath: /tmp }
+            - { name: local-kek, mountPath: /var/run/secrets/ruum-kek, readOnly: true }
             {{- if $kube }}
             - { name: kube-api, mountPath: /var/run/secrets/ruum-kube, readOnly: true }
             - { name: record-key, mountPath: /var/run/secrets/ruum-runtime, readOnly: true }
@@ -279,6 +286,10 @@ spec:
           emptyDir: { sizeLimit: 2Gi }
         - name: tmp
           emptyDir: { sizeLimit: 256Mi }
+        # The KEK (see RUUM_LOCAL_KEK_FILE): only the server pods hold it. No `optional`: without
+        # the Secret the pod does not start, as the server would not.
+        - name: local-kek
+          secret: { secretName: ruum-local-kek, items: [{ key: kek, path: kek }], defaultMode: 0440 }
         {{- if $kube }}
         # A token of ruum/ruum-server for the API server only (one hour, renewed by the kubelet;
         # the driver reads the file for every call) and the cluster CA.

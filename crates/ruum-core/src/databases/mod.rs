@@ -2093,8 +2093,10 @@ pub struct DatabaseParts {
     pub queries: Arc<dyn query::QueryLogStore>,
 }
 
-/// A key-encryption key that lives in memory only, for a process that makes no tenant key (no
-/// engine) or for tests.
+/// A key-encryption key that lives in memory only: for tests and for a server without
+/// `DATABASE_URL`, whose tenant keys live in memory too. Never for a durable key store: a tenant
+/// key that it wraps cannot be unwrapped by another process or after a restart (staging
+/// 2026-12-02; `ruum-server` `wiring::choose_kek` refuses that).
 pub fn throwaway_kek() -> Arc<dyn crate::privacy::keys::KeyWrapper> {
     Arc::new(crate::privacy::keys::LocalKekWrapper::from_bytes(
         &rand::random(),

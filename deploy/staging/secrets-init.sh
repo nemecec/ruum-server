@@ -53,6 +53,12 @@ add STG_EGRESS_CONTROL_TOKEN "$(rand_alnum 48)"
 # The record key of the Kubernetes runtime driver (backlog S-89): 32 bytes, hexadecimal. It seals
 # the values in the sandbox records; only the server pods mount it (Secret ruum-runtime-record-key).
 add STG_RUUM_RUNTIME_RECORD_KEY "$(openssl rand -hex 32)"
+# The key-encryption key (KEK) of the tenant keys (table tenant_keys): 32 random bytes, base64.
+# ruum-server does not start with Postgres but without a KEK (wiring.rs choose_kek). k8s/apply.sh
+# decodes it into the Secret ruum/ruum-local-kek (the raw 32 bytes the server reads from
+# RUUM_LOCAL_KEK_FILE), mounted read-only into the server pods only. Never change it: every
+# tenant key it wraps would be lost. Backlog KEK-1 moves it to OpenBao.
+add STG_RUUM_LOCAL_KEK "$(openssl rand -base64 32 | tr -d '\n')"
 # The cluster registry (card I6-13): the nodes' pull and the builder's push password.
 add STG_REGISTRY_PULL_PASSWORD "$(rand_alnum 40)"
 add STG_REGISTRY_PUSH_PASSWORD "$(rand_alnum 40)"

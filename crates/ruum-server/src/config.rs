@@ -55,8 +55,10 @@ pub struct Config {
     pub s3_bucket: Option<String>,
     /// `RUUM_DBHOST_URL`: the `ruum_dbhost` URL of the data cluster (card D-1). Without it the
     /// server has no database engine and `createDatabase` answers `422` (no node is made).
-    /// With it the server needs a key-encryption key (`RUUM_LOCAL_KEK_FILE` or
-    /// `RUUM_OPENBAO_ADDR`) or it does not start. `wiring::install_databases` reads it.
+    /// With it, and with `DATABASE_URL` alone too, the server needs a key-encryption key
+    /// (`RUUM_LOCAL_KEK_FILE` or `RUUM_OPENBAO_ADDR`) or it does not start: tenant keys are
+    /// made by app sign-in, the runtime API and telemetry as well. `wiring::install_databases`
+    /// reads it.
     pub dbhost_url: Option<String>,
     /// `RUUM_REQUEST_TIMEOUT_SECONDS`: a request without an answer after this time gets `408`
     /// (default 120; the longest long poll is 30 seconds).

@@ -234,6 +234,25 @@ if [[ -n "${STG_RUUM_RUNTIME_RECORD_KEY:-}" ]]; then
   [[ "$STG_RUUM_RUNTIME_RECORD_KEY" =~ ^[0-9a-f]{64}$ ]] || die "STG_RUUM_RUNTIME_RECORD_KEY is not 64 lowercase hexadecimal characters"
   printf 'record-key=%s\n' "$STG_RUUM_RUNTIME_RECORD_KEY" | secret ruum ruum-runtime-record-key
 fi
+# The KEK of the tenant keys (a file in the server pods: RUUM_LOCAL_KEK_FILE). Required: the
+# server does not start with Postgres but without one. The Secret holds the raw 32 bytes; the
+# value is never printed. An existing Secret with another KEK is never replaced: the tenant keys
+# it wraps would become unreadable (README "Secrets"; backlog KEK-1).
+[[ -n "${STG_RUUM_LOCAL_KEK:-}" ]] || die "STG_RUUM_LOCAL_KEK is missing (deploy/staging/secrets-init.sh makes it, then secrets-push.sh platform)"
+[[ "$STG_RUUM_LOCAL_KEK" =~ ^[A-Za-z0-9+/]{43}=$ ]] || die "STG_RUUM_LOCAL_KEK is not the base64 of 32 bytes"
+[[ "$(printf '%s' "$STG_RUUM_LOCAL_KEK" | base64 -d 2>/dev/null | wc -c | tr -d ' ')" == 32 ]] || die "STG_RUUM_LOCAL_KEK does not decode to 32 bytes"
+kek_now="$(k -n ruum get secret ruum-local-kek -o jsonpath='{.data.kek}' 2>/dev/null || true)"
+if [[ -z "$kek_now" ]]; then
+  printf '%s' "$STG_RUUM_LOCAL_KEK" | base64 -d |
+    k create secret generic ruum-local-kek -n ruum --from-file=kek=/dev/stdin --dry-run=client -o yaml |
+    k apply -f - >/dev/null
+  log "secret ruum/ruum-local-kek (new)"
+elif [[ "$kek_now" == "$STG_RUUM_LOCAL_KEK" ]]; then
+  log "secret ruum/ruum-local-kek (unchanged)"
+else
+  die "the Secret ruum/ruum-local-kek holds another KEK than STG_RUUM_LOCAL_KEK; refusing to replace it (the stored tenant keys would become unreadable)"
+fi
+unset kek_now
 # The cluster registry (card I6-13): two users, pull for the nodes (Talos RegistryAuthConfig) and
 # push for the builder; no anonymous access. The registry reads bcrypt hashes (htpasswd of the
 # tools image); the builder reads its password from a file in the server pods. Optional until

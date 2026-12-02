@@ -37,7 +37,8 @@
 
 (platform_headers) {
 	header {
-		# HSTS only on the staging.ruum.space names, never on ruumapps.net (stgsec S-6).
+		# HSTS with includeSubDomains only on the staging.ruum.space names. The edge never sends
+		# HSTS on ruumapps.net names (stgsec S-6): app hosts get it from the gateway, per host.
 		# Short while the CA is the untrusted Let's Encrypt staging CA, so a browser that
 		# saw it is not locked out for a year.
 		Strict-Transport-Security "max-age={{ if eq .Values.acme.issuer "letsencrypt-staging" }}300{{ else }}31536000{{ end }}; includeSubDomains"
@@ -123,8 +124,10 @@
 # app gateway, which checks every request (docs/STEP3.md "How an app runs" rule 3) and sets the
 # answer's headers itself. On-demand TLS only here and for the tenant content hosts: Caddy asks
 # ruum-server's internal listener, which answers 200 only for a host of an existing app, and
-# fails closed. No HSTS (ruumapps.net, stgsec S-6). The gateway drops X-Forwarded-*, Forwarded
-# and X-Real-IP before an app sees the request (decision 0006 G).
+# fails closed. The edge adds no HSTS here: the gateway sends `max-age=31536000` for each app host,
+# without includeSubDomains or preload (proxy.rs security_headers, card G-1a; ops/smoke-apps.sh
+# checks it), so no other name under ruumapps.net is pinned. The gateway drops X-Forwarded-*,
+# Forwarded and X-Real-IP before an app sees the request (decision 0006 G).
 *.*.{{ .Values.hosts.apps }} {
 	tls {
 		on_demand

@@ -69,7 +69,7 @@ RUUM_DAV_SPOOL_DIR optional
 # the gateway's RUUM_APPS_DOMAIN. Default ruumapps.net (production).
 RUUM_APPS_DOMAIN optional
 
-# Databases (card D-1): the data cluster and the key-encryption key. Off without RUUM_DBHOST_URL.
+# Databases (card D-1): the data cluster. Off without RUUM_DBHOST_URL.
 RUUM_DBHOST_URL optional
 RUUM_DATA_CLUSTER optional
 RUUM_PG_DUMP optional
@@ -80,7 +80,11 @@ RUUM_DATA_APP_PORT optional
 RUUM_DATA_APP_TENANT_SHARE optional
 RUUM_APP_DB_SSLMODE optional
 RUUM_APP_DB_BRANCH_WAIT_SECS optional
-RUUM_LOCAL_KEK_FILE optional
+# The key-encryption key of the tenant keys (privacy/keys.rs). With DATABASE_URL the server does
+# not start without one (wiring.rs choose_kek): app sign-in, the runtime API and telemetry make
+# tenant keys, not only databases. Deploys use the KEK file for now (a Secret mounted read-only);
+# when they move to OpenBao (backlog KEK-1), RUUM_OPENBAO_ADDR becomes the required name.
+RUUM_LOCAL_KEK_FILE required
 RUUM_OPENBAO_ADDR optional
 RUUM_OPENBAO_TOKEN optional
 RUUM_OPENBAO_TRANSIT_MOUNT optional

@@ -12,8 +12,10 @@
 //! (`RUUM_OPENBAO_ADDR`), the typed node store and the provider `ruum.database`. The server
 //! never uses the memory engine: without `RUUM_DBHOST_URL` it has no engine, and every
 //! `createDatabase` answers `422 validation_failed` (hint: no database cluster) before a node
-//! exists; `engine: sqlite` answers so too until card E-3. With `RUUM_DBHOST_URL` but no KEK,
-//! the server refuses to start.
+//! exists; `engine: sqlite` answers so too until card E-3. With `DATABASE_URL` or
+//! `RUUM_DBHOST_URL` but no KEK, the server refuses to start: tenant keys are made by app
+//! sign-in, the runtime API and telemetry too, not only by databases ([`choose_kek`]). Only the
+//! in-memory server (no `DATABASE_URL`) runs on a random KEK of its process, with a warning.
 
 use anyhow::Context as _;
 use ruum_core::Services;
@@ -192,18 +194,12 @@ pub async fn install_databases(
 ) -> anyhow::Result<()> {
     let mut engines = Engines::none();
     let cluster = PostgresConfig::from_env();
-    let wrapper = match (wrapper_from_env(), &cluster) {
-        (Ok(w), _) => w,
-        (Err(e), Some(_)) => {
-            return Err(anyhow::anyhow!(
-                "RUUM_DBHOST_URL is set but there is no key-encryption key: {e}"
-            ));
-        }
-        (Err(_), None) => {
-            // No engine, so no key is ever made; a throwaway KEK keeps the type whole.
-            databases::throwaway_kek()
-        }
-    };
+    let wrapper = choose_kek(
+        wrapper_from_env(),
+        kek_configured(),
+        pool.is_some(),
+        cluster.is_some(),
+    )?;
     if let Some(config) = cluster {
         let engine = PostgresEngine::connect(config)
             .await
@@ -253,6 +249,54 @@ pub async fn install_databases(
     };
     databases::install(services, parts).context("set up the database area")?;
     Ok(())
+}
+
+/// Whether the environment names a key-encryption key (`RUUM_OPENBAO_ADDR` or
+/// `RUUM_LOCAL_KEK_FILE`, not empty). Only the names are read here, never the key.
+fn kek_configured() -> bool {
+    use ruum_core::privacy::keys::{LOCAL_KEK_FILE_ENV, OPENBAO_ADDR_ENV};
+    [OPENBAO_ADDR_ENV, LOCAL_KEK_FILE_ENV]
+        .iter()
+        .any(|n| std::env::var(n).is_ok_and(|v| !v.is_empty()))
+}
+
+/// The key-encryption key (KEK) of the tenant keys. Tenant pseudonym keys (card Q-4, table
+/// `tenant_keys`) are made on first use by many paths, not only by databases: the gateway's app
+/// sign-in (pairwise subjects), the runtime API (holders, token exchange, delegations), the
+/// telemetry pipeline and its reads, and the database area. So:
+/// - a KEK that is set must open, whatever else is set;
+/// - with a durable key store (`DATABASE_URL`) or a data cluster (`RUUM_DBHOST_URL`) there must
+///   be a KEK: a random KEK per process wraps keys that another replica, or this one after a
+///   restart, can never unwrap;
+/// - only the memory store (laptop or tests: every key dies with the process) gets a random KEK.
+///
+/// The errors name the settings, never a key.
+fn choose_kek(
+    from_env: ruum_core::Result<Arc<dyn ruum_core::privacy::keys::KeyWrapper>>,
+    configured: bool,
+    durable_store: bool,
+    data_cluster: bool,
+) -> anyhow::Result<Arc<dyn ruum_core::privacy::keys::KeyWrapper>> {
+    match from_env {
+        Ok(w) => Ok(w),
+        Err(e) if configured => Err(anyhow::anyhow!("the key-encryption key does not open: {e}")),
+        Err(e) if data_cluster => Err(anyhow::anyhow!(
+            "RUUM_DBHOST_URL is set but there is no key-encryption key: {e}"
+        )),
+        Err(e) if durable_store => Err(anyhow::anyhow!(
+            "DATABASE_URL is set (tenant keys are stored in Postgres) but there is no \
+             key-encryption key: {e}. A random KEK per process would make the stored tenant \
+             keys unreadable on the other replicas and after a restart"
+        )),
+        Err(_) => {
+            tracing::warn!(
+                "NO KEY-ENCRYPTION KEY: the tenant keys use a random KEK of this process and live \
+                 in memory only (no DATABASE_URL); never run a deploy like this. Set \
+                 RUUM_LOCAL_KEK_FILE or RUUM_OPENBAO_ADDR"
+            );
+            Ok(databases::throwaway_kek())
+        }
+    }
 }
 
 /// The apps area of the server (card W-1): the provider `ruum.webapp` next to `ruum.database`
@@ -792,6 +836,58 @@ mod tests {
             access_key_id: "test-key".into(),
             secret_access_key: "test-secret".into(),
             force_path_style: true,
+        }
+    }
+
+    fn no_kek() -> ruum_core::Result<Arc<dyn ruum_core::privacy::keys::KeyWrapper>> {
+        Err(ruum_core::Error::Internal(
+            "no key-encryption key: set RUUM_OPENBAO_ADDR or RUUM_LOCAL_KEK_FILE".into(),
+        ))
+    }
+
+    /// Staging 2026-12-02: a server with Postgres but no KEK ran on a random KEK per replica; the
+    /// gateway's app sign-in made a tenant key on one replica that the other could not unwrap.
+    /// A durable key store (or a data cluster) without a KEK must stop the start, naming the
+    /// settings; only the memory store gets the throwaway KEK.
+    #[test]
+    fn a_durable_key_store_needs_a_kek() {
+        for (durable, cluster) in [(true, false), (false, true), (true, true)] {
+            let err = choose_kek(no_kek(), false, durable, cluster)
+                .err()
+                .expect("no start without a KEK")
+                .to_string();
+            assert!(
+                err.contains("RUUM_LOCAL_KEK_FILE") && err.contains("RUUM_OPENBAO_ADDR"),
+                "{err}"
+            );
+        }
+        let w = choose_kek(no_kek(), false, false, false).expect("the memory store starts");
+        assert!(w.kek_id().starts_with("local:"));
+        // Two processes, two throwaway KEKs: why a durable store must never get one.
+        let other = choose_kek(no_kek(), false, false, false).unwrap();
+        assert_ne!(w.kek_id(), other.kek_id());
+    }
+
+    /// A KEK that is set but does not open stops the start, also without Postgres.
+    #[test]
+    fn a_configured_kek_that_does_not_open_stops_the_start() {
+        let err = choose_kek(no_kek(), true, false, false)
+            .err()
+            .expect("a broken KEK setting is never replaced by a random KEK")
+            .to_string();
+        assert!(err.contains("does not open"), "{err}");
+    }
+
+    /// A KEK from the environment is used as it is, with or without a durable store.
+    #[test]
+    fn a_kek_from_the_environment_is_used() {
+        let kek: Arc<dyn ruum_core::privacy::keys::KeyWrapper> = Arc::new(
+            ruum_core::privacy::keys::LocalKekWrapper::from_bytes(&[7u8; 32]),
+        );
+        let id = kek.kek_id().to_string();
+        for (durable, cluster) in [(false, false), (true, false), (true, true)] {
+            let w = choose_kek(Ok(kek.clone()), true, durable, cluster).unwrap();
+            assert_eq!(w.kek_id(), id);
         }
     }
 
