@@ -167,7 +167,7 @@ describe('file browser', () => {
     const tab = { closed: false, opener: {}, location: { href: 'about:blank' }, close: vi.fn() }
     const openBlank = vi.spyOn(browser, 'openBlank').mockReturnValue(tab as unknown as Window)
     const details = await openDetails(user, 'notes.md')
-    await user.click(within(details).getByRole('button', { name: 'Preview' }))
+    await user.click(within(details).getByRole('button', { name: 'View' }))
     await waitFor(() => expect(tab.location.href).toMatch(/^data:/))
     expect(openBlank).toHaveBeenCalledTimes(1)
     expect(tab.opener).toBeNull()

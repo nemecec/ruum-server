@@ -1255,7 +1255,7 @@
       "maxLength": 30
     },
     "apps.preview.make": {
-      "description": "Apps page and app pages (web apps of a space: previews, versions, settings). Button: make a new preview from the app's folder.",
+      "description": "Apps page and app pages (web apps of a space: previews, versions, settings). Button, in the app header and in the dialog: make a new preview from the app's folder. Stands next to \"Open preview\", so the two must differ by more than the verb.",
       "tone": "neutral",
       "maxLength": 24
     },
@@ -3335,7 +3335,7 @@
       "maxLength": 60
     },
     "details.preview": {
-      "description": "Details panel of an item (file or folder). Label or heading: preview of the file.",
+      "description": "Details panel of an item, and the share link page. Button: open the file to look at it (in the browser, in a new tab). Not the app preview: Estonian \"Vaata\", never \"Eelvaade\" (glossary, \"view\").",
       "tone": "neutral",
       "maxLength": 30
     },
