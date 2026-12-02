@@ -251,7 +251,7 @@
     "apps.notLive": "{name} isn't live yet. Try a preview, then publish it.",
     "apps.open": "Open app",
     "apps.preview.address": "Preview address",
-    "apps.preview.address.hint": "Only people who can edit the app can open the preview. It uses no live data.",
+    "apps.preview.address.hint": "Only people who can edit the app can open the preview. It doesn't use real data.",
     "apps.preview.label": "What changed? (optional)",
     "apps.preview.labelHint": "A short name for the lists, like \"Sortable plant list\".",
     "apps.preview.labelPlaceholder": "Sortable plant list",

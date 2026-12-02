@@ -149,7 +149,7 @@ describe('deployment steps (card UX-4)', () => {
     const items = within(screen.getByRole('list', { name: 'Steps' })).getAllByRole('listitem')
     expect(within(items[0]).getByText('2 s')).toBeInTheDocument()
     // The ready note does not repeat the state; the access rule is the address hint.
-    expect(screen.getByText('Only people who can edit the app can open the preview. It uses no live data.')).toBeInTheDocument()
+    expect(screen.getByText("Only people who can edit the app can open the preview. It doesn't use real data.")).toBeInTheDocument()
     const folder = await screen.findByRole('link', { name: '/Garden site' })
     expect(folder).toHaveAttribute('href', `${team}/files/${appIds.site}`)
     await user.click(screen.getByRole('link', { name: 'Garden planner' }))

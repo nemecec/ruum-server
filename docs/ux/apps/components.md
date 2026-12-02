@@ -107,7 +107,7 @@ A record names no step: it goes to the step that ran at its time (from `started_
 
 **Ready preview.** No note repeats "Ready to try": the badge and the summary say it. The access
 rule is the hint under the preview address: "Only people who can edit the app can open the
-preview. It uses no live data."
+preview. It doesn't use real data."
 
 **Folder.** The page and the app overview name the folder the files come from as a path, linked
 to Files: "Folder: /Garden site, 2 files".
