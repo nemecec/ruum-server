@@ -49,7 +49,9 @@ stg_on_exit() {
 # The value of one name in the secrets file. The file is read line by line for that name and
 # never sourced, so no other secret gets into the shell.
 stg_secret() {
-  local name="$1" line value
+  # +x: a local inherits the export of a caller's variable of the same name, and grep is a child
+  # process (Kimi re-check of fix/kek-hsts, finding 1). The same in stg_secret_stream.
+  local +x name="$1" line value
   [[ -r "$STG_SECRETS" ]] || return 0
   line="$(grep -E "^(export +)?$name=" "$STG_SECRETS" | tail -n 1 || true)"
   [[ -n "$line" ]] || return 0
@@ -69,7 +71,7 @@ stg_missing() {
 
 # Prints NAME=value for each name (to be piped into stg_run). Never call it on a terminal.
 stg_secret_stream() {
-  local n v
+  local +x n v
   for n in "$@"; do
     v="$(stg_secret "$n")"
     [[ -n "$v" ]] && printf '%s=%s\n' "$n" "$v"

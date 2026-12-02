@@ -17,7 +17,9 @@ rand_b64url() { openssl rand -base64 "$1" | tr -d '\n=' | tr '+/' '-_'; }
 rand_alnum() { LC_ALL=C tr -dc 'A-Za-z0-9' </dev/urandom | head -c "$1"; }
 
 add() {
-  local name="$1" value="$2"
+  # +x: a local inherits the export of a caller's variable of the same name, and grep and tail
+  # below are child processes (Kimi re-check of fix/kek-hsts, finding 1).
+  local +x name="$1" value="$2"
   if grep -qE "^(export +)?$name=." "$FILE"; then
     return
   fi

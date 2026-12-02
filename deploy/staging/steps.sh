@@ -76,7 +76,8 @@ UNEXPORTED_SECRET_NAMES="STG_RUUM_LOCAL_KEK"
 # Read NAME=value lines from stdin until __END__. Only names in the allow-list are kept; they are
 # exported, except UNEXPORTED_SECRET_NAMES.
 read_secrets() {
-  local allowed=" $* " line name
+  # +x: a local inherits the export of a caller's variable of the same name; line holds secrets.
+  local +x allowed=" $* " line name
   while IFS= read -r line; do
     [[ "$line" == __END__ ]] && break
     name="${line%%=*}"

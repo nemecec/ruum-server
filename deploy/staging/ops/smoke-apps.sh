@@ -73,18 +73,30 @@ else
   pass "no certificate for an unknown app host"
 fi
 
-# hsts_app VALUES: nothing when VALUES (the Strict-Transport-Security header values of one answer,
-# one per line) are the HSTS an app host must send, else the problem. Exactly one header (a browser
-# obeys only the first, RFC 6797 section 8.1), exactly one max-age, above 0 (max-age=0 removes
-# HSTS), neither includeSubDomains nor preload. tests/run.sh runs it.
+# hsts_fields HEAD: the value of every Strict-Transport-Security field of the response header
+# block HEAD (CR removed), one per line, empty values kept as empty lines; optional whitespace
+# after the colon.
+hsts_fields() {
+  awk 'tolower($0) ~ /^strict-transport-security[ \t]*:/ { sub(/^[^:]*:[ \t]*/, ""); sub(/[ \t]+$/, ""); print }' <<<"$1"
+}
+
+# hsts_app HEAD: nothing when the response header block HEAD carries the HSTS an app host must
+# send, else the problem. Exactly one Strict-Transport-Security field, empty ones counted (a
+# browser obeys only the first, RFC 6797 section 8.1), exactly one max-age, above 0
+# (max-age=0 removes HSTS), neither includeSubDomains nor preload. tests/run.sh runs it.
 hsts_app() {
-  local v="$1" n age
-  n="$(grep -c . <<<"$v" || true)"
-  if [[ -z "$v" ]]; then
+  local n v age
+  n="$(grep -ciE '^strict-transport-security[[:space:]]*:' <<<"$1" || true)"
+  if [[ "$n" == 0 ]]; then
     echo "no HSTS (the gateway sets it per app host)"
     return
   elif [[ "$n" != 1 ]]; then
-    echo "$n HSTS headers (exactly one is wanted)"
+    echo "$n HSTS fields (exactly one is wanted)"
+    return
+  fi
+  v="$(hsts_fields "$1")"
+  if [[ -z "$v" ]]; then
+    echo "an empty HSTS field"
     return
   fi
   n="$(grep -oiE '(^|;)[[:space:]]*max-age[[:space:]]*=' <<<"$v" | wc -l | tr -d ' ')"
@@ -106,8 +118,8 @@ app_checks() {
   head="$(c -o /dev/null -D - "https://$host/" 2>/dev/null | tr -d '\r')"
   code="$(awk 'NR == 1 {print $2}' <<<"$head")"
   loc="$(awk -F': ' 'tolower($1) == "location" {print $2}' <<<"$head")"
-  hsts="$(awk -F': ' 'tolower($1) == "strict-transport-security" {print $2}' <<<"$head")"
-  problem="$(hsts_app "$hsts")"
+  hsts="$(hsts_fields "$head")"
+  problem="$(hsts_app "$head")"
   if [[ -n "$problem" ]]; then
     fail "$kind: $host: $problem"
   else

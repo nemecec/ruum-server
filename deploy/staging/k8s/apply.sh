@@ -24,6 +24,9 @@ if [[ -n "${STG_RUUM_LOCAL_KEK+x}" ]]; then
   printf 'error: %s\n' "STG_RUUM_LOCAL_KEK is set in the environment; it must come on file descriptor 3 (steps.sh platform)" >&2
   exit 1
 fi
+# unset first: a caller's export of kek_in or kek_now would survive a plain assignment and hand
+# the value to every child (Kimi re-check of fix/kek-hsts, finding 1).
+unset kek_in kek_now
 kek_in=""
 if { : <&3; } 2>/dev/null; then
   IFS= read -r -u 3 kek_in || true

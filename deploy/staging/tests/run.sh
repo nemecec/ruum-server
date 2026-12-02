@@ -2686,7 +2686,7 @@ awk '/^\{$/ { block = "" } { block = block $0 "\n" } /\} \| secret ruum ruum-ser
 # fails closed and writes it create-only and immutable (finding 2). The fd-3 reader at the top of
 # apply.sh and the KEK block run with a fake kubectl that saves the environment it would get.
 sed -n '/^# The KEK of the tenant keys comes on file descriptor 3/,/^fi$/p' "$STG/k8s/apply.sh" >"$TMP/kek-fd.sh"
-sed -n '/^kek_in=""$/,/^fi$/p' "$STG/k8s/apply.sh" >>"$TMP/kek-fd.sh"
+sed -n '/^unset kek_in kek_now$/,/^fi$/p' "$STG/k8s/apply.sh" >>"$TMP/kek-fd.sh"
 sed -n '/^# The KEK of the tenant keys (a file in the server pods/,/^unset kek_now kek_in$/p' "$STG/k8s/apply.sh" >"$TMP/kek-apply.sh"
 # kek_run <value on fd 3, or -none-> <answer of `get`, or -fail->: also KEK_ENV=<value> puts it
 # in the environment, and $TMP/kek-exists makes `create` answer AlreadyExists.
@@ -2713,9 +2713,9 @@ kek_run() {
     env >"$TMP/kek-env.self"
     . "$2"'
   if [[ "$1" == -none- ]]; then
-    env ${KEK_ENV:+STG_RUUM_LOCAL_KEK="$KEK_ENV"} bash -c "$script" _ "$TMP/kek-fd.sh" "$TMP/kek-apply.sh" "$TMP" 3<&-
+    env kek_in=exported-by-the-caller kek_now=exported-by-the-caller ${KEK_ENV:+STG_RUUM_LOCAL_KEK="$KEK_ENV"} bash -c "$script" _ "$TMP/kek-fd.sh" "$TMP/kek-apply.sh" "$TMP" 3<&-
   else
-    env ${KEK_ENV:+STG_RUUM_LOCAL_KEK="$KEK_ENV"} bash -c "$script" _ "$TMP/kek-fd.sh" "$TMP/kek-apply.sh" "$TMP" 3< <(printf '%s\n' "$1")
+    env kek_in=exported-by-the-caller kek_now=exported-by-the-caller ${KEK_ENV:+STG_RUUM_LOCAL_KEK="$KEK_ENV"} bash -c "$script" _ "$TMP/kek-fd.sh" "$TMP/kek-apply.sh" "$TMP" 3< <(printf '%s\n' "$1")
   fi
 }
 # A KEK whose 32 raw bytes are printable, so a grep finds them as well as the base64.
@@ -2759,11 +2759,36 @@ grep -q 'STG_RUUM_LOCAL_KEK' <<<"$(sed -n '/^set -euo pipefail$/,/^HERE=/p' "$ST
 # steps.sh: read_secrets keeps the KEK in a shell variable that is not exported (also when the
 # caller had exported it), and the platform step hands it to apply.sh on fd 3.
 { sed -n '/^UNEXPORTED_SECRET_NAMES=/p' "$STG/steps.sh"; sed -n '/^read_secrets() {$/,/^}$/p' "$STG/steps.sh"; } >"$TMP/rs.sh"
-rs_out="$(STG_RUUM_LOCAL_KEK=stale bash -c '
+rs_out="$(STG_RUUM_LOCAL_KEK=stale line=stale name=stale allowed=stale bash -c 'export line name allowed; 
   . "$1"
   printf "STG_RUUM_LOCAL_KEK=%s\nSTG_NATS_RUUM_PASSWORD=pw\n__END__\n" "$2" | { read_secrets STG_RUUM_LOCAL_KEK STG_NATS_RUUM_PASSWORD; [[ "$STG_RUUM_LOCAL_KEK" == "$2" ]] && echo held; env | grep -c -e "$2" -e "^STG_RUUM_LOCAL_KEK=" -e "$3" || true; env | grep -c "^STG_NATS_RUUM_PASSWORD=pw$" || true; }' _ "$TMP/rs.sh" "$kv" "$kraw")"
 [[ "$rs_out" == $'held\n0\n1' ]] && ok "steps.sh read_secrets holds the KEK unexported (no child environment has it) and still exports the others" ||
   bad "steps.sh read_secrets: the KEK is exported or lost ($(tr '\n' ' ' <<<"$rs_out"))"
+# Kimi re-check of fix/kek-hsts, finding 1: a variable that holds the KEK must not inherit a
+# caller's export (a plain assignment keeps it, a local inherits it). An env spy on PATH saves the
+# environment of every grep, tail, tr, head and openssl that lib.sh stg_secret_stream and
+# secrets-init.sh start, with the names that hold the value exported by the caller.
+mkdir -p "$TMP/envspy"
+for t in grep tail tr head openssl; do
+  real="$(type -P "$t")"
+  printf '#!/bin/sh\nenv >>"$ENVSPY_OUT"\nexec %s "$@"\n' "$real" >"$TMP/envspy/$t"
+  chmod +x "$TMP/envspy/$t"
+done
+{ sed -n '/^stg_secret() {$/,/^}$/p' "$STG/lib.sh"; sed -n '/^stg_secret_stream() {$/,/^}$/p' "$STG/lib.sh"; } >"$TMP/stream.sh"
+printf 'STG_RUUM_LOCAL_KEK=%s\nSTG_NATS_RUUM_PASSWORD=pw\n' "$kv" >"$TMP/spy-secrets.env"
+: >"$TMP/envspy.out"
+n=n v=v line=line value=value name=name ENVSPY_OUT="$TMP/envspy.out" STG_SECRETS="$TMP/spy-secrets.env" PATH="$TMP/envspy:$PATH" \
+  bash -c 'export n v line value name; . "$1"; stg_secret_stream STG_RUUM_LOCAL_KEK STG_NATS_RUUM_PASSWORD STG_ACME_EMAIL >/dev/null' _ "$TMP/stream.sh"
+[[ -s "$TMP/envspy.out" ]] && ! grep -qF "$kv" "$TMP/envspy.out" &&
+  ok "lib.sh stg_secret_stream hands the KEK to no child environment, also with its locals exported by the caller" || bad "lib.sh stg_secret_stream leaks the KEK into a child environment"
+cp /dev/null "$TMP/spy-init.env"
+: >"$TMP/envspy.out"
+name=name value=value ENVSPY_OUT="$TMP/envspy.out" RUUM_SECRETS_FILE="$TMP/spy-init.env" PATH="$TMP/envspy:$PATH" \
+  bash -c 'export name value; bash "$1"' _ "$STG/secrets-init.sh" >"$TMP/init.out" 2>&1
+ikek="$(sed -n 's/^STG_RUUM_LOCAL_KEK=//p' "$TMP/spy-init.env")"
+[[ -n "$ikek" && -s "$TMP/envspy.out" ]] && ! grep -qF "$ikek" "$TMP/envspy.out" "$TMP/init.out" &&
+  ok "secrets-init.sh hands the new KEK to no child environment and prints it nowhere, also with its locals exported by the caller" ||
+  bad "secrets-init.sh leaks the new KEK (or made none: $(head -c 200 "$TMP/init.out"))"
 grep -qF 'bash "$HERE/k8s/apply.sh" "$generation" "$restore_from" 3< <(printf '"'"'%s\n'"'"' "${STG_RUUM_LOCAL_KEK:-}")' "$STG/steps.sh" &&
   ok "steps.sh platform hands the KEK to apply.sh on file descriptor 3" || bad "steps.sh platform does not hand the KEK on fd 3"
 grep -h 'STG_RUUM_LOCAL_KEK' "$STG/steps.sh" "$STG/k8s/apply.sh" | grep -v '^ *#' | grep -E 'export |--from-literal|-e STG_|env STG_' &&
@@ -2835,16 +2860,32 @@ sa="$STG/ops/smoke-apps.sh"
 bash -n "$sa" && grep -qF 'BLOCKED' "$sa" && grep -qF 'decision 0008-5' "$sa" && ok "smoke-apps.sh reports the node22 check as blocked while the driver, builder and registry are off" || bad "smoke-apps.sh"
 # HSTS of app hosts (card G-1a; stgsec S-6 is about the edge and the content host): the gateway's
 # per-host header passes; none, no max-age, includeSubDomains or preload fail.
-awk '/^hsts_app\(\) \{$/,/^\}$/' "$sa" >"$TMP/hsts-app.sh"
-hsts_try() { bash -c '. "$1"; hsts_app "$2"' _ "$TMP/hsts-app.sh" "$1"; }
-[[ -s "$TMP/hsts-app.sh" && -z "$(hsts_try 'max-age=31536000')" && -z "$(hsts_try 'max-age=300')" ]] &&
+awk '/^hsts_fields\(\) \{$/,/^\}$/' "$sa" >"$TMP/hsts-app.sh"
+awk '/^hsts_app\(\) \{$/,/^\}$/' "$sa" >>"$TMP/hsts-app.sh"
+# hsts_head HEAD: the check on a raw response header block; hsts_try VALUES: one
+# Strict-Transport-Security field per line of VALUES (none when empty).
+hsts_head() { bash -c '. "$1"; hsts_app "$2"' _ "$TMP/hsts-app.sh" "$1"; }
+hsts_try() {
+  local h=$'HTTP/2 302\nlocation: https://x/\n' l
+  if [[ -n "$1" ]]; then while IFS= read -r l; do h+="Strict-Transport-Security: $l"$'\n'; done <<<"$1"; fi
+  hsts_head "$h"
+}
+[[ -s "$TMP/hsts-app.sh" && -z "$(hsts_try 'max-age=31536000')" && -z "$(hsts_try 'max-age=300')" &&
+  -z "$(hsts_head $'HTTP/2 200\nstrict-transport-security:max-age=31536000\n')" ]] &&
   ok "smoke-apps.sh accepts the gateway's per-host HSTS (max-age=31536000)" || bad "smoke-apps.sh refuses the gateway's HSTS"
 hb=0
 for v in '' 'includeSubDomains' 'max-age=31536000; includeSubDomains' 'max-age=31536000; preload' 'max-age=1; IncludeSubdomains; preload' 'max-age=abc' \
   'max-age=0' 'max-age=000' 'max-age=31536000; max-age=0' $'max-age=0\nmax-age=31536000' $'max-age=31536000\nmax-age=31536000' 'max-age=0, max-age=31536000'; do
   [[ -n "$(hsts_try "$v")" ]] || { bad "smoke-apps.sh accepts the app-host HSTS '$v'"; hb=1; }
 done
-[[ $hb == 0 ]] && ok "smoke-apps.sh fails an app host without HSTS, with max-age=0, with no or two max-age, with two HSTS headers, or with includeSubDomains or preload"
+# Kimi re-check, finding 2: empty fields count as fields.
+for h in $'HTTP/2 200\nStrict-Transport-Security:\nStrict-Transport-Security: max-age=31536000\n' \
+  $'HTTP/2 200\nStrict-Transport-Security: max-age=31536000\nstrict-transport-security: \n' \
+  $'HTTP/2 200\nStrict-Transport-Security:\n' $'HTTP/2 200\nStrict-Transport-Security:   \n'; do
+  [[ -n "$(hsts_head "$h")" ]] || { bad "smoke-apps.sh accepts the header block $(printf '%q' "$h")"; hb=1; }
+done
+[[ $hb == 0 ]] && ok "smoke-apps.sh fails an app host without HSTS, with an empty or a second HSTS field, with max-age=0, with no or two max-age, or with includeSubDomains or preload"
+grep -qF 'problem="$(hsts_app "$head")"' "$sa" && ok "smoke-apps.sh checks the raw header block (every HSTS field, empty ones too)" || bad "smoke-apps.sh checks extracted HSTS values, not the header block"
 grep -qF 'no HSTS (ruumapps.net)' "$sa" && bad "smoke-apps.sh still wants no HSTS on app hosts" || ok "smoke-apps.sh no longer wants app hosts without HSTS"
 grep -qF '[[ "$hsts" == max-age=*includeSubDomains* && "$hsts" != *preload* ]]' "$STG/ops/smoke.sh" && grep -qF 'no HSTS on $CONTENT' "$STG/ops/smoke.sh" &&
   ok "smoke.sh keeps the platform names' rule (includeSubDomains, no preload) and no HSTS on the content host" || bad "smoke.sh lost the platform names' HSTS rule"
