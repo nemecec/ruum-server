@@ -94,7 +94,9 @@ From the UX review of 2026-12-01 (findings C10 to C12, rule R9), card ET-1.
   English (et „Sammude logi, inglise keeles“). The server messages that people still see in English
   are backlog rows ET1-1 to ET1-6 (`docs/backlog/2026-12-02-et1.md`).
 - **Translations ship reviewed.** Estonian strings of a screen in a release for people carry the
-  status `agent-reviewed` (or a person's review), not `machine`.
+  status `agent-reviewed` (or a person's review), not `machine`. The Estonian review of 2026-12-02
+  was a copy edit without the back-translation and the rendered screens of design 12.4.1 step 4
+  (`i18n.md`, "Estonian"; backlog row ET1-8).
 
 ## 3. Main messages
 

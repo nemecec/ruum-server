@@ -17,7 +17,7 @@ agent acts for. "App role only" is a person with an app role and no Ruum access 
 | App page, Overview (A3) | no (not in Files) | facts, "Open app" | + traffic, errors, previews, requests | + secrets missing | |
 | Open a preview | | | yes | yes | |
 | Versions (A4), Go back | | list only | yes | yes | |
-| Preview page (A5), Make a preview | | | yes | yes | |
+| Preview page (A5), New preview | | | yes | yes | |
 | Publish (A6) | | | yes (and Can manage on every database a migration changes) | yes | |
 | Decide a publish request (A6) | | | | yes | yes (with the rights the publish needs) |
 | Logs (A7), Issues (A8) | | | yes | yes | |
@@ -397,7 +397,7 @@ Record panel (right; a sheet on the phone):
 | The preview uses a masked copy of tracker: personal  |
 | values are stand-ins.                                |
 |                                                      |
-|                      [Cancel]  [Make a preview]      |
+|                      [Cancel]  [New preview]         |
 +------------------------------------------------------+
 ```
 

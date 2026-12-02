@@ -182,11 +182,11 @@ Journeys J15 to J21 (`journeys.md`), screens A1 to A16 (`screens.md`).
 | Summary | Ruum adds these lines to app.yaml and makes a preview. The live app doesn't change until you publish. |
 | Masked line | The preview uses a masked copy of *tracker*: personal values are stand-ins. |
 | Archive source | This app comes from an archive, so Ruum can't change its app.yaml. Add these lines, or ask your agent to: [Copy lines] |
-| Buttons | Make a preview / Copy lines / Close |
+| Buttons | New preview / Copy lines / Close (the same button name as on the app page, `../copy.md` 2.1, rule R9) |
 | Toast | Made a preview with access to *tracker*. |
 | Remove title | Remove *app*'s access to *tracker*? |
 | Remove body | Ruum removes these lines from app.yaml and makes a preview. The live app keeps the access until you publish. |
-| Remove button | Make a preview without it |
+| Remove button | Make a preview without it (a different message: a sentence that says what the button does, so the verb stays; it never stands next to "Open preview") |
 | API kind helper | The other app's team decides which calls are allowed. You need Can manage on it, or its role that can give these calls. |
 | Database page fact (C-36) | Apps: *Project tracker* can change data. |
 

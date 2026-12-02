@@ -126,8 +126,11 @@ export function visibleLength(elements) {
   return n
 }
 
-/** A file name with an extension (app.yaml, index.html): kept as it is, not a glossary term. */
-export const FILE_NAME = /(^|[^\p{L}.])[\p{L}\d_-]+\.(yaml|yml|json|html|md|txt|toml)(?![\p{L}\d])/gu
+/**
+ * A file name with an extension (app.yaml, index.html): kept as it is, not a glossary term. Only
+ * the glossary rule (5) removes it; the keep and untranslated rules read the whole text.
+ */
+export const FILE_NAME = /(^|[^\p{L}.])[\p{L}\d_-]+\.(?:yaml|yml|toml|json|js|ts|html|css|md|txt|sql)(?![\p{L}\d])/giu
 
 /** A word that is "ruum" or one of its forms: ruumi, ruumis, Ruumiga, ... (not meeskonnaruum). */
 const RUUM_WORD = /(^|[^\p{L}])(ruum\p{L}*)/giu
@@ -268,7 +271,9 @@ const escape = (s) => s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
 
 /** Does an English text use the term (also as a plural)? */
 function usesTerm(text, term) {
-  return new RegExp(`(^|[^\\p{L}])${escape(term)}(s|es)?($|[^\\p{L}])`, 'iu').test(text)
+  // A file name is not a term: "app.yaml" does not use the term "app" (card ET-1).
+  const words = text.replace(FILE_NAME, '$1 ')
+  return new RegExp(`(^|[^\\p{L}])${escape(term)}(s|es)?($|[^\\p{L}])`, 'iu').test(words)
 }
 
 /** Does a text have the word as it is (case-sensitive, not inside a longer word before it)? */
@@ -323,8 +328,7 @@ export function checkCatalogue({ tag, source, catalogue, glossary, context = {} 
     for (const forms of pluralForms(have))
       for (const form of needed) if (!forms.includes(form)) fail(key, 'plural', `a plural has no "${form}" form (${tag} needs ${needed.join(', ')})`)
 
-    // A file name such as app.yaml is not the glossary term "app" (it stays as it is).
-    const en = literalText(want).replace(FILE_NAME, ' ')
+    const en = literalText(want)
     const text = literalText(have)
     const lower = text.toLowerCase()
 

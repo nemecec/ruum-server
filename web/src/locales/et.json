@@ -3,7 +3,7 @@
     "locale": "et",
     "source": "en",
     "translation": "machine",
-    "note": "Translated anew on 2026-11-08 by a translator agent from en.json with the context file (locales/context/en.json), the glossary (docs/ux/glossary.md, column Estonian) and the style guide (docs/ux/style-guides/et.md). Copy pass of card ET-1 on 2026-12-02 (UX review C10 to C12): natural wording, one word per concept (glossary, \"One word per concept in Estonian\"), the product name never inflected. Every message checked by a reviewer agent on another model (Kimi k3.1-pro, 2026-12-02, verdict APPROVE): status agent-reviewed. Not yet checked by a person. status: per message, <state>:<hash> (machine or agent-reviewed; the hash is the start of the SHA-256 of the English message it was made from), kept by scripts/check-translations.mjs --mark. sameAsSource: messages that are the same as English on purpose (design 12.4.1).",
+    "note": "Translated anew on 2026-11-08 by a translator agent from en.json with the context file (locales/context/en.json), the glossary (docs/ux/glossary.md, column Estonian) and the style guide (docs/ux/style-guides/et.md). Copy pass of card ET-1 on 2026-12-02 (UX review C10 to C12): natural wording, one word per concept (glossary, \"One word per concept in Estonian\"), the product name never inflected. Every message checked by a reviewer agent on another model (Kimi k3.1-pro, 2026-12-02, verdict APPROVE): status agent-reviewed. That check was a copy edit of the en and et text pairs, without the back-translation and the rendered screens of design 12.4.1 step 4 (backlog row ET1-8). Not yet checked by a person. status: per message, <state>:<hash> (machine or agent-reviewed; the hash is the start of the SHA-256 of the English message it was made from), kept by scripts/check-translations.mjs --mark. sameAsSource: messages that are the same as English on purpose (design 12.4.1).",
     "sameAsSource": [
       "consent.agent",
       "database.engine",
@@ -1235,7 +1235,7 @@
     "account.identity.linked": "Seotud {when}",
     "account.language": "Keel",
     "account.language.browser": "Sama mis brauseris ({language})",
-    "account.language.changed": "Tehtud! Kasutajaliidese keel on nüüd: {language}.",
+    "account.language.changed": "Tehtud. Kasutajaliidese keel on nüüd: {language}.",
     "account.language.hint": "Salvestatakse sinu kontole, nii et see kehtib igas seadmes.",
     "account.language.label": "Kasutajaliidese keel",
     "account.language.pseudo": "Pseudokeel (testimiseks)",
