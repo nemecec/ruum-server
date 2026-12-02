@@ -45,6 +45,7 @@ import { ChangeSummary } from './ChangeSummary'
 import { deploymentChanges } from './changes'
 import { appBadge, deploymentBadge, isRunning, versionNumbers } from './status'
 import { deploymentTitle, useAppData, type AppData } from './useAppData'
+import { SourceFolder, type DeploymentPageState } from './DeploymentPage'
 
 export function AppPage() {
   const { appId = '', tab = 'overview' } = useParams()
@@ -132,6 +133,9 @@ function OverviewTab(props: { app: App; deployments: Deployment[]; tenantId: str
   const numbers = versionNumbers(deployments)
   const live = app.live_deployment
   const previews = deployments.filter((d) => d.environment === 'preview' && (d.state === 'ready' || isRunning(d)))
+  // The folder the app is built from: the live version's, else the newest preview's (UX-4, C5).
+  const from = live ?? deployments[0]
+  const source = from?.source.kind === 'folder' ? from.source.node_id : undefined
   return (
     <Stack gap={4}>
       {!live && (
@@ -169,6 +173,11 @@ function OverviewTab(props: { app: App; deployments: Deployment[]; tenantId: str
         <Fact label={t('apps.fact.access')}>
           {app.settings.access === 'public' ? t('apps.settings.access.public') : t('apps.settings.access.platform')}
         </Fact>
+        {source && (
+          <Fact label={t('apps.fact.folder')}>
+            <SourceFolder tenantId={tenantId} folderId={source} />
+          </Fact>
+        )}
       </Facts>
       <section aria-labelledby="previews-title">
         <Stack gap={2}>
@@ -386,7 +395,8 @@ function MakePreviewDialog({ app, deployments, onClose }: { app: App; deployment
             const text = label.trim() || undefined
             const d = last ? await deployAgain(app.node.id, last, text) : await deployFolder(app.node.id, app.node.parent_id!, text)
             onClose()
-            navigate(deploymentPath(tenant.id, d))
+            // The new preview's page shows its steps at once, from this answer (UX-4).
+            navigate(deploymentPath(tenant.id, d), { state: { deployment: d } satisfies DeploymentPageState })
           } catch (err) {
             setError(err)
             setBusy(false)

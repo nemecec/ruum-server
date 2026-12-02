@@ -75,8 +75,10 @@ describe('apps (card UI-APPS)', () => {
     expect(screen.getByText('Trying it in a browser')).toBeInTheDocument()
     expect(screen.getByText('Ruum opened 3 pages in a browser: no errors.')).toBeInTheDocument()
     expect((screen.getByRole('textbox', { name: 'Preview address' }) as HTMLInputElement).value).toMatch(/^https:\/\/[a-z0-9]{8}--plant-shop\.linn\.ruumapps\.net$/)
-    // The log of the steps (searchAppLogs of this deployment).
-    const log = screen.getByRole('list', { name: 'Log of the steps' })
+    // The log of the steps (searchAppLogs of this deployment): folded while nothing failed (UX-4).
+    const log = screen.getByRole('region', { name: 'Log of the steps' })
+    expect(within(log).queryByText('uploaded 2 static files')).not.toBeInTheDocument()
+    await user.click(within(log).getByRole('button', { name: 'Show log' }))
     await waitFor(() => expect(within(log).getByText('uploaded 2 static files')).toBeInTheDocument())
     expect(seen.some((r) => r.path.includes('/logs?') && r.path.includes('deployment_id='))).toBe(true)
 
@@ -110,7 +112,8 @@ describe('apps (card UI-APPS)', () => {
     expect(screen.getByText("The app didn't start. The log below says why.")).toBeInTheDocument()
     expect(screen.getByText('the app exited with code 1 before it answered on /')).toBeInTheDocument()
     expect(screen.getByText('Code for your agent: start_failed')).toBeInTheDocument()
-    await waitFor(() => expect(within(screen.getByRole('list', { name: 'Log of the steps' })).getByText('the app exited with code 1')).toBeInTheDocument())
+    // A failed step unfolds the log by itself.
+    await waitFor(() => expect(within(screen.getByRole('region', { name: 'Log of the steps' })).getByText('the app exited with code 1')).toBeInTheDocument())
     expect(screen.queryByRole('button', { name: 'Publish' })).not.toBeInTheDocument()
     await user.click(screen.getByRole('button', { name: 'Try again' }))
     await waitFor(() => expect(screen.getByText(/^Getting ready|Didn't start/)).toBeInTheDocument())
