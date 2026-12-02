@@ -11,6 +11,11 @@
 #   digest, and only then adds the provenance attestation that deploy.sh, the deploy controller
 #   and ops/deploy-chart.sh verify before a deploy (and k8s/apply.sh before it installs the
 #   controller).
+# - publish by hand (workflow_dispatch, on main only, with the full SHA of a main commit): for when
+#   GitHub does not fire the workflow_run, as on 2026-12-02 after a re-run of ci. The job first
+#   checks that the commit is on main and has a green ci run of a push to main, then does the same
+#   steps as above. A CI change outside a card (decision 0008-3): the trigger, its input and
+#   `actions: read` for that check, nothing else.
 # - build-check: on branches and pull requests that change the images, build without pushing,
 #   with a read-only token.
 name: images
@@ -20,6 +25,12 @@ on:
     workflows: [ci]
     types: [completed]
     branches: [main]
+  workflow_dispatch:
+    inputs:
+      sha:
+        description: Full SHA of a commit on main with a green ci run of a push
+        required: true
+        type: string
   push:
     branches-ignore: [main]
     paths: [deploy/images/**, .github/workflows/images.yml, .dockerignore, web/package-lock.json, Cargo.lock,
@@ -33,13 +44,13 @@ on:
 permissions: {}
 
 concurrency:
-  group: images-${{ github.event.workflow_run.head_sha || github.ref }}
+  group: images-${{ github.event.workflow_run.head_sha || inputs.sha || github.ref }}
   cancel-in-progress: false
 
 jobs:
   build-check:
     name: build ${{ matrix.image }} (no push)
-    if: github.event_name != 'workflow_run'
+    if: github.event_name == 'push' || github.event_name == 'pull_request'
     runs-on: ubuntu-24.04
     permissions:
       contents: read
@@ -82,12 +93,13 @@ jobs:
   publish:
     name: publish ${{ matrix.image }}
     if: >-
-      github.event_name == 'workflow_run' &&
-      github.event.workflow_run.conclusion == 'success' &&
-      github.event.workflow_run.event == 'push' &&
-      github.event.workflow_run.head_branch == 'main' &&
-      github.event.workflow_run.head_repository.full_name == github.repository &&
-      github.repository == 'nemecec/ruum-server'
+      github.repository == 'nemecec/ruum-server' && (
+        (github.event_name == 'workflow_run' &&
+         github.event.workflow_run.conclusion == 'success' &&
+         github.event.workflow_run.event == 'push' &&
+         github.event.workflow_run.head_branch == 'main' &&
+         github.event.workflow_run.head_repository.full_name == github.repository) ||
+        (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main'))
     runs-on: ubuntu-24.04
     permissions:
       contents: read
@@ -95,6 +107,8 @@ jobs:
       # Only for the provenance attestation (actions/attest-build-provenance), which deploy.sh checks.
       id-token: write
       attestations: write
+      # Only for the check of a dispatched commit (its ci runs).
+      actions: read
     strategy:
       fail-fast: false
       matrix:
@@ -108,12 +122,25 @@ jobs:
           # The sandbox supervisor (backlog I620-1): a static binary in a scratch image.
           - { image: ruum-supervisor, file: crates/ruum-runtime/supervisor/Dockerfile }
     env:
-      SHA: ${{ github.event.workflow_run.head_sha }}
+      SHA: ${{ github.event.workflow_run.head_sha || inputs.sha }}
       IMAGE: ghcr.io/nemecec/${{ matrix.image }}
     steps:
+      # By hand: the commit must be on main and have a green ci run of a push to main, as with
+      # the workflow_run above. The input is read from the environment, never put into the script.
+      - name: Check the dispatched commit (on main, green ci of a push)
+        if: github.event_name == 'workflow_dispatch'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+        run: |
+          [[ "$SHA" =~ ^[0-9a-f]{40}$ ]] || { echo "::error::sha must be a full 40-character commit SHA"; exit 1; }
+          status=$(gh api "repos/$REPO/compare/$SHA...main" --jq .status)
+          [[ "$status" == identical || "$status" == ahead ]] || { echo "::error::$SHA is not on main (compare: $status)"; exit 1; }
+          green=$(gh api "repos/$REPO/actions/workflows/ci.yml/runs?head_sha=$SHA&event=push&branch=main&status=success" --jq .total_count)
+          [[ "$green" -gt 0 ]] || { echo "::error::no green ci run of a push to main for $SHA"; exit 1; }
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          ref: ${{ github.event.workflow_run.head_sha }}
+          ref: ${{ env.SHA }}
           persist-credentials: false
       - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
       - uses: docker/login-action@81c6f93d4bc991e510b342a00b419b3bb4efc5c6 # v4.7.0
