@@ -514,8 +514,11 @@ Files > Projects                                   (breadcrumbs: go up)
 - **The selection shows.** The selected row has the selected background, a filled radio with a
   check, and `aria-checked="true"`. The list is a `radiogroup`; each row is a `radio` whose name
   is the folder's name and whose badges are its description.
-- **Keyboard.** Tab reaches the selected row (one tab stop for the list). The arrow keys, Home
-  and End move the focus; Space selects; Enter opens. "Open ›" is for the pointer
+- **Keyboard.** Tab reaches the row that last had the focus, else the selected row, else the
+  first row (one roving tab stop for the list). The arrow keys, Home and End move the focus; Space selects; Enter
+  opens. The arrows do not select, unlike the WAI-ARIA radio group: Enter opens the focused row,
+  so a choice is made only by Space or a click, never by moving through the list. A screen reader
+  therefore says "not checked" on a row the arrows reach; this is expected. "Open ›" is for the pointer
   (`tabindex="-1"`), so the list keeps one tab stop. A folder that cannot be the target (a folder
   can't go inside itself) is `aria-disabled`, skipped by the arrows and has no "Open ›".
 - **The confirm button names the target**: "Move to “Photos”", "Use “Garden site”". It is off
