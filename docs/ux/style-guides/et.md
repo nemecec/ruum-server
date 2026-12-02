@@ -1,6 +1,7 @@
 # Estonian style guide (et)
 
-Status: `provisional` (translator agent, 2026-11-08; design 12.4.1 and 18.9). How Ruum speaks
+Status: `provisional` (translator agent, 2026-11-08; copy pass of card ET-1, 2026-12-02; design
+12.4.1 and 18.9). How Ruum speaks
 Estonian. Use it with the voice (`../copy.md`, section 1), the approved terms (`../glossary.md`,
 column "Estonian"), the context of each message (`web/src/locales/context/en.json`) and the
 localisation rules (`../i18n.md`). `web/scripts/check-translations.mjs` checks the parts that a
@@ -25,6 +26,9 @@ program can check.
 - **No officialese.** Not "antud" for "this" (use "see"), not "teostama", "sooritama",
   "vastav", "kõnealune", "käesolev", "tuleb + infinitive" as an order ("Teil tuleb sisestada").
   Not "Palun" before every instruction: an imperative is polite enough in Estonian.
+- **"Meie" for the company.** Where English says "Ruum" for the company or its support,
+  Estonian says "meie" or uses an impersonal sentence (section 2): "Selle peab sisse lülitama
+  meie tugi.", "Proovime edasi."
 - **No blame, no drama, no hype.** Not "Ups!", "Oih!", "Viga!", "Kehtetu", "Keelatud tegevus",
   "maagiline", "nutikas", "tehisintellektil põhinev".
 
@@ -41,12 +45,36 @@ program can check.
 
 "Ruum" is the product name, and "ruum" is also the approved Estonian word for a space
 (`glossary.md`). Both may appear in Estonian text; the capital letter tells them apart. Decided by
-the person on 2026-11-09 (decision 0005 B-1).
+the person on 2026-11-09 (decision 0005 B-1). The UX review of 2026-12-01 (finding C11, rule R9)
+showed that the capital letter is not enough once the name takes a case ending: the toast „Ruumi
+keel on nüüd: Eesti“ reads as "the language of the space". Card ET-1 (2026-12-02) added the rule
+below about case endings.
 
-- **The product is "Ruum"**, with a capital letter, in every case form: Ruumi, Ruumis, Ruumiga.
-  "Logi Ruumi sisse", "{app} soovib Ruumiga ühenduda", "Tere tulemast Ruumi, {name}".
+- **The product name stands only in the nominative: "Ruum".** Never inflect it: not "Ruumi",
+  "Ruumis", "Ruumiga", "Ruumile". Each of those forms is also a form of "ruum" (a space), and at the
+  start of a label or sentence nothing tells them apart. Rephrase instead:
+
+  | Not this | This | How |
+  |---|---|---|
+  | Ruumi keel on nüüd: Eesti. | Kasutajaliidese keel on nüüd: Eesti. | say what it is |
+  | Logi Ruumi sisse | Logi sisse | the logo already names the product |
+  | Tere tulemast Ruumi, {name} | Tere tulemast, {name}! | drop the name |
+  | {app} soovib Ruumiga ühenduda | {app} soovib ühenduda sinu Ruum-kontoga | a compound with a hyphen |
+  | Ruumi meeskond peab selle sisse lülitama. | Selle peab sisse lülitama meie tugi. | "meie" speaks for the company |
+  | Ruum valmistab ette selle eelvaadet. | Valmistame eelvaadet. | "meie", or an impersonal sentence |
+  | Ruum salvestab kõigepealt taastepunkti. | Enne salvestatakse taastepunkt. | impersonal |
+
+- **"Ruum" in the nominative is fine as a subject**, when the product really acts: "Ruum teeb
+  kõigepealt eelvaate.", "Ruum avas brauseris 3 lehte: vigu pole.", "Ruum ei kontrollinud seda."
+  (a statement about what was checked, where "meie" would sound like a person read it).
+- **"Meie" when the company speaks** (support, plans, turning a feature on): "Selle peab sisse
+  lülitama meie tugi.", "Proovime edasi." English keeps "Ruum" there (`../copy.md`, section 1);
+  Estonian uses "meie", because "Ruumi tugi" would need a case ending.
+- **A compound with a hyphen** keeps the name whole and inflects the second word: "Ruum-konto",
+  "Ruum-kontoga". Use it rarely, only where the product must be named.
 - **A space is "ruum"**, all lower case, in every case form: ruumi, ruumis, ruumiga, and in
-  compounds: meeskonnaruum, salvestusruum.
+  compounds: meeskonnaruum, salvestusruum. This does not change: the rule above is about the
+  product name, not about the word for a space.
 - **A sentence does not start with the common word "ruum".** At the start of a sentence a
   capital letter would make the space look like the product. Rephrase: put another word first.
 
@@ -61,17 +89,15 @@ the person on 2026-11-09 (decision 0005 B-1).
   "Space settings" is „Selle ruumi seaded“, the space name field is „Selle ruumi nimi“, the space
   picker is „Vali ruum“, the column of spaces is „Asub ruumis“. Starting with "Sinu ruum ..." or
   "See ruum ..." works when it is true.
-- **Avoid the two words side by side.** "Ruumi ruumid" makes the reader stop. Rephrase first
-  ("Sind kutsutakse Ruumis ühte ruumi" keeps them apart). When no other wording works,
-  "Ruum ruum" is fine.
-- The product name may stand in running text, but an impersonal sentence is often shorter and
-  reads better: English "Ruum shows it only once" becomes "Seda näidatakse ainult üks kord".
+- **Avoid the two words side by side.** "Ruum ruumid" makes the reader stop. Rephrase first.
+  When no other wording works, "Ruum ruum" is fine.
 - Never use "ruum" in its everyday sense (room, free space) in the UI: write "vaba koht" or
-  "salvestusruum" (storage).
+  "salvestusruum" (storage). Not „Tee prügikastis ruumi“, but „Tühjenda prügikast“.
 
 `web/scripts/check-translations.mjs` (rule `ruum`) fails when a sentence or a branch of the
-Estonian catalogue starts with the common word, and when a word "Ruum..." with a capital letter
-stands where the English message does not name the product (that "Ruum" means a space). It warns
+Estonian catalogue starts with the common word, when a word "Ruum..." with a capital letter
+stands where the English message does not name the product (that "Ruum" means a space), and when
+the product name has a case ending ("Ruumi", "Ruumis"; a compound with a hyphen passes). It warns
 when the two words stand side by side.
 
 ## 3. Grammar around placeholders
@@ -145,6 +171,15 @@ nominative, so the sentence must not need another case there.
   placeholders and tags. Other products' screens and buttons are written as those products show
   them; Claude and ChatGPT show English to most Estonian users, so keep their English names in
   quotes: „Settings“, „Connectors“, „Add custom connector“.
+- **One word for one concept** (`glossary.md`, "One word per concept in Estonian"). The app
+  preview is „eelvaade“; opening a file to look at it is „Vaata“, never „Eelvaade“. A space is
+  „ruum“, never „tööruum“ or „tööala“.
+- **Agents are "see"**, also in the possessive: „selle muudatused“, „Lase sel jätkata“, not
+  „tema muudatused“. A person is "ta".
+- **The by-line of an agent** is one pattern everywhere: „{agent} (kasutaja {person} agent)“.
+  The genitive "kasutaja" carries the case, so the name stays in the nominative (section 3).
+- **Short, plain verbs.** „nii et“, not „seega“; „Kontrollime“, not „Toimub kontrollimine“;
+  „Käib...“ for a running step, „Ootel“ for a waiting one.
 - Estonian runs about 10 to 30% longer than English. Stay within the length budget of each
   message (`maxLength` in the context file): pick the shorter word, never an abbreviation.
 

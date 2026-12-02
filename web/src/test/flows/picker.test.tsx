@@ -137,7 +137,7 @@ describe('new-app picker (card UX-3)', () => {
     ).toBeInTheDocument()
     expect(document.body.textContent).not.toMatch(/archive/i)
     // The page offers the new try.
-    expect(screen.getAllByRole('button', { name: 'Make a preview' }).length).toBeGreaterThan(0)
+    expect(screen.getAllByRole('button', { name: 'New preview' }).length).toBeGreaterThan(0)
     // The list has the app.
     await user.click(within(screen.getByRole('navigation', { name: 'Main' })).getByRole('link', { name: 'Apps' }))
     expect(await screen.findByRole('link', { name: 'Late app' })).toBeInTheDocument()
