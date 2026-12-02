@@ -2,13 +2,17 @@
 // after a batch that went well, stays while uploads run or one failed, has a chevron toggle and a
 // close X; one toast rule for every toast of the app.
 import { act, fireEvent, render, screen, waitFor, within } from '@testing-library/react'
+import { http, HttpResponse } from 'msw'
 import { useState } from 'react'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { I18nProvider } from '../../i18n'
+import { db } from '../../mocks/db'
+import { server } from '../../mocks/node'
 import { UploadPanel } from '../../pages/files/uploads'
 import type { UploadItem } from '../../pages/files/useUploads'
 import { Button, ToastProvider, useToast, type ToastOptions } from '../../ui'
-import { personal, renderApp } from '../render'
+import { ids, personal, renderApp } from '../render'
+import { recordRequests } from '../requests'
 
 afterEach(() => {
   vi.useRealTimers()
@@ -189,9 +193,106 @@ describe('a finished batch', () => {
     const saying = live.filter((el) => /travel\.txt|upload done|uploads done/.test(el.textContent ?? '') && !el.querySelector('[aria-live]'))
     expect(saying).toHaveLength(1)
     expect(saying[0]).toContainElement(toast)
-    // "Show" opens the folder the file went to.
+    // "Show" opens the folder the file went to: here the root of the personal space.
     await user.click(within(toast.closest('.ui-toast') as HTMLElement).getByRole('button', { name: 'Show' }))
-    await waitFor(() => expect(router.state.location.pathname).toMatch(new RegExp(`^${personal}/files/`)))
+    await waitFor(() => expect(router.state.location.pathname).toBe(`${personal}/files/${ids.personalRoot}`))
+  })
+
+  it('opens the folder that a folder upload made on "Show", not the folder it went into', async () => {
+    const { user, router } = renderApp(`${personal}/files/${ids.documents}`)
+    await screen.findByRole('button', { name: 'plan.txt' })
+    const picked = ['trip/a.txt', 'trip/days/b.txt'].map((path) => {
+      const f = new File(['x'], path.split('/').pop()!, { type: 'text/plain' })
+      Object.defineProperty(f, 'webkitRelativePath', { value: path })
+      return f
+    })
+    await user.upload(screen.getByLabelText('Upload a folder'), picked)
+    const toast = await screen.findByText('Uploaded 2 files to trip.')
+    const trip = db.nodes.find((n) => n.parent_id === ids.documents && n.name === 'trip')!
+    await user.click(within(toast.closest('.ui-toast') as HTMLElement).getByRole('button', { name: 'Show' }))
+    await waitFor(() => expect(router.state.location.pathname).toBe(`${personal}/files/${trip.id}`))
+  })
+})
+
+describe('the upload queue (Try again, Stop uploads)', () => {
+  it('tries a failed upload again: Waiting, then Done, one toast, and the panel closes itself', async () => {
+    // The first create of the upload fails; the second goes through.
+    let failures = 1
+    let release = () => {}
+    const held = new Promise<void>((resolve) => (release = resolve))
+    server.use(
+      http.post('*/v1/uploads', async () => {
+        if (failures > 0) {
+          failures--
+          return HttpResponse.json({ error: { code: 'unavailable', message: 'Try again later.' } }, { status: 503 })
+        }
+        // The new try waits here, so the test sees the row wait first.
+        await held
+        return undefined
+      }),
+    )
+    const { user } = renderApp(`${personal}/files`)
+    await screen.findByRole('link', { name: 'Documents' })
+    await user.upload(screen.getByLabelText('Upload files'), new File(['hello'], 'travel.txt', { type: 'text/plain' }))
+    const panel = await screen.findByRole('region', { name: 'Uploads' })
+    expect(await within(panel).findByRole('heading', { name: "1 file didn't upload" })).toBeInTheDocument()
+    expect(screen.queryByText('Uploaded travel.txt.')).not.toBeInTheDocument()
+    await user.click(within(panel).getByRole('button', { name: 'Try again: travel.txt' }))
+    expect(within(panel).queryByRole('button', { name: 'Try again: travel.txt' })).not.toBeInTheDocument()
+    expect(within(panel).getByRole('heading', { name: 'Uploading 1 of 1' })).toBeInTheDocument()
+    release()
+    expect(await screen.findByText('Uploaded travel.txt.')).toBeInTheDocument()
+    expect(within(panel).getByText('Done')).toBeInTheDocument()
+    expect(screen.getAllByText('Uploaded travel.txt.')).toHaveLength(1)
+    // The file is there once, and the panel closes itself 5 s after the batch went well, once the
+    // pointer has left it (the "Try again" button that had the focus is gone).
+    // (jsdom sends no new pointer events when the element under the pointer goes away, so the
+    // pointer moves onto the heading first.)
+    const heading = within(panel).getByRole('heading')
+    await user.hover(heading)
+    await user.unhover(heading)
+    expect(db.nodes.filter((n) => n.parent_id === ids.personalRoot && n.name === 'travel.txt')).toHaveLength(1)
+    await waitFor(() => expect(screen.queryByRole('region', { name: 'Uploads' })).not.toBeInTheDocument(), { timeout: 7_000 })
+  }, 15_000)
+
+  it('"Stop uploads" aborts the running upload, closes the panel, and neither asks nor toasts', async () => {
+    // fresh.txt goes up, late.txt finds its name taken (the page would ask at the end of the
+    // round), and slow.txt hangs until the person stops it.
+    let aborted = false
+    server.use(
+      http.post('*/v1/uploads', async ({ request }) => {
+        const body = (await request.clone().json()) as { name?: string }
+        if (body.name !== 'slow.txt') return undefined
+        await new Promise<void>((resolve) => {
+          if (request.signal.aborted) resolve()
+          request.signal.addEventListener('abort', () => resolve())
+        })
+        aborted = true
+        return HttpResponse.json({ error: { code: 'unavailable', message: 'Gone.' } }, { status: 503 })
+      }),
+    )
+    const seen = recordRequests()
+    const { user } = renderApp(`${personal}/files`)
+    await screen.findByRole('link', { name: 'Documents' })
+    const notes = db.nodes.find((n) => n.id === ids.notes)!
+    db.nodes.push({ ...notes, id: crypto.randomUUID(), name: 'late.txt' })
+    await user.upload(screen.getByLabelText('Upload files'), [
+      new File(['a'], 'fresh.txt', { type: 'text/plain' }),
+      new File(['b'], 'late.txt', { type: 'text/plain' }),
+      new File(['c'], 'slow.txt', { type: 'text/plain' }),
+    ])
+    const panel = await screen.findByRole('region', { name: 'Uploads' })
+    await waitFor(() => expect(seen.some((r) => r.method === 'POST' && r.path === '/v1/uploads' && (r.body as { name?: string }).name === 'slow.txt')).toBe(true))
+    await user.click(within(panel).getByRole('button', { name: 'Close uploads' }))
+    await user.click(within(await screen.findByRole('dialog', { name: 'Stop all uploads?' })).getByRole('button', { name: 'Stop uploads' }))
+    expect(screen.queryByRole('region', { name: 'Uploads' })).not.toBeInTheDocument()
+    await waitFor(() => expect(aborted).toBe(true))
+    // The page still gets the file that did go up and lists it.
+    expect(await screen.findByRole('button', { name: 'fresh.txt' })).toBeInTheDocument()
+    expect(screen.queryByRole('dialog')).not.toBeInTheDocument()
+    expect(screen.queryByText(/^Uploaded/)).not.toBeInTheDocument()
+    expect(screen.queryByRole('region', { name: 'Uploads' })).not.toBeInTheDocument()
+    expect(db.nodes.some((n) => n.name === 'slow.txt')).toBe(false)
   })
 })
 

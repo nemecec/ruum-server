@@ -318,6 +318,14 @@ live region. The panel has its own polite status region, throttled: it announces
 each 25 % of the files of the batch, not each percent. A failed row is an alert with its reason.
 The end of a batch that went well is announced once, by the toast, not by the panel too.
 The "Try again" button's accessible name starts with its visible text ("Try again: plan.txt").
+The panel never covers the focused element (WCAG 2.2 SC 2.4.11, Focus Not Obscured): when the
+focus is behind it, it folds. *Not built yet* (card UX-2 kept the requirement): the panel now
+stays until the X when an upload failed, so the case is more likely than before.
+
+**Not built (left out by card UX-2).** These parts of the earlier text are not in the code, so
+a later card does not read them as done: the target folder (a link) in each row; "Show" in a
+done row (open the folder with the item selected; the toast's "Show" opens the folder only);
+the overall progress bar in the header; the Paused (offline) state.
 
 ### 4.6 Drop zone
 
