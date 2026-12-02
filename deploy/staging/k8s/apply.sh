@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # The platform of staging, in the tools container on the Mac (steps.sh platform). The cluster
-# secrets are in the environment (from secrets.env over the container's stdin); they become one Kubernetes
+# secrets are in the environment (from secrets.env over the container's stdin; the KEK of the
+# tenant keys only on file descriptor 3, never in the environment); they become one Kubernetes
 # Secret per consumer and namespace (review 1 S-3), through `kubectl apply -f -` on stdin, never
 # a file or an argument.
 #
@@ -16,6 +17,18 @@
 # and checks on the live cluster that the deployer may only write release requests
 # (ops/rbac-check.sh live).
 set -euo pipefail
+# The KEK of the tenant keys comes on file descriptor 3 (steps.sh platform), never in the
+# environment, where every child process (kubectl, helm, cosign) would inherit it (Kimi review of
+# fix/kek-hsts, finding 1). Read before the first child process; fd 3 is closed at once.
+if [[ -n "${STG_RUUM_LOCAL_KEK+x}" ]]; then
+  printf 'error: %s\n' "STG_RUUM_LOCAL_KEK is set in the environment; it must come on file descriptor 3 (steps.sh platform)" >&2
+  exit 1
+fi
+kek_in=""
+if { : <&3; } 2>/dev/null; then
+  IFS= read -r -u 3 kek_in || true
+  exec 3<&-
+fi
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 STG="$(cd "$HERE/.." && pwd)"
 # shellcheck source=../versions.env
@@ -235,24 +248,28 @@ if [[ -n "${STG_RUUM_RUNTIME_RECORD_KEY:-}" ]]; then
   printf 'record-key=%s\n' "$STG_RUUM_RUNTIME_RECORD_KEY" | secret ruum ruum-runtime-record-key
 fi
 # The KEK of the tenant keys (a file in the server pods: RUUM_LOCAL_KEK_FILE). Required: the
-# server does not start with Postgres but without one. The Secret holds the raw 32 bytes; the
-# value is never printed. An existing Secret with another KEK is never replaced: the tenant keys
-# it wraps would become unreadable (README "Secrets"; backlog KEK-1).
-[[ -n "${STG_RUUM_LOCAL_KEK:-}" ]] || die "STG_RUUM_LOCAL_KEK is missing (deploy/staging/secrets-init.sh makes it, then secrets-push.sh platform)"
-[[ "$STG_RUUM_LOCAL_KEK" =~ ^[A-Za-z0-9+/]{43}=$ ]] || die "STG_RUUM_LOCAL_KEK is not the base64 of 32 bytes"
-[[ "$(printf '%s' "$STG_RUUM_LOCAL_KEK" | base64 -d 2>/dev/null | wc -c | tr -d ' ')" == 32 ]] || die "STG_RUUM_LOCAL_KEK does not decode to 32 bytes"
-kek_now="$(k -n ruum get secret ruum-local-kek -o jsonpath='{.data.kek}' 2>/dev/null || true)"
-if [[ -z "$kek_now" ]]; then
-  printf '%s' "$STG_RUUM_LOCAL_KEK" | base64 -d |
-    k create secret generic ruum-local-kek -n ruum --from-file=kek=/dev/stdin --dry-run=client -o yaml |
-    k apply -f - >/dev/null
-  log "secret ruum/ruum-local-kek (new)"
-elif [[ "$kek_now" == "$STG_RUUM_LOCAL_KEK" ]]; then
-  log "secret ruum/ruum-local-kek (unchanged)"
-else
-  die "the Secret ruum/ruum-local-kek holds another KEK than STG_RUUM_LOCAL_KEK; refusing to replace it (the stored tenant keys would become unreadable)"
-fi
-unset kek_now
+# server does not start with Postgres but without one. kek_in (base64 of 32 bytes) came on fd 3;
+# it is in no environment, argument list or log line. The Secret is created once, immutable, and
+# never replaced: the tenant keys it wraps would become unreadable (README "Secrets"; backlog
+# KEK-1). Fail closed: any read error other than "not found" stops the step before a write, and
+# the write is create-only (`kubectl create`, never `apply`), so a run that lost a race stops too.
+[[ -n "$kek_in" ]] || die "the KEK (STG_RUUM_LOCAL_KEK) did not come on file descriptor 3 (deploy/staging/secrets-init.sh makes it, then secrets-push.sh platform)"
+[[ "$kek_in" =~ ^[A-Za-z0-9+/]{43}=$ ]] || die "STG_RUUM_LOCAL_KEK is not the base64 of 32 bytes"
+[[ "$(printf '%s' "$kek_in" | base64 -d 2>/dev/null | wc -c | tr -d ' ')" == 32 ]] || die "STG_RUUM_LOCAL_KEK does not decode to 32 bytes"
+kek_now="$(k -n ruum get secret ruum-local-kek --ignore-not-found -o 'jsonpath={.metadata.name}:{.data.kek}')" ||
+  die "cannot read the Secret ruum/ruum-local-kek; refusing to write a KEK without knowing the one in the cluster"
+case "$kek_now" in
+  "")
+    printf 'apiVersion: v1\nkind: Secret\nmetadata:\n  name: ruum-local-kek\n  namespace: ruum\ntype: Opaque\nimmutable: true\ndata:\n  kek: %s\n' "$kek_in" |
+      k create -f - >/dev/null ||
+      die "could not create the Secret ruum/ruum-local-kek (did another run create it? run the step again: it compares then)"
+    log "secret ruum/ruum-local-kek (new, immutable)"
+    ;;
+  "ruum-local-kek:$kek_in") log "secret ruum/ruum-local-kek (unchanged)" ;;
+  "ruum-local-kek:") die "the Secret ruum/ruum-local-kek has no key 'kek'; refusing to change it (delete it only if no tenant key is wrapped by it)" ;;
+  *) die "the Secret ruum/ruum-local-kek holds another KEK than STG_RUUM_LOCAL_KEK; refusing to replace it (the stored tenant keys would become unreadable)" ;;
+esac
+unset kek_now kek_in
 # The cluster registry (card I6-13): two users, pull for the nodes (Talos RegistryAuthConfig) and
 # push for the builder; no anonymous access. The registry reads bcrypt hashes (htpasswd of the
 # tools image); the builder reads its password from a file in the server pods. Optional until

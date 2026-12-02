@@ -208,10 +208,23 @@ check the files).
 | `authz/spicedb` | preshared key, DSN | SpiceDB |
 | `ruum/ruum-server-env` | DSN of `ruum_app` (data rights only: no DDL, read-only `_sqlx_migrations`), Hetzner S3 key, SpiceDB key, token and content keys, allow-list | ruum-server (serving pods) |
 | `ruum/ruum-migrate-db` | DSN of the owner `ruum` (DDL) | the migration Job only (created by the deploy controller; the deployer cannot reach it, backlog O-34) |
-| `ruum/ruum-local-kek` | the key-encryption key of the tenant keys (`kek`: 32 raw bytes, decoded from `STG_RUUM_LOCAL_KEK` of `secrets-init.sh`); `apply.sh` never replaces it with another value, because the tenant keys it wraps would be lost (backlog KEK-1: OpenBao) | ruum-server (a read-only file, `RUUM_LOCAL_KEK_FILE`) |
+| `ruum/ruum-local-kek` | the key-encryption key of the tenant keys (`kek`: 32 raw bytes, from `STG_RUUM_LOCAL_KEK` of `secrets-init.sh`). `apply.sh` creates it once, immutable, with `kubectl create`; it never replaces it, and it stops on any read error other than "not found", because the tenant keys it wraps would be lost (backlog KEK-1: OpenBao). The value goes from `steps.sh` to `apply.sh` on file descriptor 3, never in a process environment or an argument list | ruum-server (a read-only file, `RUUM_LOCAL_KEK_FILE`); see "Who can read the server Secrets" |
 | `ruum/ruum-oidc` | OIDC client ID (`client-id`) and the Zitadel IdP IDs of Google and Microsoft (`idp-google`, `idp-microsoft`, for `RUUM_OIDC_IDP_*`), made by `ops/zitadel-bootstrap.sh` | ruum-server |
 | `ops/blob-copy` | Hetzner S3 key, backup writer key, rclone crypt password and salt | the nightly copy |
 | `nats/nats-auth` | the ruum user's password | NATS |
+
+**Who can read the server Secrets (a documented gap, KEK-5).** The chart mounts
+`ruum/ruum-server-env` (the `ruum_app` DSN, the token and content signing keys, the SpiceDB key) and
+`ruum/ruum-local-kek` only into the ruum-server pods, and the RBAC gives no workload identity a rule on
+Secrets of `ruum`. But a pod can mount any Secret of its namespace without the right to read
+Secrets, and the deploy controller (backlog O-34) may create and update workloads in `ruum` and
+read pod logs there. So a compromised or wrong deploy controller can read every server Secret,
+the KEK included: the KEK is not more exposed than the database password and the signing keys.
+The threat model accepts this for staging: the controller runs only an image of main, verified
+by digest at the platform step, and takes nothing from a request but the checked fields
+(decision 0008-2). The fix is an admission rule that lets only the server's own pod spec and
+identity mount the server Secrets, and the KEK in OpenBao (backlog KEK-1, KEK-5 in
+`docs/backlog/2026-12-02-kekfix.md`).
 
 The Google and Microsoft keys go only into Zitadel's database (through the bootstrap), never into
 a Secret. The SMTP key is in `auth/zitadel-smtp` and, encrypted, in Zitadel's database; never the

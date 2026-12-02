@@ -2682,37 +2682,92 @@ grep -qF 'add STG_RUUM_LOCAL_KEK "$(openssl rand -base64 32 | tr -d' "$STG/secre
   ok "secrets-init.sh generates STG_RUUM_LOCAL_KEK (32 random bytes) and secrets-push.sh requires and sends it" || bad "STG_RUUM_LOCAL_KEK is not generated, required and sent"
 awk '/^\{$/ { block = "" } { block = block $0 "\n" } /\} \| secret ruum ruum-server-env/ { printf "%s", block }' "$STG/k8s/apply.sh" | grep -q 'KEK' &&
   bad "the KEK goes into ruum-server-env (an env value)" || ok "the KEK is not in ruum-server-env"
-sed -n '/^# The KEK of the tenant keys/,/^unset kek_now$/p' "$STG/k8s/apply.sh" >"$TMP/kek-apply.sh"
-kek_run() { # kek_run <value> <value in the cluster, or empty>: runs the block with a fake kubectl
+# Kimi review of fix/kek-hsts: the KEK is in no process environment (finding 1), and apply.sh
+# fails closed and writes it create-only and immutable (finding 2). The fd-3 reader at the top of
+# apply.sh and the KEK block run with a fake kubectl that saves the environment it would get.
+sed -n '/^# The KEK of the tenant keys comes on file descriptor 3/,/^fi$/p' "$STG/k8s/apply.sh" >"$TMP/kek-fd.sh"
+sed -n '/^kek_in=""$/,/^fi$/p' "$STG/k8s/apply.sh" >>"$TMP/kek-fd.sh"
+sed -n '/^# The KEK of the tenant keys (a file in the server pods/,/^unset kek_now kek_in$/p' "$STG/k8s/apply.sh" >"$TMP/kek-apply.sh"
+# kek_run <value on fd 3, or -none-> <answer of `get`, or -fail->: also KEK_ENV=<value> puts it
+# in the environment, and $TMP/kek-exists makes `create` answer AlreadyExists.
+kek_run() {
   printf '%s' "$2" >"$TMP/kek-now"
-  rm -f "$TMP/kek-created"
-  STG_RUUM_LOCAL_KEK="$1" bash -c '
+  rm -f "$TMP/kek-created" "$TMP/kek-applied" "$TMP"/kek-env.*
+  local script='
     set -euo pipefail
-    TMP="$2"
+    TMP="$3"
     die() { echo "die: $*" >&2; exit 1; }
     log() { echo "$*"; }
-    k() { case "$*" in
-      *"get secret ruum-local-kek"*) cat "$TMP/kek-now" ;;
-      *"create secret generic ruum-local-kek -n ruum --from-file=kek=/dev/stdin"*) wc -c | tr -d " " >"$TMP/kek-created"; echo "created" ;;
-      *"apply -f -"*) cat >/dev/null ;;
+    k() { env >"$TMP/kek-env.$RANDOM$RANDOM"
+      case "$*" in
+      "-n ruum get secret ruum-local-kek --ignore-not-found -o jsonpath={.metadata.name}:{.data.kek}")
+        [[ "$(cat "$TMP/kek-now")" != -fail- ]] || { echo "Error from server: etcdserver: request timed out" >&2; return 1; }
+        cat "$TMP/kek-now" ;;
+      "create -f -")
+        cat >"$TMP/kek-created"
+        [[ ! -e "$TMP/kek-exists" ]] || { echo "Error from server (AlreadyExists): secrets \"ruum-local-kek\" already exists" >&2; return 1; } ;;
+      *apply*) cat >/dev/null; touch "$TMP/kek-applied" ;;
       *) echo "unexpected kubectl $*" >&2; exit 9 ;;
     esac; }
-    . "$1"' _ "$TMP/kek-apply.sh" "$TMP"
+    . "$1"
+    env >"$TMP/kek-env.self"
+    . "$2"'
+  if [[ "$1" == -none- ]]; then
+    env ${KEK_ENV:+STG_RUUM_LOCAL_KEK="$KEK_ENV"} bash -c "$script" _ "$TMP/kek-fd.sh" "$TMP/kek-apply.sh" "$TMP" 3<&-
+  else
+    env ${KEK_ENV:+STG_RUUM_LOCAL_KEK="$KEK_ENV"} bash -c "$script" _ "$TMP/kek-fd.sh" "$TMP/kek-apply.sh" "$TMP" 3< <(printf '%s\n' "$1")
+  fi
 }
-kv="$(openssl rand -base64 32 | tr -d '\n')"
-if [[ -s "$TMP/kek-apply.sh" ]] && kek_run "$kv" "" >"$TMP/kek.out" 2>&1 && [[ "$(cat "$TMP/kek-created" 2>/dev/null)" == 32 ]]; then
-  ok "apply.sh writes the KEK Secret as 32 raw bytes"
-else bad "apply.sh does not write the KEK Secret as 32 bytes"; sed 's/^/     /' "$TMP/kek.out" | head -5; fi
-kek_run "$kv" "$kv" >"$TMP/kek.out" 2>&1 && [[ ! -e "$TMP/kek-created" ]] && ok "apply.sh leaves the same KEK as it is" || bad "apply.sh rewrites an unchanged KEK"
+# A KEK whose 32 raw bytes are printable, so a grep finds them as well as the base64.
+kraw="$(openssl rand -hex 16)"
+kv="$(printf '%s' "$kraw" | base64 | tr -d '\n')"
+kek_leak() { grep -lF -e "$kraw" -e "$kv" "$TMP"/kek-env.* 2>/dev/null; }
+if [[ -s "$TMP/kek-fd.sh" && -s "$TMP/kek-apply.sh" ]] && kek_run "$kv" "" >"$TMP/kek.out" 2>&1 &&
+  grep -qx '  kek: '"$kv" "$TMP/kek-created" && grep -qx 'immutable: true' "$TMP/kek-created" && grep -qx 'kind: Secret' "$TMP/kek-created" &&
+  [[ "$(sed -n 's/^  kek: //p' "$TMP/kek-created" | base64 -d | wc -c | tr -d ' ')" == 32 && ! -e "$TMP/kek-applied" ]]; then
+  ok "apply.sh creates the KEK Secret once: immutable, 32 bytes, with kubectl create (never apply)"
+else bad "apply.sh does not create the KEK Secret immutable and create-only"; sed 's/^/     /' "$TMP/kek.out" | head -5; fi
+[[ -n "$(ls "$TMP"/kek-env.* 2>/dev/null)" && -z "$(kek_leak)" ]] &&
+  ok "no kubectl child and not apply.sh itself has the KEK (raw or base64) in its environment" || bad "the KEK is in a process environment: $(kek_leak)"
+kek_run "$kv" "ruum-local-kek:$kv" >"$TMP/kek.out" 2>&1 && [[ ! -e "$TMP/kek-created" && ! -e "$TMP/kek-applied" ]] && ok "apply.sh leaves the same KEK as it is" || bad "apply.sh rewrites an unchanged KEK"
 other="$(openssl rand -base64 32 | tr -d '\n')"
-expect 1 "apply.sh refuses to replace the KEK in the cluster with another one" kek_run "$kv" "$other"
-[[ ! -e "$TMP/kek-created" ]] || bad "apply.sh wrote the KEK Secret before it refused"
-expect 1 "apply.sh refuses a missing KEK" kek_run "" ""
+expect 1 "apply.sh refuses to replace the KEK in the cluster with another one" kek_run "$kv" "ruum-local-kek:$other"
+grep -qF 'holds another KEK' "$TMP/out" || bad "apply.sh stopped on another KEK for another reason"
+[[ ! -e "$TMP/kek-created" && ! -e "$TMP/kek-applied" ]] || bad "apply.sh wrote the KEK Secret before it refused"
+expect 1 "apply.sh refuses a KEK Secret without the key kek" kek_run "$kv" "ruum-local-kek:"
+grep -qF "has no key 'kek'" "$TMP/out" || bad "apply.sh stopped on a Secret without kek for another reason"
+expect 1 "apply.sh stops when the Secret cannot be read (not 'not found')" kek_run "$kv" -fail-
+grep -qF 'cannot read the Secret ruum/ruum-local-kek' "$TMP/out" && [[ ! -e "$TMP/kek-created" && ! -e "$TMP/kek-applied" ]] &&
+  ok "after a read error apply.sh writes nothing" || bad "apply.sh wrote the KEK Secret after a read error, or stopped for another reason"
+touch "$TMP/kek-exists"
+expect 1 "apply.sh stops when another run created the Secret first (AlreadyExists)" kek_run "$kv" ""
+rm -f "$TMP/kek-exists"
+grep -qF 'could not create the Secret ruum/ruum-local-kek' "$TMP/out" && [[ -e "$TMP/kek-created" && ! -e "$TMP/kek-applied" ]] &&
+  ok "after AlreadyExists apply.sh stops and does not fall back to apply" || bad "apply.sh applied the KEK Secret after AlreadyExists, or stopped for another reason"
+expect 1 "apply.sh refuses a run without the KEK on fd 3" kek_run -none- ""
+grep -qF 'did not come on file descriptor 3' "$TMP/out" || bad "apply.sh stopped without the KEK for another reason"
+KEK_ENV="$kv" expect 1 "apply.sh refuses STG_RUUM_LOCAL_KEK in its environment" kek_run -none- ""
+grep -qF 'is set in the environment' "$TMP/out" || bad "apply.sh stopped on the KEK in its environment for another reason"
+expect 1 "apply.sh refuses an empty KEK" kek_run "" ""
 expect 1 "apply.sh refuses a KEK of 16 bytes" kek_run "$(openssl rand -base64 16 | tr -d '\n')" ""
 expect 1 "apply.sh refuses a KEK that is not base64" kek_run "$(printf '%043d=' 0 | tr 0 '*')" ""
 for f in "$TMP"/kek.out "$TMP"/out; do
-  grep -qF -e "$kv" -e "$other" "$f" && bad "the KEK value is printed ($f)"
+  grep -qF -e "$kv" -e "$kraw" -e "$other" "$f" && bad "the KEK value is printed ($f)"
 done
+grep -q 'STG_RUUM_LOCAL_KEK' <<<"$(sed -n '/^set -euo pipefail$/,/^HERE=/p' "$STG/k8s/apply.sh")" &&
+  ok "apply.sh reads the KEK before its first child process" || bad "apply.sh does not read the KEK at its top"
+# steps.sh: read_secrets keeps the KEK in a shell variable that is not exported (also when the
+# caller had exported it), and the platform step hands it to apply.sh on fd 3.
+{ sed -n '/^UNEXPORTED_SECRET_NAMES=/p' "$STG/steps.sh"; sed -n '/^read_secrets() {$/,/^}$/p' "$STG/steps.sh"; } >"$TMP/rs.sh"
+rs_out="$(STG_RUUM_LOCAL_KEK=stale bash -c '
+  . "$1"
+  printf "STG_RUUM_LOCAL_KEK=%s\nSTG_NATS_RUUM_PASSWORD=pw\n__END__\n" "$2" | { read_secrets STG_RUUM_LOCAL_KEK STG_NATS_RUUM_PASSWORD; [[ "$STG_RUUM_LOCAL_KEK" == "$2" ]] && echo held; env | grep -c -e "$2" -e "^STG_RUUM_LOCAL_KEK=" -e "$3" || true; env | grep -c "^STG_NATS_RUUM_PASSWORD=pw$" || true; }' _ "$TMP/rs.sh" "$kv" "$kraw")"
+[[ "$rs_out" == $'held\n0\n1' ]] && ok "steps.sh read_secrets holds the KEK unexported (no child environment has it) and still exports the others" ||
+  bad "steps.sh read_secrets: the KEK is exported or lost ($(tr '\n' ' ' <<<"$rs_out"))"
+grep -qF 'bash "$HERE/k8s/apply.sh" "$generation" "$restore_from" 3< <(printf '"'"'%s\n'"'"' "${STG_RUUM_LOCAL_KEK:-}")' "$STG/steps.sh" &&
+  ok "steps.sh platform hands the KEK to apply.sh on file descriptor 3" || bad "steps.sh platform does not hand the KEK on fd 3"
+grep -h 'STG_RUUM_LOCAL_KEK' "$STG/steps.sh" "$STG/k8s/apply.sh" | grep -v '^ *#' | grep -E 'export |--from-literal|-e STG_|env STG_' &&
+  bad "steps.sh or apply.sh exports the KEK or puts it on a command line" || ok "steps.sh and apply.sh never export the KEK or put it on a command line"
 grep -qF 'STG_GATEWAY_S3' "$STG/secrets-init.sh" "$STG/secrets-push.sh" "$STG/steps.sh" "$STG/k8s/apply.sh" && bad "a gateway S3 credential is still made or sent (decision 0008-4: the gateway holds no key)" || ok "the gateway's secrets are generated and sent; it has no S3 credential (decision 0008-4)"
 grep -qF 'STG_EGRESS_DENY="$(egress_deny)"' "$STG/steps.sh" && ok "steps.sh platform computes EGRESS_DENY from the Hetzner API" || bad "EGRESS_DENY is not computed"
 # Review of I-6, Kimi 4: each API answer is checked; a short list stops the step.
@@ -2785,10 +2840,11 @@ hsts_try() { bash -c '. "$1"; hsts_app "$2"' _ "$TMP/hsts-app.sh" "$1"; }
 [[ -s "$TMP/hsts-app.sh" && -z "$(hsts_try 'max-age=31536000')" && -z "$(hsts_try 'max-age=300')" ]] &&
   ok "smoke-apps.sh accepts the gateway's per-host HSTS (max-age=31536000)" || bad "smoke-apps.sh refuses the gateway's HSTS"
 hb=0
-for v in '' 'includeSubDomains' 'max-age=31536000; includeSubDomains' 'max-age=31536000; preload' 'max-age=1; IncludeSubdomains; preload' 'max-age=abc'; do
+for v in '' 'includeSubDomains' 'max-age=31536000; includeSubDomains' 'max-age=31536000; preload' 'max-age=1; IncludeSubdomains; preload' 'max-age=abc' \
+  'max-age=0' 'max-age=000' 'max-age=31536000; max-age=0' $'max-age=0\nmax-age=31536000' $'max-age=31536000\nmax-age=31536000' 'max-age=0, max-age=31536000'; do
   [[ -n "$(hsts_try "$v")" ]] || { bad "smoke-apps.sh accepts the app-host HSTS '$v'"; hb=1; }
 done
-[[ $hb == 0 ]] && ok "smoke-apps.sh fails an app host without HSTS, without a max-age, or with includeSubDomains or preload"
+[[ $hb == 0 ]] && ok "smoke-apps.sh fails an app host without HSTS, with max-age=0, with no or two max-age, with two HSTS headers, or with includeSubDomains or preload"
 grep -qF 'no HSTS (ruumapps.net)' "$sa" && bad "smoke-apps.sh still wants no HSTS on app hosts" || ok "smoke-apps.sh no longer wants app hosts without HSTS"
 grep -qF '[[ "$hsts" == max-age=*includeSubDomains* && "$hsts" != *preload* ]]' "$STG/ops/smoke.sh" && grep -qF 'no HSTS on $CONTENT' "$STG/ops/smoke.sh" &&
   ok "smoke.sh keeps the platform names' rule (includeSubDomains, no preload) and no HSTS on the content host" || bad "smoke.sh lost the platform names' HSTS rule"

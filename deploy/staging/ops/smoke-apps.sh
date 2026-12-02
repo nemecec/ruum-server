@@ -73,14 +73,26 @@ else
   pass "no certificate for an unknown app host"
 fi
 
-# hsts_app VALUE: nothing when VALUE is the HSTS an app host must send (a max-age, neither
-# includeSubDomains nor preload), else the problem. tests/run.sh runs it.
+# hsts_app VALUES: nothing when VALUES (the Strict-Transport-Security header values of one answer,
+# one per line) are the HSTS an app host must send, else the problem. Exactly one header (a browser
+# obeys only the first, RFC 6797 section 8.1), exactly one max-age, above 0 (max-age=0 removes
+# HSTS), neither includeSubDomains nor preload. tests/run.sh runs it.
 hsts_app() {
-  local v="$1"
+  local v="$1" n age
+  n="$(grep -c . <<<"$v" || true)"
   if [[ -z "$v" ]]; then
     echo "no HSTS (the gateway sets it per app host)"
-  elif ! grep -qiE '(^|;)[[:space:]]*max-age=[0-9]+[[:space:]]*(;|$)' <<<"$v"; then
-    echo "HSTS without a max-age: '$v'"
+    return
+  elif [[ "$n" != 1 ]]; then
+    echo "$n HSTS headers (exactly one is wanted)"
+    return
+  fi
+  n="$(grep -oiE '(^|;)[[:space:]]*max-age[[:space:]]*=' <<<"$v" | wc -l | tr -d ' ')"
+  age="$(sed -nE 's/^(.*;)?[[:space:]]*[mM][aA][xX]-[aA][gG][eE]=([0-9]+)[[:space:]]*(;.*)?$/\2/p' <<<"$v")"
+  if [[ "$n" != 1 || -z "$age" ]]; then
+    echo "HSTS without exactly one numeric max-age: '$v'"
+  elif [[ ! "$age" =~ [1-9] ]]; then
+    echo "HSTS with max-age=0 (that removes HSTS): '$v'"
   elif grep -qiE 'includesubdomains|preload' <<<"$v"; then
     echo "HSTS with includeSubDomains or preload: '$v'"
   fi

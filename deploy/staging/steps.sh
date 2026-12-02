@@ -67,7 +67,14 @@ require_apply() {
   [[ "${RUUM_STAGING_APPLY:-}" == yes ]] || die "step '$STEP' creates or changes staging; it needs RUUM_STAGING_APPLY=yes"
 }
 
-# Read NAME=value lines from stdin until __END__. Only names in the allow-list are exported.
+# Names whose value never goes into an environment: read_secrets keeps them in a shell variable
+# that is not exported, and the step hands the value to its script on file descriptor 3. An
+# exported value would reach every child process (tofu, kubectl, helm, cosign) and
+# /proc/<pid>/environ. The KEK of the tenant keys is one (Kimi review of fix/kek-hsts, finding 1).
+UNEXPORTED_SECRET_NAMES="STG_RUUM_LOCAL_KEK"
+
+# Read NAME=value lines from stdin until __END__. Only names in the allow-list are kept; they are
+# exported, except UNEXPORTED_SECRET_NAMES.
 read_secrets() {
   local allowed=" $* " line name
   while IFS= read -r line; do
@@ -75,7 +82,12 @@ read_secrets() {
     name="${line%%=*}"
     [[ "$name" =~ ^[A-Z0-9_]+$ ]] || continue
     if [[ "$allowed" == *" $name "* ]]; then
-      export "$name=${line#*=}"
+      if [[ " $UNEXPORTED_SECRET_NAMES " == *" $name "* ]]; then
+        unset "$name"
+        printf -v "$name" '%s' "${line#*=}"
+      else
+        export "$name=${line#*=}"
+      fi
     fi
   done
 }
@@ -494,8 +506,11 @@ case "$STEP" in
     [[ -n "$controller" ]] || die "the platform step needs --controller <commit> (the deploy controller image; secrets-push.sh passes it)"
     STG_EGRESS_DENY="$(egress_deny)"
     export STG_EGRESS_DENY
+    # The KEK goes on file descriptor 3 (printf is a builtin: the value is in no argument list);
+    # STG_RUUM_LOCAL_KEK is not exported (UNEXPORTED_SECRET_NAMES).
     KUBECONFIG="$KUBECONFIG_FILE" DEPLOY_CONTROLLER_COMMIT="$controller" RUUM_APPLY_IGNORE_RUNNING_DEPLOY="$ignore_running" \
-      bash "$HERE/k8s/apply.sh" "$generation" "$restore_from"
+      bash "$HERE/k8s/apply.sh" "$generation" "$restore_from" 3< <(printf '%s\n' "${STG_RUUM_LOCAL_KEK:-}")
+    unset STG_RUUM_LOCAL_KEK
     ;;
   zitadel-bootstrap)
     read_secrets GOOGLE_OAUTH_CLIENT_ID GOOGLE_OAUTH_CLIENT_SECRET MS_OAUTH_CLIENT_ID MS_OAUTH_CLIENT_SECRET
