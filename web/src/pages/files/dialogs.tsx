@@ -177,6 +177,7 @@ export function FolderPicker(props: {
   const [folderId, setFolderId] = useState<string | undefined | null>(props.startId)
   // The selected folder; `undefined` is the folder shown (the first row).
   const [selectedId, setSelectedId] = useState<string | undefined>(undefined)
+  const [focusedKey, setFocusedKey] = useState<string | undefined>(undefined)
   const [creating, setCreating] = useState(false)
   const [busy, setBusy] = useState(false)
   const header = { 'Ruum-Tenant': tenantId }
@@ -185,6 +186,7 @@ export function FolderPicker(props: {
   function open(id: string | null) {
     setFolderId(id)
     setSelectedId(undefined)
+    setFocusedKey(undefined)
   }
 
   const state = useApi(async () => {
@@ -224,10 +226,16 @@ export function FolderPicker(props: {
   }, [folderId, tenantId, forApp])
 
   // New app: the chosen folder's own children say whether app.yaml is at its top (not the search).
-  const selectedInfo = useApi(
-    async () => (forApp && selectedId ? { id: selectedId, info: appFolderInfo(await listChildren(selectedId, header)) } : null),
-    [forApp, selectedId, tenantId],
-  )
+  // The answer carries the folder it is for, also when it failed, so a stale answer or error of an
+  // earlier selection never counts for this one (Kimi review of UX-3: the check fails closed).
+  const selectedInfo = useApi(async () => {
+    if (!forApp || !selectedId) return null
+    try {
+      return { id: selectedId, info: appFolderInfo(await listChildren(selectedId, header)), error: undefined as unknown }
+    } catch (error) {
+      return { id: selectedId, info: null, error }
+    }
+  }, [forApp, selectedId, tenantId])
 
   return (
     <Loaded state={state}>
@@ -243,7 +251,10 @@ export function FolderPicker(props: {
             : selectedInfo.data?.id === target.id
               ? selectedInfo.data.info
               : null
-        const checking = Boolean(forApp && target && !targetInfo && !selectedInfo.error)
+        const targetError = forApp && target && selectedInfo.data?.id === target.id ? selectedInfo.data.error : undefined
+        // New app: no pick until the chosen folder's own children are read.
+        const unchecked = Boolean(forApp && target && !targetInfo)
+        const checking = unchecked && !targetError
         const reason = !target
           ? t('picker.none')
           : insideHere || disabled.has(target.id)
@@ -255,7 +266,9 @@ export function FolderPicker(props: {
         const canCreate = folder && (folder.my_role === 'edit' || folder.my_role === 'manage')
         const selectedKey = target?.id
         const firstKey = folder?.id ?? folders.find((f) => !disabled.has(f.id))?.id
-        const tabKey = selectedKey ?? firstKey
+        const keys = [folder?.id, ...folders.filter((f) => !disabled.has(f.id)).map((f) => f.id)]
+        // Roving tab stop: the row that last had the focus, else the selected one, else the first.
+        const tabKey = focusedKey && keys.includes(focusedKey) ? focusedKey : (selectedKey ?? firstKey)
         const badges = (i: AppFolderInfo | null) =>
           i && (i.hasManifest || i.apps.length > 0) ? (
             <>
@@ -299,6 +312,7 @@ export function FolderPicker(props: {
                   icon={<FolderIcon />}
                   selected={target === folder}
                   tabbable={tabKey === folder.id}
+                  onFocus={() => setFocusedKey(folder.id)}
                   onSelect={() => setSelectedId(undefined)}
                   badges={badges(info)}
                 >
@@ -312,6 +326,7 @@ export function FolderPicker(props: {
                   selected={target?.id === f.id}
                   disabled={disabled.has(f.id)}
                   tabbable={tabKey === f.id}
+                  onFocus={() => setFocusedKey(f.id)}
                   onSelect={() => setSelectedId(f.id)}
                   onOpen={() => open(f.id)}
                   openText={t('picker.open')}
@@ -332,7 +347,7 @@ export function FolderPicker(props: {
             {forApp && target && !target.parent_id && targetInfo?.hasManifest && (
               <Note tone="warning">{t('apps.new.rootWarning', { space: props.spaceName ?? '' })}</Note>
             )}
-            {selectedInfo.error ? <ErrorNote error={selectedInfo.error} onRetry={selectedInfo.reload} /> : null}
+            {targetError ? <ErrorNote error={targetError} onRetry={selectedInfo.reload} /> : null}
             {reason && (
               <Text tone="muted" size="sm">
                 {reason}
@@ -343,7 +358,7 @@ export function FolderPicker(props: {
               <Button
                 variant="primary"
                 busy={busy || checking}
-                disabled={busy || checking || state.loading || Boolean(reason) || noManifest}
+                disabled={busy || unchecked || state.loading || Boolean(reason) || noManifest}
                 onClick={async () => {
                   if (!target) return
                   setBusy(true)

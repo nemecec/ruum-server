@@ -110,6 +110,7 @@ export function PickerItem({
   disabled,
   tabbable,
   onSelect,
+  onFocus,
   onOpen,
   openText,
   openLabel,
@@ -122,6 +123,8 @@ export function PickerItem({
   disabled?: boolean
   tabbable?: boolean
   onSelect: () => void
+  /** The option got the focus (the picker keeps the roving tab stop on it). */
+  onFocus?: () => void
   onOpen?: () => void
   /** The visible word of the open button ("Open"). */
   openText?: string
@@ -140,6 +143,7 @@ export function PickerItem({
         aria-describedby={badges ? `${id}-badges` : undefined}
         tabIndex={tabbable && !disabled ? 0 : -1}
         className="ui-picker-item"
+        onFocus={onFocus}
         onClick={() => !disabled && onSelect()}
         onDoubleClick={() => !disabled && onOpen?.()}
         onKeyDown={(e) => {

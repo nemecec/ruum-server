@@ -35,7 +35,8 @@ import { t } from '../../i18n'
 import { FolderPicker } from '../files/dialogs'
 import type { Node } from '../files/api'
 import { createApp, deployFolder, listApps } from './api'
-import { errorText } from '../../api/errors'
+import { RuumApiError } from '../../api/client'
+import { errorCopy, errorText } from '../../api/errors'
 import { AppErrorNote, appErrorText } from './AppError'
 
 export function AppsPage() {
@@ -126,6 +127,16 @@ function parentPath(path: string): string {
 }
 
 /**
+ * Our copy of an error for a sentence of our own: the shared copy of a known code (a 5xx gives its
+ * reference), else the generic copy. Never the server's message (rule R7; Kimi review of UX-3: an
+ * unknown code would otherwise fall back to it).
+ */
+function safeReason(err: unknown, space: string): string {
+  if (err instanceof RuumApiError && (err.status >= 500 || Object.hasOwn(errorCopy, err.code))) return errorText(err, { space })
+  return t('error.try_again')
+}
+
+/**
  * New app (docs/ux/apps/screens.md A2b): first the folder with the app's files (app.yaml at its
  * top; the picker checks it before the next step), then the name. The app goes into that folder (an
  * app node is never packed with the files), and its first preview starts at once; the page of the
@@ -174,7 +185,7 @@ export function NewAppDialog(props: { startFolderId?: string; onClose: () => voi
     } catch (err) {
       // The app exists: never leave it hidden behind the dialog. Its page makes a new preview.
       const folderName = folder.parent_id ? folder.name : t('shell.nav.files')
-      const reason = appErrorText(err, tenant.name, true, folderName) ?? errorText(err, { space: tenant.name })
+      const reason = appErrorText(err, tenant.name, true, folderName) ?? safeReason(err, tenant.name)
       props.onClose()
       navigate(tenantPath(tenant.id, 'apps', appId))
       toast(t('apps.new.previewFailed', { name: appName, reason }), { error: true })
