@@ -81,7 +81,8 @@ hsts_fields() {
 }
 
 # hsts_app HEAD: nothing when the response header block HEAD carries the HSTS an app host must
-# send, else the problem. Exactly one Strict-Transport-Security field, empty ones counted (a
+# send, else the problem. Exactly one Strict-Transport-Security field, empty and malformed ones
+# counted, the colon right after the name, no continuation line (obs-fold), not empty (a
 # browser obeys only the first, RFC 6797 section 8.1), exactly one max-age, above 0
 # (max-age=0 removes HSTS), neither includeSubDomains nor preload. tests/run.sh runs it.
 hsts_app() {
@@ -92,6 +93,13 @@ hsts_app() {
     return
   elif [[ "$n" != 1 ]]; then
     echo "$n HSTS fields (exactly one is wanted)"
+    return
+  fi
+  if ! grep -qiE '^strict-transport-security:' <<<"$1"; then
+    echo "a malformed HSTS field (whitespace before the colon)"
+    return
+  elif [[ -n "$(awk 'f && /^[ \t]/ { print; exit } { f = (tolower($0) ~ /^strict-transport-security[ \t]*:/) }' <<<"$1")" ]]; then
+    echo "a folded HSTS field (a continuation line)"
     return
   fi
   v="$(hsts_fields "$1")"

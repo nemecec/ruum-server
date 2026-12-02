@@ -2878,13 +2878,17 @@ for v in '' 'includeSubDomains' 'max-age=31536000; includeSubDomains' 'max-age=3
   'max-age=0' 'max-age=000' 'max-age=31536000; max-age=0' $'max-age=0\nmax-age=31536000' $'max-age=31536000\nmax-age=31536000' 'max-age=0, max-age=31536000'; do
   [[ -n "$(hsts_try "$v")" ]] || { bad "smoke-apps.sh accepts the app-host HSTS '$v'"; hb=1; }
 done
-# Kimi re-check, finding 2: empty fields count as fields.
+# Kimi re-checks 2 and 3: empty and malformed fields count as fields; whitespace before the colon
+# and a folded field (continuation line) fail.
 for h in $'HTTP/2 200\nStrict-Transport-Security:\nStrict-Transport-Security: max-age=31536000\n' \
   $'HTTP/2 200\nStrict-Transport-Security: max-age=31536000\nstrict-transport-security: \n' \
-  $'HTTP/2 200\nStrict-Transport-Security:\n' $'HTTP/2 200\nStrict-Transport-Security:   \n'; do
+  $'HTTP/2 200\nStrict-Transport-Security:\n' $'HTTP/2 200\nStrict-Transport-Security:   \n' \
+  $'HTTP/1.1 200 OK\nStrict-Transport-Security : max-age=31536000\n' \
+  $'HTTP/1.1 200 OK\nStrict-Transport-Security: max-age=31536000\n includeSubDomains\nserver-timing: x\n' \
+  $'HTTP/1.1 200 OK\nStrict-Transport-Security: max-age=31536000\n\tpreload\n'; do
   [[ -n "$(hsts_head "$h")" ]] || { bad "smoke-apps.sh accepts the header block $(printf '%q' "$h")"; hb=1; }
 done
-[[ $hb == 0 ]] && ok "smoke-apps.sh fails an app host without HSTS, with an empty or a second HSTS field, with max-age=0, with no or two max-age, or with includeSubDomains or preload"
+[[ $hb == 0 ]] && ok "smoke-apps.sh fails an app host without HSTS, with an empty, malformed, folded or second HSTS field, with max-age=0, with no or two max-age, or with includeSubDomains or preload"
 grep -qF 'problem="$(hsts_app "$head")"' "$sa" && ok "smoke-apps.sh checks the raw header block (every HSTS field, empty ones too)" || bad "smoke-apps.sh checks extracted HSTS values, not the header block"
 grep -qF 'no HSTS (ruumapps.net)' "$sa" && bad "smoke-apps.sh still wants no HSTS on app hosts" || ok "smoke-apps.sh no longer wants app hosts without HSTS"
 grep -qF '[[ "$hsts" == max-age=*includeSubDomains* && "$hsts" != *preload* ]]' "$STG/ops/smoke.sh" && grep -qF 'no HSTS on $CONTENT' "$STG/ops/smoke.sh" &&
