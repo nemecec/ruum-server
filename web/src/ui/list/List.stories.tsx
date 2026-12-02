@@ -1,10 +1,10 @@
 import type { Story } from '@ladle/react'
 import { Badge } from '../badge/Badge'
 import { Button } from '../button/Button'
-import { FolderIcon } from '../icon/Icon'
+import { FileIcon, FolderIcon } from '../icon/Icon'
 import { Stack } from '../layout/Layout'
 import { Text } from '../text/Text'
-import { Fact, Facts, List, ListEmpty, ListRow, ListRowMain, LoadMore, Picker, PickerEmpty, PickerItem } from './List'
+import { Fact, Facts, List, ListEmpty, ListRow, ListRowMain, LoadMore, Picker, PickerEmpty, PickerFile, PickerItem } from './List'
 import { sample } from '../story'
 
 export default { title: 'List and facts' }
@@ -66,12 +66,24 @@ export const FactList: Story = () => (
 export const FolderPicker: Story = () => (
   <Stack>
     <Picker label={sample('Folders')}>
-      <PickerItem icon={<FolderIcon />} onClick={() => {}}>
-        {sample('Clients')}
+      <PickerItem icon={<FolderIcon />} selected={false} tabbable onSelect={() => {}}>
+        {sample('Files (this folder)')}
       </PickerItem>
-      <PickerItem icon={<FolderIcon />} onClick={() => {}} disabled>
+      <PickerItem
+        icon={<FolderIcon />}
+        selected
+        onSelect={() => {}}
+        onOpen={() => {}}
+        openText={sample('Open')}
+        openLabel={sample('Open Garden site')}
+        badges={<Badge tone="success">{sample('has app.yaml')}</Badge>}
+      >
+        {sample('Garden site')}
+      </PickerItem>
+      <PickerItem icon={<FolderIcon />} selected={false} disabled onSelect={() => {}}>
         {sample('Site photos (the folder itself)')}
       </PickerItem>
+      <PickerFile icon={<FileIcon name="app.yaml" />}>{sample('app.yaml')}</PickerFile>
     </Picker>
     <Picker label={sample('Empty folders')}>
       <PickerEmpty>{sample('No folders here.')}</PickerEmpty>

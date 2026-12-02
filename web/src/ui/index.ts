@@ -38,7 +38,7 @@ export {
 export { AgentMark, FileIcon, FolderIcon, Icon, KindIcon, type IconName } from './icon/Icon'
 export { iconNames } from './icon/paths'
 export { Actions, Card, Columns, Grow, Indent, Page, PageBody, Row, Stack, Toolbar, type Space } from './layout/Layout'
-export { Fact, Facts, List, ListEmpty, ListRow, ListRowMain, LoadMore, Picker, PickerEmpty, PickerItem } from './list/List'
+export { Fact, Facts, List, ListEmpty, ListRow, ListRowMain, LoadMore, Picker, PickerEmpty, PickerFile, PickerItem } from './list/List'
 export { Menu, type MenuItem } from './menu/Menu'
 export { Breadcrumbs, Crumb, CurrentCrumb, Tabs } from './nav/Nav'
 export {

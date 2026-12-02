@@ -77,39 +77,113 @@
 }
 
 .ui-picker {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-1);
   max-height: var(--size-picker-max);
   margin: 0;
   padding: var(--space-1);
   overflow: auto;
   border: var(--border-width-thin) solid var(--color-border);
   border-radius: var(--radius-md);
-  list-style: none;
+}
+
+.ui-picker-row {
+  display: flex;
+  align-items: stretch;
+  gap: var(--space-1);
+  border-radius: var(--radius-sm);
+}
+
+.ui-picker-row:hover:not(.ui-picker-row-disabled) {
+  background: var(--color-sunken);
+}
+
+.ui-picker-row-selected,
+.ui-picker-row-selected:hover:not(.ui-picker-row-disabled) {
+  background: var(--color-selected);
 }
 
 .ui-picker-item {
   display: flex;
+  flex: 1 1 auto;
+  flex-wrap: wrap;
   align-items: center;
-  gap: var(--space-2);
-  width: 100%;
+  gap: var(--space-1) var(--space-2);
+  min-width: 0;
   min-height: var(--size-control);
-  padding: 0 var(--space-2);
-  border: 0;
+  padding: var(--space-1) var(--space-2);
   border-radius: var(--radius-sm);
-  background: none;
-  text-align: start;
   cursor: pointer;
+  user-select: none;
 }
 
-.ui-picker-item:hover:not(:disabled) {
-  background: var(--color-sunken);
-}
-
-.ui-picker-item:disabled {
+.ui-picker-row-disabled .ui-picker-item {
   opacity: var(--opacity-disabled);
   cursor: not-allowed;
 }
 
+.ui-picker-radio {
+  display: inline-flex;
+  flex: none;
+  align-items: center;
+  justify-content: center;
+  width: var(--space-4);
+  height: var(--space-4);
+  border: var(--border-width-thin) solid var(--color-border-control);
+  border-radius: var(--radius-full);
+  color: var(--color-on-primary);
+}
+
+.ui-picker-row-selected .ui-picker-radio {
+  border-color: var(--color-primary);
+  background: var(--color-primary);
+}
+
+.ui-picker-name {
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+.ui-picker-row-selected .ui-picker-name {
+  font-weight: var(--font-weight-strong);
+}
+
+.ui-picker-badges {
+  display: inline-flex;
+  flex-wrap: wrap;
+  gap: var(--space-1);
+}
+
+.ui-picker-open {
+  display: inline-flex;
+  flex: none;
+  align-items: center;
+  gap: var(--space-1);
+  padding: 0 var(--space-2);
+  border: 0;
+  border-radius: var(--radius-sm);
+  background: none;
+  color: var(--color-link);
+  cursor: pointer;
+}
+
+.ui-picker-open:hover {
+  background: var(--color-sunken);
+}
+
+.ui-picker-file {
+  display: flex;
+  align-items: center;
+  gap: var(--space-2);
+  min-height: var(--size-control);
+  padding: 0 var(--space-2) 0 calc(var(--space-2) * 2 + var(--space-4));
+  color: var(--color-text-muted);
+  cursor: default;
+}
+
 .ui-picker-empty {
+  margin: 0;
   padding: var(--space-2);
   color: var(--color-text-muted);
 }
