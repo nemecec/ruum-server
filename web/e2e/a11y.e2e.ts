@@ -51,7 +51,13 @@ for (const v of variants) {
     }
     // A dialog: New folder.
     await page.goto(`${t}/files`)
-    await page.getByRole('button', { name: 'New folder' }).first().click()
+    if (v.viewport.width <= 640) {
+      // The phone action bar (design-system 4.0 R1): New folder is in the Upload menu.
+      await page.getByRole('button', { name: 'Upload', exact: true }).click()
+      await page.getByRole('menu').getByRole('menuitem', { name: 'New folder' }).click()
+    } else {
+      await page.getByRole('button', { name: 'New folder' }).first().click()
+    }
     await expect(page.getByRole('dialog', { name: 'New folder' })).toBeVisible()
     await axe(page, 'new folder dialog')
   })

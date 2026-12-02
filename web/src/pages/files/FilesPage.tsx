@@ -18,7 +18,6 @@ import {
   DropZone,
   EmptyState,
   ErrorNote,
-  FileInput,
   KindIcon,
   Loaded,
   Loading,
@@ -46,6 +45,7 @@ import { EmailShareCheck } from './EmailShareCheck'
 import { NodeDetails } from './NodeDetails'
 import { SharedTable } from './SharedPage'
 import { useFolderUpload } from './FolderUpload'
+import { UploadMenu } from './UploadMenu'
 import { ConflictDialog, type ConflictChoice } from './uploads'
 import { useUploads, useUploadsDone, type UploadPlan } from './useUploads'
 import { VersionsPanel } from './VersionsPanel'
@@ -74,8 +74,6 @@ export function FilesPage() {
   const [moving, setMoving] = useState<Node[] | null>(null)
   const [pending, setPending] = useState<Pending | null>(null)
   const [dropTarget, setDropTarget] = useState<string | null>(null)
-  const fileInput = useRef<HTMLInputElement>(null)
-  const folderInput = useRef<HTMLInputElement>(null)
   const uploads = useUploads()
 
   const state = useApi(() => loadFolder(folderId), [folderId])
@@ -328,6 +326,7 @@ export function FilesPage() {
               onMove={() => setMoving([selected])}
               onShowVersions={() => select(selected, 'versions')}
               onClose={() => select(null)}
+              inPanel
             />
           )
         ) : undefined
@@ -373,33 +372,12 @@ export function FilesPage() {
                 </Breadcrumbs>
                 <Toolbar>
                   <h1>{isRoot ? t('shell.nav.files') : folder.name}</h1>
-                  {canEdit && (
-                    <Actions>
-                      <Button onClick={() => setNewFolder(true)}>{t('files.newFolder')}</Button>
-                      <Button variant="primary" icon="upload" onClick={() => fileInput.current?.click()}>
-                        {t('files.upload')}
-                      </Button>
-                      <FileInput ref={fileInput} multiple label={t('files.upload')} onChange={onUpload} />
-                      <Button onClick={() => folderInput.current?.click()}>
-                        {t('files.uploadFolder')}
-                      </Button>
-                      <FileInput
-                        ref={(el) => {
-                          folderInput.current = el
-                          // A folder picker; React has no prop for it.
-                          el?.setAttribute('webkitdirectory', '')
-                        }}
-                        multiple
-                        label={t('files.uploadFolder')}
-                        onChange={onUploadFolder}
-                      />
-                    </Actions>
-                  )}
+                  {/* The one action bar of the page (rules R1, R3): nothing below repeats it. */}
+                  {canEdit && <UploadMenu onFiles={onUpload} onFolder={onUploadFolder} onNewFolder={() => setNewFolder(true)} />}
                 </Toolbar>
                 {isRoot && tenant.kind === 'personal' && (
                   <WelcomeCard
                     empty={children.data?.items.length === 0}
-                    onUpload={() => fileInput.current?.click()}
                     onConnect={() => navigate(tenantPath(tenant.id, 'agents', 'connect'))}
                   />
                 )}
@@ -426,12 +404,7 @@ export function FilesPage() {
                 <Loaded state={children}>
                   {({ items }) =>
                     items.length === 0 ? (
-                      <EmptyFolder
-                        isRoot={isRoot}
-                        canEdit={canEdit}
-                        onUpload={() => fileInput.current?.click()}
-                        onNewFolder={() => setNewFolder(true)}
-                      />
+                      <EmptyFolder isRoot={isRoot} canEdit={canEdit} />
                     ) : (
                       <FileTable
                         nodes={items}
@@ -510,9 +483,10 @@ function welcomeClosed(userId: string): boolean {
 
 /**
  * The welcome card (copy.md 3.1, journeys J1): on the empty personal space after the first
- * sign-in, or with `?welcome=1`. It does not come back after Close.
+ * sign-in, or with `?welcome=1`. It does not come back after "Hide welcome". It explains and links,
+ * but has no Upload button: the action bar above has it (rule R1).
  */
-function WelcomeCard(props: { empty: boolean | undefined; onUpload: () => void; onConnect: () => void }) {
+function WelcomeCard(props: { empty: boolean | undefined; onConnect: () => void }) {
   const { me } = useSession()
   const [params] = useSearchParams()
   const [closed, setClosed] = useState(() => welcomeClosed(me.user.id))
@@ -536,34 +510,25 @@ function WelcomeCard(props: { empty: boolean | undefined; onUpload: () => void; 
         <li>{t('files.welcome.agent')}</li>
       </ProseList>
       <Actions align="start">
-        <Button variant="primary" onClick={props.onUpload}>
-          {t('files.upload')}
-        </Button>
         <Button onClick={props.onConnect}>{t('files.welcome.connect')}</Button>
-        <Button onClick={close}>{t('ui.close')}</Button>
+        <Button variant="quiet" onClick={close}>
+          {t('files.welcome.hide')}
+        </Button>
       </Actions>
     </Card>
   )
 }
 
-function EmptyFolder(props: { isRoot: boolean; canEdit: boolean; onUpload: () => void; onNewFolder: () => void }) {
+/**
+ * An empty folder (design-system 4.11, rule R3): the page is the drop target, so the empty state
+ * says what to drop and names the Upload button of the action bar; it has no buttons of its own.
+ */
+function EmptyFolder(props: { isRoot: boolean; canEdit: boolean }) {
   if (!props.canEdit) return <EmptyState icon="info" title={t('files.empty.title')} />
-  const actions = (
-    <>
-      <Button variant="primary" onClick={props.onUpload}>
-        {t('files.upload')}
-      </Button>
-      <Button onClick={props.onNewFolder}>{t('files.newFolder')}</Button>
-    </>
-  )
   return props.isRoot ? (
-    <EmptyState title={t('files.emptyRoot.title')} text={t('files.emptyRoot.text')}>
-      {actions}
-    </EmptyState>
+    <EmptyState icon="upload" title={t('files.emptyRoot.title')} text={t('files.emptyRoot.text')} />
   ) : (
-    <EmptyState title={t('files.empty.title')} text={t('files.empty.text')}>
-      {actions}
-    </EmptyState>
+    <EmptyState icon="upload" title={t('files.empty.title')} text={t('files.empty.text')} />
   )
 }
 

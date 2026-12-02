@@ -216,6 +216,38 @@ Each component lists its anatomy, states and accessibility rules. "States" alway
 default, hover, focus, active, disabled, loading, error, and where it matters empty, no
 permission, offline.
 
+### 4.0 Patterns
+
+Rules that hold across components. They come from the UX review of 2026-12-01 (findings C1 to
+C3; `ruum-server-wt/panel/ux-review.md` section (c)). Card UX-1 built R1 to R3 on Files.
+
+**R1. Action bar.** Each page has one action bar, in the header, right of the title.
+- Desktop order: the secondary actions first, then "More ▾" if needed, then the one primary on
+  the right. Files: [New folder] [Upload ▾].
+- Phone (640 px and less): the bar sits under the title and aligns to the start. The primary
+  comes first and takes the full width; the rest go into its menu or into "More". Files: one
+  full-width [Upload ▾] whose menu ends with "New folder".
+- An action shown in the bar does not appear again in the empty state, a card or a banner on the
+  same screen. A card may explain the action and link to other places, but has no button for it.
+- The order is the same in every folder: the root, a subfolder, a shared folder. A view-only
+  folder has no action bar.
+- Dialog footers: "Cancel", then the primary on the right (4.12).
+
+**R2. One primary per screen.** Count everything that is visible: the page, the side panel and
+the cards. Side panels and rows use secondary or quiet buttons while the page has a primary: the
+details panel beside Files shows "Download" as a secondary button (the item page, which has no
+other primary, keeps it primary). A danger button is only for the confirm of an irreversible
+effect, and it names the effect.
+
+**R3. One upload control.** "Upload ▾" is a primary menu button (`Menu variant="primary"`) with
+"Files..." and "Folder...". There is no separate "Upload a folder" button.
+- The "Folder..." item is hidden where the browser cannot pick a folder (no `webkitdirectory`).
+- The whole folder view is the drop target. It takes files and folders, and its hint says so
+  ("Drop files or folders to upload to *folder*").
+- An empty folder is a drop target with text, not buttons: the text names the "Upload" button of
+  the action bar (copy.md section 5).
+- The hidden file inputs keep their own accessible names ("Upload files", "Upload a folder").
+
 ### 4.1 App shell
 
 **Anatomy.** Top bar (`--color-sunken`, 56 px): logo "Ruum" (wordmark, links to Files), space
@@ -266,7 +298,8 @@ details panel, where the actions are (the main ones as buttons, the rest in its 
 the phone the Changed column moves under the name as a second line, with the agent mark. Folders
 first. Column headers are sort buttons. Above the list: the selection bar when something is
 selected ("3 selected", Move, Download, Move to trash, Clear), and filter chips ("Changed by
-agents").
+agents"). The page header holds the action bar of 4.0 (R1, R3): [New folder] [Upload ▾] on
+desktop, one full-width [Upload ▾] on the phone.
 
 **Anatomy (grid).** Cards of 160 px: a thumbnail for images (from the content URL, lazy), the type
 icon for others, the name (two lines at most), and the checkbox at the top left on hover or
@@ -309,10 +342,10 @@ focused element: when focus is behind it, it collapses.
 
 ### 4.6 Drop zone
 
-**Anatomy.** While files are dragged over a folder the person can change: a 2 px dashed
+**Anatomy.** While files or folders are dragged over a folder the person can change: a 2 px dashed
 `--color-primary` border around the list, `--color-primary-soft` background, and the text "Drop
-to upload to *folder*". Dragging over a subfolder row targets that folder ("Drop to upload to
-*Site photos*").
+files or folders to upload to *folder*". Dragging over a subfolder row targets that folder. A
+dropped folder keeps its subfolders (4.0 R3).
 
 **States.** View-only folder: the drop zone shows "You can't add files here" with a
 `--color-border-control` dashed border, and drop does nothing.
@@ -448,7 +481,10 @@ no robots), a title (h2 or h3, `--text-lg`), one or two sentences in `--color-te
 primary action, sometimes one secondary.
 
 **Rules.** An empty state says what the place is for and the one next step. It never blames
-("You haven't..."). View-only places have no action. A search with no results suggests a next
+("You haven't..."). View-only places have no action. When the page's action bar already has the
+action (4.0 R1), the empty state has no button: it names the button in its text instead. An empty
+folder is a drop target: the upload icon, the title and "Drag files or a folder here, or use
+Upload."  A search with no results suggests a next
 step (check spelling, search all of the space). The copy is in `copy.md`, section 5.
 
 **Accessibility.** The illustration is decorative (`aria-hidden="true"`). The title is a heading
@@ -546,7 +582,7 @@ name fields; no time limits on forms.
 
 | Kind | Look | Use |
 |---|---|---|
-| Primary | `--color-primary` fill, `--color-on-primary` text | One per view: Upload, Share, Save, Allow |
+| Primary | `--color-primary` fill, `--color-on-primary` text | One per view: Upload, Share, Save, Allow. A primary with choices is a primary menu button ("Upload ▾", 4.0 R3) |
 | Secondary | `--color-surface`, `--color-border-control` border | Everything else |
 | Quiet | No border, `--color-link` text | Low-weight actions in rows and toolbars |
 | Danger | `--color-danger` fill, `--color-on-danger` text | Only the confirm button of an irreversible action |
