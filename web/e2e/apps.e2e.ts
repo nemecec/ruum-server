@@ -59,8 +59,10 @@ async function newApp(page: Page, folder: string, name: string) {
 /** Waits on a preview's page until its steps are done ("Ready to try"). */
 async function waitReady(page: Page) {
   await expect(page.getByRole('heading', { level: 1 })).toBeVisible()
-  const ready = page.getByRole('status').getByText('Ready to try')
-  const failed = page.getByRole('status').getByText(/^Didn't start/)
+  // The summary line above the steps is the one status region (UX-4): "Ready to try, took 48 s"
+  // or "Failed at step 4: Starting".
+  const ready = page.getByRole('status').getByText(/^Ready to try/)
+  const failed = page.getByRole('status').getByText(/^Failed at step/)
   await expect(ready.or(failed)).toBeVisible({ timeout: 120_000 })
   if (await failed.isVisible()) {
     const steps = await page.getByRole('region', { name: 'Steps' }).or(page.locator('main')).innerText()

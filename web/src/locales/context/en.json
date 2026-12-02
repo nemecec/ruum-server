@@ -949,6 +949,21 @@
       "tone": "calm",
       "maxLength": 80
     },
+    "apps.duration.minutes": {
+      "description": "Apps page and app pages (web apps of a space: previews, versions, settings). Preview or version page, a duration in minutes and seconds (\"2 min 5 s\"). Unit symbols.",
+      "tone": "neutral",
+      "maxLength": 25
+    },
+    "apps.duration.seconds": {
+      "description": "Apps page and app pages (web apps of a space: previews, versions, settings). Preview or version page, a duration in seconds (\"48 s\"). \"s\" is the symbol of seconds, the same in most languages.",
+      "tone": "neutral",
+      "maxLength": 10
+    },
+    "apps.duration.underSecond": {
+      "description": "Apps page and app pages (web apps of a space: previews, versions, settings). Preview or version page, the time of a step that took less than a second. \"s\" is the symbol of seconds.",
+      "tone": "neutral",
+      "maxLength": 15
+    },
     "apps.empty.text": {
       "description": "Apps page and app pages (web apps of a space: previews, versions, settings). Empty state text.",
       "tone": "playful",
@@ -1029,6 +1044,16 @@
       "tone": "neutral",
       "maxLength": 40
     },
+    "apps.fact.files": {
+      "description": "Apps page and app pages (web apps of a space: previews, versions, settings). Preview or version page, after the folder path: how many files the preview packed.",
+      "tone": "neutral",
+      "maxLength": 20
+    },
+    "apps.fact.folder": {
+      "description": "Apps page and app pages (web apps of a space: previews, versions, settings). App overview and preview or version page, the label of the fact that names the folder the app's files come from (a path such as /Garden site, linked to Files).",
+      "tone": "neutral",
+      "maxLength": 16
+    },
     "apps.fact.live": {
       "description": "Apps page and app pages (web apps of a space: previews, versions, settings). Fact label: the live version.",
       "tone": "neutral",
@@ -1069,17 +1094,17 @@
       "tone": "neutral",
       "maxLength": 40
     },
-    "apps.log.level.debug": {
-      "description": "Apps page and app pages (web apps of a space: previews, versions, settings). Log level.",
+    "apps.log.group.other": {
+      "description": "Apps page and app pages (web apps of a space: previews, versions, settings). Preview or version page, the heading of the log lines written before the first step started.",
       "tone": "neutral",
-      "maxLength": 10
+      "maxLength": 25
+    },
+    "apps.log.hide": {
+      "description": "Apps page and app pages (web apps of a space: previews, versions, settings). Preview or version page, the button that folds the log of the steps.",
+      "tone": "neutral",
+      "maxLength": 20
     },
     "apps.log.level.error": {
-      "description": "Apps page and app pages (web apps of a space: previews, versions, settings). Log level.",
-      "tone": "neutral",
-      "maxLength": 10
-    },
-    "apps.log.level.info": {
       "description": "Apps page and app pages (web apps of a space: previews, versions, settings). Log level.",
       "tone": "neutral",
       "maxLength": 10
@@ -1088,6 +1113,16 @@
       "description": "Apps page and app pages (web apps of a space: previews, versions, settings). Log level.",
       "tone": "neutral",
       "maxLength": 10
+    },
+    "apps.log.note": {
+      "description": "Apps page and app pages (web apps of a space: previews, versions, settings). Preview or version page, a muted line above the log lines: they are raw text of the platform in English and not translated.",
+      "tone": "neutral",
+      "maxLength": 100
+    },
+    "apps.log.show": {
+      "description": "Apps page and app pages (web apps of a space: previews, versions, settings). Preview or version page, the button that unfolds the log of the steps.",
+      "tone": "neutral",
+      "maxLength": 20
     },
     "apps.log.unavailable": {
       "description": "Apps page and app pages (web apps of a space: previews, versions, settings). The log could not be read.",
@@ -1184,6 +1219,11 @@
       "tone": "neutral",
       "maxLength": 24
     },
+    "apps.preview.address.hint": {
+      "description": "Apps page and app pages (web apps of a space: previews, versions, settings). Preview page, the hint under the preview address: who can open it and that it does not touch the live data.",
+      "tone": "neutral",
+      "maxLength": 120
+    },
     "apps.preview.label": {
       "description": "Apps page and app pages (web apps of a space: previews, versions, settings). Field label: a short label for the preview.",
       "tone": "neutral",
@@ -1228,11 +1268,6 @@
       "description": "Apps page and app pages (web apps of a space: previews, versions, settings). Accessible name of the Open preview button of one row.",
       "tone": "neutral",
       "maxLength": 60
-    },
-    "apps.preview.readyNote": {
-      "description": "Apps page and app pages (web apps of a space: previews, versions, settings). Note on a ready preview.",
-      "tone": "playful",
-      "maxLength": 140
     },
     "apps.preview.retry": {
       "description": "Apps page and app pages (web apps of a space: previews, versions, settings). Button on a failed preview: make a new preview from the same files.",
@@ -1564,6 +1599,11 @@
       "tone": "neutral",
       "maxLength": 60
     },
+    "apps.step.elapsed": {
+      "description": "Apps page and app pages (web apps of a space: previews, versions, settings). Preview page, next to the running step: how long it runs so far. {time} is a duration (\"12 s\").",
+      "tone": "neutral",
+      "maxLength": 25
+    },
     "apps.step.image": {
       "description": "Apps page and app pages (web apps of a space: previews, versions, settings). Step name (image).",
       "tone": "neutral",
@@ -1624,28 +1664,28 @@
       "tone": "calm",
       "maxLength": 80
     },
-    "apps.stepState.done": {
-      "description": "Apps page and app pages (web apps of a space: previews, versions, settings). State of a done step.",
+    "apps.stepState.a11y.done": {
+      "description": "Apps page and app pages (web apps of a space: previews, versions, settings). Preview or version page, the state of a step for screen readers (the name of its check icon). Lower case: it follows the step's number.",
       "tone": "neutral",
-      "maxLength": 16
-    },
-    "apps.stepState.failed": {
-      "description": "Apps page and app pages (web apps of a space: previews, versions, settings). State of a failed step.",
-      "tone": "calm",
       "maxLength": 20
     },
-    "apps.stepState.pending": {
-      "description": "Apps page and app pages (web apps of a space: previews, versions, settings). State of a step.",
+    "apps.stepState.a11y.failed": {
+      "description": "Apps page and app pages (web apps of a space: previews, versions, settings). Preview or version page, the state of a failed step for screen readers (the name of its cross icon). Lower case.",
       "tone": "neutral",
-      "maxLength": 16
+      "maxLength": 20
     },
-    "apps.stepState.running": {
-      "description": "Apps page and app pages (web apps of a space: previews, versions, settings). State of a running step.",
+    "apps.stepState.a11y.pending": {
+      "description": "Apps page and app pages (web apps of a space: previews, versions, settings). Preview or version page, the state of a step that has not started, for screen readers. Lower case.",
       "tone": "neutral",
-      "maxLength": 16
+      "maxLength": 20
     },
-    "apps.stepState.skipped": {
-      "description": "Apps page and app pages (web apps of a space: previews, versions, settings). State of a skipped step.",
+    "apps.stepState.a11y.running": {
+      "description": "Apps page and app pages (web apps of a space: previews, versions, settings). Preview or version page, the state of the running step for screen readers (the name of its marker). Lower case.",
+      "tone": "neutral",
+      "maxLength": 20
+    },
+    "apps.stepState.a11y.skipped": {
+      "description": "Apps page and app pages (web apps of a space: previews, versions, settings). Preview or version page, the state of a skipped step for screen readers. Lower case.",
       "tone": "neutral",
       "maxLength": 20
     },
@@ -1653,6 +1693,36 @@
       "description": "Apps page and app pages (web apps of a space: previews, versions, settings). Section heading: the steps of a preview.",
       "tone": "neutral",
       "maxLength": 16
+    },
+    "apps.steps.order": {
+      "description": "Apps page and app pages (web apps of a space: previews, versions, settings). Preview or version page, a muted line under the summary that says the steps are a sequence.",
+      "tone": "neutral",
+      "maxLength": 100
+    },
+    "apps.steps.summary.done": {
+      "description": "Apps page and app pages (web apps of a space: previews, versions, settings). Version page, the summary line above the steps when they are all done. {time} is how long they took (\"48 s\").",
+      "tone": "neutral",
+      "maxLength": 45
+    },
+    "apps.steps.summary.done.plain": {
+      "description": "Apps page and app pages (web apps of a space: previews, versions, settings). Version page, the summary line above the steps when they are all done and their time is not known.",
+      "tone": "neutral",
+      "maxLength": 30
+    },
+    "apps.steps.summary.failed": {
+      "description": "Apps page and app pages (web apps of a space: previews, versions, settings). Preview or version page, the summary line above the steps when one failed. {n} is the step's number, {step} its name (\"Starting\").",
+      "tone": "neutral",
+      "maxLength": 50
+    },
+    "apps.steps.summary.ready": {
+      "description": "Apps page and app pages (web apps of a space: previews, versions, settings). Preview page, the summary line above the steps when the preview is ready. {time} is how long all steps took (\"48 s\", \"2 min 5 s\").",
+      "tone": "neutral",
+      "maxLength": 45
+    },
+    "apps.steps.summary.running": {
+      "description": "Apps page and app pages (web apps of a space: previews, versions, settings). Preview or version page, the summary line above the steps while they run (a live region). {n} is the number of the running step, {total} the number of steps, {step} its name (\"Building\").",
+      "tone": "neutral",
+      "maxLength": 50
     },
     "apps.tab.overview": {
       "description": "Apps page and app pages (web apps of a space: previews, versions, settings). Tab.",

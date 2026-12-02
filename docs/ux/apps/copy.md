@@ -91,10 +91,21 @@ Journeys J15 to J21 (`journeys.md`), screens A1 to A16 (`screens.md`).
 | `switch` | Going live |
 | `build`, `test` | (not shown in step 3) |
 
+Estonian step names (card UX-4): Failide lugemine, app.yaml kontrollimine, Andmetega ühendamine,
+Tabelite uuendamine, Ehitamine, Pakkimine, Käivitamine, Proovimine brauseris. One form for all:
+the action noun in -mine.
+
 | Where | Copy |
 |---|---|
 | Badges | Getting ready: *step* / Ready to try / Live / Didn't start: *step* / Ended / Taken back |
-| Ready | Ready to try. [Open preview] [Publish] |
+| Step summary (status region) | Step *3* of *6*: *Building*… / Ready to try, took *48 s* / All steps done, took *48 s* / Failed at step *4*: *Starting* (et: Samm 3/6: Ehitamine… / Valmis proovimiseks, kulus 48 s / Kõik sammud on tehtud, kulus 48 s / Ei õnnestunud sammus 4: Käivitamine) |
+| Under the summary | The steps run one after another: each one starts when the one before it is done. |
+| Step time | *2 s* / under 1 s / *2 min 5 s*; running: *12 s* so far |
+| Step state (screen readers) | done / running / waiting / didn't work / skipped |
+| Step log | Show log / Hide log; note: These are the build system's own lines, in English, as it wrote them. Group heading: *3*. *Building*; lines before the first step: Before the steps |
+| Ready | Ready to try. [Open preview] [Publish] (the badge and the summary; no extra note) |
+| Preview address hint | Only people who can edit the app can open the preview. It uses no live data. |
+| Folder fact | Folder: */Garden site*, *2* files |
 | Check, passed | Ruum opened *5* pages in a browser: no errors. |
 | Check, problems | Ruum opened *5* pages in a browser: *2* errors in the browser, *1* failed request, *1* server error. [Show] |
 | Check, new issues | *2* new issues. [See issues] |

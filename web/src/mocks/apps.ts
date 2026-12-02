@@ -57,8 +57,24 @@ function stage(name: (typeof ORDER)[number], state: Schemas['AppDeploymentStage'
   return { name, state, message: null, error: null, started_at: state === 'pending' || state === 'skipped' ? null : at, finished_at: state === 'done' ? at : null }
 }
 
+/** `iso` plus `seconds`. */
+function later(iso: string, seconds: number): string {
+  return new Date(Date.parse(iso) + seconds * 1000).toISOString()
+}
+
+/**
+ * Every stage done, one after another from `at`: each takes 2 s with 1 s between them, so the
+ * steps and their log lines have times of their own (card UX-4).
+ */
 function doneStages(at: string): Schemas['AppDeploymentStage'][] {
-  return ORDER.map((n) => stage(n, n === 'build' || n === 'test' ? 'skipped' : 'done', at))
+  let i = 0
+  return ORDER.map((n) => {
+    if (n === 'build' || n === 'test') return stage(n, 'skipped', null)
+    const s = stage(n, 'done', later(at, 3 * i))
+    s.finished_at = later(at, 3 * i + 2)
+    i++
+    return s
+  })
 }
 
 function passed(routes = 3): Schemas['AppCheckResult'] {
@@ -174,8 +190,8 @@ function seed(): Map<string, AppState> {
     logs: new Map(),
     perms: { ...ALL_PERMS },
   }
-  const preview = deployment(app, { id: appIds.preview, environment: 'preview', state: 'ready', label: 'Sortable plant list', created_at: t2 })
-  const live2 = deployment(app, { id: appIds.live2, environment: 'live', state: 'live', version_id: appIds.version2, label: 'Plant list', created_at: t1, published_at: t1 })
+  const preview = deployment(app, { id: appIds.preview, environment: 'preview', state: 'ready', label: 'Sortable plant list', created_at: t2, stages: doneStages(t2) })
+  const live2 = deployment(app, { id: appIds.live2, environment: 'live', state: 'live', version_id: appIds.version2, label: 'Plant list', created_at: t1, published_at: t1, stages: doneStages(t1) })
   const live1 = deployment(app, { id: appIds.live1, environment: 'live', state: 'superseded', version_id: appIds.version1, label: 'First page', published_at: t0 })
   s.deployments = [preview, live2, live1]
   for (const d of s.deployments) {
@@ -185,8 +201,11 @@ function seed(): Map<string, AppState> {
   return new Map([[app, s]])
 }
 
+/** The log lines of the done stages of `d`, each at the time its stage finished (else `at`). */
 function logsOf(d: Deployment, at: string): Schemas['AppLogRecord'][] {
-  return d.stages.filter((x) => x.state === 'done' && stepLines[x.name as (typeof ORDER)[number]]).map((x) => logLine(d, at, stepLines[x.name as (typeof ORDER)[number]]!))
+  return d.stages
+    .filter((x) => x.state === 'done' && stepLines[x.name as (typeof ORDER)[number]])
+    .map((x) => logLine(d, x.finished_at ?? at, stepLines[x.name as (typeof ORDER)[number]]!))
 }
 
 const states = new WeakMap<object, Map<string, AppState>>()
@@ -289,7 +308,8 @@ function goLive(node: Node, s: AppState, from: Deployment): Deployment {
     environment: 'live',
     state: 'live',
     version_id: version,
-    stages: doneStages(at),
+    // A release runs its stages at once, as ruum-core `stages::release` writes them.
+    stages: ORDER.map((n) => stage(n, n === 'build' || n === 'test' ? 'skipped' : 'done', at)),
     created_by: byUser(),
     created_at: at,
     published_at: at,
@@ -412,6 +432,11 @@ export const appHandlers: HttpHandler[] = [
         check: null,
         created_at: at,
       }
+      // The two cheap stages ran before the answer, one after the other (ruum-core stages::initial).
+      const [unpack, validate] = d.stages
+      unpack.finished_at = later(at, -0.4)
+      unpack.started_at = later(at, -0.8)
+      validate.started_at = later(at, -0.3)
       if (files.some((n) => n.name === 'crash.js')) crashing.add(d)
       s.deployments.unshift(d)
       s.logs.set(d.id, logsOf(d, at))
@@ -442,7 +467,8 @@ export const appHandlers: HttpHandler[] = [
     if (!s.perms.read_telemetry) throw new Fail(403, 'permission_denied', 'Reading logs needs edit on the app.')
     const dep = query.get('deployment_id')
     const all = dep ? (s.logs.get(dep) ?? []) : [...s.logs.values()].flat()
-    const items = [...all].sort((a, b) => b.at.localeCompare(a.at))
+    // Newest first (the contract); records with the same time newest written first.
+    const items = [...all].reverse().sort((a, b) => b.at.localeCompare(a.at))
     return { ...page(items, query), content_trust: 'untrusted' as const }
   }),
   route('get', '/v1/apps/{node_id}/roles', ({ params, tenant }) => {

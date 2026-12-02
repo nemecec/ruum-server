@@ -1,0 +1,141 @@
+/* The step progress of a run (Stepper.tsx, docs/ux/apps/components.md 4.30). */
+
+.ui-stepper {
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.ui-step {
+  position: relative;
+  display: flex;
+  gap: var(--space-3);
+  min-width: 0;
+  padding-bottom: var(--space-4);
+}
+
+.ui-step:last-child {
+  padding-bottom: 0;
+}
+
+/* The line to the next step: from under the marker to the bottom of the step. */
+.ui-step:not(:last-child)::before {
+  content: '';
+  position: absolute;
+  top: var(--size-control-sm);
+  bottom: 0;
+  inset-inline-start: calc(var(--size-control-sm) / 2 - var(--border-width-thick) / 2);
+  width: var(--border-width-thick);
+  background: var(--color-border);
+}
+
+.ui-step-done:not(:last-child)::before {
+  background: var(--color-success);
+}
+
+.ui-step-marker {
+  position: relative;
+  flex: none;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: var(--size-control-sm);
+  height: var(--size-control-sm);
+  border: var(--border-width-thick) solid var(--color-border-control);
+  border-radius: var(--radius-full);
+  background: var(--color-surface);
+  color: var(--color-text-muted);
+  font: var(--text-sm);
+  font-variant-numeric: tabular-nums;
+}
+
+.ui-step-done .ui-step-marker {
+  border-color: var(--color-success);
+  background: var(--color-success);
+  color: var(--color-surface);
+}
+
+.ui-step-failed .ui-step-marker {
+  border-color: var(--color-danger);
+  background: var(--color-danger);
+  color: var(--color-on-danger);
+}
+
+.ui-step-skipped .ui-step-marker {
+  border-style: dashed;
+}
+
+.ui-step-running .ui-step-marker {
+  border-color: var(--color-primary-soft);
+  color: var(--color-primary);
+  font-weight: var(--font-weight-strong);
+}
+
+/* The turning ring of the running step. */
+.ui-step-running .ui-step-marker::after {
+  content: '';
+  position: absolute;
+  inset: calc(-1 * var(--border-width-thick));
+  border: var(--border-width-thick) solid var(--color-primary);
+  border-right-color: transparent;
+  border-bottom-color: transparent;
+  border-radius: var(--radius-full);
+  animation: ui-step-spin var(--duration-highlight) linear infinite;
+}
+
+@keyframes ui-step-spin {
+  to {
+    transform: rotate(360deg);
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .ui-step-running .ui-step-marker::after {
+    animation: none;
+  }
+}
+
+.ui-step-body {
+  flex: 1 1 auto;
+  min-width: 0;
+  padding-top: var(--space-1);
+}
+
+.ui-step-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 0 var(--space-3);
+}
+
+.ui-step-name {
+  min-width: 0;
+  overflow-wrap: break-word;
+}
+
+.ui-step-running .ui-step-name,
+.ui-step-failed .ui-step-name {
+  font-weight: var(--font-weight-strong);
+}
+
+.ui-step-pending .ui-step-name,
+.ui-step-skipped .ui-step-name {
+  color: var(--color-text-muted);
+}
+
+.ui-step-meta {
+  color: var(--color-text-muted);
+  font: var(--text-sm);
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+
+.ui-step-detail {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-1);
+  margin-top: var(--space-1);
+  min-width: 0;
+  overflow-wrap: anywhere;
+}

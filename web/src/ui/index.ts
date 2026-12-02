@@ -60,6 +60,7 @@ export {
   TopBar,
   TopBarItem,
 } from './shell/Shell'
+export { Step, Stepper, type StepState } from './steps/Stepper'
 export { NameCell, NarrowMeta, SortHeader, Table, TBody, Td, Th, THead, Tr } from './table/Table'
 export { Code, ProseList, Text, VisuallyHidden, type Tone } from './text/Text'
 export { ToastProvider, ToastRegion, ToastView } from './toast/Toast'

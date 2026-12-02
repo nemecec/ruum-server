@@ -72,24 +72,56 @@ name is "Version 12, Live, published 14:20 by Jonas". Actions have the version i
 
 ### 4.30 Step progress and browser check
 
-**Step list.** A vertical list (a horizontal wrap on wide screens in A5) of the visible steps in
-order (copy.md 3.9, "Steps"): each with a state icon (empty circle waiting, spinner running,
-check done, cross failed, dash skipped), the step name, and for the running step an optional
-second line (the step's message when it is a progress text from Ruum). `build` and `test` are
-never shown (APP-4).
+**Step list (rule R5 of the UX review, card UX-4).** The steps of a run are a numbered vertical
+stepper (`Stepper` and `Step` in `web/src/ui/steps`), never a plain divided list:
+
+- Each visible step in order (copy.md 3.9, "Steps") has a round marker: its number while it waits,
+  its number with a turning ring while it runs (no turning with reduced motion), a check when done,
+  a cross when it failed, a dash when skipped. The marker's accessible name is the state in words
+  ("done", "running", "waiting", "didn't work", "skipped"). Skipped steps are not shown; `build`
+  shows for a node22 app.
+- A 2 px line joins the markers; the part after a done step is in the success colour.
+- Each step shows its time on the right: how long a done or failed step took ("2 s", "under 1 s",
+  "2 min 5 s"), and for the running step how long it runs so far ("12 s so far", updated each
+  second). The running step may have a second line: its message when it is a progress text.
+- Above the steps, one summary line in a `role="status"` region: "Step 3 of 6: Building…" while
+  they run, then "Ready to try, took 48 s" (a preview), "All steps done, took 48 s" (a version)
+  or "Failed at step 4: Starting". It changes only when a step changes. The state badge in the
+  title is not a live region, so nothing is announced twice.
+- Under the summary, one muted line: "The steps run one after another: each one starts when the
+  one before it is done."
+- The steps show at once. Before the first answer of the server they all wait (the page that
+  made the preview hands its answer to the next page, so the real steps show); never a blank or
+  skeleton-only frame.
 
 **Failed step.** The step opens: the people's copy of the hint (copy.md 3.9, "Step errors"), the
-message (untrusted, mono when it quotes a file or a line), and "Details" with the stage name, the
-error code and hint and `error.details` as formatted JSON with "Copy".
+message (untrusted, mono when it quotes a file or a line), and the code for the agent. The
+header keeps "Try again" (Can deploy). The log unfolds by itself at that step's lines.
+
+**Step log.** Under the steps, "Log of the steps" with "Show log" / "Hide log" (`aria-expanded`),
+folded unless a step failed. Inside: a muted note that the lines are the build system's own
+English text, then the lines grouped under the step that wrote them ("3. Building"), oldest
+first, each with its time in seconds ("14:35:07"). The level shows only for warnings and errors.
+A record names no step: it goes to the step that ran at its time (from `started_at` to
+`finished_at`), else to the last step that had started (the app's own lines of its first start).
+
+**Ready preview.** No note repeats "Ready to try": the badge and the summary say it. The access
+rule is the hint under the preview address: "Only people who can edit the app can open the
+preview. It uses no live data."
+
+**Folder.** The page and the app overview name the folder the files come from as a path, linked
+to Files: "Folder: /Garden site, 2 files".
 
 **Browser check.** One line with an icon: "Ruum opened *5* pages in a browser: no errors."
 (success) or "Ruum opened *5* pages in a browser: *2* errors in the browser, *1* failed request."
 (warning) with "Show" (a list of the check's `details`: route, kind, message as untrusted text)
 and links to the new issues.
 
-**Accessibility.** The list is an ordered list; the running step has `aria-current="step"`; each
-state change is announced through one `role="status"` region ("Starting", "Ready to try", "Didn't
-start: Checking app.yaml"). No announcement per tick.
+**Accessibility.** The list is an ordered list named "Steps"; the running step has
+`aria-current="step"`; each step change is announced through the one summary region ("Step 3 of 6:
+Building…", "Ready to try, took 48 s", "Failed at step 4: Starting"). No announcement per tick:
+the elapsed time is not in the live region. The stepper fits a 390 px screen without horizontal
+scrolling.
 
 ### 4.31 Change summary and binding rows
 
