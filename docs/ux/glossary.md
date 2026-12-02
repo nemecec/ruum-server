@@ -68,7 +68,7 @@ separated by " / " or "; " and pair by position; one Estonian entry stands for a
 
 | Term | Meaning | Never | Estonian |
 |---|---|---|---|
-| access; People with access | What a person or agent may do with an item | permission, grant, ACL | ligipääs, Kellel on ligipääs (ligipääs-) |
+| access; People with access | What a person or agent may do with an item (a right to do one thing, such as writing, is "õigus") | permission, grant, ACL | ligipääs, Kellel on ligipääs (ligipääs-, õigus-) |
 | Give access / Remove access / Change access | | grant, revoke | Anna ligipääs / Eemalda ligipääs / Muuda ligipääsu |
 | Can view / Can comment / Can edit / Can manage | The roles on an item (`role.*`) | Viewer, Editor, Owner (on items) | Saab vaadata (vaada-, vaata-) / Saab kommenteerida (kommenteeri-) / Saab muuta (muut-, muud-) / Saab hallata (halla-, haldav-) |
 | share | Give people access to an item | | jagama (jaga-) |
@@ -106,7 +106,7 @@ separated by " / " or "; " and pair by position; one Estonian entry stands for a
 | privacy class: Normal / Personal / Secret | What agents see of a column | data class, sensitivity | privaatsusklass: Tavaline / Isikuandmed / Salajane |
 | stand-in | The value agents see instead of personal data | pseudonym, hash, token | asendusväärtus (asendusväärtus-) |
 | hidden | A secret value agents never see | masked, redacted | peidetud |
-| write access / personal data access | Short-time extra access for agents | write grant | kirjutamisõigus (kirjutamisõigus-; the person, 2026-12-02: not "kirjutusligipääs") / isikuandmete ligipääs (isikuandmete ligipääs-) |
+| write access / personal data access | Short-time extra access for agents (et: "kirjutamisõigus", the person's choice of 2026-12-02, not "kirjutusligipääs") | write grant | kirjutamisõigus (kirjutamisõigus-) / isikuandmete ligipääs (isikuandmete ligipääs-) |
 | request; Waiting for you; Approve / Deny | An agent asks a person | ticket | taotlus; Ootab sind; Kinnita / Keeldu |
 
 ### Apps and publishing (step 3, design 9.12)
