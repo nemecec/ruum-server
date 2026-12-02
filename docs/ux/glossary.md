@@ -106,7 +106,7 @@ separated by " / " or "; " and pair by position; one Estonian entry stands for a
 | privacy class: Normal / Personal / Secret | What agents see of a column | data class, sensitivity | privaatsusklass: Tavaline / Isikuandmed / Salajane |
 | stand-in | The value agents see instead of personal data | pseudonym, hash, token | asendusväärtus (asendusväärtus-) |
 | hidden | A secret value agents never see | masked, redacted | peidetud |
-| write access / personal data access | Short-time extra access for agents | write grant | kirjutusligipääs (kirjutusligipääs-) / isikuandmete ligipääs (isikuandmete ligipääs-) |
+| write access / personal data access | Short-time extra access for agents | write grant | kirjutamisõigus (kirjutamisõigus-; the person, 2026-12-02: not "kirjutusligipääs") / isikuandmete ligipääs (isikuandmete ligipääs-) |
 | request; Waiting for you; Approve / Deny | An agent asks a person | ticket | taotlus; Ootab sind; Kinnita / Keeldu |
 
 ### Apps and publishing (step 3, design 9.12)
