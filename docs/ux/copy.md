@@ -64,6 +64,8 @@ language). We are a friendly colleague with a sense of humour, who also keeps yo
 | Pattern | Rule | Example |
 |---|---|---|
 | Button | Verb + object, at most 3 words | "Upload files", "Give access", "Restore this version" |
+| Menu button and its items | The button is the verb; the items are the objects, with "..." when a picker opens | "Upload" > "Files...", "Folder..." |
+| Empty state that has a page action | Name the action bar's button in the text; no button of its own | "Drag files or a folder here, or use Upload." |
 | Destructive button | The exact verb and object, with a count when more than one | "Delete 12 items for good" |
 | Page title | A noun | "Trash", "Agents" |
 | Confirm title | A question with the object | "Delete 12 items for good?" |
@@ -90,7 +92,7 @@ language). We are a friendly colleague with a sense of humour, who also keeps yo
 | Provider failed | Sign-in didn't work. Try again, or pick another way to sign in. Code: *code* |
 | Welcome card, title | Welcome to Ruum, *first name* |
 | Welcome card, points | Bring your files: upload them from any device, or drag them onto a folder on a computer. / Changed your mind? Ruum keeps every change as a version, so you can always go back. / Get a helper: connect an AI agent that works for you, only in the folders you choose. |
-| Welcome card, buttons | Upload files / Connect an agent / Close |
+| Welcome card, buttons | Connect an agent / Hide welcome (quiet). No Upload button: the action bar has it (design-system 4.0 R1). |
 
 ### 3.2 Files
 
@@ -107,7 +109,8 @@ language). We are a friendly colleague with a sense of humour, who also keeps yo
 | Upload panel controls | Show details / Hide details (chevron) / Close uploads (X) / Try again; X while running: Stop all uploads? *n* files haven't uploaded yet. The files that are done stay. [Keep uploading] [Stop uploads] |
 | Upload row status | Waiting / Checking / Uploading 45% / Finishing / Done / Paused, waiting for the connection / Didn't upload: *reason* / Cancelled |
 | Upload conflict | *name* is already here. / Upload as a new version / Keep both / Skip / Do this for all 3 |
-| Drop zone | Drop to upload to *Folder* |
+| Action bar (Files) | New folder / Upload ▾ (menu: Files... / Folder...; on the phone also New folder). et: Uus kaust / Laadi üles ▾ (Failid... / Kaust...) |
+| Drop zone | Drop files or folders to upload to *Folder* |
 | Drop zone, view only | You can't add files here |
 | New folder dialog | Title: New folder. Label: Folder name. Button: Create |
 | Rename dialog | Title: Rename *name*. Label: Name. Button: Rename |
@@ -461,8 +464,8 @@ Never show a stack trace, an HTTP status number or an internal path to people.
 
 | Place | Title | Text | Action |
 |---|---|---|---|
-| Files (top), can edit | Your files go here | Upload files or make a folder to get started. Ruum keeps every change as a version, so nothing gets lost. | Upload files / New folder |
-| Folder, can edit | This folder is empty | Plenty of room here. Drop files in, or upload them. | Upload files / New folder |
+| Files (top), can edit | Your files go here | Drag files or a folder here, or use Upload. Ruum keeps every change as a version, so nothing gets lost. | (none: the action bar has Upload and New folder) |
+| Folder, can edit | This folder is empty | Drag files or a folder here, or use Upload. | (none: the action bar has Upload and New folder) |
 | Folder, view only | This folder is empty | | |
 | Guest home | Shared with you in *Space* | You see only what people in *Space* shared with you. Nothing yet. | |
 | Shared with me | Nothing shared with you yet | When someone shares a file or folder with you, it lands here. | |
