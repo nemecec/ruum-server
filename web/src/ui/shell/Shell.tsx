@@ -1,16 +1,19 @@
 import {
   createElement,
   useEffect,
+  useId,
   useRef,
+  useState,
   useSyncExternalStore,
   type DragEventHandler,
   type FormEventHandler,
   type ReactNode,
 } from 'react'
 import { NavLink } from 'react-router'
-import { Button } from '../button/Button'
+import { Button, IconButton } from '../button/Button'
 import { cx } from '../cx'
 import { VisuallyHidden } from '../text/Text'
+import { NOTICE_MS, useDocumentHidden } from '../toast/timing'
 import { wordmark, type BrandShape } from '../../design/generated/brand'
 import './shell.css'
 import { t } from '../../i18n'
@@ -284,14 +287,73 @@ export function DropZone(props: {
  * A panel fixed at the bottom right (design-system 4.5, the upload panel): a header with a live
  * title and its buttons, and a body that folds.
  */
-export function FloatingPanel(props: { label: string; title: ReactNode; actions: ReactNode; open: boolean; children: ReactNode }) {
+export function FloatingPanel(props: {
+  label: string
+  title: ReactNode
+  open: boolean
+  /** The chevron toggle of the body, with `aria-expanded` (rule R6: never "+" and "−"). */
+  toggle?: { onToggle: () => void; showLabel: string; hideLabel: string }
+  /** The close X, with its accessible name. */
+  close?: { label: string; onClose: () => void }
+  /** More controls of the header, before the toggle. */
+  actions?: ReactNode
+  /**
+   * Closes the panel by itself after `ms` (rule R6: a status panel 5 s after its last success). The
+   * timer waits while the pointer is over the panel, the focus is in it or the tab is hidden, and
+   * then starts again in full.
+   */
+  autoClose?: { ms?: number; onClose: () => void } | null
+  /** What screen readers hear: a polite live region inside the panel, throttled by the caller. */
+  announce?: string
+  children: ReactNode
+}) {
+  const bodyId = useId()
+  const [hover, setHover] = useState(false)
+  const [focus, setFocus] = useState(false)
+  const hidden = useDocumentHidden()
+  const auto = props.autoClose
+  const paused = hover || focus || hidden
+  const onAuto = useRef(auto?.onClose)
+  useEffect(() => {
+    onAuto.current = auto?.onClose
+  })
+  const ms = auto ? (auto.ms ?? NOTICE_MS.panelDone) : null
+  useEffect(() => {
+    if (ms === null || paused) return
+    const timer = setTimeout(() => onAuto.current?.(), ms)
+    return () => clearTimeout(timer)
+  }, [ms, paused])
   return (
-    <section className="ui-floating-panel" aria-label={props.label}>
+    <section
+      className="ui-floating-panel"
+      aria-label={props.label}
+      onMouseEnter={() => setHover(true)}
+      onMouseLeave={() => setHover(false)}
+      onFocus={() => setFocus(true)}
+      onBlur={(e) => {
+        if (!e.currentTarget.contains(e.relatedTarget as globalThis.Node | null)) setFocus(false)
+      }}
+    >
       <div className="ui-floating-head">
-        <h2 aria-live="polite">{props.title}</h2>
-        {props.actions}
+        <h2>{props.title}</h2>
+        <div className="ui-floating-controls">
+          {props.actions}
+          {props.toggle && (
+            <IconButton
+              icon={props.open ? 'chevronDown' : 'chevronUp'}
+              aria-expanded={props.open}
+              aria-controls={bodyId}
+              label={props.open ? props.toggle.hideLabel : props.toggle.showLabel}
+              onClick={props.toggle.onToggle}
+            />
+          )}
+          {props.close && <IconButton icon="close" label={props.close.label} onClick={props.close.onClose} />}
+        </div>
       </div>
-      <div className="ui-floating-body" hidden={!props.open}>
+      <VisuallyHidden role="status" aria-live="polite">
+        {props.announce}
+      </VisuallyHidden>
+      <div className="ui-floating-body" id={bodyId} hidden={!props.open}>
         {props.children}
       </div>
     </section>

@@ -6,7 +6,7 @@
 import { useRef, useState, type ReactNode } from 'react'
 import { formatBytes } from '../../components/format'
 import { Actions, Button, Dialog, ErrorNote, Note, ProseList, Stack, Text } from '../../ui'
-import { checkLimits, entryCount, entryPath, FolderTooDeep, FolderTooLarge, MAX_DEPTH, MAX_ENTRIES, type FolderEntry, type LimitCheck } from '../../upload/folder'
+import { checkLimits, dirKey, entryCount, entryPath, FolderTooDeep, FolderTooLarge, MAX_DEPTH, MAX_ENTRIES, type FolderEntry, type LimitCheck } from '../../upload/folder'
 import { t } from '../../i18n'
 import type { Node } from './api'
 import { conflictsOf, folderPlans, prepareFolders, uploadLimits, type PreparedFolders } from './folderUploadPlan'
@@ -15,10 +15,15 @@ import { useUploads } from './useUploads'
 
 type Started = { files: FolderEntry[]; emptyDirs: string[][]; folder: Node; label: string }
 
+/** The top folder of the upload, when there is one (a dropped or picked folder). */
+function topFolder(files: FolderEntry[], emptyDirs: string[][]): string | null {
+  const tops = new Set([...files.map((f) => f.dirs[0]), ...emptyDirs.map((d) => d[0])].filter(Boolean))
+  return tops.size === 1 ? [...tops][0]! : null
+}
+
 /** The name of the uploaded folder for the toast: the top folder when there is one, else the target. */
 function uploadName(files: FolderEntry[], emptyDirs: string[][], fallback: string): string {
-  const tops = new Set([...files.map((f) => f.dirs[0]), ...emptyDirs.map((d) => d[0])].filter(Boolean))
-  return tops.size === 1 ? [...tops][0]! : fallback
+  return topFolder(files, emptyDirs) ?? fallback
 }
 
 /**
@@ -120,7 +125,10 @@ export function useFolderUpload(onFoldersMade: () => void): {
 
   function queue(job: Started, prepared: PreparedFolders, choice: 'version' | 'keep' | 'skip') {
     const plans = folderPlans(job.files, prepared, choice)
-    if (plans.length) uploads.add(plans, job.folder.tenant_id, job.label)
+    // The panel header names the uploaded folder, and the toast's "Show" opens it (card UX-2).
+    const top = topFolder(job.files, job.emptyDirs)
+    const made = top === null ? undefined : prepared.folders.get(dirKey([top]))
+    if (plans.length) uploads.add(plans, job.folder.tenant_id, job.label, made && top !== null ? { id: made.id, name: top } : undefined)
   }
 
   function fail(e: unknown, signal?: AbortSignal) {

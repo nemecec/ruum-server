@@ -1,0 +1,293 @@
+// Notices (card UX-2, rule R6 of docs/ux/design-system.md 4.13): the upload panel closes itself
+// after a batch that went well, stays while uploads run or one failed, has a chevron toggle and a
+// close X; one toast rule for every toast of the app.
+import { act, fireEvent, render, screen, waitFor, within } from '@testing-library/react'
+import { useState } from 'react'
+import { afterEach, describe, expect, it, vi } from 'vitest'
+import { I18nProvider } from '../../i18n'
+import { UploadPanel } from '../../pages/files/uploads'
+import type { UploadItem } from '../../pages/files/useUploads'
+import { Button, ToastProvider, useToast, type ToastOptions } from '../../ui'
+import { personal, renderApp } from '../render'
+
+afterEach(() => {
+  vi.useRealTimers()
+})
+
+function item(n: number, status: UploadItem['status'], folder?: string): UploadItem {
+  return {
+    id: `id-${n}`,
+    name: `photo-${n}.jpg`,
+    size: 1000,
+    progress: status === 'done' ? { phase: 'completing', done: 1, total: 1 } : { phase: 'uploading', done: 500, total: 1000 },
+    status,
+    folder,
+    ...(status === 'failed' ? { error: new Error('The network went away.') } : {}),
+  }
+}
+
+const four = (status: UploadItem['status']) => [1, 2, 3, 4].map((n) => item(n, status))
+
+/** The panel with the list in state, as the provider holds it: Clear empties it. */
+function Harness(props: { items: UploadItem[]; onCancelAll?: () => void; onRetry?: (id: string) => void }) {
+  const [cleared, setCleared] = useState<UploadItem[] | null>(null)
+  const items = cleared === props.items ? [] : props.items
+  return (
+    <UploadPanel
+      items={items}
+      onCancel={() => {}}
+      onRetry={props.onRetry ?? (() => {})}
+      onCancelAll={props.onCancelAll ?? (() => {})}
+      onClear={() => setCleared(props.items)}
+    />
+  )
+}
+
+/** Renders the panel in `locale`, first with `first` (real timers, while the catalogue loads), then with fake timers. */
+async function panel(first: UploadItem[], locale = 'en', extra: Partial<Parameters<typeof Harness>[0]> = {}) {
+  const view = render(
+    <I18nProvider preference={locale}>
+      <Harness items={first} {...extra} />
+    </I18nProvider>,
+  )
+  await screen.findByRole('region', { name: locale === 'et' ? 'Üleslaadimised' : 'Uploads' })
+  vi.useFakeTimers()
+  const rerender = (items: UploadItem[]) =>
+    view.rerender(
+      <I18nProvider preference={locale}>
+        <Harness items={items} {...extra} />
+      </I18nProvider>,
+    )
+  return { ...view, rerender }
+}
+
+const region = () => screen.queryByRole('region', { name: /^(Uploads|Üleslaadimised)$/ })
+const advance = (ms: number) => act(() => vi.advanceTimersByTime(ms))
+
+describe('upload panel (rule R6)', () => {
+  it('closes itself 5 s after all uploads succeed, and waits while the pointer is over it', async () => {
+    const { rerender } = await panel(four('active'))
+    const done = four('done')
+    rerender(done)
+    expect(within(region()!).getByRole('heading', { name: '4 uploads done' })).toBeInTheDocument()
+    advance(4_900)
+    expect(region()).toBeInTheDocument()
+    advance(200)
+    expect(region()).not.toBeInTheDocument()
+
+    // Again, with the pointer over the panel.
+    rerender(four('active'))
+    rerender(done.map((i) => ({ ...i })))
+    fireEvent.mouseEnter(region()!)
+    advance(10_000)
+    expect(region()).toBeInTheDocument()
+    fireEvent.mouseLeave(region()!)
+    advance(4_900)
+    expect(region()).toBeInTheDocument()
+    advance(200)
+    expect(region()).not.toBeInTheDocument()
+  })
+
+  it('waits while the focus is in it and while the tab is hidden', async () => {
+    const { rerender } = await panel(four('active'))
+    rerender(four('done'))
+    act(() => within(region()!).getByRole('button', { name: 'Hide details' }).focus())
+    advance(20_000)
+    expect(region()).toBeInTheDocument()
+    act(() => (document.activeElement as HTMLElement).blur())
+    const visibility = vi.spyOn(document, 'visibilityState', 'get').mockReturnValue('hidden')
+    act(() => {
+      document.dispatchEvent(new Event('visibilitychange'))
+    })
+    advance(20_000)
+    expect(region()).toBeInTheDocument()
+    visibility.mockReturnValue('visible')
+    act(() => {
+      document.dispatchEvent(new Event('visibilitychange'))
+    })
+    advance(5_100)
+    expect(region()).not.toBeInTheDocument()
+    visibility.mockRestore()
+  })
+
+  it('stays with a failed upload until the X is pressed; the row has Try again (et)', async () => {
+    const onRetry = vi.fn()
+    const { rerender } = await panel(four('active'), 'et', { onRetry })
+    const failed = [item(1, 'done'), item(2, 'done'), item(3, 'done'), item(4, 'failed')]
+    rerender(failed)
+    advance(60_000)
+    const p = region()!
+    expect(within(p).getByRole('heading', { name: '1 fail jäi üles laadimata' })).toBeInTheDocument()
+    fireEvent.click(within(p).getByRole('button', { name: 'Proovi uuesti: photo-4.jpg' }))
+    expect(onRetry).toHaveBeenCalledWith('id-4')
+    fireEvent.click(within(p).getByRole('button', { name: 'Sulge üleslaadimiste paneel' }))
+    expect(region()).not.toBeInTheDocument()
+  })
+
+  it('has a chevron toggle with aria-expanded and no plus or minus icon', async () => {
+    for (const [locale, hide, show] of [
+      ['en', 'Hide details', 'Show details'],
+      ['et', 'Peida üksikasjad', 'Näita üksikasju'],
+    ] as const) {
+      const { unmount } = await panel(four('active'), locale)
+      const p = region()!
+      const toggle = within(p).getByRole('button', { name: hide })
+      expect(toggle).toHaveAttribute('aria-expanded', 'true')
+      fireEvent.click(toggle)
+      expect(within(p).getByRole('button', { name: show })).toHaveAttribute('aria-expanded', 'false')
+      expect(within(p).queryByText('photo-1.jpg')).not.toBeVisible()
+      const paths = Array.from(p.querySelectorAll('path')).map((x) => x.getAttribute('d'))
+      expect(paths).not.toContain('M10 4v12M4 10h12')
+      expect(paths).not.toContain('M4 10h12')
+      unmount()
+      vi.useRealTimers()
+    }
+  })
+
+  it('asks before the X stops running uploads', async () => {
+    const onCancelAll = vi.fn()
+    await panel(four('active'), 'et', { onCancelAll })
+    fireEvent.click(within(region()!).getByRole('button', { name: 'Sulge üleslaadimiste paneel' }))
+    const d = screen.getByRole('dialog', { name: 'Kas katkestada kõik üleslaadimised?' })
+    fireEvent.click(within(d).getByRole('button', { name: 'Jätka üleslaadimist' }))
+    expect(onCancelAll).not.toHaveBeenCalled()
+    expect(region()).toBeInTheDocument()
+    fireEvent.click(within(region()!).getByRole('button', { name: 'Sulge üleslaadimiste paneel' }))
+    fireEvent.click(within(screen.getByRole('dialog')).getByRole('button', { name: 'Katkesta üleslaadimised' }))
+    expect(onCancelAll).toHaveBeenCalledTimes(1)
+  })
+
+  it('names the folder of a folder upload in the header', async () => {
+    const running = [item(1, 'done', 'minu-kaust'), item(2, 'done', 'minu-kaust'), item(3, 'active', 'minu-kaust'), item(4, 'waiting', 'minu-kaust')]
+    const { unmount } = await panel(running, 'en')
+    expect(within(region()!).getByRole('heading', { name: 'Uploading “minu-kaust”: 3 of 4' })).toBeInTheDocument()
+    unmount()
+    vi.useRealTimers()
+    await panel(running, 'et')
+    expect(within(region()!).getByRole('heading', { name: 'Kausta „minu-kaust“ üleslaadimine: 3/4' })).toBeInTheDocument()
+  })
+
+  it('announces the start and each quarter, not each file', async () => {
+    const { rerender } = await panel([item(1, 'active'), ...[2, 3, 4, 5, 6, 7, 8].map((n) => item(n, 'waiting'))])
+    const live = () => within(region()!).getByRole('status').textContent
+    expect(live()).toBe('Uploading 1 of 8')
+    rerender([item(1, 'done'), item(2, 'active'), ...[3, 4, 5, 6, 7, 8].map((n) => item(n, 'waiting'))])
+    expect(live()).toBe('Uploading 1 of 8')
+    rerender([item(1, 'done'), item(2, 'done'), item(3, 'active'), ...[4, 5, 6, 7, 8].map((n) => item(n, 'waiting'))])
+    expect(live()).toBe('Uploading 3 of 8')
+  })
+})
+
+describe('a finished batch', () => {
+  it('gives one notice: the toast with Show, not the panel too', async () => {
+    const { user, router } = renderApp(`${personal}/files`)
+    await screen.findByRole('link', { name: 'Documents' })
+    await user.upload(screen.getByLabelText('Upload files'), new File(['hello'], 'travel.txt', { type: 'text/plain' }))
+    const toast = await screen.findByText('Uploaded travel.txt.')
+    const live = Array.from(document.querySelectorAll('[aria-live], [role="status"], [role="alert"]'))
+    // Only the innermost live regions count: the toast is inside the polite region of the toasts.
+    const saying = live.filter((el) => /travel\.txt|upload done|uploads done/.test(el.textContent ?? '') && !el.querySelector('[aria-live]'))
+    expect(saying).toHaveLength(1)
+    expect(saying[0]).toContainElement(toast)
+    // "Show" opens the folder the file went to.
+    await user.click(within(toast.closest('.ui-toast') as HTMLElement).getByRole('button', { name: 'Show' }))
+    await waitFor(() => expect(router.state.location.pathname).toMatch(new RegExp(`^${personal}/files/`)))
+  })
+})
+
+function Trigger(props: { text: string; options?: ToastOptions }) {
+  const { toast } = useToast()
+  return <Button onClick={() => toast(props.text, props.options)}>{'Go'}</Button>
+}
+
+async function toastWith(options?: ToastOptions) {
+  render(
+    <I18nProvider preference="en">
+      <ToastProvider>
+        <Trigger text="Saved." options={options} />
+      </ToastProvider>
+    </I18nProvider>,
+  )
+  const go = await screen.findByRole('button', { name: 'Go' })
+  vi.useFakeTimers()
+  fireEvent.click(go)
+  return screen.getByText('Saved.').closest('.ui-toast') as HTMLElement
+}
+
+describe('toasts (rule R6)', () => {
+  it('closes a success toast at 6 s', async () => {
+    await toastWith()
+    advance(5_900)
+    expect(screen.getByText('Saved.')).toBeInTheDocument()
+    advance(200)
+    expect(screen.queryByText('Saved.')).not.toBeInTheDocument()
+  })
+
+  it('keeps a toast with an action 10 s', async () => {
+    await toastWith({ action: { label: 'Show', run: () => {} } })
+    advance(9_900)
+    expect(screen.getByText('Saved.')).toBeInTheDocument()
+    advance(200)
+    expect(screen.queryByText('Saved.')).not.toBeInTheDocument()
+  })
+
+  it('keeps errors and warnings until they are closed; an error is assertive', async () => {
+    const t = await toastWith({ error: true })
+    expect(t.closest('[aria-live]')).toHaveAttribute('aria-live', 'assertive')
+    advance(120_000)
+    expect(screen.getByText('Saved.')).toBeInTheDocument()
+    fireEvent.click(within(t).getByRole('button', { name: 'Dismiss' }))
+    expect(screen.queryByText('Saved.')).not.toBeInTheDocument()
+  })
+
+  it('keeps a warning until it is closed, in the polite region', async () => {
+    const t = await toastWith({ kind: 'warning' })
+    expect(t.closest('[aria-live]')).toHaveAttribute('aria-live', 'polite')
+    advance(120_000)
+    expect(screen.getByText('Saved.')).toBeInTheDocument()
+  })
+
+  it('pauses on focus and on hover, and starts again in full', async () => {
+    const t = await toastWith()
+    act(() => t.focus())
+    advance(30_000)
+    expect(screen.getByText('Saved.')).toBeInTheDocument()
+    act(() => t.blur())
+    fireEvent.mouseEnter(t)
+    advance(30_000)
+    expect(screen.getByText('Saved.')).toBeInTheDocument()
+    fireEvent.mouseLeave(t)
+    advance(5_900)
+    expect(screen.getByText('Saved.')).toBeInTheDocument()
+    advance(200)
+    expect(screen.queryByText('Saved.')).not.toBeInTheDocument()
+  })
+
+  it('pauses while the tab is hidden', async () => {
+    await toastWith()
+    const visibility = vi.spyOn(document, 'visibilityState', 'get').mockReturnValue('hidden')
+    act(() => {
+      document.dispatchEvent(new Event('visibilitychange'))
+    })
+    advance(30_000)
+    expect(screen.getByText('Saved.')).toBeInTheDocument()
+    visibility.mockRestore()
+    act(() => {
+      document.dispatchEvent(new Event('visibilitychange'))
+    })
+    advance(6_100)
+    expect(screen.queryByText('Saved.')).not.toBeInTheDocument()
+  })
+
+  it('Alt+T focuses the newest toast, and Escape closes it and gives the focus back', async () => {
+    await toastWith({ kind: 'info' })
+    const go = screen.getByRole('button', { name: 'Go' })
+    act(() => go.focus())
+    fireEvent.keyDown(document, { key: 't', code: 'KeyT', altKey: true })
+    const t = screen.getByText('Saved.').closest('.ui-toast') as HTMLElement
+    expect(t).toHaveFocus()
+    fireEvent.keyDown(t, { key: 'Escape' })
+    expect(screen.queryByText('Saved.')).not.toBeInTheDocument()
+    expect(go).toHaveFocus()
+  })
+})
