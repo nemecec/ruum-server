@@ -11,6 +11,8 @@ export type UploadItem = {
   status: 'waiting' | 'active' | 'done' | 'failed' | 'canceled'
   error?: unknown
   node?: Node
+  /** The folder that a folder upload uploads: the panel header names it. */
+  folder?: string
 }
 
 /** Where one file goes, and what the UI knows to tell the person about it afterwards. */
@@ -32,9 +34,16 @@ export type DoneListener = (nodes: Node[]) => void
 
 export type UploadsApi = {
   items: UploadItem[]
-  /** Adds files to the queue. `folderName` names the folder in the summary toast. */
-  add: (plans: UploadPlan[], tenantId: string, folderName?: string) => void
+  /**
+   * Adds files to the queue. `folderName` names the folder in the summary toast. `uploaded`: the
+   * folder that a folder upload made; the panel header names it and "Show" opens it.
+   */
+  add: (plans: UploadPlan[], tenantId: string, folderName?: string, uploaded?: { id: string; name: string }) => void
   cancel: (id: string) => void
+  /** Puts a failed upload back into the queue. */
+  retry: (id: string) => void
+  /** Stops every upload that runs or waits, and empties the list. */
+  cancelAll: () => void
   clear: () => void
   /** Runs `listener` with the uploaded nodes each time the queue is done. */
   onDone: (listener: DoneListener) => () => void

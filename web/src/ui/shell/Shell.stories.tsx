@@ -104,7 +104,13 @@ export const Drop: Story = () => (
 )
 
 export const Floating: Story = () => (
-  <FloatingPanel label={sample('Uploads')} title={sample('Uploading 2 of 3')} open actions={<Button size="sm">{sample('Hide')}</Button>}>
+  <FloatingPanel
+    label={sample('Uploads')}
+    title={sample('Uploading 2 of 3')}
+    open
+    toggle={{ onToggle: () => {}, showLabel: sample('Show details'), hideLabel: sample('Hide details') }}
+    close={{ label: sample('Close uploads'), onClose: () => {} }}
+  >
     <Text truncate>{sample('a-very-long-file-name-of-a-photo-from-the-site.jpg')}</Text>
     <Actions align="start">
       <Button variant="link">{sample('Clear finished uploads')}</Button>

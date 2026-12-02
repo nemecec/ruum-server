@@ -236,6 +236,13 @@
   gap: var(--space-2);
 }
 
+.ui-floating-controls {
+  display: flex;
+  flex: none;
+  align-items: center;
+  gap: var(--space-1);
+}
+
 .ui-floating-head h2 {
   font: var(--text-md);
   font-weight: var(--font-weight-strong);

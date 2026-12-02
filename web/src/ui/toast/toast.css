@@ -42,6 +42,18 @@
   margin: 0;
 }
 
+.ui-toast-info > .ui-icon {
+  color: var(--color-primary);
+}
+
+.ui-toast-warning {
+  border-inline-start: var(--border-width-edge) solid var(--color-warning);
+}
+
+.ui-toast-warning > .ui-icon {
+  color: var(--color-warning);
+}
+
 .ui-toast-error {
   border-inline-start: var(--border-width-edge) solid var(--color-danger);
 }
