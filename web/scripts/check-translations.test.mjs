@@ -68,6 +68,12 @@ describe('check-translations', () => {
     expect(check('2 folders', '2 kataloogi')).toEqual(['glossary'])
   })
 
+  it('does not take a file name for a glossary term', () => {
+    expect(check('Checking app.yaml', 'app.yaml kontrollimine')).toEqual([])
+    expect(check('Open the app.', 'Ava see.')).toEqual(['glossary'])
+    expect(check('Fix app.yaml, then open the app.', 'Paranda app.yaml ja ava see.')).toEqual(['glossary'])
+  })
+
   it('catches a kept word that was translated', () => {
     expect(check('Open it in Finder.', 'Ava see Finderis.')).toEqual([])
     expect(check('Open it in Finder.', 'Ava see failihalduris.')).toEqual(['keep'])
@@ -89,14 +95,18 @@ describe('check-translations', () => {
 
   it('keeps the product "Ruum" and the space "ruum" apart in Estonian (decision 0005 B-1)', () => {
     // The product with a capital letter, where the English names it.
-    expect(check('Sign in to Ruum', 'Logi Ruumi sisse')).toEqual([])
-    expect(check("You're invited to a space in Ruum", 'Sind kutsutakse Ruumis ühte ruumi')).toEqual([])
+    expect(check('Ruum is ready.', 'Ruum on valmis.')).toEqual([])
+    expect(check('{app} wants to connect to Ruum', '{app} soovib ühenduda sinu Ruum-kontoga')).toEqual([])
+    // The product name is never inflected: "Ruumi keel" reads as "the space's language" (review C11).
+    expect(check('Sign in to Ruum', 'Logi Ruumi sisse')).toEqual(['ruum'])
+    expect(check("You're invited to a space in Ruum", 'Sind kutsutakse Ruumis ühte ruumi')).toEqual(['ruum'])
+    expect(check('Ruum now speaks {language}.', 'Ruumi keel on nüüd: {language}.')).toEqual(['ruum'])
     // A space with a capital letter: the English has no product name.
     expect(check('A space needs at least one owner.', 'Ruumil peab olema vähemalt üks omanik.')).toEqual(['ruum'])
     expect(check('Invite them under Space settings.', 'Kutsu ta jaotises „Ruumi seaded“.')).toEqual(['ruum'])
     expect(check('{hasSpace, select, yes {{space}} other {This space}} is full.', '{hasSpace, select, yes {Ruum {space}} other {See ruum}} on täis.')).toEqual(['ruum'])
     // More capital words than the English has product names.
-    expect(check('Ruum is ready.', 'Ruum on valmis. Ruumi nimi on muudetud.')).toEqual(['ruum'])
+    expect(check('Ruum is ready.', 'Ruum on valmis. Ruum muutis nime.')).toEqual(['ruum'])
     // A sentence does not start with the common word, also not after a full stop or in a branch.
     expect(check('Saved. The space is ready.', 'Salvestatud. ruum on valmis.')).toEqual(['ruum'])
     expect(check('{n, plural, one {# space} other {# spaces}}', '{n, plural, one {ruum #} other {ruumid #}}')).toEqual(['ruum', 'ruum'])
@@ -113,7 +123,7 @@ describe('check-translations', () => {
 
   it('warns when the product and the space stand side by side in Estonian', () => {
     const source = { 'x.y': 'Ruum spaces' }
-    const catalogue = { '@metadata': { status: { 'x.y': `machine:${sourceHash(source['x.y'])}` } }, messages: { 'x.y': 'Ruumi ruumid' } }
+    const catalogue = { '@metadata': { status: { 'x.y': `machine:${sourceHash(source['x.y'])}` } }, messages: { 'x.y': 'Ruum ruumid' } }
     const { errors, warnings } = checkCatalogue({ tag: 'et', source, catalogue, glossary })
     expect(errors).toEqual([])
     expect(warnings.map((w) => w.rule)).toEqual(['ruum'])

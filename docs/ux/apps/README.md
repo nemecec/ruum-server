@@ -86,7 +86,7 @@ MCP field names.
 | `AppDeployment` with `environment: live`, a version of the node | **version** ("Version 12") | deployment, release, build | The number is the version's position in the node's history. |
 | `live` | **Live** | production, prod, environment | "Live since 14:20". |
 | `draft` label | **draft** | branch | "Previews of the same draft share one masked copy of the data." |
-| `createAppDeployment` | **Make a preview** | deploy, ship | The button is on the Access dialog and the CLI's text; agents make most previews. |
+| `createAppDeployment` | **New preview** (the button); "make a preview" in a sentence | deploy, ship | The button is on the app page and the Access dialog, and in the CLI's text; agents make most previews. Not "Make a preview" as a button: it would differ from "Open preview" only in the verb (`../copy.md` 2.1, rule R9). |
 | `publishAppDeployment` | **Publish** | deploy, release, promote, ship, go to production | |
 | rollback (`restoreVersion`, publishing a superseded deployment) | **Go back** to a version; "Go back to version 11" | roll back, revert, redeploy, restore (for apps) | Confirm: "Go back to version 11?" (`../glossary.md`). |
 | automatic rollback | "Ruum went back to version *11*" | auto-rollback, rolled back | Row badge **Taken back**. |

@@ -376,13 +376,13 @@ dropped folder keeps its subfolders (4.0 R3).
 
 **Anatomy.** Title (the name, h2) and close button. Tabs: "Details", "Versions" (files). The
 Details tab: a large type icon or image preview; the primary actions as a button row: "Download"
-(primary) and "Share"; then "Preview", "Rename", "Move", "Move to trash" in a "More" menu on
-narrow panels; facts: Kind, Size, Changed (when and who), Created, Where (path, linked), "Your
+(primary) and "Share"; then "View" (opens the file; not "Preview", which names the app preview,
+`copy.md` 2.1), "Rename", "Move", "Move to trash" in a "More" menu on narrow panels; facts: Kind, Size, Changed (when and who), Created, Where (path, linked), "Your
 access" (Can edit, and "from folder *X*" when inherited); Tags; a collapsed "More facts" with ID,
 type and current version ID, each with a copy button.
 
 **States.** Loading: skeleton facts. Item gone: "This item is not here any more." View only: only
-Download, Preview, Versions, Share (read-only). Changed by agent: the Changed fact shows the agent
+Download, View, Versions, Share (read-only). Changed by agent: the Changed fact shows the agent
 mark.
 
 **Accessibility.** `aside` with the item name as the label; opening moves focus to the h2;

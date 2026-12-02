@@ -62,7 +62,7 @@ describe('one upload control (card UX-1)', () => {
   it('has exactly one "Laadi üles" control in Estonian', async () => {
     emptyPersonal()
     renderApp(`${personal}/files`, { locale: 'et' })
-    await screen.findByRole('region', { name: 'Tere tulemast Ruumi, Ada' })
+    await screen.findByRole('region', { name: 'Tere tulemast, Ada!' })
     expect(screen.getAllByRole('button', { name: /laadi/i })).toHaveLength(1)
     expect(screen.getByRole('button', { name: 'Laadi üles' })).toBeInTheDocument()
     expect(screen.getByRole('button', { name: 'Peida tervitus' })).toBeInTheDocument()

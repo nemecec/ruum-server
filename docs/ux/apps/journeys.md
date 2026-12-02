@@ -123,15 +123,15 @@ first, and Marko knows what the app can now do.
 | 1 | Opens the app, tab "Access" | Access tab (A9) | Intro: "What *Project tracker* can reach. People who use the app don't get this access; the app does." List of what the live version reaches (4.31 rows): "*tracker-sample*: can change data" (the template's database). "Previews use a masked copy of each database." Button "Give access" (Can edit). |
 | 2 | Clicks "Give access", picks "A database" | Give access dialog (A10) | Kinds: "A database", "A file or folder (read only)", "Another app's API" (this journey uses the first). The database picker shows databases Marko can see, nearest first. |
 | 3 | Picks `tracker`, the access "Can change data" | Give access dialog | Choices: "Can read" (`view`) and "Can change data" (`edit`, databases only). "Name in the code" (the binding name, prefilled `tracker`, mono, helper "The app reads it from RUUM_BINDING_TRACKER."). The check line: "You can manage *tracker*, so you can give this." Or disabled: "You can only read *tracker*, so the app can get at most Can read." |
-| 4 | Reads what happens | Give access dialog, summary | "Ruum adds these lines to app.yaml and makes a preview. The live app doesn't change until you publish." The 3 lines in mono. "The preview uses a masked copy of *tracker*: personal values are stand-ins." Button "Make a preview". |
-| 5 | Clicks "Make a preview" | Preview page (A5) | `putContent` of `app.yaml` in the source folder (a new version, "Changed by *Marko*"), then `createAppDeployment` with `source.kind: folder` and the label "Access to tracker". The step list (4.30) runs: "Reading files", "Checking app.yaml", "Connecting data" ("a masked copy of *tracker*"), "Packaging", "Starting", "Trying it in a browser". |
+| 4 | Reads what happens | Give access dialog, summary | "Ruum adds these lines to app.yaml and makes a preview. The live app doesn't change until you publish." The 3 lines in mono. "The preview uses a masked copy of *tracker*: personal values are stand-ins." Button "New preview". |
+| 5 | Clicks "New preview" | Preview page (A5) | `putContent` of `app.yaml` in the source folder (a new version, "Changed by *Marko*"), then `createAppDeployment` with `source.kind: folder` and the label "Access to tracker". The step list (4.30) runs: "Reading files", "Checking app.yaml", "Connecting data" ("a masked copy of *tracker*"), "Packaging", "Starting", "Trying it in a browser". |
 | 6 | The preview is ready | Preview page | "Ready to try. Ruum opened 4 pages in a browser: no errors." with "Open preview" and "Publish". The access list of this preview shows "*tracker* (a masked copy): can change data". |
 | 7 | Publishes | Publish dialog (A6, J18) | The change summary (4.31): "New access: *tracker*, can change data". Marko publishes. |
 | 8 | Checks the database side | Database page, Overview of `tracker` | A new fact row (C-36): "Apps: *Project tracker* can change data." |
 
 **When the source is an archive** (Jonas's CLI uploads `.ruum/garden.tar.gz`): steps 1 to 3 are
 the same; step 4 says "This app comes from an archive, so Ruum can't change its app.yaml. Add
-these lines, or ask your agent to:" with the lines and "Copy", and no "Make a preview".
+these lines, or ask your agent to:" with the lines and "Copy", and no "New preview".
 
 **When an agent does it**: the agent edits `app.yaml` and calls `deploy_app_preview`; a binding
 its user may not give fails at once (`binding_not_allowed`, the binding named in
@@ -154,7 +154,7 @@ its user may not give fails at once (`binding_not_allowed`, the binding named in
 | Empty | No databases that Marko can see: "No databases here yet. Make one in a folder first. [New database]". The app reaches nothing yet: "*Project tracker* reaches no files, databases or other apps yet." |
 | Error | Not allowed (`binding_not_allowed` at once): under the role choice, "You can only read *tracker*, so you can't give the app more. Ask *owner name*." Name in the code taken: under the field, "The app already uses the name *tracker*. Pick another name." A database preview that waits for step 2 work (`database_branches_not_ready`): "Previews with a database wait for a feature Ruum is still building. The change is saved in app.yaml." A step that didn't work: 4.30 failed state. |
 | No permission | Can view: no "Give access"; the list is read only. Can edit without the right on the target: the role choices are capped, with the reason. |
-| Offline | "Make a preview" disabled with "You're offline". |
+| Offline | "New preview" disabled with "You're offline". |
 
 ## J18. Publish, approve a publish request, and go back
 
