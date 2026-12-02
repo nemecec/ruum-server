@@ -41,6 +41,13 @@ export function Menu(props: {
   title?: string
   size?: 'sm' | 'md'
   disabled?: boolean
+  /**
+   * `primary`: the button looks like the primary button (design-system 4.16), for the one primary
+   * action of a view that offers choices (Upload: files or a folder, rule R3).
+   */
+  variant?: 'primary'
+  /** The button fills the row and the menu takes its width (the phone action bar, rule R1). */
+  fill?: boolean
 }) {
   const [open, setOpen] = useState(false)
   const [active, setActive] = useState(0)
@@ -121,7 +128,7 @@ export function Menu(props: {
   const hasChecks = items.some((i) => i.checked !== undefined)
   const iconOnly = props.icon && props.label === undefined
   return (
-    <div className={cx('ui-menu', props.wide && 'ui-menu-wide')} ref={root}>
+    <div className={cx('ui-menu', props.wide && 'ui-menu-wide', props.fill && 'ui-menu-fill')} ref={root}>
       <button
         ref={button}
         id={buttonId}
@@ -131,6 +138,7 @@ export function Menu(props: {
           props.quiet && 'ui-menu-button-quiet',
           iconOnly && 'ui-menu-button-icon',
           props.size === 'sm' && 'ui-menu-button-sm',
+          props.variant === 'primary' && 'ui-menu-button-primary',
         )}
         aria-haspopup="menu"
         aria-expanded={open}
