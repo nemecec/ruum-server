@@ -75,6 +75,27 @@ language). We are a friendly colleague with a sense of humour, who also keeps yo
 | Placeholder | An example, never the label | "name@example.com" |
 | Loading | "Loading *what*" for screen readers; visible skeletons, no text | "Loading items" |
 
+### 2.1 Words (rule R9)
+
+From the UX review of 2026-12-01 (findings C10 to C12, rule R9), card ET-1.
+
+- **One concept, one word, in each language.** "Preview" is the app preview only (a private copy
+  of a web app). Opening a file to look at it is "View" (et „Vaata“). The button that makes a new
+  app preview is "New preview" (et „Tee uus eelvaade“), so it does not stand next to "Open
+  preview" with only the verb changed. The full list for Estonian is in `glossary.md`, "One word
+  per concept in Estonian".
+- **The product name in other languages.** Where a language inflects nouns and the name can read
+  as a common word (Estonian "ruum", a space), the name is never inflected: rephrase, or let "we"
+  speak for the company (`style-guides/et.md`, section 2). English keeps "Ruum".
+- **One pattern for an agent's by-line** in each language (`glossary.md`): en "Claude Desktop
+  (agent of Ada Lovelace)" in lists; et „Claude Desktop (kasutaja Ada Lovelace agent)“ everywhere.
+- **Server text never goes inside a translated sentence** (rule R7). Where a screen must show text
+  from the server (a log line, an unknown error), it shows it apart, under "Details", or labelled as
+  English (et „Sammude logi, inglise keeles“). The server messages that people still see in English
+  are backlog rows ET1-1 to ET1-6 (`docs/backlog/2026-12-02-et1.md`).
+- **Translations ship reviewed.** Estonian strings of a screen in a release for people carry the
+  status `agent-reviewed` (or a person's review), not `machine`.
+
 ## 3. Main messages
 
 ### 3.1 Sign in and onboarding

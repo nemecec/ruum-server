@@ -62,6 +62,7 @@ separated by " / " or "; " and pair by position; one Estonian entry stands for a
 | Delete for good; Empty trash | The only actions that delete. Calm, exact, never playful | purge, delete forever | Kustuta jäädavalt (jäädav-); Tühjenda prügikast (tühjenda-) |
 | upload | | transfer | laadi üles, üleslaadimine (laad-) |
 | Shared with me | The page of items others shared with you | | Minuga jagatud (minuga jagatud-) |
+| View | Open a file to look at it (details panel, share link page). Not the app preview | Preview (for a file) | Vaata |
 
 ### Sharing and access
 
@@ -81,7 +82,7 @@ separated by " / " or "; " and pair by position; one Estonian entry stands for a
 | Term | Meaning | Never | Estonian |
 |---|---|---|---|
 | agent | An AI or program that works in Ruum for a person | bot, assistant, AI (alone), integration | agent (agent-, agend-) |
-| *Agent* for *Person* | The by-line of every agent | | *Agent* kasutajale *Person* |
+| *Agent* for *Person*; *Agent* (agent of *Person*) | The by-line of every agent, one pattern in Estonian (UX review P2) | | *Agent* (kasutaja *Person* agent) |
 | app | A program that asks to connect (OAuth consent screen) | client | rakendus (rakendus-) |
 | Connect / Allow / Don't allow | The consent actions | authorize | Ühenda (ühend-) / Luba (luba-, lubat-, lubam-) / Ära luba |
 | key | An agent key for scripts and the CLI | token, API key (alone) | võti (võti-, võtme-, võtit-) |
@@ -126,6 +127,29 @@ technical words.
 rollouts) behind three simple ideas, so the technical words stay out there. Where Ruum shows a real technical
 object, it uses its real name: a git **branch** is "branch", a commit is "commit", a database **branch** is
 "branch". Do not invent new words or hide a thing that already has a good, widely known name.
+
+## One word per concept in Estonian
+
+Card ET-1 (2026-12-02, UX review C10 to C12). The words that were easy to mix up, and the one word
+each concept gets. A screen never uses one word for two of these concepts.
+
+| Concept | Estonian | Not | Note |
+|---|---|---|---|
+| a space (personal or team) | ruum | tööruum, tööala, keskkond | The product name "Ruum" never takes a case ending (`style-guides/et.md`, section 2). |
+| the product | Ruum (nominative only) | Ruumi, Ruumis, Ruumiga | Rephrase, say "meie", or write "Ruum-konto". |
+| the company or its support speaking | meie, meie tugi | Ruumi meeskond, Ruumi tugi, tugiteenus | English keeps "Ruum's support". |
+| the app preview (a private copy of a web app) | eelvaade | | Make one: „Tee uus eelvaade“; open it: „Ava eelvaade“. |
+| opening a file to look at it | Vaata | Eelvaade | English "View" (was "Preview" until card ET-1). |
+| folder | kaust | kataloog, kollektsioon | The top folder of a space is „ülemine kaust“, the page is „Failid“. |
+| agent | agent („see“) | robot, abiline (as a term), „ta“ | „Abiline“ only in playful copy: „Võta endale abiline“. |
+| an agent's by-line | {agent} (kasutaja {person} agent) | {agent} kasutajale {person} | One pattern in lists, requests and the agent page. |
+| version (of a file, or of a web app) | versioon | redaktsioon, väljalase | A web app's live version is „avaldatud versioon“. |
+| publish; live | avalda; avaldatud | juuruta, toodang, otse | A running step: „Avaldatud versiooniks tegemine“. |
+| share | jaga, jagamine | levita | |
+| app (a web app of a space, or a program that connects) | rakendus | äpp, klient | English uses "app" for both; Estonian follows. Say „veebirakendus“ where the two meet. |
+| item | üksus | objekt, sõlm | |
+| upload failed | jäi üles laadimata | ootab sind, ebaõnnestus (in upload copy) | „2 faili jäi üles laadimata“. |
+| the technical log of a preview | sammude logi (inglise keeles) | | Its lines come from the server in English (backlog ET1-3). |
 
 ## Do not translate
 

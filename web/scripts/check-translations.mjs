@@ -22,7 +22,10 @@
 //                 with a capital letter is the product, "ruum" in lower case is a space. No
 //                 sentence starts with the common word "ruum" (or one of its case forms), and a
 //                 translation has no more words "Ruum..." than the English has "Ruum": a capital
-//                 "Ruum" where the English has no product name means a space.
+//                 "Ruum" where the English has no product name means a space. The product name
+//                 is never inflected ("Ruumi", "Ruumis" read as a space: review C11, rule R9 of
+//                 docs/ux/style-guides/et.md section 2); a compound with a hyphen ("Ruum-konto")
+//                 is fine.
 //
 // Warnings (they do not fail): a translation longer than the length budget of its message
 // (`maxLength` in src/locales/context/en.json; the visual tests check the real fit); in
@@ -123,6 +126,9 @@ export function visibleLength(elements) {
   return n
 }
 
+/** A file name with an extension (app.yaml, index.html): kept as it is, not a glossary term. */
+export const FILE_NAME = /(^|[^\p{L}.])[\p{L}\d_-]+\.(yaml|yml|json|html|md|txt|toml)(?![\p{L}\d])/gu
+
 /** A word that is "ruum" or one of its forms: ruumi, ruumis, Ruumiga, ... (not meeskonnaruum). */
 const RUUM_WORD = /(^|[^\p{L}])(ruum\p{L}*)/giu
 
@@ -171,6 +177,12 @@ export function ruumProblems(english, estonian) {
   const count = (texts, re) => texts.reduce((n, t) => n + [...t.matchAll(re)].length, 0)
   const product = count(literals(english), /(^|[^\p{L}])Ruum($|[^\p{L}])/gu)
   const capital = literals(estonian).flatMap((t) => [...t.matchAll(RUUM_WORD)].map((m) => m[2]).filter((w) => w.startsWith('R')))
+  // (When there are more capital words than product names, the next error says so already.)
+  if (capital.length <= product)
+    for (const word of new Set(capital.filter((w) => w !== 'Ruum')))
+      errors.push(
+        `"${word}": the product name is not inflected in Estonian, because "${word}" also reads as "${word.toLowerCase()}" (a space): rephrase, let "meie" speak, or use a compound with a hyphen ("Ruum-konto")`,
+      )
   if (capital.length > product)
     errors.push(
       `"${capital.join('", "')}" with a capital letter is the product, but the English names the product ${product === 0 ? 'nowhere' : `only ${product} time(s)`}: write a space as "ruum", in lower case, and not at the start of a sentence`,
@@ -311,7 +323,8 @@ export function checkCatalogue({ tag, source, catalogue, glossary, context = {} 
     for (const forms of pluralForms(have))
       for (const form of needed) if (!forms.includes(form)) fail(key, 'plural', `a plural has no "${form}" form (${tag} needs ${needed.join(', ')})`)
 
-    const en = literalText(want)
+    // A file name such as app.yaml is not the glossary term "app" (it stays as it is).
+    const en = literalText(want).replace(FILE_NAME, ' ')
     const text = literalText(have)
     const lower = text.toLowerCase()
 

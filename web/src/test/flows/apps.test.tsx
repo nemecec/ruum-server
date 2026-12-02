@@ -136,10 +136,10 @@ describe('apps (card UI-APPS)', () => {
     // Each publish is a version: going back makes version 3, live, from version 1's files.
     expect(await screen.findByRole('link', { name: 'Version 3' })).toBeInTheDocument()
 
-    await user.click(screen.getByRole('button', { name: 'Make a preview' }))
+    await user.click(screen.getByRole('button', { name: 'New preview' }))
     const m = await dialog('Make a preview of Garden planner')
     await user.type(within(m).getByLabelText('What changed? (optional)'), 'Dark mode')
-    await user.click(within(m).getByRole('button', { name: 'Make a preview' }))
+    await user.click(within(m).getByRole('button', { name: 'New preview' }))
     expect(await screen.findByRole('heading', { name: 'Dark mode', level: 1 })).toBeInTheDocument()
   })
 
@@ -196,7 +196,7 @@ describe('apps (card UI-APPS)', () => {
     const seen = recordRequests()
     const { user } = renderApp(app)
     expect(await screen.findByRole('heading', { name: 'Garden planner', level: 1 })).toBeInTheDocument()
-    expect(screen.queryByRole('button', { name: 'Make a preview' })).not.toBeInTheDocument()
+    expect(screen.queryByRole('button', { name: 'New preview' })).not.toBeInTheDocument()
     expect(screen.queryByRole('button', { name: /^Publish/ })).not.toBeInTheDocument()
     await user.click(screen.getByRole('link', { name: 'Versions' }))
     await screen.findByRole('heading', { name: 'Live versions' })
