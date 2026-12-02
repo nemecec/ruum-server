@@ -1,41 +1,68 @@
-import { useCallback, useEffect, useMemo, useRef, useState, type HTMLAttributes, type ReactNode, type Ref } from 'react'
+import {
+  useCallback,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+  type FocusEvent,
+  type HTMLAttributes,
+  type KeyboardEvent,
+  type ReactNode,
+  type Ref,
+} from 'react'
 import { errorText } from '../../api/errors'
 import { Button, IconButton } from '../button/Button'
 import { cx } from '../cx'
-import { Icon } from '../icon/Icon'
-import { ToastContext, type ToastOptions } from './useToast'
+import { Icon, type IconName } from '../icon/Icon'
+import { toastMs, useDocumentHidden } from './timing'
+import { ToastContext, type ToastKind, type ToastOptions } from './useToast'
 import './toast.css'
 import { t } from '../../i18n'
 
-type ToastData = { id: number; text: string; options: ToastOptions; error?: boolean }
+type ToastData = { id: number; text: string; options: ToastOptions; kind: ToastKind }
 
 let nextId = 1
 
-/** How long a toast stays: a plain one 6 s, one with an action 30 s. An error stays until closed. */
-const PLAIN_MS = 6_000
-const ACTION_MS = 30_000
+const icons: Record<ToastKind, IconName> = { success: 'success', info: 'info', warning: 'warning', error: 'error' }
 
 /**
- * The toasts of the app (design-system 4.13): at most 3, the oldest leaves first. Plain toasts stay
- * 6 s, toasts with an action 30 s; hover or focus pauses the timer. Error toasts stay until they
- * are closed. Alt+T moves the focus to the newest toast.
+ * The toasts of the app (design-system 4.13, rule R6): at most 3, the oldest leaves first. Success
+ * and info toasts stay 6 s, toasts with an action ("Undo", "Show") 10 s; warnings and errors stay
+ * until they are closed. Hover, the focus inside a toast and a hidden browser tab pause the timer,
+ * which starts again in full. Alt+T moves the focus to the newest toast, and Escape there closes it
+ * and gives the focus back. A toast never takes the focus by itself.
  *
- * Screen readers hear toasts through two live regions that exist from the start (one polite
- * `status`, one assertive for errors); a toast is added into the right one, so it is read. A region
- * that is inserted with its text already in it is often not read.
+ * Screen readers hear toasts through two live regions that exist from the start: a polite
+ * `status` for success, info and warnings, and an assertive one for errors. A toast is added into
+ * the right one, so it is read. A region that is inserted with its text already in it is often not
+ * read.
  */
 export function ToastProvider({ children }: { children: ReactNode }) {
   const [toasts, setToasts] = useState<ToastData[]>([])
   const region = useRef<HTMLElement>(null)
+  // Where the focus was before Alt+T: Escape on a toast gives it back.
+  const back = useRef<HTMLElement | null>(null)
   const remove = useCallback((id: number) => setToasts((list) => list.filter((t) => t.id !== id)), [])
   const toast = useCallback((text: string, options: ToastOptions = {}) => {
-    setToasts((list) => [...list.slice(-2), { id: nextId++, text, options, error: options.error }])
+    const kind = options.kind ?? (options.error ? 'error' : 'success')
+    setToasts((list) => [...list.slice(-2), { id: nextId++, text, options, kind }])
   }, [])
   const update = useCallback(
     (id: number, patch: Partial<ToastData>) => setToasts((list) => list.map((t) => (t.id === id ? { ...t, ...patch } : t))),
     [],
   )
-  const item = (x: ToastData) => <ToastItem key={x.id} toast={x} onDone={() => remove(x.id)} onUpdate={(patch) => update(x.id, patch)} />
+  const escape = useCallback(
+    (id: number) => {
+      remove(id)
+      const to = back.current
+      back.current = null
+      if (to?.isConnected) to.focus()
+    },
+    [remove],
+  )
+  const item = (x: ToastData) => (
+    <ToastItem key={x.id} toast={x} onDone={() => remove(x.id)} onEscape={() => escape(x.id)} onUpdate={(patch) => update(x.id, patch)} />
+  )
 
   useEffect(() => {
     const onKey = (e: globalThis.KeyboardEvent) => {
@@ -44,6 +71,8 @@ export function ToastProvider({ children }: { children: ReactNode }) {
       const newest = all?.[all.length - 1]
       if (!newest) return
       e.preventDefault()
+      const from = document.activeElement
+      if (from instanceof HTMLElement && !region.current?.contains(from)) back.current = from
       newest.focus()
     }
     document.addEventListener('keydown', onKey)
@@ -56,11 +85,11 @@ export function ToastProvider({ children }: { children: ReactNode }) {
       {children}
       <ToastRegion regionRef={region}>
         <div className="ui-toast-live" role="status" aria-live="polite">
-          {toasts.filter((x) => !x.error).map(item)}
+          {toasts.filter((x) => x.kind !== 'error').map(item)}
         </div>
         {/* Assertive, as an alert, without the alert role: an empty alert would look like an error to tools that list alerts. */}
         <div className="ui-toast-live" aria-live="assertive">
-          {toasts.filter((x) => x.error).map(item)}
+          {toasts.filter((x) => x.kind === 'error').map(item)}
         </div>
       </ToastRegion>
     </ToastContext.Provider>
@@ -78,15 +107,16 @@ export function ToastRegion({ children, regionRef }: { children: ReactNode; regi
 
 /** One toast as it looks, without timers (for the catalogue). The provider puts it into a live region. */
 export function ToastView(
-  props: { text: string; error?: boolean; children?: ReactNode; onDismiss: () => void } & Omit<
+  props: { text: string; kind?: ToastKind; error?: boolean; children?: ReactNode; onDismiss: () => void } & Omit<
     HTMLAttributes<HTMLDivElement>,
     'className' | 'style'
   >,
 ) {
-  const { text, error, children, onDismiss, ...rest } = props
+  const { text, kind: given, error, children, onDismiss, ...rest } = props
+  const kind = given ?? (error ? 'error' : 'success')
   return (
-    <div className={cx('ui-toast', error && 'ui-toast-error')} tabIndex={-1} {...rest}>
-      <Icon name={error ? 'error' : 'success'} />
+    <div className={cx('ui-toast', `ui-toast-${kind}`)} tabIndex={-1} {...rest}>
+      <Icon name={icons[kind]} />
       <p>{text}</p>
       {children}
       <IconButton icon="close" size="sm" label={t('ui.toast.dismiss')} onClick={onDismiss} />
@@ -94,29 +124,43 @@ export function ToastView(
   )
 }
 
-function ToastItem({ toast, onDone, onUpdate }: { toast: ToastData; onDone: () => void; onUpdate: (patch: Partial<ToastData>) => void }) {
-  const timer = useRef<ReturnType<typeof setTimeout> | undefined>(undefined)
+function ToastItem(props: { toast: ToastData; onDone: () => void; onEscape: () => void; onUpdate: (patch: Partial<ToastData>) => void }) {
+  const { toast, onDone, onUpdate } = props
   const [busy, setBusy] = useState(false)
-  const hasAction = Boolean(toast.options.undo || toast.options.action)
-  const start = useCallback(() => {
-    clearTimeout(timer.current)
-    if (toast.error) return
-    timer.current = setTimeout(onDone, hasAction ? ACTION_MS : PLAIN_MS)
-  }, [onDone, hasAction, toast.error])
+  const [hover, setHover] = useState(false)
+  const [focus, setFocus] = useState(false)
+  const hidden = useDocumentHidden()
+  const ms = toastMs(toast.kind, Boolean(toast.options.undo || toast.options.action))
+  const paused = hover || focus || hidden
+  // onDone changes on each render of the provider; the timer must not start again for that.
+  const done = useRef(onDone)
   useEffect(() => {
-    start()
-    return () => clearTimeout(timer.current)
-  }, [start, toast.text])
+    done.current = onDone
+  })
+  // The timer starts again in full after each pause, and after the text changes (after Undo).
+  const text = toast.text
+  useEffect(() => {
+    if (ms === null || paused) return
+    const timer = setTimeout(() => done.current(), ms)
+    return () => clearTimeout(timer)
+  }, [ms, paused, text])
 
   return (
     <ToastView
       text={toast.text}
-      error={toast.error}
+      kind={toast.kind}
       onDismiss={onDone}
-      onMouseEnter={() => clearTimeout(timer.current)}
-      onMouseLeave={start}
-      onFocus={() => clearTimeout(timer.current)}
-      onBlur={start}
+      onMouseEnter={() => setHover(true)}
+      onMouseLeave={() => setHover(false)}
+      onFocus={() => setFocus(true)}
+      onBlur={(e: FocusEvent<HTMLDivElement>) => {
+        if (!e.currentTarget.contains(e.relatedTarget as globalThis.Node | null)) setFocus(false)
+      }}
+      onKeyDown={(e: KeyboardEvent<HTMLDivElement>) => {
+        if (e.key !== 'Escape') return
+        e.stopPropagation()
+        props.onEscape()
+      }}
     >
       {toast.options.undo && (
         <Button
@@ -129,7 +173,7 @@ function ToastItem({ toast, onDone, onUpdate }: { toast: ToastData; onDone: () =
               const text = await toast.options.undo!()
               onUpdate({ text: text || t('ui.toast.undone'), options: {} })
             } catch (e) {
-              onUpdate({ text: errorText(e), options: {}, error: true })
+              onUpdate({ text: errorText(e), options: {}, kind: 'error' })
             }
           }}
         >

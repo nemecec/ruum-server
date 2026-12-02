@@ -97,13 +97,14 @@ language). We are a friendly colleague with a sense of humour, who also keeps yo
 | Where | Copy |
 |---|---|
 | Toast, folder created | Folder *Name* is ready for your files. |
-| Toast, uploaded | Uploaded *name*. / Uploaded 12 files to *Folder*. |
-| Toast, uploaded with failures | Uploaded 10 files. 2 didn't upload. [Show] |
+| Toast, uploaded | Uploaded *name*. / Uploaded 12 files to *Folder*. [Show] (only when every file went up) |
+| Uploads with failures | No toast: the upload panel stays and says it (design-system 4.13, R6) |
 | Toast, renamed | Renamed to *New name*. |
 | Toast, moved | Moved *name* to *Folder*. [Undo] / Moved 3 items to *Folder*. [Undo] |
 | Toast, trashed | Moved *name* to the trash. [Undo] |
 | Toast, tag added | Added the tag *tag*. |
-| Upload panel header | Uploading 4 of 12 / 12 uploads done / 2 uploads need you |
+| Upload panel header | Uploading 4 of 12 / Uploading “*Folder*”: 3 of 4 / 12 uploads done / 2 files didn't upload |
+| Upload panel controls | Show details / Hide details (chevron) / Close uploads (X) / Try again; X while running: Stop all uploads? *n* files haven't uploaded yet. The files that are done stay. [Keep uploading] [Stop uploads] |
 | Upload row status | Waiting / Checking / Uploading 45% / Finishing / Done / Paused, waiting for the connection / Didn't upload: *reason* / Cancelled |
 | Upload conflict | *name* is already here. / Upload as a new version / Keep both / Skip / Do this for all 3 |
 | Drop zone | Drop to upload to *Folder* |

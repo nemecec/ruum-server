@@ -13,6 +13,8 @@ export const Kinds: Story = () => (
     <ToastView text={sample('Moved plan.txt to the trash.')} onDismiss={() => {}}>
       <Button size="sm">{sample('Undo')}</Button>
     </ToastView>
+    <ToastView text={sample('Your session ends in 5 minutes.')} kind="info" onDismiss={() => {}} />
+    <ToastView text={sample('Some files are larger than the plan allows.')} kind="warning" onDismiss={() => {}} />
     <ToastView text={sample('Ruum couldn\'t undo this.')} error onDismiss={() => {}} />
   </ToastRegion>
 )

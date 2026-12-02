@@ -3,6 +3,7 @@
 // the bottom right.
 
 import { useCallback, useEffect, useRef, useState, type ReactNode } from 'react'
+import { useNavigate } from 'react-router'
 import { RuumApiError } from '../../api/client'
 import { errorText } from '../../api/errors'
 import { formatBytes } from '../../components/format'
@@ -13,7 +14,6 @@ import {
   ErrorNote,
   Fieldset,
   FloatingPanel,
-  IconButton,
   Indent,
   List,
   ListRow,
@@ -30,11 +30,20 @@ import type { Node } from './api'
 import { UploadsContext, type DoneListener, type UploadItem, type UploadPlan } from './useUploads'
 import { currentIntl, t, type MessageKey } from '../../i18n'
 
-type Job = UploadPlan & { item: UploadItem; tenantId: string; controller: AbortController; folderName?: string }
+type Job = UploadPlan & {
+  item: UploadItem
+  tenantId: string
+  controller: AbortController
+  folderName?: string
+  uploaded?: { id: string; name: string }
+}
 
 export function UploadsProvider({ children }: { children: ReactNode }) {
   const { toast } = useToast()
+  const navigate = useNavigate()
   const [items, setItems] = useState<UploadItem[]>([])
+  // The failed uploads, for "Try again".
+  const failedJobs = useRef(new Map<string, Job>())
   const queue = useRef<Job[]>([])
   const running = useRef(false)
   const round = useRef<Round>(newRound())
@@ -77,6 +86,7 @@ export function UploadsProvider({ children }: { children: ReactNode }) {
         // A new version from the web UI never joins the version before (`coalesce: false`, C-8).
         update(job.item.id, { status: 'done', node: res.node, progress: { phase: 'completing', done: 1, total: 1 } })
         round.current.nodes.push(res.node)
+        round.current.places.add(`${res.node.tenant_id}/${job.uploaded?.id ?? res.node.parent_id ?? ''}`)
         if (job.folderName) round.current.folders.add(job.folderName)
       } catch (error) {
         if (job.onNameTaken && error instanceof RuumApiError && error.code === 'name_taken' && !job.controller.signal.aborted) {
@@ -85,6 +95,7 @@ export function UploadsProvider({ children }: { children: ReactNode }) {
           update(job.item.id, { status: 'canceled' })
         } else {
           update(job.item.id, { status: 'failed', error })
+          failedJobs.current.set(job.item.id, job)
           round.current.failed++
         }
       } finally {
@@ -103,16 +114,26 @@ export function UploadsProvider({ children }: { children: ReactNode }) {
       if (ask(taken.map((x) => x.job.file))) {
         setItems((list) => list.filter((i) => !ids.has(i.id)))
       } else {
-        for (const x of taken) update(x.job.item.id, { status: 'failed', error: x.error })
+        for (const x of taken) {
+          update(x.job.item.id, { status: 'failed', error: x.error })
+          failedJobs.current.set(x.job.item.id, x.job)
+        }
         r.failed += taken.length
       }
     }
-    if (r.nodes.length || r.failed) toast(summary(r))
+    // One notice per round (rule R6): when all went well, the toast, with "Show" when the files
+    // went to one folder; the panel closes by itself. A failure keeps the panel open and the panel
+    // says it, so there is no toast.
+    if (r.nodes.length && !r.failed) {
+      const place = r.places.size === 1 ? [...r.places][0]!.split('/') : null
+      const show = place && place[1] ? { label: t('uploads.toast.show'), run: () => navigate(`/t/${place[0]}/files/${place[1]}`) } : undefined
+      toast(summary(r), show ? { action: show } : {})
+    }
     listeners.current.forEach((l) => l(r.nodes))
-  }, [toast])
+  }, [toast, navigate])
 
   const add = useCallback(
-    (plans: UploadPlan[], tenantId: string, folderName?: string) => {
+    (plans: UploadPlan[], tenantId: string, folderName?: string, uploaded?: { id: string; name: string }) => {
       const jobs: Job[] = plans.map((p) => {
         const item: UploadItem = {
           id: crypto.randomUUID(),
@@ -120,12 +141,14 @@ export function UploadsProvider({ children }: { children: ReactNode }) {
           size: p.file.size,
           progress: { phase: 'hashing', done: 0, total: p.file.size },
           status: 'waiting',
+          folder: uploaded?.name,
         }
         const controller = new AbortController()
         controllers.current.set(item.id, controller)
-        return { ...p, item, tenantId, controller, folderName }
+        return { ...p, item, tenantId, controller, folderName, uploaded }
       })
       // Finished items of an earlier round leave the list when a new round starts.
+      if (!running.current) failedJobs.current.clear()
       setItems((list) => [
         ...(running.current ? list : list.filter((i) => i.status === 'active' || i.status === 'waiting')),
         ...jobs.map((j) => j.item),
@@ -141,7 +164,32 @@ export function UploadsProvider({ children }: { children: ReactNode }) {
     setItems((list) => list.map((i) => (i.id === id && i.status === 'waiting' ? { ...i, status: 'canceled' } : i)))
   }, [])
 
-  const clear = useCallback(() => setItems((list) => list.filter((i) => i.status === 'active' || i.status === 'waiting')), [])
+  const clear = useCallback(() => {
+    setItems((list) => list.filter((i) => i.status === 'active' || i.status === 'waiting'))
+    failedJobs.current.clear()
+  }, [])
+
+  const retry = useCallback(
+    (id: string) => {
+      const job = failedJobs.current.get(id)
+      if (!job) return
+      failedJobs.current.delete(id)
+      const controller = new AbortController()
+      controllers.current.set(id, controller)
+      const item: UploadItem = { ...job.item, status: 'waiting', error: undefined, progress: { phase: 'hashing', done: 0, total: job.file.size } }
+      setItems((list) => list.map((i) => (i.id === id ? item : i)))
+      queue.current.push({ ...job, item, controller })
+      void run()
+    },
+    [run],
+  )
+
+  const cancelAll = useCallback(() => {
+    queue.current = []
+    controllers.current.forEach((c) => c.abort(new DOMException(t('uploads.cancelled.reason'), 'AbortError')))
+    failedJobs.current.clear()
+    setItems([])
+  }, [])
 
   const onDone = useCallback((listener: DoneListener) => {
     listeners.current.add(listener)
@@ -151,30 +199,33 @@ export function UploadsProvider({ children }: { children: ReactNode }) {
   }, [])
 
   return (
-    <UploadsContext.Provider value={{ items, add, cancel, clear, onDone, busy }}>
+    <UploadsContext.Provider value={{ items, add, cancel, retry, cancelAll, clear, onDone, busy }}>
       {children}
-      <UploadPanel items={items} onCancel={cancel} onClear={clear} />
+      <UploadPanel items={items} onCancel={cancel} onRetry={retry} onCancelAll={cancelAll} onClear={clear} />
     </UploadsContext.Provider>
   )
 }
 
 /** What one round of the queue did, for the toast at its end. */
-type Round = { nodes: Node[]; failed: number; folders: Set<string>; nameTaken: { job: Job; error: unknown }[] }
-
-function newRound(): Round {
-  return { nodes: [], failed: 0, folders: new Set(), nameTaken: [] }
+type Round = {
+  nodes: Node[]
+  failed: number
+  folders: Set<string>
+  /** Where the files went, as `tenant/folder`: "Show" opens the folder when there is one. */
+  places: Set<string>
+  nameTaken: { job: Job; error: unknown }[]
 }
 
-/** The toast at the end of a round (copy.md 3.2). */
+function newRound(): Round {
+  return { nodes: [], failed: 0, folders: new Set(), places: new Set(), nameTaken: [] }
+}
+
+/** The toast at the end of a round where every file went up (copy.md 3.2). */
 function summary(r: Round): string {
   const n = r.nodes.length
   const folder = r.folders.size === 1 ? [...r.folders][0] : null
-  let text: string
-  if (n === 0) text = t('uploads.toast.failed', { n: r.failed })
-  else if (n === 1 && !r.failed) text = t('uploads.toast.one', { name: r.nodes[0].name })
-  else if (r.failed) text = t('uploads.toast.someFailed', { n, failed: r.failed })
-  else text = folder ? t('uploads.toast.toFolder', { n, folder }) : t('uploads.toast.many', { n })
-  return text
+  if (n === 1) return t('uploads.toast.one', { name: r.nodes[0].name })
+  return folder ? t('uploads.toast.toFolder', { n, folder }) : t('uploads.toast.many', { n })
 }
 
 const phaseLabels: Record<UploadProgress['phase'], MessageKey> = {
@@ -204,90 +255,135 @@ function statusText(item: UploadItem): string {
   }
 }
 
+const isOpen = (i: UploadItem) => i.status === 'active' || i.status === 'waiting'
+
 function header(items: UploadItem[]): string {
-  const open = items.filter((i) => i.status === 'active' || i.status === 'waiting').length
+  const open = items.filter(isOpen).length
   const failed = items.filter((i) => i.status === 'failed').length
-  if (open) return t('uploads.header.running', { n: items.length - open + 1, total: items.length })
+  const folders = new Set(items.map((i) => i.folder))
+  const folder = folders.size === 1 ? [...folders][0] : undefined
+  const n = items.length - open + 1
+  if (open) return folder ? t('uploads.header.runningFolder', { folder, n, total: items.length }) : t('uploads.header.running', { n, total: items.length })
   if (failed) return t('uploads.header.failed', { n: failed })
   return t('uploads.header.done', { n: items.length })
 }
 
-/** The upload panel at the bottom right, on every page of the session. */
-export function UploadPanel(props: { items: UploadItem[]; onCancel: (id: string) => void; onClear: () => void }) {
+/**
+ * The upload panel at the bottom right, on every page of the session (design-system 4.5, rule
+ * R6). It stays while uploads run or one failed. When all succeeded, the toast tells it and the
+ * panel closes by itself 5 s later; hover, the focus inside and a hidden tab hold it. The header
+ * has a chevron that folds the list and a close X; while uploads run, the X asks before it stops
+ * them.
+ */
+export function UploadPanel(props: {
+  items: UploadItem[]
+  onCancel: (id: string) => void
+  onRetry: (id: string) => void
+  onCancelAll: () => void
+  onClear: () => void
+}) {
   const { items } = props
-  const running = items.some((i) => i.status === 'active' || i.status === 'waiting')
-  const failed = items.some((i) => i.status === 'failed')
-  // When everything is done, the panel folds to its header after a moment, so it does not cover
-  // the page. It is open while uploads run and while one needs the person.
-  const doneKey = running || failed ? null : items.map((i) => i.id).join(',')
-  const [foldedFor, setFoldedFor] = useState<string | null>(null)
-  const [manual, setManual] = useState<{ key: string | null; open: boolean } | null>(null)
-  useEffect(() => {
-    if (!doneKey) return
-    const timer = setTimeout(() => setFoldedFor(doneKey), 4000)
-    return () => clearTimeout(timer)
-  }, [doneKey])
-  const open = manual && manual.key === doneKey ? manual.open : !(doneKey && foldedFor === doneKey)
-  if (items.length === 0) return null
-  const finished = items.some((i) => i.status !== 'active' && i.status !== 'waiting')
+  const running = items.some(isOpen)
+  const failed = items.filter((i) => i.status === 'failed').length
+  const [open, setOpen] = useState(true)
+  const [asking, setAsking] = useState(false)
+  const empty = items.length === 0
+  // Throttled announcements (rule R6): the start and each 25 % of the files. A failed row is an
+  // alert of its own, and the end of a batch that went well is the toast's to say, not the panel's.
+  const finished = items.filter((i) => !isOpen(i)).length
+  const quarter = running ? Math.floor((finished / items.length) * 4) : -1
+  const now = header(items)
+  // State that follows the list, set while rendering (no effect): only these changes count.
+  const [seen, setSeen] = useState({ empty, quarter: -1 })
+  const [said, setSaid] = useState('')
+  if (seen.empty !== empty || seen.quarter !== quarter) {
+    setSeen({ empty, quarter })
+    // A new batch after the panel closed starts open.
+    if (empty) setOpen(true)
+    if (seen.quarter !== quarter) setSaid(quarter >= 0 ? now : '')
+  }
+  if (empty) return null
   return (
-    <FloatingPanel
-      label={t('uploads.label')}
-      title={header(items)}
-      open={open}
-      actions={
-        <IconButton
-          icon={open ? 'minus' : 'plus'}
-          aria-expanded={open}
-          label={open ? t('uploads.hide') : t('uploads.show')}
-          onClick={() => setManual({ key: doneKey, open: !open })}
-        />
-      }
-    >
-      <List>
-        {items.map((i) => {
-          const { done, total } = i.progress
-          const saved = i.node && i.node.name !== i.name ? i.node.name : i.name
-          return (
-            <ListRow key={i.id} block>
-              <Row justify="between" nowrap>
-                <Text as="span" truncate>
-                  {saved}
-                </Text>
-                <Text as="span" tone="muted" size="sm" numeric>
-                  {formatBytes(i.size)}
-                </Text>
-              </Row>
-              {i.status === 'active' && i.progress.phase === 'uploading' && (
-                <ProgressBar max={total || 1} value={done} label={t('uploads.progress.label', { name: i.name })} />
-              )}
-              <Row justify="between" nowrap>
-                <Text
-                  as="span"
-                  tone={i.status === 'failed' ? 'danger' : 'muted'}
-                  size="sm"
-                  role={i.status === 'failed' ? 'alert' : undefined}
-                >
-                  {statusText(i)}
-                </Text>
-                {(i.status === 'active' || i.status === 'waiting') && (
-                  <Button size="sm" aria-label={t('uploads.cancel.label', { name: i.name })} onClick={() => props.onCancel(i.id)}>
-                    {t('common.cancel')}
-                  </Button>
+    <>
+      <FloatingPanel
+        label={t('uploads.label')}
+        title={now}
+        open={open}
+        toggle={{ onToggle: () => setOpen(!open), showLabel: t('uploads.show'), hideLabel: t('uploads.hide') }}
+        close={{ label: t('uploads.close'), onClose: () => (running ? setAsking(true) : props.onClear()) }}
+        autoClose={!running && !failed ? { onClose: props.onClear } : null}
+        announce={said}
+      >
+        <List>
+          {items.map((i) => {
+            const { done, total } = i.progress
+            const saved = i.node && i.node.name !== i.name ? i.node.name : i.name
+            return (
+              <ListRow key={i.id} block>
+                <Row justify="between" nowrap>
+                  <Text as="span" truncate>
+                    {saved}
+                  </Text>
+                  <Text as="span" tone="muted" size="sm" numeric>
+                    {formatBytes(i.size)}
+                  </Text>
+                </Row>
+                {i.status === 'active' && i.progress.phase === 'uploading' && (
+                  <ProgressBar max={total || 1} value={done} label={t('uploads.progress.label', { name: i.name })} />
                 )}
-              </Row>
-            </ListRow>
-          )
-        })}
-      </List>
-      {finished && (
-        <Actions align="start">
-          <Button variant="link" onClick={props.onClear}>
-            {t('uploads.clear')}
-          </Button>
-        </Actions>
+                <Row justify="between" nowrap>
+                  <Text
+                    as="span"
+                    tone={i.status === 'failed' ? 'danger' : 'muted'}
+                    size="sm"
+                    role={i.status === 'failed' ? 'alert' : undefined}
+                  >
+                    {statusText(i)}
+                  </Text>
+                  {isOpen(i) && (
+                    <Button size="sm" aria-label={t('uploads.cancel.label', { name: i.name })} onClick={() => props.onCancel(i.id)}>
+                      {t('common.cancel')}
+                    </Button>
+                  )}
+                  {i.status === 'failed' && (
+                    <Button size="sm" aria-label={t('uploads.retry.label', { name: i.name })} onClick={() => props.onRetry(i.id)}>
+                      {t('uploads.retry')}
+                    </Button>
+                  )}
+                </Row>
+              </ListRow>
+            )
+          })}
+        </List>
+        {running && finished > 0 && (
+          <Actions align="start">
+            <Button variant="link" onClick={props.onClear}>
+              {t('uploads.clear')}
+            </Button>
+          </Actions>
+        )}
+      </FloatingPanel>
+      {/* The question goes away by itself when the last upload ends while it is open. */}
+      {asking && running && (
+        <Dialog title={t('uploads.stopAll.title')} open size="sm" onClose={() => setAsking(false)}>
+          <Stack gap={4}>
+            <Text>{t('uploads.stopAll.text', { n: items.filter(isOpen).length })}</Text>
+            <Actions>
+              <Button onClick={() => setAsking(false)}>{t('uploads.stopAll.keep')}</Button>
+              <Button
+                variant="danger"
+                onClick={() => {
+                  setAsking(false)
+                  props.onCancelAll()
+                }}
+              >
+                {t('uploads.stopAll.confirm')}
+              </Button>
+            </Actions>
+          </Stack>
+        </Dialog>
       )}
-    </FloatingPanel>
+    </>
   )
 }
 

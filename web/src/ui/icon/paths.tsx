@@ -8,6 +8,7 @@ export const iconPaths = {
   minus: <path d="M4 10h12" />,
   check: <path d="M4 10.5l4 4 8-9" />,
   chevronDown: <path d="M5 8l5 5 5-5" />,
+  chevronUp: <path d="M5 12l5-5 5 5" />,
   chevronRight: <path d="M8 5l5 5-5 5" />,
   info: (
     <>

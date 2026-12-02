@@ -1,11 +1,16 @@
 import { createContext, useContext } from 'react'
 
+/** The kind of a toast (design-system 4.13, rule R6): it sets the icon, the timer and the live region. */
+export type ToastKind = 'success' | 'info' | 'warning' | 'error'
+
 export type ToastOptions = {
+  /** `success` when not given. A warning or an error stays until it is closed. */
+  kind?: ToastKind
   /** Undoes what the toast reports. The toast shows "Undo" and then what the undo did. */
   undo?: () => Promise<string | void>
   /** One more action, for example "Invite people". */
   action?: { label: string; run: () => void }
-  /** A failure: an alert for screen readers, and the toast stays until it is closed. */
+  /** The same as `kind: 'error'`: an alert for screen readers, and the toast stays until it is closed. */
   error?: boolean
 }
 

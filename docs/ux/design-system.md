@@ -292,20 +292,32 @@ hours ago by Claude Desktop, an agent for Liis Tamm". Checkboxes are labelled "S
 ### 4.5 Upload panel
 
 **Anatomy.** A panel fixed at the bottom right (360 px; full width at the bottom on the phone),
-with `--shadow-2`. Header: "Uploading 4 of 12" (or "12 uploads done"), an overall progress bar,
-a collapse button and a close button (close only when nothing runs). Rows: file name, target
-folder (link), size, status text and a progress bar; per row: "Cancel" while running, "Try
-again" after an error, "Show" after done (opens the folder with the item selected).
+with `--shadow-2`. Header: "Uploading 4 of 12" (a folder upload names the folder: "Uploading
+“Pärna 12”: 3 of 4"), then two icon buttons: a chevron toggle (chevron-down when open,
+chevron-up when folded) with `aria-expanded` and the name "Hide details" / "Show details", and a
+close X named "Close uploads". Rows: file name, size, status text and a progress bar; per row:
+"Cancel" while running, "Try again" after an error.
 
 **States.** Waiting, Checking (hashing), Uploading n%, Finishing, Done, Paused (offline), Failed
-(with the reason), Cancelled. Conflict question (name taken) appears once per batch inside the
-panel, with "Upload as new version" (default), "Keep both", "Skip". Collapsed: only the header.
-Leaving the page while uploading: the browser's "Leave site?" warning.
+(with the reason), Cancelled. Conflict question (name taken) appears once per batch, with "Upload
+as new version" (default), "Keep both", "Skip". Folded: only the header. Leaving the page while
+uploading: the browser's "Leave site?" warning.
 
-**Accessibility.** `section aria-label="Uploads"`. Progress bars have labels ("*name*, 45%").
-Live updates are throttled: the panel announces only start, each 25% of the whole batch, errors
-and the end ("12 files uploaded to Pärna 12"), not each percent. The panel never covers the
-focused element: when focus is behind it, it collapses.
+**When it goes away (rule R6, 4.13).**
+- While uploads run, or when one failed, the panel stays. The failure header says what happened:
+  "2 files didn't upload".
+- When every upload of the batch succeeded, the toast tells it ("Uploaded 4 files to Pärna 12."
+  with "Show", which opens the folder) and the panel closes by itself 5 s later. Hover, the focus
+  inside the panel and a hidden browser tab hold the timer; it then starts again in full.
+- The X closes the panel when nothing runs. While uploads run, it asks first: "Stop all uploads?"
+  with "Keep uploading" and the danger button "Stop uploads". Finished files stay.
+- A closed panel leaves nothing at the bottom of the screen, also on the phone.
+
+**Accessibility.** `section aria-label="Uploads"`. Progress bars have labels. The header is not a
+live region. The panel has its own polite status region, throttled: it announces the start and
+each 25 % of the files of the batch, not each percent. A failed row is an alert with its reason.
+The end of a batch that went well is announced once, by the toast, not by the panel too.
+The "Try again" button's accessible name starts with its visible text ("Try again: plan.txt").
 
 ### 4.6 Drop zone
 
@@ -493,18 +505,43 @@ Tab stays inside; Escape closes; focus returns to the opener. `aria-labelledby` 
 ### 4.13 Toasts
 
 **Anatomy.** A stack at the bottom right (above the upload panel), or the top of the bottom bar
-on the phone. Each toast: an icon (success, info, error), one line of text, an optional action
-("Undo", "Show", "Try again"), and a close button. `--radius-lg`, `--shadow-2`,
-`--color-surface`.
+on the phone. Each toast: an icon (success, info, warning, error), one line of text, an optional
+action ("Undo", "Show", "Try again"), and a close button. `--radius-lg`, `--shadow-2`,
+`--color-surface`; a warning or an error has a coloured edge.
 
 **Rules.** Toasts confirm an action that the person just did. They never carry the only copy of
-important information (that goes inline). At most 3 visible; the oldest leaves first. Success
-toasts stay 6 s, toasts with an action stay 10 s, error toasts stay until closed. Hover or focus
-pauses the timer (WCAG 2.2.1).
+important information (that goes inline). At most 3 visible; the oldest leaves first.
 
-**Accessibility.** A single live region `role="status"` (polite) for success and info, and one
-`role="alert"` for errors. The action button is reachable with the keyboard; the shortcut F6 or
-"Alt+T" moves focus to the newest toast. A toast never moves focus by itself.
+**R6. Notices: toasts and status panels.** One table for every notice of the app. In code it is
+`NOTICE_MS` in `web/src/ui/toast/timing.ts`; `useToast().toast(text, { kind })` picks the row.
+
+| Kind | Stays | Close | Live region |
+|---|---|---|---|
+| Success toast (the default kind) | 6 s | X | polite (`role="status"`) |
+| Info toast | 6 s | X | polite |
+| Toast with an action ("Undo", "Show") | 10 s | X | polite |
+| Warning toast | until closed | X | polite |
+| Error toast | until closed | X | assertive |
+| Status panel (uploads) | while anything runs or failed; then 5 s after the last success | X when nothing runs; while running, X asks to stop | own polite region, throttled |
+
+- The action toast stays 10 s, as this spec always said. The code used 30 s until card UX-2;
+  10 s is the decision (UX review P8). The action is still reachable after the toast goes: "Undo"
+  has the same effect as the reverse action on the screen, and "Show" opens a folder the person
+  can also open from the list.
+- Every notice has a visible close X with an accessible name ("Dismiss", "Close uploads").
+- Expand and collapse use a chevron with `aria-expanded` and a label ("Show details" / "Hide
+  details"), never "+" and "−".
+- Timers pause while the pointer is over the notice, while the focus is inside it, and while the
+  browser tab is hidden (WCAG 2.2.1). After a pause the timer starts again in full.
+- Keyboard: Alt+T moves the focus to the newest toast. Escape there closes it and gives the focus
+  back to where it was. A notice never takes the focus by itself.
+- Announcements: success, info and warnings are polite; errors are assertive. Both toast regions
+  exist from the start, so a toast added to one is read. Progress is throttled to the start and
+  each 25 %.
+- One event gives one notice: a finished upload batch gives the toast or the panel line, not both.
+  A batch with a failure gives no toast: the panel stays and says it.
+- On the phone, notices sit above the bottom edge. A panel that is done closes rather than staying
+  as a bar.
 
 ### 4.14 Inline notes and errors
 

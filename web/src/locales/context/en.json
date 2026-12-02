@@ -5734,13 +5734,18 @@
       "tone": "neutral",
       "maxLength": 40
     },
+    "uploads.close": {
+      "description": "Upload panel (bottom of the screen) and upload toasts. Accessible name of the close X in the panel header. While uploads run, it asks before it stops them.",
+      "tone": "neutral",
+      "maxLength": 40
+    },
     "uploads.header.done": {
       "description": "Upload panel (bottom of the screen) and upload toasts. Panel header: uploads done.",
       "tone": "neutral",
       "maxLength": 40
     },
     "uploads.header.failed": {
-      "description": "Upload panel (bottom of the screen) and upload toasts. Panel header: uploads that need you. A warm nudge, not an alarm.",
+      "description": "Upload panel (bottom of the screen) and upload toasts. Panel header when uploads failed and nothing runs. Says what happened, plainly; the rows have Try again.",
       "tone": "neutral",
       "maxLength": 40
     },
@@ -5749,8 +5754,13 @@
       "tone": "neutral",
       "maxLength": 40
     },
+    "uploads.header.runningFolder": {
+      "description": "Upload panel (bottom of the screen) and upload toasts. Panel header while a folder upload runs: the name of the uploaded folder, then {n} of {total} files.",
+      "tone": "neutral",
+      "maxLength": 60
+    },
     "uploads.hide": {
-      "description": "Upload panel (bottom of the screen) and upload toasts. Button: hide the panel.",
+      "description": "Upload panel (bottom of the screen) and upload toasts. Accessible name of the chevron in the panel header while the list is open: folds the list of files.",
       "tone": "neutral",
       "maxLength": 40
     },
@@ -5779,8 +5789,18 @@
       "tone": "neutral",
       "maxLength": 40
     },
+    "uploads.retry": {
+      "description": "Upload panel (bottom of the screen) and upload toasts. Button on a failed row: upload this file again.",
+      "tone": "neutral",
+      "maxLength": 20
+    },
+    "uploads.retry.label": {
+      "description": "Upload panel (bottom of the screen) and upload toasts. Accessible name of the Try again button of {name}. It starts with the visible text of the button (WCAG 2.5.3).",
+      "tone": "neutral",
+      "maxLength": 60
+    },
     "uploads.show": {
-      "description": "Upload panel (bottom of the screen) and upload toasts. Button: show the panel.",
+      "description": "Upload panel (bottom of the screen) and upload toasts. Accessible name of the chevron in the panel header while the list is folded: opens the list of files.",
       "tone": "neutral",
       "maxLength": 40
     },
@@ -5814,9 +5834,24 @@
       "tone": "neutral",
       "maxLength": 40
     },
-    "uploads.toast.failed": {
-      "description": "Upload panel (bottom of the screen) and upload toasts. Toast: some files did not upload.",
-      "tone": "calm",
+    "uploads.stopAll.confirm": {
+      "description": "Upload panel (bottom of the screen) and upload toasts. Stop-all dialog: the danger button that stops every upload that runs or waits.",
+      "tone": "neutral",
+      "maxLength": 30
+    },
+    "uploads.stopAll.keep": {
+      "description": "Upload panel (bottom of the screen) and upload toasts. Stop-all dialog: the button that closes the dialog and lets the uploads go on.",
+      "tone": "neutral",
+      "maxLength": 30
+    },
+    "uploads.stopAll.text": {
+      "description": "Upload panel (bottom of the screen) and upload toasts. Text of the stop-all dialog: how many files are not uploaded yet, and that the finished ones stay.",
+      "tone": "neutral",
+      "maxLength": 120
+    },
+    "uploads.stopAll.title": {
+      "description": "Upload panel (bottom of the screen) and upload toasts. Title of the dialog that the close X opens while uploads run.",
+      "tone": "neutral",
       "maxLength": 50
     },
     "uploads.toast.many": {
@@ -5829,10 +5864,10 @@
       "tone": "neutral",
       "maxLength": 60
     },
-    "uploads.toast.someFailed": {
-      "description": "Upload panel (bottom of the screen) and upload toasts. Toast: uploaded {n} files, {failed} did not.",
-      "tone": "calm",
-      "maxLength": 80
+    "uploads.toast.show": {
+      "description": "Upload panel (bottom of the screen) and upload toasts. Action of the toast after a batch upload: opens the folder the files went to.",
+      "tone": "neutral",
+      "maxLength": 12
     },
     "uploads.toast.toFolder": {
       "description": "Upload panel (bottom of the screen) and upload toasts. Toast: uploaded {n} files to {folder}.",
