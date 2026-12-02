@@ -305,12 +305,16 @@ function seed() {
       created_at: t0,
     },
   ]
+  // The share links end some weeks after "now" (backlog T-117): with a fixed date they ended on
+  // 2026-12-01, and the visitor page then said so. Under the fixed clock of the visual tests
+  // (2026-11-06T10:00:00Z) this is still 2026-12-01T00:00:00Z, so the screens do not change.
+  const linkExpiry = new Date(Date.now() + (24 * 24 + 14) * 3600_000).toISOString().replace('.000Z', 'Z')
   const shareLinks: Schemas['ShareLink'][] = [
     {
       id: '0190a000-0000-7000-8000-000000000801',
       node_id: ids.report,
       role: 'view',
-      expires_at: '2026-12-01T00:00:00Z',
+      expires_at: linkExpiry,
       has_password: true,
       created_by: byUser(),
       created_at: t0,
@@ -320,7 +324,7 @@ function seed() {
       id: '0190a000-0000-7000-8000-000000000802',
       node_id: ids.documents,
       role: 'view',
-      expires_at: '2026-12-01T00:00:00Z',
+      expires_at: linkExpiry,
       has_password: false,
       created_by: byUser(),
       created_at: t0,
