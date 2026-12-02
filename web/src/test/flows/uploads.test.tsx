@@ -191,13 +191,13 @@ describe('uploads, conflicts and the file list', () => {
 })
 
 describe('first visit', () => {
-  it('shows the welcome card on an empty personal space, until Close', async () => {
+  it('shows the welcome card on an empty personal space, until Hide welcome', async () => {
     db.nodes = db.nodes.filter((n) => n.tenant_id !== ids.personal || !n.parent_id)
     const { user, unmount } = renderApp(`${personal}/files`)
     const card = await screen.findByRole('region', { name: 'Welcome to Ruum, Ada' })
     expect(within(card).getByText('Changed your mind? Ruum keeps every change as a version, so you can always go back.')).toBeInTheDocument()
     expect(screen.getByText('Your files go here')).toBeInTheDocument()
-    await user.click(within(card).getByRole('button', { name: 'Close' }))
+    await user.click(within(card).getByRole('button', { name: 'Hide welcome' }))
     expect(screen.queryByRole('region', { name: 'Welcome to Ruum, Ada' })).not.toBeInTheDocument()
     unmount()
     renderApp(`${personal}/files`)

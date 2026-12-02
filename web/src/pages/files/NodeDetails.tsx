@@ -37,6 +37,11 @@ export function NodeDetails(props: {
   onMove: () => void
   onShowVersions: () => void
   onClose?: () => void
+  /**
+   * Shown in the details panel beside a page that has its own primary action (Upload): then
+   * every button here is secondary (rule R2). The item page leaves it off: Download is its primary.
+   */
+  inPanel?: boolean
 }) {
   const { node } = props
   const { toast } = useToast()
@@ -103,7 +108,7 @@ export function NodeDetails(props: {
       {/* The main actions as buttons, the rest in the row menu (design-system 4.4, 4.7). */}
       <Actions align="start">
         {node.kind === 'file' && (
-          <Button variant="primary" onClick={() => downloadNode(node).catch(setError)}>
+          <Button variant={props.inPanel ? undefined : 'primary'} onClick={() => downloadNode(node).catch(setError)}>
             {t('common.download')}
           </Button>
         )}

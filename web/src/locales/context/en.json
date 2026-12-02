@@ -3665,12 +3665,12 @@
       "maxLength": 60
     },
     "files.dropHint": {
-      "description": "Files page: the list of items in a folder, the selection bar, the welcome card and the empty states. Overlay while you drag files over a folder. {folder} is the folder name.",
+      "description": "Files page: the list of items in a folder, the selection bar, the welcome card and the empty states. Overlay while you drag files or folders over a folder. {folder} is the folder name.",
       "tone": "neutral",
-      "maxLength": 50
+      "maxLength": 60
     },
     "files.empty.text": {
-      "description": "Files page: the list of items in a folder, the selection bar, the welcome card and the empty states. Empty folder text, for people who can add files. Friendly.",
+      "description": "Files page: the list of items in a folder, the selection bar, the welcome card and the empty states. Empty folder text, for people who can add files. The folder is a drop target; \"Upload\" is the button of the action bar (files.uploadMenu), quoted the same way.",
       "tone": "playful",
       "maxLength": 80
     },
@@ -3680,7 +3680,7 @@
       "maxLength": 40
     },
     "files.emptyRoot.text": {
-      "description": "Files page: the list of items in a folder, the selection bar, the welcome card and the empty states. Empty state of the top of your files: what to do first. Friendly.",
+      "description": "Files page: the list of items in a folder, the selection bar, the welcome card and the empty states. Empty state of the top of your files: what to do first. The page is a drop target; \"Upload\" is the button of the action bar (files.uploadMenu). Friendly.",
       "tone": "playful",
       "maxLength": 130
     },
@@ -3819,6 +3819,21 @@
       "tone": "neutral",
       "maxLength": 24
     },
+    "files.uploadMenu": {
+      "description": "Files page: the list of items in a folder, the selection bar, the welcome card and the empty states. The one primary button of the action bar: a menu button that opens Files... and Folder... (on the phone also New folder). The empty-state texts name it. Keep it short: it is a verb.",
+      "tone": "neutral",
+      "maxLength": 20
+    },
+    "files.uploadMenu.files": {
+      "description": "Files page: the list of items in a folder, the selection bar, the welcome card and the empty states. Item of the Upload menu: pick one or more files to upload. The dots say a picker opens.",
+      "tone": "neutral",
+      "maxLength": 20
+    },
+    "files.uploadMenu.folder": {
+      "description": "Files page: the list of items in a folder, the selection bar, the welcome card and the empty states. Item of the Upload menu: pick a folder (with its subfolders and files) to upload. Hidden where the browser cannot pick folders. The dots say a picker opens.",
+      "tone": "neutral",
+      "maxLength": 20
+    },
     "files.welcome.agent": {
       "description": "Files page: the list of items in a folder, the selection bar, the welcome card and the empty states. Welcome card point 3: connect an AI agent, limited to chosen folders. Friendly, but exact about the limit.",
       "tone": "playful",
@@ -3828,6 +3843,11 @@
       "description": "Files page: the list of items in a folder, the selection bar, the welcome card and the empty states. Welcome card button: connect an agent.",
       "tone": "neutral",
       "maxLength": 40
+    },
+    "files.welcome.hide": {
+      "description": "Files page: the list of items in a folder, the selection bar, the welcome card and the empty states. Quiet button of the welcome card: hides the card for good in this browser.",
+      "tone": "neutral",
+      "maxLength": 24
     },
     "files.welcome.title": {
       "description": "Files page: the list of items in a folder, the selection bar, the welcome card and the empty states. Welcome card title on the first visit. {name} is the first name.",

@@ -30,3 +30,18 @@ export const RowMenu: Story = () => (
     />
   </Row>
 )
+
+// The one primary action of a view, with choices (rule R3): Upload, files or a folder.
+const upload = [
+  { label: sample('Files...'), onSelect: () => {} },
+  { label: sample('Folder...'), onSelect: () => {} },
+]
+
+export const PrimaryMenu: Story = () => <Menu variant="primary" icon="upload" label={sample('Upload')} items={upload} />
+
+// The phone action bar (rule R1): the primary fills the row; the menu is as wide as the button.
+export const FillMenu: Story = () => (
+  <Row>
+    <Menu variant="primary" icon="upload" label={sample('Upload')} items={upload} fill />
+  </Row>
+)
