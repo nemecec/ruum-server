@@ -1,7 +1,8 @@
-import type { HTMLAttributes, LiHTMLAttributes, ReactNode } from 'react'
+import { useId, type HTMLAttributes, type KeyboardEvent, type LiHTMLAttributes, type ReactNode } from 'react'
 import { Button } from '../button/Button'
 import { cx } from '../cx'
 import { ErrorNote } from '../feedback/Feedback'
+import { Icon } from '../icon/Icon'
 import { Text } from '../text/Text'
 import './list.css'
 import { t } from '../../i18n'
@@ -67,38 +68,126 @@ export function Fact({ label, children }: { label: ReactNode; children: ReactNod
   )
 }
 
-/** A scrolling list of choices (the folders of the folder picker). */
+/**
+ * A scrolling list of choices with one selection (the folder picker, design-system 4.12.1, rule R4):
+ * a radio group. Tab reaches the selected option; the arrow keys, Home and End move between the
+ * options; Space selects; Enter opens (an option with `onOpen`).
+ */
 export function Picker({ label, children }: { label: string; children: ReactNode }) {
+  function onKeyDown(e: KeyboardEvent<HTMLDivElement>) {
+    if (!['ArrowDown', 'ArrowUp', 'Home', 'End'].includes(e.key)) return
+    const options = Array.from(e.currentTarget.querySelectorAll<HTMLElement>('[role="radio"]:not([aria-disabled="true"])'))
+    if (options.length === 0) return
+    e.preventDefault()
+    const at = options.indexOf(document.activeElement as HTMLElement)
+    const next =
+      e.key === 'Home'
+        ? 0
+        : e.key === 'End'
+          ? options.length - 1
+          : e.key === 'ArrowDown'
+            ? Math.min(options.length - 1, at + 1)
+            : Math.max(0, at < 0 ? 0 : at - 1)
+    options[next].focus()
+  }
   return (
-    <ul className="ui-picker" aria-label={label}>
+    <div className="ui-picker" role="radiogroup" aria-label={label} onKeyDown={onKeyDown}>
       {children}
-    </ul>
+    </div>
   )
 }
 
+/**
+ * One choice of a Picker: a radio with a check when selected, and an optional separate "Open ›"
+ * button. A click or Space selects; a double click, Enter or the button opens. `tabbable`: the
+ * option that Tab reaches (the selected one, or the first one).
+ */
 export function PickerItem({
   icon,
   children,
-  onClick,
+  badges,
+  selected,
   disabled,
+  tabbable,
+  onSelect,
+  onOpen,
+  openText,
+  openLabel,
 }: {
   icon?: ReactNode
   children: ReactNode
-  onClick: () => void
+  /** Badges after the name ("has app.yaml"). */
+  badges?: ReactNode
+  selected: boolean
   disabled?: boolean
+  tabbable?: boolean
+  onSelect: () => void
+  onOpen?: () => void
+  /** The visible word of the open button ("Open"). */
+  openText?: string
+  /** The name of the open button; it starts with `openText` (WCAG 2.5.3). */
+  openLabel?: string
 }) {
+  // The name of the radio is the folder's name; the badges describe it.
+  const id = useId()
   return (
-    <li>
-      <button type="button" className="ui-picker-item" disabled={disabled} onClick={onClick}>
+    <div className={cx('ui-picker-row', selected && 'ui-picker-row-selected', disabled && 'ui-picker-row-disabled')}>
+      <div
+        role="radio"
+        aria-checked={selected}
+        aria-disabled={disabled || undefined}
+        aria-labelledby={`${id}-name`}
+        aria-describedby={badges ? `${id}-badges` : undefined}
+        tabIndex={tabbable && !disabled ? 0 : -1}
+        className="ui-picker-item"
+        onClick={() => !disabled && onSelect()}
+        onDoubleClick={() => !disabled && onOpen?.()}
+        onKeyDown={(e) => {
+          if (disabled) return
+          if (e.key === ' ') {
+            e.preventDefault()
+            onSelect()
+          } else if (e.key === 'Enter' && onOpen) {
+            e.preventDefault()
+            onOpen()
+          }
+        }}
+      >
+        <span className="ui-picker-radio" aria-hidden="true">
+          {selected && <Icon name="check" small />}
+        </span>
         {icon}
-        {children}
-      </button>
-    </li>
+        <span className="ui-picker-name" id={`${id}-name`}>
+          {children}
+        </span>
+        {badges && (
+          <span className="ui-picker-badges" id={`${id}-badges`}>
+            {badges}
+          </span>
+        )}
+      </div>
+      {onOpen && !disabled && (
+        <button type="button" className="ui-picker-open" tabIndex={-1} aria-label={openLabel} onClick={onOpen}>
+          {openText}
+          <span aria-hidden="true">›</span>
+        </button>
+      )}
+    </div>
+  )
+}
+
+/** A file in a Picker: shown greyed, never a choice (app.yaml in the new-app picker). */
+export function PickerFile({ icon, children }: { icon?: ReactNode; children: ReactNode }) {
+  return (
+    <div className="ui-picker-file">
+      {icon}
+      <span className="ui-picker-name">{children}</span>
+    </div>
   )
 }
 
 export function PickerEmpty({ children }: { children: ReactNode }) {
-  return <li className="ui-picker-empty">{children}</li>
+  return <p className="ui-picker-empty">{children}</p>
 }
 
 /** "Load more" under a paged list, while the server has more items (`next_cursor`). */

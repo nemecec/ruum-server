@@ -4,11 +4,15 @@
 // error note (ERR-1 owns it), which keeps its "Details".
 
 import { RuumApiError } from '../../api/client'
-import { ErrorNote, Note } from '../../ui'
+import { ErrorNote } from '../../ui'
 import { t } from '../../i18n'
 
-/** The copy for an app error, or `null` when the shared error note says it best. */
-export function appErrorText(e: unknown, space: string, deploy = false): string | null {
+/**
+ * The copy for an app error, or `null` when the shared error note says it best. The server's
+ * `message` never goes into the sentence (rule R7); the error note shows it under "Details".
+ * `folder`: the name of the folder of a new preview, for the copy of a folder without app.yaml.
+ */
+export function appErrorText(e: unknown, space: string, deploy = false, folder?: string): string | null {
   if (!(e instanceof RuumApiError)) return null
   switch (e.hint) {
     case 'public_apps_not_allowed':
@@ -26,19 +30,20 @@ export function appErrorText(e: unknown, space: string, deploy = false): string 
   }
   if (e.code === 'plan_limit_reached') return t('apps.error.planLimit')
   if (e.code === 'payload_too_large') return t('apps.error.tooLarge')
-  // A bad app.yaml or source: the message names the place (`/bindings/db`, `/source/kind`).
-  if (deploy && e.code === 'validation_failed' && e.status === 422) return t('apps.error.manifest', { message: e.message })
+  if (deploy && e.code === 'validation_failed' && e.status === 422) {
+    // No app.yaml at the top of the folder: the server's text speaks of an "archive" (the packed
+    // folder), so the copy is our own. Matched on the server's message, which is stable.
+    if (/no app\.yaml/i.test(e.message)) return t('apps.error.noManifest', { folder: folder ?? '', hasFolder: folder ? 'yes' : 'no' })
+    // Any other bad app.yaml or source: the place (`/bindings/db`) is in Details.
+    return t('apps.error.manifest')
+  }
   return null
 }
 
 /** `deploy`: the error of a new preview, where a `validation_failed` is about app.yaml or the source. */
-export function AppErrorNote({ error, space, deploy }: { error: unknown; space: string; deploy?: boolean }) {
+export function AppErrorNote({ error, space, deploy, folder }: { error: unknown; space: string; deploy?: boolean; folder?: string }) {
   if (!error) return null
-  const text = appErrorText(error, space, deploy)
-  if (!text) return <ErrorNote error={error} />
-  return (
-    <Note tone="danger" role="alert">
-      {text}
-    </Note>
-  )
+  const text = appErrorText(error, space, deploy, folder)
+  // The note keeps the code, the server's message and its hint under "Details" (rule R7).
+  return <ErrorNote error={error} text={text ?? undefined} />
 }

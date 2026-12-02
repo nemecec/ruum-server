@@ -197,8 +197,8 @@ describe('file browser', () => {
     const d = await dialog('Move notes.md')
     // The current folder is not a target.
     expect(await within(d).findByText("It's already here.")).toBeInTheDocument()
-    await user.click(await within(d).findByRole('button', { name: 'Photos' }))
-    await user.click(await within(d).findByRole('button', { name: 'Move here' }))
+    await user.click(await within(d).findByRole('radio', { name: 'Photos' }))
+    await user.click(await within(d).findByRole('button', { name: 'Move to “Photos”' }))
     await waitFor(() => expect(screen.queryByRole('button', { name: 'notes.md' })).not.toBeInTheDocument())
     expect(db.nodes.find((n) => n.id === ids.notes)?.parent_id).toBe(ids.photos)
     // The toast names the folder and can undo the move.
@@ -302,13 +302,15 @@ describe('file browser', () => {
     const details = await openDetails(user, 'gears.txt')
     await choose(user, /^More actions for/, 'Move', details)
     const d = await dialog('Move gears.txt')
-    expect(await within(d).findByRole('button', { name: 'Sketches' })).toBeInTheDocument()
+    expect(await within(d).findByRole('radio', { name: 'Sketches' })).toBeInTheDocument()
     await user.click(within(d).getByRole('button', { name: 'Folders shared with you' }))
     expect(await within(d).findByText('Folders shared with you')).toBeInTheDocument()
-    expect(within(d).queryByRole('button', { name: 'Move here' })).not.toBeInTheDocument()
-    await user.click(within(d).getByRole('button', { name: 'Engine drawings' }))
-    await user.click(await within(d).findByRole('button', { name: 'Sketches' }))
-    await user.click(await within(d).findByRole('button', { name: 'Move here' }))
+    // The shared folders are no folder of their own: nothing is chosen until the person picks one.
+    expect(await within(d).findByRole('button', { name: 'Choose a folder' })).toBeDisabled()
+    expect(within(d).getByText('Choose a folder in the list.')).toBeInTheDocument()
+    await user.click(within(d).getByRole('button', { name: 'Open Engine drawings' }))
+    await user.click(await within(d).findByRole('radio', { name: 'Sketches' }))
+    await user.click(await within(d).findByRole('button', { name: 'Move to “Sketches”' }))
     await waitFor(() => expect(db.nodes.find((n) => n.id === ids.guestGears)?.parent_id).toBe(ids.guestSketches))
   })
 

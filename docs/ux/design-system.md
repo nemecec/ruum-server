@@ -546,6 +546,50 @@ the dialog stays open with the input kept.
 Tab stays inside; Escape closes; focus returns to the opener. `aria-labelledby` the title and
 `aria-describedby` the body text of confirm dialogs.
 
+### 4.12.1 Folder picker: the selection pattern (rule R4)
+
+One picker chooses a folder in the Move dialog, in New app and for an agent's folder (card UX-3).
+The rule applies to any future picker.
+
+```
+Files > Projects                                   (breadcrumbs: go up)
++-----------------------------------------------------------------+
+| (o) Projects (this folder)                                      |
+| ( ) Garden site   [has app.yaml] [App "Garden planner"]  Open > |
+| ( ) Photos                                               Open > |
+|     app.yaml                                (greyed, New app)   |
++-----------------------------------------------------------------+
+(!) This folder has no app.yaml at its top level. ...  (New app)
+                                   [New folder] [Use "Projects"]
+```
+
+- **The folder you are in is a row.** It is the first row, "*name* (this folder)", and it is
+  selected when the picker opens and after each Open. The top of a space is "Files".
+- **Select and open are two things.** A click or Space selects a row. A double click, Enter or
+  the row's "Open ›" button opens the folder (the picker goes inside it).
+- **The selection shows.** The selected row has the selected background, a filled radio with a
+  check, and `aria-checked="true"`. The list is a `radiogroup`; each row is a `radio` whose name
+  is the folder's name and whose badges are its description.
+- **Keyboard.** Tab reaches the selected row (one tab stop for the list). The arrow keys, Home
+  and End move the focus; Space selects; Enter opens. "Open ›" is for the pointer
+  (`tabindex="-1"`), so the list keeps one tab stop. A folder that cannot be the target (a folder
+  can't go inside itself) is `aria-disabled`, skipped by the arrows and has no "Open ›".
+- **The confirm button names the target**: "Move to “Photos”", "Use “Garden site”". It is off
+  only for a reason, and the reason shows under the list in text (rule R8): "It's already here.",
+  "A folder can't go inside itself.", "Choose a folder in the list." (the shared folders of a
+  guest, where no folder is selected yet). The folder the items are in can be selected; its
+  button is off with "It's already here.".
+- **Files show only where they help the choice.** New app lists the files greyed and not
+  selectable, so the person sees app.yaml. Move and the agent's folder show folders only.
+- **Badges mark what qualifies or what is there already**: "has app.yaml" (success badge) and
+  "App “Garden planner”" (neutral badge, one per app made from that folder).
+- **New app checks before the next step.** A selected folder without app.yaml at its top shows
+  the warning note "This folder has no app.yaml at its top level. Choose the folder that has it."
+  and its button is off. The check reads the folder's own children; the badges come from a
+  search inside the folder you are in and only help.
+- **New folder** stays in the footer when the person can edit the folder you are in; the new
+  folder opens and is selected.
+
 ### 4.13 Toasts
 
 **Anatomy.** A stack at the bottom right (above the upload panel), or the top of the bottom bar
@@ -972,7 +1016,7 @@ sections 3 and 4 are inside the component, so screens cannot forget them.
 | `dialog` | `Dialog` (sm, md, full; sheet on the phone), `ConfirmDialog`, `ConfirmButton` |
 | `feedback` | `Note`, `ErrorNote`, `Notice`, `Loading`, `Loaded`, `Spinner`, `Skeleton`, `EmptyState`, `Banner`, `ProgressBar`, `Meter` |
 | `badge` | `Badge`, `Tag`, `TagList`, `Chip` (hidden, stand-in, value markers of 4b), `nearestTagColor` |
-| `list` | `List`, `ListRow`, `ListRowMain`, `ListEmpty`, `Facts`, `Fact`, `Picker`, `PickerItem`, `LoadMore` |
+| `list` | `List`, `ListRow`, `ListRowMain`, `ListEmpty`, `Facts`, `Fact`, `Picker`, `PickerItem`, `PickerFile`, `PickerEmpty`, `LoadMore` |
 | `table` | `Table`, `THead`, `TBody`, `Tr` (selected, drop target), `Th`, `Td`, `SortHeader`, `NameCell` |
 | `nav` | `Breadcrumbs`, `Crumb`, `CurrentCrumb`, `Tabs` |
 | `menu` | `Menu` (menu button with arrow keys, Home, End, type-ahead, Escape) |

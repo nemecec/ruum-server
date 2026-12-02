@@ -31,8 +31,8 @@ describe('agents', () => {
     expect(within(d).getByRole('button', { name: 'Create agent' })).toBeDisabled()
     await user.click(within(d).getByRole('button', { name: 'Choose folder' }))
     const picker = await dialog('Choose a folder for the agent')
-    await user.click(await within(picker).findByRole('button', { name: 'Documents' }))
-    await user.click(await within(picker).findByRole('button', { name: 'Use this folder' }))
+    await user.click(await within(picker).findByRole('radio', { name: 'Documents' }))
+    await user.click(await within(picker).findByRole('button', { name: 'Use “Documents”' }))
     expect(await within(d).findByText('Folder Documents')).toBeInTheDocument()
 
     await user.click(within(d).getByRole('button', { name: 'Create agent' }))

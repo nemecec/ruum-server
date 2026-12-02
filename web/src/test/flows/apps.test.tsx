@@ -25,8 +25,8 @@ function folder(name: string, files: string[]): string {
 async function newApp(user: ReturnType<typeof renderApp>['user'], folderName: string, name: string) {
   await user.click(await screen.findByRole('button', { name: 'New app' }))
   const d = await dialog('New app')
-  await user.click(await within(d).findByRole('button', { name: folderName }))
-  await user.click(await within(d).findByRole('button', { name: 'Use this folder' }))
+  await user.click(await within(d).findByRole('radio', { name: folderName }))
+  await user.click(await within(d).findByRole('button', { name: `Use “${folderName}”` }))
   const field = await within(d).findByLabelText('App name')
   expect(field).toHaveValue(folderName)
   await user.clear(field)
@@ -90,15 +90,16 @@ describe('apps (card UI-APPS)', () => {
     expect(router.state.location.pathname).toMatch(/\/apps\/[0-9a-f-]+\/versions\/[0-9a-f-]+$/)
   })
 
-  it('says what is wrong when the folder has no app.yaml, and keeps the app for a second try', async () => {
+  it('says on the picker step when the folder has no app.yaml, and makes no app (card UX-3)', async () => {
     folder('Notes only', ['readme.txt'])
     const { user } = renderApp(`${team}/apps`)
-    const d = await newApp(user, 'Notes only', 'Notes app')
-    expect(
-      await within(d).findByText("The app's files aren't right: the archive has no app.yaml at its root. Fix app.yaml or the folder, then make a new preview."),
-    ).toBeInTheDocument()
-    expect(within(d).getByRole('button', { name: 'Try the preview again' })).toBeInTheDocument()
-    expect(db.nodes.filter((n) => n.type === 'webapp' && n.name === 'Notes app')).toHaveLength(1)
+    await user.click(await screen.findByRole('button', { name: 'New app' }))
+    const d = await dialog('New app')
+    await user.click(await within(d).findByRole('radio', { name: 'Notes only' }))
+    expect(await within(d).findByText('This folder has no app.yaml at its top level. Choose the folder that has it.')).toBeInTheDocument()
+    expect(within(d).getByRole('button', { name: 'Use “Notes only”' })).toBeDisabled()
+    expect(d.textContent).not.toMatch(/archive/i)
+    expect(db.nodes.filter((n) => n.type === 'webapp' && n.parent_id !== appIds.site)).toHaveLength(0)
   })
 
   it('shows the failed step with what to do, and tries again', async () => {

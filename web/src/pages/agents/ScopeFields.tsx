@@ -101,7 +101,7 @@ export function ScopeFields(props: {
           <FolderPicker
             tenantId={tenantId}
             startId={scope.subtree || undefined}
-            pickLabel={t('scope.picker.use')}
+            pickLabel={(name) => t('picker.use', { name })}
             onPick={(folder) => {
               onChange({ ...scope, subtree: folder.parent_id ? folder.id : null })
               setPicking(false)

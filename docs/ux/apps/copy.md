@@ -107,7 +107,8 @@ Journeys J15 to J21 (`journeys.md`), screens A1 to A16 (`screens.md`).
 
 | Hint or code | Copy for people |
 |---|---|
-| `validation_failed` with `pointer` | app.yaml isn't right at *bindings, db*: *message*. Fix it, then make a new preview. |
+| `validation_failed` with `pointer` | app.yaml or the app's files aren't right. Details say where. Fix it, then make a new preview. (The place and the server's message go under Details, never into the sentence: rule R7, card UX-3.) |
+| `validation_failed`, no app.yaml at the top | The folder “*Garden site*” has no app.yaml at its top level. |
 | archive too large (`payload_too_large`) | The code is larger than *50 MB*, the most your plan allows. Leave out what the app doesn't need, like node_modules. |
 | `binding_not_allowed` | You can't give the app *Can change data* on *tracker*: you can only read it. Ask *owner name*, or give the app *Can read*. |
 | a binding target not found (`not_found`) | app.yaml names *../garden*, which isn't there or which you can't see. |
@@ -392,7 +393,7 @@ not listed, the code's copy of `../copy.md` section 4 applies.
 | `conflict` + `slug_retired` | The address *garden* was used before and can't be used again. Pick another name. | Under the field |
 | `conflict` (refused field asked again) | The reporter didn't allow *email*. You can't ask about it again. | Close |
 | `user_required` | (agents only; never shown to people) | |
-| `validation_failed` on `app.yaml` | app.yaml isn't right at *bindings, db*: *message*. Fix it, then make a new preview. | Details |
+| `validation_failed` on `app.yaml` | app.yaml or the app's files aren't right. Details say where. Fix it, then make a new preview. | Details |
 | `rate_limited` on a pseudonym lookup | You looked up a lot of people this hour. Try again later. | Retry later |
 
 ## 5. Empty states
