@@ -965,9 +965,14 @@
       "maxLength": 140
     },
     "apps.error.manifest": {
-      "description": "Apps page and app pages (web apps of a space: previews, versions, settings). Error: app.yaml or the source is not valid. {message} is the server's text (English).",
+      "description": "Apps page and app pages (web apps of a space: previews, versions, settings). Error of a new preview when app.yaml or the source is not valid. The place and the server text are under Details (never in this sentence).",
       "tone": "calm",
       "maxLength": 200
+    },
+    "apps.error.noManifest": {
+      "description": "Apps page and app pages (web apps of a space: previews, versions, settings). Error when a preview is made from a folder without app.yaml at its top. {folder} is the folder name when known.",
+      "tone": "neutral",
+      "maxLength": 100
     },
     "apps.error.planLimit": {
       "description": "Apps page and app pages (web apps of a space: previews, versions, settings). Error: plan limit of apps.",
@@ -1114,6 +1119,16 @@
       "tone": "neutral",
       "maxLength": 16
     },
+    "apps.new.existing": {
+      "description": "Apps page and app pages (web apps of a space: previews, versions, settings). New app dialog, step 2: note when an app was already made from the chosen folder. {app} is that app. A link to its page follows.",
+      "tone": "neutral",
+      "maxLength": 140
+    },
+    "apps.new.existing.open": {
+      "description": "Apps page and app pages (web apps of a space: previews, versions, settings). New app dialog, step 2: link to the page of the app already made from the folder. {app} is the app name.",
+      "tone": "neutral",
+      "maxLength": 40
+    },
     "apps.new.from": {
       "description": "Apps page and app pages (web apps of a space: previews, versions, settings). New app dialog, step 2: the picked folder.",
       "tone": "neutral",
@@ -1129,6 +1144,11 @@
       "tone": "calm",
       "maxLength": 120
     },
+    "apps.new.nameMissing": {
+      "description": "Apps page and app pages (web apps of a space: previews, versions, settings). New app dialog: error under the name field when it is empty on submit.",
+      "tone": "neutral",
+      "maxLength": 40
+    },
     "apps.new.pick": {
       "description": "Apps page and app pages (web apps of a space: previews, versions, settings). New app dialog, step 1.",
       "tone": "neutral",
@@ -1139,10 +1159,10 @@
       "tone": "playful",
       "maxLength": 30
     },
-    "apps.new.retry": {
-      "description": "Apps page and app pages (web apps of a space: previews, versions, settings). New app dialog: the app exists, its first preview failed; try again.",
+    "apps.new.previewFailed": {
+      "description": "Apps page and app pages (web apps of a space: previews, versions, settings). Error toast on the new app's page when the app was made but its first preview could not start. {name} is the app; {reason} is a full sentence of our own copy (never server text).",
       "tone": "calm",
-      "maxLength": 30
+      "maxLength": 260
     },
     "apps.new.rootWarning": {
       "description": "Apps page, New app dialog. Warning when the person picked the top folder of the space {space}.",
@@ -1163,11 +1183,6 @@
       "description": "Apps page and app pages (web apps of a space: previews, versions, settings). Title of the New app dialog.",
       "tone": "neutral",
       "maxLength": 24
-    },
-    "apps.new.useFolder": {
-      "description": "Apps page and app pages (web apps of a space: previews, versions, settings). New app dialog: button that picks the current folder.",
-      "tone": "neutral",
-      "maxLength": 30
     },
     "apps.notLive": {
       "description": "Apps page and app pages (web apps of a space: previews, versions, settings). Overview note before the first publish. {name} is the app name.",
@@ -4469,11 +4484,6 @@
       "tone": "neutral",
       "maxLength": 60
     },
-    "move.here": {
-      "description": "Move dialog. Button: move into the open folder.",
-      "tone": "neutral",
-      "maxLength": 25
-    },
     "move.title": {
       "description": "Move dialog. Dialog title: move several items.",
       "tone": "neutral",
@@ -4484,6 +4494,11 @@
       "tone": "neutral",
       "maxLength": 50
     },
+    "move.to": {
+      "description": "Move dialog. Confirm button. {name} is the selected folder, or \"Files\" for the top.",
+      "tone": "neutral",
+      "maxLength": 40
+    },
     "notFound.text": {
       "description": "Not found page: a wrong or old link. What may have happened.",
       "tone": "neutral",
@@ -4493,6 +4508,21 @@
       "description": "Not found page: a wrong or old link. Page title.",
       "tone": "neutral",
       "maxLength": 40
+    },
+    "picker.badge.app": {
+      "description": "Folder picker (Move dialog, New app dialog, agent folder). Badge on a folder in the New app picker: an app was already made from this folder. {name} is the app name.",
+      "tone": "neutral",
+      "maxLength": 40
+    },
+    "picker.badge.manifest": {
+      "description": "Folder picker (Move dialog, New app dialog, agent folder). Badge on a folder in the New app picker: app.yaml is at the top of the folder, so the folder can become an app. {file} is the file name app.yaml.",
+      "tone": "neutral",
+      "maxLength": 20
+    },
+    "picker.choose": {
+      "description": "Folder picker (Move dialog, New app dialog, agent folder). The confirm button while no folder is selected (it is off).",
+      "tone": "neutral",
+      "maxLength": 30
     },
     "picker.empty": {
       "description": "Folder picker (Move dialog, agent folder). No folders in this folder.",
@@ -4514,6 +4544,26 @@
       "tone": "neutral",
       "maxLength": 40
     },
+    "picker.noManifest": {
+      "description": "Folder picker (Move dialog, New app dialog, agent folder). Warning in the New app picker when the selected folder has no app.yaml at its top; the confirm button is off.",
+      "tone": "neutral",
+      "maxLength": 120
+    },
+    "picker.none": {
+      "description": "Folder picker (Move dialog, New app dialog, agent folder). Why the confirm button is off: nothing is selected.",
+      "tone": "neutral",
+      "maxLength": 60
+    },
+    "picker.open": {
+      "description": "Folder picker (Move dialog, New app dialog, agent folder). Visible word of the small button at the end of a folder row that opens the folder (goes inside it). Followed by a chevron.",
+      "tone": "neutral",
+      "maxLength": 12
+    },
+    "picker.open.named": {
+      "description": "Folder picker (Move dialog, New app dialog, agent folder). Accessible name of the Open button of a folder row. Must start with the word of picker.open. {name} is the folder name.",
+      "tone": "neutral",
+      "maxLength": 60
+    },
     "picker.path": {
       "description": "Folder picker (Move dialog, agent folder). Accessible name of the path of the open folder.",
       "tone": "neutral",
@@ -4521,6 +4571,16 @@
     },
     "picker.shared": {
       "description": "Folder picker (Move dialog, agent folder). Heading: folders other people shared with you.",
+      "tone": "neutral",
+      "maxLength": 40
+    },
+    "picker.thisFolder": {
+      "description": "Folder picker (Move dialog, New app dialog, agent folder). The first row of the list: the folder you are in, which can be chosen. {name} is the folder name, or \"Files\" for the top.",
+      "tone": "neutral",
+      "maxLength": 60
+    },
+    "picker.use": {
+      "description": "Folder picker (Move dialog, New app dialog, agent folder). Confirm button of the New app and agent folder pickers. {name} is the selected folder, or \"Files\" for the top.",
       "tone": "neutral",
       "maxLength": 40
     },
@@ -4683,11 +4743,6 @@
       "description": "Agent access form (Agents page, consent screen): where an agent may work, its role, end date and change budget. Dialog title: choose a folder for the agent.",
       "tone": "neutral",
       "maxLength": 50
-    },
-    "scope.picker.use": {
-      "description": "Agent access form (Agents page, consent screen): where an agent may work, its role, end date and change budget. Button: use this folder.",
-      "tone": "neutral",
-      "maxLength": 25
     },
     "scope.role": {
       "description": "Agent access form (Agents page, consent screen): where an agent may work, its role, end date and change budget. Field: the highest role.",

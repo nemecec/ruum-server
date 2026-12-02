@@ -46,10 +46,10 @@ async function newApp(page: Page, folder: string, name: string) {
   await expect(page.getByRole('heading', { name: 'Apps', level: 1 })).toBeVisible()
   await page.getByRole('button', { name: 'New app' }).first().click()
   const d = page.getByRole('dialog', { name: 'New app' })
-  await d.getByRole('button', { name: folder, exact: true }).click()
-  // The picker opens the folder: wait until it is the current place before picking it.
-  await expect(d.getByRole('navigation', { name: 'Folder path' }).locator('[aria-current="location"]')).toHaveText(folder)
-  await d.getByRole('button', { name: 'Use this folder' }).click()
+  // A click selects the folder (it does not open it); the button names it (rule R4).
+  await d.getByRole('radio', { name: folder, exact: true }).click()
+  await expect(d.getByRole('radio', { name: folder, exact: true })).toHaveAttribute('aria-checked', 'true')
+  await d.getByRole('button', { name: `Use “${folder}”` }).click()
   await expect(d.getByText(`From the folder ${folder}.`)).toBeVisible()
   await d.getByLabel('App name').fill(name)
   await d.getByRole('button', { name: 'Make the app' }).click()
@@ -155,13 +155,23 @@ test('a folder upload becomes an app: preview, publish, a second version and goi
   await expect(page.getByText('This app needs no secrets.')).toBeVisible()
 })
 
-test('an app from a folder without app.yaml says what is wrong', async ({ page }, info) => {
+test('the new-app picker says a folder has no app.yaml before any app is made', async ({ page }, info) => {
   const { run } = readRun()
   const folder = `notes-${run}-${Date.now().toString(36)}`
   await uploadFolder(page, siteFolder(info.outputPath(), folder, { 'readme.txt': 'no app here\n', 'more/notes.txt': 'still none\n' }), 2)
-  const d = await newApp(page, folder, uniqueName('No yaml', run))
-  await expect(d.getByRole('alert')).toContainText("The app's files aren't right:")
-  await expect(d.getByRole('button', { name: 'Try the preview again' })).toBeVisible()
+  await page.getByRole('navigation', { name: 'Main' }).getByRole('link', { name: 'Apps' }).click()
+  await page.getByRole('button', { name: 'New app' }).first().click()
+  const d = page.getByRole('dialog', { name: 'New app' })
+  // Card UX-3 (rule R4): the warning comes on the picker step, and the folder cannot be used.
+  await d.getByRole('radio', { name: folder, exact: true }).click()
+  await expect(d.getByText('This folder has no app.yaml at its top level. Choose the folder that has it.')).toBeVisible()
+  await expect(d.getByRole('button', { name: `Use “${folder}”` })).toBeDisabled()
+  // Inside the folder its files show greyed, so the person sees that app.yaml is missing.
+  await d.getByRole('button', { name: `Open ${folder}` }).click()
+  await expect(d.getByText('readme.txt', { exact: true })).toBeVisible()
+  await expect(d.getByRole('radio', { name: 'more', exact: true })).toBeVisible()
+  await page.keyboard.press('Escape')
+  await expect(d).toHaveCount(0)
 })
 
 test('a node22 app builds and starts', async ({ page }, info) => {

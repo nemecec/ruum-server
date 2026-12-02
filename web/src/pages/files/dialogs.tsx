@@ -1,8 +1,10 @@
 import { useState, type FormEvent } from 'react'
+import { createPortal } from 'react-dom'
 import { client, RuumApiError, unwrap } from '../../api/client'
 import { useApi } from '../../api/useApi'
 import {
   Actions,
+  Badge,
   Breadcrumbs,
   Button,
   Crumb,
@@ -11,9 +13,12 @@ import {
   ErrorNote,
   Field,
   FolderIcon,
+  KindIcon,
   Loaded,
+  Note,
   Picker,
   PickerEmpty,
+  PickerFile,
   PickerItem,
   Stack,
   Text,
@@ -80,10 +85,78 @@ export function NameDialog(props: {
   )
 }
 
+/** What the new-app picker knows about a folder: app.yaml at its top, and the apps made in it. */
+export type AppFolderInfo = { hasManifest: boolean; apps: Node[] }
+
+/** The node type of a web app (`createApp`, card UI-APPS). */
+const APP_TYPE = 'webapp'
+
+const isApp = (n: Node) => n.kind === 'typed' && n.type === APP_TYPE
+
+function appFolderInfo(children: Node[]): AppFolderInfo {
+  return { hasManifest: children.some((n) => n.kind === 'file' && n.name === 'app.yaml'), apps: children.filter(isApp) }
+}
+
+/** The children of a folder, all pages (at most 20); `kind` limits them to one kind. */
+async function listChildren(folderId: string, header: { 'Ruum-Tenant': string }, kind?: 'folder'): Promise<Node[]> {
+  const out: Node[] = []
+  let cursor: string | undefined
+  for (let i = 0; i < 20; i++) {
+    const page = await unwrap(
+      client.GET('/v1/nodes/{node_id}/children', {
+        params: { path: { node_id: folderId }, query: { ...(kind ? { kind } : {}), ...(cursor ? { cursor } : {}) }, header },
+      }),
+    )
+    out.push(...page.items)
+    if (!page.next_cursor) break
+    cursor = page.next_cursor
+  }
+  return out
+}
+
 /**
- * Browses the folders of a space and returns the picked folder. It starts at `startId`, or at the
- * top. When the person cannot see a folder (a guest, or a folder shared inside a tree), it shows the
- * folders shared with them in this space instead, as the top level.
+ * The badges of the folders inside `folderId` (new app): which hold app.yaml at their top, and the
+ * apps made in each. Two searches inside the folder, not one read per folder. The badges only
+ * help the choice; the pick itself reads the chosen folder (a failed search shows no badges).
+ */
+async function appMarks(folderId: string, header: { 'Ruum-Tenant': string }) {
+  const manifests = new Set<string>()
+  const apps = new Map<string, Node[]>()
+  async function each(query: { q?: string; kind?: 'file'; type?: string }, visit: (n: Node) => void) {
+    let cursor: string | undefined
+    for (let i = 0; i < 5; i++) {
+      const page = await unwrap(
+        client.GET('/v1/search', { params: { query: { ...query, within: folderId, limit: 200, ...(cursor ? { cursor } : {}) }, header } }),
+      )
+      page.items.forEach((h) => visit(h.node))
+      if (!page.next_cursor) break
+      cursor = page.next_cursor
+    }
+  }
+  try {
+    await Promise.all([
+      each({ q: 'app.yaml', kind: 'file' }, (n) => {
+        if (n.name === 'app.yaml' && n.parent_id) manifests.add(n.parent_id)
+      }),
+      each({ type: APP_TYPE }, (n) => {
+        if (isApp(n) && n.parent_id) apps.set(n.parent_id, [...(apps.get(n.parent_id) ?? []), n])
+      }),
+    ])
+  } catch {
+    // Badges are a help only.
+  }
+  return { manifests, apps }
+}
+
+/**
+ * Browses the folders of a space and returns the chosen folder (design-system 4.12.1, rule R4). The
+ * folder you are in is the first row ("Files (this folder)"); a click or Space selects a row, a
+ * double click, Enter or "Open ›" opens it. The confirm button names the selected folder. It starts
+ * at `startId`, or at the top. When the person cannot see a folder (a guest, or a folder shared
+ * inside a tree), it shows the folders shared with them in this space instead, as the top level.
+ *
+ * `forApp` (New app): the files show greyed so the person sees app.yaml, folders carry the badges
+ * "has app.yaml" and "App …", and a folder without app.yaml at its top cannot be picked.
  */
 export function FolderPicker(props: {
   tenantId: string
@@ -92,17 +165,29 @@ export function FolderPicker(props: {
   disabledIds?: string[]
   /** The folder the items are in now ("It's already here."). */
   currentId?: string
-  onPick: (folder: Node) => Promise<unknown> | void
-  pickLabel: string
+  onPick: (folder: Node, info: AppFolderInfo | null) => Promise<unknown> | void
+  /** The confirm button, with the name of the selected folder ("Move to “Photos”"). */
+  pickLabel: (name: string) => string
+  forApp?: boolean
+  /** The space, for the warning on its top folder (New app). */
+  spaceName?: string
 }) {
-  const { tenantId } = props
+  const { tenantId, forApp } = props
   // `null` is the top level of a guest: the folders shared with them in this space.
   const [folderId, setFolderId] = useState<string | undefined | null>(props.startId)
+  // The selected folder; `undefined` is the folder shown (the first row).
+  const [selectedId, setSelectedId] = useState<string | undefined>(undefined)
   const [creating, setCreating] = useState(false)
   const [busy, setBusy] = useState(false)
   const header = { 'Ruum-Tenant': tenantId }
   const disabled = new Set(props.disabledIds ?? [])
-  const state = useApi(async (): Promise<{ folder: Node | null; ancestors: Node[]; folders: Node[] }> => {
+
+  function open(id: string | null) {
+    setFolderId(id)
+    setSelectedId(undefined)
+  }
+
+  const state = useApi(async () => {
     let folder: Node
     try {
       // i18n-ignore: an internal signal, never shown
@@ -121,92 +206,157 @@ export function FolderPicker(props: {
         if (!page.next_cursor) break
         cursor = page.next_cursor
       }
-      return { folder: null, ancestors: [], folders: shared }
+      return { folder: null, ancestors: [] as Node[], folders: shared, files: [] as Node[], info: null, marks: null }
     }
-    const folders: Node[] = []
-    let cursor: string | undefined
-    for (let i = 0; i < 20; i++) {
-      const page = await unwrap(
-        client.GET('/v1/nodes/{node_id}/children', {
-          params: { path: { node_id: folder.id }, query: { kind: 'folder', ...(cursor ? { cursor } : {}) }, header },
-        }),
-      )
-      folders.push(...page.items.filter((n) => n.kind === 'folder'))
-      if (!page.next_cursor) break
-      cursor = page.next_cursor
+    const [children, ancestors, marks] = await Promise.all([
+      listChildren(folder.id, header, forApp ? undefined : 'folder'),
+      loadAncestors(folder),
+      forApp ? appMarks(folder.id, header) : Promise.resolve(null),
+    ])
+    return {
+      folder,
+      ancestors,
+      folders: children.filter((n) => n.kind === 'folder'),
+      files: forApp ? children.filter((n) => n.kind === 'file') : [],
+      info: forApp ? appFolderInfo(children) : null,
+      marks,
     }
-    return { folder, ancestors: await loadAncestors(folder), folders }
-  }, [folderId, tenantId])
+  }, [folderId, tenantId, forApp])
+
+  // New app: the chosen folder's own children say whether app.yaml is at its top (not the search).
+  const selectedInfo = useApi(
+    async () => (forApp && selectedId ? { id: selectedId, info: appFolderInfo(await listChildren(selectedId, header)) } : null),
+    [forApp, selectedId, tenantId],
+  )
 
   return (
     <Loaded state={state}>
-      {({ folder, ancestors, folders }) => {
-        const inside = folder && (disabled.has(folder.id) || ancestors.some((a) => disabled.has(a.id)))
-        const here = folder?.id === props.currentId
-        const reason = inside ? t('picker.inside') : here ? t('picker.here') : null
+      {({ folder, ancestors, folders, files, info, marks }) => {
+        const label = (f: Node) => (f.parent_id ? f.name : t('shell.nav.files'))
+        const insideHere = Boolean(folder && (disabled.has(folder.id) || ancestors.some((a) => disabled.has(a.id))))
+        const child = selectedId ? folders.find((f) => f.id === selectedId) : undefined
+        const target: Node | null = child ?? (selectedId ? null : folder)
+        const targetInfo: AppFolderInfo | null = !forApp || !target
+          ? null
+          : target === folder
+            ? info
+            : selectedInfo.data?.id === target.id
+              ? selectedInfo.data.info
+              : null
+        const checking = Boolean(forApp && target && !targetInfo && !selectedInfo.error)
+        const reason = !target
+          ? t('picker.none')
+          : insideHere || disabled.has(target.id)
+            ? t('picker.inside')
+            : target.id === props.currentId
+              ? t('picker.here')
+              : null
+        const noManifest = Boolean(forApp && targetInfo && !targetInfo.hasManifest)
         const canCreate = folder && (folder.my_role === 'edit' || folder.my_role === 'manage')
+        const selectedKey = target?.id
+        const firstKey = folder?.id ?? folders.find((f) => !disabled.has(f.id))?.id
+        const tabKey = selectedKey ?? firstKey
+        const badges = (i: AppFolderInfo | null) =>
+          i && (i.hasManifest || i.apps.length > 0) ? (
+            <>
+              {i.hasManifest && <Badge tone="success">{t('picker.badge.manifest', { file: 'app.yaml' })}</Badge>}
+              {i.apps.map((a) => (
+                <Badge key={a.id}>{t('picker.badge.app', { name: a.name })}</Badge>
+              ))}
+            </>
+          ) : undefined
         return (
           <Stack>
             <Breadcrumbs label={t('picker.path')}>
               {folder && ancestors[0]?.parent_id && (
                 <Crumb>
-                  <Button variant="link" onClick={() => setFolderId(null)}>
+                  <Button variant="link" onClick={() => open(null)}>
                     {t('picker.shared')}
                   </Button>
                 </Crumb>
               )}
               {folder ? (
-                ancestors.map((a, i) => {
-                  const label = a.parent_id ? a.name : t('shell.nav.files')
-                  return i === ancestors.length - 1 ? (
+                ancestors.map((a, i) =>
+                  i === ancestors.length - 1 ? (
                     <CurrentCrumb key={a.id} current="location">
-                      {label}
+                      {label(a)}
                     </CurrentCrumb>
                   ) : (
                     <Crumb key={a.id}>
-                      <Button variant="link" onClick={() => setFolderId(a.id)}>
-                        {label}
+                      <Button variant="link" onClick={() => open(a.id)}>
+                        {label(a)}
                       </Button>
                     </Crumb>
-                  )
-                })
+                  ),
+                )
               ) : (
                 <CurrentCrumb current="location">{t('picker.shared')}</CurrentCrumb>
               )}
             </Breadcrumbs>
             <Picker label={t('picker.folders')}>
+              {folder && (
+                <PickerItem
+                  icon={<FolderIcon />}
+                  selected={target === folder}
+                  tabbable={tabKey === folder.id}
+                  onSelect={() => setSelectedId(undefined)}
+                  badges={badges(info)}
+                >
+                  {t('picker.thisFolder', { name: label(folder) })}
+                </PickerItem>
+              )}
               {folders.map((f) => (
-                <PickerItem key={f.id} icon={<FolderIcon />} disabled={disabled.has(f.id)} onClick={() => setFolderId(f.id)}>
+                <PickerItem
+                  key={f.id}
+                  icon={<FolderIcon />}
+                  selected={target?.id === f.id}
+                  disabled={disabled.has(f.id)}
+                  tabbable={tabKey === f.id}
+                  onSelect={() => setSelectedId(f.id)}
+                  onOpen={() => open(f.id)}
+                  openText={t('picker.open')}
+                  openLabel={t('picker.open.named', { name: f.name })}
+                  badges={marks ? badges({ hasManifest: marks.manifests.has(f.id), apps: marks.apps.get(f.id) ?? [] }) : undefined}
+                >
                   {f.name}
                 </PickerItem>
               ))}
-              {folders.length === 0 && <PickerEmpty>{t('picker.empty')}</PickerEmpty>}
+              {files.map((f) => (
+                <PickerFile key={f.id} icon={<KindIcon kind={f.kind} type={f.type} name={f.name} />}>
+                  {f.name}
+                </PickerFile>
+              ))}
+              {folders.length === 0 && files.length === 0 && <PickerEmpty>{t('picker.empty')}</PickerEmpty>}
             </Picker>
+            {noManifest && <Note tone="warning">{t('picker.noManifest')}</Note>}
+            {forApp && target && !target.parent_id && targetInfo?.hasManifest && (
+              <Note tone="warning">{t('apps.new.rootWarning', { space: props.spaceName ?? '' })}</Note>
+            )}
+            {selectedInfo.error ? <ErrorNote error={selectedInfo.error} onRetry={selectedInfo.reload} /> : null}
             {reason && (
               <Text tone="muted" size="sm">
                 {reason}
               </Text>
             )}
-            {folder && (
-              <Actions>
-                {canCreate && <Button onClick={() => setCreating(true)}>{t('files.newFolder')}</Button>}
-                <Button
-                  variant="primary"
-                  busy={busy}
-                  disabled={busy || Boolean(reason)}
-                  onClick={async () => {
-                    setBusy(true)
-                    try {
-                      await props.onPick(folder)
-                    } finally {
-                      setBusy(false)
-                    }
-                  }}
-                >
-                  {props.pickLabel}
-                </Button>
-              </Actions>
-            )}
+            <Actions>
+              {canCreate && <Button onClick={() => setCreating(true)}>{t('files.newFolder')}</Button>}
+              <Button
+                variant="primary"
+                busy={busy || checking}
+                disabled={busy || checking || state.loading || Boolean(reason) || noManifest}
+                onClick={async () => {
+                  if (!target) return
+                  setBusy(true)
+                  try {
+                    await props.onPick(target, targetInfo)
+                  } finally {
+                    setBusy(false)
+                  }
+                }}
+              >
+                {target ? props.pickLabel(label(target)) : t('picker.choose')}
+              </Button>
+            </Actions>
             {creating && folder && (
               <NameDialog
                 open
@@ -219,7 +369,7 @@ export function FolderPicker(props: {
                   const res = await unwrap(
                     client.POST('/v1/nodes', { params: { header }, body: { parent_id: folder.id, name, kind: 'folder' } }),
                   )
-                  setFolderId(res.node.id)
+                  open(res.node.id)
                 }}
               />
             )}
@@ -237,7 +387,9 @@ export function MoveDialog(props: { nodes: Node[]; open: boolean; onClose: () =>
   const first = nodes[0]
   const title = nodes.length === 1 ? t('move.title.one', { name: first.name }) : t('move.title', { n: nodes.length })
   const sameParent = nodes.every((n) => n.parent_id === first.parent_id)
-  return (
+  // On the phone the details panel is a modal sheet and the list under it is `inert`; the dialog
+  // goes to the end of the body, so Move opened from the panel stays usable (card UX-3).
+  return createPortal(
     <Dialog title={title} open={props.open} onClose={props.onClose}>
       <Stack gap={4}>
         <ErrorNote error={error} context={{ name: nodes.length === 1 ? first.name : undefined }} />
@@ -246,7 +398,7 @@ export function MoveDialog(props: { nodes: Node[]; open: boolean; onClose: () =>
           startId={first.parent_id ?? undefined}
           disabledIds={nodes.filter((n) => n.kind === 'folder').map((n) => n.id)}
           currentId={sameParent ? (first.parent_id ?? undefined) : undefined}
-          pickLabel={t('move.here')}
+          pickLabel={(name) => t('move.to', { name })}
           onPick={async (folder) => {
             setError(undefined)
             try {
@@ -258,6 +410,7 @@ export function MoveDialog(props: { nodes: Node[]; open: boolean; onClose: () =>
           }}
         />
       </Stack>
-    </Dialog>
+    </Dialog>,
+    document.body,
   )
 }
