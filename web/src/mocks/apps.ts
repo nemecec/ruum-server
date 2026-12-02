@@ -237,10 +237,26 @@ function findApp(id: string, tenant: string): { node: Node; s: AppState } {
   return { node, s }
 }
 
+/**
+ * How long each step takes in the browser mock (0: one step per read). UX checks set it with
+ * `?mockStepMs=1500` on the first page load (mocks/browser.ts), so a running step stays on screen.
+ * Off in tests.
+ */
+let stepMs = 0
+export function setMockStepMs(ms: number): void {
+  stepMs = ms
+}
+const lastStep = new WeakMap<Deployment, number>()
+
 /** A running deployment goes one step further on each read, so the UI shows each step. */
 function advance(s: AppState) {
   for (const d of s.deployments) {
     if (d.state !== 'running' && d.state !== 'pending') continue
+    if (stepMs) {
+      const last = lastStep.get(d)
+      if (last !== undefined && Date.now() - last < stepMs) continue
+      lastStep.set(d, Date.now())
+    }
     d.state = 'running'
     const next = d.stages.find((x) => x.state === 'running' || x.state === 'pending')
     if (!next) continue
@@ -263,6 +279,12 @@ function advance(s: AppState) {
     next.finished_at = at
     const line = stepLines[next.name as (typeof ORDER)[number]]
     if (line) s.logs.get(d.id)!.push(logLine(d, at, line))
+    // With slow steps, the next step starts at once, as on the server.
+    const following = stepMs ? d.stages.find((x) => x.state === 'pending') : undefined
+    if (following) {
+      following.state = 'running'
+      following.started_at = at
+    }
     if (!d.stages.some((x) => x.state === 'pending' || x.state === 'running')) {
       d.state = 'ready'
       d.url = address(s, d)
@@ -444,8 +466,10 @@ export const appHandlers: HttpHandler[] = [
     },
     { status: 202 },
   ),
-  route('get', '/v1/apps/{node_id}/deployments/{deployment_id}', ({ params, tenant }) => {
+  route('get', '/v1/apps/{node_id}/deployments/{deployment_id}', async ({ params, query, tenant }) => {
     const { s } = findApp(params.node_id, tenant)
+    // With slow steps, a waiting read holds until the next step is due, as the server's does.
+    if (stepMs && query.get('wait')) await new Promise((r) => setTimeout(r, stepMs))
     advance(s)
     const d = s.deployments.find((x) => x.id === params.deployment_id)
     if (!d) throw new Fail(404, 'not_found', 'Deployment not found.')

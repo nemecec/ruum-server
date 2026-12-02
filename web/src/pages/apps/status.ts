@@ -158,7 +158,8 @@ export function formatDuration(millis: number): string {
 export function stepTime(s: Stage, now: number): string | null {
   const start = ms(s.started_at)
   if (start === null) return null
-  if (s.state === 'running') return t('apps.step.elapsed', { time: formatDuration(Math.max(0, now - start)) })
+  // A running step counts from 1 s: "running for under 1 s so far" does not read well.
+  if (s.state === 'running') return t('apps.step.elapsed', { time: formatDuration(Math.max(1000, now - start)) })
   const end = ms(s.finished_at)
   if (end === null) return null
   return formatDuration(Math.max(0, end - start))

@@ -7,7 +7,7 @@
 
 import { getResponse } from 'msw'
 import { db } from './db'
-import { appHandlers } from './apps'
+import { appHandlers, setMockStepMs } from './apps'
 import { handlers, setMockLatency } from './handlers'
 
 export function startMockApi(): void {
@@ -19,6 +19,15 @@ export function startMockApi(): void {
     document.cookie = `ruum_csrf=${crypto.randomUUID()}; Path=/; SameSite=Lax`
   }
   setMockLatency(150)
+  // `?mockStepMs=1500` on a page load: each app deployment step takes that long, for UX checks of
+  // a running step. It holds for this tab (sessionStorage); `?mockStepMs=0` turns it off.
+  try {
+    const asked = new URLSearchParams(location.search).get('mockStepMs')
+    if (asked !== null) sessionStorage.setItem('ruum.mock.stepMs', asked)
+    setMockStepMs(Number(sessionStorage.getItem('ruum.mock.stepMs')) || 0)
+  } catch {
+    // Storage may be off: the steps run at the normal mock speed.
+  }
   const realFetch = globalThis.fetch.bind(globalThis)
   globalThis.fetch = async (input: RequestInfo | URL, init?: RequestInit) => {
     const request = new Request(input, init)

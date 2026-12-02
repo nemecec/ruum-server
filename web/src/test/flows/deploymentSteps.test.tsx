@@ -72,7 +72,7 @@ describe('deployment steps (card UX-4)', () => {
     expect(within(items[1]).getByText('app.yaml kontrollimine')).toBeInTheDocument()
     expect(within(items[0]).getByText('1 s')).toBeInTheDocument()
     expect(within(items[2]).getByText(/^käib juba /)).toBeInTheDocument()
-    expect(screen.getByText('Sammud käivad üksteise järel: iga samm algab siis, kui eelmine on valmis.')).toBeInTheDocument()
+    expect(screen.getByText('Sammud tehakse üksteise järel: iga samm algab siis, kui eelmine on valmis.')).toBeInTheDocument()
   })
 
   it('opens a failed step with what to do, says where it failed and unfolds the log at that step', async () => {

@@ -83,3 +83,10 @@ node scripts/ux/drive.mjs click button:Skip                     # the 2-factor p
 ```
 
 Never type a real person's password into the driver. Use test users of the laptop stack only.
+
+## Slow app steps on the mock
+
+With the mock API (`npm run dev`, `vite --mode mock`), the steps of an app preview finish within a
+second, so a running step is hard to catch. Open any page once with `?mockStepMs=1500`: each step
+then takes 1.5 s for the rest of that tab (sessionStorage). `?mockStepMs=0` turns it off. Sign in
+first: the sign-in redirect drops the query.
