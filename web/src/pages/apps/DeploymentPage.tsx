@@ -1,13 +1,15 @@
 // One preview or version of an app (card UI-APPS; docs/ux/apps/screens.md A5): its steps with their
 // live state (the page holds `getAppDeployment?wait=30` while they run), the browser check, the
-// address of a preview, the log of its steps, and Publish.
+// address of a preview, the log of its steps, and Publish. Card UX-4: the steps are a numbered
+// stepper with one summary line, the page shows them at once (all waiting before the first
+// answer), and the log is oldest first, grouped by step, folded unless a step failed.
 
 import { useEffect, useState } from 'react'
-import { Link, useNavigate, useParams } from 'react-router'
+import { Link, useLocation, useNavigate, useParams } from 'react-router'
 import { useApi } from '../../api/useApi'
 import { Actor } from '../../app/names'
 import { tenantPath, useTenant } from '../../app/tenant'
-import { formatDate, formatTime, formatWhen } from '../../components/format'
+import { formatDate, formatWhen } from '../../components/format'
 import {
   Actions,
   Badge,
@@ -27,48 +29,77 @@ import {
   Loaded,
   Note,
   Row,
-  Spinner,
+  Skeleton,
   Stack,
+  Step,
+  Stepper,
   Text,
   Toolbar,
 } from '../../ui'
 import { t, type MessageKey } from '../../i18n'
-import { canDeployAgain, deployAgain, deploymentLog, getDeployment, type App, type Deployment, type Stage } from './api'
+import { canDeployAgain, deployAgain, deploymentLog, getDeployment, type App, type Deployment, type LogRecord, type Stage } from './api'
 import { AppErrorNote } from './AppError'
 import { PublishDialog } from './AppPage'
 import { deploymentTitle, useAppData } from './useAppData'
-import { deploymentBadge, isRunning, stepName, versionNumbers, visibleSteps } from './status'
+import { loadAncestors, type Node } from '../files/api'
+import { client, unwrap } from '../../api/client'
+import {
+  deploymentBadge,
+  FIRST_STEPS,
+  formatLogTime,
+  groupLog,
+  isRunning,
+  stepName,
+  stepStateLabel,
+  stepSummary,
+  stepTime,
+  versionNumbers,
+  visibleSteps,
+} from './status'
+
+/** What the page that made a deployment hands to its page (router state): the first frame shows its steps. */
+export type DeploymentPageState = { deployment?: Deployment }
 
 export function DeploymentPage() {
   const { appId = '', deploymentId = '' } = useParams()
   const { tenant } = useTenant()
+  const passed = (useLocation().state as DeploymentPageState | null)?.deployment
   // This page follows its deployment with a waiting read (`useLiveDeployment`): no 3 s reload of
   // the app and its deployments on top.
   const app = useAppData(appId, { poll: false })
-  const live = useLiveDeployment(appId, deploymentId)
+  const live = useLiveDeployment(appId, deploymentId, passed?.id === deploymentId ? passed : undefined)
+  const d = live.state.data
+  if (app.error) return <ErrorNote error={app.error} onRetry={app.reload} />
+  if (!d && live.state.error) return <ErrorNote error={live.state.error} onRetry={live.state.reload} />
+  // The steps show at once: before the first answer they all wait (R5, no blank page).
+  if (!app.data || !d) return <FirstFrame d={d} />
   return (
-    <Loaded state={app} skeleton={4}>
-      {({ app: a, deployments }) => (
-        <>
-        {Boolean(app.staleError) && <ErrorNote error={app.staleError} onRetry={app.reload} />}
-        <ErrorNote error={live.error} />
-        <Loaded state={live.state} skeleton={6}>
-          {(d) => (
-            <DeploymentView
-              d={d}
-              app={a}
-              deployments={deployments}
-              tenantId={tenant.id}
-              onChanged={() => {
-                app.reload()
-                live.state.reload()
-              }}
-            />
-          )}
-        </Loaded>
-        </>
-      )}
-    </Loaded>
+    <>
+      {Boolean(app.staleError) && <ErrorNote error={app.staleError} onRetry={app.reload} />}
+      <ErrorNote error={live.error} />
+      {live.state.error ? <ErrorNote error={live.state.error} onRetry={live.state.reload} /> : null}
+      <DeploymentView
+        d={d}
+        app={app.data.app}
+        deployments={app.data.deployments}
+        tenantId={tenant.id}
+        onChanged={() => {
+          app.reload()
+          live.state.reload()
+        }}
+      />
+    </>
+  )
+}
+
+/** The page before the app and the deployment are read: the title still loads, the steps are there. */
+function FirstFrame({ d }: { d: Deployment | undefined }) {
+  const steps = d ? visibleSteps(d.stages) : FIRST_STEPS
+  return (
+    <Stack gap={4}>
+      <Skeleton lines={2} />
+      <StepsSection d={d} steps={steps} />
+    </Stack>
   )
 }
 
@@ -76,12 +107,14 @@ export function DeploymentPage() {
  * The deployment, kept up to date while its steps run: each read holds up to 30 s until the state
  * changes (`wait`), so the page follows the steps without a polling loop of its own.
  */
-function useLiveDeployment(appId: string, deploymentId: string) {
+function useLiveDeployment(appId: string, deploymentId: string, initial: Deployment | undefined) {
   const state = useApi(() => getDeployment(appId, deploymentId), [appId, deploymentId])
+  // The answer of another deployment (the page moved to a new preview) is not this one.
+  const own = state.data?.id === deploymentId ? state.data : undefined
   // The newest answer of the waiting reads; a reload of `state` starts from its own answer again.
   const [latest, setLatest] = useState<{ base: Deployment | undefined; d: Deployment } | undefined>()
-  const shown = latest && latest.base === state.data && latest.d.id === deploymentId ? latest.d : state.data
-  const base = state.data
+  const shown = latest && latest.base === own && latest.d.id === deploymentId ? latest.d : (own ?? initial)
+  const base = own
   const running = shown ? isRunning(shown) : false
   const [error, setError] = useState<unknown>()
   useEffect(() => {
@@ -109,7 +142,7 @@ function useLiveDeployment(appId: string, deploymentId: string) {
       controller.abort()
     }
   }, [appId, deploymentId, running, base])
-  return { state: { ...state, data: shown }, error }
+  return { state: { ...state, data: shown, error: own || !initial ? state.error : undefined }, error }
 }
 
 function DeploymentView(props: { d: Deployment; app: App; deployments: Deployment[]; tenantId: string; onChanged: () => void }) {
@@ -127,7 +160,6 @@ function DeploymentView(props: { d: Deployment; app: App; deployments: Deploymen
   const preview = d.environment === 'preview'
   const steps = visibleSteps(d.stages)
   const canPublish = Boolean(app.my_permissions?.publish)
-  const files = d.source.files?.length
 
   async function retry() {
     setRetrying(true)
@@ -159,9 +191,8 @@ function DeploymentView(props: { d: Deployment; app: App; deployments: Deploymen
       <Toolbar>
         <Row gap={3}>
           <h1>{title}</h1>
-          <span role="status" aria-live="polite">
-            {badge && <Badge tone={badge.tone}>{badge.text}</Badge>}
-          </span>
+          {/* The summary line above the steps is the one live region (R5): the badge is not announced again. */}
+          {badge && <Badge tone={badge.tone}>{badge.text}</Badge>}
         </Row>
         <Actions>
           {preview && d.state === 'ready' && d.url && (
@@ -190,32 +221,29 @@ function DeploymentView(props: { d: Deployment; app: App; deployments: Deploymen
       </Text>
       <AppErrorNote error={retryError} space={tenant.name} deploy />
       {d.state === 'live' && <Note tone="success">{t('apps.version.isLive')}</Note>}
-      {preview && d.state === 'ready' && <Note tone="success">{t('apps.preview.readyNote')}</Note>}
-      {preview && d.url && d.state !== 'expired' && <CopyField label={t('apps.preview.address')} value={d.url} />}
+      {preview && d.url && d.state !== 'expired' && (
+        <Stack gap={1}>
+          <CopyField label={t('apps.preview.address')} value={d.url} />
+          <Text size="sm" tone="muted">
+            {t('apps.preview.address.hint')}
+          </Text>
+        </Stack>
+      )}
       <Facts>
-        <Fact label={t('apps.fact.code')}>
-          {d.source.kind === 'folder'
-            ? files
-              ? t('apps.fact.code.folderFiles', { n: files })
-              : t('apps.fact.code.folder')
-            : t('apps.fact.code.file')}
-        </Fact>
+        {d.source.kind === 'folder' ? (
+          <Fact label={t('apps.fact.folder')}>
+            <SourceFolder tenantId={tenantId} folderId={d.source.node_id} files={d.source.files?.length} />
+          </Fact>
+        ) : (
+          <Fact label={t('apps.fact.code')}>{t('apps.fact.code.file')}</Fact>
+        )}
         {d.manifest && typeof d.manifest.runtime === 'string' && (
           <Fact label={t('apps.fact.runtime')}>
             <Code>{d.manifest.runtime}</Code>
           </Fact>
         )}
       </Facts>
-      <section aria-labelledby="steps-title">
-        <Stack gap={2}>
-          <h2 id="steps-title">{t('apps.steps')}</h2>
-          <List ordered>
-            {steps.map((s) => (
-              <StepRow key={s.name} s={s} />
-            ))}
-          </List>
-        </Stack>
-      </section>
+      <StepsSection d={d} steps={steps} />
       {d.check && (
         <section aria-labelledby="check-title">
           <Stack gap={2}>
@@ -225,7 +253,7 @@ function DeploymentView(props: { d: Deployment; app: App; deployments: Deploymen
         </section>
       )}
       {/* The log needs `edit` (searchAppLogs, read_telemetry): people who only use the app get no section. */}
-      {app.my_permissions?.read_telemetry && <DeploymentLog appId={app.node.id} d={d} />}
+      {app.my_permissions?.read_telemetry && <DeploymentLog appId={app.node.id} d={d} steps={steps} />}
       {publishing && (
         <PublishDialog
           d={d}
@@ -244,48 +272,109 @@ function DeploymentView(props: { d: Deployment; app: App; deployments: Deploymen
   )
 }
 
-const stateKeys: Record<Stage['state'], MessageKey> = {
-  pending: 'apps.stepState.pending',
-  running: 'apps.stepState.running',
-  done: 'apps.stepState.done',
-  failed: 'apps.stepState.failed',
-  skipped: 'apps.stepState.skipped',
+/**
+ * The steps as a numbered stepper (components.md 4.30, R5): one summary line in a `role="status"`
+ * region above them ("Step 3 of 6: Building…"), a line that says they run one after another, and
+ * per step its state, its time and, when it failed, what went wrong and what to do.
+ * `d` is undefined before the first answer: every step waits.
+ */
+function StepsSection({ d, steps }: { d: Deployment | undefined; steps: Stage[] }) {
+  const running = d ? isRunning(d) : true
+  const now = useNow(running)
+  const summary = d ? stepSummary(d, steps) : t('apps.steps.summary.running', { n: 1, total: steps.length, step: stepName(steps[0]?.name ?? '') })
+  const current = running ? (steps.find((s) => s.state === 'running') ?? steps.find((s) => s.state === 'pending')) : undefined
+  return (
+    <section aria-labelledby="steps-title">
+      <Stack gap={2}>
+        <h2 id="steps-title">{t('apps.steps')}</h2>
+        <Text role="status" aria-live="polite" weight="strong">
+          {summary}
+        </Text>
+        <Text size="sm" tone="muted">
+          {t('apps.steps.order')}
+        </Text>
+        <Stepper label={t('apps.steps')}>
+          {steps.map((s, i) => (
+            <Step
+              key={s.name}
+              n={i + 1}
+              state={s.state}
+              stateLabel={stepStateLabel(s.state)}
+              name={stepName(s.name)}
+              meta={stepTime(s, now)}
+              current={s === current}
+            >
+              {s.state === 'running' && s.message && (
+                <Text as="span" size="sm" tone="muted">
+                  {s.message}
+                </Text>
+              )}
+              {s.state === 'failed' && <FailedStep s={s} />}
+            </Step>
+          ))}
+        </Stepper>
+      </Stack>
+    </section>
+  )
 }
 
-/** One step: its name and state; a failed step says what went wrong and what to do (copy.md "Step errors"). */
-function StepRow({ s }: { s: Stage }) {
-  const tone = s.state === 'failed' ? 'danger' : s.state === 'done' ? 'success' : 'muted'
+/** The time now, once a second while `on` (the running step's elapsed time). */
+function useNow(on: boolean): number {
+  const [now, setNow] = useState(() => Date.now())
+  useEffect(() => {
+    if (!on) return
+    const id = setInterval(() => setNow(Date.now()), 1000)
+    return () => clearInterval(id)
+  }, [on])
+  return now
+}
+
+/** A failed step opens: what went wrong and what to do (copy.md "Step errors"), the message and the code. */
+function FailedStep({ s }: { s: Stage }) {
   return (
-    <ListRow block current={s.state === 'running'}>
-      <Row justify="between">
-        <Text as="span" weight={s.state === 'running' ? 'strong' : undefined}>
-          {stepName(s.name)}
+    <>
+      <Text size="sm">{stepHelp(s)}</Text>
+      {/* The step's message can quote file names and log lines of the app: plain text only. */}
+      {s.message && (
+        <Text size="sm" mono>
+          {s.message}
         </Text>
-        <Row gap={2}>
-          {s.state === 'running' && <Spinner />}
-          <Text as="span" tone={tone} size="sm">
-            {t(stateKeys[s.state])}
-          </Text>
-        </Row>
-      </Row>
-      {s.state === 'failed' && (
-        <Stack gap={1}>
-          <Text size="sm">{stepHelp(s)}</Text>
-          {/* The step's message can quote file names and log lines of the app: plain text only. */}
-          {s.message && (
-            <Text size="sm" mono>
-              {s.message}
-            </Text>
-          )}
-          {s.error && (
-            <Text size="sm" tone="muted">
-              {t('apps.step.code', { code: s.error.hint || s.error.code })}
-            </Text>
-          )}
-        </Stack>
       )}
-    </ListRow>
+      {s.error && (
+        <Text size="sm" tone="muted">
+          {t('apps.step.code', { code: s.error.hint || s.error.code })}
+        </Text>
+      )}
+    </>
   )
+}
+
+/**
+ * The folder that a deployment's files come from, as a path from the top of the space
+ * ("/Garden site"), with a link to it in Files. While it loads, or when the person cannot see
+ * it, the fact says only that it is a folder.
+ */
+export function SourceFolder({ tenantId, folderId, files }: { tenantId: string; folderId: string; files?: number }) {
+  const chain = useApi(() => folderChain(folderId), [folderId])
+  const count = files ? t('apps.fact.files', { n: files }) : null
+  if (!chain.data) return <>{files ? t('apps.fact.code.folderFiles', { n: files }) : t('apps.fact.code.folder')}</>
+  const path = '/' + chain.data.filter((n) => n.parent_id).map((n) => n.name).join('/')
+  return (
+    <>
+      <Link to={tenantPath(tenantId, 'files', folderId)}>{path}</Link>
+      {count && (
+        <>
+          {', '}
+          {count}
+        </>
+      )}
+    </>
+  )
+}
+
+async function folderChain(folderId: string): Promise<Node[]> {
+  const folder = await unwrap(client.GET('/v1/nodes/{node_id}', { params: { path: { node_id: folderId } } }))
+  return loadAncestors(folder)
 }
 
 /** The people's copy of a failed step, by its hint or code. */
@@ -330,45 +419,95 @@ function CheckResult({ d }: { d: Deployment }) {
 }
 
 /**
- * The log of the steps and the first start (`searchAppLogs` of this deployment), oldest first, as a
- * build log. It loads again while the steps run. Log text is untrusted: plain text only.
+ * The log of the steps and the first start (`searchAppLogs` of this deployment): oldest first,
+ * grouped under the step that wrote it, folded under "Show log" unless a step failed (R5). The
+ * times have seconds; the level shows only for warnings and errors. It loads again while the
+ * steps run. Log text is untrusted: plain text only. The lines are the build system's own
+ * English text; the note above them says so.
  */
-function DeploymentLog({ appId, d }: { appId: string; d: Deployment }) {
+function DeploymentLog({ appId, d, steps }: { appId: string; d: Deployment; steps: Stage[] }) {
   const running = isRunning(d)
-  const log = useApi(() => deploymentLog(appId, d.id), [appId, d.id, d.state, stepsDone(d)])
+  const failed = steps.some((s) => s.state === 'failed') || d.state === 'failed'
+  // Folded unless a step failed; a step that fails while the page is open unfolds it, until the
+  // person folds it themselves.
+  const [toggled, setToggled] = useState<boolean | null>(null)
+  const open = toggled ?? failed
   return (
     <section aria-labelledby="log-title">
       <Stack gap={2}>
-        <h2 id="log-title">{t('apps.log')}</h2>
-        {log.error ? (
-          <>
-            <Text tone="muted">{t('apps.log.unavailable')}</Text>
-            <ErrorNote error={log.error} onRetry={log.reload} />
-          </>
-        ) : (
-          <Loaded state={log}>
-            {({ items }) => (
-              <List aria-label={t('apps.log')}>
-                {items.length === 0 && <ListEmpty>{running ? t('apps.log.waiting') : t('apps.log.empty')}</ListEmpty>}
-                {[...items].reverse().map((r, i) => (
-                  <ListRow key={`${r.at}-${i}`}>
-                    <Text as="span" size="sm" tone="muted" numeric title={formatDate(r.at)}>
-                      {formatTime(r.at)}
-                    </Text>
-                    <Text as="span" size="sm" tone={r.level === 'error' || r.level === 'fatal' ? 'danger' : r.level === 'warn' ? 'warning' : 'muted'}>
-                      {levelLabel(r.level)}
-                    </Text>
-                    <Text as="span" size="sm" mono>
-                      {r.message}
-                    </Text>
-                  </ListRow>
-                ))}
-              </List>
-            )}
-          </Loaded>
-        )}
+        <Row gap={3}>
+          <h2 id="log-title">{t('apps.log')}</h2>
+          <Button size="sm" variant="quiet" aria-expanded={open} aria-controls="log-body" onClick={() => setToggled(!open)}>
+            {open ? t('apps.log.hide') : t('apps.log.show')}
+          </Button>
+        </Row>
+        {open && <LogBody appId={appId} d={d} steps={steps} running={running} />}
       </Stack>
     </section>
+  )
+}
+
+/** The unfolded log: read when it opens, and again while the steps run. */
+function LogBody({ appId, d, steps, running }: { appId: string; d: Deployment; steps: Stage[]; running: boolean }) {
+  const log = useApi(() => deploymentLog(appId, d.id), [appId, d.id, d.state, stepsDone(d)])
+  return (
+    <Stack gap={2} id="log-body">
+      <Text size="sm" tone="muted">
+        {t('apps.log.note')}
+      </Text>
+      {log.error ? (
+        <>
+          <Text tone="muted">{t('apps.log.unavailable')}</Text>
+          <ErrorNote error={log.error} onRetry={log.reload} />
+        </>
+      ) : (
+        <Loaded state={log}>{(page) => <LogGroups items={page.items} steps={steps} running={running} />}</Loaded>
+      )}
+    </Stack>
+  )
+}
+
+function LogGroups({ items, steps, running }: { items: LogRecord[]; steps: Stage[]; running: boolean }) {
+  const groups = groupLog(items, steps)
+  if (groups.length === 0) {
+    return (
+      <List aria-label={t('apps.log')}>
+        <ListEmpty>{running ? t('apps.log.waiting') : t('apps.log.empty')}</ListEmpty>
+      </List>
+    )
+  }
+  return (
+    <Stack gap={3}>
+      {groups.map((g) => {
+        const name = g.step ? stepName(g.step.name) : t('apps.log.group.other')
+        const id = `log-${g.step?.name ?? 'other'}`
+        return (
+          <Stack gap={1} key={id}>
+            <h3 id={id}>
+              {g.n !== null && <>{g.n}. </>}
+              {name}
+            </h3>
+            <List aria-labelledby={id}>
+              {g.lines.map((r, i) => (
+                <ListRow key={`${r.at}-${i}`}>
+                  <Text as="span" size="sm" tone="muted" numeric title={formatDate(r.at)}>
+                    {formatLogTime(r.at)}
+                  </Text>
+                  {levelKeys[r.level] && (
+                    <Text as="span" size="sm" tone={r.level === 'warn' ? 'warning' : 'danger'}>
+                      {t(levelKeys[r.level]!)}
+                    </Text>
+                  )}
+                  <Text as="span" size="sm" mono>
+                    {r.message}
+                  </Text>
+                </ListRow>
+              ))}
+            </List>
+          </Stack>
+        )
+      })}
+    </Stack>
   )
 }
 
@@ -376,16 +515,9 @@ function stepsDone(d: Deployment): number {
   return d.stages.filter((s) => s.state === 'done' || s.state === 'failed').length
 }
 
-const levelKeys: Record<string, MessageKey> = {
+/** The level shows only for warnings and errors; info and debug lines carry no word. */
+const levelKeys: Partial<Record<string, MessageKey>> = {
   fatal: 'apps.log.level.error',
   error: 'apps.log.level.error',
   warn: 'apps.log.level.warn',
-  info: 'apps.log.level.info',
-  debug: 'apps.log.level.debug',
-  trace: 'apps.log.level.debug',
-}
-
-function levelLabel(level: string): string {
-  const key = levelKeys[level]
-  return key ? t(key) : level
 }

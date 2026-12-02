@@ -256,7 +256,9 @@ const escape = (s) => s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
 
 /** Does an English text use the term (also as a plural)? */
 function usesTerm(text, term) {
-  return new RegExp(`(^|[^\\p{L}])${escape(term)}(s|es)?($|[^\\p{L}])`, 'iu').test(text)
+  // A file name is not a term: "app.yaml" does not use the term "app" (card UX-4).
+  const words = text.replace(/[\p{L}\d_-]+\.(?:yaml|yml|json|js|ts|html|css|md|txt|sql)(?![\p{L}\d])/giu, ' ')
+  return new RegExp(`(^|[^\\p{L}])${escape(term)}(s|es)?($|[^\\p{L}])`, 'iu').test(words)
 }
 
 /** Does a text have the word as it is (case-sensitive, not inside a longer word before it)? */
