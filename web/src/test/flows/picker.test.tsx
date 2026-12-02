@@ -159,6 +159,34 @@ describe('new-app picker (card UX-3)', () => {
     expect(document.body.textContent).not.toContain('boom at line 3')
   })
 
+  it('keeps the button off when the chosen folder cannot be read (the check fails closed)', async () => {
+    const id = folder('Unreadable site', ['app.yaml'])
+    server.use(http.get(`*/v1/nodes/${id}/children`, () => HttpResponse.json({ error: { code: 'internal', message: 'down', reference: '01HZY3K7QW' } }, { status: 500 })))
+    const { user } = renderApp(`${team}/apps`)
+    const d = await openNewApp(user)
+    await user.click(await within(d).findByRole('radio', { name: 'Unreadable site' }))
+    expect(await within(d).findByText(/01HZY3K7QW/)).toBeInTheDocument()
+    expect(within(d).getByRole('button', { name: 'Use “Unreadable site”' })).toBeDisabled()
+    // Another folder's error does not count for the next one, nor the other way round.
+    await user.click(within(d).getByRole('radio', { name: 'Garden site' }))
+    expect(await within(d).findByRole('button', { name: 'Use “Garden site”' })).toBeEnabled()
+    expect(within(d).queryByText(/01HZY3K7QW/)).not.toBeInTheDocument()
+  })
+
+  it('never puts the message of an unknown error code into the toast', async () => {
+    folder('Odd site', ['app.yaml'])
+    server.use(
+      http.post('*/v1/apps/:id/deployments', () => HttpResponse.json({ error: { code: 'brand_new_code', message: 'internal detail xyz' } }, { status: 409 })),
+    )
+    const { user } = renderApp(`${team}/apps`)
+    const d = await openNewApp(user)
+    await user.click(await within(d).findByRole('radio', { name: 'Odd site' }))
+    await user.click(await within(d).findByRole('button', { name: 'Use “Odd site”' }))
+    await user.click(await within(d).findByRole('button', { name: 'Make the app' }))
+    expect(await screen.findByText(/^Made “Odd site”, but its preview didn't start\. Ruum couldn't do this just now\./)).toBeInTheDocument()
+    expect(document.body.textContent).not.toContain('internal detail xyz')
+  })
+
   it('speaks Estonian: the button names the folder', async () => {
     db.preferences = { locale: 'et' }
     const { user } = renderApp(`${team}/apps`)
@@ -200,6 +228,9 @@ describe('move picker (card UX-3)', () => {
     await user.keyboard('{ArrowDown}')
     expect(radios[1]).toHaveFocus()
     expect(radios[1]).toHaveAttribute('aria-checked', 'false')
+    // The tab stop moves with the focus (roving tabindex), not only with the selection.
+    expect(radios[1]).toHaveAttribute('tabindex', '0')
+    expect(here).toHaveAttribute('tabindex', '-1')
     await user.keyboard(' ')
     expect(radios[1]).toHaveAttribute('aria-checked', 'true')
     const name = radios[1].textContent!
