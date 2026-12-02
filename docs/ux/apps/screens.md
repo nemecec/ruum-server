@@ -17,7 +17,7 @@ agent acts for. "App role only" is a person with an app role and no Ruum access 
 | App page, Overview (A3) | no (not in Files) | facts, "Open app" | + traffic, errors, previews, requests | + secrets missing | |
 | Open a preview | | | yes | yes | |
 | Versions (A4), Go back | | list only | yes | yes | |
-| Preview page (A5), Make a preview | | | yes | yes | |
+| Preview page (A5), New preview | | | yes | yes | |
 | Publish (A6) | | | yes (and Can manage on every database a migration changes) | yes | |
 | Decide a publish request (A6) | | | | yes | yes (with the rights the publish needs) |
 | Logs (A7), Issues (A8) | | | yes | yes | |
@@ -173,7 +173,7 @@ Only people you share the app with can use it. ...
 - "Change" stays on step 2 until the app is made. If making the app fails, nothing was made: the
   dialog stays with the error note and "Change".
 - **The first preview fails after the app was made** (rule R7): the app is kept. The dialog
-  closes, the app list reloads, the app's page opens (A3, where "Make a preview" is the next
+  closes, the app list reloads, the app's page opens (A3, where "New preview" is the next
   try), and an error toast stays until closed: "Made “Proov”, but its preview didn't start.
   *reason* Fix the files in the folder, then make a preview on this page." The *reason* is our
   own copy (for example "The folder “Proov” has no app.yaml at its top level."), or the server
@@ -447,7 +447,7 @@ Record panel (right; a sheet on the phone):
 | The preview uses a masked copy of tracker: personal  |
 | values are stand-ins.                                |
 |                                                      |
-|                      [Cancel]  [Make a preview]      |
+|                      [Cancel]  [New preview]         |
 +------------------------------------------------------+
 ```
 
