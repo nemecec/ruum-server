@@ -130,6 +130,56 @@ Done:
   its current preview step as a second line.
 - "Choose people" opens the share dialog of the app with the role preselected.
 
+## A2b. New app from a folder
+
+Apps > "New app" (card UX-3). An agent does the same with `create_app` and `deploy_app`.
+
+Step 1, the folder (the picker of design-system 4.12.1 in its New-app form):
+
+```
+New app
+Pick the folder with the app's files. app.yaml must be at its top.
+Files
++--------------------------------------------------------------+
+| (o) Files (this folder)                                      |
+| ( ) Garden site  [has app.yaml] [App "Garden planner"] Open >|
++--------------------------------------------------------------+
+(!) This folder has no app.yaml at its top level. Choose the folder that has it.
+                                                  [Use "Files"]
+```
+
+Step 2, the name:
+
+```
+From the folder Garden site. Change
+(i) This folder already has the app "Garden planner". To try a change, make a new
+    preview of it instead. Open "Garden planner"
+App name  [Garden site                ]
+          The address of the app comes from its name ...
+Only people you share the app with can use it. ...
+                                          [Cancel] [Make the app]
+```
+
+- The picker starts in `?new=<folder>` when given, else at the top. The folder you are in is
+  selected; a click selects another folder, "Open ›" goes inside.
+- A folder without app.yaml at its top cannot be used: the warning shows on step 1, before an
+  app exists. The top folder of the space with app.yaml shows the warning "This is the top
+  folder of *space*: the preview takes every file ..." on step 1 and again on step 2.
+- The name starts as the folder's name, or the space's name for its top folder. "Make the app"
+  is never off for an empty name: on submit the field says "Give the app a name." and takes the
+  focus (rule R8).
+- A folder that already holds an app shows the note with a link to that app (one folder that
+  silently becomes two apps confuses people).
+- "Change" stays on step 2 until the app is made. If making the app fails, nothing was made: the
+  dialog stays with the error note and "Change".
+- **The first preview fails after the app was made** (rule R7): the app is kept. The dialog
+  closes, the app list reloads, the app's page opens (A3, where "Make a preview" is the next
+  try), and an error toast stays until closed: "Made “Proov”, but its preview didn't start.
+  *reason* Fix the files in the folder, then make a preview on this page." The *reason* is our
+  own copy (for example "The folder “Proov” has no app.yaml at its top level."), or the server
+  error copy with its reference ("Reference: ...") for a 5xx. The server's message never shows.
+- When the preview starts, the preview's page (A5) opens as before.
+
 ## A3. App page, Overview
 
 ```

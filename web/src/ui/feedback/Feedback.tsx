@@ -37,7 +37,18 @@ export function Note(props: { tone?: NoteTone; role?: 'alert' | 'status' | 'note
  * error shows its reference with a copy button (card ERR-1), so the person can give it to the
  * team. The code and the API's message are under "Details".
  */
-export function ErrorNote({ error, context, onRetry }: { error: unknown; context?: ErrorContext; onRetry?: () => void }) {
+export function ErrorNote({
+  error,
+  context,
+  onRetry,
+  text,
+}: {
+  error: unknown
+  context?: ErrorContext
+  onRetry?: () => void
+  /** The copy of a screen that knows the error better (an app's hint); Details and the reference stay. */
+  text?: string
+}) {
   if (!error) return null
   const details = errorDetails(error)
   const retry = onRetry && retryable(error)
@@ -46,7 +57,7 @@ export function ErrorNote({ error, context, onRetry }: { error: unknown; context
     <div className="ui-note ui-note-danger ui-error-note" role="alert">
       <Icon name="error" />
       <div className="ui-note-body">
-        <p className="ui-error-text">{errorText(error, context, { withReference: false })}</p>
+        <p className="ui-error-text">{text ?? errorText(error, context, { withReference: false })}</p>
         {reference && <ErrorReference reference={reference} />}
         {retry && (
           <div className="ui-error-retry">

@@ -1204,12 +1204,17 @@ export const handlers: HttpHandler[] = [
     const q = (query.get('q') ?? '').toLowerCase()
     // `type` (decision 0003-7) finds typed nodes too, such as web apps (card UI-APPS).
     const type = query.get('type')?.toLowerCase()
-    if (!q && !type) throw new Fail(422, 'validation_failed', 'Enter a search term.')
     const tag = query.get('tag')
+    // `within` (a folder, any depth) and `kind`: the new-app picker's badges (card UX-3).
+    const within = query.get('within')
+    const kind = query.get('kind')
+    if (!q && !type && !tag && !within) throw new Fail(422, 'validation_failed', 'Enter a search term.')
     const hits = db.nodes
       .filter((n) => n.tenant_id === tenant && n.parent_id && !n.trashed_at && !db.hidden.has(n.id) && n.name.toLowerCase().includes(q))
       .filter((n) => !type || (type.endsWith('/') ? (n.type ?? '').toLowerCase().startsWith(type) : (n.type ?? '').toLowerCase() === type))
       .filter((n) => !tag || db.nodeTags.some((x) => x.node_id === n.id && x.tag_id === tag))
+      .filter((n) => !kind || n.kind === kind)
+      .filter((n) => !within || (n.id !== within && isInside(n.id, within, tenant)))
       .map((node) => ({ node, path: pathOf(node, tenant) }))
     return page(hits, query)
   }),
