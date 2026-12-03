@@ -349,11 +349,12 @@ async fn the_admin_approves_with_a_reason_and_the_tenant_sees_the_entry() {
     .await;
     assert_eq!(r.status, StatusCode::NOT_FOUND);
 
+    let [cookie, csrf] = neeme.headers();
     let r = call(
         &w.app,
         Method::PATCH,
         &format!("/v1/platform/tenants/{}/app-approval", mari_home.0),
-        &neeme.headers(),
+        &[cookie, csrf, ("user-agent", "AdminBrowser/1.0")],
         Some(approve("Landscape studio, checked the site")),
     )
     .await;
@@ -392,10 +393,13 @@ async fn the_admin_approves_with_a_reason_and_the_tenant_sees_the_entry() {
     assert_eq!(e["data"]["reason"], "Landscape studio, checked the site");
     assert_eq!(e["data"]["public_apps"], true);
     assert_eq!(e["data"]["before"]["public_apps"], false);
-    assert_eq!(
-        e["data"]["by"],
-        format!("{}#{ADMIN_SUB}", MemoryOidcClient::ISSUER)
-    );
+    // The entry holds no personal data of the admin beyond the actor: no client IP, no user
+    // agent (one was sent), no sign-in identity.
+    assert!(e.get("ip").is_none_or(|v| v.is_null()), "{e:?}");
+    assert!(e.get("user_agent").is_none_or(|v| v.is_null()), "{e:?}");
+    assert!(e["data"].get("by").is_none(), "{e:?}");
+    assert!(!e.to_string().contains(ADMIN_SUB), "{e:?}");
+    assert!(!e.to_string().contains("AdminBrowser"), "{e:?}");
 
     // Revoke.
     let r = call(

@@ -236,14 +236,18 @@ async fn an_approval_change_is_audited_in_the_tenant() {
     assert_eq!(e.actor, Actor::user(admin.user));
     assert_eq!(e.target_type.as_deref(), Some("tenant"));
     assert_eq!(e.target_id, Some(team.id.to_string()));
-    assert_eq!(e.ip.as_deref(), Some("192.0.2.7"));
+    // The admin's client IP and user agent were given, but the tenant's entry does not hold them.
+    assert_eq!(e.ip, None);
+    assert_eq!(e.user_agent, None);
     assert_eq!(e.data["public_apps"], true);
     assert!(e.data["custom_domains"].is_null());
     assert_eq!(e.data["before"]["public_apps"], false);
     assert_eq!(e.data["after"]["public_apps"], true);
     assert_eq!(e.data["after"]["custom_domains"], false);
     assert_eq!(e.data["reason"], "Known customer, abuse check done");
-    assert_eq!(e.data["by"], format!("{ISSUER}#{sub}"));
+    // Nor the admin's sign-in identity: the actor says who.
+    assert!(e.data.get("by").is_none(), "{:?}", e.data);
+    assert!(!e.data.to_string().contains(&sub), "{:?}", e.data);
     assert!(e.data["admin_role_in_tenant"].is_null());
 
     // Revoke: the state goes back, a second entry.

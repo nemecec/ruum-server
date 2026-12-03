@@ -30,8 +30,11 @@
 //! Each change writes `platform.app_approval_changed` into the audit log of the changed tenant,
 //! in the same transaction as the change ([`crate::apps::AppService::set_tenant_approval_audited`]).
 //! The actor is the admin's user; `data` holds the requested change, the state before and after,
-//! the reason, and the admin's identity (`by`, as in `tenant_app_settings.*_approved_by`). The
-//! tenant's owners and admins read it in their own audit log.
+//! the reason, and the admin's role in the tenant. The tenant's owners and admins read it in their
+//! own audit log, so the entry holds none of the admin's personal data beyond their user ID: no
+//! client IP, no user agent and no sign-in identity (`<issuer>#<subject>`, which can be a global
+//! provider ID). The identity stays on the platform side, in `tenant_app_settings.*_approved_by`;
+//! the client IP goes only to the server log line of the change.
 //!
 //! # Not here yet
 //!
@@ -388,14 +391,14 @@ pub async fn set_app_approval(
         scope: None,
         idempotency_key: None,
     };
+    // No `.client(..)` and no `by`: the entry is read by the tenant, and the admin's IP, browser
+    // and provider ID are the admin's personal data (design 8.5, review of ADMIN-1).
     let entry = NewAuditEntry::new(APPROVAL_CHANGED)
         .target("tenant", t.id)
-        .client(client.ip.clone(), client.user_agent.clone())
         .data(json!({
             "public_apps": req.public_apps,
             "custom_domains": req.custom_domains,
             "reason": reason,
-            "by": by,
             "admin_role_in_tenant": role,
         }));
     let after = services
@@ -414,6 +417,7 @@ pub async fn set_app_approval(
     tracing::info!(
         tenant = %t.id,
         admin = %admin.user,
+        ip = client.ip.as_deref().unwrap_or("-"),
         public_apps = after.public_apps_approved,
         custom_domains = after.custom_domains_approved,
         "a platform admin changed the app approvals of a tenant"
