@@ -114,6 +114,20 @@ impl TenantStore for MemoryTenantStore {
             .ok_or_else(|| Error::not_found("tenant"))
     }
 
+    async fn list_all(&self, after: Option<TenantId>, limit: u32) -> Result<Vec<Tenant>> {
+        let mut v: Vec<Tenant> = self
+            .area
+            .lock()
+            .tenants
+            .values()
+            .filter(|t| after.is_none_or(|a| t.id.0 > a.0))
+            .cloned()
+            .collect();
+        v.sort_by_key(|t| t.id.0);
+        v.truncate(limit as usize);
+        Ok(v)
+    }
+
     async fn update(
         &self,
         ctx: &Context,

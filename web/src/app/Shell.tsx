@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState, type FormEvent, type ReactNode } from 'react'
 import { Navigate, Outlet, useLocation, useNavigate, useParams } from 'react-router'
+import { platformAccess, resetPlatformAccess } from '../api/admin'
 import { client, RuumApiError, setSigningOut, setTenant, unwrap, type Schemas } from '../api/client'
 import { memberRoleLabels } from '../components/format'
 import {
@@ -203,6 +204,20 @@ function Header({
   const [menuOpen, setMenuOpen] = useState(false)
   const [startTeam, setStartTeam] = useState(false)
   const [signOutError, setSignOutError] = useState<unknown>()
+  // "Ruum admin" only for platform admins (card ADMIN-1). Others reach /platform only by its
+  // address, where the page says why it is not theirs.
+  const [platformAdmin, setPlatformAdmin] = useState(false)
+  useEffect(() => {
+    let active = true
+    platformAccess()
+      .then((a) => {
+        if (active) setPlatformAdmin(a.platform_admin)
+      })
+      .catch(() => undefined)
+    return () => {
+      active = false
+    }
+  }, [])
   // The search field shows the query only on the search page; it is empty everywhere else.
   const onSearch = location.pathname.endsWith('/search')
   const shownQuery = onSearch ? (new URLSearchParams(location.search).get('q') ?? '') : ''
@@ -224,6 +239,7 @@ function Header({
     // Calls still under way answer 401 once the session ends: they must not race the browser's
     // way to the end-session page with a navigation to sign-in.
     setSigningOut(true)
+    resetPlatformAccess()
     try {
       const res = await unwrap(client.POST('/v1/auth/logout'))
       browser.assign(res.logout_url)
@@ -283,6 +299,7 @@ function Header({
             {link('trash', t('shell.nav.trash'))}
             {link('agents', t('shell.nav.agents'))}
             {isAdmin && link('admin', t('shell.nav.admin'))}
+            {platformAdmin && link('platform', t('shell.nav.platform'))}
           </NavList>
           <NavList end>
             {link('account', me.user.display_name)}

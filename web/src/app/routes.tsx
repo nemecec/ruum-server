@@ -18,6 +18,7 @@ import { SharedPage } from '../pages/files/SharedPage'
 import { TrashPage } from '../pages/files/TrashPage'
 import { NotFoundPage } from '../pages/NotFound'
 import { OAuthConsentPage } from '../pages/OAuthConsent'
+import { PlatformPage } from '../pages/platform/PlatformPage'
 import { ShareLinkPage } from '../pages/share/ShareLinkPage'
 import { SignInPage } from '../pages/SignIn'
 import { RequireSession } from './session'
@@ -50,6 +51,8 @@ export const routes: RouteObject[] = [
           { path: 'members', element: <SectionRedirect to={['admin', 'members']} /> },
           { path: 'audit', element: <SectionRedirect to={['admin', 'audit']} /> },
           { path: 'settings', element: <SectionRedirect to={['admin', 'policy']} /> },
+          // The Ruum admin console (card ADMIN-1): the address in the staging steps.
+          { path: 'platform', element: <SectionRedirect to={['platform']} /> },
           { path: 'oauth/consent', element: <OAuthConsentPage /> },
           { path: 'invitations/accept', element: <AcceptInvitationPage /> },
           {
@@ -74,6 +77,8 @@ export const routes: RouteObject[] = [
               { path: 'agents/connect', element: <ConnectAgentPage /> },
               { path: 'agents/:agentId', element: <AgentPage /> },
               { path: 'account', element: <AccountPage /> },
+              // The Ruum admin console of platform admins (card ADMIN-1); it spans every space.
+              { path: 'platform', element: <PlatformPage /> },
               {
                 path: 'admin',
                 element: <AdminLayout />,

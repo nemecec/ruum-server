@@ -4769,6 +4769,131 @@
       "tone": "neutral",
       "maxLength": 40
     },
+    "platform.change": {
+      "description": "Ruum admin console. Button in a row of the table: opens the dialog that changes the approvals of the space.",
+      "tone": "neutral",
+      "maxLength": 20
+    },
+    "platform.change.label": {
+      "description": "Ruum admin console. Accessible name of the Change button of a row. {space} is the space name.",
+      "tone": "neutral",
+      "maxLength": 80
+    },
+    "platform.col.created": {
+      "description": "Ruum admin console. Column heading: the day the space was made.",
+      "tone": "neutral",
+      "maxLength": 20
+    },
+    "platform.col.kind": {
+      "description": "Ruum admin console. Column heading: personal space or team space.",
+      "tone": "neutral",
+      "maxLength": 20
+    },
+    "platform.col.plan": {
+      "description": "Ruum admin console. Column heading: the plan of the space (Free, Team ...).",
+      "tone": "neutral",
+      "maxLength": 20
+    },
+    "platform.customDomains": {
+      "description": "Ruum admin console. Column heading and checkbox label: apps of the space may use their own domain names.",
+      "tone": "neutral",
+      "maxLength": 30
+    },
+    "platform.dialog.customDomains.hint": {
+      "description": "Ruum admin console, approval dialog. Hint under the checkbox Custom domains.",
+      "tone": "neutral",
+      "maxLength": 120
+    },
+    "platform.dialog.publicApps.hint": {
+      "description": "Ruum admin console, approval dialog. Hint under the checkbox Public apps.",
+      "tone": "neutral",
+      "maxLength": 120
+    },
+    "platform.dialog.reason": {
+      "description": "Ruum admin console, approval dialog. Label of the required text field: why the approvals change.",
+      "tone": "neutral",
+      "maxLength": 20
+    },
+    "platform.dialog.reason.hint": {
+      "description": "Ruum admin console, approval dialog. Hint under the field Reason.",
+      "tone": "neutral",
+      "maxLength": 120
+    },
+    "platform.dialog.title": {
+      "description": "Ruum admin console. Title of the dialog that changes the approvals of one space. {space} is the space name.",
+      "tone": "neutral",
+      "maxLength": 60
+    },
+    "platform.empty": {
+      "description": "Ruum admin console. Empty state of the table of all spaces.",
+      "tone": "calm",
+      "maxLength": 60
+    },
+    "platform.intro": {
+      "description": "Ruum admin console. Intro line above the list of all spaces.",
+      "tone": "neutral",
+      "maxLength": 200
+    },
+    "platform.kind.personal": {
+      "description": "Ruum admin console. Cell value in the column Kind.",
+      "tone": "neutral",
+      "maxLength": 30
+    },
+    "platform.kind.team": {
+      "description": "Ruum admin console. Cell value in the column Kind.",
+      "tone": "neutral",
+      "maxLength": 30
+    },
+    "platform.notAdmin": {
+      "description": "Ruum admin console. Note for a person who is not a platform admin and opened the page by its address.",
+      "tone": "calm",
+      "maxLength": 160
+    },
+    "platform.off": {
+      "description": "Ruum admin console. Badge in a table cell: the approval is turned off.",
+      "tone": "neutral",
+      "maxLength": 12
+    },
+    "platform.on": {
+      "description": "Ruum admin console. Badge in a table cell: the approval is turned on.",
+      "tone": "neutral",
+      "maxLength": 12
+    },
+    "platform.publicApps": {
+      "description": "Ruum admin console. Column heading and checkbox label: apps of the space may be open to everyone, without sign-in.",
+      "tone": "neutral",
+      "maxLength": 30
+    },
+    "platform.saved": {
+      "description": "Ruum admin console. Toast after the approvals of a space were saved. {space} is the space name.",
+      "tone": "neutral",
+      "maxLength": 80
+    },
+    "platform.signInId.hint": {
+      "description": "Ruum admin console, for a person who is not a platform admin. Hint under the ID of the sign-in.",
+      "tone": "calm",
+      "maxLength": 200
+    },
+    "platform.signInId.label": {
+      "description": "Ruum admin console, for a person who is not a platform admin. Label of a read-only field with the technical ID of the sign-in (issuer URL and subject), with a copy button.",
+      "tone": "neutral",
+      "maxLength": 40
+    },
+    "platform.signInId.none": {
+      "description": "Ruum admin console, for a person who is not a platform admin and whose session is older than the feature. Hint.",
+      "tone": "calm",
+      "maxLength": 120
+    },
+    "platform.spaces": {
+      "description": "Ruum admin console. Caption of the table of all spaces of the server.",
+      "tone": "neutral",
+      "maxLength": 40
+    },
+    "platform.title": {
+      "description": "Ruum admin console (platform admins only: approves public apps and custom domains of every space). Page heading.",
+      "tone": "neutral",
+      "maxLength": 40
+    },
     "policy.allowEditLinks": {
       "description": "Space settings, Sharing rules tab: switches for the whole space. Switch: allow links that can edit.",
       "tone": "neutral",
@@ -5431,6 +5556,11 @@
     },
     "shell.nav.files": {
       "description": "App frame on every page: top bar, navigation, space switcher, banners, window title. Navigation item: Files.",
+      "tone": "neutral",
+      "maxLength": 30
+    },
+    "shell.nav.platform": {
+      "description": "App frame on every page: top bar, navigation, space switcher, banners, window title. Navigation item, only for Ruum platform admins: the admin console of the platform (all spaces).",
       "tone": "neutral",
       "maxLength": 30
     },

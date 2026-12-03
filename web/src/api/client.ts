@@ -69,7 +69,7 @@ export function takesTenantHeader(pathname: string): boolean {
 }
 
 /** Adds the tenant header, the CSRF header and an idempotency key to each call. */
-const ruumHeaders: Middleware = {
+export const ruumHeaders: Middleware = {
   onRequest({ request }) {
     request.headers.set('Accept', 'application/json')
     const pathname = new URL(request.url).pathname

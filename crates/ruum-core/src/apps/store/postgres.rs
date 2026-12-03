@@ -506,6 +506,46 @@ pub(crate) fn deployment_ids_sql(after: bool) -> &'static str {
     }
 }
 
+/// Changes the platform admin's approvals of `tenant` in the caller's transaction and reads the
+/// settings back ([`AppStore::set_approval`]).
+async fn approval_in(
+    tx: &mut sqlx::PgConnection,
+    tenant: TenantId,
+    candidates: &[String],
+    change: &ApprovalChange,
+) -> Result<TenantAppSettings> {
+    ensure_in(&mut *tx, tenant, candidates).await?;
+    if let Some(p) = change.public_apps {
+        sqlx::query(
+                "update tenant_app_settings set \
+                 public_apps_approved_at = case when $2 then coalesce(public_apps_approved_at, now()) end, \
+                 public_apps_approved_by = case when $2 then $3 end, updated_at = now() \
+                 where tenant_id = $1",
+            )
+            .bind(tenant)
+            .bind(p)
+            .bind(&change.by)
+            .execute(&mut *tx)
+            .await?;
+    }
+    if let Some(d) = change.custom_domains {
+        sqlx::query(
+                "update tenant_app_settings set \
+                 custom_domains_approved_at = case when $2 then coalesce(custom_domains_approved_at, now()) end, \
+                 custom_domains_approved_by = case when $2 then $3 end, updated_at = now() \
+                 where tenant_id = $1",
+            )
+            .bind(tenant)
+            .bind(d)
+            .bind(&change.by)
+            .execute(&mut *tx)
+            .await?;
+    }
+    read_tenant(&mut *tx, tenant)
+        .await?
+        .ok_or_else(|| Error::Internal("tenant_app_settings row is missing".into()))
+}
+
 #[async_trait]
 impl AppStore for PgAppStore {
     async fn tenant_settings(&self, tenant: TenantId) -> Result<Option<TenantAppSettings>> {
@@ -533,36 +573,22 @@ impl AppStore for PgAppStore {
         change: ApprovalChange,
     ) -> Result<TenantAppSettings> {
         let mut tx = begin_tenant(&self.pool, tenant).await?;
-        ensure_in(&mut tx, tenant, candidates).await?;
-        if let Some(p) = change.public_apps {
-            sqlx::query(
-                "update tenant_app_settings set \
-                 public_apps_approved_at = case when $2 then coalesce(public_apps_approved_at, now()) end, \
-                 public_apps_approved_by = case when $2 then $3 end, updated_at = now() \
-                 where tenant_id = $1",
-            )
-            .bind(tenant)
-            .bind(p)
-            .bind(&change.by)
-            .execute(&mut *tx)
-            .await?;
-        }
-        if let Some(d) = change.custom_domains {
-            sqlx::query(
-                "update tenant_app_settings set \
-                 custom_domains_approved_at = case when $2 then coalesce(custom_domains_approved_at, now()) end, \
-                 custom_domains_approved_by = case when $2 then $3 end, updated_at = now() \
-                 where tenant_id = $1",
-            )
-            .bind(tenant)
-            .bind(d)
-            .bind(&change.by)
-            .execute(&mut *tx)
-            .await?;
-        }
-        let t = read_tenant(&mut tx, tenant)
-            .await?
-            .ok_or_else(|| Error::Internal("tenant_app_settings row is missing".into()))?;
+        let t = approval_in(&mut tx, tenant, candidates, &change).await?;
+        tx.commit().await?;
+        Ok(t)
+    }
+
+    async fn set_approval_audited(
+        &self,
+        candidates: &[String],
+        change: ApprovalChange,
+        ctx: &Context,
+        entry: crate::audit::NewAuditEntry,
+        _audit: &dyn crate::audit::AuditLog,
+    ) -> Result<TenantAppSettings> {
+        let mut tx = begin_tenant(&self.pool, ctx.tenant).await?;
+        let t = approval_in(&mut tx, ctx.tenant, candidates, &change).await?;
+        crate::audit::postgres::record_in(&mut tx, ctx, entry).await?;
         tx.commit().await?;
         Ok(t)
     }

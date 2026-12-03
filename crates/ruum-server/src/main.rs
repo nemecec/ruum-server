@@ -139,8 +139,29 @@ async fn main() -> anyhow::Result<()> {
             content_url: config.content_url.clone(),
             dav_url: config.dav_url.clone(),
             signup: config.signup.clone().map(std::sync::Arc::new),
+            platform_admins: std::sync::Arc::new(config.platform_admins.clone()),
         },
     );
+    if config.platform_admins.is_empty() {
+        tracing::info!(
+            "the admin console has no platform admins (RUUM_PLATFORM_ADMINS is not set)"
+        );
+    } else {
+        tracing::info!(
+            admins = config.platform_admins.len(),
+            "the admin console is open to the listed platform admins"
+        );
+        if let Some(issuer) = config.oidc_issuer.as_deref()
+            && config
+                .platform_admins
+                .issuers()
+                .any(|i| i != issuer.trim_end_matches('/'))
+        {
+            tracing::warn!(
+                "RUUM_PLATFORM_ADMINS lists an issuer that is not RUUM_OIDC_ISSUER; such an entry never matches a sign-in"
+            );
+        }
+    }
     match &config.signup {
         Some(list) => tracing::info!(
             entries = list.len(),

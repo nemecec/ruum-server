@@ -225,6 +225,9 @@ printf 'DATABASE_URL=postgres://ruum:%s@pg-rw.data.svc.cluster.local:5432/ruum?s
   # The sign-up allow-list (review 1 B-5). The server is closed when it is set.
   printf 'RUUM_SIGNUP_ALLOWED_EMAILS=%s\n' "$STG_ALLOWED_EMAILS"
   [[ -z "${STG_ALLOWED_UNVERIFIED_EMAILS:-}" ]] || printf 'RUUM_SIGNUP_ALLOWED_UNVERIFIED_EMAILS=%s\n' "$STG_ALLOWED_UNVERIFIED_EMAILS"
+  # The platform admins of the admin console (card ADMIN-1): <issuer>#<subject> entries of the
+  # identities that may approve public apps and custom domains. Unset: nobody.
+  [[ -z "${STG_PLATFORM_ADMINS:-}" ]] || printf 'RUUM_PLATFORM_ADMINS=%s\n' "$STG_PLATFORM_ADMINS"
 } | secret ruum ruum-server-env
 
 # The app runtime (card I-6). The gateway's role may only execute ruum_app_host_lookup; the grants

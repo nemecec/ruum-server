@@ -6,6 +6,7 @@ import { blake3Hex } from '../upload/chunker'
 import type { paths, Schemas } from '../api/client'
 import { type CreateUploadRequest, type Upload } from '../api/uploads'
 import { databaseHandlers } from './databases'
+import { platformHandlers } from './platform'
 import { byUser, db, ids, userRef } from './db'
 
 type Method = 'get' | 'post' | 'put' | 'patch' | 'delete'
@@ -1221,4 +1222,7 @@ export const handlers: HttpHandler[] = [
 
   // ------------------------------------------------------------------ databases (src/mocks/databases.ts, card U-2a)
   ...databaseHandlers(),
+
+  // ------------------------------------------------------------------ platform admin console (src/mocks/platform.ts, card ADMIN-1)
+  ...platformHandlers(),
 ]

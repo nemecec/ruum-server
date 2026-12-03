@@ -317,6 +317,13 @@ pub trait TenantStore: Send + Sync {
     /// A system lookup of a tenant without an access check, for authentication and for the
     /// policy checks of other areas (for example the sharing area reads `policy`).
     async fn find(&self, tenant: TenantId) -> Result<Tenant>;
+    /// A system listing of every tenant without an access check, for the platform admin console
+    /// only (`crate::admin`, card ADMIN-1): at most `limit` tenants with an ID after `after`, in
+    /// ID order (the order of creation). The default lists none.
+    async fn list_all(&self, after: Option<TenantId>, limit: u32) -> Result<Vec<Tenant>> {
+        let _ = (after, limit);
+        Ok(Vec::new())
+    }
     /// Renames the tenant and changes its policy. Users only; needs `admin`.
     async fn update(
         &self,

@@ -9,6 +9,7 @@ import { getResponse } from 'msw'
 import { db } from './db'
 import { appHandlers, setMockStepMs } from './apps'
 import { handlers, setMockLatency } from './handlers'
+import { setPlatformAdmin } from './platform'
 
 export function startMockApi(): void {
   // The sign-in redirects are full page loads, which `fetch` does not see. The dev server answers
@@ -19,6 +20,8 @@ export function startMockApi(): void {
     document.cookie = `ruum_csrf=${crypto.randomUUID()}; Path=/; SameSite=Lax`
   }
   setMockLatency(150)
+  // `?mockPlatformAdmin=1` on a page load: the person is a Ruum platform admin (card ADMIN-1).
+  if (new URLSearchParams(location.search).get('mockPlatformAdmin') === '1') setPlatformAdmin(true)
   // `?mockStepMs=1500` on a page load: each app deployment step takes that long, for UX checks of
   // a running step. It holds for this tab (sessionStorage); `?mockStepMs=0` turns it off.
   try {

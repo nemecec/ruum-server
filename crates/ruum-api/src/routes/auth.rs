@@ -543,10 +543,12 @@ async fn finish_callback(
         .get(USER_AGENT)
         .and_then(|v| v.to_str().ok())
         .map(str::to_string);
+    // The session keeps the identity of this sign-in: the platform admin check reads it (card
+    // ADMIN-1), never the other identities of the account.
     let (session, session_secret) = state
         .services
         .identity
-        .create_session(user.id, user_agent)
+        .create_session_signed_in(user.id, user_agent, &login.issuer, &login.subject)
         .await?;
     if let Err(e) = events::sign_in(
         state.services.audit.as_ref(),

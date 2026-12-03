@@ -409,6 +409,28 @@ pub trait IdentityStore: Send + Sync {
         user: UserId,
         user_agent: Option<String>,
     ) -> Result<(Session, String)>;
+    /// Starts a web session like [`IdentityStore::create_session`] and keeps the identity of the
+    /// sign-in that made it: the linked identity of `user` with this `issuer` and `subject`
+    /// (card ADMIN-1). An identity that is not linked to `user` is kept as none. The default
+    /// keeps no identity.
+    async fn create_session_signed_in(
+        &self,
+        user: UserId,
+        user_agent: Option<String>,
+        issuer: &str,
+        subject: &str,
+    ) -> Result<(Session, String)> {
+        let _ = (issuer, subject);
+        self.create_session(user, user_agent).await
+    }
+    /// The identity that the live session `session` signed in with, while it is still linked to
+    /// the session's user. `None` for an ended or unknown session, or one made without an identity
+    /// (by the previous release, or by [`IdentityStore::create_session`]). The platform admin check
+    /// reads it (`crate::admin`). The default keeps no identity.
+    async fn session_identity(&self, session: Uuid) -> Result<Option<Identity>> {
+        let _ = session;
+        Ok(None)
+    }
     /// Finds a live session by the secret from the cookie, and marks it as seen.
     async fn session_by_secret(&self, secret: &str) -> Result<Session>;
     /// The live sessions of a user, newest first.

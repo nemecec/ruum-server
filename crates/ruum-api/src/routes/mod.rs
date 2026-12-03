@@ -1,6 +1,7 @@
 //! One router per area. The handler names are the `operationId`s of `contracts/openapi.yaml`
 //! in snake_case.
 
+pub mod admin;
 pub mod agents;
 pub mod apps;
 pub mod audit;
