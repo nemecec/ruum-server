@@ -813,26 +813,33 @@ The orchestrator (the platform first, then the checks, then the switch):
        ruum.managed=ruum-runtime,ruum.env=live -L ruum.app,ruum.instance` shows one Running pod
        for the app ID.
     2. `deploy/staging/tool.sh bash deploy/staging/ops/first-sandbox-check.sh --app <app id>
-       --host <host>` (or `--instance <instance id>`). It stops before it changes anything when
-       the pod's log does not start with `sbx1-app=node22-secret`. It checks, printing counts
-       only: `kubectl -n ruum-apps logs <pod> -c app` shows `<hidden secret>` for both secret
-       lines and not the value; the node's CRI file (`talosctl -n <node IP> read
-       /var/log/pods/ruum-apps_<pod>_<uid>/app/<n>.log` through the admin tunnel) holds no copy
-       of the value; `kubectl -n ruum-apps exec <pod> -c app -- sh -c 'echo x > /proc/1/fd/1'`
-       fails with "Permission denied" and the app's `/proc1` reports its write refused (the
-       supervisor is not dumpable under gVisor); `runtime_launches` (the platform database, as
-       postgres) holds exactly one row for the pod's uid; the server logs have no `refused` line
-       and no second launch for it. Then a pod made by hand as a copy of it: the check deletes
-       the pod and creates the copy under the same name; the copy gets no launch (no row; the `a
-       supervisor request was refused` lines are counted), and within about a minute the server
-       ends the run as killed and deletes the copy (`... that its run's seal does not name ... is
-       ended (backlog I620-8)`). Last, requests to the host wake the app: the new pod gets
-       exactly one launch and `runtime_launches` of the app's instances grows by exactly one.
-       Exit 0: every line `PASS`; 1: a `FAIL` (a defect: stop and report it); 3: `BLOCKED` lines
-       only (the secret before W-4; a copy that went without the I620-8 line because the server
-       saw the pod gone before the copy was there: run the check again once the app is awake).
-       `--no-copy` runs only the read-only checks.
-    3. Not part of the check: an app whose image does not pull stays `starting` and ends as
+       --host <host>`. The app ID from the person is what lets the check change a pod: it takes
+       only the pod with the driver's label `ruum.app=<app id>`, named for its instance, whose log
+       starts with `sbx1-app=node22-secret`; otherwise it stops before it changes anything. It
+       checks, printing counts only, never app output: `kubectl -n ruum-apps logs <pod> -c app`
+       shows `<hidden secret>` for both secret lines and not the value; the node's CRI file
+       (`talosctl -n <node IP> read /var/log/pods/ruum-apps_<pod>_<uid>/app/<n>.log` through the
+       admin tunnel) holds no copy of the value; `kubectl -n ruum-apps exec <pod> -c app -- sh -c
+       'echo x > /proc/1/fd/1'` fails with "/proc/1/fd/1: Permission denied" and the app's
+       `/proc1` reports its write refused (the supervisor is not dumpable under gVisor);
+       `runtime_launches` (the platform database, as postgres) holds exactly one row for the
+       pod's uid; the server logs (current and previous containers) have no `refused` line and no
+       second launch for it. Then it waits until the app scales to zero (the node22 idle timeout,
+       15 minutes; nobody may open the app meanwhile), wakes it with requests to the host, and
+       checks that the new pod got exactly one launch and `runtime_launches` of the app's
+       instances grew by exactly one. Last, a pod made by hand as a copy of the new pod: the
+       check deletes the pod (its uid as precondition) and creates the copy under the same name;
+       the copy gets no launch (no row; `a supervisor request was refused` in the server log), and
+       within about a minute the server ends the run as killed and deletes the copy (`... that its
+       run's seal does not name ... is ended (backlog I620-8)`). A log read that reaches the byte
+       limit fails (incomplete). Exit 0: every line `PASS`; 1: a `FAIL` (a defect: stop and report
+       it); 3: `BLOCKED` lines only (the secret before W-4; the server ended the copy before its
+       supervisor asked, or saw the pod gone before the copy was there: publish again and run the
+       check again). `--no-copy` leaves out the copy; without `--host` the wake is left out.
+    3. After the copy the app's run has ended as killed, and a request does not restart an
+       exited instance (it answers "crashed"): the person deploys and publishes the app again
+       (steps 2 and 4) before the next run of the check.
+    4. Not part of the check: an app whose image does not pull stays `starting` and ends as
        killed after 10 minutes (`... past the start deadline is ended (backlog I6-21)`). In normal
        operation neither that line nor the I620-8 line appears. (`kill -9 1` from the app ends the
        sandbox under gVisor, I620-15: not a check.)
