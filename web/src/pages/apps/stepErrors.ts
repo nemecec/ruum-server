@@ -1,0 +1,120 @@
+// The people's copy of a failed deployment step (card P-142, copy.md 3.9 "Step errors"): what went
+// wrong and what to do, in plain words, from the step's `AppStageError`.
+//
+// The API gives a failed step its `code` (an `ErrorCode`), a `hint` and `details`; the server's
+// own reason (`build_unavailable`, `crashed`, ...) goes only into the event
+// `app.deployment_failed`. So this file reads the reason back from the step name, the code, the
+// hint and the typed fields of `details` (`runtime_error`, `exit_code`). Where the server sends the
+// same fields for several reasons, they share one message. The server writes these failures in
+// ruum-core `apps/deployments/stages.rs` (static apps, bindings) and `node22.rs` (the builder and
+// the start of a node22 app):
+//
+// | Step     | Server reason                  | code / hint / details                             | Message          |
+// |----------|--------------------------------|---------------------------------------------------|------------------|
+// | build    | build_failed                   | validation_failed                                 | buildFailed      |
+// | build    | build_timed_out                | internal, runtime_error build_timed_out           | buildTimedOut    |
+// | build    | build_unavailable (no slot)    | internal, hint "try again in a few minutes",      | buildUnavailable |
+// |          |                                | runtime_error runtime_unavailable                 |                  |
+// | build    | build_unavailable (other)      | internal, another runtime_error, or none          | ourSide          |
+// | build    | runtime_not_ready              | internal                                          | ourSide          |
+// | bindings | binding_not_allowed            | permission_denied, hint binding_not_allowed       | bindingNotAllowed|
+// | bindings | bindings_not_ready             | conflict, hint bindings_not_ready                 | bindingsNotReady |
+// | bindings | (database branch)              | conflict, hint database_branch_not_ready          | databaseNotReady |
+// | bindings | binding_invalid                | validation_failed, hint a JSON pointer            | bindingInvalid   |
+// | bindings | bindings_failed                | internal (or another code)                        | ourSide          |
+// | image    | static_root_empty              | validation_failed, hint /static/root              | staticRootEmpty  |
+// | image    | quota_exceeded                 | quota_exceeded                                    | tooLarge         |
+// | image    | image_failed                   | internal                                          | ourSide          |
+// | start    | crashed                        | internal, details.exit_code                       | crashed          |
+// | start    | runtime_refused (no capacity)  | internal, runtime_error runtime_unavailable       | startUnavailable |
+// | start    | runtime_refused (other)        | internal, another runtime_error                   | ourSide          |
+// | start    | not_ready, unhealthy,          | internal, no hint, no typed details               | startFailed      |
+// |          | not_running, start_failed,     |                                                   |                  |
+// |          | runtime_not_ready,             |                                                   |                  |
+// |          | bindings_failed                |                                                   |                  |
+// | check    | check_failed                   | validation_failed, hint /check/routes             | checkRoutes      |
+// | check    | index_unreadable               | internal                                          | ourSide          |
+//
+// Also known from other cards: hint `secret_missing`, code `migration_failed` and
+// `payload_too_large`. Any other code gets the generic message with the code in it.
+
+import { t, type MessageKey } from '../../i18n'
+import type { Stage } from './api'
+
+/** The plain message of a failed step, and whether the page knew the error. */
+export type StepProblem = { text: string; known: boolean }
+
+/** The `details` field of a step error that the server types (never names from the archive). */
+function detail(s: Stage, field: 'runtime_error' | 'exit_code'): unknown {
+  const details = s.error?.details
+  return details && typeof details === 'object' ? (details as Record<string, unknown>)[field] : undefined
+}
+
+/** The message key of a failed step, or null when the page does not know the error. */
+export function stepProblemKey(s: Stage): MessageKey | null {
+  const code: string = s.error?.code ?? ''
+  const hint = s.error?.hint ?? ''
+  const runtime = detail(s, 'runtime_error')
+  // The hints and codes that say the same thing in every step.
+  if (hint === 'secret_missing') return 'apps.error.secretMissing'
+  if (hint === 'binding_not_allowed') return 'apps.error.bindingNotAllowed'
+  if (hint === 'bindings_not_ready') return 'apps.stepError.bindingsNotReady'
+  if (hint === 'database_branch_not_ready' || hint === 'database_branches_not_ready') return 'apps.stepError.databaseNotReady'
+  if (code === 'migration_failed') return 'apps.stepHelp.migration'
+  if (code === 'quota_exceeded' || code === 'payload_too_large') return 'apps.error.tooLarge'
+  switch (s.name) {
+    case 'build':
+      if (code === 'validation_failed') return 'apps.stepError.buildFailed'
+      if (code !== 'internal') return null
+      if (runtime === 'build_timed_out') return 'apps.stepError.buildTimedOut'
+      if (runtime === 'runtime_unavailable') return 'apps.stepError.buildUnavailable'
+      return 'apps.stepError.ourSide'
+    case 'bindings':
+      if (code === 'permission_denied') return 'apps.error.bindingNotAllowed'
+      if (code === 'validation_failed') return 'apps.stepError.bindingInvalid'
+      if (code === 'internal') return 'apps.stepError.ourSide'
+      return null
+    case 'image':
+      if (code === 'validation_failed') return 'apps.stepError.staticRootEmpty'
+      if (code === 'internal') return 'apps.stepError.ourSide'
+      return null
+    case 'start':
+      if (code !== 'internal') return null
+      if (detail(s, 'exit_code') !== undefined) return 'apps.stepError.crashed'
+      if (runtime === 'runtime_unavailable') return 'apps.stepError.startUnavailable'
+      if (runtime !== undefined) return 'apps.stepError.ourSide'
+      return 'apps.stepError.startFailed'
+    case 'check':
+      if (code === 'validation_failed') return 'apps.stepError.checkRoutes'
+      if (code === 'internal') return 'apps.stepError.ourSide'
+      return null
+    default:
+      return code === 'internal' ? 'apps.stepError.ourSide' : null
+  }
+}
+
+/** The plain message of a failed step: a known error's copy, else the generic one with its code. */
+export function stepProblem(s: Stage): StepProblem {
+  const key = stepProblemKey(s)
+  if (key) return { text: t(key), known: true }
+  return { text: t('apps.stepError.unknown', { code: s.error?.code || s.name }), known: false }
+}
+
+/**
+ * The technical details of a failed step as JSON, for the copy button: what an agent or support
+ * needs to find the failure (the step, the error and the ID of the preview or version).
+ */
+export function stepErrorReport(s: Stage, deploymentId: string): string {
+  return JSON.stringify(
+    {
+      deployment_id: deploymentId,
+      step: s.name,
+      code: s.error?.code ?? null,
+      hint: s.error?.hint ?? null,
+      message: s.message,
+      details: s.error?.details ?? null,
+    },
+    null,
+    2,
+  )
+}

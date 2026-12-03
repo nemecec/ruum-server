@@ -171,6 +171,41 @@ test('the new-app picker says a folder has no app.yaml before any app is made', 
   await expect(d).toHaveCount(0)
 })
 
+test('a failed step says in plain words what went wrong, with the technical details folded (card P-142)', async ({ page, context }, info) => {
+  test.setTimeout(300_000)
+  const { run } = readRun()
+  const folder = `empty-root-${run}-${Date.now().toString(36)}`
+  // static.root names a folder that the upload does not have: the server fails the step
+  // "Packaging" with validation_failed and the hint /static/root (ruum-core static_root_empty).
+  const dir = siteFolder(info.outputPath(), folder, {
+    'app.yaml': 'runtime: static\nstatic:\n  root: public\n',
+    'index.html': '<!doctype html><title>Plants</title><h1>Plants</h1>\n',
+  })
+  await uploadFolder(page, dir, 2)
+  await newApp(page, folder, uniqueName('Empty root', run))
+  await expect(page.getByRole('status').getByText(/^Failed at step \d: Packaging$/)).toBeVisible({ timeout: 120_000 })
+  const step = page.getByRole('list', { name: 'Steps' }).getByRole('listitem').filter({ hasText: 'Packaging' })
+  await expect(
+    step.getByText('The folder that app.yaml names in static.root has no files. Check static.root in app.yaml, then try again.'),
+  ).toBeVisible()
+  await expect(step.getByText(/Code for your agent/)).toHaveCount(0)
+  // The code, the hint, the server's message and the preview's ID are folded.
+  await expect(step.getByText('validation_failed')).toBeHidden()
+  await step.getByText('Technical details').click()
+  await expect(step.getByText('validation_failed')).toBeVisible()
+  await expect(step.getByText('/static/root', { exact: true })).toBeVisible()
+  await expect(step.getByText('the static root of the archive holds no files')).toBeVisible()
+  await expect(step.getByText('Preview ID')).toBeVisible()
+  // Ann has no agent in this space: no hint to give the details to one.
+  await expect(step.getByText(/give them to your agent/)).toHaveCount(0)
+  await context.grantPermissions(['clipboard-read', 'clipboard-write'])
+  await step.getByRole('button', { name: 'Copy technical details' }).click()
+  await expect(step.getByRole('button', { name: 'Copy technical details' })).toHaveText('Copied')
+  const copied = JSON.parse(await page.evaluate(() => navigator.clipboard.readText()))
+  expect(copied).toMatchObject({ step: 'image', code: 'validation_failed', hint: '/static/root' })
+  expect(copied.deployment_id).toMatch(/^[0-9a-f-]{36}$/)
+})
+
 test('a node22 app builds and starts', async ({ page }, info) => {
   test.skip(process.env.RUUM_E2E_NODE22 !== '1', 'needs the Kubernetes builder (RUUM_BUILDER=kubernetes); the laptop stack has none')
   test.setTimeout(600_000)
