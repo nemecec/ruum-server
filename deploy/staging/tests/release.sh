@@ -21,6 +21,7 @@ mkdir -p "$TMP/bin"
 cat >"$TMP/bin/git" <<EOF
 #!/usr/bin/env bash
 printf 'git %s\n' "\$*" >>"\$FAKE_STATE/calls"
+if [[ -f "\$FAKE_STATE/git-fail" && " \$* " == *" \$(cat "\$FAKE_STATE/git-fail") "* ]]; then echo "fake git: failure" >&2; exit 128; fi
 exec "$REAL_GIT" "\$@"
 EOF
 cat >"$TMP/bin/docker" <<'EOF'
@@ -207,6 +208,30 @@ GIT_AUTHOR_EMAIL="neeme@praks.net neeme@praks.net" GIT_COMMITTER_EMAIL=bot@examp
 release ops/x
 code 1 "refuses an author email with spaces that repeats the allowed one (Kimi review)"
 
+setup emptyemail
+GIT_COMMITTER_EMAIL="" "$REAL_GIT" -C "$W" -c user.useConfigOnly=false commit -q --allow-empty -m "empty committer email" 2>/dev/null ||
+  { tree="$("$REAL_GIT" -C "$W" write-tree)"; c="$(GIT_COMMITTER_EMAIL="" "$REAL_GIT" -C "$W" commit-tree "$tree" -p HEAD -m "empty committer email")"; "$REAL_GIT" -C "$W" reset -q --hard "$c"; }
+[[ -z "$("$REAL_GIT" -C "$W" log -1 --format=%ce)" ]] || bad "release: the fixture has no empty committer email"
+release ops/x
+code 1 "refuses an empty committer email (Kimi review)"
+setup emptyauthor
+tree="$("$REAL_GIT" -C "$W" write-tree)"
+c="$(GIT_AUTHOR_EMAIL="" "$REAL_GIT" -C "$W" commit-tree "$tree" -p HEAD -m "empty author email")"
+"$REAL_GIT" -C "$W" reset -q --hard "$c"
+c="$("$REAL_GIT" -C "$W" commit-tree "$tree" -p HEAD -m "a later commit")"
+"$REAL_GIT" -C "$W" reset -q --hard "$c"
+release ops/x
+code 1 "refuses an empty author email in the middle of the range"
+
+setup bigcoauthor
+for _ in $(seq 1 60); do
+  head -c 4000 /dev/zero | tr '\0' 'x' >"$TMP/msg"
+  "$REAL_GIT" -C "$W" commit -q --allow-empty -F "$TMP/msg"
+done
+"$REAL_GIT" -C "$W" commit -q --allow-empty -m "newest" -m "Co-Authored-By: Someone <s@example.com>"
+release ops/x
+code 1 "refuses a Co-Authored-By line in the newest of many long commits (no SIGPIPE, Kimi review)"
+
 setup coauthor
 "$REAL_GIT" -C "$W" commit -q --allow-empty -m "change" -m "Co-Authored-By: Someone <s@example.com>"
 release ops/x
@@ -259,13 +284,13 @@ echo "== release.sh: CI runs"
 setup flaky
 view completed failure >"$S/view-101"
 jobs "unit tests and migrations" >"$S/jobs-101"
-printf 'unit tests and migrations\tUNKNOWN STEP\t2026-12-03T10:00:00Z   FAIL  memory: a memory hog ends as out of memory (Exited)\n' >"$S/log-101"
+printf 'unit tests and migrations\tUNKNOWN STEP\t2026-12-03T10:00:00Z   FAIL  memory: a memory hog ends as out of memory (Exited)\nunit tests and migrations\tUNKNOWN STEP\t2026-12-03T10:00:01Z test the_sandbox_holds ... FAILED\n' >"$S/log-101"
 view in_progress "" >"$S/view-101-rerun.1"
 view completed success >"$S/view-101-rerun"
 release ops/x
 code 0 "a known flaky failure of ci is run again once and the release goes on"
 [[ "$(grep -c 'gh run rerun 101 --repo nemecec/ruum-server --failed' "$S/calls")" == 1 ]] && ok "release: one rerun of the failed jobs" || bad "release: reruns: $(grep -c 'run rerun' "$S/calls")"
-has "known flaky check, memory: a memory hog ends as out of memory" "names the flaky check"
+has "known flaky check, FAIL  memory: a memory hog ends as out of memory" "names the flaky check"
 ls "$S/logs/"ci-of-ops-x-101-*.log >/dev/null 2>&1 && ok "release: the log of the failed run is saved first" || bad "release: no saved log: $(ls "$S/logs" 2>&1)"
 
 setup infra
@@ -281,7 +306,7 @@ setup twice
 view completed failure >"$S/view-101"
 view completed failure >"$S/view-101-rerun"
 jobs "unit tests and migrations" >"$S/jobs-101"
-printf 'unit tests and migrations\tx\tFAIL  memory: a memory hog ends as out of memory\n' >"$S/log-101"
+printf 'unit tests and migrations\tx\tFAIL  memory: a memory hog ends as out of memory\nunit tests and migrations\tx\ttest the_sandbox_holds ... FAILED\n' >"$S/log-101"
 release ops/x
 code 1 "a second failure after the rerun stops the release"
 [[ "$(grep -c 'run rerun' "$S/calls")" == 1 ]] && ok "release: never more than one rerun" || bad "release: more than one rerun"
@@ -311,6 +336,52 @@ jobs "unit tests and migrations" >"$S/jobs-101"
 printf 'unit tests and migrations\tx\t  FAIL  memory: a memory hog ends as out of memory (Exited)\nunit tests and migrations\tx\t  FAIL  network: the metadata address is not reached\nunit tests and migrations\tx\ttest the_sandbox_holds ... FAILED\n' >"$S/log-101"
 release ops/x
 code 1 "a flaky memory row next to another failed sandbox row is not run again"
+setup colour
+view completed failure >"$S/view-101"
+jobs "unit tests and migrations" >"$S/jobs-101"
+printf 'unit tests and migrations\tx\t  FAIL  memory: a memory hog ends as out of memory\nunit tests and migrations\tx\ttest the_sandbox_holds ... \033[31mFAILED\033[0m\nunit tests and migrations\tx\ttest other::real_failure ... \033[31mFAILED\033[0m\n' >"$S/log-101"
+release ops/x
+code 1 "a coloured log with a real failed test next to the flaky one is not run again (Kimi review)"
+not_called "gh run rerun" "no rerun for the coloured real failure"
+setup colourflaky
+view completed failure >"$S/view-101"
+view completed success >"$S/view-101-rerun"
+jobs "unit tests and migrations" >"$S/jobs-101"
+printf 'unit tests and migrations\tx\t  \033[1mFAIL\033[0m  memory: a memory hog ends as out of memory\nunit tests and migrations\tx\ttest the_sandbox_holds ... \033[31mFAILED\033[0m\n' >"$S/log-101"
+release ops/x
+code 0 "a coloured log of only the flaky check is run again once"
+setup passingflaky
+view completed failure >"$S/view-101"
+jobs "unit tests and migrations" >"$S/jobs-101"
+printf 'unit tests and migrations\tx\t  pass  memory: a memory hog ends as out of memory (OutOfMemory)\nunit tests and migrations\tx\terror[E0425]: cannot find value\n' >"$S/log-101"
+release ops/x
+code 1 "a passing memory row next to a compile error is no evidence for a rerun (Kimi review)"
+not_called "gh run rerun" "no rerun without a failed flaky row"
+setup conformance
+view completed failure >"$S/view-101"
+view completed success >"$S/view-101-rerun"
+jobs "unit tests and migrations" >"$S/jobs-101"
+printf 'unit tests and migrations\tx\t  FAIL  memory_limit_enforced (a job over its memory limit ended with ExitStatus { reason: Completed, code: Some(137) })\nunit tests and migrations\tx\ttest the_docker_driver_passes_the_conformance_suite ... FAILED\n' >"$S/log-101"
+release ops/x
+code 0 "the conformance memory case in its real format is run again once (Kimi review)"
+setup nolog
+view completed failure >"$S/view-101"
+jobs "unit tests and migrations" >"$S/jobs-101"
+cat >"$S/log-101" <<'LOG'
+unit tests and migrations	x	  FAIL  memory: a memory hog ends as out of memory
+unit tests and migrations	x	test the_sandbox_holds ... FAILED
+LOG
+printf '#!/usr/bin/env bash\nif [[ "$*" == *--log-failed* ]]; then cat "$FAKE_STATE/log-101"; exit 1; fi\nexec %q "$@"\n' "$TMP/bin/gh" >"$S/gh"
+chmod +x "$S/gh"
+RC=0; OUT="$(cd "$W" && env -u GH_TOKEN PATH="$S:$TMP/bin:$PATH" FAKE_STATE="$S" RUUM_RELEASE_LOG_DIR="$S/logs" \
+  RUUM_RELEASE_POLL=0 RUUM_RELEASE_APPEAR_TIMEOUT=0 RUUM_RELEASE_IMAGES_WAIT=0 bash deploy/staging/release.sh ops/x 2>&1)" || RC=$?
+code 1 "a log that could not be read in full is no evidence for a rerun (Kimi review)"
+not_called "gh run rerun" "no rerun after a failed log download"
+setup gitfail
+echo "log" >"$S/git-fail"
+release ops/x
+code 1 "a failing git log stops the checks (it is not an empty range)"
+[[ -z "$(origin_at gitfail ops/x)" ]] && ok "release: nothing is pushed after a failed git log" || bad "release: pushed after a failed git log"
 setup infratest
 view completed failure >"$S/view-101"
 jobs "unit tests and migrations" >"$S/jobs-101"
@@ -323,6 +394,38 @@ jobs "unit tests" >"$S/jobs-101"
 printf 'unit tests\tx\terror: real failure\nother unit tests\tx\tCould not resolve host: x\n' >"$S/log-101"
 release ops/x
 code 1 "the lines of another job whose name ends the same do not count (Kimi review)"
+setup logfail
+mkdir -p "$S/logs" && chmod 555 "$S/logs"
+echo "FAIL x" >"$S/checks-out"
+release ops/x
+chmod 755 "$S/logs"
+code 1 "a log file that cannot be written stops the release (Kimi review)"
+has "cannot write" "names the log write failure"
+not_called "deploy.sh" "nothing after a failed log write"
+
+setup helper
+release ops/x
+helper="$(grep -oE "credential.helper=![^ ].*; f" "$S/calls" | head -n 1 | sed 's/^credential.helper=//')"
+cred="$(printf 'protocol=https\nhost=github.com\n\n' | env -u GH_TOKEN PATH="$TMP/bin:$PATH" FAKE_STATE="$S" "$REAL_GIT" -c credential.helper= -c "credential.helper=$helper" credential fill 2>&1)"
+[[ "$cred" == *"username=nemecec"* && "$cred" == *"password=$TOKEN"* ]] &&
+  ok "release: the push's credential helper gives git the gh user's token" || bad "release: the credential helper answer: ${cred//$TOKEN/<token>}"
+! grep -rqF "$TOKEN" "$S/logs" 2>/dev/null && ok "release: no log file holds the token" || bad "release: a log file holds the token"
+
+setup meta
+b='ops/$(touch${IFS}pwned)`touch${IFS}pwned2`'
+"$REAL_GIT" -C "$W" branch -q -m ops/x "$b"
+cp "$S/list-ci-ops_x" "$S/list-ci-${b//\//_}"
+release "$b"
+code 0 "a branch name with shell characters is released as data"
+[[ ! -e "$W/pwned" && ! -e "$W/pwned2" && ! -e "$W/deploy/staging/pwned" ]] && ok "release: nothing in the branch name runs" || bad "release: the branch name ran a command"
+[[ "$(origin_at meta "$b")" == "$SHA" ]] && ok "release: the branch with shell characters is pushed by name" || bad "release: the branch was not pushed by name"
+setup hostilejob
+view completed failure >"$S/view-101"
+printf '{"jobs":[{"name":".*","conclusion":"failure"}]}\n' >"$S/jobs-101"
+printf 'unit tests\tx\t  FAIL  memory: a memory hog ends as out of memory\nunit tests\tx\ttest the_sandbox_holds ... FAILED\n' >"$S/log-101"
+release ops/x
+code 1 "a job name with regex characters matches only its own lines"
+
 setup xtrace
 RC=0; OUT="$(cd "$W" && env -u GH_TOKEN PATH="$TMP/bin:$PATH" FAKE_STATE="$S" RUUM_RELEASE_LOG_DIR="$S/logs" \
   RUUM_RELEASE_POLL=0 RUUM_RELEASE_APPEAR_TIMEOUT=0 RUUM_RELEASE_IMAGES_WAIT=0 bash -x deploy/staging/release.sh ops/x 2>&1)" || RC=$?

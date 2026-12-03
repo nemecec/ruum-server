@@ -58,11 +58,13 @@ GITLEAKS_IMAGE="${RUUM_RELEASE_GITLEAKS_IMAGE:-zricethezav/gitleaks:v8.18.4}"
 
 # Failures of a CI job that a rerun may fix: the infrastructure of the runner or of GitHub.
 INFRA_RE='Temporary failure in name resolution|Could not resolve host|Failed to upload artifact|Failed to CreateArtifact|Unable to download artifact|ECONNRESET|ETIMEDOUT|TLS handshake timeout|The runner has received a shutdown signal|lost communication with the server|502 Bad Gateway|503 Service Unavailable|toomanyrequests'
-# Known flaky checks (backlog T-75, T-78, T-109): the Docker sandbox memory checks. A job counts
-# as flaky only when these are its only failures: every failed test is one of FLAKY_TESTS_RE and
-# every failed row of the sandbox report is the memory row.
-FLAKY_RE='memory: a memory hog ends as out of memory|memory_limit_enforced'
-FLAKY_TESTS_RE='^(.*::)?(the_sandbox_holds|memory_limit_enforced)$'
+# Known flaky checks (backlog T-75, T-78, T-109): the Docker sandbox memory checks, the row of
+# the sandbox report and the case of the Docker conformance suite. A job counts as flaky only when
+# they are its only failures: at least one failed test and one failed row, every failed test
+# (cargo: "test NAME ... FAILED") one of FLAKY_TESTS_RE, every failed row ("FAIL  NAME") one of
+# FLAKY_RE.
+FLAKY_RE='FAIL  (memory: a memory hog ends as out of memory|memory_limit_enforced)( |$)'
+FLAKY_TESTS_RE='^(the_sandbox_holds|the_docker_driver_passes_the_conformance_suite)$'
 # Network errors of the platform step that a repeat may fix.
 NET_RE='connection reset|connection refused|i/o timeout|TLS handshake timeout|Unable to connect to the server|no route to host|unexpected EOF|Connection timed out|Could not resolve|ssh: connect to host|broken pipe|http2: client connection lost'
 
@@ -135,9 +137,13 @@ run_state() {
 # failed for a reason a rerun may fix.
 rerunnable() {
   local id="$1" what="$2" json jobs log job lines tests rows reason=0
-  mkdir -p "$LOG_DIR"
+  mkdir -p "$LOG_DIR" || die "cannot make $LOG_DIR"
   log="$LOG_DIR/${what//[^A-Za-z0-9._-]/-}-$id-$(now).log"
-  gh run view "$id" --repo "$REPO" --log-failed >"$log" 2>&1 || true
+  # Without the whole log there is no evidence for a rerun.
+  if ! gh run view "$id" --repo "$REPO" --log-failed >"$log" 2>&1; then
+    say "the log of the failed jobs of run $id could not be read (no rerun): $log"
+    return 1
+  fi
   say "the log of the failed jobs of run $id: $log"
   json="$(gh run view "$id" --repo "$REPO" --json jobs)" || die "gh run view $id --json jobs failed"
   jobs="$(jq -r '.jobs[] | select(.conclusion == "failure" or .conclusion == "timed_out" or .conclusion == "startup_failure") | .name' <<<"$json")" ||
@@ -145,16 +151,20 @@ rerunnable() {
   [[ -n "$jobs" ]] || { say "run $id failed without a failed job"; return 1; }
   while IFS= read -r job; do
     # gh prefixes every line of --log-failed with the job's name and a tab.
-    lines="$(awk -F'\t' -v j="$job" '$1 == j' "$log")"
-    # The failed tests (cargo: "test NAME ... FAILED") and the failed rows of the sandbox report.
-    tests="$(grep -Eo 'test [^ ]+ \.\.\. FAILED' <<<"$lines" | awk '{print $2}' | sort -u || true)"
-    rows="$(grep -E '[[:space:]]FAIL[[:space:]]{2}' <<<"$lines" || true)"
-    if [[ -z "$tests" && -z "$rows" ]] && grep -Eq -- "$INFRA_RE" <<<"$lines"; then
-      say "failed job \"$job\": an infrastructure error (rerun allowed)"
-    elif grep -Eq -- "$FLAKY_RE" <<<"$lines" &&
-      ! grep -Evq -- "$FLAKY_TESTS_RE" <<<"${tests:-the_sandbox_holds}" &&
-      ! grep -Evq -- "$FLAKY_RE" <<<"${rows:-memory_limit_enforced}"; then
-      say "failed job \"$job\": only a known flaky check, $(grep -Eo -- "$FLAKY_RE" <<<"$lines" | head -n 1) (rerun allowed)"
+    # Colour codes removed first (CI sets CARGO_TERM_COLOR=always).
+    lines="$(sed $'s/\x1b\\[[0-9;]*[A-Za-z]//g' "$log" | awk -F'\t' -v j="$job" '$1 == j')" || die "cannot read $log"
+    # The failed tests and the failed rows of the sandbox and conformance reports.
+    tests="$(grep -Eo 'test [^ ]+ \.\.\. FAILED' <<<"$lines" | awk '{print $2}' | sort -u)" || tests=""
+    rows="$(grep -Eo 'FAIL  .*' <<<"$lines")" || rows=""
+    if [[ -z "$lines" ]]; then
+      say "failed job \"$job\": no lines in the log"
+      reason=1
+    elif [[ -z "$tests" && -z "$rows" ]] && grep -Eq -- "$INFRA_RE" <<<"$lines"; then
+      say "failed job \"$job\": an infrastructure error and no failed test (rerun allowed)"
+    elif [[ -n "$tests" && -n "$rows" ]] &&
+      ! grep -Evq -- "$FLAKY_TESTS_RE" <<<"$tests" &&
+      ! grep -Evq -- "$FLAKY_RE" <<<"$rows"; then
+      say "failed job \"$job\": only a known flaky check, $(grep -Eo -- "$FLAKY_RE" <<<"$rows" | head -n 1) (rerun allowed)"
     else
       say "failed job \"$job\": no known infrastructure error or flaky check"
       reason=1
@@ -206,15 +216,17 @@ wait_for() {
 # run_logged NAME COMMAND...: runs a command with its output on the terminal and in a file
 # ($out); returns its exit status.
 run_logged() {
-  local name="$1" rc
+  local name="$1" st
   shift
-  mkdir -p "$LOG_DIR"
+  mkdir -p "$LOG_DIR" || die "cannot make $LOG_DIR"
   out="$LOG_DIR/$name-${sha:0:12}-$(now).log"
   set +e
   "$@" 2>&1 | tee "$out"
-  rc=${PIPESTATUS[0]}
+  st=("${PIPESTATUS[@]}")
   set -e
-  return "$rc"
+  # The output file is the evidence of later checks: a failed write fails the step.
+  [[ ${st[1]} == 0 ]] || die "cannot write $out"
+  return "${st[0]}"
 }
 
 # --------------------------------------------------------------------------------- steps
@@ -222,8 +234,8 @@ run_logged() {
 step "1. checks of the commits"
 [[ "$(git -C "$ROOT" rev-parse HEAD)" == "$sha" ]] ||
   die "this checkout is not at $sha (the platform step uses this checkout): check out $branch"
-[[ -z "$(git -C "$ROOT" status --porcelain)" ]] ||
-  die "this checkout has uncommitted changes or untracked files"
+status="$(git -C "$ROOT" status --porcelain)" || die "git status failed"
+[[ -z "$status" ]] || die "this checkout has uncommitted changes or untracked files"
 tip="$(git -C "$ROOT" rev-parse --verify "refs/heads/$branch^{commit}" 2>/dev/null)" ||
   die "no local branch $branch"
 [[ "$tip" == "$sha" ]] || die "$sha is not the tip of $branch ($tip)"
@@ -235,10 +247,15 @@ range="origin/main..$sha"
 count="$(git -C "$ROOT" rev-list --count "$range")"
 say "$count commits in $range"
 # Whole-line compares (an email can hold spaces, never a newline).
-bad="$(git -C "$ROOT" log --format='%ae' "$range" | grep -vxF -- "$AUTHOR" || true)"
-bad+="$(git -C "$ROOT" log --format='%ce' "$range" | grep -vxF -- "$AUTHOR" || true)"
-[[ -z "$bad" ]] || die "commits with another author or committer than $AUTHOR:"$'\n'"$(git -C "$ROOT" log --format='%h %ae %ce' "$range")"
-if git -C "$ROOT" log --format=%B "$range" | grep -iqE '^[[:space:]]*co-authored-by:'; then
+emails="$(git -C "$ROOT" log --format='%ae%n%ce' "$range")" || die "git log failed"
+messages="$(git -C "$ROOT" log --format=%B "$range")" || die "git log failed"
+# Two lines per commit; an empty email is a line too, and a mismatch.
+lines=0 bad=0
+if [[ $count -gt 0 ]]; then
+  read -r lines bad < <(awk -v a="$AUTHOR" '$0 != a {b++} END {print NR, b + 0}' <<<"$emails")
+fi
+[[ $lines == $((count * 2)) && $bad == 0 ]] || die "commits with another author or committer than $AUTHOR:"$'\n'"$(git -C "$ROOT" log --format='%h %ae %ce' "$range")"
+if awk 'tolower($0) ~ /^[[:space:]]*co-authored-by:/ {f=1} END {exit !f}' <<<"$messages"; then
   die "a commit message has a Co-Authored-By line: $(git -C "$ROOT" log --format='%h' --grep='co-authored-by' -i "$range" | tr '\n' ' ')"
 fi
 # gitleaks reads the repository with its object store: the main checkout of a worktree.
@@ -312,9 +329,10 @@ run_logged deploy bash "$HERE/deploy.sh" "$sha" --acme zerossl ||
 
 step "9. checks of staging"
 run_logged checks bash "$HERE/status.sh" --checks || die "status.sh --checks failed (exit $?); its output: $out"
-if grep -Eq '(^|[[:space:]])FAIL' "$out"; then
-  die "status.sh --checks reported failures:"$'\n'"$(grep -E '(^|[[:space:]])FAIL' "$out")"
-fi
+rc=0
+fails="$(grep -E '(^|[[:space:]])FAIL' "$out")" || rc=$?
+[[ $rc == 0 || $rc == 1 ]] || die "cannot read the output of status.sh --checks: $out"
+[[ -z "$fails" ]] || die "status.sh --checks reported failures:"$'\n'"$fails"
 run_logged netpol bash "$HERE/status.sh" --netpol || die "status.sh --netpol failed (exit $?); its output: $out"
 run_logged rbac bash "$HERE/tool.sh" bash deploy/staging/ops/rbac-check.sh live ||
   die "the live rbac check failed (exit $?); its output: $out"

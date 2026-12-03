@@ -747,10 +747,16 @@ async fn forkbomb(c: &Ctx, r: &mut Report) {
 /// `Exited(Completed(137))`, also after the driver's own second look of one second. The same
 /// hog with the driver's limits passed 80 of 80 runs on the build server (Docker 29.1, also
 /// under full CPU load), so the gap is the engine's report of the kill (its out-of-memory event
-/// races with the end of the container), not the limit. A run is repeated only for exactly that
-/// result, a SIGKILL exit (137) without the flag; any other end fails at once, and at least one
-/// run must end as `OutOfMemory`. Each repeated run leaves a note row with the engine's `oom`
-/// events for the instance, so the CI log shows whether the event came late or never.
+/// races with the end of the container), not the limit.
+///
+/// The engine's `oom` events for the instance decide each run (Kimi review of REL-1):
+/// - `OutOfMemory` passes only when the engine sent its `oom` event, so a driver that inverts
+///   the flag cannot pass on a run that lost it;
+/// - `Completed(137)` with an `oom` event (late) fails at once: the engine reported the kill and
+///   the driver missed it (for example a shorter second look);
+/// - `Completed(137)` without any `oom` event is the engine's lost report: the hog runs again, at
+///   most `MEMORY_RUNS` times, with a note row each time;
+/// - any other end fails at once.
 const MEMORY_RUNS: usize = 3;
 
 /// A memory hog is killed, and the exit says out of memory.
@@ -759,37 +765,56 @@ async fn memory(c: &Ctx, r: &mut Report) {
     for run in 1..=MEMORY_RUNS {
         let since = unix_now().saturating_sub(1);
         let (st, instance) = memory_hog(c).await;
-        if st == InstanceState::Exited(ExitStatus::of(ExitReason::OutOfMemory)) {
-            r.check(name, true, format!("{st:?}, run {run} of {MEMORY_RUNS}"));
-            return;
-        }
-        if st != InstanceState::Exited(ExitStatus::completed(137)) {
+        let oom = st == InstanceState::Exited(ExitStatus::of(ExitReason::OutOfMemory));
+        let unflagged = st == InstanceState::Exited(ExitStatus::completed(137));
+        if !oom && !unflagged {
             r.check(name, false, format!("{st:?}, run {run} of {MEMORY_RUNS}"));
             return;
         }
-        let until = unix_now() + 1;
-        let events = docker(&[
-            "events",
-            "--since",
-            &since.to_string(),
-            "--until",
-            &until.to_string(),
-            "--filter",
-            "event=oom",
-            "--filter",
-            &format!("label=ruum.instance={instance}"),
-            "--format",
-            "{{.TimeNano}}",
-        ]);
+        // The engine logs the event right after it sets the flag, or late: wait a little.
+        let mut events = oom_events(instance, since);
+        for _ in 0..5 {
+            if matches!(&events, Ok(e) if !e.is_empty()) {
+                break;
+            }
+            tokio::time::sleep(Duration::from_secs(1)).await;
+            events = oom_events(instance, since);
+        }
+        let Ok(found) = events else {
+            r.check(
+                name,
+                false,
+                format!("{st:?}, run {run}: the engine's events could not be read: {events:?}"),
+            );
+            return;
+        };
+        if oom {
+            r.check(
+                name,
+                !found.is_empty(),
+                format!("{st:?}, run {run} of {MEMORY_RUNS}, oom events of the engine: {found:?}"),
+            );
+            return;
+        }
+        if !found.is_empty() {
+            r.check(
+                name,
+                false,
+                format!(
+                    "{st:?}, run {run}: the engine sent its oom event ({found:?}), the driver missed it"
+                ),
+            );
+            return;
+        }
         r.note(
-            format!("memory: run {run} ended with exit 137 without the engine's OOM flag"),
-            format!("oom events of the engine for the instance: {events:?}"),
+            format!("memory: run {run} ended with exit 137 and no oom event of the engine"),
+            "the engine lost its report of the kill (T-75); the hog runs again",
         );
     }
     r.check(
         name,
         false,
-        format!("all {MEMORY_RUNS} runs ended with exit 137 without the engine's OOM flag"),
+        format!("all {MEMORY_RUNS} runs ended with exit 137 and no oom event of the engine"),
     );
 }
 
@@ -817,6 +842,24 @@ async fn memory_hog(c: &Ctx) -> (InstanceState, InstanceId) {
         )
         .await;
     (st, s.id)
+}
+
+/// The engine's `oom` events for an instance since a time (seconds): one line per event. The
+/// engine keeps only its latest events, so this runs right after the run.
+fn oom_events(instance: InstanceId, since: u64) -> Result<String, String> {
+    docker(&[
+        "events",
+        "--since",
+        &since.to_string(),
+        "--until",
+        &(unix_now() + 1).to_string(),
+        "--filter",
+        "event=oom",
+        "--filter",
+        &format!("label=ruum.instance={instance}"),
+        "--format",
+        "{{.TimeNano}}",
+    ])
 }
 
 fn unix_now() -> u64 {
