@@ -240,6 +240,8 @@ async fn an_approval_change_is_audited_in_the_tenant() {
     assert_eq!(e.data["public_apps"], true);
     assert!(e.data["custom_domains"].is_null());
     assert_eq!(e.data["before"]["public_apps"], false);
+    assert_eq!(e.data["after"]["public_apps"], true);
+    assert_eq!(e.data["after"]["custom_domains"], false);
     assert_eq!(e.data["reason"], "Known customer, abuse check done");
     assert_eq!(e.data["by"], format!("{ISSUER}#{sub}"));
     assert!(e.data["admin_role_in_tenant"].is_null());
@@ -372,4 +374,45 @@ async fn tenants_page_in_id_order() {
     let (all, end) = list_tenants(&s, &admin, None, Some(500)).await.unwrap();
     assert_eq!(all.len(), 5);
     assert_eq!(end, None);
+}
+
+#[tokio::test]
+async fn a_change_needs_a_recent_sign_in() {
+    let s = Services::in_memory();
+    let sub = unique("neeme");
+    let a = admins(&sub);
+    let neeme = signed_in(&s, &login(&sub, &format!("{sub}@example.test"))).await;
+    let mut admin = require_platform_admin(&s, &a, &neeme).await.unwrap();
+    let home = s
+        .identity
+        .get_user(admin.user)
+        .await
+        .unwrap()
+        .home_tenant_id;
+    admin.signed_in_at = crate::now() - time::Duration::minutes(WRITE_SIGN_IN_MINUTES + 1);
+    let req = || ApprovalRequest {
+        public_apps: Some(true),
+        custom_domains: None,
+        reason: "checked".into(),
+    };
+    let e = set_app_approval(&s, &admin, home, req(), &ClientInfo::default())
+        .await
+        .unwrap_err();
+    assert_eq!(e.http_status(), 403);
+    match e {
+        Error::Api(api) => assert_eq!(api.hint.as_deref(), Some("platform_admin_sign_in_again")),
+        other => panic!("{other:?}"),
+    }
+    assert_eq!(
+        get_tenant(&s, &admin, home).await.unwrap().app_approval,
+        Approval::default()
+    );
+    // Reads still work with an old sign-in.
+    assert!(list_tenants(&s, &admin, None, None).await.is_ok());
+    admin.signed_in_at = crate::now() - time::Duration::minutes(WRITE_SIGN_IN_MINUTES - 1);
+    assert!(
+        set_app_approval(&s, &admin, home, req(), &ClientInfo::default())
+            .await
+            .is_ok()
+    );
 }

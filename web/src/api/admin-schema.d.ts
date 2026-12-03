@@ -90,7 +90,9 @@ export interface paths {
          *     change and its audit entry (`platform.app_approval_changed` in the tenant's audit log)
          *     are written together. Turning public apps off takes effect at once: the gateway lets
          *     anonymous visitors into a public app only while the tenant has the approval. A platform
-         *     admin may change a tenant they belong to; the audit entry records their role there.
+         *     admin may change a tenant they belong to; the audit entry records their role there. The
+         *     admin's sign-in must be at most 60 minutes old, else `403` with the hint
+         *     `platform_admin_sign_in_again`.
          */
         patch: operations["setTenantAppApproval"];
         trace?: never;
@@ -200,7 +202,7 @@ export interface components {
         Timestamp: string;
     };
     responses: {
-        /** @description The caller is not a platform admin (`permission_denied`, hint `platform_admin_required`). */
+        /** @description The caller is not a platform admin (`permission_denied`, hint `platform_admin_required`), or, for a change, the admin's sign-in is older than 60 minutes (hint `platform_admin_sign_in_again`). */
         PlatformAdminRequired: {
             headers: {
                 [name: string]: unknown;
@@ -331,10 +333,7 @@ export interface operations {
     setTenantAppApproval: {
         parameters: {
             query?: never;
-            header?: {
-                /** @description A client-chosen unique key that makes the write safe to retry. */
-                "Idempotency-Key"?: string;
-            };
+            header?: never;
             path: {
                 tenant_id: components["parameters"]["TenantId"];
             };

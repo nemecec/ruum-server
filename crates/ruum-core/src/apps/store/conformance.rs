@@ -1824,6 +1824,8 @@ pub(crate) async fn approval_changes_carry_their_audit_entry(
     assert_eq!(page.items.len(), 1);
     assert_eq!(page.items[0].actor, Actor::user(admin));
     assert_eq!(page.items[0].data["reason"], "checked");
+    assert_eq!(page.items[0].data["before"]["public_apps"], false);
+    assert_eq!(page.items[0].data["after"]["public_apps"], true);
 
     // A failed audit write: nothing changes.
     let off = ApprovalChange {
@@ -1893,6 +1895,57 @@ pub(crate) mod tests {
             MemoryJournal::default(),
         )))))
         .await;
+    }
+
+    /// An audit log whose writes fail (after the entry passed its checks).
+    struct FailingAudit;
+
+    #[async_trait]
+    impl crate::audit::AuditLog for FailingAudit {
+        async fn record(&self, _: &Context, _: crate::audit::NewAuditEntry) -> Result<()> {
+            Err(Error::Internal("the audit store is down".into()))
+        }
+        async fn record_first_use(
+            &self,
+            _: &Context,
+            _: Uuid,
+            _: crate::audit::NewAuditEntry,
+        ) -> Result<bool> {
+            Err(Error::Internal("the audit store is down".into()))
+        }
+        async fn list(
+            &self,
+            _: &Context,
+            _: crate::audit::AuditQuery,
+        ) -> Result<Page<crate::audit::AuditEntry>> {
+            Ok(Page::empty())
+        }
+    }
+
+    /// Card ADMIN-1 (Kimi review, finding 4): when the memory store's audit record fails, the
+    /// approvals are put back.
+    #[tokio::test]
+    async fn memory_a_failed_audit_record_puts_the_approvals_back() {
+        let s = MemoryAppStore::new(None);
+        let t = TenantId::new();
+        let slug = unique("failing");
+        let e = s
+            .set_approval_audited(
+                std::slice::from_ref(&slug),
+                ApprovalChange {
+                    public_apps: Some(true),
+                    custom_domains: Some(true),
+                    by: "x".into(),
+                },
+                &ctx(t, UserId::new()),
+                crate::audit::NewAuditEntry::new("platform.app_approval_changed"),
+                &FailingAudit,
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(e.http_status(), 500);
+        let now = s.tenant_settings(t).await.unwrap().unwrap();
+        assert!(!now.public_apps_approved && !now.custom_domains_approved);
     }
 
     #[tokio::test]

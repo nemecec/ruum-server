@@ -3,7 +3,8 @@
 // are not platform admins see why, and the ID of their sign-in to give to the operator.
 
 import { useState, type FormEvent } from 'react'
-import { unwrap } from '../../api/client'
+import { RuumApiError, unwrap } from '../../api/client'
+import { loginUrl } from '../../app/auth'
 import { adminClient, type AdminTenant, platformAccess } from '../../api/admin'
 import { useApi } from '../../api/useApi'
 import { usePagedApi } from '../../api/usePagedApi'
@@ -12,6 +13,7 @@ import {
   Actions,
   Badge,
   Button,
+  ButtonAnchor,
   Checkbox,
   CopyField,
   Dialog,
@@ -195,7 +197,14 @@ function ApprovalDialog({ space, onClose, onSaved }: { space: AdminTenant; onClo
         <Field label={t('platform.dialog.reason')} hint={t('platform.dialog.reason.hint')}>
           <TextInput required maxLength={REASON_MAX} value={reason} onChange={(e) => setReason(e.target.value)} />
         </Field>
-        <ErrorNote error={error} />
+        {/* A change needs a sign-in from the last hour (Kimi review of ADMIN-1, finding 2). */}
+        {error instanceof RuumApiError && error.hint === 'platform_admin_sign_in_again' ? (
+          <Note role="alert" tone="warning" action={<ButtonAnchor href={loginUrl('/platform')}>{t('platform.signInAgain.button')}</ButtonAnchor>}>
+            {t('platform.signInAgain')}
+          </Note>
+        ) : (
+          <ErrorNote error={error} />
+        )}
         <Actions>
           <Button onClick={onClose} disabled={busy}>
             {t('common.cancel')}

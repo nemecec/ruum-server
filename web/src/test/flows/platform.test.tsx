@@ -4,7 +4,7 @@
 import { screen, waitFor, within } from '@testing-library/react'
 import { describe, expect, it } from 'vitest'
 import { db } from '../../mocks/db'
-import { MOCK_SIGN_IN_ID, platformChanges, setPlatformAdmin } from '../../mocks/platform'
+import { MOCK_SIGN_IN_ID, platformChanges, setPlatformAdmin, setStaleSignIn } from '../../mocks/platform'
 import { dialog, ids, personal, renderApp } from '../render'
 import { recordRequests } from '../requests'
 
@@ -54,6 +54,22 @@ describe('Ruum admin console', () => {
       const row = within(screen.getByRole('table', { name: 'All spaces' })).getByRole('rowheader', { name: 'Analytical Engines' }).closest('tr')!
       expect(within(row).getAllByText('On')).toHaveLength(1)
     })
+  })
+
+  it('asks an admin with an old sign-in to sign in again', async () => {
+    setPlatformAdmin(true)
+    setStaleSignIn(true)
+    const { user } = renderApp(`${personal}/platform`)
+    const table = await screen.findByRole('table', { name: 'All spaces' })
+    await user.click(within(table).getByRole('button', { name: 'Change the approvals of Analytical Engines' }))
+    const d = await dialog('Approvals of Analytical Engines')
+    await user.click(within(d).getByRole('checkbox', { name: 'Custom domains' }))
+    await user.type(within(d).getByRole('textbox', { name: 'Reason' }), 'checked')
+    await user.click(within(d).getByRole('button', { name: 'Save' }))
+    expect(await within(d).findByRole('alert')).toHaveTextContent('Changes need a sign-in from the last hour.')
+    expect(within(d).getByRole('link', { name: 'Sign in again' })).toHaveAttribute('href', expect.stringContaining('/v1/auth/login?'))
+    expect(within(d).getByRole('link', { name: 'Sign in again' }).getAttribute('href')).toContain(encodeURIComponent('/platform'))
+    expect(platformChanges()).toEqual([])
   })
 
   it('shows the console in Estonian', async () => {

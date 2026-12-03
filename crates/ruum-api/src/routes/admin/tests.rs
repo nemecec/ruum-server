@@ -455,3 +455,36 @@ async fn a_bad_cursor_is_400_and_pages_follow_each_other() {
     .await;
     assert_eq!(rest.body["items"].as_array().unwrap().len(), 2);
 }
+
+#[tokio::test]
+async fn an_idempotency_key_never_replays_an_admin_answer_to_another_credential() {
+    let w = world();
+    let neeme = sign_in(&w, ADMIN_SUB, "neeme@example.test").await;
+    let (user, home) = me(&w, &neeme).await;
+    let uri = format!("/v1/platform/tenants/{}/app-approval", home.0);
+    let body = approve("mine, checked");
+    let key = "key-admin-1-replay";
+    let mut headers = neeme.headers().to_vec();
+    headers.push(("idempotency-key", key));
+    let r = call(&w.app, Method::PATCH, &uri, &headers, Some(body.clone())).await;
+    assert_eq!(r.status, StatusCode::OK, "{:?}", r.body);
+    // The same user with a bearer token, the same key and body: refused, not replayed.
+    let token =
+        ruum_core::identity::issue_user_token(w.state.services.tokens.as_ref(), user, 300).unwrap();
+    let bearer = format!("Bearer {token}");
+    let r = call(
+        &w.app,
+        Method::PATCH,
+        &uri,
+        &[("authorization", bearer.as_str()), ("idempotency-key", key)],
+        Some(body.clone()),
+    )
+    .await;
+    assert_refused(&r);
+    // And the user's other identity, with the same key.
+    let microsoft = sign_in(&w, "neeme-microsoft", "neeme@example.test").await;
+    let mut headers = microsoft.headers().to_vec();
+    headers.push(("idempotency-key", key));
+    let r = call(&w.app, Method::PATCH, &uri, &headers, Some(body)).await;
+    assert_refused(&r);
+}

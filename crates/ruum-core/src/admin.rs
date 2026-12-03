@@ -55,6 +55,10 @@ use time::OffsetDateTime;
 pub const APPROVAL_CHANGED: &str = "platform.app_approval_changed";
 /// The longest reason of a change, in characters.
 pub const REASON_MAX: usize = 500;
+/// A change needs a sign-in at most this many minutes old (Kimi review of ADMIN-1, finding 2):
+/// a stolen or forgotten admin cookie, which lives up to 30 days, cannot change approvals. The
+/// interim step before the admin origin with passkeys only (decision 0006 E-3, backlog ADMIN-3).
+pub const WRITE_SIGN_IN_MINUTES: i64 = 60;
 /// The default and the largest page of [`list_tenants`].
 pub const DEFAULT_PAGE: u32 = 50;
 pub const MAX_PAGE: u32 = 200;
@@ -169,6 +173,9 @@ fn valid_issuer(issuer: &str) -> bool {
 pub struct PlatformAdmin {
     pub user: UserId,
     pub identity: AdminIdentity,
+    /// When the admin signed in (the session's start). Writes need a recent one
+    /// ([`WRITE_SIGN_IN_MINUTES`]).
+    pub signed_in_at: OffsetDateTime,
 }
 
 /// What the console says about the caller (`getAdminAccess`).
@@ -193,7 +200,10 @@ pub fn platform_admin_required() -> Error {
 
 /// The identity of the person's web session, when the request is one: a user actor with the
 /// session cookie, no scope and no bound tenant.
-async fn session_identity(services: &Services, who: &Authenticated) -> Result<Option<Identity>> {
+async fn session_identity(
+    services: &Services,
+    who: &Authenticated,
+) -> Result<Option<(Identity, OffsetDateTime)>> {
     let person = who.actor.is_user()
         && who.actor.on_behalf_of.is_none()
         && who.scope.is_none()
@@ -206,7 +216,7 @@ async fn session_identity(services: &Services, who: &Authenticated) -> Result<Op
         .identity
         .session_identity(session)
         .await?
-        .filter(|i| i.user_id == user))
+        .filter(|(i, _)| i.user_id == user))
 }
 
 /// What the console says about the caller: whether it is a platform admin's request, and the
@@ -216,7 +226,7 @@ pub async fn access(
     admins: &PlatformAdmins,
     who: &Authenticated,
 ) -> Result<Access> {
-    let identity = session_identity(services, who).await?;
+    let identity = session_identity(services, who).await?.map(|(i, _)| i);
     Ok(Access {
         platform_admin: identity
             .as_ref()
@@ -233,15 +243,28 @@ pub async fn require_platform_admin(
     who: &Authenticated,
 ) -> Result<PlatformAdmin> {
     match session_identity(services, who).await? {
-        Some(i) if admins.contains(&i.issuer, &i.subject) => Ok(PlatformAdmin {
+        Some((i, signed_in_at)) if admins.contains(&i.issuer, &i.subject) => Ok(PlatformAdmin {
             user: i.user_id,
             identity: AdminIdentity {
                 issuer: i.issuer,
                 subject: i.subject,
             },
+            signed_in_at,
         }),
         _ => Err(platform_admin_required()),
     }
+}
+
+/// `403 permission_denied`, hint `platform_admin_sign_in_again`: the admin's sign-in is older than
+/// [`WRITE_SIGN_IN_MINUTES`].
+pub fn sign_in_again() -> Error {
+    Error::Api(
+        ApiError::new(
+            ErrorCode::PermissionDenied,
+            "changes in the admin console need a sign-in from the last hour",
+        )
+        .with_hint("platform_admin_sign_in_again"),
+    )
 }
 
 /// The approvals of a tenant (`AppTenantApproval` of the main contract).
@@ -350,9 +373,11 @@ pub async fn set_app_approval(
             .with_hint("/public_apps"),
         ));
     }
+    if crate::now() - admin.signed_in_at > time::Duration::minutes(WRITE_SIGN_IN_MINUTES) {
+        return Err(sign_in_again());
+    }
     let reason = check_name("the reason", &req.reason, REASON_MAX)?;
     let t = services.tenants.find(tenant).await?;
-    let before = Approval::of(services.apps.store().tenant_settings(t.id).await?.as_ref());
     // Recorded, not refused: the only admin may approve a space they belong to (the person's
     // own space on staging). The entry says so, for a later review.
     let role: Option<MemberRole> = services.tenants.role_of(t.id, admin.user).await?;
@@ -369,7 +394,6 @@ pub async fn set_app_approval(
         .data(json!({
             "public_apps": req.public_apps,
             "custom_domains": req.custom_domains,
-            "before": before,
             "reason": reason,
             "by": by,
             "admin_role_in_tenant": role,

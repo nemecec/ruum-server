@@ -19,15 +19,24 @@ info:
     Every other caller gets `403 permission_denied` with the hint `platform_admin_required`
     (`getAdminAccess` excepted), before the request body is read.
 
-    The same rules as the main API apply otherwise: the CSRF header `Ruum-Csrf` on writes, the
-    standard error body, `Idempotency-Key` on writes.
+    The same rules as the main API apply otherwise: the CSRF header `Ruum-Csrf` on writes and
+    the standard error body. The console keeps no `Idempotency-Key` answers (a stored answer
+    would be replayed without the admin check); its only write sets absolute values, so a retry
+    is safe without one, and a key that a client sends is ignored.
 
     ## Audit
     Each change of approvals writes the entry `platform.app_approval_changed` into the audit log
     of the changed tenant (`listAudit` of the main API), in the same transaction as the change.
     The actor is the admin's user; `data` has `public_apps` and `custom_domains` (the requested
-    values, `null` when not changed), `before` (the approvals before), `reason`, `by` (the admin's
-    `<issuer>#<subject>`) and `admin_role_in_tenant` (the admin's role in that tenant, or `null`).
+    values, `null` when not changed), `before` and `after` (the approvals before and after, read
+    under a row lock), `reason`, `by` (the admin's `<issuer>#<subject>`) and `admin_role_in_tenant`
+    (the admin's role in that tenant, or `null`).
+
+    ## Recent sign-in for changes
+    A change needs a sign-in from the last 60 minutes (the start of the web session). An older
+    session reads the console but gets `403 permission_denied` with the hint
+    `platform_admin_sign_in_again` for a change; the person signs in again. (An interim step
+    before the separate admin origin with passkeys only, backlog ADMIN-3.)
 
     ## Not here yet
     Plans, suspension of a tenant, blocking an app, abuse reports and system health (design
@@ -131,14 +140,9 @@ paths:
         change and its audit entry (`platform.app_approval_changed` in the tenant's audit log)
         are written together. Turning public apps off takes effect at once: the gateway lets
         anonymous visitors into a public app only while the tenant has the approval. A platform
-        admin may change a tenant they belong to; the audit entry records their role there.
-      parameters:
-        - name: Idempotency-Key
-          in: header
-          required: false
-          description: A client-chosen unique key that makes the write safe to retry.
-          schema:
-            type: string
+        admin may change a tenant they belong to; the audit entry records their role there. The
+        admin's sign-in must be at most 60 minutes old, else `403` with the hint
+        `platform_admin_sign_in_again`.
       requestBody:
         required: true
         content:
@@ -183,7 +187,10 @@ components:
         $ref: '../openapi.yaml#/components/schemas/Uuid'
   responses:
     PlatformAdminRequired:
-      description: The caller is not a platform admin (`permission_denied`, hint `platform_admin_required`).
+      description: >-
+        The caller is not a platform admin (`permission_denied`, hint `platform_admin_required`),
+        or, for a change, the admin's sign-in is older than 60 minutes (hint
+        `platform_admin_sign_in_again`).
       content:
         application/json:
           schema:

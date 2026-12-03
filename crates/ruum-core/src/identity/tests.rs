@@ -662,13 +662,14 @@ async fn sessions_keep_their_sign_in_identity(a: Area) {
         .create_session_signed_in(u.id, None, &second.issuer, &second.subject)
         .await
         .unwrap();
-    let i1 = a.identity.session_identity(s1.id).await.unwrap().unwrap();
+    let (i1, at1) = a.identity.session_identity(s1.id).await.unwrap().unwrap();
+    assert_eq!(at1, s1.created_at);
     assert_eq!(
         (i1.issuer.as_str(), i1.subject.as_str()),
         (first.issuer.as_str(), first.subject.as_str())
     );
     assert_eq!(i1.user_id, u.id);
-    let i2 = a.identity.session_identity(s2.id).await.unwrap().unwrap();
+    let (i2, _) = a.identity.session_identity(s2.id).await.unwrap().unwrap();
     assert_eq!(i2.subject, second.subject);
     // An identity of another user is kept as none.
     let other = login("other@example.test");

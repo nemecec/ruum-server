@@ -4869,6 +4869,16 @@
       "tone": "neutral",
       "maxLength": 80
     },
+    "platform.signInAgain": {
+      "description": "Ruum admin console, approval dialog. Warning when the admin's sign-in is older than one hour; a button to sign in again is next to it.",
+      "tone": "calm",
+      "maxLength": 140
+    },
+    "platform.signInAgain.button": {
+      "description": "Ruum admin console, approval dialog. Button next to the warning: starts a new sign-in and comes back to the console.",
+      "tone": "neutral",
+      "maxLength": 24
+    },
     "platform.signInId.hint": {
       "description": "Ruum admin console, for a person who is not a platform admin. Hint under the ID of the sign-in.",
       "tone": "calm",

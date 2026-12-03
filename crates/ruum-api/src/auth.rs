@@ -520,6 +520,15 @@ fn keeps_no_request_hash(method: &Method, path: &str) -> bool {
             .is_some_and(|(_, tail)| tail.trim_end_matches('/') == "pseudonyms")
 }
 
+/// The platform admin console (`/v1/platform/...`, card ADMIN-1) runs outside the idempotency
+/// layer. A stored answer is keyed by tenant and user, not by the credential: a replay would
+/// hand an admin's answer to the same user's bearer token or other identity, without the
+/// handler's platform admin check (Kimi review of ADMIN-1, finding 1). Its only write sets
+/// absolute values, so a retry without a key is harmless.
+fn outside_idempotency(path: &str) -> bool {
+    path.starts_with("/v1/platform/")
+}
+
 /// The idempotency layer (`Idempotency-Key`, table `idempotency_keys`). For a write with the
 /// header from an authenticated caller it claims the key, runs the request and stores the
 /// response; a retry with the same request gets the stored response, another request with the
@@ -543,7 +552,10 @@ pub async fn idempotency(
     let Some(key) = idempotency_key(req.headers()) else {
         return next.run(req).await;
     };
-    if is_safe(req.method()) || keeps_no_request_hash(req.method(), req.uri().path()) {
+    if is_safe(req.method())
+        || keeps_no_request_hash(req.method(), req.uri().path())
+        || outside_idempotency(req.uri().path())
+    {
         return next.run(req).await;
     }
     let declared = req
