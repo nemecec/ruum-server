@@ -362,6 +362,19 @@ RC=0; OUT="$(cd "$W" && env -u GH_TOKEN PATH="$S/awkbin:$TMP/bin:$PATH" FAKE_STA
 code 1 "a failure to read the failed tests is no evidence for a rerun (Kimi re-check)"
 not_called "gh run rerun" "no rerun after a parse failure"
 not_called "push origin $SHA:refs/heads/main" "main does not move after a parse failure"
+setup oneline
+view completed failure >"$S/view-101"
+jobs "unit tests and migrations" >"$S/jobs-101"
+printf 'unit tests and migrations\tx\t  FAIL  memory: a memory hog ends as out of memory\nunit tests and migrations\tx\ttest the_sandbox_holds ... FAILED test other::real_failure ... FAILED\n' >"$S/log-101"
+release ops/x
+code 1 "two failed tests on one log line are both read (Kimi re-check 2)"
+not_called "gh run rerun" "no rerun when the second test on a line is a real failure"
+setup onerow
+view completed failure >"$S/view-101"
+jobs "unit tests and migrations" >"$S/jobs-101"
+printf 'unit tests and migrations\tx\t  FAIL  memory: a memory hog ends as out of memory (x)  FAIL  network: reached\nunit tests and migrations\tx\ttest the_sandbox_holds ... FAILED\n' >"$S/log-101"
+release ops/x
+code 1 "two failed rows on one log line are both read"
 setup passingflaky
 view completed failure >"$S/view-101"
 jobs "unit tests and migrations" >"$S/jobs-101"

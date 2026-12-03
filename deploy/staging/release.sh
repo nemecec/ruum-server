@@ -63,7 +63,7 @@ INFRA_RE='Temporary failure in name resolution|Could not resolve host|Failed to 
 # they are its only failures: at least one failed test and one failed row, every failed test
 # (cargo: "test NAME ... FAILED") one of FLAKY_TESTS_RE, every failed row ("FAIL  NAME") one of
 # FLAKY_RE.
-FLAKY_RE='FAIL  (memory: a memory hog ends as out of memory|memory_limit_enforced)( |$)'
+FLAKY_RE='^FAIL  (memory: a memory hog ends as out of memory|memory_limit_enforced)( |$)'
 FLAKY_TESTS_RE='^(the_sandbox_holds|the_docker_driver_passes_the_conformance_suite)$'
 # Network errors of the platform step that a repeat may fix.
 NET_RE='connection reset|connection refused|i/o timeout|TLS handshake timeout|Unable to connect to the server|no route to host|unexpected EOF|Connection timed out|Could not resolve|ssh: connect to host|broken pipe|http2: client connection lost'
@@ -154,11 +154,13 @@ rerunnable() {
     # Colour codes removed first (CI sets CARGO_TERM_COLOR=always).
     lines="$(sed $'s/\x1b\\[[0-9;]*[A-Za-z]//g' "$log" | awk -F'\t' -v j="$job" '$1 == j')" || die "cannot read $log"
     # The failed tests and the failed rows of the sandbox and conformance reports.
-    # One awk each: it exits 0 also without a match, so any failure is a failure (no rerun).
-    tests="$(awk 'match($0, /test [^ ]+ \.\.\. FAILED/) {
-        split(substr($0, RSTART, RLENGTH), w, " "); if (!seen[w[2]]++) print w[2] }' <<<"$lines")" ||
+    # One awk each, every match of a line (not only the first); awk exits 0 also without a
+    # match, so any failure is a failure (no rerun). A row runs to the next row or the line's end.
+    tests="$(awk '{ while (match($0, /test [^ ]+ \.\.\. FAILED/)) {
+        split(substr($0, RSTART, RLENGTH), w, " "); if (!seen[w[2]]++) print w[2]
+        $0 = substr($0, RSTART + RLENGTH) } }' <<<"$lines")" ||
       die "cannot read the failed tests of job \"$job\" in $log"
-    rows="$(awk 'match($0, /FAIL  .*/) { print substr($0, RSTART) }' <<<"$lines")" ||
+    rows="$(awk '{ n = split($0, p, /FAIL  /); for (i = 2; i <= n; i++) print "FAIL  " p[i] }' <<<"$lines")" ||
       die "cannot read the failed rows of job \"$job\" in $log"
     if [[ -z "$lines" ]]; then
       say "failed job \"$job\": no lines in the log"
