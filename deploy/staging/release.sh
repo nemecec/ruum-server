@@ -42,6 +42,8 @@
 #   RUUM_RELEASE_IMAGES_WAIT     seconds after the ci success before images.yml is dispatched (900)
 #   RUUM_RELEASE_GITLEAKS_IMAGE  the gitleaks image (zricethezav/gitleaks:v8.18.4)
 set -euo pipefail
+# Never trace: a trace would print the token (bash -x, SHELLOPTS).
+{ set +x; } 2>/dev/null
 
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO="${RUUM_REPO:-nemecec/ruum-server}"
@@ -56,8 +58,11 @@ GITLEAKS_IMAGE="${RUUM_RELEASE_GITLEAKS_IMAGE:-zricethezav/gitleaks:v8.18.4}"
 
 # Failures of a CI job that a rerun may fix: the infrastructure of the runner or of GitHub.
 INFRA_RE='Temporary failure in name resolution|Could not resolve host|Failed to upload artifact|Failed to CreateArtifact|Unable to download artifact|ECONNRESET|ETIMEDOUT|TLS handshake timeout|The runner has received a shutdown signal|lost communication with the server|502 Bad Gateway|503 Service Unavailable|toomanyrequests'
-# Known flaky checks (backlog T-75, T-78, T-109): the Docker sandbox memory checks.
+# Known flaky checks (backlog T-75, T-78, T-109): the Docker sandbox memory checks. A job counts
+# as flaky only when these are its only failures: every failed test is one of FLAKY_TESTS_RE and
+# every failed row of the sandbox report is the memory row.
 FLAKY_RE='memory: a memory hog ends as out of memory|memory_limit_enforced'
+FLAKY_TESTS_RE='^(.*::)?(the_sandbox_holds|memory_limit_enforced)$'
 # Network errors of the platform step that a repeat may fix.
 NET_RE='connection reset|connection refused|i/o timeout|TLS handshake timeout|Unable to connect to the server|no route to host|unexpected EOF|Connection timed out|Could not resolve|ssh: connect to host|broken pipe|http2: client connection lost'
 
@@ -78,6 +83,8 @@ usage() { sed -n '5,5p' "$0" | sed 's/^# *//' >&2; exit 2; }
 branch="$1"
 [[ "$branch" != main ]] || die "the branch is main: release a work branch"
 git check-ref-format --branch "$branch" >/dev/null 2>&1 || die "not a branch name: $branch"
+[[ "$GH_USER" =~ ^[A-Za-z0-9][A-Za-z0-9-]{0,38}$ ]] || die "not a GitHub user name: $GH_USER"
+[[ "$REPO" =~ ^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$ ]] || die "not a GitHub repository: $REPO"
 command -v jq >/dev/null || die "jq is required"
 command -v gh >/dev/null || die "gh is required"
 
@@ -127,7 +134,7 @@ run_state() {
 # rerunnable ID WHAT: saves the failed log of run ID and says (exit 0) whether every failed job
 # failed for a reason a rerun may fix.
 rerunnable() {
-  local id="$1" what="$2" json jobs log job lines reason=0
+  local id="$1" what="$2" json jobs log job lines tests rows reason=0
   mkdir -p "$LOG_DIR"
   log="$LOG_DIR/${what//[^A-Za-z0-9._-]/-}-$id-$(now).log"
   gh run view "$id" --repo "$REPO" --log-failed >"$log" 2>&1 || true
@@ -138,11 +145,16 @@ rerunnable() {
   [[ -n "$jobs" ]] || { say "run $id failed without a failed job"; return 1; }
   while IFS= read -r job; do
     # gh prefixes every line of --log-failed with the job's name and a tab.
-    lines="$(grep -F -- "$job"$'\t' "$log" || true)"
-    if grep -Eq -- "$INFRA_RE" <<<"$lines"; then
+    lines="$(awk -F'\t' -v j="$job" '$1 == j' "$log")"
+    # The failed tests (cargo: "test NAME ... FAILED") and the failed rows of the sandbox report.
+    tests="$(grep -Eo 'test [^ ]+ \.\.\. FAILED' <<<"$lines" | awk '{print $2}' | sort -u || true)"
+    rows="$(grep -E '[[:space:]]FAIL[[:space:]]{2}' <<<"$lines" || true)"
+    if [[ -z "$tests" && -z "$rows" ]] && grep -Eq -- "$INFRA_RE" <<<"$lines"; then
       say "failed job \"$job\": an infrastructure error (rerun allowed)"
-    elif grep -Eq -- "$FLAKY_RE" <<<"$lines"; then
-      say "failed job \"$job\": a known flaky check, $(grep -Eo -- "$FLAKY_RE" <<<"$lines" | head -n 1) (rerun allowed)"
+    elif grep -Eq -- "$FLAKY_RE" <<<"$lines" &&
+      ! grep -Evq -- "$FLAKY_TESTS_RE" <<<"${tests:-the_sandbox_holds}" &&
+      ! grep -Evq -- "$FLAKY_RE" <<<"${rows:-memory_limit_enforced}"; then
+      say "failed job \"$job\": only a known flaky check, $(grep -Eo -- "$FLAKY_RE" <<<"$lines" | head -n 1) (rerun allowed)"
     else
       say "failed job \"$job\": no known infrastructure error or flaky check"
       reason=1
@@ -210,7 +222,8 @@ run_logged() {
 step "1. checks of the commits"
 [[ "$(git -C "$ROOT" rev-parse HEAD)" == "$sha" ]] ||
   die "this checkout is not at $sha (the platform step uses this checkout): check out $branch"
-git -C "$ROOT" diff --quiet HEAD -- || die "this checkout has uncommitted changes"
+[[ -z "$(git -C "$ROOT" status --porcelain)" ]] ||
+  die "this checkout has uncommitted changes or untracked files"
 tip="$(git -C "$ROOT" rev-parse --verify "refs/heads/$branch^{commit}" 2>/dev/null)" ||
   die "no local branch $branch"
 [[ "$tip" == "$sha" ]] || die "$sha is not the tip of $branch ($tip)"
@@ -221,9 +234,10 @@ git -C "$ROOT" merge-base --is-ancestor "$main" "$sha" ||
 range="origin/main..$sha"
 count="$(git -C "$ROOT" rev-list --count "$range")"
 say "$count commits in $range"
-bad="$(git -C "$ROOT" log --format='%h %ae %ce' "$range" |
-  awk -v a="$AUTHOR" '$2 != a || $3 != a')"
-[[ -z "$bad" ]] || die "commits with another author or committer than $AUTHOR:"$'\n'"$bad"
+# Whole-line compares (an email can hold spaces, never a newline).
+bad="$(git -C "$ROOT" log --format='%ae' "$range" | grep -vxF -- "$AUTHOR" || true)"
+bad+="$(git -C "$ROOT" log --format='%ce' "$range" | grep -vxF -- "$AUTHOR" || true)"
+[[ -z "$bad" ]] || die "commits with another author or committer than $AUTHOR:"$'\n'"$(git -C "$ROOT" log --format='%h %ae %ce' "$range")"
 if git -C "$ROOT" log --format=%B "$range" | grep -iqE '^[[:space:]]*co-authored-by:'; then
   die "a commit message has a Co-Authored-By line: $(git -C "$ROOT" log --format='%h' --grep='co-authored-by' -i "$range" | tr '\n' ' ')"
 fi

@@ -202,6 +202,11 @@ GIT_COMMITTER_EMAIL=bot@example.com "$REAL_GIT" -C "$W" commit -q --allow-empty 
 release ops/x
 code 1 "refuses a commit by another committer"
 
+setup spaced
+GIT_AUTHOR_EMAIL="neeme@praks.net neeme@praks.net" GIT_COMMITTER_EMAIL=bot@example.com "$REAL_GIT" -C "$W" commit -q --allow-empty -m "spaced"
+release ops/x
+code 1 "refuses an author email with spaces that repeats the allowed one (Kimi review)"
+
 setup coauthor
 "$REAL_GIT" -C "$W" commit -q --allow-empty -m "change" -m "Co-Authored-By: Someone <s@example.com>"
 release ops/x
@@ -227,6 +232,10 @@ echo dirty >>"$W/file.txt"
 release ops/x
 code 1 "refuses a checkout with uncommitted changes"
 has "uncommitted" "names the uncommitted changes"
+setup untracked
+echo x >"$W/deploy/staging/new.yaml"
+release ops/x
+code 1 "refuses a checkout with an untracked file (the platform step reads this checkout)"
 setup moved
 "$REAL_GIT" -C "$W" checkout -q main
 echo other >"$W/other.txt"
@@ -241,6 +250,10 @@ release main
 code 1 "refuses to release main itself"
 release -x
 code 2 "prints the usage for an option"
+setup baduser
+RC=0; OUT="$(cd "$W" && env -u GH_TOKEN PATH="$TMP/bin:$PATH" FAKE_STATE="$S" RUUM_RELEASE_GH_USER='x; touch pwned' bash deploy/staging/release.sh ops/x 2>&1)" || RC=$?
+code 1 "refuses a gh user name that is no GitHub user name (it goes into the credential helper)"
+not_called "push" "nothing is pushed with a bad user name"
 
 echo "== release.sh: CI runs"
 setup flaky
@@ -284,6 +297,37 @@ not_called "gh run rerun" "no rerun for a real failure"
 has 'failed job "rust fmt and clippy": no known infrastructure error or flaky check' "names the job with the real failure"
 has "actions/runs/101" "links the failed run"
 not_called "secrets-push.sh" "staging is not touched after a red ci"
+
+setup flakyplus
+view completed failure >"$S/view-101"
+jobs "unit tests and migrations" >"$S/jobs-101"
+printf 'unit tests and migrations\tx\t  FAIL  memory: a memory hog ends as out of memory (Exited)\nunit tests and migrations\tx\ttest the_sandbox_holds ... FAILED\nunit tests and migrations\tx\ttest nodes::tests::rename_keeps_tenant ... FAILED\n' >"$S/log-101"
+release ops/x
+code 1 "a flaky failure next to another failed test in the same job is not run again (Kimi review)"
+not_called "gh run rerun" "no rerun when another test failed too"
+setup flakyrow
+view completed failure >"$S/view-101"
+jobs "unit tests and migrations" >"$S/jobs-101"
+printf 'unit tests and migrations\tx\t  FAIL  memory: a memory hog ends as out of memory (Exited)\nunit tests and migrations\tx\t  FAIL  network: the metadata address is not reached\nunit tests and migrations\tx\ttest the_sandbox_holds ... FAILED\n' >"$S/log-101"
+release ops/x
+code 1 "a flaky memory row next to another failed sandbox row is not run again"
+setup infratest
+view completed failure >"$S/view-101"
+jobs "unit tests and migrations" >"$S/jobs-101"
+printf 'unit tests and migrations\tx\tCould not resolve host: example.com\nunit tests and migrations\tx\ttest dns::tests::resolves ... FAILED\n' >"$S/log-101"
+release ops/x
+code 1 "an infrastructure-looking line next to a failed test is not run again"
+setup prefix
+view completed failure >"$S/view-101"
+jobs "unit tests" >"$S/jobs-101"
+printf 'unit tests\tx\terror: real failure\nother unit tests\tx\tCould not resolve host: x\n' >"$S/log-101"
+release ops/x
+code 1 "the lines of another job whose name ends the same do not count (Kimi review)"
+setup xtrace
+RC=0; OUT="$(cd "$W" && env -u GH_TOKEN PATH="$TMP/bin:$PATH" FAKE_STATE="$S" RUUM_RELEASE_LOG_DIR="$S/logs" \
+  RUUM_RELEASE_POLL=0 RUUM_RELEASE_APPEAR_TIMEOUT=0 RUUM_RELEASE_IMAGES_WAIT=0 bash -x deploy/staging/release.sh ops/x 2>&1)" || RC=$?
+code 0 "a release under bash -x runs"
+[[ "$OUT" != *"$TOKEN"* ]] && ok "release: bash -x does not print the token" || bad "release: bash -x printed the token"
 
 setup norun
 echo '[]' >"$S/list-ci-ops_x"
