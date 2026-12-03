@@ -1,0 +1,261 @@
+openapi: 3.1.0
+info:
+  title: Ruum admin console API
+  version: 0.1.0
+  summary: The console of Ruum platform admins (design 12.3, decision 22, card ADMIN-1).
+  description: |
+    The API of the Ruum admin console: platform admins turn public apps and custom domains on or
+    off per tenant (design 9.5 and 13, decision 22). It is a contract of its own (decision
+    0006-17), apart from `contracts/openapi.yaml`, because it spans tenants by design: the tenant
+    isolation suite of `crates/ruum-testkit` does not apply to it, and the MCP server offers no
+    tool for it (agents never use the console; design 19.3).
+
+    ## Who is a platform admin
+    The server setting `RUUM_PLATFORM_ADMINS` lists identities as `<issuer>#<subject>`: the OIDC
+    issuer and the `sub` claim of a sign-in. Never an email (design 4.2). A request is a platform
+    admin's request only when it comes with the web session cookie (`ruum_session`) of a session
+    that a sign-in with a listed identity made. Other identities linked to the same account do not
+    count. Bearer tokens (agents, native clients, share links) and app passwords never count.
+    Every other caller gets `403 permission_denied` with the hint `platform_admin_required`
+    (`getAdminAccess` excepted), before the request body is read.
+
+    The same rules as the main API apply otherwise: the CSRF header `Ruum-Csrf` on writes, the
+    standard error body, `Idempotency-Key` on writes.
+
+    ## Audit
+    Each change of approvals writes the entry `platform.app_approval_changed` into the audit log
+    of the changed tenant (`listAudit` of the main API), in the same transaction as the change.
+    The actor is the admin's user; `data` has `public_apps` and `custom_domains` (the requested
+    values, `null` when not changed), `before` (the approvals before), `reason`, `by` (the admin's
+    `<issuer>#<subject>`) and `admin_role_in_tenant` (the admin's role in that tenant, or `null`).
+
+    ## Not here yet
+    Plans, suspension of a tenant, blocking an app, abuse reports and system health (design
+    12.3), and the separate admin origin with its own Zitadel organisation and passkeys only
+    (decision 0006 E-3): backlog ADMIN-2 to ADMIN-5.
+servers:
+  - url: https://ruum.localhost
+    description: The laptop stack
+  - url: https://staging.ruum.space
+    description: Staging
+security:
+  - sessionCookie: []
+tags:
+  - name: platform
+    description: The platform admin console.
+paths:
+  /v1/platform/access:
+    get:
+      operationId: getAdminAccess
+      tags: [platform]
+      summary: Whether the caller is a platform admin
+      description: |
+        Any signed-in caller. The web UI shows the console only when `platform_admin` is true.
+        `sign_in_identity` is the identity of the sign-in of a person's web session, so the person
+        can ask the operator to list it; `null` for other credentials and for a session made
+        before the server kept it (sign in again).
+      security:
+        - sessionCookie: []
+        - bearerAuth: []
+      responses:
+        '200':
+          description: What the console says about the caller.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/AdminAccess'
+        '401':
+          $ref: '../openapi.yaml#/components/responses/Unauthenticated'
+  /v1/platform/tenants:
+    get:
+      operationId: listAdminTenants
+      tags: [platform]
+      summary: List every tenant with its approvals
+      description: Every tenant in ID order (the order of creation). Platform admins only.
+      parameters:
+        - name: cursor
+          in: query
+          description: The `next_cursor` of the previous page.
+          schema:
+            type: string
+        - name: limit
+          in: query
+          schema:
+            type: integer
+            minimum: 1
+            maximum: 200
+            default: 50
+      responses:
+        '200':
+          description: One page of tenants.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/AdminTenantPage'
+        '400':
+          $ref: '../openapi.yaml#/components/responses/BadRequest'
+        '401':
+          $ref: '../openapi.yaml#/components/responses/Unauthenticated'
+        '403':
+          $ref: '#/components/responses/PlatformAdminRequired'
+  /v1/platform/tenants/{tenant_id}:
+    parameters:
+      - $ref: '#/components/parameters/TenantId'
+    get:
+      operationId: getAdminTenant
+      tags: [platform]
+      summary: Get one tenant with its approvals
+      description: Platform admins only.
+      responses:
+        '200':
+          description: The tenant.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/AdminTenant'
+        '401':
+          $ref: '../openapi.yaml#/components/responses/Unauthenticated'
+        '403':
+          $ref: '#/components/responses/PlatformAdminRequired'
+        '404':
+          $ref: '../openapi.yaml#/components/responses/NotFound'
+  /v1/platform/tenants/{tenant_id}/app-approval:
+    parameters:
+      - $ref: '#/components/parameters/TenantId'
+    patch:
+      operationId: setTenantAppApproval
+      tags: [platform]
+      summary: Turn public apps or custom domains on or off for a tenant
+      description: |
+        Platform admins only. Give `public_apps`, `custom_domains` or both, and a reason. The
+        change and its audit entry (`platform.app_approval_changed` in the tenant's audit log)
+        are written together. Turning public apps off takes effect at once: the gateway lets
+        anonymous visitors into a public app only while the tenant has the approval. A platform
+        admin may change a tenant they belong to; the audit entry records their role there.
+      parameters:
+        - name: Idempotency-Key
+          in: header
+          required: false
+          description: A client-chosen unique key that makes the write safe to retry.
+          schema:
+            type: string
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/AppApprovalChange'
+      responses:
+        '200':
+          description: The tenant with its new approvals.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/AdminTenant'
+        '400':
+          $ref: '../openapi.yaml#/components/responses/BadRequest'
+        '401':
+          $ref: '../openapi.yaml#/components/responses/Unauthenticated'
+        '403':
+          $ref: '#/components/responses/PlatformAdminRequired'
+        '404':
+          $ref: '../openapi.yaml#/components/responses/NotFound'
+        '422':
+          $ref: '../openapi.yaml#/components/responses/ValidationFailed'
+components:
+  securitySchemes:
+    sessionCookie:
+      type: apiKey
+      in: cookie
+      name: ruum_session
+      description: The web session of a person (the main API's `sessionCookie`).
+    bearerAuth:
+      type: http
+      scheme: bearer
+      bearerFormat: JWT
+      description: A Ruum access token. Only `getAdminAccess` accepts it, and it never makes a platform admin.
+  parameters:
+    TenantId:
+      name: tenant_id
+      in: path
+      required: true
+      schema:
+        $ref: '../openapi.yaml#/components/schemas/Uuid'
+  responses:
+    PlatformAdminRequired:
+      description: The caller is not a platform admin (`permission_denied`, hint `platform_admin_required`).
+      content:
+        application/json:
+          schema:
+            $ref: '../openapi.yaml#/components/schemas/Error'
+  schemas:
+    AdminAccess:
+      type: object
+      required: [platform_admin, sign_in_identity]
+      properties:
+        platform_admin:
+          type: boolean
+          description: The caller is a platform admin.
+        sign_in_identity:
+          type: [string, 'null']
+          description: The `<issuer>#<subject>` of the sign-in of a person's web session, else `null`.
+          examples: ['https://auth.staging.ruum.space#302155381921218817']
+    AdminTenant:
+      type: object
+      required: [id, name, kind, plan, region, created_at, app_slug, app_approval]
+      properties:
+        id:
+          $ref: '../openapi.yaml#/components/schemas/Uuid'
+        name:
+          type: string
+          x-ruum-content-trust: untrusted
+        kind:
+          $ref: '../openapi.yaml#/components/schemas/TenantKind'
+        plan:
+          $ref: '../openapi.yaml#/components/schemas/Plan'
+        region:
+          type: string
+          examples: [hel1]
+        created_at:
+          $ref: '../openapi.yaml#/components/schemas/Timestamp'
+        app_slug:
+          type: [string, 'null']
+          description: The tenant part of app addresses once it is fixed, else `null`.
+        app_approval:
+          $ref: '#/components/schemas/AppApproval'
+    AppApproval:
+      type: object
+      description: What a platform admin turned on for the tenant (`Tenant.app_approval` of the main API).
+      required: [public_apps, custom_domains]
+      properties:
+        public_apps:
+          type: boolean
+        custom_domains:
+          type: boolean
+    AdminTenantPage:
+      type: object
+      required: [items, next_cursor]
+      properties:
+        items:
+          type: array
+          items:
+            $ref: '#/components/schemas/AdminTenant'
+        next_cursor:
+          type: [string, 'null']
+    AppApprovalChange:
+      type: object
+      additionalProperties: false
+      required: [reason]
+      description: Give `public_apps`, `custom_domains` or both; an empty change is `422`.
+      properties:
+        public_apps:
+          type: boolean
+        custom_domains:
+          type: boolean
+        reason:
+          type: string
+          minLength: 1
+          maxLength: 500
+          description: |
+            Why, for the audit log of the tenant (1 to 500 characters after trimming, no control
+            characters or line breaks).

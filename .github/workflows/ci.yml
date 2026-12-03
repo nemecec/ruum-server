@@ -212,6 +212,9 @@ jobs:
           node-version: 22
       - name: Lint the OpenAPI contract
         run: npx --yes @redocly/cli@1.34.5 lint --config contracts/redocly.yaml contracts/openapi.yaml
+      # Card ADMIN-1: the contract of the platform admin console (decision 0006-17).
+      - name: Lint the admin console contract
+        run: npx --yes @redocly/cli@1.34.5 lint --config contracts/redocly.yaml contracts/admin/openapi.yaml
       - name: Validate the SpiceDB schema and its assertions
         run: docker run --rm -v "$PWD/contracts/authz:/schema:ro" -w /schema authzed/zed:v1.2.1 validate schema.test.yaml
       # A breaking change of the API needs a contract pull request that a person approves
@@ -248,8 +251,9 @@ jobs:
       - name: Generated API client is up to date
         run: |
           npm run gen:api
-          git diff --exit-code -- src/api/schema.d.ts || {
-            echo "::error::web/src/api/schema.d.ts is out of date. Run 'npm run gen:api' in web/ and commit it."
+          # Card ADMIN-1: src/api/admin-schema.d.ts comes from contracts/admin/openapi.yaml.
+          git diff --exit-code -- src/api/schema.d.ts src/api/admin-schema.d.ts || {
+            echo "::error::web/src/api/schema.d.ts or admin-schema.d.ts is out of date. Run 'npm run gen:api' in web/ and commit it."
             exit 1
           }
       - run: npm run lint
