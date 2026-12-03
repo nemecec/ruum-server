@@ -19,7 +19,7 @@ the operations policy and the product direction), the integration of run 8 (2026
 (2026-11-11: the privacy filter of Postgres queries for agents), the integration of run 9 (2026-11-12 to
 11-13: decision 0004-40, cards A-2 and D-3a, step 3 wave 1 with T-4a, W-1, R-1 and spike S-2, and
 updates without downtime O-25), the Kimi re-review fixes of O-25, T-4a and S-2 (2026-11-13), the integration of run 10 (2026-11-13 to
-11-14: card S-35 of decision 0008-1, step 3 wave 2 with T-6, W-2s, B-2 and G-1a), the Kimi review fixes of run 10 (2026-11-14: T-6, G-1a, backlog S-43 and the deploy controller O-34), the integration of run 11 (2026-11-17: step 3 wave 3 with the egress proxy R-2e, the Docker runtime driver R-2a and the laptop telemetry stack I-5), the integration of run 12 (2026-11-18: step 3 wave 4 with the gateway in front of sandboxes G-1b and the node22 builder R-2b, and the follow-ups K11, FU-1, P-57, W2S-1 and O-1a), the Kimi review fixes of run 12 (2026-11-19: P-57, K11, G-1b, O-1a and R-2b), the integration of run 13 (2026-11-20: step 3 wave 5 with the telemetry processor O-1b, bindings B-1 and the Node SDK O-5, the site purge at scale W2S-4 and the staging admin tunnel for Talos O-21), the Kimi review fixes of run 13 (2026-11-21: B-1, O-5, W2S-4 and O-21), the integration of run 14 (2026-11-21: step 3 wave 6 with the runtime API R-3 and the telemetry reads O-2, and the app runtime on staging I-6), the Kimi review fixes of run 14 (2026-11-22: R-3, O-2 and I6-3D, decision 0008-4: static app files in their own bucket, no object store key in the gateway), the integration of run 15 (2026-11-24: the edge fixes O-53 to O-55, the app role kinds of a binding D-5 and the Kubernetes runtime driver I6-1 with S-83), the staging object storage endpoint O-56 and the Kimi re-check fixes of run 15 (2026-11-25: D-5 and O-53; the I6-1 fix landed later, I6-22), the integration of run 16 (2026-11-26: the nightly fix T-79 with T-80 and S-93, masked and full branches D-3b, templates and the gallery L-1, and the sandbox supervisor I6-20 with S-89 and S-91; D-2 not merged, T-81), the Kimi re-check fixes of run 16 (2026-11-27: I6-20 with T-85 and the supervisor listener caps; the D-3b and L-1 fixes not merged, no Kimi verdict on their heads), the integration of run 17 (2026-11-27: the sharded nightly mutation check T-82 with T-83 and T-88, and the database bindings of web apps B-1d, merged without a Kimi review, S-101; D-2 and the enable gate I620-G not merged), the Kimi gate of run 17 (2026-11-28: the B-1d Kimi fixes, the migrations of a database D-2 with T-97, and the enable gate of the Kubernetes driver I620-G, each with a Kimi APPROVE), the integration of run 18 (2026-11-29: the Kubernetes driver test fixes and the shared build-server check T-104 with B-62 and B-63, approvals of agents' publishes W-3b, the last driver rows of the Kubernetes gate I620-R, and node22 apps with the Kubernetes builder and the cluster registry I6-13, each with a Kimi APPROVE except T-104, which needed none), the integration of run 19 (2026-12-01 to 12-02: the object storage endpoint fix S3-EP with its start check and `ruum-server storage-check`, references of server errors and the staging error check ERR-1, the database page of the web UI U-2a, and the Apps area and folder upload of the web UI UI-APPS, each with a Kimi APPROVE), the integration of run 20 (2026-12-02 to 12-03: the web UI cards of the UX review, notices UX-2, one action bar on Files UX-1, the picker selection pattern and the new-app flow UX-3 with a Kimi APPROVE, and the Estonian copy pass ET-1 with a Kimi APPROVE, rebuilt without UX-4, which was not merged), how to run it, the test counts and the known gaps. The work areas are in `docs/STEP1.md`. The foundation and wave A are in
+11-14: card S-35 of decision 0008-1, step 3 wave 2 with T-6, W-2s, B-2 and G-1a), the Kimi review fixes of run 10 (2026-11-14: T-6, G-1a, backlog S-43 and the deploy controller O-34), the integration of run 11 (2026-11-17: step 3 wave 3 with the egress proxy R-2e, the Docker runtime driver R-2a and the laptop telemetry stack I-5), the integration of run 12 (2026-11-18: step 3 wave 4 with the gateway in front of sandboxes G-1b and the node22 builder R-2b, and the follow-ups K11, FU-1, P-57, W2S-1 and O-1a), the Kimi review fixes of run 12 (2026-11-19: P-57, K11, G-1b, O-1a and R-2b), the integration of run 13 (2026-11-20: step 3 wave 5 with the telemetry processor O-1b, bindings B-1 and the Node SDK O-5, the site purge at scale W2S-4 and the staging admin tunnel for Talos O-21), the Kimi review fixes of run 13 (2026-11-21: B-1, O-5, W2S-4 and O-21), the integration of run 14 (2026-11-21: step 3 wave 6 with the runtime API R-3 and the telemetry reads O-2, and the app runtime on staging I-6), the Kimi review fixes of run 14 (2026-11-22: R-3, O-2 and I6-3D, decision 0008-4: static app files in their own bucket, no object store key in the gateway), the integration of run 15 (2026-11-24: the edge fixes O-53 to O-55, the app role kinds of a binding D-5 and the Kubernetes runtime driver I6-1 with S-83), the staging object storage endpoint O-56 and the Kimi re-check fixes of run 15 (2026-11-25: D-5 and O-53; the I6-1 fix landed later, I6-22), the integration of run 16 (2026-11-26: the nightly fix T-79 with T-80 and S-93, masked and full branches D-3b, templates and the gallery L-1, and the sandbox supervisor I6-20 with S-89 and S-91; D-2 not merged, T-81), the Kimi re-check fixes of run 16 (2026-11-27: I6-20 with T-85 and the supervisor listener caps; the D-3b and L-1 fixes not merged, no Kimi verdict on their heads), the integration of run 17 (2026-11-27: the sharded nightly mutation check T-82 with T-83 and T-88, and the database bindings of web apps B-1d, merged without a Kimi review, S-101; D-2 and the enable gate I620-G not merged), the Kimi gate of run 17 (2026-11-28: the B-1d Kimi fixes, the migrations of a database D-2 with T-97, and the enable gate of the Kubernetes driver I620-G, each with a Kimi APPROVE), the integration of run 18 (2026-11-29: the Kubernetes driver test fixes and the shared build-server check T-104 with B-62 and B-63, approvals of agents' publishes W-3b, the last driver rows of the Kubernetes gate I620-R, and node22 apps with the Kubernetes builder and the cluster registry I6-13, each with a Kimi APPROVE except T-104, which needed none), the integration of run 19 (2026-12-01 to 12-02: the object storage endpoint fix S3-EP with its start check and `ruum-server storage-check`, references of server errors and the staging error check ERR-1, the database page of the web UI U-2a, and the Apps area and folder upload of the web UI UI-APPS, each with a Kimi APPROVE), the integration of run 20 (2026-12-02 to 12-03: the web UI cards of the UX review, notices UX-2, one action bar on Files UX-1, the picker selection pattern and the new-app flow UX-3 with a Kimi APPROVE, and the Estonian copy pass ET-1 with a Kimi APPROVE, rebuilt without UX-4, which was not merged), the integration of run 21 (2026-12-03 to 12-04: the release script REL-1, the first-sandbox checks SBX-1, plain messages for failed deploy steps P-142, and the platform admin console ADMIN-1, which leaves STEP3 card C-4 partly done; REL-1, SBX-1 and ADMIN-1 each with a Kimi APPROVE), how to run it, the test counts and the known gaps. The work areas are in `docs/STEP1.md`. The foundation and wave A are in
 `docs/FOUNDATION.md`.
 
 ## What is merged
@@ -885,6 +885,39 @@ npm run dev:server                # proxies the API to the server on 8490 (see w
 For Zitadel sign-in through Vite, start the server with
 `RUUM_OIDC_REDIRECT_URI=http://localhost:5173/auth/callback`.
 
+## Checks (2026-12-03 to 12-04, `main` after the integration of run 21, on the build server)
+
+`main` is `1bba0182` before this documentation commit: `ops/rel-1` (no rebase needed), then
+`ops/sbx-1` (one conflict in `deploy/staging/tests/run.sh`, both suites kept), `ui/p-142` and
+`f/admin-1` (each rebased, no conflict); every step a fast-forward; then the integration's fix of
+one mutation pattern (`1bba0182`, T-124). New on `main`:
+`deploy/staging/release.sh` (the whole release of one commit, REL-1) with a sandbox memory check
+that reads every row; the first-sandbox checks `deploy/staging/ops/first-sandbox-check.sh` and
+the test app `deploy/staging/testapps/node22-secret` (SBX-1; the redaction line stays `BLOCKED`
+until app secrets, W-4, are built: T-121); plain messages for failed deploy steps with a folded
+"Technical details" (P-142); the platform admin console (`/platform`, `contracts/admin/openapi.yaml`,
+`RUUM_PLATFORM_ADMINS`, migration `0020_session_identity.sql`, expand only; ADMIN-1). **STEP3 card
+C-4 is only partly done**: approvals only (no plans, suspension or app blocking, ADMIN-2), and
+decision 0006 E-3 (separate admin origin, passkeys-only Zitadel organisation) is open as the
+person's decision (ADMIN-3, P-150). Details: `docs/digests/2026-12-04-run21.md`.
+
+| Tip | Workspace (passed / failed / ignored, with `ruum-dbengine` and `ruum-core`) | Isolation (memory = Postgres) | Permission matrix (memory = Postgres) | Privacy (memory / Postgres) | Trashed | e2e |
+|---|---|---|---|---|---|---|
+| ADMIN-1 (`949c62c9`, final code) | **1812 / 0 / 6** (644 + 990 `ruum-core` + 178 `ruum-dbengine`) | **424 passed, 79 planned** | **2272 passed, 384 planned** | **99 planned / 47 passed, 52 planned** | **112** | **browser 203 passed, 3 skipped; smoke PASSED 59 checks** |
+
+`cargo fmt --all -- --check` and `cargo clippy --workspace --all-targets --locked -- -D warnings`
+clean; the test kit with `RUUM_REQUIRE_IMPLEMENTED=1` passes on memory and Postgres (96 tests
+each, 0 operations without a case). Also:
+
+- Strict mutation check: the sharded `nightly` on `integ21/admin-1` (run 47118950123, strict): core 39, telemetry 49, runtime 38, dbengine 137, rest 54, databases 68, apps 84 KILLED, none SURVIVED; one SKIP in telemetry, `telemetry-read-pseudonym-idempotency-kept` (ADMIN-1 had reformatted the condition its pattern targets, T-124). The integration fixed the pattern (`1bba0182`) and the named run 47131944849 on `integ21/mutfix` KILLED it: **470 mutations, 470 KILLED** (this run adds none). The other nightly jobs (the security suites progress report, the staging e2e suite, the backup restore test) were green.
+- `deploy/staging/tests/run.sh` on the Mac: 1023 passed on `main` before, 1273 on the final tip,
+  0 failed.
+- Web on the combined tip (local): `tsc -b`, lint (et: 1227 `agent-reviewed`, 52 `machine`, 0
+  errors), `e2e:typecheck`, `gen:api` without a diff; Vitest 536 passed, 0 failed.
+- GitHub CI green (all nine jobs): `integ21/rel-1` 47107130294 (attempt 2: attempt 1 failed only
+  the timing test `one_tenant_cannot_hold_every_connection`, T-76), `integ21/sbx-1` 47107136616,
+  `integ21/p-142` 47107142796, `integ21/admin-1` 47107148804.
+
 ## Checks (2026-12-02 to 12-03, `main` after the integration of run 20, on the build server)
 
 `main` is `d4c3ec5f` before this documentation commit: `fix/kek-hsts` (`de8d0c70`, merged by the
@@ -1706,6 +1739,14 @@ the product direction, P-28, P-29) and `docs/digests/2026-11-09-evening.md`.
 
 ## Known gaps
 
+- **Platform admin console (ADMIN-1, run 21): an interim.** STEP3 card C-4 is partly done: only
+  approvals of public apps and custom domains. Decision 0006 E-3 (separate admin origin, own
+  Zitadel organisation, passkeys only) is open as the person's decision (ADMIN-3); the console
+  is a page on the platform origin. Writes need a sign-in from the last hour (ADMIN-4). Check
+  Zitadel's account linking before relying on "a second identity is not admin" (P-150).
+- **First sandbox (SBX-1, run 21).** The check is built but has never run live, and its
+  redaction line is `BLOCKED` until app secrets (W-4) exist (T-121). `release.sh` (REL-1) has
+  run only against fakes (T-122).
 - **Step 1 follow-ups** (decision 0003, `provisional`): items 1 (content role), 2 (C-12), 3
   (C-13), 4 (C-14), 5 (C-7) and 7 are built and merged, server and web UI; item 8 is recorded.
   Item 6 (C-8 to C-11) is merged (server, contract, web UI; migration

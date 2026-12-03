@@ -1116,7 +1116,7 @@ The orchestrator, after step 3:
 A change of approvals needs a sign-in from the last hour; the console says "Sign in again"
 otherwise. To remove an admin, take the entry out of `STG_PLATFORM_ADMINS` and repeat the orchestrator's
 steps. Each approval change is in the changed space's audit log (`platform.app_approval_changed`,
-with the reason and the admin's identity).
+with the reason; the actor is the admin's user, with no IP, user agent or sign-in identity).
 
 ## Costs
 
