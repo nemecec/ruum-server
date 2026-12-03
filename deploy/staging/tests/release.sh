@@ -1,0 +1,369 @@
+#!/usr/bin/env bash
+# Tests of release.sh (card REL-1), offline. Each case makes a fresh git repository with a bare
+# "origin" in a temporary folder and copies release.sh into it, next to fake secrets-push.sh,
+# deploy.sh, status.sh and tool.sh (the steps that reach staging and its kubectl). gh, docker
+# (gitleaks) and git are fakes on PATH: the fake git logs each call and runs the real git against
+# the local origin. Needs jq. Exit 1 on any failure; prints ok/FAIL per check.
+set -uo pipefail
+HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+RELEASE="$HERE/../release.sh"
+TMP="$(mktemp -d)"
+trap 'rm -rf "$TMP"' EXIT
+REAL_GIT="$(command -v git)"
+TOKEN="ghp_FAKE_TOKEN_0123456789"
+failed=0
+ok() { printf 'ok   %s\n' "$*"; }
+bad() { printf 'FAIL %s\n' "$*"; failed=1; }
+
+# ---------------------------------------------------------------------------------- fakes
+
+mkdir -p "$TMP/bin"
+cat >"$TMP/bin/git" <<EOF
+#!/usr/bin/env bash
+printf 'git %s\n' "\$*" >>"\$FAKE_STATE/calls"
+exec "$REAL_GIT" "\$@"
+EOF
+cat >"$TMP/bin/docker" <<'EOF'
+#!/usr/bin/env bash
+printf 'docker %s\n' "$*" >>"$FAKE_STATE/calls"
+exit "$(cat "$FAKE_STATE/gitleaks-rc" 2>/dev/null || echo 0)"
+EOF
+# gh: answers come from files in $FAKE_STATE. For a key K, the Nth call prints K.N when it exists,
+# else K. Keys: list-<workflow>-<branch> (gh run list; list-...-dispatched after a workflow_dispatch),
+# view-<id> (gh run view --json status; view-<id>-rerun after a rerun), jobs-<id>, log-<id>.
+cat >"$TMP/bin/gh" <<EOF
+#!/usr/bin/env bash
+S="\$FAKE_STATE"
+printf 'gh %s\n' "\$*" >>"\$S/calls"
+answer() {
+  local k="\$1" n
+  n=\$((\$(cat "\$S/n-\$k" 2>/dev/null || echo 0) + 1))
+  echo "\$n" >"\$S/n-\$k"
+  if [[ -f "\$S/\$k.\$n" ]]; then cat "\$S/\$k.\$n"
+  elif [[ -f "\$S/\$k" ]]; then cat "\$S/\$k"
+  else echo "fake gh: no answer for \$k" >&2; exit 1; fi
+}
+case "\$1 \$2" in
+  "auth token") echo "$TOKEN" ;;
+  "run list")
+    wf="" br=""
+    while [[ \$# -gt 0 ]]; do
+      case "\$1" in --workflow) wf="\$2"; shift ;; --branch) br="\$2"; shift ;; esac
+      shift
+    done
+    k="list-\${wf%.yml}-\${br//\//_}"
+    [[ -f "\$S/dispatched" && -f "\$S/\$k-dispatched" ]] && k="\$k-dispatched"
+    answer "\$k" ;;
+  "run view")
+    id="\$3"
+    case "\$*" in
+      *--log-failed*) cat "\$S/log-\$id" 2>/dev/null ;;
+      *"--json jobs"*) cat "\$S/jobs-\$id" ;;
+      *) k="view-\$id"; [[ -f "\$S/rerun-\$id" ]] && k="\$k-rerun"; answer "\$k" ;;
+    esac ;;
+  "run rerun") touch "\$S/rerun-\$3" ;;
+  "workflow run") touch "\$S/dispatched" ;;
+  *) echo "fake gh: unknown call \$*" >&2; exit 1 ;;
+esac
+EOF
+chmod +x "$TMP/bin/"*
+
+# The fake staging steps, committed into each repository next to release.sh.
+mkdir -p "$TMP/steps"
+cat >"$TMP/steps/secrets-push.sh" <<'EOF'
+#!/usr/bin/env bash
+S="$FAKE_STATE"
+n=$(($(cat "$S/n-platform" 2>/dev/null || echo 0) + 1)); echo "$n" >"$S/n-platform"
+printf 'secrets-push.sh %s APPLY=%s\n' "$*" "${RUUM_STAGING_APPLY:-}" >>"$S/calls"
+if [[ -f "$S/platform-fail.$n" ]]; then cat "$S/platform-fail.$n"; exit 1; fi
+echo "platform: done"
+EOF
+cat >"$TMP/steps/deploy.sh" <<'EOF'
+#!/usr/bin/env bash
+printf 'deploy.sh %s\n' "$*" >>"$FAKE_STATE/calls"
+exit "$(cat "$FAKE_STATE/deploy-rc" 2>/dev/null || echo 0)"
+EOF
+cat >"$TMP/steps/status.sh" <<'EOF'
+#!/usr/bin/env bash
+printf 'status.sh %s\n' "$*" >>"$FAKE_STATE/calls"
+case "$1" in
+  --checks) cat "$FAKE_STATE/checks-out" 2>/dev/null || echo "smoke: all checks passed"; exit 0 ;;
+  --netpol) exit "$(cat "$FAKE_STATE/netpol-rc" 2>/dev/null || echo 0)" ;;
+esac
+EOF
+cat >"$TMP/steps/tool.sh" <<'EOF'
+#!/usr/bin/env bash
+printf 'tool.sh %s\n' "$*" >>"$FAKE_STATE/calls"
+exit "$(cat "$FAKE_STATE/rbac-rc" 2>/dev/null || echo 0)"
+EOF
+
+# ---------------------------------------------------------------------------------- cases
+
+# setup NAME: a fresh origin, a checkout W on branch ops/x with one new commit SHA, a state dir S.
+setup() {
+  local c="$TMP/case-$1"
+  mkdir -p "$c/state"
+  S="$c/state"
+  W="$c/work"
+  "$REAL_GIT" init -q --bare -b main "$c/origin.git"
+  "$REAL_GIT" init -q -b main "$W"
+  "$REAL_GIT" -C "$W" config user.name "Neeme Praks"
+  "$REAL_GIT" -C "$W" config user.email neeme@praks.net
+  mkdir -p "$W/deploy/staging"
+  cp "$RELEASE" "$W/deploy/staging/release.sh"
+  cp "$TMP/steps/"*.sh "$W/deploy/staging/"
+  echo 'title = "test"' >"$W/.gitleaks.toml"
+  "$REAL_GIT" -C "$W" add -A
+  "$REAL_GIT" -C "$W" commit -q -m "base"
+  "$REAL_GIT" -C "$W" remote add origin "$c/origin.git"
+  "$REAL_GIT" -C "$W" push -q origin main 2>/dev/null
+  "$REAL_GIT" -C "$W" checkout -q -b ops/x
+  echo change >"$W/file.txt"
+  "$REAL_GIT" -C "$W" add file.txt
+  "$REAL_GIT" -C "$W" commit -q -m "a change"
+  SHA="$("$REAL_GIT" -C "$W" rev-parse HEAD)"
+  # Default answers: every run exists and passed.
+  run 101 push >"$S/list-ci-ops_x"
+  run 201 push >"$S/list-ci-main"
+  run 301 workflow_run >"$S/list-images-main"
+  for id in 101 201 301 401; do view completed success >"$S/view-$id"; done
+}
+# run ID EVENT: a gh run list answer with one run of $SHA.
+run() { printf '[{"databaseId":%s,"headSha":"%s","event":"%s","status":"completed","conclusion":"success","createdAt":"2026-12-03T10:00:00Z"}]\n' "$1" "$SHA" "$2"; }
+view() { printf '{"status":"%s","conclusion":"%s"}\n' "$1" "$2"; }
+jobs() { printf '{"jobs":[{"name":"%s","conclusion":"failure"},{"name":"cargo-deny","conclusion":"success"}]}\n' "$1"; }
+
+# release [ARGS...]: runs release.sh in W; the output in $OUT, the exit status in $RC.
+release() {
+  RC=0
+  OUT="$(cd "$W" && env -u GH_TOKEN PATH="$TMP/bin:$PATH" FAKE_STATE="$S" RUUM_RELEASE_LOG_DIR="$S/logs" \
+    RUUM_RELEASE_POLL=0 RUUM_RELEASE_APPEAR_TIMEOUT=0 RUUM_RELEASE_IMAGES_WAIT=0 \
+    bash deploy/staging/release.sh "$@" 2>&1)" || RC=$?
+}
+has() { [[ "$OUT" == *"$1"* ]] && ok "release: $2" || { bad "release: $2 (no '$1')"; sed 's/^/     /' <<<"$OUT" | tail -15; }; }
+called() { grep -qF -- "$1" "$S/calls" && ok "release: $2" || bad "release: $2 (no call '$1')"; }
+not_called() { ! grep -qF -- "$1" "$S/calls" 2>/dev/null && ok "release: $2" || bad "release: $2 (call '$1')"; }
+code() { [[ $RC == "$1" ]] && ok "release: $2" || { bad "release: $2 (exit $RC, want $1)"; sed 's/^/     /' <<<"$OUT" | tail -15; }; }
+origin_at() { "$REAL_GIT" --git-dir="$TMP/case-$1/origin.git" rev-parse --verify -q "refs/heads/$2" 2>/dev/null; }
+# order A B DESCRIPTION: the first call with A comes before the first call with B.
+order() {
+  local a b
+  a="$(grep -nF -- "$1" "$S/calls" | head -n 1 | cut -d: -f1)"
+  b="$(grep -nF -- "$2" "$S/calls" | head -n 1 | cut -d: -f1)"
+  [[ -n "$a" && -n "$b" && $a -lt $b ]] && ok "release: $3" || bad "release: $3 ($1 at ${a:-none}, $2 at ${b:-none})"
+}
+
+echo "== release.sh: the whole release"
+setup happy
+release ops/x "$SHA"
+code 0 "a clean commit with green runs is released"
+[[ "$(origin_at happy main)" == "$SHA" ]] && ok "release: main on origin is fast-forwarded to the commit" || bad "release: main on origin is not at the commit"
+[[ "$(origin_at happy ops/x)" == "$SHA" ]] && ok "release: the branch is pushed" || bad "release: the branch is not on origin"
+called "docker run" "gitleaks runs"
+grep -qE "^docker run .* detect .*--log-opts=[0-9a-f]{40}\.\.$SHA --redact" "$S/calls" &&
+  ok "release: gitleaks scans origin/main..sha, redacted" || bad "release: gitleaks call: $(grep '^docker' "$S/calls")"
+order "docker run" "push -u origin $SHA:refs/heads/ops/x" "gitleaks runs before the push"
+order "push -u origin $SHA:refs/heads/ops/x" "gh run list --repo nemecec/ruum-server --workflow ci.yml --branch ops/x" "the branch is pushed before its ci is read"
+order "--workflow ci.yml --branch ops/x" "push origin $SHA:refs/heads/main" "main moves only after the branch's ci"
+order "push origin $SHA:refs/heads/main" "--workflow ci.yml --branch main" "main's ci is read after the push of main"
+order "--workflow images.yml --branch main" "secrets-push.sh platform APPLY=yes" "the platform step comes after the images"
+called "secrets-push.sh platform APPLY=yes" "the platform step runs with RUUM_STAGING_APPLY=yes"
+order "secrets-push.sh platform" "deploy.sh $SHA --acme zerossl" "deploy.sh <sha> --acme zerossl after the platform step"
+order "deploy.sh $SHA" "status.sh --checks" "status.sh --checks after the deploy"
+order "status.sh --checks" "status.sh --netpol" "status.sh --netpol after the checks"
+order "status.sh --netpol" "tool.sh bash deploy/staging/ops/rbac-check.sh live" "the live rbac check last"
+not_called "gh workflow run" "no workflow_dispatch when the images run came"
+not_called "gh run rerun" "no rerun of green runs"
+[[ "$OUT" != *"$TOKEN"* ]] && ! grep -qF "$TOKEN" "$S/calls" && ok "release: the GitHub token is never printed or passed on a command line" || bad "release: the token leaked"
+if grep -E '^git ' "$S/calls" | grep -F 'credential.helper' | grep -vqE ' push '; then
+  bad "release: the credential helper is used outside a push"
+else
+  ok "release: the credential helper is used for pushes only"
+fi
+[[ "$(grep -E '^git .*credential.helper=!f' "$S/calls" | grep -c ' push ')" == 2 ]] &&
+  ok "release: both pushes (branch, main) use the gh user's credential helper" || bad "release: pushes without the credential helper"
+has "released $SHA" "says what it released"
+release ops/x "$SHA"
+code 0 "a second run after a release finds every step done"
+[[ "$(grep -c 'push origin .*refs/heads/main' "$S/calls")" == 1 ]] && ok "release: the second run does not push main again" || bad "release: main pushed twice"
+
+echo "== release.sh: the checks of the commits"
+setup author
+GIT_AUTHOR_EMAIL=someone@example.com "$REAL_GIT" -C "$W" commit -q --allow-empty -m "other author"
+SHA="$("$REAL_GIT" -C "$W" rev-parse HEAD)"
+release ops/x
+code 1 "refuses a commit by another author"
+has "another author or committer" "names the author problem"
+[[ -z "$(origin_at author ops/x)" ]] && ok "release: nothing is pushed after a failed check" || bad "release: pushed after a failed check"
+not_called "docker run" "gitleaks does not run after a failed author check"
+
+setup committer
+GIT_COMMITTER_EMAIL=bot@example.com "$REAL_GIT" -C "$W" commit -q --allow-empty -m "other committer"
+release ops/x
+code 1 "refuses a commit by another committer"
+
+setup coauthor
+"$REAL_GIT" -C "$W" commit -q --allow-empty -m "change" -m "Co-Authored-By: Someone <s@example.com>"
+release ops/x
+code 1 "refuses a Co-Authored-By line"
+has "Co-Authored-By" "names the Co-Authored-By problem"
+setup coauthor2
+"$REAL_GIT" -C "$W" commit -q --allow-empty -m "change" -m "  co-authored-by: Someone <s@example.com>"
+release ops/x
+code 1 "refuses a co-authored-by line in any case and with leading spaces"
+
+setup leak
+echo 1 >"$S/gitleaks-rc"
+release ops/x
+code 1 "refuses when gitleaks exits 1"
+has "gitleaks found a leak or did not run (exit 1)" "names the gitleaks failure and its exit status"
+[[ -z "$(origin_at leak ops/x)" ]] && ok "release: nothing is pushed after a gitleaks failure" || bad "release: pushed after a gitleaks failure"
+
+setup nottip
+release ops/x "$("$REAL_GIT" -C "$W" rev-parse HEAD~1)"
+code 1 "refuses a commit that is not the checkout's HEAD"
+setup dirty
+echo dirty >>"$W/file.txt"
+release ops/x
+code 1 "refuses a checkout with uncommitted changes"
+has "uncommitted" "names the uncommitted changes"
+setup moved
+"$REAL_GIT" -C "$W" checkout -q main
+echo other >"$W/other.txt"
+"$REAL_GIT" -C "$W" add other.txt
+"$REAL_GIT" -C "$W" commit -q -m "main moved"
+"$REAL_GIT" -C "$W" push -q origin main 2>/dev/null
+"$REAL_GIT" -C "$W" checkout -q ops/x
+release ops/x
+code 1 "refuses a branch that main cannot fast-forward to"
+has "rebase ops/x onto origin/main" "says to rebase"
+release main
+code 1 "refuses to release main itself"
+release -x
+code 2 "prints the usage for an option"
+
+echo "== release.sh: CI runs"
+setup flaky
+view completed failure >"$S/view-101"
+jobs "unit tests and migrations" >"$S/jobs-101"
+printf 'unit tests and migrations\tUNKNOWN STEP\t2026-12-03T10:00:00Z   FAIL  memory: a memory hog ends as out of memory (Exited)\n' >"$S/log-101"
+view in_progress "" >"$S/view-101-rerun.1"
+view completed success >"$S/view-101-rerun"
+release ops/x
+code 0 "a known flaky failure of ci is run again once and the release goes on"
+[[ "$(grep -c 'gh run rerun 101 --repo nemecec/ruum-server --failed' "$S/calls")" == 1 ]] && ok "release: one rerun of the failed jobs" || bad "release: reruns: $(grep -c 'run rerun' "$S/calls")"
+has "known flaky check, memory: a memory hog ends as out of memory" "names the flaky check"
+ls "$S/logs/"ci-of-ops-x-101-*.log >/dev/null 2>&1 && ok "release: the log of the failed run is saved first" || bad "release: no saved log: $(ls "$S/logs" 2>&1)"
+
+setup infra
+view completed failure >"$S/view-201"
+jobs "tenant isolation and permission suites" >"$S/jobs-201"
+printf 'tenant isolation and permission suites\tset up\tcurl: (6) Could not resolve host: index.crates.io\n' >"$S/log-201"
+view completed success >"$S/view-201-rerun"
+release ops/x
+code 0 "an infrastructure failure of main's ci is run again once"
+called "gh run rerun 201" "reruns main's ci"
+
+setup twice
+view completed failure >"$S/view-101"
+view completed failure >"$S/view-101-rerun"
+jobs "unit tests and migrations" >"$S/jobs-101"
+printf 'unit tests and migrations\tx\tFAIL  memory: a memory hog ends as out of memory\n' >"$S/log-101"
+release ops/x
+code 1 "a second failure after the rerun stops the release"
+[[ "$(grep -c 'run rerun' "$S/calls")" == 1 ]] && ok "release: never more than one rerun" || bad "release: more than one rerun"
+[[ "$(origin_at twice main)" != "$SHA" ]] && ok "release: main does not move after a red ci" || bad "release: main moved after a red ci"
+
+setup real
+view completed failure >"$S/view-101"
+printf '{"jobs":[{"name":"unit tests and migrations","conclusion":"failure"},{"name":"rust fmt and clippy","conclusion":"failure"}]}\n' >"$S/jobs-101"
+printf 'unit tests and migrations\tx\tFAIL  memory: a memory hog ends as out of memory\nrust fmt and clippy\tx\terror: unused variable\n' >"$S/log-101"
+release ops/x
+code 1 "a real failure next to a flaky one is not run again"
+not_called "gh run rerun" "no rerun for a real failure"
+has 'failed job "rust fmt and clippy": no known infrastructure error or flaky check' "names the job with the real failure"
+has "actions/runs/101" "links the failed run"
+not_called "secrets-push.sh" "staging is not touched after a red ci"
+
+setup norun
+echo '[]' >"$S/list-ci-ops_x"
+release ops/x
+code 1 "stops when no ci run of the commit appears"
+has "no ci.yml run for $SHA on ops/x" "names the missing run"
+setup otherrun
+printf '[{"databaseId":9,"headSha":"%s","event":"pull_request","status":"completed","conclusion":"success","createdAt":"2026-12-03T10:00:00Z"}]\n' "$SHA" >"$S/list-ci-ops_x"
+release ops/x
+code 1 "a pull_request run is not the push run"
+setup othersha
+printf '[{"databaseId":9,"headSha":"%s","event":"push","status":"completed","conclusion":"success","createdAt":"2026-12-03T10:00:00Z"}]\n' "0000000000000000000000000000000000000000" >"$S/list-ci-main"
+release ops/x
+code 1 "a run of another commit is not the run of the release"
+
+setup slow
+view queued "" >"$S/view-201.1"
+view in_progress "" >"$S/view-201.2"
+release ops/x
+code 0 "waits while a run is queued and in progress"
+
+echo "== release.sh: images"
+setup dispatch
+echo '[]' >"$S/list-images-main"
+printf '[{"databaseId":401,"headSha":"%s","event":"workflow_dispatch","status":"in_progress","conclusion":"","createdAt":"2026-12-03T10:30:00Z"}]\n' "$SHA" >"$S/list-images-main-dispatched"
+release ops/x
+code 0 "no images run in time: images.yml is dispatched and its run passes"
+called "gh workflow run images.yml --repo nemecec/ruum-server --ref main -f sha=$SHA" "dispatches images.yml on main with the full sha"
+order "gh workflow run images.yml" "secrets-push.sh" "the platform step waits for the dispatched images run"
+setup imagesfail
+view completed failure >"$S/view-301"
+jobs "publish ruum-server" >"$S/jobs-301"
+printf 'publish ruum-server\tx\tvulnerability found\n' >"$S/log-301"
+release ops/x
+code 1 "a failed images run stops the release"
+not_called "secrets-push.sh" "no platform step without images"
+
+echo "== release.sh: staging"
+setup net
+echo "error: Unable to connect to the server: dial tcp 10.0.0.1:6443: i/o timeout" >"$S/platform-fail.1"
+echo "read tcp: connection reset by peer" >"$S/platform-fail.2"
+release ops/x
+code 0 "the platform step is repeated after network errors (twice) and the release goes on"
+[[ "$(grep -c '^secrets-push.sh' "$S/calls")" == 3 ]] && ok "release: three platform attempts" || bad "release: platform attempts: $(grep -c '^secrets-push.sh' "$S/calls")"
+setup net3
+for n in 1 2 3; do echo "Unable to connect to the server" >"$S/platform-fail.$n"; done
+release ops/x
+code 1 "a third network error stops the release"
+[[ "$(grep -c '^secrets-push.sh' "$S/calls")" == 3 ]] && ok "release: no fourth platform attempt" || bad "release: platform attempts: $(grep -c '^secrets-push.sh' "$S/calls")"
+not_called "deploy.sh" "no deploy after a failed platform step"
+setup platformfail
+echo "secrets-push: STG_RUUM_LOCAL_KEK is missing" >"$S/platform-fail.1"
+release ops/x
+code 1 "a platform failure that is no network error is not repeated"
+[[ "$(grep -c '^secrets-push.sh' "$S/calls")" == 1 ]] && ok "release: one platform attempt" || bad "release: platform attempts: $(grep -c '^secrets-push.sh' "$S/calls")"
+setup deployfail
+echo 1 >"$S/deploy-rc"
+release ops/x
+code 1 "a failed deploy stops the release"
+not_called "status.sh" "no checks after a failed deploy"
+setup checksfail
+printf 'smoke: ...\nFAIL https://staging.ruum.space/healthz: 502\nsmoke: FAILED\n' >"$S/checks-out"
+release ops/x
+code 1 "a FAIL line of status.sh --checks stops the release (status.sh itself exits 0)"
+has "FAIL https://staging.ruum.space/healthz: 502" "shows the failed check"
+not_called "status.sh --netpol" "no netpol probe after failed checks"
+setup errlog
+printf '  ruum-server: FAIL the pods could not be listed\n' >"$S/checks-out"
+release ops/x
+code 1 "a FAIL of the error log check stops the release"
+setup netpolfail
+echo 1 >"$S/netpol-rc"
+release ops/x
+code 1 "a failed netpol probe stops the release"
+not_called "rbac-check.sh live" "no rbac check after a failed netpol probe"
+setup rbacfail
+echo 1 >"$S/rbac-rc"
+release ops/x
+code 1 "a failed live rbac check stops the release"
+has 'release FAILED at "9. checks of staging"' "names the failed step"
+
+[[ $failed == 0 ]] && echo "release: all passed"
+exit "$failed"

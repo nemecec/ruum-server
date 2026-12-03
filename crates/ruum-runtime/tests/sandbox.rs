@@ -740,8 +740,61 @@ async fn forkbomb(c: &Ctx, r: &mut Report) {
     );
 }
 
+/// Runs of the memory hog before the check fails (card REL-1; backlog T-75, T-78, T-109).
+///
+/// Docker 28.0 on the GitHub runner (ubuntu-24.04, cgroup v2) now and then ends a cgroup
+/// out-of-memory kill without the OOM flag: about one CI run in five showed
+/// `Exited(Completed(137))`, also after the driver's own second look of one second. The same
+/// hog with the driver's limits passed 80 of 80 runs on the build server (Docker 29.1, also
+/// under full CPU load), so the gap is the engine's report of the kill (its out-of-memory event
+/// races with the end of the container), not the limit. A run is repeated only for exactly that
+/// result, a SIGKILL exit (137) without the flag; any other end fails at once, and at least one
+/// run must end as `OutOfMemory`. Each repeated run leaves a note row with the engine's `oom`
+/// events for the instance, so the CI log shows whether the event came late or never.
+const MEMORY_RUNS: usize = 3;
+
 /// A memory hog is killed, and the exit says out of memory.
 async fn memory(c: &Ctx, r: &mut Report) {
+    let name = "memory: a memory hog ends as out of memory";
+    for run in 1..=MEMORY_RUNS {
+        let since = unix_now().saturating_sub(1);
+        let (st, instance) = memory_hog(c).await;
+        if st == InstanceState::Exited(ExitStatus::of(ExitReason::OutOfMemory)) {
+            r.check(name, true, format!("{st:?}, run {run} of {MEMORY_RUNS}"));
+            return;
+        }
+        if st != InstanceState::Exited(ExitStatus::completed(137)) {
+            r.check(name, false, format!("{st:?}, run {run} of {MEMORY_RUNS}"));
+            return;
+        }
+        let until = unix_now() + 1;
+        let events = docker(&[
+            "events",
+            "--since",
+            &since.to_string(),
+            "--until",
+            &until.to_string(),
+            "--filter",
+            "event=oom",
+            "--filter",
+            &format!("label=ruum.instance={instance}"),
+            "--format",
+            "{{.TimeNano}}",
+        ]);
+        r.note(
+            format!("memory: run {run} ended with exit 137 without the engine's OOM flag"),
+            format!("oom events of the engine for the instance: {events:?}"),
+        );
+    }
+    r.check(
+        name,
+        false,
+        format!("all {MEMORY_RUNS} runs ended with exit 137 without the engine's OOM flag"),
+    );
+}
+
+/// One run of the memory hog: three allocations of 64 MiB under a limit of 96 MiB.
+async fn memory_hog(c: &Ctx) -> (InstanceState, InstanceId) {
     let id = identity(TenantId::new(), NodeId::new());
     let mut spec = c.job(
         id,
@@ -763,11 +816,13 @@ async fn memory(c: &Ctx, r: &mut Report) {
             60,
         )
         .await;
-    r.check(
-        "memory: a memory hog ends as out of memory",
-        st == InstanceState::Exited(ExitStatus::of(ExitReason::OutOfMemory)),
-        format!("{st:?}"),
-    );
+    (st, s.id)
+}
+
+fn unix_now() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs())
 }
 
 /// Secrets in logs: an app that prints its whole environment and its token file shows the

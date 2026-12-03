@@ -1,0 +1,309 @@
+#!/usr/bin/env bash
+# Releases one commit of a work branch to main and to staging (card REL-1): the steps that the
+# orchestrator did by hand, in order, and it stops at the first failure with a clear message.
+#
+#   deploy/staging/release.sh <branch> [<sha>]
+#
+# Run it from a checkout (worktree) of <branch> whose HEAD is <sha> (default: HEAD) with no
+# uncommitted change: the platform step installs the deploy controller and the cluster manifests
+# of this checkout. The steps:
+#   1. the checks of the commits origin/main..<sha>: <sha> is the tip of <branch> and main can
+#      fast-forward to it; every author and committer is neeme@praks.net; no Co-Authored-By line;
+#      gitleaks (Docker) exits 0. Its exit status is read directly, never through a pipe;
+#   2. push <branch> to origin (the credential helper of the GitHub user, for pushes only);
+#   3. wait for the `ci` run of the push of <sha> on <branch>;
+#   4. fast-forward main to <sha> and push it (a push that is no fast-forward is refused by git);
+#   5. wait for the `ci` run of the push of <sha> on main;
+#   6. wait for the `images` run of <sha>. When none appears within 15 minutes of the ci success
+#      (GitHub did not fire the workflow_run, 2026-12-02), start images.yml by workflow_dispatch
+#      with the full sha and wait for that run;
+#   7. RUUM_STAGING_APPLY=yes secrets-push.sh platform (repeated up to two times after a network
+#      error);
+#   8. deploy.sh <sha> --acme zerossl;
+#   9. status.sh --checks (it exits 0 also when a check fails, so a FAIL line in its output fails
+#      this step); status.sh --netpol; tool.sh bash deploy/staging/ops/rbac-check.sh live.
+# A failed run of ci or images is run again once (gh run rerun --failed) when every failed job
+# failed for an infrastructure reason (runner DNS, artifact upload, ...) or in a known flaky check
+# (the Docker sandbox memory check, backlog T-75, T-78, T-109); the log of every failed run is
+# saved first (RUUM_RELEASE_LOG_DIR). The script runs again safely after a failure: the steps that
+# are done find their state (a pushed branch, a green run) and go on.
+#
+# It never prints a secret: the GitHub token goes into GH_TOKEN for gh and into git only through
+# the credential helper of a push, and it never runs with `set -x`.
+#
+# Settings (environment):
+#   RUUM_REPO                    the GitHub repository (nemecec/ruum-server)
+#   RUUM_RELEASE_GH_USER         the gh account for the API and for pushes (nemecec)
+#   RUUM_RELEASE_AUTHOR          the only allowed author and committer email (neeme@praks.net)
+#   RUUM_RELEASE_LOG_DIR         where the logs of failed runs go (~/.cache/ruum/release)
+#   RUUM_RELEASE_POLL            seconds between two looks at a run (30)
+#   RUUM_RELEASE_APPEAR_TIMEOUT  seconds for a ci run to appear (900)
+#   RUUM_RELEASE_RUN_TIMEOUT     seconds for a run to end (7200)
+#   RUUM_RELEASE_IMAGES_WAIT     seconds after the ci success before images.yml is dispatched (900)
+#   RUUM_RELEASE_GITLEAKS_IMAGE  the gitleaks image (zricethezav/gitleaks:v8.18.4)
+set -euo pipefail
+
+HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+REPO="${RUUM_REPO:-nemecec/ruum-server}"
+GH_USER="${RUUM_RELEASE_GH_USER:-nemecec}"
+AUTHOR="${RUUM_RELEASE_AUTHOR:-neeme@praks.net}"
+LOG_DIR="${RUUM_RELEASE_LOG_DIR:-$HOME/.cache/ruum/release}"
+POLL="${RUUM_RELEASE_POLL:-30}"
+APPEAR_TIMEOUT="${RUUM_RELEASE_APPEAR_TIMEOUT:-900}"
+RUN_TIMEOUT="${RUUM_RELEASE_RUN_TIMEOUT:-7200}"
+IMAGES_WAIT="${RUUM_RELEASE_IMAGES_WAIT:-900}"
+GITLEAKS_IMAGE="${RUUM_RELEASE_GITLEAKS_IMAGE:-zricethezav/gitleaks:v8.18.4}"
+
+# Failures of a CI job that a rerun may fix: the infrastructure of the runner or of GitHub.
+INFRA_RE='Temporary failure in name resolution|Could not resolve host|Failed to upload artifact|Failed to CreateArtifact|Unable to download artifact|ECONNRESET|ETIMEDOUT|TLS handshake timeout|The runner has received a shutdown signal|lost communication with the server|502 Bad Gateway|503 Service Unavailable|toomanyrequests'
+# Known flaky checks (backlog T-75, T-78, T-109): the Docker sandbox memory checks.
+FLAKY_RE='memory: a memory hog ends as out of memory|memory_limit_enforced'
+# Network errors of the platform step that a repeat may fix.
+NET_RE='connection reset|connection refused|i/o timeout|TLS handshake timeout|Unable to connect to the server|no route to host|unexpected EOF|Connection timed out|Could not resolve|ssh: connect to host|broken pipe|http2: client connection lost'
+
+STEP=""
+say() { printf '\033[1;34mrelease:\033[0m %s\n' "$*" >&2; }
+die() {
+  printf '\033[1;31mrelease FAILED%s:\033[0m %s\n' "${STEP:+ at \"$STEP\"}" "$*" >&2
+  exit 1
+}
+step() {
+  STEP="$1"
+  say "== $STEP"
+}
+
+usage() { sed -n '5,5p' "$0" | sed 's/^# *//' >&2; exit 2; }
+[[ $# -ge 1 && $# -le 2 ]] || usage
+[[ "$1" != -* ]] || usage
+branch="$1"
+[[ "$branch" != main ]] || die "the branch is main: release a work branch"
+git check-ref-format --branch "$branch" >/dev/null 2>&1 || die "not a branch name: $branch"
+command -v jq >/dev/null || die "jq is required"
+command -v gh >/dev/null || die "gh is required"
+
+ROOT="$(git -C "$HERE" rev-parse --show-toplevel)" || die "not in a git checkout"
+sha="$(git -C "$ROOT" rev-parse --verify "${2:-HEAD}^{commit}" 2>/dev/null)" || die "not a commit: ${2:-HEAD}"
+
+# The GitHub token for gh, read once and never printed. An existing GH_TOKEN is kept.
+if [[ -z "${GH_TOKEN:-}" ]]; then
+  GH_TOKEN="$(gh auth token --user "$GH_USER" 2>/dev/null)" || die "gh has no token of the user $GH_USER (gh auth login)"
+  [[ -n "$GH_TOKEN" ]] || die "gh has no token of the user $GH_USER (gh auth login)"
+fi
+export GH_TOKEN
+
+# git push with the credential helper of the gh user (pushes only; the helper prints the token to
+# git on its standard output, never to ours).
+push() {
+  # shellcheck disable=SC2016 # the helper is expanded by git's shell, not here
+  git -C "$ROOT" -c credential.helper= \
+    -c "credential.helper=!f() { echo username=$GH_USER; echo \"password=\$(gh auth token --user $GH_USER)\"; }; f" \
+    push "$@"
+}
+
+now() { date +%s; }
+
+# ------------------------------------------------------------------------------- CI runs
+
+# find_run WORKFLOW BRANCH EVENT_RE: the id of the newest run of WORKFLOW for $sha on BRANCH whose
+# event matches EVENT_RE, or nothing.
+find_run() {
+  local json
+  json="$(gh run list --repo "$REPO" --workflow "$1" --branch "$2" --commit "$sha" \
+    --json databaseId,headSha,event,status,conclusion,createdAt --limit 20)" ||
+    die "gh run list failed for $1 on $2"
+  jq -r --arg sha "$sha" --arg ev "$3" \
+    '[.[] | select(.headSha == $sha and (.event | test("^(" + $ev + ")$")))]
+     | sort_by(.createdAt) | last | .databaseId // empty' <<<"$json" ||
+    die "unreadable answer of gh run list for $1 on $2"
+}
+
+# run_state ID: "<status> <conclusion>" of a run.
+run_state() {
+  local json
+  json="$(gh run view "$1" --repo "$REPO" --json status,conclusion)" || die "gh run view $1 failed"
+  jq -r '"\(.status) \(.conclusion)"' <<<"$json" || die "unreadable answer of gh run view $1"
+}
+
+# rerunnable ID WHAT: saves the failed log of run ID and says (exit 0) whether every failed job
+# failed for a reason a rerun may fix.
+rerunnable() {
+  local id="$1" what="$2" json jobs log job lines reason=0
+  mkdir -p "$LOG_DIR"
+  log="$LOG_DIR/${what//[^A-Za-z0-9._-]/-}-$id-$(now).log"
+  gh run view "$id" --repo "$REPO" --log-failed >"$log" 2>&1 || true
+  say "the log of the failed jobs of run $id: $log"
+  json="$(gh run view "$id" --repo "$REPO" --json jobs)" || die "gh run view $id --json jobs failed"
+  jobs="$(jq -r '.jobs[] | select(.conclusion == "failure" or .conclusion == "timed_out" or .conclusion == "startup_failure") | .name' <<<"$json")" ||
+    die "unreadable answer of gh run view $id --json jobs"
+  [[ -n "$jobs" ]] || { say "run $id failed without a failed job"; return 1; }
+  while IFS= read -r job; do
+    # gh prefixes every line of --log-failed with the job's name and a tab.
+    lines="$(grep -F -- "$job"$'\t' "$log" || true)"
+    if grep -Eq -- "$INFRA_RE" <<<"$lines"; then
+      say "failed job \"$job\": an infrastructure error (rerun allowed)"
+    elif grep -Eq -- "$FLAKY_RE" <<<"$lines"; then
+      say "failed job \"$job\": a known flaky check, $(grep -Eo -- "$FLAKY_RE" <<<"$lines" | head -n 1) (rerun allowed)"
+    else
+      say "failed job \"$job\": no known infrastructure error or flaky check"
+      reason=1
+    fi
+  done <<<"$jobs"
+  return "$reason"
+}
+
+# wait_run ID WHAT: waits until run ID ends; a failure is run again once when rerunnable says so.
+wait_run() {
+  local id="$1" what="$2" deadline state reruns=0
+  deadline=$(($(now) + RUN_TIMEOUT))
+  say "$what: run $id (https://github.com/$REPO/actions/runs/$id)"
+  while :; do
+    state="$(run_state "$id")"
+    case "$state" in
+      "completed success") say "$what: run $id passed"; return 0 ;;
+      completed\ *)
+        say "$what: run $id ended with ${state#completed }"
+        if [[ $reruns == 0 ]] && rerunnable "$id" "$what"; then
+          reruns=1
+          gh run rerun "$id" --repo "$REPO" --failed >/dev/null || die "gh run rerun $id failed"
+          say "$what: run $id runs its failed jobs again (once)"
+          deadline=$(($(now) + RUN_TIMEOUT))
+          sleep "$POLL"
+          continue
+        fi
+        die "$what: run $id ended with ${state#completed }; see https://github.com/$REPO/actions/runs/$id"
+        ;;
+    esac
+    (($(now) < deadline)) || die "$what: run $id did not end within $RUN_TIMEOUT s"
+    sleep "$POLL"
+  done
+}
+
+# wait_for WORKFLOW BRANCH EVENT_RE WHAT: waits for the run to appear, then for its end.
+wait_for() {
+  local id deadline
+  deadline=$(($(now) + APPEAR_TIMEOUT))
+  while :; do
+    id="$(find_run "$1" "$2" "$3")"
+    [[ -z "$id" ]] || break
+    (($(now) < deadline)) || die "$4: no $1 run for $sha on $2 within $APPEAR_TIMEOUT s"
+    sleep "$POLL"
+  done
+  wait_run "$id" "$4"
+}
+
+# run_logged NAME COMMAND...: runs a command with its output on the terminal and in a file
+# ($out); returns its exit status.
+run_logged() {
+  local name="$1" rc
+  shift
+  mkdir -p "$LOG_DIR"
+  out="$LOG_DIR/$name-${sha:0:12}-$(now).log"
+  set +e
+  "$@" 2>&1 | tee "$out"
+  rc=${PIPESTATUS[0]}
+  set -e
+  return "$rc"
+}
+
+# --------------------------------------------------------------------------------- steps
+
+step "1. checks of the commits"
+[[ "$(git -C "$ROOT" rev-parse HEAD)" == "$sha" ]] ||
+  die "this checkout is not at $sha (the platform step uses this checkout): check out $branch"
+git -C "$ROOT" diff --quiet HEAD -- || die "this checkout has uncommitted changes"
+tip="$(git -C "$ROOT" rev-parse --verify "refs/heads/$branch^{commit}" 2>/dev/null)" ||
+  die "no local branch $branch"
+[[ "$tip" == "$sha" ]] || die "$sha is not the tip of $branch ($tip)"
+git -C "$ROOT" fetch -q origin || die "git fetch origin failed"
+main="$(git -C "$ROOT" rev-parse origin/main)"
+git -C "$ROOT" merge-base --is-ancestor "$main" "$sha" ||
+  die "main cannot fast-forward to $sha: rebase $branch onto origin/main"
+range="origin/main..$sha"
+count="$(git -C "$ROOT" rev-list --count "$range")"
+say "$count commits in $range"
+bad="$(git -C "$ROOT" log --format='%h %ae %ce' "$range" |
+  awk -v a="$AUTHOR" '$2 != a || $3 != a')"
+[[ -z "$bad" ]] || die "commits with another author or committer than $AUTHOR:"$'\n'"$bad"
+if git -C "$ROOT" log --format=%B "$range" | grep -iqE '^[[:space:]]*co-authored-by:'; then
+  die "a commit message has a Co-Authored-By line: $(git -C "$ROOT" log --format='%h' --grep='co-authored-by' -i "$range" | tr '\n' ' ')"
+fi
+# gitleaks reads the repository with its object store: the main checkout of a worktree.
+common="$(cd "$ROOT" && cd "$(git rev-parse --git-common-dir)" && pwd)"
+repo_dir="$(dirname "$common")"
+[[ -f "$ROOT/.gitleaks.toml" ]] || die "no .gitleaks.toml in $ROOT"
+docker run --rm -v "$repo_dir:/repo" -v "$ROOT/.gitleaks.toml:/gitleaks.toml:ro" -w /repo \
+  "$GITLEAKS_IMAGE" detect --source /repo --config /gitleaks.toml \
+  --log-opts="$main..$sha" --redact --no-banner ||
+  die "gitleaks found a leak or did not run (exit $?)"
+say "authors, Co-Authored-By and gitleaks: clean"
+
+step "2. push $branch"
+push -u origin "$sha:refs/heads/$branch" || die "git push of $branch failed"
+
+step "3. ci of $branch"
+wait_for ci.yml "$branch" push "ci of $branch"
+
+step "4. fast-forward main"
+git -C "$ROOT" fetch -q origin || die "git fetch origin failed"
+main="$(git -C "$ROOT" rev-parse origin/main)"
+git -C "$ROOT" merge-base --is-ancestor "$main" "$sha" ||
+  die "main moved to $main and cannot fast-forward to $sha: rebase $branch and release again"
+if [[ "$main" != "$sha" ]]; then
+  push origin "$sha:refs/heads/main" || die "git push of main failed"
+else
+  say "main is already at $sha"
+fi
+git -C "$ROOT" fetch -q origin || die "git fetch origin failed"
+
+step "5. ci of main"
+wait_for ci.yml main push "ci of main"
+
+step "6. images of $sha"
+deadline=$(($(now) + IMAGES_WAIT))
+images="$(find_run images.yml main 'workflow_run|workflow_dispatch')"
+while [[ -z "$images" ]] && (($(now) < deadline)); do
+  sleep "$POLL"
+  images="$(find_run images.yml main 'workflow_run|workflow_dispatch')"
+done
+if [[ -z "$images" ]]; then
+  say "no images run for $sha within $IMAGES_WAIT s of the ci success: starting images.yml by workflow_dispatch"
+  gh workflow run images.yml --repo "$REPO" --ref main -f "sha=$sha" >/dev/null ||
+    die "gh workflow run images.yml failed"
+  deadline=$(($(now) + APPEAR_TIMEOUT))
+  while :; do
+    images="$(find_run images.yml main workflow_dispatch)"
+    [[ -z "$images" ]] || break
+    (($(now) < deadline)) || die "the dispatched images run for $sha did not appear within $APPEAR_TIMEOUT s"
+    sleep "$POLL"
+  done
+fi
+wait_run "$images" "images of $sha"
+
+step "7. platform step (secrets-push.sh platform)"
+for attempt in 1 2 3; do
+  rc=0
+  run_logged platform env RUUM_STAGING_APPLY=yes bash "$HERE/secrets-push.sh" platform || rc=$?
+  [[ $rc != 0 ]] || break
+  if [[ $attempt -lt 3 ]] && grep -Eiq -- "$NET_RE" "$out"; then
+    say "the platform step failed with a network error (exit $rc); again ($((attempt + 1)) of 3)"
+    sleep "$POLL"
+    continue
+  fi
+  die "secrets-push.sh platform failed (exit $rc, attempt $attempt of 3); its output: $out"
+done
+
+step "8. deploy $sha"
+run_logged deploy bash "$HERE/deploy.sh" "$sha" --acme zerossl ||
+  die "deploy.sh $sha --acme zerossl failed (exit $?); its output: $out"
+
+step "9. checks of staging"
+run_logged checks bash "$HERE/status.sh" --checks || die "status.sh --checks failed (exit $?); its output: $out"
+if grep -Eq '(^|[[:space:]])FAIL' "$out"; then
+  die "status.sh --checks reported failures:"$'\n'"$(grep -E '(^|[[:space:]])FAIL' "$out")"
+fi
+run_logged netpol bash "$HERE/status.sh" --netpol || die "status.sh --netpol failed (exit $?); its output: $out"
+run_logged rbac bash "$HERE/tool.sh" bash deploy/staging/ops/rbac-check.sh live ||
+  die "the live rbac check failed (exit $?); its output: $out"
+
+STEP=""
+say "released $sha: main, images, platform, deploy and checks are done"

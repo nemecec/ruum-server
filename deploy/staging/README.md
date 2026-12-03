@@ -152,6 +152,7 @@ admin tunnel open while it runs (`--no-tunnel` skips it). The command gets no va
 | `... up.sh --apply --restore-from <generation>` | The same, with Postgres restored from an older backup path (disaster-recovery test). |
 | `RUUM_STAGING_APPLY=yes deploy/staging/up.sh --apply --infra-only` | Only the plan, the checks, the apply, the talosconfig and the kubeconfig. |
 | `deploy/staging/ops/tunnel-setup.sh [--before-bootstrap]` | The admin tunnel: the key (only if missing), the `ruumtunnel` user on the build server, the host key, a test ("Admin access"). `--before-bootstrap` (up.sh runs it in a fresh create, before a missing bootstrap and before a new node's machine config): the test waits for the Talos API of new nodes and skips stg-1's Kubernetes API. |
+| `deploy/staging/release.sh <branch> [<sha>]` | The whole release of one commit of a work branch, from a checkout of that commit ("Releasing a commit", card REL-1): the commit checks, the push, ci of the branch, the fast-forward of main, ci and images of main (a dispatch of `images.yml` when no run comes), the platform step, the deploy and the staging checks. It stops at the first failure. |
 | `deploy/staging/deploy.sh <sha>` | Deploys a green commit of main by digest: checks it on the Mac (`gh`), then writes a release request that the deploy controller checks again by itself (`cosign`, GitHub) and runs ("The deploy controller"); `--rollback` to go back to the previous release on purpose, `--rollback-older` stops with the admin path to go back further ("Going back past the previous release"); one deploy at a time (Lease `ruum/ruum-deploy`); `--acme zerossl` to switch the CA. |
 | `deploy/staging/status.sh [--checks]` | What exists, its price, orphans, nodes, pods, backups, deployed commit; with `--checks` also the smoke checks, Zitadel drift and the object storage check (`ruum-server storage-check` in the server pod: one blob and one static file written, read back, the file also through a signed link, and deleted; card S3-EP). |
 | `deploy/staging/status.sh --netpol` | The network policy probe (`ops/netpol-probe.sh`): an unknown pod reaches no platform port; ruum-server reaches only Postgres, SpiceDB HTTP, NATS and Mailpit; the edge reaches only ruum-server, Zitadel and the app gateway; the gateway reaches only the internal listener and Postgres among the platform ports; a sandbox (runtime class gvisor, `ruum-apps`) reaches only the egress proxy. Not read-only (a temporary namespace, ephemeral containers, a sandbox pod). |
@@ -278,6 +279,44 @@ Transactional Email: `smtp.tem.scaleway.com:587`, STARTTLS, sender `Ruum (stagin
   answer 403 to every public address (`adminSources` is empty). The person reaches the console
   through the cluster: `deploy/staging/tool.sh --port 8080 kubectl -n auth port-forward
   --address 0.0.0.0 svc/zitadel 8080`.
+
+## Releasing a commit (card REL-1)
+
+`deploy/staging/release.sh <branch> [<sha>]` does what the orchestrator did by hand. Run it from a
+checkout of `<branch>` whose `HEAD` is `<sha>` (the default) with no uncommitted change, because
+the platform step installs the manifests and the deploy controller of this checkout. The steps:
+
+1. The checks of the commits `origin/main..<sha>`: `<sha>` is the tip of `<branch>`; main can
+   fast-forward to it; every author and committer is `neeme@praks.net`; no `Co-Authored-By` line;
+   gitleaks (Docker, the repository's `.gitleaks.toml`) exits 0. The script reads the exit status
+   of gitleaks directly, never through a pipe.
+2. Push `<branch>`.
+3. Wait for the `ci` run of that push.
+4. Fast-forward main to `<sha>` and push it. If main moved and cannot fast-forward, the script
+   stops: rebase the branch and release again.
+5. Wait for the `ci` run of the push to main.
+6. Wait for the `images` run of `<sha>`. If no run appears within 15 minutes of the ci success,
+   start `images.yml` by `workflow_dispatch` with the full sha (GitHub did not fire the
+   `workflow_run` on 2026-12-02) and wait for that run.
+7. `RUUM_STAGING_APPLY=yes secrets-push.sh platform`. After a network error the step runs again,
+   at most two more times.
+8. `deploy.sh <sha> --acme zerossl`.
+9. `status.sh --checks` (it exits 0 also when a check fails, so a `FAIL` line in its output
+   stops the release), `status.sh --netpol` and `tool.sh bash deploy/staging/ops/rbac-check.sh live`.
+
+When a run of ci or images fails, the script saves the log of the failed jobs
+(`RUUM_RELEASE_LOG_DIR`, default `~/.cache/ruum/release`). It runs the failed jobs again once
+(`gh run rerun --failed`) only when every failed job shows an infrastructure error (runner DNS,
+artifact upload, a GitHub 502 and similar) or a known flaky check (the Docker sandbox memory
+checks, backlog T-75). Any other failure stops the release with the failed jobs and the link to
+the run. The patterns are `INFRA_RE`, `FLAKY_RE` and `NET_RE` at the top of the script.
+
+The script is safe to run again after a failure: a step that is done finds its state (the pushed
+branch, a green run, main already at `<sha>`) and the script goes on. It never prints a secret:
+gh gets the token of the gh user `nemecec` in `GH_TOKEN`, and git gets it only through the
+credential helper of a push. The settings (repository, user, poll interval, timeouts) are in the
+header of the script. `tests/release.sh` (in `tests/run.sh`) tests it with a local origin and
+fake gh, docker and staging steps.
 
 ## Deploy rules
 

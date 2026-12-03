@@ -64,6 +64,10 @@
 #   every node, rendered by the Talos provider, passes talosctl validate (tests/talos-validate.sh).
 # - (card ERR-1) ops/error-log-check.sh: kinds of ERROR lines without values, counts, the
 #   threshold, a fake kubectl (tests/error-log.sh);
+# - (card REL-1) release.sh: the checks of the commits (author, Co-Authored-By, gitleaks), the
+#   order of the steps, one rerun of an infrastructure or known flaky CI failure, the dispatch of
+#   images.yml, the repeats of the platform step, stop at the first failure, no token printed
+#   (tests/release.sh: a local origin, fake gh, docker and staging steps);
 # helm and tofu come from PATH (CI: setup.sh) or, when they are not there and Docker is, from the
 # tools image (tools-image.sh, the same pins).
 set -uo pipefail
@@ -2937,6 +2941,10 @@ fi
 # Card ERR-1: the ERROR lines since the last deploy (ops/error-log-check.sh, status.sh --checks).
 echo "== error log check (card ERR-1)"
 bash "$HERE/error-log.sh" || bad "error-log: tests/error-log.sh failed (above)"
+
+# Card REL-1: the release script (release.sh).
+echo "== release script (card REL-1)"
+bash "$HERE/release.sh" || bad "release: tests/release.sh failed (above)"
 
 if [[ $failed == 0 ]]; then echo "staging tests: all passed"; else echo "staging tests: FAILED"; fi
 exit "$failed"
