@@ -14,22 +14,28 @@
 #   3. wait for the `ci` run of the push of <sha> on <branch>;
 #   4. fast-forward main to <sha> and push it (a push that is no fast-forward is refused by git);
 #   5. wait for the `ci` run of the push of <sha> on main;
-#   6. wait for the `images` run of <sha>. When none appears within 15 minutes of the ci success
-#      (GitHub did not fire the workflow_run, 2026-12-02), start images.yml by workflow_dispatch
-#      with the full sha and wait for that run;
+#   6. wait for the `images` run of <sha>. A skipped images run does not count: GitHub starts one
+#      for every ci run of main, also for a failed attempt that step 5 ran again, and its publish
+#      job is skipped. When no other run appears within 15 minutes of the ci success (GitHub did
+#      not fire the workflow_run, 2026-12-02), start images.yml by workflow_dispatch with the full
+#      sha and wait for that run;
 #   7. RUUM_STAGING_APPLY=yes secrets-push.sh platform (repeated up to two times after a network
 #      error);
 #   8. deploy.sh <sha> --acme zerossl;
 #   9. status.sh --checks (it exits 0 also when a check fails, so a FAIL line in its output fails
-#      this step); status.sh --netpol; tool.sh bash deploy/staging/ops/rbac-check.sh live.
+#      this step, and so does a missing success line of ops/smoke.sh, ops/smoke-apps.sh or
+#      ops/error-log-check.sh: a check that crashed prints no FAIL line); status.sh --netpol;
+#      tool.sh bash deploy/staging/ops/rbac-check.sh live.
 # A failed run of ci or images is run again once (gh run rerun --failed) when every failed job
 # failed for an infrastructure reason (runner DNS, artifact upload, ...) or in a known flaky check
 # (the Docker sandbox memory check, backlog T-75, T-78, T-109); the log of every failed run is
 # saved first (RUUM_RELEASE_LOG_DIR). The script runs again safely after a failure: the steps that
 # are done find their state (a pushed branch, a green run) and go on.
 #
-# It never prints a secret: the GitHub token goes into GH_TOKEN for gh and into git only through
-# the credential helper of a push, and it never runs with `set -x`.
+# It never prints a secret: the GitHub token goes into GH_TOKEN only for gh and for deploy.sh (no
+# other step gets it), into git only through the credential helper of a push, and it never runs
+# with `set -x`. The token must belong to RUUM_RELEASE_GH_USER (checked with gh api user), so gh
+# and the pushes act as one account. The log files are readable by their owner only.
 #
 # Settings (environment):
 #   RUUM_REPO                    the GitHub repository (nemecec/ruum-server)
@@ -64,6 +70,9 @@ INFRA_RE='Temporary failure in name resolution|Could not resolve host|Failed to 
 # (cargo: "test NAME ... FAILED") one of FLAKY_TESTS_RE, every failed row ("FAIL  NAME") one of
 # FLAKY_RE.
 FLAKY_RE='^FAIL  (memory: a memory hog ends as out of memory|memory_limit_enforced)( |$)'
+# A row of the memory check that says the engine reported the kill and the driver missed it is a
+# driver bug, never flaky.
+NOT_FLAKY_RE='the driver missed it'
 FLAKY_TESTS_RE='^(the_sandbox_holds|the_docker_driver_passes_the_conformance_suite)$'
 # Network errors of the platform step that a repeat may fix.
 NET_RE='connection reset|connection refused|i/o timeout|TLS handshake timeout|Unable to connect to the server|no route to host|unexpected EOF|Connection timed out|Could not resolve|ssh: connect to host|broken pipe|http2: client connection lost'
@@ -93,12 +102,19 @@ command -v gh >/dev/null || die "gh is required"
 ROOT="$(git -C "$HERE" rev-parse --show-toplevel)" || die "not in a git checkout"
 sha="$(git -C "$ROOT" rev-parse --verify "${2:-HEAD}^{commit}" 2>/dev/null)" || die "not a commit: ${2:-HEAD}"
 
-# The GitHub token for gh, read once and never printed. An existing GH_TOKEN is kept.
-if [[ -z "${GH_TOKEN:-}" ]]; then
-  GH_TOKEN="$(gh auth token --user "$GH_USER" 2>/dev/null)" || die "gh has no token of the user $GH_USER (gh auth login)"
-  [[ -n "$GH_TOKEN" ]] || die "gh has no token of the user $GH_USER (gh auth login)"
+# The GitHub token for gh, read once and never printed. An existing GH_TOKEN is kept. It is not
+# exported: gh (the function below) and deploy.sh get it per call, the other steps never.
+token="${GH_TOKEN:-}"
+export -n GH_TOKEN 2>/dev/null || true
+unset GH_TOKEN
+if [[ -z "$token" ]]; then
+  token="$(command gh auth token --user "$GH_USER" 2>/dev/null)" || die "gh has no token of the user $GH_USER (gh auth login)"
+  [[ -n "$token" ]] || die "gh has no token of the user $GH_USER (gh auth login)"
 fi
-export GH_TOKEN
+gh() { GH_TOKEN="$token" command gh "$@"; }
+# The pushes use the token of $GH_USER from gh's store: the API token must be of the same user.
+login="$(gh api user --jq .login 2>/dev/null)" || die "gh api user failed: is the token valid?"
+[[ "$login" == "$GH_USER" ]] || die "the GitHub token belongs to ${login:-nobody}, not to $GH_USER (unset GH_TOKEN or set RUUM_RELEASE_GH_USER)"
 
 # git push with the credential helper of the gh user (pushes only; the helper prints the token to
 # git on its standard output, never to ours).
@@ -111,26 +127,36 @@ push() {
 
 now() { date +%s; }
 
+# new_log FILE: makes an empty log file that only its owner can read (the logs hold CI and staging
+# output).
+new_log() { ( umask 077 && : >"$1" ) 2>/dev/null || die "cannot write $1"; }
+
 # ------------------------------------------------------------------------------- CI runs
 
-# find_run WORKFLOW BRANCH EVENT_RE: the id of the newest run of WORKFLOW for $sha on BRANCH whose
-# event matches EVENT_RE, or nothing.
+# find_run WORKFLOW BRANCH EVENT_RE [SKIP_IDS]: the id of the newest run of WORKFLOW for $sha on
+# BRANCH whose event matches EVENT_RE, or nothing. With a fourth argument (space-separated ids,
+# may be empty), runs that ended as skipped and the runs in SKIP_IDS do not count.
 find_run() {
-  local json
+  local json noskip=false
+  [[ $# -lt 4 ]] || noskip=true
   json="$(gh run list --repo "$REPO" --workflow "$1" --branch "$2" --commit "$sha" \
     --json databaseId,headSha,event,status,conclusion,createdAt --limit 20)" ||
     die "gh run list failed for $1 on $2"
-  jq -r --arg sha "$sha" --arg ev "$3" \
-    '[.[] | select(.headSha == $sha and (.event | test("^(" + $ev + ")$")))]
+  jq -r --arg sha "$sha" --arg ev "$3" --argjson noskip "$noskip" --arg skip " ${4:-} " \
+    '[.[] | select(.headSha == $sha and (.event | test("^(" + $ev + ")$")))
+       | .databaseId as $id
+       | select(($noskip | not) or
+           (.conclusion != "skipped" and (($skip | index(" \($id) ")) == null)))]
      | sort_by(.createdAt) | last | .databaseId // empty' <<<"$json" ||
     die "unreadable answer of gh run list for $1 on $2"
 }
 
-# run_state ID: "<status> <conclusion>" of a run.
+# run_state ID: "<status> <conclusion> <attempt>" of a run (the conclusion "-" while it runs).
 run_state() {
   local json
-  json="$(gh run view "$1" --repo "$REPO" --json status,conclusion)" || die "gh run view $1 failed"
-  jq -r '"\(.status) \(.conclusion)"' <<<"$json" || die "unreadable answer of gh run view $1"
+  json="$(gh run view "$1" --repo "$REPO" --json status,conclusion,attempt)" || die "gh run view $1 failed"
+  jq -r '"\(.status) \(if (.conclusion // "") == "" then "-" else .conclusion end) \(.attempt // 1)"' <<<"$json" ||
+    die "unreadable answer of gh run view $1"
 }
 
 # rerunnable ID WHAT: saves the failed log of run ID and says (exit 0) whether every failed job
@@ -139,6 +165,7 @@ rerunnable() {
   local id="$1" what="$2" json jobs log job lines tests rows reason=0
   mkdir -p "$LOG_DIR" || die "cannot make $LOG_DIR"
   log="$LOG_DIR/${what//[^A-Za-z0-9._-]/-}-$id-$(now).log"
+  new_log "$log"
   # Without the whole log there is no evidence for a rerun.
   if ! gh run view "$id" --repo "$REPO" --log-failed >"$log" 2>&1; then
     say "the log of the failed jobs of run $id could not be read (no rerun): $log"
@@ -169,7 +196,8 @@ rerunnable() {
       say "failed job \"$job\": an infrastructure error and no failed test (rerun allowed)"
     elif [[ -n "$tests" && -n "$rows" ]] &&
       ! grep -Evq -- "$FLAKY_TESTS_RE" <<<"$tests" &&
-      ! grep -Evq -- "$FLAKY_RE" <<<"$rows"; then
+      ! grep -Evq -- "$FLAKY_RE" <<<"$rows" &&
+      ! grep -Fq -- "$NOT_FLAKY_RE" <<<"$rows"; then
       say "failed job \"$job\": only a known flaky check, $(grep -Eo -- "$FLAKY_RE" <<<"$rows" | head -n 1) (rerun allowed)"
     else
       say "failed job \"$job\": no known infrastructure error or flaky check"
@@ -179,28 +207,33 @@ rerunnable() {
   return "$reason"
 }
 
-# wait_run ID WHAT: waits until run ID ends; a failure is run again once when rerunnable says so.
+# wait_run ID WHAT [skipped]: waits until run ID ends; a failure is run again once when rerunnable
+# says so. With "skipped", a run that ends as skipped returns 2 (the caller looks for another run).
 wait_run() {
-  local id="$1" what="$2" deadline state reruns=0
+  local id="$1" what="$2" deadline status conclusion attempt want=1 reruns=0
   deadline=$(($(now) + RUN_TIMEOUT))
   say "$what: run $id (https://github.com/$REPO/actions/runs/$id)"
   while :; do
-    state="$(run_state "$id")"
-    case "$state" in
-      "completed success") say "$what: run $id passed"; return 0 ;;
-      completed\ *)
-        say "$what: run $id ended with ${state#completed }"
-        if [[ $reruns == 0 ]] && rerunnable "$id" "$what"; then
-          reruns=1
-          gh run rerun "$id" --repo "$REPO" --failed >/dev/null || die "gh run rerun $id failed"
-          say "$what: run $id runs its failed jobs again (once)"
-          deadline=$(($(now) + RUN_TIMEOUT))
-          sleep "$POLL"
-          continue
-        fi
-        die "$what: run $id ended with ${state#completed }; see https://github.com/$REPO/actions/runs/$id"
-        ;;
-    esac
+    read -r status conclusion attempt <<<"$(run_state "$id")"
+    [[ "$attempt" =~ ^[0-9]+$ ]] || die "unreadable attempt of run $id: $attempt"
+    # After a rerun, the state of the old attempt does not count (GitHub shows it for a while).
+    if ((attempt >= want)) && [[ "$status" == completed ]]; then
+      case "$conclusion" in
+        success) say "$what: run $id passed"; return 0 ;;
+        skipped) [[ "${3:-}" != skipped ]] || { say "$what: run $id was skipped"; return 2; } ;;
+      esac
+      say "$what: run $id ended with $conclusion"
+      if [[ $reruns == 0 ]] && rerunnable "$id" "$what"; then
+        reruns=1
+        want=$((attempt + 1))
+        gh run rerun "$id" --repo "$REPO" --failed >/dev/null || die "gh run rerun $id failed"
+        say "$what: run $id runs its failed jobs again (once, attempt $want)"
+        deadline=$(($(now) + RUN_TIMEOUT))
+        sleep "$POLL"
+        continue
+      fi
+      die "$what: run $id ended with $conclusion; see https://github.com/$REPO/actions/runs/$id"
+    fi
     (($(now) < deadline)) || die "$what: run $id did not end within $RUN_TIMEOUT s"
     sleep "$POLL"
   done
@@ -226,8 +259,9 @@ run_logged() {
   shift
   mkdir -p "$LOG_DIR" || die "cannot make $LOG_DIR"
   out="$LOG_DIR/$name-${sha:0:12}-$(now).log"
+  new_log "$out"
   set +e
-  "$@" 2>&1 | tee "$out"
+  "$@" 2>&1 | tee -a "$out"
   st=("${PIPESTATUS[@]}")
   set -e
   # The output file is the evidence of later checks: a failed write fails the step.
@@ -296,25 +330,30 @@ step "5. ci of main"
 wait_for ci.yml main push "ci of main"
 
 step "6. images of $sha"
+# A skipped run (the publish job did not run: the run of a failed ci attempt) counts as no run.
 deadline=$(($(now) + IMAGES_WAIT))
-images="$(find_run images.yml main 'workflow_run|workflow_dispatch')"
-while [[ -z "$images" ]] && (($(now) < deadline)); do
+events='workflow_run|workflow_dispatch'
+skipped_ids="" dispatched=0
+while :; do
+  images="$(find_run images.yml main "$events" "$skipped_ids")"
+  if [[ -n "$images" ]]; then
+    rc=0
+    wait_run "$images" "images of $sha" skipped || rc=$?
+    [[ $rc == 2 ]] || break
+    skipped_ids="$skipped_ids $images"
+    continue
+  fi
+  if (($(now) >= deadline)); then
+    [[ $dispatched == 0 ]] || die "the dispatched images run for $sha did not appear within $APPEAR_TIMEOUT s"
+    say "no images run for $sha within $IMAGES_WAIT s of the ci success: starting images.yml by workflow_dispatch"
+    gh workflow run images.yml --repo "$REPO" --ref main -f "sha=$sha" >/dev/null ||
+      die "gh workflow run images.yml failed"
+    dispatched=1 events=workflow_dispatch
+    deadline=$(($(now) + APPEAR_TIMEOUT))
+    continue
+  fi
   sleep "$POLL"
-  images="$(find_run images.yml main 'workflow_run|workflow_dispatch')"
 done
-if [[ -z "$images" ]]; then
-  say "no images run for $sha within $IMAGES_WAIT s of the ci success: starting images.yml by workflow_dispatch"
-  gh workflow run images.yml --repo "$REPO" --ref main -f "sha=$sha" >/dev/null ||
-    die "gh workflow run images.yml failed"
-  deadline=$(($(now) + APPEAR_TIMEOUT))
-  while :; do
-    images="$(find_run images.yml main workflow_dispatch)"
-    [[ -z "$images" ]] || break
-    (($(now) < deadline)) || die "the dispatched images run for $sha did not appear within $APPEAR_TIMEOUT s"
-    sleep "$POLL"
-  done
-fi
-wait_run "$images" "images of $sha"
 
 step "7. platform step (secrets-push.sh platform)"
 for attempt in 1 2 3; do
@@ -330,7 +369,8 @@ for attempt in 1 2 3; do
 done
 
 step "8. deploy $sha"
-run_logged deploy bash "$HERE/deploy.sh" "$sha" --acme zerossl ||
+# deploy.sh reads the ci run and verifies the attestation with gh: the only step with the token.
+GH_TOKEN="$token" run_logged deploy bash "$HERE/deploy.sh" "$sha" --acme zerossl ||
   die "deploy.sh $sha --acme zerossl failed (exit $?); its output: $out"
 
 step "9. checks of staging"
@@ -339,6 +379,15 @@ rc=0
 fails="$(grep -E '(^|[[:space:]])FAIL' "$out")" || rc=$?
 [[ $rc == 0 || $rc == 1 ]] || die "cannot read the output of status.sh --checks: $out"
 [[ -z "$fails" ]] || die "status.sh --checks reported failures:"$'\n'"$fails"
+# A check that crashed (an unbound variable, a missing tool, error-log-check's exit 2, tool.sh
+# without its container) prints no FAIL line: each check must also print its success line.
+for want in '^smoke: all checks passed$' '^smoke-apps: all checks passed$' \
+  '^[[:space:]]*PASS: [0-9]+ ERROR lines since the last deploy'; do
+  rc=0
+  grep -Eq -- "$want" < <(tr -d '\r' <"$out") || rc=$?
+  [[ $rc == 0 || $rc == 1 ]] || die "cannot read the output of status.sh --checks: $out"
+  [[ $rc == 0 ]] || die "status.sh --checks has no line matching $want (a check did not finish); its output: $out"
+done
 run_logged netpol bash "$HERE/status.sh" --netpol || die "status.sh --netpol failed (exit $?); its output: $out"
 run_logged rbac bash "$HERE/tool.sh" bash deploy/staging/ops/rbac-check.sh live ||
   die "the live rbac check failed (exit $?); its output: $out"

@@ -31,7 +31,8 @@ exit "$(cat "$FAKE_STATE/gitleaks-rc" 2>/dev/null || echo 0)"
 EOF
 # gh: answers come from files in $FAKE_STATE. For a key K, the Nth call prints K.N when it exists,
 # else K. Keys: list-<workflow>-<branch> (gh run list; list-...-dispatched after a workflow_dispatch),
-# view-<id> (gh run view --json status; view-<id>-rerun after a rerun), jobs-<id>, log-<id>.
+# view-<id> (gh run view --json status; view-<id>-rerun after a rerun, with attempt 2 unless the
+# answer has one), jobs-<id>, log-<id>. gh api user prints the file login (default nemecec).
 cat >"$TMP/bin/gh" <<EOF
 #!/usr/bin/env bash
 S="\$FAKE_STATE"
@@ -46,6 +47,7 @@ answer() {
 }
 case "\$1 \$2" in
   "auth token") echo "$TOKEN" ;;
+  "api user") cat "\$S/login" 2>/dev/null || echo nemecec ;;
   "run list")
     wf="" br=""
     while [[ \$# -gt 0 ]]; do
@@ -60,7 +62,8 @@ case "\$1 \$2" in
     case "\$*" in
       *--log-failed*) cat "\$S/log-\$id" 2>/dev/null ;;
       *"--json jobs"*) cat "\$S/jobs-\$id" ;;
-      *) k="view-\$id"; [[ -f "\$S/rerun-\$id" ]] && k="\$k-rerun"; answer "\$k" ;;
+      *) if [[ -f "\$S/rerun-\$id" ]]; then answer "view-\$id-rerun" | jq -c '. + {attempt: (.attempt // 2)}'
+         else answer "view-\$id"; fi ;;
     esac ;;
   "run rerun") touch "\$S/rerun-\$3" ;;
   "workflow run") touch "\$S/dispatched" ;;
@@ -75,26 +78,28 @@ cat >"$TMP/steps/secrets-push.sh" <<'EOF'
 #!/usr/bin/env bash
 S="$FAKE_STATE"
 n=$(($(cat "$S/n-platform" 2>/dev/null || echo 0) + 1)); echo "$n" >"$S/n-platform"
-printf 'secrets-push.sh %s APPLY=%s\n' "$*" "${RUUM_STAGING_APPLY:-}" >>"$S/calls"
+printf 'secrets-push.sh %s APPLY=%s token=%s\n' "$*" "${RUUM_STAGING_APPLY:-}" "${GH_TOKEN:+set}" >>"$S/calls"
 if [[ -f "$S/platform-fail.$n" ]]; then cat "$S/platform-fail.$n"; exit 1; fi
 echo "platform: done"
 EOF
 cat >"$TMP/steps/deploy.sh" <<'EOF'
 #!/usr/bin/env bash
-printf 'deploy.sh %s\n' "$*" >>"$FAKE_STATE/calls"
+printf 'deploy.sh %s token=%s\n' "$*" "${GH_TOKEN:+set}" >>"$FAKE_STATE/calls"
 exit "$(cat "$FAKE_STATE/deploy-rc" 2>/dev/null || echo 0)"
 EOF
 cat >"$TMP/steps/status.sh" <<'EOF'
 #!/usr/bin/env bash
-printf 'status.sh %s\n' "$*" >>"$FAKE_STATE/calls"
+printf 'status.sh %s token=%s\n' "$*" "${GH_TOKEN:+set}" >>"$FAKE_STATE/calls"
 case "$1" in
-  --checks) cat "$FAKE_STATE/checks-out" 2>/dev/null || echo "smoke: all checks passed"; exit 0 ;;
+  --checks) cat "$FAKE_STATE/checks-out" 2>/dev/null ||
+    printf 'smoke: all checks passed\nsmoke-apps: all checks passed\n  PASS: 0 ERROR lines since the last deploy (threshold 10)\n'
+    exit 0 ;;
   --netpol) exit "$(cat "$FAKE_STATE/netpol-rc" 2>/dev/null || echo 0)" ;;
 esac
 EOF
 cat >"$TMP/steps/tool.sh" <<'EOF'
 #!/usr/bin/env bash
-printf 'tool.sh %s\n' "$*" >>"$FAKE_STATE/calls"
+printf 'tool.sh %s token=%s\n' "$*" "${GH_TOKEN:+set}" >>"$FAKE_STATE/calls"
 exit "$(cat "$FAKE_STATE/rbac-rc" 2>/dev/null || echo 0)"
 EOF
 
@@ -184,6 +189,11 @@ fi
 [[ "$(grep -E '^git .*credential.helper=!f' "$S/calls" | grep -c ' push ')" == 2 ]] &&
   ok "release: both pushes (branch, main) use the gh user's credential helper" || bad "release: pushes without the credential helper"
 has "released $SHA" "says what it released"
+called "deploy.sh $SHA --acme zerossl token=set" "deploy.sh gets the token (it calls gh)"
+grep -E '^(secrets-push|status|tool)\.sh ' "$S/calls" | grep -qv 'token=$' &&
+  bad "release: a staging step other than deploy.sh got GH_TOKEN" || ok "release: no staging step other than deploy.sh gets GH_TOKEN (review note)"
+[[ -z "$(find "$S/logs" -type f -perm -004 2>/dev/null)" && -n "$(ls "$S/logs")" ]] &&
+  ok "release: the log files are not readable by others (review note)" || bad "release: log modes: $(ls -l "$S/logs")"
 release ops/x "$SHA"
 code 0 "a second run after a release finds every step done"
 [[ "$(grep -c 'push origin .*refs/heads/main' "$S/calls")" == 1 ]] && ok "release: the second run does not push main again" || bad "release: main pushed twice"
@@ -275,6 +285,13 @@ release main
 code 1 "refuses to release main itself"
 release -x
 code 2 "prints the usage for an option"
+setup otheruser
+echo someone >"$S/login"
+RC=0; OUT="$(cd "$W" && PATH="$TMP/bin:$PATH" FAKE_STATE="$S" GH_TOKEN=ghp_OTHER_FAKE bash deploy/staging/release.sh ops/x 2>&1)" || RC=$?
+code 1 "refuses a GH_TOKEN of another user than the pushes use (review note)"
+has "belongs to someone, not to nemecec" "names the user of the token"
+[[ "$OUT" != *ghp_OTHER_FAKE* ]] && ok "release: the other token is not printed" || bad "release: the other token was printed"
+not_called "push" "nothing is pushed with another user's token"
 setup baduser
 RC=0; OUT="$(cd "$W" && env -u GH_TOKEN PATH="$TMP/bin:$PATH" FAKE_STATE="$S" RUUM_RELEASE_GH_USER='x; touch pwned' bash deploy/staging/release.sh ops/x 2>&1)" || RC=$?
 code 1 "refuses a gh user name that is no GitHub user name (it goes into the credential helper)"
@@ -292,6 +309,23 @@ code 0 "a known flaky failure of ci is run again once and the release goes on"
 [[ "$(grep -c 'gh run rerun 101 --repo nemecec/ruum-server --failed' "$S/calls")" == 1 ]] && ok "release: one rerun of the failed jobs" || bad "release: reruns: $(grep -c 'run rerun' "$S/calls")"
 has "known flaky check, FAIL  memory: a memory hog ends as out of memory" "names the flaky check"
 ls "$S/logs/"ci-of-ops-x-101-*.log >/dev/null 2>&1 && ok "release: the log of the failed run is saved first" || bad "release: no saved log: $(ls "$S/logs" 2>&1)"
+
+setup driverbug
+view completed failure >"$S/view-101"
+jobs "unit tests and migrations" >"$S/jobs-101"
+printf 'unit tests and migrations\tx\t  FAIL  memory: a memory hog ends as out of memory (Exited(Completed(137)), run 1: the engine sent its oom event (["x"]), the driver missed it)\nunit tests and migrations\tx\ttest the_sandbox_holds ... FAILED\n' >"$S/log-101"
+release ops/x
+code 1 "the memory row that says the driver missed the engine's oom event is no flaky check (review note)"
+not_called "gh run rerun" "no rerun of a driver bug"
+setup rerunrace
+view completed failure >"$S/view-101"
+jobs "unit tests and migrations" >"$S/jobs-101"
+printf 'unit tests and migrations\tx\t  FAIL  memory: a memory hog ends as out of memory\nunit tests and migrations\tx\ttest the_sandbox_holds ... FAILED\n' >"$S/log-101"
+printf '{"status":"completed","conclusion":"failure","attempt":1}\n' >"$S/view-101-rerun.1"
+view completed success >"$S/view-101-rerun"
+release ops/x
+code 0 "after a rerun the old attempt's failure is not read as the rerun's end (review note)"
+[[ "$(grep -c 'run rerun' "$S/calls")" == 1 ]] && ok "release: still one rerun" || bad "release: reruns: $(grep -c 'run rerun' "$S/calls")"
 
 setup infra
 view completed failure >"$S/view-201"
@@ -485,6 +519,32 @@ release ops/x
 code 0 "no images run in time: images.yml is dispatched and its run passes"
 called "gh workflow run images.yml --repo nemecec/ruum-server --ref main -f sha=$SHA" "dispatches images.yml on main with the full sha"
 order "gh workflow run images.yml" "secrets-push.sh" "the platform step waits for the dispatched images run"
+setup imagesskipped
+printf '[{"databaseId":301,"headSha":"%s","event":"workflow_run","status":"completed","conclusion":"skipped","createdAt":"2026-12-03T10:00:00Z"}]\n' "$SHA" >"$S/list-images-main"
+view completed skipped >"$S/view-301"
+printf '[{"databaseId":301,"headSha":"%s","event":"workflow_run","status":"completed","conclusion":"skipped","createdAt":"2026-12-03T10:00:00Z"},{"databaseId":401,"headSha":"%s","event":"workflow_dispatch","status":"in_progress","conclusion":"","createdAt":"2026-12-03T10:30:00Z"}]\n' "$SHA" "$SHA" >"$S/list-images-main-dispatched"
+release ops/x
+code 0 "only a skipped images run (of a failed ci attempt): images.yml is dispatched and its run passes (review 1a)"
+called "gh workflow run images.yml --repo nemecec/ruum-server --ref main -f sha=$SHA" "dispatches images.yml when the only run was skipped"
+not_called "gh run view 301" "the skipped run is not waited on"
+setup imagesnewer
+printf '[{"databaseId":302,"headSha":"%s","event":"workflow_run","status":"completed","conclusion":"success","createdAt":"2026-12-03T10:40:00Z"},{"databaseId":301,"headSha":"%s","event":"workflow_run","status":"completed","conclusion":"skipped","createdAt":"2026-12-03T10:00:00Z"}]\n' "$SHA" "$SHA" >"$S/list-images-main"
+view completed skipped >"$S/view-301"
+view completed success >"$S/view-302"
+release ops/x
+code 0 "a skipped and a newer successful images run: the successful one counts (review 1b)"
+called "gh run view 302" "waits on the successful images run"
+not_called "gh workflow run" "no dispatch when a good images run exists"
+setup imagesrace
+printf '[{"databaseId":301,"headSha":"%s","event":"workflow_run","status":"in_progress","conclusion":"","createdAt":"2026-12-03T10:00:00Z"}]\n' "$SHA" >"$S/list-images-main.1"
+printf '[{"databaseId":301,"headSha":"%s","event":"workflow_run","status":"in_progress","conclusion":"","createdAt":"2026-12-03T10:00:00Z"},{"databaseId":302,"headSha":"%s","event":"workflow_run","status":"completed","conclusion":"success","createdAt":"2026-12-03T10:40:00Z"}]\n' "$SHA" "$SHA" >"$S/list-images-main"
+view completed skipped >"$S/view-301"
+view completed success >"$S/view-302"
+RC=0; OUT="$(cd "$W" && env -u GH_TOKEN PATH="$TMP/bin:$PATH" FAKE_STATE="$S" RUUM_RELEASE_LOG_DIR="$S/logs" \
+  RUUM_RELEASE_POLL=0 RUUM_RELEASE_APPEAR_TIMEOUT=0 RUUM_RELEASE_IMAGES_WAIT=60 bash deploy/staging/release.sh ops/x 2>&1)" || RC=$?
+code 0 "an images run that was running when found and then skipped is dropped, and the next run counts"
+called "gh run view 302" "waits on the later images run"
+not_called "gh run rerun" "a skipped images run is not run again"
 setup imagesfail
 view completed failure >"$S/view-301"
 jobs "publish ruum-server" >"$S/jobs-301"
@@ -522,6 +582,17 @@ release ops/x
 code 1 "a FAIL line of status.sh --checks stops the release (status.sh itself exits 0)"
 has "FAIL https://staging.ruum.space/healthz: 502" "shows the failed check"
 not_called "status.sh --netpol" "no netpol probe after failed checks"
+setup checkscrash
+printf 'smoke-apps: all checks passed\nerror-log-check: no message templates (crates/ not found)\n' >"$S/checks-out"
+release ops/x
+code 1 "status.sh --checks without FAIL lines but without the smoke summary stops the release (review 2)"
+has "no line matching ^smoke: all checks passed" "names the missing success line"
+not_called "status.sh --netpol" "no netpol probe after a crashed check"
+setup checksnoerrlog
+printf 'smoke: all checks passed\nsmoke-apps: all checks passed\nerror-log-check: RUUM_STAGING_ERRORS_MAX must be a number\n' >"$S/checks-out"
+release ops/x
+code 1 "an error log check that stopped with exit 2 (no PASS line) stops the release (review 2)"
+has "PASS: [0-9]+ ERROR lines" "names the missing error log PASS line"
 setup errlog
 printf '  ruum-server: FAIL the pods could not be listed\n' >"$S/checks-out"
 release ops/x

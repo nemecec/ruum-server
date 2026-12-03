@@ -295,21 +295,27 @@ the platform step installs the manifests and the deploy controller of this check
 4. Fast-forward main to `<sha>` and push it. If main moved and cannot fast-forward, the script
    stops: rebase the branch and release again.
 5. Wait for the `ci` run of the push to main.
-6. Wait for the `images` run of `<sha>`. If no run appears within 15 minutes of the ci success,
-   start `images.yml` by `workflow_dispatch` with the full sha (GitHub did not fire the
+6. Wait for the `images` run of `<sha>`. A skipped run does not count: GitHub starts one for
+   every ci run of main, also for a failed attempt that step 5 ran again, and its publish job is
+   skipped. If no other run appears within 15 minutes of the ci success, start `images.yml` by `workflow_dispatch` with the full sha (GitHub did not fire the
    `workflow_run` on 2026-12-02) and wait for that run.
 7. `RUUM_STAGING_APPLY=yes secrets-push.sh platform`. After a network error the step runs again,
    at most two more times.
 8. `deploy.sh <sha> --acme zerossl`.
 9. `status.sh --checks` (it exits 0 also when a check fails, so a `FAIL` line in its output
-   stops the release), `status.sh --netpol` and `tool.sh bash deploy/staging/ops/rbac-check.sh live`.
+   stops the release, and so does a missing success line of `ops/smoke.sh`, `ops/smoke-apps.sh`
+   or `ops/error-log-check.sh`: a check that crashed prints no `FAIL` line), `status.sh --netpol` and `tool.sh bash deploy/staging/ops/rbac-check.sh live`.
 
 When a run of ci or images fails, the script saves the log of the failed jobs
 (`RUUM_RELEASE_LOG_DIR`, default `~/.cache/ruum/release`). It runs the failed jobs again once
 (`gh run rerun --failed`) only when every failed job shows an infrastructure error (runner DNS,
 artifact upload, a GitHub 502 and similar) or a known flaky check (the Docker sandbox memory
-checks, backlog T-75). Any other failure stops the release with the failed jobs and the link to
+checks, backlog T-75; not a memory row that says the driver missed the engine's oom event,
+which is a driver bug). After the rerun it waits for the new attempt, never reads the old one.
+Any other failure stops the release with the failed jobs and the link to
 the run. The patterns are `INFRA_RE`, `FLAKY_RE` and `NET_RE` at the top of the script.
+The log files are readable by their owner only. The GitHub token goes only to `gh` and to
+`deploy.sh`, and it must belong to `RUUM_RELEASE_GH_USER`, the account of the pushes.
 
 The script is safe to run again after a failure: a step that is done finds its state (the pushed
 branch, a green run, main already at `<sha>`) and the script goes on. It never prints a secret:
