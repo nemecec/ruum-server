@@ -642,6 +642,57 @@ fn locale_tags() {
     assert!(check_locale(None).is_ok());
 }
 
+/// Card ADMIN-1: a session keeps the identity of the sign-in that made it, and only while that
+/// identity belongs to the session's user and the session lives.
+async fn sessions_keep_their_sign_in_identity(a: Area) {
+    let first = login("tiina@example.test");
+    let u = a.identity.upsert_from_login(&first).await.unwrap();
+    let second = login("TIINA@example.test");
+    assert_eq!(
+        a.identity.upsert_from_login(&second).await.unwrap().id,
+        u.id
+    );
+    let (s1, _) = a
+        .identity
+        .create_session_signed_in(u.id, None, &first.issuer, &first.subject)
+        .await
+        .unwrap();
+    let (s2, _) = a
+        .identity
+        .create_session_signed_in(u.id, None, &second.issuer, &second.subject)
+        .await
+        .unwrap();
+    let i1 = a.identity.session_identity(s1.id).await.unwrap().unwrap();
+    assert_eq!(
+        (i1.issuer.as_str(), i1.subject.as_str()),
+        (first.issuer.as_str(), first.subject.as_str())
+    );
+    assert_eq!(i1.user_id, u.id);
+    let i2 = a.identity.session_identity(s2.id).await.unwrap().unwrap();
+    assert_eq!(i2.subject, second.subject);
+    // An identity of another user is kept as none.
+    let other = login("other@example.test");
+    a.identity.upsert_from_login(&other).await.unwrap();
+    let (s3, _) = a
+        .identity
+        .create_session_signed_in(u.id, None, &other.issuer, &other.subject)
+        .await
+        .unwrap();
+    assert!(a.identity.session_identity(s3.id).await.unwrap().is_none());
+    // A plain session has none; an ended or unknown session has none.
+    let (s4, _) = a.identity.create_session(u.id, None).await.unwrap();
+    assert!(a.identity.session_identity(s4.id).await.unwrap().is_none());
+    a.identity.end_session(u.id, s1.id).await.unwrap();
+    assert!(a.identity.session_identity(s1.id).await.unwrap().is_none());
+    assert!(
+        a.identity
+            .session_identity(Uuid::now_v7())
+            .await
+            .unwrap()
+            .is_none()
+    );
+}
+
 crate::conformance!(
     login_makes_a_user_with_a_personal_tenant,
     only_a_verified_email_links_identities,
@@ -649,6 +700,7 @@ crate::conformance!(
     app_passwords_are_the_user_in_one_tenant,
     the_token_issuer_signs_what_it_verifies,
     preferences_belong_to_one_user,
+    sessions_keep_their_sign_in_identity,
 );
 
 mod idempotency_tests {

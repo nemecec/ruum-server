@@ -1780,6 +1780,72 @@ pub(crate) async fn approvals_stay_in_their_tenant(h: &dyn Harness) {
     );
 }
 
+/// Card ADMIN-1: the platform admin's change and its audit entry go together. A valid change
+/// writes both; an entry that cannot be written (here: an empty action) leaves the approvals as
+/// they were.
+pub(crate) async fn approval_changes_carry_their_audit_entry(
+    h: &dyn Harness,
+    audit: &dyn crate::audit::AuditLog,
+) {
+    let s = h.store();
+    let (t, owner) = h.tenant().await;
+    let admin = UserId::new();
+    let slug = unique("audited");
+    let on = ApprovalChange {
+        public_apps: Some(true),
+        custom_domains: None,
+        by: "https://id.ruum.test#3021".into(),
+    };
+    let entry = crate::audit::NewAuditEntry::new("platform.app_approval_changed")
+        .target("tenant", t)
+        .data(serde_json::json!({ "reason": "checked" }));
+    let r = s
+        .set_approval_audited(
+            std::slice::from_ref(&slug),
+            on.clone(),
+            &ctx(t, admin),
+            entry,
+            audit,
+        )
+        .await
+        .unwrap();
+    assert!(r.public_apps_approved && !r.custom_domains_approved);
+    assert_eq!(r.slug, slug, "the settings row is made when missing");
+    let page = audit
+        .list(
+            &ctx(t, owner),
+            crate::audit::AuditQuery {
+                action: Some("platform.".into()),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(page.items.len(), 1);
+    assert_eq!(page.items[0].actor, Actor::user(admin));
+    assert_eq!(page.items[0].data["reason"], "checked");
+
+    // A failed audit write: nothing changes.
+    let off = ApprovalChange {
+        public_apps: Some(false),
+        custom_domains: Some(true),
+        by: on.by.clone(),
+    };
+    let e = s
+        .set_approval_audited(
+            &[],
+            off,
+            &ctx(t, admin),
+            crate::audit::NewAuditEntry::new(""),
+            audit,
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(e.http_status(), 422);
+    let now = s.tenant_settings(t).await.unwrap().unwrap();
+    assert!(now.public_apps_approved && !now.custom_domains_approved);
+}
+
 pub(crate) async fn run_all(h: &dyn Harness) {
     tenant_slugs_span_tenants(h).await;
     apps_stay_in_their_tenant(h).await;
@@ -1827,6 +1893,13 @@ pub(crate) mod tests {
             MemoryJournal::default(),
         )))))
         .await;
+    }
+
+    #[tokio::test]
+    async fn memory_approval_changes_carry_their_audit_entry() {
+        let h = Mem(MemoryAppStore::new(None));
+        let audit = crate::audit::memory::MemoryAuditLog::default();
+        approval_changes_carry_their_audit_entry(&h, &audit).await;
     }
 
     pub(crate) struct Pg {
@@ -1956,6 +2029,16 @@ pub(crate) mod tests {
             pool,
         };
         run_all(&h).await;
+    }
+
+    #[sqlx::test(migrations = "../../migrations")]
+    async fn postgres_approval_changes_carry_their_audit_entry(pool: sqlx::PgPool) {
+        let audit = crate::audit::postgres::PgAuditLog::new(pool.clone());
+        let h = Pg {
+            store: PgAppStore::new(pool.clone()),
+            pool,
+        };
+        approval_changes_carry_their_audit_entry(&h, &audit).await;
     }
 
     /// Card I-6 (review of I-6 1): an app in the trash serves nothing, so its live host gets no

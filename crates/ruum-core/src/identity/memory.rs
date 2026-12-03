@@ -69,6 +69,8 @@ pub(crate) struct SessionRow {
     pub session: Session,
     pub secret_hash: [u8; 32],
     pub ended_at: Option<OffsetDateTime>,
+    /// The identity of the sign-in that made the session (card ADMIN-1), if known.
+    pub identity_id: Option<Uuid>,
 }
 
 pub(crate) struct AppPasswordRow {
@@ -451,6 +453,40 @@ impl MemoryIdentityStore {
     }
 }
 
+impl MemoryIdentityStore {
+    fn new_session(
+        &self,
+        user: UserId,
+        user_agent: Option<String>,
+        identity: Option<Uuid>,
+    ) -> Result<(Session, String)> {
+        let mut st = self.area.lock();
+        if !st.users.contains_key(&user) {
+            return Err(not_found_user());
+        }
+        let now = crate::now();
+        let secret = secret::random_secret("");
+        let session = Session {
+            id: Uuid::now_v7(),
+            user_id: user,
+            created_at: now,
+            expires_at: now + time::Duration::days(SESSION_DAYS),
+            last_seen_at: now,
+            user_agent: user_agent.map(|u| u.chars().take(500).collect()),
+        };
+        st.sessions.insert(
+            session.id,
+            SessionRow {
+                session: session.clone(),
+                secret_hash: secret::sha256(&secret),
+                ended_at: None,
+                identity_id: identity,
+            },
+        );
+        Ok((session, secret))
+    }
+}
+
 fn not_found_user() -> Error {
     Error::not_found("user")
 }
@@ -606,29 +642,42 @@ impl IdentityStore for MemoryIdentityStore {
         user: UserId,
         user_agent: Option<String>,
     ) -> Result<(Session, String)> {
-        let mut st = self.area.lock();
-        if !st.users.contains_key(&user) {
-            return Err(not_found_user());
-        }
+        self.new_session(user, user_agent, None)
+    }
+
+    async fn create_session_signed_in(
+        &self,
+        user: UserId,
+        user_agent: Option<String>,
+        issuer: &str,
+        subject: &str,
+    ) -> Result<(Session, String)> {
+        let identity = self
+            .area
+            .lock()
+            .identities
+            .iter()
+            .find(|i| i.user_id == user && i.issuer == issuer && i.subject == subject)
+            .map(|i| i.id);
+        self.new_session(user, user_agent, identity)
+    }
+
+    async fn session_identity(&self, session: Uuid) -> Result<Option<Identity>> {
         let now = crate::now();
-        let secret = secret::random_secret("");
-        let session = Session {
-            id: Uuid::now_v7(),
-            user_id: user,
-            created_at: now,
-            expires_at: now + time::Duration::days(SESSION_DAYS),
-            last_seen_at: now,
-            user_agent: user_agent.map(|u| u.chars().take(500).collect()),
+        let st = self.area.lock();
+        let Some(row) = st
+            .sessions
+            .get(&session)
+            .filter(|r| r.ended_at.is_none() && r.session.expires_at > now)
+        else {
+            return Ok(None);
         };
-        st.sessions.insert(
-            session.id,
-            SessionRow {
-                session: session.clone(),
-                secret_hash: secret::sha256(&secret),
-                ended_at: None,
-            },
-        );
-        Ok((session, secret))
+        Ok(row.identity_id.and_then(|id| {
+            st.identities
+                .iter()
+                .find(|i| i.id == id && i.user_id == row.session.user_id)
+                .cloned()
+        }))
     }
 
     async fn session_by_secret(&self, secret_value: &str) -> Result<Session> {

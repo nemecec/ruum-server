@@ -544,6 +544,21 @@ impl TenantStore for PgTenantStore {
         Ok(t)
     }
 
+    async fn list_all(&self, after: Option<TenantId>, limit: u32) -> Result<Vec<Tenant>> {
+        // Spans tenants (the system flag): the platform admin console only (card ADMIN-1).
+        let mut tx = self.area.system().await?;
+        let rows = sqlx::query(crate::sql!(
+            "select {TENANT_COLS} from tenants where ($1::uuid is null or id > $1) \
+             order by id limit $2"
+        ))
+        .bind(after)
+        .bind(i64::from(limit))
+        .fetch_all(&mut *tx)
+        .await?;
+        tx.commit().await?;
+        rows.iter().map(tenant_from).collect()
+    }
+
     async fn update(
         &self,
         ctx: &Context,

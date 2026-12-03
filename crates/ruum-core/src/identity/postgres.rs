@@ -317,6 +317,43 @@ impl PgIdentityStore {
     pub fn new(area: PgArea) -> Self {
         Self { area }
     }
+    /// A new session of `user`; with `identity` (issuer, subject), the linked identity of the
+    /// user that signed in (card ADMIN-1), or null when the user has no such identity.
+    async fn new_session(
+        &self,
+        user: UserId,
+        user_agent: Option<String>,
+        identity: Option<(&str, &str)>,
+    ) -> Result<(Session, String)> {
+        let mut tx = self.area.system().await?;
+        let home: TenantId =
+            sqlx::query_scalar("select tenant_id from users where id = $1 and deleted_at is null")
+                .bind(user)
+                .fetch_optional(&mut *tx)
+                .await?
+                .ok_or_else(|| Error::not_found("user"))?;
+        let secret_value = secret::random_secret("");
+        let now = crate::now();
+        let r = sqlx::query(crate::sql!(
+            "insert into sessions (id, tenant_id, user_id, secret_hash, created_at, expires_at, \
+             last_seen_at, user_agent, identity_id) values ($1, $2, $3, $4, $5, $6, $5, $7, \
+             (select id from identities where user_id = $3 and issuer = $8 and subject = $9)) \
+             returning {SESSION_COLS}"
+        ))
+        .bind(Uuid::now_v7())
+        .bind(home)
+        .bind(user)
+        .bind(&secret::sha256(&secret_value)[..])
+        .bind(now)
+        .bind(now + time::Duration::days(SESSION_DAYS))
+        .bind(user_agent.map(|u| u.chars().take(500).collect::<String>()))
+        .bind(identity.map(|i| i.0))
+        .bind(identity.map(|i| i.1))
+        .fetch_one(&mut *tx)
+        .await?;
+        tx.commit().await?;
+        Ok((session_from(&r)?, secret_value))
+    }
 }
 
 fn session_from(r: &PgRow) -> Result<Session> {
@@ -542,31 +579,45 @@ impl IdentityStore for PgIdentityStore {
         user: UserId,
         user_agent: Option<String>,
     ) -> Result<(Session, String)> {
+        self.new_session(user, user_agent, None).await
+    }
+
+    async fn create_session_signed_in(
+        &self,
+        user: UserId,
+        user_agent: Option<String>,
+        issuer: &str,
+        subject: &str,
+    ) -> Result<(Session, String)> {
+        self.new_session(user, user_agent, Some((issuer, subject)))
+            .await
+    }
+
+    async fn session_identity(&self, session: Uuid) -> Result<Option<Identity>> {
         let mut tx = self.area.system().await?;
-        let home: TenantId =
-            sqlx::query_scalar("select tenant_id from users where id = $1 and deleted_at is null")
-                .bind(user)
-                .fetch_optional(&mut *tx)
-                .await?
-                .ok_or_else(|| Error::not_found("user"))?;
-        let secret_value = secret::random_secret("");
-        let now = crate::now();
-        let r = sqlx::query(crate::sql!(
-            "insert into sessions (id, tenant_id, user_id, secret_hash, created_at, expires_at, \
-             last_seen_at, user_agent) values ($1, $2, $3, $4, $5, $6, $5, $7) \
-             returning {SESSION_COLS}"
-        ))
-        .bind(Uuid::now_v7())
-        .bind(home)
-        .bind(user)
-        .bind(&secret::sha256(&secret_value)[..])
-        .bind(now)
-        .bind(now + time::Duration::days(SESSION_DAYS))
-        .bind(user_agent.map(|u| u.chars().take(500).collect::<String>()))
-        .fetch_one(&mut *tx)
+        // Both rows belong to the same user: the session's user must still own the identity.
+        let r = sqlx::query(
+            "select i.id, i.user_id, i.issuer, i.subject, i.email, i.email_verified, i.linked_at \
+             from sessions s join identities i on i.id = s.identity_id and i.user_id = s.user_id \
+             where s.id = $1 and s.ended_at is null and s.expires_at > $2",
+        )
+        .bind(session)
+        .bind(crate::now())
+        .fetch_optional(&mut *tx)
         .await?;
         tx.commit().await?;
-        Ok((session_from(&r)?, secret_value))
+        r.map(|r| {
+            Ok(Identity {
+                id: r.try_get("id")?,
+                user_id: r.try_get("user_id")?,
+                issuer: r.try_get("issuer")?,
+                subject: r.try_get("subject")?,
+                email: r.try_get("email")?,
+                email_verified: r.try_get("email_verified")?,
+                linked_at: r.try_get("linked_at")?,
+            })
+        })
+        .transpose()
     }
 
     async fn session_by_secret(&self, secret_value: &str) -> Result<Session> {

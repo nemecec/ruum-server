@@ -749,6 +749,23 @@ impl AppService {
         self.deps.store.set_approval(tenant, &c, change).await
     }
 
+    /// [`AppService::set_tenant_approval`] of the platform admin console (card ADMIN-1, in
+    /// [`crate::admin`]): the change and `entry` in the tenant of `ctx`, together (one
+    /// transaction in Postgres; [`AppStore::set_approval_audited`]).
+    pub async fn set_tenant_approval_audited(
+        &self,
+        change: ApprovalChange,
+        ctx: &Context,
+        entry: crate::audit::NewAuditEntry,
+        audit: &dyn crate::audit::AuditLog,
+    ) -> Result<TenantAppSettings> {
+        let c = self.tenant_candidates(ctx.tenant).await?;
+        self.deps
+            .store
+            .set_approval_audited(&c, change, ctx, entry, audit)
+            .await
+    }
+
     /// Sets the state of a deployment and wakes the long polls (the stages of card W-2).
     pub async fn set_deployment_state(
         &self,

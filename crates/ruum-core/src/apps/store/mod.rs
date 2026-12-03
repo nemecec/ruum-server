@@ -740,6 +740,25 @@ pub trait AppStore: Send + Sync {
         change: ApprovalChange,
     ) -> Result<TenantAppSettings>;
 
+    /// [`AppStore::set_approval`] together with its audit entry (the admin console, card
+    /// ADMIN-1): `entry` goes to the tenant of `ctx` with the actor of `ctx`. The Postgres store
+    /// writes both in one transaction, so a failed audit write changes nothing. The default (the
+    /// memory store) checks the entry first, then changes the approvals and records the entry
+    /// with `audit`.
+    async fn set_approval_audited(
+        &self,
+        candidates: &[String],
+        change: ApprovalChange,
+        ctx: &Context,
+        entry: crate::audit::NewAuditEntry,
+        audit: &dyn crate::audit::AuditLog,
+    ) -> Result<TenantAppSettings> {
+        let entry = entry.normalized()?;
+        let t = self.set_approval(ctx.tenant, candidates, change).await?;
+        audit.record(ctx, entry).await?;
+        Ok(t)
+    }
+
     /// What `slug` is in the tenant for the app node `node`.
     async fn slug_state(&self, tenant: TenantId, slug: &str, node: NodeId) -> Result<SlugState>;
 

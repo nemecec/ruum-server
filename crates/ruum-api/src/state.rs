@@ -18,6 +18,9 @@ pub struct ApiConfig {
     pub dav_url: String,
     /// The email allow-list for sign-up and tenant creation ([`crate::signup`]). `None`: open.
     pub signup: Option<Arc<EmailAllowList>>,
+    /// The platform admins of the admin console (`RUUM_PLATFORM_ADMINS`, card ADMIN-1). Empty:
+    /// the console refuses everyone.
+    pub platform_admins: Arc<ruum_core::admin::PlatformAdmins>,
 }
 
 impl Default for ApiConfig {
@@ -27,6 +30,7 @@ impl Default for ApiConfig {
             content_url: "https://content.ruumapps.localhost".into(),
             dav_url: "https://dav.ruum.localhost/".into(),
             signup: None,
+            platform_admins: Arc::default(),
         }
     }
 }

@@ -42,6 +42,8 @@ pub fn router(state: AppState) -> Router {
         .merge(routes::databases::router())
         .merge(routes::apps::router())
         .merge(routes::templates::router())
+        // The platform admin console (card ADMIN-1, contracts/admin/openapi.yaml).
+        .merge(routes::admin::router())
         .fallback(error::route_not_found)
         // Inside the idempotency layer, so a replayed answer keeps its names.
         .layer(axum::middleware::from_fn_with_state(

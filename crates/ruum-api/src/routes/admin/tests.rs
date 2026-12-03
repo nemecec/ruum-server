@@ -1,0 +1,457 @@
+//! The admin console over HTTP (card ADMIN-1): who gets in, and the audit entry of a change.
+
+use crate::routes::auth::tests::{Res, call, login_cookie};
+use crate::{ApiConfig, AppState, router};
+use axum::http::{Method, StatusCode};
+use ruum_core::Services;
+use ruum_core::admin::PlatformAdmins;
+use ruum_core::agents::{AgentScope, NewAgent};
+use ruum_core::authz::Role;
+use ruum_core::identity::VerifiedLogin;
+use ruum_core::identity::memory::MemoryOidcClient;
+use ruum_core::{Actor, Context, TenantId, UserId};
+use serde_json::{Value, json};
+use std::sync::Arc;
+
+const ADMIN_SUB: &str = "neeme-google";
+
+struct World {
+    app: axum::Router,
+    oidc: Arc<MemoryOidcClient>,
+    state: AppState,
+}
+
+/// An in-memory server whose only platform admin is the identity `ADMIN_SUB` of the fake
+/// provider.
+fn world() -> World {
+    let mut s = Services::in_memory();
+    let oidc = Arc::new(MemoryOidcClient::default());
+    s.oidc = oidc.clone();
+    let admins =
+        PlatformAdmins::parse(Some(&format!("{}#{ADMIN_SUB}", MemoryOidcClient::ISSUER))).unwrap();
+    let state = AppState::new(
+        s,
+        ApiConfig {
+            platform_admins: Arc::new(admins),
+            ..ApiConfig::default()
+        },
+    );
+    World {
+        app: router(state.clone()),
+        oidc,
+        state,
+    }
+}
+
+fn cookie_of(res: &Res, name: &str) -> String {
+    res.headers
+        .get_all("set-cookie")
+        .iter()
+        .filter_map(|v| v.to_str().ok())
+        .find_map(|c| c.strip_prefix(&format!("{name}=")))
+        .map(|c| c.split(';').next().unwrap().to_string())
+        .unwrap_or_default()
+}
+
+/// A person's browser after a sign-in with `subject` and `email`.
+struct Browser {
+    cookie: String,
+    csrf: String,
+}
+
+impl Browser {
+    fn headers(&self) -> [(&str, &str); 2] {
+        [("cookie", &self.cookie), ("ruum-csrf", &self.csrf)]
+    }
+}
+
+async fn sign_in(w: &World, subject: &str, email: &str) -> Browser {
+    let start = call(&w.app, Method::GET, "/v1/auth/login", &[], None).await;
+    assert_eq!(start.status, StatusCode::FOUND);
+    let location = start.headers["location"].to_str().unwrap().to_string();
+    let state = url::Url::parse(&location)
+        .unwrap()
+        .query_pairs()
+        .find(|(k, _)| k == "state")
+        .unwrap()
+        .1
+        .into_owned();
+    let code = format!("code-{subject}-{}", uuid::Uuid::now_v7().simple());
+    w.oidc.add_login(
+        &code,
+        VerifiedLogin {
+            issuer: MemoryOidcClient::ISSUER.into(),
+            subject: subject.into(),
+            email: Some(email.into()),
+            email_verified: true,
+            name: Some(subject.into()),
+            id_token: None,
+        },
+    );
+    let res = call(
+        &w.app,
+        Method::GET,
+        &format!("/v1/auth/callback?code={code}&state={state}"),
+        &[("cookie", &login_cookie(&start))],
+        None,
+    )
+    .await;
+    assert_eq!(res.status, StatusCode::FOUND, "{:?}", res.body);
+    let session = cookie_of(&res, "ruum_session");
+    let csrf = cookie_of(&res, "ruum_csrf");
+    Browser {
+        cookie: format!("ruum_session={session}; ruum_csrf={csrf}"),
+        csrf,
+    }
+}
+
+async fn me(w: &World, b: &Browser) -> (UserId, TenantId) {
+    let r = call(&w.app, Method::GET, "/v1/me", &b.headers(), None).await;
+    assert_eq!(r.status, StatusCode::OK, "{:?}", r.body);
+    let user: uuid::Uuid = r.body["user"]["id"].as_str().unwrap().parse().unwrap();
+    let home: uuid::Uuid = r.body["user"]["home_tenant_id"]
+        .as_str()
+        .unwrap()
+        .parse()
+        .unwrap();
+    (UserId(user), TenantId(home))
+}
+
+fn approve(reason: &str) -> Value {
+    json!({ "public_apps": true, "reason": reason })
+}
+
+fn assert_refused(r: &Res) {
+    assert_eq!(r.status, StatusCode::FORBIDDEN, "{:?}", r.body);
+    assert_eq!(r.body["error"]["code"], "permission_denied");
+    assert_eq!(r.body["error"]["hint"], "platform_admin_required");
+}
+
+/// The three refused calls of a caller who is not a platform admin.
+async fn assert_not_admin(w: &World, headers: &[(&str, &str)], tenant: TenantId) {
+    let r = call(&w.app, Method::GET, "/v1/platform/tenants", headers, None).await;
+    assert_refused(&r);
+    let r = call(
+        &w.app,
+        Method::GET,
+        &format!("/v1/platform/tenants/{}", tenant.0),
+        headers,
+        None,
+    )
+    .await;
+    assert_refused(&r);
+    // Refused before the body is read: a bad body says nothing to a non-admin.
+    for body in [approve("mine"), json!({ "nope": 1 })] {
+        let r = call(
+            &w.app,
+            Method::PATCH,
+            &format!("/v1/platform/tenants/{}/app-approval", tenant.0),
+            headers,
+            Some(body),
+        )
+        .await;
+        assert_refused(&r);
+    }
+}
+
+async fn approval_of(w: &World, tenant: TenantId) -> bool {
+    w.state
+        .services
+        .apps
+        .store()
+        .tenant_settings(tenant)
+        .await
+        .unwrap()
+        .is_some_and(|t| t.public_apps_approved)
+}
+
+#[tokio::test]
+async fn without_sign_in_the_console_is_401() {
+    let w = world();
+    for uri in ["/v1/platform/access", "/v1/platform/tenants"] {
+        let r = call(&w.app, Method::GET, uri, &[], None).await;
+        assert_eq!(r.status, StatusCode::UNAUTHORIZED, "{uri}");
+        assert_eq!(r.body["error"]["code"], "unauthenticated");
+    }
+}
+
+#[tokio::test]
+async fn a_normal_user_and_a_tenant_owner_get_403() {
+    let w = world();
+    let mari = sign_in(&w, "mari", "mari@example.test").await;
+    let (_, home) = me(&w, &mari).await;
+    // Mari owns a team space too; owning it does not let her approve it.
+    let team = call(
+        &w.app,
+        Method::POST,
+        "/v1/tenants",
+        &mari.headers(),
+        Some(json!({ "name": "Garden Club" })),
+    )
+    .await;
+    assert_eq!(team.status, StatusCode::CREATED);
+    let team = TenantId(team.body["id"].as_str().unwrap().parse().unwrap());
+    for t in [home, team] {
+        assert_not_admin(&w, &mari.headers(), t).await;
+        assert!(!approval_of(&w, t).await);
+    }
+    let r = call(
+        &w.app,
+        Method::GET,
+        "/v1/platform/access",
+        &mari.headers(),
+        None,
+    )
+    .await;
+    assert_eq!(r.status, StatusCode::OK);
+    assert_eq!(r.body["platform_admin"], false);
+    assert_eq!(
+        r.body["sign_in_identity"],
+        format!("{}#mari", MemoryOidcClient::ISSUER)
+    );
+}
+
+#[tokio::test]
+async fn an_agent_gets_403_also_when_its_user_is_an_admin() {
+    let w = world();
+    let neeme = sign_in(&w, ADMIN_SUB, "neeme@example.test").await;
+    let (user, home) = me(&w, &neeme).await;
+    let ctx = Context {
+        tenant: home,
+        actor: Actor::user(user),
+        scope: None,
+        idempotency_key: None,
+    };
+    let agents = &w.state.services.agents;
+    let agent = agents
+        .register(
+            &ctx,
+            NewAgent {
+                name: "Claude".into(),
+                description: None,
+                scope: AgentScope {
+                    subtree: None,
+                    max_role: Role::Manage,
+                    expires_at: None,
+                    budget: Default::default(),
+                },
+            },
+        )
+        .await
+        .unwrap();
+    let (_, key) = agents.create_key(&ctx, agent.id, None, None).await.unwrap();
+    let token = agents.exchange_key(&key).await.unwrap().access_token;
+    let bearer = format!("Bearer {token}");
+    let headers = [("authorization", bearer.as_str())];
+    assert_not_admin(&w, &headers, home).await;
+    let r = call(&w.app, Method::GET, "/v1/platform/access", &headers, None).await;
+    assert_eq!(r.status, StatusCode::OK);
+    assert_eq!(r.body["platform_admin"], false);
+    assert!(r.body["sign_in_identity"].is_null());
+    assert!(!approval_of(&w, home).await);
+}
+
+#[tokio::test]
+async fn another_identity_of_the_admin_account_is_not_an_admin() {
+    let w = world();
+    let google = sign_in(&w, ADMIN_SUB, "neeme@example.test").await;
+    // The same verified email from another provider links to the same account (design 4.2).
+    let microsoft = sign_in(&w, "neeme-microsoft", "neeme@example.test").await;
+    assert_eq!(me(&w, &google).await, me(&w, &microsoft).await);
+    let (_, home) = me(&w, &microsoft).await;
+    assert_not_admin(&w, &microsoft.headers(), home).await;
+    let r = call(
+        &w.app,
+        Method::GET,
+        "/v1/platform/tenants",
+        &google.headers(),
+        None,
+    )
+    .await;
+    assert_eq!(r.status, StatusCode::OK);
+}
+
+#[tokio::test]
+async fn the_admin_approves_with_a_reason_and_the_tenant_sees_the_entry() {
+    let w = world();
+    let neeme = sign_in(&w, ADMIN_SUB, "neeme@example.test").await;
+    let (admin_user, _) = me(&w, &neeme).await;
+    let mari = sign_in(&w, "mari", "mari@example.test").await;
+    let (_, mari_home) = me(&w, &mari).await;
+
+    let r = call(
+        &w.app,
+        Method::GET,
+        "/v1/platform/access",
+        &neeme.headers(),
+        None,
+    )
+    .await;
+    assert_eq!(r.body["platform_admin"], true);
+
+    let list = call(
+        &w.app,
+        Method::GET,
+        "/v1/platform/tenants?limit=200",
+        &neeme.headers(),
+        None,
+    )
+    .await;
+    assert_eq!(list.status, StatusCode::OK, "{:?}", list.body);
+    let row = list.body["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|t| t["id"] == mari_home.0.to_string())
+        .expect("Mari's space is listed")
+        .clone();
+    assert_eq!(
+        row["app_approval"],
+        json!({ "public_apps": false, "custom_domains": false })
+    );
+    assert!(list.body["next_cursor"].is_null());
+
+    // The CSRF check holds for the console too.
+    let r = call(
+        &w.app,
+        Method::PATCH,
+        &format!("/v1/platform/tenants/{}/app-approval", mari_home.0),
+        &[("cookie", &neeme.cookie)],
+        Some(approve("checked")),
+    )
+    .await;
+    assert_eq!(r.status, StatusCode::FORBIDDEN);
+    assert!(!approval_of(&w, mari_home).await);
+
+    // A body without a reason, or with an unknown field: 422, nothing changes.
+    for bad in [
+        json!({ "public_apps": true }),
+        json!({ "public_apps": true, "reason": "x", "plan": "pro" }),
+    ] {
+        let r = call(
+            &w.app,
+            Method::PATCH,
+            &format!("/v1/platform/tenants/{}/app-approval", mari_home.0),
+            &neeme.headers(),
+            Some(bad),
+        )
+        .await;
+        assert_eq!(r.status, StatusCode::UNPROCESSABLE_ENTITY, "{:?}", r.body);
+    }
+    assert!(!approval_of(&w, mari_home).await);
+    let r = call(
+        &w.app,
+        Method::PATCH,
+        &format!("/v1/platform/tenants/{}/app-approval", uuid::Uuid::now_v7()),
+        &neeme.headers(),
+        Some(approve("checked")),
+    )
+    .await;
+    assert_eq!(r.status, StatusCode::NOT_FOUND);
+
+    let r = call(
+        &w.app,
+        Method::PATCH,
+        &format!("/v1/platform/tenants/{}/app-approval", mari_home.0),
+        &neeme.headers(),
+        Some(approve("Landscape studio, checked the site")),
+    )
+    .await;
+    assert_eq!(r.status, StatusCode::OK, "{:?}", r.body);
+    assert_eq!(r.body["app_approval"]["public_apps"], true);
+    assert_eq!(r.body["app_approval"]["custom_domains"], false);
+    assert!(approval_of(&w, mari_home).await);
+
+    // Mari's own API shows the approval, and her audit log has the entry.
+    let t = call(
+        &w.app,
+        Method::GET,
+        &format!("/v1/tenants/{}", mari_home.0),
+        &mari.headers(),
+        None,
+    )
+    .await;
+    assert_eq!(t.body["app_approval"]["public_apps"], true);
+    let audit = call(
+        &w.app,
+        Method::GET,
+        &format!("/v1/tenants/{}/audit?action=platform.", mari_home.0),
+        &mari.headers(),
+        None,
+    )
+    .await;
+    assert_eq!(audit.status, StatusCode::OK, "{:?}", audit.body);
+    let items = audit.body["items"].as_array().unwrap();
+    assert_eq!(items.len(), 1, "{items:?}");
+    let e = &items[0];
+    assert_eq!(e["action"], "platform.app_approval_changed");
+    assert_eq!(e["actor"]["kind"], "user");
+    assert_eq!(e["actor"]["id"], admin_user.0.to_string());
+    assert_eq!(e["target_type"], "tenant");
+    assert_eq!(e["target_id"], mari_home.0.to_string());
+    assert_eq!(e["data"]["reason"], "Landscape studio, checked the site");
+    assert_eq!(e["data"]["public_apps"], true);
+    assert_eq!(e["data"]["before"]["public_apps"], false);
+    assert_eq!(
+        e["data"]["by"],
+        format!("{}#{ADMIN_SUB}", MemoryOidcClient::ISSUER)
+    );
+
+    // Revoke.
+    let r = call(
+        &w.app,
+        Method::PATCH,
+        &format!("/v1/platform/tenants/{}/app-approval", mari_home.0),
+        &neeme.headers(),
+        Some(json!({ "public_apps": false, "reason": "abuse report" })),
+    )
+    .await;
+    assert_eq!(r.status, StatusCode::OK);
+    assert!(!approval_of(&w, mari_home).await);
+    let one = call(
+        &w.app,
+        Method::GET,
+        &format!("/v1/platform/tenants/{}", mari_home.0),
+        &neeme.headers(),
+        None,
+    )
+    .await;
+    assert_eq!(one.body["app_approval"]["public_apps"], false);
+}
+
+#[tokio::test]
+async fn a_bad_cursor_is_400_and_pages_follow_each_other() {
+    let w = world();
+    let neeme = sign_in(&w, ADMIN_SUB, "neeme@example.test").await;
+    for n in 0..3 {
+        sign_in(&w, &format!("user{n}"), &format!("user{n}@example.test")).await;
+    }
+    let r = call(
+        &w.app,
+        Method::GET,
+        "/v1/platform/tenants?cursor=nope",
+        &neeme.headers(),
+        None,
+    )
+    .await;
+    assert_eq!(r.status, StatusCode::BAD_REQUEST);
+    let first = call(
+        &w.app,
+        Method::GET,
+        "/v1/platform/tenants?limit=2",
+        &neeme.headers(),
+        None,
+    )
+    .await;
+    assert_eq!(first.body["items"].as_array().unwrap().len(), 2);
+    let cursor = first.body["next_cursor"].as_str().unwrap().to_string();
+    let rest = call(
+        &w.app,
+        Method::GET,
+        &format!("/v1/platform/tenants?cursor={cursor}&limit=200"),
+        &neeme.headers(),
+        None,
+    )
+    .await;
+    assert_eq!(rest.body["items"].as_array().unwrap().len(), 2);
+}

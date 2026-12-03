@@ -76,6 +76,10 @@ pub struct Config {
     /// `RUUM_SIGNUP_ALLOWED_EMAILS` and `RUUM_SIGNUP_ALLOWED_UNVERIFIED_EMAILS`: the allow-list of
     /// a closed server (`ruum_api::signup`). `None` when neither is set: open.
     pub signup: Option<ruum_api::signup::EmailAllowList>,
+    /// `RUUM_PLATFORM_ADMINS`: the identities of the platform admins of the admin console
+    /// (card ADMIN-1), `<issuer>#<subject>` entries separated by commas or spaces. Empty: none.
+    /// A value that does not parse stops the server at start.
+    pub platform_admins: ruum_core::admin::PlatformAdmins,
     /// The telemetry role (card O-1b): `RUUM_TELEMETRY` and the `RUUM_TELEMETRY_*` settings.
     pub telemetry: crate::telemetry::TelemetrySettings,
 }
@@ -143,6 +147,10 @@ impl Config {
                 var("RUUM_SIGNUP_ALLOWED_EMAILS").as_deref(),
                 var("RUUM_SIGNUP_ALLOWED_UNVERIFIED_EMAILS").as_deref(),
             ),
+            platform_admins: ruum_core::admin::PlatformAdmins::parse(
+                var("RUUM_PLATFORM_ADMINS").as_deref(),
+            )
+            .map_err(anyhow::Error::msg)?,
             telemetry: telemetry_settings()?,
         })
     }

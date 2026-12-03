@@ -1,0 +1,139 @@
+//! Routes of the Ruum admin console of platform admins (card ADMIN-1). They implement
+//! `contracts/admin/openapi.yaml`, a contract of its own (decision 0006-17), not
+//! `contracts/openapi.yaml`: the tenant isolation suite does not cover them, because the console
+//! spans tenants by design. Who may call them is decided in [`ruum_core::admin`]: a person's web
+//! session made by a sign-in with an identity of `RUUM_PLATFORM_ADMINS`. Everyone else gets
+//! `403 permission_denied` with the hint `platform_admin_required`, before the request body is
+//! read.
+
+use crate::auth::{Principal, QueryParams, current_client};
+use crate::error::{ApiResult, HttpError};
+use crate::state::AppState;
+use axum::Json;
+use axum::Router;
+use axum::body::Bytes;
+use axum::extract::{Path, State};
+use axum::routing::{get, patch};
+use ruum_core::admin::{self, AdminTenant, ApprovalRequest};
+use ruum_core::{ApiError, Error, ErrorCode, TenantId};
+use serde::{Deserialize, Serialize};
+
+pub fn router() -> Router<AppState> {
+    Router::new()
+        .route("/v1/platform/access", get(get_admin_access))
+        .route("/v1/platform/tenants", get(list_admin_tenants))
+        .route("/v1/platform/tenants/{tenant_id}", get(get_admin_tenant))
+        .route(
+            "/v1/platform/tenants/{tenant_id}/app-approval",
+            patch(set_tenant_app_approval),
+        )
+}
+
+/// Parses the tenant ID of the path; a value that is not a UUID is `not_found`.
+fn tenant_id(s: &str) -> Result<TenantId, HttpError> {
+    s.parse()
+        .map(TenantId)
+        .map_err(|_| HttpError(Error::not_found("tenant")))
+}
+
+/// Whether the caller is a platform admin. `GET /v1/platform/access` (operationId
+/// `getAdminAccess`). Any signed-in caller; the web UI shows the console only when it says yes.
+pub async fn get_admin_access(
+    State(state): State<AppState>,
+    Principal(who): Principal,
+) -> ApiResult<Json<admin::Access>> {
+    Ok(Json(
+        admin::access(&state.services, &state.config.platform_admins, &who).await?,
+    ))
+}
+
+/// The query of `listAdminTenants`.
+#[derive(Debug, Default, Deserialize)]
+pub struct TenantsParams {
+    pub cursor: Option<String>,
+    pub limit: Option<u32>,
+}
+
+/// `AdminTenantPage` of the admin contract.
+#[derive(Debug, Serialize)]
+pub struct AdminTenantPage {
+    pub items: Vec<AdminTenant>,
+    pub next_cursor: Option<String>,
+}
+
+/// Every tenant with its approvals. `GET /v1/platform/tenants` (operationId `listAdminTenants`).
+pub async fn list_admin_tenants(
+    State(state): State<AppState>,
+    Principal(who): Principal,
+    QueryParams(q): QueryParams<TenantsParams>,
+) -> ApiResult<Json<AdminTenantPage>> {
+    let a =
+        admin::require_platform_admin(&state.services, &state.config.platform_admins, &who).await?;
+    let after = match q.cursor.as_deref().filter(|c| !c.is_empty()) {
+        None => None,
+        Some(c) => Some(c.parse().map(TenantId).map_err(|_| {
+            HttpError(Error::Api(
+                ApiError::new(ErrorCode::BadRequest, "the cursor is not valid")
+                    .with_hint("pass the next_cursor of the last page, or no cursor"),
+            ))
+        })?),
+    };
+    let (items, next) = admin::list_tenants(&state.services, &a, after, q.limit).await?;
+    Ok(Json(AdminTenantPage {
+        items,
+        next_cursor: next.map(|t| t.0.to_string()),
+    }))
+}
+
+/// One tenant with its approvals. `GET /v1/platform/tenants/{tenant_id}` (operationId
+/// `getAdminTenant`).
+pub async fn get_admin_tenant(
+    State(state): State<AppState>,
+    Principal(who): Principal,
+    Path(tenant): Path<String>,
+) -> ApiResult<Json<AdminTenant>> {
+    let a =
+        admin::require_platform_admin(&state.services, &state.config.platform_admins, &who).await?;
+    Ok(Json(
+        admin::get_tenant(&state.services, &a, tenant_id(&tenant)?).await?,
+    ))
+}
+
+/// Turns public apps or custom domains on or off for a tenant, with a reason.
+/// `PATCH /v1/platform/tenants/{tenant_id}/app-approval` (operationId `setTenantAppApproval`).
+pub async fn set_tenant_app_approval(
+    State(state): State<AppState>,
+    Principal(who): Principal,
+    Path(tenant): Path<String>,
+    body: Bytes,
+) -> ApiResult<Json<AdminTenant>> {
+    // The admin check comes first: a caller who is not an admin learns nothing from the body
+    // checks.
+    let a =
+        admin::require_platform_admin(&state.services, &state.config.platform_admins, &who).await?;
+    let tenant = tenant_id(&tenant)?;
+    let value: serde_json::Value = serde_json::from_slice(&body).map_err(|e| {
+        HttpError(Error::Api(
+            ApiError::new(
+                ErrorCode::BadRequest,
+                format!("the body is not valid JSON: {e}"),
+            )
+            .with_hint("send a JSON object with Content-Type: application/json"),
+        ))
+    })?;
+    let req: ApprovalRequest = serde_json::from_value(value).map_err(|e| {
+        HttpError(Error::Api(
+            ApiError::new(
+                ErrorCode::ValidationFailed,
+                format!("the body is not valid: {e}"),
+            )
+            .with_hint("see AppApprovalChange in contracts/admin/openapi.yaml"),
+        ))
+    })?;
+    Ok(Json(
+        admin::set_app_approval(&state.services, &a, tenant, req, &current_client()).await?,
+    ))
+}
+
+#[cfg(test)]
+mod tests;

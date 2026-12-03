@@ -1,6 +1,7 @@
 import '@testing-library/jest-dom/vitest'
 import { cleanup } from '@testing-library/react'
 import { afterAll, afterEach, beforeAll, beforeEach, expect } from 'vitest'
+import { resetPlatformAccess } from '../api/admin'
 import { setSigningOut, setTenant } from '../api/client'
 import { forgetSpaceNames } from '../app/sharedSpaces'
 import { resetDb } from '../mocks/db'
@@ -27,6 +28,7 @@ afterEach(() => {
   resetDb()
   setTenant(null)
   setSigningOut(false)
+  resetPlatformAccess()
   forgetSpaceNames()
   localStorage.clear()
 })

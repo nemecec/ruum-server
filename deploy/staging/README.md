@@ -995,6 +995,39 @@ to that address, from `no-reply@notify.staging.ruum.space` (see "Email"; check t
 never linked automatically. After the test, staging and its backups (for the retention window)
 hold the person's name and email.
 
+## Platform admin (card ADMIN-1)
+
+The admin console (`/platform` in the web UI, `contracts/admin/openapi.yaml`) approves public apps
+and custom domains per space (decision 22). Its admins are the identities in `RUUM_PLATFORM_ADMINS`:
+`<issuer>#<subject>` of a sign-in, never an email (design 4.2). Only a web session made by a
+sign-in with that identity counts: if the person signs in with Google and with Microsoft, only the
+listed one opens the console. Unset, nobody is an admin.
+
+The person, once (about 3 minutes):
+
+1. Sign in to `https://staging.ruum.space` with the sign-in method to use for admin work (Google is
+   the default choice).
+2. Open `https://staging.ruum.space/platform`. The page says "You are not a Ruum admin" and shows
+   "Your sign-in identity" (for example `https://auth.staging.ruum.space#3021...`). Copy it.
+3. Add it to the Mac's `secrets.env`: `STG_PLATFORM_ADMINS=<the copied value>`. More admins:
+   separate the entries with a comma.
+
+The orchestrator, after step 3:
+
+1. `deploy/staging/secrets-push.sh platform`: writes `RUUM_PLATFORM_ADMINS` into the Secret
+   `ruum/ruum-server-env` (`k8s/apply.sh`; the value is not printed).
+2. `deploy/staging/tool.sh kubectl -n ruum rollout restart deployment/ruum-server` and
+   `deploy/staging/tool.sh kubectl -n ruum rollout status deployment/ruum-server`: the server
+   reads the setting at start. An entry that does not parse stops the server (the log names the
+   entry's position, not its value); fix `secrets.env` and repeat.
+3. The person reloads `/platform` (sign in again first if the session is from before this
+   release: older sessions do not carry their sign-in identity). "Ruum admin" is now in the
+   navigation; the page lists every space with its approvals.
+
+To remove an admin, take the entry out of `STG_PLATFORM_ADMINS` and repeat the orchestrator's
+steps. Each approval change is in the changed space's audit log (`platform.app_approval_changed`,
+with the reason and the admin's identity).
+
 ## Costs
 
 `up.sh` prints the plan's price from the live `GET /pricing` (gross, VAT included as the API

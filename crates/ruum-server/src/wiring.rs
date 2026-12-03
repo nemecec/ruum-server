@@ -998,6 +998,7 @@ mod tests {
             content_url: "http://content.ruumapps.localhost".into(),
             dav_url: "http://127.0.0.1:8492/".into(),
             signup: None,
+            ..ApiConfig::default()
         };
         let router = crate::app::platform(
             AppState::new(s.clone(), config),
@@ -1176,6 +1177,7 @@ mod tests {
             content_url: "http://content.ruumapps.localhost".into(),
             dav_url: "http://127.0.0.1:8492/".into(),
             signup: None,
+            ..ApiConfig::default()
         };
         let internal_a = ruum_api::internal::gateway::router(AppState::new(sa.clone(), config));
         let run = ruum_core::ids::NodeId::new().0.simple().to_string();

@@ -46,6 +46,9 @@ RUUM_PLAN_LIMITS optional
 RUUM_SIGNUP_ALLOWED_EMAILS required
 RUUM_SIGNUP_ALLOWED_UNVERIFIED_EMAILS optional
 
+# The platform admins of the admin console (config.rs, ruum-core admin.rs; card ADMIN-1).
+RUUM_PLATFORM_ADMINS optional
+
 # Authz (ruum-core authz/spicedb.rs): the HTTP gateway of SpiceDB
 RUUM_SPICEDB_HTTP_URL required
 RUUM_SPICEDB_PRESHARED_KEY required
