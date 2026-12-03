@@ -1024,7 +1024,8 @@ The orchestrator, after step 3:
    release: older sessions do not carry their sign-in identity). "Ruum admin" is now in the
    navigation; the page lists every space with its approvals.
 
-To remove an admin, take the entry out of `STG_PLATFORM_ADMINS` and repeat the orchestrator's
+A change of approvals needs a sign-in from the last hour; the console says "Sign in again"
+otherwise. To remove an admin, take the entry out of `STG_PLATFORM_ADMINS` and repeat the orchestrator's
 steps. Each approval change is in the changed space's audit log (`platform.app_approval_changed`,
 with the reason and the admin's identity).
 

@@ -959,6 +959,8 @@
     "platform.on": "On",
     "platform.publicApps": "Public apps",
     "platform.saved": "Saved: the approvals of {space}.",
+    "platform.signInAgain": "Changes need a sign-in from the last hour. Sign in again, then make the change.",
+    "platform.signInAgain.button": "Sign in again",
     "platform.signInId.hint": "To become an admin, give this ID to the operator of this server. They add it to the list of admins in the server settings.",
     "platform.signInId.label": "ID of this sign-in",
     "platform.signInId.none": "Sign out and sign in again to see the ID of your sign-in.",

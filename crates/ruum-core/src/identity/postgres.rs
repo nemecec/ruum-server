@@ -593,11 +593,12 @@ impl IdentityStore for PgIdentityStore {
             .await
     }
 
-    async fn session_identity(&self, session: Uuid) -> Result<Option<Identity>> {
+    async fn session_identity(&self, session: Uuid) -> Result<Option<(Identity, OffsetDateTime)>> {
         let mut tx = self.area.system().await?;
         // Both rows belong to the same user: the session's user must still own the identity.
         let r = sqlx::query(
-            "select i.id, i.user_id, i.issuer, i.subject, i.email, i.email_verified, i.linked_at \
+            "select i.id, i.user_id, i.issuer, i.subject, i.email, i.email_verified, i.linked_at, \
+             s.created_at as signed_in_at \
              from sessions s join identities i on i.id = s.identity_id and i.user_id = s.user_id \
              where s.id = $1 and s.ended_at is null and s.expires_at > $2",
         )
@@ -607,15 +608,18 @@ impl IdentityStore for PgIdentityStore {
         .await?;
         tx.commit().await?;
         r.map(|r| {
-            Ok(Identity {
-                id: r.try_get("id")?,
-                user_id: r.try_get("user_id")?,
-                issuer: r.try_get("issuer")?,
-                subject: r.try_get("subject")?,
-                email: r.try_get("email")?,
-                email_verified: r.try_get("email_verified")?,
-                linked_at: r.try_get("linked_at")?,
-            })
+            Ok((
+                Identity {
+                    id: r.try_get("id")?,
+                    user_id: r.try_get("user_id")?,
+                    issuer: r.try_get("issuer")?,
+                    subject: r.try_get("subject")?,
+                    email: r.try_get("email")?,
+                    email_verified: r.try_get("email_verified")?,
+                    linked_at: r.try_get("linked_at")?,
+                },
+                r.try_get("signed_in_at")?,
+            ))
         })
         .transpose()
     }

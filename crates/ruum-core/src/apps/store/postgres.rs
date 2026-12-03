@@ -587,7 +587,16 @@ impl AppStore for PgAppStore {
         _audit: &dyn crate::audit::AuditLog,
     ) -> Result<TenantAppSettings> {
         let mut tx = begin_tenant(&self.pool, ctx.tenant).await?;
+        // The row is made when missing, then locked: a concurrent change waits, so `before` is
+        // the state this change replaces (Kimi review of ADMIN-1, finding 3).
+        ensure_in(&mut tx, ctx.tenant, candidates).await?;
+        sqlx::query("select 1 from tenant_app_settings where tenant_id = $1 for update")
+            .bind(ctx.tenant)
+            .execute(&mut *tx)
+            .await?;
+        let before = read_tenant(&mut tx, ctx.tenant).await?;
         let t = approval_in(&mut tx, ctx.tenant, candidates, &change).await?;
+        let entry = with_approval_states(entry, before.as_ref(), &t);
         crate::audit::postgres::record_in(&mut tx, ctx, entry).await?;
         tx.commit().await?;
         Ok(t)

@@ -45,6 +45,28 @@ pub struct TenantAppSettings {
     pub custom_domains_approved: bool,
 }
 
+/// `entry` with `data.before` and `data.after`: the approvals before and after a change (no
+/// settings row counts as both off). [`AppStore::set_approval_audited`] sets them, so the entry
+/// says what really changed.
+pub fn with_approval_states(
+    mut entry: crate::audit::NewAuditEntry,
+    before: Option<&TenantAppSettings>,
+    after: &TenantAppSettings,
+) -> crate::audit::NewAuditEntry {
+    let state = |s: Option<&TenantAppSettings>| {
+        serde_json::json!({
+            "public_apps": s.is_some_and(|s| s.public_apps_approved),
+            "custom_domains": s.is_some_and(|s| s.custom_domains_approved),
+        })
+    };
+    if !entry.data.is_object() {
+        entry.data = serde_json::json!({});
+    }
+    entry.data["before"] = state(before);
+    entry.data["after"] = state(Some(after));
+    entry
+}
+
 /// A change of the platform admin's approvals (the admin console, card C-4; the fixtures).
 #[derive(Clone, Debug, Default)]
 pub struct ApprovalChange {
@@ -741,10 +763,12 @@ pub trait AppStore: Send + Sync {
     ) -> Result<TenantAppSettings>;
 
     /// [`AppStore::set_approval`] together with its audit entry (the admin console, card
-    /// ADMIN-1): `entry` goes to the tenant of `ctx` with the actor of `ctx`. The Postgres store
-    /// writes both in one transaction, so a failed audit write changes nothing. The default (the
-    /// memory store) checks the entry first, then changes the approvals and records the entry
-    /// with `audit`.
+    /// ADMIN-1): `entry` goes to the tenant of `ctx` with the actor of `ctx`, and its `data` gets
+    /// `before` and `after` (the approvals, [`with_approval_states`]). The Postgres store reads
+    /// `before` from the locked row and writes the change and the entry in one transaction, so a
+    /// failed audit write changes nothing and concurrent changes each record their own
+    /// transition. The default (the memory store) checks the entry first, changes the approvals,
+    /// records the entry with `audit`, and puts the approvals back when the record fails.
     async fn set_approval_audited(
         &self,
         candidates: &[String],
@@ -754,8 +778,19 @@ pub trait AppStore: Send + Sync {
         audit: &dyn crate::audit::AuditLog,
     ) -> Result<TenantAppSettings> {
         let entry = entry.normalized()?;
+        let before = self.tenant_settings(ctx.tenant).await?;
+        let by = change.by.clone();
         let t = self.set_approval(ctx.tenant, candidates, change).await?;
-        audit.record(ctx, entry).await?;
+        let entry = with_approval_states(entry, before.as_ref(), &t);
+        if let Err(e) = audit.record(ctx, entry).await {
+            let back = ApprovalChange {
+                public_apps: Some(before.as_ref().is_some_and(|b| b.public_apps_approved)),
+                custom_domains: Some(before.as_ref().is_some_and(|b| b.custom_domains_approved)),
+                by,
+            };
+            self.set_approval(ctx.tenant, candidates, back).await?;
+            return Err(e);
+        }
         Ok(t)
     }
 

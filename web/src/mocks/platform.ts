@@ -15,7 +15,7 @@ type Change = components['schemas']['AppApprovalChange']
 /** The `<issuer>#<subject>` of the mock sign-in. */
 export const MOCK_SIGN_IN_ID = 'https://id.ruum.localhost#ada-google'
 
-type State = { admin: boolean; tenants: AdminTenant[]; changes: { tenant: string; change: Change }[] }
+type State = { admin: boolean; staleSignIn: boolean; tenants: AdminTenant[]; changes: { tenant: string; change: Change }[] }
 
 const states = new WeakMap<MockDb, State>()
 
@@ -42,7 +42,7 @@ function state(): State {
       app_slug: 'tallinn-bakery',
       app_approval: { public_apps: true, custom_domains: false },
     })
-    s = { admin: false, tenants: tenants.sort((a, b) => a.id.localeCompare(b.id)), changes: [] }
+    s = { admin: false, staleSignIn: false, tenants: tenants.sort((a, b) => a.id.localeCompare(b.id)), changes: [] }
     states.set(db, s)
   }
   return s
@@ -51,6 +51,11 @@ function state(): State {
 /** Makes the signed-in person a platform admin, or not (tests; the browser's `?mockPlatformAdmin=1`). */
 export function setPlatformAdmin(admin: boolean): void {
   state().admin = admin
+}
+
+/** The admin's sign-in is older than an hour: changes answer `platform_admin_sign_in_again` (tests). */
+export function setStaleSignIn(stale: boolean): void {
+  state().staleSignIn = stale
 }
 
 /** The changes the console sent, oldest first (tests). */
@@ -93,6 +98,8 @@ export function platformHandlers(): HttpHandler[] {
       if (!state().admin) return notAdmin()
       if (!csrfOk(request)) return fail(403, 'permission_denied', 'The Ruum-Csrf header is missing or wrong.')
       if (request.headers.has('Ruum-Tenant')) return fail(422, 'validation_failed', 'The console takes no Ruum-Tenant header.')
+      if (state().staleSignIn)
+        return fail(403, 'permission_denied', 'Changes in the admin console need a sign-in from the last hour.', 'platform_admin_sign_in_again')
       const body = (await request.json()) as Change
       const allowed = new Set(['public_apps', 'custom_domains', 'reason'])
       const reason = typeof body.reason === 'string' ? body.reason.trim() : ''

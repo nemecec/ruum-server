@@ -662,7 +662,7 @@ impl IdentityStore for MemoryIdentityStore {
         self.new_session(user, user_agent, identity)
     }
 
-    async fn session_identity(&self, session: Uuid) -> Result<Option<Identity>> {
+    async fn session_identity(&self, session: Uuid) -> Result<Option<(Identity, OffsetDateTime)>> {
         let now = crate::now();
         let st = self.area.lock();
         let Some(row) = st
@@ -676,7 +676,7 @@ impl IdentityStore for MemoryIdentityStore {
             st.identities
                 .iter()
                 .find(|i| i.id == id && i.user_id == row.session.user_id)
-                .cloned()
+                .map(|i| (i.clone(), row.session.created_at))
         }))
     }
 

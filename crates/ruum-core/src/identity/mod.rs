@@ -426,8 +426,9 @@ pub trait IdentityStore: Send + Sync {
     /// The identity that the live session `session` signed in with, while it is still linked to
     /// the session's user. `None` for an ended or unknown session, or one made without an identity
     /// (by the previous release, or by [`IdentityStore::create_session`]). The platform admin check
-    /// reads it (`crate::admin`). The default keeps no identity.
-    async fn session_identity(&self, session: Uuid) -> Result<Option<Identity>> {
+    /// reads it (`crate::admin`), with the time of that sign-in (the session's `created_at`). The
+    /// default keeps no identity.
+    async fn session_identity(&self, session: Uuid) -> Result<Option<(Identity, OffsetDateTime)>> {
         let _ = session;
         Ok(None)
     }
