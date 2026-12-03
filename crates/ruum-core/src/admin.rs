@@ -37,7 +37,7 @@
 //!
 //! Plans, suspension of a tenant, blocking an app, abuse reports and system health (design 12.3),
 //! the separate admin origin and Zitadel organisation with passkeys only (decision 0006 E-3), and
-//! a second admin's agreement: backlog ADMIN-2 to ADMIN-5.
+//! a second admin's agreement: backlog ADMIN-2 to ADMIN-6.
 
 use crate::Services;
 use crate::actor::{Actor, Context};
