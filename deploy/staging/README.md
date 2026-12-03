@@ -830,20 +830,57 @@ The orchestrator (the platform first, then the checks, then the switch):
      the live release's image (`--from-release`).
    - `deploy/staging/status.sh --checks`: as before; the node22 line stays `BLOCKED` until "node22
      apps on staging" below.
-10. **The first sandbox** (once a registry and node22 deploys exist; only test values until the
-    person says otherwise): start one app whose start command prints a known test value of a
-    secret; then the admin checks, on the pod: `kubectl -n ruum-apps logs <pod>` shows `<hidden
-    secret>` and not the value (the node's CRI file holds the same lines); `kubectl -n ruum-apps
-    exec <pod> -c app -- sh -c 'echo x > /proc/1/fd/1'` fails with "Permission denied" (the
-    supervisor is non-dumpable under gVisor); the server logs show one launch per pod and no
-    `refused` line for it, and `select count(*) from runtime_launches` (the platform database, as
-    the admin) grows by one per pod. A pod made by hand as a copy of it gets no launch (`a
-    supervisor request was refused` in the server log), and about a minute after the run's start
-    the server ends the run as killed and deletes the copy (`... that its run's seal does not
-    name ... is ended (backlog I620-8)`). An app whose image does not pull stays `starting` and
-    ends as killed after 10 minutes (`... past the start deadline is ended (backlog I6-21)`). In
-    normal operation neither line appears. (`kill -9 1` from the app ends the sandbox under
-    gVisor, I620-15: not a check.)
+10. **The first sandbox** (card SBX-1; once a registry and node22 deploys exist; only test values
+    until the person says otherwise). The test app is `deploy/staging/testapps/node22-secret`
+    (node22, no dependency): its start prints the app secret `SBX1_TEST_SECRET` on stdout and
+    stderr, it answers `/healthz`, and `/proc1` tries to write to `/proc/1/fd/1` and answers the
+    result. The secret must hold only the fixed fake test value `ruum-sbx1-fixed-test-value-0001`
+    (in `server.js`), never a real value. App secrets need card W-4: `setAppSecret` is a stub and
+    a deployment whose manifest lists secrets is refused (`secrets_not_ready`), so until W-4 is
+    built `app.yaml` lists no secret and the check prints the redaction line as `BLOCKED`; every
+    other line runs. Once W-4 is built, a card adds `secrets: [SBX1_TEST_SECRET]` to its
+    `app.yaml`.
+
+    The person:
+    1. Sign in at `https://staging.ruum.space` with a test account (public apps approved for the
+       test tenant, as for the smoke app in "node22 apps on staging" step 6).
+    2. Upload the folder `deploy/staging/testapps/node22-secret` and deploy it from the web UI
+       (new app, pick the folder). Wait until the preview's stages `build`, `image`, `start` and
+       `check` are done.
+    3. Only after W-4: in the app's settings, set the secret `SBX1_TEST_SECRET` to
+       `ruum-sbx1-fixed-test-value-0001` (with "preview" off) and save.
+    4. Publish the app. Give the orchestrator its host
+       (`<app>.<tenant slug>.apps.staging.ruumapps.net`) and its app ID (from the app's address in
+       the UI), and open the host once in the browser so that the app runs.
+
+    The orchestrator:
+    1. Find the pod: `deploy/staging/tool.sh kubectl -n ruum-apps get pods -l
+       ruum.managed=ruum-runtime,ruum.env=live -L ruum.app,ruum.instance` shows one Running pod
+       for the app ID.
+    2. `deploy/staging/tool.sh bash deploy/staging/ops/first-sandbox-check.sh --app <app id>
+       --host <host>` (or `--instance <instance id>`). It stops before it changes anything when
+       the pod's log does not start with `sbx1-app=node22-secret`. It checks, printing counts
+       only: `kubectl -n ruum-apps logs <pod> -c app` shows `<hidden secret>` for both secret
+       lines and not the value; the node's CRI file (`talosctl -n <node IP> read
+       /var/log/pods/ruum-apps_<pod>_<uid>/app/<n>.log` through the admin tunnel) holds no copy
+       of the value; `kubectl -n ruum-apps exec <pod> -c app -- sh -c 'echo x > /proc/1/fd/1'`
+       fails with "Permission denied" and the app's `/proc1` reports its write refused (the
+       supervisor is not dumpable under gVisor); `runtime_launches` (the platform database, as
+       postgres) holds exactly one row for the pod's uid; the server logs have no `refused` line
+       and no second launch for it. Then a pod made by hand as a copy of it: the check deletes
+       the pod and creates the copy under the same name; the copy gets no launch (no row; the `a
+       supervisor request was refused` lines are counted), and within about a minute the server
+       ends the run as killed and deletes the copy (`... that its run's seal does not name ... is
+       ended (backlog I620-8)`). Last, requests to the host wake the app: the new pod gets
+       exactly one launch and `runtime_launches` of the app's instances grows by exactly one.
+       Exit 0: every line `PASS`; 1: a `FAIL` (a defect: stop and report it); 3: `BLOCKED` lines
+       only (the secret before W-4; a copy that went without the I620-8 line because the server
+       saw the pod gone before the copy was there: run the check again once the app is awake).
+       `--no-copy` runs only the read-only checks.
+    3. Not part of the check: an app whose image does not pull stays `starting` and ends as
+       killed after 10 minutes (`... past the start deadline is ended (backlog I6-21)`). In normal
+       operation neither that line nor the I620-8 line appears. (`kill -9 1` from the app ends the
+       sandbox under gVisor, I620-15: not a check.)
 
 Going back: `runtime.kubernetes: false` with `runtime.builder: false` (the chart refuses the
 builder without the driver) and a deploy. The ServiceAccounts, the Role, the

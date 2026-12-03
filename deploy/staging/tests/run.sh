@@ -68,6 +68,10 @@
 #   order of the steps, one rerun of an infrastructure or known flaky CI failure, the dispatch of
 #   images.yml, the repeats of the platform step, stop at the first failure, no token printed
 #   (tests/release.sh: a local origin, fake gh, docker and staging steps);
+# - (card SBX-1) ops/first-sandbox-check.sh and testapps/node22-secret: the redaction in the pod's
+#   log and the node's CRI file, the write to /proc/1/fd/1, the launch ledger, the server log, the
+#   hand-made copy (I620-8) and the wake, with a fake kubectl, talosctl and curl
+#   (tests/first-sandbox.sh);
 # helm and tofu come from PATH (CI: setup.sh) or, when they are not there and Docker is, from the
 # tools image (tools-image.sh, the same pins).
 set -uo pipefail
@@ -2945,6 +2949,10 @@ bash "$HERE/error-log.sh" || bad "error-log: tests/error-log.sh failed (above)"
 # Card REL-1: the release script (release.sh).
 echo "== release script (card REL-1)"
 bash "$HERE/release.sh" || bad "release: tests/release.sh failed (above)"
+# Card SBX-1: the first-sandbox checks (ops/first-sandbox-check.sh, README "Turning the Kubernetes
+# runtime driver on" step 10).
+echo "== first-sandbox check (card SBX-1)"
+bash "$HERE/first-sandbox.sh" || bad "first-sandbox: tests/first-sandbox.sh failed (above)"
 
 if [[ $failed == 0 ]]; then echo "staging tests: all passed"; else echo "staging tests: FAILED"; fi
 exit "$failed"

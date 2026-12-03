@@ -1,0 +1,16 @@
+# The first-sandbox app of staging (card SBX-1; deploy/staging/README.md "Turning the Kubernetes
+# runtime driver on" step 10). No dependency: builds on staging have no internet yet (as the
+# node22 smoke app). ops/first-sandbox-check.sh reads its pod.
+#
+# Its start prints the app secret SBX1_TEST_SECRET, which must hold only the fixed fake test
+# value of server.js (never a real value). App secrets need card W-4 (setAppSecret is a 501 stub,
+# and a deployment whose manifest lists secrets is refused with secrets_not_ready). Until W-4 is
+# built this manifest lists no secret: the app prints `sbx1-secret-unset` and the check reports
+# the redaction lines as BLOCKED. Once W-4 is built, add this line and deploy again:
+#
+#   secrets: [SBX1_TEST_SECRET]
+runtime: node22
+start: node server.js
+health:
+  path: /healthz
+access: public
