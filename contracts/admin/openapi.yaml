@@ -29,8 +29,10 @@ info:
     of the changed tenant (`listAudit` of the main API), in the same transaction as the change.
     The actor is the admin's user; `data` has `public_apps` and `custom_domains` (the requested
     values, `null` when not changed), `before` and `after` (the approvals before and after, read
-    under a row lock), `reason`, `by` (the admin's `<issuer>#<subject>`) and `admin_role_in_tenant`
-    (the admin's role in that tenant, or `null`).
+    under a row lock), `reason` and `admin_role_in_tenant` (the admin's role in that tenant, or
+    `null`). The tenant reads the entry, so it holds no personal data of the admin beyond the
+    actor: `ip` and `user_agent` are `null`, and the admin's sign-in identity
+    (`<issuer>#<subject>`) is not in `data`.
 
     ## Recent sign-in for changes
     A change needs a sign-in from the last 60 minutes (the start of the web session). An older
