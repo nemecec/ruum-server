@@ -109,14 +109,24 @@ describe('apps (card UI-APPS)', () => {
     const { user } = renderApp(`${team}/apps`)
     await newApp(user, 'Crashing site', 'Crasher')
     expect(await screen.findByText("Didn't start: Starting", {}, { timeout: 5000 })).toBeInTheDocument()
-    expect(screen.getByText("The app didn't start. The log below says why.")).toBeInTheDocument()
-    expect(screen.getByText('the app exited with code 1 before it answered on /')).toBeInTheDocument()
-    expect(screen.getByText('Code for your agent: start_failed')).toBeInTheDocument()
+    // Card P-142: a plain message, and the server's message and code only under "Technical details".
+    expect(screen.getByText("The app stopped before it was ready. The log below shows why. Fix the error in the code, then try again.")).toBeInTheDocument()
+    expect(screen.getByText('Technical details')).toBeInTheDocument()
+    expect(screen.getByText('the server ended before it was healthy (Exited, code Some(1))')).not.toBeVisible()
+    expect(screen.queryByText(/Code for your agent/)).not.toBeInTheDocument()
     // A failed step unfolds the log by itself.
     await waitFor(() => expect(within(screen.getByRole('region', { name: 'Log of the steps' })).getByText('the app exited with code 1')).toBeInTheDocument())
     expect(screen.queryByRole('button', { name: 'Publish' })).not.toBeInTheDocument()
     await user.click(screen.getByRole('button', { name: 'Try again' }))
     await waitFor(() => expect(screen.getByText(/^Getting ready|Didn't start/)).toBeInTheDocument())
+  })
+
+  it('says in plain words when a node22 build finds no free build slot (card P-142)', async () => {
+    folder('Busy site', ['app.yaml', 'package.json', 'busy.build'])
+    const { user } = renderApp(`${team}/apps`)
+    await newApp(user, 'Busy site', 'Busy shop')
+    expect(await screen.findByText("There aren't enough resources for building right now. Try again in a few minutes.", {}, { timeout: 5000 })).toBeInTheDocument()
+    expect(screen.getByText('Technical details')).toBeInTheDocument()
   })
 
   it('builds a node22 app (its build step shows)', async () => {

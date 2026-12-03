@@ -84,7 +84,7 @@ describe('deployment steps (card UX-4)', () => {
         stage('test', 'skipped'),
         stage('bindings', 'done', 3, 4),
         stage('image', 'done', 5, 6),
-        { ...stage('start', 'failed', 7, 9), message: 'the app exited with code 1', error: { code: 'internal', hint: 'start_failed', details: {} } },
+        { ...stage('start', 'failed', 7, 9), message: 'the app exited with code 1', error: { code: 'internal', hint: null, details: {} } },
         stage('check', 'pending'),
       ],
       'failed',
@@ -94,8 +94,9 @@ describe('deployment steps (card UX-4)', () => {
     expect(await screen.findByText('Failed at step 5: Starting')).toHaveAttribute('role', 'status')
     const items = within(screen.getByRole('list', { name: 'Steps' })).getAllByRole('listitem')
     expect(within(items[4]).getByRole('img', { name: "didn't work" })).toBeInTheDocument()
-    expect(within(items[4]).getByText("The app didn't start. The log below says why.")).toBeInTheDocument()
-    expect(within(items[4]).getByText('Code for your agent: start_failed')).toBeInTheDocument()
+    expect(
+      within(items[4]).getByText("The app didn't start, or didn't answer in time. The log below shows its last lines. If they show no error, try again."),
+    ).toBeInTheDocument()
     // The log is open (no "Show log" press), its lines under the step that wrote them.
     const log = screen.getByRole('region', { name: 'Log of the steps' })
     expect(within(log).getByRole('button', { name: 'Hide log' })).toHaveAttribute('aria-expanded', 'true')

@@ -39,6 +39,8 @@ import {
 import { t, type MessageKey } from '../../i18n'
 import { canDeployAgain, deployAgain, deploymentLog, getDeployment, type App, type Deployment, type LogRecord, type Stage } from './api'
 import { AppErrorNote } from './AppError'
+import { stepErrorReport, stepProblem } from './stepErrors'
+import { useSession } from '../../app/useSession'
 import { PublishDialog } from './AppPage'
 import { deploymentTitle, useAppData } from './useAppData'
 import { loadAncestors, type Node } from '../files/api'
@@ -309,7 +311,7 @@ function StepsSection({ d, steps }: { d: Deployment | undefined; steps: Stage[] 
                   {s.message}
                 </Text>
               )}
-              {s.state === 'failed' && <FailedStep s={s} />}
+              {s.state === 'failed' && <FailedStep s={s} d={d} />}
             </Step>
           ))}
         </Stepper>
@@ -329,24 +331,101 @@ function useNow(on: boolean): number {
   return now
 }
 
-/** A failed step opens: what went wrong and what to do (copy.md "Step errors"), the message and the code. */
-function FailedStep({ s }: { s: Stage }) {
+/**
+ * A failed step opens (card P-142): what went wrong and what to do in plain words (copy.md "Step
+ * errors", `stepErrors.ts`), then "Technical details", folded: the code, the hint, the step's
+ * message, the ID of the preview or version and a copy button. A failed step has no ERR-1
+ * reference: it fails after the `202`, in the background, and the server's log lines of it carry
+ * the deployment ID, which the details show. The hint to give the details to an agent shows only
+ * when the person has a connected agent in this space.
+ */
+function FailedStep({ s, d }: { s: Stage; d: Deployment | undefined }) {
+  const problem = stepProblem(s)
   return (
     <>
-      <Text size="sm">{stepHelp(s)}</Text>
-      {/* The step's message can quote file names and log lines of the app: plain text only. */}
-      {s.message && (
-        <Text size="sm" mono>
-          {s.message}
-        </Text>
-      )}
-      {s.error && (
-        <Text size="sm" tone="muted">
-          {t('apps.step.code', { code: s.error.hint || s.error.code })}
-        </Text>
-      )}
+      <Text size="sm">{problem.text}</Text>
+      {d && <TechnicalDetails s={s} d={d} />}
     </>
   )
+}
+
+function TechnicalDetails({ s, d }: { s: Stage; d: Deployment }) {
+  const [copied, setCopied] = useState(false)
+  const hasAgent = useHasAgent()
+  const details = s.error?.details && Object.keys(s.error.details).length > 0 ? JSON.stringify(s.error.details) : null
+  return (
+    <details>
+      <summary>{t('apps.stepError.details')}</summary>
+      <Stack gap={2}>
+        <Facts>
+          <Fact label={t('apps.stepError.step')}>
+            <Code>{s.name}</Code>
+          </Fact>
+          {s.error && (
+            <Fact label={t('apps.stepError.code')}>
+              <Code>{s.error.code}</Code>
+            </Fact>
+          )}
+          {s.error?.hint && (
+            <Fact label={t('apps.stepError.hint')}>
+              <Code>{s.error.hint}</Code>
+            </Fact>
+          )}
+          <Fact label={t('apps.stepError.id', { preview: d.environment === 'preview' ? 'yes' : 'no' })}>
+            <Code>{d.id}</Code>
+          </Fact>
+        </Facts>
+        {/* The step's message can quote file names and log lines of the app: plain text only. */}
+        {s.message && (
+          <Stack gap={1}>
+            <Text size="sm" tone="muted">
+              {t('apps.stepError.message')}
+            </Text>
+            <Text size="sm" mono>
+              {s.message}
+            </Text>
+          </Stack>
+        )}
+        {details && (
+          <Text size="sm" mono>
+            {details}
+          </Text>
+        )}
+        {hasAgent && <Text size="sm">{t('apps.stepError.agent')}</Text>}
+        <Row gap={2}>
+          <Button
+            size="sm"
+            icon={copied ? 'check' : 'copy'}
+            aria-label={t('apps.stepError.copy')}
+            onClick={async () => {
+              try {
+                await navigator.clipboard.writeText(stepErrorReport(s, d.id))
+                setCopied(true)
+              } catch {
+                setCopied(false)
+              }
+            }}
+          >
+            {copied ? t('ui.copy.done') : t('ui.copy')}
+          </Button>
+        </Row>
+      </Stack>
+    </details>
+  )
+}
+
+/**
+ * True when the person has a connected agent in this space: one of their own agents that is not
+ * paused (`listAgents`, first 100). False while it loads or when the list cannot be read.
+ */
+function useHasAgent(): boolean {
+  const { tenant } = useTenant()
+  const { me } = useSession()
+  const agents = useApi(
+    () => unwrap(client.GET('/v1/agents', { params: { header: { 'Ruum-Tenant': tenant.id }, query: { limit: 100 } } })),
+    [tenant.id],
+  )
+  return Boolean(agents.data?.items.some((a) => a.owner_id === me.user.id && !a.disabled_at))
 }
 
 /**
@@ -375,19 +454,6 @@ export function SourceFolder({ tenantId, folderId, files }: { tenantId: string; 
 async function folderChain(folderId: string): Promise<Node[]> {
   const folder = await unwrap(client.GET('/v1/nodes/{node_id}', { params: { path: { node_id: folderId } } }))
   return loadAncestors(folder)
-}
-
-/** The people's copy of a failed step, by its hint or code. */
-function stepHelp(s: Stage): string {
-  const hint = s.error?.hint ?? ''
-  if (hint === 'secret_missing') return t('apps.error.secretMissing')
-  if (hint === 'binding_not_allowed') return t('apps.error.bindingNotAllowed')
-  if (s.error?.code === 'migration_failed') return t('apps.stepHelp.migration')
-  if (s.error?.code === 'quota_exceeded' || s.error?.code === 'payload_too_large') return t('apps.error.tooLarge')
-  if (s.name === 'start') return t('apps.stepHelp.start')
-  if (s.name === 'check') return t('apps.stepHelp.check')
-  if (s.name === 'build') return t('apps.stepHelp.build')
-  return t('apps.stepHelp.other')
 }
 
 function CheckResult({ d }: { d: Deployment }) {

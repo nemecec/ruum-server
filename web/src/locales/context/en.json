@@ -1609,11 +1609,6 @@
       "tone": "neutral",
       "maxLength": 30
     },
-    "apps.step.code": {
-      "description": "Apps page and app pages (web apps of a space: previews, versions, settings). Under a failed step: the machine-readable reason. {code} is a snake_case code.",
-      "tone": "neutral",
-      "maxLength": 60
-    },
     "apps.step.elapsed": {
       "description": "Apps page and app pages (web apps of a space: previews, versions, settings). Preview page, next to the running step: how long it runs so far. {time} is a duration (\"12 s\").",
       "tone": "neutral",
@@ -1654,28 +1649,113 @@
       "tone": "neutral",
       "maxLength": 40
     },
-    "apps.stepHelp.build": {
-      "description": "Apps page and app pages (web apps of a space: previews, versions, settings). Failed build step.",
-      "tone": "calm",
-      "maxLength": 80
+    "apps.stepError.agent": {
+      "description": "Apps page and app pages (web apps of a space: previews, versions, settings). Inside the folded technical details of a failed step, shown only when the person has a connected agent in this space.",
+      "tone": "neutral",
+      "maxLength": 130
     },
-    "apps.stepHelp.check": {
-      "description": "Apps page and app pages (web apps of a space: previews, versions, settings). Failed check step.",
+    "apps.stepError.bindingInvalid": {
+      "description": "Apps page and app pages (web apps of a space: previews, versions, settings). Under a failed step of a preview (card P-142): what went wrong and what to do. A binding in app.yaml is not valid (validation_failed in the step Connecting data).",
       "tone": "calm",
-      "maxLength": 100
+      "maxLength": 160
+    },
+    "apps.stepError.bindingsNotReady": {
+      "description": "Apps page and app pages (web apps of a space: previews, versions, settings). Under a failed step of a preview (card P-142): what went wrong and what to do. A binding kind that the server does not offer yet (hint bindings_not_ready).",
+      "tone": "calm",
+      "maxLength": 180
+    },
+    "apps.stepError.buildFailed": {
+      "description": "Apps page and app pages (web apps of a space: previews, versions, settings). Under a failed step of a preview (card P-142): what went wrong and what to do. The build of a node22 app failed (an error in the app's code or package.json).",
+      "tone": "calm",
+      "maxLength": 150
+    },
+    "apps.stepError.buildTimedOut": {
+      "description": "Apps page and app pages (web apps of a space: previews, versions, settings). Under a failed step of a preview (card P-142): what went wrong and what to do. The build ran longer than its time limit.",
+      "tone": "calm",
+      "maxLength": 200
+    },
+    "apps.stepError.buildUnavailable": {
+      "description": "Apps page and app pages (web apps of a space: previews, versions, settings). Under a failed step of a preview (card P-142): what went wrong and what to do. No free build slot or the builder is busy: not the person's fault.",
+      "tone": "calm",
+      "maxLength": 120
+    },
+    "apps.stepError.checkRoutes": {
+      "description": "Apps page and app pages (web apps of a space: previews, versions, settings). Under a failed step of a preview (card P-142): what went wrong and what to do. The check of a static app: routes of check.routes in app.yaml have no file. check.routes is a field name: keep it.",
+      "tone": "calm",
+      "maxLength": 180
+    },
+    "apps.stepError.code": {
+      "description": "Apps page and app pages (web apps of a space: previews, versions, settings). Label in the technical details of a failed step; the value is a snake_case code.",
+      "tone": "neutral",
+      "maxLength": 20
+    },
+    "apps.stepError.copy": {
+      "description": "Apps page and app pages (web apps of a space: previews, versions, settings). Accessible name of the copy button in the technical details of a failed step.",
+      "tone": "neutral",
+      "maxLength": 40
+    },
+    "apps.stepError.crashed": {
+      "description": "Apps page and app pages (web apps of a space: previews, versions, settings). Under a failed step of a preview (card P-142): what went wrong and what to do. The app's server process ended during the start step.",
+      "tone": "calm",
+      "maxLength": 150
+    },
+    "apps.stepError.databaseNotReady": {
+      "description": "Apps page and app pages (web apps of a space: previews, versions, settings). Under a failed step of a preview (card P-142): what went wrong and what to do. The masked database branch of a preview could not be made yet.",
+      "tone": "calm",
+      "maxLength": 120
+    },
+    "apps.stepError.details": {
+      "description": "Apps page and app pages (web apps of a space: previews, versions, settings). Summary of a folded section under a failed step: code, hint, message and ID, with a copy button.",
+      "tone": "neutral",
+      "maxLength": 30
+    },
+    "apps.stepError.hint": {
+      "description": "Apps page and app pages (web apps of a space: previews, versions, settings). Label in the technical details of a failed step; the value is the server's hint (a code, a place in app.yaml or English text).",
+      "tone": "neutral",
+      "maxLength": 20
+    },
+    "apps.stepError.id": {
+      "description": "Apps page and app pages (web apps of a space: previews, versions, settings). Label in the technical details of a failed step; the value is the ID of the preview or version. {preview} is yes or no.",
+      "tone": "neutral",
+      "maxLength": 25
+    },
+    "apps.stepError.message": {
+      "description": "Apps page and app pages (web apps of a space: previews, versions, settings). Label above the server's own English message in the technical details of a failed step.",
+      "tone": "neutral",
+      "maxLength": 45
+    },
+    "apps.stepError.ourSide": {
+      "description": "Apps page and app pages (web apps of a space: previews, versions, settings). Under a failed step of a preview (card P-142): what went wrong and what to do. A fault of the platform, not of the app.",
+      "tone": "calm",
+      "maxLength": 170
+    },
+    "apps.stepError.startFailed": {
+      "description": "Apps page and app pages (web apps of a space: previews, versions, settings). Under a failed step of a preview (card P-142): what went wrong and what to do. The start step failed: the app did not become healthy in time, or the platform could not start it.",
+      "tone": "calm",
+      "maxLength": 170
+    },
+    "apps.stepError.startUnavailable": {
+      "description": "Apps page and app pages (web apps of a space: previews, versions, settings). Under a failed step of a preview (card P-142): what went wrong and what to do. The runtime had no capacity: not the person's fault.",
+      "tone": "calm",
+      "maxLength": 120
+    },
+    "apps.stepError.staticRootEmpty": {
+      "description": "Apps page and app pages (web apps of a space: previews, versions, settings). Under a failed step of a preview (card P-142): what went wrong and what to do. A static app whose static root folder is empty. static.root is a field name: keep it.",
+      "tone": "calm",
+      "maxLength": 170
+    },
+    "apps.stepError.step": {
+      "description": "Apps page and app pages (web apps of a space: previews, versions, settings). Label in the technical details of a failed step; the value is the step's code (build, start).",
+      "tone": "neutral",
+      "maxLength": 15
+    },
+    "apps.stepError.unknown": {
+      "description": "Apps page and app pages (web apps of a space: previews, versions, settings). Under a failed step of a preview (card P-142): what went wrong and what to do. An error code the page does not know. {code} is a snake_case code.",
+      "tone": "calm",
+      "maxLength": 200
     },
     "apps.stepHelp.migration": {
       "description": "Apps page and app pages (web apps of a space: previews, versions, settings). Failed migrations step.",
-      "tone": "calm",
-      "maxLength": 80
-    },
-    "apps.stepHelp.other": {
-      "description": "Apps page and app pages (web apps of a space: previews, versions, settings). Failed step without more copy.",
-      "tone": "calm",
-      "maxLength": 100
-    },
-    "apps.stepHelp.start": {
-      "description": "Apps page and app pages (web apps of a space: previews, versions, settings). Failed start step.",
       "tone": "calm",
       "maxLength": 80
     },

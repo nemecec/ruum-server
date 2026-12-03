@@ -210,8 +210,38 @@ function logsOf(d: Deployment, at: string): Schemas['AppLogRecord'][] {
 
 const states = new WeakMap<object, Map<string, AppState>>()
 
-/** Previews whose folder holds `crash.js`: their start step fails (a failed preview in the tests). */
-const crashing = new WeakSet<Deployment>()
+/** How a mock preview fails: the step, and its message and error as ruum-core writes them. */
+type MockFailure = { step: (typeof ORDER)[number]; message: string; error: Schemas['AppStageError']; log: string }
+
+/**
+ * The failing previews of the mock, by a file in their folder (card P-142; the error shapes of
+ * ruum-core `apps/deployments/stages.rs` and `node22.rs`): `crash.js` ends the start step (the
+ * server process exits, `crashed`), `busy.build` the build step of a node22 app (no free build
+ * slot, `build_unavailable`), `mystery.fail` the start step with a code the web UI does not know.
+ */
+const mockFailures: Record<string, MockFailure> = {
+  'crash.js': {
+    step: 'start',
+    message: 'the server ended before it was healthy (Exited, code Some(1))',
+    error: { code: 'internal', hint: null, details: { exit_code: 1 } },
+    log: 'the app exited with code 1',
+  },
+  'busy.build': {
+    step: 'build',
+    message: 'the builder is unavailable: no free build slot within 60 s',
+    error: { code: 'internal', hint: 'try again in a few minutes', details: { runtime_error: 'runtime_unavailable' } },
+    log: 'no free build slot within 60 s',
+  },
+  'mystery.fail': {
+    step: 'start',
+    message: 'the start was refused',
+    error: { code: 'brand_new_code' as Schemas['ErrorCode'], hint: null, details: {} },
+    log: 'the start was refused',
+  },
+}
+
+/** The previews that fail in the mock, and how. */
+const failing = new WeakMap<Deployment, MockFailure>()
 
 /** The apps of the current seed copy (a `resetDb()` makes a new one). */
 function apps(): Map<string, AppState> {
@@ -266,13 +296,16 @@ function advance(s: AppState) {
       next.started_at = at
       continue
     }
-    if (next.name === 'start' && crashing.has(d)) {
+    const failure = failing.get(d)
+    if (failure && next.name === failure.step) {
       next.state = 'failed'
       next.finished_at = at
-      next.message = 'the app exited with code 1 before it answered on /'
-      next.error = { code: 'internal', hint: 'start_failed', details: {} }
+      next.message = failure.message
+      next.error = structuredClone(failure.error)
+      // The steps after it are skipped, as ruum-core `run_stages` writes them.
+      for (const x of d.stages) if (x.state === 'pending') x.state = 'skipped'
       d.state = 'failed'
-      s.logs.get(d.id)!.push(logLine(d, at, 'the app exited with code 1', 'error'))
+      s.logs.get(d.id)!.push(logLine(d, at, failure.log, 'error'))
       continue
     }
     next.state = 'done'
@@ -459,7 +492,8 @@ export const appHandlers: HttpHandler[] = [
       unpack.finished_at = later(at, -0.4)
       unpack.started_at = later(at, -0.8)
       validate.started_at = later(at, -0.3)
-      if (files.some((n) => n.name === 'crash.js')) crashing.add(d)
+      const failure = files.map((n) => (Object.hasOwn(mockFailures, n.name) ? mockFailures[n.name] : undefined)).find((f) => f !== undefined)
+      if (failure) failing.set(d, failure)
       s.deployments.unshift(d)
       s.logs.set(d.id, logsOf(d, at))
       return d

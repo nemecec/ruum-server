@@ -139,3 +139,14 @@
   min-width: 0;
   overflow-wrap: anywhere;
 }
+
+/* A failed step's folded "Technical details" (card P-142). */
+.ui-step-detail details > summary {
+  cursor: pointer;
+  color: var(--color-text-muted);
+  font-size: var(--font-size-sm);
+}
+
+.ui-step-detail details[open] > summary {
+  margin-bottom: var(--space-2);
+}
