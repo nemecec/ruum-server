@@ -2,14 +2,18 @@
 # The first-sandbox checks of staging (card SBX-1; README "Turning the Kubernetes runtime driver
 # on" step 10). In the tools container with the admin kubeconfig and talosconfig:
 #
-#   deploy/staging/tool.sh bash deploy/staging/ops/first-sandbox-check.sh --instance <instance uuid> --host <app host>
-#   deploy/staging/tool.sh bash deploy/staging/ops/first-sandbox-check.sh --app <app uuid> --host <app host>
-#   ... [--no-copy]   only the read-only checks 1 to 5 (no copy, no wake)
+#   deploy/staging/tool.sh bash deploy/staging/ops/first-sandbox-check.sh --app <app uuid> [--instance <uuid>] [--host <app host>] [--no-copy]
 #
-# The pod is the one Running pod in ruum-apps of the instance (label ruum.instance) or of the
-# app's live environment (labels ruum.app and ruum.env=live). It must be the first-sandbox test
-# app (testapps/node22-secret: its log starts with `sbx1-app=node22-secret`); with any other app
-# the check stops before it changes anything.
+#   --app       the app ID of the test app (testapps/node22-secret) that the person deployed and
+#               gave the orchestrator: the only trust anchor for which pod the check may change
+#   --instance  optional: the instance must be this one
+#   --host      the app's host: wake the app once after it scaled to zero (step 6)
+#   --no-copy   no hand-made copy (step 7): the app keeps running
+#
+# The pod is the one Running pod in ruum-apps with the labels ruum.app=<app> and ruum.env=live,
+# which the runtime driver writes (an app cannot write its pod); its name must be its instance's
+# (ruum-i-<instance without dashes>-<run>). Its log must also start with `sbx1-app=node22-secret`
+# (a guard against a wrong app ID, not a proof: the app writes its own log).
 #
 # 1. The pod's log (kubectl logs, the app container): the app printed its secret SBX1_TEST_SECRET
 #    on stdout and stderr; both lines show `<hidden secret>`, the value is not in the log, and
@@ -18,29 +22,38 @@
 # 2. The node's CRI log of the pod (talosctl read of /var/log/pods/ruum-apps_<pod>_<uid>/app/<n>.log
 #    on the pod's node, through the admin tunnel): the file is the app's (its first line is
 #    there), and it holds no copy of the value (and `<hidden secret>` when the secret is set).
-# 3. `kubectl exec <pod> -c app -- sh -c 'echo x > /proc/1/fd/1'` fails with "Permission denied",
-#    and the app's own endpoint /proc1 (called inside the pod) answers that its write to
-#    /proc/1/fd/1 was refused (the supervisor is not dumpable under gVisor).
+# 3. `kubectl exec <pod> -c app -- sh -c 'echo x > /proc/1/fd/1'` fails with the shell's
+#    "/proc/1/fd/1: Permission denied", and the app's own endpoint /proc1 (called inside the pod)
+#    answers that its write to /proc/1/fd/1 was refused (the supervisor is not dumpable under
+#    gVisor). The answer is compared, never printed.
 # 4. The launch ledger (the platform database, as postgres): exactly one row of
 #    runtime_launches for the pod's uid.
-# 5. The server log (every ruum-server pod): no "a supervisor request was refused" and no "a
-#    second launch of a pod was refused" line for the pod.
-# 6. Unless --no-copy, a copy made by hand (backlog I620-8): the check deletes the pod and at
-#    once creates a copy of it under the same name (a new uid). The copy must get no launch (no
-#    row for its uid; the "a supervisor request was refused" lines are counted), and the server
-#    must end the run as killed and delete the copy within RUUM_SBX_COPY_WAIT seconds (default
-#    150) with the line "... that its run's seal does not name ... is ended (backlog I620-8)". A
-#    copy that is still there then FAILS, and the check deletes it. When the server saw the pod
-#    gone before the copy was there, it ends the run without that line: BLOCKED (run again once
-#    the app is awake).
-# 7. With --host (after step 6): requests to https://<host>/healthz wake the app; its new pod
-#    (another uid) gets exactly one row, runtime_launches of the app's instances grows by exactly
-#    one since step 4, no refused line names it, and its log holds no copy of the value.
+# 5. The server log (every ruum-server pod, current and previous containers): no "a supervisor
+#    request was refused" and no "a second launch of a pod was refused" line for the pod.
+# 6. With --host: the check waits (up to RUUM_SBX_IDLE_WAIT seconds, default 1500; the node22 idle
+#    timeout is 15 minutes; nobody may open the app meanwhile) until the app scaled to zero (no
+#    pod left), then requests https://<host>/healthz until a new pod runs. The new pod gets
+#    exactly one row, runtime_launches of the app's instances grows by exactly one since step 4,
+#    no refused line names it, and its log holds no copy of the value. Steps 7 then uses it.
+#    (Only a scaled-to-zero instance wakes on a request: one that exited answers "crashed".)
+# 7. Unless --no-copy, a copy made by hand (backlog I620-8): the check deletes the pod (with its
+#    uid as precondition) and at once creates a copy of it under the same name (a new uid). The
+#    copy must get no launch (no row for its uid) and the server must refuse its supervisor's
+#    request (a "a supervisor request was refused" line for the pod name since the copy); the
+#    server must end the run as killed and delete the copy within RUUM_SBX_COPY_WAIT seconds
+#    (default 150) with the line "... that its run's seal does not name ... is ended (backlog
+#    I620-8)". A copy still there then FAILS, and the check deletes it (uid precondition). When
+#    the server ended the copy before its supervisor asked, the refusal line is BLOCKED; when the
+#    server saw the pod gone before the copy was there, it ended the run without the I620-8
+#    line: BLOCKED too. Either way: publish the app again and run the check again.
+#    After step 7 the app's run has ended as killed: the app answers "crashed" until the person
+#    publishes it again (README step 10).
 #
-# Changes: step 6 deletes the app's pod (its run ends as killed) and creates and deletes the copy;
-# step 7 sends requests to the app. Everything else reads. No value is printed: only counts and
-# fixed texts (the fixed fake test value at most, in a hint). Exit 0 when every line is PASS, 1 on
-# any FAIL, 3 when nothing failed but a line is BLOCKED, 2 on bad arguments.
+# A log read that reaches RUUM_SBX_LOG_LIMIT bytes (default 50 MiB) is incomplete: an absence
+# claim on it FAILS. Changes: step 6 sends requests to the app; step 7 deletes the app's pod and
+# creates and deletes the copy. Everything else reads. No value and no app output is printed:
+# only counts and fixed texts (the fixed fake test value at most, in a hint). Exit 0 when every
+# line is PASS, 1 on any FAIL, 3 when nothing failed but a line is BLOCKED, 2 on bad arguments.
 set -uo pipefail
 NS=ruum-apps
 SERVER_NS=ruum
@@ -51,12 +64,13 @@ MARKER=sbx1-app=node22-secret
 HIDDEN='<hidden secret>'
 COPY_WAIT="${RUUM_SBX_COPY_WAIT:-150}"
 WAKE_WAIT="${RUUM_SBX_WAKE_WAIT:-240}"
+IDLE_WAIT="${RUUM_SBX_IDLE_WAIT:-1500}"
 POLL="${RUUM_SBX_POLL:-5}"
 LIMIT="${RUUM_SBX_LOG_LIMIT:-52428800}"
 WORK="${RUUM_STAGING_WORK:-$HOME/.config/ruum/staging}"
 export TALOSCONFIG="${TALOSCONFIG:-$WORK/talosconfig}"
 
-usage() { sed -n '2,8p' "$0" >&2; exit 2; }
+usage() { sed -n '2,13p' "$0" >&2; exit 2; }
 UUID_RE='^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$'
 instance="" app="" host="" copy=1
 while [[ $# -gt 0 ]]; do
@@ -68,11 +82,10 @@ while [[ $# -gt 0 ]]; do
     *) usage ;;
   esac
 done
-if [[ -n "$instance" && -n "$app" ]] || [[ -z "$instance" && -z "$app" ]]; then usage; fi
+[[ "$app" =~ $UUID_RE ]] || usage
 [[ -z "$instance" || "$instance" =~ $UUID_RE ]] || usage
-[[ -z "$app" || "$app" =~ $UUID_RE ]] || usage
 [[ -z "$host" || "$host" =~ ^[a-z0-9]([a-z0-9.-]{0,251}[a-z0-9])?$ ]] || usage
-for v in COPY_WAIT WAKE_WAIT POLL LIMIT; do
+for v in COPY_WAIT WAKE_WAIT IDLE_WAIT POLL LIMIT; do
   [[ "${!v}" =~ ^[0-9]{1,10}$ ]] || { echo "first-sandbox-check: RUUM_SBX_$v must be a number" >&2; exit 2; }
 done
 
@@ -87,21 +100,25 @@ finish() {
   echo "first-sandbox check: passed"
   exit 0
 }
-# One line of a tool's message, without control characters, cut: never a log line of an app.
+# One line of a tool's own message (kubectl, talosctl), without control characters, cut. Never
+# used on app output.
 short() { LC_ALL=C tr -d '\000-\011\013-\037\177' | head -n 1 | cut -c1-200; }
 # count FILE TEXT: how many lines of FILE hold TEXT (fixed string).
 count() { grep -cF -- "$2" "$1" 2>/dev/null || true; }
 now_utc() { date -u +%Y-%m-%dT%H:%M:%SZ; }
+size() { wc -c <"$1" | tr -d ' '; }
 
 TMP="$(mktemp -d)"
 COPY_NAME="" COPY_UID=""
+# delete_uid NAME UID: deletes the pod NAME only while its uid is UID (a precondition of the API
+# server, so a pod made again under that name in between stays).
+delete_uid() {
+  jq -n --arg u "$2" '{kind: "DeleteOptions", apiVersion: "v1", preconditions: {uid: $u}}' >"$TMP/delete-$2.json"
+  kubectl delete --raw "/api/v1/namespaces/$NS/pods/$1" -f "$TMP/delete-$2.json" >/dev/null 2>"$TMP/del.err"
+}
 cleanup() {
-  # A copy the server did not delete goes now (only when the pod of that name is still the copy).
-  if [[ -n "$COPY_UID" ]]; then
-    local u
-    u="$(kubectl -n "$NS" get pod "$COPY_NAME" -o jsonpath='{.metadata.uid}' --ignore-not-found 2>/dev/null)"
-    [[ "$u" == "$COPY_UID" ]] && kubectl -n "$NS" delete pod "$COPY_NAME" --wait=false >/dev/null 2>&1
-  fi
+  # A copy the server did not delete goes now.
+  [[ -n "$COPY_UID" ]] && delete_uid "$COPY_NAME" "$COPY_UID"
   rm -rf "$TMP"
 }
 trap cleanup EXIT
@@ -110,46 +127,64 @@ for t in kubectl jq talosctl; do
   command -v "$t" >/dev/null || { bad "no $t (run it in the tools container: deploy/staging/tool.sh bash $0 ...)"; finish; }
 done
 
-# find_pod SELECTOR [EXCLUDED UIDS...]: "name uid node restarts instance app" of the one Running
-# pod of SELECTOR that is not being deleted and whose uid is not excluded; empty when none, "MANY"
-# when more than one.
+# fetch_log OUT ARGS...: kubectl logs ARGS into OUT. 0 read, 1 not read, 2 cut at LIMIT (an
+# absence claim on it would not hold).
+fetch_log() {
+  local out="$1"; shift
+  kubectl logs "$@" --limit-bytes="$LIMIT" >"$out" 2>/dev/null || return 1
+  [[ "$(size "$out")" -lt "$LIMIT" ]] || return 2
+}
+
+# find_pod [EXCLUDED UIDS...]: "name uid node restarts instance" of the one Running pod of the app
+# (labels written by the driver) that is not being deleted and whose uid is not excluded; empty
+# when none, "MANY" when more than one, "ERR" when the list could not be read.
+SEL="ruum.managed=ruum-runtime,ruum.app=$app,ruum.env=live"
 find_pod() {
-  local sel="$1"; shift
-  local ex
+  local ex json
   ex="$(printf '%s\n' "$@" | jq -Rn '[inputs | select(. != "")]')"
-  kubectl -n "$NS" get pods -l "$sel" -o json 2>/dev/null | jq -r --argjson ex "$ex" '
+  json="$(kubectl -n "$NS" get pods -l "$SEL" -o json 2>/dev/null)" || { echo ERR; return; }
+  jq -r --argjson ex "$ex" --arg app "$app" '
     [.items[] | select(.status.phase == "Running" and (.metadata.deletionTimestamp == null)
+      and .metadata.labels["ruum.app"] == $app
       and ((.metadata.uid as $u | $ex | index($u)) == null))] as $p
     | if ($p | length) == 0 then "" elif ($p | length) > 1 then "MANY" else
       $p[0] | [.metadata.name, .metadata.uid, (.spec.nodeName // ""),
         ([.status.containerStatuses[]? | select(.name == "app") | .restartCount][0] // 0 | tostring),
-        (.metadata.labels["ruum.instance"] // ""), (.metadata.labels["ruum.app"] // "")] | join(" ") end' 2>/dev/null
+        (.metadata.labels["ruum.instance"] // "")] | join(" ") end' <<<"$json" 2>/dev/null || echo ERR
 }
-POD_RE='^ruum-i-[0-9a-f]{32}-[0-9]+$'
+# app_pods: how many pods of the app exist (any phase), or ERR.
+app_pods() {
+  local names
+  names="$(kubectl -n "$NS" get pods -l "$SEL" -o name 2>/dev/null)" || { echo ERR; return; }
+  grep -c . <<<"$names" || true
+}
 POD_UID_RE='^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$'
-valid_pod() { [[ "$1" =~ $POD_RE && "$2" =~ $POD_UID_RE && "$4" =~ ^[0-9]{1,6}$ && "$5" =~ $UUID_RE && "$6" =~ $UUID_RE ]]; }
+# valid_pod NAME UID NODE RESTARTS INSTANCE: the name is the instance's pod name.
+valid_pod() {
+  local hex="${5//-/}"
+  [[ "$5" =~ $UUID_RE && "$1" =~ ^ruum-i-${hex}-[0-9]{1,9}$ && "$2" =~ $POD_UID_RE && -n "$3" && "$4" =~ ^[0-9]{1,6}$ ]]
+}
 
-if [[ -n "$instance" ]]; then sel="ruum.managed=ruum-runtime,ruum.instance=$instance"; else sel="ruum.managed=ruum-runtime,ruum.app=$app,ruum.env=live"; fi
-found="$(find_pod "$sel")"
-if [[ -z "$found" ]]; then
-  bad "no Running pod in $NS for $sel (open the app once: it scales to zero; kubectl -n $NS get pods -L ruum.app,ruum.instance)"
-  finish
-elif [[ "$found" == MANY ]]; then
-  bad "more than one Running pod for $sel: give --instance"
-  finish
-fi
-read -r POD POD_UID NODE RESTARTS INST APP <<<"$found"
-valid_pod "$POD" "$POD_UID" "$NODE" "$RESTARTS" "$INST" "$APP" || { bad "the pod for $sel has an unexpected name, uid or labels"; finish; }
+found="$(find_pod)"
+case "$found" in
+  "") bad "no Running pod in $NS for the app $app (open the app once: it scales to zero; kubectl -n $NS get pods -L ruum.app,ruum.instance)"; finish ;;
+  MANY) bad "more than one Running pod for the app $app"; finish ;;
+  ERR) bad "the pods of the app could not be listed"; finish ;;
+esac
+read -r POD POD_UID NODE RESTARTS INST <<<"$found"
+valid_pod "$POD" "$POD_UID" "$NODE" "$RESTARTS" "$INST" || { bad "the pod of the app has an unexpected name, uid or labels"; finish; }
+if [[ -n "$instance" && "$INST" != "$instance" ]]; then bad "the app's pod belongs to another instance than --instance"; finish; fi
 echo "pod $POD (instance $INST, node $NODE)"
 
 # 1. The pod's log.
 log="$TMP/pod.log"
-if ! kubectl -n "$NS" logs "$POD" -c app --limit-bytes="$LIMIT" >"$log" 2>/dev/null; then
-  bad "kubectl logs of $POD could not be read"
-  finish
-fi
-if [[ "$(count "$log" "$MARKER")" -lt 1 ]]; then
-  bad "the log of $POD has no line '$MARKER': not the first-sandbox app (testapps/node22-secret); nothing was changed"
+fetch_log "$log" -n "$NS" "$POD" -c app
+case $? in
+  1) bad "kubectl logs of $POD could not be read"; finish ;;
+  2) bad "the log of $POD reached ${LIMIT} bytes: incomplete, no claim on it holds"; finish ;;
+esac
+if ! head -n 5 "$log" | grep -qxF -- "$MARKER"; then
+  bad "the log of $POD does not start with '$MARKER': not the first-sandbox app (testapps/node22-secret); nothing was changed"
   finish
 fi
 value_in_log="$(count "$log" "$TEST_VALUE")"
@@ -194,37 +229,40 @@ else
   fi
 fi
 
-# 3. PID 1's standard output from inside the app container.
+# 3. PID 1's standard output from inside the app container. The shell names the path it could
+# not open: a failure before the redirection (no shell, an exec error) does not pass.
 rc=0
 kubectl -n "$NS" exec "$POD" -c app -- sh -c 'echo x > /proc/1/fd/1' >/dev/null 2>"$TMP/exec.err" || rc=$?
 if [[ $rc == 0 ]]; then
   bad "kubectl exec in the app container could write to /proc/1/fd/1 (the supervisor's standard output)"
-elif grep -qF 'Permission denied' "$TMP/exec.err"; then
+elif grep -qE '/proc/1/fd/1: (.*: )?Permission denied' "$TMP/exec.err"; then
   pass "exec of 'echo x > /proc/1/fd/1' in the app container fails with Permission denied"
 else
-  bad "exec of 'echo x > /proc/1/fd/1' failed without 'Permission denied' (exit $rc): $(short <"$TMP/exec.err")"
+  bad "exec of 'echo x > /proc/1/fd/1' failed without '/proc/1/fd/1: Permission denied' (exit $rc, $(size "$TMP/exec.err") bytes of messages)"
 fi
-probe="fetch('http://127.0.0.1:8080/proc1').then(r => r.text()).then(t => process.stdout.write(t), e => { console.error(String(e)); process.exit(1); })"
-answer="$(kubectl -n "$NS" exec "$POD" -c app -- node -e "$probe" 2>"$TMP/probe.err" | short)"
+probe="fetch('http://127.0.0.1:8080/proc1').then(r => r.text()).then(t => process.stdout.write(t), () => process.exit(1))"
+prc=0
+kubectl -n "$NS" exec "$POD" -c app -- node -e "$probe" >"$TMP/probe.out" 2>/dev/null || prc=$?
+answer="$(head -c 200 "$TMP/probe.out" | tr -d '\r\n')"
 case "$answer" in
   'proc1-write=refused code=EACCES' | 'proc1-write=refused code=EPERM')
     pass "the app's endpoint /proc1 reports its write to /proc/1/fd/1 refused (${answer##*code=})" ;;
   proc1-write=allowed) bad "the app's endpoint /proc1 could write to /proc/1/fd/1" ;;
-  *) bad "the app's endpoint /proc1 gave no known answer: '${answer:0:80}' $(short <"$TMP/probe.err")" ;;
+  *) bad "the app's endpoint /proc1 gave no known answer (exit $prc, $(size "$TMP/probe.out") bytes; not printed)" ;;
 esac
 
 # 4. The launch ledger.
 primary="$(kubectl -n "$DATA_NS" get cluster pg -o jsonpath='{.status.currentPrimary}' 2>/dev/null)"
-# q SQL: one number from the platform database, or empty.
+# q SQL: one number from the platform database, or empty. Only validated UUIDs go into SQL.
 q() {
   local out
   out="$(kubectl -n "$DATA_NS" exec "$primary" -c postgres -- psql -U postgres -d ruum -tAX -c "$1" 2>/dev/null | tr -d '[:space:]')"
   [[ "$out" =~ ^[0-9]{1,12}$ ]] && echo "$out"
 }
-rows_of() { q "select count(*) from runtime_launches where pod_uid = '$1'"; }
+rows_of() { [[ "$1" =~ $POD_UID_RE ]] && q "select count(*) from runtime_launches where pod_uid = '$1'"; }
 rows_in() {
-  local ids
-  ids="$(printf "'%s'," "$@")"
+  local ids="" i
+  for i in "$@"; do [[ "$i" =~ $UUID_RE ]] || return; ids+="'$i',"; done
   q "select count(*) from runtime_launches where instance_id in (${ids%,})"
 }
 before=""
@@ -243,46 +281,119 @@ else
 fi
 
 # 5. The server log.
-# server_lines SINCE TEXT...: the ruum-server log lines (all pods, current containers) since SINCE
-# (RFC 3339, or empty: the whole log) that hold every TEXT; "ERR" when a log could not be read.
+# server_lines SINCE TEXT...: how many ruum-server log lines (all pods; the current containers,
+# and the previous one of a container that restarted) since SINCE (RFC 3339, or empty: the whole
+# log) hold every TEXT. "ERR" when a log could not be read or reached the limit.
 server_lines() {
   local since="$1"; shift
-  local pods p n=0 f="$TMP/server.log" args=()
+  local list p r f="$TMP/server.log" args=() t
   [[ -n "$since" ]] && args=(--since-time="$since")
-  pods="$(kubectl -n "$SERVER_NS" get pods -l app=ruum-server -o jsonpath='{.items[*].metadata.name}' 2>/dev/null)" || { echo ERR; return; }
-  [[ -n "$pods" ]] || { echo ERR; return; }
+  list="$(kubectl -n "$SERVER_NS" get pods -l app=ruum-server -o json 2>/dev/null |
+    jq -r '.items[] | .metadata.name + " " + ([.status.containerStatuses[]? | select(.name == "server") | .restartCount][0] // 0 | tostring)' 2>/dev/null)" || { echo ERR; return; }
+  [[ -n "$list" ]] || { echo ERR; return; }
   : >"$f"
-  for p in $pods; do
-    kubectl -n "$SERVER_NS" logs "$p" -c server --limit-bytes="$LIMIT" ${args[@]+"${args[@]}"} >>"$f" 2>/dev/null || { echo ERR; return; }
-  done
-  local t
+  while read -r p r; do
+    [[ "$p" =~ ^ruum-server-[a-z0-9-]+$ && "$r" =~ ^[0-9]+$ ]] || { echo ERR; return; }
+    fetch_log "$f.one" -n "$SERVER_NS" "$p" -c server ${args[@]+"${args[@]}"} || { echo ERR; return; }
+    cat "$f.one" >>"$f"
+    if [[ "$r" != 0 ]]; then
+      fetch_log "$f.one" -n "$SERVER_NS" "$p" -c server --previous ${args[@]+"${args[@]}"} || { echo ERR; return; }
+      cat "$f.one" >>"$f"
+    fi
+  done <<<"$list"
   # The text format colours field names (`instance=` becomes ESC[3minstance ESC[0m ESC[2m= ...).
   LC_ALL=C sed $'s/\033\\[[0-9;]*m//g' "$f" >"$f.m"
   for t in "$@"; do grep -F -- "$t" "$f.m" >"$f.n" || true; mv "$f.n" "$f.m"; done
-  n="$(wc -l <"$f.m" | tr -d ' ')"
-  echo "$n"
+  wc -l <"$f.m" | tr -d ' '
 }
-refused="$(server_lines "" "$POD" 'a supervisor request was refused')"
-second="$(server_lines "" "$POD" 'a second launch of a pod was refused')"
-if [[ "$refused" == ERR || "$second" == ERR ]]; then
-  bad "the ruum-server logs could not be read"
-elif [[ "$refused" == 0 && "$second" == 0 ]]; then
-  pass "the server log has no refused supervisor request and no second launch for the pod"
+# server_clean POD WHAT: the PASS or FAIL line of "no refused request and no second launch".
+server_clean() {
+  local refused second
+  refused="$(server_lines "" "$1" 'a supervisor request was refused')"
+  second="$(server_lines "" "$1" 'a second launch of a pod was refused')"
+  if [[ "$refused" == ERR || "$second" == ERR ]]; then
+    bad "the ruum-server logs could not be read whole"
+  elif [[ "$refused" == 0 && "$second" == 0 ]]; then
+    pass "the server log has no refused supervisor request and no second launch for $2"
+  else
+    bad "the server log has $refused refused supervisor requests and $second second launches for $2"
+  fi
+}
+server_clean "$POD" "the pod"
+
+# 6. The wake: one launch more.
+if [[ -z "$host" ]]; then
+  blocked "no --host: the launch of a new pod after a scale to zero (runtime_launches grows by one) was not checked"
+elif [[ $fail == 1 ]]; then
+  note "the wake was not tried after a failure"
+elif ! command -v curl >/dev/null; then
+  bad "no curl"
 else
-  bad "the server log has $refused refused supervisor requests and $second second launches for the pod"
+  echo "waiting until the app scales to zero (up to ${IDLE_WAIT}s; do not open it)"
+  start=$SECONDS idle=""
+  while ((SECONDS - start <= IDLE_WAIT)); do
+    [[ "$(app_pods)" == 0 ]] && { idle=1; break; }
+    sleep "$POLL"
+  done
+  new=""
+  if [[ -z "$idle" ]]; then
+    bad "the app did not scale to zero within ${IDLE_WAIT}s (somebody used it, or the idle timeout is longer)"
+  else
+    start=$SECONDS
+    while ((SECONDS - start <= WAKE_WAIT)); do
+      curl -s -o /dev/null --max-time 20 "https://$host/healthz" >/dev/null 2>&1 || true
+      new="$(find_pod "$POD_UID")"
+      [[ -n "$new" && "$new" != MANY && "$new" != ERR ]] && break
+      new=""
+      sleep "$POLL"
+    done
+    [[ -n "$new" ]] || bad "no new pod of the app within ${WAKE_WAIT}s of requests to https://$host/healthz"
+  fi
+  if [[ -n "$new" ]]; then
+    read -r NPOD NUID NNODE NRESTARTS NINST <<<"$new"
+    if ! valid_pod "$NPOD" "$NUID" "$NNODE" "$NRESTARTS" "$NINST"; then
+      bad "the new pod has an unexpected name, uid or labels"
+    else
+      echo "new pod $NPOD (instance $NINST)"
+      # The launch is claimed before the answer leaves; give the supervisor a moment after Running.
+      nrows=""
+      for _ in $(seq 1 12); do
+        nrows="$(rows_of "$NUID")"
+        [[ "$nrows" == 0 ]] || break
+        sleep "$POLL"
+      done
+      if [[ "$NINST" != "$INST" ]]; then after="$(rows_in "$INST" "$NINST")"; else after="$(rows_in "$INST")"; fi
+      if [[ "$nrows" == 1 && -n "$before" && "$after" == "$((before + 1))" ]]; then
+        pass "the new pod got exactly one launch, and runtime_launches of the app's instances grew by one ($before to $after)"
+      else
+        bad "the new pod has ${nrows:-unreadable} launches and runtime_launches of the app's instances went from ${before:-unreadable} to ${after:-unreadable} (want one more)"
+      fi
+      server_clean "$NPOD" "the new pod"
+      fetch_log "$TMP/new.log" -n "$NS" "$NPOD" -c app
+      lrc=$?
+      if [[ $lrc == 0 ]] && head -n 5 "$TMP/new.log" | grep -qxF -- "$MARKER"; then
+        nv="$(count "$TMP/new.log" "$TEST_VALUE")"
+        [[ "$nv" == 0 ]] && pass "the new pod's log holds no copy of the test value" || bad "the new pod's log holds the test value ($nv lines)"
+      else
+        bad "the new pod's log could not be read whole or does not start with '$MARKER'"
+      fi
+      POD="$NPOD" POD_UID="$NUID" INST="$NINST"
+    fi
+  fi
 fi
 
 if [[ $copy == 0 ]]; then
-  note "--no-copy: the hand-made copy (I620-8) and the launch count after a wake were not checked"
+  note "--no-copy: the hand-made copy (I620-8) was not checked"
   finish
 fi
-[[ $fail == 0 ]] || { note "the copy (I620-8) and the wake were not tried after a failure"; finish; }
+[[ $fail == 0 ]] || { note "the copy (I620-8) was not tried after a failure"; finish; }
 
-# 6. A copy made by hand.
+# 7. A copy made by hand.
 snap="$TMP/pod.json"
 if ! kubectl -n "$NS" get pod "$POD" -o json >"$snap" 2>/dev/null ||
-  [[ "$(jq -r '.metadata.uid' "$snap" 2>/dev/null)" != "$POD_UID" ]]; then
-  bad "the pod $POD changed before the copy (read it again: the app may have scaled to zero)"
+  [[ "$(jq -r '.metadata.uid' "$snap" 2>/dev/null)" != "$POD_UID" ]] ||
+  [[ "$(jq -r '.metadata.labels["ruum.app"]' "$snap" 2>/dev/null)" != "$app" ]]; then
+  bad "the pod $POD changed before the copy (run the check again: the app may have scaled to zero)"
   finish
 fi
 jq 'del(.status, .metadata.uid, .metadata.resourceVersion, .metadata.creationTimestamp,
@@ -290,8 +401,7 @@ jq 'del(.status, .metadata.uid, .metadata.resourceVersion, .metadata.creationTim
   .metadata.deletionGracePeriodSeconds, .metadata.selfLink, .metadata.finalizers)' "$snap" >"$TMP/copy.json" ||
   { bad "the copy could not be made from the pod"; finish; }
 since="$(now_utc)"
-kubectl -n "$NS" delete pod "$POD" --wait=false >/dev/null 2>"$TMP/del.err" ||
-  { bad "deleting $POD failed: $(short <"$TMP/del.err")"; finish; }
+delete_uid "$POD" "$POD_UID" || { bad "deleting $POD failed: $(short <"$TMP/del.err")"; finish; }
 made="" err=""
 for _ in $(seq 1 600); do
   if made="$(kubectl -n "$NS" create -f "$TMP/copy.json" -o jsonpath='{.metadata.uid}' 2>"$TMP/create.err")"; then
@@ -304,12 +414,20 @@ for _ in $(seq 1 600); do
   sleep 0.2
 done
 if [[ ! "$made" =~ $POD_UID_RE ]]; then
-  blocked "the hand-made copy could not be created: ${err:-no uid}; the run of $POD was ended by its delete"
-  finish
+  # The answer may have been lost after the API server made the copy: a pod of that name with
+  # another uid and the app's label is adopted, so it is checked and cleaned up.
+  read -r u l < <(kubectl -n "$NS" get pod "$POD" -o json 2>/dev/null | jq -r '(.metadata.uid // "") + " " + (.metadata.labels["ruum.app"] // "")' 2>/dev/null)
+  if [[ "${u:-}" =~ $POD_UID_RE && "$u" != "$POD_UID" && "${l:-}" == "$app" ]]; then
+    made="$u"
+    note "the create gave no answer, but a copy exists: it is checked"
+  else
+    blocked "the hand-made copy could not be created: ${err:-no uid}; the run of $POD was ended by its delete"
+    finish
+  fi
 fi
 COPY_NAME="$POD" COPY_UID="$made"
 created_at=$SECONDS
-gone="" i620=0
+gone=""
 while ((SECONDS - created_at <= COPY_WAIT)); do
   u="$(kubectl -n "$NS" get pod "$COPY_NAME" -o jsonpath='{.metadata.uid}' --ignore-not-found 2>/dev/null)" || u="$COPY_UID"
   if [[ "$u" != "$COPY_UID" ]]; then gone=$((SECONDS - created_at)); break; fi
@@ -319,67 +437,23 @@ i620="$(server_lines "$since" "instance=$INST" "that its run's seal does not nam
 crefused="$(server_lines "$since" "$COPY_NAME" 'a supervisor request was refused')"
 crows="$(rows_of "$COPY_UID")"
 if [[ "$crows" == 0 ]]; then
-  if [[ "$crefused" =~ ^[1-9] ]]; then
-    pass "the hand-made copy got no launch (no row for its uid; $crefused 'a supervisor request was refused' lines)"
-  else
-    pass "the hand-made copy got no launch (no row for its uid)"
-    note "no 'a supervisor request was refused' line for the copy: the server ended it before its supervisor asked (${crefused} lines)"
-  fi
+  pass "the hand-made copy got no launch (no row in runtime_launches for its uid)"
 else
   bad "the hand-made copy has ${crows:-unreadable} rows in runtime_launches (want 0)"
 fi
+case "$crefused" in
+  ERR) bad "the server logs since the copy could not be read whole" ;;
+  0) blocked "no 'a supervisor request was refused' line for the copy: the server ended it before its supervisor asked, so the refusal was not seen; publish the app again and run the check again" ;;
+  *) pass "the server refused the copy's supervisor request ($crefused lines)" ;;
+esac
 if [[ -z "$gone" ]]; then
   bad "the hand-made copy was still there after ${COPY_WAIT}s (I620-8); the check deletes it"
-elif [[ "$i620" =~ ^[1-9] ]]; then
-  pass "the server ended the run as killed and deleted the copy after about ${gone}s (I620-8)"
 elif [[ "$i620" == ERR ]]; then
-  bad "the copy went after about ${gone}s, but the server logs could not be read"
+  bad "the copy went after about ${gone}s, but the server logs could not be read whole"
+elif [[ "$i620" != 0 ]]; then
+  pass "the server ended the run as killed and deleted the copy after about ${gone}s (I620-8)"
 else
-  blocked "the copy went after about ${gone}s without the I620-8 line: the server saw the pod gone before the copy was made (a race of this check); run it again once the app is awake"
+  blocked "the copy went after about ${gone}s without the I620-8 line: the server saw the pod gone before the copy was made (a race of this check); publish the app again and run the check again"
 fi
-
-# 7. The wake: one launch more.
-if [[ -z "$host" ]]; then
-  blocked "no --host: the launch of a new pod (runtime_launches grows by one) was not checked"
-  finish
-fi
-command -v curl >/dev/null || { bad "no curl"; finish; }
-start=$SECONDS new=""
-while ((SECONDS - start <= WAKE_WAIT)); do
-  curl -s -o /dev/null --max-time 20 "https://$host/healthz" >/dev/null 2>&1 || true
-  new="$(find_pod "ruum.managed=ruum-runtime,ruum.app=$APP,ruum.env=live" "$POD_UID" "$COPY_UID")"
-  [[ -n "$new" && "$new" != MANY ]] && break
-  new=""
-  sleep "$POLL"
-done
-if [[ -z "$new" ]]; then
-  bad "no new pod of the app within ${WAKE_WAIT}s of requests to https://$host/healthz"
-  finish
-fi
-read -r NPOD NUID NNODE NRESTARTS NINST _ <<<"$new"
-valid_pod "$NPOD" "$NUID" "$NNODE" "$NRESTARTS" "$NINST" "$APP" || { bad "the new pod has an unexpected name, uid or labels"; finish; }
-echo "new pod $NPOD (instance $NINST)"
-# The launch is claimed before the answer leaves; give the supervisor a moment after Running.
-nrows=""
-for _ in $(seq 1 12); do
-  nrows="$(rows_of "$NUID")"
-  [[ "$nrows" == 0 ]] || break
-  sleep "$POLL"
-done
-if [[ -n "$NINST" && "$NINST" != "$INST" ]]; then after="$(rows_in "$INST" "$NINST")"; else after="$(rows_in "$INST")"; fi
-if [[ "$nrows" == 1 && -n "$before" && "$after" == "$((before + 1))" ]]; then
-  pass "the new pod got exactly one launch, and runtime_launches of the app's instances grew by one ($before to $after)"
-else
-  bad "the new pod has ${nrows:-unreadable} launches and runtime_launches of the app's instances went from ${before:-unreadable} to ${after:-unreadable} (want one more)"
-fi
-nrefused="$(server_lines "" "$NPOD" 'a supervisor request was refused')"
-[[ "$nrefused" == 0 ]] && pass "the server log has no refused supervisor request for the new pod" ||
-  bad "the server log has ${nrefused} refused supervisor requests for the new pod"
-if kubectl -n "$NS" logs "$NPOD" -c app --limit-bytes="$LIMIT" >"$TMP/new.log" 2>/dev/null &&
-  [[ "$(count "$TMP/new.log" "$MARKER")" -ge 1 ]]; then
-  nv="$(count "$TMP/new.log" "$TEST_VALUE")"
-  [[ "$nv" == 0 ]] && pass "the new pod's log holds no copy of the test value" || bad "the new pod's log holds the test value ($nv lines)"
-else
-  bad "the new pod's log could not be read or has no line '$MARKER'"
-fi
+note "the app's run ended as killed: it answers 'crashed' until the person publishes it again"
 finish
