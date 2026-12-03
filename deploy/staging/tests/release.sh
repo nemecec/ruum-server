@@ -350,6 +350,18 @@ jobs "unit tests and migrations" >"$S/jobs-101"
 printf 'unit tests and migrations\tx\t  \033[1mFAIL\033[0m  memory: a memory hog ends as out of memory\nunit tests and migrations\tx\ttest the_sandbox_holds ... \033[31mFAILED\033[0m\n' >"$S/log-101"
 release ops/x
 code 0 "a coloured log of only the flaky check is run again once"
+setup parsefail
+view completed failure >"$S/view-101"
+jobs "unit tests and migrations" >"$S/jobs-101"
+printf 'unit tests and migrations\tx\tCould not resolve host: example.com\nunit tests and migrations\tx\ttest other::real_failure ... FAILED\n' >"$S/log-101"
+mkdir -p "$S/awkbin"
+printf '#!/usr/bin/env bash\n[[ "$*" == *FAILED* ]] && exit 2\nexec %q "$@"\n' "$(command -v awk)" >"$S/awkbin/awk"
+chmod +x "$S/awkbin/awk"
+RC=0; OUT="$(cd "$W" && env -u GH_TOKEN PATH="$S/awkbin:$TMP/bin:$PATH" FAKE_STATE="$S" RUUM_RELEASE_LOG_DIR="$S/logs" \
+  RUUM_RELEASE_POLL=0 RUUM_RELEASE_APPEAR_TIMEOUT=0 RUUM_RELEASE_IMAGES_WAIT=0 bash deploy/staging/release.sh ops/x 2>&1)" || RC=$?
+code 1 "a failure to read the failed tests is no evidence for a rerun (Kimi re-check)"
+not_called "gh run rerun" "no rerun after a parse failure"
+not_called "push origin $SHA:refs/heads/main" "main does not move after a parse failure"
 setup passingflaky
 view completed failure >"$S/view-101"
 jobs "unit tests and migrations" >"$S/jobs-101"

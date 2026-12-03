@@ -154,8 +154,12 @@ rerunnable() {
     # Colour codes removed first (CI sets CARGO_TERM_COLOR=always).
     lines="$(sed $'s/\x1b\\[[0-9;]*[A-Za-z]//g' "$log" | awk -F'\t' -v j="$job" '$1 == j')" || die "cannot read $log"
     # The failed tests and the failed rows of the sandbox and conformance reports.
-    tests="$(grep -Eo 'test [^ ]+ \.\.\. FAILED' <<<"$lines" | awk '{print $2}' | sort -u)" || tests=""
-    rows="$(grep -Eo 'FAIL  .*' <<<"$lines")" || rows=""
+    # One awk each: it exits 0 also without a match, so any failure is a failure (no rerun).
+    tests="$(awk 'match($0, /test [^ ]+ \.\.\. FAILED/) {
+        split(substr($0, RSTART, RLENGTH), w, " "); if (!seen[w[2]]++) print w[2] }' <<<"$lines")" ||
+      die "cannot read the failed tests of job \"$job\" in $log"
+    rows="$(awk 'match($0, /FAIL  .*/) { print substr($0, RSTART) }' <<<"$lines")" ||
+      die "cannot read the failed rows of job \"$job\" in $log"
     if [[ -z "$lines" ]]; then
       say "failed job \"$job\": no lines in the log"
       reason=1
