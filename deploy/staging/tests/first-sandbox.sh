@@ -345,8 +345,11 @@ sed "s/@POD@/$POD/" "$F/on_copy.log" >"$F/server-prev.log"
 run --app "$APP" --no-copy
 code 1 "a refused request in the previous container of a restarted server fails"
 scenario servercut
-LIMIT_OVERRIDE=60 run --app "$APP" --no-copy
+printf 'INFO ruum_server: %0300d\n' 0 >>"$F/server.log"
+LIMIT_OVERRIDE=200 run --app "$APP" --no-copy
 code 1 "a server log at the byte limit fails"
+has "FAIL the ruum-server logs could not be read whole" "the server log read is incomplete, not clean"
+lacks "PASS the server log has no refused" "no absence claim on a cut server log"
 
 # The secret is not set (card W-4): BLOCKED, the other checks still run.
 scenario unset
@@ -371,6 +374,12 @@ scenario nowake
 echo '{"items": []}' >"$F/pods-after.json"
 run --app "$APP" --host h.example
 code 1 "no new pod after the wake fails"
+scenario newcut
+printf 'x%0300d\n' 0 >>"$F/new.log"
+LIMIT_OVERRIDE=200 run --app "$APP" --host h.example
+code 1 "a new pod log at the byte limit fails"
+has "FAIL the new pod's log could not be read whole" "the new pod's log read is incomplete"
+! grep -q "create" "$F/calls" && ok "first-sandbox: no copy after a cut new pod log" || bad "first-sandbox: copied after a cut log"
 scenario newleak
 echo "sbx1-secret-out=$VALUE" >>"$F/new.log"
 run --app "$APP" --host h.example
