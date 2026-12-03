@@ -3,6 +3,8 @@
 # reader of the table test guessed values offline.
 DESCRIPTION="the idempotency layer keeps a request hash of computeAppPseudonym"
 FILE="crates/ruum-api/src/auth.rs"
-PERL='s/if is_safe\(req\.method\(\)\) \|\| keeps_no_request_hash\(req\.method\(\), req\.uri\(\)\.path\(\)\) \{/if is_safe(req.method()) {/'
+# The condition spans lines since ADMIN-1 added outside_idempotency (run 21): drop only the
+# keeps_no_request_hash line.
+PERL='s/\n\s*\|\| keeps_no_request_hash\(req\.method\(\), req\.uri\(\)\.path\(\)\)\n/\n/'
 TESTS="-p ruum-testkit --test apps_telemetry"
 PLACEHOLDER=0
