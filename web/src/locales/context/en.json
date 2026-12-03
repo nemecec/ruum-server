@@ -1659,10 +1659,20 @@
       "tone": "calm",
       "maxLength": 160
     },
+    "apps.stepError.bindingsConflict": {
+      "description": "Apps page and app pages (web apps of a space: previews, versions, settings). Under a failed step of a preview (card P-142): what went wrong and what to do. Any other conflict of the bindings step, for example app.yaml binds a database branch (a branch of a branch is not possible). The server's hint in the technical details says why.",
+      "tone": "calm",
+      "maxLength": 160
+    },
     "apps.stepError.bindingsNotReady": {
       "description": "Apps page and app pages (web apps of a space: previews, versions, settings). Under a failed step of a preview (card P-142): what went wrong and what to do. A binding kind that the server does not offer yet (hint bindings_not_ready).",
       "tone": "calm",
       "maxLength": 180
+    },
+    "apps.stepError.branchLimit": {
+      "description": "Apps page and app pages (web apps of a space: previews, versions, settings). Under a failed step of a preview (card P-142): what went wrong and what to do. The plan's limit of database branches is reached, so the preview's database branch cannot be made (code plan_limit_reached in the bindings step).",
+      "tone": "calm",
+      "maxLength": 220
     },
     "apps.stepError.buildFailed": {
       "description": "Apps page and app pages (web apps of a space: previews, versions, settings). Under a failed step of a preview (card P-142): what went wrong and what to do. The build of a node22 app failed (an error in the app's code or package.json).",
@@ -1703,6 +1713,11 @@
       "description": "Apps page and app pages (web apps of a space: previews, versions, settings). Under a failed step of a preview (card P-142): what went wrong and what to do. The masked database branch of a preview could not be made yet.",
       "tone": "calm",
       "maxLength": 120
+    },
+    "apps.stepError.databaseTooLarge": {
+      "description": "Apps page and app pages (web apps of a space: previews, versions, settings). Under a failed step of a preview (card P-142): what went wrong and what to do. The bound database is larger than a database branch may be, so the preview cannot get its own copy (code database_too_large in the bindings step).",
+      "tone": "calm",
+      "maxLength": 160
     },
     "apps.stepError.details": {
       "description": "Apps page and app pages (web apps of a space: previews, versions, settings). Summary of a folded section under a failed step: code, hint, message and ID, with a copy button.",

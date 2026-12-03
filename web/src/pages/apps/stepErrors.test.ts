@@ -36,6 +36,21 @@ const cases: [string, Stage, MessageKey][] = [
   ['database branch not ready', failed('bindings', 'conflict', 'database_branch_not_ready'), 'apps.stepError.databaseNotReady'],
   ['binding_invalid', failed('bindings', 'validation_failed', '/bindings/db/role', { pointer: '/bindings/db/role' }), 'apps.stepError.bindingInvalid'],
   ['bindings_failed', failed('bindings', 'internal'), 'apps.stepError.ourSide'],
+  [
+    'bindings_failed (database too large for a branch)',
+    failed('bindings', 'database_too_large', 'make the database smaller, or copy it instead'),
+    'apps.stepError.databaseTooLarge',
+  ],
+  [
+    'bindings_failed (plan limit of branches)',
+    failed('bindings', 'plan_limit_reached', 'delete a branch or move to a larger plan'),
+    'apps.stepError.branchLimit',
+  ],
+  [
+    'bindings_not_ready (a branch of a branch)',
+    failed('bindings', 'conflict', 'make the branch of the live database (branch_of of this database), or copy this branch first'),
+    'apps.stepError.bindingsConflict',
+  ],
   ['static_root_empty', failed('image', 'validation_failed', '/static/root', { pointer: '/static/root' }), 'apps.stepError.staticRootEmpty'],
   ['quota_exceeded', failed('image', 'quota_exceeded'), 'apps.error.tooLarge'],
   ['image_failed', failed('image', 'internal'), 'apps.stepError.ourSide'],
@@ -71,7 +86,7 @@ describe('step errors (card P-142)', () => {
   })
 
   it('gives an unknown code the generic message with the code', () => {
-    for (const s of [failed('start', 'brand_new_code'), failed('bindings', 'plan_limit_reached'), failed('switch', 'not_implemented')]) {
+    for (const s of [failed('start', 'brand_new_code'), failed('bindings', 'rate_limited'), failed('switch', 'not_implemented')]) {
       expect(stepProblemKey(s)).toBeNull()
       const p = stepProblem(s)
       expect(p.known).toBe(false)

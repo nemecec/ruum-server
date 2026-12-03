@@ -21,7 +21,10 @@
 // | bindings | bindings_not_ready             | conflict, hint bindings_not_ready                 | bindingsNotReady |
 // | bindings | (database branch)              | conflict, hint database_branch_not_ready          | databaseNotReady |
 // | bindings | binding_invalid                | validation_failed, hint a JSON pointer            | bindingInvalid   |
-// | bindings | bindings_failed                | internal (or another code)                        | ourSide          |
+// | bindings | bindings_failed                | internal                                          | ourSide          |
+// | bindings | bindings_failed (the database  | database_too_large                                | databaseTooLarge |
+// |          | branch: createDatabaseBranch   | plan_limit_reached                                | branchLimit      |
+// |          | refusals pass through)         | conflict, another hint (a branch of a branch)     | bindingsConflict |
 // | image    | static_root_empty              | validation_failed, hint /static/root              | staticRootEmpty  |
 // | image    | quota_exceeded                 | quota_exceeded                                    | tooLarge         |
 // | image    | image_failed                   | internal                                          | ourSide          |
@@ -72,6 +75,9 @@ export function stepProblemKey(s: Stage): MessageKey | null {
     case 'bindings':
       if (code === 'permission_denied') return 'apps.error.bindingNotAllowed'
       if (code === 'validation_failed') return 'apps.stepError.bindingInvalid'
+      if (code === 'database_too_large') return 'apps.stepError.databaseTooLarge'
+      if (code === 'plan_limit_reached') return 'apps.stepError.branchLimit'
+      if (code === 'conflict') return 'apps.stepError.bindingsConflict'
       if (code === 'internal') return 'apps.stepError.ourSide'
       return null
     case 'image':
