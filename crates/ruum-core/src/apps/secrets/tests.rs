@@ -1930,6 +1930,17 @@ async fn preview_copy(
         .id
 }
 
+/// The stored secret rows of an app.
+async fn secrets_rows(w: &World, app: NodeId) -> Vec<SecretRow> {
+    w.s.apps
+        .secrets()
+        .unwrap()
+        .store
+        .rows(w.team.id, app)
+        .await
+        .unwrap()
+}
+
 /// Card SEC-2 (backlog P-158, Kimi review of `fix/secrets-uploadbar`): `listAppSecrets` and
 /// the check of a write read every open preview, also one behind more than `PREVIEWS_READ`
 /// newer ended (expired, failed, superseded) previews and more than `PREVIEWS_READ` newer
@@ -1973,17 +1984,33 @@ async fn the_list_names_the_secrets_of_an_old_open_preview() {
         ["NEW_KEY", "OLD_KEY"],
         "the open preview {old} behind open ones is listed"
     );
-    // The write of a name only the old preview declares finds its declaration.
+    // The preview flag alone of a name with no row needs its declaration: only the old
+    // preview has it.
+    assert!(
+        secrets_rows(&w, app).await.is_empty(),
+        "no stored row names OLD_KEY yet"
+    );
     w.set(
         &w.m(),
         app,
         "OLD_KEY",
-        serde_json::json!({ "value": "fixture-probe-value-aaaa" }),
+        serde_json::json!({ "preview": true }),
     )
     .await
     .unwrap();
     let list = w.s.apps.list_app_secrets(&w.m(), app).await.unwrap();
-    assert!(list.iter().any(|v| v.name == "OLD_KEY" && v.set));
+    assert!(list.iter().any(|v| v.name == "OLD_KEY" && v.preview));
+    // A name no open preview declares stays unknown.
+    let e = w
+        .set(
+            &w.m(),
+            app,
+            "NO_KEY",
+            serde_json::json!({ "preview": true }),
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(e.http_status(), 404);
 }
 
 /// Kimi re-check r1 of W-4, second round, finding 3: a rotation waits for the live switch,
