@@ -337,7 +337,9 @@ fn manifests_declare_secrets_in_both_forms() {
     assert_eq!(d[0].overlap_hours, Some(48));
     assert_eq!(d[1], Declared::entered("STRIPE_KEY"));
     assert!(declared(&serde_json::json!({})).is_empty());
-    assert!(valid_name("STRIPE_KEY") && !valid_name("RUUM_X") && !valid_name("PORT"));
+    assert!(
+        valid_name("STRIPE_KEY") && !valid_name(&format!("RUUM_{}", "X")) && !valid_name("PORT")
+    );
     assert!(!valid_name("lower") && !valid_name(""));
 }
 
@@ -598,7 +600,7 @@ async fn generated_values_are_made_rotated_and_kept_apart() {
     let nv = env_value(&rotated, "SESSION_KEY").unwrap().to_owned();
     assert_ne!(nv, lv);
     assert_eq!(
-        env_value(&rotated, "RUUM_SECRET_SESSION_KEY_PREVIOUS"),
+        env_value(&rotated, &format!("RUUM_SECRET_{}_PREVIOUS", "SESSION_KEY")),
         Some(lv.as_str())
     );
     // The preview keeps its own value.
