@@ -38,9 +38,9 @@ import {
 } from '../../ui'
 import { t } from '../../i18n'
 import { useApi } from '../../api/useApi'
-import { canDeployAgain, databaseOfBranch, deployAgain, deployFolder, publish, type App, type Deployment } from './api'
+import { canDeployAgain, databaseOfBranch, deployAgain, deployFolder, getTenant, publish, type App, type Deployment } from './api'
 import { AppErrorNote, appErrorText } from './AppError'
-import { AppSettingsTab } from './AppSettings'
+import { AppSettingsTab, ManifestAccessOfSpace } from './AppSettings'
 import { ChangeSummary } from './ChangeSummary'
 import { deploymentChanges } from './changes'
 import { appBadge, deploymentBadge, isRunning, versionNumbers } from './status'
@@ -152,6 +152,7 @@ function OverviewTab(props: { app: App; deployments: Deployment[]; tenantId: str
         </Note>
       )}
       {app.status.state === 'updating' && <Note role="status">{t('apps.publishing', { name: app.node.name })}</Note>}
+      <ManifestAccessOfSpace app={app} onChanged={props.onChanged} />
       <Facts>
         <Fact label={t('apps.fact.live')}>
           {live ? (
@@ -299,7 +300,7 @@ export function PublishDialog(props: {
 }) {
   const { d, app, numbers, back } = props
   const { toast } = useToast()
-  const { tenant } = useTenant()
+  const { tenant, isAdmin } = useTenant()
   const [force, setForce] = useState(false)
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState<unknown>()
@@ -319,13 +320,24 @@ export function PublishDialog(props: {
   )
   const changes = branchIds.length && !parents.data ? null : deploymentChanges(d, live, parents.data ?? new Map())
   const title = back ? t('apps.back.title', { name }) : t('apps.publish.title', { name })
+  // Card APP-1: the first publish takes `access: public` of app.yaml when this person may make the
+  // app public (the space's approval, an owner or admin, `manage`); the server decides the same.
+  const asksPublic =
+    !back && !live && (d.manifest as { access?: unknown } | null)?.access === 'public' && (app.settings.access ?? 'platform') !== 'public'
+  const space = useApi(() => (asksPublic ? getTenant(tenant.id) : Promise.resolve(null)), [tenant.id, asksPublic])
+  const notApproved = space.data?.app_approval?.public_apps === false
+  const notAdmin = tenant.kind === 'team' && !isAdmin
+  const opensPublic = asksPublic && space.data?.app_approval?.public_apps === true && !notAdmin && Boolean(app.my_permissions?.configure)
+  const staysShared = asksPublic && !space.loading && !opensPublic
   const message = back
     ? force
       ? t('apps.back.migration')
       : t('apps.back.text', { name, live: liveNumber ?? 0 })
     : liveNumber
       ? t('apps.publish.text', { n: next, app: app.node.name, live: liveNumber })
-      : t('apps.publish.first', { n: next, app: app.node.name })
+      : opensPublic
+        ? t('apps.publish.firstPublic', { n: next, app: app.node.name })
+        : t('apps.publish.first', { n: next, app: app.node.name })
 
   async function confirm() {
     setBusy(true)
@@ -357,6 +369,18 @@ export function PublishDialog(props: {
       <Stack gap={4}>
         <ChangeSummary d={d} changes={changes} />
         <Text id={messageId}>{message}</Text>
+        {staysShared && (
+          <Note tone="warning">
+            <Stack gap={2}>
+              <Text>{t('apps.publish.publicNotYet', { app: app.node.name })}</Text>
+              {notApproved ? (
+                <Text>{t('apps.error.publicNotApproved', { space: tenant.name })}</Text>
+              ) : notAdmin ? (
+                <Text>{t('apps.error.publicNotOwner', { space: tenant.name })}</Text>
+              ) : null}
+            </Stack>
+          </Note>
+        )}
         <ErrorNote error={error} />
         <Actions>
           <Button onClick={props.onClose} disabled={busy}>

@@ -77,6 +77,10 @@
 //! lock of the process and of the store), so two publishes of one app take turns; a publish
 //! that waited and finds another live deployment answers `409 conflict`.
 //!
+//! The first publish of an app takes the `access` of its app.yaml when the person who
+//! publishes could make the app public through `updateAppSettings` (card APP-1,
+//! [`AppService::apply_manifest_access`]); otherwise the app stays `platform`.
+//!
 //! An agent's publish answers `202` with a pending approval (`AppApprovalRequired`, decision
 //! 0006-4): the `app_approvals` row is bound to the archive hash, the hash of the parsed
 //! manifest, the preview's resolved bindings (card B-1) and the changes against the live
@@ -1312,6 +1316,19 @@ impl AppService {
                 {
                     tracing::warn!(tenant = %ctx.tenant, app = %app.node_id, error = %e,
                         "the secret schedules of a release could not be ended");
+                }
+                // Card APP-1: the first publish takes app.yaml's `access` when the publisher
+                // may make the app public ([`AppService::apply_manifest_access`]). After the
+                // switch, so a failure leaves the app `platform` (fail closed); it is logged,
+                // and the web UI then offers the switch.
+                if kind == ReleaseKind::Publish
+                    && app.live_deployment_id.is_none()
+                    && let Err(e) = self
+                        .apply_manifest_access(ctx, app.node_id, &manifest)
+                        .await
+                {
+                    tracing::warn!(tenant = %ctx.tenant, app = %app.node_id, error = %e,
+                        "the access of app.yaml could not be applied at the first publish");
                 }
                 self.notify_changed();
                 Ok(r)

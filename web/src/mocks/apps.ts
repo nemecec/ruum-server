@@ -539,8 +539,16 @@ export const appHandlers: HttpHandler[] = [
     if (d.id === s.liveId) return d
     const ok = (d.environment === 'preview' && d.state === 'ready') || (d.environment === 'live' && (d.state === 'superseded' || d.state === 'rolled_back'))
     if (!ok) throw new Fail(409, 'conflict', `a ${d.environment} deployment in state ${d.state} cannot go live`, 'publish a ready preview, or an earlier live deployment')
+    const first = s.liveId === null
     const live = goLive(node, s, d)
     record('app.deployed', node.id, tenant)
+    // Card APP-1, as the server does: the first publish takes `access: public` of app.yaml when the
+    // space is approved and the person may make the app public (the mock person is an owner).
+    const asks = (d.manifest as { access?: unknown } | null)?.access === 'public'
+    if (first && asks && s.settings.access !== 'public' && membership(tenant).tenant.app_approval?.public_apps && s.perms.configure) {
+      s.settings = { ...s.settings, access: 'public', report_widget: { ...s.settings.report_widget, enabled: false } }
+      record('app.settings_changed', node.id, tenant)
+    }
     return live
   }),
   route('get', '/v1/apps/{node_id}/logs', ({ params, query, tenant }) => {

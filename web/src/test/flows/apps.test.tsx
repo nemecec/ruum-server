@@ -429,3 +429,77 @@ describe('apps (card UI-APPS)', () => {
     expect(items.some((g) => g.grantee.type === 'email' && g.grantee.email === 'p1499@example.com')).toBe(true)
   })
 })
+
+describe('access of app.yaml (card APP-1)', () => {
+  function approve(on: boolean) {
+    const m = db.tenants.find((x) => x.tenant.id === ids.team)!
+    m.tenant.app_approval = { public_apps: on, custom_domains: false } as Schemas['AppTenantApproval']
+  }
+
+  function liveAsksPublic() {
+    const s = appState(appIds.app)
+    const live = s.deployments.find((d) => d.id === s.liveId)!
+    live.manifest = { runtime: 'static', access: 'public' }
+  }
+
+  it('says that app.yaml asks for public access, and opens the app with one click', async () => {
+    approve(true)
+    liveAsksPublic()
+    const seen = recordRequests()
+    const { user } = renderApp(app)
+    const text = await screen.findByText('app.yaml asks for anyone on the internet to use Garden planner, but now only people you share it with can use it.')
+    await user.click(await within(text.closest('.ui-note') as HTMLElement).findByRole('button', { name: 'Open to everyone' }))
+    expect(await screen.findByText('Garden planner is open to everyone on the internet.')).toBeInTheDocument()
+    expect(seen.find((r) => r.method === 'PATCH')?.body).toEqual({ access: 'public' })
+    await waitFor(() => expect(screen.queryByText(/^app\.yaml asks for anyone/)).not.toBeInTheDocument())
+  })
+
+  it('says why the app cannot be public yet, with no switch, when the space is not approved', async () => {
+    approve(false)
+    liveAsksPublic()
+    renderApp(`${app}/settings`)
+    const text = await screen.findByText(/^app\.yaml asks for anyone on the internet/)
+    const note = text.closest('.ui-note') as HTMLElement
+    expect(await within(note).findByText("Ruum's team must turn on apps for everyone on the internet for Analytical Engines first. Ask Ruum's support.")).toBeInTheDocument()
+    expect(within(note).queryByRole('button')).not.toBeInTheDocument()
+  })
+
+  it('shows nothing when app.yaml asks for nothing or the app is public already', async () => {
+    approve(true)
+    renderApp(app)
+    expect(await screen.findByRole('heading', { name: 'Garden planner', level: 1 })).toBeInTheDocument()
+    expect(screen.queryByText(/^app\.yaml asks for anyone/)).not.toBeInTheDocument()
+  })
+
+  it('says at the first publish that the app opens to everyone, and the app is public after it', async () => {
+    approve(true)
+    const s = appState(appIds.app)
+    s.deployments = s.deployments.filter((d) => d.environment === 'preview')
+    s.liveId = null
+    s.deployments[0].manifest = { runtime: 'static', access: 'public' }
+    const { user } = renderApp(app)
+    await user.click(await screen.findByRole('button', { name: 'Publish Sortable plant list' }))
+    const d = await dialog(/^Publish .*\?$/)
+    expect(
+      await within(d).findByText(
+        'It becomes version 1, the first live version of Garden planner. app.yaml asks for anyone on the internet, so anyone with the address can use it without signing in.',
+      ),
+    ).toBeInTheDocument()
+    await user.click(within(d).getByRole('button', { name: 'Publish' }))
+    expect(await screen.findByText('Garden planner is live! Version 1.')).toBeInTheDocument()
+    await waitFor(() => expect(s.settings.access).toBe('public'))
+  })
+
+  it('says at the first publish that the app stays shared when the space is not approved', async () => {
+    approve(false)
+    const s = appState(appIds.app)
+    s.deployments = s.deployments.filter((d) => d.environment === 'preview')
+    s.liveId = null
+    s.deployments[0].manifest = { runtime: 'static', access: 'public' }
+    const { user } = renderApp(app)
+    await user.click(await screen.findByRole('button', { name: 'Publish Sortable plant list' }))
+    const d = await dialog(/^Publish .*\?$/)
+    expect(await within(d).findByText('app.yaml asks for anyone on the internet, but after the publish only people you share Garden planner with can use it.')).toBeInTheDocument()
+    expect(within(d).getByText('It becomes version 1, the first live version of Garden planner. People you share the app with can use it at its address.')).toBeInTheDocument()
+  })
+})
