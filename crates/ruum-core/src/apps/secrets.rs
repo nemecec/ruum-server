@@ -67,7 +67,10 @@
 //!   [`MAX_SECRET_NAMES`]. The row's version counter and revision go into the app's floor, so a
 //!   version is still never used twice for a name and the app's revision never goes back. A
 //!   live deployment whose manifest names an entered secret then starts without it; the next
-//!   publish needs a value again.
+//!   publish needs a value again. A stored secret without a live value that no manifest (live
+//!   or open preview) declares any more, for example a generated name of an ended preview, is
+//!   dropped the same way by the sweeper and by the next preview, without a restart of the app
+//!   (Kimi re-check r1 of W-4, finding 3).
 //! - A deployment whose manifest names a secret with another kind than the stored one is `409
 //!   conflict` (hint `deleteAppSecret`) while the stored secret holds a value; a stored secret
 //!   without any value takes the kind of its next write, so `deleteAppSecret` clears the
@@ -356,6 +359,12 @@ pub enum Change {
     /// so a new row of the name takes versions above every old one and the app's revision still
     /// grows (second review of W-4, B). On a missing row it does nothing.
     Remove,
+    /// As [`Change::Remove`], but only for a row without a live value, and without a change of
+    /// the app's secret revision (nothing that runs uses the row): the cleanup of rows that no
+    /// manifest declares any more, for example the generated names of ended previews
+    /// ([`AppService::drop_unused_secrets`]; Kimi re-check r1 of W-4, finding 3). On a row with
+    /// a live value it does nothing.
+    Prune,
     /// The scheduled rotation stops (`next_rotation_at` goes); nothing else changes.
     Unschedule,
     /// The live declaration's options (generator, `rotate`, `overlap`) on a row that keeps its
@@ -385,6 +394,7 @@ impl fmt::Debug for Change {
                 .finish_non_exhaustive(),
             Change::Preview(p) => f.debug_tuple("Preview").field(p).finish(),
             Change::Remove => f.write_str("Remove"),
+            Change::Prune => f.write_str("Prune"),
             Change::Unschedule => f.write_str("Unschedule"),
             Change::Options => f.write_str("Options"),
             Change::Postpone(t) => f.debug_tuple("Postpone").field(t).finish(),
@@ -1309,10 +1319,69 @@ impl AppService {
         if env == Environment::Live {
             self.check_live_secrets(ctx.tenant, app, manifest).await?;
         }
+        // A new preview first drops the rows that nothing declares any more (the generated
+        // names of ended previews), so they do not hold places of MAX_SECRET_NAMES (Kimi
+        // re-check r1 of W-4, finding 3). A failure here only leaves them for the sweeper.
+        if env == Environment::Preview
+            && let Err(e) = self.drop_unused_secrets(ctx.tenant, app, &decl).await
+        {
+            tracing::warn!(target: "ruum::apps", tenant = %ctx.tenant, app = %app, error = %e, "unused app secrets could not be dropped");
+        }
+        // A live value made before the switch is made with the declaration of the release that
+        // is live now when it declares the secret as generated too: if this publish fails, the
+        // live release starts with a value of its own generator and options. The new options
+        // apply after the switch ([`Self::follow_live_secrets`]; Kimi re-check r1 of W-4,
+        // finding 2).
+        let live = match env {
+            Environment::Live => self.declared_live(ctx.tenant, app).await?,
+            Environment::Preview => BTreeMap::new(),
+        };
         for d in decl.iter().filter(|d| d.kind == SecretKind::Generated) {
+            let d = match live.get(&d.name) {
+                Some(l) if l.kind == SecretKind::Generated => l,
+                _ => d,
+            };
             self.ensure_generated(ctx, &secrets, app, d, env).await?;
         }
         Ok(())
+    }
+
+    /// Drops the stored secrets of `app` that hold no live value and that neither the live
+    /// manifest, an open preview nor `keep` declares ([`Change::Prune`], the app as actor, no
+    /// journal entry: nothing that runs used them). Called by a new preview and by the
+    /// sweeper after previews ended (Kimi re-check r1 of W-4, finding 3). The count.
+    pub(crate) async fn drop_unused_secrets(
+        &self,
+        tenant: TenantId,
+        app: NodeId,
+        keep: &[Declared],
+    ) -> Result<usize> {
+        let Some(secrets) = self.secrets() else {
+            return Ok(0);
+        };
+        let declared = self.declared_by_app(tenant, app).await?;
+        let rows = secrets.store.rows(tenant, app).await?;
+        let ctx = super::bindings::app_ctx(tenant, app);
+        let mut n = 0;
+        for r in rows.iter().filter(|r| {
+            r.version.is_none()
+                && !declared.contains_key(&r.name)
+                && !keep.iter().any(|d| d.name == r.name)
+        }) {
+            let d = Declared {
+                name: r.name.clone(),
+                kind: r.kind,
+                generator: r.generator.clone(),
+                rotate_days: r.rotate_days,
+                overlap_hours: r.overlap_hours,
+            };
+            secrets
+                .store
+                .write(&ctx, app, Write::new(d, Change::Prune, None))
+                .await?;
+            n += 1;
+        }
+        Ok(n)
     }
 
     /// After a release went live (`manifest` is the live one now), every generated secret that

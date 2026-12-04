@@ -190,6 +190,10 @@ impl SecretStore for MemorySecretStore {
                 r
             }
         };
+        // A prune leaves a row with a live value alone.
+        if matches!(w.change, Change::Prune) && row.version.is_some() {
+            return Ok(row);
+        }
         // The checks come before any change, so a refused write changes nothing.
         if !matches!(w.change, Change::Postpone(_)) && row.kind != d.kind {
             let holds = row.version.is_some()
@@ -294,17 +298,20 @@ impl SecretStore for MemorySecretStore {
             Change::Unschedule => row.next_rotation_at = None,
             Change::Options => reschedule(&mut row, before, now),
             Change::Postpone(until) => row.next_rotation_at = Some(*until),
-            Change::Remove => {
+            Change::Remove | Change::Prune => {
                 st.values
                     .retain(|(t, a, v)| !(*t == tenant && *a == app && v.name == d.name));
                 row.version = None;
                 row.set_at = None;
                 row.rotated_at = None;
                 row.next_rotation_at = None;
-                bump(&mut row, now);
+                // A prune changes nothing that runs: the app's revision stays.
+                if matches!(w.change, Change::Remove) {
+                    bump(&mut row, now);
+                }
             }
         }
-        let removed = matches!(w.change, Change::Remove);
+        let removed = matches!(w.change, Change::Remove | Change::Prune);
         if let Some(p) = w.also_preview {
             events.extend(apply_preview(&mut row, p, now));
         }

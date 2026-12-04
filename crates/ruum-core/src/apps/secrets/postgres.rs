@@ -198,6 +198,26 @@ impl SecretStore for PgSecretStore {
             }
         }
         let mut row = secret_row(&stored)?;
+        // A row this write made read the floor when its insert began: a removal of the same name
+        // that was open then (its insert waited for it) raised the floor after that. Under the
+        // row lock the counter starts at the floor as it is now, so a version is never used
+        // twice (Kimi re-check r1 of W-4, finding 1).
+        if made {
+            let floor: Option<i32> = sqlx::query_scalar(
+                "select max_version from app_secret_floors where tenant_id = $1 \
+                 and app_node_id = $2",
+            )
+            .bind(tenant)
+            .bind(app)
+            .fetch_optional(&mut *tx)
+            .await?;
+            row.max_version = row.max_version.max(floor.unwrap_or(0));
+        }
+        // A prune leaves a row with a live value alone.
+        if matches!(w.change, Change::Prune) && row.version.is_some() {
+            tx.commit().await?;
+            return Ok(row);
+        }
         // A row without any value takes the declared kind (review of W-4, finding 2).
         if !matches!(w.change, Change::Postpone(_)) && row.kind != d.kind {
             let holds: bool = row.version.is_some()
@@ -349,7 +369,7 @@ impl SecretStore for PgSecretStore {
             Change::Unschedule => row.next_rotation_at = None,
             Change::Options => reschedule(&mut row, before, now),
             Change::Postpone(until) => row.next_rotation_at = Some(*until),
-            Change::Remove => {
+            Change::Remove | Change::Prune => {
                 sqlx::query(
                     "delete from app_secret_values where tenant_id = $1 and app_node_id = $2 \
                      and name = $3",
@@ -363,10 +383,13 @@ impl SecretStore for PgSecretStore {
                 row.set_at = None;
                 row.rotated_at = None;
                 row.next_rotation_at = None;
-                bump(&mut row, now);
+                // A prune changes nothing that runs: the app's revision stays.
+                if matches!(w.change, Change::Remove) {
+                    bump(&mut row, now);
+                }
             }
         }
-        let removed = matches!(w.change, Change::Remove);
+        let removed = matches!(w.change, Change::Remove | Change::Prune);
         if let Some(p) = w.also_preview {
             if p && !row.preview {
                 preview_by = Some(user()?);

@@ -1300,6 +1300,43 @@ async fn a_failed_publish_changes_no_secret() {
     assert_eq!(live(plain).await, v1);
 }
 
+/// Kimi re-check r1 of W-4, finding 2: a live value that a publish makes before the switch (it
+/// was missing) follows the release that is live now, so a publish that then fails leaves the
+/// live release with a value of its own generator.
+#[tokio::test]
+async fn a_failed_publish_makes_a_missing_value_for_the_live_release() {
+    let w = world().await;
+    let app = w.app("Missing").await;
+    let secrets = w.s.apps.secrets().unwrap();
+    let plain = "runtime: static\nsecrets:\n  SESSION_KEY:\n    generate: random-16-bytes\n";
+    go(&w, app, plain).await;
+    w.s.apps
+        .delete_app_secret(&w.m(), app, "SESSION_KEY")
+        .await
+        .unwrap();
+    let changed = "runtime: static\nsecrets:\n  SESSION_KEY:\n    generate: random-64-bytes\n    rotate: 30d\n";
+    let p = w.deploy(app, changed).await.unwrap();
+    w.s.apps.add_live_hook(Arc::new(RefuseRelease));
+    assert!(w.publish(&w.m(), app, p).await.is_err());
+    let row = only_row(&secrets, w.team.id, app).await;
+    assert_eq!(
+        (
+            row.generator.as_deref(),
+            row.rotate_days,
+            row.next_rotation_at
+        ),
+        (Some("random-16-bytes"), None, None)
+    );
+    let s = w
+        .start_env(app, plain, crate::runtime::Environment::Live)
+        .await;
+    assert_eq!(
+        env_value(&s, "SESSION_KEY").unwrap().len(),
+        32,
+        "a value of the live release's generator"
+    );
+}
+
 /// Second review of W-4, B: the rows of an app are limited. The preview flag alone of an
 /// unknown name makes no row; an agent's previews that declare new generated names stop at
 /// `MAX_SECRET_NAMES`, and a person's deleteAppSecret frees a place.
@@ -1330,10 +1367,13 @@ async fn stored_secret_names_have_a_limit_per_app() {
         m
     };
     let per = 50;
+    let mut previews = Vec::new();
     for batch in 0..MAX_SECRET_NAMES / per {
-        w.deploy_as(&agent, app, &manifest(batch, per))
-            .await
-            .unwrap();
+        previews.push(
+            w.deploy_as(&agent, app, &manifest(batch, per))
+                .await
+                .unwrap(),
+        );
     }
     assert_eq!(
         secrets.store.rows(w.team.id, app).await.unwrap().len(),
@@ -1394,6 +1434,78 @@ async fn stored_secret_names_have_a_limit_per_app() {
     )
     .await
     .unwrap();
+    // Kimi re-check r1, finding 3: when previews end, the rows that only they declared go
+    // (the sweeper), without a restart of the live app; a row with a live value stays.
+    let revision = secrets.store.revision(w.team.id, app).await.unwrap();
+    // The first two previews end; a copy of the first, whose expiry passed, is the one the
+    // sweeper itself ends.
+    let d =
+        w.s.apps
+            .store()
+            .get_deployment(w.team.id, app, previews[0])
+            .await
+            .unwrap()
+            .unwrap();
+    w.s.apps
+        .store()
+        .insert_deployment(
+            &w.m(),
+            crate::apps::store::NewDeployment {
+                image_digest: None,
+                id: Uuid::now_v7(),
+                app_node_id: app,
+                environment: Environment::Preview,
+                state: DeploymentState::Ready,
+                short_id: crate::apps::slugs::short_id(),
+                label: None,
+                draft: None,
+                source: d.source.clone(),
+                archive: d.archive.clone(),
+                manifest: d.manifest.clone(),
+                stages: d.stages.clone(),
+                published_from: None,
+                new_chunks: Vec::new(),
+                expires_at: Some(crate::now() - time::Duration::seconds(1)),
+            },
+        )
+        .await
+        .unwrap();
+    for id in &previews[..2] {
+        w.s.apps
+            .store()
+            .set_deployment_state(w.team.id, *id, DeploymentState::Expired)
+            .await
+            .unwrap();
+    }
+    assert!(w.s.apps.sweep_previews().await.unwrap() >= 1);
+    let rows = secrets.store.rows(w.team.id, app).await.unwrap();
+    assert_eq!(
+        rows.len(),
+        2 * per + 1,
+        "PERSON_KEY and the open previews' names"
+    );
+    assert!(rows.iter().all(|r| !r.name.starts_with("TOKEN_0_")));
+    assert!(rows.iter().any(|r| r.name == "PERSON_KEY"));
+    assert_eq!(
+        secrets.store.revision(w.team.id, app).await.unwrap(),
+        revision
+    );
+    // A new preview drops the names of ended previews itself before it takes places.
+    for id in &previews[2..] {
+        w.s.apps
+            .store()
+            .set_deployment_state(w.team.id, *id, DeploymentState::Expired)
+            .await
+            .unwrap();
+    }
+    for batch in 10..10 + MAX_SECRET_NAMES / per - 1 {
+        w.deploy_as(&agent, app, &manifest(batch, per))
+            .await
+            .unwrap();
+    }
+    let rows = secrets.store.rows(w.team.id, app).await.unwrap();
+    assert_eq!(rows.len(), MAX_SECRET_NAMES - per + 1);
+    assert!(rows.iter().any(|r| r.name == "PERSON_KEY"));
 }
 
 async fn only_row(secrets: &AppSecrets, t: TenantId, app: NodeId) -> SecretRow {

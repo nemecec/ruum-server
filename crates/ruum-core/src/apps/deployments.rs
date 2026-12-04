@@ -1371,6 +1371,16 @@ impl AppService {
                         "could not end the bindings of an expired preview");
                 }
             }
+            // Card W-4: the stored secrets that only ended previews declared go, so they hold
+            // no place of the app's limit (Kimi re-check r1 of W-4, finding 3).
+            let apps: std::collections::BTreeSet<(TenantId, NodeId)> =
+                ended.iter().map(|p| (p.tenant_id, p.app_node_id)).collect();
+            for (tenant, app) in apps {
+                if let Err(e) = self.drop_unused_secrets(tenant, app, &[]).await {
+                    tracing::warn!(%tenant, app = %app, error = %e,
+                        "could not drop the unused secrets of an app after its previews ended");
+                }
+            }
             total += ended.len();
             if ended.len() < 500 {
                 break;

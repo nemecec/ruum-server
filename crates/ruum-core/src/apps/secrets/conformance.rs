@@ -978,6 +978,56 @@ pub(crate) async fn secret_names_have_a_limit_per_app(h: &dyn Harness) {
     )
     .await
     .unwrap();
+    // A prune (Kimi re-check r1, finding 3) leaves a row with a live value alone, and drops a
+    // row without one (its preview values too) without a change of the app's revision; its
+    // counter goes into the floor.
+    s.write(
+        &c,
+        other,
+        Write::new(
+            Declared::entered("LIVE_KEY"),
+            value(Environment::Live, 1, &[3; 40], None),
+            None,
+        ),
+    )
+    .await
+    .unwrap();
+    s.write(
+        &c,
+        other,
+        Write::new(
+            generated("OLD_TOKEN", None),
+            value(Environment::Preview, 1, &[3; 40], None),
+            None,
+        ),
+    )
+    .await
+    .unwrap();
+    let revision = s.revision(t, other).await.unwrap();
+    for w in [
+        Write::new(Declared::entered("LIVE_KEY"), Change::Prune, None),
+        Write::new(generated("OLD_TOKEN", None), Change::Prune, None),
+        Write::new(Declared::entered("NEVER_STORED"), Change::Prune, None),
+    ] {
+        s.write(&c, other, w).await.unwrap();
+    }
+    let names: Vec<String> = s
+        .rows(t, other)
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|r| r.name)
+        .collect();
+    assert_eq!(names, ["FLAG_0", "LIVE_KEY"]);
+    assert!(
+        s.values(t, other)
+            .await
+            .unwrap()
+            .iter()
+            .all(|v| v.name == "LIVE_KEY")
+    );
+    assert_eq!(s.revision(t, other).await.unwrap(), revision);
+    assert_eq!(s.floor(t, other).await.unwrap(), 1);
 }
 
 pub(crate) async fn run_all(h: &dyn Harness) {
@@ -1075,6 +1125,72 @@ mod tests {
             pool,
         };
         run_all(&h).await;
+    }
+
+    /// Kimi re-check r1 of W-4, finding 1: a row made while a removal of the same name is open
+    /// waits for it, and then starts its counter at the floor that the removal wrote (its
+    /// insert read the floor before), so the removed version is never used again.
+    #[sqlx::test(migrations = "../../migrations")]
+    async fn postgres_a_row_made_during_a_removal_starts_above_it(pool: sqlx::PgPool) {
+        let store = postgres::PgSecretStore::new(pool.clone());
+        let (t, u) = pg_tenant(&pool).await;
+        let app = pg_app(&pool, t, u).await;
+        let c = ctx(t, u);
+        let d = Declared::entered("STRIPE_KEY");
+        store
+            .write(
+                &c,
+                app,
+                Write::new(d.clone(), value(Environment::Live, 1, &[2; 40], None), None),
+            )
+            .await
+            .unwrap();
+        // The statements of a removal (Change::Remove), held open.
+        let mut tx = crate::journal::postgres::begin_tenant(&pool, t)
+            .await
+            .unwrap();
+        for stmt in [
+            "delete from app_secret_values where tenant_id = $1 and app_node_id = $2",
+            "delete from app_secrets where tenant_id = $1 and app_node_id = $2",
+            "insert into app_secret_floors (tenant_id, app_node_id, max_version, revision) \
+             values ($1, $2, 1, 2)",
+        ] {
+            sqlx::query(stmt)
+                .bind(t)
+                .bind(app)
+                .execute(&mut *tx)
+                .await
+                .unwrap();
+        }
+        let (s2, c2, d2) = (store.clone(), c.clone(), d.clone());
+        let made = tokio::spawn(async move {
+            s2.write(&c2, app, Write::new(d2, Change::Preview(true), None))
+                .await
+        });
+        tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+        assert!(!made.is_finished(), "the new row waits for the removal");
+        tx.commit().await.unwrap();
+        let row = made.await.unwrap().unwrap();
+        assert_eq!(row.max_version, 1);
+        assert_eq!(store.rows(t, app).await.unwrap()[0].max_version, 1);
+        // The next value takes version 2; version 1 is refused.
+        let e = store
+            .write(
+                &c,
+                app,
+                Write::new(d.clone(), value(Environment::Live, 1, &[3; 40], None), None),
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(e.to_api().hint.as_deref(), Some("secret_changed"));
+        store
+            .write(
+                &c,
+                app,
+                Write::new(d, value(Environment::Live, 2, &[3; 40], None), None),
+            )
+            .await
+            .unwrap();
     }
 
     /// The table never holds a value in plain text: what the store writes is what it was given
