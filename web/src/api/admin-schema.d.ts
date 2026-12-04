@@ -36,7 +36,8 @@ export interface paths {
         };
         /**
          * List every tenant with its approvals
-         * @description Every tenant in ID order (the order of creation). Platform admins only.
+         * @description Every tenant in ID order (the order of creation), with its app address slug and its
+         *     owners (`AdminOwner`, with the owner's verified email). Platform admins only.
          */
         get: operations["listAdminTenants"];
         put?: never;
@@ -110,6 +111,10 @@ export interface components {
              */
             sign_in_identity: string | null;
         };
+        /**
+         * @description A tenant as the console shows it. `app_slug`, `id` and `owners` tell two spaces with the
+         *     same name apart (card ADMIN-2).
+         */
         AdminTenant: {
             id: components["schemas"]["Uuid"];
             name: string;
@@ -121,6 +126,28 @@ export interface components {
             /** @description The tenant part of app addresses once it is fixed, else `null`. */
             app_slug: string | null;
             app_approval: components["schemas"]["AppApproval"];
+            /**
+             * @description The first owners of the tenant, at most 3, the earliest to join first. A personal
+             *     tenant has one owner, the person. Empty only for a tenant without owners.
+             */
+            owners: components["schemas"]["AdminOwner"][];
+            /** @description How many owners the tenant has; may be more than `owners` lists. */
+            owner_count: number;
+        };
+        /**
+         * @description An owner of a tenant (card ADMIN-2). The email is account data that a platform admin may
+         *     see (design 8.5): the console returns it only to platform admins and never logs it. It is
+         *     the owner's primary email, and only when a trusted provider verified it. Never use it to
+         *     match or merge accounts (design 4.2).
+         */
+        AdminOwner: {
+            user_id: components["schemas"]["Uuid"];
+            display_name: string;
+            /**
+             * @description The owner's primary email when it is verified, else `null`.
+             * @example mari@example.ee
+             */
+            email: string | null;
         };
         /** @description What a platform admin turned on for the tenant (`Tenant.app_approval` of the main API). */
         AppApproval: {

@@ -40,6 +40,12 @@ info:
     `platform_admin_sign_in_again` for a change; the person signs in again. (An interim step
     before the separate admin origin with passkeys only, backlog ADMIN-3.)
 
+    ## Account data
+    Each tenant lists its first owners with their display name and primary email, only when
+    the email is verified (`AdminOwner`, card ADMIN-2), so a platform admin can tell two spaces
+    with the same name apart. The console returns the email only to platform admins, never logs
+    it, and never uses it to match or merge accounts (design 4.2).
+
     ## Not here yet
     Plans, suspension of a tenant, blocking an app, abuse reports and system health (design
     12.3), and the separate admin origin with its own Zitadel organisation and passkeys only
@@ -82,7 +88,9 @@ paths:
       operationId: listAdminTenants
       tags: [platform]
       summary: List every tenant with its approvals
-      description: Every tenant in ID order (the order of creation). Platform admins only.
+      description: |
+        Every tenant in ID order (the order of creation), with its app address slug and its
+        owners (`AdminOwner`, with the owner's verified email). Platform admins only.
       parameters:
         - name: cursor
           in: query
@@ -211,7 +219,10 @@ components:
           examples: ['https://auth.staging.ruum.space#302155381921218817']
     AdminTenant:
       type: object
-      required: [id, name, kind, plan, region, created_at, app_slug, app_approval]
+      description: |
+        A tenant as the console shows it. `app_slug`, `id` and `owners` tell two spaces with the
+        same name apart (card ADMIN-2).
+      required: [id, name, kind, plan, region, created_at, app_slug, app_approval, owners, owner_count]
       properties:
         id:
           $ref: '../openapi.yaml#/components/schemas/Uuid'
@@ -232,6 +243,36 @@ components:
           description: The tenant part of app addresses once it is fixed, else `null`.
         app_approval:
           $ref: '#/components/schemas/AppApproval'
+        owners:
+          type: array
+          maxItems: 3
+          description: |
+            The first owners of the tenant, at most 3, the earliest to join first. A personal
+            tenant has one owner, the person. Empty only for a tenant without owners.
+          items:
+            $ref: '#/components/schemas/AdminOwner'
+        owner_count:
+          type: integer
+          minimum: 0
+          description: How many owners the tenant has; may be more than `owners` lists.
+    AdminOwner:
+      type: object
+      description: |
+        An owner of a tenant (card ADMIN-2). The email is account data that a platform admin may
+        see (design 8.5): the console returns it only to platform admins and never logs it. It is
+        the owner's primary email, and only when a trusted provider verified it. Never use it to
+        match or merge accounts (design 4.2).
+      required: [user_id, display_name, email]
+      properties:
+        user_id:
+          $ref: '../openapi.yaml#/components/schemas/Uuid'
+        display_name:
+          type: string
+          x-ruum-content-trust: untrusted
+        email:
+          type: [string, 'null']
+          description: The owner's primary email when it is verified, else `null`.
+          examples: ['mari@example.ee']
     AppApproval:
       type: object
       description: What a platform admin turned on for the tenant (`Tenant.app_approval` of the main API).
