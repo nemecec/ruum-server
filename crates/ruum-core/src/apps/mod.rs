@@ -1190,11 +1190,13 @@ impl AppService {
             None => None,
         };
         let previews = if edit && row.is_some() {
+            // The newest 100 open previews: ended ones are filtered in the query, so they
+            // never push a ready preview out of the page (card SEC-2).
             d.store
-                .list_deployments(
+                .list_open_previews(
                     ctx.tenant,
                     node.id,
-                    Some(Environment::Preview),
+                    crate::now(),
                     PageRequest {
                         cursor: None,
                         limit: Some(100),

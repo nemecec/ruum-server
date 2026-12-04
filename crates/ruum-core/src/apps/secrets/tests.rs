@@ -7,6 +7,7 @@ use crate::actor::PrincipalKind;
 use crate::agents::{AgentScope, Budget, NewAgent};
 use crate::apps::CreateApp;
 use crate::apps::deployments::{CreateDeployment, PublishDeployment, Published, SourceRequest};
+use crate::apps::store::DeploymentState;
 use crate::identity::VerifiedLogin;
 use crate::journal::EventType;
 use crate::nodes::{NewNode, NodeKind, OnConflict};
@@ -1885,6 +1886,104 @@ async fn the_cleanup_keeps_the_secrets_of_an_old_open_preview() {
         ["OLD_TOKEN"],
         "the open preview {old} keeps its secret"
     );
+}
+
+/// Inserts a copy of preview `of` in `state` with `expires_at`.
+async fn preview_copy(
+    w: &World,
+    app: NodeId,
+    of: Uuid,
+    state: DeploymentState,
+    expires_at: Option<time::OffsetDateTime>,
+) -> Uuid {
+    let d =
+        w.s.apps
+            .store()
+            .get_deployment(w.team.id, app, of)
+            .await
+            .unwrap()
+            .unwrap();
+    w.s.apps
+        .store()
+        .insert_deployment(
+            &w.m(),
+            crate::apps::store::NewDeployment {
+                image_digest: None,
+                id: Uuid::now_v7(),
+                app_node_id: app,
+                environment: Environment::Preview,
+                state,
+                short_id: crate::apps::slugs::short_id(),
+                label: None,
+                draft: None,
+                source: d.source.clone(),
+                archive: d.archive.clone(),
+                manifest: d.manifest.clone(),
+                stages: d.stages.clone(),
+                published_from: None,
+                new_chunks: Vec::new(),
+                expires_at,
+            },
+        )
+        .await
+        .unwrap()
+        .id
+}
+
+/// Card SEC-2 (backlog P-158, Kimi review of `fix/secrets-uploadbar`): `listAppSecrets` and
+/// the check of a write read every open preview, also one behind more than `PREVIEWS_READ`
+/// newer ended (expired, failed, superseded) previews and more than `PREVIEWS_READ` newer
+/// open ones.
+#[tokio::test]
+async fn the_list_names_the_secrets_of_an_old_open_preview() {
+    let w = world().await;
+    let app = w.app("Many previews").await;
+    let old = w
+        .deploy(app, "runtime: static\nsecrets: [OLD_KEY]\n")
+        .await
+        .unwrap();
+    let newer = w
+        .deploy(app, "runtime: static\nsecrets: [NEW_KEY]\n")
+        .await
+        .unwrap();
+    let past = Some(crate::now() - time::Duration::seconds(1));
+    let ended = [
+        (DeploymentState::Ready, past),
+        (DeploymentState::Failed, None),
+        (DeploymentState::Superseded, None),
+        (DeploymentState::Expired, None),
+    ];
+    for i in 0..=PREVIEWS_READ as usize {
+        let (state, expires_at) = ended[i % ended.len()];
+        preview_copy(&w, app, newer, state, expires_at).await;
+    }
+    let names = |list: Vec<AppSecretView>| -> Vec<String> {
+        list.into_iter().map(|v| v.name).collect::<Vec<_>>()
+    };
+    assert_eq!(
+        names(w.s.apps.list_app_secrets(&w.m(), app).await.unwrap()),
+        ["NEW_KEY", "OLD_KEY"],
+        "the open preview {old} behind ended ones is listed"
+    );
+    for _ in 0..=PREVIEWS_READ {
+        preview_copy(&w, app, newer, DeploymentState::Ready, None).await;
+    }
+    assert_eq!(
+        names(w.s.apps.list_app_secrets(&w.m(), app).await.unwrap()),
+        ["NEW_KEY", "OLD_KEY"],
+        "the open preview {old} behind open ones is listed"
+    );
+    // The write of a name only the old preview declares finds its declaration.
+    w.set(
+        &w.m(),
+        app,
+        "OLD_KEY",
+        serde_json::json!({ "value": "fixture-probe-value-aaaa" }),
+    )
+    .await
+    .unwrap();
+    let list = w.s.apps.list_app_secrets(&w.m(), app).await.unwrap();
+    assert!(list.iter().any(|v| v.name == "OLD_KEY" && v.set));
 }
 
 /// Kimi re-check r1 of W-4, second round, finding 3: a rotation waits for the live switch,
