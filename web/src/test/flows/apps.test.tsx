@@ -518,6 +518,27 @@ describe('access of app.yaml (card APP-1)', () => {
     await waitFor(() => expect(within(d).getByRole('button', { name: 'Publish' })).toBeDisabled())
     expect(await within(d).findByRole('button', { name: 'Try again' })).toBeInTheDocument()
     expect(within(d).queryByText(/app\.yaml asks for anyone/)).not.toBeInTheDocument()
+    // A retry that reads the space turns Publish on, with the outcome.
+    server.resetHandlers()
+    await user.click(within(d).getByRole('button', { name: 'Try again' }))
+    await waitFor(() => expect(within(d).getByRole('button', { name: 'Publish' })).toBeEnabled())
+    expect(within(d).getByText(/app\.yaml asks for anyone on the internet, so anyone with the address/)).toBeInTheDocument()
+  })
+
+  it('says at the first publish that the app stays shared for a guest of a personal space (Kimi re-check)', async () => {
+    approve(true)
+    const m = db.tenants.find((x) => x.tenant.id === ids.team)!
+    m.tenant.kind = 'personal'
+    m.role = 'guest'
+    const s = appState(appIds.app)
+    s.deployments = s.deployments.filter((d) => d.environment === 'preview')
+    s.liveId = null
+    s.deployments[0].manifest = { runtime: 'static', access: 'public' }
+    const { user } = renderApp(app)
+    await user.click(await screen.findByRole('button', { name: 'Publish Sortable plant list' }))
+    const d = await dialog(/^Publish .*\?$/)
+    expect(await within(d).findByText('app.yaml asks for anyone on the internet, but after the publish only people you share Garden planner with can use it.')).toBeInTheDocument()
+    expect(within(d).getByText('Only owners and admins of Analytical Engines can open an app to everyone on the internet.')).toBeInTheDocument()
   })
 
   it('offers no switch to a person who is not an owner or admin, also in a personal space (Kimi review, finding 2)', async () => {
