@@ -488,6 +488,40 @@ impl AppStore for MemoryAppStore {
         Ok(page_of(items, limit))
     }
 
+    async fn list_open_previews(
+        &self,
+        tenant: TenantId,
+        node: NodeId,
+        now: OffsetDateTime,
+        page: PageRequest,
+    ) -> Result<Page<DeploymentRow>> {
+        let after = page
+            .cursor
+            .as_ref()
+            .map(decode_deployment_cursor)
+            .transpose()?;
+        let limit = page.limit() as usize;
+        let mut items: Vec<DeploymentRow> = self
+            .st()
+            .deployments
+            .values()
+            .filter(|d| d.tenant_id == tenant && d.app_node_id == node)
+            .filter(|d| d.environment == Environment::Preview)
+            .filter(|d| {
+                matches!(
+                    d.state,
+                    DeploymentState::Pending | DeploymentState::Running | DeploymentState::Ready
+                )
+            })
+            .filter(|d| d.expires_at.is_none_or(|t| t > now))
+            .filter(|d| after.is_none_or(|(at, id)| (d.created_at, d.id) < (at, id)))
+            .cloned()
+            .collect();
+        items.sort_by_key(|d| std::cmp::Reverse((d.created_at, d.id)));
+        items.truncate(limit + 1);
+        Ok(page_of(items, limit))
+    }
+
     async fn set_deployment_state(
         &self,
         tenant: TenantId,

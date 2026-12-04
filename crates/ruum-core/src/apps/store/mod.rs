@@ -864,6 +864,18 @@ pub trait AppStore: Send + Sync {
         page: PageRequest,
     ) -> Result<Page<DeploymentRow>>;
 
+    /// The open previews of an app, newest first: preview deployments that are `pending`,
+    /// `running` or `ready` and not expired at `now`. The filter is part of the query, so a
+    /// page never fills with ended previews and an old open preview is never left out (card
+    /// SEC-2, backlog P-158). The cursor is the one of [`Self::list_deployments`].
+    async fn list_open_previews(
+        &self,
+        tenant: TenantId,
+        node: NodeId,
+        now: OffsetDateTime,
+        page: PageRequest,
+    ) -> Result<Page<DeploymentRow>>;
+
     /// Sets the state of a deployment. False when it does not exist in the tenant.
     async fn set_deployment_state(
         &self,
