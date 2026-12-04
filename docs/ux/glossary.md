@@ -108,6 +108,7 @@ separated by " / " or "; " and pair by position; one Estonian entry stands for a
 | hidden | A secret value agents never see | masked, redacted | peidetud |
 | write access / personal data access | Short-time extra access for agents (et: "kirjutamisõigus", the person's choice of 2026-12-02, not "kirjutusligipääs") | write grant | kirjutamisõigus (kirjutamisõigus-) / isikuandmete ligipääs (isikuandmete ligipääs-) |
 | approvals (platform admin) | What a platform admin turned on for a space: public apps, own domains | permits | lubatud võimalused (the person's choice of 2026-12-04; not "load", which clashes with the verb "Luba", nor "kinnitused", which are the one-off approvals of agents' database requests) |
+| secret | A named value an app gets at its start; Ruum never shows it. In Estonian name the secret itself, not its value: "Sisesta saladus", "Kustuta saladus", "Saladus puudub" (the person, 2026-12-04); "väärtus" only for the content itself ("saladuse väärtus") | variable, key | saladus (app secrets only; a secret data class stays „salajane“) |
 | request; Waiting for you; Approve / Deny | An agent asks a person | ticket | taotlus; Ootab sind; Kinnita / Keeldu |
 
 ### Apps and publishing (step 3, design 9.12)
