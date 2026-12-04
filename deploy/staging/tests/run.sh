@@ -68,6 +68,9 @@
 #   order of the steps, one rerun of an infrastructure or known flaky CI failure, the dispatch of
 #   images.yml, the repeats of the platform step, stop at the first failure, no token printed
 #   (tests/release.sh: a local origin, fake gh, docker and staging steps);
+# - (card REL-2) ops/netpol-probe.sh: a probe without an answer runs again (bounded), a path still
+#   without one is an INFRA line (exit 2), only a wrong answer is a FAIL (tests/netpol-probe.sh:
+#   a fake kubectl and nc);
 # - (card SBX-1) ops/first-sandbox-check.sh and testapps/node22-secret: the redaction in the pod's
 #   log and the node's CRI file, the write to /proc/1/fd/1, the launch ledger, the server log, the
 #   hand-made copy (I620-8) and the wake, with a fake kubectl, talosctl and curl
@@ -2949,6 +2952,9 @@ bash "$HERE/error-log.sh" || bad "error-log: tests/error-log.sh failed (above)"
 # Card REL-1: the release script (release.sh).
 echo "== release script (card REL-1)"
 bash "$HERE/release.sh" || bad "release: tests/release.sh failed (above)"
+# Card REL-2: the netpol probe's retries and infrastructure errors (ops/netpol-probe.sh).
+echo "== netpol probe retries (card REL-2)"
+bash "$HERE/netpol-probe.sh" || bad "netpol-probe: tests/netpol-probe.sh failed (above)"
 # Card SBX-1: the first-sandbox checks (ops/first-sandbox-check.sh, README "Turning the Kubernetes
 # runtime driver on" step 10).
 echo "== first-sandbox check (card SBX-1)"

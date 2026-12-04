@@ -602,11 +602,50 @@ echo 1 >"$S/netpol-rc"
 release ops/x
 code 1 "a failed netpol probe stops the release"
 not_called "rbac-check.sh live" "no rbac check after a failed netpol probe"
+has "status.sh --netpol failed (exit 1)" "a failed netpol probe (a wrong answer) says it failed"
 setup rbacfail
 echo 1 >"$S/rbac-rc"
 release ops/x
 code 1 "a failed live rbac check stops the release"
 has 'release FAILED at "9. checks of staging"' "names the failed step"
+
+echo "== release.sh: refused pushes and the netpol probe's infrastructure error (card REL-2)"
+# diverge NAME: origin gets branch NAME at another commit off main (a rebase rewrote the branch).
+diverge() {
+  "$REAL_GIT" -C "$W" checkout -q -b other main
+  echo other >"$W/other.txt"
+  "$REAL_GIT" -C "$W" add other.txt
+  "$REAL_GIT" -C "$W" commit -q -m "the old history"
+  "$REAL_GIT" -C "$W" push -q origin "other:refs/heads/$1" 2>/dev/null
+  "$REAL_GIT" -C "$W" checkout -q "$2"
+  "$REAL_GIT" -C "$W" branch -q -D other
+}
+setup rewritten
+old="$(diverge ops/x ops/x; origin_at rewritten ops/x)"
+release ops/x "$SHA"
+code 1 "a push refused because the branch exists with other history stops the release"
+has "the branch exists on origin with other history" "says the branch exists with other history"
+has "use a new name such as ops/x-r1" "names a new branch name (-r1)"
+[[ "$(origin_at rewritten ops/x)" == "$old" ]] && ok "release: origin's branch is left as it was (no force push)" || bad "release: origin's branch moved"
+not_called "--workflow ci.yml" "no ci is read after a refused push"
+setup rewritten2
+"$REAL_GIT" -C "$W" branch -q -m ops/x ops/x-r1
+diverge ops/x-r1 ops/x-r1
+release ops/x-r1 "$SHA"
+code 1 "a refused push of a -r1 branch stops the release"
+has "use a new name such as ops/x-r2" "names the next -rN name"
+setup pushfail
+echo push >"$S/git-fail"
+release ops/x "$SHA"
+code 1 "another push failure stops the release"
+has "git push of ops/x failed" "says the push failed"
+[[ "$OUT" != *"other history"* ]] && ok "release: a push failure without a rewritten branch does not claim other history" || bad "release: claims other history for a plain push failure"
+setup netpolinfra
+echo 2 >"$S/netpol-rc"
+release ops/x
+code 1 "a netpol probe without every answer (exit 2) stops the release"
+has "an infrastructure error, the admin tunnel or the API, not a policy failure" "names the netpol probe's exit 2 as an infrastructure error"
+not_called "rbac-check.sh live" "no rbac check after an incomplete netpol probe"
 
 [[ $failed == 0 ]] && echo "release: all passed"
 exit "$failed"
