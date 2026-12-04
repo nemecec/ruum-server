@@ -1471,6 +1471,91 @@ async fn stored_secret_names_have_a_limit_per_app() {
     );
 }
 
+/// A store whose first `Options` write fails.
+struct FailFirstOptions {
+    inner: Arc<dyn SecretStore>,
+    failed: std::sync::atomic::AtomicBool,
+}
+
+#[async_trait]
+impl SecretStore for FailFirstOptions {
+    async fn rows(&self, tenant: TenantId, app: NodeId) -> Result<Vec<SecretRow>> {
+        self.inner.rows(tenant, app).await
+    }
+    async fn values(&self, tenant: TenantId, app: NodeId) -> Result<Vec<SealedValue>> {
+        self.inner.values(tenant, app).await
+    }
+    async fn write(&self, ctx: &Context, app: NodeId, w: Write) -> Result<SecretRow> {
+        if matches!(w.change, Change::Options)
+            && !self.failed.swap(true, std::sync::atomic::Ordering::SeqCst)
+        {
+            return Err(Error::Internal("the options write fails once".into()));
+        }
+        self.inner.write(ctx, app, w).await
+    }
+    async fn revision(&self, tenant: TenantId, app: NodeId) -> Result<i64> {
+        self.inner.revision(tenant, app).await
+    }
+    async fn floor(&self, tenant: TenantId, app: NodeId) -> Result<i32> {
+        self.inner.floor(tenant, app).await
+    }
+    async fn due(
+        &self,
+        now: OffsetDateTime,
+        limit: u32,
+    ) -> Result<Vec<(TenantId, NodeId, String, OffsetDateTime)>> {
+        self.inner.due(now, limit).await
+    }
+    async fn delete_app(&self, tenant: TenantId, app: NodeId) -> Result<()> {
+        self.inner.delete_app(tenant, app).await
+    }
+}
+
+/// Kimi re-check r1 of W-4, round 4: a publish whose options cannot be written does not go
+/// live, so a new `rotate` is never lost; the next publish schedules it.
+#[tokio::test]
+async fn a_publish_goes_live_only_with_its_options() {
+    let w = world().await;
+    let app = w.app("Options fail").await;
+    let plain = "runtime: static\nsecrets:\n  SESSION_KEY:\n    generate: random-16-bytes\n";
+    go(&w, app, plain).await;
+    let inner = w.s.apps.secrets().unwrap().store().clone();
+    w.s.apps.set_secrets(AppSecrets::new(
+        Arc::new(FailFirstOptions {
+            inner: inner.clone(),
+            failed: std::sync::atomic::AtomicBool::new(false),
+        }),
+        w.s.tenant_keys.clone(),
+    ));
+    let weekly = "runtime: static\nsecrets:\n  SESSION_KEY:\n    generate: random-16-bytes\n    rotate: 7d\n";
+    let p = w.deploy(app, weekly).await.unwrap();
+    let live_before =
+        w.s.apps
+            .store()
+            .get_app(w.team.id, app)
+            .await
+            .unwrap()
+            .unwrap();
+    assert!(w.publish(&w.m(), app, p).await.is_err());
+    let live_after =
+        w.s.apps
+            .store()
+            .get_app(w.team.id, app)
+            .await
+            .unwrap()
+            .unwrap();
+    assert_eq!(
+        live_after.live_deployment_id, live_before.live_deployment_id,
+        "the release did not go live"
+    );
+    let row = inner.rows(w.team.id, app).await.unwrap().remove(0);
+    assert_eq!((row.rotate_days, row.next_rotation_at), (None, None));
+    w.publish(&w.m(), app, p).await.unwrap();
+    let row = inner.rows(w.team.id, app).await.unwrap().remove(0);
+    assert_eq!(row.rotate_days, Some(7));
+    assert!(row.next_rotation_at.is_some());
+}
+
 /// Kimi re-check r1 of W-4, third round, finding 1: the names of previews that failed (the
 /// sweeper never ends them) do not hold the places for good: a person's new name and the
 /// next preview drop them first.

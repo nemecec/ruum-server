@@ -78,12 +78,13 @@
 //!   built). A publish of a manifest whose entered secret has no value is `409 conflict` (hint
 //!   `secret_missing`, the name in `error.details.secret`), also before an agent's approval.
 //! - A generated secret with `rotate` is rotated by the sweep when it is due, with the app as
-//!   actor ([`AppService::rotate_due_secrets`]). After a publish has gone live, the live
-//!   manifest's options apply to a secret that has a value: a new or changed `rotate` schedules
-//!   the next rotation from the last one, a removed `rotate` stops it, and a changed generator
-//!   is recorded for the next rotation (`rotateAppSecret` or the schedule). No value changes at
-//!   a publish, and a publish that fails changes nothing (review of W-4, finding 3; second
-//!   review, A).
+//!   actor ([`AppService::rotate_due_secrets`]). A publish applies the new manifest's options
+//!   to a secret that has a value, under the app's live switch: a new or changed `rotate`
+//!   schedules the next rotation from the last one, a removed `rotate` stops it, and a changed
+//!   generator is recorded for the next rotation (`rotateAppSecret` or the schedule). No value
+//!   changes at a publish; a publish that fails puts the live manifest's options back, and one
+//!   whose options cannot be written does not go live (review of W-4, finding 3; second
+//!   review, A; Kimi re-check r1, round 4). Rotations take the same switch.
 
 pub mod memory;
 pub mod postgres;
@@ -1142,10 +1143,10 @@ impl AppService {
         self.manage_secret(ctx, app).await?;
         valid_name_or_404(name)?;
         let secrets = self.secrets_on()?;
-        // Under the live switch: a publish that applies new options to the secret after its
-        // release ([`Self::follow_live_secrets`]) never runs between the read of the declaration
-        // and the write, so a rotation never writes the options of a release that is no longer
-        // live (Kimi re-check r1 of W-4, second round, finding 3).
+        // Under the live switch: a publish that applies new options to the secret
+        // ([`Self::follow_live_secrets`]) never runs between the read of the declaration and
+        // the write, so a rotation never writes the options of a release that is no longer live
+        // (Kimi re-check r1 of W-4, second round, finding 3).
         let _switch = self.lock_live_switch(ctx.tenant, app).await?;
         let rows = secrets.store.rows(ctx.tenant, app).await?;
         let d = self.declaration_of(ctx.tenant, app, name, &rows).await?;
@@ -1365,7 +1366,7 @@ impl AppService {
         // A live value made before the switch is made with the declaration of the release that
         // is live now when it declares the secret as generated too: if this publish fails, the
         // live release starts with a value of its own generator and options. The new options
-        // apply after the switch ([`Self::follow_live_secrets`]; Kimi re-check r1 of W-4,
+        // apply under the live switch ([`Self::follow_live_secrets`]; Kimi re-check r1 of W-4,
         // finding 2).
         let live = match env {
             Environment::Live => self.declared_live(ctx.tenant, app).await?,
@@ -1425,9 +1426,10 @@ impl AppService {
         Ok(n)
     }
 
-    /// After a release went live (`manifest` is the live one now), every generated secret that
-    /// already has a live value follows the manifest's options. Called only after the release
-    /// committed, so a publish that fails changes no secret (second review of W-4, A).
+    /// Every generated secret that already has a live value follows the options of `manifest`
+    /// (no value changes). Called by a release under its live switch before it switches, and
+    /// with the old live manifest again when the release fails (second review of W-4, A; Kimi
+    /// re-check r1 of W-4, round 4).
     pub(crate) async fn follow_live_secrets(
         &self,
         ctx: &Context,

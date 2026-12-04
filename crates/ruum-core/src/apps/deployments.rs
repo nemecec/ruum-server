@@ -1104,7 +1104,8 @@ impl AppService {
         fail_closed(&manifest, self.node22().is_some(), self.secrets().is_some())?;
         // Card W-4: every entered secret has a value, and the generated ones get their live
         // values (made when missing) before anything switches. The options of the new manifest
-        // (generator, `rotate`, `overlap`) apply only after the switch (second review of W-4, A).
+        // (generator, `rotate`, `overlap`) apply under the live switch, and a release that fails
+        // puts the live manifest's back (second review of W-4, A; Kimi re-check r1, round 4).
         self.prepare_secrets(ctx, app.node_id, &manifest, Environment::Live)
             .await?;
         let server = node22::is_server(&manifest);
@@ -1173,6 +1174,13 @@ impl AppService {
             )
         };
         let checked = async {
+            // Card W-4: the generated secrets follow the options of the new manifest (no value
+            // changes), under the switch that rotations take too. A failure stops the release;
+            // a release that fails after this puts the options of the live manifest back below,
+            // so a failed publish leaves them as they were (second review of W-4, A), and a
+            // release never goes live without its options (Kimi re-check r1 of W-4, round 4).
+            self.follow_live_secrets(ctx, app.node_id, &manifest)
+                .await?;
             if let Some(index) = &index {
                 let image = index.image()?;
                 stages::start_static(
@@ -1291,14 +1299,6 @@ impl AppService {
                     tracing::error!(tenant = %ctx.tenant, app = %app.node_id, error = %e,
                         "the live bindings of a release could not be written");
                 }
-                // Card W-4: the generated secrets follow the options of the manifest that is
-                // live now; no value changes (second review of W-4, A). The release stands
-                // when this fails: it is logged, the next publish applies them, and the
-                // rotation sweep reads the live manifest itself.
-                if let Err(e) = self.follow_live_secrets(ctx, app.node_id, &manifest).await {
-                    tracing::error!(tenant = %ctx.tenant, app = %app.node_id, error = %e,
-                        "the secret options of a release could not be written");
-                }
                 self.notify_changed();
                 Ok(r)
             }
@@ -1306,6 +1306,14 @@ impl AppService {
                 // The hooks may have run for a switch that did not happen (card B-2).
                 self.repair_after_failed_switch(ctx.tenant, app.node_id)
                     .await;
+                // Card W-4: the generated secrets follow the live manifest's options again. A
+                // failure here is logged; a due rotation applies the live options itself.
+                if let Some(live) = before.as_ref()
+                    && let Err(r) = self.follow_live_secrets(ctx, app.node_id, live).await
+                {
+                    tracing::error!(tenant = %ctx.tenant, app = %app.node_id, error = %r,
+                        "the secret options of the live release could not be put back");
+                }
                 // Nothing went live: drop the copied index (the files stay, they are shared).
                 if index.is_some()
                     && let Err(d) = self.deps.sites.delete_index(ctx.tenant, id).await
