@@ -473,29 +473,64 @@ mod tests {
     /// A log writer for one test (card ERR-1: the log line of a 5xx).
     #[derive(Clone, Default)]
     struct Captured(Arc<Mutex<Vec<u8>>>);
-    impl std::io::Write for Captured {
+    impl Captured {
+        fn text(&self) -> String {
+            String::from_utf8(self.0.lock().unwrap().clone()).unwrap()
+        }
+    }
+
+    thread_local! {
+        /// The capture of the test that runs on this thread, if any (card REL-2).
+        static SINK: std::cell::RefCell<Option<Captured>> = const { std::cell::RefCell::new(None) };
+    }
+
+    /// The writer of the one process-wide subscriber: it writes to the capture of the current
+    /// thread and drops the line when the thread has none.
+    struct ThreadSink;
+    impl std::io::Write for ThreadSink {
         fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
-            self.0.lock().unwrap().extend_from_slice(buf);
+            SINK.with(|s| {
+                if let Some(c) = s.borrow().as_ref() {
+                    c.0.lock().unwrap().extend_from_slice(buf);
+                }
+            });
             Ok(buf.len())
         }
         fn flush(&mut self) -> std::io::Result<()> {
             Ok(())
         }
     }
-    impl Captured {
-        fn text(&self) -> String {
-            String::from_utf8(self.0.lock().unwrap().clone()).unwrap()
+
+    /// Ends the capture of this thread when dropped.
+    struct CaptureGuard;
+    impl Drop for CaptureGuard {
+        fn drop(&mut self) {
+            SINK.with(|s| *s.borrow_mut() = None);
         }
     }
-    fn capture() -> (Captured, tracing::subscriber::DefaultGuard) {
+
+    /// Captures the log lines of the current thread until the guard drops (card REL-2).
+    ///
+    /// A scoped subscriber per test (`set_default`) was flaky under parallel tests: while it is
+    /// the only live dispatcher, tracing-core decides a callsite's interest from the default
+    /// dispatcher of whichever thread hits the callsite first. A thread without a subscriber
+    /// caches "never", and the test's line is lost (CI run 47342342407). So the test binary has
+    /// one global subscriber that enables `INFO` and above everywhere, and each test reads only
+    /// the lines of its own thread (the tests run on a current-thread runtime).
+    fn capture() -> (Captured, CaptureGuard) {
+        static GLOBAL: std::sync::Once = std::sync::Once::new();
+        GLOBAL.call_once(|| {
+            let sub = tracing_subscriber::fmt()
+                .with_writer(|| ThreadSink)
+                .with_ansi(false)
+                .with_max_level(tracing::Level::INFO)
+                .finish();
+            tracing::subscriber::set_global_default(sub)
+                .expect("no other global subscriber in the tests of ruum-api");
+        });
         let out = Captured::default();
-        let w = out.clone();
-        let sub = tracing_subscriber::fmt()
-            .with_writer(move || w.clone())
-            .with_ansi(false)
-            .with_max_level(tracing::Level::INFO)
-            .finish();
-        (out, tracing::subscriber::set_default(sub))
+        SINK.with(|s| *s.borrow_mut() = Some(out.clone()));
+        (out, CaptureGuard)
     }
 
     /// ERR-1: an internal error answers with a reference and the generic message; the cause

@@ -10,7 +10,9 @@
 #   1. the checks of the commits origin/main..<sha>: <sha> is the tip of <branch> and main can
 #      fast-forward to it; every author and committer is neeme@praks.net; no Co-Authored-By line;
 #      gitleaks (Docker) exits 0. Its exit status is read directly, never through a pipe;
-#   2. push <branch> to origin (the credential helper of the GitHub user, for pushes only);
+#   2. push <branch> to origin (the credential helper of the GitHub user, for pushes only). A push
+#      that origin refuses because <branch> exists there with other history (a rebase rewrote it)
+#      says so and names a new branch name to use (<branch>-r1, or the next -rN) (card REL-2);
 #   3. wait for the `ci` run of the push of <sha> on <branch>;
 #   4. fast-forward main to <sha> and push it (a push that is no fast-forward is refused by git);
 #   5. wait for the `ci` run of the push of <sha> on main;
@@ -25,7 +27,9 @@
 #   9. status.sh --checks (it exits 0 also when a check fails, so a FAIL line in its output fails
 #      this step, and so does a missing success line of ops/smoke.sh, ops/smoke-apps.sh or
 #      ops/error-log-check.sh: a check that crashed prints no FAIL line); status.sh --netpol;
-#      tool.sh bash deploy/staging/ops/rbac-check.sh live.
+#      tool.sh bash deploy/staging/ops/rbac-check.sh live. The netpol probe's exit 2 (paths
+#      without an answer after its retries: the admin tunnel or the API) is named as an
+#      infrastructure error, not a policy failure; it stops the release too (card REL-2).
 # A failed run of ci or images is run again once (gh run rerun --failed) when every failed job
 # failed for an infrastructure reason (runner DNS, artifact upload, ...) or in a known flaky check
 # (the Docker sandbox memory check, backlog T-75, T-78, T-109); the log of every failed run is
@@ -126,6 +130,15 @@ push() {
 }
 
 now() { date +%s; }
+
+# next_name BRANCH: a new branch name for a rewritten branch: BRANCH-r1, or -r(N+1) for BRANCH-rN.
+next_name() {
+  if [[ "$1" =~ ^(.*)-r([0-9]+)$ ]]; then
+    printf '%s-r%d' "${BASH_REMATCH[1]}" "$((10#${BASH_REMATCH[2]} + 1))"
+  else
+    printf '%s-r1' "$1"
+  fi
+}
 
 # new_log FILE: makes an empty log file that only its owner can read (the logs hold CI and staging
 # output).
@@ -309,7 +322,16 @@ docker run --rm -v "$repo_dir:/repo" -v "$ROOT/.gitleaks.toml:/gitleaks.toml:ro"
 say "authors, Co-Authored-By and gitleaks: clean"
 
 step "2. push $branch"
-push -u origin "$sha:refs/heads/$branch" || die "git push of $branch failed"
+if ! push -u origin "$sha:refs/heads/$branch"; then
+  # A refused push of a rewritten branch: origin has the branch at a commit that is not an
+  # ancestor of $sha. Read origin's branch again to tell it from other push failures.
+  if git -C "$ROOT" fetch -q origin "+refs/heads/$branch:refs/remotes/origin/$branch" 2>/dev/null &&
+    there="$(git -C "$ROOT" rev-parse --verify -q "refs/remotes/origin/$branch^{commit}")" &&
+    ! git -C "$ROOT" merge-base --is-ancestor "$there" "$sha"; then
+    die "git push of $branch was refused: the branch exists on origin with other history (${there:0:12}, not an ancestor of ${sha:0:12}): use a new name such as $(next_name "$branch") (git branch -m $branch $(next_name "$branch")) and release again"
+  fi
+  die "git push of $branch failed"
+fi
 
 step "3. ci of $branch"
 wait_for ci.yml "$branch" push "ci of $branch"
@@ -388,7 +410,13 @@ for want in '^smoke: all checks passed$' '^smoke-apps: all checks passed$' \
   [[ $rc == 0 || $rc == 1 ]] || die "cannot read the output of status.sh --checks: $out"
   [[ $rc == 0 ]] || die "status.sh --checks has no line matching $want (a check did not finish); its output: $out"
 done
-run_logged netpol bash "$HERE/status.sh" --netpol || die "status.sh --netpol failed (exit $?); its output: $out"
+rc=0
+run_logged netpol bash "$HERE/status.sh" --netpol || rc=$?
+if [[ $rc == 2 ]]; then
+  die "status.sh --netpol could not probe every path (exit 2: an infrastructure error, the admin tunnel or the API, not a policy failure; its INFRA lines say which): run deploy/staging/status.sh --netpol again; its output: $out"
+elif [[ $rc != 0 ]]; then
+  die "status.sh --netpol failed (exit $rc); its output: $out"
+fi
 run_logged rbac bash "$HERE/tool.sh" bash deploy/staging/ops/rbac-check.sh live ||
   die "the live rbac check failed (exit $?); its output: $out"
 

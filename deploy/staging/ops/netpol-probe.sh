@@ -6,7 +6,12 @@
 # Tests TCP reachability from an unknown pod in a temporary namespace, from ephemeral containers
 # inside the real ruum-server, edge and (card I-6) gateway pods (same network identity, no fake pod
 # behind their Services), and from a sandbox: a pod of the runtime class gvisor in ruum-apps; and
-# the cluster registry from an unknown pod on every node. Prints PASS/FAIL per path; exit 1 on any FAIL.
+# the cluster registry from an unknown pod on every node. Prints PASS/FAIL per path.
+# A probe whose output lacks the answer of a path (the admin tunnel dropped, "Unable to connect to
+# the server: EOF", or a probe pod that printed nothing) runs again, up to NETPOL_PROBE_TRIES
+# times (default 3, NETPOL_PROBE_PAUSE seconds apart, default 5). A path still without an answer
+# is an infrastructure error, not a policy result: an INFRA line with the probe's last error line
+# (card REL-2). Exit 1 on any FAIL (a wrong answer), else 2 on any INFRA line, else 0.
 # Not read-only: it creates the namespace netpol-probe (deleted on exit), a short sandbox pod in
 # ruum-apps, and adds an ephemeral container to one ruum-server pod, one edge pod and one gateway
 # pod (Kubernetes keeps finished ephemeral
@@ -15,6 +20,11 @@
 set -uo pipefail
 IMG=busybox:1.37.0
 fail=0
+infra=0
+TRIES="${NETPOL_PROBE_TRIES:-3}"
+PAUSE="${NETPOL_PROBE_PAUSE:-5}"
+[[ "$TRIES" =~ ^[1-9][0-9]?$ ]] || { echo "netpol probe: NETPOL_PROBE_TRIES must be 1-99"; exit 2; }
+[[ "$PAUSE" =~ ^[0-9]+$ ]] || { echo "netpol probe: NETPOL_PROBE_PAUSE must be a number"; exit 2; }
 T_PG=pg-rw.data.svc.cluster.local:5432
 T_SPICE_HTTP=spicedb.authz.svc.cluster.local:8443
 T_SPICE_GRPC=spicedb.authz.svc.cluster.local:50051
@@ -34,10 +44,71 @@ probe_cmd() {
   printf '%s' "$s"
 }
 
+# answer <output> <target>: the probe's answer for the target (open or closed), or nothing. Only a
+# whole line "<target> open|closed" counts, so an error message that names the target does not.
+answer() {
+  awk -v t="$2" '$1 == t && NF == 2 && ($2 == "open" || $2 == "closed") { a = $2 } END { print a }' <<<"$1"
+}
+
+# probe <function> <args...> -- <targets...>: runs `<function> <args...> <targets...>` and prints
+# its output; runs it again (at most TRIES times in all) while a target has no answer. Each
+# function cleans up what a broken earlier try left behind.
+probe() {
+  local fn="$1" args=() targets=() out t i missing
+  shift
+  while [[ $# -gt 0 && "$1" != -- ]]; do args+=("$1"); shift; done
+  shift
+  targets=("$@")
+  for ((i = 1; i <= TRIES; i++)); do
+    out="$("$fn" ${args[@]+"${args[@]}"} "${targets[@]}" 2>&1)"
+    missing=0
+    for t in "${targets[@]}"; do [[ -n "$(answer "$out" "$t")" ]] || missing=$((missing + 1)); done
+    [[ $missing == 0 ]] && break
+    if ((i < TRIES)); then
+      echo "RETRY $fn ${args[*]-}: $missing of ${#targets[@]} paths without an answer (try $i of $TRIES): $(last_error "$out")" >&2
+      sleep "$PAUSE"
+    fi
+  done
+  printf '%s\n' "$out"
+}
+
+# last_error <output>: the last line of the output that is not an answer (a kubectl or tunnel
+# error), or a note that the probe printed nothing else.
+last_error() {
+  local e
+  e="$(awk '!(NF == 2 && ($2 == "open" || $2 == "closed")) && NF > 0' <<<"$1" | tail -n 1)"
+  printf '%s' "${e:-the probe printed no answer and no error}"
+}
+
 check() { # check <who> <output> <target> <want>
   local got
-  got="$(grep -F "$3 " <<<"$2" | awk '{print $2}' | tail -n 1)"
-  if [[ "$got" == "$4" ]]; then echo "PASS $1 -> $3 $got"; else echo "FAIL $1 -> $3: got '${got:-nothing}', want $4"; fail=1; fi
+  got="$(answer "$2" "$3")"
+  if [[ -z "$got" ]]; then
+    echo "INFRA $1 -> $3: no answer after $TRIES tries (not a policy result): $(last_error "$2")"; infra=1
+  elif [[ "$got" == "$4" ]]; then echo "PASS $1 -> $3 $got"
+  else echo "FAIL $1 -> $3: got '$got', want $4"; fail=1; fi
+}
+
+# pod_probe <name> <node or -> <targets...>: an unknown pod in netpol-probe (on that node, unless
+# -) that probes the targets. A pod of the same name that a dropped tunnel left behind goes first.
+pod_probe() {
+  local name="$1" node="$2" spec
+  shift 2
+  kubectl -n netpol-probe delete pod "$name" --ignore-not-found --wait=true >/dev/null 2>&1
+  spec='{"spec":{'
+  [[ "$node" == - ]] || spec+='"nodeName":"'"$node"'",'
+  spec+='"securityContext":{"runAsNonRoot":true,"runAsUser":65534,"seccompProfile":{"type":"RuntimeDefault"}},"containers":[{"name":"'"$name"'","image":"'$IMG'","command":["sh","-c","'"$(probe_cmd "$@")"'"],"securityContext":{"allowPrivilegeEscalation":false,"capabilities":{"drop":["ALL"]}}}]}}'
+  kubectl -n netpol-probe run "$name" --image=$IMG --restart=Never --rm -i --quiet --overrides="$spec" 2>&1
+}
+
+# sandbox_probe <name> <targets...>: a sandbox pod in ruum-apps (sandbox_spec) that probes the
+# targets.
+sandbox_probe() {
+  local name="$1" sb_spec
+  shift
+  kubectl -n ruum-apps delete pod "$name" --ignore-not-found --wait=true >/dev/null 2>&1
+  sb_spec="$(sandbox_spec "$(probe_cmd "$@")")"
+  kubectl -n ruum-apps run "$name" --image=$IMG --restart=Never --rm -i --quiet --overrides="$sb_spec" 2>&1
 }
 
 # sandbox_spec <shell command>: the pod overrides of a sandbox probe in ruum-apps. The admission
@@ -72,17 +143,19 @@ ALL=("$T_PG" "$T_SPICE_HTTP" "$T_SPICE_GRPC" "$T_ZITADEL" "$T_NATS" "$T_MAIL" "$
 kubectl create namespace netpol-probe >/dev/null
 kubectl label namespace netpol-probe pod-security.kubernetes.io/enforce=restricted >/dev/null
 trap 'kubectl delete namespace netpol-probe --wait=false >/dev/null 2>&1' EXIT
-out="$(kubectl -n netpol-probe run probe --image=$IMG --restart=Never --rm -i --quiet \
-  --overrides='{"spec":{"securityContext":{"runAsNonRoot":true,"runAsUser":65534,"seccompProfile":{"type":"RuntimeDefault"}},"containers":[{"name":"probe","image":"'$IMG'","command":["sh","-c","'"$(probe_cmd "${ALL[@]}")"'"],"securityContext":{"allowPrivilegeEscalation":false,"capabilities":{"drop":["ALL"]}}}]}}' 2>&1)"
+out="$(probe pod_probe probe - -- "${ALL[@]}")"
 for t in "${ALL[@]}"; do check unknown-pod "$out" "$t" closed; done
 
 # 2./3. Inside the real pods, through an ephemeral container (restricted profile).
 inside() { # inside <ns> <selector> <targets...>
-  local ns="$1" sel="$2" pod name
+  local ns="$1" sel="$2" pod name out
   shift 2
-  pod="$(kubectl -n "$ns" get pods -l "$sel" -o jsonpath='{.items[0].metadata.name}')"
-  name="probe-$(date +%s)"
-  kubectl -n "$ns" debug "$pod" --profile=restricted --image=$IMG -c "$name" --quiet -- sh -c "$(probe_cmd "$@")" >/dev/null 2>&1
+  pod="$(kubectl -n "$ns" get pods -l "$sel" -o jsonpath='{.items[0].metadata.name}' 2>&1)" ||
+    { echo "cannot find a pod $sel in $ns: $pod"; return 1; }
+  [[ -n "$pod" ]] || { echo "no pod $sel in $ns"; return 1; }
+  name="probe-$(date +%s)-$RANDOM"
+  out="$(kubectl -n "$ns" debug "$pod" --profile=restricted --image=$IMG -c "$name" --quiet -- sh -c "$(probe_cmd "$@")" 2>&1 >/dev/null)" ||
+    { echo "kubectl debug $ns/$pod failed: $(tail -n 1 <<<"$out")"; return 1; }
   for _ in $(seq 1 30); do
     kubectl -n "$ns" get pod "$pod" -o jsonpath="{.status.ephemeralContainerStatuses[?(@.name=='$name')].state.terminated.reason}" 2>/dev/null | grep -q . && break
     sleep 2
@@ -90,7 +163,7 @@ inside() { # inside <ns> <selector> <targets...>
   kubectl -n "$ns" logs "$pod" -c "$name" 2>&1
 }
 
-out="$(inside ruum app=ruum-server "${ALL[@]}")"
+out="$(probe inside ruum app=ruum-server -- "${ALL[@]}")"
 check ruum-server "$out" "$T_PG" open
 check ruum-server "$out" "$T_SPICE_HTTP" open
 check ruum-server "$out" "$T_SPICE_GRPC" closed
@@ -99,7 +172,7 @@ check ruum-server "$out" "$T_NATS" open
 check ruum-server "$out" "$T_MAIL" open
 check ruum-server "$out" "$T_EDGE" closed
 
-out="$(inside edge app=ruum-edge "${ALL[@]}")"
+out="$(probe inside edge app=ruum-edge -- "${ALL[@]}")"
 check edge "$out" "$T_SERVER" open
 check edge "$out" "$T_SERVER_INT" open
 check edge "$out" "$T_ZITADEL" open
@@ -115,18 +188,17 @@ else
   T_GW=ruum-gateway.ruum.svc.cluster.local:8494
   T_EG=ruum-egress.ruum.svc.cluster.local:3128
   APPS=("$T_GW" "$T_EG")
-  out="$(kubectl -n netpol-probe run probe2 --image=$IMG --restart=Never --rm -i --quiet \
-    --overrides='{"spec":{"securityContext":{"runAsNonRoot":true,"runAsUser":65534,"seccompProfile":{"type":"RuntimeDefault"}},"containers":[{"name":"probe2","image":"'$IMG'","command":["sh","-c","'"$(probe_cmd "${APPS[@]}")"'"],"securityContext":{"allowPrivilegeEscalation":false,"capabilities":{"drop":["ALL"]}}}]}}' 2>&1)"
+  out="$(probe pod_probe probe2 - -- "${APPS[@]}")"
   check unknown-pod "$out" "$T_GW" closed
   check unknown-pod "$out" "$T_EG" closed
-  out="$(inside edge app=ruum-edge "$T_GW" "$T_EG")"
+  out="$(probe inside edge app=ruum-edge -- "$T_GW" "$T_EG")"
   check edge "$out" "$T_GW" open
   check edge "$out" "$T_EG" closed
-  out="$(inside ruum app=ruum-server "$T_GW" "$T_EG")"
+  out="$(probe inside ruum app=ruum-server -- "$T_GW" "$T_EG")"
   check ruum-server "$out" "$T_GW" closed
   check ruum-server "$out" "$T_EG" closed
   # The gateway has an egress policy: the core's internal listener and Postgres, nothing else here.
-  out="$(inside ruum app=ruum-gateway "${ALL[@]}" "$T_EG")"
+  out="$(probe inside ruum app=ruum-gateway -- "${ALL[@]}" "$T_EG")"
   check gateway "$out" "$T_SERVER_INT" open
   check gateway "$out" "$T_PG" open
   check gateway "$out" "$T_SERVER" closed
@@ -142,8 +214,7 @@ else
   S_INT="$(ip ruum ruum-server-internal):8493" S_PG="$(ip data pg-rw):5432" S_SPICE="$(ip authz spicedb):8443"
   S_DNS="$(ip kube-system kube-dns):53" S_META=169.254.169.254:80 S_NET=1.1.1.1:443
   SB=("$S_EG" "$S_GW" "$S_SRV" "$S_INT" "$S_PG" "$S_SPICE" "$S_DNS" "$S_META" "$S_NET")
-  sb_spec="$(sandbox_spec "$(probe_cmd "${SB[@]}")")"
-  out="$(kubectl -n ruum-apps run sandbox-probe --image=$IMG --restart=Never --rm -i --quiet --overrides="$sb_spec" 2>&1)"
+  out="$(probe sandbox_probe sandbox-probe -- "${SB[@]}")"
   check sandbox "$out" "$S_EG" open
   for t in "$S_GW" "$S_SRV" "$S_INT" "$S_PG" "$S_SPICE" "$S_DNS" "$S_META" "$S_NET"; do check sandbox "$out" "$t" closed; done
 fi
@@ -174,17 +245,16 @@ else
   while read -r node _ <&3; do
     [[ -n "$node" ]] || continue
     probed=$((probed + 1))
-    out="$(kubectl -n netpol-probe run "probe-reg-$node" --image=$IMG --restart=Never --rm -i --quiet \
-      --overrides='{"spec":{"nodeName":"'"$node"'","securityContext":{"runAsNonRoot":true,"runAsUser":65534,"seccompProfile":{"type":"RuntimeDefault"}},"containers":[{"name":"probe","image":"'$IMG'","command":["sh","-c","'"$(probe_cmd "$T_REG")"'"],"securityContext":{"allowPrivilegeEscalation":false,"capabilities":{"drop":["ALL"]}}}]}}' 2>&1)"
+    out="$(probe pod_probe "probe-reg-$node" "$node" -- "$T_REG")"
     check "unknown-pod@$node" "$out" "$T_REG" closed
   done 3<<<"$nodes_snap"
   [[ -z "$nodes_snap" || "$probed" == "$(grep -c . <<<"$nodes_snap")" ]] ||
     { echo "FAIL the cluster registry: probed $probed of $(grep -c . <<<"$nodes_snap") nodes"; fail=1; }
-  out="$(inside edge app=ruum-edge "$T_REG")"
+  out="$(probe inside edge app=ruum-edge -- "$T_REG")"
   check edge "$out" "$T_REG" closed
-  out="$(inside ruum app=ruum-server "$T_REG")"
+  out="$(probe inside ruum app=ruum-server -- "$T_REG")"
   check ruum-server "$out" "$T_REG" open
-  out="$(kubectl -n ruum-apps run sandbox-probe-reg --image=$IMG --restart=Never --rm -i --quiet --overrides="$(sandbox_spec "$(probe_cmd "$T_REG")")" 2>&1)"
+  out="$(probe sandbox_probe sandbox-probe-reg -- "$T_REG")"
   check sandbox "$out" "$T_REG" closed
   # No ordinary pod may take the node's addresses: a host-network pod is refused (server-side dry
   # run in the restricted namespace netpol-probe), and only kube-system and local-path-storage
@@ -228,5 +298,11 @@ else
   fi
 fi
 
-[[ $fail == 0 ]] && echo "netpol probe: all paths as expected" || echo "netpol probe: FAILED"
-exit "$fail"
+if [[ $fail != 0 ]]; then
+  echo "netpol probe: FAILED (a path got a wrong answer)"
+  exit 1
+elif [[ $infra != 0 ]]; then
+  echo "netpol probe: INCOMPLETE (no wrong answer, but some paths had no answer: an infrastructure error; run it again)"
+  exit 2
+fi
+echo "netpol probe: all paths as expected"
