@@ -567,20 +567,21 @@ impl TenantStore for PgTenantStore {
         if tenants.is_empty() {
             return Ok(HashMap::new());
         }
-        // Spans tenants (the system flag): the platform admin console only (card ADMIN-2). The
-        // email leaves the database only when it is verified and the user is not deleted.
+        // Spans tenants (the system flag): the platform admin console only (card ADMIN-2). A
+        // deleted user is neither listed nor counted; the email leaves the database only when it
+        // is verified.
         let ids: Vec<Uuid> = tenants.iter().map(|t| t.0).collect();
         let mut tx = self.area.system().await?;
         let rows = sqlx::query(
             "select tenant_id, user_id, display_name, email, n from ( \
                  select m.tenant_id, m.user_id, u.display_name, \
-                        case when u.email_verified and u.deleted_at is null \
-                             then u.email end as email, \
+                        case when u.email_verified then u.email end as email, \
                         count(*) over (partition by m.tenant_id) as n, \
                         row_number() over (partition by m.tenant_id \
                                            order by m.joined_at, m.user_id) as rn \
                  from memberships m join users u on u.id = m.user_id \
                  where m.tenant_id = any($1) and m.role = 'owner' \
+                   and u.deleted_at is null \
              ) o where rn <= $2 order by tenant_id, rn",
         )
         .bind(&ids)

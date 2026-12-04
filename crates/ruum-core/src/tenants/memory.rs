@@ -136,21 +136,22 @@ impl TenantStore for MemoryTenantStore {
         let st = self.area.lock();
         let mut out = HashMap::new();
         for t in tenants {
-            let mut owners: Vec<(&UserId, &MembershipRow)> = st
+            // Only owners whose user exists are listed and counted (the memory store has no
+            // deleted users; a missing one counts as deleted).
+            let mut owners: Vec<_> = st
                 .memberships
                 .iter()
                 .filter(|((tt, _), m)| tt == t && m.role == MemberRole::Owner)
-                .map(|((_, u), m)| (u, m))
+                .filter_map(|((_, u), m)| st.users.get(u).map(|r| (u, m, r)))
                 .collect();
             if owners.is_empty() {
                 continue;
             }
-            owners.sort_by_key(|(u, m)| (m.joined_at, m.order, u.0));
+            owners.sort_by_key(|(u, m, _)| (m.joined_at, m.order, u.0));
             let first = owners
                 .iter()
                 .take(limit as usize)
-                .filter_map(|(u, _)| st.users.get(u))
-                .map(|r| TenantOwner {
+                .map(|(_, _, r)| TenantOwner {
                     user_id: r.user.id,
                     display_name: r.user.display_name.clone(),
                     verified_email: r.user.email_verified.then(|| r.user.email.clone()),

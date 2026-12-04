@@ -345,8 +345,8 @@ pub trait TenantStore: Send + Sync {
     }
     /// A system lookup of the owners of each of `tenants`, for the platform admin console only
     /// (`crate::admin`, card ADMIN-2): the number of owners and the first `limit` of them, the
-    /// earliest to join first. A tenant without owners is missing from the map. The default
-    /// knows none.
+    /// earliest to join first. A deleted user is neither listed nor counted. A tenant without
+    /// owners is missing from the map. The default knows none.
     async fn owners_of(
         &self,
         tenants: &[TenantId],

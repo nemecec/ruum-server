@@ -226,7 +226,9 @@ From the UX review of 2026-12-01 (findings C10 to C12, rule R9), card ET-1.
 | Invite toast | Invitation on its way to *email*. / 3 invitations are on their way. |
 | Invitation row | Invited, waiting. Ends 13 Nov 2026. [Cancel invitation] |
 | Accept page | *Person* invited you to *Space*. / Sign in to join. / [Join *Space*] |
-| Joined | You're in! Welcome to *Space*. |
+| Accept page, personal space | *Person* invited you to their personal space. (the space still has the inviter's name) / *Person* invited you to the personal space *Space*. (renamed) / [Join the personal space *Space*] / As a guest, you see only what is shared with you in this personal space. |
+| Joined | You're in! Welcome to *Space*. / You're in! Welcome to the personal space *Space*. |
+| Personal space name | A personal space has the person's plain name ("Neeme Praks"), with no suffix in any language; never "*Name*'s space". Where someone else sees it, the kind is said apart: "Personal space · Your role: Guest", "the personal space *Space*". |
 | Remove member, confirm | Title: Remove *Name* from *Space*? Body: They lose access to everything in this space at once. Their 2 agents are paused, their 3 links are turned off, and their app passwords stop working. Their files stay. Button: Remove *Name* |
 | Last owner | A space needs at least one owner. |
 | Sharing rules | Allow links / Allow links that can edit / Longest a link works (days; leave empty for no limit) / Allow guests / Members can share |
@@ -527,6 +529,7 @@ recipient's language (design 12.4).
 | Email | Subject | Body (plain text) |
 |---|---|---|
 | Invitation to a space | *Person* invited you to *Space* on Ruum | *Person* invited you to join the Ruum space "*Space*" as *a member*. / Open this link to join: *link* / The link works until *21 November 2026*. / Message from *Person*: *message* / If you didn't expect this email, you can ignore it. |
+| Invitation to a personal space | *Person* invited you to their personal space on Ruum (the space has the inviter's name) / *Person* invited you to the personal space *Space* on Ruum (renamed) | *Person* invited you to join their personal Ruum space as *a guest*. / (renamed) *Person* invited you to join the personal Ruum space "*Space*" as *a guest*. / The rest as in "Invitation to a space". |
 | Shared with you | *Person* shared "*Item*" with you | *Person* shared the *folder* "*Item*" with you on Ruum. You *can edit* it. / Message from *Person*: *message* / Open it: *link* / (email grant) To open it, sign in to Ruum with this email address (*address*). New to Ruum? Create an account with this address and verify it first. / If you didn't expect this email, you can ignore it. |
 
 The HTML part says the same, with the link as "Join the space" or "Open the *folder*". Role words

@@ -83,12 +83,18 @@ function kindLabel(s: AdminTenant): string {
   return s.kind === 'personal' ? t('platform.kind.personal') : t('platform.kind.team')
 }
 
-/** Who owns the space: the owner's verified email, else the name; for a team, also how many more. */
-function ownerLine(s: AdminTenant): string {
-  const first = s.owners[0]
+/**
+ * Who owns the space: the owner's verified email, else the name; for a team, also how many more.
+ * `null` when the answer has no owners at all: a server of the previous release during a rolling
+ * update (design 12.7), so the row shows the kind only instead of failing.
+ */
+function ownerLine(s: AdminTenant): string | null {
+  const owners = s.owners as AdminTenant['owners'] | undefined
+  if (!owners) return null
+  const first = owners[0]
   if (!first) return t('platform.owners.none')
   const owner = first.email ?? t('platform.owner.unverified', { name: first.display_name })
-  return t('platform.owners', { owner, more: Math.max(0, s.owner_count - 1) })
+  return t('platform.owners', { owner, more: Math.max(0, (s.owner_count ?? owners.length) - 1) })
 }
 
 /** The end of the space ID: the start of a UUIDv7 is its creation time, so spaces made the same day share it. */
@@ -159,7 +165,7 @@ function Spaces() {
                       {s.name}
                       {/* The kind apart from the name (a personal space has its owner's plain name, P-152), then the owner. */}
                       <Text as="span" block tone="muted" size="sm">
-                        {kindLabel(s)} · {ownerLine(s)}
+                        {[kindLabel(s), ownerLine(s)].filter(Boolean).join(' · ')}
                       </Text>
                       <NarrowMeta>
                         {s.app_slug ?? t('platform.address.none')} · {shortId(s.id)}

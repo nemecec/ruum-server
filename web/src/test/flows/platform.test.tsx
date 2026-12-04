@@ -3,8 +3,10 @@
 // verified email, the app address, the space ID with a copy button).
 
 import { screen, waitFor, within } from '@testing-library/react'
+import { http, HttpResponse } from 'msw'
 import { describe, expect, it } from 'vitest'
 import { db } from '../../mocks/db'
+import { server } from '../../mocks/node'
 import { MOCK_SIGN_IN_ID, platformChanges, setPlatformAdmin, setStaleSignIn } from '../../mocks/platform'
 import { dialog, ids, personal, renderApp } from '../render'
 import { recordRequests } from '../requests'
@@ -100,6 +102,36 @@ describe('Ruum admin console', () => {
     expect(within(jaan).getByText('Personal space · Jaan Kask (email not verified)')).toBeInTheDocument()
     const bakery = within(table).getByRole('rowheader', { name: /^Tallinn Bakery/ })
     expect(within(bakery).getByText('Team space · mari@example.ee and 2 more owners')).toBeInTheDocument()
+  })
+
+  it('still lists the spaces when a server of the previous release answers without owners', async () => {
+    // During a rolling update (design 12.7) a tab with this web app can reach a server that does
+    // not send `owners` and `owner_count` yet: the row shows the kind only, the page does not fail.
+    setPlatformAdmin(true)
+    server.use(
+      http.get('/v1/platform/tenants', () =>
+        HttpResponse.json({
+          items: [
+            {
+              id: '0190a000-0000-7000-8000-00000000b001',
+              name: 'Old Answer Space',
+              kind: 'team',
+              plan: 'team',
+              region: 'hel1',
+              created_at: '2026-11-20T10:00:00Z',
+              app_slug: null,
+              app_approval: { public_apps: false, custom_domains: false },
+            },
+          ],
+          next_cursor: null,
+        }),
+      ),
+    )
+    renderApp(`${personal}/platform`)
+    const table = await screen.findByRole('table', { name: 'All spaces' })
+    const row = within(table).getByRole('rowheader', { name: /^Old Answer Space/ })
+    expect(within(row).getByText('Team space')).toBeInTheDocument()
+    expect(within(row).queryByText(/owner/)).not.toBeInTheDocument()
   })
 
   it('shows the console in Estonian', async () => {

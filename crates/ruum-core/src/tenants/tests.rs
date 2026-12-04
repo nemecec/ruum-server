@@ -1253,6 +1253,33 @@ async fn owners_of_shows_owners_with_verified_emails_only(a: Area) {
     assert_eq!(one[&t.tenant.id].count, 2);
     assert_eq!(one[&t.tenant.id].first.len(), 1);
     assert!(a.tenants.owners_of(&[], 3).await.unwrap().is_empty());
+    // A deleted user is neither listed nor counted (Postgres: no code path deletes users yet, so
+    // the flag is set in SQL).
+    if let Some(pool) = &a.pool {
+        let mut tx = pool.begin().await.unwrap();
+        sqlx::query("select set_config('ruum.system', 'on', true)")
+            .execute(&mut *tx)
+            .await
+            .unwrap();
+        let n = sqlx::query("update users set deleted_at = now() where id = $1")
+            .bind(t.member.id)
+            .execute(&mut *tx)
+            .await
+            .unwrap()
+            .rows_affected();
+        assert_eq!(n, 1);
+        tx.commit().await.unwrap();
+        let after = a.tenants.owners_of(&[t.tenant.id], 3).await.unwrap();
+        assert_eq!(after[&t.tenant.id].count, 1);
+        assert_eq!(
+            after[&t.tenant.id]
+                .first
+                .iter()
+                .map(|o| o.user_id)
+                .collect::<Vec<_>>(),
+            [t.owner.id]
+        );
+    }
 }
 
 crate::conformance!(
