@@ -325,10 +325,16 @@ export function PublishDialog(props: {
   const asksPublic =
     !back && !live && (d.manifest as { access?: unknown } | null)?.access === 'public' && (app.settings.access ?? 'platform') !== 'public'
   const space = useApi(() => (asksPublic ? getTenant(tenant.id) : Promise.resolve(null)), [tenant.id, asksPublic])
-  const notApproved = space.data?.app_approval?.public_apps === false
-  const notAdmin = tenant.kind === 'team' && !isAdmin
-  const opensPublic = asksPublic && space.data?.app_approval?.public_apps === true && !notAdmin && Boolean(app.my_permissions?.configure)
-  const staysShared = asksPublic && !space.loading && !opensPublic
+  // The outcome is known only once the space's approval is read: until then (or when the read
+  // failed) neither outcome is promised and Publish waits (Kimi review of APP-1, finding 1).
+  const approval = space.data?.app_approval?.public_apps
+  const accessKnown = !asksPublic || (!space.loading && !space.error && typeof approval === 'boolean')
+  const notApproved = approval === false
+  // The server checks the person's tenant role in every space kind (a guest of a personal space
+  // with `manage` is not an owner; Kimi review of APP-1, finding 2).
+  const notAdmin = !isAdmin
+  const opensPublic = asksPublic && accessKnown && approval === true && !notAdmin && Boolean(app.my_permissions?.configure)
+  const staysShared = asksPublic && accessKnown && !opensPublic
   const message = back
     ? force
       ? t('apps.back.migration')
@@ -381,12 +387,13 @@ export function PublishDialog(props: {
             </Stack>
           </Note>
         )}
+        {asksPublic && space.error ? <ErrorNote error={space.error} onRetry={space.reload} /> : null}
         <ErrorNote error={error} />
         <Actions>
           <Button onClick={props.onClose} disabled={busy}>
             {t('common.cancel')}
           </Button>
-          <Button variant="primary" disabled={busy || changes === null} busy={busy} onClick={() => void confirm()}>
+          <Button variant="primary" disabled={busy || changes === null || !accessKnown} busy={busy} onClick={() => void confirm()}>
             {back ? (force ? t('apps.back.anyway') : t('apps.back')) : t('apps.publish')}
           </Button>
         </Actions>

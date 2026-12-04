@@ -502,4 +502,34 @@ describe('access of app.yaml (card APP-1)', () => {
     expect(await within(d).findByText('app.yaml asks for anyone on the internet, but after the publish only people you share Garden planner with can use it.')).toBeInTheDocument()
     expect(within(d).getByText('It becomes version 1, the first live version of Garden planner. People you share the app with can use it at its address.')).toBeInTheDocument()
   })
+
+  it('promises no outcome and keeps Publish off while the space cannot be read (Kimi review, finding 1)', async () => {
+    approve(true)
+    const s = appState(appIds.app)
+    s.deployments = s.deployments.filter((d) => d.environment === 'preview')
+    s.liveId = null
+    s.deployments[0].manifest = { runtime: 'static', access: 'public' }
+    const { user } = renderApp(app)
+    const publishButton = await screen.findByRole('button', { name: 'Publish Sortable plant list' })
+    // The space read fails from now on (the dialog reads it when it opens).
+    server.use(http.get('*/v1/tenants/:id', () => HttpResponse.json({ error: { code: 'internal', message: 'boom' } }, { status: 500 })))
+    await user.click(publishButton)
+    const d = await dialog(/^Publish .*\?$/)
+    await waitFor(() => expect(within(d).getByRole('button', { name: 'Publish' })).toBeDisabled())
+    expect(await within(d).findByRole('button', { name: 'Try again' })).toBeInTheDocument()
+    expect(within(d).queryByText(/app\.yaml asks for anyone/)).not.toBeInTheDocument()
+  })
+
+  it('offers no switch to a person who is not an owner or admin, also in a personal space (Kimi review, finding 2)', async () => {
+    approve(true)
+    liveAsksPublic()
+    const m = db.tenants.find((x) => x.tenant.id === ids.team)!
+    m.tenant.kind = 'personal'
+    m.role = 'guest'
+    renderApp(app)
+    const text = await screen.findByText(/^app\.yaml asks for anyone on the internet/)
+    const note = text.closest('.ui-note') as HTMLElement
+    expect(await within(note).findByText('Only owners and admins of Analytical Engines can open an app to everyone on the internet.')).toBeInTheDocument()
+    expect(within(note).queryByRole('button')).not.toBeInTheDocument()
+  })
 })
