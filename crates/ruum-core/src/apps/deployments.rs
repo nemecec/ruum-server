@@ -1179,7 +1179,7 @@ impl AppService {
             // a release that fails after this puts the options of the live manifest back below,
             // so a failed publish leaves them as they were (second review of W-4, A), and a
             // release never goes live without its options (Kimi re-check r1 of W-4, round 4).
-            self.follow_live_secrets(ctx, app.node_id, &manifest)
+            self.follow_live_secrets(ctx, app.node_id, &manifest, false)
                 .await?;
             if let Some(index) = &index {
                 let image = index.image()?;
@@ -1299,6 +1299,15 @@ impl AppService {
                     tracing::error!(tenant = %ctx.tenant, app = %app.node_id, error = %e,
                         "the live bindings of a release could not be written");
                 }
+                // Card W-4: a schedule that the new live manifest no longer asks for ends now. A
+                // failure leaves it to the sweeper, which stops it without a rotation when due.
+                if let Err(e) = self
+                    .follow_live_secrets(ctx, app.node_id, &manifest, true)
+                    .await
+                {
+                    tracing::warn!(tenant = %ctx.tenant, app = %app.node_id, error = %e,
+                        "the secret schedules of a release could not be ended");
+                }
                 self.notify_changed();
                 Ok(r)
             }
@@ -1309,7 +1318,7 @@ impl AppService {
                 // Card W-4: the generated secrets follow the live manifest's options again. A
                 // failure here is logged; a due rotation applies the live options itself.
                 if let Some(live) = before.as_ref()
-                    && let Err(r) = self.follow_live_secrets(ctx, app.node_id, live).await
+                    && let Err(r) = self.follow_live_secrets(ctx, app.node_id, live, true).await
                 {
                     tracing::error!(tenant = %ctx.tenant, app = %app.node_id, error = %r,
                         "the secret options of the live release could not be put back");

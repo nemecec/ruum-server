@@ -1471,14 +1471,15 @@ async fn stored_secret_names_have_a_limit_per_app() {
     );
 }
 
-/// A store whose first `Options` write fails.
-struct FailFirstOptions {
+/// A store whose `at`-th `Options` write (1-based) fails.
+struct FailOptionsAt {
     inner: Arc<dyn SecretStore>,
-    failed: std::sync::atomic::AtomicBool,
+    at: usize,
+    seen: std::sync::atomic::AtomicUsize,
 }
 
 #[async_trait]
-impl SecretStore for FailFirstOptions {
+impl SecretStore for FailOptionsAt {
     async fn rows(&self, tenant: TenantId, app: NodeId) -> Result<Vec<SecretRow>> {
         self.inner.rows(tenant, app).await
     }
@@ -1487,7 +1488,7 @@ impl SecretStore for FailFirstOptions {
     }
     async fn write(&self, ctx: &Context, app: NodeId, w: Write) -> Result<SecretRow> {
         if matches!(w.change, Change::Options)
-            && !self.failed.swap(true, std::sync::atomic::Ordering::SeqCst)
+            && self.seen.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1 == self.at
         {
             return Err(Error::Internal("the options write fails once".into()));
         }
@@ -1521,9 +1522,10 @@ async fn a_publish_goes_live_only_with_its_options() {
     go(&w, app, plain).await;
     let inner = w.s.apps.secrets().unwrap().store().clone();
     w.s.apps.set_secrets(AppSecrets::new(
-        Arc::new(FailFirstOptions {
+        Arc::new(FailOptionsAt {
             inner: inner.clone(),
-            failed: std::sync::atomic::AtomicBool::new(false),
+            at: 1,
+            seen: std::sync::atomic::AtomicUsize::new(0),
         }),
         w.s.tenant_keys.clone(),
     ));
@@ -1554,6 +1556,54 @@ async fn a_publish_goes_live_only_with_its_options() {
     let row = inner.rows(w.team.id, app).await.unwrap().remove(0);
     assert_eq!(row.rotate_days, Some(7));
     assert!(row.next_rotation_at.is_some());
+}
+
+/// Kimi re-check r1 of W-4, round 5: a publish that removes `rotate` and then fails, and
+/// whose old options cannot be put back, leaves the live secret scheduled; the sweeper then
+/// rotates it with the live manifest's options.
+#[tokio::test]
+async fn a_failed_publish_never_leaves_the_live_secret_unscheduled() {
+    let w = world().await;
+    let app = w.app("Unscheduled").await;
+    let monthly = "runtime: static\nsecrets:\n  SESSION_KEY:\n    generate: random-16-bytes\n    rotate: 30d\n";
+    go(&w, app, monthly).await;
+    let inner = w.s.apps.secrets().unwrap().store().clone();
+    let before = inner.rows(w.team.id, app).await.unwrap().remove(0);
+    let at = before.next_rotation_at.unwrap();
+    // The options of the new manifest are written; putting the old ones back fails.
+    w.s.apps.set_secrets(AppSecrets::new(
+        Arc::new(FailOptionsAt {
+            inner: inner.clone(),
+            at: 2,
+            seen: std::sync::atomic::AtomicUsize::new(0),
+        }),
+        w.s.tenant_keys.clone(),
+    ));
+    let plain = "runtime: static\nsecrets:\n  SESSION_KEY:\n    generate: random-16-bytes\n";
+    let p = w.deploy(app, plain).await.unwrap();
+    w.s.apps.add_live_hook(Arc::new(RefuseRelease));
+    assert!(w.publish(&w.m(), app, p).await.is_err());
+    let row = inner.rows(w.team.id, app).await.unwrap().remove(0);
+    assert_eq!(row.next_rotation_at, Some(at), "still scheduled");
+    // When it is due, the sweeper rotates it with the live options.
+    let mut due = Write::new(
+        Declared {
+            name: "SESSION_KEY".into(),
+            kind: SecretKind::Generated,
+            generator: None,
+            rotate_days: None,
+            overlap_hours: None,
+        },
+        Change::Postpone(crate::now() - time::Duration::minutes(1)),
+        None,
+    );
+    due.if_due = Some(at);
+    inner.write(&w.m(), app, due).await.unwrap();
+    assert_eq!(w.s.apps.rotate_due_secrets().await.unwrap(), 1);
+    let row = inner.rows(w.team.id, app).await.unwrap().remove(0);
+    assert_eq!(row.rotate_days, Some(30));
+    assert!(row.next_rotation_at.unwrap() > crate::now() + time::Duration::days(29));
+    assert_eq!(row.version, Some(before.version.unwrap() + 1));
 }
 
 /// Kimi re-check r1 of W-4, third round, finding 1: the names of previews that failed (the

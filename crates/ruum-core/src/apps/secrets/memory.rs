@@ -87,7 +87,11 @@ pub(crate) fn adopt_kind(row: &mut SecretRow, d: &Declared) {
 }
 
 /// The schedule of [`Change::Options`]: `before` is the row's `rotate_days` and
-/// `next_rotation_at` before the declaration was applied.
+/// `next_rotation_at` before the declaration was applied. A removed `rotate` keeps the
+/// schedule: when it is due, the sweeper reads the live manifest and stops it without a
+/// rotation. So no options write ever leaves a row unscheduled while the live manifest asks
+/// for a rotation (a publish that failed and could not put the old options back; Kimi re-check
+/// r1 of W-4, round 5).
 pub(crate) fn reschedule(
     row: &mut SecretRow,
     before: (Option<i32>, Option<OffsetDateTime>),
@@ -98,6 +102,7 @@ pub(crate) fn reschedule(
         (Some(days), Some(_)) => Some(
             row.rotated_at.or(row.set_at).unwrap_or(now) + time::Duration::days(i64::from(days)),
         ),
+        (None, Some(_)) => before.1,
         _ => None,
     };
 }

@@ -80,7 +80,8 @@
 //! - A generated secret with `rotate` is rotated by the sweep when it is due, with the app as
 //!   actor ([`AppService::rotate_due_secrets`]). A publish applies the new manifest's options
 //!   to a secret that has a value, under the app's live switch: a new or changed `rotate`
-//!   schedules the next rotation from the last one, a removed `rotate` stops it, and a changed
+//!   schedules the next rotation from the last one, a removed `rotate` stops it when it is due
+//!   (the sweeper reads the live manifest, no rotation then), and a changed
 //!   generator is recorded for the next rotation (`rotateAppSecret` or the schedule). No value
 //!   changes at a publish; a publish that fails puts the live manifest's options back, and one
 //!   whose options cannot be written does not go live (review of W-4, finding 3; second
@@ -370,8 +371,10 @@ pub enum Change {
     Unschedule,
     /// The live declaration's options (generator, `rotate`, `overlap`) on a row that keeps its
     /// value, at a publish (review of W-4, finding 3): `next_rotation_at` follows a new or
-    /// changed `rotate` (from the last generation or rotation), stays for an unchanged one and
-    /// goes without one. No value and no revision change.
+    /// changed `rotate` (from the last generation or rotation) and stays for an unchanged or a
+    /// removed one (the sweeper stops a schedule that the live manifest no longer asks for when
+    /// it is due, without a rotation; Kimi re-check r1 of W-4, round 5). No value and no
+    /// revision change.
     Options,
     /// The scheduled rotation moves to this time, nothing else (a due rotation that failed
     /// backs off, review of W-4 finding 4). Always with [`Write::if_due`]; the only change that
@@ -1427,21 +1430,27 @@ impl AppService {
     }
 
     /// Every generated secret that already has a live value follows the options of `manifest`
-    /// (no value changes). Called by a release under its live switch before it switches, and
-    /// with the old live manifest again when the release fails (second review of W-4, A; Kimi
-    /// re-check r1 of W-4, round 4).
+    /// (no value changes). Called by a release under its live switch before it switches
+    /// (`stop` false), and with `stop` true once `manifest` is the live one: after the switch,
+    /// and with the old live manifest when the release failed (second review of W-4, A; Kimi
+    /// re-check r1 of W-4, rounds 4 and 5). Only `stop` ends a schedule that `manifest` no
+    /// longer asks for: before the switch it stays, so a failed release that cannot put the
+    /// old options back never leaves the live secret unscheduled (the sweeper reads the live
+    /// manifest when it is due).
     pub(crate) async fn follow_live_secrets(
         &self,
         ctx: &Context,
         app: NodeId,
         manifest: &Value,
+        stop: bool,
     ) -> Result<()> {
         let decl = declared(manifest);
         let Some(secrets) = self.secrets() else {
             return Ok(());
         };
         for d in decl.iter().filter(|d| d.kind == SecretKind::Generated) {
-            self.follow_live_declaration(ctx, &secrets, app, d).await?;
+            self.follow_live_declaration(ctx, &secrets, app, d, stop)
+                .await?;
         }
         Ok(())
     }
@@ -1457,6 +1466,7 @@ impl AppService {
         secrets: &AppSecrets,
         app: NodeId,
         d: &Declared,
+        stop: bool,
     ) -> Result<()> {
         let rows = secrets.store.rows(ctx.tenant, app).await?;
         let Some(row) = rows.iter().find(|r| r.name == d.name) else {
@@ -1469,11 +1479,20 @@ impl AppService {
             || row.rotate_days != d.rotate_days
             || row.overlap_hours != d.overlap_hours
             || (d.rotate_days.is_some() && row.next_rotation_at.is_none());
+        let mut scheduled = row.next_rotation_at.is_some();
         if changed {
             // Under the row lock the store applies the declaration to the row as it is then.
-            secrets
+            scheduled = secrets
                 .store
                 .write(ctx, app, Write::new(d.clone(), Change::Options, None))
+                .await?
+                .next_rotation_at
+                .is_some();
+        }
+        if stop && d.rotate_days.is_none() && scheduled {
+            secrets
+                .store
+                .write(ctx, app, Write::new(d.clone(), Change::Unschedule, None))
                 .await?;
         }
         Ok(())

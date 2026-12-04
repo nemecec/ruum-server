@@ -805,7 +805,12 @@ pub(crate) async fn empty_rows_options_postpone_and_places(h: &dyn Harness) {
         )
         .await
         .unwrap();
-    assert_eq!((none.rotate_days, none.next_rotation_at), (None, None));
+    // A removed `rotate` keeps the schedule; the sweeper stops it when due (Kimi re-check r1,
+    // round 5).
+    assert_eq!(
+        (none.rotate_days, none.next_rotation_at),
+        (None, Some(later))
+    );
 
     // Places: STRIPE_KEY holds one; fill the rest.
     for i in 1..MAX_ENTERED_VALUES {
