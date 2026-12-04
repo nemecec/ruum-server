@@ -65,7 +65,7 @@ use crate::journal::postgres::begin_tenant;
 
 /// `tenant_keys.purpose` of the pseudonym key.
 pub const PURPOSE_PSEUDONYM: &str = "pseudonym";
-/// `tenant_keys.purpose` of the key that seals app secrets (card W-4; migration 0021).
+/// `tenant_keys.purpose` of the key that seals app secrets (card W-4; migration 0022).
 pub const PURPOSE_APP_SECRETS: &str = "app-secrets";
 /// `tenant_keys.key_version`. The key is never rotated in step 2 (decision 0004-16).
 pub const KEY_VERSION: i32 = 1;

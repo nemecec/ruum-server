@@ -4,7 +4,7 @@
 //!
 //! # Where values live
 //!
-//! A value is stored only sealed ([`SecretStore`], table `app_secret_values` of migration 0021;
+//! A value is stored only sealed ([`SecretStore`], table `app_secret_values` of migration 0022;
 //! [`memory::MemorySecretStore`] in tests): AES-256-GCM under the key of the app
 //! ([`crate::privacy::keys::TenantKeys::app_secrets_key`]: derived from the tenant's own random
 //! app secrets key, which only the persistent key-encryption key unwraps; never from the

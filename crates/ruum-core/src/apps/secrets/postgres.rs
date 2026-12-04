@@ -1,5 +1,5 @@
-//! The Postgres [`SecretStore`]: `app_secrets` (migration 0011, `changed_at` of 0021) and
-//! `app_secret_values` (0021). Every statement filters by `tenant_id` and runs in a transaction
+//! The Postgres [`SecretStore`]: `app_secrets` (migration 0011, `changed_at` of 0022) and
+//! `app_secret_values` (0022). Every statement filters by `tenant_id` and runs in a transaction
 //! of the tenant (forced row-level security); only [`SecretStore::due`] reads every tenant, as
 //! the system. A write locks its row (`for update`), so two writes of one secret take turns,
 //! and stores the row, the values and the journal entry in one transaction.
