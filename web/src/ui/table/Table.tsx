@@ -1,4 +1,4 @@
-import { useLayoutEffect, useRef, useState, type DragEventHandler, type ReactNode, type ThHTMLAttributes, type TdHTMLAttributes } from 'react'
+import { useLayoutEffect, useRef, useState, useSyncExternalStore, type DragEventHandler, type ReactNode, type ThHTMLAttributes, type TdHTMLAttributes } from 'react'
 import { cx } from '../cx'
 import { VisuallyHidden } from '../text/Text'
 import './table.css'
@@ -141,4 +141,30 @@ export function NameCell({ icon, children, meta }: { icon: ReactNode; children: 
 /** A line under the main text of a cell that shows only on the phone (the hidden columns' facts). */
 export function NarrowMeta({ children }: { children: ReactNode }) {
   return <span className="ui-cell-meta">{children}</span>
+}
+
+/**
+ * A second line of a row that shows only on the phone (P-153): the facts and buttons of the columns
+ * that are hidden there (`hideNarrow`), side by side, wrapping as needed. Put it in the row's first
+ * cell; give that cell an `aria-labelledby` without this line, so the row header keeps a short name.
+ */
+export function NarrowLine({ children }: { children: ReactNode }) {
+  // Rendered only on the phone, so a button here and its copy in a hidden column are never both in
+  // the page (one name, one control; also where no style sheet applies).
+  const narrow = useSyncExternalStore(subscribeNarrow, isNarrow, () => false)
+  return narrow ? <div className="ui-narrow-line">{children}</div> : null
+}
+
+/** The phone width of the table rules (`table.css`, `.ui-hide-narrow`). */
+const NARROW = '(max-width: 640px)'
+
+function isNarrow(): boolean {
+  return typeof window.matchMedia === 'function' && window.matchMedia(NARROW).matches
+}
+
+function subscribeNarrow(onChange: () => void): () => void {
+  if (typeof window.matchMedia !== 'function') return () => {}
+  const query = window.matchMedia(NARROW)
+  query.addEventListener('change', onChange)
+  return () => query.removeEventListener('change', onChange)
 }

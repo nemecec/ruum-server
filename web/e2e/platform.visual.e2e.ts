@@ -84,3 +84,48 @@ test.describe('Estonian', () => {
     await shot(page, 'desktop-et')
   })
 })
+
+// Card APP-1 (backlog P-153): at 390 px the approvals and Change are in each row's second line, in
+// the viewport, and neither the page nor the table scrolls sideways, in English and in Estonian.
+for (const lang of [
+  { locale: 'en-GB', table: 'All spaces', change: /^Change the approvals of /, publicApps: 'Public apps' },
+  { locale: 'et-EE', table: 'Kõik ruumid', change: /^Muuda ruumi .* lubatud võimalusi$/, publicApps: 'Avalikud rakendused' },
+]) {
+  test.describe(`phone, ${lang.locale}`, () => {
+    test.use({ locale: lang.locale, viewport: { width: 390, height: 844 } })
+
+    test(`approvals and Change fit a phone (${lang.locale})`, async ({ page }) => {
+      await page.goto(`${personal}/platform?mockPlatformAdmin=1`)
+      const table = page.getByRole('table', { name: lang.table })
+      await expect(table).toBeVisible()
+      const pageScrolls = await page.evaluate(() => document.documentElement.scrollWidth > document.documentElement.clientWidth + 1)
+      expect(pageScrolls, 'the page scrolls sideways').toBe(false)
+      const tableScrolls = await table.evaluate((el) => {
+        const wrap = el.parentElement!
+        return wrap.scrollWidth > wrap.clientWidth + 1
+      })
+      expect(tableScrolls, 'the table scrolls sideways').toBe(false)
+      const rows = table.getByRole('row').filter({ has: page.getByRole('rowheader') })
+      const count = await rows.count()
+      expect(count).toBeGreaterThan(1)
+      for (let i = 0; i < count; i++) {
+        const row = rows.nth(i)
+        const change = row.getByRole('button', { name: lang.change })
+        await expect(change).toHaveCount(1)
+        await expect(change).toBeVisible()
+        const box = (await change.boundingBox())!
+        expect(box.x).toBeGreaterThanOrEqual(0)
+        expect(box.x + box.width).toBeLessThanOrEqual(390)
+        await expect(row.getByText(lang.publicApps, { exact: true })).toBeVisible()
+      }
+      // The row header keeps its short name (the name and the kind line), not the second line.
+      const header = rows.first().getByRole('rowheader')
+      await expect(header).not.toHaveAccessibleName(lang.change)
+      // Change opens the dialog of that space.
+      await rows.first().getByRole('button', { name: lang.change }).click()
+      await expect(page.getByRole('dialog')).toBeVisible()
+      await axe(page, `platform phone ${lang.locale}`)
+      await shot(page, `phone-${lang.locale}`)
+    })
+  })
+}
