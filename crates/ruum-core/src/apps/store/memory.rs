@@ -529,6 +529,7 @@ impl AppStore for MemoryAppStore {
         tenant: TenantId,
         node: NodeId,
         now: OffsetDateTime,
+        ready_only: bool,
         page: PageRequest,
     ) -> Result<Page<DeploymentRow>> {
         let after = page
@@ -543,11 +544,10 @@ impl AppStore for MemoryAppStore {
             .values()
             .filter(|d| d.tenant_id == tenant && d.app_node_id == node)
             .filter(|d| d.environment == Environment::Preview)
-            .filter(|d| {
-                matches!(
-                    d.state,
-                    DeploymentState::Pending | DeploymentState::Running | DeploymentState::Ready
-                )
+            .filter(|d| match d.state {
+                DeploymentState::Ready => true,
+                DeploymentState::Pending | DeploymentState::Running => !ready_only,
+                _ => false,
             })
             .filter(|d| d.expires_at.is_none_or(|t| t > now))
             .filter(|d| after.is_none_or(|(at, id)| (d.created_at, d.id) < (at, id)))

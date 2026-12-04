@@ -941,6 +941,7 @@ impl AppStore for PgAppStore {
         tenant: TenantId,
         node: NodeId,
         now: OffsetDateTime,
+        ready_only: bool,
         page: PageRequest,
     ) -> Result<Page<DeploymentRow>> {
         let after = page
@@ -954,7 +955,8 @@ impl AppStore for PgAppStore {
             "select {DEPLOYMENT_COLUMNS} from app_deployments \
              where tenant_id = $1 and app_node_id = $2 \
              and environment::text = 'preview' \
-             and state::text in ('pending', 'running', 'ready') \
+             and (state::text = 'ready' \
+                  or (not $7 and state::text in ('pending', 'running'))) \
              and (expires_at is null or expires_at > $3) \
              and ($4::timestamptz is null or (created_at, id) < ($4, $5)) \
              order by created_at desc, id desc limit $6"
@@ -965,6 +967,7 @@ impl AppStore for PgAppStore {
         .bind(after.map(|(at, _)| at))
         .bind(after.map(|(_, id)| id))
         .bind(limit as i64 + 1)
+        .bind(ready_only)
         .fetch_all(&mut *tx)
         .await?;
         tx.commit().await?;

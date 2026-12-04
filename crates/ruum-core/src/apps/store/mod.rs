@@ -905,12 +905,14 @@ pub trait AppStore: Send + Sync {
     /// The open previews of an app, newest first: preview deployments that are `pending`,
     /// `running` or `ready` and not expired at `now`. The filter is part of the query, so a
     /// page never fills with ended previews and an old open preview is never left out (card
-    /// SEC-2, backlog P-158). The cursor is the one of [`Self::list_deployments`].
+    /// SEC-2, backlog P-158). With `ready_only`, only `ready` ones (the `previews` of the
+    /// `App` answer). The cursor is the one of [`Self::list_deployments`].
     async fn list_open_previews(
         &self,
         tenant: TenantId,
         node: NodeId,
         now: OffsetDateTime,
+        ready_only: bool,
         page: PageRequest,
     ) -> Result<Page<DeploymentRow>>;
 

@@ -917,6 +917,7 @@ impl AppService {
                     tenant,
                     app,
                     now,
+                    false,
                     PageRequest {
                         limit: Some(PREVIEWS_READ),
                         cursor,
