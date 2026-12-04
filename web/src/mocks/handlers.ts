@@ -7,6 +7,7 @@ import type { paths, Schemas } from '../api/client'
 import { type CreateUploadRequest, type Upload } from '../api/uploads'
 import { databaseHandlers } from './databases'
 import { platformHandlers } from './platform'
+import { WEB_VERSION } from '../app/version'
 import { byUser, db, ids, userRef } from './db'
 
 type Method = 'get' | 'post' | 'put' | 'patch' | 'delete'
@@ -1225,4 +1226,7 @@ export const handlers: HttpHandler[] = [
 
   // ------------------------------------------------------------------ platform admin console (src/mocks/platform.ts, card ADMIN-1)
   ...platformHandlers(),
+
+  // The live version of the web app (card APP-1): not an API operation, the edge serves the file.
+  http.get('*/version.json', () => HttpResponse.json({ version: WEB_VERSION })),
 ]
