@@ -1624,6 +1624,33 @@ mod personal_space_names {
             )
             .await
             .unwrap();
+        // An entry without a name (the choice of the app slug) does not count either.
+        let slug = person(&a, "Kati Karu").await;
+        set_name(
+            &pool,
+            slug.home_tenant_id,
+            &generated_personal_tenant_name_before_p152(&slug.display_name),
+        )
+        .await;
+        {
+            let mut tx = pool.begin().await.unwrap();
+            sqlx::query("select set_config('ruum.system', 'on', true)")
+                .execute(&mut *tx)
+                .await
+                .unwrap();
+            sqlx::query(
+                "insert into audit (id, tenant_id, action, actor_kind, actor, target_type, \
+                 target_id, data) values ($1, $2, 'tenant.updated', 'user', $3, 'tenant', \
+                 $2::text, '{\"app_slug\": \"ws-abc123\"}'::jsonb)",
+            )
+            .bind(Uuid::now_v7())
+            .bind(slug.home_tenant_id)
+            .bind(slug.id)
+            .execute(&mut *tx)
+            .await
+            .unwrap();
+            tx.commit().await.unwrap();
+        }
         // A team space named like a generated name is not a personal space.
         let team = a
             .tenants
@@ -1644,6 +1671,7 @@ mod personal_space_names {
         assert_eq!(name_of(&a, team.id).await, "Mari Tamm's space");
         assert_eq!(name_of(&a, back.home_tenant_id).await, "Liis Kuusk's space");
         assert_eq!(name_of(&a, policy.home_tenant_id).await, "Peeter Puu");
+        assert_eq!(name_of(&a, slug.home_tenant_id).await, "Kati Karu");
 
         // Once: a person who then names the space like the old form keeps it, because the
         // migration runs once; and running the SQL again changes nothing else.

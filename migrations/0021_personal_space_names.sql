@@ -43,10 +43,12 @@ where t.id = n.tenant_id
   and t.name <> n.new_name
   -- Renamed away and back by hand (Kimi review of ADMIN-2): an earlier `tenant.updated` entry
   -- with another name means the person chose this name. (A policy change writes the current
-  -- name, so it does not count.)
+  -- name, so it does not count; nor does an entry without a name, such as the choice of the app
+  -- slug.)
   and not exists (
       select 1 from audit a
       where a.tenant_id = t.id
         and a.action = 'tenant.updated'
+        and a.data ? 'name'
         and a.data ->> 'name' is distinct from t.name
   );
