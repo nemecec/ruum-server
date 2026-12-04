@@ -5,6 +5,9 @@
 // Card ADMIN-2 (backlog P-151): each row tells its space apart from others with the same name:
 // the owner's verified email (or the owners of a team space), the app address and the space ID
 // with a copy button.
+//
+// Card APP-1 (backlog P-153): on a phone the approvals, the copy button and Change move into the
+// row's second line, so nothing is off screen and the page never scrolls sideways.
 
 import { useState, type FormEvent } from 'react'
 import { RuumApiError, unwrap } from '../../api/client'
@@ -26,6 +29,7 @@ import {
   IconButton,
   Loaded,
   LoadMore,
+  NarrowLine,
   NarrowMeta,
   Note,
   PageBody,
@@ -151,9 +155,13 @@ function Spaces() {
                   <Th hideNarrow scope="col">
                     {t('platform.col.created')}
                   </Th>
-                  <Th scope="col">{t('platform.publicApps')}</Th>
-                  <Th scope="col">{t('platform.customDomains')}</Th>
-                  <Th scope="col">
+                  <Th hideNarrow scope="col">
+                    {t('platform.publicApps')}
+                  </Th>
+                  <Th hideNarrow scope="col">
+                    {t('platform.customDomains')}
+                  </Th>
+                  <Th hideNarrow scope="col">
                     <VisuallyHidden>{t('common.actions')}</VisuallyHidden>
                   </Th>
                 </Tr>
@@ -161,15 +169,34 @@ function Spaces() {
               <TBody>
                 {items.map((s) => (
                   <Tr key={s.id}>
-                    <Th scope="row">
-                      {s.name}
+                    {/* The row header is named by the name and the kind line only, not by the phone's second line. */}
+                    <Th scope="row" aria-labelledby={`space-${s.id} space-kind-${s.id}`}>
+                      <span id={`space-${s.id}`}>{s.name}</span>
                       {/* The kind apart from the name (a personal space has its owner's plain name, P-152), then the owner. */}
-                      <Text as="span" block tone="muted" size="sm">
+                      <Text as="span" block tone="muted" size="sm" id={`space-kind-${s.id}`}>
                         {[kindLabel(s), ownerLine(s)].filter(Boolean).join(' · ')}
                       </Text>
                       <NarrowMeta>
                         {s.app_slug ?? t('platform.address.none')} · {shortId(s.id)}
                       </NarrowMeta>
+                      <NarrowLine>
+                        <Row gap={1} nowrap>
+                          <Text as="span" size="sm">
+                            {t('platform.publicApps')}
+                          </Text>
+                          <OnOff on={s.app_approval.public_apps} />
+                        </Row>
+                        <Row gap={1} nowrap>
+                          <Text as="span" size="sm">
+                            {t('platform.customDomains')}
+                          </Text>
+                          <OnOff on={s.app_approval.custom_domains} />
+                        </Row>
+                        <CopyId space={s} />
+                        <Button size="sm" aria-label={t('platform.change.label', { space: s.name })} onClick={() => setEditing(s)}>
+                          {t('platform.change')}
+                        </Button>
+                      </NarrowLine>
                     </Th>
                     <Td hideNarrow>
                       {s.app_slug ? (
@@ -192,13 +219,13 @@ function Spaces() {
                     </Td>
                     <Td hideNarrow>{t('limits.plan.name', { plan: s.plan })}</Td>
                     <Td hideNarrow>{formatDay(s.created_at)}</Td>
-                    <Td>
+                    <Td hideNarrow>
                       <OnOff on={s.app_approval.public_apps} />
                     </Td>
-                    <Td>
+                    <Td hideNarrow>
                       <OnOff on={s.app_approval.custom_domains} />
                     </Td>
-                    <Td>
+                    <Td hideNarrow>
                       <Button aria-label={t('platform.change.label', { space: s.name })} onClick={() => setEditing(s)}>
                         {t('platform.change')}
                       </Button>
