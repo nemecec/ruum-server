@@ -1041,6 +1041,10 @@ impl AppService {
         self.manage_secret(ctx, app).await?;
         valid_name_or_404(name)?;
         let secrets = self.secrets_on()?;
+        // Under the live switch: a publish checks the stored kinds again under it, so a secret
+        // never changes kind between that check and the switch (Kimi re-check r1 of W-4,
+        // round 6).
+        let _switch = self.lock_live_switch(ctx.tenant, app).await?;
         let rows = secrets.store.rows(ctx.tenant, app).await?;
         // A secret the live manifest declares as generated gets its value from Ruum.
         if self
@@ -1195,6 +1199,8 @@ impl AppService {
         self.manage_secret(ctx, app).await?;
         valid_name_or_404(name)?;
         let secrets = self.secrets_on()?;
+        // Under the live switch, as setAppSecret (Kimi re-check r1 of W-4, round 6).
+        let _switch = self.lock_live_switch(ctx.tenant, app).await?;
         let rows = secrets.store.rows(ctx.tenant, app).await?;
         let Some(row) = rows.iter().find(|r| r.name == name) else {
             // A name that a manifest declares has no value to delete; any other is unknown.

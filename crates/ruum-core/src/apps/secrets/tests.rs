@@ -1606,6 +1606,144 @@ async fn a_failed_publish_never_leaves_the_live_secret_unscheduled() {
     assert_eq!(row.version, Some(before.version.unwrap() + 1));
 }
 
+/// A store that, right after the first live value of a generated `SESSION_KEY`, deletes it and
+/// stores an entered value of the name: a person's deleteAppSecret and setAppSecret between a
+/// publish's first check and its switch.
+struct ReplaceAfterGenerate {
+    inner: Arc<dyn SecretStore>,
+    person: Context,
+    done: std::sync::atomic::AtomicBool,
+}
+
+#[async_trait]
+impl SecretStore for ReplaceAfterGenerate {
+    async fn rows(&self, tenant: TenantId, app: NodeId) -> Result<Vec<SecretRow>> {
+        self.inner.rows(tenant, app).await
+    }
+    async fn values(&self, tenant: TenantId, app: NodeId) -> Result<Vec<SealedValue>> {
+        self.inner.values(tenant, app).await
+    }
+    async fn write(&self, ctx: &Context, app: NodeId, w: Write) -> Result<SecretRow> {
+        let generated_live = w.declared.kind == SecretKind::Generated
+            && matches!(
+                w.change,
+                Change::Value {
+                    environment: Environment::Live,
+                    ..
+                }
+            );
+        let row = self.inner.write(ctx, app, w.clone()).await?;
+        if generated_live && !self.done.swap(true, std::sync::atomic::Ordering::SeqCst) {
+            self.inner
+                .write(
+                    &self.person,
+                    app,
+                    Write::new(w.declared, Change::Remove, None),
+                )
+                .await?;
+            let version = self.inner.floor(ctx.tenant, app).await? + 1;
+            self.inner
+                .write(
+                    &self.person,
+                    app,
+                    Write::new(
+                        Declared::entered("SESSION_KEY"),
+                        Change::Value {
+                            environment: Environment::Live,
+                            sealed: vec![1; 40],
+                            version,
+                            previous_until: None,
+                            rotated: false,
+                            next_rotation_at: None,
+                        },
+                        None,
+                    ),
+                )
+                .await?;
+        }
+        Ok(row)
+    }
+    async fn revision(&self, tenant: TenantId, app: NodeId) -> Result<i64> {
+        self.inner.revision(tenant, app).await
+    }
+    async fn floor(&self, tenant: TenantId, app: NodeId) -> Result<i32> {
+        self.inner.floor(tenant, app).await
+    }
+    async fn due(
+        &self,
+        now: OffsetDateTime,
+        limit: u32,
+    ) -> Result<Vec<(TenantId, NodeId, String, OffsetDateTime)>> {
+        self.inner.due(now, limit).await
+    }
+    async fn delete_app(&self, tenant: TenantId, app: NodeId) -> Result<()> {
+        self.inner.delete_app(tenant, app).await
+    }
+}
+
+/// Kimi re-check r1 of W-4, round 6: a generated secret that a person replaces by an entered
+/// one after a publish's first check stops the publish (the check runs again under the live
+/// switch), instead of going live without its value.
+#[tokio::test]
+async fn a_publish_checks_the_secrets_again_under_the_switch() {
+    let w = world().await;
+    let app = w.app("Replaced").await;
+    go(&w, app, "runtime: static\n").await;
+    let manifest = "runtime: static\nsecrets:\n  SESSION_KEY:\n    generate: random-16-bytes\n    rotate: 7d\n";
+    let p = w.deploy(app, manifest).await.unwrap();
+    let inner = w.s.apps.secrets().unwrap().store().clone();
+    w.s.apps.set_secrets(AppSecrets::new(
+        Arc::new(ReplaceAfterGenerate {
+            inner: inner.clone(),
+            person: w.m(),
+            done: std::sync::atomic::AtomicBool::new(false),
+        }),
+        w.s.tenant_keys.clone(),
+    ));
+    let live_before =
+        w.s.apps
+            .store()
+            .get_app(w.team.id, app)
+            .await
+            .unwrap()
+            .unwrap();
+    let e = w.publish(&w.m(), app, p).await.unwrap_err();
+    assert_eq!(code(&e), (409, Some("deleteAppSecret".into())));
+    let live_after =
+        w.s.apps
+            .store()
+            .get_app(w.team.id, app)
+            .await
+            .unwrap()
+            .unwrap();
+    assert_eq!(
+        live_after.live_deployment_id,
+        live_before.live_deployment_id
+    );
+}
+
+/// Kimi re-check r1 of W-4, round 6: setAppSecret and deleteAppSecret wait for the live
+/// switch.
+#[tokio::test]
+async fn secret_writes_wait_for_the_live_switch() {
+    let w = world().await;
+    let app = w.app("Writes").await;
+    go(&w, app, "runtime: static\n").await;
+    let switch = w.s.apps.lock_live_switch(w.team.id, app).await.unwrap();
+    let (s, c) = (w.s.clone(), w.m());
+    let set = tokio::spawn(async move {
+        let input = SetSecretInput::parse(serde_json::json!({ "value": "v" })).unwrap();
+        s.apps.set_app_secret(&c, app, "STRIPE_KEY", input).await
+    });
+    let (s, c) = (w.s.clone(), w.m());
+    let delete = tokio::spawn(async move { s.apps.delete_app_secret(&c, app, "OTHER_KEY").await });
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert!(!set.is_finished() && !delete.is_finished());
+    drop(switch);
+    set.await.unwrap().unwrap();
+    assert_eq!(delete.await.unwrap().unwrap_err().http_status(), 404);
+}
+
 /// Kimi re-check r1 of W-4, third round, finding 1: the names of previews that failed (the
 /// sweeper never ends them) do not hold the places for good: a person's new name and the
 /// next preview drop them first.

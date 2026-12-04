@@ -1179,6 +1179,11 @@ impl AppService {
             // a release that fails after this puts the options of the live manifest back below,
             // so a failed publish leaves them as they were (second review of W-4, A), and a
             // release never goes live without its options (Kimi re-check r1 of W-4, round 4).
+            // The rules of the secrets once more, under the switch that setAppSecret and
+            // deleteAppSecret take too: a secret that changed kind since the first check stops
+            // the release instead of going live undelivered (Kimi re-check r1 of W-4, round 6).
+            self.prepare_secrets(ctx, app.node_id, &manifest, Environment::Live)
+                .await?;
             self.follow_live_secrets(ctx, app.node_id, &manifest, false)
                 .await?;
             if let Some(index) = &index {
