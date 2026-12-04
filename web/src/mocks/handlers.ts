@@ -250,6 +250,21 @@ function isInside(nodeId: string, folderId: string, tenant: string): boolean {
   return false
 }
 
+/**
+ * The trashed root that holds `n`: the topmost trashed node of `n` and its folders (the mock marks
+ * only the trashed root itself), or `undefined` for a live node (`listTrash` with `type`, card UI-3).
+ */
+function trashRootOf(n: Schemas['Node'], tenant: string): Schemas['Node'] | undefined {
+  let root: Schemas['Node'] | undefined
+  let cur: Schemas['Node'] | undefined = n
+  while (cur) {
+    if (cur.trashed_at) root = cur
+    const parent: string | null = cur.parent_id
+    cur = parent ? db.nodes.find((x) => x.id === parent && x.tenant_id === tenant) : undefined
+  }
+  return root
+}
+
 function pathOf(n: Schemas['Node'], tenant: string): string {
   const parts: string[] = []
   let cur: Schemas['Node'] | undefined = n
@@ -856,6 +871,17 @@ export const handlers: HttpHandler[] = [
   }),
   route('get', '/v1/trash', ({ tenant, query }) => {
     requireTenantHeader(tenant)
+    // `type` (card UI-3): the trashed nodes of the type, also inside a trashed folder, each with its trashed root.
+    const type = query.get('type')
+    if (type !== null) {
+      if (!type) throw new Fail(422, 'validation_failed', 'type has 1 to 255 characters')
+      const items = db.nodes
+        .filter((n) => n.tenant_id === tenant && (n.type ?? '').toLowerCase() === type.toLowerCase())
+        .map((n) => ({ n, root: trashRootOf(n, tenant) }))
+        .filter((x) => x.root)
+        .map(({ n, root }) => ({ ...n, trashed_at: root!.trashed_at, trash_root: root!.id }))
+      return page(items, query)
+    }
     return page(db.nodes.filter((n) => n.tenant_id === tenant && n.trashed_at), query)
   }),
   route('post', '/v1/trash/empty', ({ tenant }) => {
@@ -1212,7 +1238,7 @@ export const handlers: HttpHandler[] = [
     const kind = query.get('kind')
     if (!q && !type && !tag && !within) throw new Fail(422, 'validation_failed', 'Enter a search term.')
     const hits = db.nodes
-      .filter((n) => n.tenant_id === tenant && n.parent_id && !n.trashed_at && !db.hidden.has(n.id) && n.name.toLowerCase().includes(q))
+      .filter((n) => n.tenant_id === tenant && n.parent_id && !trashRootOf(n, tenant) && !db.hidden.has(n.id) && n.name.toLowerCase().includes(q))
       .filter((n) => !type || (type.endsWith('/') ? (n.type ?? '').toLowerCase().startsWith(type) : (n.type ?? '').toLowerCase() === type))
       .filter((n) => !tag || db.nodeTags.some((x) => x.node_id === n.id && x.tag_id === tag))
       .filter((n) => !kind || n.kind === kind)

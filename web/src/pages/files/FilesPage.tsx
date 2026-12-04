@@ -13,6 +13,7 @@ import {
   Breadcrumbs,
   Button,
   Card,
+  ConfirmDialog,
   Crumb,
   CurrentCrumb,
   DropZone,
@@ -22,6 +23,7 @@ import {
   Loaded,
   Loading,
   LoadMore,
+  Menu,
   NameCell,
   ProseList,
   SelectionBar,
@@ -35,10 +37,26 @@ import {
   THead,
   Toolbar,
   Tr,
+  useNarrow,
   useToast,
   VisuallyHidden,
+  type MenuItem,
 } from '../../ui'
-import { findFilesByName, listChildren, listSharedWithMe, loadFolder, moveNodes, nameKey, newVersionTarget, refreshNode, trashNodes, type Node } from './api'
+import {
+  appsIn,
+  findFilesByName,
+  isAppNode,
+  listChildren,
+  listSharedWithMe,
+  loadFolder,
+  moveNodes,
+  nameKey,
+  newVersionTarget,
+  refreshNode,
+  trashNodes,
+  type Node,
+} from './api'
+import { NewAppDialog } from '../apps/AppsPage'
 import { MoveDialog, NameDialog } from './dialogs'
 import { focusPageHeading } from '../../components/dom'
 import { EmailShareCheck } from './EmailShareCheck'
@@ -62,7 +80,7 @@ type Pending = { files: File[]; folder: Node; existing: Map<string, Node>; again
 /** The file browser: one folder, its breadcrumbs, its children and the details of one child. */
 export function FilesPage() {
   const { folderId } = useParams()
-  const { tenant, listed } = useTenant()
+  const { tenant, listed, role } = useTenant()
   const { toast } = useToast()
   const navigate = useNavigate()
   const [params, setParams] = useSearchParams()
@@ -74,6 +92,10 @@ export function FilesPage() {
   const [moving, setMoving] = useState<Node[] | null>(null)
   const [pending, setPending] = useState<Pending | null>(null)
   const [dropTarget, setDropTarget] = useState<string | null>(null)
+  // "Create an app from this folder" (card UI-3): the new-app dialog with this folder chosen.
+  const [appFrom, setAppFrom] = useState<Node | null>(null)
+  // Items that take web apps to the trash wait for the person's answer (card UI-3).
+  const [trashAsk, setTrashAsk] = useState<{ nodes: Node[]; apps: Node[] } | null>(null)
   const uploads = useUploads()
 
   const state = useApi(() => loadFolder(folderId), [folderId])
@@ -96,6 +118,15 @@ export function FilesPage() {
   const items = children.data?.items ?? []
   const selected = items.find((n) => n.id === selectedId) ?? null
   const checkedNodes = items.filter((n) => checked.has(n.id))
+
+  /**
+   * Whether the person may make an app in `n` (createApp): edit on the folder, and in a space
+   * where they are a guest, the sharing rule that lets guests make apps and databases.
+   */
+  function canCreateApp(n: Node): boolean {
+    if (n.kind !== 'folder' || (n.my_role !== 'edit' && n.my_role !== 'manage')) return false
+    return role !== 'guest' || Boolean(tenant.policy.guests_create_resources)
+  }
 
   function select(node: Node | null, nextPanel?: string) {
     const next = new URLSearchParams(params)
@@ -263,6 +294,17 @@ export function FilesPage() {
     }
   }
 
+  /**
+   * Moves `nodes` to the trash. When web apps go along (an app, or a folder that holds one), it
+   * asks first and says what happens to them (card UI-3); other items go at once, with Undo.
+   */
+  async function askTrash(nodes: Node[]) {
+    setError(undefined)
+    const apps = await appsIn(nodes)
+    if (apps.length) setTrashAsk({ nodes, apps })
+    else await trash(nodes)
+  }
+
   async function trash(nodes: Node[]) {
     setError(undefined)
     try {
@@ -322,7 +364,8 @@ export function FilesPage() {
               key={selected.id}
               node={selected}
               onChanged={reload}
-              onTrash={() => trash([selected])}
+              onTrash={() => askTrash([selected])}
+              onCreateApp={canCreateApp(selected) ? () => setAppFrom(selected) : undefined}
               onMove={() => setMoving([selected])}
               onShowVersions={() => select(selected, 'versions')}
               onClose={() => select(null)}
@@ -356,8 +399,15 @@ export function FilesPage() {
                   onDrop: (e: DragEvent) => void onDropInto(e, folder),
                 }
               : {}
+            // The folder that a drop goes to: this one, or the folder row under the pointer.
+            const dropRow = dropTarget && dropTarget !== folder.id ? children.data?.items.find((n) => n.id === dropTarget) : undefined
             return (
-              <DropZone active={dropTarget === folder.id} hint={t('files.dropHint', { folder: folderLabel(folder) })} {...dropProps}>
+              <DropZone
+                active={dropTarget === folder.id}
+                hintOnly={Boolean(dropRow)}
+                hint={t('files.dropHint', { folder: dropRow ? dropRow.name : folderLabel(folder) })}
+                {...dropProps}
+              >
                 <Breadcrumbs hidden={ancestors.length < 2}>
                   {ancestors.map((a, i) => {
                     const label = a.parent_id ? a.name : t('shell.nav.files')
@@ -391,7 +441,7 @@ export function FilesPage() {
                         <Button size="sm" onClick={() => setMoving(checkedNodes)}>
                           {t('files.move')}
                         </Button>
-                        <Button size="sm" onClick={() => trash(checkedNodes)}>
+                        <Button size="sm" onClick={() => askTrash(checkedNodes)}>
                           {t('files.toTrash')}
                         </Button>
                       </>
@@ -418,6 +468,10 @@ export function FilesPage() {
                         onSelect={(n) => select(n)}
                         onDragOverFolder={(id) => setDropTarget(id)}
                         onDropFolder={(e, n) => void onDropInto(e, n)}
+                        canCreateApp={canCreateApp}
+                        onCreateApp={(n) => setAppFrom(n)}
+                        onMove={(n) => setMoving([n])}
+                        onTrash={(n) => void askTrash([n])}
                       />
                     )
                   }
@@ -451,6 +505,24 @@ export function FilesPage() {
                   />
                 )}
                 {moving && <MoveDialog nodes={moving} open onClose={() => setMoving(null)} onMove={(target) => move(moving, target)} />}
+                {appFrom && <NewAppDialog folder={appFrom} onClose={() => setAppFrom(null)} onCreated={reload} />}
+                {trashAsk && (
+                  <ConfirmDialog
+                    title={
+                      trashAsk.nodes.length === 1
+                        ? t('files.trashApp.title', { name: trashAsk.nodes[0].name })
+                        : t('files.trashApp.titleMany', { n: trashAsk.nodes.length })
+                    }
+                    message={trashAppMessage(trashAsk.nodes, trashAsk.apps)}
+                    confirmLabel={t('files.toTrash')}
+                    onClose={() => setTrashAsk(null)}
+                    onConfirm={async () => {
+                      const nodes = trashAsk.nodes
+                      setTrashAsk(null)
+                      await trash(nodes)
+                    }}
+                  />
+                )}
               </DropZone>
             )
           }}
@@ -490,6 +562,7 @@ function WelcomeCard(props: { empty: boolean | undefined; onConnect: () => void 
   const { me } = useSession()
   const [params] = useSearchParams()
   const [closed, setClosed] = useState(() => welcomeClosed(me.user.id))
+  const narrow = useNarrow()
   const asked = params.get('welcome') === '1'
   if (closed || !(asked || props.empty)) return null
   const first = me.user.display_name.split(/\s+/)[0]
@@ -505,7 +578,7 @@ function WelcomeCard(props: { empty: boolean | undefined; onConnect: () => void 
     <Card aria-labelledby="welcome-title">
       <h2 id="welcome-title">{t('files.welcome.title', { name: first })}</h2>
       <ProseList>
-        <li>{t('files.welcome.upload')}</li>
+        <li>{t(narrow ? 'files.welcome.upload.narrow' : 'files.welcome.upload')}</li>
         <li>{t('files.welcome.versions')}</li>
         <li>{t('files.welcome.agent')}</li>
       </ProseList>
@@ -524,12 +597,31 @@ function WelcomeCard(props: { empty: boolean | undefined; onConnect: () => void 
  * says what to drop and names the Upload button of the action bar; it has no buttons of its own.
  */
 function EmptyFolder(props: { isRoot: boolean; canEdit: boolean }) {
+  // A phone cannot drag files in: there the text names only Upload (backlog P-135).
+  const narrow = useNarrow()
   if (!props.canEdit) return <EmptyState icon="info" title={t('files.empty.title')} />
   return props.isRoot ? (
-    <EmptyState icon="upload" title={t('files.emptyRoot.title')} text={t('files.emptyRoot.text')} />
+    <EmptyState icon="upload" title={t('files.emptyRoot.title')} text={t(narrow ? 'files.emptyRoot.text.narrow' : 'files.emptyRoot.text')} />
   ) : (
-    <EmptyState icon="upload" title={t('files.empty.title')} text={t('files.empty.text')} />
+    <EmptyState icon="upload" title={t('files.empty.title')} text={t(narrow ? 'files.empty.text.narrow' : 'files.empty.text')} />
   )
+}
+
+/**
+ * What happens to the web apps that go to the trash with `nodes` (card UI-3): which apps, then
+ * that they stop and keep their addresses (a used address is never given to another app,
+ * decision 0006: `retired_app_slugs`).
+ */
+function trashAppMessage(nodes: Node[], apps: Node[]): string {
+  const names = apps.map((a) => a.name).join(', ')
+  const one = nodes.length === 1 ? nodes[0] : null
+  const which =
+    one && isAppNode(one)
+      ? t('files.trashApp.self', { app: one.name })
+      : one
+        ? t('files.trashApp.folder', { folder: one.name, n: apps.length, apps: names })
+        : t('files.trashApp.selection', { n: apps.length, apps: names })
+  return `${which} ${t('files.trashApp.effect', { n: apps.length })}`
 }
 
 /**
@@ -563,10 +655,6 @@ function GuestHome({ tenantId, spaceName, personal: isPersonal }: { tenantId: st
 
 type SortKey = 'name' | 'size' | 'changed'
 
-/** A web app node (`createApp`: a typed node of type `webapp`). */
-function isApp(n: Node): boolean {
-  return n.kind === 'typed' && n.type === 'webapp'
-}
 
 /** Folders first, then by the key; names in natural order ("photo 2" before "photo 10"), in the UI's locale. */
 function sortNodes(nodes: Node[], key: SortKey, dir: 1 | -1): Node[] {
@@ -595,8 +683,25 @@ function FileTable(props: {
   onSelect: (n: Node) => void
   onDragOverFolder: (id: string | null) => void
   onDropFolder: (e: DragEvent, n: Node) => void
+  canCreateApp: (n: Node) => boolean
+  onCreateApp: (n: Node) => void
+  onMove: (n: Node) => void
+  onTrash: (n: Node) => void
 }) {
   const [sort, setSort] = useState<{ key: SortKey; dir: 1 | -1 }>({ key: 'name', dir: 1 })
+  // A right click on a row opens its row menu at the pointer (card UI-3).
+  const [context, setContext] = useState<{ id: string; at: { x: number; y: number } } | null>(null)
+  /** The row menu ("…", and a right click on the row): the actions of the details panel that fit a row. */
+  const rowMenu = (n: Node): MenuItem[] => [
+    { label: t('files.details'), onSelect: () => props.onSelect(n) },
+    ...(props.canCreateApp(n) ? [{ label: t('files.createApp'), onSelect: () => props.onCreateApp(n) }] : []),
+    ...(props.canEdit
+      ? [
+          { label: t('files.move'), onSelect: () => props.onMove(n) },
+          { label: t('files.toTrash'), onSelect: () => props.onTrash(n), danger: true },
+        ]
+      : []),
+  ]
   const nodes = sortNodes(props.nodes, sort.key, sort.dir)
   const all = props.nodes.length > 0 && props.nodes.every((n) => props.checked.has(n.id))
   const some = props.nodes.some((n) => props.checked.has(n.id))
@@ -649,6 +754,10 @@ function FileTable(props: {
               key={n.id}
               selected={n.id === props.selectedId || props.checked.has(n.id)}
               dropTarget={props.dropTarget === n.id}
+              onContextMenu={(e) => {
+                e.preventDefault()
+                setContext({ id: n.id, at: { x: e.clientX, y: e.clientY } })
+              }}
               {...folderDrop}
             >
               <Td check>
@@ -673,7 +782,7 @@ function FileTable(props: {
                     <Link to={tenantPath(props.tenantId, 'files', n.id)}>{n.name}</Link>
                   ) : n.kind === 'typed' && n.type === 'database' ? (
                     <Link to={tenantPath(props.tenantId, 'databases', n.id)}>{n.name}</Link>
-                  ) : isApp(n) ? (
+                  ) : isAppNode(n) ? (
                     // A web app opens its own page (card UI-APPS, APP-1).
                     <Link to={tenantPath(props.tenantId, 'apps', n.id)}>{n.name}</Link>
                   ) : (
@@ -696,6 +805,15 @@ function FileTable(props: {
                 <Button size="sm" aria-label={t('files.details.named', { name: n.name })} onClick={() => props.onSelect(n)}>
                   {t('files.details')}
                 </Button>
+                <Menu
+                  icon="more"
+                  ariaLabel={t('files.more', { name: n.name })}
+                  quiet
+                  size="sm"
+                  align="end"
+                  items={rowMenu(n)}
+                  contextAt={context?.id === n.id ? context.at : undefined}
+                />
               </Td>
             </Tr>
           )

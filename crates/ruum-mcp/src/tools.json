@@ -1,6 +1,6 @@
 {
  "generated_by": "crates/ruum-mcp/scripts/gen-tools.mjs",
- "openapi_sha256": "84566875e536ae65536b69d6c02d40482ee6ff937fb538df4e6a4dd661b0df15",
+ "openapi_sha256": "8f5d935ef7182bff8688adb651e69fd1a4560dbc7784009abf8915722882119b",
  "tools_sha256": "1135055d208160bb29c67266bc1917a55a97cf3c9da7df0ffd469b979f58ff31",
  "tools": [
   {
@@ -813,6 +813,11 @@
      "prop": "all"
     },
     {
+     "name": "type",
+     "in": "query",
+     "prop": "type"
+    },
+    {
      "name": "cursor",
      "in": "query",
      "prop": "cursor"
@@ -831,6 +836,12 @@
       "type": "boolean",
       "default": false,
       "description": "Tenant admins only."
+     },
+     "type": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 255,
+      "description": "Matches `Node.type` as a whole, ignoring case (`webapp`, `database`). Lists the trashed\nnodes of this type at any depth of a trashed subtree, each with `trash_root`."
      },
      "cursor": {
       "type": "string",

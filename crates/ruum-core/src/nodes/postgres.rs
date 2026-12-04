@@ -1832,6 +1832,73 @@ impl NodeStore for PgNodeStore {
         Ok(Page { items, next_cursor })
     }
 
+    async fn list_trash_of_type(
+        &self,
+        ctx: &Context,
+        node_type: &str,
+        all: bool,
+        page: PageRequest,
+    ) -> Result<Page<TrashedNode>> {
+        let after = page
+            .cursor
+            .as_ref()
+            .map(rules::parse_trash_cursor)
+            .transpose()?;
+        let admin = self.is_admin(ctx).await?;
+        if all && !admin {
+            return Err(Error::Api(
+                ApiError::new(
+                    ErrorCode::PermissionDenied,
+                    "only tenant admins can list the whole trash (all=true)",
+                )
+                .with_hint("leave out all=true"),
+            ));
+        }
+        let windows = self.windows(ctx).await?;
+        let oldest = windows.oldest(all, crate::now());
+        let limit = page.limit() as usize;
+        // Every node of a trashed subtree carries the root's `trashed_at` and `trash_root`.
+        let sql = format!(
+            "select {COLS} from nodes n where n.tenant_id = $1 \
+             and n.trash_root is not null and n.trashed_at >= $2 \
+             and lower(n.type) = lower($6) \
+             and ($3::timestamptz is null or n.trashed_at < $3 \
+                  or (n.trashed_at = $3 and n.id > $4)) \
+             order by n.trashed_at desc, n.id limit $5"
+        );
+        let mut c = self.conn(ctx).await?;
+        let raw = sqlx::query(sqlx::AssertSqlSafe(sql))
+            .bind(ctx.tenant.0)
+            .bind(oldest)
+            .bind(after.map(|(t, _)| from_micros(t)))
+            .bind(after.map(|(_, i)| i))
+            .bind((limit + 1) as i64)
+            .bind(node_type)
+            .fetch_all(&mut *c)
+            .await?;
+        c.commit().await?;
+        let mut rows = raw
+            .iter()
+            .map(|r| {
+                let row = node_of(r)?;
+                let root = row.trash_root.ok_or_else(|| {
+                    Error::Internal("nodes: a trashed node without a root".into())
+                })?;
+                Ok((row.node, root))
+            })
+            .collect::<Result<Vec<(Node, NodeId)>>>()?;
+        let more = rows.len() > limit;
+        rows.truncate(limit);
+        let next_cursor = if more {
+            rows.last()
+                .map(|(n, _)| rules::trash_cursor(n.trashed_at.unwrap_or(n.updated_at), n.id))
+        } else {
+            None
+        };
+        let items = rules::managed_in_root(&*self.authz, self, ctx, rows).await?;
+        Ok(Page { items, next_cursor })
+    }
+
     async fn purge(&self, ctx: &Context, id: NodeId) -> Result<Written<()>> {
         self.trashed_root(ctx, id).await?;
         let windows = self.windows(ctx).await?;

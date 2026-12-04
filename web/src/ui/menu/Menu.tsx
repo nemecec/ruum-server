@@ -1,4 +1,4 @@
-import { useEffect, useId, useRef, useState, type KeyboardEvent, type ReactNode } from 'react'
+import { useEffect, useId, useLayoutEffect, useRef, useState, type KeyboardEvent, type ReactNode } from 'react'
 import { cx } from '../cx'
 import { Icon, type IconName } from '../icon/Icon'
 import '../text/text.css'
@@ -48,9 +48,17 @@ export function Menu(props: {
   variant?: 'primary'
   /** The button fills the row and the menu takes its width (the phone action bar, rule R1). */
   fill?: boolean
+  /**
+   * A context menu request (a right click on a row, card UI-3): each new object opens the menu
+   * with its list at the pointer (`x`, `y` in the viewport). The focus goes to the first item, and
+   * back to the button when the menu closes, as for a click on the button.
+   */
+  contextAt?: { x: number; y: number }
 }) {
   const [open, setOpen] = useState(false)
   const [active, setActive] = useState(0)
+  /** Where a context menu opened (`contextAt`); `null` when the button opened it. */
+  const [at, setAt] = useState<{ x: number; y: number } | null>(null)
   const button = useRef<HTMLButtonElement>(null)
   const list = useRef<HTMLUListElement>(null)
   const root = useRef<HTMLDivElement>(null)
@@ -63,6 +71,17 @@ export function Menu(props: {
     if (!open) return
     list.current?.querySelectorAll<HTMLElement>('[role=menuitem], [role=menuitemradio]')[active]?.focus()
   }, [open, active])
+
+  // A context menu stays inside the viewport: it moves left or up when the pointer is near an edge.
+  useLayoutEffect(() => {
+    const el = list.current
+    if (!open || !at || !el) return
+    const margin = 8
+    const x = Math.max(margin, Math.min(at.x, window.innerWidth - el.offsetWidth - margin))
+    const y = Math.max(margin, Math.min(at.y, window.innerHeight - el.offsetHeight - margin))
+    el.style.setProperty('--menu-x', `${x}px`)
+    el.style.setProperty('--menu-y', `${y}px`)
+  }, [open, at])
 
   useEffect(() => {
     if (!open) return
@@ -92,7 +111,20 @@ export function Menu(props: {
     return i >= 0 ? i : 0
   }
 
+  // A right click asks for the menu at the pointer (`contextAt`); each request is a new object,
+  // so the menu opens once per request (state adjusted while rendering, not in an effect).
+  const [request, setRequest] = useState(props.contextAt)
+  if (props.contextAt !== request) {
+    setRequest(props.contextAt)
+    if (props.contextAt) {
+      setAt(props.contextAt)
+      setActive(first())
+      setOpen(true)
+    }
+  }
+
   function openAt(i: number) {
+    setAt(null)
     setActive(i)
     setOpen(true)
   }
@@ -173,7 +205,7 @@ export function Menu(props: {
           id={id}
           role="menu"
           aria-labelledby={buttonId}
-          className={cx('ui-menu-list', props.align === 'end' && 'ui-menu-end')}
+          className={cx('ui-menu-list', props.align === 'end' && 'ui-menu-end', at && 'ui-menu-at')}
           onKeyDown={onKey}
         >
           {items.map((item, i) => (

@@ -97,6 +97,14 @@ function appFolderInfo(children: Node[]): AppFolderInfo {
   return { hasManifest: children.some((n) => n.kind === 'file' && n.name === 'app.yaml'), apps: children.filter(isApp) }
 }
 
+/**
+ * What the new-app dialog needs to know about a folder chosen without the picker (a folder's
+ * menu, card UI-3): app.yaml at its top, and the apps made in it. Reads its children.
+ */
+export async function readAppFolder(folder: Node): Promise<AppFolderInfo> {
+  return appFolderInfo(await listChildren(folder.id, { 'Ruum-Tenant': folder.tenant_id }))
+}
+
 /** The children of a folder, all pages (at most 20); `kind` limits them to one kind. */
 async function listChildren(folderId: string, header: { 'Ruum-Tenant': string }, kind?: 'folder'): Promise<Node[]> {
   const out: Node[] = []
