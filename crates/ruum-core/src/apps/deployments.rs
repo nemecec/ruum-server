@@ -1376,7 +1376,7 @@ impl AppService {
             let apps: std::collections::BTreeSet<(TenantId, NodeId)> =
                 ended.iter().map(|p| (p.tenant_id, p.app_node_id)).collect();
             for (tenant, app) in apps {
-                if let Err(e) = self.drop_unused_secrets(tenant, app, &[]).await {
+                if let Err(e) = self.drop_unused_secrets(tenant, app).await {
                     tracing::warn!(%tenant, app = %app, error = %e,
                         "could not drop the unused secrets of an app after its previews ended");
                 }

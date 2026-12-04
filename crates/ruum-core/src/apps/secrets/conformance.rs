@@ -979,8 +979,8 @@ pub(crate) async fn secret_names_have_a_limit_per_app(h: &dyn Harness) {
     .await
     .unwrap();
     // A prune (Kimi re-check r1, finding 3) leaves a row with a live value alone, and drops a
-    // row without one (its preview values too) without a change of the app's revision; its
-    // counter goes into the floor.
+    // row without one (its preview values too), raising the app's revision; its counter goes
+    // into the floor.
     s.write(
         &c,
         other,
@@ -1026,7 +1026,7 @@ pub(crate) async fn secret_names_have_a_limit_per_app(h: &dyn Harness) {
             .iter()
             .all(|v| v.name == "LIVE_KEY")
     );
-    assert_eq!(s.revision(t, other).await.unwrap(), revision);
+    assert!(s.revision(t, other).await.unwrap() > revision);
     assert_eq!(s.floor(t, other).await.unwrap(), 1);
 }
 

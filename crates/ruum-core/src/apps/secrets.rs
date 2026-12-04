@@ -68,9 +68,8 @@
 //!   version is still never used twice for a name and the app's revision never goes back. A
 //!   live deployment whose manifest names an entered secret then starts without it; the next
 //!   publish needs a value again. A stored secret without a live value that no manifest (live
-//!   or open preview) declares any more, for example a generated name of an ended preview, is
-//!   dropped the same way by the sweeper and by the next preview, without a restart of the app
-//!   (Kimi re-check r1 of W-4, finding 3).
+//!   or any open preview) declares any more, for example a generated name of an ended preview,
+//!   is dropped the same way by the sweeper (Kimi re-check r1 of W-4, finding 3).
 //! - A deployment whose manifest names a secret with another kind than the stored one is `409
 //!   conflict` (hint `deleteAppSecret`) while the stored secret holds a value; a stored secret
 //!   without any value takes the kind of its next write, so `deleteAppSecret` clears the
@@ -359,11 +358,11 @@ pub enum Change {
     /// so a new row of the name takes versions above every old one and the app's revision still
     /// grows (second review of W-4, B). On a missing row it does nothing.
     Remove,
-    /// As [`Change::Remove`], but only for a row without a live value, and without a change of
-    /// the app's secret revision (nothing that runs uses the row): the cleanup of rows that no
-    /// manifest declares any more, for example the generated names of ended previews
-    /// ([`AppService::drop_unused_secrets`]; Kimi re-check r1 of W-4, finding 3). On a row with
-    /// a live value it does nothing.
+    /// As [`Change::Remove`], but only for a row without a live value: the cleanup of rows that
+    /// no manifest declares any more, for example the generated names of ended previews
+    /// ([`AppService::drop_unused_secrets`]; Kimi re-check r1 of W-4, finding 3). It raises the
+    /// app's revision as a removal does, so an instance that still held a pruned preview value
+    /// restarts and gets the value made again. On a row with a live value it does nothing.
     Prune,
     /// The scheduled rotation stops (`next_rotation_at` goes); nothing else changes.
     Unschedule,
@@ -884,11 +883,24 @@ impl AppService {
     }
 
     /// The declarations of the live manifest and of the open previews (newest first), by name:
-    /// the live one wins, then the newest preview.
+    /// the live one wins, then the newest preview. Of the previews only the newest
+    /// [`PREVIEWS_READ`] are read (enough for the list and the checks of a write).
     async fn declared_by_app(
         &self,
         tenant: TenantId,
         app: NodeId,
+    ) -> Result<BTreeMap<String, Declared>> {
+        self.declarations(tenant, app, false).await
+    }
+
+    /// [`Self::declared_by_app`], reading every preview of the app when `every_preview` (the
+    /// cleanup must never miss an open preview behind newer ended ones; Kimi re-check r1 of
+    /// W-4, second round, finding 1).
+    async fn declarations(
+        &self,
+        tenant: TenantId,
+        app: NodeId,
+        every_preview: bool,
     ) -> Result<BTreeMap<String, Declared>> {
         let store = &self.deps.store;
         let mut out = BTreeMap::new();
@@ -901,30 +913,41 @@ impl AppService {
                 out.insert(d.name.clone(), d);
             }
         }
-        let page = store
-            .list_deployments(
-                tenant,
-                app,
-                Some(Environment::Preview),
-                PageRequest {
-                    limit: Some(PREVIEWS_READ),
-                    cursor: None,
-                },
-            )
-            .await?;
         let now = crate::now();
-        for dep in page.items {
-            let open = matches!(
-                dep.state,
-                DeploymentState::Pending | DeploymentState::Running | DeploymentState::Ready
-            ) && dep.expires_at.is_none_or(|t| t > now);
-            if !open {
-                continue;
-            }
-            if let Some(m) = dep.manifest.as_ref() {
-                for d in declared(m) {
-                    out.entry(d.name.clone()).or_insert(d);
+        let mut cursor = None;
+        loop {
+            let page = store
+                .list_deployments(
+                    tenant,
+                    app,
+                    Some(Environment::Preview),
+                    PageRequest {
+                        limit: Some(if every_preview {
+                            crate::paging::MAX_PAGE_SIZE
+                        } else {
+                            PREVIEWS_READ
+                        }),
+                        cursor,
+                    },
+                )
+                .await?;
+            for dep in page.items {
+                let open = matches!(
+                    dep.state,
+                    DeploymentState::Pending | DeploymentState::Running | DeploymentState::Ready
+                ) && dep.expires_at.is_none_or(|t| t > now);
+                if !open {
+                    continue;
                 }
+                if let Some(m) = dep.manifest.as_ref() {
+                    for d in declared(m) {
+                        out.entry(d.name.clone()).or_insert(d);
+                    }
+                }
+            }
+            match page.next_cursor {
+                Some(next) if every_preview => cursor = Some(next),
+                _ => break,
             }
         }
         Ok(out)
@@ -1319,14 +1342,6 @@ impl AppService {
         if env == Environment::Live {
             self.check_live_secrets(ctx.tenant, app, manifest).await?;
         }
-        // A new preview first drops the rows that nothing declares any more (the generated
-        // names of ended previews), so they do not hold places of MAX_SECRET_NAMES (Kimi
-        // re-check r1 of W-4, finding 3). A failure here only leaves them for the sweeper.
-        if env == Environment::Preview
-            && let Err(e) = self.drop_unused_secrets(ctx.tenant, app, &decl).await
-        {
-            tracing::warn!(target: "ruum::apps", tenant = %ctx.tenant, app = %app, error = %e, "unused app secrets could not be dropped");
-        }
         // A live value made before the switch is made with the declaration of the release that
         // is live now when it declares the secret as generated too: if this publish fails, the
         // live release starts with a value of its own generator and options. The new options
@@ -1347,27 +1362,23 @@ impl AppService {
     }
 
     /// Drops the stored secrets of `app` that hold no live value and that neither the live
-    /// manifest, an open preview nor `keep` declares ([`Change::Prune`], the app as actor, no
-    /// journal entry: nothing that runs used them). Called by a new preview and by the
-    /// sweeper after previews ended (Kimi re-check r1 of W-4, finding 3). The count.
-    pub(crate) async fn drop_unused_secrets(
-        &self,
-        tenant: TenantId,
-        app: NodeId,
-        keep: &[Declared],
-    ) -> Result<usize> {
+    /// manifest nor any open preview declares ([`Change::Prune`], the app as actor, no journal
+    /// entry). Called by the sweeper after previews of the app ended (Kimi re-check r1 of W-4,
+    /// finding 3). A preview whose deployment is being made while this runs may lose a
+    /// preview value it read: the prune raises the app's revision, so its instances restart and
+    /// all get the value made again (second round, findings 1 and 2). The count.
+    pub(crate) async fn drop_unused_secrets(&self, tenant: TenantId, app: NodeId) -> Result<usize> {
         let Some(secrets) = self.secrets() else {
             return Ok(0);
         };
-        let declared = self.declared_by_app(tenant, app).await?;
+        let declared = self.declarations(tenant, app, true).await?;
         let rows = secrets.store.rows(tenant, app).await?;
         let ctx = super::bindings::app_ctx(tenant, app);
         let mut n = 0;
-        for r in rows.iter().filter(|r| {
-            r.version.is_none()
-                && !declared.contains_key(&r.name)
-                && !keep.iter().any(|d| d.name == r.name)
-        }) {
+        for r in rows
+            .iter()
+            .filter(|r| r.version.is_none() && !declared.contains_key(&r.name))
+        {
             let d = Declared {
                 name: r.name.clone(),
                 kind: r.kind,

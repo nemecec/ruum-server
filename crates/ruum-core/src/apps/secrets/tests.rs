@@ -1435,14 +1435,48 @@ async fn stored_secret_names_have_a_limit_per_app() {
     .await
     .unwrap();
     // Kimi re-check r1, finding 3: when previews end, the rows that only they declared go
-    // (the sweeper), without a restart of the live app; a row with a live value stays.
+    // (the sweeper); a row with a live value stays. The prune raises the revision, so an
+    // instance that held a pruned value restarts.
     let revision = secrets.store.revision(w.team.id, app).await.unwrap();
-    // The first two previews end; a copy of the first, whose expiry passed, is the one the
-    // sweeper itself ends.
+    for id in &previews {
+        w.s.apps
+            .store()
+            .set_deployment_state(w.team.id, *id, DeploymentState::Expired)
+            .await
+            .unwrap();
+    }
+    w.s.apps.sweep_previews().await.unwrap();
+    assert_eq!(
+        secrets.store.rows(w.team.id, app).await.unwrap().len(),
+        MAX_SECRET_NAMES,
+        "the sweeper drops rows only for an app whose preview it ended"
+    );
+    expired_copy(&w, app, previews[0]).await;
+    assert!(w.s.apps.sweep_previews().await.unwrap() >= 1);
+    let rows = secrets.store.rows(w.team.id, app).await.unwrap();
+    assert_eq!(
+        rows.iter().map(|r| r.name.as_str()).collect::<Vec<_>>(),
+        ["PERSON_KEY"]
+    );
+    assert!(secrets.store.revision(w.team.id, app).await.unwrap() > revision);
+    // The places are free again.
+    for batch in 10..10 + MAX_SECRET_NAMES / per - 1 {
+        w.deploy_as(&agent, app, &manifest(batch, per))
+            .await
+            .unwrap();
+    }
+    assert_eq!(
+        secrets.store.rows(w.team.id, app).await.unwrap().len(),
+        MAX_SECRET_NAMES - per + 1
+    );
+}
+
+/// Inserts a ready copy of preview `of` whose expiry passed (the sweeper ends it).
+async fn expired_copy(w: &World, app: NodeId, of: Uuid) -> Uuid {
     let d =
         w.s.apps
             .store()
-            .get_deployment(w.team.id, app, previews[0])
+            .get_deployment(w.team.id, app, of)
             .await
             .unwrap()
             .unwrap();
@@ -1469,43 +1503,103 @@ async fn stored_secret_names_have_a_limit_per_app() {
             },
         )
         .await
+        .unwrap()
+        .id
+}
+
+/// Kimi re-check r1 of W-4, second round, finding 1: the cleanup reads every open preview,
+/// also one behind more than `PREVIEWS_READ` newer ended previews, and keeps its secrets.
+#[tokio::test]
+async fn the_cleanup_keeps_the_secrets_of_an_old_open_preview() {
+    let w = world().await;
+    let app = w.app("Old preview").await;
+    let secrets = w.s.apps.secrets().unwrap();
+    let old = w
+        .deploy(
+            app,
+            "runtime: static\nsecrets:\n  OLD_TOKEN:\n    generate: random-16-bytes\n",
+        )
+        .await
         .unwrap();
-    for id in &previews[..2] {
-        w.s.apps
-            .store()
-            .set_deployment_state(w.team.id, *id, DeploymentState::Expired)
-            .await
-            .unwrap();
+    let other = w
+        .deploy(
+            app,
+            "runtime: static\nsecrets:\n  GONE_TOKEN:\n    generate: random-16-bytes\n",
+        )
+        .await
+        .unwrap();
+    w.s.apps
+        .store()
+        .set_deployment_state(w.team.id, other, DeploymentState::Expired)
+        .await
+        .unwrap();
+    // More than PREVIEWS_READ newer previews, all ended by the sweeper.
+    for _ in 0..=PREVIEWS_READ {
+        expired_copy(&w, app, other).await;
     }
-    assert!(w.s.apps.sweep_previews().await.unwrap() >= 1);
-    let rows = secrets.store.rows(w.team.id, app).await.unwrap();
+    assert!(w.s.apps.sweep_previews().await.unwrap() > PREVIEWS_READ as usize);
+    let names: Vec<String> = secrets
+        .store
+        .rows(w.team.id, app)
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|r| r.name)
+        .collect();
     assert_eq!(
-        rows.len(),
-        2 * per + 1,
-        "PERSON_KEY and the open previews' names"
+        names,
+        ["OLD_TOKEN"],
+        "the open preview {old} keeps its secret"
     );
-    assert!(rows.iter().all(|r| !r.name.starts_with("TOKEN_0_")));
-    assert!(rows.iter().any(|r| r.name == "PERSON_KEY"));
-    assert_eq!(
-        secrets.store.revision(w.team.id, app).await.unwrap(),
-        revision
-    );
-    // A new preview drops the names of ended previews itself before it takes places.
-    for id in &previews[2..] {
-        w.s.apps
-            .store()
-            .set_deployment_state(w.team.id, *id, DeploymentState::Expired)
-            .await
-            .unwrap();
-    }
-    for batch in 10..10 + MAX_SECRET_NAMES / per - 1 {
-        w.deploy_as(&agent, app, &manifest(batch, per))
-            .await
-            .unwrap();
-    }
+}
+
+/// Kimi re-check r1 of W-4, second round, finding 3: a rotation that read the live
+/// declaration before a publish applied new options keeps those options and their schedule.
+#[tokio::test]
+async fn a_late_rotation_keeps_the_options_of_a_newer_publish() {
+    let w = world().await;
+    let app = w.app("Late rotation").await;
+    let secrets = w.s.apps.secrets().unwrap();
+    let plain = "runtime: static\nsecrets:\n  SESSION_KEY:\n    generate: random-16-bytes\n";
+    go(&w, app, plain).await;
+    // The rotation reads the declaration of the release live now ...
+    let stale = Declared {
+        name: "SESSION_KEY".into(),
+        kind: SecretKind::Generated,
+        generator: Some("random-16-bytes".into()),
+        rotate_days: None,
+        overlap_hours: None,
+    };
     let rows = secrets.store.rows(w.team.id, app).await.unwrap();
-    assert_eq!(rows.len(), MAX_SECRET_NAMES - per + 1);
-    assert!(rows.iter().any(|r| r.name == "PERSON_KEY"));
+    let values = secrets.store.values(w.team.id, app).await.unwrap();
+    // ... a publish applies new options ...
+    go(
+        &w,
+        app,
+        "runtime: static\nsecrets:\n  SESSION_KEY:\n    generate: random-64-bytes\n    rotate: 30d\n",
+    )
+    .await;
+    // ... and the rotation writes after it.
+    w.s.apps
+        .write_generated(
+            &crate::apps::bindings::app_ctx(w.team.id, app),
+            &secrets,
+            app,
+            &stale,
+            (&rows, &values),
+            Environment::Live,
+            true,
+            None,
+        )
+        .await
+        .unwrap();
+    let row = only_row(&secrets, w.team.id, app).await;
+    assert_eq!(
+        (row.generator.as_deref(), row.rotate_days),
+        (Some("random-64-bytes"), Some(30))
+    );
+    let next = row.next_rotation_at.expect("still scheduled");
+    assert!(next > crate::now() + time::Duration::days(29));
 }
 
 async fn only_row(secrets: &AppSecrets, t: TenantId, app: NodeId) -> SecretRow {

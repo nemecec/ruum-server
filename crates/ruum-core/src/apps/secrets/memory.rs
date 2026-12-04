@@ -59,17 +59,37 @@ pub(crate) fn new_row(tenant: TenantId, app: NodeId, d: &Declared) -> SecretRow 
 }
 
 /// Whether a write applies the declaration's options (generator, rotation) to the row: only a
-/// live value and a schedule change do; a preview value never changes the live schedule (Kimi
-/// re-check of W-4, new finding 1).
+/// live value that is not a rotation, and a schedule change do. A preview value never changes
+/// the live schedule (Kimi re-check of W-4, new finding 1). A rotation keeps the row's options
+/// and schedules from the row's own `rotate`: a rotation that read its declaration before a
+/// publish applied new options does not undo them (Kimi re-check r1 of W-4, second round,
+/// finding 3).
 pub(crate) fn follows_declaration(change: &Change) -> bool {
     matches!(
         change,
         Change::Value {
             environment: Environment::Live,
+            rotated: false,
             ..
         } | Change::Unschedule
             | Change::Options
     )
+}
+
+/// The next rotation after a live value write: a rotation's from the row's own `rotate`, any
+/// other from the write.
+pub(crate) fn next_rotation(
+    row: &SecretRow,
+    rotated: bool,
+    given: Option<OffsetDateTime>,
+    now: OffsetDateTime,
+) -> Option<OffsetDateTime> {
+    if rotated {
+        row.rotate_days
+            .map(|days| now + time::Duration::days(i64::from(days)))
+    } else {
+        given
+    }
 }
 
 /// A row without any value takes the declared kind (review of W-4, finding 2): a kind
@@ -291,7 +311,7 @@ impl SecretStore for MemorySecretStore {
                     }
                     row.set_by = Some(ctx.actor);
                     bump(&mut row, now);
-                    row.next_rotation_at = *next_rotation_at;
+                    row.next_rotation_at = next_rotation(&row, *rotated, *next_rotation_at, now);
                 }
             }
             Change::Preview(p) => events.extend(apply_preview(&mut row, *p, now)),
@@ -305,10 +325,7 @@ impl SecretStore for MemorySecretStore {
                 row.set_at = None;
                 row.rotated_at = None;
                 row.next_rotation_at = None;
-                // A prune changes nothing that runs: the app's revision stays.
-                if matches!(w.change, Change::Remove) {
-                    bump(&mut row, now);
-                }
+                bump(&mut row, now);
             }
         }
         let removed = matches!(w.change, Change::Remove | Change::Prune);

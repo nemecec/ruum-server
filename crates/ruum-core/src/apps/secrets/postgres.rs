@@ -6,8 +6,8 @@
 //! journal entry in one transaction.
 
 use super::memory::{
-    adopt_kind, apply_preview, bump, follow_declaration, follows_declaration, new_row, reschedule,
-    takes_entered_place,
+    adopt_kind, apply_preview, bump, follow_declaration, follows_declaration, new_row,
+    next_rotation, reschedule, takes_entered_place,
 };
 use super::*;
 use crate::actor::{PrincipalKind, PrincipalRef};
@@ -356,7 +356,7 @@ impl SecretStore for PgSecretStore {
                     }
                     row.set_by = Some(ctx.actor);
                     bump(&mut row, now);
-                    row.next_rotation_at = *next_rotation_at;
+                    row.next_rotation_at = next_rotation(&row, *rotated, *next_rotation_at, now);
                 }
             }
             Change::Preview(p) => {
@@ -383,10 +383,7 @@ impl SecretStore for PgSecretStore {
                 row.set_at = None;
                 row.rotated_at = None;
                 row.next_rotation_at = None;
-                // A prune changes nothing that runs: the app's revision stays.
-                if matches!(w.change, Change::Remove) {
-                    bump(&mut row, now);
-                }
+                bump(&mut row, now);
             }
         }
         let removed = matches!(w.change, Change::Remove | Change::Prune);
