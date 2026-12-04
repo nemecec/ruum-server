@@ -1139,6 +1139,16 @@
       "tone": "neutral",
       "maxLength": 60
     },
+    "apps.manifestAccess.asks": {
+      "description": "App page (Overview and Settings tabs). Warning note: the live version's app.yaml asks for public access (anyone on the internet), but the app is open only to people it is shared with. {app} is the app name. \"app.yaml\" is a file name: keep it.",
+      "tone": "neutral",
+      "maxLength": 200
+    },
+    "apps.manifestAccess.done": {
+      "description": "App page. Toast after the person opened the app to everyone with the button of the app.yaml note. {app} is the app name.",
+      "tone": "calm",
+      "maxLength": 100
+    },
     "apps.new": {
       "description": "Apps page and app pages (web apps of a space: previews, versions, settings). Button: make a new app.",
       "tone": "neutral",
@@ -1324,10 +1334,20 @@
       "tone": "calm",
       "maxLength": 160
     },
+    "apps.publish.firstPublic": {
+      "description": "Publish dialog of an app, first publish. Replaces the usual first-publish text when app.yaml asks for public access and the person may make the app public: after the publish anyone can use it. {n} is the version number, {app} the app name. Security text: exact.",
+      "tone": "calm",
+      "maxLength": 240
+    },
     "apps.publish.named": {
       "description": "Apps page and app pages (web apps of a space: previews, versions, settings). Accessible name of the Publish button of one row.",
       "tone": "calm",
       "maxLength": 50
+    },
+    "apps.publish.publicNotYet": {
+      "description": "Publish dialog of an app, first publish. Warning note when app.yaml asks for public access but the app cannot be public yet (the reason follows in its own sentence). {app} is the app name.",
+      "tone": "calm",
+      "maxLength": 200
     },
     "apps.publish.text": {
       "description": "Apps page and app pages (web apps of a space: previews, versions, settings). Publish dialog text.",
@@ -5728,6 +5748,16 @@
       "description": "App frame on every page: top bar, navigation, space switcher, banners, window title. Navigation item: Trash.",
       "tone": "neutral",
       "maxLength": 30
+    },
+    "shell.newVersion": {
+      "description": "Banner at the top of every page when a new release of the web app is out while the tab is open. A Reload button follows. Ruum is the product name.",
+      "tone": "neutral",
+      "maxLength": 60
+    },
+    "shell.newVersion.reload": {
+      "description": "Button in the new-version banner: loads the page again with the new release.",
+      "tone": "neutral",
+      "maxLength": 20
     },
     "shell.offline": {
       "description": "App frame on every page: top bar, navigation, space switcher, banners, window title. Banner when the network is gone. Data matter: calm and exact.",

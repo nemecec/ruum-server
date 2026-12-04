@@ -59,12 +59,89 @@ export function AppSettingsTab({ app, onChanged }: { app: App; onChanged: () => 
   const approval = space.data?.app_approval
   return (
     <Stack gap={5}>
+      <ManifestAccessNote app={app} publicApproved={approval?.public_apps} onChanged={onChanged} />
       <AccessCard app={app} publicApproved={approval?.public_apps} onChanged={onChanged} />
       <RolesCard app={app} />
       <SecretsCard app={app} />
       <AddressCard app={app} domainsApproved={approval?.custom_domains} />
     </Stack>
   )
+}
+
+/**
+ * True when the live version's app.yaml asks for `access: public` and the app is not public (card
+ * APP-1). The first publish applies it only when the publisher may make the app public (the
+ * space's approval, an owner or admin); otherwise the app stays open to people it is shared with,
+ * and this page says so.
+ */
+export function manifestAsksPublic(app: App): boolean {
+  const manifest = app.live_deployment?.manifest as { access?: unknown } | null | undefined
+  return manifest?.access === 'public' && (app.settings.access ?? 'platform') !== 'public'
+}
+
+/**
+ * "app.yaml asks for anyone on the internet" (card APP-1), with a one-click switch for the people
+ * who may make the app public, or the reason why it cannot be public yet. The server checks the
+ * same rules again (`updateAppSettings`): the space's approval and an owner or admin.
+ */
+export function ManifestAccessNote({ app, publicApproved, onChanged }: { app: App; publicApproved: boolean | undefined; onChanged: () => void }) {
+  const { tenant, isAdmin } = useTenant()
+  const { toast } = useToast()
+  const [busy, setBusy] = useState(false)
+  const [error, setError] = useState<unknown>()
+  if (!manifestAsksPublic(app)) return null
+  const notApproved = publicApproved === false
+  const notAdmin = tenant.kind === 'team' && !isAdmin
+  // The switch only once the space's approval is known to be on (the server checks it again).
+  const canSwitch = Boolean(app.my_permissions?.configure) && publicApproved === true && !notAdmin
+
+  async function open() {
+    setBusy(true)
+    setError(undefined)
+    try {
+      await updateSettings(app.node.id, { access: 'public' })
+      toast(t('apps.manifestAccess.done', { app: app.node.name }))
+      onChanged()
+    } catch (e) {
+      setError(e)
+    } finally {
+      setBusy(false)
+    }
+  }
+
+  return (
+    <Note
+      tone="warning"
+      action={
+        canSwitch ? (
+          <Button busy={busy} disabled={busy} onClick={() => void open()}>
+            {t('apps.settings.public.confirm')}
+          </Button>
+        ) : undefined
+      }
+    >
+      <Stack gap={2}>
+        <Text>{t('apps.manifestAccess.asks', { app: app.node.name })}</Text>
+        {notApproved ? (
+          <Text>{t('apps.error.publicNotApproved', { space: tenant.name })}</Text>
+        ) : notAdmin ? (
+          <Text>{t('apps.error.publicNotOwner', { space: tenant.name })}</Text>
+        ) : canSwitch ? (
+          <Text>{t('apps.settings.public.text')}</Text>
+        ) : null}
+        <AppErrorNote error={error} space={tenant.name} />
+      </Stack>
+    </Note>
+  )
+}
+
+/** [`ManifestAccessNote`] with the space's approval read here (the Overview tab). */
+export function ManifestAccessOfSpace({ app, onChanged }: { app: App; onChanged: () => void }) {
+  const { tenant } = useTenant()
+  const asks = manifestAsksPublic(app)
+  const space = useApi(() => (asks ? getTenant(tenant.id) : Promise.resolve(null)), [tenant.id, asks])
+  if (!asks || space.loading) return null
+  return <ManifestAccessNote app={app} publicApproved={space.data?.app_approval?.public_apps} onChanged={onChanged} />
 }
 
 /**
