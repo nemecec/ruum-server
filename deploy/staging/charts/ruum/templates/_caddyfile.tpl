@@ -63,6 +63,21 @@
 	}
 	handle {
 		root * /srv
+		# Card APP-1 (design 12.7, the reload notice): index.html, /version.json and every page
+		# address are checked with the edge on each load (no-cache), so an open tab sees a new
+		# release. Only the files under /assets/ that exist carry a content hash in their name
+		# and may stay in the browser for a year; a missing one falls back to index.html and is
+		# never cached as a script.
+		@hashed {
+			path /assets/*
+			file
+		}
+		@fresh not {
+			path /assets/*
+			file
+		}
+		header @hashed Cache-Control "public, max-age=31536000, immutable"
+		header @fresh Cache-Control "no-cache"
 		try_files {path} /index.html
 		file_server
 	}

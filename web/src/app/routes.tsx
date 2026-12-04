@@ -1,5 +1,6 @@
 import { Navigate, Outlet, type RouteObject } from 'react-router'
 import { OfflineBanner } from '../components/OfflineBanner'
+import { ReloadNotice } from '../components/ReloadNotice'
 import { ToastProvider } from '../ui'
 import { AcceptInvitationPage } from '../pages/AcceptInvitation'
 import { AccountPage } from '../pages/Account'
@@ -30,6 +31,7 @@ export const routes: RouteObject[] = [
     element: (
       <ToastProvider>
         <OfflineBanner />
+        <ReloadNotice />
         <Outlet />
       </ToastProvider>
     ),

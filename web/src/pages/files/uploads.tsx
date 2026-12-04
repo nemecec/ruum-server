@@ -5,6 +5,7 @@
 import { useCallback, useEffect, useRef, useState, type ReactNode } from 'react'
 import { useNavigate } from 'react-router'
 import { RuumApiError } from '../../api/client'
+import { holdReload } from '../../app/version'
 import { errorText } from '../../api/errors'
 import { formatBytes } from '../../components/format'
 import {
@@ -61,7 +62,12 @@ export function UploadsProvider({ children }: { children: ReactNode }) {
       e.returnValue = ''
     }
     window.addEventListener('beforeunload', warn)
-    return () => window.removeEventListener('beforeunload', warn)
+    // No reload by itself for a new release of the web app while uploads run (card APP-1).
+    const release = holdReload()
+    return () => {
+      release()
+      window.removeEventListener('beforeunload', warn)
+    }
   }, [busy])
 
   // Stop the uploads when the session ends (sign-out).
