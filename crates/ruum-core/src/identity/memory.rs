@@ -1048,9 +1048,17 @@ pub fn default_display_name(email: &str) -> String {
 
 /// The name of a personal tenant: the person's plain name ("Neeme Praks"), with no suffix in any
 /// language (the person's decision of 2026-12-04, backlog P-152). The UI shows the kind
-/// ("Personal space", "Isiklik ruum") apart. At most 100 characters, the limit of tenant names.
+/// ("Personal space", "Isiklik ruum") apart. At most 100 characters, the limit of tenant names,
+/// without control characters (as `updateTenant` requires of a name).
 pub fn personal_tenant_name(display_name: &str) -> String {
-    let name: String = display_name.trim().chars().take(100).collect();
+    let name: String = display_name
+        .chars()
+        .filter(|c| !c.is_control())
+        .collect::<String>()
+        .trim()
+        .chars()
+        .take(100)
+        .collect();
     let name = name.trim_end();
     if name.is_empty() {
         "New user".to_string()

@@ -1594,6 +1594,36 @@ mod personal_space_names {
         }
         set_name(&pool, custom.home_tenant_id, "Mari's garden").await;
         set_name(&pool, custom2.home_tenant_id, "Someone's space").await;
+        // A person who renamed the space away and back to the old form by hand keeps it.
+        let back = person(&a, "Liis Kuusk").await;
+        let bc = ctx(back.home_tenant_id, back.id);
+        a.tenants
+            .update(&bc, Some("Notes".into()), None)
+            .await
+            .unwrap();
+        a.tenants
+            .update(&bc, Some("Liis Kuusk's space".into()), None)
+            .await
+            .unwrap();
+        // A policy change alone (the audit entry holds the current name) does not count.
+        let policy = person(&a, "Peeter Puu").await;
+        set_name(
+            &pool,
+            policy.home_tenant_id,
+            &generated_personal_tenant_name_before_p152(&policy.display_name),
+        )
+        .await;
+        a.tenants
+            .update(
+                &ctx(policy.home_tenant_id, policy.id),
+                None,
+                Some(crate::tenants::TenantPolicyChange {
+                    allow_guests: Some(false),
+                    ..Default::default()
+                }),
+            )
+            .await
+            .unwrap();
         // A team space named like a generated name is not a personal space.
         let team = a
             .tenants
@@ -1612,6 +1642,8 @@ mod personal_space_names {
         assert_eq!(name_of(&a, custom.home_tenant_id).await, "Mari's garden");
         assert_eq!(name_of(&a, custom2.home_tenant_id).await, "Someone's space");
         assert_eq!(name_of(&a, team.id).await, "Mari Tamm's space");
+        assert_eq!(name_of(&a, back.home_tenant_id).await, "Liis Kuusk's space");
+        assert_eq!(name_of(&a, policy.home_tenant_id).await, "Peeter Puu");
 
         // Once: a person who then names the space like the old form keeps it, because the
         // migration runs once; and running the SQL again changes nothing else.

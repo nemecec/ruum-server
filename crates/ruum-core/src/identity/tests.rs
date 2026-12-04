@@ -667,6 +667,14 @@ async fn a_personal_space_is_named_with_the_plain_name(a: Area) {
         a.tenants.find(u3.home_tenant_id).await.unwrap().name,
         "Ä".repeat(100)
     );
+    // Control characters from the provider do not reach the name.
+    let mut l = login("ctl@example.test");
+    l.name = Some("Mari\u{7}\nTamm".into());
+    let u4 = a.identity.upsert_from_login(&l).await.unwrap();
+    assert_eq!(
+        a.tenants.find(u4.home_tenant_id).await.unwrap().name,
+        "MariTamm"
+    );
     // A name the person chose stays, also on the next sign-in.
     a.tenants
         .update(
