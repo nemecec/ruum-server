@@ -255,6 +255,15 @@ pub struct RestoreRequest {
     pub if_revision: Option<i64>,
 }
 
+/// A trashed node with the trashed root that holds it (`listTrash` with `type`, card UI-3). The
+/// root is the node itself when it was trashed on its own, or a folder above it that went to the
+/// trash with it: `restore` and `purge` act on the root.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct TrashedNode {
+    pub node: Node,
+    pub trash_root: NodeId,
+}
+
 /// The name of the root folder of every tenant.
 pub const ROOT_NAME: &str = "root";
 
@@ -419,6 +428,22 @@ pub trait NodeStore: Send + Sync {
     /// The trashed roots that the actor can manage, newest first, within the trash period. With
     /// `all`, a tenant admin also gets the roots inside `admin_restore_days`.
     async fn list_trash(&self, ctx: &Context, all: bool, page: PageRequest) -> Result<Page<Node>>;
+    /// The trashed nodes of the type `node_type` (ignoring case), also those inside a trashed
+    /// folder, newest first, within the same period as [`NodeStore::list_trash`] (`all` as
+    /// there). Each comes with its trashed root. Only nodes that the actor can manage, inside a
+    /// root that the actor can manage (the root is what `restore` and `purge` act on). Card UI-3:
+    /// the Apps page shows the apps that went to the trash with their folder.
+    async fn list_trash_of_type(
+        &self,
+        _ctx: &Context,
+        _node_type: &str,
+        _all: bool,
+        _page: PageRequest,
+    ) -> Result<Page<TrashedNode>> {
+        Err(crate::error::Error::Internal(
+            "nodes: this store does not list the trash by type".into(),
+        ))
+    }
     /// Deletes a trashed root and its subtree for good (`purgeNode`). Needs `manage`; on plans
     /// with an admin restore window, also the tenant role `admin`.
     async fn purge(&self, ctx: &Context, id: NodeId) -> Result<Written<()>>;

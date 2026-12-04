@@ -1364,6 +1364,13 @@ export interface paths {
          * @description The trashed roots (not their children) that the caller can manage, newest first, within
          *     the plan's trash period. With `all=true` a tenant admin also sees the roots after the
          *     trash period that are still inside `admin_restore_days` (team plans).
+         *
+         *     With `type` (card UI-3), the answer lists the trashed nodes of that type instead, also
+         *     the ones that went to the trash inside a folder: for example the web apps in the trash
+         *     (`type=webapp`), so the Apps page can show them. Each item carries `trash_root`, the
+         *     trashed root that holds it; `restoreNode` and `purgeNode` act on that root. Only nodes
+         *     that the caller can manage, inside a root that the caller can manage. The same period and
+         *     `all` rule as without `type`.
          */
         get: operations["listTrash"];
         put?: never;
@@ -5360,6 +5367,13 @@ export interface components {
             editors_can_share?: boolean | null;
             /** @description The value of `editors_can_share` after inheritance. Set in node reads when known. */
             editors_can_share_effective?: boolean;
+            /**
+             * @description Set only in the answer of `listTrash` with `type` (card UI-3): the trashed root that
+             *     holds this node, the item that `restoreNode` and `purgeNode` act on. It is the node's
+             *     own ID when the node went to the trash on its own, or the ID of a folder above it
+             *     that went to the trash with it.
+             */
+            trash_root?: components["schemas"]["Uuid"];
         };
         NodePage: {
             items: components["schemas"]["Node"][];
@@ -9445,6 +9459,11 @@ export interface operations {
             query?: {
                 /** @description Tenant admins only. */
                 all?: boolean;
+                /**
+                 * @description Matches `Node.type` as a whole, ignoring case (`webapp`, `database`). Lists the trashed
+                 *     nodes of this type at any depth of a trashed subtree, each with `trash_root`.
+                 */
+                type?: string;
                 /** @description The `next_cursor` of the previous page. */
                 cursor?: components["parameters"]["Cursor"];
                 limit?: components["parameters"]["Limit"];

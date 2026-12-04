@@ -2064,6 +2064,13 @@ paths:
         The trashed roots (not their children) that the caller can manage, newest first, within
         the plan's trash period. With `all=true` a tenant admin also sees the roots after the
         trash period that are still inside `admin_restore_days` (team plans).
+
+        With `type` (card UI-3), the answer lists the trashed nodes of that type instead, also
+        the ones that went to the trash inside a folder: for example the web apps in the trash
+        (`type=webapp`), so the Apps page can show them. Each item carries `trash_root`, the
+        trashed root that holds it; `restoreNode` and `purgeNode` act on that root. Only nodes
+        that the caller can manage, inside a root that the caller can manage. The same period and
+        `all` rule as without `type`.
       parameters:
         - $ref: '#/components/parameters/TenantHeader'
         - name: all
@@ -2072,6 +2079,15 @@ paths:
           schema:
             type: boolean
             default: false
+        - name: type
+          in: query
+          description: |
+            Matches `Node.type` as a whole, ignoring case (`webapp`, `database`). Lists the trashed
+            nodes of this type at any depth of a trashed subtree, each with `trash_root`.
+          schema:
+            type: string
+            minLength: 1
+            maxLength: 255
         - $ref: '#/components/parameters/Cursor'
         - $ref: '#/components/parameters/Limit'
       responses:
@@ -8066,6 +8082,13 @@ components:
         editors_can_share_effective:
           type: boolean
           description: The value of `editors_can_share` after inheritance. Set in node reads when known.
+        trash_root:
+          description: |
+            Set only in the answer of `listTrash` with `type` (card UI-3): the trashed root that
+            holds this node, the item that `restoreNode` and `purgeNode` act on. It is the node's
+            own ID when the node went to the trash on its own, or the ID of a folder above it
+            that went to the trash with it.
+          $ref: '#/components/schemas/Uuid'
     NodePage:
       type: object
       required: [items, next_cursor]

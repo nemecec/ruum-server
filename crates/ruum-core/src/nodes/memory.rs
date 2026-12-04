@@ -1543,6 +1543,68 @@ impl NodeStore for MemoryNodeStore {
         Ok(Page { items, next_cursor })
     }
 
+    async fn list_trash_of_type(
+        &self,
+        ctx: &Context,
+        node_type: &str,
+        all: bool,
+        page: PageRequest,
+    ) -> Result<Page<TrashedNode>> {
+        let after = page
+            .cursor
+            .as_ref()
+            .map(rules::parse_trash_cursor)
+            .transpose()?;
+        let admin = self.is_admin(ctx).await?;
+        if all && !admin {
+            return Err(Error::Api(
+                crate::error::ApiError::new(
+                    crate::error::ErrorCode::PermissionDenied,
+                    "only tenant admins can list the whole trash (all=true)",
+                )
+                .with_hint("leave out all=true"),
+            ));
+        }
+        let windows = self.windows(ctx.tenant).await?;
+        let oldest = windows.oldest(all, crate::now());
+        let limit = page.limit() as usize;
+        let wanted = node_type.to_lowercase();
+        let mut rows: Vec<(Node, NodeId)> = self
+            .st()
+            .rows
+            .values()
+            .filter(|r| r.node.tenant_id == ctx.tenant)
+            .filter(|r| r.node.trashed_at.is_some_and(|t| t >= oldest))
+            .filter(|r| {
+                r.node
+                    .node_type
+                    .as_ref()
+                    .is_some_and(|t| t.to_lowercase() == wanted)
+            })
+            .filter_map(|r| r.trash_root.map(|root| (r.node.clone(), root)))
+            .collect();
+        let key = |n: &Node| {
+            (
+                std::cmp::Reverse(rules::micros(n.trashed_at.unwrap_or(n.updated_at))),
+                n.id.0,
+            )
+        };
+        rows.sort_by_key(|(n, _)| key(n));
+        if let Some((t, i)) = after {
+            rows.retain(|(n, _)| key(n) > (std::cmp::Reverse(t), i));
+        }
+        let more = rows.len() > limit;
+        rows.truncate(limit);
+        let next_cursor = if more {
+            rows.last()
+                .map(|(n, _)| rules::trash_cursor(n.trashed_at.unwrap_or(n.updated_at), n.id))
+        } else {
+            None
+        };
+        let items = rules::managed_in_root(&*self.authz, self, ctx, rows).await?;
+        Ok(Page { items, next_cursor })
+    }
+
     async fn purge(&self, ctx: &Context, id: NodeId) -> Result<Written<()>> {
         self.trashed_root(ctx, id).await?;
         let windows = self.windows(ctx.tenant).await?;

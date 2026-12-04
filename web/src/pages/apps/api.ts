@@ -2,7 +2,8 @@
 // createApp, getApp, updateAppSettings, list/create/get/publishAppDeployment, searchAppLogs,
 // listAppRoles, list/add/removeAppRoleGrant, listAppSecrets, setAppSecret, deleteAppSecret,
 // rotateAppSecret, searchNodes (type `webapp`), getTenant and getDatabase
-// (the database of a preview's branch binding). Every call
+// (the database of a preview's branch binding), and for apps in the trash (card UI-3) listTrash
+// (`type=webapp`), getNode, restoreNode and purgeNode. Every call
 // under /v1/apps carries the tenant header (src/api/client.ts).
 
 import { client, unwrap, type Schemas } from '../../api/client'
@@ -22,6 +23,51 @@ export const APP_TYPE = 'webapp'
 /** The apps of a space that the person can see, by name (`searchNodes` with `type=webapp`). */
 export function listApps(cursor: string | undefined) {
   return unwrap(client.GET('/v1/search', { params: { query: { type: APP_TYPE, ...(cursor ? { cursor } : {}) } } }))
+}
+
+/**
+ * An app in the trash (card UI-3): the app node and its trashed root, the item that Restore and
+ * Delete for good act on. `folder` is that root when a folder above the app went to the trash
+ * with it; `null` when the app went to the trash on its own (or the folder cannot be read).
+ */
+export type TrashedApp = { node: Schemas['Node']; rootId: string; folder: Schemas['Node'] | null }
+
+/**
+ * The apps in the trash that the person can restore (`listTrash` with `type=webapp`), also those
+ * inside a trashed folder; at most 1000. Reads the name of each trashed folder (`getNode`).
+ */
+export async function listTrashedApps(): Promise<TrashedApp[]> {
+  const nodes: Schemas['Node'][] = []
+  let cursor: string | undefined
+  for (let i = 0; i < 5; i++) {
+    const page = await unwrap(client.GET('/v1/trash', { params: { query: { type: APP_TYPE, limit: 200, ...(cursor ? { cursor } : {}) } } }))
+    nodes.push(...page.items)
+    if (!page.next_cursor) break
+    cursor = page.next_cursor
+  }
+  const roots = [...new Set(nodes.map((n) => n.trash_root).filter((r): r is string => Boolean(r) && !nodes.some((n) => n.id === r)))]
+  const folders = new Map<string, Schemas['Node']>()
+  await Promise.all(
+    roots.map((id) =>
+      unwrap(client.GET('/v1/nodes/{node_id}', { params: { path: { node_id: id } } }))
+        .then((f) => folders.set(id, f))
+        .catch(() => undefined),
+    ),
+  )
+  return nodes.map((node) => {
+    const rootId = node.trash_root ?? node.id
+    return { node, rootId, folder: rootId === node.id ? null : (folders.get(rootId) ?? null) }
+  })
+}
+
+/** Restores the trashed root of an app (the app, or the folder that holds it), with a new name when the old one is taken. */
+export function restoreTrashed(rootId: string) {
+  return unwrap(client.POST('/v1/nodes/{node_id}/restore', { params: { path: { node_id: rootId } }, body: { on_conflict: 'rename' } }))
+}
+
+/** Deletes the trashed root of an app for good (the app, or the folder that holds it, with everything in it). */
+export function purgeTrashed(rootId: string) {
+  return unwrap(client.DELETE('/v1/nodes/{node_id}', { params: { path: { node_id: rootId } } }))
 }
 
 export function getApp(appId: string) {

@@ -988,5 +988,109 @@ pub fn cases() -> Vec<Case> {
                 Ok(())
             }
         ),
+        case!(
+            "trashed_apps_are_listed_with_their_trash_root",
+            [
+                "createApp",
+                "createNode",
+                "trashNode",
+                "restoreNode",
+                "listTrash"
+            ],
+            "listTrash with type=webapp lists an app that went to the trash inside a folder, with \
+             the folder as trash_root, and an app trashed on its own with itself as trash_root; \
+             an empty type is 422; a viewer of the folder sees neither; a restored folder takes \
+             its app out of the list (card UI-3)",
+            |cx| {
+                let suffix = &uuid::Uuid::new_v4().simple().to_string()[..8];
+                let boxed =
+                    new_folder(&cx, Who::Member, cx.a().projects, &format!("box-{suffix}")).await?;
+                let inner = new_app(&cx, Who::Member, &boxed, &format!("inner-{suffix}")).await?;
+                let alone = new_app(
+                    &cx,
+                    Who::Member,
+                    cx.a().projects,
+                    &format!("alone-{suffix}"),
+                )
+                .await?;
+                let inner_id = str_at(&inner, "/node/id")?;
+                let alone_id = str_at(&alone, "/node/id")?;
+                for id in [&boxed, &alone_id] {
+                    cx.ok(
+                        Who::Owner,
+                        RequestSpec::post(format!("/v1/nodes/{id}/trash")).tenant(cx.a().id),
+                        &[200],
+                    )
+                    .await?;
+                }
+                let listed = |who: Who| {
+                    let cx = &cx;
+                    async move {
+                        let page = cx
+                            .ok(
+                                who,
+                                RequestSpec::get("/v1/trash?type=webapp&limit=200")
+                                    .tenant(cx.a().id),
+                                &[200],
+                            )
+                            .await?;
+                        let items = page["items"].as_array().cloned().unwrap_or_default();
+                        Ok::<Vec<(String, String)>, Fail>(
+                            items
+                                .iter()
+                                .map(|n| {
+                                    (
+                                        n["id"].as_str().unwrap_or_default().to_string(),
+                                        n["trash_root"].as_str().unwrap_or_default().to_string(),
+                                    )
+                                })
+                                .collect(),
+                        )
+                    }
+                };
+                let seen = listed(Who::Owner).await?;
+                check!(
+                    seen.contains(&(inner_id.clone(), boxed.clone())),
+                    "the app in the trashed folder is not listed with the folder as trash_root: \
+                     {seen:?}"
+                );
+                check!(
+                    seen.contains(&(alone_id.clone(), alone_id.clone())),
+                    "the app trashed on its own is not listed with itself as trash_root: {seen:?}"
+                );
+                check!(
+                    !seen.iter().any(|(id, _)| *id == boxed),
+                    "the folder is listed as a webapp: {seen:?}"
+                );
+                cx.refused(
+                    Who::Owner,
+                    RequestSpec::get("/v1/trash?type=").tenant(cx.a().id),
+                    422,
+                    &["validation_failed"],
+                )
+                .await?;
+                let viewer = listed(Who::MemberView).await?;
+                check!(
+                    !viewer
+                        .iter()
+                        .any(|(id, _)| *id == inner_id || *id == alone_id),
+                    "a viewer sees trashed apps it cannot manage: {viewer:?}"
+                );
+                cx.ok(
+                    Who::Owner,
+                    RequestSpec::post(format!("/v1/nodes/{boxed}/restore"))
+                        .tenant(cx.a().id)
+                        .json(json!({ "on_conflict": "rename" })),
+                    &[200],
+                )
+                .await?;
+                let after = listed(Who::Owner).await?;
+                check!(
+                    !after.iter().any(|(id, _)| *id == inner_id),
+                    "the app of the restored folder is still in the trash: {after:?}"
+                );
+                Ok(())
+            }
+        ),
     ]
 }

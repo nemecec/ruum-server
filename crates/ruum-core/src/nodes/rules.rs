@@ -1,7 +1,7 @@
 //! Rules that the in-memory and the Postgres node stores share: the caller fields of node
 //! responses, names in a folder, the trash windows, cursors and the data of journal entries.
 
-use super::{ChildOrder, LinkKind, Node, NodeKind, OnConflict};
+use super::{ChildOrder, LinkKind, Node, NodeKind, OnConflict, TrashedNode};
 use crate::actor::{Context, PrincipalKind};
 use crate::authz::{self, Authz, ObjectRef, RelationshipUpdate, Role, SubjectRef, tuples};
 use crate::error::{ApiError, Error, ErrorCode, Result};
@@ -215,6 +215,29 @@ pub async fn visible(
     decorate(authz, nodes, ctx, &mut items).await?;
     items.retain(|n| n.my_role.is_some_and(|r| r >= min));
     Ok(items)
+}
+
+/// The trashed nodes of `rows` (each with its trashed root) that the caller can manage, inside a
+/// root that the caller can manage (`list_trash_of_type`, card UI-3): the actions on such a node
+/// act on its root, so a node in a root that the caller cannot manage stays hidden.
+pub async fn managed_in_root(
+    authz: &dyn Authz,
+    nodes: &dyn NodeStore,
+    ctx: &Context,
+    rows: Vec<(Node, NodeId)>,
+) -> Result<Vec<TrashedNode>> {
+    let (mut items, roots): (Vec<Node>, Vec<NodeId>) = rows.into_iter().unzip();
+    let node_roles = decorate(authz, nodes, ctx, &mut items).await?;
+    let root_views = caller_view(authz, nodes, ctx, &roots).await?;
+    Ok(items
+        .into_iter()
+        .zip(roots)
+        .zip(node_roles.into_iter().zip(root_views))
+        .filter(|(_, (node, root))| {
+            node.is_some_and(|r| r >= Role::Manage) && root.role.is_some_and(|r| r >= Role::Manage)
+        })
+        .map(|((node, trash_root), _)| TrashedNode { node, trash_root })
+        .collect())
 }
 
 /// Decorates one node.

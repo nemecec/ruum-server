@@ -1,4 +1,4 @@
-import { useLayoutEffect, useRef, useState, type DragEventHandler, type ReactNode, type ThHTMLAttributes, type TdHTMLAttributes } from 'react'
+import { useLayoutEffect, useRef, useState, type DragEventHandler, type MouseEventHandler, type ReactNode, type ThHTMLAttributes, type TdHTMLAttributes } from 'react'
 import { cx } from '../cx'
 import { VisuallyHidden } from '../text/Text'
 import './table.css'
@@ -59,12 +59,16 @@ export function TBody({ children }: { children: ReactNode }) {
 export function Tr(props: {
   selected?: boolean
   dropTarget?: boolean
+  /** Greyed: an item that is not live, such as an app in the trash (card UI-3). */
+  muted?: boolean
   children: ReactNode
   onDragOver?: DragEventHandler
   onDrop?: DragEventHandler
+  /** A right click on the row: its row menu at the pointer (card UI-3). */
+  onContextMenu?: MouseEventHandler
 }) {
-  const { selected, dropTarget, ...rest } = props
-  return <tr className={cx(selected && 'ui-row-selected', dropTarget && 'ui-row-drop') || undefined} {...rest} />
+  const { selected, dropTarget, muted, ...rest } = props
+  return <tr className={cx(selected && 'ui-row-selected', dropTarget && 'ui-row-drop', muted && 'ui-row-muted') || undefined} {...rest} />
 }
 
 type CellOptions = {

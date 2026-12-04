@@ -53,6 +53,11 @@
   background: var(--color-selected);
 }
 
+/* An item that is not live (an app in the trash): the text is muted, its buttons stay usable. */
+.ui-table tr.ui-row-muted :is(th, td) {
+  color: var(--color-text-muted);
+}
+
 .ui-table tr.ui-row-drop {
   outline: var(--border-width-thick) dashed var(--color-primary);
   outline-offset: calc(var(--border-width-thick) * -1);

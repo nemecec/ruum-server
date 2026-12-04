@@ -36,6 +36,8 @@ export function NodeDetails(props: {
   onTrash: () => void
   onMove: () => void
   onShowVersions: () => void
+  /** "Create an app from this folder" (card UI-3); only when the person may make an app here. */
+  onCreateApp?: () => void
   onClose?: () => void
   /**
    * Shown in the details panel beside a page that has its own primary action (Upload): then
@@ -70,6 +72,7 @@ export function NodeDetails(props: {
   const more: MenuItem[] = [
     ...(node.kind === 'file' ? [{ label: t('details.versions'), onSelect: props.onShowVersions }] : []),
     ...(node.kind === 'file' && canEdit ? [{ label: t('details.uploadVersion'), onSelect: () => versionInput.current?.click() }] : []),
+    ...(props.onCreateApp ? [{ label: t('files.createApp'), onSelect: props.onCreateApp }] : []),
     ...(canEdit
       ? [
           { label: t('details.rename'), onSelect: () => setDialog('rename') },

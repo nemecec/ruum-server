@@ -265,15 +265,21 @@ export function SelectionBar({ label, children }: { label: string; children: Rea
 export function DropZone(props: {
   active: boolean
   hint: string
+  /**
+   * Shows the hint while something inside the zone is the target (a folder row, card UI-3): the
+   * zone itself is not highlighted then, the hint names the row's folder.
+   */
+  hintOnly?: boolean
   children: ReactNode
   onDragOver?: DragEventHandler
   onDragLeave?: DragEventHandler
   onDrop?: DragEventHandler
 }) {
-  const { active, hint, children, ...handlers } = props
+  const { active, hint, hintOnly, children, ...handlers } = props
   return (
     <div className={cx('ui-drop-zone', active && 'ui-drop-zone-active')} {...handlers}>
-      {active && (
+      {/* Floats above the page, so the list does not move under the pointer while it drags. */}
+      {(active || hintOnly) && (
         <p className="ui-drop-hint" aria-hidden="true">
           {hint}
         </p>
