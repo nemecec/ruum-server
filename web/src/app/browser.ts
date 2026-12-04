@@ -5,6 +5,10 @@ export const browser = {
   assign(url: string): void {
     window.location.assign(url)
   },
+  /** Loads the page again (a new release of the web app, card APP-1). */
+  reload(): void {
+    window.location.reload()
+  },
   /** Starts a download of `url` (a short-lived content-domain URL from `getContentUrl`). */
   download(url: string, filename: string): void {
     const a = document.createElement('a')

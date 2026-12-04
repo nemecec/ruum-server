@@ -1,5 +1,6 @@
+import { randomBytes } from 'node:crypto'
 import react from '@vitejs/plugin-react'
-import type { ProxyOptions } from 'vite'
+import type { Connect, Plugin, ProxyOptions } from 'vite'
 import { defineConfig } from 'vitest/config'
 import { mockAuth } from './mock-auth.ts'
 
@@ -41,10 +42,38 @@ function toServer(extra: ProxyOptions = {}): ProxyOptions {
   }
 }
 
+/**
+ * The version of this build (design 12.7, card APP-1): `RUUM_WEB_VERSION` (the release script may
+ * set the commit), else a new value per build. The app gets it as `__RUUM_WEB_VERSION__`
+ * (src/app/version.ts), and the build writes `/version.json` with it next to index.html; the dev and
+ * preview servers answer `/version.json` with the same value. An open tab compares the two and
+ * offers to reload when the edge serves another build.
+ */
+function webVersion(): Plugin {
+  const version = process.env.RUUM_WEB_VERSION || `${Date.now().toString(36)}-${randomBytes(4).toString('hex')}`
+  const body = `${JSON.stringify({ version })}\n`
+  const serve = (server: { middlewares: Connect.Server }) => {
+    server.middlewares.use('/version.json', (_req, res) => {
+      res.setHeader('Content-Type', 'application/json')
+      res.setHeader('Cache-Control', 'no-store')
+      res.end(body)
+    })
+  }
+  return {
+    name: 'ruum-web-version',
+    config: () => ({ define: { __RUUM_WEB_VERSION__: JSON.stringify(version) } }),
+    configureServer: serve,
+    configurePreviewServer: serve,
+    generateBundle() {
+      this.emitFile({ type: 'asset', fileName: 'version.json', source: body })
+    },
+  }
+}
+
 export default defineConfig(({ mode }) => {
   const mock = mode === 'mock'
   return {
-    plugins: [react(), ...(mock ? [mockAuth()] : [])],
+    plugins: [react(), webVersion(), ...(mock ? [mockAuth()] : [])],
     server: {
       port,
       strictPort: true,
