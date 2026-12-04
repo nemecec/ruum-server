@@ -92,6 +92,38 @@ describe('upload panel (rule R6)', () => {
     expect(region()).not.toBeInTheDocument()
   })
 
+  it('closes itself when the pointer left after the button under it went away (bug of 2026-12-04)', async () => {
+    const { rerender } = await panel(four('active'))
+    // The pointer rests on a row's Cancel button while the uploads run.
+    const cancel = within(region()!).getAllByRole('button', { name: /^Cancel/ })[0]
+    fireEvent.mouseEnter(region()!)
+    fireEvent.mouseMove(cancel)
+    // The uploads end: the Cancel buttons and the progress bars go, and React sends no
+    // mouseleave when the pointer then moves away from the panel.
+    rerender(four('done'))
+    expect(within(region()!).queryAllByRole('button', { name: /^Cancel/ })).toHaveLength(0)
+    // A move inside the panel still holds it.
+    fireEvent.mouseMove(within(region()!).getByRole('heading', { name: '4 uploads done' }))
+    advance(10_000)
+    expect(region()).toBeInTheDocument()
+    // A move outside it starts the 5 s.
+    fireEvent.mouseMove(document.body)
+    advance(4_900)
+    expect(region()).toBeInTheDocument()
+    advance(200)
+    expect(region()).not.toBeInTheDocument()
+
+    // Leaving the window from the panel ends the hover too.
+    rerender(four('active'))
+    rerender(four('done').map((i) => ({ ...i })))
+    fireEvent.mouseEnter(region()!)
+    advance(10_000)
+    expect(region()).toBeInTheDocument()
+    fireEvent.mouseOut(within(region()!).getByRole('heading', { name: '4 uploads done' }), { relatedTarget: null })
+    advance(5_100)
+    expect(region()).not.toBeInTheDocument()
+  })
+
   it('waits while the focus is in it and while the tab is hidden', async () => {
     const { rerender } = await panel(four('active'))
     rerender(four('done'))

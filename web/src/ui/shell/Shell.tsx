@@ -330,6 +330,26 @@ export function FloatingPanel(props: {
     watch.observe(el, { childList: true, subtree: true })
     return () => watch.disconnect()
   }, [focus])
+  // The same for the pointer: when the element under it goes away (a row's Cancel button or
+  // progress bar when its upload ends), React sends no mouseleave when the pointer then leaves
+  // the panel, and the panel waited for ever (bug of 2026-12-04). So while the pointer counts as
+  // over the panel, each move on the page checks it, and leaving the window ends it.
+  useEffect(() => {
+    const el = section.current
+    if (!hover || !el) return
+    const move = (e: MouseEvent) => {
+      if (!(e.target instanceof globalThis.Node) || !el.contains(e.target)) setHover(false)
+    }
+    const out = (e: MouseEvent) => {
+      if (e.relatedTarget === null) setHover(false)
+    }
+    document.addEventListener('mousemove', move, true)
+    document.addEventListener('mouseout', out, true)
+    return () => {
+      document.removeEventListener('mousemove', move, true)
+      document.removeEventListener('mouseout', out, true)
+    }
+  }, [hover])
   useEffect(() => {
     if (ms === null || paused) return
     const timer = setTimeout(() => onAuto.current?.(), ms)
