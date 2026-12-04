@@ -2366,6 +2366,61 @@ mod node22_pipeline {
             .unwrap()
     }
 
+    /// The staging app of the first sandbox (deploy/staging/testapps/node22-secret, as in the
+    /// repository) uploaded as a folder: its preview keeps `secrets` in the stored manifest, and
+    /// `listAppSecrets` lists SBX1_TEST_SECRET without a value before the first publish, so the
+    /// person can enter the value and then publish (the W-4 flow). The bug report of 2026-12-04
+    /// (a preview manifest without `secrets`) came from an upload of the older app.yaml of
+    /// card SBX-1, which had no `secrets` line.
+    #[tokio::test]
+    async fn the_staging_secret_app_lists_its_secret_from_a_preview() {
+        const DIR: &str = concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../deploy/staging/testapps/node22-secret"
+        );
+        let files: Vec<(&str, Vec<u8>)> = ["app.yaml", "server.js", "package.json"]
+            .into_iter()
+            .map(|f| (f, std::fs::read(format!("{DIR}/{f}")).unwrap()))
+            .collect();
+        assert!(
+            String::from_utf8_lossy(&files[0].1).contains("\nsecrets: [SBX1_TEST_SECRET]"),
+            "the test app declares its secret"
+        );
+        let (w, _driver) = node22_world().await;
+        let app = w.app("node22-secret").await;
+        let refs: Vec<(&str, &[u8])> = files.iter().map(|(n, d)| (*n, d.as_slice())).collect();
+        let src = w.folder("node22-secret src", &refs).await;
+        let d = w.preview(app, src, None).await;
+        assert_eq!(d.state, DeploymentState::Ready, "{:?}", d.stages);
+        assert_eq!(
+            d.manifest.as_ref().unwrap()["secrets"],
+            serde_json::json!(["SBX1_TEST_SECRET"])
+        );
+        // The stored row holds it too (the manifest a later read or the sweeper sees).
+        assert_eq!(
+            row(&w, app, d.id).await.manifest.unwrap()["secrets"],
+            serde_json::json!(["SBX1_TEST_SECRET"])
+        );
+        let list = w.s.apps.list_app_secrets(&w.m(), app).await.unwrap();
+        assert_eq!(list.len(), 1, "{list:?}");
+        assert_eq!(list[0].name, "SBX1_TEST_SECRET");
+        assert_eq!(list[0].kind, crate::apps::secrets::SecretKind::Entered);
+        assert!(!list[0].set && !list[0].preview);
+        // Without the value the publish is refused, naming the secret.
+        let e =
+            w.s.apps
+                .publish_deployment(
+                    &w.m(),
+                    app,
+                    d.id,
+                    PublishDeployment::default(),
+                    "https://ruum.test",
+                )
+                .await
+                .unwrap_err();
+        assert_eq!(e.to_api().details.unwrap()["secret"], "SBX1_TEST_SECRET");
+    }
+
     #[tokio::test]
     async fn a_node22_preview_builds_records_its_image_and_starts() {
         let (w, driver) = node22_world().await;
