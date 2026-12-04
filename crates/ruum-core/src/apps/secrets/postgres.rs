@@ -4,7 +4,10 @@
 //! the system. A write locks its row (`for update`), so two writes of one secret take turns,
 //! and stores the row, the values and the journal entry in one transaction.
 
-use super::memory::{apply_preview, bump, follow_declaration, follows_declaration, new_row};
+use super::memory::{
+    adopt_kind, apply_preview, bump, follow_declaration, follows_declaration, new_row, reschedule,
+    takes_entered_place,
+};
 use super::*;
 use crate::actor::{PrincipalKind, PrincipalRef};
 use crate::ids::{PrincipalId, UserId};
@@ -159,8 +162,47 @@ impl SecretStore for PgSecretStore {
         .fetch_one(&mut *tx)
         .await?;
         let mut row = secret_row(&stored)?;
-        if row.kind != d.kind {
-            return Err(kind_conflict(&d.name, row.kind));
+        // A row without any value takes the declared kind (review of W-4, finding 2).
+        if !matches!(w.change, Change::Postpone(_)) && row.kind != d.kind {
+            let holds: bool = row.version.is_some()
+                || sqlx::query_scalar(
+                    "select exists (select 1 from app_secret_values where tenant_id = $1 \
+                     and app_node_id = $2 and name = $3)",
+                )
+                .bind(tenant)
+                .bind(app)
+                .bind(&d.name)
+                .fetch_one(&mut *tx)
+                .await?;
+            if holds {
+                return Err(kind_conflict(&d.name, row.kind));
+            }
+            adopt_kind(&mut row, d);
+        }
+        // The first live value of an entered secret takes a place of the app's limit (review
+        // of W-4, finding 5). Writes that take a place wait for one another on a lock of the
+        // app, so two of them cannot both pass the count.
+        if takes_entered_place(&row, &w.change) {
+            sqlx::query(
+                "select pg_advisory_xact_lock(hashtextextended('app-secret-places:' || $1::text \
+                 || ':' || $2::text, 0))",
+            )
+            .bind(tenant)
+            .bind(app)
+            .execute(&mut *tx)
+            .await?;
+            let taken: i64 = sqlx::query_scalar(
+                "select count(*) from app_secrets where tenant_id = $1 and app_node_id = $2 \
+                 and name <> $3 and kind = 'entered' and vault_version is not null",
+            )
+            .bind(tenant)
+            .bind(app)
+            .bind(&d.name)
+            .fetch_one(&mut *tx)
+            .await?;
+            if usize::try_from(taken).unwrap_or(usize::MAX) >= MAX_ENTERED_VALUES {
+                return Err(too_many_values());
+            }
         }
         // A scheduled rotation claims its slot under the row lock (Kimi review of W-4, 3).
         if let Some(at) = w.if_due
@@ -173,6 +215,7 @@ impl SecretStore for PgSecretStore {
         {
             return Err(kind_conflict(&d.name, row.kind));
         }
+        let before = (row.rotate_days, row.next_rotation_at);
         if follows_declaration(&w.change) {
             follow_declaration(&mut row, d);
         }
@@ -271,6 +314,8 @@ impl SecretStore for PgSecretStore {
                 events.extend(apply_preview(&mut row, *p, now));
             }
             Change::Unschedule => row.next_rotation_at = None,
+            Change::Options => reschedule(&mut row, before, now),
+            Change::Postpone(until) => row.next_rotation_at = Some(*until),
             Change::Remove => {
                 sqlx::query(
                     "delete from app_secret_values where tenant_id = $1 and app_node_id = $2 \
@@ -306,7 +351,8 @@ impl SecretStore for PgSecretStore {
             "update app_secrets set generator = $4, rotate_days = $5, overlap_hours = $6, \
              preview = $7, preview_set_by = coalesce($8, preview_set_by), vault_version = $9, \
              set_at = $10, rotated_at = $11, next_rotation_at = $12, set_kind = $13, \
-             set_by = $14, set_obo = $15, changed_at = $16, revision = $17, max_version = $18 \
+             set_by = $14, set_obo = $15, changed_at = $16, revision = $17, max_version = $18, \
+             kind = $19::text::app_secret_kind \
              where tenant_id = $1 and app_node_id = $2 and name = $3",
         )
         .bind(tenant)
@@ -327,6 +373,7 @@ impl SecretStore for PgSecretStore {
         .bind(row.changed_at)
         .bind(row.revision)
         .bind(row.max_version)
+        .bind(row.kind.as_str())
         .execute(&mut *tx)
         .await?;
         for data in events {

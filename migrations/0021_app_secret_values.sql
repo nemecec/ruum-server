@@ -1,17 +1,29 @@
 -- App secret values (card W-4; design 9.9 and 9.12; docs/STEP3.md area 1 rule 7).
 --
--- Expand only (design 12.7, decision 42): one new table and one new nullable column. The
--- previous release does not read `app_secret_values` and never reads or writes `app_secrets`
--- (its `setAppSecret` answers 501 and it refuses a manifest with `secrets`), so it keeps
--- working while this release rolls out.
+-- Expand only (design 12.7, decision 42): one new table, three new columns of `app_secrets`
+-- (`changed_at` nullable, `revision` and `max_version` not null with a default), and a wider
+-- check of `tenant_keys.purpose`. The previous release does not read `app_secret_values`,
+-- never reads or writes `app_secrets` (its `setAppSecret` answers 501 and it refuses a
+-- manifest with `secrets`), and reads `tenant_keys` only with `purpose = 'pseudonym'`, so it
+-- keeps working while this release rolls out. If the release rolls back, an app with secrets
+-- starts without them and a publish of such a manifest is `secrets_not_ready` (safe).
 --
--- The values are sealed, never plain: AES-256-GCM under a key derived from the tenant's key of
--- `tenant_keys` (HMAC-SHA-256 of the tenant key with `app-secrets:v1:<app node id>`), which is
--- itself wrapped by the persistent key-encryption key (fix/kek-hsts). The additional
--- authenticated data binds a sealed value to its tenant, app, name and environment, so a
--- value copied to another row does not open. A reader of this table without the KEK learns
--- names, sizes and times only. (Card W-4 named OpenBao KV v2; staging has no OpenBao yet,
--- backlog KEK-1, so the values use the tenant key of the platform database. A move to OpenBao
+-- The values are sealed, never plain: AES-256-GCM under a key derived per app
+-- (HMAC-SHA-256 with `app-secrets:v1:<app node id>`) from the tenant's own random app secrets
+-- key: the `tenant_keys` row of purpose `app-secrets`, stored only wrapped by the persistent
+-- key-encryption key (fix/kek-hsts), with the purpose bound in the wrap. It is NOT the
+-- pseudonym key of the same table, which has plain copies on the data cluster
+-- (`ruum_mask.key`, migration 0004, and the cluster's backups); a key derived from that one
+-- would open every app secret for a reader of the data cluster and this database (review of
+-- W-4, finding 1). The additional authenticated data binds a sealed value to its tenant, app,
+-- name, environment and version, so a value copied to another row does not open.
+--
+-- What a database reader or writer without the KEK can do: read names, sizes and times;
+-- delete values or roll a row back to an older state of its own; and turn on
+-- `app_secrets.preview` (an unauthenticated column), which gives the live entered value to
+-- the app's preview sandboxes (agent-written code). It cannot read a value, or move one
+-- between rows, versions, apps, environments or tenants. (Card W-4 named OpenBao KV v2;
+-- staging has no OpenBao yet, backlog KEK-1, so the values live here. A move to OpenBao
 -- re-seals every row in one job.)
 --
 -- One row per value: `environment` `live` holds the value the live deployment gets;
@@ -55,6 +67,11 @@ alter table app_secrets add column revision bigint not null default 0 check (rev
 -- a version, which the sealed value authenticates, is used once: an old sealed value copied
 -- back under a reused version would otherwise open (Kimi re-check of W-4).
 alter table app_secrets add column max_version integer not null default 0 check (max_version >= 0);
+
+-- The tenant's app secrets key (see above) is a second row of `tenant_keys`.
+alter table tenant_keys drop constraint tenant_keys_purpose_check;
+alter table tenant_keys add constraint tenant_keys_purpose_check
+    check (purpose in ('pseudonym', 'app-secrets'));
 
 alter table app_secret_values enable row level security;
 alter table app_secret_values force row level security;

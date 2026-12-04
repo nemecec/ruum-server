@@ -562,11 +562,239 @@ pub(crate) async fn versions_claims_and_combined_writes(h: &dyn Harness) {
     );
 }
 
+/// Review of W-4: a row without any value takes the declared kind and keeps its version
+/// counter (finding 2); `Options` schedules from the last generation (finding 3); `Postpone`
+/// moves a claimed schedule and compares no kind (finding 4); the first live value of an entered
+/// secret takes one of the app's places (finding 5).
+pub(crate) async fn empty_rows_options_postpone_and_places(h: &dyn Harness) {
+    let s = h.store();
+    let (t, u) = h.tenant().await;
+    let app = h.app(t, u).await;
+    let c = ctx(t, u);
+    // A generated row with a preview value only: an entered write is still a conflict.
+    s.write(
+        &c,
+        app,
+        Write::new(
+            generated("STRIPE_KEY", None),
+            value(Environment::Preview, 1, &[3; 40], None),
+            None,
+        ),
+    )
+    .await
+    .unwrap();
+    let e = s
+        .write(
+            &c,
+            app,
+            Write::new(
+                Declared::entered("STRIPE_KEY"),
+                value(Environment::Live, 2, &[4; 40], None),
+                None,
+            ),
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(e.to_api().hint.as_deref(), Some("deleteAppSecret"));
+    s.write(
+        &c,
+        app,
+        Write::new(generated("STRIPE_KEY", None), Change::Remove, None),
+    )
+    .await
+    .unwrap();
+    // Without a value the row becomes entered; the version goes on from the counter.
+    let e = s
+        .write(
+            &c,
+            app,
+            Write::new(
+                Declared::entered("STRIPE_KEY"),
+                value(Environment::Live, 1, &[4; 40], None),
+                None,
+            ),
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(e.to_api().hint.as_deref(), Some("secret_changed"));
+    let row = s
+        .write(
+            &c,
+            app,
+            Write::new(
+                Declared::entered("STRIPE_KEY"),
+                value(Environment::Live, 2, &[4; 40], None),
+                None,
+            ),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        (row.kind, row.version, row.max_version, row.generator),
+        (SecretKind::Entered, Some(2), 2, None)
+    );
+    assert_eq!(s.rows(t, app).await.unwrap()[0].kind, SecretKind::Entered);
+
+    // Options on a generated value.
+    s.write(
+        &c,
+        app,
+        Write::new(
+            generated("TOKEN", None),
+            value(Environment::Live, 1, &[5; 40], None),
+            None,
+        ),
+    )
+    .await
+    .unwrap();
+    let row = s
+        .write(
+            &c,
+            app,
+            Write::new(generated("TOKEN", Some(30)), Change::Options, None),
+        )
+        .await
+        .unwrap();
+    let base = row.set_at.unwrap();
+    assert_eq!(row.rotate_days, Some(30));
+    assert_eq!(row.next_rotation_at, Some(base + time::Duration::days(30)));
+    assert_eq!(row.version, Some(1));
+    let stored = s
+        .rows(t, app)
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|r| r.name == "TOKEN")
+        .unwrap();
+    assert_eq!(stored.next_rotation_at, row.next_rotation_at);
+    let again = s
+        .write(
+            &c,
+            app,
+            Write::new(generated("TOKEN", Some(30)), Change::Options, None),
+        )
+        .await
+        .unwrap();
+    assert_eq!(again.next_rotation_at, row.next_rotation_at);
+    let shorter = s
+        .write(
+            &c,
+            app,
+            Write::new(generated("TOKEN", Some(7)), Change::Options, None),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        shorter.next_rotation_at,
+        Some(base + time::Duration::days(7))
+    );
+    // Postpone: only the claimed slot, any declared kind.
+    let at = shorter.next_rotation_at.unwrap();
+    let later = at + time::Duration::hours(1);
+    let mut w = Write::new(Declared::entered("TOKEN"), Change::Postpone(later), None);
+    w.if_due = Some(at - time::Duration::seconds(1));
+    let e = s.write(&c, app, w.clone()).await.unwrap_err();
+    assert_eq!(e.to_api().hint.as_deref(), Some("rotation_taken"));
+    w.if_due = Some(at);
+    let row = s.write(&c, app, w).await.unwrap();
+    assert_eq!(
+        (row.kind, row.next_rotation_at, row.version),
+        (SecretKind::Generated, Some(later), Some(1))
+    );
+    let none = s
+        .write(
+            &c,
+            app,
+            Write::new(generated("TOKEN", None), Change::Options, None),
+        )
+        .await
+        .unwrap();
+    assert_eq!((none.rotate_days, none.next_rotation_at), (None, None));
+
+    // Places: STRIPE_KEY holds one; fill the rest.
+    for i in 1..MAX_ENTERED_VALUES {
+        s.write(
+            &c,
+            app,
+            Write::new(
+                Declared::entered(&format!("KEY_{i}")),
+                value(Environment::Live, 1, &[6; 40], None),
+                None,
+            ),
+        )
+        .await
+        .unwrap();
+    }
+    let e = s
+        .write(
+            &c,
+            app,
+            Write::new(
+                Declared::entered("ONE_MORE"),
+                value(Environment::Live, 1, &[6; 40], None),
+                None,
+            ),
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(e.to_api().code, ErrorCode::QuotaExceeded);
+    assert!(
+        s.rows(t, app)
+            .await
+            .unwrap()
+            .iter()
+            .all(|r| r.name != "ONE_MORE"),
+        "a refused write leaves no row"
+    );
+    // A new value of a secret that has one, and a generated value, take no place.
+    s.write(
+        &c,
+        app,
+        Write::new(
+            Declared::entered("KEY_1"),
+            value(Environment::Live, 2, &[7; 40], None),
+            None,
+        ),
+    )
+    .await
+    .unwrap();
+    s.write(
+        &c,
+        app,
+        Write::new(
+            generated("MORE_TOKEN", None),
+            value(Environment::Live, 1, &[7; 40], None),
+            None,
+        ),
+    )
+    .await
+    .unwrap();
+    s.write(
+        &c,
+        app,
+        Write::new(Declared::entered("KEY_2"), Change::Remove, None),
+    )
+    .await
+    .unwrap();
+    s.write(
+        &c,
+        app,
+        Write::new(
+            Declared::entered("ONE_MORE"),
+            value(Environment::Live, 1, &[6; 40], None),
+            None,
+        ),
+    )
+    .await
+    .unwrap();
+}
+
 pub(crate) async fn run_all(h: &dyn Harness) {
     values_rotate_through_current_and_previous(h).await;
     versions_claims_and_combined_writes(h).await;
     kinds_preview_and_removal(h).await;
     tenants_and_apps_stay_apart(h).await;
+    empty_rows_options_postpone_and_places(h).await;
 }
 
 #[cfg(test)]

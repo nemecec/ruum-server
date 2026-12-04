@@ -182,12 +182,16 @@ impl World {
     }
 
     async fn deploy(&self, app: NodeId, manifest: &str) -> Result<Uuid> {
+        self.deploy_as(&self.m(), app, manifest).await
+    }
+
+    async fn deploy_as(&self, c: &Context, app: NodeId, manifest: &str) -> Result<Uuid> {
         let folder = self.site(manifest).await;
         let d = self
             .s
             .apps
             .create_deployment(
-                &self.m(),
+                c,
                 app,
                 CreateDeployment {
                     source: SourceRequest {
@@ -1078,4 +1082,403 @@ async fn a_purge_deletes_the_secrets() {
     let s = w.s.apps.secrets().unwrap();
     assert!(s.store.rows(w.team.id, app).await.unwrap().is_empty());
     assert!(s.store.values(w.team.id, app).await.unwrap().is_empty());
+}
+
+/// Review of W-4, finding 2: an agent's preview that declares a name as generated before a
+/// person enters its value is no dead end. setAppSecret says how to clear it, deleteAppSecret
+/// clears it, and the person then enters the value and publishes; the version counter goes on.
+#[tokio::test]
+async fn a_name_an_agent_claimed_as_generated_is_cleared_by_delete() {
+    let w = world().await;
+    let app = w.app("Claim").await;
+    let agent = w.agent(Role::Edit).await;
+    w.deploy_as(
+        &agent,
+        app,
+        "runtime: static\nsecrets:\n  STRIPE_KEY:\n    generate: random-16-bytes\n",
+    )
+    .await
+    .unwrap();
+    let secrets = w.s.apps.secrets().unwrap();
+    let rows = secrets.store.rows(w.team.id, app).await.unwrap();
+    assert_eq!(
+        rows[0].kind,
+        SecretKind::Generated,
+        "the agent's preview made the row"
+    );
+    let body = serde_json::json!({ "value": "sk_test_claimed" });
+    let e = w
+        .set(&w.m(), app, "STRIPE_KEY", body.clone())
+        .await
+        .unwrap_err();
+    assert_eq!(code(&e), (409, Some("deleteAppSecret".into())));
+    // The person's live manifest names it as entered: refused while the generated value is
+    // stored, with the same hint.
+    let manifest = "runtime: static\nsecrets: [STRIPE_KEY]\n";
+    let e = w.deploy(app, manifest).await.unwrap_err();
+    assert_eq!(code(&e), (409, Some("deleteAppSecret".into())));
+    w.s.apps
+        .delete_app_secret(&w.m(), app, "STRIPE_KEY")
+        .await
+        .unwrap();
+    // Without a value the stored kind no longer blocks the deploy; the publish waits for the
+    // value.
+    let p = w.deploy(app, manifest).await.unwrap();
+    let e = w.publish(&w.m(), app, p).await.unwrap_err();
+    assert_eq!(code(&e), (409, Some("secret_missing".into())));
+    w.set(&w.m(), app, "STRIPE_KEY", body).await.unwrap();
+    let row = secrets.store.rows(w.team.id, app).await.unwrap().remove(0);
+    assert_eq!(row.kind, SecretKind::Entered);
+    assert_eq!(
+        row.version,
+        Some(2),
+        "the preview value's version is not used again"
+    );
+    assert!(matches!(
+        w.publish(&w.m(), app, p).await.unwrap(),
+        Published::Live(_)
+    ));
+    let live = w
+        .start_env(app, manifest, crate::runtime::Environment::Live)
+        .await;
+    assert_eq!(env_value(&live, "STRIPE_KEY"), Some("sk_test_claimed"));
+    // The agent's old preview no longer claims it back: its start skips the entered secret.
+    let preview = w
+        .start_env(
+            app,
+            "runtime: static\nsecrets:\n  STRIPE_KEY:\n    generate: random-16-bytes\n",
+            crate::runtime::Environment::Preview,
+        )
+        .await;
+    assert!(preview.env.is_empty());
+    assert_eq!(
+        secrets.store.rows(w.team.id, app).await.unwrap()[0].kind,
+        SecretKind::Entered
+    );
+}
+
+/// Review of W-4, finding 3: a publish applies `rotate` and the generator to a generated
+/// secret that already has a live value.
+#[tokio::test]
+async fn a_publish_applies_rotate_and_generator_changes() {
+    let w = world().await;
+    let app = w.app("Schedule").await;
+    let secrets = w.s.apps.secrets().unwrap();
+    let plain = "runtime: static\nsecrets:\n  SESSION_KEY:\n    generate: random-16-bytes\n";
+    go(&w, app, plain).await;
+    let first = only_row(&secrets, w.team.id, app).await;
+    assert_eq!(first.next_rotation_at, None);
+    let value = |s: &StartSecrets| env_value(s, "SESSION_KEY").unwrap().to_owned();
+    let v1 = value(
+        &w.start_env(app, plain, crate::runtime::Environment::Live)
+            .await,
+    );
+    // `rotate` added: scheduled from the last generation, same value.
+    let monthly = "runtime: static\nsecrets:\n  SESSION_KEY:\n    generate: random-16-bytes\n    rotate: 30d\n";
+    go(&w, app, monthly).await;
+    let r = only_row(&secrets, w.team.id, app).await;
+    let base = r.set_at.unwrap();
+    assert_eq!(r.rotate_days, Some(30));
+    assert_eq!(r.next_rotation_at, Some(base + time::Duration::days(30)));
+    assert_eq!(r.version, first.version, "no new value");
+    // The same `rotate` again keeps the date.
+    go(&w, app, monthly).await;
+    assert_eq!(
+        only_row(&secrets, w.team.id, app).await.next_rotation_at,
+        r.next_rotation_at
+    );
+    // A shorter `rotate` moves it.
+    let weekly = "runtime: static\nsecrets:\n  SESSION_KEY:\n    generate: random-16-bytes\n    rotate: 7d\n";
+    go(&w, app, weekly).await;
+    assert_eq!(
+        only_row(&secrets, w.team.id, app).await.next_rotation_at,
+        Some(base + time::Duration::days(7))
+    );
+    // `rotate` removed: no schedule.
+    go(&w, app, plain).await;
+    let r = only_row(&secrets, w.team.id, app).await;
+    assert_eq!((r.rotate_days, r.next_rotation_at), (None, None));
+    assert_eq!(
+        value(
+            &w.start_env(app, plain, crate::runtime::Environment::Live)
+                .await
+        ),
+        v1
+    );
+    // A new generator: a new value of the new length at the publish.
+    let longer = "runtime: static\nsecrets:\n  SESSION_KEY:\n    generate: random-64-bytes\n";
+    go(&w, app, longer).await;
+    let r = only_row(&secrets, w.team.id, app).await;
+    assert_eq!(r.generator.as_deref(), Some("random-64-bytes"));
+    let v2 = value(
+        &w.start_env(app, longer, crate::runtime::Environment::Live)
+            .await,
+    );
+    assert_eq!(v2.len(), 128);
+    assert_ne!(v2, v1);
+}
+
+async fn only_row(secrets: &AppSecrets, t: TenantId, app: NodeId) -> SecretRow {
+    secrets.store.rows(t, app).await.unwrap().remove(0)
+}
+
+async fn go(w: &World, app: NodeId, manifest: &str) {
+    let p = w.deploy(app, manifest).await.unwrap();
+    w.publish(&w.m(), app, p).await.unwrap();
+}
+
+/// A store that fails every read of one app: a stuck item of the rotation sweep.
+struct StuckApp {
+    inner: Arc<dyn SecretStore>,
+    stuck: NodeId,
+}
+
+#[async_trait]
+impl SecretStore for StuckApp {
+    async fn rows(&self, tenant: TenantId, app: NodeId) -> Result<Vec<SecretRow>> {
+        if app == self.stuck {
+            return Err(Error::Internal("stuck".into()));
+        }
+        self.inner.rows(tenant, app).await
+    }
+    async fn values(&self, tenant: TenantId, app: NodeId) -> Result<Vec<SealedValue>> {
+        if app == self.stuck {
+            return Err(Error::Internal("stuck".into()));
+        }
+        self.inner.values(tenant, app).await
+    }
+    async fn write(&self, ctx: &Context, app: NodeId, w: Write) -> Result<SecretRow> {
+        self.inner.write(ctx, app, w).await
+    }
+    async fn revision(&self, tenant: TenantId, app: NodeId) -> Result<i64> {
+        self.inner.revision(tenant, app).await
+    }
+    async fn due(
+        &self,
+        now: OffsetDateTime,
+        limit: u32,
+    ) -> Result<Vec<(TenantId, NodeId, String, OffsetDateTime)>> {
+        self.inner.due(now, limit).await
+    }
+    async fn delete_app(&self, tenant: TenantId, app: NodeId) -> Result<()> {
+        self.inner.delete_app(tenant, app).await
+    }
+}
+
+/// A due row: a live value whose next rotation passed `ago`.
+async fn make_due(
+    secrets: &AppSecrets,
+    c: &Context,
+    app: NodeId,
+    rotate: Option<i32>,
+    ago: time::Duration,
+) {
+    let d = Declared {
+        name: "SESSION_KEY".into(),
+        kind: SecretKind::Generated,
+        generator: Some("random-16-bytes".into()),
+        rotate_days: rotate,
+        overlap_hours: None,
+    };
+    let rows = secrets.store.rows(c.tenant, app).await.unwrap();
+    let version = next_version(&rows, "SESSION_KEY");
+    let sealer = secrets.sealer(c.tenant, app).await.unwrap();
+    let mut w = Write::new(
+        d,
+        Change::Value {
+            environment: Environment::Live,
+            version,
+            sealed: sealer
+                .seal("SESSION_KEY", Environment::Live, version, "00ff")
+                .unwrap(),
+            previous_until: None,
+            rotated: false,
+            next_rotation_at: Some(crate::now() - ago),
+        },
+        None,
+    );
+    w.also_preview = None;
+    secrets.store.write(c, app, w).await.unwrap();
+}
+
+/// Review of W-4, finding 4: a secret that fails ahead of a due secret of another tenant does
+/// not stop the round; it backs off, and the other one rotates.
+#[tokio::test]
+async fn a_stuck_rotation_does_not_stop_other_tenants() {
+    let w = world().await;
+    let app = w.app("Rotate").await;
+    let manifest = "runtime: static\nsecrets:\n  SESSION_KEY:\n    generate: random-16-bytes\n    rotate: 30d\n";
+    let p = w.deploy(app, manifest).await.unwrap();
+    w.publish(&w.m(), app, p).await.unwrap();
+    let inner = w.s.apps.secrets().unwrap().store().clone();
+    // The stuck one: another tenant, older (first in the batch), every read fails.
+    let other = TenantId::new();
+    let stuck = NodeId::new();
+    let plain = AppSecrets::new(inner.clone(), w.s.tenant_keys.clone());
+    make_due(
+        &plain,
+        &ctx(other, UserId::new()),
+        stuck,
+        Some(30),
+        time::Duration::days(2),
+    )
+    .await;
+    make_due(&plain, &w.m(), app, Some(30), time::Duration::days(1)).await;
+    let due = inner.due(crate::now(), 10).await.unwrap();
+    assert_eq!(due[0].1, stuck, "the stuck item comes first");
+    w.s.apps.set_secrets(AppSecrets::new(
+        Arc::new(StuckApp {
+            inner: inner.clone(),
+            stuck,
+        }),
+        w.s.tenant_keys.clone(),
+    ));
+    assert_eq!(w.s.apps.rotate_due_secrets().await.unwrap(), 1);
+    assert_eq!(w.secret_entries(app).await[0].data["action"], "rotated");
+    // The stuck item backs off instead of staying first in every round.
+    let held = inner.rows(other, stuck).await.unwrap().remove(0);
+    let next = held.next_rotation_at.unwrap();
+    assert!(next > crate::now() + ROTATION_RETRY - time::Duration::minutes(1));
+    assert_eq!(held.version, Some(1), "no value change");
+    assert_eq!(w.s.apps.rotate_due_secrets().await.unwrap(), 0);
+}
+
+/// Review of W-4, finding 5: an app keeps at most `MAX_ENTERED_VALUES` entered values; a
+/// deleted value frees its place, and a new value of a set secret takes none.
+#[tokio::test]
+async fn entered_values_have_a_limit_per_app() {
+    let w = world().await;
+    let app = w.app("Many").await;
+    for i in 0..MAX_ENTERED_VALUES {
+        w.set(
+            &w.m(),
+            app,
+            &format!("KEY_{i}"),
+            serde_json::json!({ "value": "v" }),
+        )
+        .await
+        .unwrap();
+    }
+    let e = w
+        .set(&w.m(), app, "ONE_MORE", serde_json::json!({ "value": "v" }))
+        .await
+        .unwrap_err();
+    assert_eq!(e.to_api().code, ErrorCode::QuotaExceeded);
+    // A new value of a secret that has one takes no new place.
+    w.set(&w.m(), app, "KEY_0", serde_json::json!({ "value": "w" }))
+        .await
+        .unwrap();
+    w.s.apps
+        .delete_app_secret(&w.m(), app, "KEY_1")
+        .await
+        .unwrap();
+    w.set(&w.m(), app, "ONE_MORE", serde_json::json!({ "value": "v" }))
+        .await
+        .unwrap();
+    // Another app has its own places.
+    let other = w.app("Other").await;
+    w.set(&w.m(), other, "KEY_0", serde_json::json!({ "value": "v" }))
+        .await
+        .unwrap();
+}
+
+/// A store that deletes the values of the app at chosen reads of `values`: a deleteAppSecret
+/// between the generation and the read of a start.
+struct DeletingStore {
+    inner: Arc<dyn SecretStore>,
+    ctx: Context,
+    calls: std::sync::atomic::AtomicUsize,
+    /// Delete at this call of `values` (1-based), or at every call when `None`.
+    at: Option<usize>,
+}
+
+#[async_trait]
+impl SecretStore for DeletingStore {
+    async fn rows(&self, tenant: TenantId, app: NodeId) -> Result<Vec<SecretRow>> {
+        self.inner.rows(tenant, app).await
+    }
+    async fn values(&self, tenant: TenantId, app: NodeId) -> Result<Vec<SealedValue>> {
+        let n = self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
+        let vs = self.inner.values(tenant, app).await?;
+        let read_of_start = self.at.map_or(n.is_multiple_of(2), |at| n == at);
+        if read_of_start && !vs.is_empty() {
+            let d = Declared {
+                name: "SESSION_KEY".into(),
+                kind: SecretKind::Generated,
+                generator: Some("random-16-bytes".into()),
+                rotate_days: None,
+                overlap_hours: None,
+            };
+            self.inner
+                .write(&self.ctx, app, Write::new(d, Change::Remove, None))
+                .await?;
+            return self.inner.values(tenant, app).await;
+        }
+        Ok(vs)
+    }
+    async fn write(&self, ctx: &Context, app: NodeId, w: Write) -> Result<SecretRow> {
+        self.inner.write(ctx, app, w).await
+    }
+    async fn revision(&self, tenant: TenantId, app: NodeId) -> Result<i64> {
+        self.inner.revision(tenant, app).await
+    }
+    async fn due(
+        &self,
+        now: OffsetDateTime,
+        limit: u32,
+    ) -> Result<Vec<(TenantId, NodeId, String, OffsetDateTime)>> {
+        self.inner.due(now, limit).await
+    }
+    async fn delete_app(&self, tenant: TenantId, app: NodeId) -> Result<()> {
+        self.inner.delete_app(tenant, app).await
+    }
+}
+
+/// Kimi review of W-4, finding 2: a generated value deleted between the generation and the
+/// read of a start is made again; a start never goes ahead without it.
+#[tokio::test]
+async fn a_start_never_goes_without_a_generated_value() {
+    let w = world().await;
+    let app = w.app("Race").await;
+    let manifest = "runtime: static\nsecrets:\n  SESSION_KEY:\n    generate: random-16-bytes\n";
+    let first = w
+        .start_env(app, manifest, crate::runtime::Environment::Live)
+        .await;
+    let v1 = env_value(&first, "SESSION_KEY").unwrap().to_owned();
+    let inner = w.s.apps.secrets().unwrap().store().clone();
+    let m = crate::apps::deployments::yaml::parse(manifest).unwrap();
+    // Deleted once, at the start's read (call 2: the generation's check is call 1).
+    w.s.apps.set_secrets(AppSecrets::new(
+        Arc::new(DeletingStore {
+            inner: inner.clone(),
+            ctx: w.m(),
+            calls: Default::default(),
+            at: Some(2),
+        }),
+        w.s.tenant_keys.clone(),
+    ));
+    let again =
+        w.s.apps
+            .secret_env_for_start(w.team.id, app, &m, crate::runtime::Environment::Live)
+            .await
+            .unwrap();
+    let v2 = env_value(&again, "SESSION_KEY").expect("the start has the value");
+    assert_ne!(v2, v1, "made again after the deletion");
+    // Deleted at every read of the start: the start fails, never goes without it.
+    w.s.apps.set_secrets(AppSecrets::new(
+        Arc::new(DeletingStore {
+            inner,
+            ctx: w.m(),
+            calls: Default::default(),
+            at: None,
+        }),
+        w.s.tenant_keys.clone(),
+    ));
+    let e =
+        w.s.apps
+            .secret_env_for_start(w.team.id, app, &m, crate::runtime::Environment::Live)
+            .await
+            .err()
+            .expect("refused");
+    assert_eq!(code(&e), (409, Some("secret_changed".into())));
 }
