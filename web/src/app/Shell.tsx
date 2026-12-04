@@ -183,6 +183,8 @@ function useUnlistedSpaceName(tenantId: string, unlisted: boolean): string | und
 /** The second line of a space in the switcher: its kind and the person's role. */
 function spaceHint(m: Schemas['TenantMembership']): string {
   if (m.tenant.kind === 'personal' && m.role === 'owner') return t('shell.space.personalHint')
+  // Someone else's personal space has its owner's plain name (card ADMIN-2): the kind goes here.
+  if (m.tenant.kind === 'personal') return t('shell.space.personalRoleHint', { role: memberRoleLabels[m.role] })
   return t('shell.space.roleHint', { role: memberRoleLabels[m.role] })
 }
 

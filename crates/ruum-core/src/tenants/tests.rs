@@ -1188,7 +1188,75 @@ async fn previewing_an_invitation_shows_what_it_is_for(a: Area) {
     }
 }
 
+/// Card ADMIN-2: the owners of each tenant for the platform admin console, with the primary
+/// email only when it is verified; the earliest owners first, at most `limit`.
+async fn owners_of_shows_owners_with_verified_emails_only(a: Area) {
+    let t = team(&a).await;
+    let unverified = a
+        .identity
+        .upsert_from_login(&crate::identity::VerifiedLogin {
+            email_verified: false,
+            ..crate::identity::tests::login(&format!(
+                "unverified-{}@example.test",
+                Uuid::now_v7().simple()
+            ))
+        })
+        .await
+        .unwrap();
+    assert!(!unverified.email_verified);
+    let oc = ctx(t.tenant.id, t.owner.id);
+    a.tenants
+        .set_member_role(&oc, t.member.id, MemberRole::Owner)
+        .await
+        .unwrap();
+    let unknown = TenantId(Uuid::now_v7());
+    let ids = [
+        t.tenant.id,
+        t.owner.home_tenant_id,
+        unverified.home_tenant_id,
+        unknown,
+    ];
+    let all = a.tenants.owners_of(&ids, 3).await.unwrap();
+    let team_owners = &all[&t.tenant.id];
+    assert_eq!(team_owners.count, 2);
+    assert_eq!(
+        team_owners
+            .first
+            .iter()
+            .map(|o| o.user_id)
+            .collect::<Vec<_>>(),
+        [t.owner.id, t.member.id],
+        "the earliest owner first"
+    );
+    assert_eq!(
+        team_owners.first[0].verified_email.as_deref(),
+        Some(t.owner.email.as_str())
+    );
+    assert_eq!(team_owners.first[0].display_name, t.owner.display_name);
+    let personal = &all[&t.owner.home_tenant_id];
+    assert_eq!(personal.count, 1);
+    assert_eq!(personal.first[0].user_id, t.owner.id);
+    // An unverified email never leaves the store.
+    let other = &all[&unverified.home_tenant_id];
+    assert_eq!(other.count, 1);
+    assert_eq!(other.first[0].user_id, unverified.id);
+    assert_eq!(other.first[0].verified_email, None);
+    // The guest is no owner, and an unknown tenant is missing.
+    assert!(
+        all.values()
+            .flat_map(|o| &o.first)
+            .all(|o| o.user_id != t.guest.id)
+    );
+    assert!(!all.contains_key(&unknown));
+    // The limit cuts the list, not the count.
+    let one = a.tenants.owners_of(&[t.tenant.id], 1).await.unwrap();
+    assert_eq!(one[&t.tenant.id].count, 2);
+    assert_eq!(one[&t.tenant.id].first.len(), 1);
+    assert!(a.tenants.owners_of(&[], 3).await.unwrap().is_empty());
+}
+
 crate::conformance!(
+    owners_of_shows_owners_with_verified_emails_only,
     previewing_an_invitation_shows_what_it_is_for,
     principal_names_follow_the_tenant,
     a_team_tenant_has_its_owner_and_root,
@@ -1462,5 +1530,94 @@ mod email_grants {
         .await
         .unwrap();
         assert_eq!(accepted, 2);
+    }
+}
+
+/// Card ADMIN-2, backlog P-152: migration `0021_personal_space_names.sql` renames, once, the
+/// personal tenants whose name is still the generated `"<display name>'s space"`; a name the
+/// person changed stays, and so do team tenants. (Postgres only: the in-memory stores keep no
+/// data from an older release.)
+mod personal_space_names {
+    use super::*;
+    use crate::identity::memory::{
+        generated_personal_tenant_name_before_p152, personal_tenant_name,
+    };
+    use crate::identity::tests::{login, postgres};
+
+    const MIGRATION: &str = include_str!("../../../../migrations/0021_personal_space_names.sql");
+
+    async fn set_name(pool: &sqlx::PgPool, tenant: TenantId, name: &str) {
+        let mut tx = pool.begin().await.unwrap();
+        sqlx::query("select set_config('ruum.system', 'on', true)")
+            .execute(&mut *tx)
+            .await
+            .unwrap();
+        sqlx::query("update tenants set name = $2 where id = $1")
+            .bind(tenant)
+            .bind(name)
+            .execute(&mut *tx)
+            .await
+            .unwrap();
+        tx.commit().await.unwrap();
+    }
+
+    async fn name_of(a: &Area, tenant: TenantId) -> String {
+        a.tenants.find(tenant).await.unwrap().name
+    }
+
+    async fn person(a: &Area, name: &str) -> crate::identity::User {
+        let mut l = login(&format!("p-{}@example.test", Uuid::now_v7().simple()));
+        l.name = Some(name.into());
+        a.identity.upsert_from_login(&l).await.unwrap()
+    }
+
+    #[sqlx::test(migrations = "../../migrations")]
+    async fn old_generated_names_are_renamed_once_and_custom_names_stay(pool: sqlx::PgPool) {
+        let a = postgres(pool.clone());
+        // Two people with the same name, both with the old generated name.
+        let neeme1 = person(&a, "Neeme Praks").await;
+        let neeme2 = person(&a, "Neeme Praks").await;
+        // A long name: the old form took its first 80 characters.
+        let long = "Maria-Magdalena ".repeat(7);
+        let long = long.trim();
+        let longp = person(&a, long).await;
+        // A person who renamed their space, also to something that looks generated.
+        let custom = person(&a, "Mari Tamm").await;
+        let custom2 = person(&a, "Jaan Kask").await;
+        for u in [&neeme1, &neeme2, &longp] {
+            set_name(
+                &pool,
+                u.home_tenant_id,
+                &generated_personal_tenant_name_before_p152(&u.display_name),
+            )
+            .await;
+        }
+        set_name(&pool, custom.home_tenant_id, "Mari's garden").await;
+        set_name(&pool, custom2.home_tenant_id, "Someone's space").await;
+        // A team space named like a generated name is not a personal space.
+        let team = a
+            .tenants
+            .create_team(&Actor::user(custom.id), "Mari Tamm's space".into())
+            .await
+            .unwrap();
+
+        sqlx::raw_sql(MIGRATION).execute(&pool).await.unwrap();
+
+        assert_eq!(name_of(&a, neeme1.home_tenant_id).await, "Neeme Praks");
+        assert_eq!(name_of(&a, neeme2.home_tenant_id).await, "Neeme Praks");
+        assert_eq!(
+            name_of(&a, longp.home_tenant_id).await,
+            personal_tenant_name(long)
+        );
+        assert_eq!(name_of(&a, custom.home_tenant_id).await, "Mari's garden");
+        assert_eq!(name_of(&a, custom2.home_tenant_id).await, "Someone's space");
+        assert_eq!(name_of(&a, team.id).await, "Mari Tamm's space");
+
+        // Once: a person who then names the space like the old form keeps it, because the
+        // migration runs once; and running the SQL again changes nothing else.
+        set_name(&pool, neeme1.home_tenant_id, "Neeme's archive").await;
+        sqlx::raw_sql(MIGRATION).execute(&pool).await.unwrap();
+        assert_eq!(name_of(&a, neeme1.home_tenant_id).await, "Neeme's archive");
+        assert_eq!(name_of(&a, neeme2.home_tenant_id).await, "Neeme Praks");
     }
 }

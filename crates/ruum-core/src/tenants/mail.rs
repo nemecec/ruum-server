@@ -424,6 +424,8 @@ pub fn share_mail(m: &ShareMail<'_>) -> Mail {
 pub struct InvitationMail<'a> {
     pub to: &'a str,
     pub space: &'a str,
+    /// The space is a personal space, named with its owner's plain name (card ADMIN-2).
+    pub personal: bool,
     pub inviter: &'a str,
     pub role: MemberRole,
     pub expires_at: OffsetDateTime,
@@ -444,18 +446,37 @@ pub fn invitation_mail(m: &InvitationMail<'_>) -> Mail {
     let role = member_role_words(m.role);
     let until = date_words(m.expires_at);
     let message = m.message.map(message_text).filter(|t| !t.is_empty());
+    // A personal space is named with its owner's plain name (card ADMIN-2): "Mari Tamm invited
+    // you to Mari Tamm" does not read, so the mail names the kind.
+    let own = m.personal && space == inviter;
+    let (what_text, what_html) = match (m.personal, own) {
+        (true, true) => (
+            "their personal Ruum space".to_string(),
+            "their personal Ruum space".to_string(),
+        ),
+        (true, false) => (
+            format!("the personal Ruum space \"{space}\""),
+            format!(
+                "the personal Ruum space &ldquo;{}&rdquo;",
+                html_escape(&space)
+            ),
+        ),
+        (false, _) => (
+            format!("the Ruum space \"{space}\""),
+            format!("the Ruum space &ldquo;{}&rdquo;", html_escape(&space)),
+        ),
+    };
     let mut text = format!(
-        "{inviter} invited you to join the Ruum space \"{space}\" as {role}.\n\n\
+        "{inviter} invited you to join {what_text} as {role}.\n\n\
          Open this link to join:\n{}\n\n\
          The link works until {until}.\n",
         m.accept_url
     );
     let mut html = format!(
-        "<p>{} invited you to join the Ruum space &ldquo;{}&rdquo; as {}.</p>\n\
+        "<p>{} invited you to join {what_html} as {}.</p>\n\
          <p><a href=\"{}\">Join the space</a></p>\n\
          <p>The link works until {until}.</p>\n",
         html_escape(&inviter),
-        html_escape(&space),
         html_escape(role),
         html_escape(m.accept_url)
     );
@@ -471,7 +492,11 @@ pub fn invitation_mail(m: &InvitationMail<'_>) -> Mail {
     html.push_str("<p>If you didn&rsquo;t expect this email, you can ignore it.</p>\n");
     Mail {
         to: m.to.to_string(),
-        subject: format!("{inviter} invited you to {space} on Ruum"),
+        subject: match (m.personal, own) {
+            (true, true) => format!("{inviter} invited you to their personal space on Ruum"),
+            (true, false) => format!("{inviter} invited you to the personal space {space} on Ruum"),
+            (false, _) => format!("{inviter} invited you to {space} on Ruum"),
+        },
         body: text,
         html: Some(html),
         reply_to: None,
@@ -486,6 +511,7 @@ mod tests {
         invitation_mail(&InvitationMail {
             to: "a@b.test",
             space: "Acme",
+            personal: false,
             inviter: "Mari",
             role: MemberRole::Member,
             expires_at: time::macros::datetime!(2026-11-21 10:00 UTC),
@@ -503,6 +529,47 @@ mod tests {
         assert!(m.body.contains("as a member"));
         assert!(m.body.contains("21 November 2026"));
         assert!(m.html.as_deref().unwrap().contains("21 November 2026"));
+    }
+
+    #[test]
+    fn the_invitation_mail_names_a_personal_space_by_its_kind() {
+        let personal = |space: &str| {
+            invitation_mail(&InvitationMail {
+                to: "a@b.test",
+                space,
+                personal: true,
+                inviter: "Mari Tamm",
+                role: MemberRole::Guest,
+                expires_at: time::macros::datetime!(2026-11-21 10:00 UTC),
+                accept_url: "https://x/invitations/accept?token=t",
+                message: None,
+            })
+        };
+        // The space has the owner's plain name (card ADMIN-2): the mail does not say "Mari Tamm
+        // invited you to Mari Tamm".
+        let m = personal("Mari Tamm");
+        assert_eq!(
+            m.subject,
+            "Mari Tamm invited you to their personal space on Ruum"
+        );
+        assert!(
+            m.body
+                .contains("Mari Tamm invited you to join their personal Ruum space as")
+        );
+        assert!(!m.body.contains("\"Mari Tamm\""));
+        assert!(
+            m.html
+                .as_deref()
+                .unwrap()
+                .contains("invited you to join their personal Ruum space as")
+        );
+        // A personal space the owner renamed keeps its name in the mail, with the kind.
+        let m = personal("Garden notes");
+        assert_eq!(
+            m.subject,
+            "Mari Tamm invited you to the personal space Garden notes on Ruum"
+        );
+        assert!(m.body.contains("the personal Ruum space \"Garden notes\""));
     }
 
     fn share(sharer: &str, item: &str, message: Option<&str>) -> Mail {

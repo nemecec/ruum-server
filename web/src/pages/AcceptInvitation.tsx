@@ -33,9 +33,9 @@ export function AcceptInvitationPage() {
       const member = await unwrap(client.POST('/v1/invitations/accept', { body: { token } }))
       forgetInvitationToken()
       const tenants = await reloadTenants()
-      const space = tenants.find((m) => m.tenant.id === member.tenant_id)?.tenant.name
+      const joined = tenants.find((m) => m.tenant.id === member.tenant_id)?.tenant
       navigate(tenantPath(member.tenant_id, 'files'), { replace: true })
-      toast(space ? t('invitation.joined', { space }) : t('invitation.joined.unnamed'))
+      toast(joined ? t('invitation.joined', { space: joined.name, personal: yesNo(joined.kind === 'personal') }) : t('invitation.joined.unnamed'))
     } catch (e) {
       if (e instanceof RuumApiError && e.status === 404) {
         forgetInvitationToken()
@@ -57,7 +57,7 @@ export function AcceptInvitationPage() {
   if (p?.state === 'expired') {
     return (
       <Ended
-        title={p.tenant_name ? t('invitation.expired.title', { space: p.tenant_name }) : t('invitation.ended.title')}
+        title={p.tenant_name ? t('invitation.expired.title', { space: p.tenant_name, personal: personalOf(p) }) : t('invitation.ended.title')}
         body={
           p.inviter_display_name
             ? t('invitation.expired.body', { date: p.expires_at ? formatDay(p.expires_at) : '-', inviter: p.inviter_display_name })
@@ -94,7 +94,7 @@ export function AcceptInvitationPage() {
       <ErrorNote error={error} />
       <Actions align="start">
         <Button variant="primary" disabled={busy} busy={busy} onClick={join}>
-          {p?.tenant_name ? t('invitation.join.named', { space: p.tenant_name }) : t('invitation.join')}
+          {p?.tenant_name ? t('invitation.join.named', { space: p.tenant_name, personal: personalOf(p) }) : t('invitation.join')}
         </Button>
         <ButtonLink to="/">{t('common.notNow')}</ButtonLink>
       </Actions>
@@ -102,10 +102,25 @@ export function AcceptInvitationPage() {
   )
 }
 
+function yesNo(b: boolean): 'yes' | 'other' {
+  return b ? 'yes' : 'other'
+}
+
+/**
+ * A personal space is named with its owner's plain name (card ADMIN-2, backlog P-152), so the
+ * messages name its kind: "invited you to the personal space Mari Tamm", not "to Mari Tamm".
+ */
+function personalOf(p: InvitationPreview): 'yes' | 'other' {
+  return yesNo(p.tenant_kind === 'personal')
+}
+
 /** "Charles Babbage invited you to Lovelace Lab", or without the inviter's name. */
 function title(p: InvitationPreview): string {
   const space = p.tenant_name ?? ''
-  return p.inviter_display_name ? t('invitation.preview.title', { inviter: p.inviter_display_name, space }) : t('invitation.preview.title.noInviter', { space })
+  if (!p.inviter_display_name) return t('invitation.preview.title.noInviter', { space, personal: personalOf(p) })
+  // "Mari Tamm invited you to their personal space" when the space has the inviter's name.
+  const personal = p.tenant_kind === 'personal' && space === p.inviter_display_name ? 'own' : personalOf(p)
+  return t('invitation.preview.title', { inviter: p.inviter_display_name, space, personal })
 }
 
 /** What the role of the invitation lets the person do in the space. */
@@ -113,7 +128,7 @@ function roleText(p: InvitationPreview): string {
   const space = p.tenant_name ?? ''
   switch (p.role) {
     case 'guest':
-      return t('invitation.preview.guest', { space })
+      return t('invitation.preview.guest', { space, personal: personalOf(p) })
     case 'admin':
     case 'owner':
       return t('invitation.preview.admin', { space })

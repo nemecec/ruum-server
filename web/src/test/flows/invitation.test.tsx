@@ -25,6 +25,38 @@ describe('accept an invitation (/invitations/accept)', () => {
     await waitFor(() => expect(screen.getByRole('button', { name: 'Lovelace Lab (change space)' })).toBeInTheDocument())
   })
 
+  it("names the kind of a personal space, whose name is its owner's name (P-152)", async () => {
+    db.invitationPreviews.set('demo-personal', {
+      state: 'pending',
+      tenant_name: 'Grace Hopper',
+      tenant_kind: 'personal',
+      inviter_display_name: 'Grace Hopper',
+      role: 'guest',
+      content_role: null,
+      expires_at: '2026-11-20T10:00:00Z',
+      email_masked: 'a***@e***.com',
+    })
+    renderApp('/invitations/accept?token=demo-personal')
+    expect(await screen.findByRole('heading', { name: 'Grace Hopper invited you to their personal space', level: 1 })).toBeInTheDocument()
+    expect(screen.getByText('As a guest, you see only what is shared with you in this personal space.')).toBeInTheDocument()
+    expect(screen.getByRole('button', { name: 'Join the personal space Grace Hopper' })).toBeInTheDocument()
+  })
+
+  it('names a renamed personal space and its kind', async () => {
+    db.invitationPreviews.set('demo-personal-renamed', {
+      state: 'expired',
+      tenant_name: 'Garden notes',
+      tenant_kind: 'personal',
+      inviter_display_name: 'Grace Hopper',
+      role: 'guest',
+      content_role: null,
+      expires_at: '2026-10-20T10:00:00Z',
+      email_masked: 'a***@e***.com',
+    })
+    renderApp('/invitations/accept?token=demo-personal-renamed')
+    expect(await screen.findByRole('heading', { name: 'The invitation to the personal space Garden notes has ended' })).toBeInTheDocument()
+  })
+
   it('says when the invitation went to another address', async () => {
     renderApp('/invitations/accept?token=demo-other-address')
     expect(await screen.findByRole('heading', { name: 'Charles Babbage invited you to Lovelace Lab' })).toBeInTheDocument()

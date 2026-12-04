@@ -19,7 +19,7 @@ const errorTexts: Record<string, MessageKey> = {
 /** The invitation line: names the space and the address while the invitation is open. */
 function invitedText(preview: PreviewState): string {
   const p = preview.kind === 'found' ? preview.preview : null
-  if (p?.state === 'pending' && p.tenant_name && p.email_masked) return t('signIn.invitedTo', { space: p.tenant_name, email: p.email_masked })
+  if (p?.state === 'pending' && p.tenant_name && p.email_masked) return t('signIn.invitedTo', { space: p.tenant_name, email: p.email_masked, personal: p.tenant_kind === 'personal' ? 'yes' : 'other' })
   return t('signIn.invited')
 }
 

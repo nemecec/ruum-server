@@ -36,6 +36,14 @@
 //! provider ID). The identity stays on the platform side, in `tenant_app_settings.*_approved_by`;
 //! the client IP goes only to the server log line of the change.
 //!
+//! # Telling spaces apart (card ADMIN-2)
+//!
+//! Each tenant row shows its app address slug, its ID and its owners: the first
+//! [`OWNERS_SHOWN`] owners with their display name and primary email (only a verified one), and
+//! the number of owners. The email is account data that a platform admin may see (design 8.5);
+//! only platform admins get it, it is never used to match or merge accounts (design 4.2) and it
+//! is never logged.
+//!
 //! # Not here yet
 //!
 //! Plans, suspension of a tenant, blocking an app, abuse reports and system health (design 12.3),
@@ -49,7 +57,7 @@ use crate::audit::NewAuditEntry;
 use crate::error::{ApiError, Error, ErrorCode, Result};
 use crate::identity::{Authenticated, Identity, check_name};
 use crate::ids::{TenantId, UserId};
-use crate::tenants::{MemberRole, Plan, TenantKind};
+use crate::tenants::{MemberRole, Plan, TenantKind, TenantOwner, TenantOwners};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use time::OffsetDateTime;
@@ -299,10 +307,51 @@ pub struct AdminTenant {
     /// The tenant part of app addresses once it is fixed, else `None`.
     pub app_slug: Option<String>,
     pub app_approval: Approval,
+    /// The first owners of the tenant (at most [`OWNERS_SHOWN`], the earliest to join first),
+    /// so that two spaces with the same name can be told apart (card ADMIN-2, backlog P-151).
+    pub owners: Vec<AdminOwner>,
+    /// How many owners the tenant has (may be more than `owners` shows).
+    pub owner_count: u32,
 }
 
-async fn admin_tenant(services: &Services, t: crate::tenants::Tenant) -> Result<AdminTenant> {
+/// The most owners [`AdminTenant::owners`] shows.
+pub const OWNERS_SHOWN: u32 = 3;
+
+/// An owner of a tenant in the console (`AdminOwner`).
+///
+/// The email is account data that a platform admin may see (design 8.5): only the primary
+/// email, only when a trusted provider verified it, and only in answers to platform admins. It is
+/// never used to match or merge accounts (design 4.2) and never written to a log.
+#[derive(Clone, Debug, Serialize)]
+pub struct AdminOwner {
+    pub user_id: UserId,
+    pub display_name: String,
+    pub email: Option<String>,
+}
+
+impl AdminOwner {
+    fn of(o: TenantOwner) -> Self {
+        Self {
+            user_id: o.user_id,
+            display_name: o.display_name,
+            email: o.verified_email,
+        }
+    }
+}
+
+fn owners_part(owners: Option<TenantOwners>) -> (Vec<AdminOwner>, u32) {
+    let o = owners.unwrap_or_default();
+    (o.first.into_iter().map(AdminOwner::of).collect(), o.count)
+}
+
+/// The console row of `t`, with the owners from [`crate::tenants::TenantStore::owners_of`].
+async fn admin_tenant(
+    services: &Services,
+    t: crate::tenants::Tenant,
+    owners: Option<TenantOwners>,
+) -> Result<AdminTenant> {
     let s = services.apps.store().tenant_settings(t.id).await?;
+    let (owners, owner_count) = owners_part(owners);
     Ok(AdminTenant {
         id: t.id,
         name: t.name,
@@ -312,7 +361,18 @@ async fn admin_tenant(services: &Services, t: crate::tenants::Tenant) -> Result<
         created_at: t.created_at,
         app_slug: s.as_ref().map(|s| s.slug.clone()),
         app_approval: Approval::of(s.as_ref()),
+        owners,
+        owner_count,
     })
+}
+
+/// The owners of one tenant.
+async fn owners_of_one(services: &Services, tenant: TenantId) -> Result<Option<TenantOwners>> {
+    Ok(services
+        .tenants
+        .owners_of(&[tenant], OWNERS_SHOWN)
+        .await?
+        .remove(&tenant))
 }
 
 /// Every tenant, in ID order, at most `limit` (default [`DEFAULT_PAGE`], at most [`MAX_PAGE`])
@@ -329,9 +389,12 @@ pub async fn list_tenants(
     let next = (tenants.len() == limit as usize)
         .then(|| tenants.last().map(|t| t.id))
         .flatten();
+    let ids: Vec<TenantId> = tenants.iter().map(|t| t.id).collect();
+    let mut owners = services.tenants.owners_of(&ids, OWNERS_SHOWN).await?;
     let mut items = Vec::with_capacity(tenants.len());
     for t in tenants {
-        items.push(admin_tenant(services, t).await?);
+        let o = owners.remove(&t.id);
+        items.push(admin_tenant(services, t, o).await?);
     }
     Ok((items, next))
 }
@@ -343,7 +406,8 @@ pub async fn get_tenant(
     tenant: TenantId,
 ) -> Result<AdminTenant> {
     let t = services.tenants.find(tenant).await?;
-    admin_tenant(services, t).await
+    let owners = owners_of_one(services, t.id).await?;
+    admin_tenant(services, t, owners).await
 }
 
 /// A change of approvals (`AppApprovalChange`): `None` keeps a value.
@@ -359,7 +423,8 @@ pub struct ApprovalRequest {
 /// only; an unknown tenant is `404`; a change without a value or with a reason that is empty,
 /// longer than [`REASON_MAX`] or holds control characters is `422`. The change and its audit
 /// entry ([`APPROVAL_CHANGED`]) are written together. `client` is the IP and user agent of the
-/// request, for the audit entry.
+/// request, for the server log line of the change only (never the audit entry, which the tenant
+/// reads).
 pub async fn set_app_approval(
     services: &Services,
     admin: &PlatformAdmin,
@@ -422,6 +487,7 @@ pub async fn set_app_approval(
         custom_domains = after.custom_domains_approved,
         "a platform admin changed the app approvals of a tenant"
     );
+    let (owners, owner_count) = owners_part(owners_of_one(services, t.id).await?);
     Ok(AdminTenant {
         id: t.id,
         name: t.name,
@@ -431,6 +497,8 @@ pub async fn set_app_approval(
         created_at: t.created_at,
         app_slug: Some(after.slug.clone()),
         app_approval: Approval::of(Some(&after)),
+        owners,
+        owner_count,
     })
 }
 

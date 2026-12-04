@@ -3875,14 +3875,14 @@
       "maxLength": 30
     },
     "files.guest.text": {
-      "description": "Files page: the list of items in a folder, the selection bar, the welcome card and the empty states. Guest home intro. {space} is the space name.",
+      "description": "Files page: the list of items in a folder, the selection bar, the welcome card and the empty states. Guest home intro. {space} is the space name. Card ADMIN-2: a personal space is named with its owner's plain name (\"Mari Tamm\"), so the personal branch names the kind (personal: own when the space has the inviter's name, yes for another personal space, other for a team space).",
       "tone": "neutral",
-      "maxLength": 90
+      "maxLength": 115
     },
     "files.guest.title": {
-      "description": "Files page: the list of items in a folder, the selection bar, the welcome card and the empty states. Guest home title. {space} is the space name.",
+      "description": "Files page: the list of items in a folder, the selection bar, the welcome card and the empty states. Guest home title. {space} is the space name. Card ADMIN-2: a personal space is named with its owner's plain name (\"Mari Tamm\"), so the personal branch names the kind (personal: own when the space has the inviter's name, yes for another personal space, other for a team space).",
       "tone": "neutral",
-      "maxLength": 60
+      "maxLength": 85
     },
     "files.loadingItems": {
       "description": "Files page: the list of items in a folder, the selection bar, the welcome card and the empty states. Screen reader status while the list loads.",
@@ -4185,9 +4185,9 @@
       "maxLength": 120
     },
     "invitation.expired.title": {
-      "description": "Accept invitation page: a person opens the link of an invitation to a space. Title: the invitation to {space} ended.",
+      "description": "Accept invitation page: a person opens the link of an invitation to a space. Title: the invitation to {space} ended. Card ADMIN-2: a personal space is named with its owner's plain name (\"Mari Tamm\"), so the personal branch names the kind (personal: own when the space has the inviter's name, yes for another personal space, other for a team space).",
       "tone": "neutral",
-      "maxLength": 60
+      "maxLength": 85
     },
     "invitation.join": {
       "description": "Accept invitation page: a person opens the link of an invitation to a space. Button: join the space.",
@@ -4195,14 +4195,14 @@
       "maxLength": 30
     },
     "invitation.join.named": {
-      "description": "Accept invitation page: a person opens the link of an invitation to a space. Button: join the space {space}.",
+      "description": "Accept invitation page: a person opens the link of an invitation to a space. Button: join the space {space}. Card ADMIN-2: a personal space is named with its owner's plain name (\"Mari Tamm\"), so the personal branch names the kind (personal: own when the space has the inviter's name, yes for another personal space, other for a team space).",
       "tone": "neutral",
-      "maxLength": 50
+      "maxLength": 75
     },
     "invitation.joined": {
-      "description": "Accept invitation page: a person opens the link of an invitation to a space. Toast after joining. A real success: the exclamation mark is welcome, one per screen.",
+      "description": "Accept invitation page: a person opens the link of an invitation to a space. Toast after joining. A real success: the exclamation mark is welcome, one per screen. Card ADMIN-2: a personal space is named with its owner's plain name (\"Mari Tamm\"), so the personal branch names the kind (personal: own when the space has the inviter's name, yes for another personal space, other for a team space).",
       "tone": "playful",
-      "maxLength": 60
+      "maxLength": 85
     },
     "invitation.joined.unnamed": {
       "description": "Accept invitation page: a person opens the link of an invitation to a space. Toast after joining when the space name is unknown.",
@@ -4225,9 +4225,9 @@
       "maxLength": 120
     },
     "invitation.preview.guest": {
-      "description": "Accept invitation page: a person opens the link of an invitation to a space. What a guest of {space} sees.",
+      "description": "Accept invitation page: a person opens the link of an invitation to a space. What a guest of {space} sees. Card ADMIN-2: a personal space is named with its owner's plain name (\"Mari Tamm\"), so the personal branch names the kind (personal: own when the space has the inviter's name, yes for another personal space, other for a team space).",
       "tone": "neutral",
-      "maxLength": 120
+      "maxLength": 145
     },
     "invitation.preview.member": {
       "description": "Accept invitation page: a person opens the link of an invitation to a space. What a member of {space} can do; the select picks the content role.",
@@ -4240,14 +4240,14 @@
       "maxLength": 200
     },
     "invitation.preview.title": {
-      "description": "Accept invitation page: a person opens the link of an invitation to a space. Page title: {inviter} invited you to {space}.",
+      "description": "Accept invitation page: a person opens the link of an invitation to a space. Page title: {inviter} invited you to {space}. Card ADMIN-2: a personal space is named with its owner's plain name (\"Mari Tamm\"), so the personal branch names the kind (personal: own when the space has the inviter's name, yes for another personal space, other for a team space).",
       "tone": "playful",
-      "maxLength": 70
+      "maxLength": 95
     },
     "invitation.preview.title.noInviter": {
-      "description": "Accept invitation page: a person opens the link of an invitation to a space. Page title when the inviter is unknown.",
+      "description": "Accept invitation page: a person opens the link of an invitation to a space. Page title when the inviter is unknown. Card ADMIN-2: a personal space is named with its owner's plain name (\"Mari Tamm\"), so the personal branch names the kind (personal: own when the space has the inviter's name, yes for another personal space, other for a team space).",
       "tone": "playful",
-      "maxLength": 60
+      "maxLength": 85
     },
     "invitation.revoked.body": {
       "description": "Accept invitation page: a person opens the link of an invitation to a space. The inviter cancelled the invitation.",
@@ -4769,6 +4769,11 @@
       "tone": "neutral",
       "maxLength": 40
     },
+    "platform.address.none": {
+      "description": "Ruum admin console. Cell value in the column App address when the space has no app address yet.",
+      "tone": "neutral",
+      "maxLength": 24
+    },
     "platform.change": {
       "description": "Ruum admin console. Button in a row of the table: opens the dialog that changes the approvals of the space.",
       "tone": "neutral",
@@ -4779,15 +4784,20 @@
       "tone": "neutral",
       "maxLength": 80
     },
+    "platform.col.address": {
+      "description": "Ruum admin console. Column header: the tenant part of the space's app addresses (for example ws-s65t4m).",
+      "tone": "neutral",
+      "maxLength": 24
+    },
     "platform.col.created": {
       "description": "Ruum admin console. Column heading: the day the space was made.",
       "tone": "neutral",
       "maxLength": 20
     },
-    "platform.col.kind": {
-      "description": "Ruum admin console. Column heading: personal space or team space.",
+    "platform.col.id": {
+      "description": "Ruum admin console. Column header: the end of the space's ID, with a copy button.",
       "tone": "neutral",
-      "maxLength": 20
+      "maxLength": 16
     },
     "platform.col.plan": {
       "description": "Ruum admin console. Column heading: the plan of the space (Free, Team ...).",
@@ -4829,6 +4839,21 @@
       "tone": "calm",
       "maxLength": 60
     },
+    "platform.id.copied": {
+      "description": "Ruum admin console. Toast after the copy button put the full space ID (a UUID) on the clipboard.",
+      "tone": "neutral",
+      "maxLength": 60
+    },
+    "platform.id.copy": {
+      "description": "Ruum admin console. Accessible name and tooltip of the copy button next to a space's ID. {space} is the space name.",
+      "tone": "neutral",
+      "maxLength": 60
+    },
+    "platform.id.notCopied": {
+      "description": "Ruum admin console. Toast when the browser refused to copy the space ID to the clipboard.",
+      "tone": "calm",
+      "maxLength": 70
+    },
     "platform.intro": {
       "description": "Ruum admin console. Intro line above the list of all spaces.",
       "tone": "neutral",
@@ -4858,6 +4883,21 @@
       "description": "Ruum admin console. Badge in a table cell: the approval is turned on.",
       "tone": "neutral",
       "maxLength": 12
+    },
+    "platform.owner.unverified": {
+      "description": "Ruum admin console. Second line of a space row: the owner's name when their email is not verified (the console shows only verified emails).",
+      "tone": "neutral",
+      "maxLength": 60
+    },
+    "platform.owners": {
+      "description": "Ruum admin console. Second line of a space row, under its name: who owns the space. {owner} is the first owner's email (or name); {more} is how many other owners a team space has.",
+      "tone": "neutral",
+      "maxLength": 70
+    },
+    "platform.owners.none": {
+      "description": "Ruum admin console. Second line of a space row when the space has no owner.",
+      "tone": "neutral",
+      "maxLength": 24
     },
     "platform.publicApps": {
       "description": "Ruum admin console. Column heading and checkbox label: apps of the space may be open to everyone, without sign-in.",
@@ -5614,6 +5654,11 @@
       "tone": "neutral",
       "maxLength": 30
     },
+    "shell.space.personalRoleHint": {
+      "description": "Space switcher: the second line of a personal space of someone else, where the person is a guest. The kind of the space, then the person's role (Owner, Admin, Member, Guest).",
+      "tone": "neutral",
+      "maxLength": 40
+    },
     "shell.space.roleHint": {
       "description": "App frame on every page: top bar, navigation, space switcher, banners, window title. Hint under a space in the switcher: your role {role}.",
       "tone": "neutral",
@@ -5705,9 +5750,9 @@
       "maxLength": 140
     },
     "signIn.invitedTo": {
-      "description": "Sign-in page. Note when you come from an invitation to {space}; it went to {email}.",
+      "description": "Sign-in page. Note when you come from an invitation to {space}; it went to {email}. Card ADMIN-2: a personal space is named with its owner's plain name (\"Mari Tamm\"), so the personal branch names the kind (personal: own when the space has the inviter's name, yes for another personal space, other for a team space).",
       "tone": "neutral",
-      "maxLength": 170
+      "maxLength": 195
     },
     "signIn.microsoft": {
       "description": "Sign-in page. Button: continue with Microsoft. Microsoft is a name.",

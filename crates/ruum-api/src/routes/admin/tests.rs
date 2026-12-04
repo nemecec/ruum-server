@@ -66,6 +66,10 @@ impl Browser {
 }
 
 async fn sign_in(w: &World, subject: &str, email: &str) -> Browser {
+    sign_in_named(w, subject, email, subject).await
+}
+
+async fn sign_in_named(w: &World, subject: &str, email: &str, name: &str) -> Browser {
     let start = call(&w.app, Method::GET, "/v1/auth/login", &[], None).await;
     assert_eq!(start.status, StatusCode::FOUND);
     let location = start.headers["location"].to_str().unwrap().to_string();
@@ -84,7 +88,7 @@ async fn sign_in(w: &World, subject: &str, email: &str) -> Browser {
             subject: subject.into(),
             email: Some(email.into()),
             email_verified: true,
-            name: Some(subject.into()),
+            name: Some(name.into()),
             id_token: None,
         },
     );
@@ -491,4 +495,191 @@ async fn an_idempotency_key_never_replays_an_admin_answer_to_another_credential(
     headers.push(("idempotency-key", key));
     let r = call(&w.app, Method::PATCH, &uri, &headers, Some(body)).await;
     assert_refused(&r);
+}
+
+fn row_of(list: &Res, tenant: TenantId) -> &Value {
+    list.body["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|t| t["id"] == tenant.0.to_string())
+        .expect("the space is listed")
+}
+
+/// Card ADMIN-2 (backlog P-151): two personal spaces of people with the same name differ by the
+/// owner's email, the space ID and the owner's user ID; and the spaces have the plain name.
+#[tokio::test]
+async fn two_personal_spaces_with_the_same_name_are_told_apart() {
+    let w = world();
+    let admin = sign_in(&w, ADMIN_SUB, "admin@example.test").await;
+    let one = sign_in_named(&w, "neeme-1", "neeme@praks.example", "Neeme Praks").await;
+    let two = sign_in_named(&w, "neeme-2", "neeme@work.example", "Neeme Praks").await;
+    let (u1, t1) = me(&w, &one).await;
+    let (u2, t2) = me(&w, &two).await;
+    assert_ne!(t1, t2);
+
+    let list = call(
+        &w.app,
+        Method::GET,
+        "/v1/platform/tenants?limit=200",
+        &admin.headers(),
+        None,
+    )
+    .await;
+    assert_eq!(list.status, StatusCode::OK, "{:?}", list.body);
+    let (r1, r2) = (row_of(&list, t1), row_of(&list, t2));
+    for (r, u, email) in [
+        (r1, u1, "neeme@praks.example"),
+        (r2, u2, "neeme@work.example"),
+    ] {
+        assert_eq!(r["name"], "Neeme Praks", "the plain name (P-152)");
+        assert_eq!(r["kind"], "personal");
+        assert_eq!(r["owner_count"], 1);
+        assert_eq!(
+            r["owners"],
+            json!([{
+                "user_id": u.0.to_string(),
+                "display_name": "Neeme Praks",
+                "email": email,
+            }])
+        );
+        assert!(r.as_object().unwrap().contains_key("app_slug"));
+    }
+    assert_ne!(r1["owners"][0]["email"], r2["owners"][0]["email"]);
+
+    // One space, and the answer of a change, carry the owners too.
+    let r = call(
+        &w.app,
+        Method::GET,
+        &format!("/v1/platform/tenants/{}", t1.0),
+        &admin.headers(),
+        None,
+    )
+    .await;
+    assert_eq!(r.status, StatusCode::OK);
+    assert_eq!(r.body["owners"][0]["email"], "neeme@praks.example");
+    let r = call(
+        &w.app,
+        Method::PATCH,
+        &format!("/v1/platform/tenants/{}/app-approval", t2.0),
+        &admin.headers(),
+        Some(approve("known person")),
+    )
+    .await;
+    assert_eq!(r.status, StatusCode::OK, "{:?}", r.body);
+    assert_eq!(r.body["owners"][0]["email"], "neeme@work.example");
+    assert_eq!(r.body["owner_count"], 1);
+    assert!(
+        r.body["app_slug"]
+            .as_str()
+            .is_some_and(|s| s.starts_with("ws-"))
+    );
+}
+
+/// Card ADMIN-2: a team space lists its owners (the earliest first) and their number.
+#[tokio::test]
+async fn a_team_space_lists_its_owners() {
+    let w = world();
+    let admin = sign_in(&w, ADMIN_SUB, "admin@example.test").await;
+    let mari = sign_in_named(&w, "mari", "mari@example.test", "Mari Tamm").await;
+    let team = call(
+        &w.app,
+        Method::POST,
+        "/v1/tenants",
+        &mari.headers(),
+        Some(json!({ "name": "Garden Club" })),
+    )
+    .await;
+    assert_eq!(team.status, StatusCode::CREATED);
+    let team = TenantId(team.body["id"].as_str().unwrap().parse().unwrap());
+    let r = call(
+        &w.app,
+        Method::GET,
+        &format!("/v1/platform/tenants/{}", team.0),
+        &admin.headers(),
+        None,
+    )
+    .await;
+    assert_eq!(r.status, StatusCode::OK);
+    assert_eq!(r.body["kind"], "team");
+    assert_eq!(r.body["owner_count"], 1);
+    assert_eq!(r.body["owners"][0]["display_name"], "Mari Tamm");
+    assert_eq!(r.body["owners"][0]["email"], "mari@example.test");
+}
+
+/// Card ADMIN-2: a normal user, a tenant owner and an agent never read another owner's email:
+/// the console refuses them, and the answers of the main API they get do not hold it.
+#[tokio::test]
+async fn only_platform_admins_read_another_owners_email() {
+    const SECRET_EMAIL: &str = "hidden-owner@example.test";
+    let w = world();
+    let hidden = sign_in_named(&w, "hidden", SECRET_EMAIL, "Hidden Owner").await;
+    let (_, hidden_home) = me(&w, &hidden).await;
+    // A normal user (with only a personal space).
+    let mari = sign_in(&w, "mari", "mari@example.test").await;
+    // A tenant owner (owns a team space too).
+    let jaan = sign_in(&w, "jaan", "jaan@example.test").await;
+    let (jaan_user, jaan_home) = me(&w, &jaan).await;
+    let team = call(
+        &w.app,
+        Method::POST,
+        "/v1/tenants",
+        &jaan.headers(),
+        Some(json!({ "name": "Jaan's team" })),
+    )
+    .await;
+    assert_eq!(team.status, StatusCode::CREATED);
+    // An agent of the tenant owner.
+    let ctx = Context {
+        tenant: jaan_home,
+        actor: Actor::user(jaan_user),
+        scope: None,
+        idempotency_key: None,
+    };
+    let agents = &w.state.services.agents;
+    let agent = agents
+        .register(
+            &ctx,
+            NewAgent {
+                name: "Helper".into(),
+                description: None,
+                scope: AgentScope {
+                    subtree: None,
+                    max_role: Role::Manage,
+                    expires_at: None,
+                    budget: Default::default(),
+                },
+            },
+        )
+        .await
+        .unwrap();
+    let (_, key) = agents.create_key(&ctx, agent.id, None, None).await.unwrap();
+    let token = agents.exchange_key(&key).await.unwrap().access_token;
+    let bearer = format!("Bearer {token}");
+
+    let callers: Vec<(&str, Vec<(&str, &str)>)> = vec![
+        ("normal user", mari.headers().to_vec()),
+        ("tenant owner", jaan.headers().to_vec()),
+        ("agent", vec![("authorization", bearer.as_str())]),
+    ];
+    for (who, headers) in &callers {
+        assert_not_admin(&w, headers, hidden_home).await;
+        for uri in [
+            "/v1/platform/tenants".to_string(),
+            "/v1/platform/tenants?limit=200".to_string(),
+            format!("/v1/platform/tenants/{}", hidden_home.0),
+            "/v1/platform/access".to_string(),
+            "/v1/tenants".to_string(),
+            format!("/v1/tenants/{}", hidden_home.0),
+            format!("/v1/tenants/{}/members", hidden_home.0),
+            "/v1/me".to_string(),
+        ] {
+            let r = call(&w.app, Method::GET, &uri, headers, None).await;
+            assert!(
+                !r.body.to_string().contains(SECRET_EMAIL),
+                "{who} read the email through {uri}: {:?}",
+                r.body
+            );
+        }
+    }
 }

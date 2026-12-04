@@ -128,6 +128,45 @@ impl TenantStore for MemoryTenantStore {
         Ok(v)
     }
 
+    async fn owners_of(
+        &self,
+        tenants: &[TenantId],
+        limit: u32,
+    ) -> Result<HashMap<TenantId, TenantOwners>> {
+        let st = self.area.lock();
+        let mut out = HashMap::new();
+        for t in tenants {
+            let mut owners: Vec<(&UserId, &MembershipRow)> = st
+                .memberships
+                .iter()
+                .filter(|((tt, _), m)| tt == t && m.role == MemberRole::Owner)
+                .map(|((_, u), m)| (u, m))
+                .collect();
+            if owners.is_empty() {
+                continue;
+            }
+            owners.sort_by_key(|(u, m)| (m.joined_at, m.order, u.0));
+            let first = owners
+                .iter()
+                .take(limit as usize)
+                .filter_map(|(u, _)| st.users.get(u))
+                .map(|r| TenantOwner {
+                    user_id: r.user.id,
+                    display_name: r.user.display_name.clone(),
+                    verified_email: r.user.email_verified.then(|| r.user.email.clone()),
+                })
+                .collect();
+            out.insert(
+                *t,
+                TenantOwners {
+                    count: owners.len() as u32,
+                    first,
+                },
+            );
+        }
+        Ok(out)
+    }
+
     async fn update(
         &self,
         ctx: &Context,
@@ -533,7 +572,7 @@ impl TenantStore for MemoryTenantStore {
             ));
         }
         let now = crate::now();
-        let (inv, token, tenant_name, inviter) = {
+        let (inv, token, tenant_name, tenant_kind, inviter) = {
             let mut st = self.area.lock();
             require_role(st.role_of(ctx.tenant, caller), MemberRole::Admin)?;
             let t = st
@@ -595,7 +634,7 @@ impl TenantStore for MemoryTenantStore {
                 .get(&caller)
                 .map(|u| u.user.display_name.clone())
                 .unwrap_or_default();
-            (inv, token, t.name, inviter)
+            (inv, token, t.name, t.kind, inviter)
         };
         self.area
             .audit(
@@ -618,6 +657,7 @@ impl TenantStore for MemoryTenantStore {
             role: inv.role,
             expires_at: inv.expires_at,
             message: message.clone(),
+            personal: tenant_kind == TenantKind::Personal,
         }
         .render(&inv.email, &url);
         if let Err(e) = self.area.deps.mailer.send(mail).await {

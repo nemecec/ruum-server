@@ -559,6 +559,50 @@ impl TenantStore for PgTenantStore {
         rows.iter().map(tenant_from).collect()
     }
 
+    async fn owners_of(
+        &self,
+        tenants: &[TenantId],
+        limit: u32,
+    ) -> Result<HashMap<TenantId, TenantOwners>> {
+        if tenants.is_empty() {
+            return Ok(HashMap::new());
+        }
+        // Spans tenants (the system flag): the platform admin console only (card ADMIN-2). The
+        // email leaves the database only when it is verified and the user is not deleted.
+        let ids: Vec<Uuid> = tenants.iter().map(|t| t.0).collect();
+        let mut tx = self.area.system().await?;
+        let rows = sqlx::query(
+            "select tenant_id, user_id, display_name, email, n from ( \
+                 select m.tenant_id, m.user_id, u.display_name, \
+                        case when u.email_verified and u.deleted_at is null \
+                             then u.email end as email, \
+                        count(*) over (partition by m.tenant_id) as n, \
+                        row_number() over (partition by m.tenant_id \
+                                           order by m.joined_at, m.user_id) as rn \
+                 from memberships m join users u on u.id = m.user_id \
+                 where m.tenant_id = any($1) and m.role = 'owner' \
+             ) o where rn <= $2 order by tenant_id, rn",
+        )
+        .bind(&ids)
+        .bind(i64::from(limit))
+        .fetch_all(&mut *tx)
+        .await?;
+        tx.commit().await?;
+        let mut out: HashMap<TenantId, TenantOwners> = HashMap::new();
+        for r in rows {
+            let tenant: TenantId = r.try_get("tenant_id")?;
+            let n: i64 = r.try_get("n")?;
+            let e = out.entry(tenant).or_default();
+            e.count = n as u32;
+            e.first.push(TenantOwner {
+                user_id: r.try_get("user_id")?,
+                display_name: r.try_get("display_name")?,
+                verified_email: r.try_get("email")?,
+            });
+        }
+        Ok(out)
+    }
+
     async fn update(
         &self,
         ctx: &Context,
@@ -1173,6 +1217,7 @@ impl TenantStore for PgTenantStore {
                     role: inv.role,
                     expires_at: inv.expires_at,
                     message: message.clone(),
+                    personal: t.kind == TenantKind::Personal,
                 },
             },
         )

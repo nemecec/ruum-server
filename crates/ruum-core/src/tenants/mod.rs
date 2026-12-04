@@ -247,6 +247,25 @@ pub struct DatabaseUsage {
     pub branches: u32,
 }
 
+/// An owner of a tenant as the platform admin console shows it (card ADMIN-2, backlog P-151).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TenantOwner {
+    pub user_id: UserId,
+    pub display_name: String,
+    /// The owner's primary email, only when a trusted provider verified it (design 4.2), else
+    /// `None`. Platform admins see it to tell spaces apart; it is never used to match or merge
+    /// accounts, and never logged.
+    pub verified_email: Option<String>,
+}
+
+/// The owners of a tenant for the platform admin console: how many there are, and the first
+/// of them (the earliest to join).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct TenantOwners {
+    pub count: u32,
+    pub first: Vec<TenantOwner>,
+}
+
 /// What answers show of a principal (contract need C-7, decision 0003-5).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PrincipalName {
@@ -323,6 +342,18 @@ pub trait TenantStore: Send + Sync {
     async fn list_all(&self, after: Option<TenantId>, limit: u32) -> Result<Vec<Tenant>> {
         let _ = (after, limit);
         Ok(Vec::new())
+    }
+    /// A system lookup of the owners of each of `tenants`, for the platform admin console only
+    /// (`crate::admin`, card ADMIN-2): the number of owners and the first `limit` of them, the
+    /// earliest to join first. A tenant without owners is missing from the map. The default
+    /// knows none.
+    async fn owners_of(
+        &self,
+        tenants: &[TenantId],
+        limit: u32,
+    ) -> Result<HashMap<TenantId, TenantOwners>> {
+        let _ = (tenants, limit);
+        Ok(HashMap::new())
     }
     /// Renames the tenant and changes its policy. Users only; needs `admin`.
     async fn update(

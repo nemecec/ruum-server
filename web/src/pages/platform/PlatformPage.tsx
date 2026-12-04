@@ -1,6 +1,10 @@
 // The Ruum admin console of platform admins (card ADMIN-1, design 12.3, decision 22): every space
 // with its approvals of public apps and custom domains, and the change with a reason. People who
 // are not platform admins see why, and the ID of their sign-in to give to the operator.
+//
+// Card ADMIN-2 (backlog P-151): each row tells its space apart from others with the same name:
+// the owner's verified email (or the owners of a team space), the app address and the space ID
+// with a copy button.
 
 import { useState, type FormEvent } from 'react'
 import { RuumApiError, unwrap } from '../../api/client'
@@ -19,10 +23,13 @@ import {
   Dialog,
   ErrorNote,
   Field,
+  IconButton,
   Loaded,
   LoadMore,
+  NarrowMeta,
   Note,
   PageBody,
+  Row,
   Stack,
   Table,
   TBody,
@@ -72,6 +79,42 @@ function OnOff({ on }: { on: boolean }) {
   return <Badge tone={on ? 'success' : 'neutral'}>{on ? t('platform.on') : t('platform.off')}</Badge>
 }
 
+function kindLabel(s: AdminTenant): string {
+  return s.kind === 'personal' ? t('platform.kind.personal') : t('platform.kind.team')
+}
+
+/** Who owns the space: the owner's verified email, else the name; for a team, also how many more. */
+function ownerLine(s: AdminTenant): string {
+  const first = s.owners[0]
+  if (!first) return t('platform.owners.none')
+  const owner = first.email ?? t('platform.owner.unverified', { name: first.display_name })
+  return t('platform.owners', { owner, more: Math.max(0, s.owner_count - 1) })
+}
+
+/** The end of the space ID: the start of a UUIDv7 is its creation time, so spaces made the same day share it. */
+function shortId(id: string): string {
+  return `…${id.slice(-8)}`
+}
+
+function CopyId({ space }: { space: AdminTenant }) {
+  const { toast } = useToast()
+  return (
+    <IconButton
+      icon="copy"
+      size="sm"
+      label={t('platform.id.copy', { space: space.name })}
+      onClick={async () => {
+        try {
+          await navigator.clipboard.writeText(space.id)
+          toast(t('platform.id.copied', { id: space.id }))
+        } catch {
+          toast(t('platform.id.notCopied'))
+        }
+      }}
+    />
+  )
+}
+
 function Spaces() {
   const [editing, setEditing] = useState<AdminTenant | null>(null)
   const spaces = usePagedApi(
@@ -91,7 +134,10 @@ function Spaces() {
                 <Tr>
                   <Th scope="col">{t('common.name')}</Th>
                   <Th hideNarrow scope="col">
-                    {t('platform.col.kind')}
+                    {t('platform.col.address')}
+                  </Th>
+                  <Th hideNarrow scope="col">
+                    {t('platform.col.id')}
                   </Th>
                   <Th hideNarrow scope="col">
                     {t('platform.col.plan')}
@@ -109,8 +155,35 @@ function Spaces() {
               <TBody>
                 {items.map((s) => (
                   <Tr key={s.id}>
-                    <Th scope="row">{s.name}</Th>
-                    <Td hideNarrow>{s.kind === 'personal' ? t('platform.kind.personal') : t('platform.kind.team')}</Td>
+                    <Th scope="row">
+                      {s.name}
+                      {/* The kind apart from the name (a personal space has its owner's plain name, P-152), then the owner. */}
+                      <Text as="span" block tone="muted" size="sm">
+                        {kindLabel(s)} · {ownerLine(s)}
+                      </Text>
+                      <NarrowMeta>
+                        {s.app_slug ?? t('platform.address.none')} · {shortId(s.id)}
+                      </NarrowMeta>
+                    </Th>
+                    <Td hideNarrow>
+                      {s.app_slug ? (
+                        <Text as="span" mono size="sm" truncate>
+                          {s.app_slug}
+                        </Text>
+                      ) : (
+                        <Text as="span" tone="muted">
+                          {t('platform.address.none')}
+                        </Text>
+                      )}
+                    </Td>
+                    <Td hideNarrow>
+                      <Row gap={1} nowrap>
+                        <Text as="span" mono size="sm" truncate>
+                          {shortId(s.id)}
+                        </Text>
+                        <CopyId space={s} />
+                      </Row>
+                    </Td>
                     <Td hideNarrow>{t('limits.plan.name', { plan: s.plan })}</Td>
                     <Td hideNarrow>{formatDay(s.created_at)}</Td>
                     <Td>

@@ -73,7 +73,7 @@ test.describe('sign-in through an external identity provider', () => {
     await signInWithMock(page, person)
     await expect(page).toHaveURL(/\/t\/[0-9a-f-]{36}\/files$/)
     await expect(page.getByRole('heading', { name: 'Files', level: 1 })).toBeVisible()
-    await expect(page.getByRole('button', { name: `${displayName}'s space (change space)` })).toBeVisible()
+    await expect(page.getByRole('button', { name: `${displayName} (change space)` })).toBeVisible()
 
     // The server knows the person by the provider's verified email and name.
     const me = await api<{ user: { id: string; email: string; email_verified: boolean; display_name: string } }>(page, 'GET', '/v1/me')

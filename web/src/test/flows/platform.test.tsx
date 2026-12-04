@@ -1,5 +1,6 @@
 // The Ruum admin console (card ADMIN-1): only platform admins see it; an admin changes the
-// approvals of a space with a reason.
+// approvals of a space with a reason. Card ADMIN-2: each row tells its space apart (the owner's
+// verified email, the app address, the space ID with a copy button).
 
 import { screen, waitFor, within } from '@testing-library/react'
 import { describe, expect, it } from 'vitest'
@@ -33,9 +34,9 @@ describe('Ruum admin console', () => {
     const { user } = renderApp(`${personal}/files`)
     await user.click(await screen.findByRole('link', { name: 'Ruum admin' }))
     const table = await screen.findByRole('table', { name: 'All spaces' })
-    const bakery = within(table).getByRole('rowheader', { name: 'Tallinn Bakery' }).closest('tr')!
+    const bakery = within(table).getByRole('rowheader', { name: /^Tallinn Bakery/ }).closest('tr')!
     expect(within(bakery).getAllByText('On')).toHaveLength(1)
-    const team = within(table).getByRole('rowheader', { name: 'Analytical Engines' }).closest('tr')!
+    const team = within(table).getByRole('rowheader', { name: /^Analytical Engines/ }).closest('tr')!
     expect(within(team).getAllByText('Off')).toHaveLength(2)
 
     await user.click(within(team).getByRole('button', { name: 'Change the approvals of Analytical Engines' }))
@@ -51,7 +52,7 @@ describe('Ruum admin console', () => {
     expect(await screen.findByText('Saved: the approvals of Analytical Engines.')).toBeInTheDocument()
     expect(platformChanges()).toEqual([{ tenant: ids.team, change: { public_apps: true, reason: 'Known customer, site checked' } }])
     await waitFor(() => {
-      const row = within(screen.getByRole('table', { name: 'All spaces' })).getByRole('rowheader', { name: 'Analytical Engines' }).closest('tr')!
+      const row = within(screen.getByRole('table', { name: 'All spaces' })).getByRole('rowheader', { name: /^Analytical Engines/ }).closest('tr')!
       expect(within(row).getAllByText('On')).toHaveLength(1)
     })
   })
@@ -72,6 +73,35 @@ describe('Ruum admin console', () => {
     expect(platformChanges()).toEqual([])
   })
 
+  it('tells two personal spaces with the same name apart (P-151)', async () => {
+    setPlatformAdmin(true)
+    const { user } = renderApp(`${personal}/platform`)
+    const table = await screen.findByRole('table', { name: 'All spaces' })
+    expect(within(table).getByRole('columnheader', { name: 'App address' })).toBeInTheDocument()
+    expect(within(table).getByRole('columnheader', { name: 'ID' })).toBeInTheDocument()
+    const adas = within(table).getAllByRole('rowheader', { name: /^Ada Lovelace/ })
+    expect(adas).toHaveLength(2)
+    const [mine, other] = adas.map((h) => h.closest('tr')!)
+    // The owner's verified email under the name, the app address and the end of the ID.
+    expect(within(mine).getByText(/ada@example.com/)).toBeInTheDocument()
+    expect(within(mine).getAllByText('ws-s65t4m').length).toBeGreaterThan(0)
+    expect(within(mine).getAllByText(`…${ids.personal.slice(-8)}`).length).toBeGreaterThan(0)
+    expect(within(other).getByText('Personal space · ada.lovelace@example.org')).toBeInTheDocument()
+    expect(within(other).getAllByText('Not set yet').length).toBeGreaterThan(0)
+    expect(within(other).getAllByText('…0000a9e2').length).toBeGreaterThan(0)
+    // Both are personal spaces with the plain name; the kind is a column of its own.
+    expect(within(mine).getByText('Personal space · ada@example.com')).toBeInTheDocument()
+    // The copy button copies the whole ID.
+    await user.click(within(other).getByRole('button', { name: 'Copy the ID of Ada Lovelace' }))
+    expect(await navigator.clipboard.readText()).toBe('0190a000-0000-7000-8000-00000000a9e2')
+    expect(await screen.findByText('Copied: 0190a000-0000-7000-8000-00000000a9e2')).toBeInTheDocument()
+    // An email that is not verified is not shown; a team space says how many owners it has.
+    const jaan = within(table).getByRole('rowheader', { name: /^Jaan Kask/ })
+    expect(within(jaan).getByText('Personal space · Jaan Kask (email not verified)')).toBeInTheDocument()
+    const bakery = within(table).getByRole('rowheader', { name: /^Tallinn Bakery/ })
+    expect(within(bakery).getByText('Team space · mari@example.ee and 2 more owners')).toBeInTheDocument()
+  })
+
   it('shows the console in Estonian', async () => {
     setPlatformAdmin(true)
     db.preferences = { locale: 'et' }
@@ -79,5 +109,8 @@ describe('Ruum admin console', () => {
     expect(await screen.findByRole('heading', { name: 'Ruum-administraator' })).toBeInTheDocument()
     expect(await screen.findByRole('table', { name: 'Kõik ruumid' })).toBeInTheDocument()
     expect(screen.getByRole('columnheader', { name: 'Avalikud rakendused' })).toBeInTheDocument()
+    expect(screen.getByRole('columnheader', { name: 'Rakenduste aadress' })).toBeInTheDocument()
+    const jaan = screen.getByRole('rowheader', { name: /^Jaan Kask/ })
+    expect(within(jaan).getByText('Isiklik ruum · Jaan Kask (e-post kinnitamata)')).toBeInTheDocument()
   })
 })

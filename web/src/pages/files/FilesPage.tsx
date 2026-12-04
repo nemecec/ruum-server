@@ -340,7 +340,7 @@ export function FilesPage() {
       ) : (
         <Loaded state={state}>
           {({ folder, ancestors }) => {
-            if (!folder) return <GuestHome tenantId={tenant.id} spaceName={tenant.name} />
+            if (!folder) return <GuestHome tenantId={tenant.id} spaceName={tenant.name} personal={tenant.kind === 'personal'} />
             const canEdit = folder.my_role === 'edit' || folder.my_role === 'manage'
             const isRoot = !folder.parent_id
             const dropProps = canEdit
@@ -536,19 +536,21 @@ function EmptyFolder(props: { isRoot: boolean; canEdit: boolean }) {
  * The files page of a space whose top the person cannot see (a guest): the items shared with them
  * in this space.
  */
-function GuestHome({ tenantId, spaceName }: { tenantId: string; spaceName: string }) {
+function GuestHome({ tenantId, spaceName, personal: isPersonal }: { tenantId: string; spaceName: string; personal: boolean }) {
   const shared = usePagedApi(listSharedWithMe, [])
+  // A personal space has its owner's plain name (card ADMIN-2): the messages name the kind.
+  const personal = isPersonal ? 'yes' : 'other'
   return (
     <>
-      <h1>{t('files.guest.title', { space: spaceName })}</h1>
+      <h1>{t('files.guest.title', { space: spaceName, personal })}</h1>
       <Loaded state={shared}>
         {({ items }) => {
           const here = items.filter((s) => s.node.tenant_id === tenantId)
           return here.length === 0 ? (
-            <EmptyState title={t('files.guest.none')} text={t('files.guest.text', { space: spaceName })} />
+            <EmptyState title={t('files.guest.none')} text={t('files.guest.text', { space: spaceName, personal })} />
           ) : (
             <>
-              <Text tone="muted">{t('files.guest.text', { space: spaceName })}</Text>
+              <Text tone="muted">{t('files.guest.text', { space: spaceName, personal })}</Text>
               <SharedTable items={here} />
             </>
           )

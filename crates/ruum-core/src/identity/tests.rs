@@ -642,6 +642,63 @@ fn locale_tags() {
     assert!(check_locale(None).is_ok());
 }
 
+/// Card ADMIN-2, backlog P-152: sign-up names a personal space with the person's plain name, no
+/// suffix in any language; a name the person changes later stays.
+async fn a_personal_space_is_named_with_the_plain_name(a: Area) {
+    let mut l = login("neeme@example.test");
+    l.name = Some("  Neeme Praks ".into());
+    let u = a.identity.upsert_from_login(&l).await.unwrap();
+    let t = a.tenants.find(u.home_tenant_id).await.unwrap();
+    assert_eq!(t.kind, crate::tenants::TenantKind::Personal);
+    assert_eq!(t.name, "Neeme Praks");
+    // No name from the provider: the part of the email before `@`, as the display name.
+    let mut l = login("tiina.tamm@example.test");
+    l.name = None;
+    let u2 = a.identity.upsert_from_login(&l).await.unwrap();
+    assert_eq!(
+        a.tenants.find(u2.home_tenant_id).await.unwrap().name,
+        "tiina.tamm"
+    );
+    // A long name is cut at 100 characters, the limit of tenant names.
+    let mut l = login("long@example.test");
+    l.name = Some("Ä".repeat(140));
+    let u3 = a.identity.upsert_from_login(&l).await.unwrap();
+    assert_eq!(
+        a.tenants.find(u3.home_tenant_id).await.unwrap().name,
+        "Ä".repeat(100)
+    );
+    // A name the person chose stays, also on the next sign-in.
+    a.tenants
+        .update(
+            &ctx(u.home_tenant_id, u.id),
+            Some("Garden notes".into()),
+            None,
+        )
+        .await
+        .unwrap();
+    a.identity
+        .upsert_from_login(&login_again(&u, &a).await)
+        .await
+        .unwrap();
+    assert_eq!(
+        a.tenants.find(u.home_tenant_id).await.unwrap().name,
+        "Garden notes"
+    );
+}
+
+/// The login of an identity that `u` already has.
+async fn login_again(u: &User, a: &Area) -> VerifiedLogin {
+    let id = a.identity.identities_of(u.id).await.unwrap().remove(0);
+    VerifiedLogin {
+        issuer: id.issuer,
+        subject: id.subject,
+        email: Some(u.email.clone()),
+        email_verified: true,
+        name: Some(u.display_name.clone()),
+        id_token: None,
+    }
+}
+
 /// Card ADMIN-1: a session keeps the identity of the sign-in that made it, and only while that
 /// identity belongs to the session's user and the session lives.
 async fn sessions_keep_their_sign_in_identity(a: Area) {
@@ -702,6 +759,7 @@ crate::conformance!(
     the_token_issuer_signs_what_it_verifies,
     preferences_belong_to_one_user,
     sessions_keep_their_sign_in_identity,
+    a_personal_space_is_named_with_the_plain_name,
 );
 
 mod idempotency_tests {

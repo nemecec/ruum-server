@@ -22,26 +22,64 @@ const states = new WeakMap<MockDb, State>()
 function state(): State {
   let s = states.get(db)
   if (!s) {
-    const tenants: AdminTenant[] = db.tenants.map(({ tenant }) => ({
-      id: tenant.id,
-      name: tenant.name,
-      kind: tenant.kind,
-      plan: tenant.plan,
-      region: tenant.region,
-      created_at: tenant.created_at,
-      app_slug: null,
-      app_approval: { public_apps: false, custom_domains: false },
-    }))
-    tenants.push({
-      id: '0190a000-0000-7000-8000-000000000004',
-      name: 'Tallinn Bakery',
-      kind: 'team',
-      plan: 'team',
-      region: 'hel1',
-      created_at: '2026-11-20T10:00:00Z',
-      app_slug: 'tallinn-bakery',
-      app_approval: { public_apps: true, custom_domains: false },
+    const tenants: AdminTenant[] = db.tenants.map(({ tenant }) => {
+      const owners = db.members
+        .filter((m) => m.tenant_id === tenant.id && m.role === 'owner')
+        .map((m) => ({ user_id: m.user_id, display_name: m.display_name, email: m.email }))
+      return {
+        id: tenant.id,
+        name: tenant.name,
+        kind: tenant.kind,
+        plan: tenant.plan,
+        region: tenant.region,
+        created_at: tenant.created_at,
+        app_slug: tenant.kind === 'personal' ? 'ws-s65t4m' : null,
+        app_approval: { public_apps: false, custom_domains: false },
+        owners: owners.slice(0, 3),
+        owner_count: owners.length,
+      }
     })
+    tenants.push(
+      {
+        id: '0190a000-0000-7000-8000-000000000004',
+        name: 'Tallinn Bakery',
+        kind: 'team',
+        plan: 'team',
+        region: 'hel1',
+        created_at: '2026-11-20T10:00:00Z',
+        app_slug: 'tallinn-bakery',
+        app_approval: { public_apps: true, custom_domains: false },
+        owners: [{ user_id: '0190a000-0000-7000-8000-0000000000e1', display_name: 'Mari Tamm', email: 'mari@example.ee' }],
+        owner_count: 3,
+      },
+      // Another person with the same name as Ada (card ADMIN-2, backlog P-151): told apart by the
+      // email, the app address and the ID.
+      {
+        id: '0190a000-0000-7000-8000-00000000a9e2',
+        name: 'Ada Lovelace',
+        kind: 'personal',
+        plan: 'free',
+        region: 'hel1',
+        created_at: '2026-11-12T09:00:00Z',
+        app_slug: null,
+        app_approval: { public_apps: false, custom_domains: false },
+        owners: [{ user_id: '0190a000-0000-7000-8000-0000000000e2', display_name: 'Ada Lovelace', email: 'ada.lovelace@example.org' }],
+        owner_count: 1,
+      },
+      // An owner whose email is not verified: the console shows the name only.
+      {
+        id: '0190a000-0000-7000-8000-00000000b7c3',
+        name: 'Jaan Kask',
+        kind: 'personal',
+        plan: 'free',
+        region: 'hel1',
+        created_at: '2026-11-25T09:00:00Z',
+        app_slug: null,
+        app_approval: { public_apps: false, custom_domains: false },
+        owners: [{ user_id: '0190a000-0000-7000-8000-0000000000e3', display_name: 'Jaan Kask', email: null }],
+        owner_count: 1,
+      },
+    )
     s = { admin: false, staleSignIn: false, tenants: tenants.sort((a, b) => a.id.localeCompare(b.id)), changes: [] }
     states.set(db, s)
   }

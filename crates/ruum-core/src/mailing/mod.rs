@@ -61,6 +61,10 @@ pub struct InvitationFields {
     pub expires_at: OffsetDateTime,
     #[serde(default)]
     pub message: Option<String>,
+    /// The space is a personal space (card ADMIN-2): its name is the owner's plain name, so the
+    /// mail names the kind. Missing in mails queued by an older release (`false`).
+    #[serde(default)]
+    pub personal: bool,
 }
 
 impl InvitationFields {
@@ -68,6 +72,7 @@ impl InvitationFields {
         mail::invitation_mail(&InvitationMail {
             to,
             space: &self.space,
+            personal: self.personal,
             inviter: &self.inviter,
             role: self.role,
             expires_at: self.expires_at,

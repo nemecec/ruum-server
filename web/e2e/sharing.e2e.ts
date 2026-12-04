@@ -112,7 +112,7 @@ test('Ann shares a folder with Ben, who gets a mail, opens its link and sees the
   await ben.reload()
   // Ann's space is now in Ben's space list, with his role there.
   await ben.getByRole('button', { name: /\(change space\)$/ }).click()
-  await expect(ben.getByRole('menuitemradio', { name: `${users.ann.displayName}'s space Your role: Guest` })).toHaveCount(1)
+  await expect(ben.getByRole('menuitemradio', { name: `${users.ann.displayName} Personal space · Your role: Guest` })).toHaveCount(1)
   await ben.keyboard.press('Escape')
   await seesFolderReadOnly(ben, users.ann, folder, note, info.outputPath('ben-note.txt'))
 
@@ -148,10 +148,10 @@ test('Ann shares a folder with Ben, who gets a mail, opens its link and sees the
 
   // Shared with me names the space of the folder from the item itself (C-10).
   const shared = (await api<{ items: { node: { id: string }; tenant_name: string }[] }>(ben, 'GET', '/v1/shared-with-me')).body
-  expect(shared.items.find((i) => i.node.id === folderId)?.tenant_name).toBe(`${users.ann.displayName}'s space`)
+  expect(shared.items.find((i) => i.node.id === folderId)?.tenant_name).toBe(users.ann.displayName)
   await ben.goto(`/t/${tenant}/shared`)
   const row = ben.getByRole('row').filter({ has: ben.getByRole('link', { name: folder, exact: true }) })
-  await expect(row).toContainText(`${users.ann.displayName}'s space`)
+  await expect(row).toContainText(users.ann.displayName)
 
   await context.close()
   await benContext.close()
