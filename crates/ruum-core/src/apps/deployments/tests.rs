@@ -2998,3 +2998,198 @@ mod node22_pipeline {
         assert_eq!(n22::memory_mb(&big, &plan), plan.memory_mb);
     }
 }
+
+const PUBLIC_MANIFEST: &[u8] = b"runtime: static\naccess: public\n";
+
+impl World {
+    async fn access(&self, app: NodeId) -> crate::apps::settings::AppSettings {
+        self.s
+            .apps
+            .store()
+            .get_app(self.team.id, app)
+            .await
+            .unwrap()
+            .unwrap()
+            .settings
+    }
+
+    async fn approve_public_apps(&self, on: bool) {
+        self.s
+            .apps
+            .set_tenant_approval(
+                self.team.id,
+                crate::apps::store::ApprovalChange {
+                    public_apps: Some(on),
+                    custom_domains: None,
+                    by: "platform-admin-test".into(),
+                },
+            )
+            .await
+            .unwrap();
+    }
+
+    /// An agent of the owner (the agents of [`World::agent`] belong to the member).
+    async fn owners_agent(&self) -> Context {
+        let agent = self
+            .s
+            .agents
+            .register(
+                &self.o(),
+                NewAgent {
+                    name: format!("agent {}", Uuid::now_v7().simple()),
+                    description: None,
+                    scope: AgentScope {
+                        subtree: None,
+                        max_role: Role::Manage,
+                        expires_at: None,
+                        budget: Budget::default(),
+                    },
+                },
+            )
+            .await
+            .unwrap();
+        Context {
+            tenant: self.team.id,
+            actor: Actor {
+                actor: PrincipalRef {
+                    kind: PrincipalKind::Agent,
+                    id: agent.id.into(),
+                },
+                on_behalf_of: Some(self.owner),
+            },
+            scope: Some(agent.scope.as_scope()),
+            idempotency_key: None,
+        }
+    }
+
+    async fn publish_live(&self, c: &Context, app: NodeId, id: Uuid) {
+        let Published::Live(_) = self.publish(c, app, id).await.unwrap() else {
+            panic!("a person's publish goes live at once");
+        };
+    }
+}
+
+/// Card APP-1: the first publish takes `access: public` of app.yaml only when the person who
+/// publishes could make the app public through `updateAppSettings` (the platform admin's
+/// approval for the tenant, an owner or admin, never an agent); later publishes never change
+/// `access`.
+#[tokio::test]
+async fn the_first_publish_takes_public_access_from_app_yaml_only_when_allowed() {
+    use crate::apps::settings::Access;
+    let w = world().await;
+    let site = w
+        .folder(
+            "public-site",
+            &[("app.yaml", PUBLIC_MANIFEST), ("index.html", INDEX)],
+        )
+        .await;
+
+    // Without the approval: the owner's first publish leaves the app `platform`.
+    let app = w.app("Not approved").await;
+    let p = w.preview(app, site, None).await;
+    w.publish_live(&w.o(), app, p.id).await;
+    assert_eq!(w.access(app).await.access, Access::Platform);
+
+    w.approve_public_apps(true).await;
+
+    // A member of a team tenant (not an owner or admin): `platform`.
+    let app = w.app("By a member").await;
+    let p = w.preview(app, site, None).await;
+    w.publish_live(&w.m(), app, p.id).await;
+    assert_eq!(w.access(app).await.access, Access::Platform);
+
+    // The owner's agent, with an approval the owner gave: `platform` (an agent never takes
+    // part in `access`).
+    let app = w.app("By an agent").await;
+    let agent = w.owners_agent().await;
+    let d = w.deploy(&agent, app, site, None).await.unwrap();
+    let p = w.settled(app, d.id).await;
+    assert_eq!(p.state, DeploymentState::Ready, "{:?}", p.stages);
+    let Published::ApprovalRequired(v) = w.publish(&agent, app, p.id).await.unwrap() else {
+        panic!("an agent's publish waits for a person");
+    };
+    let approval: Uuid = v["approval"]["id"].as_str().unwrap().parse().unwrap();
+    w.s.apps
+        .decide_approval(
+            &w.s,
+            &w.o(),
+            app,
+            approval,
+            serde_json::from_value(json!({ "decision": "approve" })).unwrap(),
+            "https://ruum.test",
+        )
+        .await
+        .unwrap();
+    let Published::Live(_) =
+        w.s.apps
+            .publish_deployment(
+                &agent,
+                app,
+                p.id,
+                PublishDeployment {
+                    approval_id: Some(approval),
+                    force: false,
+                },
+                "https://ruum.test",
+            )
+            .await
+            .unwrap()
+    else {
+        panic!("the approved publish goes live");
+    };
+    assert_eq!(w.access(app).await.access, Access::Platform);
+
+    // The owner with the approval: public, the report widget off (decision 0006-19), and a
+    // settings change of the owner in the journal.
+    let app = w.app("By the owner").await;
+    let p = w.preview(app, site, None).await;
+    w.publish_live(&w.o(), app, p.id).await;
+    let s = w.access(app).await;
+    assert_eq!(s.access, Access::Public);
+    assert!(!s.report_widget.enabled);
+    let entries =
+        w.s.journal
+            .node_entries(
+                &w.o(),
+                app,
+                i64::MAX,
+                &[crate::journal::EventType::AppSettingsChanged],
+                10,
+            )
+            .await
+            .unwrap();
+    assert_eq!(entries.len(), 1);
+    assert_eq!(entries[0].actor, Actor::user(w.owner));
+    assert_eq!(entries[0].data["changed"], json!(["access"]));
+    assert_eq!(entries[0].data["access"], json!("public"));
+
+    // Only the first publish: after the owner makes it `platform` again, a new publish of the
+    // same app.yaml and a rollback keep `platform`.
+    w.s.apps
+        .update_settings(
+            &w.o(),
+            app,
+            serde_json::from_value(json!({ "access": "platform" })).unwrap(),
+            None,
+        )
+        .await
+        .unwrap();
+    let first_live = w.live(app).await.unwrap();
+    let p = w.preview(app, site, None).await;
+    w.publish_live(&w.o(), app, p.id).await;
+    assert_eq!(w.access(app).await.access, Access::Platform);
+    w.publish_live(&w.o(), app, first_live).await;
+    assert_eq!(w.access(app).await.access, Access::Platform);
+
+    // A manifest without `access` (or `platform`) never changes it.
+    let plain = w
+        .folder(
+            "plain-site",
+            &[("app.yaml", MANIFEST), ("index.html", INDEX)],
+        )
+        .await;
+    let app = w.app("Plain").await;
+    let p = w.preview(app, plain, None).await;
+    w.publish_live(&w.o(), app, p.id).await;
+    assert_eq!(w.access(app).await.access, Access::Platform);
+}

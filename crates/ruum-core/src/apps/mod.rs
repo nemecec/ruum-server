@@ -1084,6 +1084,80 @@ impl AppService {
         Ok(Written { value: app, change })
     }
 
+    /// The `access` of app.yaml at the first publish of an app (card APP-1; `access` in
+    /// `contracts/manifests/app.schema.json`: only the first deployment's value is used, as the
+    /// initial `AppSettings.access`). Called after the release of the app's first live
+    /// deployment, under its live switch. True when the app became public.
+    ///
+    /// The manifest never makes an app public by itself: the person who publishes must be one
+    /// who could make it public through `updateAppSettings` at that moment. So nothing changes
+    /// unless the manifest says `public`, the publisher is a person (never an agent, also not
+    /// an agent's publish that a person approved: an agent never takes part in `access`),
+    /// has `manage` on the app, and [`settings::apply`] allows the change (the platform
+    /// admin's approval for the tenant, decision 22, and an owner or admin of the tenant).
+    /// Otherwise the app stays `platform` and the web UI offers the switch ("app.yaml asks for
+    /// public access"). The change is an ordinary settings change of the publisher
+    /// (`app.settings_changed`, with the report widget off as for any app that becomes
+    /// public, decision 0006-19).
+    pub(crate) async fn apply_manifest_access(
+        &self,
+        ctx: &Context,
+        app: NodeId,
+        manifest: &Value,
+    ) -> Result<bool> {
+        if manifest.get("access").and_then(Value::as_str) != Some(settings::Access::Public.as_str())
+            || !ctx.actor.is_user()
+        {
+            return Ok(false);
+        }
+        let d = &self.deps;
+        if authz::require(&*d.authz, &*d.nodes, ctx, app, Role::Manage)
+            .await
+            .is_err()
+        {
+            return Ok(false);
+        }
+        let role = self.tenant_role(ctx).await?;
+        let input = SettingsInput {
+            access: Some(settings::Access::Public),
+            ..SettingsInput::default()
+        };
+        for _ in 0..UPDATE_TRIES {
+            let Some(row) = d.store.get_app(ctx.tenant, app).await? else {
+                return Ok(false);
+            };
+            if row.settings.access == settings::Access::Public {
+                return Ok(false);
+            }
+            let approved = d
+                .store
+                .tenant_settings(ctx.tenant)
+                .await?
+                .is_some_and(|t| t.public_apps_approved);
+            let Ok(next) = settings::apply(
+                &row.settings,
+                &input,
+                Changer {
+                    is_agent: false,
+                    tenant_role: role,
+                    public_apps_approved: approved,
+                },
+            ) else {
+                // Not approved, or not an owner or admin: the app stays `platform`.
+                return Ok(false);
+            };
+            let data = store::settings_changed_data(&input.names(), &next);
+            if d.store
+                .update_settings(ctx, app, &row.settings, &next, data)
+                .await?
+                .is_some()
+            {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
     /// `listAppDeployments`, newest first.
     pub async fn list_deployments(
         &self,
