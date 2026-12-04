@@ -69,7 +69,8 @@
 //!   live deployment whose manifest names an entered secret then starts without it; the next
 //!   publish needs a value again. A stored secret without a live value that no manifest (live
 //!   or any open preview) declares any more, for example a generated name of an ended preview,
-//!   is dropped the same way by the sweeper (Kimi re-check r1 of W-4, finding 3).
+//!   is dropped the same way by the sweeper, by the next preview and by `setAppSecret` of a
+//!   new name at the limit (Kimi re-check r1 of W-4, finding 3).
 //! - A deployment whose manifest names a secret with another kind than the stored one is `409
 //!   conflict` (hint `deleteAppSecret`) while the stored secret holds a value; a stored secret
 //!   without any value takes the kind of its next write, so `deleteAppSecret` clears the
@@ -1065,6 +1066,11 @@ impl AppService {
                 return Err(kind_conflict(name, r.kind));
             }
         }
+        // A new name at the limit of names: the rows that nothing declares any more go first
+        // (Kimi re-check r1 of W-4, third round, finding 1).
+        if !rows.iter().any(|r| r.name == name) && rows.len() >= MAX_SECRET_NAMES {
+            self.drop_unused_secrets(ctx.tenant, app, &[]).await?;
+        }
         let d = Declared::entered(name);
         // A preview flag the request names is always written; the store decides under the
         // row lock whether it changed and writes its entry then (Kimi re-check of W-4, 4).
@@ -1136,6 +1142,11 @@ impl AppService {
         self.manage_secret(ctx, app).await?;
         valid_name_or_404(name)?;
         let secrets = self.secrets_on()?;
+        // Under the live switch: a publish that applies new options to the secret after its
+        // release ([`Self::follow_live_secrets`]) never runs between the read of the declaration
+        // and the write, so a rotation never writes the options of a release that is no longer
+        // live (Kimi re-check r1 of W-4, second round, finding 3).
+        let _switch = self.lock_live_switch(ctx.tenant, app).await?;
         let rows = secrets.store.rows(ctx.tenant, app).await?;
         let d = self.declaration_of(ctx.tenant, app, name, &rows).await?;
         if d.kind != SecretKind::Generated {
@@ -1342,6 +1353,15 @@ impl AppService {
         if env == Environment::Live {
             self.check_live_secrets(ctx.tenant, app, manifest).await?;
         }
+        // A new preview first drops the rows that nothing declares any more (the names of
+        // previews that failed, were superseded or expired), so they never hold the places of
+        // MAX_SECRET_NAMES for good (Kimi re-check r1 of W-4, third round, finding 1). A failure
+        // here leaves them for the next try.
+        if env == Environment::Preview
+            && let Err(e) = self.drop_unused_secrets(ctx.tenant, app, &decl).await
+        {
+            tracing::warn!(target: "ruum::apps", tenant = %ctx.tenant, app = %app, error = %e, "unused app secrets could not be dropped");
+        }
         // A live value made before the switch is made with the declaration of the release that
         // is live now when it declares the secret as generated too: if this publish fails, the
         // live release starts with a value of its own generator and options. The new options
@@ -1362,16 +1382,26 @@ impl AppService {
     }
 
     /// Drops the stored secrets of `app` that hold no live value and that neither the live
-    /// manifest nor any open preview declares ([`Change::Prune`], the app as actor, no journal
-    /// entry). Called by the sweeper after previews of the app ended (Kimi re-check r1 of W-4,
-    /// finding 3). A preview whose deployment is being made while this runs may lose a
-    /// preview value it read: the prune raises the app's revision, so its instances restart and
-    /// all get the value made again (second round, findings 1 and 2). The count.
-    pub(crate) async fn drop_unused_secrets(&self, tenant: TenantId, app: NodeId) -> Result<usize> {
+    /// manifest, any open preview nor `keep` declares ([`Change::Prune`], the app as actor, no
+    /// journal entry). Called by the sweeper after previews of the app expired, by a new
+    /// preview, and by `setAppSecret` of a new name at the limit (Kimi re-check r1 of W-4,
+    /// finding 3; third round, finding 1). A preview whose deployment is being made while this
+    /// runs may lose a preview value it read: the prune raises the app's revision, so its
+    /// instances restart and all get the value made again (second round, findings 1 and 2). The
+    /// count.
+    pub(crate) async fn drop_unused_secrets(
+        &self,
+        tenant: TenantId,
+        app: NodeId,
+        keep: &[Declared],
+    ) -> Result<usize> {
         let Some(secrets) = self.secrets() else {
             return Ok(0);
         };
-        let declared = self.declarations(tenant, app, true).await?;
+        let mut declared = self.declarations(tenant, app, true).await?;
+        for d in keep {
+            declared.insert(d.name.clone(), d.clone());
+        }
         let rows = secrets.store.rows(tenant, app).await?;
         let ctx = super::bindings::app_ctx(tenant, app);
         let mut n = 0;
@@ -1687,6 +1717,9 @@ impl AppService {
         at: OffsetDateTime,
     ) -> Result<bool> {
         let ctx = super::bindings::app_ctx(tenant, app);
+        // Under the live switch, as `rotateAppSecret` (Kimi re-check r1 of W-4, second round,
+        // finding 3). A busy switch is an error: the item backs off and is tried again later.
+        let _switch = self.lock_live_switch(tenant, app).await?;
         let live = self.declared_live(tenant, app).await?;
         let rows = secrets.store.rows(tenant, app).await?;
         let values = secrets.store.values(tenant, app).await?;

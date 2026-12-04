@@ -1471,6 +1471,67 @@ async fn stored_secret_names_have_a_limit_per_app() {
     );
 }
 
+/// Kimi re-check r1 of W-4, third round, finding 1: the names of previews that failed (the
+/// sweeper never ends them) do not hold the places for good: a person's new name and the
+/// next preview drop them first.
+#[tokio::test]
+async fn failed_previews_do_not_hold_the_places() {
+    let w = world().await;
+    let app = w.app("Failed previews").await;
+    let secrets = w.s.apps.secrets().unwrap();
+    let agent = w.agent(Role::Edit).await;
+    let manifest = |batch: usize| {
+        let mut m = String::from("runtime: static\nsecrets:\n");
+        for i in 0..50 {
+            m.push_str(&format!(
+                "  TOKEN_{batch}_{i}:\n    generate: random-16-bytes\n"
+            ));
+        }
+        m
+    };
+    let mut previews = Vec::new();
+    for batch in 0..MAX_SECRET_NAMES / 50 {
+        previews.push(w.deploy_as(&agent, app, &manifest(batch)).await.unwrap());
+    }
+    for id in &previews {
+        w.s.apps
+            .store()
+            .set_deployment_state(w.team.id, *id, DeploymentState::Failed)
+            .await
+            .unwrap();
+    }
+    assert_eq!(
+        secrets.store.rows(w.team.id, app).await.unwrap().len(),
+        MAX_SECRET_NAMES
+    );
+    let revision = secrets.store.revision(w.team.id, app).await.unwrap();
+    w.set(
+        &w.m(),
+        app,
+        "PERSON_KEY",
+        serde_json::json!({ "value": "v" }),
+    )
+    .await
+    .unwrap();
+    let rows = secrets.store.rows(w.team.id, app).await.unwrap();
+    assert_eq!(
+        rows.iter().map(|r| r.name.as_str()).collect::<Vec<_>>(),
+        ["PERSON_KEY"]
+    );
+    assert!(secrets.store.revision(w.team.id, app).await.unwrap() > revision);
+    // The next preview drops the names of the failed ones too.
+    let next = w.deploy_as(&agent, app, &manifest(7)).await.unwrap();
+    w.s.apps
+        .store()
+        .set_deployment_state(w.team.id, next, DeploymentState::Failed)
+        .await
+        .unwrap();
+    w.deploy_as(&agent, app, &manifest(8)).await.unwrap();
+    let rows = secrets.store.rows(w.team.id, app).await.unwrap();
+    assert_eq!(rows.len(), 51);
+    assert!(rows.iter().all(|r| !r.name.starts_with("TOKEN_7_")));
+}
+
 /// Inserts a ready copy of preview `of` whose expiry passed (the sweeper ends it).
 async fn expired_copy(w: &World, app: NodeId, of: Uuid) -> Uuid {
     let d =
@@ -1553,53 +1614,59 @@ async fn the_cleanup_keeps_the_secrets_of_an_old_open_preview() {
     );
 }
 
-/// Kimi re-check r1 of W-4, second round, finding 3: a rotation that read the live
-/// declaration before a publish applied new options keeps those options and their schedule.
+/// Kimi re-check r1 of W-4, second round, finding 3: a rotation waits for the live switch,
+/// so it never reads a declaration while a publish switches and applies new options.
 #[tokio::test]
-async fn a_late_rotation_keeps_the_options_of_a_newer_publish() {
+async fn a_rotation_waits_for_the_live_switch() {
     let w = world().await;
-    let app = w.app("Late rotation").await;
-    let secrets = w.s.apps.secrets().unwrap();
+    let app = w.app("Switch").await;
     let plain = "runtime: static\nsecrets:\n  SESSION_KEY:\n    generate: random-16-bytes\n";
     go(&w, app, plain).await;
-    // The rotation reads the declaration of the release live now ...
-    let stale = Declared {
+    let switch = w.s.apps.lock_live_switch(w.team.id, app).await.unwrap();
+    let (s, c) = (w.s.clone(), w.m());
+    let rotation =
+        tokio::spawn(async move { s.apps.rotate_app_secret(&c, app, "SESSION_KEY").await });
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert!(!rotation.is_finished(), "the rotation waits for the switch");
+    drop(switch);
+    rotation.await.unwrap().unwrap();
+    assert_eq!(w.secret_entries(app).await[0].data["action"], "rotated");
+}
+
+/// Kimi re-check r1 of W-4, third round: a rotation applies the options of the live manifest,
+/// also when the row kept older ones (the options of a release could not be written after
+/// its switch), so the live `rotate` is never lost.
+#[tokio::test]
+async fn a_rotation_applies_the_live_options() {
+    let w = world().await;
+    let app = w.app("Options").await;
+    let secrets = w.s.apps.secrets().unwrap();
+    let weekly = "runtime: static\nsecrets:\n  SESSION_KEY:\n    generate: random-64-bytes\n    rotate: 7d\n";
+    go(&w, app, weekly).await;
+    // The row as if the options of the release had not been written.
+    let old = Declared {
         name: "SESSION_KEY".into(),
         kind: SecretKind::Generated,
         generator: Some("random-16-bytes".into()),
-        rotate_days: None,
+        rotate_days: Some(30),
         overlap_hours: None,
     };
-    let rows = secrets.store.rows(w.team.id, app).await.unwrap();
-    let values = secrets.store.values(w.team.id, app).await.unwrap();
-    // ... a publish applies new options ...
-    go(
-        &w,
-        app,
-        "runtime: static\nsecrets:\n  SESSION_KEY:\n    generate: random-64-bytes\n    rotate: 30d\n",
-    )
-    .await;
-    // ... and the rotation writes after it.
+    secrets
+        .store
+        .write(&w.m(), app, Write::new(old, Change::Options, None))
+        .await
+        .unwrap();
     w.s.apps
-        .write_generated(
-            &crate::apps::bindings::app_ctx(w.team.id, app),
-            &secrets,
-            app,
-            &stale,
-            (&rows, &values),
-            Environment::Live,
-            true,
-            None,
-        )
+        .rotate_app_secret(&w.m(), app, "SESSION_KEY")
         .await
         .unwrap();
     let row = only_row(&secrets, w.team.id, app).await;
     assert_eq!(
         (row.generator.as_deref(), row.rotate_days),
-        (Some("random-64-bytes"), Some(30))
+        (Some("random-64-bytes"), Some(7))
     );
-    let next = row.next_rotation_at.expect("still scheduled");
-    assert!(next > crate::now() + time::Duration::days(29));
+    let next = row.next_rotation_at.unwrap();
+    assert!(next < crate::now() + time::Duration::days(8));
 }
 
 async fn only_row(secrets: &AppSecrets, t: TenantId, app: NodeId) -> SecretRow {

@@ -6,8 +6,8 @@
 //! journal entry in one transaction.
 
 use super::memory::{
-    adopt_kind, apply_preview, bump, follow_declaration, follows_declaration, new_row,
-    next_rotation, reschedule, takes_entered_place,
+    adopt_kind, apply_preview, bump, follow_declaration, follows_declaration, new_row, reschedule,
+    takes_entered_place,
 };
 use super::*;
 use crate::actor::{PrincipalKind, PrincipalRef};
@@ -356,7 +356,7 @@ impl SecretStore for PgSecretStore {
                     }
                     row.set_by = Some(ctx.actor);
                     bump(&mut row, now);
-                    row.next_rotation_at = next_rotation(&row, *rotated, *next_rotation_at, now);
+                    row.next_rotation_at = *next_rotation_at;
                 }
             }
             Change::Preview(p) => {
