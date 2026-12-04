@@ -6,11 +6,15 @@
 //!
 //! A value is stored only sealed ([`SecretStore`], table `app_secret_values` of migration 0021;
 //! [`memory::MemorySecretStore`] in tests): AES-256-GCM under the key of the app
-//! ([`crate::privacy::keys::TenantKeys::app_secrets_key`]: derived from the tenant key, which
-//! the persistent key-encryption key wraps). The additional authenticated data names the
-//! tenant, the app, the secret and the environment, so a sealed value copied to another row
-//! does not open. `app_secrets` holds names and state only. (The card named OpenBao KV v2;
-//! staging has no OpenBao yet, backlog KEK-1; a move re-seals every row in one job.)
+//! ([`crate::privacy::keys::TenantKeys::app_secrets_key`]: derived from the tenant's own random
+//! app secrets key, which only the persistent key-encryption key unwraps; never from the
+//! pseudonym key, whose plain copies live on the data cluster, review of W-4 finding 1). The
+//! additional authenticated data names the tenant, the app, the secret, the environment and the
+//! version, so a sealed value copied to another row does not open. `app_secrets` holds names
+//! and state only. A database writer without the key-encryption key can delete values, roll a
+//! row back, or turn on the `preview` column (then previews get the live entered value), but
+//! cannot read or move a value. (The card named OpenBao KV v2; staging has no OpenBao yet,
+//! backlog KEK-1; a move re-seals every row in one job.)
 //!
 //! # What nobody gets back
 //!
@@ -48,20 +52,28 @@
 //!
 //! - `listAppSecrets` needs `edit`: the secrets that the live manifest and the open previews
 //!   name, and the ones with a stored value.
-//! - `setAppSecret` is users only (decision 0006-7) and needs `manage`; an `entered` secret
-//!   only (a generated one is `409`, hint `rotateAppSecret`). A name no manifest names yet is
-//!   an `entered` secret (a person can enter a value before the first deploy).
+//! - `setAppSecret` is users only (decision 0006-7) and needs `manage`; it always writes an
+//!   `entered` secret. A secret the live manifest declares as generated is `409`, hint
+//!   `rotateAppSecret`; a stored generated secret that holds a value (for example one an
+//!   agent's preview declared first) is `409`, hint `deleteAppSecret`. A name no manifest names
+//!   yet is an `entered` secret (a person can enter a value before the first deploy). An app
+//!   keeps at most [`MAX_ENTERED_VALUES`] entered values (`403 quota_exceeded`).
 //! - `rotateAppSecret` needs `manage` (agents within their scope); a generated secret only
 //!   (`409`, hint `setAppSecret`).
 //! - `deleteAppSecret` is users only and needs `manage`: it deletes every value of the secret
 //!   (live and preview, current and previous). A live deployment whose manifest names an
 //!   entered secret then starts without it; the next publish needs a value again.
 //! - A deployment whose manifest names a secret with another kind than the stored one is `409
-//!   conflict` (hint `deleteAppSecret`); a key pair generator is `409 secrets_not_ready` (not
+//!   conflict` (hint `deleteAppSecret`) while the stored secret holds a value; a stored secret
+//!   without any value takes the kind of its next write, so `deleteAppSecret` clears the
+//!   conflict (review of W-4, finding 2). A key pair generator is `409 secrets_not_ready` (not
 //!   built). A publish of a manifest whose entered secret has no value is `409 conflict` (hint
 //!   `secret_missing`, the name in `error.details.secret`), also before an agent's approval.
 //! - A generated secret with `rotate` is rotated by the sweep when it is due, with the app as
-//!   actor ([`AppService::rotate_due_secrets`]).
+//!   actor ([`AppService::rotate_due_secrets`]). A publish applies the live manifest's options
+//!   to a secret that has a value: a new or changed `rotate` schedules the next rotation from
+//!   the last one, a removed `rotate` stops it, and a changed generator makes a new value at
+//!   once (review of W-4, finding 3).
 
 pub mod memory;
 pub mod postgres;
@@ -92,6 +104,12 @@ use time::OffsetDateTime;
 
 /// The longest value in characters (`SetAppSecretRequest.value.maxLength`).
 pub const MAX_VALUE_CHARS: usize = 8192;
+/// The most entered secrets with a value per app (review of W-4, finding 5): a manifest names
+/// at most 50 secrets, so this leaves room for values entered before a deploy. A new value past
+/// it is `403 quota_exceeded`; a deleted value frees its place.
+pub const MAX_ENTERED_VALUES: usize = 100;
+/// How far a scheduled rotation that failed moves its next try (review of W-4, finding 4).
+pub const ROTATION_RETRY: time::Duration = time::Duration::hours(1);
 /// The key that seals the values (`app_secret_values.key_id`).
 pub const KEY_ID: &str = "tenant-key:v1";
 /// How long a value replaced by a new one is still redacted from the logs (and kept sealed).
@@ -325,6 +343,15 @@ pub enum Change {
     Remove,
     /// The scheduled rotation stops (`next_rotation_at` goes); nothing else changes.
     Unschedule,
+    /// The live declaration's options (generator, `rotate`, `overlap`) on a row that keeps its
+    /// value, at a publish (review of W-4, finding 3): `next_rotation_at` follows a new or
+    /// changed `rotate` (from the last generation or rotation), stays for an unchanged one and
+    /// goes without one. No value and no revision change.
+    Options,
+    /// The scheduled rotation moves to this time, nothing else (a due rotation that failed
+    /// backs off, review of W-4 finding 4). Always with [`Write::if_due`]; the only change that
+    /// does not compare kinds, because a failing item may not have a readable declaration.
+    Postpone(OffsetDateTime),
 }
 
 impl fmt::Debug for Change {
@@ -344,6 +371,8 @@ impl fmt::Debug for Change {
             Change::Preview(p) => f.debug_tuple("Preview").field(p).finish(),
             Change::Remove => f.write_str("Remove"),
             Change::Unschedule => f.write_str("Unschedule"),
+            Change::Options => f.write_str("Options"),
+            Change::Postpone(t) => f.debug_tuple("Postpone").field(t).finish(),
         }
     }
 }
@@ -459,6 +488,22 @@ pub(crate) fn kind_conflict(name: &str, stored: SecretKind) -> Error {
         .with_hint("deleteAppSecret")
         .with_details(json!({ "secret": name, "pointer": format!("/secrets/{name}") })),
     )
+}
+
+/// The `403` of a new entered value past [`MAX_ENTERED_VALUES`].
+pub(crate) fn too_many_values() -> Error {
+    Error::Api(
+        ApiError::new(
+            ErrorCode::QuotaExceeded,
+            format!("an app keeps at most {MAX_ENTERED_VALUES} entered secret values"),
+        )
+        .with_hint("delete the value of a secret the app no longer uses (deleteAppSecret)"),
+    )
+}
+
+/// Whether the stored row holds any value (live or preview, current or previous).
+pub(crate) fn holds_value(row: &SecretRow, values: &[SealedValue]) -> bool {
+    row.version.is_some() || values.iter().any(|v| v.name == row.name)
 }
 
 /// The `data` of the `app.secret_changed` entry of a preview flag change.
@@ -829,14 +874,13 @@ impl AppService {
     }
 
     /// The declaration of one secret for a write: the manifests', else the stored row's, else
-    /// `entered` when `entered_if_new` (setAppSecret), else `404`.
+    /// `404`.
     async fn declaration_of(
         &self,
         tenant: TenantId,
         app: NodeId,
         name: &str,
         rows: &[SecretRow],
-        entered_if_new: bool,
     ) -> Result<Declared> {
         if let Some(d) = self.declared_by_app(tenant, app).await?.remove(name) {
             return Ok(d);
@@ -850,11 +894,7 @@ impl AppService {
                 overlap_hours: r.overlap_hours,
             });
         }
-        if entered_if_new {
-            Ok(Declared::entered(name))
-        } else {
-            Err(Error::not_found("secret"))
-        }
+        Err(Error::not_found("secret"))
     }
 
     /// `listAppSecrets` (see the module docs).
@@ -917,13 +957,12 @@ impl AppService {
         valid_name_or_404(name)?;
         let secrets = self.secrets_on()?;
         let rows = secrets.store.rows(ctx.tenant, app).await?;
-        let d = self
-            .declaration_of(ctx.tenant, app, name, &rows, true)
-            .await?;
-        if d.kind == SecretKind::Generated
-            || rows
-                .iter()
-                .any(|r| r.name == name && r.kind == SecretKind::Generated)
+        // A secret the live manifest declares as generated gets its value from Ruum.
+        if self
+            .declared_live(ctx.tenant, app)
+            .await?
+            .get(name)
+            .is_some_and(|d| d.kind == SecretKind::Generated)
         {
             return Err(Error::Api(
                 ApiError::new(
@@ -933,6 +972,20 @@ impl AppService {
                 .with_hint("rotateAppSecret"),
             ));
         }
+        // A stored generated secret that holds a value (for example one an agent's preview
+        // declared first) is cleared by deleteAppSecret; a stored row without a value becomes
+        // entered with this write (review of W-4, finding 2). A preview manifest cannot make
+        // a secret generated against the person: setAppSecret always writes an entered secret.
+        if let Some(r) = rows
+            .iter()
+            .find(|r| r.name == name && r.kind == SecretKind::Generated)
+        {
+            let values = secrets.store.values(ctx.tenant, app).await?;
+            if holds_value(r, &values) {
+                return Err(kind_conflict(name, r.kind));
+            }
+        }
+        let d = Declared::entered(name);
         // A preview flag the request names is always written; the store decides under the
         // row lock whether it changed and writes its entry then (Kimi re-check of W-4, 4).
         let Some(value) = input.value else {
@@ -994,9 +1047,7 @@ impl AppService {
         valid_name_or_404(name)?;
         let secrets = self.secrets_on()?;
         let rows = secrets.store.rows(ctx.tenant, app).await?;
-        let d = self
-            .declaration_of(ctx.tenant, app, name, &rows, false)
-            .await?;
+        let d = self.declaration_of(ctx.tenant, app, name, &rows).await?;
         if d.kind != SecretKind::Generated {
             return Err(Error::Api(
                 ApiError::new(
@@ -1194,9 +1245,13 @@ impl AppService {
         refuse_unbuilt(manifest)?;
         let secrets = self.secrets_on()?;
         let rows = secrets.store.rows(ctx.tenant, app).await?;
+        let values = secrets.store.values(ctx.tenant, app).await?;
+        // A stored row of another kind is a conflict only while it holds a value; a row
+        // without one takes the declared kind at its next write (review of W-4, finding 2).
         for d in &decl {
             if let Some(r) = rows.iter().find(|r| r.name == d.name)
                 && r.kind != d.kind
+                && holds_value(r, &values)
             {
                 return Err(kind_conflict(&d.name, r.kind));
             }
@@ -1206,8 +1261,65 @@ impl AppService {
         }
         for d in decl.iter().filter(|d| d.kind == SecretKind::Generated) {
             self.ensure_generated(ctx, &secrets, app, d, env).await?;
+            if env == Environment::Live {
+                self.follow_live_declaration(ctx, &secrets, app, d).await?;
+            }
         }
         Ok(())
+    }
+
+    /// At a publish, a generated secret that already has a live value follows the manifest's
+    /// options (review of W-4, finding 3): a changed generator makes a new value now (a
+    /// rotation, with the overlap); a new, changed or removed `rotate` or `overlap` updates the
+    /// row and its next rotation without a new value.
+    async fn follow_live_declaration(
+        &self,
+        ctx: &Context,
+        secrets: &AppSecrets,
+        app: NodeId,
+        d: &Declared,
+    ) -> Result<()> {
+        for _ in 0..WRITE_TRIES {
+            let rows = secrets.store.rows(ctx.tenant, app).await?;
+            let Some(row) = rows.iter().find(|r| r.name == d.name) else {
+                return Ok(());
+            };
+            if row.kind != d.kind || row.version.is_none() {
+                return Ok(());
+            }
+            let result = if row.generator != d.generator {
+                let values = secrets.store.values(ctx.tenant, app).await?;
+                self.write_generated(
+                    ctx,
+                    secrets,
+                    app,
+                    d,
+                    (&rows, &values),
+                    Environment::Live,
+                    true,
+                    None,
+                )
+                .await
+                .map(|_| ())
+            } else if row.rotate_days != d.rotate_days
+                || row.overlap_hours != d.overlap_hours
+                || (d.rotate_days.is_some() && row.next_rotation_at.is_none())
+            {
+                secrets
+                    .store
+                    .write(ctx, app, Write::new(d.clone(), Change::Options, None))
+                    .await
+                    .map(|_| ())
+            } else {
+                return Ok(());
+            };
+            match result {
+                Ok(()) => return Ok(()),
+                Err(e) if is_conflict(&e, "secret_changed") => continue,
+                Err(e) => return Err(e),
+            }
+        }
+        Err(version_conflict(&d.name))
     }
 
     /// Every entered secret of the manifest has a live value (`409 conflict`, hint
@@ -1269,21 +1381,46 @@ impl AppService {
             crate::runtime::Environment::Preview => Environment::Preview,
         };
         // Generated values that are missing (a deployment seeded before W-4, or a preview value
-        // never made) are made now, with the app as the actor.
-        let rows = secrets.store.rows(tenant, app).await?;
-        for d in decl.iter().filter(|d| d.kind == SecretKind::Generated) {
-            if random_bytes_of(d.generator.as_deref().unwrap_or_default()).is_none() {
-                continue;
+        // never made) are made now, with the app as the actor. The values are then read again;
+        // when a declared generated value is gone by then (a deleteAppSecret in between), the
+        // two steps run again, and a start never goes ahead without it (Kimi review of W-4,
+        // finding 2).
+        let mut snapshot = None;
+        for _ in 0..WRITE_TRIES {
+            let rows = secrets.store.rows(tenant, app).await?;
+            let wanted: Vec<&Declared> = decl
+                .iter()
+                .filter(|d| d.kind == SecretKind::Generated)
+                .filter(|d| random_bytes_of(d.generator.as_deref().unwrap_or_default()).is_some())
+                .filter(|d| !rows.iter().any(|r| r.name == d.name && r.kind != d.kind))
+                .collect();
+            for d in &wanted {
+                let ctx = super::bindings::app_ctx(tenant, app);
+                self.ensure_generated(&ctx, &secrets, app, d, record_env)
+                    .await?;
             }
-            if rows.iter().any(|r| r.name == d.name && r.kind != d.kind) {
-                continue;
+            let rows = secrets.store.rows(tenant, app).await?;
+            let values = secrets.store.values(tenant, app).await?;
+            let complete = wanted.iter().all(|d| {
+                rows.iter().any(|r| r.name == d.name && r.kind == d.kind)
+                    && values.iter().any(|v| {
+                        v.name == d.name && v.environment == record_env && v.expires_at.is_none()
+                    })
+            });
+            if complete {
+                snapshot = Some((rows, values));
+                break;
             }
-            let ctx = super::bindings::app_ctx(tenant, app);
-            self.ensure_generated(&ctx, &secrets, app, d, record_env)
-                .await?;
         }
-        let rows = secrets.store.rows(tenant, app).await?;
-        let values = secrets.store.values(tenant, app).await?;
+        let Some((rows, values)) = snapshot else {
+            return Err(Error::Api(
+                ApiError::new(
+                    ErrorCode::Conflict,
+                    "a generated secret of the app changed while the app started",
+                )
+                .with_hint("secret_changed"),
+            ));
+        };
         let sealer = secrets.sealer(tenant, app).await?;
         let now = crate::now();
         for d in &decl {
@@ -1377,7 +1514,10 @@ impl AppService {
     /// Rotates every generated secret whose `rotate` is due (the app is the actor). The count.
     /// Each rotation claims its schedule (`if_due`), so of several server processes only one
     /// rotates a secret (Kimi review of W-4, finding 3). A secret that the live manifest no
-    /// longer names as generated with `rotate` stops rotating (finding 6).
+    /// longer names as generated with `rotate` stops rotating (finding 6). A secret that fails
+    /// goes to the log and its next try moves [`ROTATION_RETRY`] forward; the round goes on with
+    /// the next one, so one stuck secret never stops the rotations of other apps or tenants
+    /// (review of W-4, finding 4).
     pub async fn rotate_due_secrets(&self) -> Result<usize> {
         let Some(secrets) = self.secrets() else {
             return Ok(0);
@@ -1385,57 +1525,89 @@ impl AppService {
         let due = secrets.store.due(crate::now(), DUE_BATCH).await?;
         let mut n = 0;
         for (tenant, app, name, at) in due {
-            let ctx = super::bindings::app_ctx(tenant, app);
-            let live = self.declared_live(tenant, app).await?;
-            let rows = secrets.store.rows(tenant, app).await?;
-            let values = secrets.store.values(tenant, app).await?;
-            let Some(row) = rows.iter().find(|r| r.name == name) else {
-                continue;
-            };
-            let d = match live.get(&name) {
-                Some(d) if d.kind == SecretKind::Generated && d.rotate_days.is_some() => d.clone(),
-                _ => {
-                    // Not rotating any more: the schedule goes.
+            match self.rotate_one_due(&secrets, tenant, app, &name, at).await {
+                Ok(true) => n += 1,
+                Ok(false) => {}
+                Err(e) => {
+                    tracing::warn!(target: "ruum::apps", %tenant, app = %app, secret = %name, error = %e, "a scheduled rotation failed; it is tried again later");
+                    let ctx = super::bindings::app_ctx(tenant, app);
                     let d = Declared {
-                        name: row.name.clone(),
-                        kind: row.kind,
-                        generator: row.generator.clone(),
+                        name: name.clone(),
+                        kind: SecretKind::Generated,
+                        generator: None,
                         rotate_days: None,
-                        overlap_hours: row.overlap_hours,
+                        overlap_hours: None,
                     };
-                    let mut w = Write::new(d, Change::Unschedule, None);
+                    let mut w =
+                        Write::new(d, Change::Postpone(crate::now() + ROTATION_RETRY), None);
                     w.if_due = Some(at);
                     if let Err(e) = secrets.store.write(&ctx, app, w).await
                         && !is_conflict(&e, "rotation_taken")
                     {
-                        tracing::warn!(target: "ruum::apps", %tenant, app = %app, secret = %name, error = %e, "a rotation schedule could not be cleared");
+                        tracing::warn!(target: "ruum::apps", %tenant, app = %app, secret = %name, error = %e, "a failed rotation could not be moved to a later time");
                     }
-                    continue;
-                }
-            };
-            match self
-                .write_generated(
-                    &ctx,
-                    &secrets,
-                    app,
-                    &d,
-                    (&rows, &values),
-                    Environment::Live,
-                    true,
-                    Some(at),
-                )
-                .await
-            {
-                Ok(_) => n += 1,
-                // Another process rotated it first, or a write came in between: the next
-                // round sees the new schedule.
-                Err(e)
-                    if is_conflict(&e, "rotation_taken") || is_conflict(&e, "secret_changed") => {}
-                Err(e) => {
-                    tracing::warn!(target: "ruum::apps", %tenant, app = %app, secret = %name, error = %e, "a scheduled rotation failed");
                 }
             }
         }
         Ok(n)
+    }
+
+    /// One due rotation of [`Self::rotate_due_secrets`]: `true` when it rotated.
+    async fn rotate_one_due(
+        &self,
+        secrets: &AppSecrets,
+        tenant: TenantId,
+        app: NodeId,
+        name: &str,
+        at: OffsetDateTime,
+    ) -> Result<bool> {
+        let ctx = super::bindings::app_ctx(tenant, app);
+        let live = self.declared_live(tenant, app).await?;
+        let rows = secrets.store.rows(tenant, app).await?;
+        let values = secrets.store.values(tenant, app).await?;
+        let Some(row) = rows.iter().find(|r| r.name == name) else {
+            return Ok(false);
+        };
+        let d = match live.get(name) {
+            Some(d) if d.kind == SecretKind::Generated && d.rotate_days.is_some() => d.clone(),
+            _ => {
+                // Not rotating any more: the schedule goes.
+                let d = Declared {
+                    name: row.name.clone(),
+                    kind: row.kind,
+                    generator: row.generator.clone(),
+                    rotate_days: None,
+                    overlap_hours: row.overlap_hours,
+                };
+                let mut w = Write::new(d, Change::Unschedule, None);
+                w.if_due = Some(at);
+                return match secrets.store.write(&ctx, app, w).await {
+                    Ok(_) => Ok(false),
+                    Err(e) if is_conflict(&e, "rotation_taken") => Ok(false),
+                    Err(e) => Err(e),
+                };
+            }
+        };
+        match self
+            .write_generated(
+                &ctx,
+                secrets,
+                app,
+                &d,
+                (&rows, &values),
+                Environment::Live,
+                true,
+                Some(at),
+            )
+            .await
+        {
+            Ok(_) => Ok(true),
+            // Another process rotated it first, or a write came in between: the next round
+            // sees the new schedule.
+            Err(e) if is_conflict(&e, "rotation_taken") || is_conflict(&e, "secret_changed") => {
+                Ok(false)
+            }
+            Err(e) => Err(e),
+        }
     }
 }

@@ -1,10 +1,12 @@
 import { screen, waitFor, within } from '@testing-library/react'
+import { http, HttpResponse } from 'msw'
 import { describe, expect, it } from 'vitest'
 import type { Schemas } from '../../api/client'
 import { setTenant } from '../../api/client'
 import { listRoleGrants } from '../../pages/apps/api'
 import { appIds, appState } from '../../mocks/apps'
 import { byUser, db, ids } from '../../mocks/db'
+import { server } from '../../mocks/node'
 import { dialog, renderApp, team } from '../render'
 import { recordRequests } from '../requests'
 
@@ -231,6 +233,47 @@ describe('apps (card UI-APPS)', () => {
     await user.click(within(await dialog('Make a new value for SESSION_KEY?')).getByRole('button', { name: 'Make a new value' }))
     expect(await screen.findByText('SESSION_KEY has a new value.')).toBeInTheDocument()
     expect(seen.some((r) => r.method === 'POST' && r.path.endsWith('/secrets/SESSION_KEY/rotate'))).toBe(true)
+  })
+
+  it('drops a typed secret value before the request answers, saved or refused (Kimi review of W-4, finding 3)', async () => {
+    const s = appState(appIds.app)
+    s.deployments.find((d) => d.id === appIds.live2)!.manifest = { runtime: 'static', secrets: ['STRIPE_KEY'] }
+    let release = () => {}
+    let held = Promise.resolve()
+    let refuse = false
+    server.use(
+      http.put('*/v1/apps/:id/secrets/:name', async () => {
+        await held
+        if (refuse) {
+          return HttpResponse.json(
+            { error: { code: 'conflict', message: 'the secret STRIPE_KEY changed at the same time', hint: 'secret_changed' } },
+            { status: 409 },
+          )
+        }
+        return undefined
+      }),
+    )
+    const seen = recordRequests()
+    const { user } = renderApp(`${app}/settings`)
+    const card = (await screen.findByRole('heading', { name: 'Secrets' })).closest('section, div')! as HTMLElement
+    for (const [typed, refused] of [
+      ['sk_test_pending_ok', false],
+      ['sk_test_pending_no', true],
+    ] as const) {
+      refuse = refused
+      held = new Promise<void>((resolve) => (release = resolve))
+      await user.click(await within(card).findByRole('button', { name: /^(Enter|Replace) value$/ }))
+      await user.type(within(card).getByLabelText('New value for STRIPE_KEY'), typed)
+      await user.click(within(card).getByRole('button', { name: 'Save value' }))
+      // The request waits: the value is already gone from the input and the page.
+      await waitFor(() => expect(seen.filter((r) => r.method === 'PUT' && JSON.stringify(r.body).includes(typed))).toHaveLength(1))
+      expect(within(card).queryByLabelText('New value for STRIPE_KEY')).not.toBeInTheDocument()
+      expect(document.body.innerHTML).not.toContain(typed)
+      release()
+      if (!refused) expect(await screen.findByText(/The value of STRIPE_KEY is saved/)).toBeInTheDocument()
+      await waitFor(() => expect(within(card).getByRole('button', { name: /^(Enter|Replace) value$/ })).toBeEnabled())
+      expect(document.body.innerHTML).not.toContain(typed)
+    }
   })
 
   it('shows the secret names, but no controls, to a person who cannot manage the app', async () => {

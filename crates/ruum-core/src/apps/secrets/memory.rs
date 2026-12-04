@@ -65,7 +65,50 @@ pub(crate) fn follows_declaration(change: &Change) -> bool {
             environment: Environment::Live,
             ..
         } | Change::Unschedule
+            | Change::Options
     )
+}
+
+/// A row without any value takes the declared kind (review of W-4, finding 2): a kind
+/// conflict is then cleared by `deleteAppSecret`, as its hint says. `max_version` and the
+/// revision stay, so a version is still never used twice.
+pub(crate) fn adopt_kind(row: &mut SecretRow, d: &Declared) {
+    row.kind = d.kind;
+    row.preview = false;
+    row.generator = d.generator.clone();
+    row.rotate_days = d.rotate_days;
+    row.overlap_hours = d.overlap_hours;
+    row.next_rotation_at = None;
+}
+
+/// The schedule of [`Change::Options`]: `before` is the row's `rotate_days` and
+/// `next_rotation_at` before the declaration was applied.
+pub(crate) fn reschedule(
+    row: &mut SecretRow,
+    before: (Option<i32>, Option<OffsetDateTime>),
+    now: OffsetDateTime,
+) {
+    row.next_rotation_at = match (row.rotate_days, row.version) {
+        (Some(days), Some(_)) if before.0 == Some(days) && before.1.is_some() => before.1,
+        (Some(days), Some(_)) => Some(
+            row.rotated_at.or(row.set_at).unwrap_or(now) + time::Duration::days(i64::from(days)),
+        ),
+        _ => None,
+    };
+}
+
+/// Whether a write gives an entered secret its first live value (it then counts against
+/// [`MAX_ENTERED_VALUES`]).
+pub(crate) fn takes_entered_place(row: &SecretRow, change: &Change) -> bool {
+    row.kind == SecretKind::Entered
+        && row.version.is_none()
+        && matches!(
+            change,
+            Change::Value {
+                environment: Environment::Live,
+                ..
+            }
+        )
 }
 
 /// A change of the live state that running instances must pick up: `changed_at` and the
@@ -126,11 +169,37 @@ impl SecretStore for MemorySecretStore {
         let mut st = self.state();
         let key = (tenant, app, d.name.clone());
         let mut row = match st.rows.get(&key) {
-            Some(r) if r.kind != d.kind => return Err(kind_conflict(&d.name, r.kind)),
             Some(r) => r.clone(),
             None => new_row(tenant, app, d),
         };
         // The checks come before any change, so a refused write changes nothing.
+        if !matches!(w.change, Change::Postpone(_)) && row.kind != d.kind {
+            let holds = row.version.is_some()
+                || st
+                    .values
+                    .iter()
+                    .any(|(t, a, v)| *t == tenant && *a == app && v.name == d.name);
+            if holds {
+                return Err(kind_conflict(&d.name, row.kind));
+            }
+            adopt_kind(&mut row, d);
+        }
+        if takes_entered_place(&row, &w.change) {
+            let taken = st
+                .rows
+                .iter()
+                .filter(|((t, a, n), r)| {
+                    *t == tenant
+                        && *a == app
+                        && *n != d.name
+                        && r.kind == SecretKind::Entered
+                        && r.version.is_some()
+                })
+                .count();
+            if taken >= MAX_ENTERED_VALUES {
+                return Err(too_many_values());
+            }
+        }
         if let Some(at) = w.if_due
             && row.next_rotation_at != Some(at)
         {
@@ -146,6 +215,7 @@ impl SecretStore for MemorySecretStore {
         {
             return Err(version_conflict(&d.name));
         }
+        let before = (row.rotate_days, row.next_rotation_at);
         if follows_declaration(&w.change) {
             follow_declaration(&mut row, d);
         }
@@ -204,6 +274,8 @@ impl SecretStore for MemorySecretStore {
             }
             Change::Preview(p) => events.extend(apply_preview(&mut row, *p, now)),
             Change::Unschedule => row.next_rotation_at = None,
+            Change::Options => reschedule(&mut row, before, now),
+            Change::Postpone(until) => row.next_rotation_at = Some(*until),
             Change::Remove => {
                 st.values
                     .retain(|(t, a, v)| !(*t == tenant && *a == app && v.name == d.name));

@@ -428,10 +428,12 @@ function SecretsCard({ app }: { app: App }) {
     e.preventDefault()
     if (!value) return
     const sent = value
-    await run(() => setSecret(app.node.id, name, { value: sent }), t('apps.secrets.saved', { name }))
-    // The value leaves the page's state at once, saved or not.
+    // The value leaves the page's state and the input before the request goes out, so it is not
+    // kept while the request waits (or forever, if it never answers); saved or not, the person
+    // enters it again to change it (Kimi review of W-4, finding 3).
     setValue('')
     setEditing(null)
+    await run(() => setSecret(app.node.id, name, { value: sent }), t('apps.secrets.saved', { name }))
   }
 
   return (

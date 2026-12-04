@@ -30,6 +30,19 @@
 //! Every wrap binds the tenant: the additional authenticated data of AES-GCM (and of OpenBao
 //! transit) is `ruum-tenant-key:<tenant>:pseudonym:1`. A wrapped key copied to the row of
 //! another tenant does not unwrap.
+//!
+//! # The app secrets key (card W-4, review of W-4 finding 1)
+//!
+//! A second random key per tenant, purpose `app-secrets` in the same table, seals the secret
+//! values of the tenant's web apps ([`TenantKeys::app_secrets_key`]). It is NOT derived from
+//! the pseudonym key: the pseudonym key has plain copies outside the platform (`ruum_mask.key`
+//! on the data cluster and its backups), and a key derived from it would open every app secret
+//! for anyone who reads one of those copies and the platform database. The app secrets key is
+//! only ever stored wrapped by the KEK, and its wrap binds the purpose too
+//! (`ruum-tenant-key:<tenant>:app-secrets:1`), so a database writer who copies the wrapped
+//! pseudonym key into the `app-secrets` row gets an unwrap error, not a known sealing key. No
+//! engine, export or log gets it. The tenant export (design section 14) must carry it too when
+//! the pipeline is built, or the moved tenant's app secrets are entered again.
 
 use std::collections::HashMap;
 use std::fmt;
@@ -52,6 +65,8 @@ use crate::journal::postgres::begin_tenant;
 
 /// `tenant_keys.purpose` of the pseudonym key.
 pub const PURPOSE_PSEUDONYM: &str = "pseudonym";
+/// `tenant_keys.purpose` of the key that seals app secrets (card W-4; migration 0021).
+pub const PURPOSE_APP_SECRETS: &str = "app-secrets";
 /// `tenant_keys.key_version`. The key is never rotated in step 2 (decision 0004-16).
 pub const KEY_VERSION: i32 = 1;
 /// The OpenBao transit key that wraps the tenant keys (migration 0004, design section 4).
@@ -110,8 +125,8 @@ impl fmt::Debug for WrappedKey {
 
 /// The additional authenticated data of a wrap: binds the wrapped key to its tenant, purpose
 /// and version.
-fn aad(tenant: TenantId) -> String {
-    format!("ruum-tenant-key:{tenant}:{PURPOSE_PSEUDONYM}:{KEY_VERSION}")
+fn aad(tenant: TenantId, purpose: &str) -> String {
+    format!("ruum-tenant-key:{tenant}:{purpose}:{KEY_VERSION}")
 }
 
 fn key_error(what: &str) -> Error {
@@ -138,11 +153,32 @@ pub trait KeyWrapper: Send + Sync {
     /// one followed by `:` and a version, does not unwrap here.
     fn kek_id(&self) -> &str;
 
-    /// Wraps the key of `tenant`.
-    async fn wrap(&self, tenant: TenantId, key: &PseudonymKey) -> Result<WrappedKey>;
+    /// Wraps the key of `tenant` for `purpose` (bound in the additional authenticated data).
+    async fn wrap_for(
+        &self,
+        tenant: TenantId,
+        purpose: &str,
+        key: &PseudonymKey,
+    ) -> Result<WrappedKey>;
 
-    /// Unwraps a key that [`KeyWrapper::wrap`] made for `tenant` with this KEK.
-    async fn unwrap(&self, tenant: TenantId, wrapped: &WrappedKey) -> Result<PseudonymKey>;
+    /// Unwraps a key that [`KeyWrapper::wrap_for`] made for `tenant` and `purpose` with this
+    /// KEK. A key wrapped for another tenant or purpose does not unwrap.
+    async fn unwrap_for(
+        &self,
+        tenant: TenantId,
+        purpose: &str,
+        wrapped: &WrappedKey,
+    ) -> Result<PseudonymKey>;
+
+    /// Wraps the pseudonym key of `tenant`.
+    async fn wrap(&self, tenant: TenantId, key: &PseudonymKey) -> Result<WrappedKey> {
+        self.wrap_for(tenant, PURPOSE_PSEUDONYM, key).await
+    }
+
+    /// Unwraps a pseudonym key that [`KeyWrapper::wrap`] made for `tenant` with this KEK.
+    async fn unwrap(&self, tenant: TenantId, wrapped: &WrappedKey) -> Result<PseudonymKey> {
+        self.unwrap_for(tenant, PURPOSE_PSEUDONYM, wrapped).await
+    }
 }
 
 /// Checks that a wrapped key belongs to the KEK `kek_id` (exactly, or with a version suffix).
@@ -286,10 +322,15 @@ impl KeyWrapper for LocalKekWrapper {
         &self.kek_id
     }
 
-    async fn wrap(&self, tenant: TenantId, key: &PseudonymKey) -> Result<WrappedKey> {
+    async fn wrap_for(
+        &self,
+        tenant: TenantId,
+        purpose: &str,
+        key: &PseudonymKey,
+    ) -> Result<WrappedKey> {
         let mut nonce = [0u8; NONCE_LEN];
         rand::fill(&mut nonce[..]);
-        let aad = aad(tenant);
+        let aad = aad(tenant, purpose);
         let sealed = self
             .cipher
             .encrypt(
@@ -309,14 +350,19 @@ impl KeyWrapper for LocalKekWrapper {
         })
     }
 
-    async fn unwrap(&self, tenant: TenantId, wrapped: &WrappedKey) -> Result<PseudonymKey> {
+    async fn unwrap_for(
+        &self,
+        tenant: TenantId,
+        purpose: &str,
+        wrapped: &WrappedKey,
+    ) -> Result<PseudonymKey> {
         check_kek(&self.kek_id, wrapped)?;
         if wrapped.bytes.len() != NONCE_LEN + PseudonymKey::LEN + 16 {
             return Err(key_error("a locally wrapped key has 60 bytes"));
         }
         let (nonce, sealed) = wrapped.bytes.split_at(NONCE_LEN);
         let nonce = <[u8; NONCE_LEN]>::try_from(nonce).expect("12 bytes");
-        let aad = aad(tenant);
+        let aad = aad(tenant, purpose);
         let mut plain = self
             .cipher
             .decrypt(
@@ -417,10 +463,15 @@ impl KeyWrapper for OpenBaoTransitWrapper {
         &self.kek_id
     }
 
-    async fn wrap(&self, tenant: TenantId, key: &PseudonymKey) -> Result<WrappedKey> {
+    async fn wrap_for(
+        &self,
+        tenant: TenantId,
+        purpose: &str,
+        key: &PseudonymKey,
+    ) -> Result<WrappedKey> {
         let body = serde_json::json!({
             "plaintext": B64.encode(key.as_bytes()),
-            "associated_data": B64.encode(aad(tenant)),
+            "associated_data": B64.encode(aad(tenant, purpose)),
         });
         let data = self.call("encrypt", body).await?;
         let ciphertext = data
@@ -439,13 +490,18 @@ impl KeyWrapper for OpenBaoTransitWrapper {
         })
     }
 
-    async fn unwrap(&self, tenant: TenantId, wrapped: &WrappedKey) -> Result<PseudonymKey> {
+    async fn unwrap_for(
+        &self,
+        tenant: TenantId,
+        purpose: &str,
+        wrapped: &WrappedKey,
+    ) -> Result<PseudonymKey> {
         check_kek(&self.kek_id, wrapped)?;
         let ciphertext = std::str::from_utf8(&wrapped.bytes)
             .map_err(|_| key_error("an OpenBao wrapped key is UTF-8 text"))?;
         let body = serde_json::json!({
             "ciphertext": ciphertext,
-            "associated_data": B64.encode(aad(tenant)),
+            "associated_data": B64.encode(aad(tenant, purpose)),
         });
         let data = self.call("decrypt", body).await?;
         let mut plaintext = data
@@ -479,19 +535,35 @@ pub struct StoredKey {
 /// The storage of `tenant_keys`. Every call reads or writes only the rows of `tenant`.
 #[async_trait]
 pub trait TenantKeyStore: Send + Sync {
-    /// The pseudonym key of the tenant (version 1), if it has one.
-    async fn get(&self, tenant: TenantId) -> Result<Option<StoredKey>>;
+    /// The key of the tenant for `purpose` (version 1), if it has one.
+    async fn get_for(&self, tenant: TenantId, purpose: &str) -> Result<Option<StoredKey>>;
 
-    /// Stores `wrapped` as the pseudonym key of the tenant (version 1) unless the tenant has
-    /// one already, and returns the stored row: the new one, or the one that was there (the
-    /// winner of a race). Never replaces a key.
-    async fn insert_if_missing(&self, tenant: TenantId, wrapped: &WrappedKey) -> Result<StoredKey>;
+    /// Stores `wrapped` as the key of the tenant for `purpose` (version 1) unless the tenant
+    /// has one already, and returns the stored row: the new one, or the one that was there
+    /// (the winner of a race). Never replaces a key.
+    async fn insert_if_missing_for(
+        &self,
+        tenant: TenantId,
+        purpose: &str,
+        wrapped: &WrappedKey,
+    ) -> Result<StoredKey>;
+
+    /// The pseudonym key of the tenant (version 1), if it has one.
+    async fn get(&self, tenant: TenantId) -> Result<Option<StoredKey>> {
+        self.get_for(tenant, PURPOSE_PSEUDONYM).await
+    }
+
+    /// [`TenantKeyStore::insert_if_missing_for`] of the pseudonym key.
+    async fn insert_if_missing(&self, tenant: TenantId, wrapped: &WrappedKey) -> Result<StoredKey> {
+        self.insert_if_missing_for(tenant, PURPOSE_PSEUDONYM, wrapped)
+            .await
+    }
 }
 
 /// [`TenantKeyStore`] in memory (unit tests).
 #[derive(Debug, Default)]
 pub struct MemoryTenantKeyStore {
-    rows: Mutex<HashMap<TenantId, StoredKey>>,
+    rows: Mutex<HashMap<(TenantId, String), StoredKey>>,
 }
 
 impl MemoryTenantKeyStore {
@@ -502,18 +574,30 @@ impl MemoryTenantKeyStore {
 
 #[async_trait]
 impl TenantKeyStore for MemoryTenantKeyStore {
-    async fn get(&self, tenant: TenantId) -> Result<Option<StoredKey>> {
-        Ok(self.rows.lock().expect("lock").get(&tenant).cloned())
+    async fn get_for(&self, tenant: TenantId, purpose: &str) -> Result<Option<StoredKey>> {
+        Ok(self
+            .rows
+            .lock()
+            .expect("lock")
+            .get(&(tenant, purpose.to_owned()))
+            .cloned())
     }
 
-    async fn insert_if_missing(&self, tenant: TenantId, wrapped: &WrappedKey) -> Result<StoredKey> {
+    async fn insert_if_missing_for(
+        &self,
+        tenant: TenantId,
+        purpose: &str,
+        wrapped: &WrappedKey,
+    ) -> Result<StoredKey> {
         let mut rows = self.rows.lock().expect("lock");
-        let row = rows.entry(tenant).or_insert_with(|| StoredKey {
-            tenant,
-            key_version: KEY_VERSION,
-            wrapped: wrapped.clone(),
-            created_at: OffsetDateTime::now_utc(),
-        });
+        let row = rows
+            .entry((tenant, purpose.to_owned()))
+            .or_insert_with(|| StoredKey {
+                tenant,
+                key_version: KEY_VERSION,
+                wrapped: wrapped.clone(),
+                created_at: OffsetDateTime::now_utc(),
+            });
         Ok(row.clone())
     }
 }
@@ -548,11 +632,11 @@ fn stored_from_row(tenant: TenantId, row: &sqlx::postgres::PgRow) -> Result<Stor
 
 #[async_trait]
 impl TenantKeyStore for PgTenantKeyStore {
-    async fn get(&self, tenant: TenantId) -> Result<Option<StoredKey>> {
+    async fn get_for(&self, tenant: TenantId, purpose: &str) -> Result<Option<StoredKey>> {
         let mut tx = begin_tenant(&self.pool, tenant).await?;
         let row = sqlx::query(SELECT_KEY)
             .bind(tenant.0)
-            .bind(PURPOSE_PSEUDONYM)
+            .bind(purpose)
             .bind(KEY_VERSION)
             .fetch_optional(&mut *tx)
             .await?;
@@ -560,7 +644,12 @@ impl TenantKeyStore for PgTenantKeyStore {
         row.map(|r| stored_from_row(tenant, &r)).transpose()
     }
 
-    async fn insert_if_missing(&self, tenant: TenantId, wrapped: &WrappedKey) -> Result<StoredKey> {
+    async fn insert_if_missing_for(
+        &self,
+        tenant: TenantId,
+        purpose: &str,
+        wrapped: &WrappedKey,
+    ) -> Result<StoredKey> {
         let mut tx = begin_tenant(&self.pool, tenant).await?;
         // A racing insert of the same tenant waits for the other transaction; after its commit
         // this one does nothing, and the read below (a new snapshot under READ COMMITTED) sees
@@ -570,7 +659,7 @@ impl TenantKeyStore for PgTenantKeyStore {
              values ($1, $2, $3, $4, $5) on conflict (tenant_id, purpose, key_version) do nothing",
         )
         .bind(tenant.0)
-        .bind(PURPOSE_PSEUDONYM)
+        .bind(purpose)
         .bind(KEY_VERSION)
         .bind(&wrapped.bytes)
         .bind(&wrapped.kek_id)
@@ -578,7 +667,7 @@ impl TenantKeyStore for PgTenantKeyStore {
         .await?;
         let row = sqlx::query(SELECT_KEY)
             .bind(tenant.0)
-            .bind(PURPOSE_PSEUDONYM)
+            .bind(purpose)
             .bind(KEY_VERSION)
             .fetch_optional(&mut *tx)
             .await?
@@ -622,22 +711,30 @@ impl TenantKeys {
     /// The pseudonym key of the tenant. The first call makes it: a random key, wrapped and
     /// stored unless another call stored one first; every call then returns the stored key.
     pub async fn tenant_key(&self, tenant: TenantId) -> Result<PseudonymKey> {
-        if let Some(stored) = self.store.get(tenant).await? {
-            return self.unwrap_stored(tenant, &stored).await;
+        self.key_for(tenant, PURPOSE_PSEUDONYM).await
+    }
+
+    /// The key of the tenant for `purpose`, made on first use like [`Self::tenant_key`].
+    async fn key_for(&self, tenant: TenantId, purpose: &str) -> Result<PseudonymKey> {
+        if let Some(stored) = self.store.get_for(tenant, purpose).await? {
+            return self.unwrap_stored(tenant, purpose, &stored).await;
         }
         let key = random_key();
-        let wrapped = self.wrapper.wrap(tenant, &key).await?;
-        let stored = self.store.insert_if_missing(tenant, &wrapped).await?;
+        let wrapped = self.wrapper.wrap_for(tenant, purpose, &key).await?;
+        let stored = self
+            .store
+            .insert_if_missing_for(tenant, purpose, &wrapped)
+            .await?;
         if stored.wrapped == wrapped {
             tracing::info!(
                 tenant = %tenant,
                 kek_id = %wrapped.kek_id,
-                "made the pseudonym key of the tenant"
+                "made the {purpose} key of the tenant"
             );
             Ok(key)
         } else {
             // Another first use won the race: its key counts.
-            self.unwrap_stored(tenant, &stored).await
+            self.unwrap_stored(tenant, purpose, &stored).await
         }
     }
 
@@ -653,18 +750,19 @@ impl TenantKeys {
         Ok(PseudonymKey::for_database(&tenant_key, key_node_id))
     }
 
-    /// The key that seals the secret values of a web app (card W-4,
-    /// [`PseudonymKey::derive_for_app_secrets`]), in a type that hides it from `Debug` and
-    /// overwrites it on drop. Makes the tenant key on first use. Only `apps::secrets` calls it.
+    /// The key that seals the secret values of a web app (card W-4): derived for the app
+    /// ([`PseudonymKey::derive_for_app_secrets`]) from the tenant's own random app secrets key
+    /// (purpose `app-secrets`, see the module docs), never from the pseudonym key, which has
+    /// plain copies on the data cluster (review of W-4, finding 1). In a type that hides it from
+    /// `Debug` and overwrites it on drop. Makes the key on first use. Only `apps::secrets` calls
+    /// it.
     pub(crate) async fn app_secrets_key(
         &self,
         tenant: TenantId,
         app: NodeId,
     ) -> Result<PseudonymKey> {
-        let tenant_key = self.tenant_key(tenant).await?;
-        Ok(PseudonymKey::from_bytes(
-            tenant_key.derive_for_app_secrets(app),
-        ))
+        let root = self.key_for(tenant, PURPOSE_APP_SECRETS).await?;
+        Ok(PseudonymKey::from_bytes(root.derive_for_app_secrets(app)))
     }
 
     /// The pseudonym key of a database as the engine's handle (decision 0004-30): the key of
@@ -691,7 +789,9 @@ impl TenantKeys {
         let Some(stored) = self.store.get(tenant).await? else {
             return Ok(None);
         };
-        let key = self.unwrap_stored(tenant, &stored).await?;
+        let key = self
+            .unwrap_stored(tenant, PURPOSE_PSEUDONYM, &stored)
+            .await?;
         let wrapped = target.wrap(tenant, &key).await?;
         Ok(Some(ExportedKey {
             tenant,
@@ -717,7 +817,12 @@ impl TenantKeys {
             .store
             .insert_if_missing(tenant, &exported.wrapped)
             .await?;
-        if stored.wrapped == exported.wrapped || self.unwrap_stored(tenant, &stored).await? == key {
+        if stored.wrapped == exported.wrapped
+            || self
+                .unwrap_stored(tenant, PURPOSE_PSEUDONYM, &stored)
+                .await?
+                == key
+        {
             Ok(())
         } else {
             Err(Error::api(
@@ -727,11 +832,18 @@ impl TenantKeys {
         }
     }
 
-    async fn unwrap_stored(&self, tenant: TenantId, stored: &StoredKey) -> Result<PseudonymKey> {
+    async fn unwrap_stored(
+        &self,
+        tenant: TenantId,
+        purpose: &str,
+        stored: &StoredKey,
+    ) -> Result<PseudonymKey> {
         if stored.key_version != KEY_VERSION {
             return Err(key_error("only key version 1 exists"));
         }
-        self.wrapper.unwrap(tenant, &stored.wrapped).await
+        self.wrapper
+            .unwrap_for(tenant, purpose, &stored.wrapped)
+            .await
     }
 }
 
@@ -974,6 +1086,68 @@ mod tests {
         assert_eq!(h.store().get(a).await.unwrap().unwrap().wrapped, ra.wrapped);
     }
 
+    /// The key that seals app secrets is a random key of its own (purpose `app-secrets`), not
+    /// anything derived from the pseudonym key, which has plain copies on the data cluster
+    /// (`ruum_mask.key`; review of W-4, finding 1). Its wrap binds the purpose: the wrapped
+    /// pseudonym key copied into its place does not unwrap.
+    async fn app_secrets_key_is_its_own_random_key(h: &dyn Harness) {
+        let t = h.tenant().await;
+        let wrapper = kek(14);
+        let keys = TenantKeys::new(h.store(), wrapper.clone());
+        let app = NodeId::new();
+        // The lens key of a live database (key_node_id NULL) is the tenant key.
+        let lens = keys.database_key(t, None).await.unwrap();
+        let sealing = keys.app_secrets_key(t, app).await.unwrap();
+        let root = keys.key_for(t, PURPOSE_APP_SECRETS).await.unwrap();
+        assert_eq!(
+            sealing,
+            PseudonymKey::from_bytes(root.derive_for_app_secrets(app))
+        );
+        for from_lens in [
+            lens.clone(),
+            PseudonymKey::from_bytes(lens.derive_for_app_secrets(app)),
+            lens.derive_for_database(app),
+        ] {
+            assert_ne!(
+                sealing, from_lens,
+                "the sealing key follows from the lens key"
+            );
+            assert_ne!(root, from_lens);
+        }
+        // Stable, per app, per tenant.
+        assert_eq!(keys.app_secrets_key(t, app).await.unwrap(), sealing);
+        assert_ne!(
+            keys.app_secrets_key(t, NodeId::new()).await.unwrap(),
+            sealing
+        );
+        let other = h.tenant().await;
+        assert_ne!(keys.app_secrets_key(other, app).await.unwrap(), sealing);
+        // Two rows, each bound to its purpose.
+        let pseudonym = h.store().get(t).await.unwrap().unwrap();
+        let secrets = h
+            .store()
+            .get_for(t, PURPOSE_APP_SECRETS)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_ne!(pseudonym.wrapped, secrets.wrapped);
+        assert!(
+            wrapper
+                .unwrap_for(t, PURPOSE_APP_SECRETS, &pseudonym.wrapped)
+                .await
+                .is_err(),
+            "the wrapped pseudonym key opens as the app secrets key"
+        );
+        assert!(wrapper.unwrap(t, &secrets.wrapped).await.is_err());
+        assert_eq!(
+            wrapper
+                .unwrap_for(t, PURPOSE_APP_SECRETS, &secrets.wrapped)
+                .await
+                .unwrap(),
+            root
+        );
+    }
+
     async fn export_and_import_keep_the_pseudonyms(h: &dyn Harness) {
         let t = h.tenant().await;
         let source_kek = kek(5);
@@ -1042,6 +1216,7 @@ mod tests {
         database_keys_follow_key_node_id(h).await;
         tenants_are_isolated(h).await;
         export_and_import_keep_the_pseudonyms(h).await;
+        app_secrets_key_is_its_own_random_key(h).await;
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -1174,6 +1349,9 @@ mod tests {
                 .unwrap();
             let _ = keys.engine_key(t, Some(node)).await.unwrap();
         }
+        // Card W-4: the app secrets key (its own row) and a key derived from it.
+        let secrets_root = keys.key_for(t, PURPOSE_APP_SECRETS).await.unwrap();
+        let app_key = keys.app_secrets_key(t, NodeId::new()).await.unwrap();
         let exported = keys.export_for(t, kek(13).as_ref()).await.unwrap().unwrap();
         let target = TenantKeys::new(h.empty_cell(t).await, kek(13));
         target.import(&exported).await.unwrap();
@@ -1194,7 +1372,7 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(rows, 1);
-        for k in [&key, &derived] {
+        for k in [&key, &derived, &secrets_root, &app_key] {
             for form in key_forms(k.as_bytes()) {
                 for table in &tables {
                     let n: i64 = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
@@ -1435,6 +1613,9 @@ mod tests {
         let again = keys.tenant_key(tenant).await.unwrap();
         let node = NodeId::new();
         let derived = keys.database_key(tenant, Some(node)).await.unwrap();
+        // Card W-4: the app secrets key and a key derived from it.
+        let secrets_root = keys.key_for(tenant, PURPOSE_APP_SECRETS).await.unwrap();
+        let app_key = keys.app_secrets_key(tenant, node).await.unwrap();
         let loose = random_key();
         let wrapped = w.wrap(tenant, &loose).await.unwrap();
         assert_eq!(w.unwrap(tenant, &wrapped).await.unwrap(), loose);
@@ -1474,7 +1655,11 @@ mod tests {
             log.contains("made the pseudonym key of the tenant"),
             "the capture works: {log}"
         );
-        for k in [&key, &derived, &loose] {
+        assert!(
+            log.contains("made the app-secrets key of the tenant"),
+            "the capture works: {log}"
+        );
+        for k in [&key, &derived, &loose, &secrets_root, &app_key] {
             for form in key_forms(k.as_bytes()) {
                 assert!(!log.contains(&form), "the log holds a key ({form}): {log}");
             }
