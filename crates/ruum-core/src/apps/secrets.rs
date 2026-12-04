@@ -96,7 +96,7 @@ mod conformance;
 mod tests;
 
 use super::AppService;
-use super::store::{DeploymentState, Environment};
+use super::store::Environment;
 use crate::actor::{Actor, Context};
 use crate::authz::{self, Role};
 use crate::error::{ApiError, Error, ErrorCode, Result};
@@ -135,7 +135,7 @@ pub const PREVIOUS_KEPT: time::Duration = time::Duration::days(7);
 const WRITE_TRIES: usize = 3;
 /// The most due rotations one sweep round takes.
 const DUE_BATCH: u32 = 200;
-/// The preview deployments whose manifests `listAppSecrets` reads (the newest).
+/// The page size when the declarations of the open previews are read (all pages are read).
 const PREVIEWS_READ: u32 = 100;
 /// The length of an AES-GCM nonce.
 const NONCE_LEN: usize = 12;
@@ -888,24 +888,15 @@ impl AppService {
     }
 
     /// The declarations of the live manifest and of the open previews (newest first), by name:
-    /// the live one wins, then the newest preview. Of the previews only the newest
-    /// [`PREVIEWS_READ`] are read (enough for the list and the checks of a write).
+    /// the live one wins, then the newest preview. Every open preview is read: the store
+    /// filters ended, failed and superseded previews in the query and this pages through the
+    /// rest, so an open preview behind many newer ended ones is never left out (the cleanup,
+    /// Kimi re-check r1 of W-4, second round, finding 1; `listAppSecrets` and the checks of a
+    /// write, card SEC-2, backlog P-158).
     async fn declared_by_app(
         &self,
         tenant: TenantId,
         app: NodeId,
-    ) -> Result<BTreeMap<String, Declared>> {
-        self.declarations(tenant, app, false).await
-    }
-
-    /// [`Self::declared_by_app`], reading every preview of the app when `every_preview` (the
-    /// cleanup must never miss an open preview behind newer ended ones; Kimi re-check r1 of
-    /// W-4, second round, finding 1).
-    async fn declarations(
-        &self,
-        tenant: TenantId,
-        app: NodeId,
-        every_preview: bool,
     ) -> Result<BTreeMap<String, Declared>> {
         let store = &self.deps.store;
         let mut out = BTreeMap::new();
@@ -922,28 +913,17 @@ impl AppService {
         let mut cursor = None;
         loop {
             let page = store
-                .list_deployments(
+                .list_open_previews(
                     tenant,
                     app,
-                    Some(Environment::Preview),
+                    now,
                     PageRequest {
-                        limit: Some(if every_preview {
-                            crate::paging::MAX_PAGE_SIZE
-                        } else {
-                            PREVIEWS_READ
-                        }),
+                        limit: Some(PREVIEWS_READ),
                         cursor,
                     },
                 )
                 .await?;
             for dep in page.items {
-                let open = matches!(
-                    dep.state,
-                    DeploymentState::Pending | DeploymentState::Running | DeploymentState::Ready
-                ) && dep.expires_at.is_none_or(|t| t > now);
-                if !open {
-                    continue;
-                }
                 if let Some(m) = dep.manifest.as_ref() {
                     for d in declared(m) {
                         out.entry(d.name.clone()).or_insert(d);
@@ -951,8 +931,8 @@ impl AppService {
                 }
             }
             match page.next_cursor {
-                Some(next) if every_preview => cursor = Some(next),
-                _ => break,
+                Some(next) => cursor = Some(next),
+                None => break,
             }
         }
         Ok(out)
@@ -1408,7 +1388,7 @@ impl AppService {
         let Some(secrets) = self.secrets() else {
             return Ok(0);
         };
-        let mut declared = self.declarations(tenant, app, true).await?;
+        let mut declared = self.declared_by_app(tenant, app).await?;
         for d in keep {
             declared.insert(d.name.clone(), d.clone());
         }

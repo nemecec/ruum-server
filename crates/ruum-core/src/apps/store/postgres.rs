@@ -936,6 +936,45 @@ impl AppStore for PgAppStore {
         Ok(page_of(items, limit))
     }
 
+    async fn list_open_previews(
+        &self,
+        tenant: TenantId,
+        node: NodeId,
+        now: OffsetDateTime,
+        page: PageRequest,
+    ) -> Result<Page<DeploymentRow>> {
+        let after = page
+            .cursor
+            .as_ref()
+            .map(decode_deployment_cursor)
+            .transpose()?;
+        let limit = page.limit() as usize;
+        let mut tx = begin_tenant(&self.pool, tenant).await?;
+        let rows = sqlx::query(sqlx::AssertSqlSafe(format!(
+            "select {DEPLOYMENT_COLUMNS} from app_deployments \
+             where tenant_id = $1 and app_node_id = $2 \
+             and environment::text = 'preview' \
+             and state::text in ('pending', 'running', 'ready') \
+             and (expires_at is null or expires_at > $3) \
+             and ($4::timestamptz is null or (created_at, id) < ($4, $5)) \
+             order by created_at desc, id desc limit $6"
+        )))
+        .bind(tenant)
+        .bind(node)
+        .bind(now)
+        .bind(after.map(|(at, _)| at))
+        .bind(after.map(|(_, id)| id))
+        .bind(limit as i64 + 1)
+        .fetch_all(&mut *tx)
+        .await?;
+        tx.commit().await?;
+        let items = rows
+            .iter()
+            .map(deployment_row)
+            .collect::<Result<Vec<_>>>()?;
+        Ok(page_of(items, limit))
+    }
+
     async fn set_deployment_state(
         &self,
         tenant: TenantId,

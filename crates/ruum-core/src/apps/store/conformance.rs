@@ -435,6 +435,124 @@ pub(crate) async fn deployments_list_and_releases(h: &dyn Harness) {
     assert_eq!(e.http_status(), 400);
 }
 
+/// Open previews (card SEC-2, backlog P-158): only previews that are `pending`, `running` or
+/// `ready` and not expired are listed, newest first; the filter is in the query, so an old
+/// open preview behind many newer ended ones is on the first page; paging reads them all; no
+/// other app's or tenant's previews.
+pub(crate) async fn open_previews_are_filtered_in_the_query(h: &dyn Harness) {
+    let s = h.store();
+    let (a, ua) = h.tenant().await;
+    let n = h.app_node(a, ua).await;
+    let c = ctx(a, ua);
+    s.insert_app(&c, app(n, &unique("previews")))
+        .await
+        .unwrap()
+        .unwrap();
+    let now = crate::now();
+    let mut open = Vec::new();
+    for state in [
+        DeploymentState::Pending,
+        DeploymentState::Running,
+        DeploymentState::Ready,
+    ] {
+        open.push(
+            s.insert_deployment(&c, deployment(n, Environment::Preview, state))
+                .await
+                .unwrap()
+                .id,
+        );
+    }
+    let mut later = deployment(n, Environment::Preview, DeploymentState::Ready);
+    later.expires_at = Some(now + time::Duration::hours(1));
+    open.push(s.insert_deployment(&c, later).await.unwrap().id);
+    // More than one page of newer ended previews, and a live deployment.
+    for i in 0..105 {
+        let mut d = match i % 5 {
+            0 => deployment(n, Environment::Preview, DeploymentState::Failed),
+            1 => deployment(n, Environment::Preview, DeploymentState::Superseded),
+            2 => deployment(n, Environment::Preview, DeploymentState::Expired),
+            3 => deployment(n, Environment::Preview, DeploymentState::RolledBack),
+            _ => deployment(n, Environment::Preview, DeploymentState::Ready),
+        };
+        if i % 5 == 4 {
+            d.expires_at = Some(now - time::Duration::seconds(1));
+        }
+        s.insert_deployment(&c, d).await.unwrap();
+    }
+    s.insert_deployment(&c, deployment(n, Environment::Live, DeploymentState::Live))
+        .await
+        .unwrap();
+    // Another app of the tenant and another tenant have open previews too.
+    let other = h.app_node(a, ua).await;
+    s.insert_app(&c, app(other, &unique("other")))
+        .await
+        .unwrap()
+        .unwrap();
+    s.insert_deployment(
+        &c,
+        deployment(other, Environment::Preview, DeploymentState::Ready),
+    )
+    .await
+    .unwrap();
+    let (b, ub) = h.tenant().await;
+    let nb = h.app_node(b, ub).await;
+    let cb = ctx(b, ub);
+    s.insert_app(&cb, app(nb, &unique("theirs")))
+        .await
+        .unwrap()
+        .unwrap();
+    s.insert_deployment(
+        &cb,
+        deployment(nb, Environment::Preview, DeploymentState::Ready),
+    )
+    .await
+    .unwrap();
+    open.reverse();
+    let all = s
+        .list_open_previews(a, n, now, PageRequest::default())
+        .await
+        .unwrap();
+    assert_eq!(all.items.iter().map(|d| d.id).collect::<Vec<_>>(), open);
+    assert!(all.next_cursor.is_none());
+    // Paging reads every open preview once.
+    let mut seen = Vec::new();
+    let mut cursor = None;
+    loop {
+        let page = s
+            .list_open_previews(
+                a,
+                n,
+                now,
+                PageRequest {
+                    cursor,
+                    limit: Some(1),
+                },
+            )
+            .await
+            .unwrap();
+        seen.extend(page.items.iter().map(|d| d.id));
+        match page.next_cursor {
+            Some(next) => cursor = Some(next),
+            None => break,
+        }
+    }
+    assert_eq!(seen, open);
+    // Past the expiry of the later preview it is not open any more.
+    let past = s
+        .list_open_previews(a, n, now + time::Duration::hours(2), PageRequest::default())
+        .await
+        .unwrap();
+    assert_eq!(past.items.len(), 3);
+    // Another tenant reads none of this app's previews.
+    assert!(
+        s.list_open_previews(b, n, now, PageRequest::default())
+            .await
+            .unwrap()
+            .items
+            .is_empty()
+    );
+}
+
 /// A preview's stages, its finish (with draft supersession), a failure, releases with the
 /// compare of the live deployment, versions and their deployments, approvals and the expiry
 /// of previews (card W-2s).
@@ -2069,6 +2187,7 @@ pub(crate) async fn run_all(h: &dyn Harness) {
     apps_stay_in_their_tenant(h).await;
     used_slugs_are_never_given_again(h).await;
     deployments_list_and_releases(h).await;
+    open_previews_are_filtered_in_the_query(h).await;
     previews_releases_and_versions(h).await;
     deployments_stay_in_their_tenant(h).await;
     static_deployments_say_what_is_reachable(h).await;
