@@ -91,7 +91,8 @@ export function ManifestAccessNote({ app, publicApproved, onChanged }: { app: Ap
   const [error, setError] = useState<unknown>()
   if (!manifestAsksPublic(app)) return null
   const notApproved = publicApproved === false
-  const notAdmin = tenant.kind === 'team' && !isAdmin
+  // Every space kind: the server checks the tenant role (Kimi review of APP-1, finding 2).
+  const notAdmin = !isAdmin
   // The switch only once the space's approval is known to be on (the server checks it again).
   const canSwitch = Boolean(app.my_permissions?.configure) && publicApproved === true && !notAdmin
 
