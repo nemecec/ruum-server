@@ -509,11 +509,49 @@ pub(crate) async fn open_previews_are_filtered_in_the_query(h: &dyn Harness) {
     .unwrap();
     open.reverse();
     let all = s
-        .list_open_previews(a, n, now, PageRequest::default())
+        .list_open_previews(a, n, now, false, PageRequest::default())
         .await
         .unwrap();
     assert_eq!(all.items.iter().map(|d| d.id).collect::<Vec<_>>(), open);
     assert!(all.next_cursor.is_none());
+    // Only the ready ones (the newest two), also with a page of one.
+    let ready = s
+        .list_open_previews(a, n, now, true, PageRequest::default())
+        .await
+        .unwrap();
+    assert_eq!(
+        ready.items.iter().map(|d| d.id).collect::<Vec<_>>(),
+        open[..2]
+    );
+    let first = s
+        .list_open_previews(
+            a,
+            n,
+            now,
+            true,
+            PageRequest {
+                cursor: None,
+                limit: Some(1),
+            },
+        )
+        .await
+        .unwrap();
+    let second = s
+        .list_open_previews(
+            a,
+            n,
+            now,
+            true,
+            PageRequest {
+                cursor: first.next_cursor.clone(),
+                limit: Some(1),
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(first.items[0].id, open[0]);
+    assert_eq!(second.items[0].id, open[1]);
+    assert!(second.next_cursor.is_none());
     // Paging reads every open preview once.
     let mut seen = Vec::new();
     let mut cursor = None;
@@ -523,6 +561,7 @@ pub(crate) async fn open_previews_are_filtered_in_the_query(h: &dyn Harness) {
                 a,
                 n,
                 now,
+                false,
                 PageRequest {
                     cursor,
                     limit: Some(1),
@@ -539,13 +578,19 @@ pub(crate) async fn open_previews_are_filtered_in_the_query(h: &dyn Harness) {
     assert_eq!(seen, open);
     // Past the expiry of the later preview it is not open any more.
     let past = s
-        .list_open_previews(a, n, now + time::Duration::hours(2), PageRequest::default())
+        .list_open_previews(
+            a,
+            n,
+            now + time::Duration::hours(2),
+            false,
+            PageRequest::default(),
+        )
         .await
         .unwrap();
     assert_eq!(past.items.len(), 3);
     // Another tenant reads none of this app's previews.
     assert!(
-        s.list_open_previews(b, n, now, PageRequest::default())
+        s.list_open_previews(b, n, now, false, PageRequest::default())
             .await
             .unwrap()
             .items

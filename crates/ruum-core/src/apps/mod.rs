@@ -1190,13 +1190,14 @@ impl AppService {
             None => None,
         };
         let previews = if edit && row.is_some() {
-            // The newest 100 open previews: ended ones are filtered in the query, so they
-            // never push a ready preview out of the page (card SEC-2).
+            // The newest 100 ready previews: other states and expired ones are filtered in the
+            // query, so they never push a ready preview out of the page (card SEC-2).
             d.store
                 .list_open_previews(
                     ctx.tenant,
                     node.id,
                     crate::now(),
+                    true,
                     PageRequest {
                         cursor: None,
                         limit: Some(100),
@@ -1205,7 +1206,6 @@ impl AppService {
                 .await?
                 .items
                 .iter()
-                .filter(|r| r.state == DeploymentState::Ready)
                 .map(|r| deployment_view(r, &urls, edit))
                 .collect()
         } else {

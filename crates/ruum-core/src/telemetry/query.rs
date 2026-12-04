@@ -1452,6 +1452,8 @@ impl TelemetryService {
             return Err(invalid("window_minutes is 5 to 1440", "window_minutes"));
         }
         let dep = self.deployment_of(s, ctx, app, deployment).await?;
+        // The nearest older deployment of the environment: the page right after this one, so
+        // it is found however many newer deployments there are (card SEC-2).
         let previous = s
             .apps
             .store()
@@ -1460,15 +1462,14 @@ impl TelemetryService {
                 app,
                 Some(dep.environment),
                 PageRequest {
-                    cursor: None,
-                    limit: Some(crate::paging::MAX_PAGE_SIZE),
+                    cursor: Some(crate::apps::store::deployment_cursor(&dep)),
+                    limit: Some(1),
                 },
             )
             .await?
             .items
             .into_iter()
-            .filter(|d| d.id != dep.id && d.created_at < dep.created_at)
-            .max_by_key(|d| d.created_at)
+            .next()
             .map(|d| d.id);
         let t0 = match dep.environment {
             DeployEnvironment::Live => dep.published_at.unwrap_or(dep.created_at),
