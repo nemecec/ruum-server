@@ -414,6 +414,9 @@ pub fn standard(op: &str, t: &TenantFixture) -> Option<RequestSpec> {
             .tenant(tid)
             .json(json!({ "value": "sk_test_ruum_fixture" })),
         "rotateAppSecret" => RequestSpec::post(app("/secrets/SESSION_KEY/rotate")).tenant(tid),
+        "deleteAppSecret" => {
+            RequestSpec::new(Method::DELETE, app("/secrets/STRIPE_KEY")).tenant(tid)
+        }
         "listAppDomains" => RequestSpec::get(app("/domains")).tenant(tid),
         "addAppDomain" => RequestSpec::post(app("/domains"))
             .tenant(tid)

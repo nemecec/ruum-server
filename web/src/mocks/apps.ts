@@ -1,6 +1,6 @@
 // The web app operations of the mock API (card UI-APPS): createApp, getApp, updateAppSettings, the
 // deployments (a preview goes one step further on each read, so the steps are visible), publish and
-// go back, the deployment log, app roles and their grants. Typed by the contract like handlers.ts.
+// go back, the deployment log, app roles and their grants, and secrets (names and state). Typed by the contract like handlers.ts.
 //
 // The state lives next to the seed data of `db` (a new `resetDb()` starts it again), and the seed
 // adds one app, "Garden planner", in the folder "Garden site" of the team space (the personal
@@ -28,6 +28,8 @@ type AppState = {
   logs: Map<string, Schemas['AppLogRecord'][]>
   /** What the signed-in person may do; tests narrow it (a person who only uses the app). */
   perms: Schemas['AppPermissions']
+  /** The stored secrets (card W-4): state only; a value the page sends is never kept. */
+  secrets: Map<string, Schemas['AppSecret']>
 }
 
 const ALL_PERMS: Schemas['AppPermissions'] = { use: true, deploy: true, publish: true, read_telemetry: true, configure: true, share: true }
@@ -189,6 +191,7 @@ function seed(): Map<string, AppState> {
     ],
     logs: new Map(),
     perms: { ...ALL_PERMS },
+    secrets: new Map(),
   }
   const preview = deployment(app, { id: appIds.preview, environment: 'preview', state: 'ready', label: 'Sortable plant list', created_at: t2, stages: doneStages(t2) })
   const live2 = deployment(app, { id: appIds.live2, environment: 'live', state: 'live', version_id: appIds.version2, label: 'Plant list', created_at: t1, published_at: t1, stages: doneStages(t1) })
@@ -258,6 +261,25 @@ export function appState(id: string): AppState {
   const s = apps().get(id)
   if (!s) throw new Error(`no mock app ${id}`)
   return s
+}
+
+function blankSecret(name: string, kind: Schemas['AppSecret']['kind']): Schemas['AppSecret'] {
+  return { name, kind, set: kind === 'generated', preview: false, rotate_days: null, set_at: null, rotated_at: null }
+}
+
+/** The secrets of the live manifest, with their stored state, and stored ones with a value. */
+function secretList(s: AppState): Schemas['AppSecret'][] {
+  const live = s.deployments.find((d) => d.id === s.liveId)
+  const declared = new Map<string, Schemas['AppSecret']['kind']>()
+  const m = (live?.manifest as { secrets?: unknown } | undefined)?.secrets
+  if (Array.isArray(m)) for (const n of m) if (typeof n === 'string') declared.set(n, 'entered')
+  if (m && typeof m === 'object' && !Array.isArray(m)) {
+    for (const [n, v] of Object.entries(m as Record<string, unknown>)) declared.set(n, v && typeof v === 'object' && 'generate' in v ? 'generated' : 'entered')
+  }
+  const out = new Map<string, Schemas['AppSecret']>()
+  for (const [n, kind] of declared) out.set(n, s.secrets.get(n) ?? blankSecret(n, kind))
+  for (const [n, v] of s.secrets) if (v.set && !out.has(n)) out.set(n, v)
+  return [...out.values()].sort((a, b) => a.name.localeCompare(b.name))
 }
 
 function findApp(id: string, tenant: string): { node: Node; s: AppState } {
@@ -423,6 +445,7 @@ export const appHandlers: HttpHandler[] = [
         grants: [],
         logs: new Map(),
         perms: { ...ALL_PERMS },
+        secrets: new Map(),
       }
       apps().set(node.id, s)
       return { app: view(node, s), change: record('node.created', node.id, tenant, { name }) }
@@ -562,5 +585,50 @@ export const appHandlers: HttpHandler[] = [
     const i = s.grants.findIndex((g) => g.id === params.role_grant_id)
     if (i < 0) throw new Fail(404, 'not_found', 'Grant not found.')
     s.grants.splice(i, 1)
+  }),
+  // Secrets (card W-4): names and state only. The declared secrets come from the live manifest
+  // (`secrets` as a list of names or a map); a value sent here is checked and dropped.
+  route('get', '/v1/apps/{node_id}/secrets', ({ params, tenant }) => {
+    const { s } = findApp(params.node_id, tenant)
+    return { items: secretList(s) }
+  }),
+  route(
+    'put',
+    '/v1/apps/{node_id}/secrets/{secret_name}',
+    ({ params, body, tenant }) => {
+      const { s } = findApp(params.node_id, tenant)
+      if (!s.perms.configure) throw new Fail(403, 'permission_denied', 'Entering a secret needs manage on the app.')
+      const cur = secretList(s).find((x) => x.name === params.secret_name) ?? blankSecret(params.secret_name, 'entered')
+      if (cur.kind === 'generated') throw new Fail(409, 'conflict', `${cur.name} is a generated secret: Ruum makes its value`, 'rotateAppSecret')
+      const next = { ...cur }
+      if (body.value !== undefined) {
+        next.set = true
+        next.set_at = now()
+        next.set_by = byUser()
+      }
+      if (body.preview !== undefined) next.preview = body.preview
+      s.secrets.set(cur.name, next)
+    },
+  ),
+  route(
+    'delete',
+    '/v1/apps/{node_id}/secrets/{secret_name}',
+    ({ params, tenant }) => {
+      const { s } = findApp(params.node_id, tenant)
+      if (!s.perms.configure) throw new Fail(403, 'permission_denied', 'Deleting a secret needs manage on the app.')
+      const cur = secretList(s).find((x) => x.name === params.secret_name)
+      if (!cur) throw new Fail(404, 'not_found', 'secret not found')
+      s.secrets.set(cur.name, { ...cur, set: false, set_at: null, rotated_at: null })
+    },
+  ),
+  route('post', '/v1/apps/{node_id}/secrets/{secret_name}/rotate', ({ params, tenant }) => {
+    const { s } = findApp(params.node_id, tenant)
+    if (!s.perms.configure) throw new Fail(403, 'permission_denied', 'Rotating a secret needs manage on the app.')
+    const cur = secretList(s).find((x) => x.name === params.secret_name)
+    if (!cur) throw new Fail(404, 'not_found', 'secret not found')
+    if (cur.kind !== 'generated') throw new Fail(409, 'conflict', `${cur.name} is an entered secret`, 'setAppSecret')
+    const next = { ...cur, set: true, rotated_at: now() }
+    s.secrets.set(cur.name, next)
+    return next
   }),
 ]

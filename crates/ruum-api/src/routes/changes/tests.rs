@@ -214,6 +214,9 @@ fn sample(event: EventType, user: UserId) -> Value {
             "role_grant_id": id(), "role": "approver",
             "grantee": { "type": "user", "id": id() }
         }),
+        EventType::AppSecretChanged => json!({
+            "name": "STRIPE_KEY", "kind": "entered", "action": "entered"
+        }),
         EventType::AppTelemetryFieldsConfirmed => {
             json!({ "normal": 2, "personal": 1, "secret": 0 })
         }
@@ -385,13 +388,13 @@ async fn the_validator_catches_a_bad_entry() {
 
 /// Backlog P-57, design 12.7: a server of the previous release passes on an entry of a type it
 /// does not know with `data` as `{}`. The type can be one the contract already lists with
-/// required fields (here `app.secret_changed`, planned and not known to this release), so the
+/// required fields (here `app.domain_added`, planned and not known to this release), so the
 /// generic shape must validate against the envelope for every type. Non-empty data still
 /// follows the type's schema.
 #[tokio::test]
 async fn the_generic_shape_of_an_unknown_type_validates_against_the_contract() {
     let validator = envelope_validator();
-    let planned = "app.secret_changed";
+    let planned = "app.domain_added";
     assert!(
         EventType::parse(planned).is_none(),
         "pick a planned type this release does not know"
@@ -400,7 +403,7 @@ async fn the_generic_shape_of_an_unknown_type_validates_against_the_contract() {
         "tenant_id": Uuid::now_v7(), "seq": 9, "node_id": Uuid::now_v7(), "revision": 4,
         "type": planned, "actor": { "kind": "user", "id": Uuid::now_v7() },
         "on_behalf_of": null, "at": "2026-11-18T10:15:00Z",
-        "data": { "name": "DB_PASSWORD", "kind": "entered", "action": "rotated" }
+        "data": { "domain_id": Uuid::now_v7(), "host": "shop.example.test" }
     }))
     .unwrap();
     let generic = serde_json::to_value(written.generic_if_unknown()).unwrap();
@@ -414,7 +417,7 @@ async fn the_generic_shape_of_an_unknown_type_validates_against_the_contract() {
     assert!(errors(&validator, &known).is_empty());
     // Data with content still follows the type's schema.
     let mut bad = generic.clone();
-    bad["data"] = json!({ "name": 1 });
+    bad["data"] = json!({ "host": 1 });
     assert!(!errors(&validator, &bad).is_empty());
 
     // A type the contract does not list at all (a newer release wrote it): valid in the

@@ -59,7 +59,7 @@ pub mod memory;
 pub mod postgres;
 
 #[cfg(test)]
-mod conformance;
+pub(crate) mod conformance;
 #[cfg(test)]
 mod tests;
 

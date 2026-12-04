@@ -3,14 +3,13 @@
 # node22 smoke app). ops/first-sandbox-check.sh reads its pod.
 #
 # Its start prints the app secret SBX1_TEST_SECRET, which must hold only the fixed fake test
-# value of server.js (never a real value). App secrets need card W-4 (setAppSecret is a 501 stub,
-# and a deployment whose manifest lists secrets is refused with secrets_not_ready). Until W-4 is
-# built this manifest lists no secret: the app prints `sbx1-secret-unset` and the check reports
-# the redaction lines as BLOCKED. Once W-4 is built, add this line and deploy again:
-#
-#   secrets: [SBX1_TEST_SECRET]
+# value of server.js (never a real value). App secrets are card W-4: the person enters the value
+# in the app's settings (Secrets, "Enter value", preview off) before the publish; a publish
+# without it is refused (secret_missing). The value reaches the sandbox only through the
+# supervisor's launch channel, and the supervisor hides it in the app's output.
 runtime: node22
 start: node server.js
 health:
   path: /healthz
 access: public
+secrets: [SBX1_TEST_SECRET]

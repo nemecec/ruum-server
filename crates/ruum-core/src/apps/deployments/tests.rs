@@ -484,8 +484,9 @@ async fn refusals_come_before_the_answer_and_leave_nothing() {
             409,
             "runtime_not_ready",
         ),
+        // App secrets are built (card W-4); a key pair generator is not.
         (
-            b"runtime: static\nsecrets: [STRIPE_KEY]\n",
+            b"runtime: static\nsecrets:\n  SIGNING_KEY:\n    generate: ed25519-keypair\n",
             409,
             "secrets_not_ready",
         ),
@@ -2789,9 +2790,10 @@ mod node22_pipeline {
                 b"runtime: node22\nstart: node s.js\negress:\n  allow: [api.example.com]\n",
                 "/egress/allow",
             ),
+            // App secrets are built (card W-4); a key pair generator is not.
             (
-                b"runtime: node22\nstart: node s.js\nsecrets: [STRIPE_KEY]\n",
-                "/secrets",
+                b"runtime: node22\nstart: node s.js\nsecrets:\n  SIGNING_KEY:\n    generate: rsa-3072-keypair\n",
+                "/secrets/SIGNING_KEY/generate",
             ),
             // An empty allow list asks for no egress at all (Kimi I6-13, 2).
             (

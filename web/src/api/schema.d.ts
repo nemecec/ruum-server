@@ -3581,9 +3581,10 @@ export interface paths {
         };
         /**
          * List the secrets of a web app (names and states, never values)
-         * @description The secrets that the live manifest and the open previews name, with their kind
-         *     (`generated`, `entered`; `connection` later, design 9.9), whether a value is set, and
-         *     when it was set or rotated. Values are write-only (OpenBao): no operation returns them.
+         * @description The secrets that the live manifest and the open previews name, and the ones with a
+         *     stored value, with their kind (`generated`, `entered`; `connection` later, design 9.9),
+         *     whether a live value is set, and when it was set or rotated. Values are write-only
+         *     (stored only sealed with the tenant's key, card W-4): no operation returns them.
          *     Needs `edit`.
          */
         get: operations["listAppSecrets"];
@@ -3614,12 +3615,14 @@ export interface paths {
         get?: never;
         /**
          * Enter the value of a secret (write-only)
-         * @description Stores the value of an `entered` secret in OpenBao (design 9.9, kind 3: only when there
-         *     is no other way). Needs `manage`. Users only: an agent never handles a secret value in
-         *     step 3 (decision 0006-7). The value is never returned, logged or put in the journal; the
-         *     running app gets it at its next start (the platform restarts the live deployment within a
-         *     minute). A secret of kind `generated` cannot be set (`409 conflict`, hint
-         *     `rotateAppSecret`). `preview: true` lets previews of this app get the live value of this
+         * @description Stores the value of an `entered` secret, sealed with the tenant's key (design 9.9, kind
+         *     3: only when there is no other way; card W-4). Needs `manage`. Users only: an agent
+         *     never handles a secret value in step 3 (decision 0006-7). The value is never returned,
+         *     logged or put in the journal, and the idempotency layer keeps no hash of the body; the
+         *     running app gets it at its next start (the platform restarts the live deployment within
+         *     a minute). A name that no manifest names yet becomes an `entered` secret, so a value can
+         *     be entered before the first deploy. A secret of kind `generated` cannot be set (`409
+         *     conflict`, hint `rotateAppSecret`). `preview: true` lets previews of this app get the live value of this
          *     entered secret (stored state; the manifest cannot ask for it, decision 0006-5); a call
          *     may change only `preview`. The log shipper of the app redacts the current and the
          *     previous value by exact match before anything is stored. Writes `app.secret_changed`
@@ -3627,7 +3630,19 @@ export interface paths {
          */
         put: operations["setAppSecret"];
         post?: never;
-        delete?: never;
+        /**
+         * Delete the values of a secret
+         * @description Deletes every value of the secret: live and preview, current and previous (card W-4).
+         *     Needs `manage`. Users only (decision 0006-7). The secret stays in `listAppSecrets`
+         *     while a manifest names it, with `set: false`. A live deployment whose manifest names an
+         *     entered secret starts without it from its next start (the platform restarts the live
+         *     deployment within a minute), and the next publish needs a value again (`409 conflict`,
+         *     hint `secret_missing`); a generated secret gets a new value at its next deploy or start.
+         *     A secret without a value answers `204` too; a name that no manifest names and that was
+         *     never stored is `404`.
+         *     Writes `app.secret_changed` (action `removed`).
+         */
+        delete: operations["deleteAppSecret"];
         options?: never;
         head?: never;
         patch?: never;
@@ -6880,7 +6895,7 @@ export interface components {
             items: components["schemas"]["AppSecret"][];
         };
         SetAppSecretRequest: {
-            /** @description The value. Never returned, logged or stored outside OpenBao. */
+            /** @description The value. Never returned or logged; stored only sealed with the tenant's key. */
             value?: string;
             /** @description Previews get the live value of this entered secret (default false). Without `value`, only this flag changes. */
             preview?: boolean;
@@ -12233,6 +12248,42 @@ export interface operations {
             404: components["responses"]["NotFound"];
             409: components["responses"]["Conflict"];
             422: components["responses"]["ValidationFailed"];
+        };
+    };
+    deleteAppSecret: {
+        parameters: {
+            query?: never;
+            header?: {
+                /**
+                 * @description The tenant of the call. Required for users (`400 bad_request` without it). Optional for
+                 *     agent and share-link tokens, which are bound to one tenant; if sent, it must match.
+                 */
+                "Ruum-Tenant"?: components["parameters"]["TenantHeader"];
+                /**
+                 * @description A client-chosen unique key (for example a UUID) that makes the write safe to retry. The
+                 *     server keeps the first response for 24 hours per tenant, actor and key.
+                 */
+                "Idempotency-Key"?: components["parameters"]["IdempotencyKey"];
+            };
+            path: {
+                node_id: components["parameters"]["NodeId"];
+                secret_name: components["parameters"]["SecretName"];
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description The values are deleted. */
+            204: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            401: components["responses"]["Unauthenticated"];
+            403: components["responses"]["PermissionDenied"];
+            404: components["responses"]["NotFound"];
+            409: components["responses"]["Conflict"];
         };
     };
     rotateAppSecret: {

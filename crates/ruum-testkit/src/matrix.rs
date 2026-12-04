@@ -40,6 +40,8 @@ pub const USER_ONLY_OPERATIONS: &[&str] = &[
     "decideDatabaseApproval",
     // Step 3 (docs/STEP3.md card C-3).
     "setAppSecret",
+    // Card W-4.
+    "deleteAppSecret",
     "addAppDomain",
     "decideAppApproval",
     "createAppApiKey",
@@ -81,9 +83,6 @@ pub const PLANNED_OPERATIONS: &[&str] = &[
     "createDatabaseRestorePoint",
     "restoreDatabase",
     // Step 3 (web apps, issues, templates; docs/STEP3.md).
-    "listAppSecrets",
-    "setAppSecret",
-    "rotateAppSecret",
     "listAppDomains",
     "addAppDomain",
     "removeAppDomain",

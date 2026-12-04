@@ -85,6 +85,10 @@ pub enum EventType {
     AppBindingRevoked,
     AppRoleGranted,
     AppRoleRevoked,
+    /// A secret of an app got a value, lost it, or its preview flag changed (card W-4). On the
+    /// app node; the name, the kind and the action only, never a value. It changes no person's
+    /// or agent's view of any node, so it needs no feed rule of its own.
+    AppSecretChanged,
     /// A person confirmed the classes of telemetry fields (card O-2). On the app node, counts
     /// per class only; it changes no person's or agent's view of any node, so it needs no feed
     /// rule of its own.
@@ -135,6 +139,7 @@ impl EventType {
         EventType::AppBindingRevoked,
         EventType::AppRoleGranted,
         EventType::AppRoleRevoked,
+        EventType::AppSecretChanged,
         EventType::AppTelemetryFieldsConfirmed,
         EventType::AppApprovalDecided,
     ];
@@ -176,6 +181,7 @@ impl EventType {
             AppBindingRevoked => "app.binding_revoked",
             AppRoleGranted => "app.role_granted",
             AppRoleRevoked => "app.role_revoked",
+            AppSecretChanged => "app.secret_changed",
             AppTelemetryFieldsConfirmed => "app.telemetry_fields_confirmed",
             AppApprovalDecided => "app.approval_decided",
             Unknown(name) => name,
@@ -624,6 +630,9 @@ mod tests {
                     // Only a person decides a publish request (`decideAppApproval` is users
                     // only, card W-3b), so `undoAgent` never meets this entry.
                     || *e == EventType::AppApprovalDecided
+                    // A rotation cannot be undone: the old value is not given back (card W-4);
+                    // an agent never enters or removes a value (users only).
+                    || *e == EventType::AppSecretChanged
                     // The entry names the new settings only (its schema), so there is nothing
                     // to set back; an agent can only lower settings anyway.
                     || *e == EventType::AppSettingsChanged

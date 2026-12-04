@@ -653,6 +653,20 @@ impl TenantKeys {
         Ok(PseudonymKey::for_database(&tenant_key, key_node_id))
     }
 
+    /// The key that seals the secret values of a web app (card W-4,
+    /// [`PseudonymKey::derive_for_app_secrets`]), in a type that hides it from `Debug` and
+    /// overwrites it on drop. Makes the tenant key on first use. Only `apps::secrets` calls it.
+    pub(crate) async fn app_secrets_key(
+        &self,
+        tenant: TenantId,
+        app: NodeId,
+    ) -> Result<PseudonymKey> {
+        let tenant_key = self.tenant_key(tenant).await?;
+        Ok(PseudonymKey::from_bytes(
+            tenant_key.derive_for_app_secrets(app),
+        ))
+    }
+
     /// The pseudonym key of a database as the engine's handle (decision 0004-30): the key of
     /// [`TenantKeys::database_key`], handed over inside this module, so no caller outside
     /// `privacy` touches the key bytes. The engine installs it and never gives it back.

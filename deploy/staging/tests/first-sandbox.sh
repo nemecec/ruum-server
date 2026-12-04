@@ -36,8 +36,11 @@ for l in sbx1-app=node22-secret sbx1-secret-unset sbx1-secret-match= sbx1-secret
 done
 grep -n "console.log" "$APPDIR/server.js" | head -n 1 | grep -qF "sbx1-app=node22-secret" &&
   ok "first-sandbox: the app's first line is its marker" || bad "first-sandbox: the app's first output is not its marker"
+# Card W-4: the app lists its one entered secret (and nothing else in secrets).
 grep -qE '^runtime: node22$' "$APPDIR/app.yaml" && grep -qE '^start: node server.js$' "$APPDIR/app.yaml" &&
-  ! grep -qE '^secrets:' "$APPDIR/app.yaml" && ok "first-sandbox: the app is node22 and lists no secret until card W-4" ||
+  grep -qxF 'secrets: [SBX1_TEST_SECRET]' "$APPDIR/app.yaml" && [[ "$(grep -c 'SBX1_TEST_SECRET' "$APPDIR/app.yaml")" -ge 1 ]] &&
+  [[ "$(grep -cE '^secrets:' "$APPDIR/app.yaml")" == 1 ]] && grep -qF 'process.env.SBX1_TEST_SECRET' "$APPDIR/server.js" &&
+  ok "first-sandbox: the app is node22 and lists the entered secret SBX1_TEST_SECRET (card W-4)" ||
   bad "first-sandbox: app.yaml"
 jq -e '(.dependencies // {}) == {} and (.scripts // {}) == {}' "$APPDIR/package.json" >/dev/null &&
   jq -e '.packages | length == 1' "$APPDIR/package-lock.json" >/dev/null && ok "first-sandbox: the app has no dependency and no install script" ||
@@ -189,7 +192,7 @@ has "PASS runtime_launches holds exactly one launch of the pod (1 for the instan
 has "PASS the server log has no refused supervisor request and no second launch for the pod" "no refused line for the pod"
 has "PASS the new pod got exactly one launch, and runtime_launches of the app's instances grew by one (1 to 2)" "one more launch after the scale to zero and the wake"
 has "PASS the server log has no refused supervisor request and no second launch for the new pod" "no refused line for the new pod"
-has "PASS the new pod's log holds no copy of the test value" "the new pod's log"
+has "PASS the new pod got the secret at its launch, and its log shows '<hidden secret>' for it and no copy of the test value" "the new pod's log (its own secret, hidden)"
 has "PASS the hand-made copy got no launch (no row in runtime_launches for its uid)" "the copy has no row"
 has "PASS the server refused the copy's supervisor request (1 lines)" "the copy is refused (colour codes removed)"
 has "PASS the server ended the run as killed and deleted the copy" "I620-8 ends the copy"
@@ -351,13 +354,17 @@ code 1 "a server log at the byte limit fails"
 has "FAIL the ruum-server logs could not be read whole" "the server log read is incomplete, not clean"
 lacks "PASS the server log has no refused" "no absence claim on a cut server log"
 
-# The secret is not set (card W-4): BLOCKED, the other checks still run.
+# The app started without its secret (an old deployment, or the value was deleted after the
+# publish): BLOCKED with the person's steps, never a PASS; the other checks still run.
 scenario unset
 printf '%s\n' 'sbx1-app=node22-secret' 'sbx1-secret-unset' >"$F/pod.log"
 grep -v hidden "$F/cri.log" >"$F/c" && mv "$F/c" "$F/cri.log"
 run --app "$APP" --host h.example
 code 3 "an app without its secret is BLOCKED, not passed"
-has "BLOCKED the app has no SBX1_TEST_SECRET: app secrets need card W-4" "the blocked line names W-4"
+has "BLOCKED the app started without SBX1_TEST_SECRET" "the blocked line names the secret"
+has "enter $VALUE in the app's settings" "the blocked line gives the person's step"
+lacks "card W-4" "the blocked line no longer waits for card W-4"
+lacks "PASS kubectl logs of the pod show" "no redaction PASS without the secret"
 has "PASS the server ended the run as killed and deleted the copy" "the other checks still run without the secret"
 
 # The wake.
@@ -384,6 +391,17 @@ scenario newleak
 echo "sbx1-secret-out=$VALUE" >>"$F/new.log"
 run --app "$APP" --host h.example
 code 1 "the test value in the new pod's log fails"
+# Card W-4 (Kimi review, finding 7): a woken pod without the secret is no PASS.
+scenario newunset
+printf '%s\n' 'sbx1-app=node22-secret' 'sbx1-secret-unset' >"$F/new.log"
+run --app "$APP" --host h.example
+code 1 "a new pod that started without the secret fails"
+has "FAIL the new pod started without SBX1_TEST_SECRET" "it says the new pod has no secret"
+lacks "PASS the new pod got the secret" "no secret PASS for the new pod"
+scenario newbare
+printf '%s\n' 'sbx1-app=node22-secret' 'sbx1-secret-match=yes' >"$F/new.log"
+run --app "$APP" --host h.example
+code 1 "a new pod log without the hidden secret lines fails"
 
 # The copy (without --host: on the first pod).
 scenario stays

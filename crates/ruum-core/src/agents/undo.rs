@@ -432,6 +432,8 @@ pub async fn invert(s: &Services, ctx: &Context, e: &JournalEntry) -> Result<Opt
         AppDeployed | AppDeploymentFailed | AppRolledBack => return Ok(None),
         // `undo_action` gives `None` (card B-1).
         AppBindingGranted | AppBindingRevoked => return Ok(None),
+        // `undo_action` gives `None`: a rotation is not undone (card W-4).
+        AppSecretChanged => return Ok(None),
         // `undo_action` gives `None`: only a person decides an approval.
         DatabaseApprovalDecided => return Ok(None),
         // `undo_action` gives `None`: the branch's `node.created` entry trashes the branch.

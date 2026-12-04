@@ -1499,6 +1499,36 @@
       "tone": "neutral",
       "maxLength": 16
     },
+    "apps.secrets.delete": {
+      "description": "Apps page and app pages (web apps of a space: previews, versions, settings). Button: delete a secret's value.",
+      "tone": "neutral",
+      "maxLength": 24
+    },
+    "apps.secrets.delete.named": {
+      "description": "Apps page and app pages (web apps of a space: previews, versions, settings). Accessible name of the delete button; {name} is the secret's name.",
+      "tone": "neutral",
+      "maxLength": 60
+    },
+    "apps.secrets.delete.text": {
+      "description": "Apps page and app pages (web apps of a space: previews, versions, settings). Text of the confirm dialog before a value is deleted.",
+      "tone": "calm",
+      "maxLength": 140
+    },
+    "apps.secrets.delete.title": {
+      "description": "Apps page and app pages (web apps of a space: previews, versions, settings). Title of the confirm dialog before a value is deleted.",
+      "tone": "neutral",
+      "maxLength": 60
+    },
+    "apps.secrets.deleted": {
+      "description": "Apps page and app pages (web apps of a space: previews, versions, settings). Toast after a value was deleted.",
+      "tone": "calm",
+      "maxLength": 60
+    },
+    "apps.secrets.enter": {
+      "description": "Apps page and app pages (web apps of a space: previews, versions, settings). Button: open the field for a secret's value.",
+      "tone": "neutral",
+      "maxLength": 24
+    },
     "apps.secrets.entered": {
       "description": "Apps page and app pages (web apps of a space: previews, versions, settings). Secret kind.",
       "tone": "neutral",
@@ -1508,6 +1538,11 @@
       "description": "Apps page and app pages (web apps of a space: previews, versions, settings). Secret kind.",
       "tone": "neutral",
       "maxLength": 20
+    },
+    "apps.secrets.missing": {
+      "description": "Apps page and app pages (web apps of a space: previews, versions, settings). Warning under an entered secret without a value.",
+      "tone": "calm",
+      "maxLength": 80
     },
     "apps.secrets.namesOnly": {
       "description": "Apps page and app pages (web apps of a space: previews, versions, settings). Note under the secrets.",
@@ -1523,6 +1558,76 @@
       "description": "Apps page and app pages (web apps of a space: previews, versions, settings). No secrets in app.yaml.",
       "tone": "neutral",
       "maxLength": 50
+    },
+    "apps.secrets.preview": {
+      "description": "Apps page and app pages (web apps of a space: previews, versions, settings). Checkbox: previews get the live value of this entered secret.",
+      "tone": "neutral",
+      "maxLength": 48
+    },
+    "apps.secrets.previewHelp": {
+      "description": "Apps page and app pages (web apps of a space: previews, versions, settings). Help under the preview checkbox.",
+      "tone": "calm",
+      "maxLength": 100
+    },
+    "apps.secrets.readOnly": {
+      "description": "Apps page and app pages (web apps of a space: previews, versions, settings). Note for people who cannot change secrets; {app} is the app's name.",
+      "tone": "calm",
+      "maxLength": 90
+    },
+    "apps.secrets.replace": {
+      "description": "Apps page and app pages (web apps of a space: previews, versions, settings). Button: open the field for a new value of a secret that has one.",
+      "tone": "neutral",
+      "maxLength": 24
+    },
+    "apps.secrets.rotate": {
+      "description": "Apps page and app pages (web apps of a space: previews, versions, settings). Button: Ruum makes a new value for a generated secret.",
+      "tone": "neutral",
+      "maxLength": 24
+    },
+    "apps.secrets.rotate.text": {
+      "description": "Apps page and app pages (web apps of a space: previews, versions, settings). Text of the confirm dialog before a new value is made.",
+      "tone": "calm",
+      "maxLength": 120
+    },
+    "apps.secrets.rotate.title": {
+      "description": "Apps page and app pages (web apps of a space: previews, versions, settings). Title of the confirm dialog before a new value is made.",
+      "tone": "neutral",
+      "maxLength": 60
+    },
+    "apps.secrets.rotated": {
+      "description": "Apps page and app pages (web apps of a space: previews, versions, settings). Toast after a new value was made.",
+      "tone": "calm",
+      "maxLength": 60
+    },
+    "apps.secrets.save": {
+      "description": "Apps page and app pages (web apps of a space: previews, versions, settings). Button: send the value.",
+      "tone": "neutral",
+      "maxLength": 24
+    },
+    "apps.secrets.saved": {
+      "description": "Apps page and app pages (web apps of a space: previews, versions, settings). Toast after a value was saved.",
+      "tone": "calm",
+      "maxLength": 120
+    },
+    "apps.secrets.saved.preview": {
+      "description": "Apps page and app pages (web apps of a space: previews, versions, settings). Toast after the preview switch of a secret changed.",
+      "tone": "calm",
+      "maxLength": 60
+    },
+    "apps.secrets.set": {
+      "description": "Apps page and app pages (web apps of a space: previews, versions, settings). Badge: the secret has a value.",
+      "tone": "neutral",
+      "maxLength": 20
+    },
+    "apps.secrets.unset": {
+      "description": "Apps page and app pages (web apps of a space: previews, versions, settings). Badge: the secret has no value.",
+      "tone": "neutral",
+      "maxLength": 20
+    },
+    "apps.secrets.value": {
+      "description": "Apps page and app pages (web apps of a space: previews, versions, settings). Label of the password field for a secret's value; {name} is the secret's name.",
+      "tone": "neutral",
+      "maxLength": 60
     },
     "apps.settings.access": {
       "description": "Apps page and app pages (web apps of a space: previews, versions, settings). Settings section heading.",

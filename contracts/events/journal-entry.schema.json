@@ -1482,7 +1482,6 @@
         "database.restore_started",
         "database.restored",
         "database.restore_failed",
-        "app.secret_changed",
         "app.domain_added",
         "app.domain_removed",
         "app.api_key_created",

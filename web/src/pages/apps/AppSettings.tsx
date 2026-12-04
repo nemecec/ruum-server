@@ -1,5 +1,6 @@
 // The Settings tab of an app (card UI-APPS; docs/ux/apps/screens.md A15 and A12): who can use it,
-// its app roles and who holds them, the names of its secrets, and its address. Public apps need the
+// its app roles and who holds them, its secrets (names and state; values are entered, replaced and
+// deleted, never shown), and its address. Public apps need the
 // approval of Ruum's team for the space (decision 22): the page says so instead of a raw error.
 
 import { useState, type FormEvent } from 'react'
@@ -12,6 +13,7 @@ import {
   Badge,
   Button,
   Card,
+  Checkbox,
   Code,
   ConfirmDialog,
   CopyField,
@@ -32,7 +34,22 @@ import {
   useToast,
 } from '../../ui'
 import { t } from '../../i18n'
-import { addRoleGrant, getTenant, listRoleGrants, listRoles, removeRoleGrant, updateSettings, type App, type AppRole, type RoleGrant } from './api'
+import {
+  addRoleGrant,
+  deleteSecret,
+  getTenant,
+  listRoleGrants,
+  listRoles,
+  listSecrets,
+  removeRoleGrant,
+  rotateSecret,
+  setSecret,
+  updateSettings,
+  type App,
+  type AppRole,
+  type AppSecret,
+  type RoleGrant,
+} from './api'
 import { AppErrorNote } from './AppError'
 
 export function AppSettingsTab({ app, onChanged }: { app: App; onChanged: () => void }) {
@@ -348,43 +365,198 @@ function RolesCard({ app }: { app: App }) {
   )
 }
 
-type SecretInfo = { name: string; generated: boolean }
-
-/** The secrets that the live version's app.yaml names: a list of names, or names with `generate` or `entered`. */
-function manifestSecrets(app: App): SecretInfo[] {
+/**
+ * The secrets that the live version's app.yaml names (a list of names, or names with `generate`
+ * or `entered`), as rows without state: what a person without edit sees.
+ */
+function manifestSecrets(app: App): AppSecret[] {
   const s = app.live_deployment?.manifest?.secrets as unknown
-  if (Array.isArray(s)) return s.filter((x): x is string => typeof x === 'string').map((name) => ({ name, generated: false }))
+  const row = (name: string, generated: boolean): AppSecret => ({
+    name,
+    kind: generated ? 'generated' : 'entered',
+    set: false,
+    preview: false,
+    rotate_days: null,
+    set_at: null,
+    rotated_at: null,
+  })
+  if (Array.isArray(s)) return s.filter((x): x is string => typeof x === 'string').map((name) => row(name, false))
   if (s && typeof s === 'object') {
-    return Object.entries(s as Record<string, unknown>).map(([name, v]) => ({
-      name,
-      generated: Boolean(v && typeof v === 'object' && 'generate' in (v as object)),
-    }))
+    return Object.entries(s as Record<string, unknown>).map(([name, v]) => row(name, Boolean(v && typeof v === 'object' && 'generate' in (v as object))))
   }
   return []
 }
 
-/** Secrets, names only (APP-8): values are never shown. Entering a value is not in the API yet (planned). */
+/**
+ * Secrets (card W-4; APP-8): names and state only, never a value, also not to the person who
+ * entered it. People who manage the app enter a value (a password field, sent once), replace it,
+ * delete it, choose whether previews get it, and make a new value for a secret Ruum generates.
+ * Everyone else with edit sees the names.
+ */
 function SecretsCard({ app }: { app: App }) {
-  const secrets = manifestSecrets(app)
+  const { tenant } = useTenant()
+  const { toast } = useToast()
+  // listAppSecrets needs edit (deploy); a person who only uses the app sees the names that the
+  // live app.yaml declares, without their state.
+  const canList = Boolean(app.my_permissions?.deploy)
+  const secrets = useApi(
+    () => (canList ? listSecrets(app.node.id) : Promise.resolve({ items: manifestSecrets(app) })),
+    [app.node.id, canList],
+  )
+  const canChange = Boolean(app.my_permissions?.configure)
+  const [editing, setEditing] = useState<string | null>(null)
+  const [value, setValue] = useState('')
+  const [busy, setBusy] = useState(false)
+  const [error, setError] = useState<unknown>()
+  const [asking, setAsking] = useState<{ kind: 'delete' | 'rotate'; name: string } | null>(null)
+
+  async function run(work: () => Promise<unknown>, done: string) {
+    setBusy(true)
+    setError(undefined)
+    try {
+      await work()
+      toast(done)
+      secrets.reload()
+    } catch (e) {
+      setError(e)
+    } finally {
+      setBusy(false)
+    }
+  }
+
+  async function save(e: FormEvent, name: string) {
+    e.preventDefault()
+    if (!value) return
+    const sent = value
+    await run(() => setSecret(app.node.id, name, { value: sent }), t('apps.secrets.saved', { name }))
+    // The value leaves the page's state at once, saved or not.
+    setValue('')
+    setEditing(null)
+  }
+
   return (
     <Card aria-labelledby="secrets-title">
       <Stack gap={3}>
         <h2 id="secrets-title">{t('apps.secrets')}</h2>
-        <List>
-          {secrets.length === 0 && <ListEmpty>{app.live_deployment ? t('apps.secrets.none') : t('apps.secrets.noLive')}</ListEmpty>}
-          {secrets.map((s) => (
-            <ListRow key={s.name}>
-              <Code>{s.name}</Code>
-              <Text as="span" tone="muted" size="sm">
-                {s.generated ? t('apps.secrets.generated') : t('apps.secrets.entered')}
-              </Text>
-            </ListRow>
-          ))}
-        </List>
+        <Loaded state={secrets}>
+          {({ items }) => (
+            <List>
+              {items.length === 0 && <ListEmpty>{app.live_deployment ? t('apps.secrets.none') : t('apps.secrets.noLive')}</ListEmpty>}
+              {items.map((s: AppSecret) => {
+                const entered = s.kind === 'entered'
+                return (
+                  <ListRow key={s.name} block>
+                    <Row gap={2}>
+                      <Code>{s.name}</Code>
+                      <Text as="span" tone="muted" size="sm">
+                        {entered ? t('apps.secrets.entered') : t('apps.secrets.generated')}
+                      </Text>
+                      {canList && (s.set ? <Badge>{t('apps.secrets.set')}</Badge> : <Badge tone="warning">{t('apps.secrets.unset')}</Badge>)}
+                    </Row>
+                    {canList && entered && !s.set && <Note tone="warning">{t('apps.secrets.missing', { name: s.name })}</Note>}
+                    {canChange && entered && (
+                      <Checkbox
+                        checked={s.preview}
+                        disabled={busy}
+                        onChange={(e) => {
+                          const on = e.target.checked
+                          void run(() => setSecret(app.node.id, s.name, { preview: on }), t('apps.secrets.saved.preview', { name: s.name }))
+                        }}
+                        label={t('apps.secrets.preview')}
+                        aria-describedby={`secret-preview-${s.name}`}
+                      />
+                    )}
+                    {canChange && entered && (
+                      <Text id={`secret-preview-${s.name}`} tone="muted" size="sm">
+                        {t('apps.secrets.previewHelp')}
+                      </Text>
+                    )}
+                    {canChange && editing === s.name && (
+                      <Stack as="form" gap={2} onSubmit={(e: FormEvent) => void save(e, s.name)}>
+                        <Field label={t('apps.secrets.value', { name: s.name })}>
+                          <TextInput
+                            type="password"
+                            autoComplete="off"
+                            spellCheck={false}
+                            required
+                            maxLength={8192}
+                            value={value}
+                            onChange={(e) => setValue(e.target.value)}
+                          />
+                        </Field>
+                        <Actions align="start">
+                          <Button type="submit" variant="primary" busy={busy} disabled={busy || !value}>
+                            {t('apps.secrets.save')}
+                          </Button>
+                          <Button
+                            type="button"
+                            onClick={() => {
+                              setValue('')
+                              setEditing(null)
+                            }}
+                          >
+                            {t('common.cancel')}
+                          </Button>
+                        </Actions>
+                      </Stack>
+                    )}
+                    {canChange && editing !== s.name && (
+                      <Actions align="start">
+                        {entered ? (
+                          <Button
+                            size="sm"
+                            disabled={busy}
+                            onClick={() => {
+                              setValue('')
+                              setEditing(s.name)
+                            }}
+                          >
+                            {s.set ? t('apps.secrets.replace') : t('apps.secrets.enter')}
+                          </Button>
+                        ) : (
+                          <Button size="sm" disabled={busy || !s.set} onClick={() => setAsking({ kind: 'rotate', name: s.name })}>
+                            {t('apps.secrets.rotate')}
+                          </Button>
+                        )}
+                        {entered && s.set && (
+                          <Button
+                            size="sm"
+                            disabled={busy}
+                            aria-label={t('apps.secrets.delete.named', { name: s.name })}
+                            onClick={() => setAsking({ kind: 'delete', name: s.name })}
+                          >
+                            {t('apps.secrets.delete')}
+                          </Button>
+                        )}
+                      </Actions>
+                    )}
+                  </ListRow>
+                )
+              })}
+            </List>
+          )}
+        </Loaded>
+        <AppErrorNote error={error} space={tenant.name} />
         <Text tone="muted" size="sm">
           {t('apps.secrets.namesOnly')}
         </Text>
+        {!canChange && <Text tone="muted" size="sm">{t('apps.secrets.readOnly', { app: app.node.name })}</Text>}
       </Stack>
+      {asking && (
+        <ConfirmDialog
+          title={asking.kind === 'delete' ? t('apps.secrets.delete.title', { name: asking.name }) : t('apps.secrets.rotate.title', { name: asking.name })}
+          message={asking.kind === 'delete' ? t('apps.secrets.delete.text') : t('apps.secrets.rotate.text')}
+          confirmLabel={asking.kind === 'delete' ? t('apps.secrets.delete') : t('apps.secrets.rotate')}
+          danger={asking.kind === 'delete'}
+          onClose={() => setAsking(null)}
+          onConfirm={async () => {
+            const a = asking
+            setAsking(null)
+            if (a.kind === 'delete') await run(() => deleteSecret(app.node.id, a.name), t('apps.secrets.deleted', { name: a.name }))
+            else await run(() => rotateSecret(app.node.id, a.name), t('apps.secrets.rotated', { name: a.name }))
+          }}
+        />
+      )}
     </Card>
   )
 }

@@ -1085,7 +1085,7 @@ pub fn case(op: &str, w: &World) -> Option<IsolationCase> {
         | "getAppTrace"
         | "listAppTelemetryFields"
         | "getProjectPublication" => addressed_case(NotFound, None),
-        "updateAppSettings" | "setAppSecret" | "rotateAppSecret" => {
+        "updateAppSettings" | "setAppSecret" | "rotateAppSecret" | "deleteAppSecret" => {
             addressed_case(NotFound, Some(("getApp", o)))
         }
         "createAppDeployment" => {
