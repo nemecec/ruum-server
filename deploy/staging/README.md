@@ -835,23 +835,31 @@ The orchestrator (the platform first, then the checks, then the switch):
     (node22, no dependency): its start prints the app secret `SBX1_TEST_SECRET` on stdout and
     stderr, it answers `/healthz`, and `/proc1` tries to write to `/proc/1/fd/1` and answers the
     result. The secret must hold only the fixed fake test value `ruum-sbx1-fixed-test-value-0001`
-    (in `server.js`), never a real value. App secrets need card W-4: `setAppSecret` is a stub and
-    a deployment whose manifest lists secrets is refused (`secrets_not_ready`), so until W-4 is
-    built `app.yaml` lists no secret and the check prints the redaction line as `BLOCKED`; every
-    other line runs. Once W-4 is built, a card adds `secrets: [SBX1_TEST_SECRET]` to its
-    `app.yaml`.
+    (in `server.js`), never a real value. Its `app.yaml` lists the entered secret
+    (`secrets: [SBX1_TEST_SECRET]`, card W-4): the value is stored sealed with the tenant key,
+    never shown again, and reaches the pod only through the supervisor's launch channel (no
+    Kubernetes Secret, nothing in the pod spec). A publish without the value is refused (`409`,
+    hint `secret_missing`).
 
-    The person:
+    The person (about 10 minutes; needs a release with card W-4 on staging):
     1. Sign in at `https://staging.ruum.space` with a test account (public apps approved for the
        test tenant, as for the smoke app in "node22 apps on staging" step 6).
     2. Upload the folder `deploy/staging/testapps/node22-secret` and deploy it from the web UI
-       (new app, pick the folder). Wait until the preview's stages `build`, `image`, `start` and
-       `check` are done.
-    3. Only after W-4: in the app's settings, set the secret `SBX1_TEST_SECRET` to
-       `ruum-sbx1-fixed-test-value-0001` (with "preview" off) and save.
-    4. Publish the app. Give the orchestrator its host
-       (`<app>.<tenant slug>.apps.staging.ruumapps.net`) and its app ID (from the app's address in
-       the UI), and open the host once in the browser so that the app runs.
+       (new app, pick the folder; an app made before W-4 also works: deploy a new preview of
+       the uploaded folder so that its `app.yaml` with `secrets` is the one deployed). Wait until
+       the preview's stages `build`, `image`, `start` and `check` are done. (The preview runs
+       without the secret: previews get an entered value only with "Previews get this value
+       too".)
+    3. Open the app's page, tab **Settings**, card **Secrets**. The row `SBX1_TEST_SECRET` shows
+       "No value yet". Click **Enter value**, type `ruum-sbx1-fixed-test-value-0001` exactly, and
+       click **Save value**. Leave **Previews get this value too** off. The row now shows "Value
+       set"; the value is never shown again.
+    4. Publish the app (redeploy: the live instance starts with the value). If the app was
+       live before step 3, Ruum restarts it within a minute after the save; publish again anyway
+       when the check said the copy ended its run (step 3 of the orchestrator). Give the
+       orchestrator its host (`<app>.<tenant slug>.apps.staging.ruumapps.net`) and its app ID
+       (from the app's address in the UI), and open the host once in the browser so that the
+       app runs.
 
     The orchestrator:
     1. Find the pod: `deploy/staging/tool.sh kubectl -n ruum-apps get pods -l
@@ -878,9 +886,12 @@ The orchestrator (the platform first, then the checks, then the switch):
        within about a minute the server ends the run as killed and deletes the copy (`... that its
        run's seal does not name ... is ended (backlog I620-8)`). A log read that reaches the byte
        limit fails (incomplete). Exit 0: every line `PASS`; 1: a `FAIL` (a defect: stop and report
-       it); 3: `BLOCKED` lines only (the secret before W-4; the server ended the copy before its
-       supervisor asked, or saw the pod gone before the copy was there: publish again and run the
-       check again). `--no-copy` leaves out the copy; without `--host` the wake is left out.
+       it); 3: `BLOCKED` lines only (the app started without its secret: the person does steps 3
+       and 4 again; the server ended the copy before its supervisor asked, or saw the pod gone
+       before the copy was there: publish again and run the check again). `--no-copy` leaves out
+       the copy; without `--host` the wake is left out. Run it first with `--host`; record the
+       result (the PASS, FAIL and BLOCKED lines, never app output) in `docs/STATUS.md` (backlog
+       T-121).
     3. After the copy the app's run has ended as killed, and a request does not restart an
        exited instance (it answers "crashed"): the person deploys and publishes the app again
        (steps 2 and 4) before the next run of the check.

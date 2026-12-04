@@ -618,6 +618,9 @@ not_exposed:
   - operation: setAppSecret
     reason: user_only
     note: 'a person enters a secret value; agents never handle secret values'
+  - operation: deleteAppSecret
+    reason: user_only
+    note: 'a person deletes a secret value; agents never handle secret values'
   - operation: addAppDomain
     reason: user_only
     note: 'a person adds a custom domain (public exposure)'

@@ -19,7 +19,8 @@
 //! are not built yet: `migrations` (`migrations_not_ready`: D-2), a runtime other than `static`
 //! (`runtime_not_ready`; `node22` is built by card I6-13 and runs only when the server set a
 //! builder, [`node22`], which also lists the parts of a node22 manifest that still refuse) and
-//! `secrets` (`secrets_not_ready`: W-4), and the
+//! `secrets` without a secret store (`secrets_not_ready`; card W-4, [`super::secrets`]: a key
+//! pair generator still refuses; a stored secret of another kind is `409`), and the
 //! bindings ([`super::bindings`], card B-1: the resolution and the deployer check, `403`
 //! `binding_not_allowed`, `422` for a role rule, `409 bindings_not_ready` for database and API
 //! bindings). With no binding the stage `bindings` is `skipped`; with node bindings it writes
@@ -373,7 +374,7 @@ fn validation(message: impl Into<String>, pointer: &str) -> Error {
 }
 
 /// `409 conflict` of a manifest part whose card is not built yet (fail closed).
-fn not_ready(what: &str, hint: &str, pointer: &str) -> Error {
+pub(crate) fn not_ready(what: &str, hint: &str, pointer: &str) -> Error {
     Error::Api(
         ApiError::new(
             ErrorCode::Conflict,
@@ -419,6 +420,7 @@ pub(crate) fn checked_manifest(
     unpacked: &archive::Unpacked,
     plan: &AppPlanLimits,
     node22_on: bool,
+    secrets_on: bool,
 ) -> Result<Value> {
     let Some(entry) = unpacked.get("app.yaml") else {
         return Err(Error::Api(
@@ -449,13 +451,14 @@ pub(crate) fn checked_manifest(
     if !result.valid {
         return Err(manifest_error(&result.problems));
     }
-    fail_closed(&manifest, node22_on)?;
+    fail_closed(&manifest, node22_on, secrets_on)?;
     Ok(manifest)
 }
 
 /// The parts of a manifest whose cards are not built yet refuse the deployment (fail closed).
-/// `node22_on`: the server has a builder for node22 ([`AppService::set_node22`]).
-pub(crate) fn fail_closed(m: &Value, node22_on: bool) -> Result<()> {
+/// `node22_on`: the server has a builder for node22 ([`AppService::set_node22`]);
+/// `secrets_on`: the server has a secret store ([`AppService::set_secrets`], card W-4).
+pub(crate) fn fail_closed(m: &Value, node22_on: bool, secrets_on: bool) -> Result<()> {
     let runtime = m.get("runtime").and_then(Value::as_str);
     let server = node22_on && runtime == Some(node22::RUNTIME);
     if runtime != Some("static") && !server {
@@ -482,7 +485,11 @@ pub(crate) fn fail_closed(m: &Value, node22_on: bool) -> Result<()> {
         ));
     }
     if non_empty("secrets") {
-        return Err(not_ready("app secrets", "secrets_not_ready", "/secrets"));
+        if !secrets_on {
+            return Err(not_ready("app secrets", "secrets_not_ready", "/secrets"));
+        }
+        // Card W-4: the key pair generators are not built.
+        super::secrets::refuse_unbuilt(m)?;
     }
     Ok(())
 }
@@ -710,11 +717,12 @@ impl AppService {
         // The slot goes into the blocking task and comes back with its result: a cancelled
         // request cannot free the slot while the unpacking still runs (Kimi W-2s run 11, 4).
         let node22_on = self.node22().is_some();
+        let secrets_on = self.secrets().is_some();
         let ((packed, manifest, files, need, privacy), slot) =
             blocking_with_slot(slot, move || {
                 let unpacked =
                     archive::unpack(&packed.bytes, &limits).map_err(|r| r.into_error())?;
-                let manifest = checked_manifest(&unpacked, &plan, node22_on)?;
+                let manifest = checked_manifest(&unpacked, &plan, node22_on, secrets_on)?;
                 // Card O-2: the privacy file's suggestions (a direct `422` when it is bad).
                 let privacy = privacy_file(&unpacked, &manifest)?;
                 // A node22 app has no site: the builder makes its image from the archive.
@@ -749,6 +757,10 @@ impl AppService {
             .await?;
         super::bindings::refuse_not_ready(&resolved)?;
         let has_bindings = !resolved.is_empty();
+        // Card W-4: the kinds of the manifest's secrets match the stored ones, and the
+        // generated secrets have preview values before the preview starts.
+        self.prepare_secrets(ctx, app, &manifest, Environment::Preview)
+            .await?;
         // The storage quota (backlog W2S-1): a site whose new objects (files and index) do
         // not fit is a direct `403 quota_exceeded`; the image stage checks again under the
         // site lock.
@@ -940,6 +952,11 @@ impl AppService {
         // principal (an app, a group) is refused, so a new kind never goes live by default
         // (review W-2s, 4).
         if ctx.actor.is_agent() {
+            // Card W-4: the secrets that must be set come before the approval (the order of
+            // checks of an agent's publish, docs/STEP3.md).
+            if let Some(m) = dep.manifest.as_ref() {
+                self.check_live_secrets(ctx.tenant, app, m).await?;
+            }
             let approval = self.request_approval(ctx, &row, &dep, public_url).await?;
             return Ok(Published::ApprovalRequired(json!({ "approval": approval })));
         }
@@ -1084,7 +1101,11 @@ impl AppService {
             .clone()
             .ok_or_else(|| Error::Internal(format!("deployment {} has no manifest", dep.id)))?;
         // The rules of today, also for an old deployment.
-        fail_closed(&manifest, self.node22().is_some())?;
+        fail_closed(&manifest, self.node22().is_some(), self.secrets().is_some())?;
+        // Card W-4: every entered secret has a value, and the generated ones get their live
+        // values (made when missing) before anything switches.
+        self.prepare_secrets(ctx, app.node_id, &manifest, Environment::Live)
+            .await?;
         let server = node22::is_server(&manifest);
         let image_digest = if server {
             Some(dep.image_digest.clone().ok_or_else(|| {
@@ -1365,6 +1386,12 @@ impl AppService {
         loop {
             if let Err(e) = self.sweep_previews().await {
                 tracing::warn!(error = %e, "the preview sweeper failed");
+            }
+            // Scheduled rotations of generated secrets (card W-4).
+            match self.rotate_due_secrets().await {
+                Ok(0) => {}
+                Ok(n) => tracing::info!(rotated = n, "app secrets rotated on schedule"),
+                Err(e) => tracing::warn!(error = %e, "the rotation of app secrets failed"),
             }
             // Static objects that a server of an earlier release wrote into the blob bucket
             // (decision 0008-4) are copied; the copies there stay, so a rollback to that release

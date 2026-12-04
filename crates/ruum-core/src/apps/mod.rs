@@ -308,6 +308,9 @@ pub struct AppParts {
     /// pool; `None` in memory, where [`install`] builds the memory store over the memory
     /// database rows (backlog D5-9).
     pub app_roles: Option<Arc<dyn crate::databases::app_roles::AppRoleStore>>,
+    /// The store of app secret values (card W-4): Postgres with a pool, memory without.
+    /// [`install`] turns secrets on with it and the tenant keys of the services.
+    pub secrets: Arc<dyn secrets::SecretStore>,
 }
 
 /// The in-memory runtime driver, whose usage records go nowhere yet (a static image runs no
@@ -331,6 +334,7 @@ impl AppParts {
     pub fn memory(journal: Option<Arc<crate::journal::memory::MemoryJournal>>) -> Self {
         Self {
             roles: Arc::new(roles::memory::MemoryRoleStore::new(journal.clone())),
+            secrets: Arc::new(secrets::memory::MemorySecretStore::new(journal.clone())),
             store: Arc::new(store::memory::MemoryAppStore::new(journal)),
             usage: Arc::new(MemoryUsageSink::new()),
             config: AppConfig::default(),
@@ -344,6 +348,7 @@ impl AppParts {
     pub fn postgres(pool: sqlx::PgPool) -> Self {
         Self {
             roles: Arc::new(roles::postgres::PgRoleStore::new(pool.clone())),
+            secrets: Arc::new(secrets::postgres::PgSecretStore::new(pool.clone())),
             app_roles: Some(Arc::new(crate::databases::app_roles::PgAppRoleStore::new(
                 pool.clone(),
             ))),
@@ -361,6 +366,7 @@ impl AppParts {
 /// puts the service into `services.apps`. Call it after the database area is installed.
 pub fn install(services: &mut crate::Services, parts: AppParts) -> Result<()> {
     let app_roles = parts.app_roles.clone();
+    let secret_store = parts.secrets.clone();
     services.apps = build(
         services.nodes.clone(),
         services.authz.clone(),
@@ -374,6 +380,11 @@ pub fn install(services: &mut crate::Services, parts: AppParts) -> Result<()> {
         },
     )?;
     install_database_bindings(services, app_roles);
+    // App secrets (card W-4): sealed with the tenant keys of the services.
+    services.apps.set_secrets(secrets::AppSecrets::new(
+        secret_store,
+        services.tenant_keys.clone(),
+    ));
     Ok(())
 }
 
@@ -487,6 +498,9 @@ pub struct AppService {
     /// The builder and the settings of node22 deployments (card I6-13), once
     /// [`AppService::set_node22`] ran; without them a node22 manifest is `runtime_not_ready`.
     node22: std::sync::RwLock<Option<Arc<deployments::node22::Node22>>>,
+    /// The secret store and the tenant keys (card W-4), once [`AppService::set_secrets`] ran;
+    /// without them a manifest with `secrets` is `secrets_not_ready`.
+    secrets: std::sync::RwLock<Option<Arc<secrets::AppSecrets>>>,
     /// A storage limit for every tenant instead of the plan's (the tests of the static quota).
     #[cfg(test)]
     storage_limit_override: std::sync::Mutex<Option<i64>>,
@@ -586,6 +600,7 @@ impl AppService {
             site_locks: static_gc::SiteLocks::default(),
             db_bindings: Default::default(),
             node22: std::sync::RwLock::new(None),
+            secrets: std::sync::RwLock::new(None),
             #[cfg(test)]
             storage_limit_override: std::sync::Mutex::new(None),
             #[cfg(test)]

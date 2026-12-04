@@ -195,6 +195,64 @@ describe('apps (card UI-APPS)', () => {
     expect(screen.getByText('This app needs no secrets.')).toBeInTheDocument()
   })
 
+  it('enters, replaces and deletes a secret value without ever showing it, and rotates a generated one (card W-4)', async () => {
+    const s = appState(appIds.app)
+    const live = s.deployments.find((d) => d.id === appIds.live2)!
+    live.manifest = { runtime: 'static', secrets: { STRIPE_KEY: { entered: true }, SESSION_KEY: { generate: 'random-32-bytes' } } }
+    const seen = recordRequests()
+    const { user } = renderApp(`${app}/settings`)
+    const card = (await screen.findByRole('heading', { name: 'Secrets' })).closest('section, div')! as HTMLElement
+    expect(await within(card).findByText('STRIPE_KEY')).toBeInTheDocument()
+    expect(within(card).getByText('SESSION_KEY')).toBeInTheDocument()
+    expect(within(card).getByText('STRIPE_KEY needs a value before you publish.')).toBeInTheDocument()
+    // Enter a value: a password field, sent once, then gone from the page.
+    await user.click(within(card).getByRole('button', { name: 'Enter value' }))
+    const field = within(card).getByLabelText('New value for STRIPE_KEY')
+    expect(field).toHaveAttribute('type', 'password')
+    expect(field).toHaveAttribute('autocomplete', 'off')
+    await user.type(field, 'sk_test_typed')
+    await user.click(within(card).getByRole('button', { name: 'Save value' }))
+    expect(await screen.findByText('The value of STRIPE_KEY is saved. The app gets it at its next start, within a minute.')).toBeInTheDocument()
+    const put = seen.find((r) => r.method === 'PUT' && r.path.endsWith('/secrets/STRIPE_KEY'))
+    expect(put?.body).toEqual({ value: 'sk_test_typed' })
+    expect(within(card).queryByLabelText('New value for STRIPE_KEY')).not.toBeInTheDocument()
+    expect(document.body.innerHTML).not.toContain('sk_test_typed')
+    expect(await within(card).findByRole('button', { name: 'Replace value' })).toBeInTheDocument()
+    // Previews get it only when the person turns it on.
+    await user.click(within(card).getByRole('checkbox', { name: 'Previews get this value too' }))
+    await waitFor(() => expect(seen.some((r) => r.method === 'PUT' && JSON.stringify(r.body) === '{"preview":true}')).toBe(true))
+    // Delete, after a confirmation.
+    await user.click(within(card).getByRole('button', { name: 'Delete the value of STRIPE_KEY' }))
+    await user.click(within(await dialog('Delete the value of STRIPE_KEY?')).getByRole('button', { name: 'Delete value' }))
+    expect(await screen.findByText('The value of STRIPE_KEY is deleted.')).toBeInTheDocument()
+    expect(seen.some((r) => r.method === 'DELETE' && r.path.endsWith('/secrets/STRIPE_KEY'))).toBe(true)
+    // A generated secret: a new value, never one typed in.
+    await user.click(within(card).getByRole('button', { name: 'Make a new value' }))
+    await user.click(within(await dialog('Make a new value for SESSION_KEY?')).getByRole('button', { name: 'Make a new value' }))
+    expect(await screen.findByText('SESSION_KEY has a new value.')).toBeInTheDocument()
+    expect(seen.some((r) => r.method === 'POST' && r.path.endsWith('/secrets/SESSION_KEY/rotate'))).toBe(true)
+  })
+
+  it('shows the secret names, but no controls, to a person who cannot manage the app', async () => {
+    const s = appState(appIds.app)
+    s.deployments.find((d) => d.id === appIds.live2)!.manifest = { runtime: 'static', secrets: ['STRIPE_KEY'] }
+    s.perms = { use: true, deploy: true, publish: true, read_telemetry: true, configure: false, share: false }
+    const { unmount } = renderApp(`${app}/settings`)
+    expect(await screen.findByText('STRIPE_KEY')).toBeInTheDocument()
+    expect(screen.getByText('No value yet')).toBeInTheDocument()
+    expect(screen.getByText('Only people who manage Garden planner can enter values.')).toBeInTheDocument()
+    expect(screen.queryByRole('button', { name: 'Enter value' })).not.toBeInTheDocument()
+    expect(screen.queryByRole('checkbox', { name: 'Previews get this value too' })).not.toBeInTheDocument()
+    unmount()
+    // A person who only uses the app: the names of the live app.yaml, no state, no request.
+    s.perms = { use: true, deploy: false, publish: false, read_telemetry: false, configure: false, share: false }
+    const seen = recordRequests()
+    renderApp(`${app}/settings`)
+    expect(await screen.findByText('STRIPE_KEY')).toBeInTheDocument()
+    expect(screen.queryByText('No value yet')).not.toBeInTheDocument()
+    expect(seen.some((r) => r.path.includes('/secrets'))).toBe(false)
+  })
+
   it('reads every live version for the numbers, and only one bounded page of previews', async () => {
     const seen = recordRequests()
     renderApp(app)

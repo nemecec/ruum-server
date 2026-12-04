@@ -8,8 +8,9 @@
 //!   driver's spec, never from the line.
 //! - [`WorkloadSecretSource`]: the real [`SecretSource`]. The values come from where the running
 //!   workload got them, [`crate::runtime::WorkloadSpec::redacted_values`] of its instances, as
-//!   the driver holds them, through a lookup closure. It is not a secret store (OpenBao and
-//!   `SecretStore` are card W-4's, which gives a second implementation).
+//!   the driver holds them, through a lookup closure. It is not a secret store: the app secrets
+//!   of card W-4 (`apps::secrets`) reach it as the `EnvVar::secret` entries and previous values
+//!   of the running specs, so it redacts them with no lookup of its own.
 //! - [`FairBudget`]: the per-identity rate and byte budget of the receiver, with a fair share
 //!   of the in-flight bytes per tenant (S-61). The shipper does not use it: its own caps per
 //!   tick bound it ([`ShipperConfig`]), and the lines come from the driver's bounded buffer.

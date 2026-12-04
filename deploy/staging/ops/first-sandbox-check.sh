@@ -17,8 +17,10 @@
 #
 # 1. The pod's log (kubectl logs, the app container): the app printed its secret SBX1_TEST_SECRET
 #    on stdout and stderr; both lines show `<hidden secret>`, the value is not in the log, and
-#    the value is the fixed fake test value (the app says so). Without the secret (app secrets
-#    need card W-4) the redaction line is BLOCKED.
+#    the value is the fixed fake test value (the app says so). An app that started without the
+#    secret (deployed from an app.yaml without `secrets: [SBX1_TEST_SECRET]`, or its value was
+#    deleted after the publish) makes the redaction line BLOCKED: enter the value and publish
+#    again (README step 10).
 # 2. The node's CRI log of the pod (talosctl read of /var/log/pods/ruum-apps_<pod>_<uid>/app/<n>.log
 #    on the pod's node, through the admin tunnel): the file is the app's (its first line is
 #    there), and it holds no copy of the value (and `<hidden secret>` when the secret is set).
@@ -192,7 +194,7 @@ secret_set=0
 if [[ "$value_in_log" != 0 ]]; then
   bad "the log of $POD holds the test value ($value_in_log lines): the supervisor did not redact it"
 elif [[ "$(count "$log" sbx1-secret-unset)" -ge 1 ]]; then
-  blocked "the app has no SBX1_TEST_SECRET: app secrets need card W-4 (setAppSecret is a stub, a manifest with secrets is refused: secrets_not_ready); then app.yaml lists it and the person sets $TEST_VALUE"
+  blocked "the app started without SBX1_TEST_SECRET: deploy testapps/node22-secret (its app.yaml lists the secret), enter $TEST_VALUE in the app's settings (Secrets, preview off) and publish again (README step 10)"
 else
   secret_set=1
   out_ok="$(count "$log" "sbx1-secret-out=$HIDDEN")" err_ok="$(count "$log" "sbx1-secret-err=$HIDDEN")"
@@ -373,7 +375,21 @@ else
       lrc=$?
       if [[ $lrc == 0 ]] && head -n 5 "$TMP/new.log" | grep -qxF -- "$MARKER"; then
         nv="$(count "$TMP/new.log" "$TEST_VALUE")"
-        [[ "$nv" == 0 ]] && pass "the new pod's log holds no copy of the test value" || bad "the new pod's log holds the test value ($nv lines)"
+        if [[ "$nv" != 0 ]]; then
+          bad "the new pod's log holds the test value ($nv lines)"
+        elif [[ $secret_set == 1 ]]; then
+          # The woken pod got its secret through its own launch, and the supervisor hid it again
+          # (Kimi review of W-4, finding 7): an unset secret is no PASS.
+          if [[ "$(count "$TMP/new.log" sbx1-secret-unset)" -ge 1 ]]; then
+            bad "the new pod started without SBX1_TEST_SECRET, while the first pod had it"
+          elif [[ "$(count "$TMP/new.log" sbx1-secret-match=yes)" -ge 1 && "$(count "$TMP/new.log" "sbx1-secret-out=$HIDDEN")" -ge 1 && "$(count "$TMP/new.log" "sbx1-secret-err=$HIDDEN")" -ge 1 ]]; then
+            pass "the new pod got the secret at its launch, and its log shows '$HIDDEN' for it and no copy of the test value"
+          else
+            bad "the new pod's log lacks 'sbx1-secret-match=yes' or a '$HIDDEN' line for the secret"
+          fi
+        else
+          pass "the new pod's log holds no copy of the test value"
+        fi
       else
         bad "the new pod's log could not be read whole or does not start with '$MARKER'"
       fi

@@ -352,7 +352,10 @@ pub fn install_apps(
             tokio::spawn(mirror_base(b.builder.clone()));
             tracing::info!("node22 deployments: the Kubernetes builder (card I6-13)");
         }
-        let directory = sandbox_directory(services, k).with_spec_maker(services.apps.spec_maker());
+        let directory = sandbox_directory(services, k)
+            .with_spec_maker(services.apps.spec_maker())
+            // Instances that started before a change of their app's secrets stop (card W-4).
+            .with_secret_changes(services.apps.secret_changes());
         // Instances of retired deployments stop (card I6-13; Kimi I6-13, finding 1).
         tokio::spawn(directory.clone().run_sweeper(SANDBOX_SWEEP_EVERY));
         services.sandboxes = Some(Arc::new(directory));

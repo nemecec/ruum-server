@@ -34,7 +34,9 @@
 //! environment of [`AppService::binding_env_for_start`] (card B-1d; a database URL is an
 //! [`EnvValue::Secret`] and adds the pooler route), the workload token (signed when the server
 //! has a workload key, else a random value that the runtime API refuses), the egress proxy as
-//! the only other route, the memory of `resources.memory_mb` (default the smaller of 256 MB and
+//! the only other route, the app's secret values of [`AppService::secret_env_for_start`] (card
+//! W-4: `EnvVar::secret` each and the previous values, delivered and redacted by the driver;
+//! no route), the memory of `resources.memory_mb` (default the smaller of 256 MB and
 //! the plan's), CPU in proportion (a quarter core per 256 MB) and the disk of the settings,
 //! scale to zero after [`Node22Settings::idle_timeout`] (always-on instances are refused).
 //!
@@ -289,6 +291,21 @@ pub fn workload_spec(
     })
 }
 
+/// Adds the secret values of a start (card W-4, [`super::super::secrets`]): one `EnvVar::secret`
+/// each (a plain `env` entry of the same name gives way), and the previous values that are only
+/// redacted. They add no route: unlike a database URL, an app secret reaches no platform
+/// service.
+pub fn with_secrets(
+    mut spec: WorkloadSpec,
+    secrets: super::super::secrets::StartSecrets,
+) -> WorkloadSpec {
+    spec.env
+        .retain(|e| !secrets.env.iter().any(|s| s.name == e.name));
+    spec.env.extend(secrets.env);
+    spec.previous_secrets.extend(secrets.previous);
+    spec
+}
+
 /// The stage error of a refused runtime call.
 fn runtime_stage_error(
     stage: &'static str,
@@ -380,6 +397,14 @@ impl AppService {
                 super::super::store::Environment::Preview => Environment::Preview,
             },
         };
+        let secrets = self
+            .secret_env_for_start(
+                row.tenant_id,
+                row.app_node_id,
+                manifest,
+                identity.environment,
+            )
+            .await?;
         let token = Self::node22_token(&node22, &identity);
         match workload_spec(
             identity,
@@ -390,7 +415,7 @@ impl AppService {
             token,
             extra,
         ) {
-            Ok(spec) => Ok(Some(spec)),
+            Ok(spec) => Ok(Some(with_secrets(spec, secrets))),
             Err(reason) => {
                 tracing::warn!(target: "ruum::apps", tenant = %row.tenant_id, deployment = %row.id, reason, "a node22 deployment cannot start");
                 Ok(None)
@@ -508,6 +533,17 @@ impl AppService {
         } else {
             Vec::new()
         };
+        let secrets = self
+            .secret_env_for_start(tenant, identity.app, manifest, identity.environment)
+            .await
+            .map_err(|e| {
+                tracing::warn!(target: "ruum::apps", error = %e, "the secret environment of a node22 start");
+                StageError::new(
+                    "start",
+                    "start_failed",
+                    "the app's secrets cannot be read",
+                )
+            })?;
         let token = Self::node22_token(&node22, &identity);
         workload_spec(
             identity,
@@ -518,6 +554,7 @@ impl AppService {
             token,
             extra,
         )
+        .map(|spec| with_secrets(spec, secrets))
         .map_err(|reason| StageError::new("start", "start_failed", reason))
     }
 }

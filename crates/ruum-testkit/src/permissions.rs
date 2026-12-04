@@ -787,7 +787,7 @@ fn operation_rule(op: &str) -> Option<Rule> {
             App,
             Role::Manage,
         ),
-        "setAppSecret" => node("users only; Needs manage", App, Role::Manage),
+        "setAppSecret" | "deleteAppSecret" => node("users only; Needs manage", App, Role::Manage),
         "rotateAppSecret" | "removeAppDomain" | "listAppApiKeys" | "revokeAppApiKey" => {
             node("Needs manage on the app", App, Role::Manage)
         }

@@ -81,6 +81,13 @@ pub type Locator = Arc<dyn Fn(&InstanceStatus) -> Option<Upstream> + Send + Sync
 pub type SpecMaker =
     Arc<dyn Fn(DeploymentRow) -> BoxFuture<'static, Option<WorkloadSpec>> + Send + Sync>;
 
+/// The secret revision of an app (card W-4, [`crate::apps::AppService::secret_changes`]):
+/// read before a spec is made; the sweep stops an instance whose revision is not the current
+/// one, so the next request starts it again with the new values. `None`: unknown (a store
+/// error), the sweep decides nothing.
+pub type SecretChanges =
+    Arc<dyn Fn(TenantId, crate::ids::NodeId) -> BoxFuture<'static, Option<i64>> + Send + Sync>;
+
 /// Whether a manifest runs in a sandbox: a `runtime` that is not `static`.
 pub fn is_sandbox(manifest: Option<&Value>) -> bool {
     manifest
@@ -145,6 +152,10 @@ type SharedFlight = Shared<BoxFuture<'static, Flight>>;
 #[derive(Default)]
 struct Slot {
     instance: Option<InstanceId>,
+    /// The app's secret revision read before the spec of the instance was asked for (card
+    /// W-4; Kimi review of W-4, finding 2): the sweep stops the instance when the revision
+    /// moved since. A counter, never a time. `None`: not known.
+    secrets_rev: Option<i64>,
     /// Grows by one when a wake or a start ends, so a request that read the slot before does not
     /// start a second instance.
     epoch: u64,
@@ -163,6 +174,7 @@ struct Inner {
     driver: Arc<dyn RuntimeDriver>,
     locator: Locator,
     spec: Option<SpecMaker>,
+    secret_changes: Option<SecretChanges>,
     wait: Duration,
     slots: Mutex<HashMap<Key, Slot>>,
 }
@@ -182,6 +194,7 @@ impl SandboxDirectory {
                 driver,
                 locator,
                 spec: None,
+                secret_changes: None,
                 wait: WAKE_WAIT,
                 slots: Mutex::new(HashMap::new()),
             }),
@@ -203,6 +216,12 @@ impl SandboxDirectory {
         self.rebuild(|i| i.spec = Some(spec))
     }
 
+    /// Lets the sweep stop instances that started before a change of their app's secrets
+    /// (card W-4).
+    pub fn with_secret_changes(self, changes: SecretChanges) -> Self {
+        self.rebuild(|i| i.secret_changes = Some(changes))
+    }
+
     /// How long one request waits for a wake or a start (default [`WAKE_WAIT`]).
     pub fn with_wait(self, wait: Duration) -> Self {
         self.rebuild(|i| i.wait = wait)
@@ -211,6 +230,10 @@ impl SandboxDirectory {
     /// Records a running instance (the deploy pipeline, after a start). The key comes from the
     /// driver's own status of the instance in `tenant`; an instance of another tenant is not
     /// found.
+    ///
+    /// The secret revision of its spec is not known here, so with
+    /// [`Self::with_secret_changes`] the sweep stops it once the app has secrets (card W-4,
+    /// Kimi re-check: conservative); a start through the directory records its revision.
     pub async fn register(&self, tenant: TenantId, instance: InstanceId) -> Result<()> {
         let st = match self.inner.driver.status(tenant, instance).await {
             Ok(st) => st,
@@ -224,6 +247,7 @@ impl SandboxDirectory {
         let mut slots = self.inner.slots.lock().expect("sandbox slots lock");
         let slot = slots.entry(key).or_default();
         slot.instance = Some(instance);
+        slot.secrets_rev = None;
         slot.epoch += 1;
         Ok(())
     }
@@ -239,20 +263,21 @@ impl SandboxDirectory {
 
     /// Stops the instances of this process whose deployment no longer serves: a live deployment
     /// that a publish or rollback replaced, an expired, superseded or failed preview, an app
-    /// that is gone (card I6-13; Kimi I6-13, finding 1). The record decides, as for a request.
+    /// that is gone (card I6-13; Kimi I6-13, finding 1); and, with [`Self::with_secret_changes`],
+    /// an instance that started before a change of its app's secrets (card W-4). The record decides, as for a request.
     /// The count of stopped instances. Instances that another process started are that
     /// process's (each one sweeps its own); an instance whose process ended scales to zero after
     /// its idle time (node22 refuses always-on instances).
     pub async fn sweep(&self) -> usize {
-        let held: Vec<(Key, InstanceId)> = {
+        let held: Vec<(Key, InstanceId, Option<i64>)> = {
             let slots = self.inner.slots.lock().expect("sandbox slots lock");
             slots
                 .iter()
-                .filter_map(|(k, s)| s.instance.map(|i| (*k, i)))
+                .filter_map(|(k, s)| s.instance.map(|i| (*k, i, s.secrets_rev)))
                 .collect()
         };
         let mut stopped = 0;
-        for (key, id) in held {
+        for (key, id, rev) in held {
             let (tenant, deployment, _) = key;
             let st = match self.inner.driver.status(tenant, id).await {
                 Ok(st) => st,
@@ -278,7 +303,19 @@ impl SandboxDirectory {
                 // A store error decides nothing: the next sweep tries again.
                 _ => true,
             };
-            if keep {
+            // An instance made with an older secret revision holds old values (card W-4): it
+            // stops, and the next request starts it with the new ones.
+            // An instance whose revision is not known (registered) stops once the app has
+            // secrets. A revision read that fails decides nothing; the next sweep asks again.
+            let stale = match (&self.inner.secret_changes, keep) {
+                (Some(changes), true) => match (changes(tenant, app).await, rev) {
+                    (Some(now), Some(made)) => now != made,
+                    (Some(now), None) => now > 0,
+                    (None, _) => false,
+                },
+                _ => false,
+            };
+            if keep && !stale {
                 continue;
             }
             match self.inner.driver.stop(tenant, id).await {
@@ -460,12 +497,14 @@ impl Inner {
         Some(shared)
     }
 
-    /// Ends a flight: a started instance becomes the slot's instance.
-    fn land(&self, key: &Key, started: Option<InstanceId>) {
+    /// Ends a flight: a started instance becomes the slot's instance, with the secret
+    /// revision read before its spec.
+    fn land(&self, key: &Key, started: Option<(InstanceId, Option<i64>)>) {
         let mut slots = self.slots.lock().expect("sandbox slots lock");
         let slot = slots.entry(*key).or_default();
-        if let Some(id) = started {
+        if let Some((id, rev)) = started {
             slot.instance = Some(id);
+            slot.secrets_rev = rev;
         }
         slot.epoch += 1;
         slot.flight = None;
@@ -486,13 +525,14 @@ impl Inner {
         Flight::Status(Box::new(st))
     }
 
-    /// One wake, poll or start. Returns the result and the ID of a started instance.
+    /// One wake, poll or start. Returns the result, and the ID of a started instance with the
+    /// secret revision read before its spec.
     async fn run(
         &self,
         key: Key,
         action: Action,
         row: &DeploymentRow,
-    ) -> (Flight, Option<InstanceId>) {
+    ) -> (Flight, Option<(InstanceId, Option<i64>)>) {
         let tenant = key.0;
         match action {
             Action::Wake(id) => match self.driver.wake(tenant, id).await {
@@ -507,6 +547,17 @@ impl Inner {
                 Err(_) => (Flight::NotRunning, None),
             },
             Action::Start => {
+                // Before the spec maker reads the app's secrets (card W-4): a change after this
+                // read moves the revision, also when it commits while the spec is made.
+                let rev = match &self.secret_changes {
+                    Some(changes) => match changes(tenant, row.app_node_id).await {
+                        Some(r) => Some(r),
+                        // Without the revision the sweep could never tell that the values went
+                        // stale: no start (Kimi re-check of W-4); the next request tries again.
+                        None => return (Flight::NotRunning, None),
+                    },
+                    None => None,
+                };
                 let spec = match self.spec.as_ref() {
                     Some(f) => f(row.clone()).await,
                     None => None,
@@ -530,7 +581,7 @@ impl Inner {
                 match self.driver.start(spec).await {
                     Ok(st) => {
                         let started = st.id;
-                        (self.settle(tenant, st).await, Some(started))
+                        (self.settle(tenant, st).await, Some((started, rev)))
                     }
                     Err(e) => {
                         tracing::warn!(target: "ruum::apps", code = e.code(), "a sandbox start failed");
@@ -925,6 +976,160 @@ mod tests {
         assert_eq!(d.instance_of(&query(&retired, AppEnv::Preview)), None);
         assert_eq!(d.instance_of(&query(&keep, AppEnv::Preview)), Some(ids[0]));
         assert_eq!(d.sweep().await, 0);
+    }
+
+    /// Card W-4: an instance made before a change of its app's secrets stops at the next sweep
+    /// (the next request starts it with the new values); one the directory starts after the
+    /// change stays, and an instance of another app (without secrets) is not touched.
+    #[tokio::test]
+    async fn the_sweep_stops_an_instance_older_than_a_secret_change() {
+        let w = world().await;
+        let (a, owner) = w.tenant_app("acme").await;
+        let (b, owner_b) = w.tenant_app("other").await;
+        let live = w
+            .deployment(
+                &a,
+                owner,
+                RecordEnv::Preview,
+                DeploymentState::Ready,
+                "node22",
+            )
+            .await;
+        let other = w
+            .deployment(
+                &b,
+                owner_b,
+                RecordEnv::Preview,
+                DeploymentState::Ready,
+                "node22",
+            )
+            .await;
+        let d = w
+            .directory(None)
+            .with_secret_changes(w.s.apps.secret_changes());
+        let first = w
+            .driver
+            .start(spec_for(identity_of(&live), Vec::new()))
+            .await
+            .unwrap();
+        d.register(a.tenant, first.id).await.unwrap();
+        let theirs = w
+            .driver
+            .start(spec_for(identity_of(&other), Vec::new()))
+            .await
+            .unwrap();
+        d.register(b.tenant, theirs.id).await.unwrap();
+        assert_eq!(d.sweep().await, 0, "no secret changed");
+        tokio::time::sleep(Duration::from_millis(5)).await;
+        let ctx = Context {
+            tenant: a.tenant,
+            actor: Actor::user(owner),
+            scope: None,
+            idempotency_key: None,
+        };
+        w.s.apps
+            .set_app_secret(
+                &ctx,
+                a.app,
+                "STRIPE_KEY",
+                crate::apps::secrets::SetSecretInput::parse(
+                    serde_json::json!({ "value": "sk_test_sweep" }),
+                )
+                .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(d.sweep().await, 1);
+        assert_eq!(
+            w.driver.status(a.tenant, first.id).await.unwrap().state,
+            InstanceState::Stopped
+        );
+        assert_ne!(
+            w.driver.status(b.tenant, theirs.id).await.unwrap().state,
+            InstanceState::Stopped
+        );
+        assert_eq!(d.instance_of(&query(&live, AppEnv::Preview)), None);
+        // A registered instance (its spec's revision unknown) stops too, once the app has
+        // secrets: the conservative rule.
+        let second = w
+            .driver
+            .start(spec_for(identity_of(&live), Vec::new()))
+            .await
+            .unwrap();
+        d.register(a.tenant, second.id).await.unwrap();
+        assert_eq!(d.sweep().await, 1);
+        // An instance the directory starts after the change records the revision and stays.
+        let calls = Arc::new(AtomicUsize::new(0));
+        let d = w
+            .directory(Some(counting_spec(calls.clone())))
+            .with_secret_changes(w.s.apps.secret_changes());
+        d.upstream(&query(&live, AppEnv::Preview)).await.unwrap();
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        assert!(d.instance_of(&query(&live, AppEnv::Preview)).is_some());
+        assert_eq!(d.sweep().await, 0);
+    }
+
+    /// Card W-4 (Kimi review, finding 2): a start whose spec was made before a secret change
+    /// but whose instance the driver records after it is still stopped by the next sweep.
+    #[tokio::test]
+    async fn a_start_in_flight_during_a_secret_change_is_stopped_after_it_lands() {
+        let w = world().await;
+        let (a, owner) = w.tenant_app("acme").await;
+        let row = w
+            .deployment(
+                &a,
+                owner,
+                RecordEnv::Preview,
+                DeploymentState::Ready,
+                "node22",
+            )
+            .await;
+        // The spec maker reads (here: is asked) first, then takes a while before the start.
+        let slow: SpecMaker = Arc::new(move |row: DeploymentRow| {
+            Box::pin(async move {
+                tokio::time::sleep(Duration::from_millis(200)).await;
+                Some(spec_for(identity_of(&row), Vec::new()))
+            })
+        });
+        let d = w
+            .directory(Some(slow))
+            .with_secret_changes(w.s.apps.secret_changes());
+        let d2 = d.clone();
+        let q = query(&row, AppEnv::Preview);
+        let request = tokio::spawn(async move { d2.upstream(&q).await });
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        let ctx = Context {
+            tenant: a.tenant,
+            actor: Actor::user(owner),
+            scope: None,
+            idempotency_key: None,
+        };
+        w.s.apps
+            .set_app_secret(
+                &ctx,
+                a.app,
+                "STRIPE_KEY",
+                crate::apps::secrets::SetSecretInput::parse(
+                    serde_json::json!({ "value": "sk_test_flight" }),
+                )
+                .unwrap(),
+            )
+            .await
+            .unwrap();
+        request.await.unwrap().unwrap();
+        let id = d
+            .instance_of(&query(&row, AppEnv::Preview))
+            .expect("the start landed");
+        assert!(
+            w.driver.status(a.tenant, id).await.unwrap().started_at
+                > crate::now() - time::Duration::seconds(5)
+        );
+        assert_eq!(
+            d.sweep().await,
+            1,
+            "the instance holds the values from before the change"
+        );
+        assert_eq!(d.instance_of(&query(&row, AppEnv::Preview)), None);
     }
 
     #[tokio::test]

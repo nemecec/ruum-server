@@ -331,6 +331,14 @@ impl PseudonymKey {
         PseudonymKey(hmac_sha256(&self.0, msg.as_bytes()))
     }
 
+    /// The key that seals the secret values of one web app (card W-4):
+    /// `HMAC-SHA-256(tenant key, 'app-secrets:v1:' || app node id)`. The prefix keeps it apart
+    /// from every database key (`db:` and a node ID). Not a pseudonym key: it only seals.
+    pub fn derive_for_app_secrets(&self, app_node_id: NodeId) -> [u8; 32] {
+        let msg = format!("app-secrets:v1:{}", app_node_id.as_uuid().hyphenated());
+        hmac_sha256(&self.0, msg.as_bytes())
+    }
+
     /// The pseudonym key of a database from the tenant key and `databases.key_node_id`:
     /// `None` gives the tenant key, a node ID gives the derived key.
     pub fn for_database(tenant_key: &PseudonymKey, key_node_id: Option<NodeId>) -> PseudonymKey {

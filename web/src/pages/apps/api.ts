@@ -1,6 +1,7 @@
 // The API calls of the app pages (card UI-APPS). Only existing operations of contracts/openapi.yaml:
 // createApp, getApp, updateAppSettings, list/create/get/publishAppDeployment, searchAppLogs,
-// listAppRoles, list/add/removeAppRoleGrant, searchNodes (type `webapp`), getTenant and getDatabase
+// listAppRoles, list/add/removeAppRoleGrant, listAppSecrets, setAppSecret, deleteAppSecret,
+// rotateAppSecret, searchNodes (type `webapp`), getTenant and getDatabase
 // (the database of a preview's branch binding). Every call
 // under /v1/apps carries the tenant header (src/api/client.ts).
 
@@ -13,6 +14,7 @@ export type LogRecord = Schemas['AppLogRecord']
 export type AppRole = Schemas['AppRole']
 export type RoleGrant = Schemas['AppRoleGrant']
 export type AppSettings = Schemas['AppSettings']
+export type AppSecret = Schemas['AppSecret']
 
 /** The node type of a web app (`createApp`). */
 export const APP_TYPE = 'webapp'
@@ -164,4 +166,29 @@ export function removeRoleGrant(appId: string, grantId: string) {
 /** The space as the server has it now: `app_approval` says whether apps may be public (decision 22). */
 export function getTenant(tenantId: string) {
   return unwrap(client.GET('/v1/tenants/{tenant_id}', { params: { path: { tenant_id: tenantId } } }))
+}
+
+/** The secrets of an app: names and state, never values (`listAppSecrets`, needs edit). */
+export function listSecrets(appId: string) {
+  return unwrap(client.GET('/v1/apps/{node_id}/secrets', { params: { path: { node_id: appId } } }))
+}
+
+/**
+ * Enters the value of an entered secret, or turns its preview flag on or off (`setAppSecret`,
+ * people with manage). The value goes to the server once and is never read back.
+ */
+export function setSecret(appId: string, name: string, body: Schemas['SetAppSecretRequest']) {
+  return unwrap(
+    client.PUT('/v1/apps/{node_id}/secrets/{secret_name}', { params: { path: { node_id: appId, secret_name: name } }, body }),
+  )
+}
+
+/** Deletes every value of a secret (`deleteAppSecret`, people with manage). */
+export function deleteSecret(appId: string, name: string) {
+  return unwrap(client.DELETE('/v1/apps/{node_id}/secrets/{secret_name}', { params: { path: { node_id: appId, secret_name: name } } }))
+}
+
+/** A new value for a generated secret (`rotateAppSecret`, manage). */
+export function rotateSecret(appId: string, name: string) {
+  return unwrap(client.POST('/v1/apps/{node_id}/secrets/{secret_name}/rotate', { params: { path: { node_id: appId, secret_name: name } } }))
 }

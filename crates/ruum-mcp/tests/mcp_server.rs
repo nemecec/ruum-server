@@ -255,8 +255,9 @@ async fn initialize_and_list_every_tool_of_the_contract() {
     // computeAppPseudonym are users only: no tool), the three template tools of card L-1
     // (list_templates, get_template, create_template), the two migration tools of card D-2 and
     // the two approval tools of card W-3b (list_app_approvals, get_app_approval;
-    // decideAppApproval is users only: no tool).
-    assert_eq!(names.len(), 89);
+    // decideAppApproval is users only: no tool), and the two secret tools of card W-4
+    // (list_app_secrets, rotate_app_secret; setAppSecret and deleteAppSecret are users only).
+    assert_eq!(names.len(), 91);
     for t in [
         "create_database",
         "get_database",

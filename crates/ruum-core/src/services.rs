@@ -199,13 +199,15 @@ impl Services {
         let (providers, databases) =
             build_databases(nodes.clone(), authz.clone(), tenants.clone(), &parts)
                 .expect("the database provider registers");
+        let app_parts = crate::apps::AppParts::memory(Some(journal.clone()));
+        let secret_store = app_parts.secrets.clone();
         let apps = crate::apps::build(
             nodes.clone(),
             authz.clone(),
             tenants.clone(),
             typed.clone(),
             &providers,
-            crate::apps::AppParts::memory(Some(journal.clone())),
+            app_parts,
             crate::apps::AppContent {
                 transfers: content.clone(),
                 blobs: blobs.clone(),
@@ -219,6 +221,11 @@ impl Services {
         ));
         // Deployments write the suggestions of their privacy file into it (card O-2).
         apps.set_privacy_suggestions(telemetry.suggestions());
+        // App secrets (card W-4), sealed with the tenant keys.
+        apps.set_secrets(crate::apps::secrets::AppSecrets::new(
+            secret_store,
+            parts.keys.clone(),
+        ));
         let handles = MemoryHandles {
             authz: authz.clone(),
             journal: journal.clone(),

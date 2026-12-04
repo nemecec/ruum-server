@@ -512,12 +512,22 @@ impl Drop for AbandonOnDrop {
 /// unkeyed hash of it in `idempotency_keys` would let a reader of the table test guessed values
 /// offline (decision 0006-8: the value is never stored). The operation writes only an audit
 /// entry, so a retry is harmless (it counts once more against the rate limit).
+///
+/// Also `setAppSecret` (`PUT /v1/apps/{id}/secrets/{name}`, card W-4): its body holds a secret
+/// value, which is stored only sealed. It sets an absolute value, so a retry stores the same
+/// value again.
 fn keeps_no_request_hash(method: &Method, path: &str) -> bool {
-    *method == Method::POST
-        && path
-            .strip_prefix("/v1/apps/")
-            .and_then(|rest| rest.split_once('/'))
-            .is_some_and(|(_, tail)| tail.trim_end_matches('/') == "pseudonyms")
+    let tail = path
+        .strip_prefix("/v1/apps/")
+        .and_then(|rest| rest.split_once('/'))
+        .map(|(_, tail)| tail.trim_end_matches('/'));
+    match (method, tail) {
+        (&Method::POST, Some("pseudonyms")) => true,
+        (&Method::PUT, Some(t)) => t
+            .strip_prefix("secrets/")
+            .is_some_and(|name| !name.is_empty() && !name.contains('/')),
+        _ => false,
+    }
 }
 
 /// The platform admin console (`/v1/platform/...`, card ADMIN-1) runs outside the idempotency
@@ -539,7 +549,8 @@ fn outside_idempotency(path: &str) -> bool {
 /// - A response that holds a secret shown once is not kept (see
 ///   `ruum_core::identity::idempotency::storable`); a retry gets `409 conflict`.
 /// - A handler that panics, or a client that goes away, gives the key up.
-/// - `computeAppPseudonym` runs without the replay guard ([`keeps_no_request_hash`]).
+/// - `computeAppPseudonym` and `setAppSecret` run without the replay guard
+///   ([`keeps_no_request_hash`]).
 pub async fn idempotency(
     axum::extract::State(state): axum::extract::State<AppState>,
     req: axum::extract::Request,
@@ -717,6 +728,22 @@ mod tests {
             &Method::PUT,
             &format!("/v1/apps/{id}/pseudonyms")
         ));
+        // setAppSecret (card W-4): its body holds a secret value.
+        assert!(keeps_no_request_hash(
+            &Method::PUT,
+            &format!("/v1/apps/{id}/secrets/STRIPE_KEY")
+        ));
+        for (method, path) in [
+            (
+                Method::POST,
+                format!("/v1/apps/{id}/secrets/STRIPE_KEY/rotate"),
+            ),
+            (Method::DELETE, format!("/v1/apps/{id}/secrets/STRIPE_KEY")),
+            (Method::PUT, format!("/v1/apps/{id}/secrets")),
+            (Method::PUT, format!("/v1/apps/{id}/settings")),
+        ] {
+            assert!(!keeps_no_request_hash(&method, &path), "{method} {path}");
+        }
         for path in [
             format!("/v1/apps/{id}/telemetry-fields/confirm"),
             format!("/v1/apps/{id}/deployments"),

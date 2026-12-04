@@ -218,6 +218,9 @@ pub fn undo_action(event: crate::journal::EventType) -> Option<&'static str> {
         AppBindingGranted | AppBindingRevoked => None,
         AppRoleGranted => Some("remove the app role grant"),
         AppRoleRevoked => Some("add the app role grant again"),
+        // A rotation does not give the old value back, and only people enter or remove values
+        // (card W-4): nothing to revert.
+        AppSecretChanged => None,
         // Only a person confirms telemetry classes (card O-2); an agent never wrote one.
         AppTelemetryFieldsConfirmed => None,
         // Only a person decides a publish request (card W-3b); an agent never wrote one.

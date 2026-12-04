@@ -475,7 +475,7 @@ pub(crate) async fn run_all(h: &dyn Harness) {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::apps::roles::memory::MemoryRoleStore;
     use crate::apps::roles::postgres::PgRoleStore;
@@ -511,7 +511,7 @@ mod tests {
     }
 
     /// A tenant with a root folder and a user, written as the system.
-    async fn pg_tenant(pool: &sqlx::PgPool) -> (TenantId, UserId) {
+    pub(crate) async fn pg_tenant(pool: &sqlx::PgPool) -> (TenantId, UserId) {
         let (t, u, root) = (TenantId::new(), UserId::new(), NodeId::new());
         let mut tx = pool.begin().await.unwrap();
         for sql in [
@@ -557,7 +557,7 @@ mod tests {
 
     /// A typed `webapp` node under the tenant root (with its manifest version and its
     /// `typed_nodes` row) and its `apps` row, written as the system.
-    async fn pg_app(pool: &sqlx::PgPool, t: TenantId, u: UserId) -> NodeId {
+    pub(crate) async fn pg_app(pool: &sqlx::PgPool, t: TenantId, u: UserId) -> NodeId {
         let (node, v) = (NodeId::new(), crate::ids::VersionId::new());
         let (bytes, hash) = crate::nodes::typed_manifest_bytes(&serde_json::json!({}));
         let mut tx = pool.begin().await.unwrap();
