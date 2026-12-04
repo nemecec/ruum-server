@@ -193,6 +193,7 @@ async fn run(w: &World, b: &dyn Backend) {
     names_and_tree(w, b).await;
     rename_move_copy(w, b).await;
     trash_and_restore(w, b).await;
+    trash_by_type(w, b).await;
     links(w, b).await;
     member_link_loops(w, b).await;
     isolation(w, b).await;
@@ -988,6 +989,129 @@ async fn trash_and_restore(w: &World, b: &dyn Backend) {
     assert!(n >= 1);
     assert!(last.is_some());
     assert_eq!(code(s.get(&o, bin.id).await), "404");
+}
+
+/// The trash by type (`listTrash` with `type`, card UI-3): typed nodes trashed on their own and
+/// inside a trashed folder, each with its trashed root; only nodes inside a root that the caller
+/// can manage; the type matches as a whole, ignoring case.
+async fn trash_by_type(w: &World, b: &dyn Backend) {
+    let m = w.user(w.member);
+    let s = b.nodes();
+    let typed = |parent: NodeId, name: &str| NewTyped {
+        parent_id: parent,
+        name: name.to_string(),
+        node_type: "database".into(),
+        provider: "ruum.database".into(),
+        manifest: serde_json::json!({ "engine": "sqlite", "version": "3", "plan": "shared-small" }),
+        on_conflict: OnConflict::Fail,
+    };
+    let list = |ctx: Context, ty: &'static str| async move {
+        let mut out = Vec::new();
+        let mut cursor = None;
+        loop {
+            let p = b
+                .nodes()
+                .list_trash_of_type(
+                    &ctx,
+                    ty,
+                    false,
+                    PageRequest {
+                        cursor,
+                        limit: Some(1),
+                    },
+                )
+                .await
+                .unwrap();
+            out.extend(p.items.into_iter().map(|t| (t.node.id, t.trash_root)));
+            match p.next_cursor {
+                Some(c) => cursor = Some(c),
+                None => return out,
+            }
+        }
+    };
+    // A folder with a typed node and a file in it, and a typed node trashed on its own.
+    let boxed = mk(b, &m, folder(w.root, "Trash by type")).await;
+    let inner = s
+        .create_typed(&m, typed(boxed.id, "Inner db"))
+        .await
+        .unwrap()
+        .value;
+    let deep = mk(b, &m, folder(boxed.id, "Deeper")).await;
+    let deeper = s
+        .create_typed(&m, typed(deep.id, "Deeper db"))
+        .await
+        .unwrap()
+        .value;
+    let note = mk(b, &m, file(boxed.id, "note.txt")).await;
+    let alone = s
+        .create_typed(&m, typed(w.root, "Alone db"))
+        .await
+        .unwrap()
+        .value;
+    // The guest manages only "Deeper", not the folder that goes to the trash.
+    w.grant(deep.id, Role::Manage, w.guest).await;
+    assert!(
+        list(m.clone(), "database")
+            .await
+            .iter()
+            .all(|(id, _)| *id != inner.id)
+    );
+    s.trash(&m, boxed.id, None).await.unwrap();
+    s.trash(&m, alone.id, None).await.unwrap();
+
+    // Paged one by one: every node once, with its root; the file is not of the type.
+    let seen = list(m.clone(), "DataBase").await;
+    let ids: Vec<NodeId> = seen.iter().map(|(id, _)| *id).collect();
+    assert_eq!(
+        ids.len(),
+        ids.iter().collect::<std::collections::HashSet<_>>().len(),
+        "a node twice: {ids:?}"
+    );
+    assert!(seen.contains(&(inner.id, boxed.id)), "{seen:?}");
+    assert!(seen.contains(&(deeper.id, boxed.id)), "{seen:?}");
+    assert!(seen.contains(&(alone.id, alone.id)), "{seen:?}");
+    assert!(!ids.contains(&note.id) && !ids.contains(&boxed.id));
+    // A part of a type is not a match.
+    assert!(list(m.clone(), "data").await.is_empty());
+    // The guest manages "Deeper db" but not its root: hidden. A viewer without access sees none.
+    assert!(
+        !list(w.user(w.guest), "database")
+            .await
+            .iter()
+            .any(|(id, _)| *id == deeper.id)
+    );
+    assert!(list(w.user(w.viewer), "database").await.is_empty());
+    // Tenant B sees none of A's; a member of A who claims tenant B neither.
+    assert!(list(w.user(w.owner_b), "database").await.is_empty());
+    assert!(
+        list(w.in_tenant(w.b, w.member), "database")
+            .await
+            .is_empty()
+    );
+    // `all` is for tenant admins, as without `type`.
+    assert_eq!(
+        code(
+            s.list_trash_of_type(&m, "database", true, PageRequest::default())
+                .await
+        ),
+        "403"
+    );
+    assert!(
+        s.list_trash_of_type(&w.user(w.owner), "database", true, PageRequest::default())
+            .await
+            .is_ok()
+    );
+    // Restored with its folder: no longer in the trash.
+    s.restore(&m, boxed.id, RestoreRequest::default())
+        .await
+        .unwrap();
+    let after = list(m.clone(), "database").await;
+    assert!(
+        !after
+            .iter()
+            .any(|(id, _)| *id == inner.id || *id == deeper.id)
+    );
+    assert!(after.contains(&(alone.id, alone.id)));
 }
 
 async fn links(w: &World, b: &dyn Backend) {

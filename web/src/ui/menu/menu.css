@@ -105,6 +105,14 @@
   left: auto;
 }
 
+/* A context menu (a right click on a row): at the pointer, set by the component. */
+.ui-menu-list.ui-menu-at {
+  position: fixed;
+  top: var(--menu-y, 0);
+  right: auto;
+  left: var(--menu-x, 0);
+}
+
 .ui-menu-item {
   display: flex;
   align-items: flex-start;

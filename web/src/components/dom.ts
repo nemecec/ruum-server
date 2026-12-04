@@ -19,3 +19,23 @@ export function focusPageHeading() {
     h1.focus()
   })
 }
+
+/**
+ * Files dropped where no drop zone takes them (outside the file list, or on a page without one)
+ * must not open in the tab: the browser would leave Ruum and stop the uploads that run (card
+ * UI-3). A drop zone takes its drop first (React's handlers call `preventDefault`); this guard
+ * only refuses the rest, with the "no drop" pointer.
+ */
+export function guardFileDrops(): () => void {
+  const guard = (e: DragEvent) => {
+    if (e.defaultPrevented || !e.dataTransfer || !Array.from(e.dataTransfer.types).includes('Files')) return
+    e.preventDefault()
+    if (e.type === 'dragover') e.dataTransfer.dropEffect = 'none'
+  }
+  window.addEventListener('dragover', guard)
+  window.addEventListener('drop', guard)
+  return () => {
+    window.removeEventListener('dragover', guard)
+    window.removeEventListener('drop', guard)
+  }
+}

@@ -4,19 +4,25 @@
 
 import { useId, useRef, useState, type FormEvent } from 'react'
 import { Link, useNavigate, useSearchParams } from 'react-router'
+import { useApi } from '../../api/useApi'
 import { usePagedApi } from '../../api/usePagedApi'
 import { Actor } from '../../app/names'
 import { tenantPath, useTenant } from '../../app/tenant'
 import { formatDate, formatWhen } from '../../components/format'
 import {
   Actions,
+  Badge,
   Button,
+  ConfirmDialog,
   Dialog,
   EmptyState,
+  ErrorNote,
   Field,
   KindIcon,
   Loaded,
+  Loading,
   LoadMore,
+  Menu,
   NameCell,
   Note,
   Stack,
@@ -30,19 +36,25 @@ import {
   Toolbar,
   Tr,
   useToast,
+  VisuallyHidden,
 } from '../../ui'
 import { t } from '../../i18n'
-import { FolderPicker } from '../files/dialogs'
+import { FolderPicker, readAppFolder } from '../files/dialogs'
 import type { Node } from '../files/api'
-import { createApp, deployFolder, listApps } from './api'
+import { createApp, deployFolder, listApps, listTrashedApps, purgeTrashed, restoreTrashed, type TrashedApp } from './api'
 import { RuumApiError } from '../../api/client'
 import { errorCopy, errorText } from '../../api/errors'
 import { AppErrorNote, appErrorText } from './AppError'
 
 export function AppsPage() {
   const { tenant } = useTenant()
+  const { toast } = useToast()
   const [params, setParams] = useSearchParams()
   const apps = usePagedApi(listApps, [tenant.id])
+  // The apps in the trash that the person can restore (card UI-3); none when the read fails.
+  const trashed = useApi(() => listTrashedApps().catch(() => [] as TrashedApp[]), [tenant.id])
+  const [error, setError] = useState<unknown>()
+  const [purging, setPurging] = useState<TrashedApp | null>(null)
   // `?new=<folder id>` opens "New app" with that folder: a deep link for agents and docs (no page links here yet).
   const startFolder = params.get('new')
   const [creating, setCreating] = useState(startFolder !== null)
@@ -56,6 +68,27 @@ export function AppsPage() {
     }
   }
 
+  function reload() {
+    apps.reload()
+    trashed.reload()
+  }
+
+  async function restore(item: TrashedApp) {
+    setError(undefined)
+    try {
+      const res = await restoreTrashed(item.rootId)
+      toast(
+        item.folder
+          ? t('apps.trash.restored.folder', { app: item.node.name, folder: res.node.name })
+          : t('apps.trash.restored', { app: res.node.name }),
+      )
+      reload()
+    } catch (err) {
+      setError(err)
+    }
+  }
+
+  const inTrash = trashed.data ?? []
   return (
     <Stack gap={4}>
       <Toolbar>
@@ -67,9 +100,10 @@ export function AppsPage() {
         </Actions>
       </Toolbar>
       <Text tone="muted">{t('apps.intro')}</Text>
+      <ErrorNote error={error} />
       <Loaded state={apps} skeleton={3}>
         {({ items }) =>
-          items.length === 0 ? (
+          items.length === 0 && inTrash.length === 0 ? (
             <EmptyState title={t('apps.empty.title')} text={t('apps.empty.text')}>
               <Button variant="primary" onClick={() => setCreating(true)}>
                 {t('apps.new')}
@@ -85,6 +119,9 @@ export function AppsPage() {
                   </Th>
                   <Th scope="col" hideNarrow>
                     {t('files.changed')}
+                  </Th>
+                  <Th scope="col">
+                    <VisuallyHidden>{t('common.actions')}</VisuallyHidden>
                   </Th>
                 </Tr>
               </THead>
@@ -107,7 +144,11 @@ export function AppsPage() {
                         <Actor pair={node.updated_by} />
                       </Text>
                     </Td>
+                    <Td actions />
                   </Tr>
+                ))}
+                {inTrash.map((item) => (
+                  <TrashedAppRow key={item.node.id} item={item} onRestore={() => restore(item)} onPurge={() => setPurging(item)} />
                 ))}
               </TBody>
             </Table>
@@ -116,7 +157,69 @@ export function AppsPage() {
       </Loaded>
       <LoadMore state={apps} />
       {creating && <NewAppDialog startFolderId={startFolder || undefined} onClose={close} onCreated={apps.reload} />}
+      {purging && (
+        <ConfirmDialog
+          title={
+            purging.folder
+              ? t('apps.trash.purge.titleFolder', { folder: purging.folder.name })
+              : t('apps.trash.purge.title', { app: purging.node.name })
+          }
+          message={
+            purging.folder
+              ? t('apps.trash.purge.messageFolder', { app: purging.node.name, folder: purging.folder.name })
+              : t('apps.trash.purge.message')
+          }
+          confirmLabel={t('trash.purge')}
+          danger
+          onClose={() => setPurging(null)}
+          onConfirm={async () => {
+            await purgeTrashed(purging.rootId)
+            toast(t('trash.purged', { name: purging.folder ? purging.folder.name : purging.node.name }))
+            reload()
+          }}
+        />
+      )}
     </Stack>
+  )
+}
+
+/**
+ * An app in the trash (card UI-3): greyed, marked "In the trash", with Restore and, in its menu,
+ * Delete for good. Its name is not a link: the app page needs a live app. When a folder above the
+ * app went to the trash with it, the row says so, and both actions act on that folder.
+ */
+function TrashedAppRow(props: { item: TrashedApp; onRestore: () => void; onPurge: () => void }) {
+  const { node, folder } = props.item
+  const where = folder ? t('apps.trash.withFolder', { folder: folder.name }) : undefined
+  return (
+    <Tr muted>
+      <Th scope="row">
+        <NameCell icon={<KindIcon kind={node.kind} type={node.type} name={node.name} />} meta={where}>
+          {node.name} <Badge>{t('apps.trash.badge')}</Badge>
+        </NameCell>
+      </Th>
+      <Td hideNarrow>
+        <Text as="span" size="sm">
+          {where ?? '-'}
+        </Text>
+      </Td>
+      <Td hideNarrow>
+        {/* When it went to the trash: the badge says where it is. */}
+        {node.trashed_at && <span title={formatDate(node.trashed_at)}>{formatWhen(node.trashed_at)}</span>}
+      </Td>
+      <Td actions>
+        <Button size="sm" aria-label={t('trash.restore.named', { name: node.name })} onClick={props.onRestore}>
+          {t('trash.restore')}
+        </Button>
+        <Menu
+          icon="more"
+          ariaLabel={t('trash.more', { name: node.name })}
+          quiet
+          align="end"
+          items={[{ label: t('trash.purge'), danger: true, onSelect: props.onPurge }]}
+        />
+      </Td>
+    </Tr>
   )
 }
 
@@ -143,22 +246,40 @@ function safeReason(err: unknown, space: string): string {
  * preview shows its steps. If the preview cannot start after the app was made, the app is kept:
  * the dialog closes, the list shows the app, and its page offers a new preview (rule R7).
  */
-export function NewAppDialog(props: { startFolderId?: string; onClose: () => void; onCreated?: () => void }) {
+export function NewAppDialog(props: {
+  startFolderId?: string
+  /**
+   * The folder, already chosen (the folder's menu "Create an app from this folder", card UI-3):
+   * the dialog opens on the name, without the picker, and checks app.yaml itself.
+   */
+  folder?: Node
+  onClose: () => void
+  onCreated?: () => void
+}) {
   const { tenant } = useTenant()
   const navigate = useNavigate()
   const { toast } = useToast()
-  const [folder, setFolder] = useState<Node | null>(null)
+  const preset = props.folder ?? null
+  const [folder, setFolder] = useState<Node | null>(preset)
   const [apps, setApps] = useState<Node[]>([])
-  const [name, setName] = useState('')
+  // The folder chosen without the picker: app.yaml and its apps are read here (`null` while reading).
+  const presetInfo = useApi(() => (preset ? readAppFolder(preset) : Promise.resolve(null)), [preset?.id])
+  const [name, setName] = useState(() => (preset ? (preset.parent_id ? preset.name : tenant.name) : ''))
   const [nameError, setNameError] = useState(false)
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState<unknown>()
   const nameRef = useRef<HTMLInputElement>(null)
   const nameErrorId = useId()
 
+  // Only the preset folder is checked here; a folder from the picker was checked there.
+  const checkingPreset = Boolean(preset && folder?.id === preset.id)
+  const presetApps = checkingPreset ? (presetInfo.data?.apps ?? []) : apps
+  const noManifest = checkingPreset && presetInfo.data !== undefined && presetInfo.data !== null && !presetInfo.data.hasManifest
+  const presetPending = checkingPreset && (presetInfo.loading || presetInfo.error !== undefined || noManifest)
+
   async function submit(e: FormEvent) {
     e.preventDefault()
-    if (!folder) return
+    if (!folder || presetPending) return
     const appName = name.trim()
     if (!appName) {
       setNameError(true)
@@ -199,7 +320,7 @@ export function NewAppDialog(props: { startFolderId?: string; onClose: () => voi
           <Text>{t('apps.new.pick')}</Text>
           <FolderPicker
             tenantId={tenant.id}
-            startId={props.startFolderId}
+            startId={props.startFolderId ?? preset?.id}
             forApp
             spaceName={tenant.name}
             pickLabel={(folderName) => t('picker.use', { name: folderName })}
@@ -221,10 +342,20 @@ export function NewAppDialog(props: { startFolderId?: string; onClose: () => voi
               {t('apps.new.change')}
             </Button>
           </Text>
-          {apps.length > 0 && (
+          {checkingPreset && presetInfo.loading && <Loading label={t('apps.new.checking')} />}
+          {checkingPreset && <ErrorNote error={presetInfo.error} />}
+          {noManifest && (
+            <Note tone="warning">
+              {t('apps.error.noManifest', { hasFolder: 'yes', folder: folder.parent_id ? folder.name : t('shell.nav.files') })}{' '}
+              <Button variant="link" onClick={() => setFolder(null)}>
+                {t('apps.new.pickOther')}
+              </Button>
+            </Note>
+          )}
+          {presetApps.length > 0 && (
             <Note>
-              {t('apps.new.existing', { app: apps[0].name })}{' '}
-              <Link to={tenantPath(tenant.id, 'apps', apps[0].id)}>{t('apps.new.existing.open', { app: apps[0].name })}</Link>
+              {t('apps.new.existing', { app: presetApps[0].name })}{' '}
+              <Link to={tenantPath(tenant.id, 'apps', presetApps[0].id)}>{t('apps.new.existing.open', { app: presetApps[0].name })}</Link>
             </Note>
           )}
           <Field
@@ -256,7 +387,7 @@ export function NewAppDialog(props: { startFolderId?: string; onClose: () => voi
             <Button onClick={props.onClose} disabled={busy}>
               {t('common.cancel')}
             </Button>
-            <Button type="submit" variant="primary" disabled={busy} busy={busy}>
+            <Button type="submit" variant="primary" disabled={busy || presetPending} busy={busy}>
               {t('apps.new.submit')}
             </Button>
           </Actions>

@@ -426,15 +426,49 @@ pub struct TrashQuery {
     // (`limit=10`) or a bool would fail.
     pub cursor: Option<String>,
     pub limit: Option<u32>,
+    /// The trashed nodes of this type, also inside trashed folders (card UI-3).
+    #[serde(rename = "type")]
+    pub node_type: Option<String>,
 }
 
-/// List the trash. `GET /v1/trash` (operationId `listTrash`).
+/// List the trash. `GET /v1/trash` (operationId `listTrash`). With `type`, the trashed nodes of
+/// that type, each with its `trash_root` (card UI-3).
 pub async fn list_trash(
     State(state): State<AppState>,
     RequestContext(ctx): RequestContext,
     QueryParams(q): QueryParams<TrashQuery>,
 ) -> ApiResult<Json<Value>> {
     refuse_share_link(&ctx)?;
+    if let Some(node_type) = &q.node_type {
+        if node_type.is_empty() || node_type.chars().count() > 255 {
+            return Err(invalid("type has 1 to 255 characters").into());
+        }
+        let p = state
+            .services
+            .nodes
+            .list_trash_of_type(
+                &ctx,
+                node_type,
+                q.all,
+                Paging {
+                    cursor: q.cursor.clone(),
+                    limit: q.limit,
+                }
+                .page()?,
+            )
+            .await?;
+        let mut items = Vec::with_capacity(p.items.len());
+        for t in &p.items {
+            let mut node = to_json(&t.node)?;
+            if let Some(o) = node.as_object_mut() {
+                o.insert("trash_root".into(), json!(t.trash_root));
+            }
+            items.push(node);
+        }
+        return Ok(Json(
+            json!({ "items": items, "next_cursor": p.next_cursor }),
+        ));
+    }
     let p = state
         .services
         .nodes

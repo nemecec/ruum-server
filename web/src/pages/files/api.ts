@@ -227,3 +227,37 @@ export async function moveNodes(nodes: Node[], target: Node): Promise<Undoable> 
 export function sharedItemPath(node: Node): string {
   return node.kind === 'folder' ? tenantPath(node.tenant_id, 'files', node.id) : tenantPath(node.tenant_id, 'item', node.id)
 }
+
+/** The node type of a web app (`createApp`). */
+const APP_TYPE = 'webapp'
+
+/** A web app node (a typed node of type `webapp`). */
+export function isAppNode(n: Node): boolean {
+  return n.kind === 'typed' && n.type === APP_TYPE
+}
+
+/**
+ * The web apps that go to the trash with `nodes` (card UI-3): the apps among them and the apps
+ * inside the folders among them (`searchNodes` with `within`, at most 20 per folder). A failed
+ * search counts as none: the question before the trash is a help, and Undo stays.
+ */
+export async function appsIn(nodes: Node[]): Promise<Node[]> {
+  const found = await Promise.all(
+    nodes.map(async (n) => {
+      if (isAppNode(n)) return [n]
+      if (n.kind !== 'folder') return []
+      try {
+        const page = await unwrap(
+          client.GET('/v1/search', {
+            params: { query: { type: APP_TYPE, within: n.id, limit: 20 }, header: { 'Ruum-Tenant': n.tenant_id } },
+          }),
+        )
+        return page.items.map((h) => h.node).filter(isAppNode)
+      } catch {
+        return []
+      }
+    }),
+  )
+  const seen = new Set<string>()
+  return found.flat().filter((a) => !seen.has(a.id) && Boolean(seen.add(a.id)))
+}

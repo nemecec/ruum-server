@@ -2,6 +2,7 @@ import { useEffect, useRef, useState, type FormEvent, type ReactNode } from 'rea
 import { Navigate, Outlet, useLocation, useNavigate, useParams } from 'react-router'
 import { platformAccess, resetPlatformAccess } from '../api/admin'
 import { client, RuumApiError, setSigningOut, setTenant, unwrap, type Schemas } from '../api/client'
+import { guardFileDrops } from '../components/dom'
 import { memberRoleLabels } from '../components/format'
 import {
   Actions,
@@ -139,6 +140,8 @@ export function TenantLayout() {
   setTenant(tenantId)
   if (listed) rememberTenant(tenantId)
   const isAdmin = membership.role === 'admin' || membership.role === 'owner'
+  // A file dropped outside a drop zone never opens in the tab (card UI-3).
+  useEffect(guardFileDrops, [])
 
   return (
     <TenantContext.Provider value={{ tenant: membership.tenant, role: membership.role, isAdmin, listed: Boolean(listed) }}>

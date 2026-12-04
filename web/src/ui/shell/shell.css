@@ -200,15 +200,38 @@
   outline-offset: var(--space-1);
 }
 
+/*
+ * The drop zone of a page takes the rest of the main area (card UI-3): files dropped on the
+ * empty space below a short list still land in the folder.
+ */
+.ui-main > .ui-split:has(> .ui-split-main > .ui-drop-zone) {
+  flex: 1 0 auto;
+}
+
+.ui-split-main > .ui-drop-zone {
+  flex: 1 0 auto;
+}
+
 .ui-drop-zone-active {
   outline-color: var(--color-primary);
   background: var(--color-primary-soft);
 }
 
 .ui-drop-hint {
+  position: fixed;
+  bottom: var(--space-6);
+  left: 50%;
+  z-index: var(--z-upload);
+  max-width: calc(100vw - var(--space-6));
   margin: 0;
-  color: var(--color-primary);
+  padding: var(--space-2) var(--space-4);
+  border-radius: var(--radius-lg);
+  background: var(--color-primary);
+  box-shadow: var(--shadow-2);
+  color: var(--color-on-primary);
   font-weight: var(--font-weight-strong);
+  pointer-events: none;
+  transform: translateX(-50%);
 }
 
 .ui-floating-panel {

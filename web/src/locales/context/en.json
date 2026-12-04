@@ -1164,6 +1164,11 @@
       "tone": "neutral",
       "maxLength": 16
     },
+    "apps.new.checking": {
+      "description": "Apps page and app pages (web apps of a space: previews, versions, settings). New app dialog opened from a folder's menu: status while it reads whether the folder has app.yaml.",
+      "tone": "neutral",
+      "maxLength": 40
+    },
     "apps.new.existing": {
       "description": "Apps page and app pages (web apps of a space: previews, versions, settings). New app dialog, step 2: note when an app was already made from the chosen folder. {app} is that app. A link to its page follows.",
       "tone": "neutral",
@@ -1198,6 +1203,11 @@
       "description": "Apps page and app pages (web apps of a space: previews, versions, settings). New app dialog, step 1.",
       "tone": "neutral",
       "maxLength": 120
+    },
+    "apps.new.pickOther": {
+      "description": "Apps page and app pages (web apps of a space: previews, versions, settings). New app dialog opened from a folder's menu, when the folder has no app.yaml: link that opens the folder picker.",
+      "tone": "neutral",
+      "maxLength": 30
     },
     "apps.new.placeholder": {
       "description": "Apps page and app pages (web apps of a space: previews, versions, settings). Placeholder of the name field: an example app name.",
@@ -1998,6 +2008,46 @@
       "description": "Apps page and app pages (web apps of a space: previews, versions, settings). Page title (h1) of the list of apps.",
       "tone": "neutral",
       "maxLength": 24
+    },
+    "apps.trash.badge": {
+      "description": "Apps page and app pages (web apps of a space: previews, versions, settings). Apps list: badge of an app that is in the trash (the row is greyed).",
+      "tone": "neutral",
+      "maxLength": 20
+    },
+    "apps.trash.purge.message": {
+      "description": "Apps page and app pages (web apps of a space: previews, versions, settings). Confirm dialog text: delete an app in the trash for good. A used app address is never given to another app (decision 0006).",
+      "tone": "calm",
+      "maxLength": 160
+    },
+    "apps.trash.purge.messageFolder": {
+      "description": "Apps page and app pages (web apps of a space: previews, versions, settings). Confirm dialog text: the app {app} went to the trash with its folder {folder}; deleting for good deletes the whole folder.",
+      "tone": "calm",
+      "maxLength": 240
+    },
+    "apps.trash.purge.title": {
+      "description": "Apps page and app pages (web apps of a space: previews, versions, settings). Confirm dialog title: delete an app in the trash for good.",
+      "tone": "calm",
+      "maxLength": 60
+    },
+    "apps.trash.purge.titleFolder": {
+      "description": "Apps page and app pages (web apps of a space: previews, versions, settings). Confirm dialog title: the app went to the trash with its folder, so deleting it for good deletes the folder {folder}.",
+      "tone": "calm",
+      "maxLength": 60
+    },
+    "apps.trash.restored": {
+      "description": "Apps page and app pages (web apps of a space: previews, versions, settings). Toast after Restore of an app from the Apps list.",
+      "tone": "playful",
+      "maxLength": 60
+    },
+    "apps.trash.restored.folder": {
+      "description": "Apps page and app pages (web apps of a space: previews, versions, settings). Toast after Restore of an app that went to the trash with its folder: the folder {folder} came back with it.",
+      "tone": "playful",
+      "maxLength": 80
+    },
+    "apps.trash.withFolder": {
+      "description": "Apps page and app pages (web apps of a space: previews, versions, settings). Apps list, column Where: an app that went to the trash because its folder {folder} went there.",
+      "tone": "neutral",
+      "maxLength": 60
     },
     "apps.version.isLive": {
       "description": "Apps page and app pages (web apps of a space: previews, versions, settings). Note on the page of the live version.",
@@ -3964,6 +4014,11 @@
       "tone": "neutral",
       "maxLength": 40
     },
+    "files.createApp": {
+      "description": "Files page: the list of items in a folder, the selection bar, the welcome card and the empty states. Row menu and details menu item of a folder: opens the new-app dialog with this folder chosen (the person's wording, 2026-12-04).",
+      "tone": "neutral",
+      "maxLength": 40
+    },
     "files.details": {
       "description": "Files page: the list of items in a folder, the selection bar, the welcome card and the empty states. Button: open the details panel.",
       "tone": "neutral",
@@ -3984,6 +4039,11 @@
       "tone": "playful",
       "maxLength": 80
     },
+    "files.empty.text.narrow": {
+      "description": "Files page: the list of items in a folder, the selection bar, the welcome card and the empty states. Empty folder text on a phone, for people who can add files (a phone cannot drag files in, backlog P-135). \"Upload\" is the button of the action bar (files.uploadMenu), quoted the same way.",
+      "tone": "playful",
+      "maxLength": 80
+    },
     "files.empty.title": {
       "description": "Files page: the list of items in a folder, the selection bar, the welcome card and the empty states. Empty folder title.",
       "tone": "playful",
@@ -3993,6 +4053,11 @@
       "description": "Files page: the list of items in a folder, the selection bar, the welcome card and the empty states. Empty state of the top of your files: what to do first. The page is a drop target; \"Upload\" is the button of the action bar (files.uploadMenu). Friendly.",
       "tone": "playful",
       "maxLength": 130
+    },
+    "files.emptyRoot.text.narrow": {
+      "description": "Files page: the list of items in a folder, the selection bar, the welcome card and the empty states. Empty Files text on a phone (no dragging there, backlog P-135). \"Upload\" is the button of the action bar.",
+      "tone": "playful",
+      "maxLength": 140
     },
     "files.emptyRoot.title": {
       "description": "Files page: the list of items in a folder, the selection bar, the welcome card and the empty states. Empty state title of the top of your files.",
@@ -4018,6 +4083,11 @@
       "description": "Files page: the list of items in a folder, the selection bar, the welcome card and the empty states. Screen reader status while the list loads.",
       "tone": "neutral",
       "maxLength": 30
+    },
+    "files.more": {
+      "description": "Files page: the list of items in a folder, the selection bar, the welcome card and the empty states. Accessible name of the row menu button (three dots) of an item; a right click on the row opens the same menu. Not \"More actions for {name}\": that is the More menu of the details panel (details.more), and both can be on the screen.",
+      "tone": "neutral",
+      "maxLength": 60
     },
     "files.move": {
       "description": "Files page: the list of items in a folder, the selection bar, the welcome card and the empty states. Button: move the selected items.",
@@ -4109,6 +4179,36 @@
       "tone": "neutral",
       "maxLength": 40
     },
+    "files.trashApp.effect": {
+      "description": "Files page: the list of items in a folder, the selection bar, the welcome card and the empty states. Confirm dialog text, second part: what happens to the web apps in the trash. A used app address is never given to another app (decision 0006, retired_app_slugs); restoring brings it back.",
+      "tone": "calm",
+      "maxLength": 260
+    },
+    "files.trashApp.folder": {
+      "description": "Files page: the list of items in a folder, the selection bar, the welcome card and the empty states. Confirm dialog text, first sentence: the folder {folder} holds web apps; {apps} lists their names.",
+      "tone": "calm",
+      "maxLength": 120
+    },
+    "files.trashApp.selection": {
+      "description": "Files page: the list of items in a folder, the selection bar, the welcome card and the empty states. Confirm dialog text, first sentence: the selected items hold web apps; {apps} lists their names.",
+      "tone": "calm",
+      "maxLength": 120
+    },
+    "files.trashApp.self": {
+      "description": "Files page: the list of items in a folder, the selection bar, the welcome card and the empty states. Confirm dialog text, first sentence: the item going to the trash is a web app.",
+      "tone": "calm",
+      "maxLength": 60
+    },
+    "files.trashApp.title": {
+      "description": "Files page: the list of items in a folder, the selection bar, the welcome card and the empty states. Confirm dialog title before moving an item to the trash when a web app goes with it (card UI-3).",
+      "tone": "calm",
+      "maxLength": 60
+    },
+    "files.trashApp.titleMany": {
+      "description": "Files page: the list of items in a folder, the selection bar, the welcome card and the empty states. Confirm dialog title before moving selected items to the trash when web apps go with them.",
+      "tone": "calm",
+      "maxLength": 60
+    },
     "files.trashed": {
       "description": "Files page: the list of items in a folder, the selection bar, the welcome card and the empty states. Toast after moving several items to the trash; it has an Undo button.",
       "tone": "neutral",
@@ -4168,6 +4268,11 @@
       "description": "Files page: the list of items in a folder, the selection bar, the welcome card and the empty states. Welcome card point 1: upload from any device, or drag onto a folder on a computer (phones cannot drag). Friendly.",
       "tone": "playful",
       "maxLength": 110
+    },
+    "files.welcome.upload.narrow": {
+      "description": "Files page: the list of items in a folder, the selection bar, the welcome card and the empty states. Welcome card bullet on a phone (no dragging there, backlog P-135). \"Upload\" is the button of the action bar.",
+      "tone": "playful",
+      "maxLength": 90
     },
     "files.welcome.versions": {
       "description": "Files page: the list of items in a folder, the selection bar, the welcome card and the empty states. Welcome card point 2: every change is kept as a version. Friendly.",
