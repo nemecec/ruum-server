@@ -1103,7 +1103,8 @@ impl AppService {
         // The rules of today, also for an old deployment.
         fail_closed(&manifest, self.node22().is_some(), self.secrets().is_some())?;
         // Card W-4: every entered secret has a value, and the generated ones get their live
-        // values (made when missing) before anything switches.
+        // values (made when missing) before anything switches. The options of the new manifest
+        // (generator, `rotate`, `overlap`) apply only after the switch (second review of W-4, A).
         self.prepare_secrets(ctx, app.node_id, &manifest, Environment::Live)
             .await?;
         let server = node22::is_server(&manifest);
@@ -1289,6 +1290,14 @@ impl AppService {
                 {
                     tracing::error!(tenant = %ctx.tenant, app = %app.node_id, error = %e,
                         "the live bindings of a release could not be written");
+                }
+                // Card W-4: the generated secrets follow the options of the manifest that is
+                // live now; no value changes (second review of W-4, A). The release stands
+                // when this fails: it is logged, the next publish applies them, and the
+                // rotation sweep reads the live manifest itself.
+                if let Err(e) = self.follow_live_secrets(ctx, app.node_id, &manifest).await {
+                    tracing::error!(tenant = %ctx.tenant, app = %app.node_id, error = %e,
+                        "the secret options of a release could not be written");
                 }
                 self.notify_changed();
                 Ok(r)

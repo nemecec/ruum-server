@@ -56,13 +56,18 @@
 //!   `entered` secret. A secret the live manifest declares as generated is `409`, hint
 //!   `rotateAppSecret`; a stored generated secret that holds a value (for example one an
 //!   agent's preview declared first) is `409`, hint `deleteAppSecret`. A name no manifest names
-//!   yet is an `entered` secret (a person can enter a value before the first deploy). An app
-//!   keeps at most [`MAX_ENTERED_VALUES`] entered values (`403 quota_exceeded`).
+//!   yet is an `entered` secret (a person can enter a value before the first deploy); the
+//!   preview flag alone of such a name, with no stored row, is `404` (it would only make an
+//!   empty row). An app keeps at most [`MAX_ENTERED_VALUES`] entered values and
+//!   [`MAX_SECRET_NAMES`] stored names (`403 quota_exceeded`; second review of W-4, B).
 //! - `rotateAppSecret` needs `manage` (agents within their scope); a generated secret only
 //!   (`409`, hint `setAppSecret`).
 //! - `deleteAppSecret` is users only and needs `manage`: it deletes every value of the secret
-//!   (live and preview, current and previous). A live deployment whose manifest names an
-//!   entered secret then starts without it; the next publish needs a value again.
+//!   (live and preview, current and previous) and its stored row, which frees its place of
+//!   [`MAX_SECRET_NAMES`]. The row's version counter and revision go into the app's floor, so a
+//!   version is still never used twice for a name and the app's revision never goes back. A
+//!   live deployment whose manifest names an entered secret then starts without it; the next
+//!   publish needs a value again.
 //! - A deployment whose manifest names a secret with another kind than the stored one is `409
 //!   conflict` (hint `deleteAppSecret`) while the stored secret holds a value; a stored secret
 //!   without any value takes the kind of its next write, so `deleteAppSecret` clears the
@@ -70,10 +75,12 @@
 //!   built). A publish of a manifest whose entered secret has no value is `409 conflict` (hint
 //!   `secret_missing`, the name in `error.details.secret`), also before an agent's approval.
 //! - A generated secret with `rotate` is rotated by the sweep when it is due, with the app as
-//!   actor ([`AppService::rotate_due_secrets`]). A publish applies the live manifest's options
-//!   to a secret that has a value: a new or changed `rotate` schedules the next rotation from
-//!   the last one, a removed `rotate` stops it, and a changed generator makes a new value at
-//!   once (review of W-4, finding 3).
+//!   actor ([`AppService::rotate_due_secrets`]). After a publish has gone live, the live
+//!   manifest's options apply to a secret that has a value: a new or changed `rotate` schedules
+//!   the next rotation from the last one, a removed `rotate` stops it, and a changed generator
+//!   is recorded for the next rotation (`rotateAppSecret` or the schedule). No value changes at
+//!   a publish, and a publish that fails changes nothing (review of W-4, finding 3; second
+//!   review, A).
 
 pub mod memory;
 pub mod postgres;
@@ -108,6 +115,11 @@ pub const MAX_VALUE_CHARS: usize = 8192;
 /// at most 50 secrets, so this leaves room for values entered before a deploy. A new value past
 /// it is `403 quota_exceeded`; a deleted value frees its place.
 pub const MAX_ENTERED_VALUES: usize = 100;
+/// The most stored secret rows (names) per app, with or without a value, generated or entered
+/// (second review of W-4, B): a new name past it is `403 quota_exceeded`; a name that has a
+/// row stays usable, and `deleteAppSecret` frees a place. Four previews of 50 generated names
+/// fit.
+pub const MAX_SECRET_NAMES: usize = 200;
 /// How far a scheduled rotation that failed moves its next try (review of W-4, finding 4).
 pub const ROTATION_RETRY: time::Duration = time::Duration::hours(1);
 /// The key that seals the values (`app_secret_values.key_id`).
@@ -339,7 +351,10 @@ pub enum Change {
     /// The preview flag (users only). When it changes, `changed_at` follows and the store
     /// writes the `preview_changed` entry ([`preview_event`]).
     Preview(bool),
-    /// Every value goes (live and preview); the row stays without a value.
+    /// Every value goes (live and preview) and the row goes too (`deleteAppSecret`): its
+    /// `max_version` and its revision (plus one) go into the app's floor ([`SecretStore::floor`]),
+    /// so a new row of the name takes versions above every old one and the app's revision still
+    /// grows (second review of W-4, B). On a missing row it does nothing.
     Remove,
     /// The scheduled rotation stops (`next_rotation_at` goes); nothing else changes.
     Unschedule,
@@ -377,7 +392,9 @@ impl fmt::Debug for Change {
     }
 }
 
-/// One write of a secret: the row as declared (made when missing; a stored row of another
+/// One write of a secret: the row as declared (made when missing by a value or a preview flag,
+/// with its counter at the app's floor; past [`MAX_SECRET_NAMES`] rows that is `403
+/// quota_exceeded`; the other changes do nothing on a missing row; a stored row of another
 /// kind is `409 conflict`), the change and the `data` of its `app.secret_changed` entry (none
 /// for a preview value).
 #[derive(Clone, Debug)]
@@ -436,14 +453,28 @@ fn is_conflict(e: &Error, hint: &str) -> bool {
 }
 
 /// The version a new value of `name` gets: one more than the highest version the secret ever
-/// used in either environment (`app_secrets.max_version`, never lowered, also not by a
-/// removal), so a version is never used twice and an old sealed value cannot come back under
-/// it (Kimi re-check of W-4).
-fn next_version(rows: &[SecretRow], name: &str) -> i32 {
-    rows.iter()
-        .find(|r| r.name == name)
-        .map_or(0, |r| r.max_version)
-        + 1
+/// used in either environment (`app_secrets.max_version`, never lowered), or for a name without
+/// a row one more than the app's floor (the highest version of every deleted row), so a version
+/// is never used twice and an old sealed value cannot come back under it (Kimi re-check of W-4;
+/// second review, B).
+async fn next_version(
+    store: &dyn SecretStore,
+    tenant: TenantId,
+    app: NodeId,
+    rows: &[SecretRow],
+    name: &str,
+) -> Result<i32> {
+    let counter = match rows.iter().find(|r| r.name == name) {
+        Some(r) => r.max_version,
+        None => store.floor(tenant, app).await?,
+    };
+    Ok(counter + 1)
+}
+
+/// Whether a write may make a missing row: a value or a preview flag. Every other change does
+/// nothing on a missing row.
+pub(crate) fn makes_row(change: &Change) -> bool {
+    matches!(change, Change::Value { .. } | Change::Preview(_))
 }
 
 /// The rows and the sealed values of app secrets (see the module docs). Every method filters
@@ -459,9 +490,14 @@ pub trait SecretStore: Send + Sync {
     /// Applies a write (see [`Write`]); the row after it.
     async fn write(&self, ctx: &Context, app: NodeId, w: Write) -> Result<SecretRow>;
 
-    /// The secret revision of an app: the sum of its rows' revisions, which grows with every
-    /// change of a live value or a preview flag (the sandbox sweep compares it).
+    /// The secret revision of an app: the sum of its rows' revisions and of its floor's, which
+    /// grows with every change of a live value or a preview flag and with every deleted row (the
+    /// sandbox sweep compares it).
     async fn revision(&self, tenant: TenantId, app: NodeId) -> Result<i64>;
+
+    /// The app's version floor: the highest `max_version` of every row that
+    /// [`Change::Remove`] deleted (`0` without one). A new row starts its counter there.
+    async fn floor(&self, tenant: TenantId, app: NodeId) -> Result<i32>;
 
     /// The secrets of every tenant whose rotation is due at `now`, oldest first, with their
     /// `next_rotation_at` (for [`Write::if_due`]).
@@ -498,6 +534,17 @@ pub(crate) fn too_many_values() -> Error {
             format!("an app keeps at most {MAX_ENTERED_VALUES} entered secret values"),
         )
         .with_hint("delete the value of a secret the app no longer uses (deleteAppSecret)"),
+    )
+}
+
+/// The `403` of a new secret name past [`MAX_SECRET_NAMES`].
+pub(crate) fn too_many_names() -> Error {
+    Error::Api(
+        ApiError::new(
+            ErrorCode::QuotaExceeded,
+            format!("an app keeps at most {MAX_SECRET_NAMES} secret names"),
+        )
+        .with_hint("delete a secret the app no longer uses (deleteAppSecret)"),
     )
 }
 
@@ -990,6 +1037,16 @@ impl AppService {
         // row lock whether it changed and writes its entry then (Kimi re-check of W-4, 4).
         let Some(value) = input.value else {
             if let Some(p) = input.preview {
+                // The flag alone of a name with no row and no declaration would only make an
+                // empty row (second review of W-4, B): unknown.
+                if !rows.iter().any(|r| r.name == name)
+                    && !self
+                        .declared_by_app(ctx.tenant, app)
+                        .await?
+                        .contains_key(name)
+                {
+                    return Err(Error::not_found("secret"));
+                }
                 secrets
                     .store
                     .write(ctx, app, Write::new(d, Change::Preview(p), None))
@@ -1007,7 +1064,7 @@ impl AppService {
             // counter, and the store refuses this write.
             let rows = secrets.store.rows(ctx.tenant, app).await?;
             let values = secrets.store.values(ctx.tenant, app).await?;
-            let version = next_version(&rows, name);
+            let version = next_version(&*secrets.store, ctx.tenant, app, &rows, name).await?;
             let sealed = sealer.seal(name, Environment::Live, version, value.expose())?;
             // Whether a current value exists comes from the same snapshot as the version, which
             // the store checks (Kimi re-check of W-4, new finding 2).
@@ -1109,9 +1166,10 @@ impl AppService {
                 .await?
                 .iter()
                 .any(|v| v.name == name);
-        if !has_value {
-            return Ok(());
-        }
+        // The row goes too, also without a value, so its place of MAX_SECRET_NAMES is free
+        // again (second review of W-4, B). The entry is written when a value or the preview
+        // flag went.
+        let event = (has_value || row.preview).then(|| event_data(name, row.kind, "removed"));
         let d = Declared {
             name: row.name.clone(),
             kind: row.kind,
@@ -1121,15 +1179,7 @@ impl AppService {
         };
         secrets
             .store
-            .write(
-                ctx,
-                app,
-                Write::new(
-                    d,
-                    Change::Remove,
-                    Some(event_data(name, row.kind, "removed")),
-                ),
-            )
+            .write(ctx, app, Write::new(d, Change::Remove, event))
             .await?;
         Ok(())
     }
@@ -1152,7 +1202,7 @@ impl AppService {
         let (rows, values) = state;
         let generator = d.generator.as_deref().unwrap_or_default();
         let value = SecretValue::new(generate(generator)?);
-        let version = next_version(rows, &d.name);
+        let version = next_version(&*secrets.store, ctx.tenant, app, rows, &d.name).await?;
         let sealer = secrets.sealer(ctx.tenant, app).await?;
         let sealed = sealer.seal(&d.name, env, version, value.expose())?;
         let now = crate::now();
@@ -1261,17 +1311,34 @@ impl AppService {
         }
         for d in decl.iter().filter(|d| d.kind == SecretKind::Generated) {
             self.ensure_generated(ctx, &secrets, app, d, env).await?;
-            if env == Environment::Live {
-                self.follow_live_declaration(ctx, &secrets, app, d).await?;
-            }
         }
         Ok(())
     }
 
-    /// At a publish, a generated secret that already has a live value follows the manifest's
-    /// options (review of W-4, finding 3): a changed generator makes a new value now (a
-    /// rotation, with the overlap); a new, changed or removed `rotate` or `overlap` updates the
-    /// row and its next rotation without a new value.
+    /// After a release went live (`manifest` is the live one now), every generated secret that
+    /// already has a live value follows the manifest's options. Called only after the release
+    /// committed, so a publish that fails changes no secret (second review of W-4, A).
+    pub(crate) async fn follow_live_secrets(
+        &self,
+        ctx: &Context,
+        app: NodeId,
+        manifest: &Value,
+    ) -> Result<()> {
+        let decl = declared(manifest);
+        let Some(secrets) = self.secrets() else {
+            return Ok(());
+        };
+        for d in decl.iter().filter(|d| d.kind == SecretKind::Generated) {
+            self.follow_live_declaration(ctx, &secrets, app, d).await?;
+        }
+        Ok(())
+    }
+
+    /// A generated secret that already has a live value follows the live manifest's options
+    /// (review of W-4, finding 3): a new, changed or removed generator, `rotate` or `overlap`
+    /// updates the row and its next rotation, never the value. A changed generator is used by
+    /// the next rotation (`rotateAppSecret` or the schedule): a new value at the publish would
+    /// restart the live instances with it (second review of W-4, A).
     async fn follow_live_declaration(
         &self,
         ctx: &Context,
@@ -1279,47 +1346,25 @@ impl AppService {
         app: NodeId,
         d: &Declared,
     ) -> Result<()> {
-        for _ in 0..WRITE_TRIES {
-            let rows = secrets.store.rows(ctx.tenant, app).await?;
-            let Some(row) = rows.iter().find(|r| r.name == d.name) else {
-                return Ok(());
-            };
-            if row.kind != d.kind || row.version.is_none() {
-                return Ok(());
-            }
-            let result = if row.generator != d.generator {
-                let values = secrets.store.values(ctx.tenant, app).await?;
-                self.write_generated(
-                    ctx,
-                    secrets,
-                    app,
-                    d,
-                    (&rows, &values),
-                    Environment::Live,
-                    true,
-                    None,
-                )
-                .await
-                .map(|_| ())
-            } else if row.rotate_days != d.rotate_days
-                || row.overlap_hours != d.overlap_hours
-                || (d.rotate_days.is_some() && row.next_rotation_at.is_none())
-            {
-                secrets
-                    .store
-                    .write(ctx, app, Write::new(d.clone(), Change::Options, None))
-                    .await
-                    .map(|_| ())
-            } else {
-                return Ok(());
-            };
-            match result {
-                Ok(()) => return Ok(()),
-                Err(e) if is_conflict(&e, "secret_changed") => continue,
-                Err(e) => return Err(e),
-            }
+        let rows = secrets.store.rows(ctx.tenant, app).await?;
+        let Some(row) = rows.iter().find(|r| r.name == d.name) else {
+            return Ok(());
+        };
+        if row.kind != d.kind || row.version.is_none() {
+            return Ok(());
         }
-        Err(version_conflict(&d.name))
+        let changed = row.generator != d.generator
+            || row.rotate_days != d.rotate_days
+            || row.overlap_hours != d.overlap_hours
+            || (d.rotate_days.is_some() && row.next_rotation_at.is_none());
+        if changed {
+            // Under the row lock the store applies the declaration to the row as it is then.
+            secrets
+                .store
+                .write(ctx, app, Write::new(d.clone(), Change::Options, None))
+                .await?;
+        }
+        Ok(())
     }
 
     /// Every entered secret of the manifest has a live value (`409 conflict`, hint

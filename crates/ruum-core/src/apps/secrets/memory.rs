@@ -12,6 +12,9 @@ type Key = (TenantId, NodeId, String);
 struct State {
     rows: BTreeMap<Key, SecretRow>,
     values: Vec<(TenantId, NodeId, SealedValue)>,
+    /// The floor of each app: the highest `max_version` and the summed revisions of its
+    /// deleted rows ([`Change::Remove`]).
+    floors: BTreeMap<(TenantId, NodeId), (i32, i64)>,
 }
 
 /// The in-memory store. With a journal, writes append their entries there.
@@ -170,7 +173,22 @@ impl SecretStore for MemorySecretStore {
         let key = (tenant, app, d.name.clone());
         let mut row = match st.rows.get(&key) {
             Some(r) => r.clone(),
-            None => new_row(tenant, app, d),
+            // Only a value or a preview flag makes a row; the other changes have nothing to do.
+            None if !makes_row(&w.change) => return Ok(new_row(tenant, app, d)),
+            None => {
+                // A new name takes a place of the app's limit (second review of W-4, B).
+                let names = st
+                    .rows
+                    .keys()
+                    .filter(|(t, a, _)| *t == tenant && *a == app)
+                    .count();
+                if names >= MAX_SECRET_NAMES {
+                    return Err(too_many_names());
+                }
+                let mut r = new_row(tenant, app, d);
+                r.max_version = st.floors.get(&(tenant, app)).map_or(0, |f| f.0);
+                r
+            }
         };
         // The checks come before any change, so a refused write changes nothing.
         if !matches!(w.change, Change::Postpone(_)) && row.kind != d.kind {
@@ -286,6 +304,7 @@ impl SecretStore for MemorySecretStore {
                 bump(&mut row, now);
             }
         }
+        let removed = matches!(w.change, Change::Remove);
         if let Some(p) = w.also_preview {
             events.extend(apply_preview(&mut row, p, now));
         }
@@ -302,18 +321,31 @@ impl SecretStore for MemorySecretStore {
                 )?;
             }
         }
-        st.rows.insert(key, row.clone());
+        if removed {
+            // The row goes; its counter and revision stay in the app's floor.
+            st.rows.remove(&key);
+            let floor = st.floors.entry((tenant, app)).or_default();
+            floor.0 = floor.0.max(row.max_version);
+            floor.1 += row.revision;
+        } else {
+            st.rows.insert(key, row.clone());
+        }
         Ok(row)
     }
 
     async fn revision(&self, tenant: TenantId, app: NodeId) -> Result<i64> {
         let st = self.state();
-        Ok(st
+        let rows: i64 = st
             .rows
             .iter()
             .filter(|((t, a, _), _)| *t == tenant && *a == app)
             .map(|(_, r)| r.revision)
-            .sum())
+            .sum();
+        Ok(rows + st.floors.get(&(tenant, app)).map_or(0, |f| f.1))
+    }
+
+    async fn floor(&self, tenant: TenantId, app: NodeId) -> Result<i32> {
+        Ok(self.state().floors.get(&(tenant, app)).map_or(0, |f| f.0))
     }
 
     async fn due(
@@ -343,6 +375,7 @@ impl SecretStore for MemorySecretStore {
         let mut st = self.state();
         st.rows.retain(|(t, a, _), _| !(*t == tenant && *a == app));
         st.values.retain(|(t, a, _)| !(*t == tenant && *a == app));
+        st.floors.remove(&(tenant, app));
         Ok(())
     }
 }

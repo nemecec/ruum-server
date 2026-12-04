@@ -1158,7 +1158,8 @@ async fn a_name_an_agent_claimed_as_generated_is_cleared_by_delete() {
 }
 
 /// Review of W-4, finding 3: a publish applies `rotate` and the generator to a generated
-/// secret that already has a live value.
+/// secret that already has a live value. A new generator is recorded for the next rotation;
+/// the publish keeps the value (second review of W-4, A).
 #[tokio::test]
 async fn a_publish_applies_rotate_and_generator_changes() {
     let w = world().await;
@@ -1205,17 +1206,194 @@ async fn a_publish_applies_rotate_and_generator_changes() {
         ),
         v1
     );
-    // A new generator: a new value of the new length at the publish.
+    // A new generator: recorded at the publish, the value stays; the next rotation makes a
+    // value of the new length.
+    let before = only_row(&secrets, w.team.id, app).await;
+    let revision = secrets.store.revision(w.team.id, app).await.unwrap();
     let longer = "runtime: static\nsecrets:\n  SESSION_KEY:\n    generate: random-64-bytes\n";
     go(&w, app, longer).await;
     let r = only_row(&secrets, w.team.id, app).await;
     assert_eq!(r.generator.as_deref(), Some("random-64-bytes"));
+    assert_eq!(r.version, before.version, "no new value at the publish");
+    assert_eq!(
+        secrets.store.revision(w.team.id, app).await.unwrap(),
+        revision,
+        "no restart of the live instances"
+    );
+    assert_eq!(
+        value(
+            &w.start_env(app, longer, crate::runtime::Environment::Live)
+                .await
+        ),
+        v1
+    );
+    w.s.apps
+        .rotate_app_secret(&w.m(), app, "SESSION_KEY")
+        .await
+        .unwrap();
     let v2 = value(
         &w.start_env(app, longer, crate::runtime::Environment::Live)
             .await,
     );
     assert_eq!(v2.len(), 128);
     assert_ne!(v2, v1);
+}
+
+/// Fails every live change: a publish that fails after its secrets were checked.
+struct RefuseRelease;
+
+#[async_trait]
+impl crate::apps::deployments::LiveReleaseHook for RefuseRelease {
+    async fn live_changed(
+        &self,
+        _tenant: TenantId,
+        _app: NodeId,
+        _before: Option<&Value>,
+        _after: &Value,
+        _actor: &Actor,
+    ) -> Result<()> {
+        Err(Error::Internal("the hook refuses".into()))
+    }
+}
+
+/// Second review of W-4, A: a publish that changes the generator and `rotate` of a generated
+/// secret and then fails leaves the live value, its version, its options and the app's secret
+/// revision as they were.
+#[tokio::test]
+async fn a_failed_publish_changes_no_secret() {
+    let w = world().await;
+    let app = w.app("Failed").await;
+    let secrets = w.s.apps.secrets().unwrap();
+    let plain = "runtime: static\nsecrets:\n  SESSION_KEY:\n    generate: random-16-bytes\n";
+    go(&w, app, plain).await;
+    let live = |m: &'static str| {
+        let w = &w;
+        async move {
+            let s = w.start_env(app, m, crate::runtime::Environment::Live).await;
+            env_value(&s, "SESSION_KEY").unwrap().to_owned()
+        }
+    };
+    let v1 = live(plain).await;
+    let before = only_row(&secrets, w.team.id, app).await;
+    let revision = secrets.store.revision(w.team.id, app).await.unwrap();
+    let changed = "runtime: static\nsecrets:\n  SESSION_KEY:\n    generate: random-64-bytes\n    rotate: 30d\n    overlap: 24h\n";
+    let p = w.deploy(app, changed).await.unwrap();
+    w.s.apps.add_live_hook(Arc::new(RefuseRelease));
+    assert!(w.publish(&w.m(), app, p).await.is_err());
+    let after = only_row(&secrets, w.team.id, app).await;
+    assert_eq!(after.version, before.version, "no new live value");
+    assert_eq!(after.max_version, before.max_version);
+    assert_eq!(
+        (
+            after.generator.as_deref(),
+            after.rotate_days,
+            after.overlap_hours,
+            after.next_rotation_at
+        ),
+        (Some("random-16-bytes"), None, None, None),
+        "the options of the failed manifest are not applied"
+    );
+    assert_eq!(
+        secrets.store.revision(w.team.id, app).await.unwrap(),
+        revision
+    );
+    assert_eq!(live(plain).await, v1);
+}
+
+/// Second review of W-4, B: the rows of an app are limited. The preview flag alone of an
+/// unknown name makes no row; an agent's previews that declare new generated names stop at
+/// `MAX_SECRET_NAMES`, and a person's deleteAppSecret frees a place.
+#[tokio::test]
+async fn stored_secret_names_have_a_limit_per_app() {
+    let w = world().await;
+    let app = w.app("Names").await;
+    let secrets = w.s.apps.secrets().unwrap();
+    let e = w
+        .set(
+            &w.m(),
+            app,
+            "NEVER_DECLARED",
+            serde_json::json!({ "preview": true }),
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(e.http_status(), 404);
+    assert!(secrets.store.rows(w.team.id, app).await.unwrap().is_empty());
+    let agent = w.agent(Role::Edit).await;
+    let manifest = |batch: usize, n: usize| {
+        let mut m = String::from("runtime: static\nsecrets:\n");
+        for i in 0..n {
+            m.push_str(&format!(
+                "  TOKEN_{batch}_{i}:\n    generate: random-16-bytes\n"
+            ));
+        }
+        m
+    };
+    let per = 50;
+    for batch in 0..MAX_SECRET_NAMES / per {
+        w.deploy_as(&agent, app, &manifest(batch, per))
+            .await
+            .unwrap();
+    }
+    assert_eq!(
+        secrets.store.rows(w.team.id, app).await.unwrap().len(),
+        MAX_SECRET_NAMES
+    );
+    let e = w
+        .deploy_as(&agent, app, &manifest(99, 1))
+        .await
+        .unwrap_err();
+    assert_eq!(e.to_api().code, ErrorCode::QuotaExceeded);
+    // A person entering a new name is refused too.
+    let e = w
+        .set(
+            &w.m(),
+            app,
+            "PERSON_KEY",
+            serde_json::json!({ "value": "v" }),
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(e.to_api().code, ErrorCode::QuotaExceeded);
+    // deleteAppSecret frees a place: the row goes.
+    w.s.apps
+        .delete_app_secret(&w.m(), app, "TOKEN_0_0")
+        .await
+        .unwrap();
+    assert_eq!(
+        secrets.store.rows(w.team.id, app).await.unwrap().len(),
+        MAX_SECRET_NAMES - 1
+    );
+    w.set(
+        &w.m(),
+        app,
+        "PERSON_KEY",
+        serde_json::json!({ "value": "v" }),
+    )
+    .await
+    .unwrap();
+    // The flag alone of a stored name, and of a name an open preview declares (its row was
+    // deleted), is allowed.
+    w.set(
+        &w.m(),
+        app,
+        "PERSON_KEY",
+        serde_json::json!({ "preview": true }),
+    )
+    .await
+    .unwrap();
+    w.s.apps
+        .delete_app_secret(&w.m(), app, "TOKEN_0_1")
+        .await
+        .unwrap();
+    w.set(
+        &w.m(),
+        app,
+        "TOKEN_0_1",
+        serde_json::json!({ "preview": true }),
+    )
+    .await
+    .unwrap();
 }
 
 async fn only_row(secrets: &AppSecrets, t: TenantId, app: NodeId) -> SecretRow {
@@ -1253,6 +1431,9 @@ impl SecretStore for StuckApp {
     async fn revision(&self, tenant: TenantId, app: NodeId) -> Result<i64> {
         self.inner.revision(tenant, app).await
     }
+    async fn floor(&self, tenant: TenantId, app: NodeId) -> Result<i32> {
+        self.inner.floor(tenant, app).await
+    }
     async fn due(
         &self,
         now: OffsetDateTime,
@@ -1281,7 +1462,9 @@ async fn make_due(
         overlap_hours: None,
     };
     let rows = secrets.store.rows(c.tenant, app).await.unwrap();
-    let version = next_version(&rows, "SESSION_KEY");
+    let version = next_version(&*secrets.store, c.tenant, app, &rows, "SESSION_KEY")
+        .await
+        .unwrap();
     let sealer = secrets.sealer(c.tenant, app).await.unwrap();
     let mut w = Write::new(
         d,
@@ -1421,6 +1604,9 @@ impl SecretStore for DeletingStore {
     }
     async fn revision(&self, tenant: TenantId, app: NodeId) -> Result<i64> {
         self.inner.revision(tenant, app).await
+    }
+    async fn floor(&self, tenant: TenantId, app: NodeId) -> Result<i32> {
+        self.inner.floor(tenant, app).await
     }
     async fn due(
         &self,

@@ -618,7 +618,8 @@ export const appHandlers: HttpHandler[] = [
       if (!s.perms.configure) throw new Fail(403, 'permission_denied', 'Deleting a secret needs manage on the app.')
       const cur = secretList(s).find((x) => x.name === params.secret_name)
       if (!cur) throw new Fail(404, 'not_found', 'secret not found')
-      s.secrets.set(cur.name, { ...cur, set: false, set_at: null, rotated_at: null })
+      // The stored row goes too, with its preview flag (second review of W-4, B).
+      s.secrets.delete(cur.name)
     },
   ),
   route('post', '/v1/apps/{node_id}/secrets/{secret_name}/rotate', ({ params, tenant }) => {

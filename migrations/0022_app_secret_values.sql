@@ -1,8 +1,8 @@
 -- App secret values (card W-4; design 9.9 and 9.12; docs/STEP3.md area 1 rule 7).
 --
--- Expand only (design 12.7, decision 42): one new table, three new columns of `app_secrets`
+-- Expand only (design 12.7, decision 42): two new tables, three new columns of `app_secrets`
 -- (`changed_at` nullable, `revision` and `max_version` not null with a default), and a wider
--- check of `tenant_keys.purpose`. The previous release does not read `app_secret_values`,
+-- check of `tenant_keys.purpose`. The previous release does not read the new tables,
 -- never reads or writes `app_secrets` (its `setAppSecret` answers 501 and it refuses a
 -- manifest with `secrets`), and reads `tenant_keys` only with `purpose = 'pseudonym'`, so it
 -- keeps working while this release rolls out. If the release rolls back, an app with secrets
@@ -68,6 +68,21 @@ alter table app_secrets add column revision bigint not null default 0 check (rev
 -- back under a reused version would otherwise open (Kimi re-check of W-4).
 alter table app_secrets add column max_version integer not null default 0 check (max_version >= 0);
 
+-- What deleteAppSecret leaves of an app's deleted rows (second review of W-4, B): it deletes
+-- the row, so an app's rows stay below the limit of names (MAX_SECRET_NAMES) and a person can
+-- free a place. The highest `max_version` of the deleted rows is the floor where a new row of
+-- any name starts its counter, so a version is still used once per name; the sum of their
+-- revisions (each plus one) is part of the app's secret revision, so it never goes back and the
+-- sandbox sweep sees the deletion. One row per app.
+create table app_secret_floors (
+    tenant_id           uuid not null references tenants (id),
+    app_node_id         uuid not null,
+    max_version         integer not null default 0 check (max_version >= 0),
+    revision            bigint not null default 0 check (revision >= 0),
+    primary key (tenant_id, app_node_id),
+    foreign key (tenant_id, app_node_id) references apps (tenant_id, node_id) on delete cascade
+);
+
 -- The tenant's app secrets key (see above) is a second row of `tenant_keys`.
 alter table tenant_keys drop constraint tenant_keys_purpose_check;
 alter table tenant_keys add constraint tenant_keys_purpose_check
@@ -76,5 +91,11 @@ alter table tenant_keys add constraint tenant_keys_purpose_check
 alter table app_secret_values enable row level security;
 alter table app_secret_values force row level security;
 create policy tenant_isolation on app_secret_values
+    using (tenant_id = ruum_current_tenant() or ruum_is_system())
+    with check (tenant_id = ruum_current_tenant() or ruum_is_system());
+
+alter table app_secret_floors enable row level security;
+alter table app_secret_floors force row level security;
+create policy tenant_isolation on app_secret_floors
     using (tenant_id = ruum_current_tenant() or ruum_is_system())
     with check (tenant_id = ruum_current_tenant() or ruum_is_system());

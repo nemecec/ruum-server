@@ -3622,9 +3622,13 @@ export interface paths {
          *     running app gets it at its next start (the platform restarts the live deployment within
          *     a minute). A name that no manifest names yet becomes an `entered` secret, so a value can
          *     be entered before the first deploy. A secret of kind `generated` cannot be set (`409
-         *     conflict`, hint `rotateAppSecret`). `preview: true` lets previews of this app get the live value of this
+         *     conflict`, hint `rotateAppSecret`), and a stored `generated` secret that holds a value
+         *     (for example one an agent's preview declared first) is `409 conflict`, hint
+         *     `deleteAppSecret`. `preview: true` lets previews of this app get the live value of this
          *     entered secret (stored state; the manifest cannot ask for it, decision 0006-5); a call
-         *     may change only `preview`. The log shipper of the app redacts the current and the
+         *     may change only `preview`, but not for a name that no manifest names and that has no
+         *     stored secret (`404`). An app keeps at most 100 entered secrets with a value and 200
+         *     stored secrets (`403 quota_exceeded`; `deleteAppSecret` frees a place). The log shipper of the app redacts the current and the
          *     previous value by exact match before anything is stored. Writes `app.secret_changed`
          *     (name and action only).
          */
@@ -3632,14 +3636,16 @@ export interface paths {
         post?: never;
         /**
          * Delete the values of a secret
-         * @description Deletes every value of the secret: live and preview, current and previous (card W-4).
-         *     Needs `manage`. Users only (decision 0006-7). The secret stays in `listAppSecrets`
-         *     while a manifest names it, with `set: false`. A live deployment whose manifest names an
+         * @description Deletes every value of the secret: live and preview, current and previous (card W-4),
+         *     and the stored secret with its `preview` flag, which frees its place of the app's
+         *     limit. A later value of the name never takes an old version. Needs `manage`. Users
+         *     only (decision 0006-7). The secret stays in `listAppSecrets` while a manifest names it,
+         *     with `set: false`. A live deployment whose manifest names an
          *     entered secret starts without it from its next start (the platform restarts the live
          *     deployment within a minute), and the next publish needs a value again (`409 conflict`,
          *     hint `secret_missing`); a generated secret gets a new value at its next deploy or start.
-         *     A secret without a value answers `204` too; a name that no manifest names and that was
-         *     never stored is `404`.
+         *     A secret without a value answers `204` too; a name that no manifest names and that has
+         *     no stored secret (never stored, or deleted already) is `404`.
          *     Writes `app.secret_changed` (action `removed`).
          */
         delete: operations["deleteAppSecret"];

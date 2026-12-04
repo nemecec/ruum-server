@@ -1,8 +1,9 @@
-//! The Postgres [`SecretStore`]: `app_secrets` (migration 0011, `changed_at` of 0022) and
-//! `app_secret_values` (0022). Every statement filters by `tenant_id` and runs in a transaction
-//! of the tenant (forced row-level security); only [`SecretStore::due`] reads every tenant, as
-//! the system. A write locks its row (`for update`), so two writes of one secret take turns,
-//! and stores the row, the values and the journal entry in one transaction.
+//! The Postgres [`SecretStore`]: `app_secrets` (migration 0011, `changed_at` of 0022),
+//! `app_secret_values` and `app_secret_floors` (0022). Every statement filters by `tenant_id`
+//! and runs in a transaction of the tenant (forced row-level security); only
+//! [`SecretStore::due`] reads every tenant, as the system. A write locks its row (`for
+//! update`), so two writes of one secret take turns, and stores the row, the values and the
+//! journal entry in one transaction.
 
 use super::memory::{
     adopt_kind, apply_preview, bump, follow_declaration, follows_declaration, new_row, reschedule,
@@ -16,6 +17,10 @@ use crate::journal::{EventType, NewEntry};
 use sqlx::Row;
 use sqlx::postgres::PgRow;
 use uuid::Uuid;
+
+/// The advisory lock of an app's places (entered values and names), taken after the row lock.
+const PLACES_LOCK: &str = "select pg_advisory_xact_lock(hashtextextended('app-secret-places:' \
+    || $1::text || ':' || $2::text, 0))";
 
 /// The Postgres store.
 #[derive(Clone, Debug)]
@@ -133,24 +138,31 @@ impl SecretStore for PgSecretStore {
         let now = crate::now();
         let mut tx = begin_tenant(&self.pool, tenant).await?;
         let fresh = new_row(tenant, app, d);
-        let inserted = sqlx::query(
-            "insert into app_secrets (tenant_id, app_node_id, name, kind, generator, \
-             rotate_days, overlap_hours) values ($1, $2, $3, $4::text::app_secret_kind, $5, $6, \
-             $7) on conflict (tenant_id, app_node_id, name) do nothing",
-        )
-        .bind(tenant)
-        .bind(app)
-        .bind(&d.name)
-        .bind(d.kind.as_str())
-        .bind(&fresh.generator)
-        .bind(fresh.rotate_days)
-        .bind(fresh.overlap_hours)
-        .execute(&mut *tx)
-        .await;
-        match inserted {
-            Ok(_) => {}
-            Err(e) if fk_violation(&e) => return Err(Error::not_found("app")),
-            Err(e) => return Err(e.into()),
+        // Only a value or a preview flag makes a missing row, with its counter at the app's
+        // floor (second review of W-4, B).
+        let mut made = false;
+        if makes_row(&w.change) {
+            let inserted = sqlx::query(
+                "insert into app_secrets (tenant_id, app_node_id, name, kind, generator, \
+                 rotate_days, overlap_hours, max_version) values ($1, $2, $3, \
+                 $4::text::app_secret_kind, $5, $6, $7, coalesce((select max_version from \
+                 app_secret_floors where tenant_id = $1 and app_node_id = $2), 0)) \
+                 on conflict (tenant_id, app_node_id, name) do nothing",
+            )
+            .bind(tenant)
+            .bind(app)
+            .bind(&d.name)
+            .bind(d.kind.as_str())
+            .bind(&fresh.generator)
+            .bind(fresh.rotate_days)
+            .bind(fresh.overlap_hours)
+            .execute(&mut *tx)
+            .await;
+            match inserted {
+                Ok(r) => made = r.rows_affected() == 1,
+                Err(e) if fk_violation(&e) => return Err(Error::not_found("app")),
+                Err(e) => return Err(e.into()),
+            }
         }
         let stored = sqlx::query(sqlx::AssertSqlSafe(format!(
             "select {COLUMNS} from app_secrets where tenant_id = $1 and app_node_id = $2 \
@@ -159,8 +171,32 @@ impl SecretStore for PgSecretStore {
         .bind(tenant)
         .bind(app)
         .bind(&d.name)
-        .fetch_one(&mut *tx)
+        .fetch_optional(&mut *tx)
         .await?;
+        let Some(stored) = stored else {
+            // The other changes have nothing to do on a missing row.
+            return Ok(fresh);
+        };
+        // A new name takes a place of the app's limit. Writes that make a row wait for one
+        // another on the lock of the app's places, so two of them cannot both pass the count;
+        // a refused write rolls its row back.
+        if made {
+            sqlx::query(PLACES_LOCK)
+                .bind(tenant)
+                .bind(app)
+                .execute(&mut *tx)
+                .await?;
+            let names: i64 = sqlx::query_scalar(
+                "select count(*) from app_secrets where tenant_id = $1 and app_node_id = $2",
+            )
+            .bind(tenant)
+            .bind(app)
+            .fetch_one(&mut *tx)
+            .await?;
+            if usize::try_from(names).unwrap_or(usize::MAX) > MAX_SECRET_NAMES {
+                return Err(too_many_names());
+            }
+        }
         let mut row = secret_row(&stored)?;
         // A row without any value takes the declared kind (review of W-4, finding 2).
         if !matches!(w.change, Change::Postpone(_)) && row.kind != d.kind {
@@ -183,14 +219,11 @@ impl SecretStore for PgSecretStore {
         // of W-4, finding 5). Writes that take a place wait for one another on a lock of the
         // app, so two of them cannot both pass the count.
         if takes_entered_place(&row, &w.change) {
-            sqlx::query(
-                "select pg_advisory_xact_lock(hashtextextended('app-secret-places:' || $1::text \
-                 || ':' || $2::text, 0))",
-            )
-            .bind(tenant)
-            .bind(app)
-            .execute(&mut *tx)
-            .await?;
+            sqlx::query(PLACES_LOCK)
+                .bind(tenant)
+                .bind(app)
+                .execute(&mut *tx)
+                .await?;
             let taken: i64 = sqlx::query_scalar(
                 "select count(*) from app_secrets where tenant_id = $1 and app_node_id = $2 \
                  and name <> $3 and kind = 'entered' and vault_version is not null",
@@ -333,6 +366,7 @@ impl SecretStore for PgSecretStore {
                 bump(&mut row, now);
             }
         }
+        let removed = matches!(w.change, Change::Remove);
         if let Some(p) = w.also_preview {
             if p && !row.preview {
                 preview_by = Some(user()?);
@@ -347,35 +381,60 @@ impl SecretStore for PgSecretStore {
             ),
             None => (None, None, None),
         };
-        sqlx::query(
-            "update app_secrets set generator = $4, rotate_days = $5, overlap_hours = $6, \
+        if removed {
+            // The row goes; its counter and revision stay in the app's floor (second review of
+            // W-4, B).
+            sqlx::query(
+                "delete from app_secrets where tenant_id = $1 and app_node_id = $2 and name = $3",
+            )
+            .bind(tenant)
+            .bind(app)
+            .bind(&d.name)
+            .execute(&mut *tx)
+            .await?;
+            sqlx::query(
+                "insert into app_secret_floors (tenant_id, app_node_id, max_version, revision) \
+                 values ($1, $2, $3, $4) on conflict (tenant_id, app_node_id) do update set \
+                 max_version = greatest(app_secret_floors.max_version, excluded.max_version), \
+                 revision = app_secret_floors.revision + excluded.revision",
+            )
+            .bind(tenant)
+            .bind(app)
+            .bind(row.max_version)
+            .bind(row.revision)
+            .execute(&mut *tx)
+            .await?;
+        } else {
+            sqlx::query(
+                "update app_secrets set generator = $4, rotate_days = $5, overlap_hours = $6, \
              preview = $7, preview_set_by = coalesce($8, preview_set_by), vault_version = $9, \
              set_at = $10, rotated_at = $11, next_rotation_at = $12, set_kind = $13, \
              set_by = $14, set_obo = $15, changed_at = $16, revision = $17, max_version = $18, \
              kind = $19::text::app_secret_kind \
              where tenant_id = $1 and app_node_id = $2 and name = $3",
-        )
-        .bind(tenant)
-        .bind(app)
-        .bind(&d.name)
-        .bind(&row.generator)
-        .bind(row.rotate_days)
-        .bind(row.overlap_hours)
-        .bind(row.preview)
-        .bind(preview_by)
-        .bind(row.version)
-        .bind(row.set_at)
-        .bind(row.rotated_at)
-        .bind(row.next_rotation_at)
-        .bind(set_kind)
-        .bind(set_by)
-        .bind(set_obo)
-        .bind(row.changed_at)
-        .bind(row.revision)
-        .bind(row.max_version)
-        .bind(row.kind.as_str())
-        .execute(&mut *tx)
-        .await?;
+            )
+            .bind(tenant)
+            .bind(app)
+            .bind(&d.name)
+            .bind(&row.generator)
+            .bind(row.rotate_days)
+            .bind(row.overlap_hours)
+            .bind(row.preview)
+            .bind(preview_by)
+            .bind(row.version)
+            .bind(row.set_at)
+            .bind(row.rotated_at)
+            .bind(row.next_rotation_at)
+            .bind(set_kind)
+            .bind(set_by)
+            .bind(set_obo)
+            .bind(row.changed_at)
+            .bind(row.revision)
+            .bind(row.max_version)
+            .bind(row.kind.as_str())
+            .execute(&mut *tx)
+            .await?;
+        }
         for data in events {
             append(
                 &mut tx,
@@ -396,8 +455,10 @@ impl SecretStore for PgSecretStore {
     async fn revision(&self, tenant: TenantId, app: NodeId) -> Result<i64> {
         let mut tx = begin_tenant(&self.pool, tenant).await?;
         let rev: i64 = sqlx::query_scalar(
-            "select coalesce(sum(revision), 0)::bigint from app_secrets \
-             where tenant_id = $1 and app_node_id = $2",
+            "select (coalesce((select sum(revision) from app_secrets \
+             where tenant_id = $1 and app_node_id = $2), 0) \
+             + coalesce((select revision from app_secret_floors \
+             where tenant_id = $1 and app_node_id = $2), 0))::bigint",
         )
         .bind(tenant)
         .bind(app)
@@ -405,6 +466,19 @@ impl SecretStore for PgSecretStore {
         .await?;
         tx.commit().await?;
         Ok(rev)
+    }
+
+    async fn floor(&self, tenant: TenantId, app: NodeId) -> Result<i32> {
+        let mut tx = begin_tenant(&self.pool, tenant).await?;
+        let floor: Option<i32> = sqlx::query_scalar(
+            "select max_version from app_secret_floors where tenant_id = $1 and app_node_id = $2",
+        )
+        .bind(tenant)
+        .bind(app)
+        .fetch_optional(&mut *tx)
+        .await?;
+        tx.commit().await?;
+        Ok(floor.unwrap_or(0))
     }
 
     async fn due(
@@ -439,6 +513,7 @@ impl SecretStore for PgSecretStore {
         for stmt in [
             "delete from app_secret_values where tenant_id = $1 and app_node_id = $2",
             "delete from app_secrets where tenant_id = $1 and app_node_id = $2",
+            "delete from app_secret_floors where tenant_id = $1 and app_node_id = $2",
         ] {
             sqlx::query(stmt)
                 .bind(tenant)

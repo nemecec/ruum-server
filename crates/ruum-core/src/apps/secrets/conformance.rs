@@ -289,7 +289,54 @@ pub(crate) async fn kinds_preview_and_removal(h: &dyn Harness) {
             .iter()
             .all(|v| v.name != "SESSION_KEY")
     );
-    assert_eq!(s.rows(t, app).await.unwrap().len(), 2);
+    // The row goes too (second review of W-4, B); its counter stays in the app's floor, so a
+    // new row of the name never takes an old version again.
+    let rows = s.rows(t, app).await.unwrap();
+    assert_eq!(
+        rows.iter().map(|r| r.name.as_str()).collect::<Vec<_>>(),
+        ["STRIPE_KEY"]
+    );
+    assert_eq!(s.floor(t, app).await.unwrap(), 2);
+    let after = s.revision(t, app).await.unwrap();
+    for old in [1, 2] {
+        let e = s
+            .write(
+                &c,
+                app,
+                Write::new(
+                    g.clone(),
+                    value(Environment::Live, old, &[5; 40], None),
+                    None,
+                ),
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(e.to_api().hint.as_deref(), Some("secret_changed"));
+    }
+    let row = s
+        .write(
+            &c,
+            app,
+            Write::new(g.clone(), value(Environment::Live, 3, &[5; 40], None), None),
+        )
+        .await
+        .unwrap();
+    assert_eq!((row.version, row.max_version), (Some(3), 3));
+    assert!(s.revision(t, app).await.unwrap() > after);
+    // A removal of a row that is gone, and the other changes on it, do nothing.
+    let gone = Declared::entered("NEVER_STORED");
+    for change in [Change::Remove, Change::Unschedule, Change::Options] {
+        s.write(&c, app, Write::new(gone.clone(), change, None))
+            .await
+            .unwrap();
+    }
+    assert!(
+        s.rows(t, app)
+            .await
+            .unwrap()
+            .iter()
+            .all(|r| r.name != "NEVER_STORED")
+    );
 }
 
 /// Rows, values, changes and due rotations of one tenant are never seen by another, and the
@@ -603,7 +650,8 @@ pub(crate) async fn empty_rows_options_postpone_and_places(h: &dyn Harness) {
     )
     .await
     .unwrap();
-    // Without a value the row becomes entered; the version goes on from the counter.
+    // The row is gone (second review of W-4, B); a new row of the name is entered and its
+    // versions go on from the app's floor.
     let e = s
         .write(
             &c,
@@ -634,6 +682,54 @@ pub(crate) async fn empty_rows_options_postpone_and_places(h: &dyn Harness) {
         (SecretKind::Entered, Some(2), 2, None)
     );
     assert_eq!(s.rows(t, app).await.unwrap()[0].kind, SecretKind::Entered);
+    // A stored row without any value takes the declared kind of its next write (review of
+    // W-4, finding 2), keeping its counter (from the floor of 1 that STRIPE_KEY's first row
+    // left).
+    s.write(
+        &c,
+        app,
+        Write::new(Declared::entered("FLAGGED"), Change::Preview(true), None),
+    )
+    .await
+    .unwrap();
+    let row = s
+        .write(
+            &c,
+            app,
+            Write::new(
+                generated("FLAGGED", None),
+                value(Environment::Preview, 2, &[6; 40], None),
+                None,
+            ),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        (row.kind, row.preview, row.max_version),
+        (SecretKind::Generated, false, 2)
+    );
+    s.write(
+        &c,
+        app,
+        Write::new(generated("FLAGGED", None), Change::Remove, None),
+    )
+    .await
+    .unwrap();
+
+    // The rest runs on an app without deleted rows, so its new names start at version 1;
+    // STRIPE_KEY holds an entered place there too.
+    let app = h.app(t, u).await;
+    s.write(
+        &c,
+        app,
+        Write::new(
+            Declared::entered("STRIPE_KEY"),
+            value(Environment::Live, 1, &[4; 40], None),
+            None,
+        ),
+    )
+    .await
+    .unwrap();
 
     // Options on a generated value.
     s.write(
@@ -776,14 +872,109 @@ pub(crate) async fn empty_rows_options_postpone_and_places(h: &dyn Harness) {
     )
     .await
     .unwrap();
+    // A new name starts above the floor that KEY_2 left.
+    assert_eq!(s.floor(t, app).await.unwrap(), 1);
     s.write(
         &c,
         app,
         Write::new(
             Declared::entered("ONE_MORE"),
-            value(Environment::Live, 1, &[6; 40], None),
+            value(Environment::Live, 2, &[6; 40], None),
             None,
         ),
+    )
+    .await
+    .unwrap();
+}
+
+/// An app keeps at most `MAX_SECRET_NAMES` rows, with or without a value (second review of
+/// W-4, B): a new name past it is refused by a preview flag and by a generated preview value
+/// alike and leaves no row; a stored name stays usable; a removal frees a place.
+pub(crate) async fn secret_names_have_a_limit_per_app(h: &dyn Harness) {
+    let s = h.store();
+    let (t, u) = h.tenant().await;
+    let app = h.app(t, u).await;
+    let c = ctx(t, u);
+    for i in 0..MAX_SECRET_NAMES {
+        // Half are value-less rows of a preview flag, half generated names of a preview.
+        let w = if i % 2 == 0 {
+            Write::new(
+                Declared::entered(&format!("FLAG_{i}")),
+                Change::Preview(true),
+                None,
+            )
+        } else {
+            Write::new(
+                generated(&format!("TOKEN_{i}"), None),
+                value(Environment::Preview, 1, &[1; 40], None),
+                None,
+            )
+        };
+        s.write(&c, app, w).await.unwrap();
+    }
+    let refused = [
+        Write::new(Declared::entered("ONE_MORE"), Change::Preview(true), None),
+        Write::new(
+            generated("ONE_MORE", None),
+            value(Environment::Preview, 1, &[1; 40], None),
+            None,
+        ),
+        Write::new(
+            Declared::entered("ONE_MORE"),
+            value(Environment::Live, 1, &[1; 40], None),
+            None,
+        ),
+    ];
+    for w in refused {
+        let e = s.write(&c, app, w).await.unwrap_err();
+        assert_eq!(e.to_api().code, ErrorCode::QuotaExceeded);
+    }
+    let rows = s.rows(t, app).await.unwrap();
+    assert_eq!(rows.len(), MAX_SECRET_NAMES);
+    assert!(
+        rows.iter().all(|r| r.name != "ONE_MORE"),
+        "a refused write leaves no row"
+    );
+    // A stored name stays usable at the limit.
+    s.write(
+        &c,
+        app,
+        Write::new(
+            generated("TOKEN_1", None),
+            value(Environment::Preview, 2, &[2; 40], None),
+            None,
+        ),
+    )
+    .await
+    .unwrap();
+    s.write(
+        &c,
+        app,
+        Write::new(Declared::entered("FLAG_0"), Change::Preview(false), None),
+    )
+    .await
+    .unwrap();
+    // A removal frees a place, of a value-less row too.
+    s.write(
+        &c,
+        app,
+        Write::new(Declared::entered("FLAG_0"), Change::Remove, None),
+    )
+    .await
+    .unwrap();
+    s.write(
+        &c,
+        app,
+        Write::new(Declared::entered("ONE_MORE"), Change::Preview(true), None),
+    )
+    .await
+    .unwrap();
+    // Another app has its own places.
+    let other = h.app(t, u).await;
+    s.write(
+        &c,
+        other,
+        Write::new(Declared::entered("FLAG_0"), Change::Preview(true), None),
     )
     .await
     .unwrap();
@@ -795,6 +986,7 @@ pub(crate) async fn run_all(h: &dyn Harness) {
     kinds_preview_and_removal(h).await;
     tenants_and_apps_stay_apart(h).await;
     empty_rows_options_postpone_and_places(h).await;
+    secret_names_have_a_limit_per_app(h).await;
 }
 
 #[cfg(test)]
