@@ -2413,7 +2413,7 @@ pub(crate) mod tests {
     }
 
     /// A page of the open previews is a range scan of the partial index
-    /// `app_deployments_open_previews_idx` (migration 0025), also in the generic plan of the
+    /// `app_deployments_open_previews_idx` (migration 0023), also in the generic plan of the
     /// prepared statement: ended previews and live deployments are not in the index, so they
     /// are never read and filtered out, and a late page starts at the cursor (Kimi review
     /// sec2k of SEC-2, finding 2: the scan of the app's whole history to fill one page).
