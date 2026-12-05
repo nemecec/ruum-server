@@ -72,8 +72,8 @@ describe('access entries of the activity log', () => {
   })
 
   it('keeps the role label for a role it does not know (et)', () => {
-    expect(say('et', 'audit.grant.added', { role: 'teadmata õigus', roleCode: 'other' })).toBe(
-      'andis kasutajale Grace ligipääsu (teadmata õigus) failile Plan.pdf',
+    expect(say('et', 'audit.grant.added', { role: 'teadmata tase', roleCode: 'other' })).toBe(
+      'andis kasutajale Grace ligipääsu (teadmata tase) failile Plan.pdf',
     )
   })
 })
