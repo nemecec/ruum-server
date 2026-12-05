@@ -537,7 +537,7 @@ pub(crate) fn deployment_ids_sql(after: bool) -> &'static str {
 
 /// The statement of one page of [`AppStore::list_open_previews`]: `$1` tenant, `$2` app node,
 /// `$3` now, `$4` ready only, `$5` limit and, `after`, the cursor `$6` (`created_at`) and `$7`
-/// (`id`). The predicate of `app_deployments_open_previews_idx` (migration 0025) is repeated
+/// (`id`). The predicate of `app_deployments_open_previews_idx` (migration 0024) is repeated
 /// word for word, without casts, so the planner uses that partial index and never walks past
 /// ended previews; the cursor has its own statement, so it is an index bound also in a generic
 /// plan (Kimi review sec2k of SEC-2, finding 2).
@@ -973,7 +973,7 @@ impl AppStore for PgAppStore {
             .map(decode_deployment_cursor)
             .transpose()?;
         let limit = page.limit() as usize;
-        // A range scan of `app_deployments_open_previews_idx` (migration 0025). Two statements,
+        // A range scan of `app_deployments_open_previews_idx` (migration 0024). Two statements,
         // so the cursor is always an index bound (as `app_deployment_ids_after`).
         let mut tx = begin_tenant(&self.pool, tenant).await?;
         let sql = open_previews_sql(after.is_some());
