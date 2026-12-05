@@ -1,6 +1,6 @@
 {
  "generated_by": "crates/ruum-mcp/scripts/gen-tools.mjs",
- "openapi_sha256": "e92ac320a7c85e43f1d832f47ee5e5eb1604ee9ac15e59b6a41c3ff0f9e66879",
+ "openapi_sha256": "73cf6fd2b96e09b98f82a1207bd140926ae274d2a34cbd8b4917320ade36e9f1",
  "tools_sha256": "1135055d208160bb29c67266bc1917a55a97cf3c9da7df0ffd469b979f58ff31",
  "tools": [
   {
@@ -839,9 +839,10 @@
      },
      "type": {
       "type": "string",
-      "minLength": 1,
-      "maxLength": 255,
-      "description": "The type of a typed node (`kind: typed`), as a whole, ignoring case (`webapp`,\n`database`); files and folders are not listed. Lists the trashed typed nodes of this\ntype at any depth of a trashed subtree, each with `trash_root`."
+      "enum": [
+       "webapp"
+      ],
+      "description": "Only `webapp`: lists the trashed web apps (typed nodes of type `webapp`) at any depth\nof a trashed subtree, each with `trash_root`. The plan limits the apps of a space, so\nthe list stays small; other types are `422 validation_failed`."
      },
      "cursor": {
       "type": "string",
