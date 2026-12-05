@@ -330,6 +330,8 @@ pub struct PgNodeStore {
     pool: PgPool,
     authz: Arc<dyn Authz>,
     hooks: OnceLock<Arc<dyn TypedHooks>>,
+    /// The most trashed nodes one `list_trash_of_type` call checks (`rules::TRASH_SCAN_PAGE`).
+    trash_scan_page: std::sync::atomic::AtomicUsize,
 }
 
 impl std::fmt::Debug for PgNodeStore {
@@ -350,7 +352,15 @@ impl PgNodeStore {
             pool,
             authz,
             hooks: OnceLock::new(),
+            trash_scan_page: std::sync::atomic::AtomicUsize::new(rules::TRASH_SCAN_PAGE),
         }
+    }
+
+    /// Sets how many trashed nodes one `list_trash_of_type` call checks (at least 1; tests use
+    /// a small page, card LIM-1).
+    pub fn set_trash_scan_page(&self, n: usize) {
+        self.trash_scan_page
+            .store(n.max(1), std::sync::atomic::Ordering::Relaxed);
     }
 
     fn hooks(&self) -> Option<&dyn TypedHooks> {
@@ -1858,9 +1868,9 @@ impl NodeStore for PgNodeStore {
         let oldest = windows.oldest(all, crate::now());
         let limit = page.limit() as usize;
         // Every node of a trashed subtree carries the root's `trashed_at` and `trash_root`. Only
-        // typed nodes (the route passes only `webapp`); the scan below stops at
-        // `rules::TRASH_SCAN_BUDGET`. The index `nodes_trashed_typed_idx` (migration 0025)
-        // serves the filter and the order.
+        // typed nodes (the route passes only `webapp`); the scan below stops at the store's scan
+        // page (card LIM-1). The index `nodes_trashed_typed_idx` (migration 0025) serves the
+        // filter and the order.
         let sql = format!(
             "select {COLS} from nodes n where n.tenant_id = $1 \
              and n.trash_root is not null and n.kind = 'typed' and n.trashed_at >= $2 \
@@ -1873,15 +1883,21 @@ impl NodeStore for PgNodeStore {
         // batches and checked until one more visible node than the page holds is found or the
         // rows end, so a cursor or an empty page never tells of a node the caller cannot manage
         // (Kimi review of UI-3, finding 1).
+        let budget = self
+            .trash_scan_page
+            .load(std::sync::atomic::Ordering::Relaxed);
         let batch = (limit + 1).max(100);
         let mut items: Vec<TrashedNode> = Vec::new();
         let mut scanned = 0usize;
+        // When the scan page runs out before the page is full, the page ends early with a
+        // cursor after the last node checked (card LIM-1).
+        let mut ended = false;
         loop {
-            if scanned >= rules::TRASH_SCAN_BUDGET {
-                return Err(rules::trash_scan_exhausted());
+            if scanned >= budget {
+                break;
             }
-            // Never past the budget: the last batch reads only what is left of it.
-            let take = batch.min(rules::TRASH_SCAN_BUDGET - scanned);
+            // Never past the scan page: the last batch reads only what is left of it.
+            let take = batch.min(budget - scanned);
             let mut c = self.conn(ctx).await?;
             let raw = sqlx::query(sqlx::AssertSqlSafe(sql.clone()))
                 .bind(ctx.tenant.0)
@@ -1909,16 +1925,23 @@ impl NodeStore for PgNodeStore {
                 after = Some((rules::micros(n.trashed_at.unwrap_or(n.updated_at)), n.id.0));
             }
             items.extend(rules::managed_in_root(&*self.authz, self, ctx, rows).await?);
-            if items.len() > limit || read < take {
+            if read < take {
+                ended = true;
+                break;
+            }
+            if items.len() > limit {
                 break;
             }
         }
-        let more = items.len() > limit;
-        items.truncate(limit);
-        let next_cursor = if more {
+        let next_cursor = if items.len() > limit {
+            items.truncate(limit);
             items.last().map(|t| {
                 rules::trash_cursor(t.node.trashed_at.unwrap_or(t.node.updated_at), t.node.id)
             })
+        } else if !ended && scanned > 0 {
+            // The scan page ran out before the page was full: go on after the last node checked
+            // (`after` is the last row read).
+            after.map(|(t, i)| rules::trash_cursor(from_micros(t), NodeId(i)))
         } else {
             None
         };

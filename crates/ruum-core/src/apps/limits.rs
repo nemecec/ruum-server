@@ -1,0 +1,273 @@
+//! The workspace limits on running sandboxes and builds (card LIM-1; the person's decision of
+//! 2026-12-05, item 2: no per-app cap on open previews, backlog T-129, but a limit per workspace).
+//!
+//! **Sandboxes.** A workspace runs at most [`WorkspaceLimits::sandboxes`] sandbox instances at
+//! once, live apps and previews together. The [`super::sandboxes::SandboxDirectory`] asks the
+//! store before it starts or wakes an instance ([`super::store::AppStore::admit_sandbox`]):
+//! under the workspace's lock (a transaction-level advisory lock in Postgres), it counts the
+//! other slots of the workspace that run, and admits the start only under the limit. What
+//! counts: a slot whose `active_until` lies in the future (an admitted start or wake, moved on
+//! while requests reach the instance, cleared when the directory sees the instance scaled to
+//! zero, stopped or ended), or a start that holds a live lease. An idle preview or app that
+//! scaled to zero does not count; its next request needs a free place again. Static apps never
+//! count (they run no sandbox). At the limit the visitor gets the gateway's page "This space runs
+//! the most apps it can at the same time" (`503` with `Retry-After`), and nothing starts.
+//!
+//! **Builds.** A workspace runs at most [`WorkspaceLimits::builds`] builds at once
+//! ([`super::store::AppStore::claim_build_slot`], under the same kind of lock). A build slot
+//! covers the stage `build` and the start check (stage `start`) of a node22 preview, and the
+//! start before a publish. A preview whose workspace has no free build slot waits: its stage
+//! `build` stays `pending` with the error `workspace_limit_reached` (hint `builds`), so the
+//! person sees "Waiting for a free build slot", and it starts when a slot is free. After
+//! [`WorkspaceLimits::build_wait`] it fails with the same code. A publish does not wait: it
+//! answers `429 workspace_limit_reached` with `Retry-After`. A slot holds a lease that its holder
+//! renews while the work runs; a replica that crashed leaves a slot that frees itself when its
+//! lease runs out.
+//!
+//! The limits are server settings (`RUUM_WORKSPACE_MAX_SANDBOXES`,
+//! `RUUM_WORKSPACE_MAX_BUILDS`); a workspace may have its own (`tenants.max_sandboxes`,
+//! `tenants.max_builds`, set by an operator).
+
+use crate::error::{ApiError, Error, ErrorCode};
+use crate::ids::TenantId;
+use std::sync::Arc;
+use std::time::Duration;
+use uuid::Uuid;
+
+use super::store::{Admission, AppStore};
+
+/// The default number of sandboxes that one workspace runs at once (see the impl notes of
+/// LIM-1: staging holds about 10 instances of 256 MiB next to the platform under the N-1 rule).
+pub const DEFAULT_SANDBOXES: u32 = 4;
+/// The default number of builds that one workspace runs at once (a build pod takes 832 MiB on
+/// staging, and each server process builds one at a time).
+pub const DEFAULT_BUILDS: u32 = 1;
+/// The bounds of the settings.
+pub const MAX_SANDBOXES: u32 = 10_000;
+pub const MAX_BUILDS: u32 = 1_000;
+/// How long a build slot is held without a renewal.
+pub const BUILD_LEASE: Duration = Duration::from_secs(120);
+/// How long a preview waits for a free build slot before its stage `build` fails.
+pub const BUILD_WAIT: Duration = Duration::from_secs(15 * 60);
+/// How often a waiting preview asks for a build slot again.
+pub const BUILD_POLL: Duration = Duration::from_secs(3);
+/// The `Retry-After` of a refused publish (seconds).
+pub const BUILD_RETRY_AFTER: u64 = 30;
+
+/// The limits of a workspace (see the module docs).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct WorkspaceLimits {
+    /// Sandboxes that run at once.
+    pub sandboxes: u32,
+    /// Builds that run at once.
+    pub builds: u32,
+    /// How long a build slot is held without a renewal (renewed every third of it).
+    pub build_lease: Duration,
+    /// How long a preview waits for a free build slot.
+    pub build_wait: Duration,
+    /// How often a waiting preview asks again.
+    pub build_poll: Duration,
+}
+
+impl Default for WorkspaceLimits {
+    fn default() -> Self {
+        Self {
+            sandboxes: DEFAULT_SANDBOXES,
+            builds: DEFAULT_BUILDS,
+            build_lease: BUILD_LEASE,
+            build_wait: BUILD_WAIT,
+            build_poll: BUILD_POLL,
+        }
+    }
+}
+
+impl WorkspaceLimits {
+    /// The limits of the server: `RUUM_WORKSPACE_MAX_SANDBOXES` (1 to 10000, default
+    /// [`DEFAULT_SANDBOXES`]) and `RUUM_WORKSPACE_MAX_BUILDS` (1 to 1000, default
+    /// [`DEFAULT_BUILDS`]). A value that does not parse or is out of bounds is an error.
+    pub fn from_lookup(get: impl Fn(&str) -> Option<String>) -> Result<Self, String> {
+        let mut l = Self::default();
+        let read = |name: &str, max: u32, default: u32| -> Result<u32, String> {
+            match get(name) {
+                None => Ok(default),
+                Some(v) => match v.trim().parse::<u32>() {
+                    Ok(n) if (1..=max).contains(&n) => Ok(n),
+                    _ => Err(format!(
+                        "{name} must be a number from 1 to {max}, not {v:?}"
+                    )),
+                },
+            }
+        };
+        l.sandboxes = read(
+            "RUUM_WORKSPACE_MAX_SANDBOXES",
+            MAX_SANDBOXES,
+            DEFAULT_SANDBOXES,
+        )?;
+        l.builds = read("RUUM_WORKSPACE_MAX_BUILDS", MAX_BUILDS, DEFAULT_BUILDS)?;
+        Ok(l)
+    }
+}
+
+/// The answer when a workspace limit refuses at once (a publish): `429 workspace_limit_reached`
+/// with `Retry-After`, the limit's name as the hint and the limit in `details`.
+pub fn limit_reached(kind: &'static str, limit: u32) -> Error {
+    let message = match kind {
+        "sandboxes" => "this space runs the most apps that it can run at the same time",
+        _ => "this space runs the most builds that it can run at the same time",
+    };
+    Error::Api(
+        ApiError::new(ErrorCode::WorkspaceLimitReached, message)
+            .with_hint(kind)
+            .with_details(serde_json::json!({ "limit": limit }))
+            .with_retry_after(BUILD_RETRY_AFTER),
+    )
+}
+
+/// A held build slot (see the module docs). Its lease is renewed in a task while it lives;
+/// dropping it frees the slot.
+pub(crate) struct BuildSlot {
+    store: Arc<dyn AppStore>,
+    tenant: TenantId,
+    deployment: Uuid,
+    token: Uuid,
+    renew: Option<tokio::task::JoinHandle<()>>,
+    /// Freed by [`Self::release`]: the drop has nothing to do.
+    released: bool,
+}
+
+impl BuildSlot {
+    /// Claims a build slot of `deployment` once. `Ok(Err(limit))` when the workspace has none
+    /// free.
+    pub(crate) async fn claim(
+        store: Arc<dyn AppStore>,
+        limits: &WorkspaceLimits,
+        tenant: TenantId,
+        deployment: Uuid,
+    ) -> crate::Result<Result<Self, u32>> {
+        let token = Uuid::now_v7();
+        match store
+            .claim_build_slot(tenant, deployment, token, limits.build_lease, limits.builds)
+            .await?
+        {
+            Admission::Full { limit } => Ok(Err(limit)),
+            Admission::Admitted => {
+                let every = (limits.build_lease / 3).max(Duration::from_millis(10));
+                let lease = limits.build_lease;
+                let renewing = store.clone();
+                let renew = tokio::spawn(async move {
+                    let mut tick = tokio::time::interval(every);
+                    tick.tick().await;
+                    loop {
+                        tick.tick().await;
+                        match renewing
+                            .renew_build_slot(tenant, deployment, token, lease)
+                            .await
+                        {
+                            Ok(true) => {}
+                            Ok(false) => {
+                                tracing::warn!(target: "ruum::apps", %tenant, %deployment,
+                                    "a build slot was lost (its lease ran out); the build goes on");
+                                return;
+                            }
+                            Err(e) => {
+                                tracing::warn!(target: "ruum::apps", %tenant, error = %e,
+                                    "could not renew a build slot; the next tick tries again");
+                            }
+                        }
+                    }
+                });
+                Ok(Ok(Self {
+                    store,
+                    tenant,
+                    deployment,
+                    token,
+                    renew: Some(renew),
+                    released: false,
+                }))
+            }
+        }
+    }
+}
+
+impl BuildSlot {
+    /// Frees the slot now (the drop frees it in a task).
+    pub(crate) async fn release(mut self) {
+        if let Some(r) = self.renew.take() {
+            r.abort();
+        }
+        if let Err(e) = self
+            .store
+            .release_build_slot(self.tenant, self.deployment, self.token)
+            .await
+        {
+            tracing::warn!(target: "ruum::apps", tenant = %self.tenant, error = %e,
+                "could not free a build slot; its lease runs out");
+        }
+        self.released = true;
+    }
+}
+
+impl Drop for BuildSlot {
+    fn drop(&mut self) {
+        if let Some(r) = self.renew.take() {
+            r.abort();
+        }
+        if self.released {
+            return;
+        }
+        let (store, tenant, deployment, token) =
+            (self.store.clone(), self.tenant, self.deployment, self.token);
+        if let Ok(rt) = tokio::runtime::Handle::try_current() {
+            rt.spawn(async move {
+                if let Err(e) = store.release_build_slot(tenant, deployment, token).await {
+                    tracing::warn!(target: "ruum::apps", %tenant, error = %e,
+                        "could not free a build slot; its lease runs out");
+                }
+            });
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_settings_have_bounds() {
+        let none = |_: &str| None;
+        assert_eq!(
+            WorkspaceLimits::from_lookup(none).unwrap(),
+            WorkspaceLimits::default()
+        );
+        let set = |s: &'static str, b: &'static str| {
+            move |k: &str| match k {
+                "RUUM_WORKSPACE_MAX_SANDBOXES" => Some(s.to_string()),
+                "RUUM_WORKSPACE_MAX_BUILDS" => Some(b.to_string()),
+                _ => None,
+            }
+        };
+        let l = WorkspaceLimits::from_lookup(set("12", " 3 ")).unwrap();
+        assert_eq!((l.sandboxes, l.builds), (12, 3));
+        for (s, b) in [
+            ("0", "1"),
+            ("1", "0"),
+            ("10001", "1"),
+            ("1", "1001"),
+            ("x", "1"),
+        ] {
+            assert!(WorkspaceLimits::from_lookup(set(s, b)).is_err(), "{s} {b}");
+        }
+    }
+
+    #[test]
+    fn a_refusal_names_its_limit() {
+        let Error::Api(e) = limit_reached("builds", 2) else {
+            panic!("an API error")
+        };
+        assert_eq!(e.code, ErrorCode::WorkspaceLimitReached);
+        assert_eq!(e.code.http_status(), 429);
+        assert_eq!(e.hint.as_deref(), Some("builds"));
+        assert_eq!(e.details.as_deref().unwrap()["limit"], 2);
+        assert_eq!(e.retry_after, Some(BUILD_RETRY_AFTER));
+    }
+}

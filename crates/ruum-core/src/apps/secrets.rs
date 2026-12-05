@@ -912,23 +912,21 @@ impl AppService {
         let now = crate::now();
         let mut cursor = None;
         loop {
+            // Only the `secrets` of each manifest (card LIM-1, backlog T-129): a row is small.
             let page = store
-                .list_open_previews(
+                .open_preview_secrets(
                     tenant,
                     app,
                     now,
-                    false,
                     PageRequest {
                         limit: Some(PREVIEWS_READ),
                         cursor,
                     },
                 )
                 .await?;
-            for dep in page.items {
-                if let Some(m) = dep.manifest.as_ref() {
-                    for d in declared(m) {
-                        out.entry(d.name.clone()).or_insert(d);
-                    }
+            for secrets in page.items.into_iter().flatten() {
+                for d in declared(&serde_json::json!({ "secrets": secrets })) {
+                    out.entry(d.name.clone()).or_insert(d);
                 }
             }
             match page.next_cursor {

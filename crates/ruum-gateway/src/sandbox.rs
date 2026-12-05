@@ -226,6 +226,8 @@ pub enum Route {
     NotRunning,
     /// The instance ended by itself: `502`.
     Crashed,
+    /// The app's workspace runs the most sandboxes it may at once (card LIM-1): `503`.
+    OverLimit,
     /// The core could not answer: `503` (fail closed).
     Unavailable,
 }
@@ -486,6 +488,7 @@ impl SandboxHold {
                 }
                 UpstreamAnswer::NotRunning => return Route::NotRunning,
                 UpstreamAnswer::Crashed => return Route::Crashed,
+                UpstreamAnswer::OverLimit => return Route::OverLimit,
                 UpstreamAnswer::Starting => {
                     if tokio::time::Instant::now() + self.config.retry >= deadline {
                         return Route::Starting;
@@ -782,6 +785,41 @@ mod tests {
         );
         assert_eq!(core.asks.load(Ordering::SeqCst), 1, "one question");
         assert_eq!(hold.held(), 0);
+    }
+
+    /// A core that always answers `over_limit` (card LIM-1).
+    struct Full(AtomicUsize);
+
+    #[async_trait]
+    impl Sandboxes for Full {
+        async fn upstream(&self, _: &UpstreamQuery) -> CoreResult<UpstreamAnswer> {
+            self.0.fetch_add(1, Ordering::SeqCst);
+            Ok(UpstreamAnswer::OverLimit)
+        }
+    }
+
+    /// Card LIM-1: a workspace at its limit is answered at once with its own route (no hold,
+    /// one question, nothing cached), and the page is a `503` with `Retry-After`.
+    #[tokio::test]
+    async fn a_workspace_at_its_limit_gets_its_own_page_at_once() {
+        let core = Arc::new(Full(AtomicUsize::new(0)));
+        let hold = SandboxHold::new(core.clone(), HoldConfig::default());
+        let t = Instant::now();
+        assert_eq!(hold.route(&q()).await, Route::OverLimit);
+        assert!(t.elapsed() < Duration::from_secs(2), "{:?}", t.elapsed());
+        assert_eq!(core.0.load(Ordering::SeqCst), 1);
+        assert_eq!(hold.cached_answers(), 0);
+        let page = crate::pages::over_limit((crate::proxy::Frame::Live, "https://ruum.example"));
+        assert_eq!(page.status(), axum::http::StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(
+            page.headers()[axum::http::header::RETRY_AFTER],
+            crate::pages::OVER_LIMIT_RETRY_SECS.to_string().as_str()
+        );
+        // The wire name of the answer.
+        assert_eq!(
+            serde_json::to_value(UpstreamAnswer::OverLimit).unwrap(),
+            serde_json::json!({ "state": "over_limit" })
+        );
     }
 
     /// An address that never takes a connection is held to the limit and gets the starting

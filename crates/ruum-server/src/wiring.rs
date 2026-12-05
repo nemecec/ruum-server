@@ -316,6 +316,11 @@ pub fn install_apps(
             p
         }
     };
+    // The workspace limits on running sandboxes and builds (card LIM-1): a bad value stops the
+    // start.
+    let limits = ruum_core::apps::limits::WorkspaceLimits::from_lookup(|k| std::env::var(k).ok())
+        .map_err(|e| anyhow::anyhow!(e))?;
+    parts.config.limits = limits.clone();
     // Static sites (card W-2s) go to a bucket of their own when there is S3 (decision 0008-4).
     if let Some(s3) = ruum_core::blobs::object::S3Settings::from_env() {
         parts.sites = static_sites(
@@ -352,10 +357,19 @@ pub fn install_apps(
             tokio::spawn(mirror_base(b.builder.clone()));
             tracing::info!("node22 deployments: the Kubernetes builder (card I6-13)");
         }
+        // The workspace limit counts an instance until its idle time has passed (card LIM-1).
+        let idle = BUILDER.get().map_or_else(
+            || ruum_core::apps::deployments::node22::Node22Settings::default().idle_timeout,
+            |b| b.node22.idle_timeout,
+        );
         let directory = sandbox_directory(services, k)
             .with_spec_maker(services.apps.spec_maker())
             // Instances that started before a change of their app's secrets stop (card W-4).
-            .with_secret_changes(services.apps.secret_changes());
+            .with_secret_changes(services.apps.secret_changes())
+            .with_limit(ruum_core::apps::sandboxes::SandboxLimit::new(
+                limits.sandboxes,
+                idle,
+            ));
         // Instances of retired deployments stop (card I6-13; Kimi I6-13, finding 1).
         tokio::spawn(directory.clone().run_sweeper(SANDBOX_SWEEP_EVERY));
         services.sandboxes = Some(Arc::new(directory));

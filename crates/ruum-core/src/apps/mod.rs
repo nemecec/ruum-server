@@ -47,6 +47,7 @@ pub mod bindings;
 pub mod check;
 pub mod deployments;
 pub mod domains;
+pub mod limits;
 pub mod roles;
 pub mod runtime_api;
 pub mod runtime_tokens;
@@ -238,6 +239,8 @@ pub struct AppConfig {
     pub poll_every: Duration,
     /// The longest long poll, at most [`MAX_WAIT`].
     pub max_wait: Duration,
+    /// The workspace limits on running sandboxes and builds (card LIM-1, [`limits`]).
+    pub limits: limits::WorkspaceLimits,
 }
 
 impl Default for AppConfig {
@@ -246,6 +249,7 @@ impl Default for AppConfig {
             apps_domain: "ruumapps.net".into(),
             poll_every: Duration::from_secs(1),
             max_wait: MAX_WAIT,
+            limits: limits::WorkspaceLimits::default(),
         }
     }
 }

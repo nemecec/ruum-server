@@ -123,6 +123,30 @@ fn set(stages: &mut Value, name: &str, state: &str, err: Option<&StageError>) {
     }
 }
 
+/// The error of a stage `build` that waits for a build slot of the workspace (`waiting`), or
+/// that waited too long (card LIM-1).
+fn build_slots_busy(limit: u32, waiting: bool) -> StageError {
+    let mut e = StageError::new(
+        "build",
+        "build_slots_busy",
+        format!("this space runs {limit} build(s) at a time; this one waits for a free build slot"),
+    );
+    e.code = ErrorCode::WorkspaceLimitReached;
+    e.hint = Some("builds".into());
+    e.details = json!({ "limit": limit, "waiting": waiting });
+    e
+}
+
+/// Takes the wait marks of `set` off stage `name` again (its message and error).
+fn clear_wait(stages: &mut Value, name: &str) {
+    if let Some(list) = stages.as_array_mut() {
+        for s in list.iter_mut().filter(|s| s["name"] == name) {
+            s["message"] = Value::Null;
+            s["error"] = Value::Null;
+        }
+    }
+}
+
 /// A failed stage: the stage, a snake_case reason (`app.deployment_failed.reason`), the error
 /// of the stage (`AppStageError`) and a message for callers with `edit`.
 #[derive(Clone, Debug)]
@@ -518,6 +542,70 @@ impl AppService {
         Ok(check.result)
     }
 
+    /// Waits for a build slot of the workspace (card LIM-1, [`crate::apps::limits`]). While
+    /// none is free, the stage `build` is `pending` with the error `workspace_limit_reached`
+    /// (hint `builds`, `details.limit`, `details.waiting: true`); the error goes when a slot is
+    /// taken. After the limits' `build_wait` the stage fails with the same code.
+    async fn wait_build_slot(
+        &self,
+        ctx: &Context,
+        run: &mut Run,
+    ) -> Result<crate::apps::limits::BuildSlot, StageError> {
+        let limits = &self.deps.config.limits;
+        let deadline = tokio::time::Instant::now() + limits.build_wait;
+        let mut shown = false;
+        loop {
+            let claimed = crate::apps::limits::BuildSlot::claim(
+                self.deps.store.clone(),
+                limits,
+                ctx.tenant,
+                run.id,
+            )
+            .await;
+            match claimed {
+                Ok(Ok(slot)) => {
+                    if shown {
+                        clear_wait(&mut run.stages, "build");
+                    }
+                    return Ok(slot);
+                }
+                Ok(Err(limit)) => {
+                    if tokio::time::Instant::now() >= deadline {
+                        let mut e = build_slots_busy(limit, false);
+                        e.message =
+                            "every build slot of this space stayed busy; try again when a build has ended"
+                                .into();
+                        return Err(e);
+                    }
+                    if !shown {
+                        shown = true;
+                        set(
+                            &mut run.stages,
+                            "build",
+                            "pending",
+                            Some(&build_slots_busy(limit, true)),
+                        );
+                        self.progress(ctx, run).await;
+                    }
+                }
+                Err(err) => {
+                    tracing::warn!(tenant = %ctx.tenant, deployment = %run.id, error = %err,
+                        "a build slot could not be claimed");
+                    if crate::nodes::rules::is_not_found(&err)
+                        || tokio::time::Instant::now() >= deadline
+                    {
+                        return Err(StageError::new(
+                            "build",
+                            "build_unavailable",
+                            "no build slot could be claimed",
+                        ));
+                    }
+                }
+            }
+            tokio::time::sleep(limits.build_poll).await;
+        }
+    }
+
     /// `build`, `image`, `start` and `check` of a node22 preview (card I6-13,
     /// [`super::node22`]).
     async fn server_stages(
@@ -533,6 +621,12 @@ impl AppService {
             deployment: run.id,
             environment: runtime::Environment::Preview,
         };
+        // A build slot of the workspace (card LIM-1), held through the build and the start
+        // check: the stage `build` waits for one, `pending`, and says so.
+        let build_slot = self
+            .wait_build_slot(ctx, run)
+            .await
+            .map_err(|e| Box::new((e, None)))?;
         // build: the archive as uploaded, no secret and no binding (the builder's input has
         // no field for them).
         set(&mut run.stages, "build", "running", None);
@@ -583,6 +677,8 @@ impl AppService {
             .await
             .map_err(|e| Box::new((e, None)))?;
         set(&mut run.stages, "start", "done", None);
+        // The instance of the start check is stopped: the build slot is free again.
+        build_slot.release().await;
         // check: the result of the start (the browser check is card O-4).
         set(&mut run.stages, "check", "running", None);
         set(&mut run.stages, "check", "done", None);

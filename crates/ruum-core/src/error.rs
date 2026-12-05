@@ -52,6 +52,9 @@ pub enum ErrorCode {
     StatementNotAllowed,
     /// Step 2: an agent write reads a column whose class the agent may not read (`403`).
     ClassReadRequired,
+    /// Step 3: the workspace runs the most sandboxes or builds that it may at once (card
+    /// LIM-1; `429`, with `Retry-After`). `hint` names the limit: `sandboxes` or `builds`.
+    WorkspaceLimitReached,
     NotImplemented,
     Internal,
     Unavailable,
@@ -91,6 +94,7 @@ impl ErrorCode {
         ErrorCode::DatabaseTooLarge,
         ErrorCode::StatementNotAllowed,
         ErrorCode::ClassReadRequired,
+        ErrorCode::WorkspaceLimitReached,
         ErrorCode::NotImplemented,
         ErrorCode::Internal,
         ErrorCode::Unavailable,
@@ -117,7 +121,7 @@ impl ErrorCode {
             MigrationFailed | DatabaseTooLarge | StatementNotAllowed => 422,
             DatabaseNotReady => 503,
             StatementTimeout => 504,
-            RateLimited => 429,
+            RateLimited | WorkspaceLimitReached => 429,
             NotImplemented => 501,
             Internal => 500,
             Unavailable => 503,
@@ -159,6 +163,7 @@ impl ErrorCode {
             DatabaseTooLarge => "database_too_large",
             StatementNotAllowed => "statement_not_allowed",
             ClassReadRequired => "class_read_required",
+            WorkspaceLimitReached => "workspace_limit_reached",
             NotImplemented => "not_implemented",
             Internal => "internal",
             Unavailable => "unavailable",
@@ -353,6 +358,7 @@ mod tests {
             (ErrorCode::DatabaseTooLarge, 422),
             (ErrorCode::StatementNotAllowed, 422),
             (ErrorCode::ClassReadRequired, 403),
+            (ErrorCode::WorkspaceLimitReached, 429),
         ] {
             assert_eq!(code.http_status(), status, "{}", code.as_str());
         }

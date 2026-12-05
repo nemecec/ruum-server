@@ -26,6 +26,10 @@ struct Inner {
     bindings: std::collections::BTreeMap<(TenantId, Uuid), BindingRow>,
     /// The shared instance slots of sandbox deployments (card I6-15).
     sandbox_slots: HashMap<(TenantId, Uuid, Environment), MemSlot>,
+    /// The build slots of card LIM-1: the token and the end of the lease per deployment.
+    build_slots: HashMap<(TenantId, Uuid), (Uuid, std::time::Instant)>,
+    /// A workspace's own limits (`tenants.max_sandboxes`, `tenants.max_builds`).
+    limits: HashMap<TenantId, (Option<u32>, Option<u32>)>,
 }
 
 /// One sandbox slot (the columns of `sandbox_slots`).
@@ -37,9 +41,16 @@ struct MemSlot {
     lease_until: Option<std::time::Instant>,
     secrets_rev: Option<i64>,
     retired: Vec<Uuid>,
+    /// Until when the instance counts as running (card LIM-1).
+    active_until: Option<std::time::Instant>,
 }
 
 impl MemSlot {
+    /// Whether the slot counts against the workspace limit (card LIM-1).
+    fn running(&self, now: std::time::Instant) -> bool {
+        self.active_until.is_some_and(|t| t > now) || self.lease_live(now)
+    }
+
     fn lease_live(&self, now: std::time::Instant) -> bool {
         self.pending.is_some() && self.lease_until.is_some_and(|t| t > now)
     }
@@ -96,6 +107,17 @@ impl MemoryAppStore {
         if !delay.is_zero() {
             tokio::time::sleep(delay.saturating_mul(u32::try_from(rows).unwrap_or(u32::MAX))).await;
         }
+    }
+
+    /// Sets a workspace's own limits on running sandboxes and builds (card LIM-1; the columns
+    /// `tenants.max_sandboxes` and `tenants.max_builds` in Postgres). `None`: the server's.
+    pub fn set_workspace_limits(
+        &self,
+        tenant: TenantId,
+        sandboxes: Option<u32>,
+        builds: Option<u32>,
+    ) {
+        self.st().limits.insert(tenant, (sandboxes, builds));
     }
 
     /// Sets what [`AppStore::storage_usage`] answers for `tenant` (the in-memory store sees no
@@ -457,10 +479,12 @@ impl AppStore for MemoryAppStore {
         // The slots go with their deployments (`on delete cascade` in Postgres).
         let Inner {
             sandbox_slots,
+            build_slots,
             deployments,
             ..
         } = &mut *st;
         sandbox_slots.retain(|(t, d, _), _| *t != tenant || deployments.contains_key(&(*t, *d)));
+        build_slots.retain(|(t, d), _| *t != tenant || deployments.contains_key(&(*t, *d)));
         st.apps.remove(&(tenant, node));
         st.purge_cursors.remove(&(tenant, node));
         Ok(())
@@ -558,6 +582,30 @@ impl AppStore for MemoryAppStore {
         Ok(page_of(items, limit))
     }
 
+    async fn open_preview_secrets(
+        &self,
+        tenant: TenantId,
+        node: NodeId,
+        now: OffsetDateTime,
+        page: PageRequest,
+    ) -> Result<Page<Option<Value>>> {
+        let rows = self
+            .list_open_previews(tenant, node, now, false, page)
+            .await?;
+        Ok(Page {
+            items: rows
+                .items
+                .into_iter()
+                .map(|d| {
+                    d.manifest
+                        .and_then(|m| m.get("secrets").cloned())
+                        .filter(|v| !v.is_null())
+                })
+                .collect(),
+            next_cursor: rows.next_cursor,
+        })
+    }
+
     async fn set_deployment_state(
         &self,
         tenant: TenantId,
@@ -642,6 +690,7 @@ impl AppStore for MemoryAppStore {
             lease_until: Some(now + claim.lease),
             secrets_rev: None,
             retired,
+            active_until: slot.active_until,
         };
         Ok(None)
     }
@@ -659,10 +708,13 @@ impl AppStore for MemoryAppStore {
         Ok(
             match st.sandbox_slots.get_mut(&(tenant, deployment, environment)) {
                 Some(slot) if slot.token == Some(token) => {
+                    // Nothing was made: the slot no longer counts (card LIM-1).
+                    let active_until = instance.and(slot.active_until);
                     *slot = MemSlot {
                         instance,
                         secrets_rev: instance.and(secrets_rev),
                         retired: std::mem::take(&mut slot.retired),
+                        active_until,
                         ..MemSlot::default()
                     };
                     true
@@ -708,6 +760,7 @@ impl AppStore for MemoryAppStore {
             instance: Some(instance),
             secrets_rev,
             retired: std::mem::take(&mut slot.retired),
+            active_until: slot.active_until,
             ..MemSlot::default()
         };
         Ok(())
@@ -733,6 +786,152 @@ impl AppStore for MemoryAppStore {
                 _ => false,
             },
         )
+    }
+
+    async fn admit_sandbox(
+        &self,
+        tenant: TenantId,
+        deployment: Uuid,
+        environment: Environment,
+        default_limit: u32,
+        active_for: std::time::Duration,
+    ) -> Result<Admission> {
+        let now = std::time::Instant::now();
+        let mut st = self.st();
+        if !st.deployments.contains_key(&(tenant, deployment)) {
+            return Err(Error::not_found("deployment"));
+        }
+        let limit = st
+            .limits
+            .get(&tenant)
+            .and_then(|l| l.0)
+            .unwrap_or(default_limit);
+        let others = st
+            .sandbox_slots
+            .iter()
+            .filter(|((t, d, e), slot)| {
+                *t == tenant && (*d, *e) != (deployment, environment) && slot.running(now)
+            })
+            .count();
+        if others >= limit as usize {
+            return Ok(Admission::Full { limit });
+        }
+        let slot = st
+            .sandbox_slots
+            .entry((tenant, deployment, environment))
+            .or_default();
+        let until = now + active_for;
+        slot.active_until = Some(slot.active_until.map_or(until, |t| t.max(until)));
+        Ok(Admission::Admitted)
+    }
+
+    async fn mark_sandbox_active(
+        &self,
+        tenant: TenantId,
+        deployment: Uuid,
+        environment: Environment,
+        active_for: std::time::Duration,
+    ) -> Result<()> {
+        let until = std::time::Instant::now() + active_for;
+        if let Some(slot) = self
+            .st()
+            .sandbox_slots
+            .get_mut(&(tenant, deployment, environment))
+        {
+            slot.active_until = Some(slot.active_until.map_or(until, |t| t.max(until)));
+        }
+        Ok(())
+    }
+
+    async fn mark_sandbox_idle(
+        &self,
+        tenant: TenantId,
+        deployment: Uuid,
+        environment: Environment,
+        instance: Uuid,
+    ) -> Result<()> {
+        if let Some(slot) = self
+            .st()
+            .sandbox_slots
+            .get_mut(&(tenant, deployment, environment))
+            && slot.instance == Some(instance)
+        {
+            slot.active_until = None;
+        }
+        Ok(())
+    }
+
+    async fn claim_build_slot(
+        &self,
+        tenant: TenantId,
+        deployment: Uuid,
+        token: Uuid,
+        lease: std::time::Duration,
+        default_limit: u32,
+    ) -> Result<Admission> {
+        let now = std::time::Instant::now();
+        let mut st = self.st();
+        if !st.deployments.contains_key(&(tenant, deployment)) {
+            return Err(Error::not_found("deployment"));
+        }
+        let limit = st
+            .limits
+            .get(&tenant)
+            .and_then(|l| l.1)
+            .unwrap_or(default_limit);
+        // The deployment's own slot of another token, while its lease runs, is not free.
+        if let Some((held, until)) = st.build_slots.get(&(tenant, deployment))
+            && *held != token
+            && *until > now
+        {
+            return Ok(Admission::Full { limit });
+        }
+        let others = st
+            .build_slots
+            .iter()
+            .filter(|((t, d), (_, until))| *t == tenant && *d != deployment && *until > now)
+            .count();
+        if others >= limit as usize {
+            return Ok(Admission::Full { limit });
+        }
+        st.build_slots
+            .insert((tenant, deployment), (token, now + lease));
+        Ok(Admission::Admitted)
+    }
+
+    async fn renew_build_slot(
+        &self,
+        tenant: TenantId,
+        deployment: Uuid,
+        token: Uuid,
+        lease: std::time::Duration,
+    ) -> Result<bool> {
+        let now = std::time::Instant::now();
+        let mut st = self.st();
+        Ok(match st.build_slots.get_mut(&(tenant, deployment)) {
+            Some((held, until)) if *held == token && *until > now => {
+                *until = now + lease;
+                true
+            }
+            _ => false,
+        })
+    }
+
+    async fn release_build_slot(
+        &self,
+        tenant: TenantId,
+        deployment: Uuid,
+        token: Uuid,
+    ) -> Result<()> {
+        let mut st = self.st();
+        if st
+            .build_slots
+            .get(&(tenant, deployment))
+            .is_some_and(|(held, _)| *held == token)
+        {
+            st.build_slots.remove(&(tenant, deployment));
+        }
+        Ok(())
     }
 
     async fn finish_preview(

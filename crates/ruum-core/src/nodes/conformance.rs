@@ -127,6 +127,8 @@ trait Backend: Send + Sync {
     fn typed(&self) -> &dyn crate::providers::store::TypedNodeStore;
     /// The hooks that the node store has (card P-3).
     fn hooks(&self) -> &SuiteHooks;
+    /// Sets the store's trash scan page (card LIM-1).
+    fn set_trash_scan_page(&self, n: usize);
 }
 
 fn code<T: std::fmt::Debug>(r: Result<T>) -> &'static str {
@@ -194,6 +196,7 @@ async fn run(w: &World, b: &dyn Backend) {
     rename_move_copy(w, b).await;
     trash_and_restore(w, b).await;
     trash_by_type(w, b).await;
+    trash_by_type_pages(w, b).await;
     links(w, b).await;
     member_link_loops(w, b).await;
     isolation(w, b).await;
@@ -1171,6 +1174,92 @@ async fn trash_by_type(w: &World, b: &dyn Backend) {
     assert!(after.contains(&(alone.id, alone.id)));
 }
 
+/// Card LIM-1 (backlog T-133): the trash by type works with more trashed nodes than one call
+/// checks. With a scan page of two, every caller pages through the same nodes as with the
+/// default page, in the same order, each once; a page may be short or empty and still carry a
+/// cursor; no call fails.
+async fn trash_by_type_pages(w: &World, b: &dyn Backend) {
+    let m = w.user(w.member);
+    let s = b.nodes();
+    let typed = |parent: NodeId, name: &str| NewTyped {
+        parent_id: parent,
+        name: name.to_string(),
+        node_type: "database".into(),
+        provider: "ruum.database".into(),
+        manifest: serde_json::json!({ "engine": "sqlite", "version": "3", "plan": "shared-small" }),
+        on_conflict: OnConflict::Fail,
+    };
+    // Seven more trashed nodes; the guest manages one folder of two of them, in the middle.
+    let guest_box = mk(b, &m, folder(w.root, "Paged guest box")).await;
+    w.grant(guest_box.id, Role::Manage, w.guest).await;
+    for i in 0..7 {
+        let parent = if i == 3 || i == 4 {
+            guest_box.id
+        } else {
+            w.root
+        };
+        let n = s
+            .create_typed(&m, typed(parent, &format!("Paged db {i}")))
+            .await
+            .unwrap()
+            .value;
+        s.trash(&m, n.id, None).await.unwrap();
+    }
+    // Every page of a caller: the items of each page and whether it had a cursor.
+    let pages = |ctx: Context, limit: u32| async move {
+        let mut out: Vec<(Vec<NodeId>, bool)> = Vec::new();
+        let mut cursor = None;
+        for _ in 0..100 {
+            let p = b
+                .nodes()
+                .list_trash_of_type(
+                    &ctx,
+                    "database",
+                    false,
+                    PageRequest {
+                        cursor,
+                        limit: Some(limit),
+                    },
+                )
+                .await
+                .unwrap();
+            assert!(p.items.len() <= limit as usize);
+            out.push((
+                p.items.iter().map(|t| t.node.id).collect(),
+                p.next_cursor.is_some(),
+            ));
+            match p.next_cursor {
+                Some(c) => cursor = Some(c),
+                None => return out,
+            }
+        }
+        panic!("the pages never end");
+    };
+    let flat =
+        |p: &[(Vec<NodeId>, bool)]| p.iter().flat_map(|(i, _)| i.clone()).collect::<Vec<_>>();
+    for who in [w.member, w.guest, w.viewer, w.owner] {
+        let full = flat(&pages(w.user(who), 1000).await);
+        b.set_trash_scan_page(2);
+        let paged = pages(w.user(who), 1).await;
+        let small = pages(w.user(who), 3).await;
+        b.set_trash_scan_page(rules::TRASH_SCAN_PAGE);
+        assert_eq!(flat(&paged), full, "page of one, user {who:?}");
+        assert_eq!(flat(&small), full, "page of three, user {who:?}");
+        if who == w.guest {
+            assert_eq!(
+                full.len(),
+                3,
+                "the guest's own trashed node and the two in its box"
+            );
+            // Between the guest's nodes, pages end early with a cursor.
+            assert!(
+                paged.iter().any(|(items, more)| items.is_empty() && *more),
+                "{paged:?}"
+            );
+        }
+    }
+}
+
 async fn links(w: &World, b: &dyn Backend) {
     let m = w.user(w.member);
     let s = b.nodes();
@@ -1764,6 +1853,9 @@ impl Backend for Mem {
     fn hooks(&self) -> &SuiteHooks {
         &self.hooks
     }
+    fn set_trash_scan_page(&self, n: usize) {
+        self.nodes.set_trash_scan_page(n);
+    }
 }
 
 fn tenant(id: TenantId, root: NodeId) -> Tenant {
@@ -1855,6 +1947,9 @@ impl Backend for Pg {
     }
     fn hooks(&self) -> &SuiteHooks {
         &self.hooks
+    }
+    fn set_trash_scan_page(&self, n: usize) {
+        self.nodes.set_trash_scan_page(n);
     }
 }
 

@@ -110,6 +110,26 @@ pub fn crashed(look: Look) -> Response {
     )
 }
 
+/// How long a visitor waits before trying again when the app's space runs the most apps it may
+/// at once (`Retry-After`, seconds; card LIM-1).
+pub const OVER_LIMIT_RETRY_SECS: u64 = 60;
+
+/// The app's space runs the most apps it may at the same time (card LIM-1): `503` with
+/// `Retry-After`. Nothing of the app or of other apps of the space is named.
+pub fn over_limit(look: Look) -> Response {
+    let mut r = page(
+        StatusCode::SERVICE_UNAVAILABLE,
+        "This app cannot start right now: its space runs the most apps it can at the same time. Try again in a few minutes.",
+        look.0,
+        look.1,
+    );
+    r.headers_mut().insert(
+        header::RETRY_AFTER,
+        HeaderValue::from(OVER_LIMIT_RETRY_SECS),
+    );
+    r
+}
+
 /// The app did not answer in time: `504`.
 pub fn timeout(look: Look) -> Response {
     page(

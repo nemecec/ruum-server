@@ -374,6 +374,7 @@ async fn forward_sandbox(
             Route::Busy | Route::Starting => return pages::starting(site.look()),
             Route::NotRunning => return pages::not_running(site.look()),
             Route::Crashed => return pages::crashed(site.look()),
+            Route::OverLimit => return pages::over_limit(site.look()),
             Route::Unavailable => return pages::unavailable(site.look()),
         };
         match proxy::send(gw, site, from, out, &url).await {
