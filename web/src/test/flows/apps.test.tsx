@@ -638,6 +638,31 @@ describe('former app addresses (card ADDR-1)', () => {
     expect(seen.filter((r) => r.method === 'PUT' && r.path.endsWith('/moved-from')).at(-1)?.body).toEqual({ slugs: [] })
   })
 
+  it('reads the list again after a failed answer, so the next change keeps a page that was saved (Kimi re-check 3)', async () => {
+    addFormerAddress(ids.team, 'old-a', 'Old A')
+    addFormerAddress(ids.team, 'old-b', 'Old B')
+    // The server saves the change, then the answer fails.
+    let first = true
+    server.use(
+      http.put('/v1/apps/:id/moved-from', () => {
+        if (!first) return undefined
+        first = false
+        addFormerAddress(ids.team, 'old-a', 'Old A', appIds.app)
+        return HttpResponse.json({ error: { code: 'internal', message: 'lost', reference: '7K3QX9M2AB' } }, { status: 500 })
+      }),
+    )
+    const seen = recordRequests()
+    const { user } = renderApp(`${app}/settings`)
+    const card = (await screen.findByRole('heading', { name: 'Address' })).closest('section, div')! as HTMLElement
+    await user.selectOptions(await within(card).findByLabelText('Show a moved page at'), 'old-a')
+    await user.click(within(card).getByRole('button', { name: 'Add' }))
+    // The saved page shows after the new read, though the answer failed.
+    expect(await within(card).findByRole('button', { name: 'Remove the page at https://old-a.linn.ruumapps.net' })).toBeInTheDocument()
+    await user.selectOptions(within(card).getByLabelText('Show a moved page at'), 'old-b')
+    await user.click(within(card).getByRole('button', { name: 'Add' }))
+    await waitFor(() => expect(seen.filter((r) => r.method === 'PUT' && r.path.endsWith('/moved-from')).at(-1)?.body).toEqual({ slugs: ['old-a', 'old-b'] }))
+  })
+
   it('hides old addresses from a person the list refuses (a guest)', async () => {
     server.use(
       http.get('/v1/app-addresses', () =>

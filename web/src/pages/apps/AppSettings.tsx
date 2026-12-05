@@ -682,28 +682,31 @@ function MovedFromSection({ app }: { app: App }) {
   const items = fresh ?? former.data ?? []
   const mine = items.filter((a) => a.moved_to?.app_id === app.node.id)
   const free = items.filter((a) => !a.moved_to)
-  const locked = busy || former.loading
+  const locked = busy || former.loading || (fresh === null && former.error !== undefined)
 
   async function change(slugs: string[], done: string) {
     setBusy(true)
     setError(undefined)
+    let failed: unknown
     try {
       await setMovedFrom(app.node.id, slugs)
       toast(done)
       setPick('')
-      try {
-        setFresh(await listRetiredAddresses())
-      } catch (e) {
-        // The change is saved; the controls wait for a new read of the list.
-        setFresh(null)
-        former.reload()
-        setError(e)
-      }
     } catch (e) {
-      setError(e)
-    } finally {
-      setBusy(false)
+      // A failed answer does not prove that nothing changed (a lost answer, a 5xx after the
+      // commit): the list is read again below either way (Kimi re-check 3 of ADDR-1).
+      failed = e
     }
+    try {
+      setFresh(await listRetiredAddresses())
+    } catch (e) {
+      // The controls stay locked until the page's own read of the list succeeds again.
+      setFresh(null)
+      former.reload()
+      failed = failed ?? e
+    }
+    if (failed) setError(failed)
+    setBusy(false)
   }
 
   return (
