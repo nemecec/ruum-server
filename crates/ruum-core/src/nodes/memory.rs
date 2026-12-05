@@ -1574,6 +1574,7 @@ impl NodeStore for MemoryNodeStore {
             .rows
             .values()
             .filter(|r| r.node.tenant_id == ctx.tenant)
+            .filter(|r| r.node.kind == NodeKind::Typed)
             .filter(|r| r.node.trashed_at.is_some_and(|t| t >= oldest))
             .filter(|r| {
                 r.node

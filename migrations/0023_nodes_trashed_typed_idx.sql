@@ -1,0 +1,21 @@
+-- no-transaction
+--
+-- The index of the trash by type (card UI-3): `listTrash` with `type` reads the trashed typed
+-- nodes of one type, also inside trashed folders, newest first:
+-- `where tenant_id = $1 and trash_root is not null and kind = 'typed' and lower(type) = lower($6)
+-- and trashed_at >= $2 ... order by trashed_at desc, id`. `nodes_type_idx` (migration 0008) has
+-- only live nodes and `nodes_trash_idx` only trashed roots, so without this index the query reads
+-- every node of the tenant (Kimi review of UI-3).
+--
+-- Expand only (design 12.7, decision 42): the previous release does not use the index. The
+-- previous release serves while the migration step runs, so the index is built with
+-- `CONCURRENTLY` (a plain `create index` holds a SHARE lock on `nodes` and blocks every write).
+-- `CONCURRENTLY` cannot run in a transaction, so this file opts out of the migration transaction
+-- (the first line) and holds this one statement only.
+--
+-- If the build fails, Postgres leaves an INVALID index of this name and sqlx records nothing, so
+-- the next migration step fails with "already exists". Repair: `drop index concurrently
+-- nodes_trashed_typed_idx;` as the owner, then run the step again. No `if not exists` on purpose:
+-- that would accept the invalid index, which the planner ignores.
+create index concurrently nodes_trashed_typed_idx on nodes (tenant_id, lower(type), trashed_at desc, id)
+    where trash_root is not null and kind = 'typed';

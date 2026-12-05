@@ -265,7 +265,8 @@ export async function appsIn(nodes: Node[]): Promise<Node[]> {
         if (!page.next_cursor) return apps
         cursor = page.next_cursor
       }
-      throw new Error('too many apps in the folder to list')
+      // Thousands of apps (far over any plan): the question still comes, with the apps found.
+      return apps
     }),
   )
   const seen = new Set<string>()

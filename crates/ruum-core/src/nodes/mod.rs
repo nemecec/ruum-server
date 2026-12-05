@@ -428,8 +428,8 @@ pub trait NodeStore: Send + Sync {
     /// The trashed roots that the actor can manage, newest first, within the trash period. With
     /// `all`, a tenant admin also gets the roots inside `admin_restore_days`.
     async fn list_trash(&self, ctx: &Context, all: bool, page: PageRequest) -> Result<Page<Node>>;
-    /// The trashed nodes of the type `node_type` (ignoring case), also those inside a trashed
-    /// folder, newest first, within the same period as [`NodeStore::list_trash`] (`all` as
+    /// The trashed typed nodes of the type `node_type` (ignoring case), also those inside a
+    /// trashed folder, newest first, within the same period as [`NodeStore::list_trash`] (`all` as
     /// there). Each comes with its trashed root. Only nodes that the actor can manage, inside a
     /// root that the actor can manage (the root is what `restore` and `purge` act on). Card UI-3:
     /// the Apps page shows the apps that went to the trash with their folder.
