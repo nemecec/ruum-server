@@ -2404,22 +2404,39 @@ pub(crate) async fn workspace_limits_count_only_their_tenant(h: &dyn Harness) {
             .await
             .unwrap()
     );
-    s.mark_sandbox_idle(a, deps[2], env, Uuid::now_v7(), long)
+    let seen = s
+        .sandbox_slot(a, deps[2], env)
+        .await
+        .unwrap()
+        .unwrap()
+        .activity
+        .expect("an admitted slot has a running time");
+    s.mark_sandbox_idle(a, deps[2], env, Uuid::now_v7(), seen)
         .await
         .unwrap();
     assert_eq!(
         admit(deps[3], 3).await.unwrap(),
         Admission::Full { limit: 3 }
     );
-    // A mark idle that comes after a fresh admission (another replica woke it) keeps it.
-    s.mark_sandbox_idle(a, deps[2], env, c.pending, Duration::from_secs(10))
+    // A mark idle of a version that changed since (another replica woke it) keeps it.
+    s.mark_sandbox_active(a, deps[2], env, long + Duration::from_secs(5))
+        .await
+        .unwrap();
+    s.mark_sandbox_idle(a, deps[2], env, c.pending, seen)
         .await
         .unwrap();
     assert_eq!(
         admit(deps[3], 3).await.unwrap(),
         Admission::Full { limit: 3 }
     );
-    s.mark_sandbox_idle(a, deps[2], env, c.pending, long)
+    let seen = s
+        .sandbox_slot(a, deps[2], env)
+        .await
+        .unwrap()
+        .unwrap()
+        .activity
+        .unwrap();
+    s.mark_sandbox_idle(a, deps[2], env, c.pending, seen)
         .await
         .unwrap();
     assert_eq!(admit(deps[3], 3).await.unwrap(), Admission::Admitted);
@@ -2512,7 +2529,7 @@ pub(crate) async fn workspace_limits_count_only_their_tenant(h: &dyn Harness) {
         .await
         .unwrap()
         .id;
-    s.mark_sandbox_idle(b, db, env, Uuid::now_v7(), long)
+    s.mark_sandbox_idle(b, db, env, Uuid::now_v7(), 0)
         .await
         .unwrap();
     assert_eq!(

@@ -71,6 +71,10 @@ RUUM_DAV_SPOOL_DIR optional
 # sign-in redirect to app origins and the certificates of app hosts (tls-ask). The same value as
 # the gateway's RUUM_APPS_DOMAIN. Default ruumapps.net (production).
 RUUM_APPS_DOMAIN optional
+# The workspace limits on running sandboxes and builds (card LIM-1, ruum-core apps/limits.rs):
+# defaults 4 and 1; a workspace's own limit is tenants.max_sandboxes / max_builds.
+RUUM_WORKSPACE_MAX_SANDBOXES optional
+RUUM_WORKSPACE_MAX_BUILDS optional
 
 # Databases (card D-1): the data cluster. Off without RUUM_DBHOST_URL.
 RUUM_DBHOST_URL optional

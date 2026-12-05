@@ -2255,6 +2255,7 @@ mod tests {
             DatabaseTooLarge,
             StatementNotAllowed,
             ClassReadRequired,
+            WorkspaceLimitReached,
             NotImplemented,
             Internal,
             Unavailable

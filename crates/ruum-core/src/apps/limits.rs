@@ -136,6 +136,8 @@ pub(crate) struct BuildSlot {
     token: Uuid,
     renew: Option<tokio::task::JoinHandle<()>>,
     lost: tokio::sync::watch::Receiver<bool>,
+    /// Set by the drop before it stops the renewal, so its end is not taken as a loss.
+    released: Arc<std::sync::atomic::AtomicBool>,
 }
 
 impl BuildSlot {
@@ -158,32 +160,61 @@ impl BuildSlot {
                 let lease = limits.build_lease;
                 let renewing = store.clone();
                 let (lost_tx, lost) = tokio::sync::watch::channel(false);
+                let lost_tx = Arc::new(lost_tx);
+                let released = Arc::new(std::sync::atomic::AtomicBool::new(false));
+                // Says "lost" when the task ends in any other way than the slot's drop (a
+                // panic included).
+                struct Watch {
+                    tx: Arc<tokio::sync::watch::Sender<bool>>,
+                    released: Arc<std::sync::atomic::AtomicBool>,
+                }
+                impl Drop for Watch {
+                    fn drop(&mut self) {
+                        if !self.released.load(std::sync::atomic::Ordering::SeqCst) {
+                            let _ = self.tx.send(true);
+                        }
+                    }
+                }
+                let watch = Watch {
+                    tx: lost_tx.clone(),
+                    released: released.clone(),
+                };
+                // The work stops before the lease can run out: a third of it is left for the
+                // dropped build or start check to clean up (Kimi re-check of LIM-1).
+                let give_up = lease.saturating_sub(lease / 3);
                 let renew = tokio::spawn(async move {
+                    let _watch = watch;
                     let mut tick = tokio::time::interval(every);
                     tick.tick().await;
                     // The lease runs from the last successful renewal (or the claim).
                     let mut renewed = tokio::time::Instant::now();
                     loop {
                         tick.tick().await;
-                        match renewing
-                            .renew_build_slot(tenant, deployment, token, lease)
-                            .await
+                        // Every renewal ends at the deadline: a stalled store call never keeps
+                        // the work going past it.
+                        let deadline = renewed + give_up;
+                        match tokio::time::timeout_at(
+                            deadline,
+                            renewing.renew_build_slot(tenant, deployment, token, lease),
+                        )
+                        .await
                         {
-                            Ok(true) => renewed = tokio::time::Instant::now(),
-                            Ok(false) => {
+                            Ok(Ok(true)) => renewed = tokio::time::Instant::now(),
+                            Ok(Ok(false)) => {
                                 tracing::warn!(target: "ruum::apps", %tenant, %deployment,
                                     "a build slot was lost (its lease ran out); its work stops");
-                                let _ = lost_tx.send(true);
                                 return;
                             }
-                            Err(e) => {
+                            Ok(Err(e)) => {
                                 tracing::warn!(target: "ruum::apps", %tenant, error = %e,
                                     "could not renew a build slot; the next tick tries again");
-                                if renewed.elapsed() >= lease {
-                                    let _ = lost_tx.send(true);
-                                    return;
-                                }
                             }
+                            Err(_) => {}
+                        }
+                        if renewed.elapsed() >= give_up {
+                            tracing::warn!(target: "ruum::apps", %tenant, %deployment,
+                                "a build slot could not be renewed in time; its work stops");
+                            return;
                         }
                     }
                 });
@@ -194,6 +225,7 @@ impl BuildSlot {
                     token,
                     renew: Some(renew),
                     lost,
+                    released,
                 }))
             }
         }
@@ -214,6 +246,8 @@ impl BuildSlot {
 
 impl Drop for BuildSlot {
     fn drop(&mut self) {
+        self.released
+            .store(true, std::sync::atomic::Ordering::SeqCst);
         if let Some(r) = self.renew.take() {
             r.abort();
         }
