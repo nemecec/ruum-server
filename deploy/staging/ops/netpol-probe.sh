@@ -11,7 +11,10 @@
 # the server: EOF", or a probe pod that printed nothing) runs again, up to NETPOL_PROBE_TRIES
 # times (default 3, NETPOL_PROBE_PAUSE seconds apart, default 5). A path still without an answer
 # is an infrastructure error, not a policy result: an INFRA line with the probe's last error line
-# (card REL-2). Exit 1 on any FAIL (a wrong answer), else 2 on any INFRA line, else 0.
+# (card REL-2). Every answer of every try counts: a wrong answer in a try that lost the tunnel half
+# way is still a FAIL, also when a later try answers right (the nc in the cluster ran; the tunnel
+# only carries its output). Exit 1 on any FAIL (a wrong answer), else 2 on any INFRA line, else 0.
+# A bad NETPOL_PROBE_* setting exits 64 (a usage error, not the infrastructure).
 # Not read-only: it creates the namespace netpol-probe (deleted on exit), a short sandbox pod in
 # ruum-apps, and adds an ephemeral container to one ruum-server pod, one edge pod and one gateway
 # pod (Kubernetes keeps finished ephemeral
@@ -23,8 +26,8 @@ fail=0
 infra=0
 TRIES="${NETPOL_PROBE_TRIES:-3}"
 PAUSE="${NETPOL_PROBE_PAUSE:-5}"
-[[ "$TRIES" =~ ^[1-9][0-9]?$ ]] || { echo "netpol probe: NETPOL_PROBE_TRIES must be 1-99"; exit 2; }
-[[ "$PAUSE" =~ ^[0-9]+$ ]] || { echo "netpol probe: NETPOL_PROBE_PAUSE must be a number"; exit 2; }
+[[ "$TRIES" =~ ^[1-9][0-9]?$ ]] || { echo "netpol probe: NETPOL_PROBE_TRIES must be 1-99"; exit 64; }
+[[ "$PAUSE" =~ ^[0-9]+$ ]] || { echo "netpol probe: NETPOL_PROBE_PAUSE must be a number"; exit 64; }
 T_PG=pg-rw.data.svc.cluster.local:5432
 T_SPICE_HTTP=spicedb.authz.svc.cluster.local:8443
 T_SPICE_GRPC=spicedb.authz.svc.cluster.local:50051
@@ -44,49 +47,63 @@ probe_cmd() {
   printf '%s' "$s"
 }
 
-# answer <output> <target>: the probe's answer for the target (open or closed), or nothing. Only a
-# whole line "<target> open|closed" counts, so an error message that names the target does not.
-answer() {
-  awk -v t="$2" '$1 == t && NF == 2 && ($2 == "open" || $2 == "closed") { a = $2 } END { print a }' <<<"$1"
+# answers <output> <target>: every answer of the probe for the target, one "<try> open|closed"
+# line per answer, in order (the output of `probe`: the tries are separated by marker lines). Only
+# a whole line "<target> open|closed" counts (a trailing CR dropped), so an error message that
+# names the target does not.
+answers() {
+  awk -v t="$2" -v m="$TRY_MARK" '{ sub(/\r$/, "") } $0 ~ "^" m " [0-9]+$" { try = $NF; next }
+    $1 == t && NF == 2 && ($2 == "open" || $2 == "closed") { print (try == "" ? 1 : try), $2 }' <<<"$1"
 }
 
+# The marker line `probe` prints before the output of each try. It has more than two fields, so it
+# is never an answer.
+TRY_MARK="--- netpol-probe try"
+
 # probe <function> <args...> -- <targets...>: runs `<function> <args...> <targets...>` and prints
-# its output; runs it again (at most TRIES times in all) while a target has no answer. Each
-# function cleans up what a broken earlier try left behind.
+# the output of every try, each after a marker line "$TRY_MARK <n>"; runs it again (at most TRIES
+# times in all) while a target has no answer in any try. The outputs of all tries are kept, so a
+# wrong answer of a broken try is not lost. Each function cleans up what a broken earlier try left
+# behind.
 probe() {
-  local fn="$1" args=() targets=() out t i missing
+  local fn="$1" args=() targets=() out="" one t i missing
   shift
   while [[ $# -gt 0 && "$1" != -- ]]; do args+=("$1"); shift; done
   shift
   targets=("$@")
   for ((i = 1; i <= TRIES; i++)); do
-    out="$("$fn" ${args[@]+"${args[@]}"} "${targets[@]}" 2>&1)"
+    one="$("$fn" ${args[@]+"${args[@]}"} "${targets[@]}" 2>&1)"
+    out+="$TRY_MARK $i"$'\n'"$one"$'\n'
     missing=0
-    for t in "${targets[@]}"; do [[ -n "$(answer "$out" "$t")" ]] || missing=$((missing + 1)); done
+    for t in "${targets[@]}"; do [[ -n "$(answers "$out" "$t")" ]] || missing=$((missing + 1)); done
     [[ $missing == 0 ]] && break
     if ((i < TRIES)); then
-      echo "RETRY $fn ${args[*]-}: $missing of ${#targets[@]} paths without an answer (try $i of $TRIES): $(last_error "$out")" >&2
+      echo "RETRY $fn ${args[*]-}: $missing of ${#targets[@]} paths without an answer (try $i of $TRIES): $(last_error "$one")" >&2
       sleep "$PAUSE"
     fi
   done
-  printf '%s\n' "$out"
+  printf '%s' "$out"
 }
 
-# last_error <output>: the last line of the output that is not an answer (a kubectl or tunnel
-# error), or a note that the probe printed nothing else.
+# last_error <output>: the last line of the output that is neither an answer nor a try marker (a
+# kubectl or tunnel error), or a note that the probe printed nothing else.
 last_error() {
   local e
-  e="$(awk '!(NF == 2 && ($2 == "open" || $2 == "closed")) && NF > 0' <<<"$1" | tail -n 1)"
+  e="$(awk -v m="$TRY_MARK" '!(NF == 2 && ($2 == "open" || $2 == "closed")) && $0 !~ "^" m " [0-9]+$" && NF > 0' <<<"$1" | tail -n 1)"
   printf '%s' "${e:-the probe printed no answer and no error}"
 }
 
-check() { # check <who> <output> <target> <want>
-  local got
-  got="$(answer "$2" "$3")"
-  if [[ -z "$got" ]]; then
+# check <who> <output> <target> <want>: FAIL when any try answered other than <want> (a wrong
+# answer is never retried away), INFRA when no try answered, else PASS.
+check() {
+  local all wrong
+  all="$(answers "$2" "$3")"
+  wrong="$(awk -v w="$4" '$2 != w { printf "%s\x27%s\x27 (try %s)", (n++ ? ", " : ""), $2, $1 }' <<<"$all")"
+  if [[ -z "$all" ]]; then
     echo "INFRA $1 -> $3: no answer after $TRIES tries (not a policy result): $(last_error "$2")"; infra=1
-  elif [[ "$got" == "$4" ]]; then echo "PASS $1 -> $3 $got"
-  else echo "FAIL $1 -> $3: got '$got', want $4"; fail=1; fi
+  elif [[ -n "$wrong" ]]; then
+    echo "FAIL $1 -> $3: got $wrong, want $4"; fail=1
+  else echo "PASS $1 -> $3 $4"; fi
 }
 
 # pod_probe <name> <node or -> <targets...>: an unknown pod in netpol-probe (on that node, unless
