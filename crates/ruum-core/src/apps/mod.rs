@@ -19,7 +19,9 @@
 //!   `guests_create_resources`); the plan's app count (`plan_limit_reached`). The slug comes
 //!   from the node name ([`slugs::candidates`]): a clash with a rule or with another app picks
 //!   the next free slug from the name; the name's own slug, when the tenant used it before for
-//!   another app, is `409 conflict` (hint `slug_retired`). The tenant slug is fixed the first
+//!   another app that is gone, is `409 conflict` (hint `slug_retired`), unless a person who is a
+//!   member of the tenant sets `reuse_retired_address` (card ADDR-1, [`addresses`]; agents get
+//!   `403 user_required`). The tenant slug is fixed the first
 //!   time an app is made, and never changes: a team tenant's comes from its name, a personal
 //!   tenant's is neutral and random ([`slugs::personal`], decision 0008-1).
 //! - The owner (or an admin) of a personal tenant may choose its slug before it is fixed
@@ -40,6 +42,7 @@ pub mod static_gc;
 pub mod static_site;
 pub mod store;
 
+pub mod addresses;
 pub mod apis;
 pub mod approvals;
 pub mod archive;
@@ -105,6 +108,10 @@ pub struct CreateApp {
     pub settings: Option<SettingsInput>,
     #[serde(default)]
     pub on_conflict: OnConflict,
+    /// Give the app the name's own slug when this tenant used it before for an app that is
+    /// gone (card ADDR-1). People only; old links and bookmarks then open the new app.
+    #[serde(default)]
+    pub reuse_retired_address: bool,
 }
 
 // ---------------------------------------------------------------------------- answers
@@ -870,13 +877,24 @@ impl AppService {
         Ok(state)
     }
 
-    /// The slug of a new app: see the module docs. Reads only.
-    async fn pick_slug(&self, ctx: &Context, name: &str, node: NodeId) -> Result<Vec<String>> {
+    /// The slug of a new app: see the module docs. Reads only. With `reuse` (card ADDR-1) the
+    /// name's own slug, when this tenant used it before for an app that is gone, is given
+    /// again; without it, that slug is `409 conflict` (hint `slug_retired`).
+    async fn pick_slug(
+        &self,
+        ctx: &Context,
+        name: &str,
+        node: NodeId,
+        reuse: bool,
+    ) -> Result<Picked> {
         let own = slugs::from_name(name, slugs::APP_MAX);
         if slugs::is_valid(&own, SlugKind::App)
             && self.slug_state(ctx, &own, node).await? == SlugState::Retired
         {
-            return Err(slugs::retired());
+            if reuse {
+                return Ok(Picked::Reuse(own));
+            }
+            return Err(self.retired_error(ctx, &own).await);
         }
         let mut free = Vec::new();
         for c in slugs::candidates_with_spares(name, SlugKind::App, 50, 20) {
@@ -890,16 +908,82 @@ impl AppService {
         if free.is_empty() {
             return Err(store::no_free_slug());
         }
-        Ok(free)
+        Ok(Picked::Free(free))
+    }
+
+    /// `409 conflict`, hint `slug_retired`, for the former address `slug` of the tenant, with
+    /// `details.slug` and, for a person who is a member of the tenant (not a guest, not an
+    /// agent), `details.used_by_name`: the name of the deleted app that had it, when recorded.
+    async fn retired_error(&self, ctx: &Context, slug: &str) -> Error {
+        let mut details = serde_json::json!({ "slug": slug });
+        let member = !ctx.actor.is_agent()
+            && matches!(
+                self.tenant_role(ctx).await,
+                Ok(Some(
+                    MemberRole::Member | MemberRole::Admin | MemberRole::Owner
+                ))
+            );
+        if member
+            && let Ok(Some(r)) = self.deps.store.retired_slug(ctx.tenant, slug).await
+            && let Some(name) = r.app_name
+        {
+            details["used_by_name"] = Value::String(name);
+        }
+        match slugs::retired() {
+            Error::Api(e) => Error::Api(e.with_details(details)),
+            other => other,
+        }
+    }
+
+    /// Who may give a former address again (card ADDR-1): a person (agents and share links get
+    /// `403 user_required`; the person's decision of 2026-12-05 item 1 says a person of the
+    /// space chooses it) who is a member, admin or owner of the tenant (a guest gets `403`).
+    async fn check_reuse(&self, ctx: &Context) -> Result<()> {
+        if crate::actor::require_user_actor(ctx).is_err() {
+            return Err(Error::Api(
+                ApiError::new(
+                    ErrorCode::UserRequired,
+                    "only a person of the space can give a former app address to a new app",
+                )
+                .with_hint("reuse_retired_address"),
+            ));
+        }
+        let role = self.tenant_role(ctx).await?;
+        if !matches!(
+            role,
+            Some(MemberRole::Member | MemberRole::Admin | MemberRole::Owner)
+        ) {
+            return Err(Error::Api(
+                ApiError::new(
+                    ErrorCode::PermissionDenied,
+                    "only a member of the space can give a former app address to a new app",
+                )
+                .with_hint("reuse_retired_address"),
+            ));
+        }
+        Ok(())
     }
 
     /// `createApp`.
     pub async fn create(&self, ctx: &Context, req: CreateApp) -> Result<Written<App>> {
+        Ok(self.create_reporting(ctx, req).await?.0)
+    }
+
+    /// `createApp`, and whether the app got a former address of the tenant (card ADDR-1; the
+    /// API records the audit entry of a reuse).
+    pub async fn create_reporting(
+        &self,
+        ctx: &Context,
+        req: CreateApp,
+    ) -> Result<(Written<App>, bool)> {
         refuse_share_link(ctx)?;
         let d = &self.deps;
         authz::require(&*d.authz, &*d.nodes, ctx, req.parent_id, Role::Edit)
             .await
             .map_err(scope_as_permission)?;
+        if req.reuse_retired_address {
+            self.check_reuse(ctx).await?;
+        }
         let role = self.tenant_role(ctx).await?;
         self.check_guest_policy(ctx, role).await?;
         let input = req.settings.clone().unwrap_or_default();
@@ -918,7 +1002,9 @@ impl AppService {
         // The slug is chosen before the node exists, so a refusal leaves nothing behind. The
         // node ID is not known yet: no node had a slug before, so any node stands in.
         let placeholder = NodeId::new();
-        let mut slugs = self.pick_slug(ctx, &name, placeholder).await?;
+        let picked = self
+            .pick_slug(ctx, &name, placeholder, req.reuse_retired_address)
+            .await?;
         self.ensure_tenant(ctx.tenant).await?;
         let written = d
             .nodes
@@ -935,30 +1021,67 @@ impl AppService {
             )
             .await?;
         let node = written.value.id;
-        // A race may take a free slug between the check and the insert: take the next one.
-        let mut row = None;
-        let mut tries = 0;
-        while row.is_none() {
-            let Some(slug) = slugs.first().cloned() else {
-                if tries > 3 {
-                    return Err(store::no_free_slug());
+        let mut reused = false;
+        let row = match picked {
+            Picked::Reuse(slug) => {
+                // One try: the slug is the name's own, and a race or a deleted app whose purge
+                // has not finished holds it (card ADDR-1).
+                let row = d
+                    .store
+                    .insert_app_reusing(
+                        ctx,
+                        store::NewApp {
+                            node_id: node,
+                            slug,
+                            settings,
+                        },
+                    )
+                    .await?
+                    .ok_or_else(slugs::still_held)?;
+                reused = true;
+                row
+            }
+            Picked::Free(mut free) => {
+                // A race may take a free slug between the check and the insert: take the next
+                // one.
+                let mut row = None;
+                let mut tries = 0;
+                while row.is_none() {
+                    let Some(slug) = free.first().cloned() else {
+                        if tries > 3 {
+                            return Err(store::no_free_slug());
+                        }
+                        tries += 1;
+                        free = match self.pick_slug(ctx, &name, node, false).await? {
+                            Picked::Free(s) => s,
+                            Picked::Reuse(_) => Vec::new(),
+                        };
+                        continue;
+                    };
+                    free.remove(0);
+                    row = d
+                        .store
+                        .insert_app(
+                            ctx,
+                            store::NewApp {
+                                node_id: node,
+                                slug,
+                                settings,
+                            },
+                        )
+                        .await?;
                 }
-                tries += 1;
-                slugs = self.pick_slug(ctx, &name, node).await?;
-                continue;
-            };
-            slugs.remove(0);
-            row = d
-                .store
-                .insert_app(
-                    ctx,
-                    store::NewApp {
-                        node_id: node,
-                        slug,
-                        settings,
-                    },
-                )
-                .await?;
+                row.expect("the loop ends with a row")
+            }
+        };
+        // The name for a later refusal of this address ("used by <app>"); best effort.
+        if let Err(e) = d
+            .store
+            .note_app_name(ctx.tenant, &row.slug, node, &name)
+            .await
+        {
+            tracing::warn!(tenant = %ctx.tenant, node = %node, error = %e,
+                "could not record the app name of its address");
         }
         if let Some(version) = written.value.head_version {
             let req = CreateTypedNodeRequest {
@@ -985,10 +1108,13 @@ impl AppService {
             }
         }
         let app = self.view(ctx, written.value).await?;
-        Ok(Written {
-            value: app,
-            change: written.change,
-        })
+        Ok((
+            Written {
+                value: app,
+                change: written.change,
+            },
+            reused,
+        ))
     }
 
     async fn store_status(&self, tenant: TenantId, status: crate::providers::ProviderStatus) {
@@ -1358,6 +1484,14 @@ impl AppService {
             node,
         })
     }
+}
+
+/// The slug that [`AppService::pick_slug`] chose.
+enum Picked {
+    /// Free slugs, the best first.
+    Free(Vec<String>),
+    /// The name's own slug, a former address of the tenant (card ADDR-1).
+    Reuse(String),
 }
 
 /// The slug a copy or a racing read shows before its row exists.

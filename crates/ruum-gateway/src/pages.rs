@@ -129,3 +129,87 @@ pub fn too_large(look: Look) -> Response {
         look.1,
     )
 }
+
+/// The "moved" page of a former app address (card ADDR-1): a plain link to `to`, the root of
+/// another app of the same tenant that the tenant chose. `200` for `GET` and `HEAD`, `410` for
+/// every other method: no request is forwarded and nothing redirects on its own, so a body or a
+/// token in the path or query never reaches the other app. The page names no tenant and nothing
+/// about the deleted app; `to` is built by the gateway from slugs, but it is escaped all the
+/// same. The referrer policy is `no-referrer`, so following the link tells the new app nothing
+/// about the old address's path.
+pub fn moved(look: Look, to: &str, method: &axum::http::Method) -> Response {
+    let status = if method == axum::http::Method::GET || method == axum::http::Method::HEAD {
+        StatusCode::OK
+    } else {
+        StatusCode::GONE
+    };
+    let to = escape(to);
+    let body = format!(
+        "<!doctype html><meta charset=\"utf-8\"><title>This app has moved</title>\
+         <p>This app has moved to <a href=\"{to}\" rel=\"noreferrer\">{to}</a>.</p>\
+         <p>Update your links and bookmarks.</p>"
+    );
+    let mut r = Response::new(Body::from(body));
+    *r.status_mut() = status;
+    let h = r.headers_mut();
+    h.insert(
+        header::CONTENT_TYPE,
+        HeaderValue::from_static("text/html; charset=utf-8"),
+    );
+    h.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    h.insert(
+        header::REFERRER_POLICY,
+        HeaderValue::from_static("no-referrer"),
+    );
+    security_headers(h, look.0, look.1);
+    r
+}
+
+/// HTML-escapes `s` for text and a double-quoted attribute.
+fn escape(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for c in s.chars() {
+        match c {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '"' => out.push_str("&quot;"),
+            '\'' => out.push_str("&#39;"),
+            c => out.push(c),
+        }
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use axum::http::Method;
+
+    #[tokio::test]
+    async fn the_moved_page_links_and_never_redirects() {
+        let r = moved(
+            (Frame::Live, "https://ruum.localhost"),
+            "https://grove.acme.ruumapps.localhost/",
+            &Method::GET,
+        );
+        assert_eq!(r.status(), StatusCode::OK);
+        assert!(r.headers().get(header::LOCATION).is_none());
+        assert_eq!(r.headers()[header::CACHE_CONTROL], "no-store");
+        assert_eq!(r.headers()[header::REFERRER_POLICY], "no-referrer");
+        let body = axum::body::to_bytes(r.into_body(), 4096).await.unwrap();
+        let body = String::from_utf8(body.to_vec()).unwrap();
+        assert!(
+            body.contains("href=\"https://grove.acme.ruumapps.localhost/\""),
+            "{body}"
+        );
+        for m in [Method::POST, Method::PUT, Method::DELETE, Method::PATCH] {
+            let r = moved((Frame::Live, "https://ruum.localhost"), "https://x/", &m);
+            assert_eq!(r.status(), StatusCode::GONE, "{m}");
+        }
+        assert_eq!(
+            escape("<a href=\"x\">&'"),
+            "&lt;a href=&quot;x&quot;&gt;&amp;&#39;"
+        );
+    }
+}

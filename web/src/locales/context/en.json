@@ -1149,6 +1149,66 @@
       "tone": "calm",
       "maxLength": 100
     },
+    "apps.moved": {
+      "description": "Apps page and app pages (web apps of a space: previews, versions, settings). App settings, Address card: heading of the old app addresses of the space that show a moved page.",
+      "tone": "calm",
+      "maxLength": 40
+    },
+    "apps.moved.add": {
+      "description": "Apps page and app pages (web apps of a space: previews, versions, settings). App settings: button that shows a moved page at the chosen old address.",
+      "tone": "calm",
+      "maxLength": 20
+    },
+    "apps.moved.added": {
+      "description": "Apps page and app pages (web apps of a space: previews, versions, settings). App settings: toast after adding a moved page at an old address.",
+      "tone": "calm",
+      "maxLength": 100
+    },
+    "apps.moved.help": {
+      "description": "Apps page and app pages (web apps of a space: previews, versions, settings). App settings, Address card: what the moved page of an old address is; {app} is this app's name.",
+      "tone": "calm",
+      "maxLength": 200
+    },
+    "apps.moved.list": {
+      "description": "Apps page and app pages (web apps of a space: previews, versions, settings). App settings: accessible name of the list of old addresses that show a moved page for this app.",
+      "tone": "calm",
+      "maxLength": 80
+    },
+    "apps.moved.none": {
+      "description": "Apps page and app pages (web apps of a space: previews, versions, settings). App settings: the space has no old app addresses to show a moved page at.",
+      "tone": "calm",
+      "maxLength": 80
+    },
+    "apps.moved.option": {
+      "description": "Apps page and app pages (web apps of a space: previews, versions, settings). App settings: one choice of the select; {address} is the old address, {app} the deleted app that had it.",
+      "tone": "calm",
+      "maxLength": 120
+    },
+    "apps.moved.pick": {
+      "description": "Apps page and app pages (web apps of a space: previews, versions, settings). App settings: label of the select of old addresses without a moved page.",
+      "tone": "calm",
+      "maxLength": 50
+    },
+    "apps.moved.pick.none": {
+      "description": "Apps page and app pages (web apps of a space: previews, versions, settings). App settings: empty choice of the select of old addresses.",
+      "tone": "calm",
+      "maxLength": 40
+    },
+    "apps.moved.remove": {
+      "description": "Apps page and app pages (web apps of a space: previews, versions, settings). App settings: button that removes the moved page of one old address.",
+      "tone": "calm",
+      "maxLength": 20
+    },
+    "apps.moved.remove.named": {
+      "description": "Apps page and app pages (web apps of a space: previews, versions, settings). App settings: accessible name of the remove button; {address} is the old address.",
+      "tone": "calm",
+      "maxLength": 80
+    },
+    "apps.moved.removed": {
+      "description": "Apps page and app pages (web apps of a space: previews, versions, settings). App settings: toast after removing the moved page of an old address.",
+      "tone": "calm",
+      "maxLength": 100
+    },
     "apps.new": {
       "description": "Apps page and app pages (web apps of a space: previews, versions, settings). Button: make a new app.",
       "tone": "neutral",
@@ -1218,6 +1278,26 @@
       "description": "Apps page and app pages (web apps of a space: previews, versions, settings). Error toast on the new app's page when the app was made but its first preview could not start. {name} is the app; {reason} is a full sentence of our own copy (never server text).",
       "tone": "calm",
       "maxLength": 260
+    },
+    "apps.new.reuse.confirm": {
+      "description": "Apps page and app pages (web apps of a space: previews, versions, settings). New app dialog: button that confirms reusing the address of a deleted app.",
+      "tone": "calm",
+      "maxLength": 30
+    },
+    "apps.new.reuse.other": {
+      "description": "Apps page and app pages (web apps of a space: previews, versions, settings). New app dialog: button that keeps the old address unused and goes back to the name field.",
+      "tone": "calm",
+      "maxLength": 30
+    },
+    "apps.new.reuse.warning": {
+      "description": "Apps page and app pages (web apps of a space: previews, versions, settings). New app dialog: warning before reusing the address of a deleted app; {app} is the deleted app's name.",
+      "tone": "calm",
+      "maxLength": 140
+    },
+    "apps.new.reuse.warningUnnamed": {
+      "description": "Apps page and app pages (web apps of a space: previews, versions, settings). New app dialog: warning before reusing the address of a deleted app whose name is not known.",
+      "tone": "calm",
+      "maxLength": 140
     },
     "apps.new.rootWarning": {
       "description": "Apps page, New app dialog. Warning when the person picked the top folder of the space {space}.",

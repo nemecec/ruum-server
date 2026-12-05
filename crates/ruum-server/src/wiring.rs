@@ -1224,6 +1224,7 @@ mod tests {
             .create(
                 &alice_ctx,
                 ruum_core::apps::CreateApp {
+                    reuse_retired_address: false,
                     parent_id: team.root_node_id,
                     name: "Planner".into(),
                     settings: None,

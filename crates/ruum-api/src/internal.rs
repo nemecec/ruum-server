@@ -1292,6 +1292,7 @@ mod tests {
                 .create(
                     &ctx,
                     ruum_core::apps::CreateApp {
+                        reuse_retired_address: false,
                         parent_id: team.root_node_id,
                         name: "garden".into(),
                         settings: None,

@@ -49,6 +49,9 @@ pub const USER_ONLY_OPERATIONS: &[&str] = &[
     "computeAppPseudonym",
     "updateProjectPublication",
     "createIssueRevealRequest",
+    // Card ADDR-1: former app addresses are a person's choice.
+    "listRetiredAppAddresses",
+    "setAppMovedFrom",
 ];
 
 /// The batch operations (decision 0003-7): `200` with one result per item, each with the status

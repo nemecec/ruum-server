@@ -792,6 +792,21 @@ fn operation_rule(op: &str) -> Option<Rule> {
             node("Needs manage on the app", App, Role::Manage)
         }
         "createAppApiKey" => node("users only; Needs manage", App, Role::Manage),
+        "listRetiredAppAddresses" => tenant_role(
+            "users only; members and up (card ADDR-1: former app addresses are a person's \
+             choice; the list names deleted apps)",
+            MemberRole::Member,
+            Agents::Forbidden,
+        ),
+        "setAppMovedFrom" => app_rule(
+            "users only; Needs manage on the app, and a member, admin or owner of the tenant \
+             (card ADDR-1); the standard request sets an empty list",
+            |who| {
+                who.tenant_role().is_some_and(|r| r >= MemberRole::Member)
+                    && who.role_on(Target::App).is_some_and(|r| r >= Role::Manage)
+            },
+            Target::App,
+        ),
         "confirmAppTelemetryFields" => node("users only; Needs manage", App, Role::Manage),
         "computeAppPseudonym" => node("users only; Needs edit", App, Role::Edit),
         "addAppDomain" => app_rule(

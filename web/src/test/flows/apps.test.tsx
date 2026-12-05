@@ -5,7 +5,7 @@ import type { Schemas } from '../../api/client'
 import { setTenant } from '../../api/client'
 import { newId } from '../../mocks/handlers'
 import { listRoleGrants } from '../../pages/apps/api'
-import { appIds, appState } from '../../mocks/apps'
+import { addFormerAddress, appIds, appState } from '../../mocks/apps'
 import { byUser, db, ids } from '../../mocks/db'
 import { server } from '../../mocks/node'
 import { dialog, renderApp, team } from '../render'
@@ -591,5 +591,63 @@ describe('access of app.yaml (card APP-1)', () => {
     const note = text.closest('.ui-note') as HTMLElement
     expect(await within(note).findByText('Only owners and admins of Analytical Engines can open an app to everyone on the internet.')).toBeInTheDocument()
     expect(within(note).queryByRole('button')).not.toBeInTheDocument()
+  })
+})
+
+describe('former app addresses (card ADDR-1)', () => {
+  it('warns that a deleted app used the address, and reuses it only after the confirm', async () => {
+    folder('Plant shop site', ['app.yaml', 'index.html'])
+    addFormerAddress(ids.team, 'plant-shop', 'Old plant shop')
+    const seen = recordRequests()
+    const { user } = renderApp(`${team}/apps`)
+    const d = await newApp(user, 'Plant shop site', 'Plant shop')
+    expect(await within(d).findByText('This address was used by Old plant shop. Old links and bookmarks will open the new app.')).toBeInTheDocument()
+    // Nothing was made yet, and the plain submit waits for the choice.
+    expect(seen.filter((r) => r.method === 'POST' && r.path === '/v1/apps')).toHaveLength(1)
+    expect(seen.some((r) => r.method === 'POST' && r.path.endsWith('/deployments'))).toBe(false)
+    expect(within(d).getByRole('button', { name: 'Make the app' })).toBeDisabled()
+    // Another name takes the warning away; the same name brings it back.
+    const field = within(d).getByLabelText('App name')
+    await user.type(field, ' 2')
+    expect(within(d).queryByText(/Old links and bookmarks/)).not.toBeInTheDocument()
+    await user.clear(field)
+    await user.type(field, 'Plant shop')
+    await user.click(within(d).getByRole('button', { name: 'Make the app' }))
+    await user.click(await within(d).findByRole('button', { name: 'Use this address' }))
+    expect(await screen.findByRole('heading', { name: /^Preview of / })).toBeInTheDocument()
+    const posts = seen.filter((r) => r.method === 'POST' && r.path === '/v1/apps')
+    expect(posts).toHaveLength(3)
+    expect(posts[0].body).not.toHaveProperty('reuse_retired_address')
+    expect(posts[2].body).toMatchObject({ name: 'Plant shop', reuse_retired_address: true })
+  })
+
+  it('shows a moved page at an old address of the space, and removes it', async () => {
+    addFormerAddress(ids.team, 'old-garden', 'Old garden')
+    const seen = recordRequests()
+    const { user } = renderApp(`${app}/settings`)
+    const card = (await screen.findByRole('heading', { name: 'Address' })).closest('section, div')! as HTMLElement
+    expect(await within(card).findByRole('heading', { name: 'Old addresses' })).toBeInTheDocument()
+    const select = await within(card).findByLabelText('Show a moved page at')
+    await user.selectOptions(select, 'old-garden')
+    await user.click(within(card).getByRole('button', { name: 'Add' }))
+    expect(await screen.findByText('https://old-garden.linn.ruumapps.net now leads to this app.')).toBeInTheDocument()
+    const put = seen.find((r) => r.method === 'PUT' && r.path.endsWith('/moved-from'))
+    expect(put?.body).toEqual({ slugs: ['old-garden'] })
+    await user.click(await within(card).findByRole('button', { name: 'Remove the page at https://old-garden.linn.ruumapps.net' }))
+    expect(await screen.findByText('https://old-garden.linn.ruumapps.net no longer shows the moved page.')).toBeInTheDocument()
+    expect(seen.filter((r) => r.method === 'PUT' && r.path.endsWith('/moved-from')).at(-1)?.body).toEqual({ slugs: [] })
+  })
+
+  it('hides old addresses from a person the list refuses (a guest)', async () => {
+    server.use(
+      http.get('/v1/app-addresses', () =>
+        HttpResponse.json({ error: { code: 'permission_denied', message: 'no' } }, { status: 403 }),
+      ),
+    )
+    renderApp(`${app}/settings`)
+    const card = (await screen.findByRole('heading', { name: 'Address' })).closest('section, div')! as HTMLElement
+    await within(card).findByRole('heading', { name: 'Your own domain' })
+    await waitFor(() => expect(within(card).queryByRole('heading', { name: 'Old addresses' })).not.toBeInTheDocument())
+    expect(within(card).queryByText(/went wrong/i)).not.toBeInTheDocument()
   })
 })

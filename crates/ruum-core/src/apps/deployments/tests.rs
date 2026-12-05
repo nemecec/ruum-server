@@ -142,6 +142,7 @@ impl World {
             .create(
                 &self.m(),
                 CreateApp {
+                    reuse_retired_address: false,
                     parent_id: self.folder,
                     name: name.into(),
                     settings: None,

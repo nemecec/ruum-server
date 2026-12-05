@@ -1206,6 +1206,7 @@ mod tests {
                 .create(
                     &ctx,
                     crate::apps::CreateApp {
+                        reuse_retired_address: false,
                         parent_id: t.root_node_id,
                         name: "garden".into(),
                         settings: None,

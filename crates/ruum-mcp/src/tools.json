@@ -1,6 +1,6 @@
 {
  "generated_by": "crates/ruum-mcp/scripts/gen-tools.mjs",
- "openapi_sha256": "d7c7eb940e630dd2634b9326e80f50891c2e32751f5fa2c9d4998ca23c29f0ba",
+ "openapi_sha256": "a1464e0c2fc723b4bcf95c32e8590c6a2cc32dd9d8137e830f1d852b586cbc6a",
  "tools_sha256": "1135055d208160bb29c67266bc1917a55a97cf3c9da7df0ffd469b979f58ff31",
  "tools": [
   {
@@ -4100,6 +4100,10 @@
          "rename"
         ],
         "default": "fail"
+       },
+       "reuse_retired_address": {
+        "type": "boolean",
+        "description": "Give the app the name's own slug even when it is a former address of this tenant\n(card ADDR-1): old links and bookmarks then open the new app. People only, members\nand up. Without a former address in the way it changes nothing. Absent means false.\n"
        }
       }
      }

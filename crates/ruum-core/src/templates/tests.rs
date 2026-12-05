@@ -692,6 +692,7 @@ impl World {
             .create(
                 &self.m(),
                 crate::apps::CreateApp {
+                    reuse_retired_address: false,
                     parent_id: parent,
                     name: name.into(),
                     settings: None,
@@ -1729,6 +1730,7 @@ async fn other_typed_nodes_and_apps_without_a_live_deployment_are_refused() {
             .create(
                 &w.m(),
                 crate::apps::CreateApp {
+                    reuse_retired_address: false,
                     parent_id: src,
                     name: "draft app".into(),
                     settings: None,
@@ -1881,6 +1883,7 @@ async fn limits_are_refused_before_anything_is_written() {
             .create(
                 &w.m(),
                 crate::apps::CreateApp {
+                    reuse_retired_address: false,
                     parent_id: big,
                     name: "huge".into(),
                     settings: None,
@@ -1921,6 +1924,7 @@ async fn a_failure_after_the_first_write_trashes_the_partial_template() {
             .create(
                 &w.m(),
                 crate::apps::CreateApp {
+                    reuse_retired_address: false,
                     parent_id: src,
                     name: "lost".into(),
                     settings: None,
@@ -2327,6 +2331,7 @@ async fn a_caller_with_edit_only_frees_the_name_of_a_failed_copy() {
             .create(
                 &w.m(),
                 crate::apps::CreateApp {
+                    reuse_retired_address: false,
                     parent_id: src,
                     name: "lost".into(),
                     settings: None,

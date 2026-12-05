@@ -29,6 +29,35 @@ async fn new_tenant(cx: &Ctx, name: &str) -> Result<(TenantId, String, Value), F
     Ok((id, str_at(&t, "/root_node_id")?, t))
 }
 
+/// Trashes and purges an app of tenant A as its owner (deleted for good: the slug becomes a
+/// former address of A).
+async fn delete_for_good(cx: &Ctx, app: &str) -> Result<(), Fail> {
+    cx.ok(
+        Who::Owner,
+        RequestSpec::post(format!("/v1/nodes/{app}/trash")).tenant(cx.a().id),
+        &[200],
+    )
+    .await?;
+    cx.ok(
+        Who::Owner,
+        RequestSpec::new(Method::DELETE, format!("/v1/nodes/{app}")).tenant(cx.a().id),
+        &[200],
+    )
+    .await?;
+    // The server runs the hook deliveries as a task (the provider's `purged` removes the app
+    // row); the suite runs a round.
+    let worker = ruum_core::providers::deliveries::DeliveryWorker::new(
+        cx.state.services.typed_nodes.clone(),
+        cx.state.services.providers.clone(),
+        ruum_core::providers::deliveries::Backoff::default(),
+    );
+    worker
+        .run_once(ruum_core::providers::deliveries::DeliveryWorker::ROUND_LIMIT)
+        .await
+        .map_err(|e| Fail::Failed(format!("the hook deliveries failed: {e}")))?;
+    Ok(())
+}
+
 /// `createApp` in another tenant of the owner.
 fn create_app_at(
     tenant: TenantId,
@@ -508,7 +537,7 @@ pub fn cases() -> Vec<Case> {
             }
         ),
         case!(
-            "retired_slug_is_not_given_to_another_tenant",
+            "retired_slug_does_not_block_another_tenant",
             [
                 "createApp",
                 "getApp",
@@ -519,12 +548,236 @@ pub fn cases() -> Vec<Case> {
                 "publishAppDeployment",
                 "trashNode",
                 "purgeNode",
+                "createTenant",
+                "listRetiredAppAddresses",
             ],
-            "open question (see the pending entry): after tenant A retires the slug orchard, \
-             what does createApp named orchard in tenant B answer?",
+            "card ADDR-1 (the person's decision of 2026-12-05 answers the open question): an \
+             address belongs to its tenant, so after tenant A retires the slug orchard, createApp \
+             named orchard in tenant B gets that slug in B's own host names (202), B lists no \
+             former address of A, and A still refuses it without the flag",
             |cx| {
-                let _ = &cx;
-                fail!("the contract does not say yet what tenant B gets; answer the question first")
+                let name = format!(
+                    "orchard-{}",
+                    &uuid::Uuid::new_v4().simple().to_string()[..8]
+                );
+                let first = new_folder(&cx, Who::Member, cx.a().projects, "first").await?;
+                let old = live_app(&cx, &first, &name, STATIC_MANIFEST).await?;
+                delete_for_good(&cx, &old.id).await?;
+                let (tid, root, _) = new_tenant(&cx, "other space").await?;
+                let theirs = cx
+                    .ok(
+                        Who::Owner,
+                        create_app_at(tid, &root, &name, None),
+                        &[202],
+                    )
+                    .await?;
+                check!(
+                    theirs["app"]["slug"] == old.slug.as_str(),
+                    "tenant B did not get the slug {:?}: {theirs}",
+                    old.slug
+                );
+                let listed = cx
+                    .ok(
+                        Who::Owner,
+                        RequestSpec::get("/v1/app-addresses").tenant(tid),
+                        &[200],
+                    )
+                    .await?;
+                check!(
+                    listed["items"].as_array().is_some_and(|a| a.is_empty()),
+                    "tenant B lists former addresses of A: {listed}"
+                );
+                let second = new_folder(&cx, Who::Member, cx.a().projects, "second").await?;
+                let err = cx
+                    .refused(
+                        Who::Member,
+                        create_app(&cx, &second, &name),
+                        409,
+                        &["conflict"],
+                    )
+                    .await?;
+                super::api::hint_has(&err, "slug_retired")
+            }
+        ),
+        case!(
+            "former_address_is_reused_only_on_a_persons_request",
+            [
+                "createApp",
+                "getApp",
+                "createNode",
+                "putContent",
+                "createAppDeployment",
+                "getAppDeployment",
+                "publishAppDeployment",
+                "trashNode",
+                "purgeNode",
+                "listRetiredAppAddresses",
+            ],
+            "card ADDR-1: a member who repeats createApp with reuse_retired_address gets the \
+             deleted app's address (202, the same url); without it 409 slug_retired with \
+             details.slug and details.used_by_name; an agent with the flag gets 403 \
+             user_required; listRetiredAppAddresses shows the address until it is reused",
+            |cx| {
+                let name = format!(
+                    "meadow-{}",
+                    &uuid::Uuid::new_v4().simple().to_string()[..8]
+                );
+                let first = new_folder(&cx, Who::Member, cx.a().projects, "first").await?;
+                let old = live_app(&cx, &first, &name, STATIC_MANIFEST).await?;
+                let old_url = str_at(
+                    &cx.ok(
+                        Who::Member,
+                        RequestSpec::get(format!("/v1/apps/{}", old.id)).tenant(cx.a().id),
+                        &[200],
+                    )
+                    .await?,
+                    "/url",
+                )?;
+                delete_for_good(&cx, &old.id).await?;
+                let listed = cx
+                    .ok(
+                        Who::Member,
+                        RequestSpec::get("/v1/app-addresses?limit=200").tenant(cx.a().id),
+                        &[200],
+                    )
+                    .await?;
+                check!(
+                    listed["items"]
+                        .as_array()
+                        .is_some_and(|a| a.iter().any(|i| i["slug"] == old.slug.as_str()
+                            && i["used_by_name"] == name.as_str())),
+                    "the former address {} is not listed with its app: {listed}",
+                    old.slug
+                );
+                let second = new_folder(&cx, Who::Member, cx.a().projects, "second").await?;
+                let err = cx
+                    .refused(
+                        Who::Member,
+                        create_app(&cx, &second, &name),
+                        409,
+                        &["conflict"],
+                    )
+                    .await?;
+                super::api::hint_has(&err, "slug_retired")?;
+                check!(
+                    err["details"]["slug"] == old.slug.as_str()
+                        && err["details"]["used_by_name"] == name.as_str(),
+                    "the refusal does not name the address and its app: {err}"
+                );
+                let reuse = RequestSpec::post("/v1/apps").tenant(cx.a().id).json(json!({
+                    "parent_id": second,
+                    "name": name,
+                    "reuse_retired_address": true,
+                }));
+                cx.refused(Who::Agent, reuse.clone(), 403, &["user_required"])
+                    .await?;
+                let made = cx.ok(Who::Member, reuse, &[202]).await?;
+                check!(
+                    made["app"]["slug"] == old.slug.as_str()
+                        && made["app"]["url"] == old_url.as_str(),
+                    "the reuse did not give the old address {old_url}: {made}"
+                );
+                let listed = cx
+                    .ok(
+                        Who::Member,
+                        RequestSpec::get("/v1/app-addresses?limit=200").tenant(cx.a().id),
+                        &[200],
+                    )
+                    .await?;
+                check!(
+                    !listed["items"]
+                        .as_array()
+                        .is_some_and(|a| a.iter().any(|i| i["slug"] == old.slug.as_str())),
+                    "a reused address is still listed as former: {listed}"
+                );
+                Ok(())
+            }
+        ),
+        case!(
+            "moved_page_of_a_former_address",
+            [
+                "createApp",
+                "getApp",
+                "createNode",
+                "putContent",
+                "createAppDeployment",
+                "getAppDeployment",
+                "publishAppDeployment",
+                "trashNode",
+                "purgeNode",
+                "listRetiredAppAddresses",
+                "setAppMovedFrom",
+            ],
+            "card ADDR-1: a member with manage on an app shows a moved page at a former address \
+             of the tenant (setAppMovedFrom; listed in moved_to), an address of another tenant \
+             or one an app holds is 422, an agent gets 403 user_required",
+            |cx| {
+                let name = format!(
+                    "hedge-{}",
+                    &uuid::Uuid::new_v4().simple().to_string()[..8]
+                );
+                let first = new_folder(&cx, Who::Member, cx.a().projects, "first").await?;
+                let old = live_app(&cx, &first, &name, STATIC_MANIFEST).await?;
+                delete_for_good(&cx, &old.id).await?;
+                let target = new_folder(&cx, Who::Member, cx.a().projects, "target").await?;
+                let made = cx
+                    .ok(Who::Member, create_app(&cx, &target, &format!("{name} new")), &[202])
+                    .await?;
+                let app = str_at(&made, "/app/node/id")?;
+                let set = |slugs: Value| {
+                    RequestSpec::new(Method::PUT, format!("/v1/apps/{app}/moved-from"))
+                        .tenant(cx.a().id)
+                        .json(json!({ "slugs": slugs }))
+                };
+                cx.refused(Who::Agent, set(json!([old.slug])), 403, &["user_required"])
+                    .await?;
+                let held = str_at(&made, "/app/slug")?;
+                cx.refused(
+                    Who::Member,
+                    set(json!([held])),
+                    422,
+                    &["validation_failed"],
+                )
+                .await?;
+                let done = cx.ok(Who::Member, set(json!([old.slug])), &[200]).await?;
+                check!(
+                    done["moved_from"][0]["slug"] == old.slug.as_str(),
+                    "setAppMovedFrom did not keep the address: {done}"
+                );
+                let listed = cx
+                    .ok(
+                        Who::Member,
+                        RequestSpec::get("/v1/app-addresses?limit=200").tenant(cx.a().id),
+                        &[200],
+                    )
+                    .await?;
+                check!(
+                    listed["items"].as_array().is_some_and(|a| a.iter().any(|i| {
+                        i["slug"] == old.slug.as_str() && i["moved_to"]["app_id"] == app.as_str()
+                    })),
+                    "the moved page is not listed: {listed}"
+                );
+                // Tenant B cannot point A's former address at its own app.
+                let (tid, root, _) = new_tenant(&cx, "moved other").await?;
+                let theirs = cx
+                    .ok(Who::Owner, create_app_at(tid, &root, "their app", None), &[202])
+                    .await?;
+                let their_app = str_at(&theirs, "/app/node/id")?;
+                cx.refused(
+                    Who::Owner,
+                    RequestSpec::new(Method::PUT, format!("/v1/apps/{their_app}/moved-from"))
+                        .tenant(tid)
+                        .json(json!({ "slugs": [old.slug] })),
+                    422,
+                    &["validation_failed"],
+                )
+                .await?;
+                let cleared = cx.ok(Who::Member, set(json!([])), &[200]).await?;
+                check!(
+                    cleared["moved_from"].as_array().is_some_and(|a| a.is_empty()),
+                    "an empty list did not remove the page: {cleared}"
+                );
+                Ok(())
             }
         ),
         case!(

@@ -13,6 +13,12 @@
 //! app_id, deployment_id)`. [`HostCache`] keeps answers for at most [`HOST_TTL`]; a change of
 //! the live deployment, of the settings or the trash invalidates it at once
 //! ([`HostCache::invalidate_app`], fed by the journal events of W-1 and W-2s).
+//!
+//! [`HostLookup::moved`] is the second narrow lookup (card ADDR-1, migration 0027:
+//! `ruum_app_moved_lookup`): for a live host that serves no app, the app slug of the "moved"
+//! page that the tenant shows at that former address, if any. It returns a slug only, never an
+//! ID or a name; the gateway builds the link from it and the host's own tenant slug. Its
+//! answers are cached for [`HOST_TTL`] too.
 
 use async_trait::async_trait;
 use ruum_core::apps::slugs::{self, SlugKind};
@@ -124,6 +130,13 @@ pub trait HostLookup: Send + Sync {
     /// The live deployment of the app (no short ID) or that ready preview; `None` for every
     /// other host.
     async fn lookup(&self, host: &AppHost) -> ruum_core::Result<Option<Resolved>>;
+
+    /// The app slug that the "moved" page of the former address `host` links to (card
+    /// ADDR-1); `None` for a preview host and every host without such a page.
+    async fn moved(&self, host: &AppHost) -> ruum_core::Result<Option<String>> {
+        let _ = host;
+        Ok(None)
+    }
 }
 
 /// The lookup through the SQL function `ruum_app_host_lookup`, as the gateway's database role.
@@ -154,12 +167,28 @@ impl HostLookup for PgHostLookup {
             deployment_id: d,
         }))
     }
+
+    async fn moved(&self, host: &AppHost) -> ruum_core::Result<Option<String>> {
+        if host.short_id.is_some() {
+            return Ok(None);
+        }
+        let slug: Option<String> =
+            sqlx::query_scalar("select app_slug from ruum_app_moved_lookup($1, $2)")
+                .bind(&host.tenant_slug)
+                .bind(&host.app_slug)
+                .fetch_optional(&self.pool)
+                .await?;
+        // The answer becomes a host label: only a valid app slug is used.
+        Ok(slug.filter(|s| slugs::is_valid(s, SlugKind::App)))
+    }
 }
 
 /// A lookup over a map (tests and the T-6 world, which seed hosts as the core's stores would).
 #[derive(Default)]
 pub struct MemoryHostLookup {
     hosts: Mutex<HashMap<AppHost, Resolved>>,
+    /// The "moved" pages: a former live host and the app slug its page links to (ADDR-1).
+    moved: Mutex<HashMap<AppHost, String>>,
 }
 
 impl MemoryHostLookup {
@@ -169,6 +198,19 @@ impl MemoryHostLookup {
 
     pub fn remove(&self, host: &AppHost) {
         self.hosts.lock().expect("hosts lock").remove(host);
+    }
+
+    /// Shows a "moved" page at the live host `from` that links to `to_app_slug`.
+    pub fn set_moved(&self, from: AppHost, to_app_slug: &str) {
+        self.moved
+            .lock()
+            .expect("moved lock")
+            .insert(from, to_app_slug.to_string());
+    }
+
+    /// Ends the "moved" page of `from`.
+    pub fn remove_moved(&self, from: &AppHost) {
+        self.moved.lock().expect("moved lock").remove(from);
     }
 
     /// Removes every host of `app`.
@@ -185,6 +227,13 @@ impl HostLookup for MemoryHostLookup {
     async fn lookup(&self, host: &AppHost) -> ruum_core::Result<Option<Resolved>> {
         Ok(self.hosts.lock().expect("hosts lock").get(host).copied())
     }
+
+    async fn moved(&self, host: &AppHost) -> ruum_core::Result<Option<String>> {
+        if host.short_id.is_some() {
+            return Ok(None);
+        }
+        Ok(self.moved.lock().expect("moved lock").get(host).cloned())
+    }
 }
 
 /// The host lookup with a short cache (see the module docs).
@@ -192,6 +241,8 @@ pub struct HostCache {
     inner: std::sync::Arc<dyn HostLookup>,
     ttl: Duration,
     entries: Mutex<HashMap<AppHost, (Instant, Option<Resolved>)>>,
+    /// The answers of [`HostLookup::moved`] (card ADDR-1).
+    moved: Mutex<HashMap<AppHost, (Instant, Option<String>)>>,
 }
 
 impl HostCache {
@@ -204,7 +255,31 @@ impl HostCache {
             inner,
             ttl: ttl.min(Duration::from_secs(5)),
             entries: Mutex::new(HashMap::new()),
+            moved: Mutex::new(HashMap::new()),
         }
+    }
+
+    /// The app slug of the "moved" page of `host`, cached like [`HostCache::lookup`].
+    pub async fn moved(&self, host: &AppHost) -> ruum_core::Result<Option<String>> {
+        {
+            let e = self.moved.lock().expect("moved cache lock");
+            if let Some((at, r)) = e.get(host)
+                && at.elapsed() < self.ttl
+            {
+                return Ok(r.clone());
+            }
+        }
+        let r = self.inner.moved(host).await?;
+        let mut e = self.moved.lock().expect("moved cache lock");
+        if e.len() >= HOST_CACHE_MAX {
+            let ttl = self.ttl;
+            e.retain(|_, (at, _)| at.elapsed() < ttl);
+            if e.len() >= HOST_CACHE_MAX {
+                e.clear();
+            }
+        }
+        e.insert(host.clone(), (Instant::now(), r.clone()));
+        Ok(r)
     }
 
     pub async fn lookup(&self, host: &AppHost) -> ruum_core::Result<Option<Resolved>> {
@@ -244,11 +319,16 @@ impl HostCache {
             .lock()
             .expect("host cache lock")
             .retain(|h, _| h.tenant_slug != tenant_slug);
+        self.moved
+            .lock()
+            .expect("moved cache lock")
+            .retain(|h, _| h.tenant_slug != tenant_slug);
     }
 
     /// Forgets every answer.
     pub fn invalidate_all(&self) {
         self.entries.lock().expect("host cache lock").clear();
+        self.moved.lock().expect("moved cache lock").clear();
     }
 }
 
@@ -400,5 +480,24 @@ mod tests {
         // The TTL is never above 5 s.
         let long = HostCache::with_ttl(mem, Duration::from_secs(60));
         assert!(long.ttl <= Duration::from_secs(5));
+    }
+
+    #[tokio::test]
+    async fn moved_answers_are_for_live_hosts_and_cached_briefly() {
+        let mem = std::sync::Arc::new(MemoryHostLookup::default());
+        let cache = HostCache::with_ttl(mem.clone(), Duration::from_millis(200));
+        let host = parse("orchard.acme.ruumapps.localhost", D).unwrap();
+        assert_eq!(cache.moved(&host).await.unwrap(), None);
+        mem.set_moved(host.clone(), "grove");
+        assert_eq!(cache.moved(&host).await.unwrap(), None);
+        cache.invalidate_tenant_slug("acme");
+        assert_eq!(cache.moved(&host).await.unwrap().as_deref(), Some("grove"));
+        // A preview host of the same name never has a page.
+        let preview = parse("k3m9q2xa--orchard.acme.ruumapps.localhost", D).unwrap();
+        mem.set_moved(preview.clone(), "grove");
+        assert_eq!(cache.moved(&preview).await.unwrap(), None);
+        mem.remove_moved(&host);
+        cache.invalidate_all();
+        assert_eq!(cache.moved(&host).await.unwrap(), None);
     }
 }

@@ -946,6 +946,7 @@ impl GatewayWorld for World {
             .create(
                 &ctx,
                 ruum_core::apps::CreateApp {
+                    reuse_retired_address: false,
                     parent_id: root,
                     name: slug.to_string(),
                     settings: Some(settings),

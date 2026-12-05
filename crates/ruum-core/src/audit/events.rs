@@ -53,6 +53,12 @@ pub mod actions {
     pub const TENANT_UPDATED: &str = "tenant.updated";
     pub const APP_PASSWORD_CREATED: &str = "app_password.created";
     pub const APP_PASSWORD_REVOKED: &str = "app_password.revoked";
+    /// A person gave a former app address of the tenant to a new app (card ADDR-1;
+    /// `data.slug`; the target is the new app node).
+    pub const APP_ADDRESS_REUSED: &str = "app.address_reused";
+    /// A person changed which former app addresses show a "moved" page for an app (card
+    /// ADDR-1; `data.moved_from`, the new list; the target is the app node).
+    pub const APP_ADDRESS_MOVED: &str = "app.address_moved";
 }
 
 /// The client of the request: IP address and user agent. Fill it from the connection (or the

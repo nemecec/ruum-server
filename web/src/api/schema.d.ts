@@ -3290,6 +3290,20 @@ export interface paths {
          *     slug (`docs/STEP3.md`) and not a slug that this tenant used before for another app
          *     (`409 conflict`, hint `slug_retired`). A clash with a name rule makes the platform pick a
          *     free slug from the name; the person can change it until the first deployment.
+         *
+         *     Former addresses (card ADDR-1; the person's decision of 2026-12-05): an address belongs
+         *     to its tenant, so a slug that another tenant uses or used is never a reason to refuse.
+         *     When the name's own slug is a former address of this tenant (an app that had it was
+         *     deleted for good), the answer is `409 conflict`, hint `slug_retired`, with
+         *     `error.details.slug` and, for a member, admin or owner of the tenant,
+         *     `error.details.used_by_name` (the name of that deleted app, when recorded). The same
+         *     request with `reuse_retired_address: true` gives that address to the new app: old links
+         *     and bookmarks then open the new app, and a "moved" page at that address ends. Only a
+         *     person who is a member, admin or owner of the tenant may ask for it (agents and share
+         *     links: `403 user_required`, hint `reuse_retired_address`; a guest: `403
+         *     permission_denied`). While the deleted app is still being removed the address is held
+         *     (`409 conflict`, hint `slug_retired`, `Retry-After`). Without a former address in the
+         *     way the flag changes nothing. A reuse is in the audit log (`app.address_reused`).
          */
         post: operations["createApp"];
         delete?: never;
@@ -3323,6 +3337,81 @@ export interface paths {
          */
         get: operations["getApp"];
         put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/app-addresses": {
+        parameters: {
+            query?: never;
+            header?: {
+                /**
+                 * @description The tenant of the call. Required for users (`400 bad_request` without it). Optional for
+                 *     agent and share-link tokens, which are bound to one tenant; if sent, it must match.
+                 */
+                "Ruum-Tenant"?: components["parameters"]["TenantHeader"];
+            };
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * List the former app addresses of the space
+         * @description The former app addresses of the tenant (card ADDR-1): slugs of apps that were deleted
+         *     for good and that no app has now, by slug. An address belongs to its tenant
+         *     (`<app-slug>.<tenant-slug>.ruumapps.net`), so another tenant's addresses never appear.
+         *     Each item names the deleted app that had it (`used_by_name`, when recorded) and the
+         *     "moved" page, when the tenant shows one (`moved_to`: the address it links to, and the
+         *     app's ID only when the caller can see that app). Users only, members and up (a guest:
+         *     `403 permission_denied`). A former address can be given to a new app (`createApp` with
+         *     `reuse_retired_address`) or show a "moved" page (`setAppMovedFrom`).
+         */
+        get: operations["listRetiredAppAddresses"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/apps/{node_id}/moved-from": {
+        parameters: {
+            query?: never;
+            header?: {
+                /**
+                 * @description The tenant of the call. Required for users (`400 bad_request` without it). Optional for
+                 *     agent and share-link tokens, which are bound to one tenant; if sent, it must match.
+                 */
+                "Ruum-Tenant"?: components["parameters"]["TenantHeader"];
+            };
+            path: {
+                node_id: components["parameters"]["NodeId"];
+            };
+            cookie?: never;
+        };
+        get?: never;
+        /**
+         * Choose the former addresses that show a "moved" page for this app
+         * @description Makes exactly `slugs` the former addresses of the tenant that show a small Ruum page
+         *     "This app has moved" with a plain link to the address of this app (card ADDR-1; the
+         *     tenant's choice). An empty list removes every page of this app. The gateway serves the
+         *     page itself, without starting any sandbox: `200` for `GET` and `HEAD`, `410` for every
+         *     other method (no request body is forwarded, and the link drops the path and the query,
+         *     so no token in a URL moves to the other app); it names no other tenant and nothing
+         *     about the deleted app. A page shows nothing while this app is in the trash, and ends
+         *     when the address is given to a new app (`createApp` with `reuse_retired_address`), when
+         *     this app is deleted for good, or when a person removes it here. Needs `manage` on the
+         *     app; users only, members and up (a guest: `403 permission_denied`). A slug that is not
+         *     a former address of this tenant (never used, used by another tenant, or held by an app
+         *     now) is `422 validation_failed`, hint `/slugs/<index>`; one whose page links to another
+         *     app is `409 conflict`, hint `moved_elsewhere` (remove it there first). At most 20 per
+         *     app. The change is in the audit log (`app.address_moved`) and reaches the gateway
+         *     within a few seconds.
+         */
+        put: operations["setAppMovedFrom"];
         post?: never;
         delete?: never;
         options?: never;
@@ -6619,6 +6708,53 @@ export interface components {
             name: components["schemas"]["NodeName"];
             settings?: components["schemas"]["AppSettings"];
             on_conflict?: components["schemas"]["OnConflict"];
+            /**
+             * @description Give the app the name's own slug even when it is a former address of this tenant
+             *     (card ADDR-1): old links and bookmarks then open the new app. People only, members
+             *     and up. Without a former address in the way it changes nothing. Absent means false.
+             */
+            reuse_retired_address?: boolean;
+        };
+        /** @description A former app address of the tenant (card ADDR-1). */
+        RetiredAppAddress: {
+            /** @description The app part of the address. */
+            slug: string;
+            /**
+             * Format: uri
+             * @description `https://<slug>.<tenant-slug>.ruumapps.net`.
+             */
+            url: string;
+            /** @description The name of the deleted app that had the address, when recorded. */
+            used_by_name: string | null;
+            /** @description The "moved" page at the address, or `null` when it shows none. */
+            moved_to: null | {
+                /** @description The app the page links to; `null` when the caller cannot see it. */
+                app_id: null | components["schemas"]["Uuid"];
+                /**
+                 * Format: uri
+                 * @description The address the page links to.
+                 */
+                url: string;
+            };
+        };
+        RetiredAppAddressPage: {
+            items: components["schemas"]["RetiredAppAddress"][];
+            next_cursor: components["schemas"]["NextCursor"];
+        };
+        SetAppMovedFromRequest: {
+            /**
+             * @description The former addresses (app slugs of this tenant) that show a "moved" page for this
+             *     app; an empty list removes every page of this app.
+             */
+            slugs: string[];
+        };
+        AppMovedFrom: {
+            app_id: components["schemas"]["Uuid"];
+            moved_from: {
+                slug: string;
+                /** Format: uri */
+                url: string;
+            }[];
         };
         /** @description The settings to change; a missing property keeps its value. */
         UpdateAppSettingsRequest: {
@@ -11974,6 +12110,80 @@ export interface operations {
             };
             401: components["responses"]["Unauthenticated"];
             404: components["responses"]["NotFound"];
+        };
+    };
+    listRetiredAppAddresses: {
+        parameters: {
+            query?: {
+                /** @description The `next_cursor` of the previous page. */
+                cursor?: components["parameters"]["Cursor"];
+                limit?: components["parameters"]["Limit"];
+            };
+            header?: {
+                /**
+                 * @description The tenant of the call. Required for users (`400 bad_request` without it). Optional for
+                 *     agent and share-link tokens, which are bound to one tenant; if sent, it must match.
+                 */
+                "Ruum-Tenant"?: components["parameters"]["TenantHeader"];
+            };
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description One page of former addresses. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["RetiredAppAddressPage"];
+                };
+            };
+            401: components["responses"]["Unauthenticated"];
+            403: components["responses"]["PermissionDenied"];
+        };
+    };
+    setAppMovedFrom: {
+        parameters: {
+            query?: never;
+            header?: {
+                /**
+                 * @description The tenant of the call. Required for users (`400 bad_request` without it). Optional for
+                 *     agent and share-link tokens, which are bound to one tenant; if sent, it must match.
+                 */
+                "Ruum-Tenant"?: components["parameters"]["TenantHeader"];
+                /**
+                 * @description A client-chosen unique key (for example a UUID) that makes the write safe to retry. The
+                 *     server keeps the first response for 24 hours per tenant, actor and key.
+                 */
+                "Idempotency-Key"?: components["parameters"]["IdempotencyKey"];
+            };
+            path: {
+                node_id: components["parameters"]["NodeId"];
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["SetAppMovedFromRequest"];
+            };
+        };
+        responses: {
+            /** @description The former addresses that now show a "moved" page for this app. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["AppMovedFrom"];
+                };
+            };
+            401: components["responses"]["Unauthenticated"];
+            403: components["responses"]["PermissionDenied"];
+            404: components["responses"]["NotFound"];
+            409: components["responses"]["Conflict"];
+            422: components["responses"]["ValidationFailed"];
         };
     };
     updateAppSettings: {

@@ -80,9 +80,49 @@ export function getApp(appId: string) {
   return unwrap(client.GET('/v1/apps/{node_id}', { params: { path: { node_id: appId } } }))
 }
 
-/** Creates an app in `parentId`; the settings stay the defaults (people you share it with). */
-export function createApp(parentId: string, name: string) {
-  return unwrap(client.POST('/v1/apps', { body: { parent_id: parentId, name } }))
+/**
+ * Creates an app in `parentId`; the settings stay the defaults (people you share it with).
+ * `reuse`: give it the name's own address even when a deleted app of this space used it (card
+ * ADDR-1; the person confirmed that old links will open the new app).
+ */
+export function createApp(parentId: string, name: string, reuse = false) {
+  return unwrap(
+    client.POST('/v1/apps', { body: reuse ? { parent_id: parentId, name, reuse_retired_address: true } : { parent_id: parentId, name } }),
+  )
+}
+
+/**
+ * The former address of a refusal of `createApp` (`409`, hint `slug_retired`, card ADDR-1): its
+ * slug and, for members, the name of the deleted app that had it. `null` for any other error, and
+ * for a refusal without `details.slug` (the deleted app is still being removed: try again later).
+ */
+export function retiredAddressOf(e: unknown): { slug: string; usedBy: string | null } | null {
+  if (!(e instanceof RuumApiError) || e.hint !== 'slug_retired' || e.status !== 409) return null
+  const slug = e.details?.slug
+  if (typeof slug !== 'string') return null
+  const usedBy = e.details?.used_by_name
+  return { slug, usedBy: typeof usedBy === 'string' && usedBy.trim() ? usedBy : null }
+}
+
+export type RetiredAddress = Schemas['RetiredAppAddress']
+
+/** Every former app address of the space (people who are members; card ADDR-1). */
+export async function listRetiredAddresses(): Promise<RetiredAddress[]> {
+  const all: RetiredAddress[] = []
+  let cursor: string | undefined
+  // At most 20 pages of 200: a space with more former addresses shows the first 4000.
+  for (let i = 0; i < 20; i++) {
+    const page = await unwrap(client.GET('/v1/app-addresses', { params: { query: { limit: 200, ...(cursor ? { cursor } : {}) } } }))
+    all.push(...page.items)
+    if (!page.next_cursor) break
+    cursor = page.next_cursor
+  }
+  return all
+}
+
+/** Makes exactly `slugs` the former addresses that show a "moved" page for this app. */
+export function setMovedFrom(appId: string, slugs: string[]) {
+  return unwrap(client.PUT('/v1/apps/{node_id}/moved-from', { params: { path: { node_id: appId } }, body: { slugs } }))
 }
 
 /** A preview of the files of a folder: the platform packs its head versions (`source.kind: folder`). */

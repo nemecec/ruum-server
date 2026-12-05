@@ -1268,6 +1268,7 @@ mod seed {
             s.clone(),
             member_ctx.clone(),
             ruum_core::apps::CreateApp {
+                reuse_retired_address: false,
                 parent_id: t.projects,
                 name: t.app_name.clone(),
                 settings: None,

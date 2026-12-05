@@ -33,12 +33,6 @@ pub const PENDING: &[(&str, &str)] = &[
         "needs migrations at publish: D-2 (and database bindings: B-1d, D-3a)",
     ),
     (
-        "retired_slug_is_not_given_to_another_tenant",
-        "open question for W-1: the contract refuses a slug that this tenant used before \
-         (slug_retired), STEP3.md says no other tenant gets it either; a host has the tenant \
-         slug, so what does tenant B see?",
-    ),
-    (
         "preview_expiry_is_visible",
         "open question for W-2: AppDeployment has no expiry field; where does a client read when \
          a preview expires?",

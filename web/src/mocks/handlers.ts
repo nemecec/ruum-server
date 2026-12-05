@@ -42,11 +42,13 @@ export class Fail {
   readonly code: Schemas['ErrorCode']
   readonly message: string
   readonly hint?: string
-  constructor(status: number, code: Schemas['ErrorCode'], message: string, hint?: string) {
+  readonly details?: Record<string, unknown>
+  constructor(status: number, code: Schemas['ErrorCode'], message: string, hint?: string, details?: Record<string, unknown>) {
     this.status = status
     this.code = code
     this.message = message
     this.hint = hint
+    this.details = details
   }
 }
 
@@ -145,7 +147,10 @@ export function route<P extends keyof paths, M extends Method>(
       return HttpResponse.json(result as never, { status: options.status ?? 200 })
     } catch (e) {
       if (e instanceof Fail) {
-        return HttpResponse.json({ error: { code: e.code, message: e.message, ...(e.hint ? { hint: e.hint } : {}) } }, { status: e.status })
+        return HttpResponse.json(
+          { error: { code: e.code, message: e.message, ...(e.hint ? { hint: e.hint } : {}), ...(e.details ? { details: e.details } : {}) } },
+          { status: e.status },
+        )
       }
       throw e
     }

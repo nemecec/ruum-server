@@ -525,7 +525,33 @@ driver on".
   `ruum`, `status`, `mail`, `report`, `preview`, `app`, `apps`, `auth`, `login`, `id`, `cdn`,
   `assets`, `docs`, `help`, `support`, `blog`, `dev`, `staging`, `test`, `mta-sts`,
   `autoconfig`, every slug shorter than 3 characters, and every slug starting with `_`.
-- A slug used once is never given to another tenant or app (`retired_app_slugs`).
+- A tenant slug used once is never given to another tenant (`retired_app_slugs`, kind `tenant`).
+- **App addresses belong to their tenant** (card ADDR-1; the person's decision of 2026-12-05,
+  item 1, which changes decision 0006 here; the integration records it as decision 0009). An
+  app host is `<app-slug>.<tenant-slug>.<apps domain>`, so an app slug is never a reason to
+  refuse another tenant, and another tenant's slugs are never visible. Inside the tenant, a
+  slug used once is a **former address** after its app is deleted for good
+  (`retired_app_slugs`, kind `app`, names the tenant). `createApp` refuses the name's own slug
+  when it is a former address (`409 conflict`, hint `slug_retired`, `error.details.slug`, and
+  `error.details.used_by_name` for members), and gives it to the new app when a **person** who
+  is a member, admin or owner asks explicitly (`reuse_retired_address: true`; the web UI warns
+  "This address was used by <app>. Old links and bookmarks will open the new app." and asks to
+  confirm). Agents get `403 user_required`: the decision says a person of the space chooses,
+  and an approval subject for it would add a flow for a rare, deliberate act. A trashed app
+  keeps its slug (a restore gives it back). A reuse is audited (`app.address_reused`). Custom
+  domains are not reusable this way. There is no rename of an app slug yet, so "renamed" in the
+  decision applies once one exists.
+- **"Moved" page** (card ADDR-1, the tenant's choice): `setAppMovedFrom` (people, members and
+  up, `manage` on the target app) makes former addresses show a small Ruum page "This app has
+  moved to <new address>" with a plain link to the root of an app of the same tenant;
+  `listRetiredAppAddresses` lists the former addresses. The gateway serves the page itself
+  without any sandbox: `200` for `GET` and `HEAD`, `410` for other methods. No `308`: a
+  redirect would carry the path and the query (sign-in codes, tokens in links) and replay
+  requests at another app without the person seeing it, so the page links to the root only,
+  with `Referrer-Policy: no-referrer`. The page names no tenant and nothing about the deleted
+  app. It lasts until the slug is reused, the target is deleted for good, or a person removes
+  it; it shows nothing while the target is in the trash. The edge's certificate check
+  (`app_host_known`) knows the host while it has a page. Audited as `app.address_moved`.
 - **Tenant slugs** (decision 0008-1, card S-35): a personal tenant gets a neutral random slug,
   `ws-` and 6 lower-case base32 characters (`ws-7k2m9q`), never one from its name; its owner may
   choose one before the first app (`updateTenant`, `app_slug`; the UI says it is public and
@@ -537,7 +563,7 @@ driver on".
 
 ### System lookups (review R11)
 
-Four reads find the tenant before any tenant context exists. Each is a narrow function (`SECURITY
+Five reads find the tenant before any tenant context exists. Each is a narrow function (`SECURITY
 DEFINER`, returning only `(tenant_id, id)`, or a lookup table with no other data), never general
 system access, and each has a mutation in T-5 (a lookup that returns other columns, or a query
 without the system flag):
@@ -545,6 +571,7 @@ without the system flag):
 | Lookup | Key | Who |
 |---|---|---|
 | host to app and deployment | app slug, tenant slug, short ID | gateway |
+| former address to the slug of its "moved" page (`ruum_app_moved_lookup`, migration 0027, card ADDR-1; returns one app slug) | app slug, tenant slug | gateway |
 | custom domain to app | host of an `active` domain | gateway |
 | partner key to key | `app_api_keys_hash_idx` | gateway |
 | receipt token to report | `issue_reports_receipt_idx` | core (`resolveIssueReceipt`) |

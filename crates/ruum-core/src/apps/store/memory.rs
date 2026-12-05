@@ -14,6 +14,8 @@ struct Inner {
     apps: HashMap<(TenantId, NodeId), AppRow>,
     /// Every app slug ever given in a tenant, and its app node.
     app_slugs: HashMap<(TenantId, String), NodeId>,
+    /// The ADDR-1 columns of a used app slug: the recorded app name and the "moved" target.
+    slug_meta: HashMap<(TenantId, String), SlugMeta>,
     deployments: HashMap<(TenantId, Uuid), DeploymentRow>,
     /// The release versions of each app node, oldest first, with their deployment.
     versions: HashMap<(TenantId, NodeId), Vec<(Version, Uuid)>>,
@@ -26,6 +28,50 @@ struct Inner {
     bindings: std::collections::BTreeMap<(TenantId, Uuid), BindingRow>,
     /// The shared instance slots of sandbox deployments (card I6-15).
     sandbox_slots: HashMap<(TenantId, Uuid, Environment), MemSlot>,
+}
+
+/// `app_name` and `moved_to_app_node_id` of a `retired_app_slugs` row (card ADDR-1).
+#[derive(Clone, Default)]
+struct SlugMeta {
+    app_name: Option<String>,
+    moved_to: Option<NodeId>,
+}
+
+impl Inner {
+    /// Whether an app row of `tenant` holds `slug`.
+    fn slug_held(&self, tenant: TenantId, slug: &str) -> bool {
+        self.apps
+            .values()
+            .any(|a| a.tenant_id == tenant && a.slug == slug)
+    }
+
+    /// The former address `slug` of `tenant` (see [`AppStore::retired_slug`]).
+    fn retired(&self, tenant: TenantId, slug: &str) -> Option<RetiredSlug> {
+        if !self.app_slugs.contains_key(&(tenant, slug.to_string())) || self.slug_held(tenant, slug)
+        {
+            return None;
+        }
+        let meta = self
+            .slug_meta
+            .get(&(tenant, slug.to_string()))
+            .cloned()
+            .unwrap_or_default();
+        Some(RetiredSlug {
+            slug: slug.to_string(),
+            app_name: meta.app_name,
+            moved_to: meta.moved_to,
+        })
+    }
+
+    /// The app slug of the "moved" page of the former address `app_slug` (the gateway's
+    /// lookup, [`MemoryAppStore::moved_lookup`]).
+    fn moved_target(&self, tenant: TenantId, app_slug: &str) -> Option<String> {
+        let target = self.retired(tenant, app_slug)?.moved_to?;
+        self.apps
+            .get(&(tenant, target))
+            .map(|a| a.slug.clone())
+            .filter(|s| s != app_slug)
+    }
 }
 
 /// One sandbox slot (the columns of `sandbox_slots`).
@@ -102,6 +148,19 @@ impl MemoryAppStore {
     /// files; tests of the static quota set it).
     pub fn set_storage_usage(&self, tenant: TenantId, usage: StorageUsage) {
         self.st().storage.insert(tenant, usage);
+    }
+
+    /// The app slug of the "moved" page of the former address `app_slug` of the tenant with
+    /// the slug `tenant_slug` (what `ruum_app_moved_lookup` of migration 0027 answers; the
+    /// in-memory store sees no trash).
+    pub fn moved_lookup(&self, tenant_slug: &str, app_slug: &str) -> Option<String> {
+        let st = self.st();
+        let tenant = st
+            .tenants
+            .values()
+            .find(|t| t.slug == tenant_slug)
+            .map(|t| t.tenant_id)?;
+        st.moved_target(tenant, app_slug)
     }
 
     fn st(&self) -> std::sync::MutexGuard<'_, Inner> {
@@ -331,7 +390,8 @@ impl AppStore for MemoryAppStore {
             .values()
             .find(|a| a.tenant_id == tenant && a.slug == app_slug)
         else {
-            return Ok(false);
+            // A former address with a "moved" page serves that page (card ADDR-1).
+            return Ok(short_id.is_none() && st.moved_target(tenant, app_slug).is_some());
         };
         let Some(short) = short_id else {
             return Ok(app.live_deployment_id.is_some());
@@ -382,6 +442,123 @@ impl AppStore for MemoryAppStore {
         st.app_slugs.insert(key, app.node_id);
         st.apps.insert((tenant, app.node_id), row.clone());
         Ok(Some(row))
+    }
+
+    async fn insert_app_reusing(&self, ctx: &Context, app: NewApp) -> Result<Option<AppRow>> {
+        let mut st = self.st();
+        let tenant = ctx.tenant;
+        if st.apps.contains_key(&(tenant, app.node_id)) {
+            return Err(Error::api(
+                crate::error::ErrorCode::Conflict,
+                "the app row exists",
+            ));
+        }
+        let key = (tenant, app.slug.clone());
+        if st.slug_held(tenant, &app.slug) || !st.app_slugs.contains_key(&key) {
+            return Ok(None);
+        }
+        let now = crate::now();
+        let row = AppRow {
+            tenant_id: tenant,
+            node_id: app.node_id,
+            slug: app.slug,
+            settings: app.settings,
+            live_deployment_id: None,
+            slug_fixed_at: None,
+            created_at: now,
+            updated_at: now,
+        };
+        st.app_slugs.insert(key.clone(), app.node_id);
+        st.slug_meta.remove(&key);
+        st.apps.insert((tenant, app.node_id), row.clone());
+        Ok(Some(row))
+    }
+
+    async fn note_app_name(
+        &self,
+        tenant: TenantId,
+        slug: &str,
+        node: NodeId,
+        name: &str,
+    ) -> Result<()> {
+        let mut st = self.st();
+        let key = (tenant, slug.to_string());
+        if st.app_slugs.get(&key) == Some(&node) {
+            st.slug_meta.entry(key).or_default().app_name = Some(name.to_string());
+        }
+        Ok(())
+    }
+
+    async fn retired_slug(&self, tenant: TenantId, slug: &str) -> Result<Option<RetiredSlug>> {
+        Ok(self.st().retired(tenant, slug))
+    }
+
+    async fn list_retired_slugs(
+        &self,
+        tenant: TenantId,
+        page: PageRequest,
+    ) -> Result<Page<RetiredSlug>> {
+        let st = self.st();
+        let after = page.cursor.as_ref().map(|c| c.0.clone());
+        let mut slugs: Vec<&String> = st
+            .app_slugs
+            .keys()
+            .filter(|(t, s)| *t == tenant && after.as_ref().is_none_or(|a| s > a))
+            .map(|(_, s)| s)
+            .collect();
+        slugs.sort();
+        let limit = page.limit() as usize;
+        let mut items = Vec::new();
+        let mut more = false;
+        for s in slugs {
+            if let Some(r) = st.retired(tenant, s) {
+                if items.len() == limit {
+                    more = true;
+                    break;
+                }
+                items.push(r);
+            }
+        }
+        let next_cursor = if more {
+            items.last().map(|r: &RetiredSlug| Cursor(r.slug.clone()))
+        } else {
+            None
+        };
+        Ok(Page { items, next_cursor })
+    }
+
+    async fn set_moved_from(
+        &self,
+        tenant: TenantId,
+        target: NodeId,
+        slugs: &[String],
+        _by: Uuid,
+    ) -> Result<Vec<String>> {
+        let wanted = moved_from_input(slugs)?;
+        let mut st = self.st();
+        if !st.apps.contains_key(&(tenant, target)) {
+            return Err(Error::not_found("app"));
+        }
+        for (i, s) in slugs.iter().enumerate() {
+            let Some(r) = st.retired(tenant, s) else {
+                return Err(not_a_former_address(i));
+            };
+            if r.moved_to.is_some_and(|m| m != target) {
+                return Err(moved_elsewhere(s));
+            }
+        }
+        for ((t, s), m) in st.slug_meta.iter_mut() {
+            if *t == tenant && m.moved_to == Some(target) && !wanted.contains(s) {
+                m.moved_to = None;
+            }
+        }
+        for s in &wanted {
+            st.slug_meta
+                .entry((tenant, s.clone()))
+                .or_default()
+                .moved_to = Some(target);
+        }
+        Ok(wanted)
     }
 
     async fn get_app(&self, tenant: TenantId, node: NodeId) -> Result<Option<AppRow>> {
@@ -463,6 +640,11 @@ impl AppStore for MemoryAppStore {
         sandbox_slots.retain(|(t, d, _), _| *t != tenant || deployments.contains_key(&(*t, *d)));
         st.apps.remove(&(tenant, node));
         st.purge_cursors.remove(&(tenant, node));
+        for ((t, _), m) in st.slug_meta.iter_mut() {
+            if *t == tenant && m.moved_to == Some(node) {
+                m.moved_to = None;
+            }
+        }
         Ok(())
     }
 

@@ -170,6 +170,7 @@ impl World {
             .create(
                 c,
                 CreateApp {
+                    reuse_retired_address: false,
                     parent_id: self.folder,
                     name: name.into(),
                     settings: serde_json::from_value(settings).unwrap(),
@@ -178,6 +179,31 @@ impl World {
             )
             .await
             .map(|w| w.value)
+    }
+
+    /// `createApp` with `reuse_retired_address` (card ADDR-1).
+    async fn create_reusing(&self, c: &Context, name: &str) -> Result<(App, bool)> {
+        self.s
+            .apps
+            .create_reporting(
+                c,
+                CreateApp {
+                    reuse_retired_address: true,
+                    parent_id: self.folder,
+                    name: name.into(),
+                    settings: None,
+                    on_conflict: OnConflict::Fail,
+                },
+            )
+            .await
+            .map(|(w, reused)| (w.value, reused))
+    }
+
+    /// Deletes the app for good and runs the provider's `purged` delivery.
+    async fn delete_for_good(&self, app: NodeId) {
+        self.s.nodes.trash(&self.o(), app, None).await.unwrap();
+        self.s.nodes.purge(&self.o(), app).await.unwrap();
+        self.deliver().await;
     }
 
     async fn deliver(&self) {
@@ -305,6 +331,7 @@ async fn create_and_get_an_app() {
             .create(
                 &w.m(),
                 CreateApp {
+                    reuse_retired_address: false,
                     parent_id: w.folder,
                     name: "Plant planner".into(),
                     settings: None,
@@ -1019,6 +1046,7 @@ async fn create_personal(w: &World, t: &Tenant, user: UserId, name: &str) -> Res
         .create(
             &ctx(t.id, user),
             CreateApp {
+                reuse_retired_address: false,
                 parent_id: t.root_node_id,
                 name: name.into(),
                 settings: None,
@@ -1231,5 +1259,197 @@ fn the_apps_domain_follows_the_setting() {
     assert_eq!(
         AppConfig::with_apps_domain(None).apps_domain,
         "ruumapps.net"
+    );
+}
+
+/// Card ADDR-1: a person of the tenant may give a former address to a new app of the same
+/// tenant, explicitly; agents and guests may not; the refusal names the deleted app to members.
+#[tokio::test]
+async fn a_person_reuses_a_former_address_of_the_same_space() {
+    let w = world().await;
+    let old = w.create(&w.m(), "Planner", json!(null)).await.unwrap();
+    assert_eq!(old.slug, "planner");
+    // While the old app exists (also in the trash), the flag changes nothing: the next slug.
+    w.s.nodes.trash(&w.o(), old.node.id, None).await.unwrap();
+    let (next, reused) = w.create_reusing(&w.m(), "Planner").await.unwrap();
+    assert!(!reused);
+    assert_ne!(next.slug, "planner");
+    w.s.nodes.purge(&w.o(), old.node.id).await.unwrap();
+    // The deleted app's row still holds the address until its purge runs.
+    assert_eq!(
+        status_hint(w.create_reusing(&w.m(), "Planner").await),
+        (409, "slug_retired".into())
+    );
+    w.deliver().await;
+    // Without the flag: 409 slug_retired, with the slug and, for a member, the old name.
+    let err = w
+        .create(&w.m(), "Planner", json!(null))
+        .await
+        .unwrap_err()
+        .to_api();
+    assert_eq!(err.hint.as_deref(), Some("slug_retired"));
+    let details = err.details.as_deref().cloned().unwrap();
+    assert_eq!(details["slug"], "planner");
+    assert_eq!(details["used_by_name"], "Planner");
+    // An agent of the member: the same refusal, without the name; with the flag, 403.
+    let agent = w.agent(w.member, Role::Manage).await;
+    let err = w
+        .create(&agent, "Planner", json!(null))
+        .await
+        .unwrap_err()
+        .to_api();
+    assert_eq!(err.hint.as_deref(), Some("slug_retired"));
+    assert!(err.details.as_deref().unwrap().get("used_by_name").is_none());
+    let err = w.create_reusing(&agent, "Planner").await.unwrap_err();
+    assert_eq!(err.http_status(), 403);
+    assert_eq!(err.to_api().code, ErrorCode::UserRequired);
+    // A guest with edit on the folder: 403 for the reuse (before the guest policy).
+    let guest = ctx(w.team.id, w.guest);
+    let err = w.create_reusing(&guest, "Planner").await.unwrap_err();
+    assert_eq!(err.http_status(), 403);
+    assert_eq!(err.to_api().hint.as_deref(), Some("reuse_retired_address"));
+    // The member asks explicitly: the new app has the old address.
+    let before = w.s.apps.store().count_apps(w.team.id).await.unwrap();
+    let (new, reused) = w.create_reusing(&w.m(), "Planner").await.unwrap();
+    assert!(reused);
+    assert_eq!(new.slug, "planner");
+    assert_eq!(new.url, old.url);
+    assert_eq!(w.s.apps.store().count_apps(w.team.id).await.unwrap(), before + 1);
+    // The address is held again: a third app gets the next slug.
+    let third = w.create(&w.m(), "Planner", json!(null)).await.unwrap();
+    assert_ne!(third.slug, "planner");
+}
+
+/// Card ADDR-1: another tenant's former address is never a reason to refuse and never visible.
+#[tokio::test]
+async fn a_former_address_of_another_space_changes_nothing() {
+    let a = world().await;
+    let old = a.create(&a.m(), "Orchard", json!(null)).await.unwrap();
+    a.delete_for_good(old.node.id).await;
+    let b = world_named("Garden Club").await;
+    // B's own app named Orchard gets the slug orchard: hosts carry the tenant slug.
+    let theirs = b.create(&b.m(), "Orchard", json!(null)).await.unwrap();
+    assert_eq!(theirs.slug, "orchard");
+    // B lists no former address of A.
+    let page =
+        b.s.apps
+            .list_retired_addresses(&b.m(), PageRequest::default())
+            .await
+            .unwrap();
+    assert!(page.items.is_empty(), "{:?}", page.items);
+    // A still refuses without the flag.
+    assert_eq!(
+        status_hint(a.create(&a.m(), "Orchard", json!(null)).await),
+        (409, "slug_retired".into())
+    );
+}
+
+/// Card ADDR-1: the "moved" page of a former address, chosen by a person with `manage` on the
+/// target app; it ends on reuse.
+#[tokio::test]
+async fn a_moved_page_points_a_former_address_to_another_app() {
+    let w = world().await;
+    let old = w.create(&w.m(), "Orchard", json!(null)).await.unwrap();
+    let grove = w.create(&w.m(), "Grove", json!(null)).await.unwrap();
+    w.delete_for_good(old.node.id).await;
+    let page =
+        w.s.apps
+            .list_retired_addresses(&w.m(), PageRequest::default())
+            .await
+            .unwrap();
+    assert_eq!(page.items.len(), 1);
+    let r = &page.items[0];
+    assert_eq!(r.slug, "orchard");
+    assert_eq!(r.url, old.url);
+    assert_eq!(r.used_by_name.as_deref(), Some("Orchard"));
+    assert_eq!(r.moved_to, None);
+    // Agents and guests: not theirs to see or change.
+    let agent = w.agent(w.member, Role::Manage).await;
+    for c in [&agent, &ctx(w.team.id, w.guest)] {
+        let e = w
+            .s
+            .apps
+            .list_retired_addresses(c, PageRequest::default())
+            .await
+            .unwrap_err();
+        assert_eq!(e.http_status(), 403);
+    }
+    assert_eq!(
+        w.s.apps
+            .set_moved_from(&agent, grove.node.id, vec!["orchard".into()])
+            .await
+            .unwrap_err()
+            .to_api()
+            .code,
+        ErrorCode::UserRequired
+    );
+    // Not a former address: 422 with the index.
+    assert_eq!(
+        status_hint(
+            w.s.apps
+                .set_moved_from(&w.m(), grove.node.id, vec!["orchard".into(), "grove".into()])
+                .await
+        ),
+        (422, "/slugs/1".into())
+    );
+    let set =
+        w.s.apps
+            .set_moved_from(&w.m(), grove.node.id, vec!["orchard".into()])
+            .await
+            .unwrap();
+    assert_eq!(set.moved_from.len(), 1);
+    assert_eq!(set.moved_from[0].url, old.url);
+    let page =
+        w.s.apps
+            .list_retired_addresses(&w.m(), PageRequest::default())
+            .await
+            .unwrap();
+    let moved = page.items[0].moved_to.clone().unwrap();
+    assert_eq!(moved.app_id, Some(grove.node.id));
+    assert_eq!(moved.url, grove.url);
+    // The tls-ask check knows the former address now (it serves the page).
+    let t =
+        w.s.apps
+            .store()
+            .tenant_settings(w.team.id)
+            .await
+            .unwrap()
+            .unwrap();
+    assert!(
+        w.s.apps
+            .store()
+            .app_host_known(&t.slug, "orchard", None)
+            .await
+            .unwrap()
+    );
+    // Another app cannot take the page while it links to Grove.
+    let meadow = w.create(&w.m(), "Meadow", json!(null)).await.unwrap();
+    assert_eq!(
+        status_hint(
+            w.s.apps
+                .set_moved_from(&w.m(), meadow.node.id, vec!["orchard".into()])
+                .await
+        ),
+        (409, "moved_elsewhere".into())
+    );
+    // A reuse ends the page.
+    let (again, reused) = w.create_reusing(&w.m(), "Orchard").await.unwrap();
+    assert!(reused);
+    assert_eq!(again.slug, "orchard");
+    assert!(
+        w.s.apps
+            .list_retired_addresses(&w.m(), PageRequest::default())
+            .await
+            .unwrap()
+            .items
+            .is_empty()
+    );
+    assert!(
+        w.s.apps
+            .set_moved_from(&w.m(), grove.node.id, vec![])
+            .await
+            .unwrap()
+            .moved_from
+            .is_empty()
     );
 }

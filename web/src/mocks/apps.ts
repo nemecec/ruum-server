@@ -242,6 +242,32 @@ function logsOf(d: Deployment, at: string): Schemas['AppLogRecord'][] {
 
 const states = new WeakMap<object, Map<string, AppState>>()
 
+/** A former app address of a space (card ADDR-1): the deleted app's name and the "moved" target. */
+type Former = { name: string; movedTo: string | null }
+
+/** The former addresses of each space, by slug (next to the seed data of `db`). */
+const formers = new WeakMap<object, Map<string, Map<string, Former>>>()
+
+/** The former addresses of `tenant`; tests add one with `addFormerAddress`. */
+function formerOf(tenant: string): Map<string, Former> {
+  let all = formers.get(db)
+  if (!all) {
+    all = new Map()
+    formers.set(db, all)
+  }
+  let m = all.get(tenant)
+  if (!m) {
+    m = new Map()
+    all.set(tenant, m)
+  }
+  return m
+}
+
+/** Test setup: a deleted app of `tenant` had the address `slug`. */
+export function addFormerAddress(tenant: string, slug: string, name: string, movedTo: string | null = null) {
+  formerOf(tenant).set(slug, { name, movedTo })
+}
+
 /** How a mock preview fails: the step, and its message and error as ruum-core writes them. */
 type MockFailure = { step: (typeof ORDER)[number]; message: string; error: Schemas['AppStageError']; log: string }
 
@@ -445,6 +471,15 @@ export const appHandlers: HttpHandler[] = [
         throw new Fail(403, 'permission_denied', 'Public apps are not approved for this tenant.', 'public_apps_not_allowed')
       }
       const name = placeName(parent.id, body.name, tenant, body.on_conflict)
+      // The name's own address belonged to a deleted app of this space (card ADDR-1).
+      const former = formerOf(tenant).get(slugOf(name))
+      if (former && !body.reuse_retired_address) {
+        throw new Fail(409, 'conflict', 'this address was used before by a deleted app of this space', 'slug_retired', {
+          slug: slugOf(name),
+          used_by_name: former.name,
+        })
+      }
+      if (former) formerOf(tenant).delete(slugOf(name))
       const at = now()
       const node: Node = {
         ...parent,
@@ -481,6 +516,38 @@ export const appHandlers: HttpHandler[] = [
     },
     { status: 202 },
   ),
+  route('get', '/v1/app-addresses', ({ tenant }) => {
+    const space = tenant === ids.personal ? 'ws-7k2m9q' : 'linn'
+    const url = (slug: string) => `https://${slug}.${space}.ruumapps.net`
+    const items = [...formerOf(tenant).entries()]
+      .sort(([a], [b]) => a.localeCompare(b))
+      .map(([slug, f]) => {
+        const target = f.movedTo ? apps().get(f.movedTo) : undefined
+        return {
+          slug,
+          url: url(slug),
+          used_by_name: f.name,
+          moved_to: f.movedTo && target ? { app_id: f.movedTo, url: url(target.slug) } : null,
+        }
+      })
+    return { items, next_cursor: null }
+  }),
+  route('put', '/v1/apps/{node_id}/moved-from', ({ params, body, tenant }) => {
+    const { s } = findApp(params.node_id, tenant)
+    const m = formerOf(tenant)
+    body.slugs.forEach((slug, i) => {
+      const f = m.get(slug)
+      if (!f) throw new Fail(422, 'validation_failed', 'this is not a former app address of this space', `/slugs/${i}`)
+      if (f.movedTo && f.movedTo !== params.node_id) throw new Fail(409, 'conflict', 'the former address shows a moved page for another app', 'moved_elsewhere')
+    })
+    for (const f of m.values()) if (f.movedTo === params.node_id) f.movedTo = null
+    for (const slug of body.slugs) m.get(slug)!.movedTo = params.node_id
+    const space = s.tenant === ids.personal ? 'ws-7k2m9q' : 'linn'
+    return {
+      app_id: params.node_id,
+      moved_from: [...body.slugs].sort().map((slug) => ({ slug, url: `https://${slug}.${space}.ruumapps.net` })),
+    }
+  }),
   route('get', '/v1/apps/{node_id}', ({ params, tenant }) => {
     const { node, s } = findApp(params.node_id, tenant)
     advance(s)
