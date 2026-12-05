@@ -2719,12 +2719,19 @@ pub(crate) mod tests {
         };
         tokio::task::yield_now().await;
         tokio::time::sleep(std::time::Duration::from_millis(50)).await;
-        let log = crate::audit::memory::MemoryAuditLog::default();
-        s.set_moved_from(&c, b, &["old-b".into()], &log, entry("app.address_moved"))
-            .await
-            .unwrap();
+        // B waits for the pending unit of A (the memory store serializes them).
+        let other = {
+            let (s, c) = (s.clone(), c.clone());
+            tokio::spawn(async move {
+                let log = crate::audit::memory::MemoryAuditLog::default();
+                s.set_moved_from(&c, b, &["old-b".into()], &log, entry("app.address_moved"))
+                    .await
+            })
+        };
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
         go.notify_one();
         assert!(slow.await.unwrap().is_err());
+        other.await.unwrap().unwrap();
         assert_eq!(
             s.retired_slug(t, "old-a").await.unwrap().unwrap().moved_to,
             None
@@ -2733,6 +2740,111 @@ pub(crate) mod tests {
             s.retired_slug(t, "old-b").await.unwrap().unwrap().moved_to,
             Some(b)
         );
+    }
+
+    /// Kimi re-check 2 of ADDR-1: changes of the same row wait for a pending one (no ABA), and
+    /// a call dropped during its audit record leaves nothing behind.
+    #[tokio::test]
+    async fn memory_address_changes_are_serialized_and_undone_when_dropped() {
+        let s = Arc::new(MemoryAppStore::new(None));
+        let (t, u) = (TenantId::new(), UserId::new());
+        let c = ctx(t, u);
+        s.ensure_tenant_settings(t, &[unique("aba")]).await.unwrap();
+        let (target, x, y) = (NodeId::new(), NodeId::new(), NodeId::new());
+        for (n, slug) in [(target, "app-t"), (x, "old-a")] {
+            s.insert_app(&c, app(n, slug)).await.unwrap().unwrap();
+        }
+        s.remove_app(t, x).await.unwrap();
+        let log = crate::audit::memory::MemoryAuditLog::default();
+        // A pending failed set of old-a; B (clear) and C (set again) wait for it.
+        let go = Arc::new(tokio::sync::Notify::new());
+        let slow = {
+            let (s, c, go) = (s.clone(), c.clone(), go.clone());
+            tokio::spawn(async move {
+                s.set_moved_from(
+                    &c,
+                    target,
+                    &["old-a".into()],
+                    &SlowFailingAudit { go },
+                    entry("app.address_moved"),
+                )
+                .await
+            })
+        };
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        let later = {
+            let (s, c) = (s.clone(), c.clone());
+            tokio::spawn(async move {
+                let log = crate::audit::memory::MemoryAuditLog::default();
+                s.set_moved_from(&c, target, &[], &log, entry("app.address_moved"))
+                    .await
+                    .unwrap();
+                s.set_moved_from(
+                    &c,
+                    target,
+                    &["old-a".into()],
+                    &log,
+                    entry("app.address_moved"),
+                )
+                .await
+                .unwrap();
+            })
+        };
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        go.notify_one();
+        assert!(slow.await.unwrap().is_err());
+        later.await.unwrap();
+        assert_eq!(
+            s.retired_slug(t, "old-a").await.unwrap().unwrap().moved_to,
+            Some(target)
+        );
+        // A reuse dropped while its record waits: the address is a former one again.
+        let go = Arc::new(tokio::sync::Notify::new());
+        let dropped = {
+            let (s, c, go) = (s.clone(), c.clone(), go.clone());
+            tokio::spawn(async move {
+                s.insert_app_reusing(
+                    &c,
+                    app(y, "old-a"),
+                    &SlowFailingAudit { go },
+                    entry("app.address_reused"),
+                )
+                .await
+            })
+        };
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        assert!(
+            s.get_app(t, y).await.unwrap().is_some(),
+            "the reuse is pending"
+        );
+        dropped.abort();
+        let _ = dropped.await;
+        assert!(s.get_app(t, y).await.unwrap().is_none());
+        let r = s.retired_slug(t, "old-a").await.unwrap().unwrap();
+        assert_eq!(r.moved_to, Some(target));
+        // And a moved-page change dropped the same way.
+        let go = Arc::new(tokio::sync::Notify::new());
+        let dropped = {
+            let (s, c, go) = (s.clone(), c.clone(), go.clone());
+            tokio::spawn(async move {
+                s.set_moved_from(
+                    &c,
+                    target,
+                    &[],
+                    &SlowFailingAudit { go },
+                    entry("app.address_moved"),
+                )
+                .await
+            })
+        };
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        dropped.abort();
+        let _ = dropped.await;
+        assert_eq!(
+            s.retired_slug(t, "old-a").await.unwrap().unwrap().moved_to,
+            Some(target)
+        );
+        drop(log);
     }
 
     #[tokio::test]

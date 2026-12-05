@@ -111,6 +111,9 @@ pub struct MemoryAppStore {
     /// How many of the next calls of [`AppStore::revoke_bindings`] with this reason fail
     /// before they change anything (tests: a database error in a revocation; none by default).
     failing_revokes: Mutex<Option<(RevokeReason, u32)>>,
+    /// Serializes the audited address changes (card ADDR-1): the change, its audit record and
+    /// a possible undo run as one unit, as a Postgres transaction does.
+    address_ops: tokio::sync::Mutex<()>,
 }
 
 impl MemoryAppStore {
@@ -120,6 +123,7 @@ impl MemoryAppStore {
             inner: Mutex::new(Inner::default()),
             row_read_delay: Mutex::new(std::time::Duration::ZERO),
             failing_revokes: Mutex::new(None),
+            address_ops: tokio::sync::Mutex::new(()),
         }
     }
 
@@ -451,6 +455,7 @@ impl AppStore for MemoryAppStore {
         audit: &dyn crate::audit::AuditLog,
         entry: crate::audit::NewAuditEntry,
     ) -> Result<Option<AppRow>> {
+        let _unit = self.address_ops.lock().await;
         let tenant = ctx.tenant;
         let key = (tenant, app.slug.clone());
         let node = app.node_id;
@@ -481,11 +486,10 @@ impl AppStore for MemoryAppStore {
             st.apps.insert((tenant, node), row.clone());
             (row, before_owner, before_meta)
         };
-        if let Err(e) = audit.record(ctx, entry).await {
-            // As the rollback of the Postgres transaction: the slug goes back to its old row,
-            // but only while the state is still what this call wrote (the lock was released
-            // during the record; Kimi re-check of ADDR-1, finding 1).
-            let mut st = self.st();
+        // As the rollback of the Postgres transaction, also when this future is dropped during
+        // the record: the slug goes back to its old row, while the state is still what this
+        // call wrote (Kimi re-checks of ADDR-1).
+        let undo = Undo::new(self, move |st: &mut Inner| {
             if st.app_slugs.get(&key) == Some(&node) && !st.slug_meta.contains_key(&key) {
                 st.apps.remove(&(tenant, node));
                 if let Some(o) = before_owner {
@@ -495,8 +499,9 @@ impl AppStore for MemoryAppStore {
                     st.slug_meta.insert(key, m);
                 }
             }
-            return Err(e);
-        }
+        });
+        audit.record(ctx, entry).await?;
+        undo.disarm();
         Ok(Some(row))
     }
 
@@ -561,6 +566,7 @@ impl AppStore for MemoryAppStore {
         audit: &dyn crate::audit::AuditLog,
         entry: crate::audit::NewAuditEntry,
     ) -> Result<Vec<String>> {
+        let _unit = self.address_ops.lock().await;
         let tenant = ctx.tenant;
         let wanted = moved_from_input(slugs)?;
         // The rows this call changes: (key, before, after).
@@ -593,10 +599,10 @@ impl AppStore for MemoryAppStore {
             }
             changed
         };
-        if let Err(e) = audit.record(ctx, entry).await {
-            // Undo only the rows this call changed, and only while they still hold what it
-            // wrote: another change made while the record ran stays (Kimi re-check, finding 1).
-            let mut st = self.st();
+        // Undo only the rows this call changed, while they still hold what it wrote, on a
+        // failed record or when this future is dropped during it. Other address changes wait
+        // for the unit; a purge in between keeps its own write.
+        let undo = Undo::new(self, move |st: &mut Inner| {
             for (k, before, after) in changed {
                 if let Some(m) = st.slug_meta.get_mut(&k)
                     && m.moved_to == after
@@ -604,8 +610,9 @@ impl AppStore for MemoryAppStore {
                     m.moved_to = before;
                 }
             }
-            return Err(e);
-        }
+        });
+        audit.record(ctx, entry).await?;
+        undo.disarm();
         Ok(wanted)
     }
 
@@ -1701,5 +1708,38 @@ impl AppStore for MemoryAppStore {
             st.bindings.remove(&(tenant, b.id));
         }
         Ok(gone.len())
+    }
+}
+
+/// The undo of an audited address change of the memory store (card ADDR-1): it runs when it is
+/// dropped without [`Undo::disarm`], so a failed audit record and a cancelled call both put the
+/// state back, as the rollback of a Postgres transaction.
+struct Undo<'a> {
+    store: &'a MemoryAppStore,
+    undo: Option<UndoFn<'a>>,
+}
+
+/// What an [`Undo`] runs on the store's rows.
+type UndoFn<'a> = Box<dyn FnOnce(&mut Inner) + Send + 'a>;
+
+impl<'a> Undo<'a> {
+    fn new(store: &'a MemoryAppStore, undo: impl FnOnce(&mut Inner) + Send + 'a) -> Self {
+        Self {
+            store,
+            undo: Some(Box::new(undo)),
+        }
+    }
+
+    /// The change stays.
+    fn disarm(mut self) {
+        self.undo = None;
+    }
+}
+
+impl Drop for Undo<'_> {
+    fn drop(&mut self) {
+        if let Some(undo) = self.undo.take() {
+            undo(&mut self.store.inner.lock().unwrap_or_else(|e| e.into_inner()));
+        }
     }
 }

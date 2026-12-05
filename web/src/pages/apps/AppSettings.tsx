@@ -50,6 +50,7 @@ import {
   type App,
   type AppRole,
   type AppSecret,
+  type RetiredAddress,
   type RoleGrant,
 } from './api'
 import { AppErrorNote } from './AppError'
@@ -673,10 +674,15 @@ function MovedFromSection({ app }: { app: App }) {
   const [pick, setPick] = useState('')
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState<unknown>()
+  // The list read again after a change, before the controls open again: the edit sends the
+  // app's whole list, so it must never start from the list before the change (Kimi re-check of
+  // ADDR-1, finding 2).
+  const [fresh, setFresh] = useState<RetiredAddress[] | null>(null)
   if (former.data === null) return null
-  const items = former.data ?? []
+  const items = fresh ?? former.data ?? []
   const mine = items.filter((a) => a.moved_to?.app_id === app.node.id)
   const free = items.filter((a) => !a.moved_to)
+  const locked = busy || former.loading
 
   async function change(slugs: string[], done: string) {
     setBusy(true)
@@ -685,7 +691,14 @@ function MovedFromSection({ app }: { app: App }) {
       await setMovedFrom(app.node.id, slugs)
       toast(done)
       setPick('')
-      former.reload()
+      try {
+        setFresh(await listRetiredAddresses())
+      } catch (e) {
+        // The change is saved; the controls wait for a new read of the list.
+        setFresh(null)
+        former.reload()
+        setError(e)
+      }
     } catch (e) {
       setError(e)
     } finally {
@@ -710,7 +723,7 @@ function MovedFromSection({ app }: { app: App }) {
                       <Code>{a.url}</Code>
                       <Button
                         size="sm"
-                        disabled={busy}
+                        disabled={locked}
                         aria-label={t('apps.moved.remove.named', { address: a.url })}
                         onClick={() =>
                           void change(
@@ -729,7 +742,7 @@ function MovedFromSection({ app }: { app: App }) {
             {free.length > 0 ? (
               <Row gap={2}>
                 <Field label={t('apps.moved.pick')}>
-                  <Select value={pick} disabled={busy} onChange={(e) => setPick(e.target.value)}>
+                  <Select value={pick} disabled={locked} onChange={(e) => setPick(e.target.value)}>
                     <option value="">{t('apps.moved.pick.none')}</option>
                     {free.map((a) => (
                       <option key={a.slug} value={a.slug}>
@@ -739,7 +752,7 @@ function MovedFromSection({ app }: { app: App }) {
                   </Select>
                 </Field>
                 <Button
-                  disabled={busy || !pick}
+                  disabled={locked || !pick}
                   busy={busy}
                   onClick={() => {
                     const address = free.find((a) => a.slug === pick)?.url ?? pick
