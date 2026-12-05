@@ -253,7 +253,7 @@ describe('tenant admin', () => {
 
   it('says the access entries in Estonian: a file, a folder and an item it cannot open (et)', async () => {
     // Estonian inflects the kind of the item, the grantee and the role (the person's wording of
-    // 2026-12-05): "andis kasutajale Grace Hopper failile engine-specs.txt muutmise õiguse".
+    // 2026-12-05): "andis kasutajale Grace Hopper õiguse muuta faili engine-specs.txt".
     const entry = (id: string, action: string, target: string, data: Record<string, unknown>) => ({
       id,
       tenant_id: ids.team,
@@ -280,14 +280,14 @@ describe('tenant admin', () => {
     db.preferences = { locale: 'et' }
     renderApp(`${team}/admin/audit`)
     const file = (await screen.findByText(/andis kasutajale Grace Hopper/)).closest('li')!
-    await waitFor(() => expect(file).toHaveTextContent('andis kasutajale Grace Hopper failile engine-specs.txt muutmise õiguse'))
+    await waitFor(() => expect(file).toHaveTextContent('andis kasutajale Grace Hopper õiguse muuta faili engine-specs.txt'))
     expect(within(file).getByRole('link', { name: 'engine-specs.txt' })).toBeInTheDocument()
     const email = (await screen.findByText(/jagas aadressile kathleen@example.com/)).closest('li')!
-    expect(email).toHaveTextContent('jagas aadressile kathleen@example.com faili engine-specs.txt vaatamise õigusega; ta võib liituda külalisena')
-    const folder = (await screen.findByText(/muutis kasutaja Grace Hopper õigust/)).closest('li')!
-    expect(folder).toHaveTextContent('muutis kasutaja Grace Hopper õigust kaustale Failid: vaatamisõigus → haldamisõigus')
+    expect(email).toHaveTextContent('jagas aadressile kathleen@example.com õiguse vaadata faili engine-specs.txt; ta võib liituda külalisena')
+    const folder = (await screen.findByText(/muutis kasutaja Grace Hopper ligipääsu/)).closest('li')!
+    expect(folder).toHaveTextContent('muutis kasutaja Grace Hopper ligipääsu kaustale Failid: vaatamisõigus → haldamisõigus')
     const lost = (await screen.findByText(/võttis kasutajalt Grace Hopper/)).closest('li')!
-    expect(lost).toHaveTextContent('võttis kasutajalt Grace Hopper faili või kausta muutmise õiguse')
+    expect(lost).toHaveTextContent('võttis kasutajalt Grace Hopper õiguse muuta faili või kausta')
     expect(within(lost).queryByRole('link')).not.toBeInTheDocument()
   })
 

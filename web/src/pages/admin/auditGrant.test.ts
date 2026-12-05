@@ -1,7 +1,7 @@
 // The access entries of the activity log name the item once, by its kind when it is known: with
 // its name, and in their own words when the item is unknown (et used to read "andis failile või
 // kaustale fail või kaust ligipääsu", review of 2026-12-05). Estonian inflects the role and the
-// grantee ("andis kasutajale Grace failile Plan.pdf muutmise õiguse", the person's wording of
+// grantee ("andis kasutajale Grace õiguse muuta faili Plan.pdf", the person's wording of
 // 2026-12-05) from `roleCode` and `whoKind`; English uses the labels.
 import { describe, expect, it } from 'vitest'
 import en from '../../locales/en.json'
@@ -45,35 +45,35 @@ describe('access entries of the activity log', () => {
   it('reads naturally in Estonian, with the kind of the item, the grantee and the role inflected', () => {
     const r = { role: 'muutmisõigus', old: 'vaatamisõigus', new: 'muutmisõigus' }
     const folder = { item: 'Projektid', itemKind: 'folder' }
-    expect(say('et', 'audit.grant.added', r)).toBe('andis kasutajale Grace failile Plan.pdf muutmise õiguse')
-    expect(say('et', 'audit.grant.added', { ...r, ...folder, roleCode: 'view' })).toBe('andis kasutajale Grace kaustale Projektid vaatamise õiguse')
-    expect(say('et', 'audit.grant.added', { ...r, itemKind: 'other' })).toBe('andis kasutajale Grace failile või kaustale muutmise õiguse')
+    expect(say('et', 'audit.grant.added', r)).toBe('andis kasutajale Grace õiguse muuta faili Plan.pdf')
+    expect(say('et', 'audit.grant.added', { ...r, ...folder, roleCode: 'view' })).toBe('andis kasutajale Grace õiguse vaadata kausta Projektid')
+    expect(say('et', 'audit.grant.added', { ...r, itemKind: 'other' })).toBe('andis kasutajale Grace õiguse muuta faili või kausta')
     expect(say('et', 'audit.grant.added.mayJoin', { ...r, who: 'ann@example.com', whoKind: 'email', roleCode: 'comment' })).toBe(
-      'jagas aadressile ann@example.com faili Plan.pdf kommenteerimise õigusega; ta võib liituda külalisena',
+      'jagas aadressile ann@example.com õiguse kommenteerida faili Plan.pdf; ta võib liituda külalisena',
     )
-    expect(say('et', 'audit.grant.removed', { ...r, ...folder, roleCode: 'manage' })).toBe('võttis kasutajalt Grace kausta Projektid haldamise õiguse')
-    expect(say('et', 'audit.grant.removed', { ...r, itemKind: 'other' })).toBe('võttis kasutajalt Grace faili või kausta muutmise õiguse')
-    expect(say('et', 'audit.grant.updated', r)).toBe('muutis kasutaja Grace õigust failile Plan.pdf: vaatamisõigus → muutmisõigus')
-    expect(say('et', 'audit.grant.updated', { ...r, ...folder })).toBe('muutis kasutaja Grace õigust kaustale Projektid: vaatamisõigus → muutmisõigus')
+    expect(say('et', 'audit.grant.removed', { ...r, ...folder, roleCode: 'manage' })).toBe('võttis kasutajalt Grace õiguse hallata kausta Projektid')
+    expect(say('et', 'audit.grant.removed', { ...r, itemKind: 'other' })).toBe('võttis kasutajalt Grace õiguse muuta faili või kausta')
+    expect(say('et', 'audit.grant.updated', r)).toBe('muutis kasutaja Grace ligipääsu failile Plan.pdf: vaatamisõigus → muutmisõigus')
+    expect(say('et', 'audit.grant.updated', { ...r, ...folder })).toBe('muutis kasutaja Grace ligipääsu kaustale Projektid: vaatamisõigus → muutmisõigus')
   })
 
   it('fits every kind of grantee in Estonian', () => {
     const r = { role: 'muutmisõigus' }
-    expect(say('et', 'audit.grant.added', { ...r, who: 'keegi', whoKind: 'someone' })).toBe('andis kellelegi failile Plan.pdf muutmise õiguse')
+    expect(say('et', 'audit.grant.added', { ...r, who: 'keegi', whoKind: 'someone' })).toBe('andis kellelegi õiguse muuta faili Plan.pdf')
     expect(say('et', 'audit.grant.added', { ...r, who: 'kõik ruumis Tiim', whoKind: 'everyone' })).toBe(
-      'andis kõigile selle ruumi liikmetele failile Plan.pdf muutmise õiguse',
+      'andis kõigile selle ruumi liikmetele õiguse muuta faili Plan.pdf',
     )
     expect(say('et', 'audit.grant.removed', { ...r, who: 'ann@example.com', whoKind: 'email' })).toBe(
-      'võttis aadressilt ann@example.com faili Plan.pdf muutmise õiguse',
+      'võttis aadressilt ann@example.com õiguse muuta faili Plan.pdf',
     )
     expect(say('et', 'audit.grant.updated', { who: 'keegi', whoKind: 'someone', old: 'vaatamisõigus', new: 'muutmisõigus' })).toBe(
-      'muutis kellegi õigust failile Plan.pdf: vaatamisõigus → muutmisõigus',
+      'muutis kellegi ligipääsu failile Plan.pdf: vaatamisõigus → muutmisõigus',
     )
   })
 
   it('keeps the role label for a role it does not know (et)', () => {
     expect(say('et', 'audit.grant.added', { role: 'teadmata õigus', roleCode: 'other' })).toBe(
-      'andis kasutajale Grace failile Plan.pdf ligipääsu (teadmata õigus)',
+      'andis kasutajale Grace ligipääsu (teadmata õigus) failile Plan.pdf',
     )
   })
 })
