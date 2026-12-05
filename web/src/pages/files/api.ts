@@ -236,7 +236,7 @@ export function isAppNode(n: Node): boolean {
   return n.kind === 'typed' && n.type === APP_TYPE
 }
 
-/** The most search pages that `appsIn` reads per folder (200 apps each; plans allow far fewer apps). */
+/** The most search pages that `appsIn` reads per folder (200 apps each). */
 const APP_PAGES = 25
 
 /**
@@ -266,7 +266,7 @@ export async function appsIn(nodes: Node[]): Promise<Node[]> {
         if (!page.next_cursor) return apps
         cursor = page.next_cursor
       }
-      // Thousands of apps (far over any plan): the question still comes, with the apps found.
+      // Past the page cap: the question still comes, with the apps found so far.
       return apps
     }),
   )
