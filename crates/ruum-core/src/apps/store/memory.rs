@@ -482,14 +482,18 @@ impl AppStore for MemoryAppStore {
             (row, before_owner, before_meta)
         };
         if let Err(e) = audit.record(ctx, entry).await {
-            // As the rollback of the Postgres transaction: the slug goes back to its old row.
+            // As the rollback of the Postgres transaction: the slug goes back to its old row,
+            // but only while the state is still what this call wrote (the lock was released
+            // during the record; Kimi re-check of ADDR-1, finding 1).
             let mut st = self.st();
-            st.apps.remove(&(tenant, node));
-            if let Some(o) = before_owner {
-                st.app_slugs.insert(key.clone(), o);
-            }
-            if let Some(m) = before_meta {
-                st.slug_meta.insert(key, m);
+            if st.app_slugs.get(&key) == Some(&node) && !st.slug_meta.contains_key(&key) {
+                st.apps.remove(&(tenant, node));
+                if let Some(o) = before_owner {
+                    st.app_slugs.insert(key.clone(), o);
+                }
+                if let Some(m) = before_meta {
+                    st.slug_meta.insert(key, m);
+                }
             }
             return Err(e);
         }
@@ -559,7 +563,8 @@ impl AppStore for MemoryAppStore {
     ) -> Result<Vec<String>> {
         let tenant = ctx.tenant;
         let wanted = moved_from_input(slugs)?;
-        let before = {
+        // The rows this call changes: (key, before, after).
+        let changed: Vec<((TenantId, String), Option<NodeId>, Option<NodeId>)> = {
             let mut st = self.st();
             if !st.apps.contains_key(&(tenant, target)) {
                 return Err(Error::not_found("app"));
@@ -572,34 +577,32 @@ impl AppStore for MemoryAppStore {
                     return Err(moved_elsewhere(s));
                 }
             }
-            let before: Vec<((TenantId, String), Option<NodeId>)> = st
-                .slug_meta
-                .iter()
-                .filter(|((t, _), _)| *t == tenant)
-                .map(|(k, m)| (k.clone(), m.moved_to))
-                .collect();
+            let mut changed = Vec::new();
             for ((t, s), m) in st.slug_meta.iter_mut() {
                 if *t == tenant && m.moved_to == Some(target) && !wanted.contains(s) {
+                    changed.push(((*t, s.clone()), m.moved_to, None));
                     m.moved_to = None;
                 }
             }
             for s in &wanted {
-                st.slug_meta
-                    .entry((tenant, s.clone()))
-                    .or_default()
-                    .moved_to = Some(target);
+                let m = st.slug_meta.entry((tenant, s.clone())).or_default();
+                if m.moved_to != Some(target) {
+                    changed.push(((tenant, s.clone()), m.moved_to, Some(target)));
+                    m.moved_to = Some(target);
+                }
             }
-            before
+            changed
         };
         if let Err(e) = audit.record(ctx, entry).await {
+            // Undo only the rows this call changed, and only while they still hold what it
+            // wrote: another change made while the record ran stays (Kimi re-check, finding 1).
             let mut st = self.st();
-            for s in &wanted {
-                if let Some(m) = st.slug_meta.get_mut(&(tenant, s.clone())) {
-                    m.moved_to = None;
+            for (k, before, after) in changed {
+                if let Some(m) = st.slug_meta.get_mut(&k)
+                    && m.moved_to == after
+                {
+                    m.moved_to = before;
                 }
-            }
-            for (k, moved) in before {
-                st.slug_meta.entry(k).or_default().moved_to = moved;
             }
             return Err(e);
         }

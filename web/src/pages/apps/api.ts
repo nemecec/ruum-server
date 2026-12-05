@@ -106,18 +106,23 @@ export function retiredAddressOf(e: unknown): { slug: string; usedBy: string | n
 
 export type RetiredAddress = Schemas['RetiredAppAddress']
 
-/** Every former app address of the space (people who are members; card ADDR-1). */
+/**
+ * Every former app address of the space (people who are members; card ADDR-1). All pages: the
+ * moved-page edit sends the whole list of an app, so a partial read would drop pages it never saw
+ * (Kimi re-check of ADDR-1, finding 2). A cursor that repeats is an error, never a silent stop.
+ */
 export async function listRetiredAddresses(): Promise<RetiredAddress[]> {
   const all: RetiredAddress[] = []
+  const seen = new Set<string>()
   let cursor: string | undefined
-  // At most 20 pages of 200: a space with more former addresses shows the first 4000.
-  for (let i = 0; i < 20; i++) {
+  for (;;) {
     const page = await unwrap(client.GET('/v1/app-addresses', { params: { query: { limit: 200, ...(cursor ? { cursor } : {}) } } }))
     all.push(...page.items)
-    if (!page.next_cursor) break
+    if (!page.next_cursor) return all
+    if (seen.has(page.next_cursor)) throw new Error('the list of former addresses repeats a page')
+    seen.add(page.next_cursor)
     cursor = page.next_cursor
   }
-  return all
 }
 
 /** Makes exactly `slugs` the former addresses that show a "moved" page for this app. */
