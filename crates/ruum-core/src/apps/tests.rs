@@ -722,6 +722,74 @@ async fn copy_makes_a_new_app_and_trash_suspends() {
     assert_eq!(back.slug, "planner");
 }
 
+/// Card SEC-2 (Kimi review sec2k, finding 4): the `previews` of the `App` answer are the ready
+/// previews, filtered in the query, so more than a page (100) of newer previews in other states
+/// never pushes an older ready one out.
+#[tokio::test]
+async fn an_old_ready_preview_is_listed_behind_many_newer_ones() {
+    let w = world().await;
+    let app = w.create(&w.m(), "Planner", json!(null)).await.unwrap();
+    let id = app.node.id;
+    let ready = w
+        .deployment(id, Environment::Preview, DeploymentState::Ready)
+        .await;
+    let states = [
+        DeploymentState::Pending,
+        DeploymentState::Running,
+        DeploymentState::Failed,
+        DeploymentState::Superseded,
+        DeploymentState::Expired,
+    ];
+    for i in 0..=100 {
+        w.deployment(id, Environment::Preview, states[i % states.len()])
+            .await;
+    }
+    let got = w.s.apps.get(&w.m(), id).await.unwrap();
+    assert_eq!(
+        got.previews.iter().map(|d| d.id).collect::<Vec<_>>(),
+        [ready.id]
+    );
+}
+
+/// Card SEC-2 (Kimi review sec2k, finding 4): `compareAppDeployment` names the nearest older
+/// deployment of the same environment also when the deployment is behind more than the old
+/// 1000-row page of newer ones.
+#[tokio::test]
+async fn the_comparison_finds_the_previous_deployment_behind_many_newer_ones() {
+    let w = world().await;
+    let app = w.create(&w.m(), "Planner", json!(null)).await.unwrap();
+    let id = app.node.id;
+    let first = w
+        .deployment(id, Environment::Preview, DeploymentState::Superseded)
+        .await;
+    let previous = w
+        .deployment(id, Environment::Preview, DeploymentState::Superseded)
+        .await;
+    // Another environment between them is not the previous one.
+    w.deployment(id, Environment::Live, DeploymentState::Live)
+        .await;
+    let target = w
+        .deployment(id, Environment::Preview, DeploymentState::Ready)
+        .await;
+    for _ in 0..=crate::paging::MAX_PAGE_SIZE {
+        w.deployment(id, Environment::Preview, DeploymentState::Failed)
+            .await;
+    }
+    let compare = |dep: Uuid| {
+        let w = &w;
+        async move {
+            w.s.telemetry
+                .compare(&w.s, &w.m(), id, dep, None)
+                .await
+                .unwrap()
+                .previous_deployment_id
+        }
+    };
+    assert_eq!(compare(target.id).await, Some(previous.id));
+    assert_eq!(compare(previous.id).await, Some(first.id));
+    assert_eq!(compare(first.id).await, None);
+}
+
 #[tokio::test]
 async fn deployments_are_read_with_view_and_details_with_edit() {
     let w = world().await;
