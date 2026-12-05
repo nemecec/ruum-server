@@ -96,7 +96,7 @@ function AppChoice({ folder, onPick }: { folder: Node; onPick: (app: App) => voi
     <Stack gap={4}>
       <Text>{t('apps.update.pickApp', { folder: folderName })}</Text>
       <Loaded state={apps} skeleton={3}>
-        {({ items }) => {
+        {({ items, nextCursor }) => {
           const choices = items.filter((h) => mayDeploy(h.node))
           const chosen = choices.find((h) => h.node.id === selected)
           return (
@@ -117,7 +117,8 @@ function AppChoice({ folder, onPick }: { folder: Node; onPick: (app: App) => voi
                     {node.name}
                   </PickerItem>
                 ))}
-                {choices.length === 0 && <PickerEmpty>{t('apps.update.noApps')}</PickerEmpty>}
+                {/* With more pages, Load more may still find one: no "no apps" text yet. */}
+                {choices.length === 0 && !nextCursor && <PickerEmpty>{t('apps.update.noApps')}</PickerEmpty>}
               </Picker>
               <LoadMore state={apps} />
               {refused && <Note tone="warning">{t('apps.update.cannotDeploy', { app: refused })}</Note>}

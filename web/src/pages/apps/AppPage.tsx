@@ -45,7 +45,8 @@ import { ChangeSummary } from './ChangeSummary'
 import { deploymentChanges } from './changes'
 import { appBadge, deploymentBadge, isRunning, versionNumbers } from './status'
 import { deploymentTitle, useAppData, type AppData } from './useAppData'
-import { SourceFolder, useFolderPaths, type DeploymentPageState } from './DeploymentPage'
+import { SourceFolder, type DeploymentPageState } from './DeploymentPage'
+import { useFolderPaths } from './folderPaths'
 import { UpdateFromFolderDialog } from './UpdateFromFolder'
 
 export function AppPage() {
