@@ -10,8 +10,8 @@
 -- - `pending_id`, `lease_token`, `lease_until`: a start in progress. The replica that claims
 --   the slot writes the instance ID it will start with first, then starts; only the holder of
 --   the token ends the start. When the lease runs out (the replica crashed, or its start
---   timed out), another replica asks the runtime whether `pending_id` was made: if so it uses
---   it, if not it claims the slot. The database clock decides every lease.
+--   was cancelled), no start owns it any more: another replica stops whatever the runtime
+--   made of `pending_id` and claims the slot. The database clock decides every lease.
 -- - `secrets_rev`: the app's secret revision read before the instance's spec was made (card
 --   W-4), so every replica's sweep stops the instance after a secret change, also a replica
 --   that did not start it.

@@ -946,7 +946,8 @@ pub trait AppStore: Send + Sync {
     ) -> Result<bool>;
 
     /// Ends the lease of the claim `token` now, and keeps its pending instance: the outcome of
-    /// the start is not known (a timeout, a cancel), so the next replica asks the driver.
+    /// the start is not known (a timeout, a cancel), so the next replica stops whatever the
+    /// driver made of it before it takes the slot over.
     async fn abandon_sandbox_start(
         &self,
         tenant: TenantId,
@@ -954,16 +955,6 @@ pub trait AppStore: Send + Sync {
         environment: Environment,
         token: Uuid,
     ) -> Result<()>;
-
-    /// Makes the abandoned start `pending` (its lease ran out) the slot's instance, after the
-    /// caller found it made. Its secret revision is not known. False when the slot changed.
-    async fn adopt_sandbox_start(
-        &self,
-        tenant: TenantId,
-        deployment: Uuid,
-        environment: Environment,
-        pending: Uuid,
-    ) -> Result<bool>;
 
     /// Sets the slot's instance (a registration of an instance that was started elsewhere).
     async fn put_sandbox_instance(

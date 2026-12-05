@@ -1103,31 +1103,6 @@ impl AppStore for PgAppStore {
         Ok(())
     }
 
-    async fn adopt_sandbox_start(
-        &self,
-        tenant: TenantId,
-        deployment: Uuid,
-        environment: Environment,
-        pending: Uuid,
-    ) -> Result<bool> {
-        let mut tx = begin_tenant(&self.pool, tenant).await?;
-        let done = sqlx::query(
-            "update sandbox_slots set instance_id = pending_id, pending_id = null, \
-             lease_token = null, lease_until = null, secrets_rev = null, updated_at = now() \
-             where tenant_id = $1 and deployment_id = $2 \
-             and environment = $3::text::app_environment and pending_id = $4 \
-             and (lease_until is null or lease_until <= now())",
-        )
-        .bind(tenant)
-        .bind(deployment)
-        .bind(environment.as_str())
-        .bind(pending)
-        .execute(&mut *tx)
-        .await?;
-        tx.commit().await?;
-        Ok(done.rows_affected() == 1)
-    }
-
     async fn put_sandbox_instance(
         &self,
         tenant: TenantId,

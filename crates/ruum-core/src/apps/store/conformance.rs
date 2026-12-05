@@ -1961,7 +1961,7 @@ pub(crate) async fn sandbox_slots_follow_their_rules(h: &dyn Harness) {
         (None, None, None)
     );
     // An abandoned start (its outcome unknown) keeps its pending ID; it is replaced only by
-    // a claim that names it, or adopted.
+    // a claim that names it.
     let c3 = claim(None, None, 60);
     assert_eq!(s.claim_sandbox_slot(a, d, env, c3).await.unwrap(), None);
     s.abandon_sandbox_start(b, d, env, c3.token).await.unwrap();
@@ -1987,13 +1987,13 @@ pub(crate) async fn sandbox_slots_follow_their_rules(h: &dyn Harness) {
             .await
             .unwrap()
     );
-    // A live start is not adopted; an abandoned one is, once.
-    assert!(!s.adopt_sandbox_start(a, d, env, c4.pending).await.unwrap());
+    // The new holder ends its start; an abandoned claim keeps its token until taken over.
     s.abandon_sandbox_start(a, d, env, c4.token).await.unwrap();
-    assert!(!s.adopt_sandbox_start(b, d, env, c4.pending).await.unwrap());
-    assert!(!s.adopt_sandbox_start(a, d, env, c3.pending).await.unwrap());
-    assert!(s.adopt_sandbox_start(a, d, env, c4.pending).await.unwrap());
-    assert!(!s.adopt_sandbox_start(a, d, env, c4.pending).await.unwrap());
+    assert!(
+        s.end_sandbox_start(a, d, env, c4.token, Some(c4.pending), None)
+            .await
+            .unwrap()
+    );
     let slot = s.sandbox_slot(a, d, env).await.unwrap().unwrap();
     assert_eq!(
         (slot.instance, slot.pending, slot.secrets_rev),

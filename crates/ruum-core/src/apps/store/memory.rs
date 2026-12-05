@@ -646,29 +646,6 @@ impl AppStore for MemoryAppStore {
         Ok(())
     }
 
-    async fn adopt_sandbox_start(
-        &self,
-        tenant: TenantId,
-        deployment: Uuid,
-        environment: Environment,
-        pending: Uuid,
-    ) -> Result<bool> {
-        let now = std::time::Instant::now();
-        let mut st = self.st();
-        Ok(
-            match st.sandbox_slots.get_mut(&(tenant, deployment, environment)) {
-                Some(slot) if slot.pending == Some(pending) && !slot.lease_live(now) => {
-                    *slot = MemSlot {
-                        instance: Some(pending),
-                        ..MemSlot::default()
-                    };
-                    true
-                }
-                _ => false,
-            },
-        )
-    }
-
     async fn put_sandbox_instance(
         &self,
         tenant: TenantId,

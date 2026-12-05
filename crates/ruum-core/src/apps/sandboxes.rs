@@ -34,9 +34,10 @@
 //!   waits while the winner's lease runs, then takes the slot's instance (woken when it scaled
 //!   to zero). An instance is replaced only when the driver says it is stopped or gone, and
 //!   only by a claim that names it. A start whose lease ran out (its replica crashed, or the
-//!   start timed out) is taken over only after the driver says its instance was not made; if
-//!   it was made, it is used. A start that ends after another replica took its slot over stops
-//!   its own instance. The slot carries the secret revision of the instance's spec, so every
+//!   start was cancelled) has no owner any more: its pending instance, if the driver made any
+//!   of it, is stopped before the slot is taken over, so it never runs beside the new one and
+//!   a half-made run is never served. A start that ends after another replica took its slot
+//!   over stops its own instance. The slot carries the secret revision of the instance's spec, so every
 //!   replica's sweep judges it the same (card W-4). Each driver call still takes the tenant,
 //!   and an instance from the slot is used only when the driver's status names exactly the
 //!   key's tenant, app, deployment and environment.
@@ -695,43 +696,20 @@ impl Inner {
                 tokio::time::sleep(SLOT_POLL).await;
                 continue;
             }
-            // An abandoned start: use its instance if it was made and is viable, else take the
-            // slot over (Kimi review of I6-15, finding 2). A Kubernetes start that ended half
-            // way (a record and no pod) reads `starting` until the driver ends it as killed:
-            // wait for that outcome, so the original start (if it still runs) can end its own
-            // claim, and a failed one is replaced instead of adopted.
+            // An abandoned start (Kimi re-check of I6-15): its lease ran out, so no live start
+            // owns it any more (the lease outlasts the flight, and a flight gives the slot up
+            // only when its start has ended). Its instance, made or half made, is never
+            // adopted: a Kubernetes run can read `running` before its seal is written, and an
+            // unsealed run is killed later. It is stopped, and the slot is taken over.
             match self.driver.status(tenant, pending).await {
-                Ok(st)
-                    if names_key(&st, &key, row.app_node_id)
-                        && st.state == InstanceState::Starting =>
-                {
-                    tokio::time::sleep(SLOT_POLL).await;
-                }
-                Ok(st)
-                    if names_key(&st, &key, row.app_node_id)
-                        && matches!(
-                            st.state,
-                            InstanceState::Stopped | InstanceState::Exited(_)
-                        ) =>
-                {
-                    abandoned = Some(pending);
-                }
                 Ok(st) if names_key(&st, &key, row.app_node_id) => {
-                    match self
-                        .store
-                        .adopt_sandbox_start(tenant, deployment, renv, pending.0)
-                        .await
+                    if !matches!(st.state, InstanceState::Stopped | InstanceState::Exited(_))
+                        && let Err(e) = self.driver.stop(tenant, pending).await
                     {
-                        Ok(true) => match self.use_instance(key, pending, None, row).await {
-                            Some(out) => return out,
-                            None => dead = Some(pending),
-                        },
-                        Ok(false) => {}
-                        Err(e) => {
-                            tracing::warn!(target: "ruum::apps", error = %e, "a sandbox slot adoption failed");
-                            return (Flight::NotRunning, None);
-                        }
+                        tracing::warn!(target: "ruum::apps", code = e.code(), "could not stop the instance of an abandoned sandbox start");
+                        return (Flight::NotRunning, None);
                     }
+                    abandoned = Some(pending);
                 }
                 Ok(_) => {
                     tracing::warn!(
@@ -876,17 +854,7 @@ impl Inner {
             }
             Ok(false) => {
                 guard.armed = false;
-                // The lease ran out and another replica took the slot over. It may have
-                // adopted this very instance (it found it made): then it is the slot's.
-                let slot = self.store.sandbox_slot(tenant, deployment, renv).await;
-                if let Ok(Some(slot)) = &slot
-                    && slot.instance == Some(started.0)
-                {
-                    return (
-                        self.settle(tenant, st).await,
-                        Some((started, slot.secrets_rev)),
-                    );
-                }
+                // The lease ran out and another replica took the slot over.
                 tracing::warn!(target: "ruum::apps", "a sandbox start ended after its slot was taken over; its instance stops");
                 if let Err(e) = self.driver.stop(tenant, started).await {
                     tracing::warn!(target: "ruum::apps", code = e.code(), "could not stop a sandbox instance that lost its slot");
@@ -1958,7 +1926,8 @@ mod tests {
         assert_eq!(r.starts(), before + 1);
         assert_eq!(r.running(&row).await, vec![id]);
 
-        // 6. A replica crashed after it made the instance: another replica uses it.
+        // 6. A replica crashed after it made the instance (Kimi re-check: a half-made run
+        //    can look running): another replica stops it and starts one of its own.
         let row = r.row().await;
         let crashed = SlotClaim {
             pending: Uuid::now_v7(),
@@ -1976,12 +1945,21 @@ mod tests {
             .await
             .unwrap();
         let before = r.starts();
+        let answer = d1.upstream(&q(&row)).await.unwrap();
+        let id = d1.instance_of(&q(&row)).expect("taken over");
+        assert_ne!(id.0, crashed.pending);
+        assert_eq!(answer, ready_url(id));
+        assert_eq!(r.starts(), before + 1);
         assert_eq!(
-            d1.upstream(&q(&row)).await.unwrap(),
-            ready_url(InstanceId(crashed.pending))
+            r.driver
+                .status(r.tenant, InstanceId(crashed.pending))
+                .await
+                .unwrap()
+                .state,
+            InstanceState::Stopped,
+            "the abandoned instance does not run beside the new one"
         );
-        assert_eq!(d1.instance_of(&q(&row)), Some(InstanceId(crashed.pending)));
-        assert_eq!(r.starts(), before, "no second instance");
+        assert_eq!(r.running(&row).await, vec![id]);
         // The driver refuses a second start with the same ID.
         assert!(
             r.driver
