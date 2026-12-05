@@ -415,7 +415,7 @@ run_logged netpol bash "$HERE/status.sh" --netpol || rc=$?
 if [[ $rc == 2 ]]; then
   die "status.sh --netpol could not probe every path (exit 2: an infrastructure error, the admin tunnel or the API, not a policy failure; its INFRA lines say which): run deploy/staging/status.sh --netpol again; its output: $out"
 elif [[ $rc != 0 ]]; then
-  die "status.sh --netpol failed (exit $rc; with FAIL lines a path got a wrong answer, without them status.sh or tool.sh itself failed, for example the admin tunnel is not up; exit 64 is a bad NETPOL_PROBE_* setting); its output: $out"
+  die "status.sh --netpol failed (exit $rc): with FAIL lines a path got a wrong answer, without them status.sh or tool.sh itself failed (for example the admin tunnel is not up; exit 64 is a bad NETPOL_PROBE_* setting); its output: $out"
 fi
 run_logged rbac bash "$HERE/tool.sh" bash deploy/staging/ops/rbac-check.sh live ||
   die "the live rbac check failed (exit $?); its output: $out"
