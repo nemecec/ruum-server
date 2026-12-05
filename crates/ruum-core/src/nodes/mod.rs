@@ -432,8 +432,8 @@ pub trait NodeStore: Send + Sync {
     /// trashed folder, newest first, within the same period as [`NodeStore::list_trash`] (`all` as
     /// there). Each comes with its trashed root. Only nodes that the actor can manage, inside a
     /// root that the actor can manage (the root is what `restore` and `purge` act on). Card UI-3:
-    /// the Apps page shows the apps that went to the trash with their folder. The cost grows with
-    /// the trashed nodes of the type, so the API passes only `webapp` (plan-limited).
+    /// the Apps page shows the apps that went to the trash with their folder. One call checks at
+    /// most `rules::TRASH_SCAN_BUDGET` nodes, else `unavailable`; the API passes only `webapp`.
     async fn list_trash_of_type(
         &self,
         _ctx: &Context,
