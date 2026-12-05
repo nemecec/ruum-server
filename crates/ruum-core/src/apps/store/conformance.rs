@@ -3246,6 +3246,82 @@ pub(crate) mod tests {
         );
     }
 
+    /// An audit log whose record waits for `go`, then fails.
+    struct SlowFailingAudit {
+        go: Arc<tokio::sync::Notify>,
+    }
+
+    #[async_trait]
+    impl crate::audit::AuditLog for SlowFailingAudit {
+        async fn record(&self, _: &Context, _: crate::audit::NewAuditEntry) -> Result<()> {
+            self.go.notified().await;
+            Err(Error::Internal("the audit store is down".into()))
+        }
+        async fn record_first_use(
+            &self,
+            _: &Context,
+            _: Uuid,
+            _: crate::audit::NewAuditEntry,
+        ) -> Result<bool> {
+            Err(Error::Internal("the audit store is down".into()))
+        }
+        async fn list(
+            &self,
+            _: &Context,
+            _: crate::audit::AuditQuery,
+        ) -> Result<Page<crate::audit::AuditEntry>> {
+            Ok(Page::empty())
+        }
+    }
+
+    /// Kimi re-check of ADDR-1, finding 1: the undo of a failed change touches only its own
+    /// rows; a change that succeeded while the record waited stays.
+    #[tokio::test]
+    async fn memory_a_late_failed_audit_keeps_a_change_made_meanwhile() {
+        let s = Arc::new(MemoryAppStore::new(None));
+        let (t, u) = (TenantId::new(), UserId::new());
+        let c = ctx(t, u);
+        s.ensure_tenant_settings(t, &[unique("late")])
+            .await
+            .unwrap();
+        let (a, b, x, y) = (NodeId::new(), NodeId::new(), NodeId::new(), NodeId::new());
+        for (n, slug) in [(a, "app-a"), (b, "app-b"), (x, "old-a"), (y, "old-b")] {
+            s.insert_app(&c, app(n, slug)).await.unwrap().unwrap();
+        }
+        s.remove_app(t, x).await.unwrap();
+        s.remove_app(t, y).await.unwrap();
+        let go = Arc::new(tokio::sync::Notify::new());
+        let slow = {
+            let (s, c, go) = (s.clone(), c.clone(), go.clone());
+            tokio::spawn(async move {
+                s.set_moved_from(
+                    &c,
+                    a,
+                    &["old-a".into()],
+                    &SlowFailingAudit { go },
+                    entry("app.address_moved"),
+                )
+                .await
+            })
+        };
+        tokio::task::yield_now().await;
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        let log = crate::audit::memory::MemoryAuditLog::default();
+        s.set_moved_from(&c, b, &["old-b".into()], &log, entry("app.address_moved"))
+            .await
+            .unwrap();
+        go.notify_one();
+        assert!(slow.await.unwrap().is_err());
+        assert_eq!(
+            s.retired_slug(t, "old-a").await.unwrap().unwrap().moved_to,
+            None
+        );
+        assert_eq!(
+            s.retired_slug(t, "old-b").await.unwrap().unwrap().moved_to,
+            Some(b)
+        );
+    }
+
     #[tokio::test]
     async fn memory_approval_changes_carry_their_audit_entry() {
         let h = Mem(MemoryAppStore::new(None));
