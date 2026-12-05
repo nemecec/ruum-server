@@ -1859,7 +1859,7 @@ impl NodeStore for PgNodeStore {
         let limit = page.limit() as usize;
         // Every node of a trashed subtree carries the root's `trashed_at` and `trash_root`. Only
         // typed nodes (the route passes only `webapp`); the scan below stops at
-        // `rules::TRASH_SCAN_BUDGET`. The index `nodes_trashed_typed_idx` (migration 0023)
+        // `rules::TRASH_SCAN_BUDGET`. The index `nodes_trashed_typed_idx` (migration 0024)
         // serves the filter and the order.
         let sql = format!(
             "select {COLS} from nodes n where n.tenant_id = $1 \
