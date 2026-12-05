@@ -1593,15 +1593,18 @@ impl NodeStore for MemoryNodeStore {
         if let Some((t, i)) = after {
             rows.retain(|(n, _)| key(n) > (std::cmp::Reverse(t), i));
         }
-        let more = rows.len() > limit;
-        rows.truncate(limit);
+        // The page and its cursor come only from nodes that the caller may see (Kimi review of
+        // UI-3, finding 1): the check runs before the page is cut.
+        let mut items = rules::managed_in_root(&*self.authz, self, ctx, rows).await?;
+        let more = items.len() > limit;
+        items.truncate(limit);
         let next_cursor = if more {
-            rows.last()
-                .map(|(n, _)| rules::trash_cursor(n.trashed_at.unwrap_or(n.updated_at), n.id))
+            items.last().map(|t| {
+                rules::trash_cursor(t.node.trashed_at.unwrap_or(t.node.updated_at), t.node.id)
+            })
         } else {
             None
         };
-        let items = rules::managed_in_root(&*self.authz, self, ctx, rows).await?;
         Ok(Page { items, next_cursor })
     }
 

@@ -2,9 +2,11 @@
 // menus (P-156), drops onto the list and onto a folder row (P-157, phone texts P-135), the
 // question before a folder with an app goes to the trash, and apps in the trash on the Apps page.
 import { fireEvent, screen, waitFor, within } from '@testing-library/react'
+import { http, HttpResponse } from 'msw'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { appIds, appState } from '../../mocks/apps'
 import { db } from '../../mocks/db'
+import { server } from '../../mocks/node'
 import { dialog, ids, personal, renderApp, team } from '../render'
 
 const guestSpace = `/t/${ids.guest}`
@@ -129,6 +131,17 @@ describe('a folder with an app goes to the trash (card UI-3)', () => {
     expect(await screen.findByText('Moved Garden site to the trash.')).toBeInTheDocument()
   })
 
+  it('moves nothing when it cannot tell whether apps go along (Kimi review)', async () => {
+    server.use(http.get('*/v1/search', () => HttpResponse.json({ error: { code: 'internal', message: 'boom' } }, { status: 500 })))
+    const { user } = renderApp(`${team}/files`)
+    const r = await row('Garden site')
+    await user.click(within(r).getByRole('button', { name: 'Actions for Garden site' }))
+    await user.click(await screen.findByRole('menuitem', { name: 'Move to trash' }))
+    expect(await screen.findByRole('alert')).toBeInTheDocument()
+    expect(screen.queryByRole('dialog')).not.toBeInTheDocument()
+    expect(node(appIds.site).trashed_at).toBeNull()
+  })
+
   it('moves a folder without apps at once, with Undo', async () => {
     const { user } = renderApp(`${personal}/files`)
     const r = await row('Photos')
@@ -167,6 +180,17 @@ describe('apps in the trash on the Apps page (card UI-3)', () => {
     await user.click(within(d).getByRole('button', { name: 'Delete for good' }))
     await waitFor(() => expect(db.nodes.some((n) => n.id === appIds.app)).toBe(false))
     expect(await screen.findByText('Deleted Garden site for good.')).toBeInTheDocument()
+  })
+
+  it('shows no trashed row when its folder cannot be read, so Delete for good never hides the folder (Kimi review)', async () => {
+    node(appIds.site).trashed_at = '2026-11-06T09:00:00Z'
+    server.use(
+      http.get(`*/v1/nodes/${appIds.site}`, () => HttpResponse.json({ error: { code: 'internal', message: 'boom' } }, { status: 500 })),
+    )
+    renderApp(`${team}/apps`)
+    expect(await screen.findByRole('alert')).toBeInTheDocument()
+    expect(screen.queryByText('Garden planner')).not.toBeInTheDocument()
+    expect(screen.queryByRole('button', { name: 'More actions for Garden planner' })).not.toBeInTheDocument()
   })
 
   it('lists an app trashed on its own; Delete for good names only the app', async () => {

@@ -28,36 +28,42 @@ export function listApps(cursor: string | undefined) {
 /**
  * An app in the trash (card UI-3): the app node and its trashed root, the item that Restore and
  * Delete for good act on. `folder` is that root when a folder above the app went to the trash
- * with it; `null` when the app went to the trash on its own (or the folder cannot be read).
+ * with it (`rootId` is then not the app's ID); `null` when the app went to the trash on its own.
  */
 export type TrashedApp = { node: Schemas['Node']; rootId: string; folder: Schemas['Node'] | null }
 
+/** The most apps in the trash that the Apps page reads (5 pages); `more` says when there are more. */
+const TRASHED_PAGES = 5
+
 /**
  * The apps in the trash that the person can restore (`listTrash` with `type=webapp`), also those
- * inside a trashed folder; at most 1000. Reads the name of each trashed folder (`getNode`).
+ * inside a trashed folder. Reads each trashed folder (`getNode`): when one cannot be read, the
+ * whole read fails, so no row ever offers Delete for good without saying that a folder goes too
+ * (Kimi review of UI-3, finding 2).
  */
-export async function listTrashedApps(): Promise<TrashedApp[]> {
+export async function listTrashedApps(): Promise<{ items: TrashedApp[]; more: boolean }> {
   const nodes: Schemas['Node'][] = []
   let cursor: string | undefined
-  for (let i = 0; i < 5; i++) {
+  let more = false
+  for (let i = 0; i < TRASHED_PAGES; i++) {
     const page = await unwrap(client.GET('/v1/trash', { params: { query: { type: APP_TYPE, limit: 200, ...(cursor ? { cursor } : {}) } } }))
     nodes.push(...page.items)
     if (!page.next_cursor) break
     cursor = page.next_cursor
+    more = i === TRASHED_PAGES - 1
   }
-  const roots = [...new Set(nodes.map((n) => n.trash_root).filter((r): r is string => Boolean(r) && !nodes.some((n) => n.id === r)))]
+  const roots = [...new Set(nodes.map((n) => n.trash_root ?? n.id).filter((r) => !nodes.some((n) => n.id === r)))]
   const folders = new Map<string, Schemas['Node']>()
   await Promise.all(
-    roots.map((id) =>
-      unwrap(client.GET('/v1/nodes/{node_id}', { params: { path: { node_id: id } } }))
-        .then((f) => folders.set(id, f))
-        .catch(() => undefined),
-    ),
+    roots.map(async (id) => {
+      folders.set(id, await unwrap(client.GET('/v1/nodes/{node_id}', { params: { path: { node_id: id } } })))
+    }),
   )
-  return nodes.map((node) => {
+  const items = nodes.map((node) => {
     const rootId = node.trash_root ?? node.id
-    return { node, rootId, folder: rootId === node.id ? null : (folders.get(rootId) ?? null) }
+    return { node, rootId, folder: rootId === node.id ? null : folders.get(rootId)! }
   })
+  return { items, more }
 }
 
 /** Restores the trashed root of an app (the app, or the folder that holds it), with a new name when the old one is taken. */

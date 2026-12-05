@@ -51,8 +51,9 @@ export function AppsPage() {
   const { toast } = useToast()
   const [params, setParams] = useSearchParams()
   const apps = usePagedApi(listApps, [tenant.id])
-  // The apps in the trash that the person can restore (card UI-3); none when the read fails.
-  const trashed = useApi(() => listTrashedApps().catch(() => [] as TrashedApp[]), [tenant.id])
+  // The apps in the trash that the person can restore (card UI-3). A failed read says so (with
+  // Try again) and shows no trashed row: no action may act on a folder it cannot name.
+  const trashed = useApi(listTrashedApps, [tenant.id])
   const [error, setError] = useState<unknown>()
   const [purging, setPurging] = useState<TrashedApp | null>(null)
   // `?new=<folder id>` opens "New app" with that folder: a deep link for agents and docs (no page links here yet).
@@ -88,7 +89,7 @@ export function AppsPage() {
     }
   }
 
-  const inTrash = trashed.data ?? []
+  const inTrash = trashed.data?.items ?? []
   return (
     <Stack gap={4}>
       <Toolbar>
@@ -101,6 +102,7 @@ export function AppsPage() {
       </Toolbar>
       <Text tone="muted">{t('apps.intro')}</Text>
       <ErrorNote error={error} />
+      <ErrorNote error={trashed.error} onRetry={trashed.reload} />
       <Loaded state={apps} skeleton={3}>
         {({ items }) =>
           items.length === 0 && inTrash.length === 0 ? (
@@ -156,6 +158,7 @@ export function AppsPage() {
         }
       </Loaded>
       <LoadMore state={apps} />
+      {trashed.data?.more && <Text tone="muted">{t('apps.trash.more')}</Text>}
       {creating && <NewAppDialog startFolderId={startFolder || undefined} onClose={close} onCreated={apps.reload} />}
       {purging && (
         <ConfirmDialog

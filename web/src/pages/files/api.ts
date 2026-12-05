@@ -236,26 +236,36 @@ export function isAppNode(n: Node): boolean {
   return n.kind === 'typed' && n.type === APP_TYPE
 }
 
+/** The most search pages that `appsIn` reads per folder (200 apps each; plans allow far fewer apps). */
+const APP_PAGES = 25
+
 /**
- * The web apps that go to the trash with `nodes` (card UI-3): the apps among them and the apps
- * inside the folders among them (`searchNodes` with `within`, at most 20 per folder). A failed
- * search counts as none: the question before the trash is a help, and Undo stays.
+ * The web apps that go to the trash with `nodes` (card UI-3): the apps among them and every app
+ * inside the folders among them (`searchNodes` with `within`, all pages). A failed search throws:
+ * the folder then stays where it is, so it never goes to the trash without the question (Kimi
+ * review of UI-3, finding 3).
  */
 export async function appsIn(nodes: Node[]): Promise<Node[]> {
   const found = await Promise.all(
     nodes.map(async (n) => {
       if (isAppNode(n)) return [n]
       if (n.kind !== 'folder') return []
-      try {
+      const apps: Node[] = []
+      let cursor: string | undefined
+      for (let i = 0; i < APP_PAGES; i++) {
         const page = await unwrap(
           client.GET('/v1/search', {
-            params: { query: { type: APP_TYPE, within: n.id, limit: 20 }, header: { 'Ruum-Tenant': n.tenant_id } },
+            params: {
+              query: { type: APP_TYPE, within: n.id, limit: 200, ...(cursor ? { cursor } : {}) },
+              header: { 'Ruum-Tenant': n.tenant_id },
+            },
           }),
         )
-        return page.items.map((h) => h.node).filter(isAppNode)
-      } catch {
-        return []
+        apps.push(...page.items.map((h) => h.node).filter(isAppNode))
+        if (!page.next_cursor) return apps
+        cursor = page.next_cursor
       }
+      throw new Error('too many apps in the folder to list')
     }),
   )
   const seen = new Set<string>()
