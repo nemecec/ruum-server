@@ -1600,15 +1600,21 @@ impl NodeStore for MemoryNodeStore {
         let batch = (limit + 1).max(100);
         let mut items = Vec::new();
         let mut scanned = 0usize;
-        for chunk in rows.chunks(batch) {
-            if items.len() > limit {
-                break;
-            }
+        // The same batches and the same end rules as Postgres: the budget is checked before each
+        // batch, the last batch reads only what is left of it, and a short batch is the end.
+        loop {
             if scanned >= rules::TRASH_SCAN_BUDGET {
                 return Err(rules::trash_scan_exhausted());
             }
-            scanned += chunk.len();
-            items.extend(rules::managed_in_root(&*self.authz, self, ctx, chunk.to_vec()).await?);
+            let take = batch.min(rules::TRASH_SCAN_BUDGET - scanned);
+            let chunk: Vec<(Node, NodeId)> =
+                rows.iter().skip(scanned).take(take).cloned().collect();
+            let read = chunk.len();
+            scanned += read;
+            items.extend(rules::managed_in_root(&*self.authz, self, ctx, chunk).await?);
+            if items.len() > limit || read < take {
+                break;
+            }
         }
         let more = items.len() > limit;
         items.truncate(limit);

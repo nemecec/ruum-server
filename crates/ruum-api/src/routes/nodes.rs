@@ -440,8 +440,7 @@ pub async fn list_trash(
 ) -> ApiResult<Json<Value>> {
     refuse_share_link(&ctx)?;
     if let Some(node_type) = &q.node_type {
-        // Only web apps: the plan limits them, so the visibility scan of one request stays small
-        // (Kimi re-check of UI-3; database branches, for example, have no plan limit).
+        // Only web apps (Kimi re-check of UI-3); the store stops its scan at a fixed budget.
         if node_type != "webapp" {
             return Err(invalid("type is webapp, the only type of the trash by type").into());
         }
