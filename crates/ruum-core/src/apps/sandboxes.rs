@@ -353,9 +353,12 @@ impl SandboxDirectory {
     /// that a publish or rollback replaced, an expired, superseded or failed preview, an app
     /// that is gone (card I6-13; Kimi I6-13, finding 1); and, with [`Self::with_secret_changes`],
     /// an instance that started before a change of its app's secrets (card W-4). The record decides, as for a request.
-    /// The count of stopped instances. Instances that another process started are that
-    /// process's (each one sweeps its own); an instance whose process ended scales to zero after
-    /// its idle time (node22 refuses always-on instances).
+    /// The count of stopped instances. It sweeps the keys this process holds (instances it
+    /// started or took from the shared slot) and, for each, the live instances whose ID the
+    /// slot replaced, and every live instance of a deployment that no longer serves (card
+    /// I6-15). A key nobody holds any more (its replicas restarted) is not swept: its instance
+    /// scales to zero after its idle time (node22 refuses always-on instances; backlog
+    /// I613-12).
     pub async fn sweep(&self) -> usize {
         type Held = (Key, InstanceId, Option<i64>, Option<crate::ids::NodeId>);
         let held: Vec<Held> = {
