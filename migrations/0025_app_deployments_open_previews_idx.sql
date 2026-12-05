@@ -3,7 +3,7 @@
 -- The index of the open previews of one app, newest first (card SEC-2, backlog P-158, Kimi
 -- review sec2k finding 2): `AppStore::list_open_previews` reads `where tenant_id = $1 and
 -- app_node_id = $2 and environment = 'preview' and state in ('pending', 'running', 'ready')
--- ... order by created_at desc, id desc limit $6`. Without it, the scan of
+-- ... order by created_at desc, id desc limit $5`. Without it, the scan of
 -- `app_deployments_app_idx` walks past every ended preview and live deployment of the app
 -- before it fills a page. The query repeats this predicate word for word (no casts), so the
 -- planner can prove that the partial index applies.
