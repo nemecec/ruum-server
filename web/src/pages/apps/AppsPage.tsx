@@ -41,7 +41,7 @@ import {
 import { t } from '../../i18n'
 import { FolderPicker, readAppFolder } from '../files/dialogs'
 import type { Node } from '../files/api'
-import { createApp, deployFolder, listApps, listTrashedApps, purgeTrashed, restoreTrashed, type TrashedApp } from './api'
+import { createApp, deployFolder, listApps, listTrashedApps, purgeTrashed, restoreTrashed, retiredAddressOf, type TrashedApp } from './api'
 import { RuumApiError } from '../../api/client'
 import { errorCopy, errorText } from '../../api/errors'
 import { AppErrorNote, appErrorText } from './AppError'
@@ -271,6 +271,9 @@ export function NewAppDialog(props: {
   const [nameError, setNameError] = useState(false)
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState<unknown>()
+  // The name's own address belonged to a deleted app of this space (card ADDR-1): the person may
+  // give it to the new app after the warning, or choose another name.
+  const [former, setFormer] = useState<{ slug: string; usedBy: string | null; name: string } | null>(null)
   const nameRef = useRef<HTMLInputElement>(null)
   const nameErrorId = useId()
 
@@ -280,8 +283,8 @@ export function NewAppDialog(props: {
   const noManifest = checkingPreset && presetInfo.data !== undefined && presetInfo.data !== null && !presetInfo.data.hasManifest
   const presetPending = checkingPreset && (presetInfo.loading || presetInfo.error !== undefined || noManifest)
 
-  async function submit(e: FormEvent) {
-    e.preventDefault()
+  async function submit(e: FormEvent | null, reuse = false) {
+    e?.preventDefault()
     if (!folder || presetPending) return
     const appName = name.trim()
     if (!appName) {
@@ -293,13 +296,16 @@ export function NewAppDialog(props: {
     setError(undefined)
     let appId: string
     try {
-      appId = (await createApp(folder.id, appName)).app.node.id
+      appId = (await createApp(folder.id, appName, reuse)).app.node.id
     } catch (err) {
       // Nothing was made: the dialog stays, with the way back to the folder.
-      setError(err)
+      const f = reuse ? null : retiredAddressOf(err)
+      if (f) setFormer({ ...f, name: appName })
+      else setError(err)
       setBusy(false)
       return
     }
+    setFormer(null)
     props.onCreated?.()
     try {
       const preview = await deployFolder(appId, folder.id)
@@ -376,10 +382,38 @@ export function NewAppDialog(props: {
               onChange={(e) => {
                 setName(e.target.value)
                 if (e.target.value.trim()) setNameError(false)
+                // Another name may have another address: the warning is for the name it named.
+                if (former && e.target.value.trim() !== former.name) setFormer(null)
               }}
               placeholder={t('apps.new.placeholder')}
             />
           </Field>
+          {former && (
+            <Note tone="warning" role="alert">
+              <Stack gap={2}>
+                <Text>
+                  {former.usedBy
+                    ? t('apps.new.reuse.warning', { app: former.usedBy })
+                    : t('apps.new.reuse.warningUnnamed')}
+                </Text>
+                <Actions align="start">
+                  <Button size="sm" variant="primary" disabled={busy} busy={busy} onClick={() => void submit(null, true)}>
+                    {t('apps.new.reuse.confirm')}
+                  </Button>
+                  <Button
+                    size="sm"
+                    disabled={busy}
+                    onClick={() => {
+                      setFormer(null)
+                      nameRef.current?.focus()
+                    }}
+                  >
+                    {t('apps.new.reuse.other')}
+                  </Button>
+                </Actions>
+              </Stack>
+            </Note>
+          )}
           {/* The space's top folder: the preview packs every file of the space (review note 4). */}
           {!folder.parent_id && <Note tone="warning">{t('apps.new.rootWarning', { space: tenant.name })}</Note>}
           <Text tone="muted" size="sm">
@@ -390,7 +424,7 @@ export function NewAppDialog(props: {
             <Button onClick={props.onClose} disabled={busy}>
               {t('common.cancel')}
             </Button>
-            <Button type="submit" variant="primary" disabled={busy || presetPending} busy={busy}>
+            <Button type="submit" variant="primary" disabled={busy || presetPending || former !== null} busy={busy}>
               {t('apps.new.submit')}
             </Button>
           </Actions>

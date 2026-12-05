@@ -169,6 +169,7 @@ impl World {
             .create(
                 c,
                 CreateApp {
+                    reuse_retired_address: false,
                     parent_id: parent,
                     name: name.into(),
                     settings: None,

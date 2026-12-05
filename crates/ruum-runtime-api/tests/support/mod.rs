@@ -501,6 +501,7 @@ impl World {
             .create(
                 &c,
                 ruum_core::apps::CreateApp {
+                    reuse_retired_address: false,
                     parent_id: root,
                     name: app_slug.to_string(),
                     settings: None,

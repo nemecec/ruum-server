@@ -9,13 +9,15 @@
 //!   (no punycode look-alikes).
 //! - Not reserved: the list of [`RESERVED`], every slug shorter than 3 characters and every slug
 //!   that starts with `_`. So in practice a slug has at least 3 characters.
-//! - A slug used once is never given to another tenant or app (`retired_app_slugs`; the stores
-//!   check it).
+//! - A tenant slug used once is never given to another tenant (`retired_app_slugs`). An app slug
+//!   is part of its tenant's host names only, so other tenants may use the same app slug. Inside
+//!   the tenant, an app slug used once is given to another app only when a person asks for it
+//!   explicitly (card ADDR-1, `reuse_retired_address`; the stores check it).
 //!
 //! App slugs come from names ([`candidates`]): the platform turns the node name into a slug, and
 //! when that slug breaks a rule or is held by another app of the tenant it picks the next free
-//! one from the same name. A slug that the tenant used before for another app is refused
-//! (`409 conflict`, hint `slug_retired`; the service decides).
+//! one from the same name. A slug that the tenant used before for an app that is gone is refused
+//! (`409 conflict`, hint `slug_retired`; the service decides) unless a person asks to reuse it.
 //!
 //! Tenant slugs (decision 0008-1, backlog S-35):
 //!
@@ -167,14 +169,29 @@ pub fn invalid(slug_pointer: &str, problem: SlugProblem, kind: SlugKind) -> Erro
     )
 }
 
-/// `409 conflict` with the hint `slug_retired`: the tenant used this slug before for another app.
+/// `409 conflict` with the hint `slug_retired`: the tenant used this slug before for an app
+/// that is gone. A person may give it again with `reuse_retired_address` (card ADDR-1).
 pub fn retired() -> Error {
     Error::Api(
         ApiError::new(
             ErrorCode::Conflict,
-            "this address was used before by another app and is never given again",
+            "this address was used before by a deleted app of this space; old links and \
+             bookmarks would open the new app",
         )
         .with_hint("slug_retired"),
+    )
+}
+
+/// `409 conflict` with the hint `slug_retired`: a reuse found the address still held, by a
+/// deleted app whose removal has not finished or by an app made at the same moment.
+pub fn still_held() -> Error {
+    Error::Api(
+        ApiError::new(
+            ErrorCode::Conflict,
+            "the deleted app that had this address is still being removed",
+        )
+        .with_hint("slug_retired")
+        .with_retry_after(30),
     )
 }
 

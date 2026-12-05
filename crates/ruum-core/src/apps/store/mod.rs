@@ -13,6 +13,12 @@
 //! an app slug is unique in its tenant, and a slug is recorded as used (`retired_app_slugs`, kind
 //! `app`, with its app node) when it is given, so it is never given to another app of the tenant,
 //! also after that app is purged. The same app node gets its slug back (a restore).
+//!
+//! Former addresses (card ADDR-1, the person's decision of 2026-12-05 item 1): a slug that the
+//! tenant used for an app that is gone may be given to another app **of the same tenant** when a
+//! person asks for it explicitly ([`AppStore::insert_app_reusing`]); the retired row then names
+//! the new app. A former address may show a "moved" page that links to another app of the
+//! tenant ([`AppStore::set_moved_from`]); the gateway reads it through its own narrow lookup.
 
 pub mod memory;
 pub mod postgres;
@@ -88,6 +94,20 @@ pub enum SlugState {
     /// and the service checks that the node exists (review W-2s, 1).
     Retired,
 }
+
+/// A former app address of a tenant: a slug of `retired_app_slugs` (kind `app`) that no app row
+/// of the tenant holds (card ADDR-1).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RetiredSlug {
+    pub slug: String,
+    /// The name of the app that last held it, when recorded (not for rows from before 0027).
+    pub app_name: Option<String>,
+    /// The app whose address the "moved" page links to.
+    pub moved_to: Option<NodeId>,
+}
+
+/// The most former addresses one app can show a "moved" page for.
+pub const MAX_MOVED_FROM: usize = 20;
 
 /// The row of a web app node (`apps`).
 #[derive(Clone, Debug, PartialEq)]
@@ -882,6 +902,49 @@ pub trait AppStore: Send + Sync {
     /// slug is taken (by another app, or used before by another app): nothing is written.
     async fn insert_app(&self, ctx: &Context, app: NewApp) -> Result<Option<AppRow>>;
 
+    /// Inserts the row of a new app with a former address of the tenant (`createApp` with
+    /// `reuse_retired_address`, card ADDR-1), in one unit: the retired row of `app.slug` moves
+    /// to the new node, its recorded name is cleared and its "moved" page ends. `None` when an
+    /// app row holds the slug (also the row of a deleted app whose purge has not finished) or
+    /// the slug was never used in the tenant: nothing is written.
+    async fn insert_app_reusing(&self, ctx: &Context, app: NewApp) -> Result<Option<AppRow>>;
+
+    /// Records `name` as the name of the app `node` on its slug's retired row (so a later
+    /// refusal can name the app). Does nothing when the row names another node.
+    async fn note_app_name(
+        &self,
+        tenant: TenantId,
+        slug: &str,
+        node: NodeId,
+        name: &str,
+    ) -> Result<()>;
+
+    /// The former address `slug` of the tenant; `None` when the tenant never used it or an app
+    /// row holds it now.
+    async fn retired_slug(&self, tenant: TenantId, slug: &str) -> Result<Option<RetiredSlug>>;
+
+    /// The former addresses of the tenant, by slug (the cursor is the last slug of the page).
+    async fn list_retired_slugs(
+        &self,
+        tenant: TenantId,
+        page: PageRequest,
+    ) -> Result<Page<RetiredSlug>>;
+
+    /// Makes exactly `slugs` the former addresses whose "moved" page links to the app `target`,
+    /// in one unit, recording `by` (the user) and the time; former addresses that pointed to
+    /// `target` and are not in `slugs` lose their page. Every slug must be a former address of
+    /// the tenant (else `422 validation_failed`, hint `/slugs/<index>`) whose page links to no
+    /// other app (else `409 conflict`, hint `moved_elsewhere`); nothing is written on an error.
+    /// `not_found` when `target` has no app row in the tenant. The answer is the new list, by
+    /// slug.
+    async fn set_moved_from(
+        &self,
+        tenant: TenantId,
+        target: NodeId,
+        slugs: &[String],
+        by: Uuid,
+    ) -> Result<Vec<String>>;
+
     /// The row of an app node.
     async fn get_app(&self, tenant: TenantId, node: NodeId) -> Result<Option<AppRow>>;
 
@@ -1509,4 +1572,49 @@ pub(crate) fn no_free_slug() -> Error {
         )
         .with_hint("choose another name"),
     )
+}
+
+/// `422`: `slugs[index]` is not a former address of the tenant (card ADDR-1).
+pub(crate) fn not_a_former_address(index: usize) -> Error {
+    Error::Api(
+        crate::error::ApiError::new(
+            crate::error::ErrorCode::ValidationFailed,
+            "this is not a former app address of this space, or an app has it now",
+        )
+        .with_hint(format!("/slugs/{index}")),
+    )
+}
+
+/// `409`: the "moved" page of a former address links to another app already (card ADDR-1).
+pub(crate) fn moved_elsewhere(slug: &str) -> Error {
+    Error::Api(
+        crate::error::ApiError::new(
+            crate::error::ErrorCode::Conflict,
+            format!("the former address {slug} already shows a moved page for another app"),
+        )
+        .with_hint("moved_elsewhere")
+        .with_details(serde_json::json!({ "slug": slug })),
+    )
+}
+
+/// Checks the `slugs` of [`AppStore::set_moved_from`]: each a valid app slug, at most
+/// [`MAX_MOVED_FROM`], no repeats. The answer is sorted.
+pub(crate) fn moved_from_input(slugs: &[String]) -> Result<Vec<String>> {
+    use super::slugs::{SlugKind, is_valid};
+    if slugs.len() > MAX_MOVED_FROM {
+        return Err(Error::Api(
+            crate::error::ApiError::new(
+                crate::error::ErrorCode::ValidationFailed,
+                format!("at most {MAX_MOVED_FROM} former addresses per app"),
+            )
+            .with_hint("/slugs"),
+        ));
+    }
+    let mut seen = std::collections::BTreeSet::new();
+    for (i, s) in slugs.iter().enumerate() {
+        if !is_valid(s, SlugKind::App) || !seen.insert(s.clone()) {
+            return Err(not_a_former_address(i));
+        }
+    }
+    Ok(seen.into_iter().collect())
 }

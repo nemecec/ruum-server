@@ -839,8 +839,28 @@ impl AppStore for PgAppStore {
         .bind(short_id)
         .fetch_one(&mut *tx)
         .await?;
+        // A former address with a "moved" page serves that page (card ADDR-1): the rule of
+        // `ruum_app_moved_lookup` (migration 0027), so it gets its certificate too.
+        let moved = if known || short_id.is_some() {
+            false
+        } else {
+            sqlx::query_scalar(
+                "select exists (select 1 from tenant_app_settings s \
+                 join retired_app_slugs r on r.tenant_id = s.tenant_id and r.kind = 'app' \
+                     and r.slug = $2 and r.moved_to_app_node_id is not null \
+                 join apps t on t.tenant_id = s.tenant_id and t.node_id = r.moved_to_app_node_id \
+                 join nodes n on n.tenant_id = t.tenant_id and n.id = t.node_id \
+                     and n.trashed_at is null \
+                 where s.slug = $1 and t.slug <> $2 and not exists (select 1 from apps h \
+                     where h.tenant_id = s.tenant_id and h.slug = $2))",
+            )
+            .bind(tenant_slug)
+            .bind(app_slug)
+            .fetch_one(&mut *tx)
+            .await?
+        };
         tx.commit().await?;
-        Ok(known)
+        Ok(known || moved)
     }
 
     async fn slug_state(&self, tenant: TenantId, slug: &str, node: NodeId) -> Result<SlugState> {
@@ -930,6 +950,197 @@ impl AppStore for PgAppStore {
         }
         tx.commit().await?;
         Ok(Some(row))
+    }
+
+    async fn insert_app_reusing(&self, ctx: &Context, app: NewApp) -> Result<Option<AppRow>> {
+        let mut tx = begin_tenant(&self.pool, ctx.tenant).await?;
+        // The retired row is locked first: a concurrent reuse of the same slug waits, then
+        // finds the slug held (the unique index of `apps`).
+        let used: Option<Option<NodeId>> = sqlx::query_scalar(
+            "select app_node_id from retired_app_slugs \
+             where tenant_id = $1 and kind = 'app' and slug = $2 for update",
+        )
+        .bind(ctx.tenant)
+        .bind(&app.slug)
+        .fetch_optional(&mut *tx)
+        .await?;
+        if used.is_none() {
+            return Ok(None);
+        }
+        let settings = serde_json::to_value(app.settings)
+            .map_err(|e| Error::Internal(format!("settings: {e}")))?;
+        let now = crate::now();
+        let inserted = sqlx::query(sqlx::AssertSqlSafe(format!(
+            "insert into apps (tenant_id, node_id, slug, settings, access, created_at, updated_at) \
+             values ($1, $2, $3, $4, $5, $6, $6) returning {APP_COLUMNS}"
+        )))
+        .bind(ctx.tenant)
+        .bind(app.node_id)
+        .bind(&app.slug)
+        .bind(&settings)
+        .bind(app.settings.access.as_str())
+        .bind(now)
+        .fetch_one(&mut *tx)
+        .await;
+        let row = match inserted {
+            Ok(r) => app_row(&r)?,
+            Err(e) => {
+                return match unique_violation(&e).as_deref() {
+                    Some("apps_tenant_id_slug_key") => Ok(None),
+                    Some(_) => Err(Error::api(
+                        crate::error::ErrorCode::Conflict,
+                        "the app row exists",
+                    )),
+                    None => Err(e.into()),
+                };
+            }
+        };
+        sqlx::query(
+            "update retired_app_slugs set app_node_id = $3, app_name = null, \
+             moved_to_app_node_id = null, moved_at = null, moved_by = null \
+             where tenant_id = $1 and kind = 'app' and slug = $2",
+        )
+        .bind(ctx.tenant)
+        .bind(&app.slug)
+        .bind(app.node_id)
+        .execute(&mut *tx)
+        .await?;
+        tx.commit().await?;
+        Ok(Some(row))
+    }
+
+    async fn note_app_name(
+        &self,
+        tenant: TenantId,
+        slug: &str,
+        node: NodeId,
+        name: &str,
+    ) -> Result<()> {
+        let mut tx = begin_tenant(&self.pool, tenant).await?;
+        sqlx::query(
+            "update retired_app_slugs set app_name = $4 \
+             where tenant_id = $1 and kind = 'app' and slug = $2 and app_node_id = $3",
+        )
+        .bind(tenant)
+        .bind(slug)
+        .bind(node)
+        .bind(name)
+        .execute(&mut *tx)
+        .await?;
+        tx.commit().await?;
+        Ok(())
+    }
+
+    async fn retired_slug(&self, tenant: TenantId, slug: &str) -> Result<Option<RetiredSlug>> {
+        let mut tx = begin_tenant(&self.pool, tenant).await?;
+        let row: Option<(String, Option<String>, Option<Uuid>)> = sqlx::query_as(
+            "select r.slug, r.app_name, r.moved_to_app_node_id from retired_app_slugs r \
+             where r.tenant_id = $1 and r.kind = 'app' and r.slug = $2 \
+             and not exists (select 1 from apps a where a.tenant_id = $1 and a.slug = r.slug)",
+        )
+        .bind(tenant)
+        .bind(slug)
+        .fetch_optional(&mut *tx)
+        .await?;
+        tx.commit().await?;
+        Ok(row.map(retired_row))
+    }
+
+    async fn list_retired_slugs(
+        &self,
+        tenant: TenantId,
+        page: PageRequest,
+    ) -> Result<Page<RetiredSlug>> {
+        let limit = page.limit();
+        let after = page.cursor.map(|c| c.0);
+        let mut tx = begin_tenant(&self.pool, tenant).await?;
+        // `retired_app_slugs_app_idx` (tenant_id, slug) gives the order.
+        let rows: Vec<(String, Option<String>, Option<Uuid>)> = sqlx::query_as(
+            "select r.slug, r.app_name, r.moved_to_app_node_id from retired_app_slugs r \
+             where r.tenant_id = $1 and r.kind = 'app' and ($2::text is null or r.slug > $2) \
+             and not exists (select 1 from apps a where a.tenant_id = $1 and a.slug = r.slug) \
+             order by r.slug limit $3",
+        )
+        .bind(tenant)
+        .bind(after)
+        .bind(i64::from(limit) + 1)
+        .fetch_all(&mut *tx)
+        .await?;
+        tx.commit().await?;
+        let mut items: Vec<RetiredSlug> = rows.into_iter().map(retired_row).collect();
+        let more = items.len() > limit as usize;
+        items.truncate(limit as usize);
+        let next_cursor = if more {
+            items.last().map(|r| Cursor(r.slug.clone()))
+        } else {
+            None
+        };
+        Ok(Page { items, next_cursor })
+    }
+
+    async fn set_moved_from(
+        &self,
+        tenant: TenantId,
+        target: NodeId,
+        slugs: &[String],
+        by: Uuid,
+    ) -> Result<Vec<String>> {
+        let wanted = moved_from_input(slugs)?;
+        let mut tx = begin_tenant(&self.pool, tenant).await?;
+        // The target's row is locked: a purge of the target (which clears its pages) waits.
+        let exists: Option<i32> = sqlx::query_scalar(
+            "select 1 from apps where tenant_id = $1 and node_id = $2 for update",
+        )
+        .bind(tenant)
+        .bind(target)
+        .fetch_optional(&mut *tx)
+        .await?;
+        if exists.is_none() {
+            return Err(Error::not_found("app"));
+        }
+        for (i, s) in slugs.iter().enumerate() {
+            let row: Option<Option<Uuid>> = sqlx::query_scalar(
+                "select r.moved_to_app_node_id from retired_app_slugs r \
+                 where r.tenant_id = $1 and r.kind = 'app' and r.slug = $2 \
+                 and not exists (select 1 from apps a where a.tenant_id = $1 and a.slug = r.slug) \
+                 for update of r",
+            )
+            .bind(tenant)
+            .bind(s)
+            .fetch_optional(&mut *tx)
+            .await?;
+            match row {
+                None => return Err(not_a_former_address(i)),
+                Some(Some(m)) if m != target.0 => return Err(moved_elsewhere(s)),
+                Some(_) => {}
+            }
+        }
+        sqlx::query(
+            "update retired_app_slugs set moved_to_app_node_id = null, moved_at = null, \
+             moved_by = null where tenant_id = $1 and kind = 'app' \
+             and moved_to_app_node_id = $2 and not (slug = any ($3))",
+        )
+        .bind(tenant)
+        .bind(target)
+        .bind(&wanted)
+        .execute(&mut *tx)
+        .await?;
+        sqlx::query(
+            "update retired_app_slugs set moved_to_app_node_id = $2, moved_at = $4, moved_by = $5 \
+             where tenant_id = $1 and kind = 'app' and slug = any ($3) \
+             and moved_to_app_node_id is distinct from $2 \
+             and not exists (select 1 from apps a where a.tenant_id = $1 \
+                 and a.slug = retired_app_slugs.slug)",
+        )
+        .bind(tenant)
+        .bind(target)
+        .bind(&wanted)
+        .bind(crate::now())
+        .bind(by)
+        .execute(&mut *tx)
+        .await?;
+        tx.commit().await?;
+        Ok(wanted)
     }
 
     async fn get_app(&self, tenant: TenantId, node: NodeId) -> Result<Option<AppRow>> {
@@ -1023,6 +1234,10 @@ impl AppStore for PgAppStore {
             "delete from app_deployments where tenant_id = $1 and app_node_id = $2",
             "delete from apps where tenant_id = $1 and node_id = $2",
             "delete from app_purge_progress where tenant_id = $1 and app_node_id = $2",
+            // The "moved" pages that linked to the app end (card ADDR-1).
+            "update retired_app_slugs set moved_to_app_node_id = null, moved_at = null, \
+             moved_by = null where tenant_id = $1 and kind = 'app' \
+             and moved_to_app_node_id = $2",
         ] {
             sqlx::query(stmt)
                 .bind(tenant)
@@ -2794,4 +3009,13 @@ fn binding_row(r: &PgRow) -> Result<BindingRow> {
             ),
         },
     })
+}
+
+/// A [`RetiredSlug`] from `(slug, app_name, moved_to_app_node_id)`.
+fn retired_row((slug, app_name, moved_to): (String, Option<String>, Option<Uuid>)) -> RetiredSlug {
+    RetiredSlug {
+        slug,
+        app_name,
+        moved_to: moved_to.map(NodeId),
+    }
 }

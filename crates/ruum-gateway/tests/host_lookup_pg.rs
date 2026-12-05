@@ -147,6 +147,7 @@ fn deployment(app: NodeId, env: Environment, state: DeploymentState) -> NewDeplo
 
 struct Seed {
     tenant: TenantId,
+    user: UserId,
     garden: NodeId,
     live: Uuid,
     preview: Uuid,
@@ -222,6 +223,7 @@ async fn seed(pool: &PgPool) -> Seed {
         .unwrap();
     Seed {
         tenant: t,
+        user: u,
         garden,
         live: live.id,
         preview: preview.id,
@@ -435,4 +437,169 @@ async fn the_function_returns_only_ids_and_runs_with_nothing_else(pool: PgPool) 
         }
     }
     tx.rollback().await.unwrap();
+}
+
+/// Card ADDR-1 (migration 0027): `ruum_app_moved_lookup` answers only the app slug of the
+/// "moved" page of a former live address of the host's own tenant, never for a preview host, a
+/// held slug, a trashed target or another tenant, and the gateway's role may execute it and
+/// still read no table.
+#[sqlx::test(migrations = "../../migrations")]
+async fn the_moved_lookup_answers_only_the_new_slug(pool: PgPool) {
+    let s = seed(&pool).await;
+    let store = PgAppStore::new(pool.clone());
+    let lookup = PgHostLookup::new(pool.clone());
+    let ctx = |t: TenantId, u: UserId| Context {
+        tenant: t,
+        actor: Actor::user(u),
+        scope: None,
+        idempotency_key: None,
+    };
+    // Tenant acme deletes the app orchard; a second tenant beta has its own orchard.
+    let user = s.user;
+    let orchard = app_node(&pool, s.tenant, user).await;
+    store
+        .insert_app(
+            &ctx(s.tenant, user),
+            NewApp {
+                node_id: orchard,
+                slug: "orchard".into(),
+                settings: AppSettings::default(),
+            },
+        )
+        .await
+        .unwrap()
+        .unwrap();
+    let moved = |h: AppHost| {
+        let lookup = &lookup;
+        async move { lookup.moved(&h).await.unwrap() }
+    };
+    // Held by an app: no page, even with a row pointing somewhere.
+    assert_eq!(moved(host("orchard", "acme", None)).await, None);
+    store.remove_app(s.tenant, orchard).await.unwrap();
+    assert_eq!(moved(host("orchard", "acme", None)).await, None);
+    store
+        .set_moved_from(s.tenant, s.garden, &["orchard".to_string()], user.0)
+        .await
+        .unwrap();
+    assert_eq!(
+        moved(host("orchard", "acme", None)).await.as_deref(),
+        Some("garden")
+    );
+    // The host lookup itself still finds nothing there.
+    assert_eq!(
+        lookup.lookup(&host("orchard", "acme", None)).await.unwrap(),
+        None
+    );
+    for (what, h) in [
+        ("a preview host", host("orchard", "acme", Some("k3m9q2xa"))),
+        ("another tenant slug", host("orchard", "beta", None)),
+        ("an unknown tenant", host("orchard", "nosuchtenant", None)),
+        ("a live app", host("garden", "acme", None)),
+        ("an unknown slug", host("nosuchapp", "acme", None)),
+    ] {
+        assert_eq!(moved(h).await, None, "{what}");
+    }
+    let (b, ub) = tenant(&pool).await;
+    store
+        .ensure_tenant_settings(b, &["beta".to_string()])
+        .await
+        .unwrap();
+    let b_orchard = app_node(&pool, b, ub).await;
+    store
+        .insert_app(
+            &ctx(b, ub),
+            NewApp {
+                node_id: b_orchard,
+                slug: "orchard".into(),
+                settings: AppSettings::default(),
+            },
+        )
+        .await
+        .unwrap()
+        .unwrap();
+    // B's own app does not change A's page, and A's page is not B's.
+    assert_eq!(
+        moved(host("orchard", "acme", None)).await.as_deref(),
+        Some("garden")
+    );
+    assert_eq!(moved(host("orchard", "beta", None)).await, None);
+    // The function returns one text column and runs as its owner with a fixed search_path.
+    let cols: Vec<(String, String)> = sqlx::query_as(
+        "select p.parameter_name::text, p.data_type::text \
+         from information_schema.parameters p join information_schema.routines r \
+         on r.specific_name = p.specific_name \
+         where r.routine_name = 'ruum_app_moved_lookup' and p.parameter_mode = 'OUT' \
+         order by p.ordinal_position",
+    )
+    .fetch_all(&pool)
+    .await
+    .unwrap();
+    assert_eq!(cols, vec![("app_slug".to_string(), "text".to_string())]);
+    let (definer, config): (bool, Vec<String>) = sqlx::query_as(
+        "select prosecdef, coalesce(proconfig, '{}') from pg_proc \
+         where proname = 'ruum_app_moved_lookup'",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert!(definer);
+    assert!(
+        config
+            .iter()
+            .any(|c| c == "search_path=pg_catalog, pg_temp"),
+        "{config:?}"
+    );
+    let public: bool = sqlx::query_scalar(
+        "select has_function_privilege('public', 'ruum_app_moved_lookup(text, text)', 'execute')",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert!(!public, "PUBLIC may execute the moved lookup");
+    // As the gateway's role (when usable): the lookup works, the tables stay closed.
+    let require = std::env::var("RUUM_REQUIRE_GATEWAY_ROLE").is_ok_and(|v| v == "1");
+    let mut tx = pool.begin().await.unwrap();
+    match sqlx::query("set local role ruum_gateway")
+        .execute(&mut *tx)
+        .await
+    {
+        Ok(_) => {
+            let slug: Option<String> =
+                sqlx::query_scalar("select app_slug from ruum_app_moved_lookup('acme', 'orchard')")
+                    .fetch_optional(&mut *tx)
+                    .await
+                    .unwrap();
+            assert_eq!(slug.as_deref(), Some("garden"));
+            sqlx::query("savepoint t").execute(&mut *tx).await.unwrap();
+            let read = sqlx::query("select 1 from retired_app_slugs limit 1")
+                .execute(&mut *tx)
+                .await;
+            assert!(read.is_err(), "the gateway's role reads retired_app_slugs");
+            sqlx::query("rollback to savepoint t")
+                .execute(&mut *tx)
+                .await
+                .unwrap();
+        }
+        Err(e) => assert!(
+            !require,
+            "RUUM_REQUIRE_GATEWAY_ROLE=1, but the role ruum_gateway is not usable: {e}"
+        ),
+    }
+    tx.rollback().await.unwrap();
+    // The target in the trash: no page.
+    let mut tx = pool.begin().await.unwrap();
+    sqlx::query("set local ruum.system = 'on'")
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+    sqlx::query(
+        "update nodes set trashed_at = now(), trash_root = id where tenant_id = $1 and id = $2",
+    )
+    .bind(s.tenant)
+    .bind(s.garden)
+    .execute(&mut *tx)
+    .await
+    .unwrap();
+    tx.commit().await.unwrap();
+    assert_eq!(moved(host("orchard", "acme", None)).await, None);
 }

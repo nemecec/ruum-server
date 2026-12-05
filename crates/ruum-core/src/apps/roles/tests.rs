@@ -125,6 +125,7 @@ async fn world() -> World {
         .create(
             &ctx(team.id, member),
             CreateApp {
+                reuse_retired_address: false,
                 parent_id: folder,
                 name: "Planner".into(),
                 settings: None,

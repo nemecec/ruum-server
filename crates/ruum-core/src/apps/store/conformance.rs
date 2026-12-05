@@ -3,6 +3,7 @@
 
 use super::*;
 use crate::actor::Context;
+use crate::error::ErrorCode;
 use crate::ids::UserId;
 
 /// What a case needs from a backend.
@@ -2809,6 +2810,224 @@ pub(crate) async fn sandbox_claims_take_their_place_with_the_claim(h: &dyn Harne
     );
 }
 
+/// Former addresses (card ADDR-1): a slug of an app that is gone may be given to another app of
+/// the same tenant only through `insert_app_reusing`; it shows a "moved" page while a person
+/// keeps one; another tenant never sees or changes it.
+pub(crate) async fn former_addresses_stay_in_their_tenant(h: &dyn Harness) {
+    let s = h.store();
+    let (a, ua) = h.tenant().await;
+    let (b, ub) = h.tenant().await;
+    let (ca, cb) = (ctx(a, ua), ctx(b, ub));
+    let ta = unique("forma");
+    let tb = unique("formb");
+    s.ensure_tenant_settings(a, std::slice::from_ref(&ta))
+        .await
+        .unwrap();
+    s.ensure_tenant_settings(b, std::slice::from_ref(&tb))
+        .await
+        .unwrap();
+    let old = unique("orchard");
+    let x = h.app_node(a, ua).await;
+    let target = h.app_node(a, ua).await;
+    let target_slug = unique("grove");
+    assert!(s.insert_app(&ca, app(x, &old)).await.unwrap().is_some());
+    s.note_app_name(a, &old, x, "Orchard").await.unwrap();
+    // A name for another node changes nothing.
+    s.note_app_name(a, &old, target, "Wrong").await.unwrap();
+    assert!(
+        s.insert_app(&ca, app(target, &target_slug))
+            .await
+            .unwrap()
+            .is_some()
+    );
+    // Held by an app: not a former address, no reuse, no moved page.
+    assert_eq!(s.retired_slug(a, &old).await.unwrap(), None);
+    let y = h.app_node(a, ua).await;
+    assert!(
+        s.insert_app_reusing(&ca, app(y, &old))
+            .await
+            .unwrap()
+            .is_none()
+    );
+    let held = s
+        .set_moved_from(a, target, std::slice::from_ref(&old), ua.0)
+        .await
+        .unwrap_err();
+    assert_eq!(
+        api_code(&held),
+        (ErrorCode::ValidationFailed, Some("/slugs/0".into()))
+    );
+    // A slug the tenant never used is not reusable either.
+    assert!(
+        s.insert_app_reusing(&ca, app(y, &unique("never")))
+            .await
+            .unwrap()
+            .is_none()
+    );
+    assert!(s.get_app(a, y).await.unwrap().is_none());
+
+    // X is purged: its slug is a former address of A, with the recorded name.
+    s.remove_app(a, x).await.unwrap();
+    let r = s.retired_slug(a, &old).await.unwrap().unwrap();
+    assert_eq!(r.app_name.as_deref(), Some("Orchard"));
+    assert_eq!(r.moved_to, None);
+    // Tenant B never sees it and cannot point it anywhere.
+    assert_eq!(s.retired_slug(b, &old).await.unwrap(), None);
+    let page = s
+        .list_retired_slugs(b, PageRequest::default())
+        .await
+        .unwrap();
+    assert!(page.items.iter().all(|r| r.slug != old), "{:?}", page.items);
+    let nb = h.app_node(b, ub).await;
+    let b_slug = unique("bapp");
+    assert!(s.insert_app(&cb, app(nb, &b_slug)).await.unwrap().is_some());
+    let cross = s
+        .set_moved_from(b, nb, std::slice::from_ref(&old), ub.0)
+        .await
+        .unwrap_err();
+    assert_eq!(
+        api_code(&cross),
+        (ErrorCode::ValidationFailed, Some("/slugs/0".into()))
+    );
+    // A's target is not an app of B.
+    assert!(matches!(
+        s.set_moved_from(b, target, &[], ub.0).await,
+        Err(Error::Api(e)) if e.code == ErrorCode::NotFound
+    ));
+    // B may use the same slug for its own app (hosts carry the tenant slug); A keeps its row.
+    let nb2 = h.app_node(b, ub).await;
+    assert!(s.insert_app(&cb, app(nb2, &old)).await.unwrap().is_some());
+    assert!(s.retired_slug(a, &old).await.unwrap().is_some());
+
+    // A moved page: listed, known to the host check, ended on reuse.
+    assert!(!s.app_host_known(&ta, &old, None).await.unwrap());
+    assert_eq!(
+        s.set_moved_from(a, target, std::slice::from_ref(&old), ua.0)
+            .await
+            .unwrap(),
+        vec![old.clone()]
+    );
+    let page = s
+        .list_retired_slugs(a, PageRequest::default())
+        .await
+        .unwrap();
+    let listed = page.items.iter().find(|r| r.slug == old).expect("listed");
+    assert_eq!(listed.moved_to, Some(target));
+    assert!(s.app_host_known(&ta, &old, None).await.unwrap());
+    // Not as a preview host, and not in tenant B's host names.
+    assert!(!s.app_host_known(&ta, &old, Some("k3m9q2xa")).await.unwrap());
+    assert!(
+        !s.app_host_known(&tb, &unique("nothing"), None)
+            .await
+            .unwrap()
+    );
+    // Another app of A cannot take the page while it links to the target.
+    let other = h.app_node(a, ua).await;
+    assert!(
+        s.insert_app(&ca, app(other, &unique("meadow")))
+            .await
+            .unwrap()
+            .is_some()
+    );
+    let elsewhere = s
+        .set_moved_from(a, other, std::slice::from_ref(&old), ua.0)
+        .await
+        .unwrap_err();
+    assert_eq!(
+        api_code(&elsewhere),
+        (ErrorCode::Conflict, Some("moved_elsewhere".into()))
+    );
+    // Repeats and bad slugs are refused before anything is written.
+    let dup = s
+        .set_moved_from(a, target, &[old.clone(), old.clone()], ua.0)
+        .await
+        .unwrap_err();
+    assert_eq!(
+        api_code(&dup),
+        (ErrorCode::ValidationFailed, Some("/slugs/1".into()))
+    );
+
+    // The reuse: the row moves to Y, its name and its page end.
+    let reused = s
+        .insert_app_reusing(&ca, app(y, &old))
+        .await
+        .unwrap()
+        .expect("reused");
+    assert_eq!(reused.slug, old);
+    assert_eq!(s.retired_slug(a, &old).await.unwrap(), None);
+    assert_eq!(s.slug_state(a, &old, y).await.unwrap(), SlugState::Free);
+    assert!(!s.app_host_known(&ta, &old, None).await.unwrap());
+    // The target's list no longer has it; an empty list clears the rest.
+    assert!(
+        s.set_moved_from(a, target, &[], ua.0)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    // Y is purged too: the slug is a former address again, without the old name or page.
+    s.remove_app(a, y).await.unwrap();
+    let r = s.retired_slug(a, &old).await.unwrap().unwrap();
+    assert_eq!(r.app_name, None);
+    assert_eq!(r.moved_to, None);
+    // A page to the target ends when the target is purged.
+    s.set_moved_from(a, target, std::slice::from_ref(&old), ua.0)
+        .await
+        .unwrap();
+    s.remove_app(a, target).await.unwrap();
+    assert_eq!(
+        s.retired_slug(a, &old).await.unwrap().unwrap().moved_to,
+        None
+    );
+    assert!(!s.app_host_known(&ta, &old, None).await.unwrap());
+}
+
+/// The code and hint of an API error.
+fn api_code(e: &Error) -> (ErrorCode, Option<String>) {
+    match e {
+        Error::Api(a) => (a.code, a.hint.clone()),
+        other => panic!("not an API error: {other:?}"),
+    }
+}
+
+/// Pages of former addresses follow the slug order and lose nothing.
+pub(crate) async fn former_addresses_page_by_slug(h: &dyn Harness) {
+    let s = h.store();
+    let (a, ua) = h.tenant().await;
+    let c = ctx(a, ua);
+    let base = unique("pg");
+    let mut want = Vec::new();
+    for i in 0..5 {
+        let n = h.app_node(a, ua).await;
+        let slug = format!("{base}-{i}");
+        assert!(s.insert_app(&c, app(n, &slug)).await.unwrap().is_some());
+        if i != 2 {
+            s.remove_app(a, n).await.unwrap();
+            want.push(slug);
+        }
+    }
+    let mut got = Vec::new();
+    let mut cursor = None;
+    loop {
+        let p = s
+            .list_retired_slugs(
+                a,
+                PageRequest {
+                    cursor: cursor.clone(),
+                    limit: Some(2),
+                },
+            )
+            .await
+            .unwrap();
+        assert!(p.items.len() <= 2);
+        got.extend(p.items.into_iter().map(|r| r.slug));
+        match p.next_cursor {
+            Some(c) => cursor = Some(c),
+            None => break,
+        }
+    }
+    assert_eq!(got, want);
+}
+
 pub(crate) async fn run_all(h: &dyn Harness) {
     tenant_slugs_span_tenants(h).await;
     apps_stay_in_their_tenant(h).await;
@@ -2829,6 +3048,8 @@ pub(crate) async fn run_all(h: &dyn Harness) {
     sandbox_slots_follow_their_rules(h).await;
     workspace_limits_count_only_their_tenant(h).await;
     sandbox_claims_take_their_place_with_the_claim(h).await;
+    former_addresses_stay_in_their_tenant(h).await;
+    former_addresses_page_by_slug(h).await;
 }
 
 #[cfg(test)]
@@ -3733,6 +3954,7 @@ pub(crate) mod tests {
         };
         apps_stay_in_their_tenant(&h).await;
         used_slugs_are_never_given_again(&h).await;
+        former_addresses_stay_in_their_tenant(&h).await;
         deployments_stay_in_their_tenant(&h).await;
         purge_pages_stay_in_their_app(&h).await;
         bindings_stay_in_their_tenant(&h).await;

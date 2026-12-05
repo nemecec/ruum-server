@@ -3,7 +3,8 @@
 -- superuser over the local socket, on every platform step. Every statement is idempotent.
 --
 -- The gateway holds no general system access (decision 0006-1): its role may execute
--- ruum_app_host_lookup(text, text, text) and nothing else. CNPG makes the role (managed roles,
+-- ruum_app_host_lookup(text, text, text) and ruum_app_moved_lookup(text, text) (migration 0027,
+-- card ADDR-1: the "moved" page of a former app address) and nothing else. CNPG makes the role (managed roles,
 -- charts/platform cnpg.yaml, with LOGIN and no inherit). Migration 0013 grants EXECUTE itself when
 -- the role exists while it runs; this file grants it again for a database where 0013 ran before
 -- the role existed. On a fresh database (no function yet) the grant is skipped here, and 0013
@@ -16,6 +17,9 @@ DO $$
 BEGIN
   IF to_regprocedure('public.ruum_app_host_lookup(text, text, text)') IS NOT NULL THEN
     GRANT EXECUTE ON FUNCTION public.ruum_app_host_lookup(text, text, text) TO ruum_gateway;
+  END IF;
+  IF to_regprocedure('public.ruum_app_moved_lookup(text, text)') IS NOT NULL THEN
+    GRANT EXECUTE ON FUNCTION public.ruum_app_moved_lookup(text, text) TO ruum_gateway;
   END IF;
 END
 $$;
@@ -54,6 +58,7 @@ BEGIN
   FROM pg_proc p JOIN pg_namespace s ON s.oid = p.pronamespace
   WHERE s.nspname = 'public' AND p.prosecdef
     AND p.oid <> coalesce(to_regprocedure('public.ruum_app_host_lookup(text, text, text)')::oid, 0)
+    AND p.oid <> coalesce(to_regprocedure('public.ruum_app_moved_lookup(text, text)')::oid, 0)
     AND has_function_privilege('ruum_gateway', p.oid, 'EXECUTE');
   IF n > 0 THEN
     RAISE EXCEPTION 'ruum_gateway may execute % other security definer functions', n;

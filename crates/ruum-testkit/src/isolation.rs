@@ -1088,6 +1088,26 @@ pub fn case(op: &str, w: &World) -> Option<IsolationCase> {
         "updateAppSettings" | "setAppSecret" | "rotateAppSecret" | "deleteAppSecret" => {
             addressed_case(NotFound, Some(("getApp", o)))
         }
+        // Card ADDR-1: former app addresses belong to their tenant.
+        "listRetiredAppAddresses" => plain(
+            "the former addresses of the caller's tenant",
+            own_tenant(op, w, Some(("listRetiredAppAddresses", o))),
+        ),
+        "setAppMovedFrom" => {
+            let mut p = addressed(op, w, NotFound, Some(("listRetiredAppAddresses", o)));
+            // A's app slug is never a former address of B: B cannot show a page there.
+            let a_slug = ruum_core::apps::slugs::from_name(&a.app_name, 53);
+            p.push(
+                Probe::new(
+                    "B's owner points A's app address at B's app",
+                    o,
+                    std_req(op, b).json(json!({ "slugs": [a_slug] })),
+                    Rejected,
+                )
+                .unchanged(o, std_req("listRetiredAppAddresses", a)),
+            );
+            plain("app of tenant A, or an address of tenant A", p)
+        }
         "createAppDeployment" => {
             let mut p = addressed(op, w, NotFound, Some(("listAppDeployments", o)));
             p.push(

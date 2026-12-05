@@ -15,6 +15,8 @@ export class RuumApiError extends Error {
   readonly hint?: string
   /** The reference of a server error (`5xx`, card ERR-1): people give it to the team. */
   readonly reference?: string
+  /** Machine-readable details of some refusals (data, never shown as the sentence). */
+  readonly details?: Record<string, unknown>
 
   constructor(status: number, body: ApiError) {
     super(body.message)
@@ -23,6 +25,7 @@ export class RuumApiError extends Error {
     this.code = body.code
     this.hint = body.hint
     this.reference = body.reference
+    this.details = body.details
   }
 }
 
@@ -61,6 +64,8 @@ const TENANT_PATHS = [
   /^\/v1\/me\/app-passwords(\/|$)/,
   // Web apps (step 3): every operation under /v1/apps takes the tenant header (card UI-APPS).
   /^\/v1\/apps(\/|$)/,
+  // The former app addresses of the space (card ADDR-1).
+  /^\/v1\/app-addresses$/,
 ]
 
 /** True when the operation at this path takes the `Ruum-Tenant` header. */

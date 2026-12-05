@@ -5,7 +5,9 @@
 //! Every request to an app origin goes through [`handle`]:
 //!
 //! 1. The host ([`host::parse`]: labels only) and the narrow system lookup ([`host::HostCache`]):
-//!    unknown host, reserved or malformed label: the gateway's `404` page.
+//!    unknown host, reserved or malformed label: the gateway's `404` page. A live host that
+//!    serves no app may be a former address with a "moved" page (card ADDR-1,
+//!    [`pages::moved`]): the gateway answers it itself, without any sandbox.
 //! 2. What the deployment is ([`core_api::CoreCache::deployment`]): the environment, `access`,
 //!    the tenant's public approval, whether it serves.
 //! 3. Paths under `/.ruum/` belong to the gateway ([`session::gateway_path`]): the sign-in on
@@ -21,8 +23,8 @@
 //!    run, the gateway answers with its own status pages ([`pages`]): starting (`503` with
 //!    `Retry-After`), not running or crashed (`502`), timeout (`504`).
 //!
-//! The gateway holds **no tenant keys and no general system access**: the host lookup (its
-//! database role may only execute `ruum_app_host_lookup`), the core's small internal API
+//! The gateway holds **no tenant keys and no general system access**: the host lookups (its
+//! database role may only execute `ruum_app_host_lookup` and `ruum_app_moved_lookup`), the core's small internal API
 //! ([`core_api`]; the core runs the SpiceDB checks and holds the pseudonym keys of the pairwise
 //! subjects) and the user-token signing key. It holds no object store key: static files come
 //! through links that the core signs for one object and one minute ([`static_files`], decision
@@ -173,13 +175,17 @@ fn no_site(gw: &Gateway) -> pages::Look<'_> {
 }
 
 /// Resolves the host of a request (steps 1 and 2 of the crate docs). `Err` is the answer.
-pub(crate) async fn site_of(gw: &Gateway, raw_host: &str) -> Result<Site, Box<Response>> {
+pub(crate) async fn site_of(
+    gw: &Gateway,
+    raw_host: &str,
+    method: &Method,
+) -> Result<Site, Box<Response>> {
     let Some(app_host) = host::parse(raw_host, &gw.config.apps_domain) else {
         return Err(Box::new(pages::not_found(no_site(gw))));
     };
     let resolved = match gw.hosts.lookup(&app_host).await {
         Ok(Some(r)) => r,
-        Ok(None) => return Err(Box::new(pages::not_found(no_site(gw)))),
+        Ok(None) => return Err(Box::new(no_app(gw, &app_host, method).await)),
         Err(e) => {
             tracing::warn!(target: "ruum::gateway", error = %e, "the host lookup failed");
             return Err(Box::new(pages::unavailable(no_site(gw))));
@@ -222,6 +228,23 @@ pub(crate) async fn site_of(gw: &Gateway, raw_host: &str) -> Result<Site, Box<Re
     })
 }
 
+/// The answer for a host that serves no app: the "moved" page when the tenant shows one at
+/// this former address (card ADDR-1; no sandbox starts, nothing is forwarded), else `404`.
+async fn no_app(gw: &Gateway, app_host: &AppHost, method: &Method) -> Response {
+    match gw.hosts.moved(app_host).await {
+        Ok(Some(to_slug)) => {
+            let domain = gw.config.apps_domain.trim_matches('.').to_ascii_lowercase();
+            let to = format!("https://{to_slug}.{}.{domain}/", app_host.tenant_slug);
+            pages::moved(no_site(gw), &to, method)
+        }
+        Ok(None) => pages::not_found(no_site(gw)),
+        Err(e) => {
+            tracing::warn!(target: "ruum::gateway", error = %e, "the moved lookup failed");
+            pages::not_found(no_site(gw))
+        }
+    }
+}
+
 /// Every request of an app origin (see the crate docs).
 pub async fn handle(State(gw): State<Arc<Gateway>>, req: Request) -> Response {
     // One host only: two `Host` headers, or an absolute-form target whose authority is not the
@@ -243,7 +266,7 @@ pub async fn handle(State(gw): State<Arc<Gateway>>, req: Request) -> Response {
         (None, Some(a)) => a,
         (None, None) => String::new(),
     };
-    let site = match site_of(&gw, &raw_host).await {
+    let site = match site_of(&gw, &raw_host, req.method()).await {
         Ok(s) => s,
         Err(r) => return *r,
     };
@@ -432,7 +455,7 @@ pub(crate) async fn still_allowed(
     headers: &HeaderMap,
     visitor: &check::Visitor,
 ) -> bool {
-    let Ok(now) = site_of(gw, &site.name).await else {
+    let Ok(now) = site_of(gw, &site.name, &Method::GET).await else {
         return false;
     };
     if now.resolved != site.resolved {
@@ -492,5 +515,96 @@ mod tests {
         assert!(!same_visitor(&agent("a1", "p1"), &agent("a2", "p1")));
         assert!(!same_visitor(&agent("a1", "p1"), &agent("a1", "p2")));
         assert!(!same_visitor(&agent("a1", "p1"), &user("a1", &[])));
+    }
+}
+
+#[cfg(test)]
+mod moved_tests {
+    //! The routing of the "moved" page of a former app address (card ADDR-1).
+    use super::*;
+    use axum::body::to_bytes;
+
+    const D: &str = "ruumapps.localhost";
+
+    fn gateway() -> (Arc<Gateway>, Arc<host::MemoryHostLookup>) {
+        let hosts = Arc::new(host::MemoryHostLookup::default());
+        // The core is never asked: the moved page needs no deployment and no sandbox.
+        let core = core_api::HttpCore::new("http://127.0.0.1:9").expect("core client");
+        let gw = Gateway::new(
+            Config {
+                apps_domain: D.into(),
+                platform_url: "https://ruum.localhost".into(),
+                ui_origin: "https://ruum.localhost".into(),
+            },
+            hosts.clone(),
+            Arc::new(core),
+            UserTokenSigner::generate("https://ruum.localhost"),
+            Arc::new(static_files::NoSiteFiles),
+        );
+        (Arc::new(gw), hosts)
+    }
+
+    async fn send(
+        gw: &Arc<Gateway>,
+        method: Method,
+        host: &str,
+        uri: &str,
+    ) -> (StatusCode, String) {
+        let req = Request::builder()
+            .method(method)
+            .uri(uri)
+            .header(header::HOST, host)
+            .body(Body::from("token=secret-body"))
+            .expect("request");
+        let r = handle(State(gw.clone()), req).await;
+        let status = r.status();
+        assert!(r.headers().get(header::LOCATION).is_none(), "no redirect");
+        let body = to_bytes(r.into_body(), 64 * 1024).await.expect("body");
+        (status, String::from_utf8_lossy(&body).into_owned())
+    }
+
+    #[tokio::test]
+    async fn a_former_address_shows_its_moved_page_and_nothing_else_does() {
+        let (gw, hosts) = gateway();
+        let orchard = host::parse(&format!("orchard.acme.{D}"), D).expect("host");
+        // Without a page: the 404 page.
+        let (s, _) = send(&gw, Method::GET, &format!("orchard.acme.{D}"), "/").await;
+        assert_eq!(s, StatusCode::NOT_FOUND);
+        hosts.set_moved(orchard.clone(), "grove");
+        gw.hosts.invalidate_all();
+        let (s, body) = send(
+            &gw,
+            Method::GET,
+            &format!("orchard.acme.{D}"),
+            "/plants/7?code=secret-query",
+        )
+        .await;
+        assert_eq!(s, StatusCode::OK);
+        assert!(
+            body.contains("href=\"https://grove.acme.ruumapps.localhost/\""),
+            "{body}"
+        );
+        // The link drops the path and the query; the body never reaches anyone.
+        assert!(!body.contains("secret"), "{body}");
+        assert!(!body.contains("plants"), "{body}");
+        // Other methods get 410 with the same page.
+        let (s, body) = send(&gw, Method::POST, &format!("orchard.acme.{D}"), "/api").await;
+        assert_eq!(s, StatusCode::GONE);
+        assert!(body.contains("grove.acme"));
+        // A preview host of the former address and the same slug in another tenant show no
+        // page.
+        for h in [
+            format!("k3m9q2xa--orchard.acme.{D}"),
+            format!("orchard.beta.{D}"),
+        ] {
+            let (s, body) = send(&gw, Method::GET, &h, "/").await;
+            assert_eq!(s, StatusCode::NOT_FOUND, "{h}");
+            assert!(!body.contains("grove"), "{h}: {body}");
+        }
+        // When the page ends (a reuse, a removal), the address answers 404 again.
+        hosts.remove_moved(&orchard);
+        gw.hosts.invalidate_all();
+        let (s, _) = send(&gw, Method::GET, &format!("orchard.acme.{D}"), "/").await;
+        assert_eq!(s, StatusCode::NOT_FOUND);
     }
 }

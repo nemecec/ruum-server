@@ -4698,6 +4698,20 @@ paths:
         slug (`docs/STEP3.md`) and not a slug that this tenant used before for another app
         (`409 conflict`, hint `slug_retired`). A clash with a name rule makes the platform pick a
         free slug from the name; the person can change it until the first deployment.
+
+        Former addresses (card ADDR-1; the person's decision of 2026-12-05): an address belongs
+        to its tenant, so a slug that another tenant uses or used is never a reason to refuse.
+        When the name's own slug is a former address of this tenant (an app that had it was
+        deleted for good), the answer is `409 conflict`, hint `slug_retired`, with
+        `error.details.slug` and, for a member, admin or owner of the tenant,
+        `error.details.used_by_name` (the name of that deleted app, when recorded). The same
+        request with `reuse_retired_address: true` gives that address to the new app: old links
+        and bookmarks then open the new app, and a "moved" page at that address ends. Only a
+        person who is a member, admin or owner of the tenant may ask for it (agents and share
+        links: `403 user_required`, hint `reuse_retired_address`; a guest: `403
+        permission_denied`). While the deleted app is still being removed the address is held
+        (`409 conflict`, hint `slug_retired`, `Retry-After`). Without a former address in the
+        way the flag changes nothing. A reuse is in the audit log (`app.address_reused`).
       parameters:
         - $ref: '#/components/parameters/TenantHeader'
         - $ref: '#/components/parameters/IdempotencyKey'
@@ -4754,6 +4768,91 @@ paths:
           $ref: '#/components/responses/Unauthenticated'
         '404':
           $ref: '#/components/responses/NotFound'
+
+  /v1/app-addresses:
+    parameters:
+      - $ref: '#/components/parameters/TenantHeader'
+    get:
+      tags: [apps]
+      operationId: listRetiredAppAddresses
+      x-ruum-area: apps
+      x-ruum-user-only: true
+      summary: List the former app addresses of the space
+      description: |
+        The former app addresses of the tenant (card ADDR-1): slugs of apps that were deleted
+        for good and that no app has now, by slug. An address belongs to its tenant
+        (`<app-slug>.<tenant-slug>.ruumapps.net`), so another tenant's addresses never appear.
+        Each item names the deleted app that had it (`used_by_name`, when recorded) and the
+        "moved" page, when the tenant shows one (`moved_to`: the address it links to, and the
+        app's ID only when the caller can see that app). Users only, members and up (a guest:
+        `403 permission_denied`). A former address can be given to a new app (`createApp` with
+        `reuse_retired_address`) or show a "moved" page (`setAppMovedFrom`).
+      parameters:
+        - $ref: '#/components/parameters/Cursor'
+        - $ref: '#/components/parameters/Limit'
+      responses:
+        '200':
+          description: One page of former addresses.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/RetiredAppAddressPage'
+        '401':
+          $ref: '#/components/responses/Unauthenticated'
+        '403':
+          $ref: '#/components/responses/PermissionDenied'
+
+  /v1/apps/{node_id}/moved-from:
+    parameters:
+      - $ref: '#/components/parameters/TenantHeader'
+      - $ref: '#/components/parameters/NodeId'
+    put:
+      tags: [apps]
+      operationId: setAppMovedFrom
+      x-ruum-area: apps
+      x-ruum-user-only: true
+      summary: Choose the former addresses that show a "moved" page for this app
+      description: |
+        Makes exactly `slugs` the former addresses of the tenant that show a small Ruum page
+        "This app has moved" with a plain link to the address of this app (card ADDR-1; the
+        tenant's choice). An empty list removes every page of this app. The gateway serves the
+        page itself, without starting any sandbox: `200` for `GET` and `HEAD`, `410` for every
+        other method (no request body is forwarded, and the link drops the path and the query,
+        so no token in a URL moves to the other app); it names no other tenant and nothing
+        about the deleted app. A page shows nothing while this app is in the trash, and ends
+        when the address is given to a new app (`createApp` with `reuse_retired_address`), when
+        this app is deleted for good, or when a person removes it here. Needs `manage` on the
+        app; users only, members and up (a guest: `403 permission_denied`). A slug that is not
+        a former address of this tenant (never used, used by another tenant, or held by an app
+        now) is `422 validation_failed`, hint `/slugs/<index>`; one whose page links to another
+        app is `409 conflict`, hint `moved_elsewhere` (remove it there first). At most 20 per
+        app. The change is in the audit log (`app.address_moved`) and reaches the gateway
+        within a few seconds.
+      parameters:
+        - $ref: '#/components/parameters/IdempotencyKey'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/SetAppMovedFromRequest'
+      responses:
+        '200':
+          description: The former addresses that now show a "moved" page for this app.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/AppMovedFrom'
+        '401':
+          $ref: '#/components/responses/Unauthenticated'
+        '403':
+          $ref: '#/components/responses/PermissionDenied'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '409':
+          $ref: '#/components/responses/Conflict'
+        '422':
+          $ref: '#/components/responses/ValidationFailed'
 
   /v1/apps/{node_id}/settings:
     parameters:
@@ -10413,6 +10512,85 @@ components:
           $ref: '#/components/schemas/AppSettings'
         on_conflict:
           $ref: '#/components/schemas/OnConflict'
+        reuse_retired_address:
+          type: boolean
+          description: |
+            Give the app the name's own slug even when it is a former address of this tenant
+            (card ADDR-1): old links and bookmarks then open the new app. People only, members
+            and up. Without a former address in the way it changes nothing. Absent means false.
+    RetiredAppAddress:
+      type: object
+      description: A former app address of the tenant (card ADDR-1).
+      required: [slug, url, used_by_name, moved_to]
+      properties:
+        slug:
+          type: string
+          description: The app part of the address.
+        url:
+          type: string
+          format: uri
+          description: '`https://<slug>.<tenant-slug>.ruumapps.net`.'
+        used_by_name:
+          x-ruum-content-trust: untrusted
+          type: [string, 'null']
+          description: The name of the deleted app that had the address, when recorded.
+        moved_to:
+          description: The "moved" page at the address, or `null` when it shows none.
+          oneOf:
+            - type: 'null'
+            - type: object
+              required: [app_id, url]
+              properties:
+                app_id:
+                  description: The app the page links to; `null` when the caller cannot see it.
+                  oneOf:
+                    - type: 'null'
+                    - $ref: '#/components/schemas/Uuid'
+                url:
+                  type: string
+                  format: uri
+                  description: The address the page links to.
+    RetiredAppAddressPage:
+      type: object
+      required: [items, next_cursor]
+      properties:
+        items:
+          type: array
+          items:
+            $ref: '#/components/schemas/RetiredAppAddress'
+        next_cursor:
+          $ref: '#/components/schemas/NextCursor'
+    SetAppMovedFromRequest:
+      type: object
+      required: [slugs]
+      additionalProperties: false
+      properties:
+        slugs:
+          type: array
+          maxItems: 20
+          uniqueItems: true
+          description: |
+            The former addresses (app slugs of this tenant) that show a "moved" page for this
+            app; an empty list removes every page of this app.
+          items:
+            type: string
+    AppMovedFrom:
+      type: object
+      required: [app_id, moved_from]
+      properties:
+        app_id:
+          $ref: '#/components/schemas/Uuid'
+        moved_from:
+          type: array
+          items:
+            type: object
+            required: [slug, url]
+            properties:
+              slug:
+                type: string
+              url:
+                type: string
+                format: uri
     UpdateAppSettingsRequest:
       type: object
       description: The settings to change; a missing property keeps its value.

@@ -5,7 +5,7 @@
 
 import { useState, type FormEvent } from 'react'
 import { useApi } from '../../api/useApi'
-import type { Schemas } from '../../api/client'
+import { RuumApiError, type Schemas } from '../../api/client'
 import { useSession } from '../../app/useSession'
 import { useTenant } from '../../app/tenant'
 import {
@@ -40,9 +40,11 @@ import {
   getTenant,
   listRoleGrants,
   listRoles,
+  listRetiredAddresses,
   listSecrets,
   removeRoleGrant,
   rotateSecret,
+  setMovedFrom,
   setSecret,
   updateSettings,
   type App,
@@ -687,6 +689,7 @@ function AddressCard({ app, domainsApproved }: { app: App; domainsApproved: bool
       <Stack gap={3}>
         <h2 id="address-title">{t('apps.address')}</h2>
         {app.live_deployment ? <CopyField label={t('apps.address')} value={app.url} /> : <Text tone="muted">{t('apps.address.later')}</Text>}
+        {app.my_permissions?.configure && <MovedFromSection app={app} />}
         <h3>{t('apps.domains')}</h3>
         <Text tone="muted" size="sm">
           {domainsApproved ? t('apps.domains.later') : t('apps.domains.notApproved', { space: tenant.name })}
@@ -694,4 +697,108 @@ function AddressCard({ app, domainsApproved }: { app: App; domainsApproved: bool
       </Stack>
     </Card>
   )
+}
+
+/**
+ * Old addresses of the space that show a small "moved" page linking to this app (card ADDR-1; the
+ * space's choice). Only for people who manage the app and are members of the space: the list of
+ * old addresses answers 403 to others, and then this part stays hidden.
+ */
+function MovedFromSection({ app }: { app: App }) {
+  const { tenant } = useTenant()
+  const { toast } = useToast()
+  const former = useApi(() => listRetiredAddresses().catch((e: unknown) => (forbidden(e) ? null : Promise.reject(e))), [app.node.id])
+  const [pick, setPick] = useState('')
+  const [busy, setBusy] = useState(false)
+  const [error, setError] = useState<unknown>()
+  if (former.data === null) return null
+  const items = former.data ?? []
+  const mine = items.filter((a) => a.moved_to?.app_id === app.node.id)
+  const free = items.filter((a) => !a.moved_to)
+
+  async function change(slugs: string[], done: string) {
+    setBusy(true)
+    setError(undefined)
+    try {
+      await setMovedFrom(app.node.id, slugs)
+      toast(done)
+      setPick('')
+      former.reload()
+    } catch (e) {
+      setError(e)
+    } finally {
+      setBusy(false)
+    }
+  }
+
+  return (
+    <Stack gap={2}>
+      <h3>{t('apps.moved')}</h3>
+      <Text tone="muted" size="sm">
+        {t('apps.moved.help', { app: app.node.name })}
+      </Text>
+      <Loaded state={former}>
+        {() => (
+          <Stack gap={2}>
+            {mine.length > 0 && (
+              <List aria-label={t('apps.moved.list', { app: app.node.name })}>
+                {mine.map((a) => (
+                  <ListRow key={a.slug}>
+                    <Row gap={2}>
+                      <Code>{a.url}</Code>
+                      <Button
+                        size="sm"
+                        disabled={busy}
+                        aria-label={t('apps.moved.remove.named', { address: a.url })}
+                        onClick={() =>
+                          void change(
+                            mine.filter((m) => m.slug !== a.slug).map((m) => m.slug),
+                            t('apps.moved.removed', { address: a.url }),
+                          )
+                        }
+                      >
+                        {t('apps.moved.remove')}
+                      </Button>
+                    </Row>
+                  </ListRow>
+                ))}
+              </List>
+            )}
+            {free.length > 0 ? (
+              <Row gap={2}>
+                <Field label={t('apps.moved.pick')}>
+                  <Select value={pick} disabled={busy} onChange={(e) => setPick(e.target.value)}>
+                    <option value="">{t('apps.moved.pick.none')}</option>
+                    {free.map((a) => (
+                      <option key={a.slug} value={a.slug}>
+                        {a.used_by_name ? t('apps.moved.option', { address: a.url, app: a.used_by_name }) : a.url}
+                      </option>
+                    ))}
+                  </Select>
+                </Field>
+                <Button
+                  disabled={busy || !pick}
+                  busy={busy}
+                  onClick={() => {
+                    const address = free.find((a) => a.slug === pick)?.url ?? pick
+                    void change([...mine.map((m) => m.slug), pick], t('apps.moved.added', { address }))
+                  }}
+                >
+                  {t('apps.moved.add')}
+                </Button>
+              </Row>
+            ) : (
+              mine.length === 0 && <Text tone="muted" size="sm">{t('apps.moved.none')}</Text>
+            )}
+          </Stack>
+        )}
+      </Loaded>
+      <AppErrorNote error={error} space={tenant.name} />
+    </Stack>
+  )
+}
+
+/** A refusal that means "not for you" (a guest, an agent): the part stays hidden. */
+function forbidden(e: unknown): boolean {
+  return e instanceof RuumApiError && e.status === 403
 }
