@@ -423,6 +423,103 @@ jobs "unit tests and migrations" >"$S/jobs-101"
 printf 'unit tests and migrations\tx\t  FAIL  memory_limit_enforced (a job over its memory limit ended with ExitStatus { reason: Completed, code: Some(137) })\nunit tests and migrations\tx\ttest the_docker_driver_passes_the_conformance_suite ... FAILED\n' >"$S/log-101"
 release ops/x
 code 0 "the conformance memory case in its real format is run again once (Kimi review)"
+# Card OPS-3: the timing test of T-76 and the Kubernetes conformance flake of T-106/T-128.
+setup t76
+view completed failure >"$S/view-101"
+view completed success >"$S/view-101-rerun"
+jobs "unit tests and migrations" >"$S/jobs-101"
+printf 'unit tests and migrations\tUnit and conformance tests\t2026-12-05T04:49:25.7265016Z test security::one_tenant_cannot_hold_every_connection ... FAILED\nunit tests and migrations\tx\tfailures:\n' >"$S/log-101"
+release ops/x
+code 0 "the timing test one_tenant_cannot_hold_every_connection (T-76) alone is run again once (card OPS-3)"
+[[ "$(grep -c 'run rerun' "$S/calls")" == 1 ]] && ok "release: one rerun for T-76" || bad "release: reruns: $(grep -c 'run rerun' "$S/calls")"
+has "known flaky check, security::one_tenant_cannot_hold_every_connection (T-76)" "names the T-76 test"
+setup t76twice
+view completed failure >"$S/view-101"
+view completed failure >"$S/view-101-rerun"
+jobs "unit tests and migrations" >"$S/jobs-101"
+printf 'unit tests and migrations\tx\ttest security::one_tenant_cannot_hold_every_connection ... FAILED\n' >"$S/log-101"
+release ops/x
+code 1 "T-76 failing again after its rerun stops the release"
+[[ "$(grep -c 'run rerun' "$S/calls")" == 1 ]] && ok "release: never a second rerun for T-76" || bad "release: reruns: $(grep -c 'run rerun' "$S/calls")"
+setup t76plus
+view completed failure >"$S/view-101"
+jobs "unit tests and migrations" >"$S/jobs-101"
+printf 'unit tests and migrations\tx\ttest security::one_tenant_cannot_hold_every_connection ... FAILED\nunit tests and migrations\tx\ttest security::a_tenant_cannot_read_another ... FAILED\n' >"$S/log-101"
+release ops/x
+code 1 "T-76 next to another failed test is not run again"
+not_called "gh run rerun" "no rerun when another test failed with T-76"
+setup t76row
+view completed failure >"$S/view-101"
+jobs "unit tests and migrations" >"$S/jobs-101"
+printf 'unit tests and migrations\tx\ttest security::one_tenant_cannot_hold_every_connection ... FAILED\nunit tests and migrations\tx\t  FAIL  memory: a memory hog ends as out of memory\n' >"$S/log-101"
+release ops/x
+code 1 "a memory row without the sandbox test that owns it is not run again, also next to T-76"
+setup t76name
+view completed failure >"$S/view-101"
+jobs "unit tests and migrations" >"$S/jobs-101"
+printf 'unit tests and migrations\tx\ttest security::one_tenant_cannot_hold_every_connection_x ... FAILED\n' >"$S/log-101"
+release ops/x
+code 1 "a test whose name only starts like T-76 is not run again"
+setup kubeflaky
+view completed failure >"$S/view-101"
+view completed success >"$S/view-101-rerun"
+jobs "unit tests and migrations" >"$S/jobs-101"
+cat >"$S/log-101" <<'LOG'
+unit tests and migrations	x	2026-12-04T10:00:00Z conformance [kubernetes, fake API server]
+unit tests and migrations	x	2026-12-04T10:00:00Z   pass  one_instance_starts
+unit tests and migrations	x	2026-12-04T10:00:00Z   FAIL  other_tenant_cannot_act (the log never had the line "boot": [])
+unit tests and migrations	x	2026-12-04T10:00:01Z test the_kubernetes_driver_passes_the_conformance_suite ... FAILED
+unit tests and migrations	x	2026-12-04T10:00:01Z other_tenant_cannot_act: failed: the log never had the line "boot": []
+LOG
+release ops/x
+code 0 "the Kubernetes conformance case whose log never had its boot line (T-106/T-128) is run again once (card OPS-3)"
+[[ "$(grep -c 'run rerun' "$S/calls")" == 1 ]] && ok "release: one rerun for the Kubernetes flake" || bad "release: reruns: $(grep -c 'run rerun' "$S/calls")"
+has "known flaky check, FAIL  other_tenant_cannot_act (T-106)" "names the Kubernetes conformance case"
+setup kubeother
+view completed failure >"$S/view-101"
+jobs "unit tests and migrations" >"$S/jobs-101"
+printf 'unit tests and migrations\tx\t  FAIL  other_tenant_cannot_act (acme could stop the instance of beta)\nunit tests and migrations\tx\ttest the_kubernetes_driver_passes_the_conformance_suite ... FAILED\n' >"$S/log-101"
+release ops/x
+code 1 "another failure of other_tenant_cannot_act (an isolation failure) is not run again"
+not_called "gh run rerun" "no rerun of a real isolation failure"
+setup kubelog
+view completed failure >"$S/view-101"
+jobs "unit tests and migrations" >"$S/jobs-101"
+printf 'unit tests and migrations\tx\t  FAIL  other_tenant_cannot_act (the log never had the line "boot": ["secret of beta"])\nunit tests and migrations\tx\ttest the_kubernetes_driver_passes_the_conformance_suite ... FAILED\n' >"$S/log-101"
+release ops/x
+code 1 "a missing boot line with other lines in the log is not run again (only the empty log is the flake)"
+setup kubetwo
+view completed failure >"$S/view-101"
+jobs "unit tests and migrations" >"$S/jobs-101"
+printf 'unit tests and migrations\tx\t  FAIL  other_tenant_cannot_act (the log never had the line "boot": [])\nunit tests and migrations\tx\t  FAIL  logs_are_per_tenant (the log is [])\nunit tests and migrations\tx\ttest the_kubernetes_driver_passes_the_conformance_suite ... FAILED\n' >"$S/log-101"
+release ops/x
+code 1 "the Kubernetes flake next to another failed case is not run again"
+setup kubenorow
+view completed failure >"$S/view-101"
+jobs "unit tests and migrations" >"$S/jobs-101"
+printf 'unit tests and migrations\tx\ttest the_kubernetes_driver_passes_the_conformance_suite ... FAILED\nunit tests and migrations\tx\ta call outside ruum-apps\n' >"$S/log-101"
+release ops/x
+code 1 "the Kubernetes conformance test failing without the flaky row is not run again"
+setup kubedocker
+view completed failure >"$S/view-101"
+jobs "unit tests and migrations" >"$S/jobs-101"
+printf 'unit tests and migrations\tx\t  FAIL  other_tenant_cannot_act (the log never had the line "boot": [])\nunit tests and migrations\tx\ttest the_docker_driver_passes_the_conformance_suite ... FAILED\n' >"$S/log-101"
+release ops/x
+code 1 "the Kubernetes flaky row with the Docker conformance test is not run again (rows belong to their test)"
+setup kubememory
+view completed failure >"$S/view-101"
+jobs "unit tests and migrations" >"$S/jobs-101"
+printf 'unit tests and migrations\tx\t  FAIL  memory_limit_enforced (137)\nunit tests and migrations\tx\ttest the_kubernetes_driver_passes_the_conformance_suite ... FAILED\n' >"$S/log-101"
+release ops/x
+code 1 "a Docker memory row with the Kubernetes conformance test is not run again"
+setup t76kube
+view completed failure >"$S/view-101"
+view completed success >"$S/view-101-rerun"
+jobs "unit tests and migrations" >"$S/jobs-101"
+printf 'unit tests and migrations\tx\t  FAIL  other_tenant_cannot_act (the log never had the line "boot": [])\nunit tests and migrations\tx\ttest the_kubernetes_driver_passes_the_conformance_suite ... FAILED\nunit tests and migrations\tx\ttest security::one_tenant_cannot_hold_every_connection ... FAILED\n' >"$S/log-101"
+release ops/x
+code 0 "T-76 and the Kubernetes flake together (only known flaky checks) are run again once"
+[[ "$(grep -c 'run rerun' "$S/calls")" == 1 ]] && ok "release: one rerun for both" || bad "release: reruns: $(grep -c 'run rerun' "$S/calls")"
 setup nolog
 view completed failure >"$S/view-101"
 jobs "unit tests and migrations" >"$S/jobs-101"
@@ -626,6 +723,9 @@ release ops/x "$SHA"
 code 1 "a push refused because the branch exists with other history stops the release"
 has "the branch exists on origin with other history" "says the branch exists with other history"
 has "use a new name such as ops/x-r1" "names a new branch name (-r1)"
+has "branch -m ops/x ops/x-r1" "prints the exact command to rename the branch (card OPS-3)"
+has "deploy/staging/release.sh ops/x-r1 $SHA" "prints the exact command to release again (card OPS-3)"
+[[ "$OUT" != *"[rejected]"* && "$OUT" != *"failed to push some refs"* ]] && ok "release: git's raw rejection is not printed (card OPS-3)" || bad "release: git's raw rejection is printed"
 [[ "$(origin_at rewritten ops/x)" == "$old" ]] && ok "release: origin's branch is left as it was (no force push)" || bad "release: origin's branch moved"
 not_called "--workflow ci.yml" "no ci is read after a refused push"
 setup rewritten2
@@ -634,11 +734,19 @@ diverge ops/x-r1 ops/x-r1
 release ops/x-r1 "$SHA"
 code 1 "a refused push of a -r1 branch stops the release"
 has "use a new name such as ops/x-r2" "names the next -rN name"
+setup rewrittentaken
+"$REAL_GIT" -C "$W" push -q origin "main:refs/heads/ops/x-r1" 2>/dev/null
+"$REAL_GIT" -C "$W" push -q origin "main:refs/heads/ops/x-r2" 2>/dev/null
+diverge ops/x ops/x
+release ops/x "$SHA"
+code 1 "a refused push when -r1 and -r2 exist on origin stops the release"
+has "use a new name such as ops/x-r3" "names the first -rN name that origin does not have (card OPS-3)"
 setup pushfail
 echo push >"$S/git-fail"
 release ops/x "$SHA"
 code 1 "another push failure stops the release"
 has "git push of ops/x failed" "says the push failed"
+has "fake git: failure" "shows git's own message for another push failure"
 [[ "$OUT" != *"other history"* ]] && ok "release: a push failure without a rewritten branch does not claim other history" || bad "release: claims other history for a plain push failure"
 setup netpolinfra
 echo 2 >"$S/netpol-rc"

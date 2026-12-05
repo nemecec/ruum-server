@@ -12,7 +12,9 @@
 #      gitleaks (Docker) exits 0. Its exit status is read directly, never through a pipe;
 #   2. push <branch> to origin (the credential helper of the GitHub user, for pushes only). A push
 #      that origin refuses because <branch> exists there with other history (a rebase rewrote it)
-#      says so and names a new branch name to use (<branch>-r1, or the next -rN) (card REL-2);
+#      says so and names a new branch name to use (<branch>-r1, or the next -rN that origin does
+#      not have) with the exact commands to rename the branch and release again, instead of
+#      git's raw rejection (cards REL-2, OPS-3);
 #   3. wait for the `ci` run of the push of <sha> on <branch>;
 #   4. fast-forward main to <sha> and push it (a push that is no fast-forward is refused by git);
 #   5. wait for the `ci` run of the push of <sha> on main;
@@ -32,8 +34,10 @@
 #      infrastructure error, not a policy failure; it stops the release too (card REL-2).
 # A failed run of ci or images is run again once (gh run rerun --failed) when every failed job
 # failed for an infrastructure reason (runner DNS, artifact upload, ...) or in a known flaky check
-# (the Docker sandbox memory check, backlog T-75, T-78, T-109); the log of every failed run is
-# saved first (RUUM_RELEASE_LOG_DIR). The script runs again safely after a failure: the steps that
+# (the Docker sandbox memory check, backlog T-75, T-78, T-109; the timing test
+# one_tenant_cannot_hold_every_connection, T-76; the Kubernetes conformance case
+# other_tenant_cannot_act whose log never had its "boot" line, T-106, T-128; card OPS-3); the log
+# of every failed run is saved first (RUUM_RELEASE_LOG_DIR). Never more than one rerun per run. The script runs again safely after a failure: the steps that
 # are done find their state (a pushed branch, a green run) and go on.
 #
 # It never prints a secret: the GitHub token goes into GH_TOKEN only for gh and for deploy.sh (no
@@ -68,16 +72,25 @@ GITLEAKS_IMAGE="${RUUM_RELEASE_GITLEAKS_IMAGE:-zricethezav/gitleaks:v8.18.4}"
 
 # Failures of a CI job that a rerun may fix: the infrastructure of the runner or of GitHub.
 INFRA_RE='Temporary failure in name resolution|Could not resolve host|Failed to upload artifact|Failed to CreateArtifact|Unable to download artifact|ECONNRESET|ETIMEDOUT|TLS handshake timeout|The runner has received a shutdown signal|lost communication with the server|502 Bad Gateway|503 Service Unavailable|toomanyrequests'
-# Known flaky checks (backlog T-75, T-78, T-109): the Docker sandbox memory checks, the row of
-# the sandbox report and the case of the Docker conformance suite. A job counts as flaky only when
-# they are its only failures: at least one failed test and one failed row, every failed test
-# (cargo: "test NAME ... FAILED") one of FLAKY_TESTS_RE, every failed row ("FAIL  NAME") one of
-# FLAKY_RE.
+# Known flaky checks. A job counts as flaky only when they are its only failures: at least one
+# failed test (cargo: "test NAME ... FAILED"), every failed test one of the families below, and
+# every failed row of a report ("FAIL  NAME ...") a row of the family of a failed test, which
+# needs at least one such row (function only_flaky).
+# 1. Backlog T-75, T-78, T-109: the Docker sandbox memory checks, the row of the sandbox report
+#    and the case of the Docker conformance suite (tests FLAKY_TESTS_RE, rows FLAKY_RE).
 FLAKY_RE='^FAIL  (memory: a memory hog ends as out of memory|memory_limit_enforced)( |$)'
 # A row of the memory check that says the engine reported the kill and the driver missed it is a
 # driver bug, never flaky.
 NOT_FLAKY_RE='the driver missed it'
 FLAKY_TESTS_RE='^(the_sandbox_holds|the_docker_driver_passes_the_conformance_suite)$'
+# 2. Backlog T-106, T-128 (card OPS-3): the Kubernetes conformance case other_tenant_cannot_act
+#    whose log stayed empty without its "boot" line (the log follower that ends early). Only that
+#    symptom: any other failure of the case (it checks tenant isolation) is real.
+KUBE_TESTS_RE='^the_kubernetes_driver_passes_the_conformance_suite$'
+KUBE_FLAKY_RE='^FAIL  other_tenant_cannot_act \(the log never had the line "boot": \[\]\)[[:space:]]*$'
+# 3. Backlog T-76 (card OPS-3): the timing test of the runtime API's connection share. It has no
+#    report row.
+ALONE_TESTS_RE='^(security::)?one_tenant_cannot_hold_every_connection$'
 # Network errors of the platform step that a repeat may fix.
 NET_RE='connection reset|connection refused|i/o timeout|TLS handshake timeout|Unable to connect to the server|no route to host|unexpected EOF|Connection timed out|Could not resolve|ssh: connect to host|broken pipe|http2: client connection lost'
 
@@ -172,10 +185,36 @@ run_state() {
     die "unreadable answer of gh run view $1"
 }
 
+# only_flaky TESTS ROWS: whether (exit 0) the failed tests and rows of a job (one per line) are
+# known flaky checks only (see FLAKY_RE above); prints what they are.
+only_flaky() {
+  local tests="$1" rows="$2" t r docker=0 kube=0 what=""
+  [[ -n "$tests" ]] || return 1
+  while IFS= read -r t; do
+    if [[ "$t" =~ $FLAKY_TESTS_RE ]]; then docker=1
+    elif [[ "$t" =~ $KUBE_TESTS_RE ]]; then kube=1
+    elif [[ "$t" =~ $ALONE_TESTS_RE ]]; then what+=" $t (T-76);"
+    else return 1; fi
+  done <<<"$tests"
+  if [[ -n "$rows" ]]; then
+    while IFS= read -r r; do
+      if [[ $docker -ge 1 && "$r" =~ $FLAKY_RE && "$r" != *"$NOT_FLAKY_RE"* ]]; then docker=2
+      elif [[ $kube -ge 1 && "$r" =~ $KUBE_FLAKY_RE ]]; then kube=2
+      else return 1; fi
+    done <<<"$rows"
+  fi
+  # A failed test of a report family needs its row: without it the report failed otherwise.
+  [[ $docker != 1 && $kube != 1 ]] || return 1
+  [[ $docker == 0 ]] || what+=" $(grep -Eo -- "$FLAKY_RE" <<<"$rows" | head -n 1);"
+  [[ $kube == 0 ]] || what+=" $(grep -Eo -- '^FAIL  other_tenant_cannot_act' <<<"$rows" | head -n 1) (T-106);"
+  what="${what# }"
+  printf '%s' "${what%;}"
+}
+
 # rerunnable ID WHAT: saves the failed log of run ID and says (exit 0) whether every failed job
 # failed for a reason a rerun may fix.
 rerunnable() {
-  local id="$1" what="$2" json jobs log job lines tests rows reason=0
+  local id="$1" what="$2" json jobs log job lines tests rows flaky reason=0
   mkdir -p "$LOG_DIR" || die "cannot make $LOG_DIR"
   log="$LOG_DIR/${what//[^A-Za-z0-9._-]/-}-$id-$(now).log"
   new_log "$log"
@@ -207,11 +246,8 @@ rerunnable() {
       reason=1
     elif [[ -z "$tests" && -z "$rows" ]] && grep -Eq -- "$INFRA_RE" <<<"$lines"; then
       say "failed job \"$job\": an infrastructure error and no failed test (rerun allowed)"
-    elif [[ -n "$tests" && -n "$rows" ]] &&
-      ! grep -Evq -- "$FLAKY_TESTS_RE" <<<"$tests" &&
-      ! grep -Evq -- "$FLAKY_RE" <<<"$rows" &&
-      ! grep -Fq -- "$NOT_FLAKY_RE" <<<"$rows"; then
-      say "failed job \"$job\": only a known flaky check, $(grep -Eo -- "$FLAKY_RE" <<<"$rows" | head -n 1) (rerun allowed)"
+    elif flaky="$(only_flaky "$tests" "$rows")"; then
+      say "failed job \"$job\": only a known flaky check, $flaky (rerun allowed)"
     else
       say "failed job \"$job\": no known infrastructure error or flaky check"
       reason=1
@@ -322,16 +358,31 @@ docker run --rm -v "$repo_dir:/repo" -v "$ROOT/.gitleaks.toml:/gitleaks.toml:ro"
 say "authors, Co-Authored-By and gitleaks: clean"
 
 step "2. push $branch"
-if ! push -u origin "$sha:refs/heads/$branch"; then
+# git's messages of the push go to a file first: a refused push of a rewritten branch gets a clear
+# message with the next commands instead of git's raw rejection (card OPS-3). The file holds no
+# token (the credential helper answers git, not the terminal).
+push_err="$(mktemp)" || die "mktemp failed"
+if ! push -u origin "$sha:refs/heads/$branch" 2>"$push_err"; then
   # A refused push of a rewritten branch: origin has the branch at a commit that is not an
   # ancestor of $sha. Read origin's branch again to tell it from other push failures.
   if git -C "$ROOT" fetch -q origin "+refs/heads/$branch:refs/remotes/origin/$branch" 2>/dev/null &&
     there="$(git -C "$ROOT" rev-parse --verify -q "refs/remotes/origin/$branch^{commit}")" &&
     ! git -C "$ROOT" merge-base --is-ancestor "$there" "$sha"; then
-    die "git push of $branch was refused: the branch exists on origin with other history (${there:0:12}, not an ancestor of ${sha:0:12}): use a new name such as $(next_name "$branch") (git branch -m $branch $(next_name "$branch")) and release again"
+    rm -f "$push_err"
+    # The first -rN name that origin does not have (refs/remotes/origin/* of the last fetch).
+    new_name="$(next_name "$branch")"
+    for _ in $(seq 1 50); do
+      git -C "$ROOT" rev-parse --verify -q "refs/remotes/origin/$new_name" >/dev/null || break
+      new_name="$(next_name "$new_name")"
+    done
+    die "git push of $branch was refused: the branch exists on origin with other history (${there:0:12}, not an ancestor of ${sha:0:12}; a rebase rewrote it). Never force-push: use a new name such as $new_name and release again:"$'\n'"  git -C $(printf '%q' "$ROOT") branch -m $(printf '%q' "$branch") $(printf '%q' "$new_name")"$'\n'"  $(printf '%q' "$ROOT/deploy/staging/release.sh") $(printf '%q' "$new_name") $sha"
   fi
-  die "git push of $branch failed"
+  cat "$push_err" >&2
+  rm -f "$push_err"
+  die "git push of $branch failed (git's messages above)"
 fi
+cat "$push_err" >&2
+rm -f "$push_err"
 
 step "3. ci of $branch"
 wait_for ci.yml "$branch" push "ci of $branch"

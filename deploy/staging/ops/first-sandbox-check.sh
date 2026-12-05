@@ -44,10 +44,13 @@
 #    request (a "a supervisor request was refused" line for the pod name since the copy); the
 #    server must end the run as killed and delete the copy within RUUM_SBX_COPY_WAIT seconds
 #    (default 150) with the line "... that its run's seal does not name ... is ended (backlog
-#    I620-8)". A copy still there then FAILS, and the check deletes it (uid precondition). When
-#    the server ended the copy before its supervisor asked, the refusal line is BLOCKED; when the
-#    server saw the pod gone before the copy was there, it ended the run without the I620-8
-#    line: BLOCKED too. Either way: publish the app again and run the check again.
+#    I620-8)". A copy still there then FAILS, and the check deletes it (uid precondition). The
+#    server writes its lines just before it deletes the copy, and the log read can lag behind:
+#    the check reads the server logs again every RUUM_SBX_POLL seconds until both lines are there,
+#    for at most RUUM_SBX_LINE_WAIT seconds (default 120) after the copy went (card OPS-3). Without
+#    the I620-8 line after that bound the line FAILS (never BLOCKED for timing). When the server
+#    ended the copy before its supervisor asked, the refusal line is BLOCKED: publish the app
+#    again and run the check again.
 #    After step 7 the app's run has ended as killed: the app answers "crashed" until the person
 #    publishes it again (README step 10).
 #
@@ -67,6 +70,7 @@ HIDDEN='<hidden secret>'
 COPY_WAIT="${RUUM_SBX_COPY_WAIT:-150}"
 WAKE_WAIT="${RUUM_SBX_WAKE_WAIT:-240}"
 IDLE_WAIT="${RUUM_SBX_IDLE_WAIT:-1500}"
+LINE_WAIT="${RUUM_SBX_LINE_WAIT:-120}"
 POLL="${RUUM_SBX_POLL:-5}"
 LIMIT="${RUUM_SBX_LOG_LIMIT:-52428800}"
 WORK="${RUUM_STAGING_WORK:-$HOME/.config/ruum/staging}"
@@ -87,7 +91,7 @@ done
 [[ "$app" =~ $UUID_RE ]] || usage
 [[ -z "$instance" || "$instance" =~ $UUID_RE ]] || usage
 [[ -z "$host" || "$host" =~ ^[a-z0-9]([a-z0-9.-]{0,251}[a-z0-9])?$ ]] || usage
-for v in COPY_WAIT WAKE_WAIT IDLE_WAIT POLL LIMIT; do
+for v in COPY_WAIT WAKE_WAIT IDLE_WAIT LINE_WAIT POLL LIMIT; do
   [[ "${!v}" =~ ^[0-9]{1,10}$ ]] || { echo "first-sandbox-check: RUUM_SBX_$v must be a number" >&2; exit 2; }
 done
 
@@ -449,8 +453,18 @@ while ((SECONDS - created_at <= COPY_WAIT)); do
   if [[ "$u" != "$COPY_UID" ]]; then gone=$((SECONDS - created_at)); break; fi
   sleep "$POLL"
 done
-i620="$(server_lines "$since" "instance=$INST" "that its run's seal does not name" "(backlog I620-8)")"
-crefused="$(server_lines "$since" "$COPY_NAME" 'a supervisor request was refused')"
+# The server's lines about the copy, read again until both are there or LINE_WAIT seconds after
+# the copy went (the log read can lag behind the delete; card OPS-3). A read error ends the wait.
+# A copy that stayed is a FAIL already: one read.
+line_start=$SECONDS
+while :; do
+  i620="$(server_lines "$since" "instance=$INST" "that its run's seal does not name" "(backlog I620-8)")"
+  crefused="$(server_lines "$since" "$COPY_NAME" 'a supervisor request was refused')"
+  [[ "$i620" != ERR && "$crefused" != ERR ]] || break
+  [[ -n "$gone" && ( "$i620" == 0 || "$crefused" == 0 ) ]] || break
+  ((SECONDS - line_start < LINE_WAIT)) || break
+  sleep "$POLL"
+done
 crows="$(rows_of "$COPY_UID")"
 if [[ "$crows" == 0 ]]; then
   pass "the hand-made copy got no launch (no row in runtime_launches for its uid)"
@@ -469,7 +483,7 @@ elif [[ "$i620" == ERR ]]; then
 elif [[ "$i620" != 0 ]]; then
   pass "the server ended the run as killed and deleted the copy after about ${gone}s (I620-8)"
 else
-  blocked "the copy went after about ${gone}s without the I620-8 line: the server saw the pod gone before the copy was made (a race of this check); publish the app again and run the check again"
+  bad "the copy went after about ${gone}s, but no server log line said that its run's seal does not name it (I620-8) within ${LINE_WAIT}s: the server did not end it as a copy (or saw the pod gone before the copy was made); publish the app again and run the check again"
 fi
 note "the app's run ended as killed: it answers 'crashed' until the person publishes it again"
 finish

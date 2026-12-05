@@ -887,11 +887,13 @@ The orchestrator (the platform first, then the checks, then the switch):
        check deletes the pod (its uid as precondition) and creates the copy under the same name;
        the copy gets no launch (no row; `a supervisor request was refused` in the server log), and
        within about a minute the server ends the run as killed and deletes the copy (`... that its
-       run's seal does not name ... is ended (backlog I620-8)`). A log read that reaches the byte
-       limit fails (incomplete). Exit 0: every line `PASS`; 1: a `FAIL` (a defect: stop and report
-       it); 3: `BLOCKED` lines only (the app started without its secret: the person does steps 3
-       and 4 again; the server ended the copy before its supervisor asked, or saw the pod gone
-       before the copy was there: publish again and run the check again). `--no-copy` leaves out
+       run's seal does not name ... is ended (backlog I620-8)`; the check reads the server logs
+       again for up to `RUUM_SBX_LINE_WAIT` seconds, default 120, until both lines are there, and
+       without the I620-8 line after that the line fails: card OPS-3). A log read that reaches the
+       byte limit fails (incomplete). Exit 0: every line `PASS`; 1: a `FAIL` (a defect: stop and
+       report it); 3: `BLOCKED` lines only (the app started without its secret: the person does
+       steps 3 and 4 again; the server ended the copy before its supervisor asked: publish again
+       and run the check again). `--no-copy` leaves out
        the copy; without `--host` the wake is left out. Run it first with `--host`; record the
        result (the PASS, FAIL and BLOCKED lines, never app output) in `docs/STATUS.md` (backlog
        T-121).

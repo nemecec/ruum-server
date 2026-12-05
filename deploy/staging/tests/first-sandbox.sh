@@ -120,7 +120,13 @@ case "\$args" in
       {metadata: {name: "ruum-server-a"}, status: {containerStatuses: [{name: "server", restartCount: \$r}]}},
       {metadata: {name: "ruum-server-b"}, status: {containerStatuses: [{name: "server", restartCount: 0}]}}]}' ;;
   "logs -n ruum ruum-server-a -c server --previous "*) cat "\$F/server-prev.log" ;;
-  "logs -n ruum ruum-server-a -c server "*) cat "\$F/server.log" ;;
+  "logs -n ruum ruum-server-a -c server "*)
+    # Card OPS-3: a line that reaches the log only after some reads since the copy (late.log).
+    if [[ -e "\$F/late.log" && -e "\$F/copied" ]]; then
+      reads=\$(( \$(cat "\$F/late_reads" 2>/dev/null || echo 0) + 1 )); echo "\$reads" >"\$F/late_reads"
+      [[ \$reads -lt 4 ]] || { cat "\$F/late.log" >>"\$F/server.log"; rm "\$F/late.log"; }
+    fi
+    cat "\$F/server.log" ;;
   "logs -n ruum ruum-server-b -c server "*) [[ -e "\$F/copied" && -e "\$F/server_err_after_copy" ]] && exit 1; : ;;
   "-n ruum-apps get pod "*" -o json") pod_named "\$5" ;;
   "delete --raw /api/v1/namespaces/ruum-apps/pods/"*" -f "*)
@@ -169,7 +175,7 @@ FAKE
 # run [ARGS...]: the check against the fake world $F; sets out and rc.
 run() {
   rc=0
-  out="$(PATH="$F/bin:$PATH" RUUM_SBX_POLL=0 RUUM_SBX_COPY_WAIT=3 RUUM_SBX_WAKE_WAIT=3 RUUM_SBX_IDLE_WAIT=3 \
+  out="$(PATH="$F/bin:$PATH" RUUM_SBX_POLL=0 RUUM_SBX_COPY_WAIT=3 RUUM_SBX_WAKE_WAIT=3 RUUM_SBX_IDLE_WAIT=3 RUUM_SBX_LINE_WAIT="${LINE_WAIT_OVERRIDE:-3}" \
     RUUM_SBX_LOG_LIMIT="${LIMIT_OVERRIDE:-52428800}" TALOSCONFIG=/dev/null bash "$CHECK" "$@" 2>&1)" || rc=$?
 }
 has() { [[ "$out" == *"$1"* ]] && ok "first-sandbox: $2" || bad "first-sandbox: $2 (rc $rc): $out"; }
@@ -414,8 +420,32 @@ has "FAIL the hand-made copy was still there after 3s" "the copy that stays"
 [[ "$(cat "$F/deletes")" == "$POD $UID1"$'\n'"$POD $UIDC" ]] && ok "first-sandbox: the check deletes the copy the server left, by its uid" || bad "first-sandbox: deletes: $(cat "$F/deletes" 2>/dev/null)"
 scenario race
 grep -v I620-8 "$F/on_copy.log" >"$F/c" && mv "$F/c" "$F/on_copy.log"
+t0=$SECONDS
 run --app "$APP"
-code 3 "a copy that went without the I620-8 line is BLOCKED (the check's race), not passed"
+code 1 "a copy that went without the I620-8 line within the wait fails, never BLOCKED for timing (card OPS-3)"
+has "FAIL the copy went after about" "the I620-8 line FAILS"
+has "within 3s" "it states the bound of the wait"
+lacks "BLOCKED the copy" "no BLOCKED line for the missing I620-8 line"
+(( SECONDS - t0 < 30 )) && ok "first-sandbox: the wait for the I620-8 line is bounded" || bad "first-sandbox: the wait took $((SECONDS - t0))s"
+[[ "$(grep -c 'logs -n ruum ruum-server-a -c server --since-time' "$F/calls")" -ge 6 ]] &&
+  ok "first-sandbox: the server logs are read again while the I620-8 line is missing" || bad "first-sandbox: the server logs were not read again"
+# Card OPS-3: the I620-8 line reaches the log only after three reads since the copy (the race of
+# the check with the server's write): the check waits for it and passes.
+scenario late
+grep -F I620-8 "$F/on_copy.log" >"$F/late.log"
+grep -v I620-8 "$F/on_copy.log" >"$F/c" && mv "$F/c" "$F/on_copy.log"
+run --app "$APP" --host smoke.t.apps.staging.ruumapps.net
+code 0 "an I620-8 line that the server log shows only later is waited for (card OPS-3)"
+has "PASS the server ended the run as killed and deleted the copy" "the late I620-8 line passes"
+[[ ! -e "$F/late.log" ]] && ok "first-sandbox: the late line was read after it was written" || bad "first-sandbox: the late line was never written"
+scenario latebound
+grep -F I620-8 "$F/on_copy.log" >"$F/late.log"
+grep -v I620-8 "$F/on_copy.log" >"$F/c" && mv "$F/c" "$F/on_copy.log"
+LINE_WAIT_OVERRIDE=0 run --app "$APP"
+code 1 "with RUUM_SBX_LINE_WAIT=0 the line is read once: a late line fails (the bound holds)"
+scenario linebad
+LINE_WAIT_OVERRIDE=x run --app "$APP"
+code 2 "a RUUM_SBX_LINE_WAIT that is not a number is refused"
 scenario norefusal
 grep -v 'request was refused' "$F/on_copy.log" >"$F/c" && mv "$F/c" "$F/on_copy.log"
 run --app "$APP"
