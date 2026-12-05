@@ -91,6 +91,10 @@ pub const SLOT_LEASE: Duration = Duration::from_secs(FLIGHT_LIMIT.as_secs() + 30
 /// How often a replica that waits for another replica's start reads the shared slot.
 const SLOT_POLL: Duration = Duration::from_millis(250);
 
+/// How long a process answers `over_limit` for a key without asking the store again (card
+/// LIM-1): a visitor who reloads a refused app costs no lock and no count for this long.
+const OVER_LIMIT_CACHE: Duration = Duration::from_secs(3);
+
 /// The workspace limit of the directory (card LIM-1, [`SandboxDirectory::with_limit`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct SandboxLimit {
@@ -101,6 +105,9 @@ pub struct SandboxLimit {
     pub active_for: Duration,
     /// How often one process moves the time of a running instance on.
     pub refresh: Duration,
+    /// A mark idle of the sweep keeps an admission or a mark younger than this: another
+    /// replica may have woken the instance after this process read its state.
+    pub fresh: Duration,
 }
 
 impl SandboxLimit {
@@ -114,6 +121,7 @@ impl SandboxLimit {
             max,
             active_for: idle + refresh + Self::MARGIN,
             refresh,
+            fresh: Duration::from_secs(60),
         }
     }
 }
@@ -271,6 +279,9 @@ struct Slot {
     /// When this process last moved the slot's running time on (card LIM-1); `None` when it
     /// has not, or marked the instance idle since.
     marked: Option<tokio::time::Instant>,
+    /// Until when this process answers `over_limit` for the key without asking the store
+    /// ([`OVER_LIMIT_CACHE`]).
+    refused_until: Option<tokio::time::Instant>,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -592,6 +603,10 @@ impl SandboxDirectory {
             if matches!(action, Action::Start(_)) && self.inner.spec.is_none() {
                 return Ok(UpstreamAnswer::NotRunning);
             }
+            // Refused a moment ago (card LIM-1): no lock and no count for every reload.
+            if matches!(action, Action::Start(_) | Action::Wake(_)) && self.inner.refused(&key) {
+                return Ok(UpstreamAnswer::OverLimit);
+            }
             let Some(flight) = self.inner.clone().flight(key, epoch, action, &row) else {
                 continue;
             };
@@ -744,9 +759,14 @@ impl Inner {
         if was.is_none() {
             return;
         }
+        // An admission or a mark of the last minute (a wake by another replica after this
+        // process read the state) is kept.
+        let until_within = self
+            .limit
+            .map_or(Duration::ZERO, |l| l.active_for.saturating_sub(l.fresh));
         if let Err(e) = self
             .store
-            .mark_sandbox_idle(key.0, key.1, record_env_of(key.2), id.0)
+            .mark_sandbox_idle(key.0, key.1, record_env_of(key.2), id.0, until_within)
             .await
         {
             tracing::warn!(target: "ruum::apps", error = %e, "could not mark a sandbox slot idle; its time runs out");
@@ -779,11 +799,17 @@ impl Inner {
             .await
         {
             Ok(crate::apps::store::Admission::Admitted) => {
-                self.set_marked_or_insert(key, Some(tokio::time::Instant::now()));
+                let mut slots = self.slots.lock().expect("sandbox slots lock");
+                let slot = slots.entry(*key).or_default();
+                slot.marked = Some(tokio::time::Instant::now());
+                slot.refused_until = None;
                 Ok(())
             }
             Ok(crate::apps::store::Admission::Full { limit }) => {
                 tracing::info!(target: "ruum::apps", tenant = %key.0, limit, "a sandbox start waits for a free place in its workspace");
+                let mut slots = self.slots.lock().expect("sandbox slots lock");
+                slots.entry(*key).or_default().refused_until =
+                    Some(tokio::time::Instant::now() + OVER_LIMIT_CACHE);
                 Err(Flight::OverLimit)
             }
             Err(e) => {
@@ -793,9 +819,13 @@ impl Inner {
         }
     }
 
-    fn set_marked_or_insert(&self, key: &Key, at: Option<tokio::time::Instant>) {
-        let mut slots = self.slots.lock().expect("sandbox slots lock");
-        slots.entry(*key).or_default().marked = at;
+    /// Whether the key was refused by the workspace limit within [`OVER_LIMIT_CACHE`].
+    fn refused(&self, key: &Key) -> bool {
+        let slots = self.slots.lock().expect("sandbox slots lock");
+        slots
+            .get(key)
+            .and_then(|s| s.refused_until)
+            .is_some_and(|t| t > tokio::time::Instant::now())
     }
 
     fn drop_instance(&self, key: &Key, id: InstanceId) {
@@ -895,7 +925,10 @@ impl Inner {
         row: &DeploymentRow,
     ) -> (Flight, Option<(InstanceId, Option<i64>)>) {
         let tenant = key.0;
-        if matches!(action, Action::Wake(_) | Action::Start(_))
+        // A start is admitted in `acquire`, only when it really starts or wakes an instance:
+        // a request to an instance that runs (also one this process does not know) is never
+        // refused (Kimi review of LIM-1).
+        if matches!(action, Action::Wake(_))
             && let Err(refused) = self.admit(&key).await
         {
             return (refused, None);
@@ -927,7 +960,27 @@ impl Inner {
         let (tenant, deployment, env) = key;
         let renv = record_env_of(env);
         let mut abandoned: Option<InstanceId> = None;
+        let mut admitted = false;
         loop {
+            // The workspace limit (card LIM-1), before this flight claims the slot to start an
+            // instance. Not when the shared slot names an instance that this flight has not
+            // found stopped or gone: that one is used (and woken only after an admission).
+            if !admitted && self.limit.is_some() {
+                let live_elsewhere = match self.store.sandbox_slot(tenant, deployment, renv).await {
+                    Ok(Some(slot)) => slot.instance.is_some_and(|i| Some(InstanceId(i)) != dead),
+                    Ok(None) => false,
+                    Err(e) => {
+                        tracing::warn!(target: "ruum::apps", error = %e, "a sandbox slot read failed");
+                        return (Flight::NotRunning, None);
+                    }
+                };
+                if !live_elsewhere {
+                    if let Err(refused) = self.admit(&key).await {
+                        return (refused, None);
+                    }
+                    admitted = true;
+                }
+            }
             let claim = SlotClaim {
                 pending: Uuid::now_v7(),
                 token: Uuid::now_v7(),
@@ -949,7 +1002,10 @@ impl Inner {
             };
             if let Some(id) = slot.instance.map(InstanceId) {
                 // Another replica's instance (or one this process does not know yet).
-                match self.use_instance(key, id, slot.secrets_rev, row).await {
+                match self
+                    .use_instance(key, id, slot.secrets_rev, row, &mut admitted)
+                    .await
+                {
                     Some(out) => return out,
                     None => {
                         dead = Some(id);
@@ -1007,6 +1063,7 @@ impl Inner {
         id: InstanceId,
         rev: Option<i64>,
         row: &DeploymentRow,
+        admitted: &mut bool,
     ) -> Option<Outcome> {
         let tenant = key.0;
         let st = match self.driver.status(tenant, id).await {
@@ -1027,13 +1084,22 @@ impl Inner {
         }
         Some(match st.state {
             InstanceState::Stopped => return None,
-            InstanceState::ScaledToZero => match self.driver.wake(tenant, id).await {
-                Ok(st) => (self.settle(tenant, st).await, Some((id, rev))),
-                Err(e) => {
-                    tracing::warn!(target: "ruum::apps", code = e.code(), "a sandbox wake failed");
-                    (Flight::NotRunning, None)
+            InstanceState::ScaledToZero => {
+                // A wake needs a place under the workspace limit (card LIM-1).
+                if !*admitted && self.limit.is_some() {
+                    if let Err(refused) = self.admit(&key).await {
+                        return Some((refused, None));
+                    }
+                    *admitted = true;
                 }
-            },
+                match self.driver.wake(tenant, id).await {
+                    Ok(st) => (self.settle(tenant, st).await, Some((id, rev))),
+                    Err(e) => {
+                        tracing::warn!(target: "ruum::apps", code = e.code(), "a sandbox wake failed");
+                        (Flight::NotRunning, None)
+                    }
+                }
+            }
             InstanceState::Running | InstanceState::Starting => {
                 (self.settle(tenant, st).await, Some((id, rev)))
             }
@@ -2533,6 +2599,7 @@ mod tests {
             max: 1,
             active_for: Duration::from_secs(600),
             refresh: Duration::from_millis(50),
+            fresh: Duration::from_millis(100),
         };
         let idle = Some(Duration::from_millis(200));
         let (d1, d2) = (
@@ -2584,6 +2651,12 @@ mod tests {
         );
         d1.sweep().await;
         d2.sweep().await;
+        // A refusal is remembered for a moment in the process (no lock for every reload).
+        assert_eq!(
+            d_wait.upstream(&q(waiting)).await.unwrap(),
+            UpstreamAnswer::OverLimit
+        );
+        tokio::time::sleep(OVER_LIMIT_CACHE + Duration::from_millis(100)).await;
         assert!(ready(&d_wait.upstream(&q(waiting)).await.unwrap()));
         assert_eq!(r.starts(), before + 2);
 

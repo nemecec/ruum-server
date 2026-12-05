@@ -1871,13 +1871,21 @@ impl NodeStore for PgNodeStore {
         // typed nodes (the route passes only `webapp`); the scan below stops at the store's scan
         // page (card LIM-1). The index `nodes_trashed_typed_idx` (migration 0025) serves the
         // filter and the order.
-        let sql = format!(
+        // Two statements, so the cursor is always an index bound: a `$3 is null or ...` form
+        // cannot bound a generic plan, and a late page would read every row before the cursor
+        // (Kimi review of LIM-1, finding 6; as `app_deployment_ids_after`).
+        let sql_first = format!(
             "select {COLS} from nodes n where n.tenant_id = $1 \
              and n.trash_root is not null and n.kind = 'typed' and n.trashed_at >= $2 \
-             and lower(n.type) = lower($6) \
-             and ($3::timestamptz is null or n.trashed_at < $3 \
-                  or (n.trashed_at = $3 and n.id > $4)) \
-             order by n.trashed_at desc, n.id limit $5"
+             and lower(n.type) = lower($4) \
+             order by n.trashed_at desc, n.id limit $3"
+        );
+        let sql_after = format!(
+            "select {COLS} from nodes n where n.tenant_id = $1 \
+             and n.trash_root is not null and n.kind = 'typed' and n.trashed_at >= $2 \
+             and lower(n.type) = lower($4) \
+             and (n.trashed_at < $5 or (n.trashed_at = $5 and n.id > $6)) \
+             order by n.trashed_at desc, n.id limit $3"
         );
         // The page and its cursor come only from nodes that the caller may see: rows are read in
         // batches and checked until one more visible node than the page holds is found or the
@@ -1899,15 +1907,19 @@ impl NodeStore for PgNodeStore {
             // Never past the scan page: the last batch reads only what is left of it.
             let take = batch.min(budget - scanned);
             let mut c = self.conn(ctx).await?;
-            let raw = sqlx::query(sqlx::AssertSqlSafe(sql.clone()))
-                .bind(ctx.tenant.0)
-                .bind(oldest)
-                .bind(after.map(|(t, _)| from_micros(t)))
-                .bind(after.map(|(_, i)| i))
-                .bind(take as i64)
-                .bind(node_type)
-                .fetch_all(&mut *c)
-                .await?;
+            let query = match after {
+                None => sqlx::query(sqlx::AssertSqlSafe(sql_first.clone())),
+                Some(_) => sqlx::query(sqlx::AssertSqlSafe(sql_after.clone())),
+            }
+            .bind(ctx.tenant.0)
+            .bind(oldest)
+            .bind(take as i64)
+            .bind(node_type);
+            let query = match after {
+                Some((t, i)) => query.bind(from_micros(t)).bind(i),
+                None => query,
+            };
+            let raw = query.fetch_all(&mut *c).await?;
             c.commit().await?;
             let read = raw.len();
             scanned += read;
