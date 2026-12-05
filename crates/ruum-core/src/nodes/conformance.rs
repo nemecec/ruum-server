@@ -1101,6 +1101,53 @@ async fn trash_by_type(w: &World, b: &dyn Backend) {
             .await
             .is_ok()
     );
+    // Pages and cursors come only from nodes that the caller may see (Kimi review of UI-3): the
+    // guest manages one trashed node between nodes it cannot see, and gets it on the first page,
+    // without an empty page or a cursor that stands for a hidden node.
+    let hidden_old = s
+        .create_typed(&m, typed(w.root, "Hidden old"))
+        .await
+        .unwrap()
+        .value;
+    s.trash(&m, hidden_old.id, None).await.unwrap();
+    let theirs = mk(b, &m, folder(w.root, "Guest managed")).await;
+    w.grant(theirs.id, Role::Manage, w.guest).await;
+    let visible = s
+        .create_typed(&m, typed(theirs.id, "Guest db"))
+        .await
+        .unwrap()
+        .value;
+    s.trash(&m, visible.id, None).await.unwrap();
+    let hidden_new = s
+        .create_typed(&m, typed(w.root, "Hidden new"))
+        .await
+        .unwrap()
+        .value;
+    s.trash(&m, hidden_new.id, None).await.unwrap();
+    let g = w.user(w.guest);
+    let first = s
+        .list_trash_of_type(
+            &g,
+            "database",
+            false,
+            PageRequest {
+                cursor: None,
+                limit: Some(1),
+            },
+        )
+        .await
+        .unwrap();
+    let ids: Vec<NodeId> = first.items.iter().map(|t| t.node.id).collect();
+    assert_eq!(ids, vec![visible.id], "the guest's first page: {ids:?}");
+    assert!(
+        first.next_cursor.is_none(),
+        "a cursor past the guest's only node"
+    );
+    assert_eq!(
+        list(g.clone(), "database").await,
+        vec![(visible.id, visible.id)]
+    );
+
     // Restored with its folder: no longer in the trash.
     s.restore(&m, boxed.id, RestoreRequest::default())
         .await

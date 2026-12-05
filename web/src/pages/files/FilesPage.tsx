@@ -300,7 +300,14 @@ export function FilesPage() {
    */
   async function askTrash(nodes: Node[]) {
     setError(undefined)
-    const apps = await appsIn(nodes)
+    let apps: Node[]
+    try {
+      apps = await appsIn(nodes)
+    } catch (err) {
+      // Not known whether apps go along: nothing moves, the error says to try again.
+      setError(err)
+      return
+    }
     if (apps.length) setTrashAsk({ nodes, apps })
     else await trash(nodes)
   }
