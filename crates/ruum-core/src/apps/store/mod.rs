@@ -906,8 +906,17 @@ pub trait AppStore: Send + Sync {
     /// `reuse_retired_address`, card ADDR-1), in one unit: the retired row of `app.slug` moves
     /// to the new node, its recorded name is cleared and its "moved" page ends. `None` when an
     /// app row holds the slug (also the row of a deleted app whose purge has not finished) or
-    /// the slug was never used in the tenant: nothing is written.
-    async fn insert_app_reusing(&self, ctx: &Context, app: NewApp) -> Result<Option<AppRow>>;
+    /// the slug was never used in the tenant: nothing is written. `entry` (the audit entry of
+    /// the reuse) is recorded in the same unit: in Postgres in the transaction of the change,
+    /// in memory through `audit`, and the change is undone when that record fails (Kimi review
+    /// of ADDR-1, finding 2).
+    async fn insert_app_reusing(
+        &self,
+        ctx: &Context,
+        app: NewApp,
+        audit: &dyn crate::audit::AuditLog,
+        entry: crate::audit::NewAuditEntry,
+    ) -> Result<Option<AppRow>>;
 
     /// Records `name` as the name of the app `node` on its slug's retired row (so a later
     /// refusal can name the app). Does nothing when the row names another node.
@@ -930,8 +939,10 @@ pub trait AppStore: Send + Sync {
         page: PageRequest,
     ) -> Result<Page<RetiredSlug>>;
 
-    /// Makes exactly `slugs` the former addresses whose "moved" page links to the app `target`,
-    /// in one unit, recording `by` (the user) and the time; former addresses that pointed to
+    /// Makes exactly `slugs` the former addresses whose "moved" page links to the app `target`
+    /// in the tenant of `ctx`, in one unit with the audit entry `entry` (as
+    /// [`AppStore::insert_app_reusing`]), recording the user of `ctx` and the time. Rows are
+    /// locked in slug order. Former addresses that pointed to
     /// `target` and are not in `slugs` lose their page. Every slug must be a former address of
     /// the tenant (else `422 validation_failed`, hint `/slugs/<index>`) whose page links to no
     /// other app (else `409 conflict`, hint `moved_elsewhere`); nothing is written on an error.
@@ -939,10 +950,11 @@ pub trait AppStore: Send + Sync {
     /// slug.
     async fn set_moved_from(
         &self,
-        tenant: TenantId,
+        ctx: &Context,
         target: NodeId,
         slugs: &[String],
-        by: Uuid,
+        audit: &dyn crate::audit::AuditLog,
+        entry: crate::audit::NewAuditEntry,
     ) -> Result<Vec<String>>;
 
     /// The row of an app node.
@@ -1598,8 +1610,8 @@ pub(crate) fn moved_elsewhere(slug: &str) -> Error {
 }
 
 /// Checks the `slugs` of [`AppStore::set_moved_from`]: each a valid app slug, at most
-/// [`MAX_MOVED_FROM`], no repeats. The answer is sorted.
-pub(crate) fn moved_from_input(slugs: &[String]) -> Result<Vec<String>> {
+/// [`MAX_MOVED_FROM`], no repeats. The answer is sorted (the order in which the stores lock).
+pub fn moved_from_input(slugs: &[String]) -> Result<Vec<String>> {
     use super::slugs::{SlugKind, is_valid};
     if slugs.len() > MAX_MOVED_FROM {
         return Err(Error::Api(
@@ -1617,4 +1629,9 @@ pub(crate) fn moved_from_input(slugs: &[String]) -> Result<Vec<String>> {
         }
     }
     Ok(seen.into_iter().collect())
+}
+
+/// The index of `slug` in the caller's `slugs` (for the `/slugs/<index>` hint).
+pub(crate) fn input_index(slugs: &[String], slug: &str) -> usize {
+    slugs.iter().position(|s| s == slug).unwrap_or(0)
 }

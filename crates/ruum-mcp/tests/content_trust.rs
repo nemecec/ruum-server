@@ -99,6 +99,7 @@ const UNTRUSTED_FIELDS: &[&str] = &[
     "ResultColumn.source.schema",
     "ResultColumn.source.table",
     "ResultColumn.type",
+    "RetiredAppAddress.used_by_name", // the name of a deleted app (card ADDR-1)
     "SearchHit.path",
     "Tag.name",
     "TelemetryField.field",

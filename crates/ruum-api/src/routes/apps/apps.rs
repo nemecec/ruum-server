@@ -56,24 +56,14 @@ pub async fn create_app(
     RequestContext(ctx): RequestContext,
     JsonBody(b): JsonBody<CreateApp>,
 ) -> ApiResult<(StatusCode, Json<Value>)> {
-    let (w, reused) = state.services.apps.create_reporting(&ctx, b).await?;
-    if reused {
-        // A person gave a former address of the space to this app (card ADDR-1): old links now
-        // open it. After the app exists, as the slug choice of `updateTenant`: a failed write
-        // answers the error, the app stays.
-        let c = crate::auth::current_client();
-        state
-            .services
-            .audit
-            .record(
-                &ctx,
-                NewAuditEntry::new(actions::APP_ADDRESS_REUSED)
-                    .target("node", w.value.node.id)
-                    .client(c.ip, c.user_agent)
-                    .data(json!({ "slug": w.value.slug })),
-            )
-            .await?;
-    }
+    // A reuse of a former address (card ADDR-1) is audited in one unit with the change.
+    let c = crate::auth::current_client();
+    let entry = NewAuditEntry::new(actions::APP_ADDRESS_REUSED).client(c.ip, c.user_agent);
+    let (w, _reused) = state
+        .services
+        .apps
+        .create_reporting(&ctx, b, Some((&*state.services.audit, entry)))
+        .await?;
     Ok((StatusCode::ACCEPTED, app_write(&w)?))
 }
 
@@ -120,23 +110,12 @@ pub async fn set_app_moved_from(
     JsonBody(b): JsonBody<MovedFromBody>,
 ) -> ApiResult<Json<Value>> {
     let id = path_id(node)?;
+    let c = crate::auth::current_client();
+    let entry = NewAuditEntry::new(actions::APP_ADDRESS_MOVED).client(c.ip, c.user_agent);
     let m = state
         .services
         .apps
-        .set_moved_from(&ctx, id, b.slugs)
-        .await?;
-    let c = crate::auth::current_client();
-    let list: Vec<&str> = m.moved_from.iter().map(|a| a.slug.as_str()).collect();
-    state
-        .services
-        .audit
-        .record(
-            &ctx,
-            NewAuditEntry::new(actions::APP_ADDRESS_MOVED)
-                .target("node", id)
-                .client(c.ip, c.user_agent)
-                .data(json!({ "moved_from": list })),
-        )
+        .set_moved_from(&ctx, id, b.slugs, (&*state.services.audit, entry))
         .await?;
     Ok(Json(to_json(&m)?))
 }

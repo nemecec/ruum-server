@@ -156,21 +156,30 @@ impl AppService {
 
     /// `setAppMovedFrom`: makes exactly `slugs` the former addresses that show a "moved" page
     /// linking to the app `id` (an empty list removes them all). See the module docs.
+    /// `audit`: the log and the entry (action and client) of the change; the target and
+    /// `data.moved_from` (the new list) are added here, and the store records it in one unit
+    /// with the change.
     pub async fn set_moved_from(
         &self,
         ctx: &Context,
         id: NodeId,
         slugs: Vec<String>,
+        audit: (&dyn crate::audit::AuditLog, crate::audit::NewAuditEntry),
     ) -> Result<MovedFrom> {
         refuse_share_link(ctx)?;
-        let user = crate::actor::require_user_actor(ctx)?;
+        crate::actor::require_user_actor(ctx)?;
         self.app_node(ctx, id).await?;
         authz::require(&*self.deps.authz, &*self.deps.nodes, ctx, id, Role::Manage).await?;
         self.require_member_person(ctx).await?;
+        let wanted = super::store::moved_from_input(&slugs)?;
+        let (log, entry) = audit;
+        let entry = entry
+            .target("node", id)
+            .data(serde_json::json!({ "moved_from": wanted }));
         let set = self
             .deps
             .store
-            .set_moved_from(ctx.tenant, id, &slugs, user.0)
+            .set_moved_from(ctx, id, &slugs, log, entry)
             .await?;
         let base = self.address_urls(ctx).await?;
         Ok(MovedFrom {

@@ -565,11 +565,7 @@ pub fn cases() -> Vec<Case> {
                 delete_for_good(&cx, &old.id).await?;
                 let (tid, root, _) = new_tenant(&cx, "other space").await?;
                 let theirs = cx
-                    .ok(
-                        Who::Owner,
-                        create_app_at(tid, &root, &name, None),
-                        &[202],
-                    )
+                    .ok(Who::Owner, create_app_at(tid, &root, &name, None), &[202])
                     .await?;
                 check!(
                     theirs["app"]["slug"] == old.slug.as_str(),
@@ -612,16 +608,14 @@ pub fn cases() -> Vec<Case> {
                 "trashNode",
                 "purgeNode",
                 "listRetiredAppAddresses",
+                "updateAgent",
             ],
             "card ADDR-1: a member who repeats createApp with reuse_retired_address gets the \
              deleted app's address (202, the same url); without it 409 slug_retired with \
              details.slug and details.used_by_name; an agent with the flag gets 403 \
              user_required; listRetiredAppAddresses shows the address until it is reused",
             |cx| {
-                let name = format!(
-                    "meadow-{}",
-                    &uuid::Uuid::new_v4().simple().to_string()[..8]
-                );
+                let name = format!("meadow-{}", &uuid::Uuid::new_v4().simple().to_string()[..8]);
                 let first = new_folder(&cx, Who::Member, cx.a().projects, "first").await?;
                 let old = live_app(&cx, &first, &name, STATIC_MANIFEST).await?;
                 let old_url = str_at(
@@ -669,6 +663,8 @@ pub fn cases() -> Vec<Case> {
                     "name": name,
                     "reuse_retired_address": true,
                 }));
+                // An agent that may create apps there (edit on Projects) is still refused.
+                super::api::set_scope(&cx, Who::Agent, Some(cx.a().projects), "edit").await?;
                 cx.refused(Who::Agent, reuse.clone(), 403, &["user_required"])
                     .await?;
                 let made = cx.ok(Who::Member, reuse, &[202]).await?;
@@ -707,21 +703,23 @@ pub fn cases() -> Vec<Case> {
                 "purgeNode",
                 "listRetiredAppAddresses",
                 "setAppMovedFrom",
+                "createTenant",
             ],
             "card ADDR-1: a member with manage on an app shows a moved page at a former address \
              of the tenant (setAppMovedFrom; listed in moved_to), an address of another tenant \
              or one an app holds is 422, an agent gets 403 user_required",
             |cx| {
-                let name = format!(
-                    "hedge-{}",
-                    &uuid::Uuid::new_v4().simple().to_string()[..8]
-                );
+                let name = format!("hedge-{}", &uuid::Uuid::new_v4().simple().to_string()[..8]);
                 let first = new_folder(&cx, Who::Member, cx.a().projects, "first").await?;
                 let old = live_app(&cx, &first, &name, STATIC_MANIFEST).await?;
                 delete_for_good(&cx, &old.id).await?;
                 let target = new_folder(&cx, Who::Member, cx.a().projects, "target").await?;
                 let made = cx
-                    .ok(Who::Member, create_app(&cx, &target, &format!("{name} new")), &[202])
+                    .ok(
+                        Who::Member,
+                        create_app(&cx, &target, &format!("{name} new")),
+                        &[202],
+                    )
                     .await?;
                 let app = str_at(&made, "/app/node/id")?;
                 let set = |slugs: Value| {
@@ -732,13 +730,8 @@ pub fn cases() -> Vec<Case> {
                 cx.refused(Who::Agent, set(json!([old.slug])), 403, &["user_required"])
                     .await?;
                 let held = str_at(&made, "/app/slug")?;
-                cx.refused(
-                    Who::Member,
-                    set(json!([held])),
-                    422,
-                    &["validation_failed"],
-                )
-                .await?;
+                cx.refused(Who::Member, set(json!([held])), 422, &["validation_failed"])
+                    .await?;
                 let done = cx.ok(Who::Member, set(json!([old.slug])), &[200]).await?;
                 check!(
                     done["moved_from"][0]["slug"] == old.slug.as_str(),
@@ -752,15 +745,22 @@ pub fn cases() -> Vec<Case> {
                     )
                     .await?;
                 check!(
-                    listed["items"].as_array().is_some_and(|a| a.iter().any(|i| {
-                        i["slug"] == old.slug.as_str() && i["moved_to"]["app_id"] == app.as_str()
-                    })),
+                    listed["items"]
+                        .as_array()
+                        .is_some_and(|a| a.iter().any(|i| {
+                            i["slug"] == old.slug.as_str()
+                                && i["moved_to"]["app_id"] == app.as_str()
+                        })),
                     "the moved page is not listed: {listed}"
                 );
                 // Tenant B cannot point A's former address at its own app.
                 let (tid, root, _) = new_tenant(&cx, "moved other").await?;
                 let theirs = cx
-                    .ok(Who::Owner, create_app_at(tid, &root, "their app", None), &[202])
+                    .ok(
+                        Who::Owner,
+                        create_app_at(tid, &root, "their app", None),
+                        &[202],
+                    )
                     .await?;
                 let their_app = str_at(&theirs, "/app/node/id")?;
                 cx.refused(
@@ -774,7 +774,9 @@ pub fn cases() -> Vec<Case> {
                 .await?;
                 let cleared = cx.ok(Who::Member, set(json!([])), &[200]).await?;
                 check!(
-                    cleared["moved_from"].as_array().is_some_and(|a| a.is_empty()),
+                    cleared["moved_from"]
+                        .as_array()
+                        .is_some_and(|a| a.is_empty()),
                     "an empty list did not remove the page: {cleared}"
                 );
                 Ok(())

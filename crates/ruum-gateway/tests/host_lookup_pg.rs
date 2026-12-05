@@ -478,7 +478,13 @@ async fn the_moved_lookup_answers_only_the_new_slug(pool: PgPool) {
     store.remove_app(s.tenant, orchard).await.unwrap();
     assert_eq!(moved(host("orchard", "acme", None)).await, None);
     store
-        .set_moved_from(s.tenant, s.garden, &["orchard".to_string()], user.0)
+        .set_moved_from(
+            &ctx(s.tenant, user),
+            s.garden,
+            &["orchard".to_string()],
+            &ruum_core::audit::memory::MemoryAuditLog::default(),
+            ruum_core::audit::NewAuditEntry::new("app.address_moved"),
+        )
         .await
         .unwrap();
     assert_eq!(

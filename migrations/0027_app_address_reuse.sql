@@ -25,15 +25,20 @@
 --    for its own body only, a fixed `search_path`, and it returns only the app slug of the new
 --    address (the tenant slug is the host's own), never an ID, a name or another tenant's data.
 
-alter table retired_app_slugs
-    add column app_name text check (app_name is null or char_length(app_name) between 1 and 255);
+-- The checks are added `not valid` (Kimi review of ADDR-1, finding 1): Postgres then checks new
+-- and changed rows at once but does not scan the table under the `alter table` lock. Every
+-- existing row has the new columns null, so each check holds for it; a later migration may
+-- `validate constraint` them (that step takes a lock that allows reads and writes).
+alter table retired_app_slugs add column app_name text;
 alter table retired_app_slugs add column moved_to_app_node_id uuid;
 alter table retired_app_slugs add column moved_at timestamptz;
 alter table retired_app_slugs add column moved_by uuid;
+alter table retired_app_slugs add constraint retired_app_slugs_app_name_check
+    check (app_name is null or char_length(app_name) between 1 and 255) not valid;
 alter table retired_app_slugs add constraint retired_app_slugs_moved_check check (
     (moved_to_app_node_id is null or kind = 'app')
     and ((moved_to_app_node_id is null) = (moved_at is null))
-);
+) not valid;
 
 create function ruum_app_moved_lookup(p_tenant_slug text, p_app_slug text)
 returns table (app_slug text)

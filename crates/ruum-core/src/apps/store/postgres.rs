@@ -952,7 +952,13 @@ impl AppStore for PgAppStore {
         Ok(Some(row))
     }
 
-    async fn insert_app_reusing(&self, ctx: &Context, app: NewApp) -> Result<Option<AppRow>> {
+    async fn insert_app_reusing(
+        &self,
+        ctx: &Context,
+        app: NewApp,
+        _audit: &dyn crate::audit::AuditLog,
+        entry: crate::audit::NewAuditEntry,
+    ) -> Result<Option<AppRow>> {
         let mut tx = begin_tenant(&self.pool, ctx.tenant).await?;
         // The retired row is locked first: a concurrent reuse of the same slug waits, then
         // finds the slug held (the unique index of `apps`).
@@ -1005,6 +1011,8 @@ impl AppStore for PgAppStore {
         .bind(app.node_id)
         .execute(&mut *tx)
         .await?;
+        // The audit entry of the reuse commits with it, or nothing does.
+        crate::audit::postgres::record_in(&mut tx, ctx, entry).await?;
         tx.commit().await?;
         Ok(Some(row))
     }
@@ -1080,11 +1088,14 @@ impl AppStore for PgAppStore {
 
     async fn set_moved_from(
         &self,
-        tenant: TenantId,
+        ctx: &Context,
         target: NodeId,
         slugs: &[String],
-        by: Uuid,
+        _audit: &dyn crate::audit::AuditLog,
+        entry: crate::audit::NewAuditEntry,
     ) -> Result<Vec<String>> {
+        let tenant = ctx.tenant;
+        let by = ctx.actor.actor.id.0;
         let wanted = moved_from_input(slugs)?;
         let mut tx = begin_tenant(&self.pool, tenant).await?;
         // The target's row is locked: a purge of the target (which clears its pages) waits.
@@ -1098,7 +1109,9 @@ impl AppStore for PgAppStore {
         if exists.is_none() {
             return Err(Error::not_found("app"));
         }
-        for (i, s) in slugs.iter().enumerate() {
+        // Locked in slug order, so two requests never wait for each other's rows (Kimi review
+        // of ADDR-1, finding 3); the hint names the caller's index.
+        for s in &wanted {
             let row: Option<Option<Uuid>> = sqlx::query_scalar(
                 "select r.moved_to_app_node_id from retired_app_slugs r \
                  where r.tenant_id = $1 and r.kind = 'app' and r.slug = $2 \
@@ -1110,7 +1123,7 @@ impl AppStore for PgAppStore {
             .fetch_optional(&mut *tx)
             .await?;
             match row {
-                None => return Err(not_a_former_address(i)),
+                None => return Err(not_a_former_address(input_index(slugs, s))),
                 Some(Some(m)) if m != target.0 => return Err(moved_elsewhere(s)),
                 Some(_) => {}
             }
@@ -1139,6 +1152,7 @@ impl AppStore for PgAppStore {
         .bind(by)
         .execute(&mut *tx)
         .await?;
+        crate::audit::postgres::record_in(&mut tx, ctx, entry).await?;
         tx.commit().await?;
         Ok(wanted)
     }

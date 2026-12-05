@@ -2818,6 +2818,7 @@ pub(crate) async fn former_addresses_stay_in_their_tenant(h: &dyn Harness) {
     let (a, ua) = h.tenant().await;
     let (b, ub) = h.tenant().await;
     let (ca, cb) = (ctx(a, ua), ctx(b, ub));
+    let log = crate::audit::memory::MemoryAuditLog::default();
     let ta = unique("forma");
     let tb = unique("formb");
     s.ensure_tenant_settings(a, std::slice::from_ref(&ta))
@@ -2844,13 +2845,19 @@ pub(crate) async fn former_addresses_stay_in_their_tenant(h: &dyn Harness) {
     assert_eq!(s.retired_slug(a, &old).await.unwrap(), None);
     let y = h.app_node(a, ua).await;
     assert!(
-        s.insert_app_reusing(&ca, app(y, &old))
+        s.insert_app_reusing(&ca, app(y, &old), &log, entry("app.address_reused"))
             .await
             .unwrap()
             .is_none()
     );
     let held = s
-        .set_moved_from(a, target, std::slice::from_ref(&old), ua.0)
+        .set_moved_from(
+            &ca,
+            target,
+            std::slice::from_ref(&old),
+            &log,
+            entry("app.address_moved"),
+        )
         .await
         .unwrap_err();
     assert_eq!(
@@ -2859,10 +2866,15 @@ pub(crate) async fn former_addresses_stay_in_their_tenant(h: &dyn Harness) {
     );
     // A slug the tenant never used is not reusable either.
     assert!(
-        s.insert_app_reusing(&ca, app(y, &unique("never")))
-            .await
-            .unwrap()
-            .is_none()
+        s.insert_app_reusing(
+            &ca,
+            app(y, &unique("never")),
+            &log,
+            entry("app.address_reused")
+        )
+        .await
+        .unwrap()
+        .is_none()
     );
     assert!(s.get_app(a, y).await.unwrap().is_none());
 
@@ -2882,7 +2894,13 @@ pub(crate) async fn former_addresses_stay_in_their_tenant(h: &dyn Harness) {
     let b_slug = unique("bapp");
     assert!(s.insert_app(&cb, app(nb, &b_slug)).await.unwrap().is_some());
     let cross = s
-        .set_moved_from(b, nb, std::slice::from_ref(&old), ub.0)
+        .set_moved_from(
+            &cb,
+            nb,
+            std::slice::from_ref(&old),
+            &log,
+            entry("app.address_moved"),
+        )
         .await
         .unwrap_err();
     assert_eq!(
@@ -2891,7 +2909,7 @@ pub(crate) async fn former_addresses_stay_in_their_tenant(h: &dyn Harness) {
     );
     // A's target is not an app of B.
     assert!(matches!(
-        s.set_moved_from(b, target, &[], ub.0).await,
+        s.set_moved_from(&cb, target, &[], &log, entry("app.address_moved")).await,
         Err(Error::Api(e)) if e.code == ErrorCode::NotFound
     ));
     // B may use the same slug for its own app (hosts carry the tenant slug); A keeps its row.
@@ -2902,9 +2920,15 @@ pub(crate) async fn former_addresses_stay_in_their_tenant(h: &dyn Harness) {
     // A moved page: listed, known to the host check, ended on reuse.
     assert!(!s.app_host_known(&ta, &old, None).await.unwrap());
     assert_eq!(
-        s.set_moved_from(a, target, std::slice::from_ref(&old), ua.0)
-            .await
-            .unwrap(),
+        s.set_moved_from(
+            &ca,
+            target,
+            std::slice::from_ref(&old),
+            &log,
+            entry("app.address_moved")
+        )
+        .await
+        .unwrap(),
         vec![old.clone()]
     );
     let page = s
@@ -2930,7 +2954,13 @@ pub(crate) async fn former_addresses_stay_in_their_tenant(h: &dyn Harness) {
             .is_some()
     );
     let elsewhere = s
-        .set_moved_from(a, other, std::slice::from_ref(&old), ua.0)
+        .set_moved_from(
+            &ca,
+            other,
+            std::slice::from_ref(&old),
+            &log,
+            entry("app.address_moved"),
+        )
         .await
         .unwrap_err();
     assert_eq!(
@@ -2939,7 +2969,13 @@ pub(crate) async fn former_addresses_stay_in_their_tenant(h: &dyn Harness) {
     );
     // Repeats and bad slugs are refused before anything is written.
     let dup = s
-        .set_moved_from(a, target, &[old.clone(), old.clone()], ua.0)
+        .set_moved_from(
+            &ca,
+            target,
+            &[old.clone(), old.clone()],
+            &log,
+            entry("app.address_moved"),
+        )
         .await
         .unwrap_err();
     assert_eq!(
@@ -2949,7 +2985,7 @@ pub(crate) async fn former_addresses_stay_in_their_tenant(h: &dyn Harness) {
 
     // The reuse: the row moves to Y, its name and its page end.
     let reused = s
-        .insert_app_reusing(&ca, app(y, &old))
+        .insert_app_reusing(&ca, app(y, &old), &log, entry("app.address_reused"))
         .await
         .unwrap()
         .expect("reused");
@@ -2959,7 +2995,7 @@ pub(crate) async fn former_addresses_stay_in_their_tenant(h: &dyn Harness) {
     assert!(!s.app_host_known(&ta, &old, None).await.unwrap());
     // The target's list no longer has it; an empty list clears the rest.
     assert!(
-        s.set_moved_from(a, target, &[], ua.0)
+        s.set_moved_from(&ca, target, &[], &log, entry("app.address_moved"))
             .await
             .unwrap()
             .is_empty()
@@ -2970,15 +3006,27 @@ pub(crate) async fn former_addresses_stay_in_their_tenant(h: &dyn Harness) {
     assert_eq!(r.app_name, None);
     assert_eq!(r.moved_to, None);
     // A page to the target ends when the target is purged.
-    s.set_moved_from(a, target, std::slice::from_ref(&old), ua.0)
-        .await
-        .unwrap();
+    s.set_moved_from(
+        &ca,
+        target,
+        std::slice::from_ref(&old),
+        &log,
+        entry("app.address_moved"),
+    )
+    .await
+    .unwrap();
     s.remove_app(a, target).await.unwrap();
     assert_eq!(
         s.retired_slug(a, &old).await.unwrap().unwrap().moved_to,
         None
     );
     assert!(!s.app_host_known(&ta, &old, None).await.unwrap());
+}
+
+/// An audit entry with only its action (Postgres records it in the transaction; the memory
+/// store through the log it is given).
+fn entry(action: &str) -> crate::audit::NewAuditEntry {
+    crate::audit::NewAuditEntry::new(action)
 }
 
 /// The code and hint of an API error.
@@ -3135,6 +3183,67 @@ pub(crate) mod tests {
         assert_eq!(e.http_status(), 500);
         let now = s.tenant_settings(t).await.unwrap().unwrap();
         assert!(!now.public_apps_approved && !now.custom_domains_approved);
+    }
+
+    /// Card ADDR-1 (Kimi review, finding 2): when the memory store's audit record fails, a
+    /// reuse and a moved-page change are undone.
+    #[tokio::test]
+    async fn memory_a_failed_audit_record_undoes_a_reuse_and_a_moved_page() {
+        let s = MemoryAppStore::new(None);
+        let (t, u) = (TenantId::new(), UserId::new());
+        let c = ctx(t, u);
+        s.ensure_tenant_settings(t, &[unique("undo")])
+            .await
+            .unwrap();
+        let (x, target, y) = (NodeId::new(), NodeId::new(), NodeId::new());
+        s.insert_app(&c, app(x, "orchard")).await.unwrap().unwrap();
+        s.insert_app(&c, app(target, "grove"))
+            .await
+            .unwrap()
+            .unwrap();
+        s.note_app_name(t, "orchard", x, "Orchard").await.unwrap();
+        s.remove_app(t, x).await.unwrap();
+        let log = crate::audit::memory::MemoryAuditLog::default();
+        s.set_moved_from(
+            &c,
+            target,
+            &["orchard".into()],
+            &log,
+            entry("app.address_moved"),
+        )
+        .await
+        .unwrap();
+        let e = s
+            .set_moved_from(&c, target, &[], &FailingAudit, entry("app.address_moved"))
+            .await
+            .unwrap_err();
+        assert_eq!(e.http_status(), 500);
+        assert_eq!(
+            s.retired_slug(t, "orchard")
+                .await
+                .unwrap()
+                .unwrap()
+                .moved_to,
+            Some(target)
+        );
+        let e = s
+            .insert_app_reusing(
+                &c,
+                app(y, "orchard"),
+                &FailingAudit,
+                entry("app.address_reused"),
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(e.http_status(), 500);
+        assert!(s.get_app(t, y).await.unwrap().is_none());
+        let r = s.retired_slug(t, "orchard").await.unwrap().unwrap();
+        assert_eq!(r.app_name.as_deref(), Some("Orchard"));
+        assert_eq!(r.moved_to, Some(target));
+        assert_eq!(
+            s.slug_state(t, "orchard", y).await.unwrap(),
+            SlugState::Retired
+        );
     }
 
     #[tokio::test]
