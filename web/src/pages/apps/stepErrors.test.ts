@@ -6,7 +6,7 @@ import type { MessageKey } from '../../i18n'
 import en from '../../locales/en.json'
 import et from '../../locales/et.json'
 import type { Stage } from './api'
-import { stepErrorReport, stepProblem, stepProblemKey } from './stepErrors'
+import { stepErrorReport, stepProblem, stepProblemKey, stepWaitingFor } from './stepErrors'
 
 function failed(name: Stage['name'], code: string, hint: string | null = null, details: Record<string, unknown> = {}): Stage {
   return {
@@ -31,6 +31,11 @@ const cases: [string, Stage, MessageKey][] = [
   ['build_unavailable (another runtime error)', failed('build', 'internal', null, { runtime_error: 'internal' }), 'apps.stepError.ourSide'],
   ['build_unavailable (no OCI image)', failed('build', 'internal'), 'apps.stepError.ourSide'],
   ['runtime_not_ready (build)', failed('build', 'internal'), 'apps.stepError.ourSide'],
+  [
+    'build_slots_busy (card LIM-1: waited too long)',
+    failed('build', 'workspace_limit_reached', 'builds', { limit: 1, waiting: false }),
+    'apps.stepError.buildSlotsBusy',
+  ],
   ['binding_not_allowed', failed('bindings', 'permission_denied', 'binding_not_allowed', { binding: 'db' }), 'apps.error.bindingNotAllowed'],
   ['bindings_not_ready', failed('bindings', 'conflict', 'bindings_not_ready', { binding: 'db' }), 'apps.stepError.bindingsNotReady'],
   ['database branch not ready', failed('bindings', 'conflict', 'database_branch_not_ready'), 'apps.stepError.databaseNotReady'],
@@ -109,5 +114,25 @@ describe('step errors (card P-142)', () => {
       message: 'a message',
       details: { runtime_error: 'runtime_unavailable' },
     })
+  })
+})
+
+describe('a step that waits for a build slot (card LIM-1)', () => {
+  const waiting = (details: Record<string, unknown>): Stage => ({
+    name: 'build',
+    state: 'pending',
+    message: 'this space runs 2 build(s) at a time; this one waits for a free build slot',
+    error: { code: 'workspace_limit_reached', hint: 'builds', details },
+    started_at: null,
+    finished_at: null,
+  })
+
+  it('reads the limit of a pending step with the code, and nothing of another step', () => {
+    expect(stepWaitingFor(waiting({ limit: 2, waiting: true }))).toBe(2)
+    // A limit the page cannot read still says it waits.
+    expect(stepWaitingFor(waiting({ limit: 'x' }))).toBe(1)
+    expect(stepWaitingFor({ ...waiting({ limit: 2 }), state: 'failed' })).toBeNull()
+    expect(stepWaitingFor({ ...waiting({ limit: 2 }), error: null })).toBeNull()
+    expect(stepWaitingFor(failed('build', 'internal'))).toBeNull()
   })
 })

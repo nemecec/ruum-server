@@ -5,6 +5,7 @@
 import type { BadgeTone } from '../../ui'
 import { currentIntl, t, type MessageKey } from '../../i18n'
 import type { App, Deployment, LogRecord, Stage } from './api'
+import { stepWaitingFor } from './stepErrors'
 
 /** The people's name of each step (`AppDeploymentStage.name`). An unknown step keeps its code. */
 const stepKeys: Record<string, MessageKey> = {
@@ -186,6 +187,10 @@ export function stepSummary(d: Deployment, steps: Stage[]): string {
     return t('apps.steps.summary.failed', { n: failed + 1, step: stepName(steps[failed].name) })
   }
   if (isRunning(d)) {
+    // No build slot of the space is free yet (card LIM-1).
+    if (!steps.some((s) => s.state === 'running') && steps.some((s) => stepWaitingFor(s) !== null)) {
+      return t('apps.steps.summary.waiting')
+    }
     let i = steps.findIndex((s) => s.state === 'running')
     if (i < 0) i = steps.findIndex((s) => s.state === 'pending')
     if (i < 0) i = total - 1

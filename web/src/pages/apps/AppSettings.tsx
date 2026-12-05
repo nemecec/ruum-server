@@ -79,17 +79,50 @@ export function manifestAsksPublic(app: App): boolean {
   return manifest?.access === 'public' && (app.settings.access ?? 'platform') !== 'public'
 }
 
+/** The browser storage key of a dismissed access note (card LIM-1, backlog P-161). */
+const ACCESS_NOTE_KEY = 'ruum.apps.manifestAccessNote'
+
+/**
+ * The live deployment whose app.yaml note the person dismissed for this app, in this browser, or
+ * null. The note is per user and app; the server has no place for such a choice yet (its
+ * preferences hold the language only), so the browser keeps it.
+ */
+function dismissedAccessNote(userId: string, appId: string): string | null {
+  try {
+    return localStorage.getItem(`${ACCESS_NOTE_KEY}.${userId}.${appId}`)
+  } catch {
+    return null
+  }
+}
+
 /**
  * "app.yaml asks for anyone on the internet" (card APP-1), with a one-click switch for the people
  * who may make the app public, or the reason why it cannot be public yet. The server checks the
  * same rules again (`updateAppSettings`): the space's approval and an owner or admin.
+ *
+ * Only people who can change the app's settings (`configure`) see it, and each can dismiss it for
+ * the app (card LIM-1, backlog P-161). A dismissal holds for the live version it was made on: a
+ * new live version whose app.yaml asks for public access again shows it again.
  */
 export function ManifestAccessNote({ app, publicApproved, onChanged }: { app: App; publicApproved: boolean | undefined; onChanged: () => void }) {
   const { tenant, isAdmin } = useTenant()
+  const { me } = useSession()
   const { toast } = useToast()
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState<unknown>()
-  if (!manifestAsksPublic(app)) return null
+  const live = app.live_deployment?.id ?? ''
+  const [dismissed, setDismissed] = useState(() => dismissedAccessNote(me.user.id, app.node.id))
+  if (!manifestAsksPublic(app) || !app.my_permissions?.configure) return null
+  if (dismissed !== null && dismissed === live) return null
+
+  function dismiss() {
+    try {
+      localStorage.setItem(`${ACCESS_NOTE_KEY}.${me.user.id}.${app.node.id}`, live)
+    } catch {
+      // Storage can be off; the note then comes back on the next visit.
+    }
+    setDismissed(live)
+  }
   const notApproved = publicApproved === false
   // Every space kind: the server checks the tenant role (Kimi review of APP-1, finding 2).
   const notAdmin = !isAdmin
@@ -114,11 +147,16 @@ export function ManifestAccessNote({ app, publicApproved, onChanged }: { app: Ap
     <Note
       tone="warning"
       action={
-        canSwitch ? (
-          <Button busy={busy} disabled={busy} onClick={() => void open()}>
-            {t('apps.settings.public.confirm')}
+        <Actions>
+          {canSwitch && (
+            <Button busy={busy} disabled={busy} onClick={() => void open()}>
+              {t('apps.settings.public.confirm')}
+            </Button>
+          )}
+          <Button variant="quiet" onClick={dismiss}>
+            {t('apps.manifestAccess.dismiss')}
           </Button>
-        ) : undefined
+        </Actions>
       }
     >
       <Stack gap={2}>
