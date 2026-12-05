@@ -705,6 +705,22 @@ impl RuntimeDriver for MemoryDriver {
         Ok(status)
     }
 
+    async fn instances_of(
+        &self,
+        identity: &WorkloadIdentity,
+    ) -> Result<Vec<InstanceId>, RuntimeError> {
+        let st = self.inner.lock();
+        Ok(st
+            .instances
+            .iter()
+            .filter(|(_, i)| {
+                i.spec.identity == *identity
+                    && !matches!(i.state, InstanceState::Stopped | InstanceState::Exited(_))
+            })
+            .map(|(id, _)| *id)
+            .collect())
+    }
+
     async fn status(
         &self,
         tenant: TenantId,

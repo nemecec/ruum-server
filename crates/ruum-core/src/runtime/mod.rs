@@ -965,7 +965,8 @@ pub trait RuntimeDriver: Send + Sync {
     /// [`RuntimeDriver::start`] with an instance ID that the caller chose (card I6-15): the
     /// sandbox directory writes the ID into the shared slot of the deployment before the start,
     /// so another server replica that finds the slot's start abandoned (its replica crashed)
-    /// can ask whether that instance was made, and use it instead of starting a second one.
+    /// can stop whatever the driver made of it before it starts its own, and every instance of
+    /// the deployment that the slot does not name is known to be stale.
     /// A driver that honours the ID refuses a second start with the same ID, and returns a
     /// status with exactly that ID. The default refuses (`unavailable`): a driver that cannot
     /// honour the ID cannot serve the sandbox directory (Kimi review of I6-15, finding 1); the
@@ -989,6 +990,20 @@ pub trait RuntimeDriver: Send + Sync {
         tenant: TenantId,
         instance: InstanceId,
     ) -> Result<InstanceStatus, RuntimeError>;
+
+    /// The instances of exactly `identity` that the driver keeps and that have not ended
+    /// (starting, running or scaled to zero), across all server processes (card I6-15): the
+    /// sandbox directory's sweep stops those its shared slot does not name. The default
+    /// refuses (`unavailable`); the Kubernetes and memory drivers list them.
+    async fn instances_of(
+        &self,
+        identity: &WorkloadIdentity,
+    ) -> Result<Vec<InstanceId>, RuntimeError> {
+        let _ = identity;
+        Err(RuntimeError::Unavailable {
+            reason: format!("the {} driver does not list instances", self.name()),
+        })
+    }
 
     /// Stops the instance and frees its sandbox. Stopping a stopped instance does nothing. The
     /// logs stay readable while the driver keeps the instance. A driver may forget an ended

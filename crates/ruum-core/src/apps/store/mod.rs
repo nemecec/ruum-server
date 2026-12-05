@@ -763,8 +763,8 @@ pub struct SlotClaim {
     pub lease: std::time::Duration,
     /// The slot's instance that the caller found stopped or gone: it may be replaced.
     pub replaces: Option<Uuid>,
-    /// The slot's abandoned start (its lease ran out) whose instance the caller found not made:
-    /// it may be replaced.
+    /// The slot's abandoned start (its lease ran out), whose instance the caller found gone or
+    /// stopped (it stops what the driver made of it first): it may be replaced.
     pub abandoned: Option<Uuid>,
 }
 

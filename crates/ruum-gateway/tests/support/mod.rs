@@ -177,6 +177,12 @@ impl RuntimeDriver for CountingDriver {
     async fn stop(&self, t: TenantId, i: InstanceId) -> Result<(), RuntimeError> {
         self.inner.stop(t, i).await
     }
+    async fn instances_of(
+        &self,
+        identity: &ruum_core::runtime::WorkloadIdentity,
+    ) -> Result<Vec<InstanceId>, RuntimeError> {
+        self.inner.instances_of(identity).await
+    }
     async fn touch(&self, t: TenantId, i: InstanceId) -> Result<(), RuntimeError> {
         self.inner.touch(t, i).await
     }

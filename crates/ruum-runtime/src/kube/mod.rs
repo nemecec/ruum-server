@@ -3363,6 +3363,40 @@ impl RuntimeDriver for KubeDriver {
         Ok(inner.status_of(&rec, Health::Unknown))
     }
 
+    /// The records with the identity's labels, whose record names exactly the identity and has
+    /// not ended (card I6-15). Static instances run no code and are not listed.
+    async fn instances_of(
+        &self,
+        identity: &WorkloadIdentity,
+    ) -> Result<Vec<InstanceId>, RuntimeError> {
+        let inner = &self.inner;
+        let (tenant, app, deployment) = (
+            identity.tenant.0.to_string(),
+            identity.app.0.to_string(),
+            identity.deployment.to_string(),
+        );
+        let mut sel: Vec<(&str, &str)> = vec![
+            (LABEL_MANAGED, MANAGED),
+            (crate::driver::LABEL_TENANT, tenant.as_str()),
+            (crate::driver::LABEL_APP, app.as_str()),
+            (crate::driver::LABEL_DEPLOYMENT, deployment.as_str()),
+            (crate::driver::LABEL_ENV, identity.environment.as_str()),
+        ];
+        for (k, v) in &inner.cfg.extra_labels {
+            sel.push((k.as_str(), v.as_str()));
+        }
+        let records = inner.api.list(Kind::ConfigMap, &sel).await?;
+        Ok(records
+            .iter()
+            .filter_map(pod::read_record)
+            .filter(|(rec, _)| {
+                rec.identity == *identity
+                    && !matches!(rec.state, InstanceState::Stopped | InstanceState::Exited(_))
+            })
+            .map(|(rec, _)| rec.instance)
+            .collect())
+    }
+
     async fn status(
         &self,
         tenant: TenantId,
