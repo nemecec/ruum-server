@@ -2,13 +2,23 @@
 // are written for agents and developers, in English; the UI shows them only in the "Details"
 // disclosure of an error note. The copy is in the catalogue, one message per error code.
 
-import { t, type MessageKey } from '../i18n'
+import { t, type ItemKind, type MessageKey } from '../i18n'
 import { RuumApiError, type ApiError } from './client'
 
 /** What the UI knows about the place of the error, to fill in the copy. */
 export type ErrorContext = {
   /** The name of the item the person worked on, for `name_taken` and `version_mismatch`. */
   name?: string
+  /**
+   * The kind of the item the person worked on, for `not_found` and `version_mismatch` ("This
+   * folder isn't here any more"). Unset: the copy says "item" (card ET-KIND).
+   */
+  kind?: ItemKind
+  /**
+   * The kind of the item that already has the name, for `name_taken`, when the screen knows it.
+   * It is another item than `kind`: a folder can be renamed to the name of a file.
+   */
+  takenKind?: ItemKind
   /** The space, for `permission_denied` and `quota_exceeded`. */
   space?: string
   /** The person shared an item (`addGrant`): `rate_limited` then has the sharing copy. */
@@ -32,7 +42,13 @@ const knownLimits = new Set(['members', 'agents'])
 
 /** The copy of an error code that needs only the context. */
 const simple = (key: MessageKey) => (_e: { message: string }, ctx: ErrorContext) =>
-  t(key, { name: ctx.name ?? '', space: ctx.space ?? '', hasName: ctx.name ? 'yes' : 'no', hasSpace: ctx.space ? 'yes' : 'no' })
+  t(key, {
+    name: ctx.name ?? '',
+    space: ctx.space ?? '',
+    hasName: ctx.name ? 'yes' : 'no',
+    hasSpace: ctx.space ? 'yes' : 'no',
+    itemKind: ctx.kind ?? 'other',
+  })
 
 /**
  * The copy of each error code, from the catalogue (`error.<code>`). Codes marked "agents only"
@@ -51,7 +67,8 @@ export const errorCopy: Record<Code, (e: { message: string }, ctx: ErrorContext)
   conflict: simple('error.conflict'),
   name_taken: (e, ctx) => {
     const name = ctx.name ?? nameInMessage(e.message)
-    return name ? t('error.name_taken.named', { name }) : t('error.name_taken')
+    const itemKind = ctx.takenKind ?? 'other'
+    return name ? t('error.name_taken.named', { name, itemKind }) : t('error.name_taken', { itemKind })
   },
   version_mismatch: simple('error.version_mismatch'),
   precondition_failed: simple('error.version_mismatch'),

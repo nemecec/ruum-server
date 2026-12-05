@@ -69,7 +69,7 @@ import { UploadMenu } from './UploadMenu'
 import { ConflictDialog, type ConflictChoice } from './uploads'
 import { useUploads, useUploadsDone, type UploadPlan } from './useUploads'
 import { VersionsPanel } from './VersionsPanel'
-import { currentIntl, t } from '../../i18n'
+import { currentIntl, itemKindOf, t } from '../../i18n'
 import { dropEntries, entriesFromDrop, entriesFromPicker } from '../../upload/folder'
 
 /**
@@ -330,11 +330,13 @@ export function FilesPage() {
       if (nodes.some((n) => n.id === selectedId)) select(null)
       reload()
       focusPageHeading()
-      toast(done.length === 1 ? t('files.trashed.one', { name: done[0].name }) : t('files.trashed', { n: done.length }), {
+      // The toasts name the kind of the items: "Moved 3 files to the trash." (card ET-KIND).
+      const itemKind = itemKindOf(done)
+      toast(done.length === 1 ? t('files.trashed.one', { name: done[0].name }) : t('files.trashed', { n: done.length, itemKind }), {
         undo: async () => {
           await undo()
           reload()
-          return done.length === 1 ? t('files.restored.one', { name: done[0].name }) : t('files.restored', { n: done.length })
+          return done.length === 1 ? t('files.restored.one', { name: done[0].name }) : t('files.restored', { n: done.length, itemKind })
         },
       })
     } catch (err) {
@@ -350,11 +352,12 @@ export function FilesPage() {
     reload()
     focusPageHeading()
     const folder = folderLabel(target)
-    toast(done.length === 1 ? t('files.moved.one', { name: done[0].name, folder }) : t('files.moved', { n: done.length, folder }), {
+    const itemKind = itemKindOf(done)
+    toast(done.length === 1 ? t('files.moved.one', { name: done[0].name, folder }) : t('files.moved', { n: done.length, folder, itemKind }), {
       undo: async () => {
         await undo()
         reload()
-        return done.length === 1 ? t('files.movedBack.one', { name: done[0].name }) : t('files.movedBack', { n: done.length })
+        return done.length === 1 ? t('files.movedBack.one', { name: done[0].name }) : t('files.movedBack', { n: done.length, itemKind })
       },
     })
   }
@@ -453,7 +456,7 @@ export function FilesPage() {
                 {folderUpload.ui}
                 {checkedNodes.length > 0 && (
                   <SelectionBar label={t('files.selection')}>
-                    <span>{t('files.selected', { n: checkedNodes.length })}</span>
+                    <span>{t('files.selected', { n: checkedNodes.length, itemKind: itemKindOf(checkedNodes) })}</span>
                     {canEdit && (
                       <>
                         <Button size="sm" onClick={() => setMoving(checkedNodes)}>
@@ -505,6 +508,10 @@ export function FilesPage() {
                     initial=""
                     placeholder={t('files.newFolder.placeholder')}
                     submitLabel={t('common.create')}
+                    takenKind={(name) => {
+                      const taken = children.data?.items.find((n) => nameKey(n.name) === nameKey(name))
+                      return taken ? itemKindOf([taken]) : undefined
+                    }}
                     onClose={() => setNewFolder(false)}
                     onSubmit={async (name) => {
                       await unwrap(client.POST('/v1/nodes', { body: { parent_id: folder.id, name, kind: 'folder' } }))
@@ -542,7 +549,7 @@ export function FilesPage() {
                     title={
                       trashAsk.nodes.length === 1
                         ? t('files.trashApp.title', { name: trashAsk.nodes[0].name })
-                        : t('files.trashApp.titleMany', { n: trashAsk.nodes.length })
+                        : t('files.trashApp.titleMany', { n: trashAsk.nodes.length, itemKind: itemKindOf(trashAsk.nodes) })
                     }
                     message={trashAppMessage(trashAsk.nodes, trashAsk.apps)}
                     confirmLabel={t('files.toTrash')}

@@ -25,7 +25,7 @@ import {
   TextInput,
 } from '../../ui'
 import { isNoAccess, listSharedWithMe, loadAncestors, type Node } from './api'
-import { t } from '../../i18n'
+import { itemKindOf, t, type ItemKind } from '../../i18n'
 
 /** A dialog with one name field, for "New folder", "Rename" and version names. */
 export function NameDialog(props: {
@@ -41,6 +41,11 @@ export function NameDialog(props: {
   /** Select the name without its extension when the dialog opens (Rename of a file). */
   selectBase?: boolean
   help?: string
+  /**
+   * The kind of the item that has this name in the folder, when the page knows it: a `name_taken`
+   * error then says "There's already a folder called ..." (card ET-KIND).
+   */
+  takenKind?: (name: string) => ItemKind | undefined
 }) {
   const [name, setName] = useState(props.initial)
   const [error, setError] = useState<unknown>()
@@ -73,7 +78,7 @@ export function NameDialog(props: {
             onChange={(e) => setName(e.target.value)}
           />
         </Field>
-        <ErrorNote error={error} context={{ name: name.trim() }} />
+        <ErrorNote error={error} context={{ name: name.trim(), takenKind: props.takenKind?.(name.trim()) }} />
         <Actions>
           <Button onClick={props.onClose}>{t('common.cancel')}</Button>
           <Button type="submit" variant="primary" disabled={busy || (!props.allowEmpty && !name.trim())} busy={busy}>
@@ -408,7 +413,7 @@ export function MoveDialog(props: { nodes: Node[]; open: boolean; onClose: () =>
   const [error, setError] = useState<unknown>()
   const { nodes } = props
   const first = nodes[0]
-  const title = nodes.length === 1 ? t('move.title.one', { name: first.name }) : t('move.title', { n: nodes.length })
+  const title = nodes.length === 1 ? t('move.title.one', { name: first.name }) : t('move.title', { n: nodes.length, itemKind: itemKindOf(nodes) })
   const sameParent = nodes.every((n) => n.parent_id === first.parent_id)
   // On the phone the details panel is a modal sheet and the list under it is `inert`; the dialog
   // goes to the end of the body, so Move opened from the panel stays usable (card UX-3).

@@ -31,7 +31,7 @@ import {
   TextArea,
   TextInput,
 } from '../../ui'
-import { t, tr } from '../../i18n'
+import { itemKindOf, t, tr, type ItemKind } from '../../i18n'
 
 const roles: Schemas['Role'][] = ['view', 'comment', 'edit', 'manage']
 const linkRoles: Schemas['ShareLinkRole'][] = ['view', 'comment', 'edit']
@@ -264,6 +264,7 @@ export function ShareDialog(props: { node: Node; open: boolean; onClose: () => v
             team={team}
             membersCanShare={policy.members_can_share}
             itemName={node.name}
+            itemKind={itemKindOf([node])}
             match={match}
             allowGuests={policy.allow_guests}
             guestCaller={myTenantRole === 'guest'}
@@ -627,6 +628,8 @@ function AddPersonForm(props: {
   team: boolean
   membersCanShare: boolean
   itemName: string
+  /** The kind of the item: the copy names it (et "faili {item}", card ET-KIND). */
+  itemKind: ItemKind
   match: (email: string) => EmailMatch
   allowGuests: boolean
   guestCaller: boolean
@@ -728,7 +731,7 @@ function AddPersonForm(props: {
           </Note>
         ) : (
           <Text tone="muted" size="sm">
-            {t('share.add.inSpace', { name: person.display_name || person.email, space: spaceName, item: props.itemName })}
+            {t('share.add.inSpace', { name: person.display_name || person.email, space: spaceName, item: props.itemName, itemKind: props.itemKind })}
           </Text>
         ))}
       {emailGrant && (
@@ -739,7 +742,13 @@ function AddPersonForm(props: {
       {outside &&
         (props.allowGuests ? (
           <Text tone="muted" size="sm">
-            {t('share.add.outside', { email: email.trim(), item: props.itemName, space: spaceName, personal: props.personal ? 'yes' : 'no' })}
+            {t('share.add.outside', {
+              email: email.trim(),
+              item: props.itemName,
+              itemKind: props.itemKind,
+              space: spaceName,
+              personal: props.personal ? 'yes' : 'no',
+            })}
           </Text>
         ) : (
           <Note tone="warning" role="note">
@@ -770,6 +779,7 @@ function AddPersonForm(props: {
         <Text tone="muted" size="sm">
           {tr('share.add.useLink', {
             item: props.itemName,
+            itemKind: props.itemKind,
             button: (chunks) => (
               <Button variant="link" onClick={props.onUseLink}>
                 {chunks}

@@ -70,7 +70,7 @@ describe('file browser', () => {
     const input = within(d).getByRole('textbox', { name: 'Folder name' })
     await user.type(input, 'Photos{Enter}')
     // Copy for people (copy.md section 4), not the API's message.
-    expect(await within(d).findByRole('alert')).toHaveTextContent("There's already an item called Photos here. Pick another name.")
+    expect(await within(d).findByRole('alert')).toHaveTextContent("There's already a folder called Photos here. Pick another name.")
     // The code and the API's message stay in the "Details" disclosure.
     expect(within(within(d).getByRole('alert')).getByText('Details')).toBeInTheDocument()
   })
@@ -325,5 +325,99 @@ describe('file browser', () => {
     await user.click(screen.getByRole('button', { name: 'Load more' }))
     await waitFor(() => expect(within(table).getAllByRole('row')).toHaveLength(106))
     expect(screen.queryByRole('button', { name: 'Load more' })).not.toBeInTheDocument()
+  })
+})
+
+// The messages of move and trash name the kind of the items (card ET-KIND): one item by its
+// name, several files "files", several folders "folders", and a mix "items".
+describe('move and trash name the kind of the items', () => {
+  /** A second file at the top of the personal space, so two files can be picked there. */
+  function addIdeas() {
+    const notes = db.nodes.find((n) => n.id === ids.notes)!
+    db.nodes.push({ ...notes, id: '0190a000-0000-7000-8000-0000000009a1', name: 'ideas.md' })
+  }
+  const bar = () => screen.getByRole('region', { name: 'Selection' })
+
+  it('one folder: the toasts name it', async () => {
+    const { user } = renderApp(`${personal}/files`)
+    await choose(user, 'Actions for Photos', 'Move')
+    const d = await dialog('Move Photos')
+    await user.click(await within(d).findByRole('radio', { name: 'Documents' }))
+    await user.click(await within(d).findByRole('button', { name: 'Move to “Documents”' }))
+    expect(await screen.findByText('Moved Photos to Documents.')).toBeInTheDocument()
+    await choose(user, 'Actions for Documents', 'Move to trash')
+    const toast = (await screen.findByText('Moved Documents to the trash.')).closest('.ui-toast') as HTMLElement
+    await user.click(within(toast).getByRole('button', { name: 'Undo' }))
+    expect(await screen.findByText('Restored Documents.')).toBeInTheDocument()
+  })
+
+  it('several files: "files" in the selection, the move dialog and the toasts', async () => {
+    addIdeas()
+    const { user } = renderApp(`${personal}/files`)
+    await user.click(await screen.findByRole('checkbox', { name: 'Select notes.md' }))
+    await user.click(screen.getByRole('checkbox', { name: 'Select ideas.md' }))
+    expect(within(bar()).getByText('2 files selected')).toBeInTheDocument()
+    await user.click(within(bar()).getByRole('button', { name: 'Move' }))
+    const d = await dialog('Move 2 files')
+    await user.click(await within(d).findByRole('radio', { name: 'Photos' }))
+    await user.click(await within(d).findByRole('button', { name: 'Move to “Photos”' }))
+    expect(await screen.findByText('Moved 2 files to Photos.')).toBeInTheDocument()
+    await user.click(screen.getByRole('button', { name: 'Undo' }))
+    expect(await screen.findByText('Moved 2 files back.')).toBeInTheDocument()
+
+    await user.click(await screen.findByRole('checkbox', { name: 'Select notes.md' }))
+    await user.click(screen.getByRole('checkbox', { name: 'Select ideas.md' }))
+    await user.click(within(bar()).getByRole('button', { name: 'Move to trash' }))
+    expect(await screen.findByText('Moved 2 files to the trash.')).toBeInTheDocument()
+    await user.click(screen.getByRole('button', { name: 'Undo' }))
+    expect(await screen.findByText('Restored 2 files.')).toBeInTheDocument()
+  })
+
+  it('several folders: "folders" in the selection and the toasts', async () => {
+    const { user } = renderApp(`${personal}/files`)
+    await user.click(await screen.findByRole('checkbox', { name: 'Select Documents' }))
+    await user.click(screen.getByRole('checkbox', { name: 'Select Photos' }))
+    expect(within(bar()).getByText('2 folders selected')).toBeInTheDocument()
+    await user.click(within(bar()).getByRole('button', { name: 'Move to trash' }))
+    expect(await screen.findByText('Moved 2 folders to the trash.')).toBeInTheDocument()
+    await user.click(screen.getByRole('button', { name: 'Undo' }))
+    expect(await screen.findByText('Restored 2 folders.')).toBeInTheDocument()
+  })
+
+  it('a mix: "items" in the selection and the toasts', async () => {
+    const { user } = renderApp(`${personal}/files`)
+    await user.click(await screen.findByRole('checkbox', { name: 'Select notes.md' }))
+    await user.click(screen.getByRole('checkbox', { name: 'Select Photos' }))
+    expect(within(bar()).getByText('2 items selected')).toBeInTheDocument()
+    await user.click(within(bar()).getByRole('button', { name: 'Move to trash' }))
+    expect(await screen.findByText('Moved 2 items to the trash.')).toBeInTheDocument()
+    await user.click(screen.getByRole('button', { name: 'Undo' }))
+    expect(await screen.findByText('Restored 2 items.')).toBeInTheDocument()
+  })
+
+  it('emptying the trash names the kind of what is in it', async () => {
+    const { user } = renderApp(`${personal}/trash`)
+    await user.click(await screen.findByRole('button', { name: 'Empty trash' }))
+    let d = await dialog('Delete 1 file for good?')
+    await user.click(within(d).getByRole('button', { name: 'Cancel' }))
+
+    // A folder in the trash as well: a mix.
+    db.nodes.find((n) => n.id === ids.photos)!.trashed_at = '2026-11-04T11:00:00Z'
+    await user.click(screen.getByRole('link', { name: 'Files' }))
+    await user.click(await screen.findByRole('link', { name: 'Trash' }))
+    expect(await screen.findByRole('button', { name: 'Restore Photos' })).toBeInTheDocument()
+    await user.click(screen.getByRole('button', { name: 'Empty trash' }))
+    d = await dialog('Delete 2 items for good?')
+    await user.click(within(d).getByRole('button', { name: 'Delete 2 items for good' }))
+    expect(await screen.findByText('Deleted 2 items for good.')).toBeInTheDocument()
+  })
+
+  it('a folder name that a folder has already: the error names the folder (Estonian too)', async () => {
+    db.preferences = { locale: 'et' }
+    const { user } = renderApp(`${personal}/files`)
+    await user.click(await screen.findByRole('button', { name: 'Uus kaust' }))
+    const d = await dialog('Uus kaust')
+    await user.type(within(d).getByRole('textbox'), 'Photos{Enter}')
+    expect(await within(d).findByRole('alert')).toHaveTextContent('Siin on juba kaust nimega Photos. Vali teine nimi.')
   })
 })

@@ -49,7 +49,7 @@ separated by " / " or "; " and pair by position; one Estonian entry stands for a
 
 | Term | Meaning | Never | Estonian |
 |---|---|---|---|
-| item | A file or folder, when the kind does not matter (et: always "fail või kaust", in the plural often "failid ja kaustad"; not "üksus": the person decided 2026-12-05 that "üksus" sounds weird) | node, object, entry, resource; et: üksus | fail või kaust (fail-, kaust-) |
+| item | A file or folder, when the kind does not matter (et: always "fail või kaust", in the plural often "failid ja kaustad"; not "üksus": the person decided 2026-12-05 that "üksus" sounds weird). When the screen knows the kind, the message names it with the `itemKind` select: "3 files" / „3 faili“, "2 folders" / „2 kausta“, and "items" / „fail või kaust“ only for a mix or an unknown kind (card ET-KIND) | node, object, entry, resource; et: üksus | fail või kaust (fail-, kaust-) |
 | file / folder | | document (for any file), directory | fail (fail-) / kaust (kaust-) |
 | Files | The top of the tree, and the page | root, home, drive | Failid (fail-) |
 | tag | A word you attach to items | label, category | silt (silt-, sildi-, silte-) |
