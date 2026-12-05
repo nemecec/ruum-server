@@ -1875,7 +1875,11 @@ impl NodeStore for PgNodeStore {
         // (Kimi review of UI-3, finding 1).
         let batch = (limit + 1).max(100);
         let mut items: Vec<TrashedNode> = Vec::new();
+        let mut scanned = 0usize;
         loop {
+            if scanned >= rules::TRASH_SCAN_BUDGET {
+                return Err(rules::trash_scan_exhausted());
+            }
             let mut c = self.conn(ctx).await?;
             let raw = sqlx::query(sqlx::AssertSqlSafe(sql.clone()))
                 .bind(ctx.tenant.0)
@@ -1888,6 +1892,7 @@ impl NodeStore for PgNodeStore {
                 .await?;
             c.commit().await?;
             let read = raw.len();
+            scanned += read;
             let rows = raw
                 .iter()
                 .map(|r| {
