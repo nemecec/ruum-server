@@ -124,15 +124,18 @@ pub fn limit_reached(kind: &'static str, limit: u32) -> Error {
 }
 
 /// A held build slot (see the module docs). Its lease is renewed in a task while it lives;
-/// dropping it frees the slot.
+/// dropping it frees the slot. When the lease is lost (the store said so, or no renewal
+/// succeeded for a whole lease), [`Self::lost`] resolves: the holder stops its work, because
+/// another build may have taken the place (Kimi review of LIM-1, finding 1). The start check
+/// takes the slot into its cleanup, so the slot is freed only once its instance is stopped
+/// ([`super::deployments::node22`]).
 pub(crate) struct BuildSlot {
     store: Arc<dyn AppStore>,
     tenant: TenantId,
     deployment: Uuid,
     token: Uuid,
     renew: Option<tokio::task::JoinHandle<()>>,
-    /// Freed by [`Self::release`]: the drop has nothing to do.
-    released: bool,
+    lost: tokio::sync::watch::Receiver<bool>,
 }
 
 impl BuildSlot {
@@ -154,24 +157,32 @@ impl BuildSlot {
                 let every = (limits.build_lease / 3).max(Duration::from_millis(10));
                 let lease = limits.build_lease;
                 let renewing = store.clone();
+                let (lost_tx, lost) = tokio::sync::watch::channel(false);
                 let renew = tokio::spawn(async move {
                     let mut tick = tokio::time::interval(every);
                     tick.tick().await;
+                    // The lease runs from the last successful renewal (or the claim).
+                    let mut renewed = tokio::time::Instant::now();
                     loop {
                         tick.tick().await;
                         match renewing
                             .renew_build_slot(tenant, deployment, token, lease)
                             .await
                         {
-                            Ok(true) => {}
+                            Ok(true) => renewed = tokio::time::Instant::now(),
                             Ok(false) => {
                                 tracing::warn!(target: "ruum::apps", %tenant, %deployment,
-                                    "a build slot was lost (its lease ran out); the build goes on");
+                                    "a build slot was lost (its lease ran out); its work stops");
+                                let _ = lost_tx.send(true);
                                 return;
                             }
                             Err(e) => {
                                 tracing::warn!(target: "ruum::apps", %tenant, error = %e,
                                     "could not renew a build slot; the next tick tries again");
+                                if renewed.elapsed() >= lease {
+                                    let _ = lost_tx.send(true);
+                                    return;
+                                }
                             }
                         }
                     }
@@ -182,7 +193,7 @@ impl BuildSlot {
                     deployment,
                     token,
                     renew: Some(renew),
-                    released: false,
+                    lost,
                 }))
             }
         }
@@ -190,20 +201,14 @@ impl BuildSlot {
 }
 
 impl BuildSlot {
-    /// Frees the slot now (the drop frees it in a task).
-    pub(crate) async fn release(mut self) {
-        if let Some(r) = self.renew.take() {
-            r.abort();
+    /// Resolves when the lease of the slot is lost; never while it is held.
+    pub(crate) fn lost(&self) -> impl std::future::Future<Output = ()> + Send + 'static {
+        let mut rx = self.lost.clone();
+        async move {
+            if rx.wait_for(|l| *l).await.is_err() {
+                std::future::pending::<()>().await;
+            }
         }
-        if let Err(e) = self
-            .store
-            .release_build_slot(self.tenant, self.deployment, self.token)
-            .await
-        {
-            tracing::warn!(target: "ruum::apps", tenant = %self.tenant, error = %e,
-                "could not free a build slot; its lease runs out");
-        }
-        self.released = true;
     }
 }
 
@@ -211,9 +216,6 @@ impl Drop for BuildSlot {
     fn drop(&mut self) {
         if let Some(r) = self.renew.take() {
             r.abort();
-        }
-        if self.released {
-            return;
         }
         let (store, tenant, deployment, token) =
             (self.store.clone(), self.tenant, self.deployment, self.token);
@@ -257,6 +259,49 @@ mod tests {
         ] {
             assert!(WorkspaceLimits::from_lookup(set(s, b)).is_err(), "{s} {b}");
         }
+    }
+
+    /// Finding 1 of the Kimi review: a slot whose renewal is refused (here: its deployment and
+    /// so its slot are gone) says so, and its work can stop; a held slot never says so.
+    #[tokio::test]
+    async fn a_lost_lease_is_signalled() {
+        use crate::apps::store::conformance::{app, ctx, deployment};
+        use crate::apps::store::memory::MemoryAppStore;
+        use crate::apps::store::{DeploymentState, Environment};
+        let store: Arc<dyn AppStore> = Arc::new(MemoryAppStore::new(None));
+        let (t, u, n) = (TenantId::new(), crate::UserId::new(), crate::NodeId::new());
+        let c = ctx(t, u);
+        store
+            .insert_app(&c, app(n, "lost-lease"))
+            .await
+            .unwrap()
+            .unwrap();
+        let d = store
+            .insert_deployment(
+                &c,
+                deployment(n, Environment::Preview, DeploymentState::Running),
+            )
+            .await
+            .unwrap()
+            .id;
+        let limits = WorkspaceLimits {
+            build_lease: Duration::from_millis(150),
+            ..WorkspaceLimits::default()
+        };
+        let slot = BuildSlot::claim(store.clone(), &limits, t, d)
+            .await
+            .unwrap()
+            .unwrap();
+        // Held and renewed: not lost after several leases.
+        assert!(
+            tokio::time::timeout(Duration::from_millis(600), slot.lost())
+                .await
+                .is_err()
+        );
+        store.remove_app(t, n).await.unwrap();
+        tokio::time::timeout(Duration::from_secs(2), slot.lost())
+            .await
+            .expect("the lost lease is signalled");
     }
 
     #[test]

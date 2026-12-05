@@ -1047,13 +1047,16 @@ pub trait AppStore: Send + Sync {
     ) -> Result<()>;
 
     /// The slot's instance `instance` scaled to zero, stopped or ended: it no longer counts as
-    /// running. Nothing when the slot names another instance.
+    /// running. Nothing when the slot names another instance, or when its `active_until` lies
+    /// more than `until_within` from now: an admission or a mark that came after the caller
+    /// looked at the instance (a wake by another replica) is kept.
     async fn mark_sandbox_idle(
         &self,
         tenant: TenantId,
         deployment: Uuid,
         environment: Environment,
         instance: Uuid,
+        until_within: std::time::Duration,
     ) -> Result<()>;
 
     /// The workspace limit on builds (card LIM-1): under the workspace's lock, counts the build

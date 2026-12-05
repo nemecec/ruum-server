@@ -813,7 +813,12 @@ impl AppStore for MemoryAppStore {
                 *t == tenant && (*d, *e) != (deployment, environment) && slot.running(now)
             })
             .count();
-        if others >= limit as usize {
+        // A slot that counts already takes no new place (also over a lowered limit).
+        let own = st
+            .sandbox_slots
+            .get(&(tenant, deployment, environment))
+            .is_some_and(|s| s.running(now));
+        if !own && others >= limit as usize {
             return Ok(Admission::Full { limit });
         }
         let slot = st
@@ -849,12 +854,15 @@ impl AppStore for MemoryAppStore {
         deployment: Uuid,
         environment: Environment,
         instance: Uuid,
+        until_within: std::time::Duration,
     ) -> Result<()> {
+        let limit = std::time::Instant::now() + until_within;
         if let Some(slot) = self
             .st()
             .sandbox_slots
             .get_mut(&(tenant, deployment, environment))
             && slot.instance == Some(instance)
+            && slot.active_until.is_some_and(|t| t <= limit)
         {
             slot.active_until = None;
         }

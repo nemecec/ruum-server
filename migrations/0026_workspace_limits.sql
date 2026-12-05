@@ -25,6 +25,13 @@ alter table tenants
     add column max_sandboxes integer check (max_sandboxes is null or max_sandboxes between 1 and 10000),
     add column max_builds integer check (max_builds is null or max_builds between 1 and 1000);
 
+-- The slots that may run, for the count of an admission: it never reads the whole history of
+-- a tenant's deployments (Kimi review of LIM-1). `sandbox_slots` is small (one row per
+-- deployment that ran a sandbox, since migration 0023), so a plain index build holds its
+-- SHARE lock only briefly; the previous release writes the table only when a sandbox starts.
+create index sandbox_slots_running_idx on sandbox_slots (tenant_id)
+    where active_until is not null or pending_id is not null;
+
 create table build_slots (
     tenant_id       uuid not null references tenants (id),
     deployment_id   uuid not null,

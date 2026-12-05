@@ -482,6 +482,7 @@ impl AppService {
         spec: WorkloadSpec,
         manifest: &Value,
         publish: bool,
+        hold: Option<crate::apps::limits::BuildSlot>,
     ) -> std::result::Result<Value, StageError> {
         let Some(node22) = self.node22() else {
             return Err(StageError::new(
@@ -491,7 +492,7 @@ impl AppService {
             ));
         };
         let wait = start_check_wait(manifest, &node22.settings, publish);
-        start_and_check(self.deps.runtime.clone(), spec, wait).await
+        start_and_check(self.deps.runtime.clone(), spec, wait, hold).await
     }
 
     /// The spec of a start check (the stage `start` of a preview, or the start before a
@@ -573,10 +574,14 @@ struct PendingStart {
     >,
     driver: Arc<dyn RuntimeDriver>,
     tenant: TenantId,
+    /// The build slot of the workspace (card LIM-1): freed only after the late start was
+    /// stopped.
+    hold: Option<crate::apps::limits::BuildSlot>,
 }
 
 impl Drop for PendingStart {
     fn drop(&mut self) {
+        let hold = self.hold.take();
         let Some(handle) = self.handle.take() else {
             return;
         };
@@ -587,6 +592,7 @@ impl Drop for PendingStart {
             {
                 tracing::warn!(target: "ruum::apps", %tenant, error = %e, "could not stop a late node22 start");
             }
+            drop(hold);
         };
         match tokio::runtime::Handle::try_current() {
             Ok(rt) => {
@@ -599,11 +605,14 @@ impl Drop for PendingStart {
     }
 }
 
-/// Starts `spec`, waits until it is running and healthy (at most `wait`), and stops it.
+/// Starts `spec`, waits until it is running and healthy (at most `wait`), and stops it. `hold`
+/// (a build slot of the workspace, card LIM-1) is freed only once the instance is stopped, also
+/// when the stop or a late start goes on in the background.
 pub(crate) async fn start_and_check(
     driver: Arc<dyn RuntimeDriver>,
     spec: WorkloadSpec,
     wait: Duration,
+    hold: Option<crate::apps::limits::BuildSlot>,
 ) -> std::result::Result<Value, StageError> {
     let tenant = spec.identity.tenant;
     let path = match &spec.kind {
@@ -623,6 +632,7 @@ pub(crate) async fn start_and_check(
         })),
         driver: driver.clone(),
         tenant,
+        hold,
     };
     let joined = match pending.handle.as_mut() {
         Some(h) => tokio::time::timeout_at(deadline, h).await,
@@ -663,6 +673,7 @@ pub(crate) async fn start_and_check(
         tenant: TenantId,
         id: crate::runtime::InstanceId,
         armed: bool,
+        hold: Option<crate::apps::limits::BuildSlot>,
     }
     impl Drop for StopOnDrop {
         fn drop(&mut self) {
@@ -670,12 +681,14 @@ pub(crate) async fn start_and_check(
                 return;
             }
             let (driver, tenant, id) = (self.driver.clone(), self.tenant, self.id);
+            let hold = self.hold.take();
             match tokio::runtime::Handle::try_current() {
                 Ok(rt) => {
                     rt.spawn(async move {
                         if let Err(e) = driver.stop(tenant, id).await {
                             tracing::warn!(target: "ruum::apps", %tenant, error = %e, "could not stop a cancelled node22 start check");
                         }
+                        drop(hold);
                     });
                 }
                 Err(_) => {
@@ -689,6 +702,7 @@ pub(crate) async fn start_and_check(
         tenant,
         id,
         armed: true,
+        hold: pending.hold.take(),
     };
     let mut st = status;
     let outcome = loop {
@@ -763,9 +777,14 @@ pub(crate) async fn start_and_check(
     // task of its own, which owns the cleanup from here on; after STOP_WAIT (or when the caller
     // is dropped) that same stop goes on in the background, never cut off and sent again.
     guard.armed = false;
+    let hold = guard.hold.take();
     let stop = tokio::spawn({
         let driver = guard.driver.clone();
-        async move { driver.stop(tenant, id).await }
+        async move {
+            let r = driver.stop(tenant, id).await;
+            drop(hold);
+            r
+        }
     });
     match tokio::time::timeout(STOP_WAIT, stop).await {
         Ok(Ok(Ok(()))) => {}

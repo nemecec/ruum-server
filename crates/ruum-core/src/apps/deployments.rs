@@ -1255,10 +1255,16 @@ impl AppService {
                     .node22_check_spec(ctx.tenant, identity, &manifest, digest, false)
                     .await
                     .map_err(refused)?;
-                self.node22_start_check(spec, &manifest, true)
-                    .await
-                    .map_err(refused)?;
-                build_slot.release().await;
+                let lost = build_slot.lost();
+                tokio::select! {
+                    c = self.node22_start_check(spec, &manifest, true, Some(build_slot)) => c,
+                    () = lost => Err(StageError::new(
+                        "start",
+                        "build_slot_lost",
+                        "the build slot of this space was lost; try again",
+                    )),
+                }
+                .map_err(refused)?;
             }
             for hook in self.live_hooks() {
                 hook.live_changed(

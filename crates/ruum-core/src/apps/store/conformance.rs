@@ -2404,14 +2404,22 @@ pub(crate) async fn workspace_limits_count_only_their_tenant(h: &dyn Harness) {
             .await
             .unwrap()
     );
-    s.mark_sandbox_idle(a, deps[2], env, Uuid::now_v7())
+    s.mark_sandbox_idle(a, deps[2], env, Uuid::now_v7(), long)
         .await
         .unwrap();
     assert_eq!(
         admit(deps[3], 3).await.unwrap(),
         Admission::Full { limit: 3 }
     );
-    s.mark_sandbox_idle(a, deps[2], env, c.pending)
+    // A mark idle that comes after a fresh admission (another replica woke it) keeps it.
+    s.mark_sandbox_idle(a, deps[2], env, c.pending, Duration::from_secs(10))
+        .await
+        .unwrap();
+    assert_eq!(
+        admit(deps[3], 3).await.unwrap(),
+        Admission::Full { limit: 3 }
+    );
+    s.mark_sandbox_idle(a, deps[2], env, c.pending, long)
         .await
         .unwrap();
     assert_eq!(admit(deps[3], 3).await.unwrap(), Admission::Admitted);
@@ -2442,10 +2450,11 @@ pub(crate) async fn workspace_limits_count_only_their_tenant(h: &dyn Harness) {
         s.claim_sandbox_slot(a, deps[2], env, c2).await.unwrap(),
         None
     );
-    // deps 0 and 3 admitted and 2 pending: three others of deps[1].
+    // deps 0 and 3 admitted and 2 pending: three others of deps[1], which counts already, so
+    // it is admitted again at a limit of three (it takes no new place).
     assert_eq!(
         s.admit_sandbox(a, deps[1], env, 3, long).await.unwrap(),
-        Admission::Full { limit: 3 }
+        Admission::Admitted
     );
     assert_eq!(
         s.admit_sandbox(a, deps[1], env, 4, long).await.unwrap(),
@@ -2490,6 +2499,8 @@ pub(crate) async fn workspace_limits_count_only_their_tenant(h: &dyn Harness) {
         .unwrap()
         .id;
     assert_eq!(admit(last, 50).await.unwrap(), Admission::Full { limit: 1 });
+    // A slot that counts already is admitted again over the lowered limit (it takes no place).
+    assert_eq!(admit(more, 50).await.unwrap(), Admission::Admitted);
     // An admission whose time ran out stops counting (the store's clock decides).
     let short = Duration::from_millis(300);
     h.set_workspace_limits(b, Some(1), None).await;
@@ -2501,7 +2512,7 @@ pub(crate) async fn workspace_limits_count_only_their_tenant(h: &dyn Harness) {
         .await
         .unwrap()
         .id;
-    s.mark_sandbox_idle(b, db, env, Uuid::now_v7())
+    s.mark_sandbox_idle(b, db, env, Uuid::now_v7(), long)
         .await
         .unwrap();
     assert_eq!(

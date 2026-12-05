@@ -507,8 +507,8 @@ fn site_lock_key(tenant: TenantId) -> i64 {
     i64::from_be_bytes(k)
 }
 
-/// The advisory lock key of a workspace limit of a tenant (card LIM-1): 8 bytes of a keyed hash
-/// of the limit's name and the tenant (a clash only makes two tenants wait for each other).
+/// The advisory lock key of a workspace limit of a tenant (card LIM-1): 8 bytes of a BLAKE3 hash
+/// of a fixed prefix, the limit's name and the tenant (a clash only makes two tenants wait).
 fn workspace_limit_key(limit: &str, tenant: TenantId) -> i64 {
     let mut h = blake3::Hasher::new();
     h.update(b"ruum.apps.workspace_limit.v1");
@@ -1303,11 +1303,25 @@ impl AppStore for PgAppStore {
             .bind(workspace_limit_key("sandboxes", tenant))
             .execute(&mut *tx)
             .await?;
-        let (found, limit, others): (bool, i64, i64) = sqlx::query_as(
+        // Times that ran out are cleared under the lock, so the count below reads only the
+        // slots that may run (the partial index `sandbox_slots_running_idx`, migration 0026)
+        // and never the whole history of the tenant (Kimi review of LIM-1, finding 4).
+        sqlx::query(
+            "update sandbox_slots set active_until = null \
+             where tenant_id = $1 and active_until is not null and active_until <= now()",
+        )
+        .bind(tenant)
+        .execute(&mut *tx)
+        .await?;
+        let (found, limit, others, own): (bool, i64, i64, bool) = sqlx::query_as(
             "select exists (select 1 from app_deployments where tenant_id = $1 and id = $2), \
              coalesce((select max_sandboxes from tenants where id = $1), $4)::bigint, \
              (select count(*) from sandbox_slots where tenant_id = $1 \
+              and (active_until is not null or pending_id is not null) \
               and not (deployment_id = $2 and environment = $3::text::app_environment) \
+              and (active_until > now() or (pending_id is not null and lease_until > now()))), \
+             exists (select 1 from sandbox_slots where tenant_id = $1 and deployment_id = $2 \
+              and environment = $3::text::app_environment \
               and (active_until > now() or (pending_id is not null and lease_until > now())))",
         )
         .bind(tenant)
@@ -1321,7 +1335,8 @@ impl AppStore for PgAppStore {
             return Err(Error::not_found("deployment"));
         }
         let limit = u32::try_from(limit).unwrap_or(default_limit);
-        if others >= i64::from(limit) {
+        // A slot that counts already takes no new place (also over a lowered limit).
+        if !own && others >= i64::from(limit) {
             tx.commit().await?;
             return Ok(Admission::Full { limit });
         }
@@ -1376,18 +1391,20 @@ impl AppStore for PgAppStore {
         deployment: Uuid,
         environment: Environment,
         instance: Uuid,
+        until_within: std::time::Duration,
     ) -> Result<()> {
         let mut tx = begin_tenant(&self.pool, tenant).await?;
         sqlx::query(
             "update sandbox_slots set active_until = null, updated_at = now() \
              where tenant_id = $1 and deployment_id = $2 \
              and environment = $3::text::app_environment and instance_id = $4 \
-             and active_until is not null",
+             and active_until <= now() + make_interval(secs => $5)",
         )
         .bind(tenant)
         .bind(deployment)
         .bind(environment.as_str())
         .bind(instance)
+        .bind(until_within.as_secs_f64())
         .execute(&mut *tx)
         .await?;
         tx.commit().await?;
@@ -1408,6 +1425,15 @@ impl AppStore for PgAppStore {
             .bind(workspace_limit_key("builds", tenant))
             .execute(&mut *tx)
             .await?;
+        // Leases that ran out (a crashed replica) go, so the count reads live slots only.
+        sqlx::query(
+            "delete from build_slots where tenant_id = $1 and lease_until <= now() \
+             and deployment_id <> $2",
+        )
+        .bind(tenant)
+        .bind(deployment)
+        .execute(&mut *tx)
+        .await?;
         let (found, limit, others, own_held): (bool, i64, i64, bool) = sqlx::query_as(
             "select exists (select 1 from app_deployments where tenant_id = $1 and id = $2), \
              coalesce((select max_builds from tenants where id = $1), $4)::bigint, \

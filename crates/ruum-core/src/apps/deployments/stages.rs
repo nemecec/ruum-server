@@ -137,6 +137,16 @@ fn build_slots_busy(limit: u32, waiting: bool) -> StageError {
     e
 }
 
+/// The error of a stage whose build slot was lost (its lease ran out: the store was out of
+/// reach, card LIM-1).
+fn build_slot_lost(stage: &'static str) -> StageError {
+    StageError::new(
+        stage,
+        "build_slot_lost",
+        "the build slot of this space was lost; try again",
+    )
+}
+
 /// Takes the wait marks of `set` off stage `name` again (its message and error).
 fn clear_wait(stages: &mut Value, name: &str) {
     if let Some(list) = stages.as_array_mut() {
@@ -631,7 +641,12 @@ impl AppService {
         // no field for them).
         set(&mut run.stages, "build", "running", None);
         self.progress(ctx, run).await;
-        let built = self.node22_build(identity, archive).await;
+        // A lost build slot stops the build (another build may have its place now).
+        let lost = build_slot.lost();
+        let built = tokio::select! {
+            b = self.node22_build(identity, archive) => b,
+            () = lost => Err(build_slot_lost("build")),
+        };
         // The build has read the archive: free the slot that bounds the memory.
         run.slot = None;
         let digest = built.map_err(|e| Box::new((e, None)))?;
@@ -672,13 +687,15 @@ impl AppService {
             .node22_check_spec(tenant, identity, &run.manifest, digest.as_str(), true)
             .await
             .map_err(|e| Box::new((e, None)))?;
-        let check = self
-            .node22_start_check(spec, &run.manifest, false)
-            .await
-            .map_err(|e| Box::new((e, None)))?;
+        // The start check holds the build slot until its instance is stopped; a lost slot
+        // stops it.
+        let lost = build_slot.lost();
+        let check = tokio::select! {
+            c = self.node22_start_check(spec, &run.manifest, false, Some(build_slot)) => c,
+            () = lost => Err(build_slot_lost("start")),
+        }
+        .map_err(|e| Box::new((e, None)))?;
         set(&mut run.stages, "start", "done", None);
-        // The instance of the start check is stopped: the build slot is free again.
-        build_slot.release().await;
         // check: the result of the start (the browser check is card O-4).
         set(&mut run.stages, "check", "running", None);
         set(&mut run.stages, "check", "done", None);
