@@ -402,6 +402,7 @@
     "apps.tabs": "App pages",
     "apps.title": "Apps",
     "apps.trash.badge": "In the trash",
+    "apps.trash.more": "More apps are in the trash than this list shows.",
     "apps.trash.purge.message": "You can't undo this. Its versions are deleted too. Its address stays unused: no other app gets it.",
     "apps.trash.purge.messageFolder": "{app} went to the trash with the folder {folder}, so the whole folder is deleted, with every file in it. You can't undo this. The app's address stays unused: no other app gets it.",
     "apps.trash.purge.title": "Delete {app} for good?",

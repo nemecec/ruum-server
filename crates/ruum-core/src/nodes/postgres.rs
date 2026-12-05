@@ -1839,7 +1839,7 @@ impl NodeStore for PgNodeStore {
         all: bool,
         page: PageRequest,
     ) -> Result<Page<TrashedNode>> {
-        let after = page
+        let mut after = page
             .cursor
             .as_ref()
             .map(rules::parse_trash_cursor)
@@ -1866,36 +1866,52 @@ impl NodeStore for PgNodeStore {
                   or (n.trashed_at = $3 and n.id > $4)) \
              order by n.trashed_at desc, n.id limit $5"
         );
-        let mut c = self.conn(ctx).await?;
-        let raw = sqlx::query(sqlx::AssertSqlSafe(sql))
-            .bind(ctx.tenant.0)
-            .bind(oldest)
-            .bind(after.map(|(t, _)| from_micros(t)))
-            .bind(after.map(|(_, i)| i))
-            .bind((limit + 1) as i64)
-            .bind(node_type)
-            .fetch_all(&mut *c)
-            .await?;
-        c.commit().await?;
-        let mut rows = raw
-            .iter()
-            .map(|r| {
-                let row = node_of(r)?;
-                let root = row.trash_root.ok_or_else(|| {
-                    Error::Internal("nodes: a trashed node without a root".into())
-                })?;
-                Ok((row.node, root))
-            })
-            .collect::<Result<Vec<(Node, NodeId)>>>()?;
-        let more = rows.len() > limit;
-        rows.truncate(limit);
+        // The page and its cursor come only from nodes that the caller may see: rows are read in
+        // batches and checked until one more visible node than the page holds is found or the
+        // rows end, so a cursor or an empty page never tells of a node the caller cannot manage
+        // (Kimi review of UI-3, finding 1).
+        let batch = (limit + 1).max(100);
+        let mut items: Vec<TrashedNode> = Vec::new();
+        loop {
+            let mut c = self.conn(ctx).await?;
+            let raw = sqlx::query(sqlx::AssertSqlSafe(sql.clone()))
+                .bind(ctx.tenant.0)
+                .bind(oldest)
+                .bind(after.map(|(t, _)| from_micros(t)))
+                .bind(after.map(|(_, i)| i))
+                .bind(batch as i64)
+                .bind(node_type)
+                .fetch_all(&mut *c)
+                .await?;
+            c.commit().await?;
+            let read = raw.len();
+            let rows = raw
+                .iter()
+                .map(|r| {
+                    let row = node_of(r)?;
+                    let root = row.trash_root.ok_or_else(|| {
+                        Error::Internal("nodes: a trashed node without a root".into())
+                    })?;
+                    Ok((row.node, root))
+                })
+                .collect::<Result<Vec<(Node, NodeId)>>>()?;
+            if let Some((n, _)) = rows.last() {
+                after = Some((rules::micros(n.trashed_at.unwrap_or(n.updated_at)), n.id.0));
+            }
+            items.extend(rules::managed_in_root(&*self.authz, self, ctx, rows).await?);
+            if items.len() > limit || read < batch {
+                break;
+            }
+        }
+        let more = items.len() > limit;
+        items.truncate(limit);
         let next_cursor = if more {
-            rows.last()
-                .map(|(n, _)| rules::trash_cursor(n.trashed_at.unwrap_or(n.updated_at), n.id))
+            items.last().map(|t| {
+                rules::trash_cursor(t.node.trashed_at.unwrap_or(t.node.updated_at), t.node.id)
+            })
         } else {
             None
         };
-        let items = rules::managed_in_root(&*self.authz, self, ctx, rows).await?;
         Ok(Page { items, next_cursor })
     }
 

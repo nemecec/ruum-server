@@ -1989,6 +1989,11 @@
       "tone": "neutral",
       "maxLength": 20
     },
+    "apps.trash.more": {
+      "description": "Apps page and app pages (web apps of a space: previews, versions, settings). Apps list: below the list, when the trash holds more apps than the page read (over 1000).",
+      "tone": "neutral",
+      "maxLength": 90
+    },
     "apps.trash.purge.message": {
       "description": "Apps page and app pages (web apps of a space: previews, versions, settings). Confirm dialog text: delete an app in the trash for good. A used app address is never given to another app (decision 0006).",
       "tone": "calm",
