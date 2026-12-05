@@ -36,7 +36,7 @@ import {
   Toolbar,
   useToast,
 } from '../../ui'
-import { t } from '../../i18n'
+import { t, tr } from '../../i18n'
 import { useApi } from '../../api/useApi'
 import { canDeployAgain, databaseOfBranch, deployAgain, deployFolder, getTenant, manifestByPerson, publish, type App, type Deployment } from './api'
 import { AppErrorNote, appErrorText } from './AppError'
@@ -45,7 +45,8 @@ import { ChangeSummary } from './ChangeSummary'
 import { deploymentChanges } from './changes'
 import { appBadge, deploymentBadge, isRunning, versionNumbers } from './status'
 import { deploymentTitle, useAppData, type AppData } from './useAppData'
-import { SourceFolder, type DeploymentPageState } from './DeploymentPage'
+import { SourceFolder, useFolderPaths, type DeploymentPageState } from './DeploymentPage'
+import { UpdateFromFolderDialog } from './UpdateFromFolder'
 
 export function AppPage() {
   const { appId = '', tab = 'overview' } = useParams()
@@ -70,6 +71,8 @@ function AppView({ data, tab, tenantId, reload }: { data: AppData; tab: string; 
   const badge = appBadge(app)
   const base = tenantPath(tenantId, 'apps', id)
   const [deploying, setDeploying] = useState(false)
+  // "Use another folder..." (card APP-2): a preview of this app from a folder the person picks.
+  const [otherFolder, setOtherFolder] = useState(false)
   const perms = app.my_permissions
   // A new preview comes from the source of the newest deployment, or from the app's folder; a
   // source kind that this page does not know (`build`, step 4) is not sent back as another kind.
@@ -91,6 +94,7 @@ function AppView({ data, tab, tenantId, reload }: { data: AppData; tab: string; 
         </Row>
         <Actions>
           {canMakePreview && <Button onClick={() => setDeploying(true)}>{t('apps.preview.make')}</Button>}
+          {perms?.deploy && <Button onClick={() => setOtherFolder(true)}>{t('apps.update.otherFolder')}</Button>}
           {app.live_deployment && (
             <ButtonAnchor variant="primary" href={app.url} target="_blank" rel="noopener noreferrer">
               {t('apps.open')}
@@ -119,6 +123,7 @@ function AppView({ data, tab, tenantId, reload }: { data: AppData; tab: string; 
         <OverviewTab app={app} deployments={deployments} tenantId={tenantId} onChanged={reload} onDeploy={canMakePreview ? () => setDeploying(true) : undefined} />
       )}
       {deploying && <MakePreviewDialog app={app} deployments={deployments} onClose={() => setDeploying(false)} />}
+      {otherFolder && <UpdateFromFolderDialog app={app} deployments={deployments} onClose={() => setOtherFolder(false)} />}
     </Stack>
   )
 }
@@ -224,11 +229,15 @@ function VersionsTab(props: { app: App; deployments: Deployment[]; tenantId: str
 
 function DeploymentList(props: { items: Deployment[]; numbers: Map<string, number>; app: App; tenantId: string; onChanged: () => void; empty: string }) {
   const { items, numbers, app, tenantId } = props
+  // Where each version came from (card APP-2): the folder of a folder source, one read per folder.
+  const paths = useFolderPaths(items.flatMap((d) => (d.source.kind === 'folder' ? [d.source.node_id] : [])))
   return (
     <List>
       {items.length === 0 && <ListEmpty>{props.empty}</ListEmpty>}
       {items.map((d) => {
         const badge = deploymentBadge(d)
+        const folderId = d.source.kind === 'folder' ? d.source.node_id : null
+        const path = folderId ? paths.get(folderId) : undefined
         return (
           <ListRow key={d.id} block>
             <Row justify="between">
@@ -245,6 +254,12 @@ function DeploymentList(props: { items: Deployment[]; numbers: Map<string, numbe
               </span>
               {' · '}
               <Actor pair={d.created_by} />
+              {folderId && path && (
+                <>
+                  {' · '}
+                  {tr('apps.deployment.fromFolder', { folder: <Link to={tenantPath(tenantId, 'files', folderId)}>{path}</Link> })}
+                </>
+              )}
             </Text>
           </ListRow>
         )
@@ -320,6 +335,10 @@ export function PublishDialog(props: {
   )
   const changes = branchIds.length && !parents.data ? null : deploymentChanges(d, live, parents.data ?? new Map())
   const title = back ? t('apps.back.title', { name }) : t('apps.publish.title', { name })
+  // Card APP-2: a version from another folder than the live one says so, with both folders.
+  const newFolder = d.source.kind === 'folder' ? d.source.node_id : null
+  const liveFolder = live?.source.kind === 'folder' ? live.source.node_id : null
+  const folderChanged = Boolean(newFolder && liveFolder && newFolder !== liveFolder && live?.id !== d.id)
   // Card APP-1: the first publish takes `access: public` of app.yaml when this person may make the
   // app public (the space's approval, an owner or admin, `manage`); the server decides the same.
   const asksPublic =
@@ -383,6 +402,14 @@ export function PublishDialog(props: {
     <Dialog title={title} open onClose={() => !busy && props.onClose()} describedBy={messageId}>
       <Stack gap={4}>
         <ChangeSummary d={d} changes={changes} />
+        {folderChanged && (
+          <Note tone="warning">
+            {tr('apps.publish.otherFolder', {
+              folder: <SourceFolder tenantId={tenant.id} folderId={newFolder!} />,
+              live: <SourceFolder tenantId={tenant.id} folderId={liveFolder!} />,
+            })}
+          </Note>
+        )}
         <Text id={messageId}>{message}</Text>
         {staysShared && (
           <Note tone="warning">
@@ -425,6 +452,7 @@ function MakePreviewDialog({ app, deployments, onClose }: { app: App; deployment
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState<unknown>()
   const last = deployments[0]
+  const fromFolder = last ? (last.source.kind === 'folder' ? last.source.node_id : null) : (app.node.parent_id ?? null)
   return (
     <Dialog title={t('apps.preview.make.title', { name: app.node.name })} open onClose={() => !busy && onClose()}>
       <Stack
@@ -447,6 +475,8 @@ function MakePreviewDialog({ app, deployments, onClose }: { app: App; deployment
         }}
       >
         <Text>{t('apps.preview.make.text')}</Text>
+        {/* Which folder it packs (card APP-2): after "Use another folder", the newest preview's. */}
+        {fromFolder && <Text>{tr('apps.preview.make.from', { folder: <SourceFolder tenantId={tenant.id} folderId={fromFolder} /> })}</Text>}
         <Field label={t('apps.preview.label')} hint={t('apps.preview.labelHint')}>
           <TextInput maxLength={200} value={label} onChange={(e) => setLabel(e.target.value)} placeholder={t('apps.preview.labelPlaceholder')} />
         </Field>

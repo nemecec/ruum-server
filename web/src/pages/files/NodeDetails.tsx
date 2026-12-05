@@ -38,6 +38,8 @@ export function NodeDetails(props: {
   onShowVersions: () => void
   /** "Create an app from this folder" (card UI-3); only when the person may make an app here. */
   onCreateApp?: () => void
+  /** "Update an app from this folder..." (card APP-2): a new preview of an existing app from this folder. */
+  onUpdateApp?: () => void
   onClose?: () => void
   /**
    * Shown in the details panel beside a page that has its own primary action (Upload): then
@@ -73,6 +75,7 @@ export function NodeDetails(props: {
     ...(node.kind === 'file' ? [{ label: t('details.versions'), onSelect: props.onShowVersions }] : []),
     ...(node.kind === 'file' && canEdit ? [{ label: t('details.uploadVersion'), onSelect: () => versionInput.current?.click() }] : []),
     ...(props.onCreateApp ? [{ label: t('files.createApp'), onSelect: props.onCreateApp }] : []),
+    ...(props.onUpdateApp ? [{ label: t('files.updateApp'), onSelect: props.onUpdateApp }] : []),
     ...(canEdit
       ? [
           { label: t('details.rename'), onSelect: () => setDialog('rename') },

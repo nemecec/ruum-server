@@ -57,6 +57,8 @@ import {
   type Node,
 } from './api'
 import { NewAppDialog } from '../apps/AppsPage'
+import { hasDeployableApps } from '../apps/api'
+import { UpdateFromFolderDialog } from '../apps/UpdateFromFolder'
 import { MoveDialog, NameDialog } from './dialogs'
 import { focusPageHeading } from '../../components/dom'
 import { EmailShareCheck } from './EmailShareCheck'
@@ -94,6 +96,9 @@ export function FilesPage() {
   const [dropTarget, setDropTarget] = useState<string | null>(null)
   // "Create an app from this folder" (card UI-3): the new-app dialog with this folder chosen.
   const [appFrom, setAppFrom] = useState<Node | null>(null)
+  // "Update an app from this folder..." (card APP-2): only when the space has an app this person may update.
+  const [updateFrom, setUpdateFrom] = useState<Node | null>(null)
+  const deployable = useApi(hasDeployableApps, [tenant.id])
   // Items that take web apps to the trash wait for the person's answer (card UI-3).
   const [trashAsk, setTrashAsk] = useState<{ nodes: Node[]; apps: Node[] } | null>(null)
   const uploads = useUploads()
@@ -126,6 +131,11 @@ export function FilesPage() {
   function canCreateApp(n: Node): boolean {
     if (n.kind !== 'folder' || (n.my_role !== 'edit' && n.my_role !== 'manage')) return false
     return role !== 'guest' || Boolean(tenant.policy.guests_create_resources)
+  }
+
+  /** Whether a folder's menus offer "Update an app from this folder..." (card APP-2). */
+  function canUpdateApp(n: Node): boolean {
+    return n.kind === 'folder' && deployable.data === true
   }
 
   function select(node: Node | null, nextPanel?: string) {
@@ -373,6 +383,7 @@ export function FilesPage() {
               onChanged={reload}
               onTrash={() => askTrash([selected])}
               onCreateApp={canCreateApp(selected) ? () => setAppFrom(selected) : undefined}
+              onUpdateApp={canUpdateApp(selected) ? () => setUpdateFrom(selected) : undefined}
               onMove={() => setMoving([selected])}
               onShowVersions={() => select(selected, 'versions')}
               onClose={() => select(null)}
@@ -477,6 +488,8 @@ export function FilesPage() {
                         onDropFolder={(e, n) => void onDropInto(e, n)}
                         canCreateApp={canCreateApp}
                         onCreateApp={(n) => setAppFrom(n)}
+                        canUpdateApp={canUpdateApp}
+                        onUpdateApp={(n) => setUpdateFrom(n)}
                         onMove={(n) => setMoving([n])}
                         onTrash={(n) => void askTrash([n])}
                       />
@@ -513,6 +526,7 @@ export function FilesPage() {
                 )}
                 {moving && <MoveDialog nodes={moving} open onClose={() => setMoving(null)} onMove={(target) => move(moving, target)} />}
                 {appFrom && <NewAppDialog folder={appFrom} onClose={() => setAppFrom(null)} onCreated={reload} />}
+                {updateFrom && <UpdateFromFolderDialog folder={updateFrom} onClose={() => setUpdateFrom(null)} />}
                 {trashAsk && (
                   <ConfirmDialog
                     title={
@@ -692,6 +706,8 @@ function FileTable(props: {
   onDropFolder: (e: DragEvent, n: Node) => void
   canCreateApp: (n: Node) => boolean
   onCreateApp: (n: Node) => void
+  canUpdateApp: (n: Node) => boolean
+  onUpdateApp: (n: Node) => void
   onMove: (n: Node) => void
   onTrash: (n: Node) => void
 }) {
@@ -702,6 +718,7 @@ function FileTable(props: {
   const rowMenu = (n: Node): MenuItem[] => [
     { label: t('files.details'), onSelect: () => props.onSelect(n) },
     ...(props.canCreateApp(n) ? [{ label: t('files.createApp'), onSelect: () => props.onCreateApp(n) }] : []),
+    ...(props.canUpdateApp(n) ? [{ label: t('files.updateApp'), onSelect: () => props.onUpdateApp(n) }] : []),
     ...(props.canEdit
       ? [
           { label: t('files.move'), onSelect: () => props.onMove(n) },
