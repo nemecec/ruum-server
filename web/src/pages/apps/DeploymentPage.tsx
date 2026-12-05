@@ -43,7 +43,7 @@ import { stepErrorReport, stepProblem, stepWaitingFor } from './stepErrors'
 import { useSession } from '../../app/useSession'
 import { PublishDialog } from './AppPage'
 import { deploymentTitle, useAppData } from './useAppData'
-import { loadAncestors, type Node } from '../files/api'
+import { folderChain } from './folderPaths'
 import { client, unwrap } from '../../api/client'
 import {
   deploymentBadge,
@@ -454,34 +454,6 @@ export function SourceFolder({ tenantId, folderId, files }: { tenantId: string; 
       )}
     </>
   )
-}
-
-/**
- * The paths of the source folders of `ids` ("/Projects/Garden site"), one read per folder however
- * many deployments name it (card APP-2: the version lists show where each version came from). A
- * folder that cannot be read is left out: its rows show no folder.
- */
-export function useFolderPaths(ids: string[]): Map<string, string> {
-  const key = [...new Set(ids)].sort().join(',')
-  const paths = useApi(async () => {
-    const out = new Map<string, string>()
-    await Promise.all(
-      (key ? key.split(',') : []).map(async (id) => {
-        try {
-          out.set(id, '/' + (await folderChain(id)).filter((n) => n.parent_id).map((n) => n.name).join('/'))
-        } catch {
-          // No access or gone: the row shows no folder.
-        }
-      }),
-    )
-    return out
-  }, [key])
-  return paths.data ?? new Map()
-}
-
-async function folderChain(folderId: string): Promise<Node[]> {
-  const folder = await unwrap(client.GET('/v1/nodes/{node_id}', { params: { path: { node_id: folderId } } }))
-  return loadAncestors(folder)
 }
 
 function CheckResult({ d }: { d: Deployment }) {

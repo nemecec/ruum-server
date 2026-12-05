@@ -1,6 +1,7 @@
-// A new version of an existing app from another folder, as Ann (card APP-2), against the real
-// server: both ways in make a preview of the same app from another folder, and the app keeps its
-// name and address.
+// A new version of an existing app from another folder (card APP-2), against the real server: both
+// ways in make a preview of the same app from another folder, and the app keeps its name and address.
+// As Ben, in his own space: apps in the trash count towards the plan's app limit (free plan: 3), and
+// apps.e2e.ts and folders.e2e.ts already make Ann's three.
 //
 // - "Update an app from this folder..." in a folder's row menu: pick the app, review, make the preview;
 // - "Use another folder..." on the app page: pick the folder, review, make the preview;
@@ -11,7 +12,7 @@ import { expect, test, type Page } from '@playwright/test'
 import { readRun, storageStatePath } from './support/env.ts'
 import { toast } from './support/app.ts'
 
-test.use({ storageState: storageStatePath('ann') })
+test.use({ storageState: storageStatePath('ben') })
 
 /** Writes `files` (paths inside `dir`) to disk and returns `dir`. */
 function tree(dir: string, files: Record<string, string>): string {
