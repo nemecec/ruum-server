@@ -3071,7 +3071,8 @@ impl World {
 
 /// Card APP-1: the first publish takes `access: public` of app.yaml only when the person who
 /// publishes could make the app public through `updateAppSettings` (the platform admin's
-/// approval for the tenant, an owner or admin, never an agent); later publishes never change
+/// approval for the tenant, an owner or admin, never an agent) of a deployment a person made
+/// (never an agent's preview); later publishes never change
 /// `access`.
 #[tokio::test]
 async fn the_first_publish_takes_public_access_from_app_yaml_only_when_allowed() {
@@ -3137,6 +3138,15 @@ async fn the_first_publish_takes_public_access_from_app_yaml_only_when_allowed()
     else {
         panic!("the approved publish goes live");
     };
+    assert_eq!(w.access(app).await.access, Access::Platform);
+
+    // The owner's agent deploys the preview and the owner publishes it: `platform` (the
+    // archive of an agent never decides `access`; the CLI, the API and MCP give no warning).
+    let app = w.app("Agent's preview").await;
+    let d = w.deploy(&agent, app, site, None).await.unwrap();
+    let p = w.settled(app, d.id).await;
+    assert_eq!(p.state, DeploymentState::Ready, "{:?}", p.stages);
+    w.publish_live(&w.o(), app, p.id).await;
     assert_eq!(w.access(app).await.access, Access::Platform);
 
     // The owner with the approval: public, the report widget off (decision 0006-19), and a

@@ -503,6 +503,23 @@ describe('access of app.yaml (card APP-1)', () => {
     expect(within(d).getByText('It becomes version 1, the first live version of Garden planner. People you share the app with can use it at its address.')).toBeInTheDocument()
   })
 
+  it("says at the first publish that an agent's preview keeps the app shared, and it stays shared (review, item 1)", async () => {
+    approve(true)
+    const s = appState(appIds.app)
+    s.deployments = s.deployments.filter((d) => d.environment === 'preview')
+    s.liveId = null
+    s.deployments[0].manifest = { runtime: 'static', access: 'public' }
+    s.deployments[0].created_by = { actor: { kind: 'agent', id: ids.ada, display_name: 'Claude' }, on_behalf_of: ids.ada }
+    const { user } = renderApp(app)
+    await user.click(await screen.findByRole('button', { name: 'Publish Sortable plant list' }))
+    const d = await dialog(/^Publish .*\?$/)
+    expect(await within(d).findByText('app.yaml asks for anyone on the internet, but after the publish only people you share Garden planner with can use it.')).toBeInTheDocument()
+    expect(within(d).getByText('An agent made this preview, so its app.yaml does not open the app to everyone. You can do that in Settings after the publish.')).toBeInTheDocument()
+    await user.click(within(d).getByRole('button', { name: 'Publish' }))
+    expect(await screen.findByText('Garden planner is live! Version 1.')).toBeInTheDocument()
+    expect(s.settings.access).not.toBe('public')
+  })
+
   it('promises no outcome and keeps Publish off while the space cannot be read (Kimi review, finding 1)', async () => {
     approve(true)
     const s = appState(appIds.app)
