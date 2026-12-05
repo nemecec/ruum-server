@@ -426,7 +426,7 @@ pub struct TrashQuery {
     // (`limit=10`) or a bool would fail.
     pub cursor: Option<String>,
     pub limit: Option<u32>,
-    /// The trashed nodes of this type, also inside trashed folders (card UI-3).
+    /// `webapp`: the web apps in the trash, also inside trashed folders (card UI-3).
     #[serde(rename = "type")]
     pub node_type: Option<String>,
 }
@@ -440,8 +440,10 @@ pub async fn list_trash(
 ) -> ApiResult<Json<Value>> {
     refuse_share_link(&ctx)?;
     if let Some(node_type) = &q.node_type {
-        if node_type.is_empty() || node_type.chars().count() > 255 {
-            return Err(invalid("type has 1 to 255 characters").into());
+        // Only web apps: the plan limits them, so the visibility scan of one request stays small
+        // (Kimi re-check of UI-3; database branches, for example, have no plan limit).
+        if node_type != "webapp" {
+            return Err(invalid("type is webapp, the only type of the trash by type").into());
         }
         let p = state
             .services

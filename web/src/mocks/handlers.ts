@@ -873,7 +873,7 @@ export const handlers: HttpHandler[] = [
     // `type` (card UI-3): the trashed typed nodes of the type, also inside a trashed folder, each with its trashed root.
     const type = query.get('type')
     if (type !== null) {
-      if (!type) throw new Fail(422, 'validation_failed', 'type has 1 to 255 characters')
+      if (type !== 'webapp') throw new Fail(422, 'validation_failed', 'type is webapp, the only type of the trash by type')
       const items = db.nodes
         .filter((n) => n.tenant_id === tenant && n.kind === 'typed' && (n.type ?? '').toLowerCase() === type.toLowerCase())
         .map((n) => ({ n, root: trashRootOf(n, tenant) }))

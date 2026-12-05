@@ -1365,9 +1365,8 @@ export interface paths {
          *     the plan's trash period. With `all=true` a tenant admin also sees the roots after the
          *     trash period that are still inside `admin_restore_days` (team plans).
          *
-         *     With `type` (card UI-3), the answer lists the trashed typed nodes of that type instead,
-         *     also the ones that went to the trash inside a folder: for example the web apps in the trash
-         *     (`type=webapp`), so the Apps page can show them. Each item carries `trash_root`, the
+         *     With `type=webapp` (card UI-3), the answer lists the web apps in the trash instead, also
+         *     the ones that went to the trash inside a folder, so the Apps page can show them. Each item carries `trash_root`, the
          *     trashed root that holds it; `restoreNode` and `purgeNode` act on that root. Only nodes
          *     that the caller can manage, inside a root that the caller can manage. The same period and
          *     `all` rule as without `type`.
@@ -9460,11 +9459,11 @@ export interface operations {
                 /** @description Tenant admins only. */
                 all?: boolean;
                 /**
-                 * @description The type of a typed node (`kind: typed`), as a whole, ignoring case (`webapp`,
-                 *     `database`); files and folders are not listed. Lists the trashed typed nodes of this
-                 *     type at any depth of a trashed subtree, each with `trash_root`.
+                 * @description Only `webapp`: lists the trashed web apps (typed nodes of type `webapp`) at any depth
+                 *     of a trashed subtree, each with `trash_root`. The plan limits the apps of a space, so
+                 *     the list stays small; other types are `422 validation_failed`.
                  */
-                type?: string;
+                type?: "webapp";
                 /** @description The `next_cursor` of the previous page. */
                 cursor?: components["parameters"]["Cursor"];
                 limit?: components["parameters"]["Limit"];
