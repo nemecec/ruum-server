@@ -462,7 +462,9 @@ describe('access of app.yaml (card APP-1)', () => {
     const text = await screen.findByText(/^app\.yaml asks for anyone on the internet/)
     const note = text.closest('.ui-note') as HTMLElement
     expect(await within(note).findByText("Ruum's team must turn on apps for everyone on the internet for Analytical Engines first. Ask Ruum's support.")).toBeInTheDocument()
-    expect(within(note).queryByRole('button')).not.toBeInTheDocument()
+    // No switch; only the button that hides the note (card LIM-1, P-161).
+    expect(within(note).queryByRole('button', { name: 'Open to everyone' })).not.toBeInTheDocument()
+    expect(within(note).getAllByRole('button').map((b) => b.textContent)).toEqual(['Hide this note'])
   })
 
   it('shows nothing when app.yaml asks for nothing or the app is public already', async () => {
@@ -590,6 +592,45 @@ describe('access of app.yaml (card APP-1)', () => {
     const text = await screen.findByText(/^app\.yaml asks for anyone on the internet/)
     const note = text.closest('.ui-note') as HTMLElement
     expect(await within(note).findByText('Only owners and admins of Analytical Engines can open an app to everyone on the internet.')).toBeInTheDocument()
-    expect(within(note).queryByRole('button')).not.toBeInTheDocument()
+    // No switch; only the button that hides the note (card LIM-1, P-161).
+    expect(within(note).queryByRole('button', { name: 'Open to everyone' })).not.toBeInTheDocument()
+    expect(within(note).getAllByRole('button').map((b) => b.textContent)).toEqual(['Hide this note'])
+  })
+
+  it('shows the note only to people who can change the settings (card LIM-1, P-161)', async () => {
+    approve(true)
+    liveAsksPublic()
+    const s = appState(appIds.app)
+    s.perms = { ...s.perms, configure: false }
+    renderApp(`${app}/settings`)
+    expect(await screen.findByRole('heading', { name: 'Garden planner', level: 1 })).toBeInTheDocument()
+    expect(await screen.findByRole('heading', { name: 'Who can use it' })).toBeInTheDocument()
+    expect(screen.queryByText(/^app\.yaml asks for anyone/)).not.toBeInTheDocument()
+  })
+
+  it('hides the note per app until a new live version asks again (card LIM-1, P-161)', async () => {
+    approve(true)
+    liveAsksPublic()
+    const first = renderApp(app)
+    const text = await screen.findByText(/^app\.yaml asks for anyone on the internet/)
+    await first.user.click(within(text.closest('.ui-note') as HTMLElement).getByRole('button', { name: 'Hide this note' }))
+    await waitFor(() => expect(screen.queryByText(/^app\.yaml asks for anyone/)).not.toBeInTheDocument())
+    first.unmount()
+    // It stays hidden on the next visit, also on Settings. The browser keeps it per user and app.
+    const second = renderApp(`${app}/settings`)
+    expect(await screen.findByRole('heading', { name: 'Who can use it' })).toBeInTheDocument()
+    expect(screen.queryByText(/^app\.yaml asks for anyone/)).not.toBeInTheDocument()
+    second.unmount()
+    expect(Object.keys(localStorage).filter((k) => k.startsWith('ruum.apps.manifestAccessNote.'))).toEqual([
+      expect.stringContaining(appIds.app),
+    ])
+    // A new live version whose app.yaml asks again shows it again.
+    const s = appState(appIds.app)
+    const live = s.deployments.find((d) => d.id === s.liveId)!
+    const next = { ...live, id: newId(), manifest: { runtime: 'static', access: 'public' } }
+    s.deployments.unshift(next)
+    s.liveId = next.id
+    renderApp(app)
+    expect(await screen.findAllByText(/^app\.yaml asks for anyone on the internet/)).not.toHaveLength(0)
   })
 })

@@ -39,7 +39,7 @@ import {
 import { t, type MessageKey } from '../../i18n'
 import { canDeployAgain, deployAgain, deploymentLog, getDeployment, type App, type Deployment, type LogRecord, type Stage } from './api'
 import { AppErrorNote } from './AppError'
-import { stepErrorReport, stepProblem } from './stepErrors'
+import { stepErrorReport, stepProblem, stepWaitingFor } from './stepErrors'
 import { useSession } from '../../app/useSession'
 import { PublishDialog } from './AppPage'
 import { deploymentTitle, useAppData } from './useAppData'
@@ -312,6 +312,11 @@ function StepsSection({ d, steps }: { d: Deployment | undefined; steps: Stage[] 
                 </Text>
               )}
               {s.state === 'failed' && <FailedStep s={s} d={d} />}
+              {stepWaitingFor(s) !== null && (
+                <Text as="span" size="sm" tone="muted">
+                  {t('apps.stepWait.buildSlot', { limit: stepWaitingFor(s) ?? 1 })}
+                </Text>
+              )}
             </Step>
           ))}
         </Stepper>

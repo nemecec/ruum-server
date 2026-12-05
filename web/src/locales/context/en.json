@@ -1144,6 +1144,11 @@
       "tone": "neutral",
       "maxLength": 200
     },
+    "apps.manifestAccess.dismiss": {
+      "description": "App page (Overview and Settings tabs). Button on the warning note that app.yaml asks for public access (card LIM-1, P-161): hides the note for this app until a new version asks for public access again.",
+      "tone": "neutral",
+      "maxLength": 24
+    },
     "apps.manifestAccess.done": {
       "description": "App page. Toast after the person opened the app to everyone with the button of the app.yaml note. {app} is the app name.",
       "tone": "calm",
@@ -1819,6 +1824,11 @@
       "tone": "calm",
       "maxLength": 150
     },
+    "apps.stepError.buildSlotsBusy": {
+      "description": "Apps page and app pages (web apps of a space: previews, versions, settings). Under a failed step \"Building\" of a preview (card LIM-1): it waited too long for a free build slot of the space. Not the person's fault.",
+      "tone": "calm",
+      "maxLength": 120
+    },
     "apps.stepError.buildTimedOut": {
       "description": "Apps page and app pages (web apps of a space: previews, versions, settings). Under a failed step of a preview (card P-142): what went wrong and what to do. The build ran longer than its time limit.",
       "tone": "calm",
@@ -1939,6 +1949,11 @@
       "tone": "neutral",
       "maxLength": 20
     },
+    "apps.stepWait.buildSlot": {
+      "description": "Apps page and app pages (web apps of a space: previews, versions, settings). Under the step \"Building\" of a preview that waits for a free build slot of the space (card LIM-1). {limit} is how many builds the space runs at once. Calm: nothing is wrong, the build is queued.",
+      "tone": "calm",
+      "maxLength": 140
+    },
     "apps.steps": {
       "description": "Apps page and app pages (web apps of a space: previews, versions, settings). Section heading: the steps of a preview.",
       "tone": "neutral",
@@ -1971,6 +1986,11 @@
     },
     "apps.steps.summary.running": {
       "description": "Apps page and app pages (web apps of a space: previews, versions, settings). Preview or version page, the summary line above the steps while they run (a live region). {n} is the number of the running step, {total} the number of steps, {step} its name (\"Building\").",
+      "tone": "neutral",
+      "maxLength": 50
+    },
+    "apps.steps.summary.waiting": {
+      "description": "Apps page and app pages (web apps of a space: previews, versions, settings). Preview page, the summary line above the steps (a live region) while the preview waits because the space already builds as many apps as it may at once (card LIM-1). Not an error.",
       "tone": "neutral",
       "maxLength": 50
     },
@@ -3916,6 +3936,11 @@
     },
     "error.version_mismatch": {
       "description": "Error note for people, shown where the problem is (field, row, dialog). It maps an API error code. Calm and exact: say what happened, then what to do. No jokes, no blame. Someone else changed the item a moment ago.",
+      "tone": "calm",
+      "maxLength": 160
+    },
+    "error.workspace_limit_reached": {
+      "description": "Error note for people, shown where the problem is (field, row, dialog). It maps an API error code. Calm and exact: say what happened, then what to do. No jokes, no blame. The space runs its most builds at once, so a publish cannot start its app now (card LIM-1).",
       "tone": "calm",
       "maxLength": 160
     },

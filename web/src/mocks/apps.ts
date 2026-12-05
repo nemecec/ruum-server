@@ -275,6 +275,16 @@ const mockFailures: Record<string, MockFailure> = {
 /** The previews that fail in the mock, and how. */
 const failing = new WeakMap<Deployment, MockFailure>()
 
+/**
+ * A folder with this file waits for a free build slot of the space first (card LIM-1): its step
+ * `build` stays `pending` with the server's waiting error for this many steps, then builds.
+ */
+const QUEUED_BUILD_FILE = 'queued.build'
+const QUEUED_BUILD_STEPS = 3
+
+/** The previews that wait for a build slot in the mock, and for how many more steps. */
+const queued = new WeakMap<Deployment, number>()
+
 /** The apps of the current seed copy (a `resetDb()` makes a new one). */
 function apps(): Map<string, AppState> {
   let m = states.get(db)
@@ -342,6 +352,19 @@ function advance(s: AppState) {
     const next = d.stages.find((x) => x.state === 'running' || x.state === 'pending')
     if (!next) continue
     const at = now()
+    // No build slot of the space is free yet (card LIM-1), as ruum-core `wait_build_slot` writes it.
+    const waits = queued.get(d)
+    if (waits !== undefined && next.name === 'build' && next.state === 'pending') {
+      if (waits > 0) {
+        queued.set(d, waits - 1)
+        next.message = 'this space runs 1 build(s) at a time; this one waits for a free build slot'
+        next.error = { code: 'workspace_limit_reached', hint: 'builds', details: { limit: 1, waiting: true } }
+        continue
+      }
+      queued.delete(d)
+      next.message = null
+      next.error = null
+    }
     if (next.state === 'pending') {
       next.state = 'running'
       next.started_at = at
@@ -546,6 +569,7 @@ export const appHandlers: HttpHandler[] = [
       validate.started_at = later(at, -0.3)
       const failure = files.map((n) => (Object.hasOwn(mockFailures, n.name) ? mockFailures[n.name] : undefined)).find((f) => f !== undefined)
       if (failure) failing.set(d, failure)
+      if (server && files.some((n) => n.name === QUEUED_BUILD_FILE)) queued.set(d, QUEUED_BUILD_STEPS)
       s.deployments.unshift(d)
       s.logs.set(d.id, logsOf(d, at))
       return d

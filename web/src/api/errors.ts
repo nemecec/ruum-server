@@ -78,6 +78,8 @@ export const errorCopy: Record<Code, (e: { message: string }, ctx: ErrorContext)
   database_too_large: simple('error.database_too_large'),
   statement_not_allowed: simple('error.statement_not_allowed'),
   class_read_required: simple('error.class_read_required'),
+  // Step 3 (card LIM-1): only a publish answers it (its start needs a build slot of the space).
+  workspace_limit_reached: simple('error.workspace_limit_reached'),
   not_implemented: simple('error.not_implemented'),
   internal: simple('error.internal'),
   unavailable: simple('error.internal'),

@@ -75,6 +75,35 @@ describe('deployment steps (card UX-4)', () => {
     expect(screen.getByText('Sammud tehakse üksteise järel: iga samm algab siis, kui eelmine on valmis.')).toBeInTheDocument()
   })
 
+  it('says that a preview waits for a free build slot of the space, without an error (card LIM-1)', async () => {
+    serve(
+      [
+        stage('unpack', 'done', 0, 1),
+        stage('validate', 'done', 1, 2),
+        {
+          ...stage('build', 'pending'),
+          message: 'this space runs 1 build(s) at a time; this one waits for a free build slot',
+          error: { code: 'workspace_limit_reached', hint: 'builds', details: { limit: 1, waiting: true } },
+        },
+        stage('test', 'skipped'),
+        stage('bindings', 'skipped'),
+        stage('image', 'pending'),
+        stage('start', 'pending'),
+        stage('check', 'pending'),
+      ],
+      'running',
+    )
+    renderApp(`${app}/versions/${runId}`)
+    const summary = await screen.findByText('Waiting for a free build slot')
+    expect(summary).toHaveAttribute('role', 'status')
+    const items = within(screen.getByRole('list', { name: 'Steps' })).getAllByRole('listitem')
+    expect(items[2]).toHaveAttribute('aria-current', 'step')
+    expect(within(items[2]).getByText('This space builds 1 app at a time. This build starts when another one has finished.')).toBeInTheDocument()
+    // Not a failure: no failure copy, no technical details.
+    expect(screen.queryByText('Technical details')).not.toBeInTheDocument()
+    expect(screen.queryByText(/^Failed at step/)).not.toBeInTheDocument()
+  })
+
   it('opens a failed step with what to do, says where it failed and unfolds the log at that step', async () => {
     const d = serve(
       [

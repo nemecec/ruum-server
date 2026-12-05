@@ -17,6 +17,8 @@
 // |          |                                | runtime_error runtime_unavailable                 |                  |
 // | build    | build_unavailable (other)      | internal, another runtime_error, or none          | ourSide          |
 // | build    | runtime_not_ready              | internal                                          | ourSide          |
+// | build    | build_slots_busy (card LIM-1:  | workspace_limit_reached, hint builds,             | buildSlotsBusy   |
+// |          | waited too long for a slot)    | details.limit, details.waiting false              |                  |
 // | bindings | binding_not_allowed            | permission_denied, hint binding_not_allowed       | bindingNotAllowed|
 // | bindings | bindings_not_ready             | conflict, hint bindings_not_ready                 | bindingsNotReady |
 // | bindings | (database branch)              | conflict, hint database_branch_not_ready          | databaseNotReady |
@@ -40,6 +42,10 @@
 //
 // Also known from other cards: hint `secret_missing`, code `migration_failed` and
 // `payload_too_large`. Any other code gets the generic message with the code in it.
+//
+// A step that waits (card LIM-1) is `pending` with the same error fields: code
+// `workspace_limit_reached`, hint `builds`, `details.limit` and `details.waiting` true. It has not
+// failed; {@link stepWaitingFor} reads it.
 
 import { t, type MessageKey } from '../../i18n'
 import type { Stage } from './api'
@@ -65,6 +71,7 @@ export function stepProblemKey(s: Stage): MessageKey | null {
   if (hint === 'database_branch_not_ready' || hint === 'database_branches_not_ready') return 'apps.stepError.databaseNotReady'
   if (code === 'migration_failed') return 'apps.stepHelp.migration'
   if (code === 'quota_exceeded' || code === 'payload_too_large') return 'apps.error.tooLarge'
+  if (code === 'workspace_limit_reached') return 'apps.stepError.buildSlotsBusy'
   switch (s.name) {
     case 'build':
       if (code === 'validation_failed') return 'apps.stepError.buildFailed'
@@ -97,6 +104,17 @@ export function stepProblemKey(s: Stage): MessageKey | null {
     default:
       return code === 'internal' ? 'apps.stepError.ourSide' : null
   }
+}
+
+/**
+ * The build limit of the space that a `pending` step waits for (card LIM-1: no build slot of the
+ * space is free), or null when the step does not wait for one.
+ */
+export function stepWaitingFor(s: Stage): number | null {
+  if (s.state !== 'pending' || s.error?.code !== 'workspace_limit_reached') return null
+  const details = s.error.details
+  const limit = details && typeof details === 'object' ? (details as Record<string, unknown>).limit : undefined
+  return typeof limit === 'number' && Number.isInteger(limit) && limit > 0 ? limit : 1
 }
 
 /** The plain message of a failed step: a known error's copy, else the generic one with its code. */
