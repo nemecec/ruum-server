@@ -1595,8 +1595,21 @@ impl NodeStore for MemoryNodeStore {
             rows.retain(|(n, _)| key(n) > (std::cmp::Reverse(t), i));
         }
         // The page and its cursor come only from nodes that the caller may see (Kimi review of
-        // UI-3, finding 1): the check runs before the page is cut.
-        let mut items = rules::managed_in_root(&*self.authz, self, ctx, rows).await?;
+        // UI-3, finding 1): the check runs before the page is cut, in batches as in Postgres, and
+        // stops at the same budget.
+        let batch = (limit + 1).max(100);
+        let mut items = Vec::new();
+        let mut scanned = 0usize;
+        for chunk in rows.chunks(batch) {
+            if items.len() > limit {
+                break;
+            }
+            if scanned >= rules::TRASH_SCAN_BUDGET {
+                return Err(rules::trash_scan_exhausted());
+            }
+            scanned += chunk.len();
+            items.extend(rules::managed_in_root(&*self.authz, self, ctx, chunk.to_vec()).await?);
+        }
         let more = items.len() > limit;
         items.truncate(limit);
         let next_cursor = if more {

@@ -9491,6 +9491,20 @@ export interface operations {
             };
             401: components["responses"]["Unauthenticated"];
             403: components["responses"]["PermissionDenied"];
+            422: components["responses"]["ValidationFailed"];
+            /**
+             * @description Only with `type`: one request checks at most 5000 trashed nodes of the type, and the
+             *     page was not full by then (`unavailable`, card UI-3). Nothing is listed and no cursor
+             *     is given, so the answer never tells of a node the caller cannot manage.
+             */
+            503: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Error"];
+                };
+            };
         };
     };
     emptyTrash: {

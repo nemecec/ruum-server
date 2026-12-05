@@ -217,6 +217,23 @@ pub async fn visible(
     Ok(items)
 }
 
+/// The most trashed nodes that one `list_trash_of_type` call checks (Kimi re-check of UI-3): the
+/// plan limits apps, but copies of apps do not count against it yet, so a caller who can see few
+/// of many trashed apps would make one request check them all. Past this the call answers
+/// `unavailable`, without a page or a cursor ([`trash_scan_exhausted`]).
+pub const TRASH_SCAN_BUDGET: usize = 5_000;
+
+/// The answer when [`TRASH_SCAN_BUDGET`] runs out before the page is full.
+pub fn trash_scan_exhausted() -> Error {
+    Error::Api(
+        ApiError::new(
+            ErrorCode::Unavailable,
+            "the trash holds more nodes of this type than one request checks",
+        )
+        .with_hint("empty the trash, or delete trashed items for good, then try again"),
+    )
+}
+
 /// The trashed nodes of `rows` (each with its trashed root) that the caller can manage, inside a
 /// root that the caller can manage (`list_trash_of_type`, card UI-3): the actions on such a node
 /// act on its root, so a node in a root that the caller cannot manage stays hidden.
