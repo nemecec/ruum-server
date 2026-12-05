@@ -865,6 +865,9 @@ The orchestrator (the platform first, then the checks, then the switch):
     1. Find the pod: `deploy/staging/tool.sh kubectl -n ruum-apps get pods -l
        ruum.managed=ruum-runtime,ruum.env=live -L ruum.app,ruum.instance` shows one Running pod
        for the app ID.
+       `deploy/staging/tool.sh bash deploy/staging/ops/one-pod-check.sh` (card I6-15) confirms one
+       pod per deployment and environment across the server replicas (`--app <app id>` for one
+       app); run it after every deploy too. Exit 1 names a deployment with two pods.
     2. `deploy/staging/tool.sh bash deploy/staging/ops/first-sandbox-check.sh --app <app id>
        --host <host>`. The app ID from the person is what lets the check change a pod: it takes
        only the pod with the driver's label `ruum.app=<app id>`, named for its instance, whose log
