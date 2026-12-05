@@ -158,16 +158,45 @@ function file(id: string, parent: string, name: string, type: string, size: numb
   }
 }
 
+/** Who wrote the app.yaml of a deployment, as the server's `manifest_by_person` (card APP-1). */
+function manifestByPerson(d: Deployment): boolean {
+  const src = d.source
+  const yaml = src.kind === 'folder' ? src.files?.find((f) => f.path === 'app.yaml') : undefined
+  const node = src.kind === 'file' ? src.node_id : yaml?.node_id
+  let version = src.kind === 'file' ? src.version_id : (yaml?.version_id ?? null)
+  for (let i = 0; i < 16 && node && version; i++) {
+    const v = db.versions.find((x) => x.id === version && x.node_id === node)
+    if (!v || v.actor.kind !== 'user' || v.on_behalf_of !== null) return false
+    if (!v.restored_from) return true
+    version = v.restored_from
+  }
+  return false
+}
+
 /** The seed: the folder "Garden site" with its files, and the app "Garden planner" in it. */
 function seed(): Map<string, AppState> {
   const folder: Node = { ...file(appIds.site, ids.teamRoot, 'Garden site', '', 0), kind: 'folder', type: null, head_version: null }
   const appNode: Node = { ...file(appIds.app, appIds.site, 'Garden planner', 'webapp', 0), kind: 'typed', head_version: appIds.version2, updated_at: t1 }
   db.nodes.push(
     folder,
-    file(appIds.siteYaml, appIds.site, 'app.yaml', 'application/yaml', 16),
+    { ...file(appIds.siteYaml, appIds.site, 'app.yaml', 'application/yaml', 16), head_version: appIds.version1 },
     file(appIds.siteIndex, appIds.site, 'index.html', 'text/html', 1200),
     appNode,
   )
+  // The version of app.yaml that the deployments packed: Ada wrote it (card APP-1 reads the writer).
+  db.versions.push({
+    id: appIds.version1,
+    tenant_id: ids.team,
+    node_id: appIds.siteYaml,
+    size_bytes: 16,
+    content_hash: `sha256:${'0'.repeat(52)}${appIds.version1.slice(-12)}`,
+    content_type: 'application/yaml',
+    restored_from: null,
+    label: null,
+    actor: userRef(),
+    on_behalf_of: null,
+    created_at: t0,
+  })
   const app = appIds.app
   const s: AppState = {
     tenant: ids.team,
@@ -544,9 +573,9 @@ export const appHandlers: HttpHandler[] = [
     record('app.deployed', node.id, tenant)
     // Card APP-1, as the server does: the first publish takes `access: public` of app.yaml when the
     // space is approved and the person may make the app public (the mock person is an owner), and a
-    // person made the deployment (never an agent's preview).
+    // person made the deployment and wrote its app.yaml (never an agent's preview or text).
     const asks = (d.manifest as { access?: unknown } | null)?.access === 'public'
-    const byPerson = d.created_by.actor.kind === 'user' && d.created_by.on_behalf_of === null
+    const byPerson = d.created_by.actor.kind === 'user' && d.created_by.on_behalf_of === null && manifestByPerson(d)
     if (first && asks && byPerson && s.settings.access !== 'public' && membership(tenant).tenant.app_approval?.public_apps && s.perms.configure) {
       s.settings = { ...s.settings, access: 'public', report_widget: { ...s.settings.report_widget, enabled: false } }
       record('app.settings_changed', node.id, tenant)

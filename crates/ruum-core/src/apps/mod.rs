@@ -91,6 +91,9 @@ pub const MAX_WAIT: Duration = Duration::from_secs(30);
 /// How often `updateAppSettings` reads again after a concurrent change before it answers `412`.
 const UPDATE_TRIES: usize = 3;
 
+/// The longest chain of restores [`AppService::manifest_by_person`] follows (card APP-1).
+const MAX_RESTORE_CHAIN: usize = 16;
+
 // ---------------------------------------------------------------------------- requests
 
 /// `CreateAppRequest`.
@@ -285,6 +288,9 @@ pub struct AppDeps {
     pub transfers: Arc<dyn crate::blobs::Transfers>,
     /// Stores the chunks of deployment archives.
     pub blobs: Arc<dyn crate::blobs::BlobStore>,
+    /// The version history of source files: who wrote the app.yaml of a deployment (card
+    /// APP-1, [`AppService::apply_manifest_access`]).
+    pub versions: Arc<dyn crate::versions::VersionStore>,
     /// The static sites (card W-2s; G-1a reads them).
     pub sites: static_site::StaticSites,
     /// Runs the images of deployments (R-1's trait).
@@ -327,6 +333,7 @@ fn memory_runtime() -> Arc<dyn crate::runtime::RuntimeDriver> {
 pub struct AppContent {
     pub transfers: Arc<dyn crate::blobs::Transfers>,
     pub blobs: Arc<dyn crate::blobs::BlobStore>,
+    pub versions: Arc<dyn crate::versions::VersionStore>,
 }
 
 impl AppParts {
@@ -377,6 +384,7 @@ pub fn install(services: &mut crate::Services, parts: AppParts) -> Result<()> {
         AppContent {
             transfers: services.transfers.clone(),
             blobs: services.blobs.clone(),
+            versions: services.versions.clone(),
         },
     )?;
     install_database_bindings(services, app_roles);
@@ -446,6 +454,7 @@ pub fn build(
         config: parts.config,
         transfers: content.transfers,
         blobs: content.blobs,
+        versions: content.versions,
         sites: parts.sites,
         runtime: parts.runtime,
         roles: parts.roles,
@@ -1093,9 +1102,10 @@ impl AppService {
     /// who could make it public through `updateAppSettings` at that moment. So nothing changes
     /// unless the manifest says `public`, the publisher is a person (never an agent, also not
     /// an agent's publish that a person approved: an agent never takes part in `access`),
-    /// the deployment was made by a person acting for themselves (`deployed_by`: an agent's
-    /// archive never decides `access`, also when a person publishes it, since the CLI, the API
-    /// and MCP give no warning before the publish), has `manage` on the app, and [`settings::apply`] allows the change (the platform
+    /// a person acting for themselves made the deployment (`dep.created_by`) and wrote the
+    /// app.yaml it carries ([`Self::manifest_by_person`]: an agent's archive never decides
+    /// `access`, also when a person deploys or publishes it, since the CLI, the API and MCP give
+    /// no warning; review of APP-1 and Kimi re-check), the publisher has `manage` on the app, and [`settings::apply`] allows the change (the platform
     /// admin's approval for the tenant, decision 22, and an owner or admin of the tenant).
     /// Otherwise the app stays `platform` and the web UI offers the switch ("app.yaml asks for
     /// public access"). The change is an ordinary settings change of the publisher
@@ -1106,11 +1116,12 @@ impl AppService {
         ctx: &Context,
         app: NodeId,
         manifest: &Value,
-        deployed_by: &Actor,
+        dep: &store::DeploymentRow,
     ) -> Result<bool> {
         if manifest.get("access").and_then(Value::as_str) != Some(settings::Access::Public.as_str())
             || !ctx.actor.is_user()
-            || !deployed_by.is_user()
+            || !dep.created_by.is_user()
+            || !self.manifest_by_person(ctx, &dep.source).await
         {
             return Ok(false);
         }
@@ -1160,6 +1171,45 @@ impl AppService {
             }
         }
         Ok(false)
+    }
+
+    /// True when a person acting for themselves wrote the app.yaml of a deployment source, as
+    /// the publisher can see it (card APP-1): the root `app.yaml` entry of a folder source, or
+    /// the archive of a file source. Each version of the chain counts: a restore by a person of
+    /// a version an agent wrote is still the agent's text. A version that cannot be read (no
+    /// `view`, gone, trashed) or a chain longer than [`MAX_RESTORE_CHAIN`] gives false (fail
+    /// closed). A person who copies or uploads the bytes again writes a new version of their
+    /// own: that person wrote the file.
+    pub(crate) async fn manifest_by_person(
+        &self,
+        ctx: &Context,
+        source: &store::DeploymentSource,
+    ) -> bool {
+        let start = match source.kind.as_str() {
+            "file" => source.node_id.zip(source.version_id),
+            "folder" => source
+                .files
+                .as_ref()
+                .and_then(|f| f.iter().find(|f| f.path == "app.yaml"))
+                .map(|f| (f.node_id, f.version_id)),
+            _ => None,
+        };
+        let Some((node, mut version)) = start else {
+            return false;
+        };
+        for _ in 0..MAX_RESTORE_CHAIN {
+            let Ok(v) = self.deps.versions.get(ctx, node, version).await else {
+                return false;
+            };
+            if !v.actor.is_user() {
+                return false;
+            }
+            match v.restored_from {
+                Some(from) => version = from,
+                None => return true,
+            }
+        }
+        false
     }
 
     /// `listAppDeployments`, newest first.

@@ -1345,9 +1345,9 @@
       "maxLength": 50
     },
     "apps.publish.publicAgentPreview": {
-      "description": "Publish dialog of an app, first publish. The reason, after apps.publish.publicNotYet: an agent made the preview, so its app.yaml cannot make the app public; a person can do it in the app's Settings later.",
+      "description": "Publish dialog of an app, first publish. The reason, after apps.publish.publicNotYet: an agent made the preview or wrote its app.yaml (or Ruum cannot see who wrote it), so app.yaml cannot make the app public; a person can do it in the app's Settings later.",
       "tone": "calm",
-      "maxLength": 160
+      "maxLength": 200
     },
     "apps.publish.publicNotYet": {
       "description": "Publish dialog of an app, first publish. Warning note when app.yaml asks for public access but the app cannot be public yet (the reason follows in its own sentence). {app} is the app name.",

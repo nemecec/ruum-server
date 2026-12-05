@@ -3,6 +3,7 @@ import { http, HttpResponse } from 'msw'
 import { describe, expect, it } from 'vitest'
 import type { Schemas } from '../../api/client'
 import { setTenant } from '../../api/client'
+import { newId } from '../../mocks/handlers'
 import { listRoleGrants } from '../../pages/apps/api'
 import { appIds, appState } from '../../mocks/apps'
 import { byUser, db, ids } from '../../mocks/db'
@@ -514,7 +515,28 @@ describe('access of app.yaml (card APP-1)', () => {
     await user.click(await screen.findByRole('button', { name: 'Publish Sortable plant list' }))
     const d = await dialog(/^Publish .*\?$/)
     expect(await within(d).findByText('app.yaml asks for anyone on the internet, but after the publish only people you share Garden planner with can use it.')).toBeInTheDocument()
-    expect(within(d).getByText('An agent made this preview, so its app.yaml does not open the app to everyone. You can do that in Settings after the publish.')).toBeInTheDocument()
+    expect(within(d).getByText('An agent made this preview or wrote its app.yaml, or Ruum cannot tell who wrote it, so app.yaml does not open the app to everyone. You can do that in Settings after the publish.')).toBeInTheDocument()
+    await user.click(within(d).getByRole('button', { name: 'Publish' }))
+    expect(await screen.findByText('Garden planner is live! Version 1.')).toBeInTheDocument()
+    expect(s.settings.access).not.toBe('public')
+  })
+
+  it("says at the first publish that app.yaml an agent wrote keeps the app shared, also in a person's preview (Kimi re-check)", async () => {
+    approve(true)
+    const s = appState(appIds.app)
+    s.deployments = s.deployments.filter((d) => d.environment === 'preview')
+    s.liveId = null
+    s.deployments[0].manifest = { runtime: 'static', access: 'public' }
+    // A person restored the version of app.yaml that an agent wrote: still the agent's text.
+    const agents = db.versions.find((v) => v.id === appIds.version1 && v.node_id === appIds.siteYaml)!
+    const agentVersion = { ...agents, id: newId(), actor: { kind: 'agent' as const, id: ids.agentClaude, display_name: 'Claude Desktop' }, on_behalf_of: ids.ada }
+    const restored = { ...agents, id: newId(), restored_from: agentVersion.id }
+    db.versions.push(agentVersion, restored)
+    s.deployments[0].source.files = [{ node_id: appIds.siteYaml, version_id: restored.id, path: 'app.yaml' }]
+    const { user } = renderApp(app)
+    await user.click(await screen.findByRole('button', { name: 'Publish Sortable plant list' }))
+    const d = await dialog(/^Publish .*\?$/)
+    expect(await within(d).findByText(/^An agent made this preview or wrote its app\.yaml/)).toBeInTheDocument()
     await user.click(within(d).getByRole('button', { name: 'Publish' }))
     expect(await screen.findByText('Garden planner is live! Version 1.')).toBeInTheDocument()
     expect(s.settings.access).not.toBe('public')
