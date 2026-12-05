@@ -45,9 +45,9 @@ CLI's `--json` output and MCP field names.
 | change journal | (not shown) | journal, feed, cursor | Users see it as "Activity". |
 | agent | **agent** | bot, assistant, AI, integration, app | "Claude for Liis". Always with the agent mark (design-system.md). |
 | `actor` + `on_behalf_of` | ***Agent* for *Person*** | "agent for a user", IDs | "Claude Desktop for Liis Tamm". |
-| agent scope | **access** ("Agent access") | scope, permissions, subtree | Parts: "Where" (a folder or everything), "Highest role", "Ends on", "Changes per hour". |
+| agent scope | **access** ("Agent access") | scope, permissions, subtree | Parts: "Where" (a folder or everything), "Highest access level", "Ends on", "Changes per hour". |
 | scope `subtree` | **Where**: "Only in folder *Name*" or "Everywhere you have access in *Space*" | subtree | |
-| scope `max_role` | **Highest role** | max role | |
+| scope `max_role` | **Highest access level** | max role | |
 | scope `budget.max_writes_per_hour` | **Changes per hour, at most** | writes, budget | |
 | API key `ruum_agent_...` | **key** ("agent key") | token, secret, API key (alone) | "Copy the key now. Ruum shows it only once." |
 | access token | (never shown) | token | |

@@ -26,7 +26,7 @@ describe('OAuth consent screen', () => {
     const { user, assign } = renderApp(`/oauth/consent?request=${request}`)
     expect(await screen.findByRole('heading', { name: 'Claude Desktop wants to connect to Ruum' })).toBeInTheDocument()
     await user.selectOptions(screen.getByRole('combobox', { name: 'Space' }), ids.team)
-    await user.selectOptions(screen.getByRole('combobox', { name: 'Highest role' }), 'view')
+    await user.selectOptions(screen.getByRole('combobox', { name: 'Highest access level' }), 'view')
     // The default is a folder the person chooses: without one, Allow waits.
     expect(screen.getByRole('button', { name: 'Allow' })).toBeDisabled()
     await user.click(screen.getByRole('radio', { name: /^Everywhere you have access in Analytical Engines/ }))

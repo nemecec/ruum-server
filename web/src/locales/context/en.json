@@ -5345,7 +5345,7 @@
       "maxLength": 50
     },
     "scope.role": {
-      "description": "Agent access form (Agents page, consent screen): where an agent may work, its role, end date and change budget. Field: the highest role.",
+      "description": "Agent access form (Agents page, consent screen): where an agent may work, its highest access level, end date and change budget. Field: the highest access level.",
       "tone": "neutral",
       "maxLength": 50
     },

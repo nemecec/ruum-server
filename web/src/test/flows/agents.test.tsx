@@ -24,7 +24,7 @@ describe('agents', () => {
     const d = await dialog('Create an agent with a key')
     expect(within(d).getByRole('textbox', { name: 'Name' })).toHaveFocus()
     await user.type(within(d).getByRole('textbox', { name: 'Name' }), 'Researcher')
-    await user.selectOptions(within(d).getByRole('combobox', { name: 'Highest role' }), 'view')
+    await user.selectOptions(within(d).getByRole('combobox', { name: 'Highest access level' }), 'view')
 
     await user.click(within(d).getByRole('radio', { name: 'Only in a folder' }))
     // No folder yet: the agent cannot be created.

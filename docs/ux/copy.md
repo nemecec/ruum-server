@@ -196,7 +196,7 @@ From the UX review of 2026-12-01 (findings C10 to C12, rule R9), card ET-1.
 | Agent by-line | *Agent* for *Person* |
 | Status | Active / Paused / Access ended / Not used yet / Last used 2 minutes ago |
 | Access summary | Can edit in *Clients/Pärn*, until 4 Feb 2027 / Can view everywhere its person has access in *Space*, no end date |
-| Access fields | Where / Only in a folder: [Choose folder] / Everywhere you have access in *Space* / Highest role / Ends on / Changes per hour, at most |
+| Access fields | Where / Only in a folder: [Choose folder] / Everywhere you have access in *Space* / Highest access level / Ends on / Changes per hour, at most |
 | Access helper | An agent never gets more access than you have. |
 | Consent title | *App* wants to connect to Ruum |
 | Consent warning | Ruum can't check the name or address of this app. Continue only if you started this. |

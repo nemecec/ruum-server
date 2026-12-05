@@ -1073,7 +1073,7 @@
     "scope.legend": "What the agent may do",
     "scope.never": "An agent never gets more access than you have.",
     "scope.picker.title": "Choose a folder for the agent",
-    "scope.role": "Highest role",
+    "scope.role": "Highest access level",
     "scope.where": "Where",
     "search.anyTag": "Any tag",
     "search.count": "{n, plural, one {# match} other {# matches}}",

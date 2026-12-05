@@ -71,7 +71,7 @@ separated by " / " or "; " and pair by position; one Estonian entry stands for a
 | access; People with access | What a person or agent may do with an item (a right to do one thing, such as writing, is "õigus") | permission, grant, ACL | ligipääs, Kellel on ligipääs (ligipääs-, õigus-) |
 | Give access / Remove access / Change access | | grant, revoke | Anna ligipääs / Eemalda ligipääs / Muuda ligipääsu |
 | Can view / Can comment / Can edit / Can manage | The roles on an item (`role.*`) | Viewer, Editor, Owner (on items) | Saab vaadata (vaada-, vaata-) / Saab kommenteerida (kommenteeri-) / Saab muuta (muut-, muud-) / Saab hallata (halla-, haldav-) |
-| access level | The four roles on an item as a group, which have an order. Estonian never says "roll" for them: "roll" is only for member roles and app roles. English still says "role" | — | ligipääsu tase (tase-, taseme-) |
+| access level | The four roles on an item as a group, which have an order. Not "role" (English) or "roll" (Estonian): those words are only for member roles and app roles | role (for these four) | ligipääsu tase (tase-, taseme-) |
 | share | Give people access to an item | | jagama (jaga-) |
 | link; Anyone with the link | A share link | URL token, secret URL | link, Kõik, kellel on link (link-, lingi-, linke-) |
 | Turn off (a link, a key, an app password) | Stop it working | revoke, invalidate, disable | Lülita välja (lülit-) |
@@ -91,7 +91,7 @@ separated by " / " or "; " and pair by position; one Estonian entry stands for a
 | Pause / Resume | Stop and start an agent | disable, enable | Peata (peata-, peatu-) / Jätka (jätka-) |
 | Undo changes | Undo an agent's run of changes | revert, rollback | Võta muudatused tagasi |
 | run | Changes an agent made close together | batch, session | tööhoog (one go of work: "ühe hooga tehtud muudatused") |
-| Where / Highest role / Ends on / Changes per hour | The parts of an agent's access | scope, max role, budget | Kus / Kõrgeim ligipääsu tase / Lõpeb / Muudatusi tunnis |
+| Where / Highest access level / Ends on / Changes per hour | The parts of an agent's access | scope, max role, budget | Kus / Kõrgeim ligipääsu tase / Lõpeb / Muudatusi tunnis |
 | signed-in device | A session on the Account page | session (as a noun on screen) | sisselogitud seade (seade-, seadme-) |
 | sign-in method | Google, Microsoft or a passkey | identity, IdP | sisselogimisviis (sisselogimisvii-) |
 
