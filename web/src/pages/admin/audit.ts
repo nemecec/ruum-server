@@ -125,6 +125,20 @@ function granteeText(g: unknown, ctx: AuditContext): string | null {
 }
 
 /**
+ * What kind of grantee `granteeText` named, so a translation can pick the word that carries the
+ * case before the name (et "kasutajale {who}", "aadressile {who}", "kellelegi", "kõigile selle
+ * ruumi liikmetele"): `user` (a named person), `email`, `someone` (a person whose name is
+ * unknown) or `everyone` (everyone in the space).
+ */
+function granteeKind(g: unknown, ctx: AuditContext): string {
+  const x = (g ?? {}) as Record<string, unknown>
+  if (x.type === 'email') return 'email'
+  if (x.type === 'tenant_members') return 'everyone'
+  const named = (typeof x.id === 'string' ? ctx.person(x.id) : undefined) ?? str(x.display_name) ?? str(x.email)
+  return named ? 'user' : 'someone'
+}
+
+/**
  * The detailed form of the entries an admin needs to answer "who gave whom access to what":
  * access, role and sharing rule changes name the item, the person and the old and new values.
  * `null` for other entries (they use `auditText`). The item is a separate value so the row can
@@ -134,6 +148,11 @@ export function auditDetail(a: Schemas['AuditEntry'], ctx: AuditContext): AuditD
   const d = (a.data ?? {}) as Record<string, unknown>
   const item = a.target_id ?? ''
   const role = (v: unknown) => (typeof v === 'string' ? (roleWords[v] ? t(roleWords[v]) : v) : t('audit.role.some'))
+  // The role code (view, comment, edit, manage; `other` when unknown) beside the label, so a
+  // translation can inflect the role itself (et "muutmise õiguse"); English uses the label.
+  const code = (v: unknown) => (typeof v === 'string' && roleWords[v] ? v : 'other')
+  // `whoKind` beside the name, so a translation can put the right case word before it.
+  const whoValues = (g: unknown, who: string) => ({ who, whoKind: granteeKind(g, ctx) })
   const memberRole = (v: unknown) =>
     typeof v === 'string' ? ((memberRoleLabels as Record<string, string>)[v] ?? v) : null
   switch (a.action) {
@@ -167,18 +186,19 @@ export function auditDetail(a: Schemas['AuditEntry'], ctx: AuditContext): AuditD
     case 'grant.added': {
       const who = granteeText(d.grantee, ctx)
       if (!who || a.target_type !== 'node') return null
-      if (d.may_add_guest === true) return { key: 'audit.grant.added.mayJoin', values: { who, role: role(d.role) }, item }
-      return { key: 'audit.grant.added', values: { who, role: role(d.role) }, item }
+      const values = { ...whoValues(d.grantee, who), role: role(d.role), roleCode: code(d.role) }
+      if (d.may_add_guest === true) return { key: 'audit.grant.added.mayJoin', values, item }
+      return { key: 'audit.grant.added', values, item }
     }
     case 'grant.updated': {
       const who = granteeText(d.grantee, ctx)
       if (!who || a.target_type !== 'node') return null
-      return { key: 'audit.grant.updated', values: { who, old: role(d.old_role), new: role(d.new_role) }, item }
+      return { key: 'audit.grant.updated', values: { ...whoValues(d.grantee, who), old: role(d.old_role), new: role(d.new_role) }, item }
     }
     case 'grant.removed': {
       const who = granteeText(d.grantee, ctx)
       if (!who || a.target_type !== 'node') return null
-      return { key: 'audit.grant.removed', values: { who, role: role(d.role) }, item }
+      return { key: 'audit.grant.removed', values: { ...whoValues(d.grantee, who), role: role(d.role), roleCode: code(d.role) }, item }
     }
     case 'node.sharing_updated':
       if (a.target_type !== 'node') return null

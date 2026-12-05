@@ -2405,24 +2405,24 @@
       "maxLength": 20
     },
     "audit.grant.added": {
-      "description": "Activity log of the space (Space settings): one line per event, \"<who> <verb phrase> <object>\". Neutral and exact: it is a security record. Verb phrase: gave {who} {role} access to {item}. {role} is an inline role word (view, edit...). {hasItem} is yes when Ruum knows the name of the item ({item} is then a link to it), other when it does not (the admin can no longer open it): then the sentence says \"a file or folder\" without a name.",
+      "description": "Activity log of the space (Space settings): one line per event, \"<who> <verb phrase> <object>\". Neutral and exact: it is a security record. Verb phrase: gave {who} {role} access to {item}. {role} is an inline role word (view, edit...). {itemKind} is file or folder when the admin can open the item ({item} is then a link to it), other when not: then the sentence says \"a file or folder\" without a name. {whoKind} says what {who} is: email (an email address), someone (a person whose name is unknown; {who} is \"a person\"), everyone (everyone in the space; {who} is \"everyone in <space>\") or other (a named person). {roleCode} is the role code (view, comment, edit, manage; other when unknown) beside the inline role word, so a translation can inflect the role. English uses {who}, {role} and {item} in every branch.",
       "tone": "calm",
-      "maxLength": 80
+      "maxLength": 120
     },
     "audit.grant.added.mayJoin": {
-      "description": "Activity log of the space (Space settings): one line per event, \"<who> <verb phrase> <object>\". Neutral and exact: it is a security record. Verb phrase: shared {item} with {who}, who may join as a guest. {role} is an inline role word. {hasItem} is yes when Ruum knows the name of the item ({item} is then a link to it), other when it does not (the admin can no longer open it): then the sentence says \"a file or folder\" without a name.",
+      "description": "Activity log of the space (Space settings): one line per event, \"<who> <verb phrase> <object>\". Neutral and exact: it is a security record. Verb phrase: shared {item} with {who}, who may join as a guest. {role} is an inline role word. {itemKind} is file or folder when the admin can open the item ({item} is then a link to it), other when not: then the sentence says \"a file or folder\" without a name. {whoKind} says what {who} is: email (an email address), someone (a person whose name is unknown; {who} is \"a person\"), everyone (everyone in the space; {who} is \"everyone in <space>\") or other (a named person). {roleCode} is the role code (view, comment, edit, manage; other when unknown) beside the inline role word, so a translation can inflect the role. English uses {who}, {role} and {item} in every branch.",
       "tone": "calm",
-      "maxLength": 80
+      "maxLength": 120
     },
     "audit.grant.removed": {
-      "description": "Activity log of the space (Space settings): one line per event, \"<who> <verb phrase> <object>\". Neutral and exact: it is a security record. Verb phrase: removed the {role} access of {who} to {item}. {hasItem} is yes when Ruum knows the name of the item ({item} is then a link to it), other when it does not (the admin can no longer open it): then the sentence says \"a file or folder\" without a name.",
+      "description": "Activity log of the space (Space settings): one line per event, \"<who> <verb phrase> <object>\". Neutral and exact: it is a security record. Verb phrase: removed the {role} access of {who} to {item}. {itemKind} is file or folder when the admin can open the item ({item} is then a link to it), other when not: then the sentence says \"a file or folder\" without a name. {whoKind} says what {who} is: email (an email address), someone (a person whose name is unknown; {who} is \"a person\"), everyone (everyone in the space; {who} is \"everyone in <space>\") or other (a named person). {roleCode} is the role code (view, comment, edit, manage; other when unknown) beside the inline role word, so a translation can inflect the role. English uses {who}, {role} and {item} in every branch.",
       "tone": "calm",
-      "maxLength": 80
+      "maxLength": 120
     },
     "audit.grant.updated": {
-      "description": "Activity log of the space (Space settings): one line per event, \"<who> <verb phrase> <object>\". Neutral and exact: it is a security record. Verb phrase: changed the access of {who} to {item} from {old} to {new} (inline role words). {hasItem} is yes when Ruum knows the name of the item ({item} is then a link to it), other when it does not (the admin can no longer open it): then the sentence says \"a file or folder\" without a name.",
+      "description": "Activity log of the space (Space settings): one line per event, \"<who> <verb phrase> <object>\". Neutral and exact: it is a security record. Verb phrase: changed the access of {who} to {item} from {old} to {new} (inline role words). {itemKind} is file or folder when the admin can open the item ({item} is then a link to it), other when not: then the sentence says \"a file or folder\" without a name. {whoKind} says what {who} is: email (an email address), someone (a person whose name is unknown; {who} is \"a person\"), everyone (everyone in the space; {who} is \"everyone in <space>\") or other (a named person). English uses {who} and {item} in every branch.",
       "tone": "calm",
-      "maxLength": 80
+      "maxLength": 120
     },
     "audit.link.created": {
       "description": "Activity log of the space (Space settings): one line per event, \"<who> <verb phrase> <object>\". Neutral and exact: it is a security record. Verb phrase: created a link to {item}.",

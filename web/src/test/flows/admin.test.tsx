@@ -251,6 +251,46 @@ describe('tenant admin', () => {
     expect(within(row).queryByRole('link')).not.toBeInTheDocument()
   })
 
+  it('says the access entries in Estonian: a file, a folder and an item it cannot open (et)', async () => {
+    // Estonian inflects the kind of the item, the grantee and the role (the person's wording of
+    // 2026-12-05): "andis kasutajale Grace Hopper failile engine-specs.txt muutmise õiguse".
+    const entry = (id: string, action: string, target: string, data: Record<string, unknown>) => ({
+      id,
+      tenant_id: ids.team,
+      action,
+      actor: userRef(),
+      on_behalf_of: null,
+      target_type: 'node',
+      target_id: target,
+      ip: null,
+      at: '2026-11-04T10:00:00Z',
+      data,
+    })
+    db.audit.unshift(
+      entry('0190a000-0000-7000-8000-000000000bfe', 'grant.removed', '0190a000-0000-7000-8000-00000000dead', {
+        grantee: { type: 'user', id: ids.grace },
+        role: 'edit',
+      }),
+      entry('0190a000-0000-7000-8000-000000000bfd', 'grant.updated', ids.teamRoot, {
+        grantee: { type: 'user', id: ids.grace },
+        old_role: 'view',
+        new_role: 'manage',
+      }),
+    )
+    db.preferences = { locale: 'et' }
+    renderApp(`${team}/admin/audit`)
+    const file = (await screen.findByText(/andis kasutajale Grace Hopper/)).closest('li')!
+    await waitFor(() => expect(file).toHaveTextContent('andis kasutajale Grace Hopper failile engine-specs.txt muutmise õiguse'))
+    expect(within(file).getByRole('link', { name: 'engine-specs.txt' })).toBeInTheDocument()
+    const email = (await screen.findByText(/jagas aadressile kathleen@example.com/)).closest('li')!
+    expect(email).toHaveTextContent('jagas aadressile kathleen@example.com faili engine-specs.txt vaatamise õigusega; ta võib liituda külalisena')
+    const folder = (await screen.findByText(/muutis kasutaja Grace Hopper õigust/)).closest('li')!
+    expect(folder).toHaveTextContent('muutis kasutaja Grace Hopper õigust kaustale Failid: vaatamisõigus → haldamisõigus')
+    const lost = (await screen.findByText(/võttis kasutajalt Grace Hopper/)).closest('li')!
+    expect(lost).toHaveTextContent('võttis kasutajalt Grace Hopper faili või kausta muutmise õiguse')
+    expect(within(lost).queryByRole('link')).not.toBeInTheDocument()
+  })
+
   it('keeps non-admins out', async () => {
     db.tenants[1].role = 'member'
     renderApp(`${team}/admin/audit`)
