@@ -966,16 +966,22 @@ pub trait RuntimeDriver: Send + Sync {
     /// sandbox directory writes the ID into the shared slot of the deployment before the start,
     /// so another server replica that finds the slot's start abandoned (its replica crashed)
     /// can ask whether that instance was made, and use it instead of starting a second one.
-    /// A driver that honours the ID refuses a second start with the same ID. The default
-    /// ignores the ID and starts with one of its own (the returned status names it): the
-    /// Docker driver of the laptop, which runs one server.
+    /// A driver that honours the ID refuses a second start with the same ID, and returns a
+    /// status with exactly that ID. The default refuses (`unavailable`): a driver that cannot
+    /// honour the ID cannot serve the sandbox directory (Kimi review of I6-15, finding 1); the
+    /// Kubernetes and memory drivers honour it.
     async fn start_as(
         &self,
         spec: WorkloadSpec,
         id: InstanceId,
     ) -> Result<InstanceStatus, RuntimeError> {
-        let _ = id;
-        self.start(spec).await
+        let _ = (spec, id);
+        Err(RuntimeError::Unavailable {
+            reason: format!(
+                "the {} driver does not start an instance under a chosen ID",
+                self.name()
+            ),
+        })
     }
 
     async fn status(

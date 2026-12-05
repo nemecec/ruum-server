@@ -162,6 +162,15 @@ impl RuntimeDriver for CountingDriver {
         self.pause().await;
         self.inner.start(spec).await
     }
+    async fn start_as(
+        &self,
+        spec: WorkloadSpec,
+        id: InstanceId,
+    ) -> Result<InstanceStatus, RuntimeError> {
+        self.starts.fetch_add(1, Ordering::SeqCst);
+        self.pause().await;
+        self.inner.start_as(spec, id).await
+    }
     async fn status(&self, t: TenantId, i: InstanceId) -> Result<InstanceStatus, RuntimeError> {
         self.inner.status(t, i).await
     }

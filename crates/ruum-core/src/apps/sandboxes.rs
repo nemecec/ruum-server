@@ -41,7 +41,9 @@
 //!   and an instance from the slot is used only when the driver's status names exactly the
 //!   key's tenant, app, deployment and environment.
 //!
-//! One additive `RuntimeDriver` method: [`RuntimeDriver::start_as`] (card I6-15).
+//! One additive `RuntimeDriver` method: [`RuntimeDriver::start_as`] (card I6-15). The directory
+//! starts only through it, so it needs a driver that honours the chosen ID (Kubernetes, memory);
+//! an instance started under another ID is stopped.
 
 use crate::apps::store::Environment as RecordEnv;
 use crate::apps::store::{AppRow, AppStore, DeploymentRow, DeploymentState, SlotClaim};
@@ -693,8 +695,27 @@ impl Inner {
                 tokio::time::sleep(SLOT_POLL).await;
                 continue;
             }
-            // An abandoned start: use its instance if it was made, else take the slot over.
+            // An abandoned start: use its instance if it was made and is viable, else take the
+            // slot over (Kimi review of I6-15, finding 2). A Kubernetes start that ended half
+            // way (a record and no pod) reads `starting` until the driver ends it as killed:
+            // wait for that outcome, so the original start (if it still runs) can end its own
+            // claim, and a failed one is replaced instead of adopted.
             match self.driver.status(tenant, pending).await {
+                Ok(st)
+                    if names_key(&st, &key, row.app_node_id)
+                        && st.state == InstanceState::Starting =>
+                {
+                    tokio::time::sleep(SLOT_POLL).await;
+                }
+                Ok(st)
+                    if names_key(&st, &key, row.app_node_id)
+                        && matches!(
+                            st.state,
+                            InstanceState::Stopped | InstanceState::Exited(_)
+                        ) =>
+                {
+                    abandoned = Some(pending);
+                }
                 Ok(st) if names_key(&st, &key, row.app_node_id) => {
                     match self
                         .store
@@ -835,6 +856,15 @@ impl Inner {
             }
         };
         let started = st.id;
+        if started.0 != claim.pending {
+            // A driver that does not honour the chosen ID: after a crash nobody could find
+            // this instance (Kimi review of I6-15, finding 1). It stops; the slot is freed.
+            tracing::warn!(target: "ruum::apps", "the runtime started a sandbox under another ID than the slot's; it stops");
+            if let Err(e) = self.driver.stop(tenant, started).await {
+                tracing::warn!(target: "ruum::apps", code = e.code(), "could not stop a sandbox instance");
+            }
+            return give_up(&mut guard).await;
+        }
         match self
             .store
             .end_sandbox_start(tenant, deployment, renv, claim.token, Some(started.0), rev)
@@ -901,6 +931,8 @@ mod tests {
         hold_first: std::sync::atomic::AtomicBool,
         entered: tokio::sync::Notify,
         release: tokio::sync::Notify,
+        /// Starts under an ID of its own (a driver that does not honour the chosen ID).
+        ignore_ids: std::sync::atomic::AtomicBool,
     }
 
     impl Counting {
@@ -912,6 +944,7 @@ mod tests {
                 hold_first: std::sync::atomic::AtomicBool::new(false),
                 entered: tokio::sync::Notify::new(),
                 release: tokio::sync::Notify::new(),
+                ignore_ids: std::sync::atomic::AtomicBool::new(false),
             }
         }
     }
@@ -937,6 +970,9 @@ mod tests {
             if self.hold_first.swap(false, Ordering::SeqCst) {
                 self.entered.notify_one();
                 self.release.notified().await;
+            }
+            if self.ignore_ids.load(Ordering::SeqCst) {
+                return self.inner.start(spec).await;
             }
             self.inner.start_as(spec, id).await
         }
@@ -1957,6 +1993,39 @@ mod tests {
                 .is_err()
         );
 
+        // 6b. A crashed start whose instance was made but failed (Kimi review of I6-15,
+        //     finding 2): it is replaced, never adopted as the slot's instance.
+        let row = r.row().await;
+        let crashed = SlotClaim {
+            pending: Uuid::now_v7(),
+            ..crashed
+        };
+        r.stores[0]
+            .claim_sandbox_slot(r.tenant, row.id, RecordEnv::Preview, crashed)
+            .await
+            .unwrap();
+        let failed = InstanceId(crashed.pending);
+        r.driver
+            .start_as(spec_for(identity_of(&row), vec!["exit:1".into()]), failed)
+            .await
+            .unwrap();
+        for _ in 0..300 {
+            if matches!(
+                r.driver.status(r.tenant, failed).await.unwrap().state,
+                InstanceState::Exited(_)
+            ) {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        let before = r.starts();
+        let answer = d2.upstream(&q(&row)).await.unwrap();
+        let id = d2.instance_of(&q(&row)).expect("replaced");
+        assert_ne!(id, failed);
+        assert_eq!(answer, ready_url(id));
+        assert_eq!(r.starts(), before + 1);
+        assert_eq!(r.running(&row).await, vec![id]);
+
         // 7. A start that outlives its lease: another replica takes the slot over (the
         //    instance was not made yet), and the late start stops its own instance.
         let row = r.row().await;
@@ -2012,7 +2081,31 @@ mod tests {
         assert_eq!(r.driver.wakes.load(Ordering::SeqCst), wakes + 1);
         assert_eq!(z1.upstream(&q(&row)).await.unwrap(), ready_url(id));
 
-        // 9. Another tenant reaches no slot: same deployment ID, its own tenant.
+        // 9. A driver that does not honour the chosen ID (Kimi review of I6-15, finding 1):
+        //    its instance stops and the slot stays free, so no instance hides from the slot.
+        let row = r.row().await;
+        r.driver.ignore_ids.store(true, Ordering::SeqCst);
+        let before = r.starts();
+        assert_eq!(
+            d1.upstream(&q(&row)).await.unwrap(),
+            UpstreamAnswer::NotRunning
+        );
+        r.driver.ignore_ids.store(false, Ordering::SeqCst);
+        assert_eq!(r.starts(), before + 1);
+        let slot = r.stores[0]
+            .sandbox_slot(r.tenant, row.id, RecordEnv::Preview)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!((slot.instance, slot.pending), (None, None));
+        let id = match d1.upstream(&q(&row)).await.unwrap() {
+            UpstreamAnswer::Ready { .. } => d1.instance_of(&q(&row)).unwrap(),
+            other => panic!("{other:?}"),
+        };
+        assert_eq!(r.running(&row).await, vec![id]);
+        let starts = r.starts();
+
+        // 10. Another tenant reaches no slot: same deployment ID, its own tenant.
         let other = UpstreamQuery {
             tenant_id: TenantId::new(),
             ..q(&row)

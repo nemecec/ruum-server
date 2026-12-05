@@ -54,6 +54,20 @@ fake "{\"items\":[$(pod $D1 live $I1 Running),$(pod $D1 live $I2 Running x),$(po
 run
 [[ $rc == 0 ]] && ok "one-pod: ending pods and ended phases do not count" || bad "one-pod: $rc $out"
 
+fake "{\"items\":[$(pod $D1 live $I1 Running),$(pod $D1 live $I2 Unknown)]}"
+run
+[[ $rc == 1 && "$out" == *"2 pods of 2 instances"* ]] && ok "one-pod: a pod in phase Unknown counts (a lost node may still run it)" || bad "one-pod: $rc $out"
+noten="$(pod $D1 live $I2 Running | sed 's/"ruum.tenant":"[^"]*",//')"
+fake "{\"items\":[$(pod $D1 live $I1 Running),$noten]}"
+run
+[[ $rc == 2 ]] && ok "one-pod: a pod without the tenant label fails closed" || bad "one-pod: $rc $out"
+fake "{\"items\":[$(pod $D1 staging $I1 Running)]}"
+run
+[[ $rc == 2 ]] && ok "one-pod: a pod with an unknown environment fails closed" || bad "one-pod: $rc $out"
+fake "{\"items\":[$(pod $D1 live not-a-uuid Running)]}"
+run
+[[ $rc == 2 ]] && ok "one-pod: a pod with a malformed instance label fails closed" || bad "one-pod: $rc $out"
+
 fake '{"items":[]}'
 run
 [[ $rc == 0 && "$out" == *"(0 running)"* ]] && ok "one-pod: no app running passes" || bad "one-pod: $rc $out"
