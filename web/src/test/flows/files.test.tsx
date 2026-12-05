@@ -321,7 +321,7 @@ describe('file browser', () => {
     const { user } = renderApp(`${personal}/files/${ids.photos}`)
     const table = await screen.findByRole('table', { name: 'Contents of this folder' })
     expect(within(table).getAllByRole('row')).toHaveLength(101)
-    expect(screen.getByText('There are more items.')).toBeInTheDocument()
+    expect(screen.getByText('The list has more rows.')).toBeInTheDocument()
     await user.click(screen.getByRole('button', { name: 'Load more' }))
     await waitFor(() => expect(within(table).getAllByRole('row')).toHaveLength(106))
     expect(screen.queryByRole('button', { name: 'Load more' })).not.toBeInTheDocument()

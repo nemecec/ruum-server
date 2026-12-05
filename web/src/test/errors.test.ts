@@ -42,7 +42,7 @@ describe('error copy (copy.md section 4)', () => {
     setCurrentIntl(makeIntl('et', await loadMessages('et')))
     try {
       const e = new RuumApiError(409, { code: 'name_taken', message: 'the folder already has a node named "Plaan"', hint: '' })
-      expect(errorText(e)).toBe('Siin on juba üksus nimega Plaan. Vali teine nimi.')
+      expect(errorText(e)).toBe('Siin on juba fail või kaust nimega Plaan. Vali teine nimi.')
       expect(errorText(new RuumApiError(403, { code: 'permission_denied', message: 'no', hint: '' }), { space: 'Pärn' })).toBe(
         'Sul pole selleks ligipääsu. Küsi ruumi Pärn omanikult või administraatorilt.',
       )

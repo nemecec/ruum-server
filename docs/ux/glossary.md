@@ -49,7 +49,7 @@ separated by " / " or "; " and pair by position; one Estonian entry stands for a
 
 | Term | Meaning | Never | Estonian |
 |---|---|---|---|
-| item | A file or folder, when the kind does not matter (et: prefer "fail või kaust" where it reads better, the person 2026-12-05: "üksus" sounds weird in "Kas viia # üksust prügikasti?") | node, object, entry, resource | üksus, fail või kaust (üksus-, fail-, kaust-) |
+| item | A file or folder, when the kind does not matter (et: always "fail või kaust", in the plural often "failid ja kaustad"; not "üksus": the person decided 2026-12-05 that "üksus" sounds weird) | node, object, entry, resource; et: üksus | fail või kaust (fail-, kaust-) |
 | file / folder | | document (for any file), directory | fail (fail-) / kaust (kaust-) |
 | Files | The top of the tree, and the page | root, home, drive | Failid (fail-) |
 | tag | A word you attach to items | label, category | silt (silt-, sildi-, silte-) |
@@ -149,7 +149,7 @@ each concept gets. A screen never uses one word for two of these concepts.
 | publish; live | avalda; avaldatud | juuruta, toodang, otse | A running step: „Avaldatud versiooniks tegemine“. |
 | share | jaga, jagamine | levita | |
 | app (a web app of a space, or a program that connects) | rakendus | äpp, klient | English uses "app" for both; Estonian follows. Say „veebirakendus“ where the two meet. |
-| item | üksus | objekt, sõlm | |
+| item (a file or folder) | fail või kaust | üksus, objekt, sõlm | The person 2026-12-05: "üksus" sounds weird. Plural: „3 faili või kausta“; a general plural: „failid ja kaustad“. |
 | upload failed | jäi üles laadimata | ootab sind, ebaõnnestus (in upload copy) | „2 faili jäi üles laadimata“. |
 | the technical log of a preview | sammude logi (inglise keeles) | | Its lines come from the server in English (backlog ET1-3). |
 

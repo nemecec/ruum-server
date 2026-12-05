@@ -122,7 +122,7 @@ nominative, so the sentence must not need another case there.
 
 - Estonian has two CLDR plural categories: `one` and `other`. Every plural has both.
 - After a number other than 1, the noun is in the partitive singular and the verb is singular:
-  "3 faili laaditi üles", "2 üksust on juba siin", "5 minutit tagasi". After 1: the nominative,
+  "3 faili laaditi üles", "2 faili või kausta on juba siin", "5 minutit tagasi". After 1: the nominative,
   "1 fail laaditi üles".
 - Use digits for all numbers. Decimals take a comma and thousands a space ("1,5 MB",
   "12 345"): `Intl` does this, do not write numbers by hand. Keep the non-breaking space between a

@@ -6270,7 +6270,7 @@
       "maxLength": 25
     },
     "ui.loadMore.more": {
-      "description": "Shared components of the design system (dialogs, toasts, menus, lists). Screen reader note: there are more items.",
+      "description": "Shared components of the design system (dialogs, toasts, menus, lists). Screen reader note: the list has more rows (people, agents, files, versions...). Not \"items\": in the glossary an item is a file or folder.",
       "tone": "neutral",
       "maxLength": 40
     },

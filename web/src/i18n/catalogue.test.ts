@@ -126,7 +126,7 @@ describe('message catalogues', () => {
     expect(intl.formatMessage({ id: 'uploads.toast.many' }, { n: 1 })).toBe('1 fail laaditi üles.')
     expect(intl.formatMessage({ id: 'uploads.toast.many' }, { n: 3 })).toBe('3 faili laaditi üles.')
     expect(intl.formatMessage({ id: 'format.when.minutes' }, { n: 5 })).toBe('5 minutit tagasi')
-    expect(intl.formatMessage({ id: 'trash.empty.title' }, { n: 2 })).toBe('Kas kustutada 2 üksust jäädavalt?')
+    expect(intl.formatMessage({ id: 'trash.empty.title' }, { n: 2 })).toBe('Kas kustutada 2 faili või kausta jäädavalt?')
   })
 })
 

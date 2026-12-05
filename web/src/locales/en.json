@@ -1258,7 +1258,7 @@
     "ui.error.retry": "Try again",
     "ui.loadMore": "Load more",
     "ui.loadMore.loading": "Loading...",
-    "ui.loadMore.more": "There are more items.",
+    "ui.loadMore.more": "The list has more rows.",
     "ui.loading": "{label}...",
     "ui.loading.default": "Loading",
     "ui.menu": "Menu",
