@@ -49,7 +49,7 @@ separated by " / " or "; " and pair by position; one Estonian entry stands for a
 
 | Term | Meaning | Never | Estonian |
 |---|---|---|---|
-| item | A file or folder, when the kind does not matter | node, object, entry, resource | üksus (üksus-) |
+| item | A file or folder, when the kind does not matter (et: prefer "fail või kaust" where it reads better, the person 2026-12-05: "üksus" sounds weird in "Kas viia # üksust prügikasti?") | node, object, entry, resource | üksus, fail või kaust (üksus-, fail-, kaust-) |
 | file / folder | | document (for any file), directory | fail (fail-) / kaust (kaust-) |
 | Files | The top of the tree, and the page | root, home, drive | Failid (fail-) |
 | tag | A word you attach to items | label, category | silt (silt-, sildi-, silte-) |
