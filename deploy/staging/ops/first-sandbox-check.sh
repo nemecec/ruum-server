@@ -48,9 +48,13 @@
 #    server writes its lines just before it deletes the copy, and the log read can lag behind:
 #    the check reads the server logs again every RUUM_SBX_POLL seconds until both lines are there,
 #    for at most RUUM_SBX_LINE_WAIT seconds (default 120) after the copy went (card OPS-3). Without
-#    the I620-8 line after that bound the line FAILS (never BLOCKED for timing). When the server
-#    ended the copy before its supervisor asked, the refusal line is BLOCKED: publish the app
-#    again and run the check again.
+#    the I620-8 line after that bound the line FAILS (never BLOCKED for timing). One exception to
+#    "a FAIL is a defect": this FAIL after a PASS of the refusal line can be the check's own race
+#    (the server read the pod's status after the delete and before the copy existed, so it ended
+#    the run as a gone pod, without the I620-8 line, and deleted the copy later). Then publish the
+#    app again and run the check once more; a second such FAIL is a defect: stop and report it.
+#    When the server ended the copy before its supervisor asked, the refusal line is BLOCKED:
+#    publish the app again and run the check again.
 #    After step 7 the app's run has ended as killed: the app answers "crashed" until the person
 #    publishes it again (README step 10).
 #
@@ -59,6 +63,7 @@
 # creates and deletes the copy. Everything else reads. No value and no app output is printed:
 # only counts and fixed texts (the fixed fake test value at most, in a hint). Exit 0 when every
 # line is PASS, 1 on any FAIL, 3 when nothing failed but a line is BLOCKED, 2 on bad arguments.
+# Exit 1 is a defect, with one exception: the I620-8 FAIL of step 7 once (see step 7).
 set -uo pipefail
 NS=ruum-apps
 SERVER_NS=ruum
@@ -483,7 +488,7 @@ elif [[ "$i620" == ERR ]]; then
 elif [[ "$i620" != 0 ]]; then
   pass "the server ended the run as killed and deleted the copy after about ${gone}s (I620-8)"
 else
-  bad "the copy went after about ${gone}s, but no server log line said that its run's seal does not name it (I620-8) within ${LINE_WAIT}s: the server did not end it as a copy (or saw the pod gone before the copy was made); publish the app again and run the check again"
+  bad "the copy went after about ${gone}s, but no server log line said that its run's seal does not name it (I620-8) within ${LINE_WAIT}s: the server did not end it as a copy, or (the check's own race) it saw the pod gone before the copy was made; publish the app again and run the check once more, and a second such FAIL is a defect: stop and report it"
 fi
 note "the app's run ended as killed: it answers 'crashed' until the person publishes it again"
 finish

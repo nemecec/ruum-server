@@ -891,7 +891,11 @@ The orchestrator (the platform first, then the checks, then the switch):
        again for up to `RUUM_SBX_LINE_WAIT` seconds, default 120, until both lines are there, and
        without the I620-8 line after that the line fails: card OPS-3). A log read that reaches the
        byte limit fails (incomplete). Exit 0: every line `PASS`; 1: a `FAIL` (a defect: stop and
-       report it); 3: `BLOCKED` lines only (the app started without its secret: the person does
+       report it; one exception: the FAIL of the I620-8 line after a `PASS` of the refusal line
+       can be the check's own race, where the server saw the pod gone before the copy was made and
+       ended the run without the I620-8 line, so publish the app again and run the check once
+       more, and a second such FAIL is a defect; a later fix that tells the two cases apart
+       removes this exception); 3: `BLOCKED` lines only (the app started without its secret: the person does
        steps 3 and 4 again; the server ended the copy before its supervisor asked: publish again
        and run the check again). `--no-copy` leaves out
        the copy; without `--host` the wake is left out. Run it first with `--host`; record the

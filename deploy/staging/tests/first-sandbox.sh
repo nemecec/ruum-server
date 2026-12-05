@@ -425,6 +425,7 @@ run --app "$APP"
 code 1 "a copy that went without the I620-8 line within the wait fails, never BLOCKED for timing (card OPS-3)"
 has "FAIL the copy went after about" "the I620-8 line FAILS"
 has "within 3s" "it states the bound of the wait"
+has "run the check once more, and a second such FAIL is a defect" "the FAIL line names the race exception: one rerun, then a defect (README exit 1)"
 lacks "BLOCKED the copy" "no BLOCKED line for the missing I620-8 line"
 (( SECONDS - t0 < 30 )) && ok "first-sandbox: the wait for the I620-8 line is bounded" || bad "first-sandbox: the wait took $((SECONDS - t0))s"
 [[ "$(grep -c 'logs -n ruum ruum-server-a -c server --since-time' "$F/calls")" -ge 6 ]] &&
