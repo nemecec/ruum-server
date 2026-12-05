@@ -2,7 +2,8 @@
 # Tests of ops/netpol-probe.sh (card REL-2), offline, with a fake kubectl: a probe whose output
 # lacks an answer (the admin tunnel dropped: "Unable to connect to the server: EOF", or a probe pod
 # that printed nothing) runs again a bounded number of times; a path still without an answer is an
-# INFRA line (exit 2), never a policy result; only a wrong answer is a FAIL (exit 1).
+# INFRA line (exit 2), never a policy result; only a wrong answer is a FAIL (exit 1), also a wrong
+# answer in a try that lost the tunnel half way and was answered right by a later try.
 # The fake kubectl runs the probe's own shell line with a fake nc that answers from a list of open
 # paths (the policy of networkpolicies.yaml for the unknown pod, ruum-server and the edge). The
 # release has no gateway and no registry here, so the probe skips those parts.
@@ -35,6 +36,15 @@ answer() {
     exit 1
   fi
   [[ "$who" != "${FAKE_SILENT_WHO:-}" ]] || exit 0
+  # FAKE_PARTIAL_WHO's first probe answers with FAKE_PARTIAL_OPEN also open, prints only its first
+  # FAKE_PARTIAL_LINES answers and then loses the tunnel.
+  if [[ "$who" == "${FAKE_PARTIAL_WHO:-}" && ! -e "$S/partial-done" ]]; then
+    touch "$S/partial-done"
+    { cat "$S/open"; echo "$FAKE_PARTIAL_OPEN"; } >"$S/open-partial"
+    WHO="$who" OPEN="$S/open-partial" bash -c 'nc() { grep -qxF "$WHO $4:$5" "$OPEN"; }; '"$cmd" | head -n "${FAKE_PARTIAL_LINES:-1}"
+    echo "Unable to connect to the server: EOF" >&2
+    exit 1
+  fi
   WHO="$who" OPEN="$S/open" bash -c 'nc() { grep -qxF "$WHO $4:$5" "$OPEN"; }; '"$cmd"
 }
 case "$1 $2" in
@@ -127,17 +137,32 @@ has "INFRA unknown-pod -> pg-rw.data.svc.cluster.local:5432: no answer after 2 t
 echo "== netpol-probe.sh: a wrong answer"
 probe wrong -- 'unknown nats.nats.svc.cluster.local:4222'
 code 1 "a wrong answer exits 1"
-has "FAIL unknown-pod -> nats.nats.svc.cluster.local:4222: got 'open', want closed" "names the wrong path"
+has "FAIL unknown-pod -> nats.nats.svc.cluster.local:4222: got 'open' (try 1), want closed" "names the wrong path"
 has "netpol probe: FAILED" "the summary says failed"
 hasnt "RETRY" "a complete answer is not retried, also when it is wrong"
 probe wrongdown FAKE_DROP_WHO=ruum-edge -- 'ruum-server zitadel.auth.svc.cluster.local:8080'
 code 1 "a wrong answer next to an infrastructure error exits 1"
-has "FAIL ruum-server -> zitadel.auth.svc.cluster.local:8080: got 'open', want closed" "the wrong answer is a FAIL line"
+has "FAIL ruum-server -> zitadel.auth.svc.cluster.local:8080: got 'open' (try 1), want closed" "the wrong answer is a FAIL line"
 has "INFRA edge -> " "the unanswered paths stay INFRA lines"
+
+echo "== netpol-probe.sh: a wrong answer in a try that lost the tunnel half way (review of REL-2)"
+probe partialwrong FAKE_PARTIAL_WHO=unknown FAKE_PARTIAL_LINES=2 FAKE_PARTIAL_OPEN='unknown pg-rw.data.svc.cluster.local:5432'
+code 1 "a wrong answer of a broken try exits 1, though the next try answers right"
+has "FAIL unknown-pod -> pg-rw.data.svc.cluster.local:5432: got 'open' (try 1), want closed" "the wrong answer of try 1 is a FAIL line"
+has "RETRY pod_probe probe -: 7 of 9 paths without an answer (try 1 of 3): Unable to connect to the server: EOF" "the broken try was retried"
+[[ "$(count '^RETRY ')" == 1 ]] && ok "netpol-probe: one retry" || bad "netpol-probe: $(count '^RETRY ') retries, want 1"
+has "PASS unknown-pod -> spicedb.authz.svc.cluster.local:8443 closed" "a path answered right in both tries passes"
+hasnt "INFRA" "no INFRA line: every path got an answer"
+has "netpol probe: FAILED" "the summary says failed"
+probe partialright FAKE_PARTIAL_WHO=unknown FAKE_PARTIAL_LINES=4 FAKE_PARTIAL_OPEN='unknown nowhere:1'
+code 0 "a broken try with right answers and a complete retry pass"
+[[ "$(count '^PASS ')" == 23 ]] && ok "netpol-probe: every path passes" || bad "netpol-probe: $(count '^PASS ') PASS lines, want 23"
+probe partiallast FAKE_PARTIAL_WHO=unknown FAKE_PARTIAL_LINES=1 FAKE_PARTIAL_OPEN='unknown pg-rw.data.svc.cluster.local:5432' NETPOL_PROBE_TRIES=2
+code 1 "a wrong answer in try 1 of 2 fails, though the last try answers right"
 
 echo "== netpol-probe.sh: settings"
 probe badtries NETPOL_PROBE_TRIES=0
-code 2 "NETPOL_PROBE_TRIES=0 is refused"
+code 64 "NETPOL_PROBE_TRIES=0 is refused (a usage error, exit 64)"
 [[ ! -s "$S/calls" ]] && ok "netpol-probe: nothing runs with a bad setting" || bad "netpol-probe: kubectl ran with a bad setting"
 
 [[ $failed == 0 ]] && echo "netpol-probe: all passed"
