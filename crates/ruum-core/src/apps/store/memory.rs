@@ -24,6 +24,33 @@ struct Inner {
     purge_cursors: HashMap<(TenantId, NodeId), Uuid>,
     /// The binding rows (card B-1), in ID order per tenant.
     bindings: std::collections::BTreeMap<(TenantId, Uuid), BindingRow>,
+    /// The shared instance slots of sandbox deployments (card I6-15).
+    sandbox_slots: HashMap<(TenantId, Uuid, Environment), MemSlot>,
+}
+
+/// One sandbox slot (the columns of `sandbox_slots`).
+#[derive(Clone, Copy, Default)]
+struct MemSlot {
+    instance: Option<Uuid>,
+    pending: Option<Uuid>,
+    token: Option<Uuid>,
+    lease_until: Option<std::time::Instant>,
+    secrets_rev: Option<i64>,
+}
+
+impl MemSlot {
+    fn lease_live(&self, now: std::time::Instant) -> bool {
+        self.pending.is_some() && self.lease_until.is_some_and(|t| t > now)
+    }
+
+    fn view(&self, now: std::time::Instant) -> SandboxSlot {
+        SandboxSlot {
+            instance: self.instance,
+            pending: self.pending,
+            lease_live: self.lease_live(now),
+            secrets_rev: self.secrets_rev,
+        }
+    }
 }
 
 /// The in-memory store. With a journal, `update_settings` appends its entry there.
@@ -425,6 +452,13 @@ impl AppStore for MemoryAppStore {
             .retain(|(t, _), a| !(*t == tenant && a.app_node_id == node));
         st.deployments
             .retain(|(t, _), d| !(*t == tenant && d.app_node_id == node));
+        // The slots go with their deployments (`on delete cascade` in Postgres).
+        let Inner {
+            sandbox_slots,
+            deployments,
+            ..
+        } = &mut *st;
+        sandbox_slots.retain(|(t, d, _), _| *t != tenant || deployments.contains_key(&(*t, *d)));
         st.apps.remove(&(tenant, node));
         st.purge_cursors.remove(&(tenant, node));
         Ok(())
@@ -523,6 +557,158 @@ impl AppStore for MemoryAppStore {
             }
             _ => false,
         })
+    }
+
+    async fn sandbox_slot(
+        &self,
+        tenant: TenantId,
+        deployment: Uuid,
+        environment: Environment,
+    ) -> Result<Option<SandboxSlot>> {
+        let now = std::time::Instant::now();
+        Ok(self
+            .st()
+            .sandbox_slots
+            .get(&(tenant, deployment, environment))
+            .map(|s| s.view(now)))
+    }
+
+    async fn claim_sandbox_slot(
+        &self,
+        tenant: TenantId,
+        deployment: Uuid,
+        environment: Environment,
+        claim: SlotClaim,
+    ) -> Result<Option<SandboxSlot>> {
+        let now = std::time::Instant::now();
+        let mut st = self.st();
+        if !st.deployments.contains_key(&(tenant, deployment)) {
+            return Err(Error::not_found("deployment"));
+        }
+        let slot = st
+            .sandbox_slots
+            .entry((tenant, deployment, environment))
+            .or_default();
+        let instance_free = slot.instance.is_none() || slot.instance == claim.replaces;
+        let start_free =
+            slot.pending.is_none() || (!slot.lease_live(now) && slot.pending == claim.abandoned);
+        if !(instance_free && start_free) {
+            return Ok(Some(slot.view(now)));
+        }
+        *slot = MemSlot {
+            instance: None,
+            pending: Some(claim.pending),
+            token: Some(claim.token),
+            lease_until: Some(now + claim.lease),
+            secrets_rev: None,
+        };
+        Ok(None)
+    }
+
+    async fn end_sandbox_start(
+        &self,
+        tenant: TenantId,
+        deployment: Uuid,
+        environment: Environment,
+        token: Uuid,
+        instance: Option<Uuid>,
+        secrets_rev: Option<i64>,
+    ) -> Result<bool> {
+        let mut st = self.st();
+        Ok(
+            match st.sandbox_slots.get_mut(&(tenant, deployment, environment)) {
+                Some(slot) if slot.token == Some(token) => {
+                    *slot = MemSlot {
+                        instance,
+                        secrets_rev: instance.and(secrets_rev),
+                        ..MemSlot::default()
+                    };
+                    true
+                }
+                _ => false,
+            },
+        )
+    }
+
+    async fn abandon_sandbox_start(
+        &self,
+        tenant: TenantId,
+        deployment: Uuid,
+        environment: Environment,
+        token: Uuid,
+    ) -> Result<()> {
+        let mut st = self.st();
+        if let Some(slot) = st.sandbox_slots.get_mut(&(tenant, deployment, environment))
+            && slot.token == Some(token)
+        {
+            slot.lease_until = None;
+        }
+        Ok(())
+    }
+
+    async fn adopt_sandbox_start(
+        &self,
+        tenant: TenantId,
+        deployment: Uuid,
+        environment: Environment,
+        pending: Uuid,
+    ) -> Result<bool> {
+        let now = std::time::Instant::now();
+        let mut st = self.st();
+        Ok(
+            match st.sandbox_slots.get_mut(&(tenant, deployment, environment)) {
+                Some(slot) if slot.pending == Some(pending) && !slot.lease_live(now) => {
+                    *slot = MemSlot {
+                        instance: Some(pending),
+                        ..MemSlot::default()
+                    };
+                    true
+                }
+                _ => false,
+            },
+        )
+    }
+
+    async fn put_sandbox_instance(
+        &self,
+        tenant: TenantId,
+        deployment: Uuid,
+        environment: Environment,
+        instance: Uuid,
+        secrets_rev: Option<i64>,
+    ) -> Result<()> {
+        let mut st = self.st();
+        if !st.deployments.contains_key(&(tenant, deployment)) {
+            return Err(Error::not_found("deployment"));
+        }
+        st.sandbox_slots.insert(
+            (tenant, deployment, environment),
+            MemSlot {
+                instance: Some(instance),
+                secrets_rev,
+                ..MemSlot::default()
+            },
+        );
+        Ok(())
+    }
+
+    async fn clear_sandbox_instance(
+        &self,
+        tenant: TenantId,
+        deployment: Uuid,
+        environment: Environment,
+        instance: Uuid,
+    ) -> Result<bool> {
+        let mut st = self.st();
+        Ok(
+            match st.sandbox_slots.get_mut(&(tenant, deployment, environment)) {
+                Some(slot) if slot.instance == Some(instance) => {
+                    *slot = MemSlot::default();
+                    true
+                }
+                _ => false,
+            },
+        )
     }
 
     async fn finish_preview(

@@ -72,6 +72,8 @@
 #   log and the node's CRI file, the write to /proc/1/fd/1, the launch ledger, the server log, the
 #   hand-made copy (I620-8) and the wake, with a fake kubectl, talosctl and curl
 #   (tests/first-sandbox.sh);
+# - (card I6-15) ops/one-pod-check.sh: one pod per app deployment and environment, ending pods
+#   not counted, a failed read fails closed, with a fake kubectl (tests/one-pod.sh);
 # helm and tofu come from PATH (CI: setup.sh) or, when they are not there and Docker is, from the
 # tools image (tools-image.sh, the same pins).
 set -uo pipefail
@@ -2953,6 +2955,9 @@ bash "$HERE/release.sh" || bad "release: tests/release.sh failed (above)"
 # runtime driver on" step 10).
 echo "== first-sandbox check (card SBX-1)"
 bash "$HERE/first-sandbox.sh" || bad "first-sandbox: tests/first-sandbox.sh failed (above)"
+# Card I6-15: one pod per app deployment across the server replicas (ops/one-pod-check.sh).
+echo "== one-pod check (card I6-15)"
+bash "$HERE/one-pod.sh" || bad "one-pod: tests/one-pod.sh failed (above)"
 
 if [[ $failed == 0 ]]; then echo "staging tests: all passed"; else echo "staging tests: FAILED"; fi
 exit "$failed"

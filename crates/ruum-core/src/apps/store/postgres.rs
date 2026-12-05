@@ -10,6 +10,34 @@ use crate::journal::{EventType, NewEntry};
 use sqlx::Row;
 use sqlx::postgres::PgRow;
 
+/// The sandbox slot of a deployment, read in the tenant's transaction `tx` (card I6-15).
+async fn read_slot(
+    tx: &mut sqlx::Transaction<'static, sqlx::Postgres>,
+    tenant: TenantId,
+    deployment: Uuid,
+    environment: Environment,
+) -> Result<Option<SandboxSlot>> {
+    let row = sqlx::query(
+        "select instance_id, pending_id, coalesce(lease_until > now(), false) as lease_live, \
+         secrets_rev from sandbox_slots where tenant_id = $1 and deployment_id = $2 \
+         and environment = $3::text::app_environment",
+    )
+    .bind(tenant)
+    .bind(deployment)
+    .bind(environment.as_str())
+    .fetch_optional(&mut **tx)
+    .await?;
+    row.map(|r| -> Result<SandboxSlot> {
+        Ok(SandboxSlot {
+            instance: r.try_get("instance_id")?,
+            pending: r.try_get("pending_id")?,
+            lease_live: r.try_get("lease_live")?,
+            secrets_rev: r.try_get("secrets_rev")?,
+        })
+    })
+    .transpose()
+}
+
 /// The Postgres store.
 #[derive(Clone, Debug)]
 pub struct PgAppStore {
@@ -952,6 +980,198 @@ impl AppStore for PgAppStore {
         .bind(tenant)
         .bind(id)
         .bind(digest)
+        .execute(&mut *tx)
+        .await?;
+        tx.commit().await?;
+        Ok(done.rows_affected() == 1)
+    }
+
+    async fn sandbox_slot(
+        &self,
+        tenant: TenantId,
+        deployment: Uuid,
+        environment: Environment,
+    ) -> Result<Option<SandboxSlot>> {
+        let mut tx = begin_tenant(&self.pool, tenant).await?;
+        let slot = read_slot(&mut tx, tenant, deployment, environment).await?;
+        tx.commit().await?;
+        Ok(slot)
+    }
+
+    async fn claim_sandbox_slot(
+        &self,
+        tenant: TenantId,
+        deployment: Uuid,
+        environment: Environment,
+        claim: SlotClaim,
+    ) -> Result<Option<SandboxSlot>> {
+        let mut tx = begin_tenant(&self.pool, tenant).await?;
+        // The conflicting row is locked also when the condition fails, so the read below sees
+        // the slot that won.
+        let won = sqlx::query(
+            "insert into sandbox_slots (tenant_id, deployment_id, environment, pending_id, \
+             lease_token, lease_until) values ($1, $2, $3::text::app_environment, $4, $5, \
+             now() + make_interval(secs => $6)) \
+             on conflict (tenant_id, deployment_id, environment) do update set \
+             instance_id = null, pending_id = excluded.pending_id, \
+             lease_token = excluded.lease_token, lease_until = excluded.lease_until, \
+             secrets_rev = null, updated_at = now() \
+             where (sandbox_slots.instance_id is null or sandbox_slots.instance_id = $7::uuid) \
+             and (sandbox_slots.pending_id is null or (sandbox_slots.pending_id = $8::uuid \
+             and (sandbox_slots.lease_until is null or sandbox_slots.lease_until <= now())))",
+        )
+        .bind(tenant)
+        .bind(deployment)
+        .bind(environment.as_str())
+        .bind(claim.pending)
+        .bind(claim.token)
+        .bind(claim.lease.as_secs_f64())
+        .bind(claim.replaces)
+        .bind(claim.abandoned)
+        .execute(&mut *tx)
+        .await?
+        .rows_affected()
+            == 1;
+        let lost = if won {
+            None
+        } else {
+            read_slot(&mut tx, tenant, deployment, environment).await?
+        };
+        tx.commit().await?;
+        Ok(if won {
+            None
+        } else {
+            // The row exists (the insert conflicted); a slot removed in between reads as free.
+            Some(lost.unwrap_or(SandboxSlot {
+                instance: None,
+                pending: None,
+                lease_live: false,
+                secrets_rev: None,
+            }))
+        })
+    }
+
+    async fn end_sandbox_start(
+        &self,
+        tenant: TenantId,
+        deployment: Uuid,
+        environment: Environment,
+        token: Uuid,
+        instance: Option<Uuid>,
+        secrets_rev: Option<i64>,
+    ) -> Result<bool> {
+        let mut tx = begin_tenant(&self.pool, tenant).await?;
+        let done = sqlx::query(
+            "update sandbox_slots set instance_id = $5, pending_id = null, lease_token = null, \
+             lease_until = null, secrets_rev = case when $5::uuid is null then null else $6 end, \
+             updated_at = now() \
+             where tenant_id = $1 and deployment_id = $2 \
+             and environment = $3::text::app_environment and lease_token = $4",
+        )
+        .bind(tenant)
+        .bind(deployment)
+        .bind(environment.as_str())
+        .bind(token)
+        .bind(instance)
+        .bind(secrets_rev)
+        .execute(&mut *tx)
+        .await?;
+        tx.commit().await?;
+        Ok(done.rows_affected() == 1)
+    }
+
+    async fn abandon_sandbox_start(
+        &self,
+        tenant: TenantId,
+        deployment: Uuid,
+        environment: Environment,
+        token: Uuid,
+    ) -> Result<()> {
+        let mut tx = begin_tenant(&self.pool, tenant).await?;
+        sqlx::query(
+            "update sandbox_slots set lease_until = null, updated_at = now() \
+             where tenant_id = $1 and deployment_id = $2 \
+             and environment = $3::text::app_environment and lease_token = $4",
+        )
+        .bind(tenant)
+        .bind(deployment)
+        .bind(environment.as_str())
+        .bind(token)
+        .execute(&mut *tx)
+        .await?;
+        tx.commit().await?;
+        Ok(())
+    }
+
+    async fn adopt_sandbox_start(
+        &self,
+        tenant: TenantId,
+        deployment: Uuid,
+        environment: Environment,
+        pending: Uuid,
+    ) -> Result<bool> {
+        let mut tx = begin_tenant(&self.pool, tenant).await?;
+        let done = sqlx::query(
+            "update sandbox_slots set instance_id = pending_id, pending_id = null, \
+             lease_token = null, lease_until = null, secrets_rev = null, updated_at = now() \
+             where tenant_id = $1 and deployment_id = $2 \
+             and environment = $3::text::app_environment and pending_id = $4 \
+             and (lease_until is null or lease_until <= now())",
+        )
+        .bind(tenant)
+        .bind(deployment)
+        .bind(environment.as_str())
+        .bind(pending)
+        .execute(&mut *tx)
+        .await?;
+        tx.commit().await?;
+        Ok(done.rows_affected() == 1)
+    }
+
+    async fn put_sandbox_instance(
+        &self,
+        tenant: TenantId,
+        deployment: Uuid,
+        environment: Environment,
+        instance: Uuid,
+        secrets_rev: Option<i64>,
+    ) -> Result<()> {
+        let mut tx = begin_tenant(&self.pool, tenant).await?;
+        sqlx::query(
+            "insert into sandbox_slots (tenant_id, deployment_id, environment, instance_id, \
+             secrets_rev) values ($1, $2, $3::text::app_environment, $4, $5) \
+             on conflict (tenant_id, deployment_id, environment) do update set \
+             instance_id = excluded.instance_id, pending_id = null, lease_token = null, \
+             lease_until = null, secrets_rev = excluded.secrets_rev, updated_at = now()",
+        )
+        .bind(tenant)
+        .bind(deployment)
+        .bind(environment.as_str())
+        .bind(instance)
+        .bind(secrets_rev)
+        .execute(&mut *tx)
+        .await?;
+        tx.commit().await?;
+        Ok(())
+    }
+
+    async fn clear_sandbox_instance(
+        &self,
+        tenant: TenantId,
+        deployment: Uuid,
+        environment: Environment,
+        instance: Uuid,
+    ) -> Result<bool> {
+        let mut tx = begin_tenant(&self.pool, tenant).await?;
+        let done = sqlx::query(
+            "update sandbox_slots set instance_id = null, secrets_rev = null, updated_at = now() \
+             where tenant_id = $1 and deployment_id = $2 \
+             and environment = $3::text::app_environment and instance_id = $4",
+        )
+        .bind(tenant)
+        .bind(deployment)
+        .bind(environment.as_str())
+        .bind(instance)
         .execute(&mut *tx)
         .await?;
         tx.commit().await?;

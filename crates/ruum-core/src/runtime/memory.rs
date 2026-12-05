@@ -592,6 +592,14 @@ impl RuntimeDriver for MemoryDriver {
     }
 
     async fn start(&self, spec: WorkloadSpec) -> Result<InstanceStatus, RuntimeError> {
+        self.start_as(spec, InstanceId::new()).await
+    }
+
+    async fn start_as(
+        &self,
+        spec: WorkloadSpec,
+        id: InstanceId,
+    ) -> Result<InstanceStatus, RuntimeError> {
         spec.validate()?;
         let runs_code = match &spec.image {
             ImageRef::Oci(d) => {
@@ -623,13 +631,19 @@ impl RuntimeDriver for MemoryDriver {
                 })
                 .collect::<Result<_, _>>()?
         };
-        let id = InstanceId::new();
         let secrets = if self.inner.faults.no_redaction {
             Vec::new()
         } else {
             spec.redacted_values()
         };
         let mut st = self.inner.lock();
+        // One instance per ID (card I6-15): a second start with a chosen ID is refused.
+        if st.instances.contains_key(&id) {
+            return Err(RuntimeError::invalid(
+                "instance",
+                "the instance exists already",
+            ));
+        }
         let network = runs_code.then(|| {
             let key = if self.inner.faults.shared_network {
                 (

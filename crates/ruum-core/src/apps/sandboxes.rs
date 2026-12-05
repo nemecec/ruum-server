@@ -26,12 +26,25 @@
 //!   `starting`; the gateway asks again until its own hold limit.
 //! - **Crashes are not restarted here.** An instance that exited answers `crashed`; restarting a
 //!   crash loop is the supervisor's job, not the job of a visitor's request.
+//! - **One instance across all server replicas** (card I6-15). The map above is this process's
+//!   cache. The store's shared slot of the key ([`AppStore::claim_sandbox_slot`], table
+//!   `sandbox_slots`) names the one instance; a start claims the slot first, writes the
+//!   instance ID it will use ([`RuntimeDriver::start_as`]) under a lease, starts, and ends the
+//!   claim with the instance. A replica that loses the claim uses the winner's instance: it
+//!   waits while the winner's lease runs, then takes the slot's instance (woken when it scaled
+//!   to zero). An instance is replaced only when the driver says it is stopped or gone, and
+//!   only by a claim that names it. A start whose lease ran out (its replica crashed, or the
+//!   start timed out) is taken over only after the driver says its instance was not made; if
+//!   it was made, it is used. A start that ends after another replica took its slot over stops
+//!   its own instance. The slot carries the secret revision of the instance's spec, so every
+//!   replica's sweep judges it the same (card W-4). Each driver call still takes the tenant,
+//!   and an instance from the slot is used only when the driver's status names exactly the
+//!   key's tenant, app, deployment and environment.
 //!
-//! No `RuntimeDriver` trait change: the directory uses `status`, `touch`, `wake` and `start` as
-//! they are.
+//! One additive `RuntimeDriver` method: [`RuntimeDriver::start_as`] (card I6-15).
 
 use crate::apps::store::Environment as RecordEnv;
-use crate::apps::store::{AppRow, AppStore, DeploymentRow, DeploymentState};
+use crate::apps::store::{AppRow, AppStore, DeploymentRow, DeploymentState, SlotClaim};
 use crate::identity::app_sign_in::AppEnv;
 use crate::identity::app_sign_in::wire::{UpstreamAnswer, UpstreamQuery};
 use crate::runtime::{
@@ -53,6 +66,11 @@ pub const WAKE_WAIT: Duration = Duration::from_secs(4);
 pub const FLIGHT_LIMIT: Duration = Duration::from_secs(60);
 /// How often a starting instance is polled.
 const POLL: Duration = Duration::from_millis(50);
+/// How long a replica's start holds the shared slot (card I6-15) before another replica may
+/// take it over: longer than a flight, which ends the start (and gives the slot up) first.
+pub const SLOT_LEASE: Duration = Duration::from_secs(FLIGHT_LIMIT.as_secs() + 30);
+/// How often a replica that waits for another replica's start reads the shared slot.
+const SLOT_POLL: Duration = Duration::from_millis(250);
 
 /// Where an instance listens, as the locator gives it.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -138,7 +156,47 @@ fn same_identity(st: &InstanceStatus, q: &UpstreamQuery) -> bool {
         && st.identity.environment == runtime_env(q.environment)
 }
 
+/// Whether the driver's status names exactly the key and the app of the deployment record.
+fn names_key(st: &InstanceStatus, key: &Key, app: crate::ids::NodeId) -> bool {
+    st.identity.tenant == key.0
+        && st.identity.app == app
+        && st.identity.deployment == key.1
+        && st.identity.environment == key.2
+}
+
 type Key = (TenantId, Uuid, Environment);
+
+/// The result of a flight, and the instance it leaves in the slot with its secret revision.
+type Outcome = (Flight, Option<(InstanceId, Option<i64>)>);
+
+/// Gives the shared slot up when a start ends without its claim ended (a timeout, a cancel, an
+/// unknown outcome): the lease ends now and the pending instance stays, so the next replica
+/// asks the driver whether it was made (card I6-15).
+struct LeaseGuard {
+    store: Arc<dyn AppStore>,
+    key: Key,
+    token: Uuid,
+    armed: bool,
+}
+
+impl Drop for LeaseGuard {
+    fn drop(&mut self) {
+        if !self.armed {
+            return;
+        }
+        let (store, (tenant, deployment, env), token) = (self.store.clone(), self.key, self.token);
+        if let Ok(rt) = tokio::runtime::Handle::try_current() {
+            rt.spawn(async move {
+                if let Err(e) = store
+                    .abandon_sandbox_start(tenant, deployment, record_env_of(env), token)
+                    .await
+                {
+                    tracing::warn!(target: "ruum::apps", error = %e, "could not give up a sandbox slot; its lease runs out");
+                }
+            });
+        }
+    }
+}
 
 /// The result of a wake or a start.
 #[derive(Clone, Debug)]
@@ -166,7 +224,9 @@ struct Slot {
 enum Action {
     Wake(InstanceId),
     Poll(InstanceId),
-    Start,
+    /// Use the shared slot's instance, or start one (card I6-15). With the instance that this
+    /// process found stopped or gone: the slot may replace it.
+    Start(Option<InstanceId>),
 }
 
 struct Inner {
@@ -176,6 +236,7 @@ struct Inner {
     spec: Option<SpecMaker>,
     secret_changes: Option<SecretChanges>,
     wait: Duration,
+    lease: Duration,
     slots: Mutex<HashMap<Key, Slot>>,
 }
 
@@ -196,6 +257,7 @@ impl SandboxDirectory {
                 spec: None,
                 secret_changes: None,
                 wait: WAKE_WAIT,
+                lease: SLOT_LEASE,
                 slots: Mutex::new(HashMap::new()),
             }),
         }
@@ -227,6 +289,11 @@ impl SandboxDirectory {
         self.rebuild(|i| i.wait = wait)
     }
 
+    /// How long a start holds the shared slot (default [`SLOT_LEASE`]; tests).
+    pub fn with_lease(self, lease: Duration) -> Self {
+        self.rebuild(|i| i.lease = lease)
+    }
+
     /// Records a running instance (the deploy pipeline, after a start). The key comes from the
     /// driver's own status of the instance in `tenant`; an instance of another tenant is not
     /// found.
@@ -244,6 +311,16 @@ impl SandboxDirectory {
             return Err(Error::not_found("instance"));
         }
         let key = (tenant, st.identity.deployment, st.identity.environment);
+        self.inner
+            .store
+            .put_sandbox_instance(
+                tenant,
+                st.identity.deployment,
+                record_env_of(st.identity.environment),
+                instance.0,
+                None,
+            )
+            .await?;
         let mut slots = self.inner.slots.lock().expect("sandbox slots lock");
         let slot = slots.entry(key).or_default();
         slot.instance = Some(instance);
@@ -252,7 +329,7 @@ impl SandboxDirectory {
         Ok(())
     }
 
-    /// Forgets the instance of a deployment (it was removed).
+    /// Forgets the instance of a deployment in this process (it was removed).
     pub fn forget(&self, tenant: TenantId, deployment: Uuid, environment: Environment) {
         let mut slots = self.inner.slots.lock().expect("sandbox slots lock");
         if let Some(slot) = slots.get_mut(&(tenant, deployment, environment)) {
@@ -283,6 +360,7 @@ impl SandboxDirectory {
                 Ok(st) => st,
                 Err(RuntimeError::NotFound { .. }) => {
                     self.inner.drop_instance(&key, id);
+                    self.inner.clear_shared(&key, id).await;
                     continue;
                 }
                 Err(_) => continue,
@@ -321,6 +399,7 @@ impl SandboxDirectory {
             match self.inner.driver.stop(tenant, id).await {
                 Ok(()) => {
                     self.inner.drop_instance(&key, id);
+                    self.inner.clear_shared(&key, id).await;
                     stopped += 1;
                 }
                 Err(e) => {
@@ -382,7 +461,7 @@ impl SandboxDirectory {
         for _ in 0..3 {
             let (instance, epoch) = self.inner.current(&key);
             let action = match instance {
-                None => Action::Start,
+                None => Action::Start(None),
                 Some(id) => match self.inner.driver.status(q.tenant_id, id).await {
                     Ok(st) if !same_identity(&st, q) => {
                         tracing::warn!(
@@ -391,23 +470,24 @@ impl SandboxDirectory {
                             "a sandbox instance does not belong to its deployment"
                         );
                         self.inner.drop_instance(&key, id);
+                        self.inner.clear_shared(&key, id).await;
                         return Ok(UpstreamAnswer::NotRunning);
                     }
                     Ok(st) => match st.state {
                         InstanceState::Running => return Ok(self.inner.ready(q, &st).await),
                         InstanceState::Starting => Action::Poll(id),
                         InstanceState::ScaledToZero => Action::Wake(id),
-                        InstanceState::Stopped => Action::Start,
+                        InstanceState::Stopped => Action::Start(Some(id)),
                         InstanceState::Exited(_) => return Ok(UpstreamAnswer::Crashed),
                     },
                     Err(RuntimeError::NotFound { .. }) => {
                         self.inner.drop_instance(&key, id);
-                        Action::Start
+                        Action::Start(Some(id))
                     }
                     Err(e) => return Err(Error::Internal(format!("runtime: {}", e.code()))),
                 },
             };
-            if matches!(action, Action::Start) && self.inner.spec.is_none() {
+            if matches!(action, Action::Start(_)) && self.inner.spec.is_none() {
                 return Ok(UpstreamAnswer::NotRunning);
             }
             let Some(flight) = self.inner.clone().flight(key, epoch, action, &row) else {
@@ -438,6 +518,18 @@ impl Inner {
             .get(key)
             .map(|s| (s.instance, s.epoch))
             .unwrap_or((None, 0))
+    }
+
+    /// Clears the shared slot when it still names `id` (card I6-15). A store error leaves it:
+    /// the next replica finds the instance stopped or gone and replaces it.
+    async fn clear_shared(&self, key: &Key, id: InstanceId) {
+        if let Err(e) = self
+            .store
+            .clear_sandbox_instance(key.0, key.1, record_env_of(key.2), id.0)
+            .await
+        {
+            tracing::warn!(target: "ruum::apps", error = %e, "could not clear a sandbox slot");
+        }
     }
 
     fn drop_instance(&self, key: &Key, id: InstanceId) {
@@ -546,48 +638,239 @@ impl Inner {
                 Ok(st) => (self.settle(tenant, st).await, None),
                 Err(_) => (Flight::NotRunning, None),
             },
-            Action::Start => {
-                // Before the spec maker reads the app's secrets (card W-4): a change after this
-                // read moves the revision, also when it commits while the spec is made.
-                let rev = match &self.secret_changes {
-                    Some(changes) => match changes(tenant, row.app_node_id).await {
-                        Some(r) => Some(r),
-                        // Without the revision the sweep could never tell that the values went
-                        // stale: no start (Kimi re-check of W-4); the next request tries again.
-                        None => return (Flight::NotRunning, None),
-                    },
-                    None => None,
-                };
-                let spec = match self.spec.as_ref() {
-                    Some(f) => f(row.clone()).await,
-                    None => None,
-                };
-                let Some(spec) = spec else {
+            Action::Start(dead) => self.acquire(key, dead, row).await,
+        }
+    }
+
+    /// Uses the shared slot's instance, or claims the slot and starts one (card I6-15; see the
+    /// module docs). Runs until it has an outcome; the flight's limit bounds it.
+    async fn acquire(
+        &self,
+        key: Key,
+        mut dead: Option<InstanceId>,
+        row: &DeploymentRow,
+    ) -> Outcome {
+        let (tenant, deployment, env) = key;
+        let renv = record_env_of(env);
+        let mut abandoned: Option<InstanceId> = None;
+        loop {
+            let claim = SlotClaim {
+                pending: Uuid::now_v7(),
+                token: Uuid::now_v7(),
+                lease: self.lease,
+                replaces: dead.map(|i| i.0),
+                abandoned: abandoned.map(|i| i.0),
+            };
+            let slot = match self
+                .store
+                .claim_sandbox_slot(tenant, deployment, renv, claim)
+                .await
+            {
+                Ok(None) => return self.start_claimed(key, claim, row).await,
+                Ok(Some(slot)) => slot,
+                Err(e) => {
+                    tracing::warn!(target: "ruum::apps", error = %e, "a sandbox slot claim failed");
                     return (Flight::NotRunning, None);
-                };
-                let id = spec.identity;
-                if id.tenant != tenant
-                    || id.app != row.app_node_id
-                    || id.deployment != row.id
-                    || id.environment != key.2
-                {
+                }
+            };
+            if let Some(id) = slot.instance.map(InstanceId) {
+                // Another replica's instance (or one this process does not know yet).
+                match self.use_instance(key, id, slot.secrets_rev, row).await {
+                    Some(out) => return out,
+                    None => {
+                        dead = Some(id);
+                        continue;
+                    }
+                }
+            }
+            let Some(pending) = slot.pending.map(InstanceId) else {
+                // Freed in between: claim again.
+                tokio::time::sleep(SLOT_POLL).await;
+                continue;
+            };
+            if slot.lease_live {
+                // Another replica is starting it: wait for its outcome.
+                tokio::time::sleep(SLOT_POLL).await;
+                continue;
+            }
+            // An abandoned start: use its instance if it was made, else take the slot over.
+            match self.driver.status(tenant, pending).await {
+                Ok(st) if names_key(&st, &key, row.app_node_id) => {
+                    match self
+                        .store
+                        .adopt_sandbox_start(tenant, deployment, renv, pending.0)
+                        .await
+                    {
+                        Ok(true) => match self.use_instance(key, pending, None, row).await {
+                            Some(out) => return out,
+                            None => dead = Some(pending),
+                        },
+                        Ok(false) => {}
+                        Err(e) => {
+                            tracing::warn!(target: "ruum::apps", error = %e, "a sandbox slot adoption failed");
+                            return (Flight::NotRunning, None);
+                        }
+                    }
+                }
+                Ok(_) => {
                     tracing::warn!(
                         target: "ruum::security",
-                        event = "sandbox.spec_mismatch",
-                        "a sandbox spec does not belong to its deployment"
+                        event = "sandbox.identity_mismatch",
+                        "the pending instance of a sandbox slot does not belong to its deployment"
                     );
+                    abandoned = Some(pending);
+                }
+                Err(RuntimeError::NotFound { .. }) => abandoned = Some(pending),
+                Err(e) => {
+                    tracing::warn!(target: "ruum::apps", code = e.code(), "a sandbox status failed");
                     return (Flight::NotRunning, None);
                 }
-                match self.driver.start(spec).await {
-                    Ok(st) => {
-                        let started = st.id;
-                        (self.settle(tenant, st).await, Some((started, rev)))
-                    }
-                    Err(e) => {
-                        tracing::warn!(target: "ruum::apps", code = e.code(), "a sandbox start failed");
-                        (Flight::NotRunning, None)
-                    }
+            }
+        }
+    }
+
+    /// The slot's instance `id`: settled, woken, or reported. `None` when it is stopped, gone
+    /// or not the key's (the slot may replace it).
+    async fn use_instance(
+        &self,
+        key: Key,
+        id: InstanceId,
+        rev: Option<i64>,
+        row: &DeploymentRow,
+    ) -> Option<Outcome> {
+        let tenant = key.0;
+        let st = match self.driver.status(tenant, id).await {
+            Ok(st) => st,
+            Err(RuntimeError::NotFound { .. }) => return None,
+            Err(e) => {
+                tracing::warn!(target: "ruum::apps", code = e.code(), "a sandbox status failed");
+                return Some((Flight::NotRunning, None));
+            }
+        };
+        if !names_key(&st, &key, row.app_node_id) {
+            tracing::warn!(
+                target: "ruum::security",
+                event = "sandbox.identity_mismatch",
+                "the instance of a sandbox slot does not belong to its deployment"
+            );
+            return None;
+        }
+        Some(match st.state {
+            InstanceState::Stopped => return None,
+            InstanceState::ScaledToZero => match self.driver.wake(tenant, id).await {
+                Ok(st) => (self.settle(tenant, st).await, Some((id, rev))),
+                Err(e) => {
+                    tracing::warn!(target: "ruum::apps", code = e.code(), "a sandbox wake failed");
+                    (Flight::NotRunning, None)
                 }
+            },
+            InstanceState::Running | InstanceState::Starting => {
+                (self.settle(tenant, st).await, Some((id, rev)))
+            }
+            InstanceState::Exited(_) => (Flight::Status(Box::new(st)), Some((id, rev))),
+        })
+    }
+
+    /// The start of a claimed slot: the instance gets the claim's pending ID.
+    async fn start_claimed(&self, key: Key, claim: SlotClaim, row: &DeploymentRow) -> Outcome {
+        let (tenant, deployment, env) = key;
+        let renv = record_env_of(env);
+        let mut guard = LeaseGuard {
+            store: self.store.clone(),
+            key,
+            token: claim.token,
+            armed: true,
+        };
+        // Nothing was made: the slot is free again.
+        let give_up = |guard: &mut LeaseGuard| {
+            guard.armed = false;
+            let store = self.store.clone();
+            async move {
+                if let Err(e) = store
+                    .end_sandbox_start(tenant, deployment, renv, claim.token, None, None)
+                    .await
+                {
+                    tracing::warn!(target: "ruum::apps", error = %e, "could not free a sandbox slot; its lease runs out");
+                }
+                (Flight::NotRunning, None)
+            }
+        };
+        // Before the spec maker reads the app's secrets (card W-4): a change after this
+        // read moves the revision, also when it commits while the spec is made.
+        let rev = match &self.secret_changes {
+            Some(changes) => match changes(tenant, row.app_node_id).await {
+                Some(r) => Some(r),
+                // Without the revision the sweep could never tell that the values went
+                // stale: no start (Kimi re-check of W-4); the next request tries again.
+                None => return give_up(&mut guard).await,
+            },
+            None => None,
+        };
+        let spec = match self.spec.as_ref() {
+            Some(f) => f(row.clone()).await,
+            None => None,
+        };
+        let Some(spec) = spec else {
+            return give_up(&mut guard).await;
+        };
+        let id = spec.identity;
+        if id.tenant != tenant
+            || id.app != row.app_node_id
+            || id.deployment != row.id
+            || id.environment != env
+        {
+            tracing::warn!(
+                target: "ruum::security",
+                event = "sandbox.spec_mismatch",
+                "a sandbox spec does not belong to its deployment"
+            );
+            return give_up(&mut guard).await;
+        }
+        let st = match self.driver.start_as(spec, InstanceId(claim.pending)).await {
+            Ok(st) => st,
+            Err(e) => {
+                // The guard gives the slot up; the next replica asks the driver.
+                tracing::warn!(target: "ruum::apps", code = e.code(), "a sandbox start failed");
+                return (Flight::NotRunning, None);
+            }
+        };
+        let started = st.id;
+        match self
+            .store
+            .end_sandbox_start(tenant, deployment, renv, claim.token, Some(started.0), rev)
+            .await
+        {
+            Ok(true) => {
+                guard.armed = false;
+                (self.settle(tenant, st).await, Some((started, rev)))
+            }
+            Ok(false) => {
+                guard.armed = false;
+                // The lease ran out and another replica took the slot over. It may have
+                // adopted this very instance (it found it made): then it is the slot's.
+                let slot = self.store.sandbox_slot(tenant, deployment, renv).await;
+                if let Ok(Some(slot)) = &slot
+                    && slot.instance == Some(started.0)
+                {
+                    return (
+                        self.settle(tenant, st).await,
+                        Some((started, slot.secrets_rev)),
+                    );
+                }
+                tracing::warn!(target: "ruum::apps", "a sandbox start ended after its slot was taken over; its instance stops");
+                if let Err(e) = self.driver.stop(tenant, started).await {
+                    tracing::warn!(target: "ruum::apps", code = e.code(), "could not stop a sandbox instance that lost its slot");
+                }
+                (Flight::NotRunning, None)
+            }
+            Err(e) => {
+                // Not known whether the slot names it: it stops, and the guard gives the slot
+                // up, so the next replica finds the pending instance stopped and replaces it.
+                tracing::warn!(target: "ruum::apps", error = %e, "could not end a sandbox start; its instance stops");
+                if let Err(e) = self.driver.stop(tenant, started).await {
+                    tracing::warn!(target: "ruum::apps", code = e.code(), "could not stop a sandbox instance");
+                }
+                (Flight::NotRunning, None)
             }
         }
     }
@@ -609,11 +892,28 @@ mod tests {
     use async_trait::async_trait;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
-    /// The memory driver with counters of starts and wakes.
+    /// The memory driver with counters of starts and wakes. With `hold_first`, the next start
+    /// waits after `entered` until `release` (card I6-15: a start in progress).
     struct Counting {
         inner: MemoryDriver,
         starts: AtomicUsize,
         wakes: AtomicUsize,
+        hold_first: std::sync::atomic::AtomicBool,
+        entered: tokio::sync::Notify,
+        release: tokio::sync::Notify,
+    }
+
+    impl Counting {
+        fn new(registry: Arc<MemoryRegistry>) -> Self {
+            Self {
+                inner: MemoryDriver::new(registry, Arc::new(MemoryUsage::new())),
+                starts: AtomicUsize::new(0),
+                wakes: AtomicUsize::new(0),
+                hold_first: std::sync::atomic::AtomicBool::new(false),
+                entered: tokio::sync::Notify::new(),
+                release: tokio::sync::Notify::new(),
+            }
+        }
     }
 
     #[async_trait]
@@ -627,6 +927,18 @@ mod tests {
         ) -> std::result::Result<InstanceStatus, RuntimeError> {
             self.starts.fetch_add(1, Ordering::SeqCst);
             self.inner.start(spec).await
+        }
+        async fn start_as(
+            &self,
+            spec: WorkloadSpec,
+            id: InstanceId,
+        ) -> std::result::Result<InstanceStatus, RuntimeError> {
+            self.starts.fetch_add(1, Ordering::SeqCst);
+            if self.hold_first.swap(false, Ordering::SeqCst) {
+                self.entered.notify_one();
+                self.release.notified().await;
+            }
+            self.inner.start_as(spec, id).await
         }
         async fn status(
             &self,
@@ -719,11 +1031,7 @@ mod tests {
 
     async fn world() -> World {
         let registry = MemoryRegistry::new();
-        let driver = Arc::new(Counting {
-            inner: MemoryDriver::new(registry.clone(), Arc::new(MemoryUsage::new())),
-            starts: AtomicUsize::new(0),
-            wakes: AtomicUsize::new(0),
-        });
+        let driver = Arc::new(Counting::new(registry.clone()));
         World {
             s: Services::in_memory(),
             registry,
@@ -1404,5 +1712,343 @@ mod tests {
         }
         assert_eq!(w.driver.wakes.load(Ordering::SeqCst), 1);
         assert_eq!(d.instance_of(&q), Some(st.id));
+    }
+
+    // ---------------------------------------------------------------- card I6-15: replicas
+
+    /// Server replicas over one store and one runtime: each has its own directory (its own
+    /// map), as each server process does.
+    struct Replicas {
+        stores: Vec<Arc<dyn AppStore>>,
+        registry: Arc<MemoryRegistry>,
+        driver: Arc<Counting>,
+        tenant: TenantId,
+        user: UserId,
+        app: NodeId,
+    }
+
+    impl Replicas {
+        async fn new(
+            stores: Vec<Arc<dyn AppStore>>,
+            tenant: TenantId,
+            user: UserId,
+            app: NodeId,
+        ) -> Self {
+            let registry = MemoryRegistry::new();
+            let ctx = Context {
+                tenant,
+                actor: Actor::user(user),
+                scope: None,
+                idempotency_key: None,
+            };
+            let slug = format!("one-{}", &Uuid::now_v7().simple().to_string()[20..]);
+            stores[0]
+                .insert_app(&ctx, crate::apps::store::conformance::app(app, &slug))
+                .await
+                .unwrap()
+                .unwrap();
+            Self {
+                stores,
+                driver: Arc::new(Counting::new(registry.clone())),
+                registry,
+                tenant,
+                user,
+                app,
+            }
+        }
+
+        /// A ready node22 preview.
+        async fn row(&self) -> DeploymentRow {
+            let ctx = Context {
+                tenant: self.tenant,
+                actor: Actor::user(self.user),
+                scope: None,
+                idempotency_key: None,
+            };
+            let mut d = crate::apps::store::conformance::deployment(
+                self.app,
+                RecordEnv::Preview,
+                DeploymentState::Ready,
+            );
+            d.manifest = Some(serde_json::json!({ "runtime": "node22", "start": "x" }));
+            let row = self.stores[0].insert_deployment(&ctx, d).await.unwrap();
+            self.registry.push(&identity_of(&row), &digest());
+            row
+        }
+
+        /// Replica `n`; its starts scale to zero after `idle`.
+        fn replica(&self, n: usize, idle: Option<Duration>) -> SandboxDirectory {
+            let locator: Locator = Arc::new(|st: &InstanceStatus| {
+                Some(Upstream {
+                    host: format!("sandbox-{}.internal", st.id.0.simple()),
+                    port: 3000,
+                })
+            });
+            let spec: SpecMaker = Arc::new(move |row: DeploymentRow| {
+                let mut spec = spec_for(identity_of(&row), Vec::new());
+                spec.kind = WorkloadKind::Service(ServiceSpec {
+                    port: 3000,
+                    health: None,
+                    idle_timeout: idle,
+                });
+                Box::pin(async move { Some(spec) })
+            });
+            SandboxDirectory::new(
+                self.stores[n % self.stores.len()].clone(),
+                self.driver.clone(),
+                locator,
+            )
+            .with_wait(Duration::from_secs(10))
+            .with_spec_maker(spec)
+        }
+
+        fn starts(&self) -> usize {
+            self.driver.starts.load(Ordering::SeqCst)
+        }
+
+        /// The instance the shared slot names.
+        async fn running(&self, row: &DeploymentRow) -> Vec<InstanceId> {
+            let mut ids = Vec::new();
+            if let Some(slot) = self.stores[0]
+                .sandbox_slot(self.tenant, row.id, RecordEnv::Preview)
+                .await
+                .unwrap()
+            {
+                ids.extend(slot.instance.map(InstanceId));
+            }
+            ids
+        }
+    }
+
+    fn ready_url(id: InstanceId) -> UpstreamAnswer {
+        UpstreamAnswer::Ready {
+            url: format!("http://sandbox-{}.internal:3000", id.0.simple()),
+        }
+    }
+
+    /// Card I6-15: two replicas racing to start one deployment end with one instance; a
+    /// replica that loses uses the winner's; a restarted replica and a crashed start leave
+    /// one; a start that ends after its slot was taken over stops its own instance; scale to
+    /// zero and wake work across replicas.
+    async fn one_instance_across_replicas(r: Replicas) {
+        let q = |row: &DeploymentRow| query(row, AppEnv::Preview);
+
+        // 1. A start in progress on replica 1: replica 2 waits for it and starts nothing,
+        //    then uses the winner's instance.
+        let row = r.row().await;
+        let (d1, d2) = (r.replica(0, None), r.replica(1, None));
+        let before = r.starts();
+        r.driver.hold_first.store(true, Ordering::SeqCst);
+        let first = tokio::spawn({
+            let (d1, q) = (d1.clone(), q(&row));
+            async move { d1.upstream(&q).await }
+        });
+        r.driver.entered.notified().await;
+        let d2_short = r.replica(1, None).with_wait(Duration::from_millis(300));
+        assert_eq!(
+            d2_short.upstream(&q(&row)).await.unwrap(),
+            UpstreamAnswer::Starting
+        );
+        assert_eq!(r.starts(), before + 1, "replica 2 started nothing");
+        r.driver.release.notify_one();
+        let won = first.await.unwrap().unwrap();
+        let id = d1
+            .instance_of(&q(&row))
+            .expect("replica 1 holds the instance");
+        assert_eq!(won, ready_url(id));
+        assert_eq!(d2.upstream(&q(&row)).await.unwrap(), ready_url(id));
+        assert_eq!(d2_short.upstream(&q(&row)).await.unwrap(), ready_url(id));
+        assert_eq!(d2.instance_of(&q(&row)), Some(id));
+        assert_eq!(r.starts(), before + 1);
+        assert_eq!(r.running(&row).await, vec![id]);
+
+        // 2. Many requests at once over both replicas: one start.
+        let row = r.row().await;
+        let before = r.starts();
+        let answers = futures::future::join_all((0..20).map(|i| {
+            let d = if i % 2 == 0 { d1.clone() } else { d2.clone() };
+            let q = q(&row);
+            async move { d.upstream(&q).await.unwrap() }
+        }))
+        .await;
+        let id = d1.instance_of(&q(&row)).expect("one instance");
+        assert_eq!(d2.instance_of(&q(&row)), Some(id));
+        for a in answers {
+            assert_eq!(a, ready_url(id));
+        }
+        assert_eq!(r.starts(), before + 1);
+
+        // 3. A restarted replica (an empty map) uses the slot's instance.
+        let d3 = r.replica(0, None);
+        assert_eq!(d3.instance_of(&q(&row)), None);
+        assert_eq!(d3.upstream(&q(&row)).await.unwrap(), ready_url(id));
+        assert_eq!(r.starts(), before + 1);
+
+        // 4. A stopped instance is replaced once, whichever replica sees it first; the other
+        //    replica follows the slot.
+        r.driver.stop(r.tenant, id).await.unwrap();
+        let answers = futures::future::join_all([d1.clone(), d2.clone(), d3.clone()].map(|d| {
+            let q = q(&row);
+            async move { d.upstream(&q).await.unwrap() }
+        }))
+        .await;
+        let next = d1.instance_of(&q(&row)).expect("replaced");
+        assert_ne!(next, id);
+        assert!(answers.iter().all(|a| *a == ready_url(next)), "{answers:?}");
+        assert_eq!(r.starts(), before + 2);
+
+        // 5. A replica crashed after it claimed the slot and before it made the instance (its
+        //    lease ran out): another replica finds the instance not made and starts one.
+        let row = r.row().await;
+        let crashed = SlotClaim {
+            pending: Uuid::now_v7(),
+            token: Uuid::now_v7(),
+            lease: Duration::ZERO,
+            replaces: None,
+            abandoned: None,
+        };
+        assert_eq!(
+            r.stores[0]
+                .claim_sandbox_slot(r.tenant, row.id, RecordEnv::Preview, crashed)
+                .await
+                .unwrap(),
+            None
+        );
+        let before = r.starts();
+        let answer = d2.upstream(&q(&row)).await.unwrap();
+        let id = d2.instance_of(&q(&row)).expect("started");
+        assert_ne!(id.0, crashed.pending);
+        assert_eq!(answer, ready_url(id));
+        assert_eq!(r.starts(), before + 1);
+        assert_eq!(r.running(&row).await, vec![id]);
+
+        // 6. A replica crashed after it made the instance: another replica uses it.
+        let row = r.row().await;
+        let crashed = SlotClaim {
+            pending: Uuid::now_v7(),
+            ..crashed
+        };
+        r.stores[0]
+            .claim_sandbox_slot(r.tenant, row.id, RecordEnv::Preview, crashed)
+            .await
+            .unwrap();
+        r.driver
+            .start_as(
+                spec_for(identity_of(&row), Vec::new()),
+                InstanceId(crashed.pending),
+            )
+            .await
+            .unwrap();
+        let before = r.starts();
+        assert_eq!(
+            d1.upstream(&q(&row)).await.unwrap(),
+            ready_url(InstanceId(crashed.pending))
+        );
+        assert_eq!(d1.instance_of(&q(&row)), Some(InstanceId(crashed.pending)));
+        assert_eq!(r.starts(), before, "no second instance");
+        // The driver refuses a second start with the same ID.
+        assert!(
+            r.driver
+                .start_as(
+                    spec_for(identity_of(&row), Vec::new()),
+                    InstanceId(crashed.pending),
+                )
+                .await
+                .is_err()
+        );
+
+        // 7. A start that outlives its lease: another replica takes the slot over (the
+        //    instance was not made yet), and the late start stops its own instance.
+        let row = r.row().await;
+        let late = r.replica(0, None).with_lease(Duration::ZERO);
+        r.driver.hold_first.store(true, Ordering::SeqCst);
+        let slow = tokio::spawn({
+            let (late, q) = (late.clone(), q(&row));
+            async move { late.upstream(&q).await }
+        });
+        r.driver.entered.notified().await;
+        let pending = r.stores[0]
+            .sandbox_slot(r.tenant, row.id, RecordEnv::Preview)
+            .await
+            .unwrap()
+            .and_then(|s| s.pending)
+            .map(InstanceId)
+            .expect("the late start's pending instance");
+        let answer = d2.upstream(&q(&row)).await.unwrap();
+        let winner = d2.instance_of(&q(&row)).expect("taken over");
+        assert_ne!(winner, pending);
+        assert_eq!(answer, ready_url(winner));
+        r.driver.release.notify_one();
+        assert_eq!(slow.await.unwrap().unwrap(), UpstreamAnswer::NotRunning);
+        assert_eq!(
+            r.driver.status(r.tenant, pending).await.unwrap().state,
+            InstanceState::Stopped
+        );
+        assert_eq!(r.running(&row).await, vec![winner]);
+        assert_eq!(late.upstream(&q(&row)).await.unwrap(), ready_url(winner));
+
+        // 8. Scale to zero and wake across replicas: one wake, no second start.
+        let row = r.row().await;
+        let (z1, z2) = (
+            r.replica(0, Some(Duration::from_millis(200))),
+            r.replica(1, Some(Duration::from_millis(200))),
+        );
+        z1.upstream(&q(&row)).await.unwrap();
+        let id = z1.instance_of(&q(&row)).expect("started");
+        for _ in 0..300 {
+            if r.driver.status(r.tenant, id).await.unwrap().state == InstanceState::ScaledToZero {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert_eq!(
+            r.driver.status(r.tenant, id).await.unwrap().state,
+            InstanceState::ScaledToZero
+        );
+        let (starts, wakes) = (r.starts(), r.driver.wakes.load(Ordering::SeqCst));
+        assert_eq!(z2.upstream(&q(&row)).await.unwrap(), ready_url(id));
+        assert_eq!(z2.instance_of(&q(&row)), Some(id));
+        assert_eq!(r.starts(), starts);
+        assert_eq!(r.driver.wakes.load(Ordering::SeqCst), wakes + 1);
+        assert_eq!(z1.upstream(&q(&row)).await.unwrap(), ready_url(id));
+
+        // 9. Another tenant reaches no slot: same deployment ID, its own tenant.
+        let other = UpstreamQuery {
+            tenant_id: TenantId::new(),
+            ..q(&row)
+        };
+        assert_eq!(
+            d1.upstream(&other).await.unwrap(),
+            UpstreamAnswer::NotRunning
+        );
+        assert_eq!(r.starts(), starts);
+    }
+
+    #[tokio::test]
+    async fn replicas_share_one_instance_in_memory() {
+        let store: Arc<dyn AppStore> =
+            Arc::new(crate::apps::store::memory::MemoryAppStore::new(None));
+        let r = Replicas::new(vec![store], TenantId::new(), UserId::new(), NodeId::new()).await;
+        one_instance_across_replicas(r).await;
+    }
+
+    /// The same over Postgres, each replica with its own connection pool.
+    #[sqlx::test(migrations = "../../migrations")]
+    async fn replicas_share_one_instance_in_postgres(pool: sqlx::PgPool) {
+        use crate::apps::store::conformance::tests::{pg_app_node, pg_tenant};
+        use crate::apps::store::postgres::PgAppStore;
+        let second = sqlx::postgres::PgPoolOptions::new()
+            .max_connections(4)
+            .connect_with((*pool.connect_options()).clone())
+            .await
+            .unwrap();
+        let (t, u) = pg_tenant(&pool).await;
+        let n = pg_app_node(&pool, t, u).await;
+        let stores: Vec<Arc<dyn AppStore>> = vec![
+            Arc::new(PgAppStore::new(pool.clone())),
+            Arc::new(PgAppStore::new(second)),
+        ];
+        let r = Replicas::new(stores, t, u, n).await;
+        one_instance_across_replicas(r).await;
     }
 }

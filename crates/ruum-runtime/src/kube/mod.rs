@@ -3176,10 +3176,31 @@ impl RuntimeDriver for KubeDriver {
     }
 
     async fn start(&self, spec: WorkloadSpec) -> Result<InstanceStatus, RuntimeError> {
+        self.start_as(spec, InstanceId::new()).await
+    }
+
+    /// The ID names the record and the pods (card I6-15): the API server refuses a second
+    /// record of the same name, so two starts with one ID never make two instances.
+    async fn start_as(
+        &self,
+        spec: WorkloadSpec,
+        id: InstanceId,
+    ) -> Result<InstanceStatus, RuntimeError> {
         spec.validate()?;
         let inner = &self.inner;
         inner.check_spec(&spec)?;
-        let id = InstanceId::new();
+        if inner
+            .statics
+            .lock()
+            .expect("statics lock")
+            .contains_key(&id)
+            || inner.local(id).is_some()
+        {
+            return Err(RuntimeError::invalid(
+                "instance",
+                "the instance exists already",
+            ));
+        }
         let digest = match &spec.image {
             ImageRef::Static(_) => {
                 // No code runs: the gateway serves the files. Nothing in the API.

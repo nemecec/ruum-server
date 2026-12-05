@@ -738,6 +738,36 @@ pub fn settings_changed_data(changed: &[&str], settings: &AppSettings) -> Value 
     })
 }
 
+/// The shared slot of a sandbox deployment's one instance (card I6-15; table `sandbox_slots`
+/// of migration 0023). One row per `(tenant, deployment, environment)` across all server
+/// replicas: `instance` is the instance that serves; `pending` is an instance that a replica is
+/// starting under a lease. At most one of the two is set.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SandboxSlot {
+    pub instance: Option<Uuid>,
+    pub pending: Option<Uuid>,
+    /// Whether the lease of `pending` still runs (the store's clock decides).
+    pub lease_live: bool,
+    /// The app's secret revision read before the spec of `instance` was made (card W-4).
+    pub secrets_rev: Option<i64>,
+}
+
+/// A claim of a sandbox slot for a start (card I6-15, [`AppStore::claim_sandbox_slot`]).
+#[derive(Clone, Copy, Debug)]
+pub struct SlotClaim {
+    /// The instance ID the start will use.
+    pub pending: Uuid,
+    /// The claim's own token: only its holder ends the start.
+    pub token: Uuid,
+    /// How long the start may take before another replica may take the slot over.
+    pub lease: std::time::Duration,
+    /// The slot's instance that the caller found stopped or gone: it may be replaced.
+    pub replaces: Option<Uuid>,
+    /// The slot's abandoned start (its lease ran out) whose instance the caller found not made:
+    /// it may be replaced.
+    pub abandoned: Option<Uuid>,
+}
+
 /// The store of the apps area. See the module docs.
 #[async_trait]
 pub trait AppStore: Send + Sync {
@@ -880,6 +910,79 @@ pub trait AppStore: Send + Sync {
     /// `sha256:<64 hex>`. Only a deployment that runs (`pending` or `running`) and has no image
     /// yet takes it; false otherwise (also when it does not exist in the tenant).
     async fn set_image_digest(&self, tenant: TenantId, id: Uuid, digest: &str) -> Result<bool>;
+
+    /// The shared instance slot of a sandbox deployment (card I6-15), if it has one.
+    async fn sandbox_slot(
+        &self,
+        tenant: TenantId,
+        deployment: Uuid,
+        environment: Environment,
+    ) -> Result<Option<SandboxSlot>>;
+
+    /// Claims the slot for a start (card I6-15). It wins when the slot is free: no instance or
+    /// the one in `claim.replaces`, and no start or the abandoned one in `claim.abandoned`
+    /// whose lease ran out. The winner's slot names `claim.pending` under `claim.token` until
+    /// [`Self::end_sandbox_start`]. `Ok(None)`: claimed; `Ok(Some(slot))`: lost, with the slot
+    /// as it is. The deployment must exist in the tenant.
+    async fn claim_sandbox_slot(
+        &self,
+        tenant: TenantId,
+        deployment: Uuid,
+        environment: Environment,
+        claim: SlotClaim,
+    ) -> Result<Option<SandboxSlot>>;
+
+    /// Ends the start of the claim `token`: `Some(instance)` serves from now on (with the
+    /// secret revision of its spec); `None` frees the slot (nothing was made). False when the
+    /// claim is not the slot's any more (its lease ran out and another replica took over).
+    async fn end_sandbox_start(
+        &self,
+        tenant: TenantId,
+        deployment: Uuid,
+        environment: Environment,
+        token: Uuid,
+        instance: Option<Uuid>,
+        secrets_rev: Option<i64>,
+    ) -> Result<bool>;
+
+    /// Ends the lease of the claim `token` now, and keeps its pending instance: the outcome of
+    /// the start is not known (a timeout, a cancel), so the next replica asks the driver.
+    async fn abandon_sandbox_start(
+        &self,
+        tenant: TenantId,
+        deployment: Uuid,
+        environment: Environment,
+        token: Uuid,
+    ) -> Result<()>;
+
+    /// Makes the abandoned start `pending` (its lease ran out) the slot's instance, after the
+    /// caller found it made. Its secret revision is not known. False when the slot changed.
+    async fn adopt_sandbox_start(
+        &self,
+        tenant: TenantId,
+        deployment: Uuid,
+        environment: Environment,
+        pending: Uuid,
+    ) -> Result<bool>;
+
+    /// Sets the slot's instance (a registration of an instance that was started elsewhere).
+    async fn put_sandbox_instance(
+        &self,
+        tenant: TenantId,
+        deployment: Uuid,
+        environment: Environment,
+        instance: Uuid,
+        secrets_rev: Option<i64>,
+    ) -> Result<()>;
+
+    /// Clears the slot's instance when it is `instance` (it was stopped). False otherwise.
+    async fn clear_sandbox_instance(
+        &self,
+        tenant: TenantId,
+        deployment: Uuid,
+        environment: Environment,
+        instance: Uuid,
+    ) -> Result<bool>;
 
     /// A preview whose stages passed: state `ready` with its stages and check result, and
     /// `app.deployed` (kind `preview`), in one unit. With a `draft` label, the older ready

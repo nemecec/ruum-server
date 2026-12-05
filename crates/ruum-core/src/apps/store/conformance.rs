@@ -1848,6 +1848,197 @@ pub(crate) async fn approval_changes_carry_their_audit_entry(
     assert!(now.public_apps_approved && !now.custom_domains_approved);
 }
 
+/// Card I6-15: the shared instance slot of a sandbox deployment. One claim wins; only the
+/// holder of the token ends its start; a stopped instance or an abandoned start is replaced
+/// only by a claim that names it; the store's clock decides a lease; the slot stays in its
+/// tenant and goes with its deployment.
+pub(crate) async fn sandbox_slots_follow_their_rules(h: &dyn Harness) {
+    use std::time::Duration;
+    let s = h.store();
+    let (a, ua) = h.tenant().await;
+    let (b, _) = h.tenant().await;
+    let n = h.app_node(a, ua).await;
+    let ca = ctx(a, ua);
+    s.insert_app(&ca, app(n, &unique("slots")))
+        .await
+        .unwrap()
+        .unwrap();
+    let d = s
+        .insert_deployment(
+            &ca,
+            deployment(n, Environment::Preview, DeploymentState::Ready),
+        )
+        .await
+        .unwrap()
+        .id;
+    let env = Environment::Preview;
+    let claim = |replaces: Option<Uuid>, abandoned: Option<Uuid>, lease: u64| SlotClaim {
+        pending: Uuid::now_v7(),
+        token: Uuid::now_v7(),
+        lease: Duration::from_secs(lease),
+        replaces,
+        abandoned,
+    };
+    assert_eq!(s.sandbox_slot(a, d, env).await.unwrap(), None);
+    // The first claim wins; a second one loses and sees the start in progress.
+    let c1 = claim(None, None, 60);
+    assert_eq!(s.claim_sandbox_slot(a, d, env, c1).await.unwrap(), None);
+    let lost = s
+        .claim_sandbox_slot(a, d, env, claim(None, None, 60))
+        .await
+        .unwrap()
+        .expect("the slot is taken");
+    assert_eq!(lost.pending, Some(c1.pending));
+    assert!(lost.lease_live);
+    assert_eq!(lost.instance, None);
+    // A live lease is not taken over, also when the claim names it.
+    assert!(
+        s.claim_sandbox_slot(a, d, env, claim(None, Some(c1.pending), 60))
+            .await
+            .unwrap()
+            .is_some()
+    );
+    // Another tenant sees no slot, cannot claim the deployment, end the start or clear it.
+    assert_eq!(s.sandbox_slot(b, d, env).await.unwrap(), None);
+    assert!(
+        s.claim_sandbox_slot(b, d, env, claim(None, None, 60))
+            .await
+            .is_err()
+    );
+    assert!(
+        !s.end_sandbox_start(b, d, env, c1.token, Some(c1.pending), Some(1))
+            .await
+            .unwrap()
+    );
+    // Only the token's holder ends the start.
+    assert!(
+        !s.end_sandbox_start(a, d, env, Uuid::now_v7(), Some(c1.pending), Some(1))
+            .await
+            .unwrap()
+    );
+    assert!(
+        s.end_sandbox_start(a, d, env, c1.token, Some(c1.pending), Some(3))
+            .await
+            .unwrap()
+    );
+    assert!(
+        !s.end_sandbox_start(a, d, env, c1.token, Some(c1.pending), Some(3))
+            .await
+            .unwrap(),
+        "once"
+    );
+    let slot = s.sandbox_slot(a, d, env).await.unwrap().unwrap();
+    assert_eq!(slot.instance, Some(c1.pending));
+    assert_eq!(slot.pending, None);
+    assert_eq!(slot.secrets_rev, Some(3));
+    assert!(!slot.lease_live);
+    assert_eq!(s.sandbox_slot(a, d, Environment::Live).await.unwrap(), None);
+    assert_eq!(s.sandbox_slot(b, d, env).await.unwrap(), None);
+    // An instance that serves is replaced only by a claim that names it.
+    let lost = s
+        .claim_sandbox_slot(a, d, env, claim(None, None, 60))
+        .await
+        .unwrap()
+        .expect("the instance serves");
+    assert_eq!(lost.instance, Some(c1.pending));
+    assert!(
+        s.claim_sandbox_slot(a, d, env, claim(Some(Uuid::now_v7()), None, 60))
+            .await
+            .unwrap()
+            .is_some()
+    );
+    let c2 = claim(Some(c1.pending), None, 60);
+    assert_eq!(s.claim_sandbox_slot(a, d, env, c2).await.unwrap(), None);
+    // A start that made nothing frees the slot.
+    assert!(
+        s.end_sandbox_start(a, d, env, c2.token, None, Some(4))
+            .await
+            .unwrap()
+    );
+    let slot = s.sandbox_slot(a, d, env).await.unwrap().unwrap();
+    assert_eq!(
+        (slot.instance, slot.pending, slot.secrets_rev),
+        (None, None, None)
+    );
+    // An abandoned start (its outcome unknown) keeps its pending ID; it is replaced only by
+    // a claim that names it, or adopted.
+    let c3 = claim(None, None, 60);
+    assert_eq!(s.claim_sandbox_slot(a, d, env, c3).await.unwrap(), None);
+    s.abandon_sandbox_start(b, d, env, c3.token).await.unwrap();
+    assert!(
+        s.sandbox_slot(a, d, env).await.unwrap().unwrap().lease_live,
+        "not by tenant b"
+    );
+    s.abandon_sandbox_start(a, d, env, c3.token).await.unwrap();
+    let slot = s.sandbox_slot(a, d, env).await.unwrap().unwrap();
+    assert_eq!(slot.pending, Some(c3.pending));
+    assert!(!slot.lease_live);
+    assert!(
+        s.claim_sandbox_slot(a, d, env, claim(None, None, 60))
+            .await
+            .unwrap()
+            .is_some()
+    );
+    let c4 = claim(None, Some(c3.pending), 60);
+    assert_eq!(s.claim_sandbox_slot(a, d, env, c4).await.unwrap(), None);
+    // The holder of the old claim cannot end the start any more.
+    assert!(
+        !s.end_sandbox_start(a, d, env, c3.token, Some(c3.pending), None)
+            .await
+            .unwrap()
+    );
+    // A live start is not adopted; an abandoned one is, once.
+    assert!(!s.adopt_sandbox_start(a, d, env, c4.pending).await.unwrap());
+    s.abandon_sandbox_start(a, d, env, c4.token).await.unwrap();
+    assert!(!s.adopt_sandbox_start(b, d, env, c4.pending).await.unwrap());
+    assert!(!s.adopt_sandbox_start(a, d, env, c3.pending).await.unwrap());
+    assert!(s.adopt_sandbox_start(a, d, env, c4.pending).await.unwrap());
+    assert!(!s.adopt_sandbox_start(a, d, env, c4.pending).await.unwrap());
+    let slot = s.sandbox_slot(a, d, env).await.unwrap().unwrap();
+    assert_eq!(
+        (slot.instance, slot.pending, slot.secrets_rev),
+        (Some(c4.pending), None, None)
+    );
+    // A clear names the instance.
+    assert!(
+        !s.clear_sandbox_instance(b, d, env, c4.pending)
+            .await
+            .unwrap()
+    );
+    assert!(
+        !s.clear_sandbox_instance(a, d, env, Uuid::now_v7())
+            .await
+            .unwrap()
+    );
+    assert!(
+        s.clear_sandbox_instance(a, d, env, c4.pending)
+            .await
+            .unwrap()
+    );
+    assert_eq!(
+        s.sandbox_slot(a, d, env).await.unwrap().unwrap().instance,
+        None
+    );
+    // The store's clock ends a lease: a zero lease is over at once.
+    let c5 = claim(None, None, 0);
+    assert_eq!(s.claim_sandbox_slot(a, d, env, c5).await.unwrap(), None);
+    assert!(!s.sandbox_slot(a, d, env).await.unwrap().unwrap().lease_live);
+    let c6 = claim(None, Some(c5.pending), 60);
+    assert_eq!(s.claim_sandbox_slot(a, d, env, c6).await.unwrap(), None);
+    // A registration sets the instance.
+    let i = Uuid::now_v7();
+    s.put_sandbox_instance(a, d, env, i, Some(7)).await.unwrap();
+    assert!(s.put_sandbox_instance(b, d, env, i, Some(7)).await.is_err());
+    let slot = s.sandbox_slot(a, d, env).await.unwrap().unwrap();
+    assert_eq!(
+        (slot.instance, slot.pending, slot.secrets_rev),
+        (Some(i), None, Some(7))
+    );
+    // The slot goes with its app's deployments.
+    s.remove_app(a, n).await.unwrap();
+    assert_eq!(s.sandbox_slot(a, d, env).await.unwrap(), None);
+}
+
 pub(crate) async fn run_all(h: &dyn Harness) {
     tenant_slugs_span_tenants(h).await;
     apps_stay_in_their_tenant(h).await;
@@ -1864,6 +2055,7 @@ pub(crate) async fn run_all(h: &dyn Harness) {
     approvals_follow_their_rules(h).await;
     approvals_stay_in_their_tenant(h).await;
     image_digests_are_set_once_by_their_tenant(h).await;
+    sandbox_slots_follow_their_rules(h).await;
 }
 
 #[cfg(test)]

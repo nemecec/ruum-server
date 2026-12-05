@@ -962,6 +962,22 @@ pub trait RuntimeDriver: Send + Sync {
     /// instance it does not keep.
     async fn start(&self, spec: WorkloadSpec) -> Result<InstanceStatus, RuntimeError>;
 
+    /// [`RuntimeDriver::start`] with an instance ID that the caller chose (card I6-15): the
+    /// sandbox directory writes the ID into the shared slot of the deployment before the start,
+    /// so another server replica that finds the slot's start abandoned (its replica crashed)
+    /// can ask whether that instance was made, and use it instead of starting a second one.
+    /// A driver that honours the ID refuses a second start with the same ID. The default
+    /// ignores the ID and starts with one of its own (the returned status names it): the
+    /// Docker driver of the laptop, which runs one server.
+    async fn start_as(
+        &self,
+        spec: WorkloadSpec,
+        id: InstanceId,
+    ) -> Result<InstanceStatus, RuntimeError> {
+        let _ = id;
+        self.start(spec).await
+    }
+
     async fn status(
         &self,
         tenant: TenantId,
