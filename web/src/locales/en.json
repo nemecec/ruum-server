@@ -273,6 +273,7 @@
     "apps.publish.first": "It becomes version {n}, the first live version of {app}. People you share the app with can use it at its address.",
     "apps.publish.firstPublic": "It becomes version {n}, the first live version of {app}. app.yaml asks for anyone on the internet, so anyone with the address can use it without signing in.",
     "apps.publish.named": "Publish {name}",
+    "apps.publish.publicAgentPreview": "An agent made this preview, so its app.yaml does not open the app to everyone. You can do that in Settings after the publish.",
     "apps.publish.publicNotYet": "app.yaml asks for anyone on the internet, but after the publish only people you share {app} with can use it.",
     "apps.publish.text": "It becomes version {n}. People using {app} get it at once. You can go back to version {live} at any time.",
     "apps.publish.title": "Publish {name}?",

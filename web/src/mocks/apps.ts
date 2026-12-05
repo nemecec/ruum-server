@@ -543,9 +543,11 @@ export const appHandlers: HttpHandler[] = [
     const live = goLive(node, s, d)
     record('app.deployed', node.id, tenant)
     // Card APP-1, as the server does: the first publish takes `access: public` of app.yaml when the
-    // space is approved and the person may make the app public (the mock person is an owner).
+    // space is approved and the person may make the app public (the mock person is an owner), and a
+    // person made the deployment (never an agent's preview).
     const asks = (d.manifest as { access?: unknown } | null)?.access === 'public'
-    if (first && asks && s.settings.access !== 'public' && membership(tenant).tenant.app_approval?.public_apps && s.perms.configure) {
+    const byPerson = d.created_by.actor.kind === 'user' && d.created_by.on_behalf_of === null
+    if (first && asks && byPerson && s.settings.access !== 'public' && membership(tenant).tenant.app_approval?.public_apps && s.perms.configure) {
       s.settings = { ...s.settings, access: 'public', report_widget: { ...s.settings.report_widget, enabled: false } }
       record('app.settings_changed', node.id, tenant)
     }

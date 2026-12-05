@@ -333,7 +333,11 @@ export function PublishDialog(props: {
   // The server checks the person's tenant role in every space kind (a guest of a personal space
   // with `manage` is not an owner; Kimi review of APP-1, finding 2).
   const notAdmin = !isAdmin
-  const opensPublic = asksPublic && accessKnown && approval === true && !notAdmin && Boolean(app.my_permissions?.configure)
+  // An agent's preview never decides `access`, also when a person publishes it (review of APP-1,
+  // item 1): only a person's own deployment.
+  const byAgent = d.created_by.actor.kind !== 'user' || d.created_by.on_behalf_of !== null
+  const opensPublic =
+    asksPublic && accessKnown && approval === true && !notAdmin && !byAgent && Boolean(app.my_permissions?.configure)
   const staysShared = asksPublic && accessKnown && !opensPublic
   const message = back
     ? force
@@ -383,6 +387,8 @@ export function PublishDialog(props: {
                 <Text>{t('apps.error.publicNotApproved', { space: tenant.name })}</Text>
               ) : notAdmin ? (
                 <Text>{t('apps.error.publicNotOwner', { space: tenant.name })}</Text>
+              ) : byAgent ? (
+                <Text>{t('apps.publish.publicAgentPreview')}</Text>
               ) : null}
             </Stack>
           </Note>
