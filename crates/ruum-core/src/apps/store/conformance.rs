@@ -2629,6 +2629,116 @@ pub(crate) mod tests {
         assert!(!first.contains("Rows Removed by Filter"), "{first}");
     }
 
+    /// A page of the open previews is a range scan of the partial index
+    /// `app_deployments_open_previews_idx` (migration 0025), also in the generic plan of the
+    /// prepared statement: ended previews and live deployments are not in the index, so they
+    /// are never read and filtered out, and a late page starts at the cursor (Kimi review
+    /// sec2k of SEC-2, finding 2: the scan of the app's whole history to fill one page).
+    #[sqlx::test(migrations = "../../migrations")]
+    async fn postgres_open_previews_page_is_a_range_scan_of_the_open_ones(pool: sqlx::PgPool) {
+        use crate::apps::store::postgres::open_previews_sql;
+        use time::format_description::well_known::Rfc3339;
+        let (t, u) = pg_tenant(&pool).await;
+        let n = pg_app_node(&pool, t, u).await;
+        let store = PgAppStore::new(pool.clone());
+        let c = ctx(t, u);
+        store
+            .insert_app(&c, app(n, &unique("crowded")))
+            .await
+            .unwrap()
+            .unwrap();
+        let mut open = Vec::new();
+        for i in 0..40 {
+            let state = match i % 4 {
+                0 => DeploymentState::Ready,
+                1 => DeploymentState::Failed,
+                2 => DeploymentState::Superseded,
+                _ => DeploymentState::Expired,
+            };
+            let d = deployment(n, Environment::Preview, state);
+            let row = store.insert_deployment(&c, d).await.unwrap();
+            if state == DeploymentState::Ready {
+                open.push(row);
+            }
+        }
+        open.reverse();
+        let now = crate::now();
+        let first = store
+            .list_open_previews(
+                t,
+                n,
+                now,
+                false,
+                PageRequest {
+                    cursor: None,
+                    limit: Some(4),
+                },
+            )
+            .await
+            .unwrap();
+        let ids = |p: &Page<DeploymentRow>| p.items.iter().map(|d| d.id).collect::<Vec<_>>();
+        assert_eq!(
+            ids(&first),
+            open[..4].iter().map(|d| d.id).collect::<Vec<_>>()
+        );
+        let late = store
+            .list_open_previews(
+                t,
+                n,
+                now,
+                true,
+                PageRequest {
+                    cursor: first.next_cursor.clone(),
+                    limit: Some(4),
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            ids(&late),
+            open[4..8].iter().map(|d| d.id).collect::<Vec<_>>()
+        );
+
+        let at = open[3].created_at.format(&Rfc3339).unwrap();
+        let now = now.format(&Rfc3339).unwrap();
+        for ready_only in [false, true] {
+            let late = generic_plan(
+                &pool,
+                t,
+                &open_previews_sql(true),
+                "uuid, uuid, timestamptz, boolean, bigint, timestamptz, uuid",
+                &format!(
+                    "'{}', '{}', '{now}', {ready_only}, 5, '{at}', '{}'",
+                    t.0, n, open[3].id
+                ),
+            )
+            .await;
+            assert!(late.contains("app_deployments_open_previews_idx"), "{late}");
+            assert!(
+                late.lines()
+                    .any(|l| l.contains("Index Cond:") && l.contains("$6")),
+                "the cursor is not an index bound:\n{late}"
+            );
+            assert!(
+                !late.contains("Rows Removed by Filter"),
+                "ended previews or rows before the cursor were read and filtered out:\n{late}"
+            );
+            let first = generic_plan(
+                &pool,
+                t,
+                &open_previews_sql(false),
+                "uuid, uuid, timestamptz, boolean, bigint",
+                &format!("'{}', '{}', '{now}', {ready_only}, 5", t.0, n),
+            )
+            .await;
+            assert!(
+                first.contains("app_deployments_open_previews_idx"),
+                "{first}"
+            );
+            assert!(!first.contains("Rows Removed by Filter"), "{first}");
+        }
+    }
+
     /// The site lock of a tenant is held across connections (processes): writers share it,
     /// the garbage collection takes it alone, and another tenant is not held up (W2S-1).
     #[sqlx::test(migrations = "../../migrations")]

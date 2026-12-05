@@ -535,6 +535,29 @@ pub(crate) fn deployment_ids_sql(after: bool) -> &'static str {
     }
 }
 
+/// The statement of one page of [`AppStore::list_open_previews`]: `$1` tenant, `$2` app node,
+/// `$3` now, `$4` ready only, `$5` limit and, `after`, the cursor `$6` (`created_at`) and `$7`
+/// (`id`). The predicate of `app_deployments_open_previews_idx` (migration 0025) is repeated
+/// word for word, without casts, so the planner uses that partial index and never walks past
+/// ended previews; the cursor has its own statement, so it is an index bound also in a generic
+/// plan (Kimi review sec2k of SEC-2, finding 2).
+pub(crate) fn open_previews_sql(after: bool) -> String {
+    let cursor = if after {
+        "and (created_at, id) < ($6, $7) "
+    } else {
+        ""
+    };
+    format!(
+        "select {DEPLOYMENT_COLUMNS} from app_deployments \
+         where tenant_id = $1 and app_node_id = $2 \
+         and environment = 'preview' and state in ('pending', 'running', 'ready') \
+         {cursor}\
+         and (not $4 or state = 'ready') \
+         and (expires_at is null or expires_at > $3) \
+         order by created_at desc, id desc limit $5"
+    )
+}
+
 /// Changes the platform admin's approvals of `tenant` in the caller's transaction and reads the
 /// settings back ([`AppStore::set_approval`]).
 async fn approval_in(
@@ -950,26 +973,21 @@ impl AppStore for PgAppStore {
             .map(decode_deployment_cursor)
             .transpose()?;
         let limit = page.limit() as usize;
+        // A range scan of `app_deployments_open_previews_idx` (migration 0025). Two statements,
+        // so the cursor is always an index bound (as `app_deployment_ids_after`).
         let mut tx = begin_tenant(&self.pool, tenant).await?;
-        let rows = sqlx::query(sqlx::AssertSqlSafe(format!(
-            "select {DEPLOYMENT_COLUMNS} from app_deployments \
-             where tenant_id = $1 and app_node_id = $2 \
-             and environment::text = 'preview' \
-             and (state::text = 'ready' \
-                  or (not $7 and state::text in ('pending', 'running'))) \
-             and (expires_at is null or expires_at > $3) \
-             and ($4::timestamptz is null or (created_at, id) < ($4, $5)) \
-             order by created_at desc, id desc limit $6"
-        )))
-        .bind(tenant)
-        .bind(node)
-        .bind(now)
-        .bind(after.map(|(at, _)| at))
-        .bind(after.map(|(_, id)| id))
-        .bind(limit as i64 + 1)
-        .bind(ready_only)
-        .fetch_all(&mut *tx)
-        .await?;
+        let sql = open_previews_sql(after.is_some());
+        let query = sqlx::query(sqlx::AssertSqlSafe(sql))
+            .bind(tenant)
+            .bind(node)
+            .bind(now)
+            .bind(ready_only)
+            .bind(limit as i64 + 1);
+        let query = match after {
+            Some((at, id)) => query.bind(at).bind(id),
+            None => query,
+        };
+        let rows = query.fetch_all(&mut *tx).await?;
         tx.commit().await?;
         let items = rows
             .iter()
