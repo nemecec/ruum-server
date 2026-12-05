@@ -3072,7 +3072,8 @@ impl World {
 /// Card APP-1: the first publish takes `access: public` of app.yaml only when the person who
 /// publishes could make the app public through `updateAppSettings` (the platform admin's
 /// approval for the tenant, an owner or admin, never an agent) of a deployment a person made
-/// (never an agent's preview); later publishes never change
+/// from an app.yaml a person wrote (never an agent's preview or text); later publishes never
+/// change
 /// `access`.
 #[tokio::test]
 async fn the_first_publish_takes_public_access_from_app_yaml_only_when_allowed() {
@@ -3148,6 +3149,127 @@ async fn the_first_publish_takes_public_access_from_app_yaml_only_when_allowed()
     assert_eq!(p.state, DeploymentState::Ready, "{:?}", p.stages);
     w.publish_live(&w.o(), app, p.id).await;
     assert_eq!(w.access(app).await.access, Access::Platform);
+
+    // The owner deploys and publishes a person's folder whose app.yaml an agent wrote:
+    // `platform` (the version that supplied app.yaml decides, not only who deployed it; Kimi
+    // re-check of the review fix).
+    let folder = w.folder("agent-yaml", &[("index.html", INDEX)]).await;
+    let yaml = w.file(folder, "app.yaml", MANIFEST).await;
+    w.s.transfers
+        .put_content(
+            &agent,
+            yaml,
+            bytes::Bytes::from_static(PUBLIC_MANIFEST),
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+    let owner_publishes = |name: &'static str, source: SourceRequest| {
+        let w = &w;
+        async move {
+            let app = w.app(name).await;
+            let d =
+                w.s.apps
+                    .create_deployment(
+                        &w.o(),
+                        app,
+                        CreateDeployment {
+                            source,
+                            label: None,
+                            draft: None,
+                        },
+                    )
+                    .await
+                    .unwrap();
+            let p = w.settled(app, d.id).await;
+            assert_eq!(p.state, DeploymentState::Ready, "{:?}", p.stages);
+            w.publish_live(&w.o(), app, p.id).await;
+            w.access(app).await.access
+        }
+    };
+    let folder_source = || SourceRequest {
+        kind: "folder".into(),
+        node_id: folder,
+        version_id: None,
+    };
+    assert_eq!(
+        owner_publishes("Agent's app.yaml", folder_source()).await,
+        Access::Platform
+    );
+    // A person writes app.yaml again and then restores the agent's version: still the agent's
+    // text, `platform`.
+    let agents_version =
+        w.s.versions
+            .list(&w.o(), yaml, PageRequest::default())
+            .await
+            .unwrap()
+            .items[0]
+            .id;
+    w.s.transfers
+        .put_content(
+            &w.m(),
+            yaml,
+            bytes::Bytes::from_static(MANIFEST),
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+    w.s.versions
+        .restore(&w.m(), yaml, agents_version)
+        .await
+        .unwrap();
+    assert_eq!(
+        owner_publishes("Restored agent's app.yaml", folder_source()).await,
+        Access::Platform
+    );
+    // An archive an agent uploaded, deployed and published by the owner: `platform`.
+    let tar = archive::pack_tar(&[
+        ("app.yaml".into(), PUBLIC_MANIFEST),
+        ("index.html".into(), INDEX),
+    ])
+    .unwrap();
+    let mut gz = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+    std::io::Write::write_all(&mut gz, &tar).unwrap();
+    let archive_file = w.file(w.folder, "agent-site.tar.gz", INDEX).await;
+    w.s.transfers
+        .put_content(
+            &agent,
+            archive_file,
+            bytes::Bytes::from(gz.finish().unwrap()),
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        owner_publishes(
+            "Agent's archive",
+            SourceRequest {
+                kind: "file".into(),
+                node_id: archive_file,
+                version_id: None,
+            },
+        )
+        .await,
+        Access::Platform
+    );
+    // The member writes app.yaml themselves: the owner's deploy and publish make it public.
+    w.s.transfers
+        .put_content(
+            &w.m(),
+            yaml,
+            bytes::Bytes::from_static(PUBLIC_MANIFEST),
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        owner_publishes("Person's app.yaml", folder_source()).await,
+        Access::Public
+    );
 
     // The owner with the approval: public, the report widget off (decision 0006-19), and a
     // settings change of the owner in the journal.

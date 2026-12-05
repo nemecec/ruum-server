@@ -1,11 +1,11 @@
 // The API calls of the app pages (card UI-APPS). Only existing operations of contracts/openapi.yaml:
 // createApp, getApp, updateAppSettings, list/create/get/publishAppDeployment, searchAppLogs,
 // listAppRoles, list/add/removeAppRoleGrant, listAppSecrets, setAppSecret, deleteAppSecret,
-// rotateAppSecret, searchNodes (type `webapp`), getTenant and getDatabase
+// rotateAppSecret, searchNodes (type `webapp`), getTenant, getDatabase and getVersion
 // (the database of a preview's branch binding). Every call
 // under /v1/apps carries the tenant header (src/api/client.ts).
 
-import { client, unwrap, type Schemas } from '../../api/client'
+import { client, RuumApiError, unwrap, type Schemas } from '../../api/client'
 
 export type App = Schemas['App']
 export type Deployment = Schemas['AppDeployment']
@@ -164,6 +164,42 @@ export function removeRoleGrant(appId: string, grantId: string) {
 }
 
 /** The space as the server has it now: `app_approval` says whether apps may be public (decision 22). */
+/** The longest chain of restores {@link manifestByPerson} follows, as the server does. */
+const MAX_RESTORE_CHAIN = 16
+
+/**
+ * Whether a person acting for themselves wrote the app.yaml of a deployment (card APP-1, as
+ * `manifest_by_person` of the server decides): the root `app.yaml` of a folder source, or the
+ * archive of a file source, and every version it was restored from (`getVersion`). A version this
+ * person cannot read (404, 403) gives false, as on the server; other errors are thrown.
+ */
+export async function manifestByPerson(d: Deployment): Promise<boolean> {
+  const src = d.source
+  const start =
+    src.kind === 'file'
+      ? src.version_id
+        ? { node: src.node_id, version: src.version_id }
+        : null
+      : src.kind === 'folder'
+        ? ((f) => (f ? { node: f.node_id, version: f.version_id } : null))(src.files?.find((f) => f.path === 'app.yaml'))
+        : null
+  if (!start) return false
+  let version = start.version
+  for (let i = 0; i < MAX_RESTORE_CHAIN; i++) {
+    let v: Schemas['Version']
+    try {
+      v = await unwrap(client.GET('/v1/nodes/{node_id}/versions/{version_id}', { params: { path: { node_id: start.node, version_id: version } } }))
+    } catch (e) {
+      if (e instanceof RuumApiError && (e.status === 404 || e.status === 403)) return false
+      throw e
+    }
+    if (v.actor.kind !== 'user' || v.on_behalf_of !== null) return false
+    if (!v.restored_from) return true
+    version = v.restored_from
+  }
+  return false
+}
+
 export function getTenant(tenantId: string) {
   return unwrap(client.GET('/v1/tenants/{tenant_id}', { params: { path: { tenant_id: tenantId } } }))
 }
