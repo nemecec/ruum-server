@@ -226,6 +226,8 @@ struct Slot {
     /// start a second instance.
     epoch: u64,
     flight: Option<SharedFlight>,
+    /// The app of the deployment, for the sweep's cleanup when the instance is gone.
+    app: Option<crate::ids::NodeId>,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -332,6 +334,7 @@ impl SandboxDirectory {
         let mut slots = self.inner.slots.lock().expect("sandbox slots lock");
         let slot = slots.entry(key).or_default();
         slot.instance = Some(instance);
+        slot.app = Some(st.identity.app);
         slot.secrets_rev = None;
         slot.epoch += 1;
         Ok(())
@@ -354,43 +357,62 @@ impl SandboxDirectory {
     /// process's (each one sweeps its own); an instance whose process ended scales to zero after
     /// its idle time (node22 refuses always-on instances).
     pub async fn sweep(&self) -> usize {
-        let held: Vec<(Key, InstanceId, Option<i64>)> = {
+        type Held = (Key, InstanceId, Option<i64>, Option<crate::ids::NodeId>);
+        let held: Vec<Held> = {
             let slots = self.inner.slots.lock().expect("sandbox slots lock");
             slots
                 .iter()
-                .filter_map(|(k, s)| s.instance.map(|i| (*k, i, s.secrets_rev)))
+                .filter_map(|(k, s)| s.instance.map(|i| (*k, i, s.secrets_rev, s.app)))
                 .collect()
         };
         let mut stopped = 0;
-        for (key, id, rev) in held {
-            let (tenant, deployment, _) = key;
-            let st = match self.inner.driver.status(tenant, id).await {
-                Ok(st) => st,
-                Err(RuntimeError::NotFound { .. }) => {
-                    self.inner.drop_instance(&key, id);
-                    self.inner.clear_shared(&key, id).await;
-                    continue;
-                }
+        for (key, id, rev, known_app) in held {
+            let (tenant, deployment, env) = key;
+            let (st, gone) = match self.inner.driver.status(tenant, id).await {
+                Ok(st) => (Some(st), false),
+                Err(RuntimeError::NotFound { .. }) => (None, true),
                 Err(_) => continue,
             };
-            if matches!(st.state, InstanceState::Stopped | InstanceState::Exited(_)) {
-                // Its replaced instances may still run (Kimi re-check 3 of I6-15).
-                stopped += self.inner.reconcile(&key, &st.identity, false).await;
+            let Some(app) = st.as_ref().map(|s| s.identity.app).or(known_app) else {
+                // Gone, and its app not known: nothing to clean up by.
+                self.inner.drop_instance(&key, id);
+                self.inner.clear_shared(&key, id).await;
                 continue;
-            }
+            };
+            let identity = crate::runtime::WorkloadIdentity {
+                tenant,
+                app,
+                deployment,
+                environment: env,
+            };
             let store = &self.inner.store;
-            let app = st.identity.app;
             let keep = match (
                 store.get_app(tenant, app).await,
                 store.get_deployment(tenant, app, deployment).await,
             ) {
                 (Ok(Some(a)), Ok(Some(d))) => {
-                    d.environment == record_env_of(key.2) && serving(&a, &d, crate::now())
+                    d.environment == record_env_of(env) && serving(&a, &d, crate::now())
                 }
                 (Ok(_), Ok(_)) => false,
                 // A store error decides nothing: the next sweep tries again.
                 _ => true,
             };
+            let ended = gone
+                || st.as_ref().is_some_and(|s| {
+                    matches!(s.state, InstanceState::Stopped | InstanceState::Exited(_))
+                });
+            if ended {
+                // Its replaced instances may still run, and all of them when the deployment no
+                // longer serves (Kimi re-checks 3 and 4 of I6-15). The key stays until that
+                // cleanup is complete, so the next sweep tries again.
+                let (n, complete) = self.inner.reconcile(&key, &identity, !keep).await;
+                stopped += n;
+                if complete && (gone || !keep) {
+                    self.inner.drop_instance(&key, id);
+                    self.inner.clear_shared(&key, id).await;
+                }
+                continue;
+            }
             // An instance made with an older secret revision holds old values (card W-4): it
             // stops, and the next request starts it with the new ones.
             // An instance whose revision is not known (registered) stops once the app has
@@ -404,18 +426,21 @@ impl SandboxDirectory {
                 _ => false,
             };
             if keep && !stale {
-                stopped += self.inner.reconcile(&key, &st.identity, false).await;
+                stopped += self.inner.reconcile(&key, &identity, false).await.0;
                 continue;
             }
             match self.inner.driver.stop(tenant, id).await {
                 Ok(()) => {
                     stopped += 1;
-                    // Before the key is dropped (Kimi re-check 3 of I6-15): a deployment that
-                    // no longer serves loses every live instance; after a secret change, the
-                    // replaced instances that still run stop too.
-                    stopped += self.inner.reconcile(&key, &st.identity, !keep).await;
-                    self.inner.drop_instance(&key, id);
-                    self.inner.clear_shared(&key, id).await;
+                    // A deployment that no longer serves loses every live instance; after a
+                    // secret change, the replaced instances that still run stop too. The key
+                    // stays until that is complete (the next sweep finds the instance ended).
+                    let (n, complete) = self.inner.reconcile(&key, &identity, !keep).await;
+                    stopped += n;
+                    if complete {
+                        self.inner.drop_instance(&key, id);
+                        self.inner.clear_shared(&key, id).await;
+                    }
                 }
                 Err(e) => {
                     tracing::warn!(target: "ruum::apps", code = e.code(), "could not stop the instance of a retired deployment; the next sweep tries again")
@@ -541,29 +566,30 @@ impl Inner {
     /// past its lease went on after its takeover, and its replica then crashed or could not
     /// stop it. An instance the slot never named (one of a release before I6-15, during a
     /// rolling deploy) is left alone. With `all` (the deployment no longer serves), every live
-    /// instance of the deployment stops. The count of stopped instances.
+    /// instance of the deployment stops. The count of stopped instances, and whether the
+    /// cleanup is complete (the list and the slot were read and every stop succeeded).
     async fn reconcile(
         &self,
         key: &Key,
         identity: &crate::runtime::WorkloadIdentity,
         all: bool,
-    ) -> usize {
+    ) -> (usize, bool) {
         let (tenant, deployment, env) = *key;
         if identity.tenant != tenant
             || identity.deployment != deployment
             || identity.environment != env
         {
-            return 0;
+            return (0, false);
         }
         let listed = match self.driver.instances_of(identity).await {
             Ok(l) => l,
             Err(e) => {
                 tracing::debug!(target: "ruum::apps", code = e.code(), "the runtime does not list the instances of a deployment");
-                return 0;
+                return (0, false);
             }
         };
         if listed.is_empty() {
-            return 0;
+            return (0, true);
         }
         let stale: Vec<InstanceId> = if all {
             listed
@@ -574,8 +600,10 @@ impl Inner {
                 .await
             {
                 Ok(Some(slot)) => slot,
-                // No slot or a store error decides nothing.
-                _ => return 0,
+                // No slot: it replaced nothing.
+                Ok(None) => return (0, true),
+                // A store error decides nothing.
+                Err(_) => return (0, false),
             };
             listed
                 .into_iter()
@@ -586,17 +614,18 @@ impl Inner {
                 })
                 .collect()
         };
-        let mut stopped = 0;
+        let (mut stopped, mut complete) = (0, true);
         for id in stale {
             tracing::warn!(target: "ruum::apps", "a stale instance of a sandbox deployment is stopped (card I6-15)");
             match self.driver.stop(tenant, id).await {
                 Ok(()) => stopped += 1,
                 Err(e) => {
+                    complete = false;
                     tracing::warn!(target: "ruum::apps", code = e.code(), "could not stop a stale sandbox instance; the next sweep tries again")
                 }
             }
         }
-        stopped
+        (stopped, complete)
     }
 
     /// Clears the shared slot when it still names `id` (card I6-15). A store error leaves it:
@@ -658,7 +687,7 @@ impl Inner {
             let (out, started) = tokio::time::timeout(FLIGHT_LIMIT, me.run(key, action, &row))
                 .await
                 .unwrap_or((Flight::NotRunning, None));
-            me.land(&key, started);
+            me.land(&key, started, row.app_node_id);
             out
         });
         let shared = async move { task.await.unwrap_or(Flight::NotRunning) }
@@ -670,13 +699,14 @@ impl Inner {
 
     /// Ends a flight: a started instance becomes the slot's instance, with the secret
     /// revision read before its spec.
-    fn land(&self, key: &Key, started: Option<(InstanceId, Option<i64>)>) {
+    fn land(&self, key: &Key, started: Option<(InstanceId, Option<i64>)>, app: crate::ids::NodeId) {
         let mut slots = self.slots.lock().expect("sandbox slots lock");
         let slot = slots.entry(*key).or_default();
         if let Some((id, rev)) = started {
             slot.instance = Some(id);
             slot.secrets_rev = rev;
         }
+        slot.app = Some(app);
         slot.epoch += 1;
         slot.flight = None;
     }
@@ -977,6 +1007,8 @@ mod tests {
         release: tokio::sync::Notify,
         /// Starts under an ID of its own (a driver that does not honour the chosen ID).
         ignore_ids: std::sync::atomic::AtomicBool,
+        /// A stop of this instance fails (a runtime error).
+        failing_stop: Mutex<Option<InstanceId>>,
     }
 
     impl Counting {
@@ -989,6 +1021,7 @@ mod tests {
                 entered: tokio::sync::Notify::new(),
                 release: tokio::sync::Notify::new(),
                 ignore_ids: std::sync::atomic::AtomicBool::new(false),
+                failing_stop: Mutex::new(None),
             }
         }
     }
@@ -1028,6 +1061,11 @@ mod tests {
             self.inner.status(t, i).await
         }
         async fn stop(&self, t: TenantId, i: InstanceId) -> std::result::Result<(), RuntimeError> {
+            if *self.failing_stop.lock().unwrap() == Some(i) {
+                return Err(RuntimeError::Unavailable {
+                    reason: "test fault".into(),
+                });
+            }
             self.inner.stop(t, i).await
         }
         async fn instances_of(
@@ -2220,6 +2258,44 @@ mod tests {
         assert_eq!(state(current).await, InstanceState::Stopped);
         assert_eq!(state(unnamed).await, InstanceState::Stopped);
         assert_ne!(state(id).await, InstanceState::Stopped);
+        // 10b. Kimi re-check 4: a holder that already ended still cleans up when its
+        //      deployment no longer serves (an unnamed instance too), and a failed stop keeps
+        //      the key so that the next sweep tries again, without a request.
+        let row11 = r.row().await;
+        d1.upstream(&q(&row11)).await.unwrap();
+        let ended = d1.instance_of(&q(&row11)).expect("started");
+        r.driver.stop(r.tenant, ended).await.unwrap();
+        let unnamed = r
+            .driver
+            .start_as(spec_for(identity_of(&row11), Vec::new()), InstanceId::new())
+            .await
+            .unwrap()
+            .id;
+        assert_eq!(
+            d1.sweep().await,
+            0,
+            "it still serves: the unnamed one is left"
+        );
+        assert!(
+            r.stores[0]
+                .set_deployment_state(r.tenant, row11.id, DeploymentState::Superseded)
+                .await
+                .unwrap()
+        );
+        *r.driver.failing_stop.lock().unwrap() = Some(unnamed);
+        assert_eq!(d1.sweep().await, 0, "the stop failed");
+        assert_ne!(state(unnamed).await, InstanceState::Stopped);
+        assert_eq!(
+            d1.instance_of(&q(&row11)),
+            Some(ended),
+            "kept for the next sweep"
+        );
+        *r.driver.failing_stop.lock().unwrap() = None;
+        assert_eq!(d1.sweep().await, 1);
+        assert_eq!(state(unnamed).await, InstanceState::Stopped);
+        assert_eq!(d1.instance_of(&q(&row11)), None, "cleaned up: the key goes");
+        assert_eq!(d1.sweep().await, 0);
+
         let pending = SlotClaim {
             pending: Uuid::now_v7(),
             token: Uuid::now_v7(),

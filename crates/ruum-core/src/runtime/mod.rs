@@ -965,8 +965,8 @@ pub trait RuntimeDriver: Send + Sync {
     /// [`RuntimeDriver::start`] with an instance ID that the caller chose (card I6-15): the
     /// sandbox directory writes the ID into the shared slot of the deployment before the start,
     /// so another server replica that finds the slot's start abandoned (its replica crashed)
-    /// can stop whatever the driver made of it before it starts its own, and every instance of
-    /// the deployment that the slot does not name is known to be stale.
+    /// can stop whatever the driver made of it before it starts its own, and an instance whose
+    /// ID the slot replaced is known to be stale.
     /// A driver that honours the ID refuses a second start with the same ID, and returns a
     /// status with exactly that ID. The default refuses (`unavailable`): a driver that cannot
     /// honour the ID cannot serve the sandbox directory (Kimi review of I6-15, finding 1); the
@@ -993,7 +993,8 @@ pub trait RuntimeDriver: Send + Sync {
 
     /// The instances of exactly `identity` that the driver keeps and that have not ended
     /// (starting, running or scaled to zero), across all server processes (card I6-15): the
-    /// sandbox directory's sweep stops those its shared slot does not name. The default
+    /// sandbox directory's sweep stops those whose ID its shared slot replaced, and all of them
+    /// when the deployment no longer serves. The default
     /// refuses (`unavailable`); the Kubernetes and memory drivers list them.
     async fn instances_of(
         &self,
