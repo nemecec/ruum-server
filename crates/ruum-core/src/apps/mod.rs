@@ -1093,7 +1093,9 @@ impl AppService {
     /// who could make it public through `updateAppSettings` at that moment. So nothing changes
     /// unless the manifest says `public`, the publisher is a person (never an agent, also not
     /// an agent's publish that a person approved: an agent never takes part in `access`),
-    /// has `manage` on the app, and [`settings::apply`] allows the change (the platform
+    /// the deployment was made by a person acting for themselves (`deployed_by`: an agent's
+    /// archive never decides `access`, also when a person publishes it, since the CLI, the API
+    /// and MCP give no warning before the publish), has `manage` on the app, and [`settings::apply`] allows the change (the platform
     /// admin's approval for the tenant, decision 22, and an owner or admin of the tenant).
     /// Otherwise the app stays `platform` and the web UI offers the switch ("app.yaml asks for
     /// public access"). The change is an ordinary settings change of the publisher
@@ -1104,9 +1106,11 @@ impl AppService {
         ctx: &Context,
         app: NodeId,
         manifest: &Value,
+        deployed_by: &Actor,
     ) -> Result<bool> {
         if manifest.get("access").and_then(Value::as_str) != Some(settings::Access::Public.as_str())
             || !ctx.actor.is_user()
+            || !deployed_by.is_user()
         {
             return Ok(false);
         }

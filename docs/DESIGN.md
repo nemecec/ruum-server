@@ -1951,8 +1951,12 @@ every restart); this section is the target before real users.
 
 **The web app in open tabs.**
 
-- Each build of the web app has a version (the commit). The server returns the version of the
-  live web app in a response header on every API call, and at `/v1/version`.
+- Each build of the web app has a version (the commit). The edge serves the version of the live
+  web app at `/version.json`, next to `index.html`, with `Cache-Control: no-cache` (as for
+  `index.html` and every page address; only the hashed files under `/assets/` are cached for a
+  year). The edge holds the web build, so it is the true source; the server does not know the
+  web build (card APP-1). The tab checks `/version.json` every 5 minutes and when it comes back
+  into view.
 - When a tab sees a newer version, it shows a small notice: "A new version of Ruum is ready" with a
   **Reload** button. Nothing is forced while the person is typing or uploading; the tab reloads by
   itself at the next page change, and drafts are kept in local storage.

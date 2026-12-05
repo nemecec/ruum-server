@@ -132,7 +132,7 @@
       ]
     },
     "access": {
-      "description": "Only the first deployment's value is used, as the initial `AppSettings.access`; afterwards the setting decides (`updateAppSettings`), so a new archive can never make an app public by itself. `public` needs the platform admin's approval for the tenant (decision 22): the first publish applies `public` only when the person who publishes may make the app public at that moment (`manage` on the app, an owner or admin of the tenant, the approval; never an agent's publish), else the app stays `platform` and the web UI offers the switch.",
+      "description": "Only the first deployment's value is used, as the initial `AppSettings.access`; afterwards the setting decides (`updateAppSettings`), so a new archive can never make an app public by itself. `public` needs the platform admin's approval for the tenant (decision 22): the first publish applies `public` only when the person who publishes may make the app public at that moment (`manage` on the app, an owner or admin of the tenant, the approval; never an agent's publish) and a person made the deployment (never an agent's preview, also when a person publishes it), else the app stays `platform` and the web UI offers the switch.",
       "type": "string",
       "enum": ["platform", "public"]
     },
