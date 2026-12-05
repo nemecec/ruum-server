@@ -184,6 +184,7 @@ describe('deployment steps (card UX-4)', () => {
     expect(folder).toHaveAttribute('href', `${team}/files/${appIds.site}`)
     await user.click(screen.getByRole('link', { name: 'Garden planner' }))
     expect(await screen.findByRole('heading', { name: 'Garden planner', level: 1 })).toBeInTheDocument()
-    expect(await screen.findByRole('link', { name: '/Garden site' })).toHaveAttribute('href', `${team}/files/${appIds.site}`)
+    // The fact "Folder" comes first; the rows of the previews name their folders too (card APP-2).
+    expect((await screen.findAllByRole('link', { name: '/Garden site' }))[0]).toHaveAttribute('href', `${team}/files/${appIds.site}`)
   })
 })

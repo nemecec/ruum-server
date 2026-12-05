@@ -879,6 +879,11 @@
       "tone": "calm",
       "maxLength": 160
     },
+    "apps.changes.runtime": {
+      "description": "App page: publish or Go back dialog, the change summary (\"What changes\", components.md 4.31). The app runs on another runtime than the live version (card APP-2). {to} and {from} are runtime names such as static or node22.",
+      "tone": "calm",
+      "maxLength": 70
+    },
     "apps.changes.secret.new": {
       "description": "App page: publish or Go back dialog, the change summary (\"What changes\", components.md 4.31). app.yaml names a new secret (a password or key the app needs). {name} is its name, never its value.",
       "tone": "calm",
@@ -933,6 +938,11 @@
       "description": "Apps page and app pages (web apps of a space: previews, versions, settings). Browser check with problems.",
       "tone": "calm",
       "maxLength": 160
+    },
+    "apps.deployment.fromFolder": {
+      "description": "App page: the lists of previews and live versions. End of a row's meta line: the folder the version came from (card APP-2). {folder} is the folder path, a link.",
+      "tone": "neutral",
+      "maxLength": 60
     },
     "apps.domains": {
       "description": "Apps page and app pages (web apps of a space: previews, versions, settings). Heading.",
@@ -1364,6 +1374,11 @@
       "tone": "neutral",
       "maxLength": 24
     },
+    "apps.preview.make.from": {
+      "description": "App page: New preview dialog. The folder the preview packs (card APP-2). {folder} is the folder path, a link.",
+      "tone": "neutral",
+      "maxLength": 80
+    },
     "apps.preview.make.text": {
       "description": "Apps page and app pages (web apps of a space: previews, versions, settings). Dialog text.",
       "tone": "calm",
@@ -1438,6 +1453,11 @@
       "description": "Apps page and app pages (web apps of a space: previews, versions, settings). Accessible name of the Publish button of one row.",
       "tone": "calm",
       "maxLength": 50
+    },
+    "apps.publish.otherFolder": {
+      "description": "App page: publish dialog. Warning when the preview comes from another folder than the live version (card APP-2). {folder} and {live} are folder paths, links.",
+      "tone": "calm",
+      "maxLength": 160
     },
     "apps.publish.publicAgentPreview": {
       "description": "Publish dialog of an app, first publish. The reason, after apps.publish.publicNotYet: an agent made the preview or wrote its app.yaml (or Ruum cannot see who wrote it), so app.yaml cannot make the app public; a person can do it in the app's Settings later.",
@@ -2153,6 +2173,101 @@
       "description": "Apps page and app pages (web apps of a space: previews, versions, settings). Apps list, column Where: an app that went to the trash because its folder {folder} went there.",
       "tone": "neutral",
       "maxLength": 60
+    },
+    "apps.update.apps": {
+      "description": "App page: \"Use another folder\" and Files page: \"Update an app from this folder\" (card APP-2), the dialog that makes a preview of an existing app from another folder. Accessible name of the list of apps to pick from.",
+      "tone": "neutral",
+      "maxLength": 40
+    },
+    "apps.update.cannotDeploy": {
+      "description": "App page: \"Use another folder\" and Files page: \"Update an app from this folder\" (card APP-2), the dialog that makes a preview of an existing app from another folder. Warning after the person picked an app they may not deploy. {app} is the app name.",
+      "tone": "calm",
+      "maxLength": 120
+    },
+    "apps.update.chooseApp": {
+      "description": "App page: \"Use another folder\" and Files page: \"Update an app from this folder\" (card APP-2), the dialog that makes a preview of an existing app from another folder. Confirm button while no app is selected (disabled).",
+      "tone": "neutral",
+      "maxLength": 30
+    },
+    "apps.update.fact.app": {
+      "description": "App page: \"Use another folder\" and Files page: \"Update an app from this folder\" (card APP-2), the dialog that makes a preview of an existing app from another folder. Label of the fact that names the app in the review step.",
+      "tone": "neutral",
+      "maxLength": 20
+    },
+    "apps.update.fact.folder": {
+      "description": "App page: \"Use another folder\" and Files page: \"Update an app from this folder\" (card APP-2), the dialog that makes a preview of an existing app from another folder. Label of the fact with the chosen folder (its path, a link).",
+      "tone": "neutral",
+      "maxLength": 30
+    },
+    "apps.update.fact.now": {
+      "description": "App page: \"Use another folder\" and Files page: \"Update an app from this folder\" (card APP-2), the dialog that makes a preview of an existing app from another folder. Label of the fact with the folder the app comes from now (the live version's, else the newest preview's).",
+      "tone": "neutral",
+      "maxLength": 30
+    },
+    "apps.update.noApps": {
+      "description": "App page: \"Use another folder\" and Files page: \"Update an app from this folder\" (card APP-2), the dialog that makes a preview of an existing app from another folder. The list of apps is empty.",
+      "tone": "neutral",
+      "maxLength": 80
+    },
+    "apps.update.now.unknown": {
+      "description": "App page: \"Use another folder\" and Files page: \"Update an app from this folder\" (card APP-2), the dialog that makes a preview of an existing app from another folder. Value of \"Now from\" when the app does not come from a folder now.",
+      "tone": "neutral",
+      "maxLength": 50
+    },
+    "apps.update.otherApp": {
+      "description": "App page: \"Use another folder\" and Files page: \"Update an app from this folder\" (card APP-2), the dialog that makes a preview of an existing app from another folder. Warning when the chosen folder holds another app. {other} and {app} are app names. The person must confirm before the preview.",
+      "tone": "calm",
+      "maxLength": 200
+    },
+    "apps.update.otherApp.confirm": {
+      "description": "App page: \"Use another folder\" and Files page: \"Update an app from this folder\" (card APP-2), the dialog that makes a preview of an existing app from another folder. Checkbox under the other-app warning. {app} is the app name.",
+      "tone": "calm",
+      "maxLength": 70
+    },
+    "apps.update.otherFolder": {
+      "description": "App page, toolbar button: make a preview of this app from another folder that the person picks (card APP-2, the person's wording 2026-12-05).",
+      "tone": "neutral",
+      "maxLength": 30
+    },
+    "apps.update.pickApp": {
+      "description": "App page: \"Use another folder\" and Files page: \"Update an app from this folder\" (card APP-2), the dialog that makes a preview of an existing app from another folder. Intro above the list of apps. {folder} is the folder name.",
+      "tone": "neutral",
+      "maxLength": 120
+    },
+    "apps.update.pickFolder": {
+      "description": "App page: \"Use another folder\" and Files page: \"Update an app from this folder\" (card APP-2), the dialog that makes a preview of an existing app from another folder. Intro above the folder picker. {app} is the app name.",
+      "tone": "neutral",
+      "maxLength": 130
+    },
+    "apps.update.same": {
+      "description": "App page: \"Use another folder\" and Files page: \"Update an app from this folder\" (card APP-2), the dialog that makes a preview of an existing app from another folder. Note when the chosen folder is the one the app comes from now. {app} is the app name.",
+      "tone": "neutral",
+      "maxLength": 120
+    },
+    "apps.update.started": {
+      "description": "App page: \"Use another folder\" and Files page: \"Update an app from this folder\" (card APP-2), the dialog that makes a preview of an existing app from another folder. Toast after the preview started. {app} is the app name, {folder} the folder name.",
+      "tone": "neutral",
+      "maxLength": 120
+    },
+    "apps.update.submit": {
+      "description": "App page: \"Use another folder\" and Files page: \"Update an app from this folder\" (card APP-2), the dialog that makes a preview of an existing app from another folder. Submit button: makes the preview.",
+      "tone": "neutral",
+      "maxLength": 30
+    },
+    "apps.update.text": {
+      "description": "App page: \"Use another folder\" and Files page: \"Update an app from this folder\" (card APP-2), the dialog that makes a preview of an existing app from another folder. What happens on submit. {app} is the app name.",
+      "tone": "calm",
+      "maxLength": 200
+    },
+    "apps.update.title": {
+      "description": "App page: \"Use another folder\" and Files page: \"Update an app from this folder\" (card APP-2), the dialog that makes a preview of an existing app from another folder. Dialog title once the app is known. {app} is the app name.",
+      "tone": "neutral",
+      "maxLength": 60
+    },
+    "apps.update.titlePick": {
+      "description": "App page: \"Use another folder\" and Files page: \"Update an app from this folder\" (card APP-2), the dialog that makes a preview of an existing app from another folder. Dialog title while the person picks the app.",
+      "tone": "neutral",
+      "maxLength": 50
     },
     "apps.version.isLive": {
       "description": "Apps page and app pages (web apps of a space: previews, versions, settings). Note on the page of the live version.",
@@ -4349,6 +4464,11 @@
       "tone": "neutral",
       "maxLength": 60
     },
+    "files.updateApp": {
+      "description": "Files page: the list of items in a folder. Row menu and details menu item of a folder: makes a new version (a preview) of an existing app from this folder (card APP-2, the person's wording 2026-12-05).",
+      "tone": "neutral",
+      "maxLength": 40
+    },
     "files.upload": {
       "description": "Files page: the list of items in a folder, the selection bar, the welcome card and the empty states. Button: upload files.",
       "tone": "neutral",
@@ -5131,6 +5251,11 @@
     },
     "picker.use": {
       "description": "Folder picker (Move dialog, New app dialog, agent folder). Confirm button of the New app and agent folder pickers. {name} is the selected folder, or \"Files\" for the top.",
+      "tone": "neutral",
+      "maxLength": 40
+    },
+    "picker.useApp": {
+      "description": "App page: \"Use another folder\" and Files page: \"Update an app from this folder\" (card APP-2), the dialog that makes a preview of an existing app from another folder. Confirm button of the list of apps, with the selected app name.",
       "tone": "neutral",
       "maxLength": 40
     },

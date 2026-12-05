@@ -3,7 +3,8 @@
 // listAppRoles, list/add/removeAppRoleGrant, listAppSecrets, setAppSecret, deleteAppSecret,
 // rotateAppSecret, searchNodes (type `webapp`), getTenant, getDatabase and getVersion
 // (the database of a preview's branch binding), and for apps in the trash (card UI-3) listTrash
-// (`type=webapp`), getNode, restoreNode and purgeNode. Every call
+// (`type=webapp`), getNode, restoreNode and purgeNode. A new version from another folder (card
+// APP-2) is createAppDeployment with that folder as its source: no new operation. Every call
 // under /v1/apps carries the tenant header (src/api/client.ts).
 
 import { client, RuumApiError, unwrap, type Schemas } from '../../api/client'
@@ -23,6 +24,30 @@ export const APP_TYPE = 'webapp'
 /** The apps of a space that the person can see, by name (`searchNodes` with `type=webapp`). */
 export function listApps(cursor: string | undefined) {
   return unwrap(client.GET('/v1/search', { params: { query: { type: APP_TYPE, ...(cursor ? { cursor } : {}) } } }))
+}
+
+/**
+ * May the person make previews of this app, as far as the search answer tells (card APP-2)? `edit`
+ * or `manage` on the app node (`deploy` needs `edit`); an unknown role counts, and the choice then
+ * reads the app (`getApp`, `my_permissions.deploy`) before it goes on. Only a hint for the lists:
+ * the server checks the right on every deployment.
+ */
+export function mayDeploy(n: Schemas['Node']): boolean {
+  return n.my_role === undefined || n.my_role === null || n.my_role === 'edit' || n.my_role === 'manage'
+}
+
+/**
+ * Whether the space has an app that the person may update from a folder (card APP-2): the first
+ * page of the apps, one with `edit` or more, or more pages. Decides whether a folder's menus offer
+ * "Update an app from this folder"; a failed read offers nothing (the Apps pages still work).
+ */
+export async function hasDeployableApps(): Promise<boolean> {
+  try {
+    const page = await listApps(undefined)
+    return page.items.some((h) => mayDeploy(h.node)) || Boolean(page.next_cursor)
+  } catch {
+    return false
+  }
 }
 
 /**
@@ -141,6 +166,17 @@ export function deployFolder(appId: string, folderId: string, label?: string) {
       body: { source: { kind: 'folder', node_id: folderId }, ...(label ? { label } : {}) },
     }),
   )
+}
+
+/**
+ * The folder the app comes from now: the live version's, else the newest deployment's (the
+ * folder that "New preview" uses), else the folder the app is in. `null` for an archive or a
+ * source kind this page does not know.
+ */
+export function currentFolderOf(app: App, newest: Deployment | null | undefined): string | null {
+  const from = app.live_deployment ?? newest ?? null
+  if (!from) return app.node.parent_id ?? null
+  return from.source.kind === 'folder' ? from.source.node_id : null
 }
 
 /**

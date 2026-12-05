@@ -52,7 +52,8 @@ describe('create an app from a folder (P-156)', () => {
     const { user } = renderApp(`${team}/files`)
     const r = await row('Garden site')
     await user.click(within(r).getByRole('button', { name: 'Actions for Garden site' }))
-    expect(await menuItems()).toEqual(['Details', 'Create an app from this folder...', 'Move', 'Move to trash'])
+    // Card APP-2 added "Update an app from this folder..." (the space has an app this person may update).
+    expect(await menuItems()).toEqual(['Details', 'Create an app from this folder...', 'Update an app from this folder...', 'Move', 'Move to trash'])
     await user.click(screen.getByRole('menuitem', { name: 'Create an app from this folder...' }))
     const d = await dialog('New app')
     expect(within(d).getByText(/From the folder Garden site/)).toBeInTheDocument()

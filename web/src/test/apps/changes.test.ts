@@ -69,3 +69,14 @@ describe('deploymentChanges (resolved targets)', () => {
     expect(deploymentChanges(dep({ migrations: [run(other)] }), live)).toContainEqual(tables)
   })
 })
+
+describe('deploymentChanges (runtime, card APP-2)', () => {
+  it('says when a version from another folder runs on another runtime', () => {
+    const next = dep({ manifest: { runtime: 'node22', bindings: { garden: { node: '../garden.db', role: 'edit' } } } })
+    expect(deploymentChanges(next, dep({ environment: 'live' }))).toEqual([{ sign: 'changed', warn: true, kind: 'runtime', from: 'static', to: 'node22' }])
+  })
+
+  it('says nothing about the runtime before the first publish', () => {
+    expect(deploymentChanges(dep({ manifest: { runtime: 'node22' }, bindings: [] }), null)).toEqual([])
+  })
+})

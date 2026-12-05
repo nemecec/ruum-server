@@ -25,6 +25,7 @@ export type Change =
   | { sign: ChangeSign; warn?: boolean; kind: 'role.new' | 'role.removed' | 'role.grantsOn' | 'role.grantsOff' | 'role.defaultOn' | 'role.defaultOff'; role: string }
   | { sign: ChangeSign; warn?: boolean; kind: 'tables'; binding: string; names: string[] }
   | { sign: ChangeSign; warn?: boolean; kind: 'secret.new' | 'secret.removed'; name: string }
+  | { sign: ChangeSign; warn?: boolean; kind: 'runtime'; from: string; to: string }
 
 type Obj = Record<string, unknown>
 
@@ -92,6 +93,12 @@ export function deploymentChanges(next: Deployment, live: Deployment | null, par
   const now = next.manifest as Obj
   const before = (live?.manifest ?? {}) as Obj
   const out: Change[] = []
+
+  // The runtime (card APP-2): a version from another folder can be another kind of app (`static`
+  // to `node22`). Said first, in warning style; nothing before the first publish.
+  if (live && typeof now.runtime === 'string' && typeof before.runtime === 'string' && now.runtime !== before.runtime) {
+    out.push({ sign: 'changed', warn: true, kind: 'runtime', from: before.runtime, to: now.runtime })
+  }
 
   // Access: the bindings of app.yaml, by name. The same spec can still reach another node (the path
   // names a new node now, or the app moved): the resolved targets are compared too (Kimi re-check).

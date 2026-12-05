@@ -52,6 +52,8 @@ function changeText(c: Change): string {
       return t('apps.changes.secret.new', { name: c.name })
     case 'secret.removed':
       return t('apps.changes.secret.removed', { name: c.name })
+    case 'runtime':
+      return t('apps.changes.runtime', { from: c.from, to: c.to })
   }
 }
 
