@@ -9460,8 +9460,8 @@ export interface operations {
                 all?: boolean;
                 /**
                  * @description Only `webapp`: lists the trashed web apps (typed nodes of type `webapp`) at any depth
-                 *     of a trashed subtree, each with `trash_root`. The plan limits the apps of a space, so
-                 *     the list stays small; other types are `422 validation_failed`.
+                 *     of a trashed subtree, each with `trash_root`. Other types are `422
+                 *     validation_failed`. One request checks at most 5000 trashed apps (`503`).
                  */
                 type?: "webapp";
                 /** @description The `next_cursor` of the previous page. */

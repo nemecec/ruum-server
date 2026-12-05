@@ -1858,9 +1858,9 @@ impl NodeStore for PgNodeStore {
         let oldest = windows.oldest(all, crate::now());
         let limit = page.limit() as usize;
         // Every node of a trashed subtree carries the root's `trashed_at` and `trash_root`. Only
-        // typed nodes; the route passes only `webapp`, which the plan limits, so the scan below
-        // stays small. The index `nodes_trashed_typed_idx` (migration 0023) serves the filter
-        // and the order.
+        // typed nodes (the route passes only `webapp`); the scan below stops at
+        // `rules::TRASH_SCAN_BUDGET`. The index `nodes_trashed_typed_idx` (migration 0023)
+        // serves the filter and the order.
         let sql = format!(
             "select {COLS} from nodes n where n.tenant_id = $1 \
              and n.trash_root is not null and n.kind = 'typed' and n.trashed_at >= $2 \
@@ -1880,13 +1880,15 @@ impl NodeStore for PgNodeStore {
             if scanned >= rules::TRASH_SCAN_BUDGET {
                 return Err(rules::trash_scan_exhausted());
             }
+            // Never past the budget: the last batch reads only what is left of it.
+            let take = batch.min(rules::TRASH_SCAN_BUDGET - scanned);
             let mut c = self.conn(ctx).await?;
             let raw = sqlx::query(sqlx::AssertSqlSafe(sql.clone()))
                 .bind(ctx.tenant.0)
                 .bind(oldest)
                 .bind(after.map(|(t, _)| from_micros(t)))
                 .bind(after.map(|(_, i)| i))
-                .bind(batch as i64)
+                .bind(take as i64)
                 .bind(node_type)
                 .fetch_all(&mut *c)
                 .await?;
@@ -1907,7 +1909,7 @@ impl NodeStore for PgNodeStore {
                 after = Some((rules::micros(n.trashed_at.unwrap_or(n.updated_at)), n.id.0));
             }
             items.extend(rules::managed_in_root(&*self.authz, self, ctx, rows).await?);
-            if items.len() > limit || read < batch {
+            if items.len() > limit || read < take {
                 break;
             }
         }
