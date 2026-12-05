@@ -105,9 +105,6 @@ pub struct SandboxLimit {
     pub active_for: Duration,
     /// How often one process moves the time of a running instance on.
     pub refresh: Duration,
-    /// A mark idle of the sweep keeps an admission or a mark younger than this: another
-    /// replica may have woken the instance after this process read its state.
-    pub fresh: Duration,
 }
 
 impl SandboxLimit {
@@ -121,7 +118,6 @@ impl SandboxLimit {
             max,
             active_for: idle + refresh + Self::MARGIN,
             refresh,
-            fresh: Duration::from_secs(60),
         }
     }
 }
@@ -433,6 +429,20 @@ impl SandboxDirectory {
         let mut stopped = 0;
         for (key, id, rev, known_app) in held {
             let (tenant, deployment, env) = key;
+            // The version of the slot's running time, read before the runtime is asked: a mark
+            // idle clears only that version (card LIM-1; Kimi re-check: a wake by another
+            // replica after this read is kept).
+            let seen = match self.inner.limit {
+                Some(_) => self
+                    .inner
+                    .store
+                    .sandbox_slot(tenant, deployment, record_env_of(env))
+                    .await
+                    .ok()
+                    .flatten()
+                    .and_then(|s| s.activity),
+                None => None,
+            };
             let (st, gone) = match self.inner.driver.status(tenant, id).await {
                 Ok(st) => (Some(st), false),
                 Err(RuntimeError::NotFound { .. }) => (None, true),
@@ -472,7 +482,9 @@ impl SandboxDirectory {
                     .is_some_and(|s| s.state == InstanceState::ScaledToZero)
             {
                 // It no longer counts against the workspace limit (card LIM-1).
-                self.inner.mark_idle(&key, id).await;
+                if let Some(seen) = seen {
+                    self.inner.mark_idle(&key, id, seen).await;
+                }
             }
             if ended {
                 // Its replaced instances may still run, and all of them when the deployment no
@@ -746,31 +758,21 @@ impl Inner {
         }
     }
 
-    /// Marks the key's instance `id` idle in the shared slot (card LIM-1) when this process
-    /// marked it active: it scaled to zero, stopped or ended.
-    async fn mark_idle(&self, key: &Key, id: InstanceId) {
+    /// Marks the key's instance `id` idle in the shared slot (card LIM-1): it scaled to zero,
+    /// stopped or ended. Only the version `seen` of its running time is cleared.
+    async fn mark_idle(&self, key: &Key, id: InstanceId, seen: i64) {
         if self.limit.is_none() {
             return;
         }
-        let was = {
-            let mut slots = self.slots.lock().expect("sandbox slots lock");
-            slots.get_mut(key).and_then(|s| s.marked.take())
-        };
-        if was.is_none() {
-            return;
-        }
-        // An admission or a mark of the last minute (a wake by another replica after this
-        // process read the state) is kept.
-        let until_within = self
-            .limit
-            .map_or(Duration::ZERO, |l| l.active_for.saturating_sub(l.fresh));
-        if let Err(e) = self
+        match self
             .store
-            .mark_sandbox_idle(key.0, key.1, record_env_of(key.2), id.0, until_within)
+            .mark_sandbox_idle(key.0, key.1, record_env_of(key.2), id.0, seen)
             .await
         {
-            tracing::warn!(target: "ruum::apps", error = %e, "could not mark a sandbox slot idle; its time runs out");
-            self.set_marked(key, was);
+            Ok(()) => self.set_marked(key, None),
+            Err(e) => {
+                tracing::warn!(target: "ruum::apps", error = %e, "could not mark a sandbox slot idle; its time runs out");
+            }
         }
     }
 
@@ -2599,7 +2601,6 @@ mod tests {
             max: 1,
             active_for: Duration::from_secs(600),
             refresh: Duration::from_millis(50),
-            fresh: Duration::from_millis(100),
         };
         let idle = Some(Duration::from_millis(200));
         let (d1, d2) = (

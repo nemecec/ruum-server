@@ -564,6 +564,33 @@ impl AppService {
 /// the background (the start before a publish runs inside the request).
 const STOP_WAIT: Duration = Duration::from_secs(10);
 
+/// The waits between the tries of a stop of a start check's instance (card LIM-1: its build slot
+/// is freed only after the stop; a failed stop is tried again for about half a minute).
+const STOP_RETRIES: [Duration; 5] = [
+    Duration::ZERO,
+    Duration::from_secs(2),
+    Duration::from_secs(4),
+    Duration::from_secs(8),
+    Duration::from_secs(16),
+];
+
+/// Stops `id`, trying again after a failure; `Ok` once it is stopped or gone.
+async fn stop_until_gone(
+    driver: &dyn RuntimeDriver,
+    tenant: TenantId,
+    id: crate::runtime::InstanceId,
+) -> std::result::Result<(), RuntimeError> {
+    let mut last = Ok(());
+    for wait in STOP_RETRIES {
+        tokio::time::sleep(wait).await;
+        match driver.stop(tenant, id).await {
+            Ok(()) | Err(RuntimeError::NotFound { .. }) => return Ok(()),
+            Err(e) => last = Err(e),
+        }
+    }
+    last
+}
+
 /// A start that runs in its own task. Dropped while the task still runs (a late start, or a
 /// dropped caller), it lets the start finish and stops the instance it made.
 struct PendingStart {
@@ -588,7 +615,7 @@ impl Drop for PendingStart {
         let (driver, tenant) = (self.driver.clone(), self.tenant);
         let cleanup = async move {
             if let Ok(Ok(st)) = handle.await
-                && let Err(e) = driver.stop(tenant, st.id).await
+                && let Err(e) = stop_until_gone(&*driver, tenant, st.id).await
             {
                 tracing::warn!(target: "ruum::apps", %tenant, error = %e, "could not stop a late node22 start");
             }
@@ -685,7 +712,7 @@ pub(crate) async fn start_and_check(
             match tokio::runtime::Handle::try_current() {
                 Ok(rt) => {
                     rt.spawn(async move {
-                        if let Err(e) = driver.stop(tenant, id).await {
+                        if let Err(e) = stop_until_gone(&*driver, tenant, id).await {
                             tracing::warn!(target: "ruum::apps", %tenant, error = %e, "could not stop a cancelled node22 start check");
                         }
                         drop(hold);
@@ -781,7 +808,7 @@ pub(crate) async fn start_and_check(
     let stop = tokio::spawn({
         let driver = guard.driver.clone();
         async move {
-            let r = driver.stop(tenant, id).await;
+            let r = stop_until_gone(&*driver, tenant, id).await;
             drop(hold);
             r
         }

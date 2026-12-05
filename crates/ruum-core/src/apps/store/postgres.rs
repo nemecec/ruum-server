@@ -19,7 +19,10 @@ async fn read_slot(
 ) -> Result<Option<SandboxSlot>> {
     let row = sqlx::query(
         "select instance_id, pending_id, coalesce(lease_until > now(), false) as lease_live, \
-         secrets_rev, retired_ids from sandbox_slots where tenant_id = $1 and deployment_id = $2 \
+         secrets_rev, retired_ids, \
+         case when active_until > now() then (extract(epoch from active_until) * 1000000)::bigint \
+         end as activity \
+         from sandbox_slots where tenant_id = $1 and deployment_id = $2 \
          and environment = $3::text::app_environment",
     )
     .bind(tenant)
@@ -34,6 +37,7 @@ async fn read_slot(
             lease_live: r.try_get("lease_live")?,
             secrets_rev: r.try_get("secrets_rev")?,
             retired: r.try_get("retired_ids")?,
+            activity: r.try_get("activity")?,
         })
     })
     .transpose()
@@ -519,6 +523,32 @@ fn workspace_limit_key(limit: &str, tenant: TenantId) -> i64 {
     k.copy_from_slice(&b.as_bytes()[..8]);
     i64::from_be_bytes(k)
 }
+
+/// Takes the advisory lock of a workspace limit (card LIM-1) in `tx`, waiting at most
+/// [`LIMIT_LOCK_WAIT`]: a longer wait is an error, and the caller fails closed.
+async fn lock_workspace_limit(
+    tx: &mut sqlx::Transaction<'static, sqlx::Postgres>,
+    limit: &str,
+    tenant: TenantId,
+) -> Result<()> {
+    sqlx::query(sqlx::AssertSqlSafe(format!(
+        "set local lock_timeout = '{}ms'",
+        LIMIT_LOCK_WAIT.as_millis()
+    )))
+    .execute(&mut **tx)
+    .await?;
+    sqlx::query("select pg_advisory_xact_lock($1)")
+        .bind(workspace_limit_key(limit, tenant))
+        .execute(&mut **tx)
+        .await?;
+    sqlx::query("set local lock_timeout = 0")
+        .execute(&mut **tx)
+        .await?;
+    Ok(())
+}
+
+/// The longest wait for the lock of a workspace limit.
+const LIMIT_LOCK_WAIT: std::time::Duration = std::time::Duration::from_secs(10);
 
 /// The advisory lock key of the live switch of one app: 8 bytes of a keyed hash of the tenant
 /// and the app (a clash only makes two apps wait for each other).
@@ -1180,6 +1210,7 @@ impl AppStore for PgAppStore {
                 lease_live: false,
                 secrets_rev: None,
                 retired: Vec::new(),
+                activity: None,
             }))
         })
     }
@@ -1298,31 +1329,37 @@ impl AppStore for PgAppStore {
     ) -> Result<Admission> {
         let mut tx = begin_tenant(&self.pool, tenant).await?;
         // Admissions of one tenant take turns until the end of the transaction, so two replicas
-        // never both count the same free place (card LIM-1).
-        sqlx::query("select pg_advisory_xact_lock($1)")
-            .bind(workspace_limit_key("sandboxes", tenant))
-            .execute(&mut *tx)
-            .await?;
+        // never both count the same free place (card LIM-1). The wait is bounded, and every
+        // time below is read after it (`clock_timestamp()`, not the transaction's `now()`), so
+        // a long wait never writes a time that ran out already (Kimi re-check of LIM-1).
+        lock_workspace_limit(&mut tx, "sandboxes", tenant).await?;
         // Times that ran out are cleared under the lock, so the count below reads only the
         // slots that may run (the partial index `sandbox_slots_running_idx`, migration 0026)
         // and never the whole history of the tenant (Kimi review of LIM-1, finding 4).
         sqlx::query(
             "update sandbox_slots set active_until = null \
-             where tenant_id = $1 and active_until is not null and active_until <= now()",
+             where tenant_id = $1 and active_until is not null \
+             and active_until <= clock_timestamp()",
         )
         .bind(tenant)
         .execute(&mut *tx)
         .await?;
+        // Two range reads of the partial indexes of migration 0026: slots whose time runs, and
+        // starts whose lease runs (without a running time). Neither reads ended history.
         let (found, limit, others, own): (bool, i64, i64, bool) = sqlx::query_as(
             "select exists (select 1 from app_deployments where tenant_id = $1 and id = $2), \
              coalesce((select max_sandboxes from tenants where id = $1), $4)::bigint, \
              (select count(*) from sandbox_slots where tenant_id = $1 \
-              and (active_until is not null or pending_id is not null) \
-              and not (deployment_id = $2 and environment = $3::text::app_environment) \
-              and (active_until > now() or (pending_id is not null and lease_until > now()))), \
+              and active_until > clock_timestamp() \
+              and not (deployment_id = $2 and environment = $3::text::app_environment)) \
+             + (select count(*) from sandbox_slots where tenant_id = $1 \
+              and pending_id is not null and lease_until > clock_timestamp() \
+              and (active_until is null or active_until <= clock_timestamp()) \
+              and not (deployment_id = $2 and environment = $3::text::app_environment)), \
              exists (select 1 from sandbox_slots where tenant_id = $1 and deployment_id = $2 \
               and environment = $3::text::app_environment \
-              and (active_until > now() or (pending_id is not null and lease_until > now())))",
+              and (active_until > clock_timestamp() \
+               or (pending_id is not null and lease_until > clock_timestamp())))",
         )
         .bind(tenant)
         .bind(deployment)
@@ -1342,7 +1379,8 @@ impl AppStore for PgAppStore {
         }
         let done = sqlx::query(
             "insert into sandbox_slots (tenant_id, deployment_id, environment, active_until) \
-             select $1, $2, $3::text::app_environment, now() + make_interval(secs => $4) \
+             select $1, $2, $3::text::app_environment, \
+             clock_timestamp() + make_interval(secs => $4) \
              where exists (select 1 from app_deployments where tenant_id = $1 and id = $2) \
              on conflict (tenant_id, deployment_id, environment) do update set \
              active_until = greatest(coalesce(sandbox_slots.active_until, excluded.active_until), \
@@ -1391,20 +1429,20 @@ impl AppStore for PgAppStore {
         deployment: Uuid,
         environment: Environment,
         instance: Uuid,
-        until_within: std::time::Duration,
+        seen: i64,
     ) -> Result<()> {
         let mut tx = begin_tenant(&self.pool, tenant).await?;
         sqlx::query(
             "update sandbox_slots set active_until = null, updated_at = now() \
              where tenant_id = $1 and deployment_id = $2 \
              and environment = $3::text::app_environment and instance_id = $4 \
-             and active_until <= now() + make_interval(secs => $5)",
+             and (extract(epoch from active_until) * 1000000)::bigint = $5",
         )
         .bind(tenant)
         .bind(deployment)
         .bind(environment.as_str())
         .bind(instance)
-        .bind(until_within.as_secs_f64())
+        .bind(seen)
         .execute(&mut *tx)
         .await?;
         tx.commit().await?;
@@ -1420,14 +1458,12 @@ impl AppStore for PgAppStore {
         default_limit: u32,
     ) -> Result<Admission> {
         let mut tx = begin_tenant(&self.pool, tenant).await?;
-        // Claims of one tenant take turns until the end of the transaction (card LIM-1).
-        sqlx::query("select pg_advisory_xact_lock($1)")
-            .bind(workspace_limit_key("builds", tenant))
-            .execute(&mut *tx)
-            .await?;
+        // Claims of one tenant take turns until the end of the transaction (card LIM-1); the
+        // times below are read after the wait.
+        lock_workspace_limit(&mut tx, "builds", tenant).await?;
         // Leases that ran out (a crashed replica) go, so the count reads live slots only.
         sqlx::query(
-            "delete from build_slots where tenant_id = $1 and lease_until <= now() \
+            "delete from build_slots where tenant_id = $1 and lease_until <= clock_timestamp() \
              and deployment_id <> $2",
         )
         .bind(tenant)
@@ -1438,9 +1474,9 @@ impl AppStore for PgAppStore {
             "select exists (select 1 from app_deployments where tenant_id = $1 and id = $2), \
              coalesce((select max_builds from tenants where id = $1), $4)::bigint, \
              (select count(*) from build_slots where tenant_id = $1 and deployment_id <> $2 \
-              and lease_until > now()), \
+              and lease_until > clock_timestamp()), \
              exists (select 1 from build_slots where tenant_id = $1 and deployment_id = $2 \
-              and lease_token <> $3 and lease_until > now())",
+              and lease_token <> $3 and lease_until > clock_timestamp())",
         )
         .bind(tenant)
         .bind(deployment)
@@ -1459,7 +1495,7 @@ impl AppStore for PgAppStore {
         }
         let done = sqlx::query(
             "insert into build_slots (tenant_id, deployment_id, lease_token, lease_until) \
-             select $1, $2, $3, now() + make_interval(secs => $4) \
+             select $1, $2, $3, clock_timestamp() + make_interval(secs => $4) \
              where exists (select 1 from app_deployments where tenant_id = $1 and id = $2) \
              on conflict (tenant_id, deployment_id) do update set \
              lease_token = excluded.lease_token, lease_until = excluded.lease_until",
@@ -1486,9 +1522,9 @@ impl AppStore for PgAppStore {
     ) -> Result<bool> {
         let mut tx = begin_tenant(&self.pool, tenant).await?;
         let done = sqlx::query(
-            "update build_slots set lease_until = now() + make_interval(secs => $4) \
+            "update build_slots set lease_until = clock_timestamp() + make_interval(secs => $4) \
              where tenant_id = $1 and deployment_id = $2 and lease_token = $3 \
-             and lease_until > now()",
+             and lease_until > clock_timestamp()",
         )
         .bind(tenant)
         .bind(deployment)

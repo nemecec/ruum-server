@@ -755,6 +755,10 @@ pub struct SandboxSlot {
     /// the driver still lists it live (a stalled start that went on after its takeover). An
     /// instance the slot never named (one of a release before I6-15) is never stopped by it.
     pub retired: Vec<Uuid>,
+    /// The version of the slot's running time (card LIM-1): it changes with every admission
+    /// and every mark, so [`AppStore::mark_sandbox_idle`] clears only the time it saw (a
+    /// compare and set). `None`: the slot does not count by its time.
+    pub activity: Option<i64>,
 }
 
 /// How many replaced IDs a sandbox slot keeps ([`SandboxSlot::retired`]).
@@ -1047,16 +1051,16 @@ pub trait AppStore: Send + Sync {
     ) -> Result<()>;
 
     /// The slot's instance `instance` scaled to zero, stopped or ended: it no longer counts as
-    /// running. Nothing when the slot names another instance, or when its `active_until` lies
-    /// more than `until_within` from now: an admission or a mark that came after the caller
-    /// looked at the instance (a wake by another replica) is kept.
+    /// running. Only when the slot still names that instance and its running time is still the
+    /// version `seen` ([`SandboxSlot::activity`], read before the caller asked the runtime): an
+    /// admission or a mark that came after (a wake by another replica) is kept.
     async fn mark_sandbox_idle(
         &self,
         tenant: TenantId,
         deployment: Uuid,
         environment: Environment,
         instance: Uuid,
-        until_within: std::time::Duration,
+        seen: i64,
     ) -> Result<()>;
 
     /// The workspace limit on builds (card LIM-1): under the workspace's lock, counts the build

@@ -43,6 +43,8 @@ struct MemSlot {
     retired: Vec<Uuid>,
     /// Until when the instance counts as running (card LIM-1).
     active_until: Option<std::time::Instant>,
+    /// The version of `active_until` (it grows with every change).
+    activity: i64,
 }
 
 impl MemSlot {
@@ -62,6 +64,10 @@ impl MemSlot {
             lease_live: self.lease_live(now),
             secrets_rev: self.secrets_rev,
             retired: self.retired.clone(),
+            activity: self
+                .active_until
+                .is_some_and(|t| t > now)
+                .then_some(self.activity),
         }
     }
 }
@@ -691,6 +697,7 @@ impl AppStore for MemoryAppStore {
             secrets_rev: None,
             retired,
             active_until: slot.active_until,
+            activity: slot.activity,
         };
         Ok(None)
     }
@@ -715,6 +722,7 @@ impl AppStore for MemoryAppStore {
                         secrets_rev: instance.and(secrets_rev),
                         retired: std::mem::take(&mut slot.retired),
                         active_until,
+                        activity: slot.activity + 1,
                         ..MemSlot::default()
                     };
                     true
@@ -761,6 +769,7 @@ impl AppStore for MemoryAppStore {
             secrets_rev,
             retired: std::mem::take(&mut slot.retired),
             active_until: slot.active_until,
+            activity: slot.activity,
             ..MemSlot::default()
         };
         Ok(())
@@ -779,6 +788,7 @@ impl AppStore for MemoryAppStore {
                 Some(slot) if slot.instance == Some(instance) => {
                     *slot = MemSlot {
                         retired: std::mem::take(&mut slot.retired),
+                        activity: slot.activity + 1,
                         ..MemSlot::default()
                     };
                     true
@@ -827,6 +837,7 @@ impl AppStore for MemoryAppStore {
             .or_default();
         let until = now + active_for;
         slot.active_until = Some(slot.active_until.map_or(until, |t| t.max(until)));
+        slot.activity += 1;
         Ok(Admission::Admitted)
     }
 
@@ -844,6 +855,7 @@ impl AppStore for MemoryAppStore {
             .get_mut(&(tenant, deployment, environment))
         {
             slot.active_until = Some(slot.active_until.map_or(until, |t| t.max(until)));
+            slot.activity += 1;
         }
         Ok(())
     }
@@ -854,17 +866,18 @@ impl AppStore for MemoryAppStore {
         deployment: Uuid,
         environment: Environment,
         instance: Uuid,
-        until_within: std::time::Duration,
+        seen: i64,
     ) -> Result<()> {
-        let limit = std::time::Instant::now() + until_within;
         if let Some(slot) = self
             .st()
             .sandbox_slots
             .get_mut(&(tenant, deployment, environment))
             && slot.instance == Some(instance)
-            && slot.active_until.is_some_and(|t| t <= limit)
+            && slot.active_until.is_some()
+            && slot.activity == seen
         {
             slot.active_until = None;
+            slot.activity += 1;
         }
         Ok(())
     }
