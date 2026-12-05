@@ -78,9 +78,9 @@
 //! that waited and finds another live deployment answers `409 conflict`.
 //!
 //! The first publish of an app takes the `access` of its app.yaml when the person who
-//! publishes could make the app public through `updateAppSettings` and a person (not an
-//! agent) made the deployment (card APP-1, [`AppService::apply_manifest_access`]); otherwise
-//! the app stays `platform`.
+//! publishes could make the app public through `updateAppSettings`, and a person (not an
+//! agent) made the deployment and wrote its app.yaml (card APP-1,
+//! [`AppService::apply_manifest_access`]); otherwise the app stays `platform`.
 //!
 //! An agent's publish answers `202` with a pending approval (`AppApprovalRequired`, decision
 //! 0006-4): the `app_approvals` row is bound to the archive hash, the hash of the parsed
@@ -1319,14 +1319,14 @@ impl AppService {
                         "the secret schedules of a release could not be ended");
                 }
                 // Card APP-1: the first publish takes app.yaml's `access` when the publisher
-                // may make the app public and a person made the deployment
-                // ([`AppService::apply_manifest_access`]). After the
+                // may make the app public and a person made the deployment and wrote its
+                // app.yaml ([`AppService::apply_manifest_access`]). After the
                 // switch, so a failure leaves the app `platform` (fail closed); it is logged,
                 // and the web UI then offers the switch.
                 if kind == ReleaseKind::Publish
                     && app.live_deployment_id.is_none()
                     && let Err(e) = self
-                        .apply_manifest_access(ctx, app.node_id, &manifest, &dep.created_by)
+                        .apply_manifest_access(ctx, app.node_id, &manifest, dep)
                         .await
                 {
                     tracing::warn!(tenant = %ctx.tenant, app = %app.node_id, error = %e,

@@ -211,6 +211,7 @@ impl Services {
             crate::apps::AppContent {
                 transfers: content.clone(),
                 blobs: blobs.clone(),
+                versions: content.clone(),
             },
         )
         .expect("the web app provider registers");

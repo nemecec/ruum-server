@@ -38,7 +38,7 @@ import {
 } from '../../ui'
 import { t } from '../../i18n'
 import { useApi } from '../../api/useApi'
-import { canDeployAgain, databaseOfBranch, deployAgain, deployFolder, getTenant, publish, type App, type Deployment } from './api'
+import { canDeployAgain, databaseOfBranch, deployAgain, deployFolder, getTenant, manifestByPerson, publish, type App, type Deployment } from './api'
 import { AppErrorNote, appErrorText } from './AppError'
 import { AppSettingsTab, ManifestAccessOfSpace } from './AppSettings'
 import { ChangeSummary } from './ChangeSummary'
@@ -325,19 +325,24 @@ export function PublishDialog(props: {
   const asksPublic =
     !back && !live && (d.manifest as { access?: unknown } | null)?.access === 'public' && (app.settings.access ?? 'platform') !== 'public'
   const space = useApi(() => (asksPublic ? getTenant(tenant.id) : Promise.resolve(null)), [tenant.id, asksPublic])
-  // The outcome is known only once the space's approval is read: until then (or when the read
-  // failed) neither outcome is promised and Publish waits (Kimi review of APP-1, finding 1).
+  // An agent's preview never decides `access`, also when a person publishes it (review of APP-1,
+  // item 1), and neither does an app.yaml an agent wrote, also when a person deployed it (Kimi
+  // re-check of the fix): the server reads who wrote the source version, and so does the dialog.
+  const byAgent = d.created_by.actor.kind !== 'user' || d.created_by.on_behalf_of !== null
+  const written = useApi(() => (asksPublic && !byAgent ? manifestByPerson(d) : Promise.resolve(null)), [d.id, asksPublic, byAgent])
+  const agentPart = byAgent || written.data === false
+  // The outcome is known only once the space's approval and the writer of app.yaml are read: until
+  // then (or when a read failed) neither outcome is promised and Publish waits (Kimi review of
+  // APP-1, finding 1).
   const approval = space.data?.app_approval?.public_apps
-  const accessKnown = !asksPublic || (!space.loading && !space.error && typeof approval === 'boolean')
+  const writerKnown = byAgent || (!written.loading && !written.error && typeof written.data === 'boolean')
+  const accessKnown = !asksPublic || (!space.loading && !space.error && typeof approval === 'boolean' && writerKnown)
   const notApproved = approval === false
   // The server checks the person's tenant role in every space kind (a guest of a personal space
   // with `manage` is not an owner; Kimi review of APP-1, finding 2).
   const notAdmin = !isAdmin
-  // An agent's preview never decides `access`, also when a person publishes it (review of APP-1,
-  // item 1): only a person's own deployment.
-  const byAgent = d.created_by.actor.kind !== 'user' || d.created_by.on_behalf_of !== null
   const opensPublic =
-    asksPublic && accessKnown && approval === true && !notAdmin && !byAgent && Boolean(app.my_permissions?.configure)
+    asksPublic && accessKnown && approval === true && !notAdmin && !agentPart && Boolean(app.my_permissions?.configure)
   const staysShared = asksPublic && accessKnown && !opensPublic
   const message = back
     ? force
@@ -387,13 +392,14 @@ export function PublishDialog(props: {
                 <Text>{t('apps.error.publicNotApproved', { space: tenant.name })}</Text>
               ) : notAdmin ? (
                 <Text>{t('apps.error.publicNotOwner', { space: tenant.name })}</Text>
-              ) : byAgent ? (
+              ) : agentPart ? (
                 <Text>{t('apps.publish.publicAgentPreview')}</Text>
               ) : null}
             </Stack>
           </Note>
         )}
         {asksPublic && space.error ? <ErrorNote error={space.error} onRetry={space.reload} /> : null}
+        {asksPublic && written.error ? <ErrorNote error={written.error} onRetry={written.reload} /> : null}
         <ErrorNote error={error} />
         <Actions>
           <Button onClick={props.onClose} disabled={busy}>
