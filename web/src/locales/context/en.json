@@ -977,7 +977,7 @@
     "apps.error.bindingNotAllowed": {
       "description": "Apps page and app pages (web apps of a space: previews, versions, settings). Error: a binding asks for more than the deployer has.",
       "tone": "calm",
-      "maxLength": 140
+      "maxLength": 180
     },
     "apps.error.manifest": {
       "description": "Apps page and app pages (web apps of a space: previews, versions, settings). Error of a new preview when app.yaml or the source is not valid. The place and the server text are under Details (never in this sentence).",
@@ -2345,7 +2345,7 @@
       "maxLength": 80
     },
     "audit.anItem": {
-      "description": "Activity log of the space (Space settings): one line per event, \"<who> <verb phrase> <object>\". Neutral and exact: it is a security record. Stand-in for an item whose name Ruum cannot show, inside a sentence.",
+      "description": "Activity log of the space (Space settings): one line per event, \"<who> <verb phrase> <object>\". Neutral and exact: it is a security record. Stand-in for an item whose name Ruum cannot show, inside a sentence (the one-line form of an entry, and the link and sharing rule entries; the access entries have their own words in a select).",
       "tone": "calm",
       "maxLength": 25
     },
@@ -2405,22 +2405,22 @@
       "maxLength": 20
     },
     "audit.grant.added": {
-      "description": "Activity log of the space (Space settings): one line per event, \"<who> <verb phrase> <object>\". Neutral and exact: it is a security record. Verb phrase: gave {who} {role} access to {item}. {role} is an inline role word (view, edit...).",
+      "description": "Activity log of the space (Space settings): one line per event, \"<who> <verb phrase> <object>\". Neutral and exact: it is a security record. Verb phrase: gave {who} {role} access to {item}. {role} is an inline role word (view, edit...). {hasItem} is yes when Ruum knows the name of the item ({item} is then a link to it), other when it does not (the admin can no longer open it): then the sentence says \"a file or folder\" without a name.",
       "tone": "calm",
       "maxLength": 80
     },
     "audit.grant.added.mayJoin": {
-      "description": "Activity log of the space (Space settings): one line per event, \"<who> <verb phrase> <object>\". Neutral and exact: it is a security record. Verb phrase: shared {item} with {who}, who may join as a guest. {role} is an inline role word.",
+      "description": "Activity log of the space (Space settings): one line per event, \"<who> <verb phrase> <object>\". Neutral and exact: it is a security record. Verb phrase: shared {item} with {who}, who may join as a guest. {role} is an inline role word. {hasItem} is yes when Ruum knows the name of the item ({item} is then a link to it), other when it does not (the admin can no longer open it): then the sentence says \"a file or folder\" without a name.",
       "tone": "calm",
       "maxLength": 80
     },
     "audit.grant.removed": {
-      "description": "Activity log of the space (Space settings): one line per event, \"<who> <verb phrase> <object>\". Neutral and exact: it is a security record. Verb phrase: removed the {role} access of {who} to {item}.",
+      "description": "Activity log of the space (Space settings): one line per event, \"<who> <verb phrase> <object>\". Neutral and exact: it is a security record. Verb phrase: removed the {role} access of {who} to {item}. {hasItem} is yes when Ruum knows the name of the item ({item} is then a link to it), other when it does not (the admin can no longer open it): then the sentence says \"a file or folder\" without a name.",
       "tone": "calm",
       "maxLength": 80
     },
     "audit.grant.updated": {
-      "description": "Activity log of the space (Space settings): one line per event, \"<who> <verb phrase> <object>\". Neutral and exact: it is a security record. Verb phrase: changed the access of {who} to {item} from {old} to {new} (inline role words).",
+      "description": "Activity log of the space (Space settings): one line per event, \"<who> <verb phrase> <object>\". Neutral and exact: it is a security record. Verb phrase: changed the access of {who} to {item} from {old} to {new} (inline role words). {hasItem} is yes when Ruum knows the name of the item ({item} is then a link to it), other when it does not (the admin can no longer open it): then the sentence says \"a file or folder\" without a name.",
       "tone": "calm",
       "maxLength": 80
     },

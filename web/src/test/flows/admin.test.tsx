@@ -1,6 +1,6 @@
 import { screen, waitFor, within } from '@testing-library/react'
 import { describe, expect, it } from 'vitest'
-import { db } from '../../mocks/db'
+import { db, userRef } from '../../mocks/db'
 import { choose, dialog, ids, personal, renderApp, team } from '../render'
 import { recordRequests } from '../requests'
 
@@ -229,6 +229,26 @@ describe('tenant admin', () => {
       await screen.findByText(/changed the sharing rule of/, { selector: 'span' }),
     ).toBeInTheDocument()
     expect(screen.getByText(/: people who can edit can also share, from same as the folder above to no/)).toBeInTheDocument()
+  })
+
+  it('names an item it cannot open once, in the words of the entry', async () => {
+    db.audit.unshift({
+      id: '0190a000-0000-7000-8000-000000000bff',
+      tenant_id: ids.team,
+      action: 'grant.removed',
+      actor: userRef(),
+      on_behalf_of: null,
+      target_type: 'node',
+      target_id: '0190a000-0000-7000-8000-00000000dead',
+      ip: null,
+      at: '2026-11-04T10:00:00Z',
+      data: { grantee: { type: 'user', id: ids.grace }, role: 'edit' },
+    })
+    renderApp(`${team}/admin/audit`)
+    const row = (await screen.findByText(/removed the edit access of Grace Hopper to/)).closest('li')!
+    await waitFor(() => expect(row).toHaveTextContent('removed the edit access of Grace Hopper to a file or folder'))
+    expect(row).not.toHaveTextContent('an item')
+    expect(within(row).queryByRole('link')).not.toBeInTheDocument()
   })
 
   it('keeps non-admins out', async () => {

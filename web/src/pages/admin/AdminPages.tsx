@@ -880,8 +880,10 @@ function AuditWhat({ entry, items }: { entry: Schemas['AuditEntry']; items: Reco
   ) : (
     <span>{t('audit.anItem')}</span>
   )
+  // `hasItem`: the access entries say "a file or folder" in their own words when the name is
+  // unknown, so the noun does not come twice (et "failile või kaustale fail või kaust").
   // The words are spans of their own, beside the link (the tests and screen readers find them).
-  const out = tr(detail.key, { ...detail.values, item })
+  const out = tr(detail.key, { ...detail.values, item, hasItem: it ? 'yes' : 'other' })
   const parts = Array.isArray(out) ? out : [out]
   return <>{parts.map((p, i) => (typeof p === 'string' ? <span key={i}>{p}</span> : <Fragment key={i}>{p}</Fragment>))}</>
 }
