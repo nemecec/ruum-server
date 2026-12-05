@@ -999,7 +999,7 @@ pub fn cases() -> Vec<Case> {
             ],
             "listTrash with type=webapp lists an app that went to the trash inside a folder, with \
              the folder as trash_root, and an app trashed on its own with itself as trash_root; \
-             an empty type is 422; a viewer of the folder sees neither; a restored folder takes \
+             any other type is 422; a viewer of the folder sees neither; a restored folder takes \
              its app out of the list (card UI-3)",
             |cx| {
                 let suffix = &uuid::Uuid::new_v4().simple().to_string()[..8];
@@ -1062,13 +1062,15 @@ pub fn cases() -> Vec<Case> {
                     !seen.iter().any(|(id, _)| *id == boxed),
                     "the folder is listed as a webapp: {seen:?}"
                 );
-                cx.refused(
-                    Who::Owner,
-                    RequestSpec::get("/v1/trash?type=").tenant(cx.a().id),
-                    422,
-                    &["validation_failed"],
-                )
-                .await?;
+                for bad in ["", "database", "WEBAPP", "text/plain"] {
+                    cx.refused(
+                        Who::Owner,
+                        RequestSpec::get(format!("/v1/trash?type={bad}")).tenant(cx.a().id),
+                        422,
+                        &["validation_failed"],
+                    )
+                    .await?;
+                }
                 let viewer = listed(Who::MemberView).await?;
                 check!(
                     !viewer

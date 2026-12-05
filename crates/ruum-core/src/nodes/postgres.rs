@@ -1858,8 +1858,9 @@ impl NodeStore for PgNodeStore {
         let oldest = windows.oldest(all, crate::now());
         let limit = page.limit() as usize;
         // Every node of a trashed subtree carries the root's `trashed_at` and `trash_root`. Only
-        // typed nodes, which the plan limits (apps, databases), so the scan below stays small; the
-        // index `nodes_trashed_typed_idx` (migration 0023) serves the filter and the order.
+        // typed nodes; the route passes only `webapp`, which the plan limits, so the scan below
+        // stays small. The index `nodes_trashed_typed_idx` (migration 0023) serves the filter
+        // and the order.
         let sql = format!(
             "select {COLS} from nodes n where n.tenant_id = $1 \
              and n.trash_root is not null and n.kind = 'typed' and n.trashed_at >= $2 \

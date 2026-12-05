@@ -240,8 +240,9 @@ export function isAppNode(n: Node): boolean {
 const APP_PAGES = 25
 
 /**
- * The web apps that go to the trash with `nodes` (card UI-3): the apps among them and every app
- * inside the folders among them (`searchNodes` with `within`, all pages). A failed search throws:
+ * The web apps that go to the trash with `nodes` (card UI-3): the apps among them and the apps
+ * inside the folders among them (`searchNodes` with `within`, up to `APP_PAGES` pages per folder;
+ * past that, only the apps found, which still makes the question come). A failed search throws:
  * the folder then stays where it is, so it never goes to the trash without the question (Kimi
  * review of UI-3, finding 3).
  */
