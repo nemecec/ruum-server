@@ -776,6 +776,16 @@ pub struct SlotClaim {
     pub abandoned: Option<Uuid>,
 }
 
+/// The answer of a workspace limit (card LIM-1, [`AppStore::admit_sandbox`] and
+/// [`AppStore::claim_build_slot`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Admission {
+    /// Admitted: the slot counts from now on.
+    Admitted,
+    /// The workspace runs `limit` already (its own limit, else the server's): nothing changed.
+    Full { limit: u32 },
+}
+
 /// The store of the apps area. See the module docs.
 #[async_trait]
 pub trait AppStore: Send + Sync {
@@ -916,6 +926,18 @@ pub trait AppStore: Send + Sync {
         page: PageRequest,
     ) -> Result<Page<DeploymentRow>>;
 
+    /// The `secrets` key of the manifest of each open preview of an app (card LIM-1, backlog
+    /// T-129): the rows, the order and the cursor of [`Self::list_open_previews`] (not
+    /// `ready_only`), but each row is only that key (`None`: the manifest has none), so a row
+    /// costs little to read (`declared_by_app` of the secrets reads it).
+    async fn open_preview_secrets(
+        &self,
+        tenant: TenantId,
+        node: NodeId,
+        now: OffsetDateTime,
+        page: PageRequest,
+    ) -> Result<Page<Option<Value>>>;
+
     /// Sets the state of a deployment. False when it does not exist in the tenant.
     async fn set_deployment_state(
         &self,
@@ -955,8 +977,9 @@ pub trait AppStore: Send + Sync {
     ) -> Result<Option<SandboxSlot>>;
 
     /// Ends the start of the claim `token`: `Some(instance)` serves from now on (with the
-    /// secret revision of its spec); `None` frees the slot (nothing was made). False when the
-    /// claim is not the slot's any more (its lease ran out and another replica took over).
+    /// secret revision of its spec); `None` frees the slot (nothing was made; it no longer
+    /// counts against the workspace limit, card LIM-1). False when the claim is not the slot's
+    /// any more (its lease ran out and another replica took over).
     async fn end_sandbox_start(
         &self,
         tenant: TenantId,
@@ -988,7 +1011,8 @@ pub trait AppStore: Send + Sync {
         secrets_rev: Option<i64>,
     ) -> Result<()>;
 
-    /// Clears the slot's instance when it is `instance` (it was stopped). False otherwise.
+    /// Clears the slot's instance when it is `instance` (it was stopped; it no longer counts
+    /// against the workspace limit, card LIM-1). False otherwise.
     async fn clear_sandbox_instance(
         &self,
         tenant: TenantId,
@@ -996,6 +1020,75 @@ pub trait AppStore: Send + Sync {
         environment: Environment,
         instance: Uuid,
     ) -> Result<bool>;
+
+    /// The workspace limit on running sandboxes (card LIM-1): under the workspace's lock, counts
+    /// the other slots of the tenant that run (their `active_until` is in the future, or a start
+    /// holds a live lease). Under the limit (the tenant's own, else `default_limit`), this slot
+    /// counts as running until `active_for` from now (the row is made when it has none) and the
+    /// answer is [`Admission::Admitted`]; at the limit nothing changes. The store's clock
+    /// decides. The deployment must exist in the tenant.
+    async fn admit_sandbox(
+        &self,
+        tenant: TenantId,
+        deployment: Uuid,
+        environment: Environment,
+        default_limit: u32,
+        active_for: std::time::Duration,
+    ) -> Result<Admission>;
+
+    /// Moves the slot's `active_until` to `active_for` from now (never earlier): its instance
+    /// serves requests. Nothing when the slot does not exist.
+    async fn mark_sandbox_active(
+        &self,
+        tenant: TenantId,
+        deployment: Uuid,
+        environment: Environment,
+        active_for: std::time::Duration,
+    ) -> Result<()>;
+
+    /// The slot's instance `instance` scaled to zero, stopped or ended: it no longer counts as
+    /// running. Nothing when the slot names another instance.
+    async fn mark_sandbox_idle(
+        &self,
+        tenant: TenantId,
+        deployment: Uuid,
+        environment: Environment,
+        instance: Uuid,
+    ) -> Result<()>;
+
+    /// The workspace limit on builds (card LIM-1): under the workspace's lock, counts the build
+    /// slots of the tenant whose lease runs, other than the deployment's own. Under the limit
+    /// (the tenant's own, else `default_limit`), the deployment holds a slot under `token` until
+    /// `lease` from now and the answer is [`Admission::Admitted`]; at the limit nothing changes.
+    /// A deployment that holds a slot under another token takes it over only when its lease ran
+    /// out. The deployment must exist in the tenant.
+    async fn claim_build_slot(
+        &self,
+        tenant: TenantId,
+        deployment: Uuid,
+        token: Uuid,
+        lease: std::time::Duration,
+        default_limit: u32,
+    ) -> Result<Admission>;
+
+    /// Moves the lease of the build slot of `token` to `lease` from now. False when the slot is
+    /// not the token's any more (it was released, or its lease ran out and another claim took
+    /// it).
+    async fn renew_build_slot(
+        &self,
+        tenant: TenantId,
+        deployment: Uuid,
+        token: Uuid,
+        lease: std::time::Duration,
+    ) -> Result<bool>;
+
+    /// Frees the build slot of `token`. Nothing when the slot is not the token's.
+    async fn release_build_slot(
+        &self,
+        tenant: TenantId,
+        deployment: Uuid,
+        token: Uuid,
+    ) -> Result<()>;
 
     /// A preview whose stages passed: state `ready` with its stages and check result, and
     /// `app.deployed` (kind `preview`), in one unit. With a `draft` label, the older ready
@@ -1274,12 +1367,17 @@ pub(crate) fn sites_busy() -> Error {
 
 /// The cursor of a deployment list: its time and ID.
 pub fn deployment_cursor(d: &DeploymentRow) -> Cursor {
+    open_preview_cursor(d.created_at, d.id)
+}
+
+/// The cursor of a deployment list from a row's time and ID ([`deployment_cursor`]).
+pub fn open_preview_cursor(created_at: OffsetDateTime, id: Uuid) -> Cursor {
     use base64::Engine as _;
     Cursor(
         base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(format!(
             "d1.{}.{}",
-            d.created_at.unix_timestamp_nanos(),
-            d.id
+            created_at.unix_timestamp_nanos(),
+            id
         )),
     )
 }

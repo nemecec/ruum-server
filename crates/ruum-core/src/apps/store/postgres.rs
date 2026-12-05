@@ -507,6 +507,19 @@ fn site_lock_key(tenant: TenantId) -> i64 {
     i64::from_be_bytes(k)
 }
 
+/// The advisory lock key of a workspace limit of a tenant (card LIM-1): 8 bytes of a keyed hash
+/// of the limit's name and the tenant (a clash only makes two tenants wait for each other).
+fn workspace_limit_key(limit: &str, tenant: TenantId) -> i64 {
+    let mut h = blake3::Hasher::new();
+    h.update(b"ruum.apps.workspace_limit.v1");
+    h.update(limit.as_bytes());
+    h.update(tenant.0.as_bytes());
+    let b = h.finalize();
+    let mut k = [0u8; 8];
+    k.copy_from_slice(&b.as_bytes()[..8]);
+    i64::from_be_bytes(k)
+}
+
 /// The advisory lock key of the live switch of one app: 8 bytes of a keyed hash of the tenant
 /// and the app (a clash only makes two apps wait for each other).
 fn live_switch_key(tenant: TenantId, app: NodeId) -> i64 {
@@ -542,13 +555,18 @@ pub(crate) fn deployment_ids_sql(after: bool) -> &'static str {
 /// ended previews; the cursor has its own statement, so it is an index bound also in a generic
 /// plan (Kimi review sec2k of SEC-2, finding 2).
 pub(crate) fn open_previews_sql(after: bool) -> String {
+    open_previews_sql_of(DEPLOYMENT_COLUMNS, after)
+}
+
+/// [`open_previews_sql`] with other columns (card LIM-1: the `secrets` of the manifests only).
+pub(crate) fn open_previews_sql_of(columns: &str, after: bool) -> String {
     let cursor = if after {
         "and (created_at, id) < ($6, $7) "
     } else {
         ""
     };
     format!(
-        "select {DEPLOYMENT_COLUMNS} from app_deployments \
+        "select {columns} from app_deployments \
          where tenant_id = $1 and app_node_id = $2 \
          and environment = 'preview' and state in ('pending', 'running', 'ready') \
          {cursor}\
@@ -996,6 +1014,54 @@ impl AppStore for PgAppStore {
         Ok(page_of(items, limit))
     }
 
+    async fn open_preview_secrets(
+        &self,
+        tenant: TenantId,
+        node: NodeId,
+        now: OffsetDateTime,
+        page: PageRequest,
+    ) -> Result<Page<Option<Value>>> {
+        let after = page
+            .cursor
+            .as_ref()
+            .map(decode_deployment_cursor)
+            .transpose()?;
+        let limit = page.limit() as usize;
+        // The statement of `list_open_previews` (the same index range), with three columns.
+        let mut tx = begin_tenant(&self.pool, tenant).await?;
+        let sql = open_previews_sql_of(
+            "created_at, id, manifest -> 'secrets' as secrets",
+            after.is_some(),
+        );
+        let query = sqlx::query(sqlx::AssertSqlSafe(sql))
+            .bind(tenant)
+            .bind(node)
+            .bind(now)
+            .bind(false)
+            .bind(limit as i64 + 1);
+        let query = match after {
+            Some((at, id)) => query.bind(at).bind(id),
+            None => query,
+        };
+        let rows = query.fetch_all(&mut *tx).await?;
+        tx.commit().await?;
+        let mut items = Vec::with_capacity(rows.len().min(limit));
+        let mut next_cursor = None;
+        for (i, r) in rows.iter().enumerate() {
+            if i == limit {
+                break;
+            }
+            let at: OffsetDateTime = r.try_get("created_at")?;
+            let id: Uuid = r.try_get("id")?;
+            let secrets: Option<Value> = r.try_get("secrets")?;
+            items.push(secrets.filter(|v| !v.is_null()));
+            if rows.len() > limit && i + 1 == limit {
+                next_cursor = Some(open_preview_cursor(at, id));
+            }
+        }
+        Ok(Page { items, next_cursor })
+    }
+
     async fn set_deployment_state(
         &self,
         tenant: TenantId,
@@ -1131,6 +1197,7 @@ impl AppStore for PgAppStore {
         let done = sqlx::query(
             "update sandbox_slots set instance_id = $5, pending_id = null, lease_token = null, \
              lease_until = null, secrets_rev = case when $5::uuid is null then null else $6 end, \
+             active_until = case when $5::uuid is null then null else active_until end, \
              updated_at = now() \
              where tenant_id = $1 and deployment_id = $2 \
              and environment = $3::text::app_environment and lease_token = $4",
@@ -1206,7 +1273,8 @@ impl AppStore for PgAppStore {
     ) -> Result<bool> {
         let mut tx = begin_tenant(&self.pool, tenant).await?;
         let done = sqlx::query(
-            "update sandbox_slots set instance_id = null, secrets_rev = null, updated_at = now() \
+            "update sandbox_slots set instance_id = null, secrets_rev = null, active_until = null, \
+             updated_at = now() \
              where tenant_id = $1 and deployment_id = $2 \
              and environment = $3::text::app_environment and instance_id = $4",
         )
@@ -1218,6 +1286,212 @@ impl AppStore for PgAppStore {
         .await?;
         tx.commit().await?;
         Ok(done.rows_affected() == 1)
+    }
+
+    async fn admit_sandbox(
+        &self,
+        tenant: TenantId,
+        deployment: Uuid,
+        environment: Environment,
+        default_limit: u32,
+        active_for: std::time::Duration,
+    ) -> Result<Admission> {
+        let mut tx = begin_tenant(&self.pool, tenant).await?;
+        // Admissions of one tenant take turns until the end of the transaction, so two replicas
+        // never both count the same free place (card LIM-1).
+        sqlx::query("select pg_advisory_xact_lock($1)")
+            .bind(workspace_limit_key("sandboxes", tenant))
+            .execute(&mut *tx)
+            .await?;
+        let (found, limit, others): (bool, i64, i64) = sqlx::query_as(
+            "select exists (select 1 from app_deployments where tenant_id = $1 and id = $2), \
+             coalesce((select max_sandboxes from tenants where id = $1), $4)::bigint, \
+             (select count(*) from sandbox_slots where tenant_id = $1 \
+              and not (deployment_id = $2 and environment = $3::text::app_environment) \
+              and (active_until > now() or (pending_id is not null and lease_until > now())))",
+        )
+        .bind(tenant)
+        .bind(deployment)
+        .bind(environment.as_str())
+        .bind(i64::from(default_limit))
+        .fetch_one(&mut *tx)
+        .await?;
+        if !found {
+            tx.commit().await?;
+            return Err(Error::not_found("deployment"));
+        }
+        let limit = u32::try_from(limit).unwrap_or(default_limit);
+        if others >= i64::from(limit) {
+            tx.commit().await?;
+            return Ok(Admission::Full { limit });
+        }
+        let done = sqlx::query(
+            "insert into sandbox_slots (tenant_id, deployment_id, environment, active_until) \
+             select $1, $2, $3::text::app_environment, now() + make_interval(secs => $4) \
+             where exists (select 1 from app_deployments where tenant_id = $1 and id = $2) \
+             on conflict (tenant_id, deployment_id, environment) do update set \
+             active_until = greatest(coalesce(sandbox_slots.active_until, excluded.active_until), \
+             excluded.active_until), updated_at = now()",
+        )
+        .bind(tenant)
+        .bind(deployment)
+        .bind(environment.as_str())
+        .bind(active_for.as_secs_f64())
+        .execute(&mut *tx)
+        .await?;
+        tx.commit().await?;
+        if done.rows_affected() != 1 {
+            return Err(Error::not_found("deployment"));
+        }
+        Ok(Admission::Admitted)
+    }
+
+    async fn mark_sandbox_active(
+        &self,
+        tenant: TenantId,
+        deployment: Uuid,
+        environment: Environment,
+        active_for: std::time::Duration,
+    ) -> Result<()> {
+        let mut tx = begin_tenant(&self.pool, tenant).await?;
+        sqlx::query(
+            "update sandbox_slots set active_until = greatest(coalesce(active_until, now()), \
+             now() + make_interval(secs => $4)), updated_at = now() \
+             where tenant_id = $1 and deployment_id = $2 \
+             and environment = $3::text::app_environment",
+        )
+        .bind(tenant)
+        .bind(deployment)
+        .bind(environment.as_str())
+        .bind(active_for.as_secs_f64())
+        .execute(&mut *tx)
+        .await?;
+        tx.commit().await?;
+        Ok(())
+    }
+
+    async fn mark_sandbox_idle(
+        &self,
+        tenant: TenantId,
+        deployment: Uuid,
+        environment: Environment,
+        instance: Uuid,
+    ) -> Result<()> {
+        let mut tx = begin_tenant(&self.pool, tenant).await?;
+        sqlx::query(
+            "update sandbox_slots set active_until = null, updated_at = now() \
+             where tenant_id = $1 and deployment_id = $2 \
+             and environment = $3::text::app_environment and instance_id = $4 \
+             and active_until is not null",
+        )
+        .bind(tenant)
+        .bind(deployment)
+        .bind(environment.as_str())
+        .bind(instance)
+        .execute(&mut *tx)
+        .await?;
+        tx.commit().await?;
+        Ok(())
+    }
+
+    async fn claim_build_slot(
+        &self,
+        tenant: TenantId,
+        deployment: Uuid,
+        token: Uuid,
+        lease: std::time::Duration,
+        default_limit: u32,
+    ) -> Result<Admission> {
+        let mut tx = begin_tenant(&self.pool, tenant).await?;
+        // Claims of one tenant take turns until the end of the transaction (card LIM-1).
+        sqlx::query("select pg_advisory_xact_lock($1)")
+            .bind(workspace_limit_key("builds", tenant))
+            .execute(&mut *tx)
+            .await?;
+        let (found, limit, others, own_held): (bool, i64, i64, bool) = sqlx::query_as(
+            "select exists (select 1 from app_deployments where tenant_id = $1 and id = $2), \
+             coalesce((select max_builds from tenants where id = $1), $4)::bigint, \
+             (select count(*) from build_slots where tenant_id = $1 and deployment_id <> $2 \
+              and lease_until > now()), \
+             exists (select 1 from build_slots where tenant_id = $1 and deployment_id = $2 \
+              and lease_token <> $3 and lease_until > now())",
+        )
+        .bind(tenant)
+        .bind(deployment)
+        .bind(token)
+        .bind(i64::from(default_limit))
+        .fetch_one(&mut *tx)
+        .await?;
+        if !found {
+            tx.commit().await?;
+            return Err(Error::not_found("deployment"));
+        }
+        let limit = u32::try_from(limit).unwrap_or(default_limit);
+        if own_held || others >= i64::from(limit) {
+            tx.commit().await?;
+            return Ok(Admission::Full { limit });
+        }
+        let done = sqlx::query(
+            "insert into build_slots (tenant_id, deployment_id, lease_token, lease_until) \
+             select $1, $2, $3, now() + make_interval(secs => $4) \
+             where exists (select 1 from app_deployments where tenant_id = $1 and id = $2) \
+             on conflict (tenant_id, deployment_id) do update set \
+             lease_token = excluded.lease_token, lease_until = excluded.lease_until",
+        )
+        .bind(tenant)
+        .bind(deployment)
+        .bind(token)
+        .bind(lease.as_secs_f64())
+        .execute(&mut *tx)
+        .await?;
+        tx.commit().await?;
+        if done.rows_affected() != 1 {
+            return Err(Error::not_found("deployment"));
+        }
+        Ok(Admission::Admitted)
+    }
+
+    async fn renew_build_slot(
+        &self,
+        tenant: TenantId,
+        deployment: Uuid,
+        token: Uuid,
+        lease: std::time::Duration,
+    ) -> Result<bool> {
+        let mut tx = begin_tenant(&self.pool, tenant).await?;
+        let done = sqlx::query(
+            "update build_slots set lease_until = now() + make_interval(secs => $4) \
+             where tenant_id = $1 and deployment_id = $2 and lease_token = $3 \
+             and lease_until > now()",
+        )
+        .bind(tenant)
+        .bind(deployment)
+        .bind(token)
+        .bind(lease.as_secs_f64())
+        .execute(&mut *tx)
+        .await?;
+        tx.commit().await?;
+        Ok(done.rows_affected() == 1)
+    }
+
+    async fn release_build_slot(
+        &self,
+        tenant: TenantId,
+        deployment: Uuid,
+        token: Uuid,
+    ) -> Result<()> {
+        let mut tx = begin_tenant(&self.pool, tenant).await?;
+        sqlx::query(
+            "delete from build_slots where tenant_id = $1 and deployment_id = $2 \
+             and lease_token = $3",
+        )
+        .bind(tenant)
+        .bind(deployment)
+        .bind(token)
+        .execute(&mut *tx)
+        .await?;
+        tx.commit().await?;
+        Ok(())
     }
 
     async fn finish_preview(

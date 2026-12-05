@@ -47,6 +47,17 @@
 //!   and an instance from the slot is used only when the driver's status names exactly the
 //!   key's tenant, app, deployment and environment.
 //!
+//! - **The workspace limit** (card LIM-1, [`crate::apps::limits`]). With
+//!   [`SandboxDirectory::with_limit`], a start or a wake first asks the store for a place
+//!   ([`AppStore::admit_sandbox`]: the workspace's other running slots are counted under its
+//!   lock); at the limit nothing starts and the answer is `over_limit`. A running instance that
+//!   serves requests moves its slot's time on ([`AppStore::mark_sandbox_active`], at most once
+//!   per [`SandboxLimit::refresh`] per process), and the sweep marks a held instance idle when
+//!   the driver says it scaled to zero, stopped or ended ([`AppStore::mark_sandbox_idle`]). The
+//!   time an admission or a mark gives is the instance's idle time plus one refresh and a
+//!   margin, so an instance that scaled to zero without anyone seeing it stops counting soon
+//!   after; an instance that still runs never stops counting while requests reach it.
+//!
 //! One additive `RuntimeDriver` method: [`RuntimeDriver::start_as`] (card I6-15). The directory
 //! starts only through it, so it needs a driver that honours the chosen ID (Kubernetes, memory);
 //! an instance started under another ID is stopped.
@@ -79,6 +90,33 @@ const POLL: Duration = Duration::from_millis(50);
 pub const SLOT_LEASE: Duration = Duration::from_secs(FLIGHT_LIMIT.as_secs() + 30);
 /// How often a replica that waits for another replica's start reads the shared slot.
 const SLOT_POLL: Duration = Duration::from_millis(250);
+
+/// The workspace limit of the directory (card LIM-1, [`SandboxDirectory::with_limit`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SandboxLimit {
+    /// Sandboxes that run at once in a workspace, when the workspace has no limit of its own.
+    pub max: u32,
+    /// How long an admission or a mark counts the slot as running: the instance's idle time,
+    /// one refresh and a margin.
+    pub active_for: Duration,
+    /// How often one process moves the time of a running instance on.
+    pub refresh: Duration,
+}
+
+impl SandboxLimit {
+    /// The margin on top of the idle time and one refresh (clocks and slow requests).
+    pub const MARGIN: Duration = Duration::from_secs(30);
+
+    /// The limit `max` for instances that scale to zero after `idle` without a request.
+    pub fn new(max: u32, idle: Duration) -> Self {
+        let refresh = (idle / 3).max(Duration::from_secs(1));
+        Self {
+            max,
+            active_for: idle + refresh + Self::MARGIN,
+            refresh,
+        }
+    }
+}
 
 /// Where an instance listens, as the locator gives it.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -211,6 +249,8 @@ impl Drop for LeaseGuard {
 enum Flight {
     Status(Box<InstanceStatus>),
     NotRunning,
+    /// The workspace limit refused the start or the wake (card LIM-1).
+    OverLimit,
 }
 
 type SharedFlight = Shared<BoxFuture<'static, Flight>>;
@@ -228,6 +268,9 @@ struct Slot {
     flight: Option<SharedFlight>,
     /// The app of the deployment, for the sweep's cleanup when the instance is gone.
     app: Option<crate::ids::NodeId>,
+    /// When this process last moved the slot's running time on (card LIM-1); `None` when it
+    /// has not, or marked the instance idle since.
+    marked: Option<tokio::time::Instant>,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -247,6 +290,8 @@ struct Inner {
     secret_changes: Option<SecretChanges>,
     wait: Duration,
     lease: Duration,
+    /// The workspace limit (card LIM-1); `None`: no limit (tests, a server without it).
+    limit: Option<SandboxLimit>,
     slots: Mutex<HashMap<Key, Slot>>,
 }
 
@@ -268,6 +313,7 @@ impl SandboxDirectory {
                 secret_changes: None,
                 wait: WAKE_WAIT,
                 lease: SLOT_LEASE,
+                limit: None,
                 slots: Mutex::new(HashMap::new()),
             }),
         }
@@ -302,6 +348,11 @@ impl SandboxDirectory {
     /// How long a start holds the shared slot (default [`SLOT_LEASE`]; tests).
     pub fn with_lease(self, lease: Duration) -> Self {
         self.rebuild(|i| i.lease = lease)
+    }
+
+    /// Applies the workspace limit on running sandboxes (card LIM-1; see the module docs).
+    pub fn with_limit(self, limit: SandboxLimit) -> Self {
+        self.rebuild(|i| i.limit = Some(limit))
     }
 
     /// Records a running instance (the deploy pipeline, after a start). The key comes from the
@@ -404,6 +455,14 @@ impl SandboxDirectory {
                 || st.as_ref().is_some_and(|s| {
                     matches!(s.state, InstanceState::Stopped | InstanceState::Exited(_))
                 });
+            if ended
+                || st
+                    .as_ref()
+                    .is_some_and(|s| s.state == InstanceState::ScaledToZero)
+            {
+                // It no longer counts against the workspace limit (card LIM-1).
+                self.inner.mark_idle(&key, id).await;
+            }
             if ended {
                 // Its replaced instances may still run, and all of them when the deployment no
                 // longer serves (Kimi re-checks 3 and 4 of I6-15). The key stays until that
@@ -539,6 +598,7 @@ impl SandboxDirectory {
             return Ok(match tokio::time::timeout(self.inner.wait, flight).await {
                 Err(_) => UpstreamAnswer::Starting,
                 Ok(Flight::NotRunning) => UpstreamAnswer::NotRunning,
+                Ok(Flight::OverLimit) => UpstreamAnswer::OverLimit,
                 Ok(Flight::Status(st)) if !same_identity(&st, q) => UpstreamAnswer::NotRunning,
                 Ok(Flight::Status(st)) => match st.state {
                     InstanceState::Running => self.inner.ready(q, &st).await,
@@ -643,6 +703,101 @@ impl Inner {
         }
     }
 
+    /// Moves the running time of the key's slot on (card LIM-1), at most once per refresh in
+    /// this process. A store error is logged; the next request tries again.
+    async fn mark_active(&self, key: &Key) {
+        let Some(limit) = self.limit else {
+            return;
+        };
+        let now = tokio::time::Instant::now();
+        {
+            let mut slots = self.slots.lock().expect("sandbox slots lock");
+            let slot = slots.entry(*key).or_default();
+            if slot
+                .marked
+                .is_some_and(|t| now.duration_since(t) < limit.refresh)
+            {
+                return;
+            }
+            slot.marked = Some(now);
+        }
+        if let Err(e) = self
+            .store
+            .mark_sandbox_active(key.0, key.1, record_env_of(key.2), limit.active_for)
+            .await
+        {
+            tracing::warn!(target: "ruum::apps", error = %e, "could not move the running time of a sandbox slot on");
+            self.set_marked(key, None);
+        }
+    }
+
+    /// Marks the key's instance `id` idle in the shared slot (card LIM-1) when this process
+    /// marked it active: it scaled to zero, stopped or ended.
+    async fn mark_idle(&self, key: &Key, id: InstanceId) {
+        if self.limit.is_none() {
+            return;
+        }
+        let was = {
+            let mut slots = self.slots.lock().expect("sandbox slots lock");
+            slots.get_mut(key).and_then(|s| s.marked.take())
+        };
+        if was.is_none() {
+            return;
+        }
+        if let Err(e) = self
+            .store
+            .mark_sandbox_idle(key.0, key.1, record_env_of(key.2), id.0)
+            .await
+        {
+            tracing::warn!(target: "ruum::apps", error = %e, "could not mark a sandbox slot idle; its time runs out");
+            self.set_marked(key, was);
+        }
+    }
+
+    fn set_marked(&self, key: &Key, at: Option<tokio::time::Instant>) {
+        let mut slots = self.slots.lock().expect("sandbox slots lock");
+        if let Some(slot) = slots.get_mut(key) {
+            slot.marked = at;
+        }
+    }
+
+    /// Asks the store for a place under the workspace limit before a start or a wake (card
+    /// LIM-1). True without a limit. A store error refuses (fail closed).
+    async fn admit(&self, key: &Key) -> std::result::Result<(), Flight> {
+        let Some(limit) = self.limit else {
+            return Ok(());
+        };
+        match self
+            .store
+            .admit_sandbox(
+                key.0,
+                key.1,
+                record_env_of(key.2),
+                limit.max,
+                limit.active_for,
+            )
+            .await
+        {
+            Ok(crate::apps::store::Admission::Admitted) => {
+                self.set_marked_or_insert(key, Some(tokio::time::Instant::now()));
+                Ok(())
+            }
+            Ok(crate::apps::store::Admission::Full { limit }) => {
+                tracing::info!(target: "ruum::apps", tenant = %key.0, limit, "a sandbox start waits for a free place in its workspace");
+                Err(Flight::OverLimit)
+            }
+            Err(e) => {
+                tracing::warn!(target: "ruum::apps", error = %e, "a sandbox admission failed");
+                Err(Flight::NotRunning)
+            }
+        }
+    }
+
+    fn set_marked_or_insert(&self, key: &Key, at: Option<tokio::time::Instant>) {
+        let mut slots = self.slots.lock().expect("sandbox slots lock");
+        slots.entry(*key).or_default().marked = at;
+    }
+
     fn drop_instance(&self, key: &Key, id: InstanceId) {
         let mut slots = self.slots.lock().expect("sandbox slots lock");
         if let Some(slot) = slots.get_mut(key)
@@ -658,6 +813,8 @@ impl Inner {
         if let Err(e) = self.driver.touch(q.tenant_id, st.id).await {
             tracing::debug!(target: "ruum::apps", code = e.code(), "a sandbox touch failed");
         }
+        self.mark_active(&(q.tenant_id, q.deployment_id, runtime_env(q.environment)))
+            .await;
         match (self.locator)(st) {
             Some(u) => UpstreamAnswer::Ready { url: u.url() },
             None => {
@@ -738,6 +895,11 @@ impl Inner {
         row: &DeploymentRow,
     ) -> (Flight, Option<(InstanceId, Option<i64>)>) {
         let tenant = key.0;
+        if matches!(action, Action::Wake(_) | Action::Start(_))
+            && let Err(refused) = self.admit(&key).await
+        {
+            return (refused, None);
+        }
         match action {
             Action::Wake(id) => match self.driver.wake(tenant, id).await {
                 Ok(st) => (self.settle(tenant, st).await, None),
@@ -2359,6 +2521,117 @@ mod tests {
             UpstreamAnswer::NotRunning
         );
         assert_eq!(r.starts(), starts);
+    }
+
+    /// Card LIM-1: the workspace limit across replicas. Two replicas racing for the last place
+    /// start one instance; a wake needs a place too; an instance that scaled to zero still
+    /// counts until a sweep sees it idle (or its time runs out), then frees its place; a running
+    /// instance keeps serving at the limit; another tenant's instances never count.
+    async fn workspace_limit_across_replicas(r: Replicas) {
+        let q = |row: &DeploymentRow| query(row, AppEnv::Preview);
+        let limit = SandboxLimit {
+            max: 1,
+            active_for: Duration::from_secs(600),
+            refresh: Duration::from_millis(50),
+        };
+        let idle = Some(Duration::from_millis(200));
+        let (d1, d2) = (
+            r.replica(0, idle).with_limit(limit),
+            r.replica(1, idle).with_limit(limit),
+        );
+        let (a, b) = (r.row().await, r.row().await);
+        let before = r.starts();
+
+        // 1. A race for the last place: one starts, the other is refused, nothing else starts.
+        let (qa, qb) = (q(&a), q(&b));
+        let (ra, rb) = tokio::join!(d1.upstream(&qa), d2.upstream(&qb));
+        let (ra, rb) = (ra.unwrap(), rb.unwrap());
+        let ready = |x: &UpstreamAnswer| matches!(x, UpstreamAnswer::Ready { .. });
+        assert!(
+            ready(&ra) ^ ready(&rb),
+            "exactly one of the two starts: {ra:?} {rb:?}"
+        );
+        let refused = if ready(&ra) { &rb } else { &ra };
+        assert_eq!(refused, &UpstreamAnswer::OverLimit);
+        assert_eq!(r.starts(), before + 1);
+        let (running, waiting, d_run, d_wait) = if ready(&ra) {
+            (&a, &b, &d1, &d2)
+        } else {
+            (&b, &a, &d2, &d1)
+        };
+        // The running one keeps serving at the limit; the other is refused again.
+        assert!(ready(&d_run.upstream(&q(running)).await.unwrap()));
+        assert_eq!(
+            d_wait.upstream(&q(waiting)).await.unwrap(),
+            UpstreamAnswer::OverLimit
+        );
+
+        // 2. It scales to zero: it still counts until a sweep sees it idle.
+        let id = r.running(running).await[0];
+        for _ in 0..300 {
+            if r.driver.status(r.tenant, id).await.unwrap().state == InstanceState::ScaledToZero {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert_eq!(
+            r.driver.status(r.tenant, id).await.unwrap().state,
+            InstanceState::ScaledToZero
+        );
+        assert_eq!(
+            d_wait.upstream(&q(waiting)).await.unwrap(),
+            UpstreamAnswer::OverLimit
+        );
+        d1.sweep().await;
+        d2.sweep().await;
+        assert!(ready(&d_wait.upstream(&q(waiting)).await.unwrap()));
+        assert_eq!(r.starts(), before + 2);
+
+        // 3. A wake needs a place: the first one, scaled to zero, is refused now.
+        let wakes = r.driver.wakes.load(Ordering::SeqCst);
+        assert_eq!(
+            d_run.upstream(&q(running)).await.unwrap(),
+            UpstreamAnswer::OverLimit
+        );
+        assert_eq!(r.driver.wakes.load(Ordering::SeqCst), wakes);
+        assert_eq!(r.starts(), before + 2);
+
+        // 4. Another tenant's deployment is not counted: it is refused only by its own record.
+        let other = UpstreamQuery {
+            tenant_id: TenantId::new(),
+            ..q(waiting)
+        };
+        assert_eq!(
+            d_run.upstream(&other).await.unwrap(),
+            UpstreamAnswer::NotRunning
+        );
+    }
+
+    #[tokio::test]
+    async fn the_workspace_limit_holds_across_replicas_in_memory() {
+        let store: Arc<dyn AppStore> =
+            Arc::new(crate::apps::store::memory::MemoryAppStore::new(None));
+        let r = Replicas::new(vec![store], TenantId::new(), UserId::new(), NodeId::new()).await;
+        workspace_limit_across_replicas(r).await;
+    }
+
+    #[sqlx::test(migrations = "../../migrations")]
+    async fn the_workspace_limit_holds_across_replicas_in_postgres(pool: sqlx::PgPool) {
+        use crate::apps::store::conformance::tests::{pg_app_node, pg_tenant};
+        use crate::apps::store::postgres::PgAppStore;
+        let second = sqlx::postgres::PgPoolOptions::new()
+            .max_connections(4)
+            .connect_with((*pool.connect_options()).clone())
+            .await
+            .unwrap();
+        let (t, u) = pg_tenant(&pool).await;
+        let n = pg_app_node(&pool, t, u).await;
+        let stores: Vec<Arc<dyn AppStore>> = vec![
+            Arc::new(PgAppStore::new(pool.clone())),
+            Arc::new(PgAppStore::new(second)),
+        ];
+        let r = Replicas::new(stores, t, u, n).await;
+        workspace_limit_across_replicas(r).await;
     }
 
     #[tokio::test]

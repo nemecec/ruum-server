@@ -172,7 +172,7 @@ export interface components {
          * @description Stable, machine-readable error codes.
          * @enum {string}
          */
-        ErrorCode: "bad_request" | "validation_failed" | "unauthenticated" | "token_expired" | "permission_denied" | "scope_exceeded" | "user_required" | "not_found" | "conflict" | "name_taken" | "version_mismatch" | "idempotency_key_reused" | "precondition_failed" | "payload_too_large" | "range_not_satisfiable" | "cursor_expired" | "quota_exceeded" | "plan_limit_reached" | "rate_limited" | "agent_disabled" | "chunk_missing" | "hash_mismatch" | "database_not_ready" | "query_failed" | "read_only_query" | "statement_timeout" | "write_grant_required" | "migration_failed" | "database_too_large" | "statement_not_allowed" | "class_read_required" | "not_implemented" | "internal" | "unavailable";
+        ErrorCode: "bad_request" | "validation_failed" | "unauthenticated" | "token_expired" | "permission_denied" | "scope_exceeded" | "user_required" | "not_found" | "conflict" | "name_taken" | "version_mismatch" | "idempotency_key_reused" | "precondition_failed" | "payload_too_large" | "range_not_satisfiable" | "cursor_expired" | "quota_exceeded" | "plan_limit_reached" | "rate_limited" | "agent_disabled" | "chunk_missing" | "hash_mismatch" | "database_not_ready" | "query_failed" | "read_only_query" | "statement_timeout" | "write_grant_required" | "migration_failed" | "database_too_large" | "statement_not_allowed" | "class_read_required" | "workspace_limit_reached" | "not_implemented" | "internal" | "unavailable";
         /**
          * @example {
          *       "error": {

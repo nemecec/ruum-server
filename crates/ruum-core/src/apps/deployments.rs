@@ -1237,6 +1237,20 @@ impl AppService {
                         .with_details(json!({ "stage": "start", "reason": e.reason })),
                     )
                 };
+                // A build slot of the workspace covers the start (card LIM-1); a publish does
+                // not wait for one inside the request: `429 workspace_limit_reached`. The slot
+                // is the published deployment's (the live row does not exist yet).
+                let build_slot = match crate::apps::limits::BuildSlot::claim(
+                    self.deps.store.clone(),
+                    &self.deps.config.limits,
+                    ctx.tenant,
+                    dep.id,
+                )
+                .await?
+                {
+                    Ok(slot) => slot,
+                    Err(limit) => return Err(crate::apps::limits::limit_reached("builds", limit)),
+                };
                 let spec = self
                     .node22_check_spec(ctx.tenant, identity, &manifest, digest, false)
                     .await
@@ -1244,6 +1258,7 @@ impl AppService {
                 self.node22_start_check(spec, &manifest, true)
                     .await
                     .map_err(refused)?;
+                build_slot.release().await;
             }
             for hook in self.live_hooks() {
                 hook.live_changed(

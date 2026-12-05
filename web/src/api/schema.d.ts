@@ -3530,6 +3530,11 @@ export interface paths {
          *     clearly within 15 minutes after a publish (the rule is in `AppSettings.auto_rollback`),
          *     the platform publishes the previous live deployment and writes `app.rolled_back` (reason
          *     `error_rate`, actor the app). Writes `version.created` and `app.deployed`.
+         *
+         *     A node22 deployment starts once before the switch, in a build slot of the workspace
+         *     (card LIM-1): when the workspace runs its most builds at once, the publish does not wait
+         *     and fails with `429 workspace_limit_reached` (hint `builds`, `details.limit`, with
+         *     `Retry-After`).
          */
         post: operations["publishAppDeployment"];
         delete?: never;
@@ -4615,7 +4620,7 @@ export interface components {
          * @description Stable, machine-readable error codes.
          * @enum {string}
          */
-        ErrorCode: "bad_request" | "validation_failed" | "unauthenticated" | "token_expired" | "permission_denied" | "scope_exceeded" | "user_required" | "not_found" | "conflict" | "name_taken" | "version_mismatch" | "idempotency_key_reused" | "precondition_failed" | "payload_too_large" | "range_not_satisfiable" | "cursor_expired" | "quota_exceeded" | "plan_limit_reached" | "rate_limited" | "agent_disabled" | "chunk_missing" | "hash_mismatch" | "database_not_ready" | "query_failed" | "read_only_query" | "statement_timeout" | "write_grant_required" | "migration_failed" | "database_too_large" | "statement_not_allowed" | "class_read_required" | "not_implemented" | "internal" | "unavailable";
+        ErrorCode: "bad_request" | "validation_failed" | "unauthenticated" | "token_expired" | "permission_denied" | "scope_exceeded" | "user_required" | "not_found" | "conflict" | "name_taken" | "version_mismatch" | "idempotency_key_reused" | "precondition_failed" | "payload_too_large" | "range_not_satisfiable" | "cursor_expired" | "quota_exceeded" | "plan_limit_reached" | "rate_limited" | "agent_disabled" | "chunk_missing" | "hash_mismatch" | "database_not_ready" | "query_failed" | "read_only_query" | "statement_timeout" | "write_grant_required" | "migration_failed" | "database_too_large" | "statement_not_allowed" | "class_read_required" | "workspace_limit_reached" | "not_implemented" | "internal" | "unavailable";
         /**
          * @example {
          *       "error": {
@@ -6703,7 +6708,11 @@ export interface components {
             state: "pending" | "running" | "done" | "failed" | "skipped";
             /** @description What failed, for people and agents with `edit`. Can quote file names and log lines of the app. */
             message: string | null;
-            /** @description The machine-readable reason when the stage failed (or warned, with `state` `done`), for the agent's next step. */
+            /**
+             * @description The machine-readable reason when the stage failed (or warned, with `state` `done`), for the agent's next step.
+             *     With `state` `pending`, why the stage waits (card LIM-1): stage `build`, code `workspace_limit_reached`,
+             *     hint `builds`, `details.limit` and `details.waiting` true, until a build slot of the workspace is free.
+             */
             error: components["schemas"]["AppStageError"] | null;
             started_at: components["schemas"]["Timestamp"] | null;
             finished_at: components["schemas"]["Timestamp"] | null;
@@ -9461,7 +9470,9 @@ export interface operations {
                 /**
                  * @description Only `webapp`: lists the trashed web apps (typed nodes of type `webapp`) at any depth
                  *     of a trashed subtree, each with `trash_root`. Other types are `422
-                 *     validation_failed`. One request checks at most 5000 trashed apps (`503`).
+                 *     validation_failed`. One request checks at most 1000 trashed apps: when that ends the
+                 *     page early, the page holds fewer items than `limit`, or none, and still has a
+                 *     `next_cursor`; follow it to the end (card LIM-1).
                  */
                 type?: "webapp";
                 /** @description The `next_cursor` of the previous page. */
@@ -9493,9 +9504,9 @@ export interface operations {
             403: components["responses"]["PermissionDenied"];
             422: components["responses"]["ValidationFailed"];
             /**
-             * @description Only with `type`: one request checks at most 5000 trashed nodes of the type, and the
-             *     page was not full by then (`unavailable`, card UI-3). Nothing is listed and no cursor
-             *     is given, so the answer never tells of a node the caller cannot manage.
+             * @description The server cannot answer now (`unavailable`). Since card LIM-1 a long trash is no
+             *     reason for it: with `type`, a request that checked 1000 trashed nodes before its page
+             *     was full answers `200` with a shorter page and a `next_cursor`.
              */
             503: {
                 headers: {
@@ -12181,6 +12192,19 @@ export interface operations {
             403: components["responses"]["PermissionDenied"];
             404: components["responses"]["NotFound"];
             409: components["responses"]["Conflict"];
+            /**
+             * @description The workspace runs its most builds at once (`workspace_limit_reached`, hint `builds`,
+             *     card LIM-1); try again after `Retry-After`.
+             */
+            429: {
+                headers: {
+                    "Retry-After"?: number;
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Error"];
+                };
+            };
         };
     };
     compareAppDeployment: {

@@ -1,6 +1,6 @@
 {
  "generated_by": "crates/ruum-mcp/scripts/gen-tools.mjs",
- "openapi_sha256": "d7c7eb940e630dd2634b9326e80f50891c2e32751f5fa2c9d4998ca23c29f0ba",
+ "openapi_sha256": "2cd7ececf0e83d121b9ab9cba53bb608bb5bb667cdf80ca5509d81661e9aac0c",
  "tools_sha256": "1135055d208160bb29c67266bc1917a55a97cf3c9da7df0ffd469b979f58ff31",
  "tools": [
   {
@@ -842,7 +842,7 @@
       "enum": [
        "webapp"
       ],
-      "description": "Only `webapp`: lists the trashed web apps (typed nodes of type `webapp`) at any depth\nof a trashed subtree, each with `trash_root`. Other types are `422\nvalidation_failed`. One request checks at most 5000 trashed apps (`503`)."
+      "description": "Only `webapp`: lists the trashed web apps (typed nodes of type `webapp`) at any depth\nof a trashed subtree, each with `trash_root`. Other types are `422\nvalidation_failed`. One request checks at most 1000 trashed apps: when that ends the\npage early, the page holds fewer items than `limit`, or none, and still has a\n`next_cursor`; follow it to the end (card LIM-1)."
      },
      "cursor": {
       "type": "string",

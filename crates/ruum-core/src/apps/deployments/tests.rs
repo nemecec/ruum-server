@@ -2323,6 +2323,20 @@ mod node22_pipeline {
         gate: Option<tokio::sync::watch::Receiver<bool>>,
         settings: Node22Settings,
     ) -> (World, Arc<Counting>, Option<Arc<Gated>>) {
+        node22_world_limited(
+            gate,
+            settings,
+            crate::apps::limits::WorkspaceLimits::default(),
+        )
+        .await
+    }
+
+    /// [`node22_world_with`] with these workspace limits (card LIM-1).
+    async fn node22_world_limited(
+        gate: Option<tokio::sync::watch::Receiver<bool>>,
+        settings: Node22Settings,
+        limits: crate::apps::limits::WorkspaceLimits,
+    ) -> (World, Arc<Counting>, Option<Arc<Gated>>) {
         let mut w = world().await;
         let registry = MemoryRegistry::new();
         let usage = Arc::new(MemoryUsage::new());
@@ -2336,6 +2350,7 @@ mod node22_pipeline {
         });
         let mut parts = crate::apps::AppParts::memory(None);
         parts.runtime = driver.clone();
+        parts.config.limits = limits;
         crate::apps::install(&mut w.s, parts).unwrap();
         let memory = MemoryBuilder::new(registry, usage);
         let (builder, gated): (Arc<dyn crate::runtime::Builder>, _) = match gate {
@@ -2596,11 +2611,17 @@ mod node22_pipeline {
     #[tokio::test]
     async fn queued_node22_builds_leave_a_slot_for_a_static_deploy() {
         let (open_tx, open_rx) = tokio::sync::watch::channel(false);
-        let (a, _, gated) = node22_world_with(
+        // Each workspace may run two builds here (card LIM-1), so tenant A's two previews both
+        // reach the builder and hold their deploy slots there, as before the workspace limit.
+        let (a, _, gated) = node22_world_limited(
             Some(open_rx),
             Node22Settings {
                 start_wait: Duration::from_secs(5),
                 ..Node22Settings::default()
+            },
+            crate::apps::limits::WorkspaceLimits {
+                builds: 2,
+                ..crate::apps::limits::WorkspaceLimits::default()
             },
         )
         .await;
@@ -2654,6 +2675,175 @@ mod node22_pipeline {
             let d = w.settled(app, id).await;
             assert_eq!(d.state, DeploymentState::Ready, "{:?}", d.stages);
         }
+    }
+
+    /// The stage `build` of a deployment as stored.
+    async fn build_stage(w: &World, app: NodeId, id: Uuid) -> Value {
+        let stages = row(w, app, id).await.stages;
+        stages
+            .as_array()
+            .and_then(|l| l.iter().find(|s| s["name"] == "build"))
+            .cloned()
+            .unwrap_or(Value::Null)
+    }
+
+    /// Card LIM-1: a workspace runs at most its build limit at once. A preview beyond it waits
+    /// with its stage `build` `pending` and the error `workspace_limit_reached` (hint `builds`,
+    /// `waiting: true`), and builds when a slot is free; another workspace is not held up; a
+    /// publish whose start needs a build slot is refused at once with `429` and `Retry-After`.
+    #[tokio::test]
+    async fn a_build_waits_for_a_free_build_slot_of_its_workspace() {
+        let (open_tx, open_rx) = tokio::sync::watch::channel(false);
+        let limits = crate::apps::limits::WorkspaceLimits {
+            builds: 1,
+            build_poll: Duration::from_millis(50),
+            ..crate::apps::limits::WorkspaceLimits::default()
+        };
+        let (a, _, gated) = node22_world_limited(
+            Some(open_rx),
+            Node22Settings {
+                start_wait: Duration::from_secs(5),
+                ..Node22Settings::default()
+            },
+            limits,
+        )
+        .await;
+        let gated = gated.unwrap();
+        let b = a.other_team().await;
+        let waiting = |n: usize| {
+            let g = gated.clone();
+            async move {
+                for _ in 0..300 {
+                    if g.waiting.load(std::sync::atomic::Ordering::SeqCst) >= n {
+                        return true;
+                    }
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+                false
+            }
+        };
+        let (app1, src1) = server_app(&a, "Limited 1").await;
+        let p1 = a.deploy(&a.m(), app1, src1, None).await.unwrap();
+        assert!(waiting(1).await, "the first build reaches the builder");
+        let (app2, src2) = server_app(&a, "Limited 2").await;
+        let p2 = a.deploy(&a.m(), app2, src2, None).await.unwrap();
+        // The second one waits for the slot: pending, with the reason.
+        let mut stage = Value::Null;
+        for _ in 0..300 {
+            stage = build_stage(&a, app2, p2.id).await;
+            if !stage["error"].is_null() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert_eq!(stage["state"], "pending", "{stage}");
+        assert_eq!(stage["error"]["code"], "workspace_limit_reached", "{stage}");
+        assert_eq!(stage["error"]["hint"], "builds");
+        assert_eq!(stage["error"]["details"]["limit"], 1);
+        assert_eq!(stage["error"]["details"]["waiting"], true);
+        assert_eq!(
+            row(&a, app2, p2.id).await.state,
+            DeploymentState::Running,
+            "a waiting preview is not refused"
+        );
+        // Another workspace builds meanwhile.
+        let (appb, srcb) = server_app(&b, "Other workspace").await;
+        let pb = b.deploy(&b.m(), appb, srcb, None).await.unwrap();
+        assert!(waiting(2).await, "another workspace's build is not held up");
+        assert_eq!(
+            gated.waiting.load(std::sync::atomic::Ordering::SeqCst),
+            2,
+            "the waiting preview did not reach the builder"
+        );
+        // The builds go on: the waiting one builds after the first, and its mark goes.
+        open_tx.send(true).unwrap();
+        for (w, app, id) in [(&a, app1, p1.id), (&b, appb, pb.id), (&a, app2, p2.id)] {
+            let d = w.settled(app, id).await;
+            assert_eq!(d.state, DeploymentState::Ready, "{:?}", d.stages);
+        }
+        let stage = build_stage(&a, app2, p2.id).await;
+        assert_eq!(stage["state"], "done", "{stage}");
+        assert!(stage["error"].is_null(), "{stage}");
+        // A build that holds the slot: a publish of the same workspace is refused at once.
+        open_tx.send(false).unwrap();
+        let (app3, src3) = server_app(&a, "Limited 3").await;
+        let p3 = a.deploy(&a.m(), app3, src3, None).await.unwrap();
+        assert!(waiting(4).await, "the third build reaches the builder");
+        let err = a.publish(&a.m(), app1, p1.id).await.unwrap_err();
+        let Error::Api(e) = err else {
+            panic!("{err:?}");
+        };
+        assert_eq!(e.code, ErrorCode::WorkspaceLimitReached, "{e:?}");
+        assert_eq!(e.hint.as_deref(), Some("builds"));
+        assert!(e.retry_after.is_some());
+        assert_eq!(a.live(app1).await, None, "nothing went live");
+        // Another workspace's publish is not refused.
+        assert!(matches!(
+            b.publish(&b.m(), appb, pb.id).await.unwrap(),
+            Published::Live(_)
+        ));
+        open_tx.send(true).unwrap();
+        let d = a.settled(app3, p3.id).await;
+        assert_eq!(d.state, DeploymentState::Ready, "{:?}", d.stages);
+        // The slot is free again (its release runs in a task).
+        let mut published = None;
+        for _ in 0..100 {
+            match a.publish(&a.m(), app1, p1.id).await {
+                Ok(p) => {
+                    published = Some(p);
+                    break;
+                }
+                Err(Error::Api(e)) if e.code == ErrorCode::WorkspaceLimitReached => {
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
+                Err(e) => panic!("{e:?}"),
+            }
+        }
+        assert!(matches!(published, Some(Published::Live(_))));
+    }
+
+    /// Card LIM-1: a preview that waits longer than the limits' `build_wait` for a build slot
+    /// fails its stage `build` with `workspace_limit_reached` (`waiting: false`), and the build
+    /// that held the slot is not affected.
+    #[tokio::test]
+    async fn a_build_that_waits_too_long_fails_with_the_limit() {
+        let (open_tx, open_rx) = tokio::sync::watch::channel(false);
+        let limits = crate::apps::limits::WorkspaceLimits {
+            builds: 1,
+            build_poll: Duration::from_millis(50),
+            build_wait: Duration::from_millis(400),
+            ..crate::apps::limits::WorkspaceLimits::default()
+        };
+        let (a, _, gated) = node22_world_limited(
+            Some(open_rx),
+            Node22Settings {
+                start_wait: Duration::from_secs(5),
+                ..Node22Settings::default()
+            },
+            limits,
+        )
+        .await;
+        let gated = gated.unwrap();
+        let (app1, src1) = server_app(&a, "Holder").await;
+        let p1 = a.deploy(&a.m(), app1, src1, None).await.unwrap();
+        for _ in 0..300 {
+            if gated.waiting.load(std::sync::atomic::Ordering::SeqCst) >= 1 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        let (app2, src2) = server_app(&a, "Too late").await;
+        let p2 = a.deploy(&a.m(), app2, src2, None).await.unwrap();
+        let d = a.settled(app2, p2.id).await;
+        assert_eq!(d.state, DeploymentState::Failed, "{:?}", d.stages);
+        let stage = build_stage(&a, app2, p2.id).await;
+        assert_eq!(stage["state"], "failed", "{stage}");
+        assert_eq!(stage["error"]["code"], "workspace_limit_reached");
+        assert_eq!(stage["error"]["hint"], "builds");
+        assert_eq!(stage["error"]["details"]["waiting"], false);
+        open_tx.send(true).unwrap();
+        let d = a.settled(app1, p1.id).await;
+        assert_eq!(d.state, DeploymentState::Ready, "{:?}", d.stages);
     }
 
     /// A build that finds no free build slot in time fails its stage `build` with

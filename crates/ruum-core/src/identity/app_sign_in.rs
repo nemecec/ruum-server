@@ -229,6 +229,10 @@ pub mod wire {
         NotRunning,
         /// The instance ended by itself.
         Crashed,
+        /// The workspace runs the most sandboxes it may at once (card LIM-1): nothing started.
+        /// A gateway of a release before LIM-1 does not know this answer and shows its
+        /// "not available" page.
+        OverLimit,
     }
 
     /// `POST /static/file`: the file of a request path of a static site (decision 0008-4). The

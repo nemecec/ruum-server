@@ -199,6 +199,8 @@ pub struct MemoryNodeStore {
     state: Mutex<State>,
     /// Held across a whole write, so the checks and the change of one write see one state.
     writes: tokio::sync::Mutex<()>,
+    /// The most trashed nodes one `list_trash_of_type` call checks (`rules::TRASH_SCAN_PAGE`).
+    trash_scan_page: std::sync::atomic::AtomicUsize,
 }
 
 impl std::fmt::Debug for MemoryNodeStore {
@@ -220,7 +222,15 @@ impl MemoryNodeStore {
             hooks: OnceLock::new(),
             state: Mutex::new(State::default()),
             writes: tokio::sync::Mutex::new(()),
+            trash_scan_page: std::sync::atomic::AtomicUsize::new(rules::TRASH_SCAN_PAGE),
         }
+    }
+
+    /// Sets how many trashed nodes one `list_trash_of_type` call checks (at least 1; tests use
+    /// a small page, card LIM-1).
+    pub fn set_trash_scan_page(&self, n: usize) {
+        self.trash_scan_page
+            .store(n.max(1), std::sync::atomic::Ordering::Relaxed);
     }
 
     /// Sets the tenant store (plans and tenant roles). Only the first call counts.
@@ -1596,32 +1606,44 @@ impl NodeStore for MemoryNodeStore {
         }
         // The page and its cursor come only from nodes that the caller may see (Kimi review of
         // UI-3, finding 1): the check runs before the page is cut, in batches as in Postgres, and
-        // stops at the same budget.
+        // stops at the same scan page.
+        let budget = self
+            .trash_scan_page
+            .load(std::sync::atomic::Ordering::Relaxed);
         let batch = (limit + 1).max(100);
         let mut items = Vec::new();
         let mut scanned = 0usize;
-        // The same batches and the same end rules as Postgres: the budget is checked before each
-        // batch, the last batch reads only what is left of it, and a short batch is the end.
+        // The same batches and the same end rules as Postgres: the scan page is checked before
+        // each batch, the last batch reads only what is left of it, and a short batch is the
+        // end of the rows. When the scan page ends first, the page ends early (card LIM-1).
+        let mut ended = false;
         loop {
-            if scanned >= rules::TRASH_SCAN_BUDGET {
-                return Err(rules::trash_scan_exhausted());
+            if scanned >= budget {
+                break;
             }
-            let take = batch.min(rules::TRASH_SCAN_BUDGET - scanned);
+            let take = batch.min(budget - scanned);
             let chunk: Vec<(Node, NodeId)> =
                 rows.iter().skip(scanned).take(take).cloned().collect();
             let read = chunk.len();
             scanned += read;
             items.extend(rules::managed_in_root(&*self.authz, self, ctx, chunk).await?);
-            if items.len() > limit || read < take {
+            if read < take {
+                ended = true;
+                break;
+            }
+            if items.len() > limit {
                 break;
             }
         }
-        let more = items.len() > limit;
-        items.truncate(limit);
-        let next_cursor = if more {
+        let next_cursor = if items.len() > limit {
+            items.truncate(limit);
             items.last().map(|t| {
                 rules::trash_cursor(t.node.trashed_at.unwrap_or(t.node.updated_at), t.node.id)
             })
+        } else if !ended && scanned > 0 {
+            // The scan page ran out before the page was full: go on after the last node checked.
+            rows.get(scanned - 1)
+                .map(|(n, _)| rules::trash_cursor(n.trashed_at.unwrap_or(n.updated_at), n.id))
         } else {
             None
         };

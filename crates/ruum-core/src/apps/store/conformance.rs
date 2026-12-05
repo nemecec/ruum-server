@@ -13,6 +13,13 @@ pub(crate) trait Harness: Send + Sync {
     async fn tenant(&self) -> (TenantId, UserId);
     /// A new web app node in the tenant (the typed node rows that `apps` refers to).
     async fn app_node(&self, tenant: TenantId, user: UserId) -> NodeId;
+    /// Sets a workspace's own limits on running sandboxes and builds (card LIM-1).
+    async fn set_workspace_limits(
+        &self,
+        tenant: TenantId,
+        sandboxes: Option<u32>,
+        builds: Option<u32>,
+    );
 }
 
 pub(crate) fn ctx(tenant: TenantId, user: UserId) -> Context {
@@ -591,6 +598,80 @@ pub(crate) async fn open_previews_are_filtered_in_the_query(h: &dyn Harness) {
     // Another tenant reads none of this app's previews.
     assert!(
         s.list_open_previews(b, n, now, false, PageRequest::default())
+            .await
+            .unwrap()
+            .items
+            .is_empty()
+    );
+    // Card LIM-1 (backlog T-129): only the `secrets` of each open preview's manifest, in the
+    // same order and with the same cursors.
+    let sec = h.app_node(a, ua).await;
+    s.insert_app(&c, app(sec, &unique("secrets")))
+        .await
+        .unwrap()
+        .unwrap();
+    let mut want = Vec::new();
+    for (i, secrets) in [
+        Some(serde_json::json!(["API_KEY"])),
+        None,
+        Some(serde_json::json!({ "SESSION": { "generate": "hex32" } })),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let mut d = deployment(sec, Environment::Preview, DeploymentState::Ready);
+        let mut m = serde_json::json!({ "runtime": "node22", "start": format!("node {i}.js") });
+        if let Some(v) = &secrets {
+            m["secrets"] = v.clone();
+        }
+        d.manifest = Some(m);
+        s.insert_deployment(&c, d).await.unwrap();
+        want.push(secrets);
+    }
+    // An ended preview with secrets is not read.
+    let mut ended = deployment(sec, Environment::Preview, DeploymentState::Failed);
+    ended.manifest = Some(serde_json::json!({ "runtime": "node22", "secrets": ["OLD"] }));
+    s.insert_deployment(&c, ended).await.unwrap();
+    want.reverse();
+    let mut got = Vec::new();
+    let mut cursor = None;
+    loop {
+        let page = s
+            .open_preview_secrets(
+                a,
+                sec,
+                now,
+                PageRequest {
+                    cursor: cursor.clone(),
+                    limit: Some(1),
+                },
+            )
+            .await
+            .unwrap();
+        let rows = s
+            .list_open_previews(
+                a,
+                sec,
+                now,
+                false,
+                PageRequest {
+                    cursor,
+                    limit: Some(1),
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(page.next_cursor, rows.next_cursor, "the same cursors");
+        got.extend(page.items);
+        match page.next_cursor {
+            Some(next) => cursor = Some(next),
+            None => break,
+        }
+    }
+    assert_eq!(got, want);
+    // Another tenant reads none of them.
+    assert!(
+        s.open_preview_secrets(b, sec, now, PageRequest::default())
             .await
             .unwrap()
             .items
@@ -2227,6 +2308,337 @@ pub(crate) async fn sandbox_slots_follow_their_rules(h: &dyn Harness) {
     assert_eq!(s.sandbox_slot(a, d, env).await.unwrap(), None);
 }
 
+/// Card LIM-1: the workspace limits. A sandbox slot counts while its `active_until` runs or a
+/// start holds a live lease; an admission under the limit counts the slot, one at the limit
+/// changes nothing; the slot's own key never counts against itself; idle, a start that made
+/// nothing and a cleared instance stop counting; a workspace's own limit wins over the server's;
+/// another tenant's slots never count. Build slots: one per deployment and token while the lease
+/// runs; a renewal needs the token; a released or expired slot frees a place.
+pub(crate) async fn workspace_limits_count_only_their_tenant(h: &dyn Harness) {
+    use std::time::Duration;
+    let s = h.store();
+    let (a, ua) = h.tenant().await;
+    let (b, ub) = h.tenant().await;
+    let ca = ctx(a, ua);
+    let cb = ctx(b, ub);
+    let na = h.app_node(a, ua).await;
+    s.insert_app(&ca, app(na, &unique("lima")))
+        .await
+        .unwrap()
+        .unwrap();
+    let nb = h.app_node(b, ub).await;
+    s.insert_app(&cb, app(nb, &unique("limb")))
+        .await
+        .unwrap()
+        .unwrap();
+    let mut deps = Vec::new();
+    for _ in 0..4 {
+        deps.push(
+            s.insert_deployment(
+                &ca,
+                deployment(na, Environment::Preview, DeploymentState::Ready),
+            )
+            .await
+            .unwrap()
+            .id,
+        );
+    }
+    let db = s
+        .insert_deployment(
+            &cb,
+            deployment(nb, Environment::Preview, DeploymentState::Ready),
+        )
+        .await
+        .unwrap()
+        .id;
+    let env = Environment::Preview;
+    let long = Duration::from_secs(600);
+    let admit = |d: Uuid, limit: u32| s.admit_sandbox(a, d, env, limit, long);
+    // Two of two: the third is refused, and the first again is admitted (its own key).
+    assert_eq!(admit(deps[0], 2).await.unwrap(), Admission::Admitted);
+    assert_eq!(admit(deps[1], 2).await.unwrap(), Admission::Admitted);
+    assert_eq!(
+        admit(deps[2], 2).await.unwrap(),
+        Admission::Full { limit: 2 }
+    );
+    assert_eq!(admit(deps[0], 2).await.unwrap(), Admission::Admitted);
+    // The live environment of the same deployment is another key.
+    assert_eq!(
+        s.admit_sandbox(a, deps[0], Environment::Live, 2, long)
+            .await
+            .unwrap(),
+        Admission::Full { limit: 2 }
+    );
+    // Tenant B's slots are not A's: B is admitted at a limit of one, and A still counts two.
+    assert_eq!(
+        s.admit_sandbox(b, db, env, 1, long).await.unwrap(),
+        Admission::Admitted
+    );
+    assert_eq!(admit(deps[2], 3).await.unwrap(), Admission::Admitted);
+    assert_eq!(
+        admit(deps[3], 3).await.unwrap(),
+        Admission::Full { limit: 3 }
+    );
+    // A deployment of another tenant is not found.
+    assert_eq!(
+        s.admit_sandbox(a, db, env, 9, long)
+            .await
+            .unwrap_err()
+            .http_status(),
+        404
+    );
+    // An instance that scaled to zero stops counting, but only by its own instance ID.
+    let c = SlotClaim {
+        pending: Uuid::now_v7(),
+        token: Uuid::now_v7(),
+        lease: Duration::from_secs(60),
+        replaces: None,
+        abandoned: None,
+    };
+    assert_eq!(
+        s.claim_sandbox_slot(a, deps[2], env, c).await.unwrap(),
+        None
+    );
+    assert!(
+        s.end_sandbox_start(a, deps[2], env, c.token, Some(c.pending), None)
+            .await
+            .unwrap()
+    );
+    s.mark_sandbox_idle(a, deps[2], env, Uuid::now_v7())
+        .await
+        .unwrap();
+    assert_eq!(
+        admit(deps[3], 3).await.unwrap(),
+        Admission::Full { limit: 3 }
+    );
+    s.mark_sandbox_idle(a, deps[2], env, c.pending)
+        .await
+        .unwrap();
+    assert_eq!(admit(deps[3], 3).await.unwrap(), Admission::Admitted);
+    // A request moves an instance's time on (here: back to counting).
+    s.mark_sandbox_active(a, deps[2], env, long).await.unwrap();
+    assert_eq!(
+        s.admit_sandbox(a, Uuid::now_v7(), env, 4, long)
+            .await
+            .unwrap_err()
+            .http_status(),
+        404
+    );
+    // Four count now; a cleared instance does not.
+    assert!(
+        s.clear_sandbox_instance(a, deps[2], env, c.pending)
+            .await
+            .unwrap()
+    );
+    let c2 = SlotClaim {
+        pending: Uuid::now_v7(),
+        token: Uuid::now_v7(),
+        lease: Duration::from_secs(60),
+        replaces: None,
+        abandoned: None,
+    };
+    // A start holds a live lease: it counts without an admission.
+    assert_eq!(
+        s.claim_sandbox_slot(a, deps[2], env, c2).await.unwrap(),
+        None
+    );
+    // deps 0 and 3 admitted and 2 pending: three others of deps[1].
+    assert_eq!(
+        s.admit_sandbox(a, deps[1], env, 3, long).await.unwrap(),
+        Admission::Full { limit: 3 }
+    );
+    assert_eq!(
+        s.admit_sandbox(a, deps[1], env, 4, long).await.unwrap(),
+        Admission::Admitted,
+        "its own key does not count"
+    );
+    // deps 0, 1, 3 admitted and 2 pending: four; a new key at a limit of four is refused.
+    let extra = s
+        .insert_deployment(
+            &ca,
+            deployment(na, Environment::Preview, DeploymentState::Ready),
+        )
+        .await
+        .unwrap()
+        .id;
+    assert_eq!(admit(extra, 4).await.unwrap(), Admission::Full { limit: 4 });
+    // A start that made nothing frees its place.
+    assert!(
+        s.end_sandbox_start(a, deps[2], env, c2.token, None, None)
+            .await
+            .unwrap()
+    );
+    assert_eq!(admit(extra, 4).await.unwrap(), Admission::Admitted);
+    // The workspace's own limit wins over the server's.
+    h.set_workspace_limits(a, Some(9), None).await;
+    let more = s
+        .insert_deployment(
+            &ca,
+            deployment(na, Environment::Preview, DeploymentState::Ready),
+        )
+        .await
+        .unwrap()
+        .id;
+    assert_eq!(admit(more, 1).await.unwrap(), Admission::Admitted);
+    h.set_workspace_limits(a, Some(1), None).await;
+    let last = s
+        .insert_deployment(
+            &ca,
+            deployment(na, Environment::Preview, DeploymentState::Ready),
+        )
+        .await
+        .unwrap()
+        .id;
+    assert_eq!(admit(last, 50).await.unwrap(), Admission::Full { limit: 1 });
+    // An admission whose time ran out stops counting (the store's clock decides).
+    let short = Duration::from_millis(300);
+    h.set_workspace_limits(b, Some(1), None).await;
+    let db2 = s
+        .insert_deployment(
+            &cb,
+            deployment(nb, Environment::Preview, DeploymentState::Ready),
+        )
+        .await
+        .unwrap()
+        .id;
+    s.mark_sandbox_idle(b, db, env, Uuid::now_v7())
+        .await
+        .unwrap();
+    assert_eq!(
+        s.admit_sandbox(b, db2, env, 1, long).await.unwrap(),
+        Admission::Full { limit: 1 }
+    );
+    // B's first slot has no instance; its admission is replaced by a short one, then ends.
+    s.remove_app(b, nb).await.unwrap();
+    let nb2 = h.app_node(b, ub).await;
+    s.insert_app(&cb, app(nb2, &unique("limb2")))
+        .await
+        .unwrap()
+        .unwrap();
+    let d1 = s
+        .insert_deployment(
+            &cb,
+            deployment(nb2, Environment::Preview, DeploymentState::Ready),
+        )
+        .await
+        .unwrap()
+        .id;
+    let d2 = s
+        .insert_deployment(
+            &cb,
+            deployment(nb2, Environment::Preview, DeploymentState::Ready),
+        )
+        .await
+        .unwrap()
+        .id;
+    assert_eq!(
+        s.admit_sandbox(b, d1, env, 1, short).await.unwrap(),
+        Admission::Admitted
+    );
+    assert_eq!(
+        s.admit_sandbox(b, d2, env, 1, long).await.unwrap(),
+        Admission::Full { limit: 1 }
+    );
+    tokio::time::sleep(Duration::from_millis(700)).await;
+    assert_eq!(
+        s.admit_sandbox(b, d2, env, 1, long).await.unwrap(),
+        Admission::Admitted
+    );
+
+    // Build slots.
+    h.set_workspace_limits(a, None, None).await;
+    let lease = Duration::from_secs(60);
+    let (t1, t2, t3) = (Uuid::now_v7(), Uuid::now_v7(), Uuid::now_v7());
+    assert_eq!(
+        s.claim_build_slot(a, deps[0], t1, lease, 1).await.unwrap(),
+        Admission::Admitted
+    );
+    // The same token again renews its claim; another token of the same deployment waits.
+    assert_eq!(
+        s.claim_build_slot(a, deps[0], t1, lease, 1).await.unwrap(),
+        Admission::Admitted
+    );
+    assert_eq!(
+        s.claim_build_slot(a, deps[0], t2, lease, 5).await.unwrap(),
+        Admission::Full { limit: 5 }
+    );
+    assert_eq!(
+        s.claim_build_slot(a, deps[1], t2, lease, 1).await.unwrap(),
+        Admission::Full { limit: 1 }
+    );
+    // Another tenant's build is not A's.
+    assert_eq!(
+        s.claim_build_slot(b, d1, t3, lease, 1).await.unwrap(),
+        Admission::Admitted
+    );
+    assert_eq!(
+        s.claim_build_slot(a, d1, t3, lease, 9)
+            .await
+            .unwrap_err()
+            .http_status(),
+        404
+    );
+    // A renewal needs the token; a release by another token changes nothing.
+    assert!(s.renew_build_slot(a, deps[0], t1, lease).await.unwrap());
+    assert!(!s.renew_build_slot(a, deps[0], t2, lease).await.unwrap());
+    s.release_build_slot(a, deps[0], t2).await.unwrap();
+    assert_eq!(
+        s.claim_build_slot(a, deps[1], t2, lease, 1).await.unwrap(),
+        Admission::Full { limit: 1 }
+    );
+    // The workspace's own limit wins.
+    h.set_workspace_limits(a, None, Some(2)).await;
+    assert_eq!(
+        s.claim_build_slot(a, deps[1], t2, lease, 1).await.unwrap(),
+        Admission::Admitted
+    );
+    h.set_workspace_limits(a, None, None).await;
+    s.release_build_slot(a, deps[0], t1).await.unwrap();
+    s.release_build_slot(a, deps[1], t2).await.unwrap();
+    assert!(!s.renew_build_slot(a, deps[0], t1, lease).await.unwrap());
+    // A lease that ran out frees the place, and its deployment can be claimed by a new token.
+    assert_eq!(
+        s.claim_build_slot(a, deps[2], t1, Duration::from_millis(300), 1)
+            .await
+            .unwrap(),
+        Admission::Admitted
+    );
+    assert_eq!(
+        s.claim_build_slot(a, deps[3], t2, lease, 1).await.unwrap(),
+        Admission::Full { limit: 1 }
+    );
+    tokio::time::sleep(Duration::from_millis(700)).await;
+    // A lease that ran out is not renewed: another claim may have counted its place.
+    assert!(!s.renew_build_slot(a, deps[2], t1, lease).await.unwrap());
+    assert_eq!(
+        s.claim_build_slot(a, deps[3], t2, lease, 1).await.unwrap(),
+        Admission::Admitted
+    );
+    s.release_build_slot(a, deps[3], t2).await.unwrap();
+    s.release_build_slot(a, deps[2], t1).await.unwrap();
+    assert_eq!(
+        s.claim_build_slot(a, deps[2], Uuid::now_v7(), Duration::from_millis(300), 1)
+            .await
+            .unwrap(),
+        Admission::Admitted
+    );
+    tokio::time::sleep(Duration::from_millis(700)).await;
+    assert_eq!(
+        s.claim_build_slot(a, deps[2], t3, lease, 1).await.unwrap(),
+        Admission::Admitted,
+        "an expired claim of the same deployment is taken over"
+    );
+    // The slots go with their app's deployments.
+    s.remove_app(a, na).await.unwrap();
+    assert_eq!(
+        s.claim_build_slot(a, deps[2], t3, lease, 1)
+            .await
+            .unwrap_err()
+            .http_status(),
+        404
+    );
+}
+
 pub(crate) async fn run_all(h: &dyn Harness) {
     tenant_slugs_span_tenants(h).await;
     apps_stay_in_their_tenant(h).await;
@@ -2245,6 +2657,7 @@ pub(crate) async fn run_all(h: &dyn Harness) {
     approvals_stay_in_their_tenant(h).await;
     image_digests_are_set_once_by_their_tenant(h).await;
     sandbox_slots_follow_their_rules(h).await;
+    workspace_limits_count_only_their_tenant(h).await;
 }
 
 #[cfg(test)]
@@ -2267,6 +2680,9 @@ pub(crate) mod tests {
         }
         async fn app_node(&self, _: TenantId, _: UserId) -> NodeId {
             NodeId::new()
+        }
+        async fn set_workspace_limits(&self, t: TenantId, sb: Option<u32>, bd: Option<u32>) {
+            self.0.set_workspace_limits(t, sb, bd);
         }
     }
 
@@ -2453,6 +2869,21 @@ pub(crate) mod tests {
         }
         async fn app_node(&self, t: TenantId, u: UserId) -> NodeId {
             pg_app_node(&self.pool, t, u).await
+        }
+        async fn set_workspace_limits(&self, t: TenantId, sb: Option<u32>, bd: Option<u32>) {
+            let mut tx = self.pool.begin().await.unwrap();
+            sqlx::query("set local ruum.system = 'on'")
+                .execute(&mut *tx)
+                .await
+                .unwrap();
+            sqlx::query("update tenants set max_sandboxes = $2, max_builds = $3 where id = $1")
+                .bind(t.0)
+                .bind(sb.map(i64::from))
+                .bind(bd.map(i64::from))
+                .execute(&mut *tx)
+                .await
+                .unwrap();
+            tx.commit().await.unwrap();
         }
     }
 
