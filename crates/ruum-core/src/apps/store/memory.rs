@@ -444,33 +444,55 @@ impl AppStore for MemoryAppStore {
         Ok(Some(row))
     }
 
-    async fn insert_app_reusing(&self, ctx: &Context, app: NewApp) -> Result<Option<AppRow>> {
-        let mut st = self.st();
+    async fn insert_app_reusing(
+        &self,
+        ctx: &Context,
+        app: NewApp,
+        audit: &dyn crate::audit::AuditLog,
+        entry: crate::audit::NewAuditEntry,
+    ) -> Result<Option<AppRow>> {
         let tenant = ctx.tenant;
-        if st.apps.contains_key(&(tenant, app.node_id)) {
-            return Err(Error::api(
-                crate::error::ErrorCode::Conflict,
-                "the app row exists",
-            ));
-        }
         let key = (tenant, app.slug.clone());
-        if st.slug_held(tenant, &app.slug) || !st.app_slugs.contains_key(&key) {
-            return Ok(None);
-        }
-        let now = crate::now();
-        let row = AppRow {
-            tenant_id: tenant,
-            node_id: app.node_id,
-            slug: app.slug,
-            settings: app.settings,
-            live_deployment_id: None,
-            slug_fixed_at: None,
-            created_at: now,
-            updated_at: now,
+        let node = app.node_id;
+        let (row, before_owner, before_meta) = {
+            let mut st = self.st();
+            if st.apps.contains_key(&(tenant, app.node_id)) {
+                return Err(Error::api(
+                    crate::error::ErrorCode::Conflict,
+                    "the app row exists",
+                ));
+            }
+            if st.slug_held(tenant, &app.slug) || !st.app_slugs.contains_key(&key) {
+                return Ok(None);
+            }
+            let now = crate::now();
+            let row = AppRow {
+                tenant_id: tenant,
+                node_id: app.node_id,
+                slug: app.slug,
+                settings: app.settings,
+                live_deployment_id: None,
+                slug_fixed_at: None,
+                created_at: now,
+                updated_at: now,
+            };
+            let before_owner = st.app_slugs.insert(key.clone(), node);
+            let before_meta = st.slug_meta.remove(&key);
+            st.apps.insert((tenant, node), row.clone());
+            (row, before_owner, before_meta)
         };
-        st.app_slugs.insert(key.clone(), app.node_id);
-        st.slug_meta.remove(&key);
-        st.apps.insert((tenant, app.node_id), row.clone());
+        if let Err(e) = audit.record(ctx, entry).await {
+            // As the rollback of the Postgres transaction: the slug goes back to its old row.
+            let mut st = self.st();
+            st.apps.remove(&(tenant, node));
+            if let Some(o) = before_owner {
+                st.app_slugs.insert(key.clone(), o);
+            }
+            if let Some(m) = before_meta {
+                st.slug_meta.insert(key, m);
+            }
+            return Err(e);
+        }
         Ok(Some(row))
     }
 
@@ -529,34 +551,57 @@ impl AppStore for MemoryAppStore {
 
     async fn set_moved_from(
         &self,
-        tenant: TenantId,
+        ctx: &Context,
         target: NodeId,
         slugs: &[String],
-        _by: Uuid,
+        audit: &dyn crate::audit::AuditLog,
+        entry: crate::audit::NewAuditEntry,
     ) -> Result<Vec<String>> {
+        let tenant = ctx.tenant;
         let wanted = moved_from_input(slugs)?;
-        let mut st = self.st();
-        if !st.apps.contains_key(&(tenant, target)) {
-            return Err(Error::not_found("app"));
-        }
-        for (i, s) in slugs.iter().enumerate() {
-            let Some(r) = st.retired(tenant, s) else {
-                return Err(not_a_former_address(i));
-            };
-            if r.moved_to.is_some_and(|m| m != target) {
-                return Err(moved_elsewhere(s));
+        let before = {
+            let mut st = self.st();
+            if !st.apps.contains_key(&(tenant, target)) {
+                return Err(Error::not_found("app"));
             }
-        }
-        for ((t, s), m) in st.slug_meta.iter_mut() {
-            if *t == tenant && m.moved_to == Some(target) && !wanted.contains(s) {
-                m.moved_to = None;
+            for s in &wanted {
+                let Some(r) = st.retired(tenant, s) else {
+                    return Err(not_a_former_address(input_index(slugs, s)));
+                };
+                if r.moved_to.is_some_and(|m| m != target) {
+                    return Err(moved_elsewhere(s));
+                }
             }
-        }
-        for s in &wanted {
-            st.slug_meta
-                .entry((tenant, s.clone()))
-                .or_default()
-                .moved_to = Some(target);
+            let before: Vec<((TenantId, String), Option<NodeId>)> = st
+                .slug_meta
+                .iter()
+                .filter(|((t, _), _)| *t == tenant)
+                .map(|(k, m)| (k.clone(), m.moved_to))
+                .collect();
+            for ((t, s), m) in st.slug_meta.iter_mut() {
+                if *t == tenant && m.moved_to == Some(target) && !wanted.contains(s) {
+                    m.moved_to = None;
+                }
+            }
+            for s in &wanted {
+                st.slug_meta
+                    .entry((tenant, s.clone()))
+                    .or_default()
+                    .moved_to = Some(target);
+            }
+            before
+        };
+        if let Err(e) = audit.record(ctx, entry).await {
+            let mut st = self.st();
+            for s in &wanted {
+                if let Some(m) = st.slug_meta.get_mut(&(tenant, s.clone())) {
+                    m.moved_to = None;
+                }
+            }
+            for (k, moved) in before {
+                st.slug_meta.entry(k).or_default().moved_to = moved;
+            }
+            return Err(e);
         }
         Ok(wanted)
     }

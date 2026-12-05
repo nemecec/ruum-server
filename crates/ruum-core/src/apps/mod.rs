@@ -966,15 +966,18 @@ impl AppService {
 
     /// `createApp`.
     pub async fn create(&self, ctx: &Context, req: CreateApp) -> Result<Written<App>> {
-        Ok(self.create_reporting(ctx, req).await?.0)
+        Ok(self.create_reporting(ctx, req, None).await?.0)
     }
 
-    /// `createApp`, and whether the app got a former address of the tenant (card ADDR-1; the
-    /// API records the audit entry of a reuse).
+    /// `createApp`, and whether the app got a former address of the tenant (card ADDR-1). A
+    /// reuse records `audit.1` (the action and the client; the target and `data.slug` are
+    /// added here) in `audit.0`, in one unit with the change; without `audit` a reuse is an
+    /// internal error, never an unaudited change.
     pub async fn create_reporting(
         &self,
         ctx: &Context,
         req: CreateApp,
+        audit: Option<(&dyn crate::audit::AuditLog, crate::audit::NewAuditEntry)>,
     ) -> Result<(Written<App>, bool)> {
         refuse_share_link(ctx)?;
         let d = &self.deps;
@@ -1026,6 +1029,12 @@ impl AppService {
             Picked::Reuse(slug) => {
                 // One try: the slug is the name's own, and a race or a deleted app whose purge
                 // has not finished holds it (card ADDR-1).
+                let (log, entry) = audit.ok_or_else(|| {
+                    Error::Internal("a reuse of an app address needs the audit log".into())
+                })?;
+                let entry = entry
+                    .target("node", node)
+                    .data(serde_json::json!({ "slug": slug }));
                 let row = d
                     .store
                     .insert_app_reusing(
@@ -1035,6 +1044,8 @@ impl AppService {
                             slug,
                             settings,
                         },
+                        log,
+                        entry,
                     )
                     .await?
                     .ok_or_else(slugs::still_held)?;

@@ -194,6 +194,7 @@ impl World {
                     settings: None,
                     on_conflict: OnConflict::Fail,
                 },
+                Some((&*self.s.audit, moved_entry("app.address_reused"))),
             )
             .await
             .map(|(w, reused)| (w.value, reused))
@@ -1275,12 +1276,9 @@ async fn a_person_reuses_a_former_address_of_the_same_space() {
     assert!(!reused);
     assert_ne!(next.slug, "planner");
     w.s.nodes.purge(&w.o(), old.node.id).await.unwrap();
-    // The deleted app's row still holds the address until its purge runs.
-    assert_eq!(
-        status_hint(w.create_reusing(&w.m(), "Planner").await),
-        (409, "slug_retired".into())
-    );
     w.deliver().await;
+    // The folder keeps one node per name: that second app goes for good too.
+    w.delete_for_good(next.node.id).await;
     // Without the flag: 409 slug_retired, with the slug and, for a member, the old name.
     let err = w
         .create(&w.m(), "Planner", json!(null))
@@ -1299,7 +1297,13 @@ async fn a_person_reuses_a_former_address_of_the_same_space() {
         .unwrap_err()
         .to_api();
     assert_eq!(err.hint.as_deref(), Some("slug_retired"));
-    assert!(err.details.as_deref().unwrap().get("used_by_name").is_none());
+    assert!(
+        err.details
+            .as_deref()
+            .unwrap()
+            .get("used_by_name")
+            .is_none()
+    );
     let err = w.create_reusing(&agent, "Planner").await.unwrap_err();
     assert_eq!(err.http_status(), 403);
     assert_eq!(err.to_api().code, ErrorCode::UserRequired);
@@ -1314,9 +1318,26 @@ async fn a_person_reuses_a_former_address_of_the_same_space() {
     assert!(reused);
     assert_eq!(new.slug, "planner");
     assert_eq!(new.url, old.url);
-    assert_eq!(w.s.apps.store().count_apps(w.team.id).await.unwrap(), before + 1);
+    assert_eq!(
+        w.s.apps.store().count_apps(w.team.id).await.unwrap(),
+        before + 1
+    );
+    // The reuse is in the audit log, with the new app as its target.
+    let log =
+        w.s.audit
+            .list(&w.o(), crate::audit::AuditQuery::default())
+            .await
+            .unwrap();
+    assert!(
+        log.items.iter().any(|e| e.action == "app.address_reused"
+            && e.data["slug"] == "planner"
+            && e.target_id.as_deref() == Some(new.node.id.to_string().as_str())),
+        "{:?}",
+        log.items
+    );
     // The address is held again: a third app gets the next slug.
-    let third = w.create(&w.m(), "Planner", json!(null)).await.unwrap();
+    // ("Planner!" has the same own slug; the folder already has a node named "Planner".)
+    let third = w.create(&w.m(), "Planner!", json!(null)).await.unwrap();
     assert_ne!(third.slug, "planner");
 }
 
@@ -1366,17 +1387,21 @@ async fn a_moved_page_points_a_former_address_to_another_app() {
     // Agents and guests: not theirs to see or change.
     let agent = w.agent(w.member, Role::Manage).await;
     for c in [&agent, &ctx(w.team.id, w.guest)] {
-        let e = w
-            .s
-            .apps
-            .list_retired_addresses(c, PageRequest::default())
-            .await
-            .unwrap_err();
+        let e =
+            w.s.apps
+                .list_retired_addresses(c, PageRequest::default())
+                .await
+                .unwrap_err();
         assert_eq!(e.http_status(), 403);
     }
     assert_eq!(
         w.s.apps
-            .set_moved_from(&agent, grove.node.id, vec!["orchard".into()])
+            .set_moved_from(
+                &agent,
+                grove.node.id,
+                vec!["orchard".into()],
+                (&*w.s.audit, moved_entry("app.address_moved"))
+            )
             .await
             .unwrap_err()
             .to_api()
@@ -1387,14 +1412,24 @@ async fn a_moved_page_points_a_former_address_to_another_app() {
     assert_eq!(
         status_hint(
             w.s.apps
-                .set_moved_from(&w.m(), grove.node.id, vec!["orchard".into(), "grove".into()])
+                .set_moved_from(
+                    &w.m(),
+                    grove.node.id,
+                    vec!["orchard".into(), "grove".into()],
+                    (&*w.s.audit, moved_entry("app.address_moved"))
+                )
                 .await
         ),
         (422, "/slugs/1".into())
     );
     let set =
         w.s.apps
-            .set_moved_from(&w.m(), grove.node.id, vec!["orchard".into()])
+            .set_moved_from(
+                &w.m(),
+                grove.node.id,
+                vec!["orchard".into()],
+                (&*w.s.audit, moved_entry("app.address_moved")),
+            )
             .await
             .unwrap();
     assert_eq!(set.moved_from.len(), 1);
@@ -1427,7 +1462,12 @@ async fn a_moved_page_points_a_former_address_to_another_app() {
     assert_eq!(
         status_hint(
             w.s.apps
-                .set_moved_from(&w.m(), meadow.node.id, vec!["orchard".into()])
+                .set_moved_from(
+                    &w.m(),
+                    meadow.node.id,
+                    vec!["orchard".into()],
+                    (&*w.s.audit, moved_entry("app.address_moved"))
+                )
                 .await
         ),
         (409, "moved_elsewhere".into())
@@ -1446,10 +1486,20 @@ async fn a_moved_page_points_a_former_address_to_another_app() {
     );
     assert!(
         w.s.apps
-            .set_moved_from(&w.m(), grove.node.id, vec![])
+            .set_moved_from(
+                &w.m(),
+                grove.node.id,
+                vec![],
+                (&*w.s.audit, moved_entry("app.address_moved"))
+            )
             .await
             .unwrap()
             .moved_from
             .is_empty()
     );
+}
+
+/// An audit entry of ADDR-1 with only its action (the service adds the target and data).
+fn moved_entry(action: &str) -> crate::audit::NewAuditEntry {
+    crate::audit::NewAuditEntry::new(action)
 }

@@ -621,6 +621,12 @@ not_exposed:
   - operation: deleteAppSecret
     reason: user_only
     note: 'a person deletes a secret value; agents never handle secret values'
+  - operation: listRetiredAppAddresses
+    reason: user_only
+    note: 'former app addresses are a person''s choice (card ADDR-1); the list names deleted apps'
+  - operation: setAppMovedFrom
+    reason: user_only
+    note: 'a person chooses the moved page of a former app address (card ADDR-1)'
   - operation: addAppDomain
     reason: user_only
     note: 'a person adds a custom domain (public exposure)'
