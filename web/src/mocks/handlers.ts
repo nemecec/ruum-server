@@ -870,12 +870,12 @@ export const handlers: HttpHandler[] = [
   }),
   route('get', '/v1/trash', ({ tenant, query }) => {
     requireTenantHeader(tenant)
-    // `type` (card UI-3): the trashed nodes of the type, also inside a trashed folder, each with its trashed root.
+    // `type` (card UI-3): the trashed typed nodes of the type, also inside a trashed folder, each with its trashed root.
     const type = query.get('type')
     if (type !== null) {
       if (!type) throw new Fail(422, 'validation_failed', 'type has 1 to 255 characters')
       const items = db.nodes
-        .filter((n) => n.tenant_id === tenant && (n.type ?? '').toLowerCase() === type.toLowerCase())
+        .filter((n) => n.tenant_id === tenant && n.kind === 'typed' && (n.type ?? '').toLowerCase() === type.toLowerCase())
         .map((n) => ({ n, root: trashRootOf(n, tenant) }))
         .filter((x) => x.root)
         .map(({ n, root }) => ({ ...n, trashed_at: root!.trashed_at, trash_root: root!.id }))

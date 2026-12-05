@@ -1043,6 +1043,16 @@ async fn trash_by_type(w: &World, b: &dyn Backend) {
         .unwrap()
         .value;
     let note = mk(b, &m, file(boxed.id, "note.txt")).await;
+    // A file whose MIME type reads like the type: only typed nodes are listed.
+    let fake = mk(
+        b,
+        &m,
+        NewNode {
+            node_type: Some("database".into()),
+            ..file(boxed.id, "fake.db")
+        },
+    )
+    .await;
     let alone = s
         .create_typed(&m, typed(w.root, "Alone db"))
         .await
@@ -1070,7 +1080,7 @@ async fn trash_by_type(w: &World, b: &dyn Backend) {
     assert!(seen.contains(&(inner.id, boxed.id)), "{seen:?}");
     assert!(seen.contains(&(deeper.id, boxed.id)), "{seen:?}");
     assert!(seen.contains(&(alone.id, alone.id)), "{seen:?}");
-    assert!(!ids.contains(&note.id) && !ids.contains(&boxed.id));
+    assert!(!ids.contains(&note.id) && !ids.contains(&boxed.id) && !ids.contains(&fake.id));
     // A part of a type is not a match.
     assert!(list(m.clone(), "data").await.is_empty());
     // The guest manages "Deeper db" but not its root: hidden. A viewer without access sees none.
