@@ -525,7 +525,17 @@ export function FilesPage() {
                   />
                 )}
                 {moving && <MoveDialog nodes={moving} open onClose={() => setMoving(null)} onMove={(target) => move(moving, target)} />}
-                {appFrom && <NewAppDialog folder={appFrom} onClose={() => setAppFrom(null)} onCreated={reload} />}
+                {appFrom && (
+                  <NewAppDialog
+                    folder={appFrom}
+                    onClose={() => setAppFrom(null)}
+                    onCreated={() => {
+                      reload()
+                      // The new app can be updated from a folder now (card APP-2).
+                      deployable.reload()
+                    }}
+                  />
+                )}
                 {updateFrom && <UpdateFromFolderDialog folder={updateFrom} onClose={() => setUpdateFrom(null)} />}
                 {trashAsk && (
                   <ConfirmDialog
