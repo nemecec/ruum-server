@@ -750,7 +750,15 @@ pub struct SandboxSlot {
     pub lease_live: bool,
     /// The app's secret revision read before the spec of `instance` was made (card W-4).
     pub secrets_rev: Option<i64>,
+    /// The instances and pending starts that claims of this slot replaced, newest last, at most
+    /// [`SLOT_RETIRED_KEPT`] (Kimi re-check 3 of I6-15): the sweep stops such an instance when
+    /// the driver still lists it live (a stalled start that went on after its takeover). An
+    /// instance the slot never named (one of a release before I6-15) is never stopped by it.
+    pub retired: Vec<Uuid>,
 }
+
+/// How many replaced IDs a sandbox slot keeps ([`SandboxSlot::retired`]).
+pub const SLOT_RETIRED_KEPT: usize = 16;
 
 /// A claim of a sandbox slot for a start (card I6-15, [`AppStore::claim_sandbox_slot`]).
 #[derive(Clone, Copy, Debug)]
@@ -921,7 +929,7 @@ pub trait AppStore: Send + Sync {
 
     /// Claims the slot for a start (card I6-15). It wins when the slot is free: no instance or
     /// the one in `claim.replaces`, and no start or the abandoned one in `claim.abandoned`
-    /// whose lease ran out. The winner's slot names `claim.pending` under `claim.token` until
+    /// whose lease ran out. A win adds the replaced instance and pending start to `retired`. The winner's slot names `claim.pending` under `claim.token` until
     /// [`Self::end_sandbox_start`]. `Ok(None)`: claimed; `Ok(Some(slot))`: lost, with the slot
     /// as it is. The deployment must exist in the tenant.
     async fn claim_sandbox_slot(

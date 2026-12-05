@@ -15,6 +15,11 @@
 -- - `secrets_rev`: the app's secret revision read before the instance's spec was made (card
 --   W-4), so every replica's sweep stops the instance after a secret change, also a replica
 --   that did not start it.
+-- - `retired_ids`: the instances and pending starts that claims replaced, newest last (at most
+--   16). The sweep stops such an instance when the runtime still lists it live: a start that
+--   stalled past its lease went on after the takeover, and its replica then crashed (Kimi
+--   re-check of I6-15). An instance the slot never named (one of the previous release during a
+--   rolling deploy) is never stopped by it.
 --
 -- At most one of `instance_id` and `pending_id` is set.
 --
@@ -31,6 +36,7 @@ create table sandbox_slots (
     lease_token         uuid,
     lease_until         timestamptz,
     secrets_rev         bigint check (secrets_rev is null or secrets_rev >= 0),
+    retired_ids         uuid[] not null default '{}' check (cardinality(retired_ids) <= 16),
     updated_at          timestamptz not null default now(),
     primary key (tenant_id, deployment_id, environment),
     foreign key (tenant_id, deployment_id)

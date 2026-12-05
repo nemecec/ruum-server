@@ -37,11 +37,12 @@
 //!   start was cancelled) has no owner any more: its pending instance, if the driver made any
 //!   of it, is stopped before the slot is taken over, so it never runs beside the new one and
 //!   a half-made run is never served. A start that ends after another replica took its slot
-//!   over stops its own instance. As a last line, the sweep lists the deployment's live
-//!   instances in the driver ([`RuntimeDriver::instances_of`]) and stops each one the slot
-//!   names neither as its instance nor as its pending start: every start claims the slot with
-//!   its ID before anything is made, so such an instance is stale (a stalled start that went
-//!   on after its takeover, and whose replica then crashed). The slot carries the secret revision of the instance's spec, so every
+//!   over stops its own instance. As a last line, the slot keeps the IDs its claims replaced,
+//!   and the sweep stops each of them that the driver still lists live
+//!   ([`RuntimeDriver::instances_of`]): a stalled start that went on after its takeover, and
+//!   whose replica then crashed. An instance the slot never named (the previous release's,
+//!   during a rolling deploy) is left alone, except when its deployment no longer serves:
+//!   then every live instance of it stops. The slot carries the secret revision of the instance's spec, so every
 //!   replica's sweep judges it the same (card W-4). Each driver call still takes the tenant,
 //!   and an instance from the slot is used only when the driver's status names exactly the
 //!   key's tenant, app, deployment and environment.
@@ -373,6 +374,8 @@ impl SandboxDirectory {
                 Err(_) => continue,
             };
             if matches!(st.state, InstanceState::Stopped | InstanceState::Exited(_)) {
+                // Its replaced instances may still run (Kimi re-check 3 of I6-15).
+                stopped += self.inner.reconcile(&key, &st.identity, false).await;
                 continue;
             }
             let store = &self.inner.store;
@@ -401,14 +404,18 @@ impl SandboxDirectory {
                 _ => false,
             };
             if keep && !stale {
-                stopped += self.inner.reconcile(&key, &st.identity).await;
+                stopped += self.inner.reconcile(&key, &st.identity, false).await;
                 continue;
             }
             match self.inner.driver.stop(tenant, id).await {
                 Ok(()) => {
+                    stopped += 1;
+                    // Before the key is dropped (Kimi re-check 3 of I6-15): a deployment that
+                    // no longer serves loses every live instance; after a secret change, the
+                    // replaced instances that still run stop too.
+                    stopped += self.inner.reconcile(&key, &st.identity, !keep).await;
                     self.inner.drop_instance(&key, id);
                     self.inner.clear_shared(&key, id).await;
-                    stopped += 1;
                 }
                 Err(e) => {
                     tracing::warn!(target: "ruum::apps", code = e.code(), "could not stop the instance of a retired deployment; the next sweep tries again")
@@ -528,12 +535,19 @@ impl Inner {
             .unwrap_or((None, 0))
     }
 
-    /// Stops the instances of the key's deployment that the shared slot names neither as its
-    /// instance nor as its pending start (card I6-15; Kimi re-check 2). Every start claims the
-    /// slot with its instance ID before the driver makes anything, so an instance outside the
-    /// slot is stale: a start that went on after its slot was taken over (a stalled replica)
-    /// and whose replica then crashed, or failed to stop it. The count of stopped instances.
-    async fn reconcile(&self, key: &Key, identity: &crate::runtime::WorkloadIdentity) -> usize {
+    /// Stops the live instances of the key's deployment that the shared slot replaced (card
+    /// I6-15; Kimi re-checks 2 and 3): the IDs in its `retired` list that it names neither as
+    /// its instance nor as its pending start. Such an instance is stale: a start that stalled
+    /// past its lease went on after its takeover, and its replica then crashed or could not
+    /// stop it. An instance the slot never named (one of a release before I6-15, during a
+    /// rolling deploy) is left alone. With `all` (the deployment no longer serves), every live
+    /// instance of the deployment stops. The count of stopped instances.
+    async fn reconcile(
+        &self,
+        key: &Key,
+        identity: &crate::runtime::WorkloadIdentity,
+        all: bool,
+    ) -> usize {
         let (tenant, deployment, env) = *key;
         if identity.tenant != tenant
             || identity.deployment != deployment
@@ -548,23 +562,33 @@ impl Inner {
                 return 0;
             }
         };
-        // The slot is read after the list: an instance made after the list is not in it, and
-        // one in the list was claimed before it was made.
-        let slot = match self
-            .store
-            .sandbox_slot(tenant, deployment, record_env_of(env))
-            .await
-        {
-            Ok(Some(slot)) => slot,
-            // No slot or a store error decides nothing.
-            _ => return 0,
+        if listed.is_empty() {
+            return 0;
+        }
+        let stale: Vec<InstanceId> = if all {
+            listed
+        } else {
+            let slot = match self
+                .store
+                .sandbox_slot(tenant, deployment, record_env_of(env))
+                .await
+            {
+                Ok(Some(slot)) => slot,
+                // No slot or a store error decides nothing.
+                _ => return 0,
+            };
+            listed
+                .into_iter()
+                .filter(|id| {
+                    slot.retired.contains(&id.0)
+                        && slot.instance != Some(id.0)
+                        && slot.pending != Some(id.0)
+                })
+                .collect()
         };
         let mut stopped = 0;
-        for id in listed {
-            if slot.instance == Some(id.0) || slot.pending == Some(id.0) {
-                continue;
-            }
-            tracing::warn!(target: "ruum::apps", "an instance of a deployment that its sandbox slot does not name is stopped (card I6-15)");
+        for id in stale {
+            tracing::warn!(target: "ruum::apps", "a stale instance of a sandbox deployment is stopped (card I6-15)");
             match self.driver.stop(tenant, id).await {
                 Ok(()) => stopped += 1,
                 Err(e) => {
@@ -2140,15 +2164,62 @@ mod tests {
         };
         assert_eq!(r.running(&row).await, vec![id]);
 
-        // 10. Reconciliation (Kimi re-check 2): an instance of the deployment that the slot
-        //     does not name (a stalled start that went on after its takeover, whose replica
-        //     then crashed) is stopped by the sweep; a pending start the slot names is not.
+        // 10. Reconciliation (Kimi re-checks 2 and 3): a stalled replica's start that went on
+        //     after its takeover (its replica then crashed) is stopped by the sweep; an
+        //     instance the slot never named (the previous release's) is left alone until its
+        //     deployment no longer serves; a pending start the slot names is not stopped.
+        let row10 = r.row().await;
+        let stalled = SlotClaim {
+            pending: Uuid::now_v7(),
+            token: Uuid::now_v7(),
+            lease: Duration::ZERO,
+            replaces: None,
+            abandoned: None,
+        };
+        r.stores[0]
+            .claim_sandbox_slot(r.tenant, row10.id, RecordEnv::Preview, stalled)
+            .await
+            .unwrap();
+        // The takeover finds nothing made yet and starts its own instance.
+        d1.upstream(&q(&row10)).await.unwrap();
+        let current = d1.instance_of(&q(&row10)).expect("taken over");
+        // The stalled start goes on and makes its instance; its replica crashes.
         let stale = r
             .driver
-            .start_as(spec_for(identity_of(&row), Vec::new()), InstanceId::new())
+            .start_as(
+                spec_for(identity_of(&row10), Vec::new()),
+                InstanceId(stalled.pending),
+            )
             .await
             .unwrap()
             .id;
+        let unnamed = r
+            .driver
+            .start_as(spec_for(identity_of(&row10), Vec::new()), InstanceId::new())
+            .await
+            .unwrap()
+            .id;
+        assert_eq!(d1.sweep().await, 1, "the stale instance only");
+        let state = |i: InstanceId| {
+            let d = r.driver.clone();
+            let t = r.tenant;
+            async move { d.status(t, i).await.unwrap().state }
+        };
+        assert_eq!(state(stale).await, InstanceState::Stopped);
+        assert_ne!(state(current).await, InstanceState::Stopped);
+        assert_ne!(state(unnamed).await, InstanceState::Stopped);
+        assert_ne!(state(id).await, InstanceState::Stopped);
+        // The deployment no longer serves: every live instance of it stops.
+        assert!(
+            r.stores[0]
+                .set_deployment_state(r.tenant, row10.id, DeploymentState::Superseded)
+                .await
+                .unwrap()
+        );
+        assert_eq!(d1.sweep().await, 2, "its instance and the unnamed one");
+        assert_eq!(state(current).await, InstanceState::Stopped);
+        assert_eq!(state(unnamed).await, InstanceState::Stopped);
+        assert_ne!(state(id).await, InstanceState::Stopped);
         let pending = SlotClaim {
             pending: Uuid::now_v7(),
             token: Uuid::now_v7(),
@@ -2185,15 +2256,6 @@ mod tests {
             .await
             .unwrap();
         let before = r.starts();
-        assert_eq!(d1.sweep().await, 1, "the stale instance");
-        assert_eq!(
-            r.driver.status(r.tenant, stale).await.unwrap().state,
-            InstanceState::Stopped
-        );
-        assert_ne!(
-            r.driver.status(r.tenant, id).await.unwrap().state,
-            InstanceState::Stopped
-        );
         // The other deployment's slot names its instance as pending (a start in progress):
         // the sweep leaves it.
         assert_eq!(held.sweep().await, 0);

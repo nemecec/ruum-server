@@ -2034,6 +2034,31 @@ pub(crate) async fn sandbox_slots_follow_their_rules(h: &dyn Harness) {
         (slot.instance, slot.pending, slot.secrets_rev),
         (Some(i), None, Some(7))
     );
+    // The IDs that claims replaced are kept, newest last, at most SLOT_RETIRED_KEPT; a
+    // registration keeps them.
+    let slot = s.sandbox_slot(a, d, env).await.unwrap().unwrap();
+    for replaced in [c1.pending, c3.pending, c5.pending] {
+        assert!(slot.retired.contains(&replaced), "{replaced}");
+    }
+    assert!(!slot.retired.contains(&i));
+    let mut instances = vec![i];
+    for _ in 0..(SLOT_RETIRED_KEPT + 4) {
+        let last = *instances.last().unwrap();
+        let c = claim(Some(last), None, 60);
+        assert_eq!(s.claim_sandbox_slot(a, d, env, c).await.unwrap(), None);
+        assert!(
+            s.end_sandbox_start(a, d, env, c.token, Some(c.pending), None)
+                .await
+                .unwrap()
+        );
+        instances.push(c.pending);
+    }
+    let slot = s.sandbox_slot(a, d, env).await.unwrap().unwrap();
+    assert_eq!(
+        slot.retired,
+        instances[instances.len() - 1 - SLOT_RETIRED_KEPT..instances.len() - 1].to_vec()
+    );
+    assert_eq!(slot.instance, instances.last().copied());
     // The slot goes with its app's deployments.
     s.remove_app(a, n).await.unwrap();
     assert_eq!(s.sandbox_slot(a, d, env).await.unwrap(), None);

@@ -19,7 +19,7 @@ async fn read_slot(
 ) -> Result<Option<SandboxSlot>> {
     let row = sqlx::query(
         "select instance_id, pending_id, coalesce(lease_until > now(), false) as lease_live, \
-         secrets_rev from sandbox_slots where tenant_id = $1 and deployment_id = $2 \
+         secrets_rev, retired_ids from sandbox_slots where tenant_id = $1 and deployment_id = $2 \
          and environment = $3::text::app_environment",
     )
     .bind(tenant)
@@ -33,6 +33,7 @@ async fn read_slot(
             pending: r.try_get("pending_id")?,
             lease_live: r.try_get("lease_live")?,
             secrets_rev: r.try_get("secrets_rev")?,
+            retired: r.try_get("retired_ids")?,
         })
     })
     .transpose()
@@ -1015,7 +1016,11 @@ impl AppStore for PgAppStore {
              on conflict (tenant_id, deployment_id, environment) do update set \
              instance_id = null, pending_id = excluded.pending_id, \
              lease_token = excluded.lease_token, lease_until = excluded.lease_until, \
-             secrets_rev = null, updated_at = now() \
+             secrets_rev = null, updated_at = now(), \
+             retired_ids = (sandbox_slots.retired_ids || array_remove( \
+             array[sandbox_slots.pending_id, sandbox_slots.instance_id], null)) \
+             [greatest(1, cardinality(sandbox_slots.retired_ids || array_remove( \
+             array[sandbox_slots.pending_id, sandbox_slots.instance_id], null)) - $9 + 1) :] \
              where (sandbox_slots.instance_id is null or sandbox_slots.instance_id = $7::uuid) \
              and (sandbox_slots.pending_id is null or (sandbox_slots.pending_id = $8::uuid \
              and (sandbox_slots.lease_until is null or sandbox_slots.lease_until <= now())))",
@@ -1028,6 +1033,7 @@ impl AppStore for PgAppStore {
         .bind(claim.lease.as_secs_f64())
         .bind(claim.replaces)
         .bind(claim.abandoned)
+        .bind(SLOT_RETIRED_KEPT as i32)
         .execute(&mut *tx)
         .await?
         .rows_affected()
@@ -1047,6 +1053,7 @@ impl AppStore for PgAppStore {
                 pending: None,
                 lease_live: false,
                 secrets_rev: None,
+                retired: Vec::new(),
             }))
         })
     }

@@ -29,13 +29,14 @@ struct Inner {
 }
 
 /// One sandbox slot (the columns of `sandbox_slots`).
-#[derive(Clone, Copy, Default)]
+#[derive(Clone, Default)]
 struct MemSlot {
     instance: Option<Uuid>,
     pending: Option<Uuid>,
     token: Option<Uuid>,
     lease_until: Option<std::time::Instant>,
     secrets_rev: Option<i64>,
+    retired: Vec<Uuid>,
 }
 
 impl MemSlot {
@@ -49,6 +50,7 @@ impl MemSlot {
             pending: self.pending,
             lease_live: self.lease_live(now),
             secrets_rev: self.secrets_rev,
+            retired: self.retired.clone(),
         }
     }
 }
@@ -595,12 +597,17 @@ impl AppStore for MemoryAppStore {
         if !(instance_free && start_free) {
             return Ok(Some(slot.view(now)));
         }
+        let mut retired = std::mem::take(&mut slot.retired);
+        retired.extend(slot.pending.iter().chain(slot.instance.iter()));
+        let cut = retired.len().saturating_sub(SLOT_RETIRED_KEPT);
+        retired.drain(..cut);
         *slot = MemSlot {
             instance: None,
             pending: Some(claim.pending),
             token: Some(claim.token),
             lease_until: Some(now + claim.lease),
             secrets_rev: None,
+            retired,
         };
         Ok(None)
     }
@@ -621,6 +628,7 @@ impl AppStore for MemoryAppStore {
                     *slot = MemSlot {
                         instance,
                         secrets_rev: instance.and(secrets_rev),
+                        retired: std::mem::take(&mut slot.retired),
                         ..MemSlot::default()
                     };
                     true
@@ -658,14 +666,16 @@ impl AppStore for MemoryAppStore {
         if !st.deployments.contains_key(&(tenant, deployment)) {
             return Err(Error::not_found("deployment"));
         }
-        st.sandbox_slots.insert(
-            (tenant, deployment, environment),
-            MemSlot {
-                instance: Some(instance),
-                secrets_rev,
-                ..MemSlot::default()
-            },
-        );
+        let slot = st
+            .sandbox_slots
+            .entry((tenant, deployment, environment))
+            .or_default();
+        *slot = MemSlot {
+            instance: Some(instance),
+            secrets_rev,
+            retired: std::mem::take(&mut slot.retired),
+            ..MemSlot::default()
+        };
         Ok(())
     }
 
@@ -680,7 +690,10 @@ impl AppStore for MemoryAppStore {
         Ok(
             match st.sandbox_slots.get_mut(&(tenant, deployment, environment)) {
                 Some(slot) if slot.instance == Some(instance) => {
-                    *slot = MemSlot::default();
+                    *slot = MemSlot {
+                        retired: std::mem::take(&mut slot.retired),
+                        ..MemSlot::default()
+                    };
                     true
                 }
                 _ => false,
