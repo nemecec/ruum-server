@@ -2690,7 +2690,7 @@
       "maxLength": 25
     },
     "conflict.question": {
-      "description": "Upload question when items with the same name are already in the folder. Question: what to do with all {n} items.",
+      "description": "Upload question when items with the same name are already in the folder. Question: what to do with all {n} items. {itemKind} is file today (an upload conflict is always about files); folder and other are there for later.",
       "tone": "neutral",
       "maxLength": 50
     },
@@ -2705,7 +2705,7 @@
       "maxLength": 20
     },
     "conflict.title": {
-      "description": "Upload question when items with the same name are already in the folder. Title: {n} items are already here.",
+      "description": "Upload question when items with the same name are already in the folder. Title: {n} items are already here. {itemKind} is file today (an upload conflict is always about files); folder and other are there for later.",
       "tone": "neutral",
       "maxLength": 50
     },
@@ -3810,12 +3810,12 @@
       "maxLength": 160
     },
     "error.name_taken": {
-      "description": "Error note for people, shown where the problem is (field, row, dialog). It maps an API error code. Calm and exact: say what happened, then what to do. No jokes, no blame. An item with this name is already in the folder.",
+      "description": "Error note for people, shown where the problem is (field, row, dialog). It maps an API error code. Calm and exact: say what happened, then what to do. No jokes, no blame. An item with this name is already in the folder. {itemKind} is the kind of the item that has the name: file, folder, or other when the screen does not know it.",
       "tone": "calm",
       "maxLength": 160
     },
     "error.name_taken.named": {
-      "description": "Error note for people, shown where the problem is (field, row, dialog). It maps an API error code. Calm and exact: say what happened, then what to do. No jokes, no blame. The same, with the name {name}.",
+      "description": "Error note for people, shown where the problem is (field, row, dialog). It maps an API error code. Calm and exact: say what happened, then what to do. No jokes, no blame. The same, with the name {name}. {itemKind} is the kind of the item that has the name: file, folder, or other when the screen does not know it.",
       "tone": "calm",
       "maxLength": 160
     },
@@ -3825,7 +3825,7 @@
       "maxLength": 160
     },
     "error.not_found": {
-      "description": "Error note for people, shown where the problem is (field, row, dialog). It maps an API error code. Calm and exact: say what happened, then what to do. No jokes, no blame. The item is not there any more.",
+      "description": "Error note for people, shown where the problem is (field, row, dialog). It maps an API error code. Calm and exact: say what happened, then what to do. No jokes, no blame. The item is not there any more. {itemKind} is the kind of the item the person worked on: file, folder, or other when it is not known (also for pages that are not items).",
       "tone": "calm",
       "maxLength": 160
     },
@@ -3915,7 +3915,7 @@
       "maxLength": 160
     },
     "error.version_mismatch": {
-      "description": "Error note for people, shown where the problem is (field, row, dialog). It maps an API error code. Calm and exact: say what happened, then what to do. No jokes, no blame. Someone else changed the item a moment ago.",
+      "description": "Error note for people, shown where the problem is (field, row, dialog). It maps an API error code. Calm and exact: say what happened, then what to do. No jokes, no blame. Someone else changed the item a moment ago. {itemKind} is the kind of the item: file, folder, or other when it is not known.",
       "tone": "calm",
       "maxLength": 160
     },
@@ -4100,7 +4100,7 @@
       "maxLength": 40
     },
     "files.moved": {
-      "description": "Files page: the list of items in a folder, the selection bar, the welcome card and the empty states. Toast after a move of several items. {folder} is the target.",
+      "description": "Files page: the list of items in a folder, the selection bar, the welcome card and the empty states. Toast after a move of several items. {folder} is the target. {itemKind} is the kind of the items: file (all are files), folder (all are folders) or other (a mix, an app or a database, or not known): name the kind in each branch.",
       "tone": "neutral",
       "maxLength": 70
     },
@@ -4110,7 +4110,7 @@
       "maxLength": 70
     },
     "files.movedBack": {
-      "description": "Files page: the list of items in a folder, the selection bar, the welcome card and the empty states. Toast after Undo of a move, several items.",
+      "description": "Files page: the list of items in a folder, the selection bar, the welcome card and the empty states. Toast after Undo of a move, several items. {itemKind} is the kind of the items: file (all are files), folder (all are folders) or other (a mix, an app or a database, or not known): name the kind in each branch.",
       "tone": "neutral",
       "maxLength": 50
     },
@@ -4140,7 +4140,7 @@
       "maxLength": 40
     },
     "files.restored": {
-      "description": "Files page: the list of items in a folder, the selection bar, the welcome card and the empty states. Toast after Undo of a move to the trash, several items.",
+      "description": "Files page: the list of items in a folder, the selection bar, the welcome card and the empty states. Toast after Undo of a move to the trash, several items. {itemKind} is the kind of the items: file (all are files), folder (all are folders) or other (a mix, an app or a database, or not known): name the kind in each branch.",
       "tone": "neutral",
       "maxLength": 50
     },
@@ -4160,7 +4160,7 @@
       "maxLength": 40
     },
     "files.selected": {
-      "description": "Files page: the list of items in a folder, the selection bar, the welcome card and the empty states. Selection bar: how many items are selected.",
+      "description": "Files page: the list of items in a folder, the selection bar, the welcome card and the empty states. Selection bar: how many items are selected. {itemKind} is the kind of the items: file (all are files), folder (all are folders) or other (a mix, an app or a database, or not known): name the kind in each branch.",
       "tone": "neutral",
       "maxLength": 30
     },
@@ -4210,12 +4210,12 @@
       "maxLength": 60
     },
     "files.trashApp.titleMany": {
-      "description": "Files page: the list of items in a folder, the selection bar, the welcome card and the empty states. Confirm dialog title before moving selected items to the trash when web apps go with them.",
+      "description": "Files page: the list of items in a folder, the selection bar, the welcome card and the empty states. Confirm dialog title before moving selected items to the trash when web apps go with them. {itemKind} is the kind of the items: file (all are files), folder (all are folders) or other (a mix, an app or a database, or not known): name the kind in each branch.",
       "tone": "calm",
       "maxLength": 60
     },
     "files.trashed": {
-      "description": "Files page: the list of items in a folder, the selection bar, the welcome card and the empty states. Toast after moving several items to the trash; it has an Undo button.",
+      "description": "Files page: the list of items in a folder, the selection bar, the welcome card and the empty states. Toast after moving several items to the trash; it has an Undo button. {itemKind} is the kind of the items: file (all are files), folder (all are folders) or other (a mix, an app or a database, or not known): name the kind in each branch.",
       "tone": "neutral",
       "maxLength": 60
     },
@@ -4910,7 +4910,7 @@
       "maxLength": 60
     },
     "move.title": {
-      "description": "Move dialog. Dialog title: move several items.",
+      "description": "Move dialog. Dialog title: move several items. {itemKind} is the kind of the items: file (all are files), folder (all are folders) or other (a mix, an app or a database, or not known): name the kind in each branch.",
       "tone": "neutral",
       "maxLength": 50
     },
@@ -5430,12 +5430,12 @@
       "maxLength": 160
     },
     "share.add.inSpace": {
-      "description": "Share dialog of an item: people with access, adding people, the link, the sharing rule. Note: {name} is in {space} and finds {item} under Shared with me (a page name); no email.",
+      "description": "Share dialog of an item: people with access, adding people, the link, the sharing rule. Note: {name} is in {space} and finds {item} under Shared with me (a page name); no email. {itemKind} is the kind of the shared item: file, folder, or other (an app or a database). English uses {item} in every branch.",
       "tone": "neutral",
       "maxLength": 160
     },
     "share.add.outside": {
-      "description": "Share dialog of an item: people with access, adding people, the link, the sharing rule. Note: {email} is outside the space; to open {item} they join as a guest (the helper above already says they sign in with this address). {personal} is yes in a personal space, whose name is a person's name: then say \"your personal space\".",
+      "description": "Share dialog of an item: people with access, adding people, the link, the sharing rule. Note: {email} is outside the space; to open {item} they join as a guest (the helper above already says they sign in with this address). {personal} is yes in a personal space, whose name is a person's name: then say \"your personal space\". {itemKind} is the kind of the shared item: file, folder, or other (an app or a database). English uses {item} in every branch.",
       "tone": "neutral",
       "maxLength": 170
     },
@@ -5445,7 +5445,7 @@
       "maxLength": 260
     },
     "share.add.useLink": {
-      "description": "Share dialog of an item: people with access, adding people, the link, the sharing rule. Offer: use a link instead. <button> marks a button: keep the tags.",
+      "description": "Share dialog of an item: people with access, adding people, the link, the sharing rule. Offer: use a link instead. <button> marks a button: keep the tags. {itemKind} is the kind of the shared item: file, folder, or other (an app or a database). English uses {item} in every branch.",
       "tone": "neutral",
       "maxLength": 170
     },
@@ -6085,7 +6085,7 @@
       "maxLength": 30
     },
     "trash.emptied": {
-      "description": "Trash page. Deleting for good cannot be undone: those texts are calm and exact. Toast: deleted all items for good.",
+      "description": "Trash page. Deleting for good cannot be undone: those texts are calm and exact. Toast: deleted all items for good. {itemKind} is the kind of the items: file (all are files), folder (all are folders) or other (a mix, an app or a database, or not known): name the kind in each branch.",
       "tone": "calm",
       "maxLength": 60
     },
@@ -6095,7 +6095,7 @@
       "maxLength": 20
     },
     "trash.empty.confirm": {
-      "description": "Trash page. Deleting for good cannot be undone: those texts are calm and exact. Confirm button: delete {n} items for good.",
+      "description": "Trash page. Deleting for good cannot be undone: those texts are calm and exact. Confirm button: delete {n} items for good. {itemKind} is the kind of the items: file (all are files), folder (all are folders) or other (a mix, an app or a database, or not known): name the kind in each branch.",
       "tone": "calm",
       "maxLength": 40
     },
@@ -6110,7 +6110,7 @@
       "maxLength": 110
     },
     "trash.empty.title": {
-      "description": "Trash page. Deleting for good cannot be undone: those texts are calm and exact. Title: delete {n} items for good? A question.",
+      "description": "Trash page. Deleting for good cannot be undone: those texts are calm and exact. Title: delete {n} items for good? A question. {itemKind} is the kind of the items: file (all are files), folder (all are folders) or other (a mix, an app or a database, or not known): name the kind in each branch.",
       "tone": "calm",
       "maxLength": 60
     },

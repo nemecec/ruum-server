@@ -27,7 +27,7 @@ import {
   useToast,
   VisuallyHidden,
 } from '../../ui'
-import { t } from '../../i18n'
+import { itemKindOf, t } from '../../i18n'
 
 /** The trash: restore items, delete them for good, or empty the trash (copy.md 3.7). */
 export function TrashPage() {
@@ -64,6 +64,8 @@ export function TrashPage() {
   }
 
   const n = trash.data?.items.length ?? 0
+  // The kind of everything in the trash, when the page holds all of it (card ET-KIND).
+  const itemKind = trash.data && !trash.data.nextCursor ? itemKindOf(trash.data.items) : 'other'
   // The days of the plan, when the person may read the limits (guests may not).
   const limits = useApi(
     () => unwrap(client.GET('/v1/tenants/{tenant_id}/limits', { params: { path: { tenant_id: tenant.id } } })).catch(() => null),
@@ -78,13 +80,14 @@ export function TrashPage() {
         {n > 0 && (
           <ConfirmButton
             label={t('trash.empty')}
-            title={trash.data?.nextCursor ? t('trash.empty.titleAll') : t('trash.empty.title', { n })}
+            title={trash.data?.nextCursor ? t('trash.empty.titleAll') : t('trash.empty.title', { n, itemKind })}
             message={t('trash.empty.message')}
-            confirmLabel={trash.data?.nextCursor ? t('trash.empty.confirmAll') : t('trash.empty.confirm', { n })}
+            confirmLabel={trash.data?.nextCursor ? t('trash.empty.confirmAll') : t('trash.empty.confirm', { n, itemKind })}
             danger
             onConfirm={async () => {
               const res = await unwrap(client.POST('/v1/trash/empty'))
-              toast(t('trash.emptied', { n: res.purged }))
+              // The count of the server names the same items only when it is the count on the page.
+              toast(t('trash.emptied', { n: res.purged, itemKind: res.purged === n ? itemKind : 'other' }))
               trash.reload()
             }}
           />

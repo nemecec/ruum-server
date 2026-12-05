@@ -27,7 +27,7 @@ import { downloadNode, newVersionTarget, previewNode, type Node } from './api'
 import { NameDialog } from './dialogs'
 import { ShareDialog } from './ShareDialog'
 import { useUploads } from './useUploads'
-import { t, tr } from '../../i18n'
+import { itemKindOf, t, tr } from '../../i18n'
 
 /** The details of an item and its actions, shown beside the file list. */
 export function NodeDetails(props: {
@@ -107,7 +107,7 @@ export function NodeDetails(props: {
         </Fact>
         {node.my_role && <Fact label={t('shared.access')}>{roleLabels[node.my_role]}</Fact>}
       </Facts>
-      <ErrorNote error={error} context={{ name: node.name }} />
+      <ErrorNote error={error} context={{ name: node.name, kind: itemKindOf([node]) }} />
       {/* The main actions as buttons, the rest in the row menu (design-system 4.4, 4.7). */}
       <Actions align="start">
         {node.kind === 'file' && (

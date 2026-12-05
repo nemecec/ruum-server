@@ -434,7 +434,8 @@ export function ConflictDialog(props: { names: string[]; onChoose: (choice: Conf
   const [choice, setChoice] = useState<ConflictChoice>('version')
   const [error, setError] = useState<unknown>()
   const [busy, setBusy] = useState(false)
-  const title = names.length === 1 ? t('conflict.title.one', { name: names[0] }) : t('conflict.title', { n: names.length })
+  // An upload conflict is always about files (`itemKind` of the messages, card ET-KIND).
+  const title = names.length === 1 ? t('conflict.title.one', { name: names[0] }) : t('conflict.title', { n: names.length, itemKind: 'file' })
   const one = names.length === 1
   return (
     <Dialog title={title} open onClose={props.onClose}>
@@ -461,7 +462,7 @@ export function ConflictDialog(props: { names: string[]; onChoose: (choice: Conf
             {names.length > 8 && <li>{t('conflict.more', { n: names.length - 8 })}</li>}
           </ProseList>
         )}
-        <Fieldset legend={one ? t('conflict.question.one') : t('conflict.question', { n: names.length })}>
+        <Fieldset legend={one ? t('conflict.question.one') : t('conflict.question', { n: names.length, itemKind: 'file' })}>
           <Radio
             name="conflict"
             checked={choice === 'version'}

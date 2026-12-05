@@ -52,7 +52,7 @@ describe('folder upload (card UI-APPS)', () => {
 
     const seen = recordRequests()
     await user.upload(screen.getByLabelText('Upload a folder'), site())
-    const d = await dialog('3 items are already here')
+    const d = await dialog('3 files are already here')
     expect(within(d).getByText('site/assets/app.css')).toBeInTheDocument()
     expect(within(d).getByRole('radio', { name: 'Save as a new version' })).toBeChecked()
     await user.click(within(d).getByRole('button', { name: 'Continue' }))

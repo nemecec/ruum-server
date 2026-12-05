@@ -151,12 +151,13 @@ describe('uploads, conflicts and the file list', () => {
     await user.click(await screen.findByRole('checkbox', { name: 'Select plan.txt' }))
     await user.click(screen.getByRole('checkbox', { name: 'Select report.txt' }))
     const bar = screen.getByRole('region', { name: 'Selection' })
-    expect(within(bar).getByText('2 items selected')).toBeInTheDocument()
+    // Two files: the messages name the kind (card ET-KIND).
+    expect(within(bar).getByText('2 files selected')).toBeInTheDocument()
     await user.click(within(bar).getByRole('button', { name: 'Move to trash' }))
-    expect(await screen.findByText('Moved 2 items to the trash.')).toBeInTheDocument()
+    expect(await screen.findByText('Moved 2 files to the trash.')).toBeInTheDocument()
     await waitFor(() => expect(screen.queryByRole('button', { name: 'plan.txt' })).not.toBeInTheDocument())
     await user.click(screen.getByRole('button', { name: 'Undo' }))
-    expect(await screen.findByText('Restored 2 items.')).toBeInTheDocument()
+    expect(await screen.findByText('Restored 2 files.')).toBeInTheDocument()
     expect(await screen.findByRole('button', { name: 'plan.txt' })).toBeInTheDocument()
   })
 
