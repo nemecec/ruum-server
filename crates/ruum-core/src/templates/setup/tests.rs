@@ -2093,3 +2093,52 @@ async fn a_held_get_reads_at_a_bounded_rate() {
     // The first read, one per gap of the hold, and the last: far below the writes.
     assert!(reads <= 8, "{reads} reads for {writes} writes");
 }
+
+/// Kimi re-check of L-2, 1: a step checks the agent before each of its writes, not only before
+/// the step: a disabled agent stops the copy before its first file and the grants before their
+/// first grant.
+#[tokio::test]
+async fn a_disabled_agent_stops_inside_a_step() {
+    let w = world().await;
+    let a = w.agent(w.owner, Some(w.projects), Role::Manage).await;
+    let agent = crate::ids::AgentId(a.actor.actor.id.0);
+    // Copy: control first (an active agent copies), then disabled.
+    let (mut r, path) = hand_runner(&w, &a, "gallery:static-site", w.projects, "active").await;
+    let copy = r.plan.actions[0].clone();
+    r.run_action(&copy, &path).await.unwrap();
+    assert!(w.child(r.project.id, "app.tar.gz").await.is_some());
+    let (mut r, path) = hand_runner(&w, &a, "gallery:static-site", w.projects, "stopped").await;
+    w.s.agents.set_disabled(&w.o(), agent, true).await.unwrap();
+    let (status, msg) = code(r.run_action(&copy, &path).await);
+    assert_eq!(status, 422);
+    assert!(msg.contains(AGENT_GONE_MESSAGE), "{msg}");
+    assert!(w.child(r.project.id, PROJECT_FILE).await.is_none());
+    assert!(w.child(r.project.id, "app.tar.gz").await.is_none());
+    // Grants: a filled placeholder, the agent disabled: no grant.
+    r.plan.filled = vec![Filled {
+        name: "client".into(),
+        role: Role::Comment,
+        on: String::new(),
+        grantees: vec![Grantee::User { id: w.member }],
+    }];
+    let (status, msg) = code(r.run_action(&Action::Grants, &path).await);
+    assert_eq!(status, 422);
+    assert!(msg.contains(AGENT_GONE_MESSAGE), "{msg}");
+    let grants =
+        w.s.sharing
+            .list_grants(
+                &w.o(),
+                r.project.id,
+                PageRequest {
+                    cursor: None,
+                    limit: Some(100),
+                },
+            )
+            .await
+            .unwrap();
+    assert!(
+        !grants.items.iter().any(|g| g.inherited_from.is_none()),
+        "no direct grant: {:?}",
+        grants.items
+    );
+}
