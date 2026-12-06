@@ -27,11 +27,12 @@
 //! - `createTemplate`: [`create`] (the copy rules of typed nodes, never data, secrets,
 //!   sessions, logs, report attachments, grants or links).
 //!
-//! `instantiateTemplate` and `getTemplateSetup` are card L-2's.
+//! `instantiateTemplate` and `getTemplateSetup` (card L-2): [`setup`].
 
 pub mod create;
 pub mod manifest;
 pub mod reference;
+pub mod setup;
 pub mod source;
 
 #[cfg(test)]
@@ -245,6 +246,28 @@ impl TemplateService {
                 }
             }
         }
+    }
+
+    /// `instantiateTemplate` ([`setup::instantiate`]).
+    pub async fn instantiate(
+        &self,
+        s: &Services,
+        ctx: &Context,
+        template_id: &str,
+        req: setup::InstantiateTemplate,
+    ) -> Result<setup::TemplateSetup> {
+        setup::instantiate(s, ctx, template_id, req).await
+    }
+
+    /// `getTemplateSetup` ([`setup::get`]).
+    pub async fn get_setup(
+        &self,
+        s: &Services,
+        ctx: &Context,
+        id: uuid::Uuid,
+        wait: std::time::Duration,
+    ) -> Result<setup::TemplateSetup> {
+        setup::get(s, ctx, id, wait).await
     }
 
     /// `createTemplate` ([`create`]).

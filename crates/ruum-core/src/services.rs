@@ -87,6 +87,9 @@ pub struct Services {
     /// The templates (card L-1): the gallery of a `TemplateSource` and the template
     /// operations. Empty in memory; the server loads `RUUM_GALLERY_DIR`.
     pub templates: Arc<crate::templates::TemplateService>,
+    /// The setups of `instantiateTemplate` (card L-2): `template_setups` on a server, memory
+    /// here.
+    pub template_setups: Arc<dyn crate::templates::setup::SetupStore>,
 }
 
 /// The concrete in-memory stores behind a [`Services::in_memory_with_handles`] set, for tests
@@ -265,6 +268,9 @@ impl Services {
             workload_tokens: None,
             telemetry,
             templates: Arc::new(crate::templates::TemplateService::empty()),
+            template_setups: Arc::new(crate::templates::setup::MemorySetupStore::new(Some(
+                handles.journal.clone(),
+            ))),
         };
         (services, handles)
     }

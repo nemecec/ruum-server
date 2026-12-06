@@ -6469,7 +6469,6 @@ paths:
       tags: [templates]
       operationId: instantiateTemplate
       x-ruum-area: templates
-      x-ruum-status: planned
       summary: New project from a template
       description: |
         "New ... from template" (design 2.7): copies the template into a new project folder under
@@ -6516,7 +6515,6 @@ paths:
       tags: [templates]
       operationId: getTemplateSetup
       x-ruum-area: templates
-      x-ruum-status: planned
       summary: The progress of a project setup
       description: Each step of the setup with its state, the nodes it made and the open role placeholders. Needs `view` on the new project folder. With `wait`, the call holds up to that many seconds until a step changes.
       parameters:

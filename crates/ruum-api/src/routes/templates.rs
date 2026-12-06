@@ -1,20 +1,24 @@
-//! Routes of the tag `templates` (`docs/STEP3.md`, "Templates"; card L-1): `listTemplates`,
-//! `getTemplate` and `createTemplate`. The logic is in `ruum_core::templates` (the
-//! `TemplateService` of the services). `instantiateTemplate` and `getTemplateSetup` are card
-//! L-2's: `501` stubs here.
+//! Routes of the tag `templates` (`docs/STEP3.md`, "Templates"; cards L-1 and L-2):
+//! `listTemplates`, `getTemplate`, `createTemplate`, `instantiateTemplate` and
+//! `getTemplateSetup`. The logic is in `ruum_core::templates` (the `TemplateService` of the
+//! services; the setup in `ruum_core::templates::setup`).
 
 use crate::auth::{JsonBody, Paging, QueryParams, RequestContext};
 use crate::error::ApiResult;
 use crate::routes::nodes::to_json;
 use crate::state::AppState;
 use axum::Router;
+use axum::extract::rejection::PathRejection;
 use axum::extract::{Json, Path, State};
 use axum::http::StatusCode;
 use axum::routing::{get, post};
+use ruum_core::templates::setup::InstantiateTemplate;
 use ruum_core::templates::{CreateTemplate, ListQuery, Origin, TemplateKind};
 use ruum_core::{ApiError, Error, ErrorCode};
 use serde::Deserialize;
 use serde_json::{Value, json};
+use std::time::Duration;
+use uuid::Uuid;
 
 pub fn router() -> Router<AppState> {
     Router::new()
@@ -27,8 +31,52 @@ pub fn router() -> Router<AppState> {
         .route("/v1/template-setups/{setup_id}", get(get_template_setup))
 }
 
-crate::routes::apps::stub!(instantiate_template, "instantiateTemplate");
-crate::routes::apps::stub!(get_template_setup, "getTemplateSetup");
+/// New project from a template. `POST /v1/templates/{template_id}/instantiate` (operationId
+/// `instantiateTemplate`): `202` with the setup; the steps run in the background.
+pub async fn instantiate_template(
+    State(state): State<AppState>,
+    RequestContext(ctx): RequestContext,
+    Path(id): Path<String>,
+    JsonBody(b): JsonBody<InstantiateTemplate>,
+) -> ApiResult<(StatusCode, Json<Value>)> {
+    let s = &state.services;
+    let setup = s.templates.instantiate(s, &ctx, &id, b).await?;
+    Ok((StatusCode::ACCEPTED, Json(to_json(&setup)?)))
+}
+
+/// The query of `getTemplateSetup`.
+#[derive(Debug, Deserialize)]
+pub struct WaitQuery {
+    pub wait: Option<i64>,
+}
+
+/// The progress of a setup. `GET /v1/template-setups/{setup_id}` (operationId
+/// `getTemplateSetup`). `wait` holds the answer up to that many seconds (0 to 30, else `422`)
+/// until the setup changes.
+pub async fn get_template_setup(
+    State(state): State<AppState>,
+    RequestContext(ctx): RequestContext,
+    id: Result<Path<Uuid>, PathRejection>,
+    QueryParams(q): QueryParams<WaitQuery>,
+) -> ApiResult<Json<Value>> {
+    let id = id.map(|Path(v)| v).map_err(|e| {
+        Error::Api(
+            ApiError::new(ErrorCode::BadRequest, format!("bad path: {e}"))
+                .with_hint("IDs are UUIDs"),
+        )
+    })?;
+    let max = ruum_core::templates::setup::MAX_WAIT.as_secs() as i64;
+    let wait = match q.wait {
+        None => Duration::ZERO,
+        Some(w) if !(0..=max).contains(&w) => {
+            return Err(invalid("wait is 0 to 30 seconds", "wait").into());
+        }
+        Some(w) => Duration::from_secs(w as u64),
+    };
+    let s = &state.services;
+    let setup = s.templates.get_setup(s, &ctx, id, wait).await?;
+    Ok(Json(to_json(&setup)?))
+}
 
 fn invalid(message: &str, field: &str) -> Error {
     Error::Api(ApiError::new(ErrorCode::ValidationFailed, message).with_hint(field))

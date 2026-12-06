@@ -1490,7 +1490,6 @@
         "issue.status_changed",
         "issue.reveal_requested",
         "issue.reveal_decided",
-        "template.instantiated",
         "project.publication_changed"
       ]
     }

@@ -40,6 +40,7 @@ pub mod d1;
 pub mod guests;
 pub mod nodes;
 pub mod statements;
+pub mod templates;
 
 use axum::Router;
 use axum::http::StatusCode;

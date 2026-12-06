@@ -225,6 +225,9 @@ pub fn undo_action(event: crate::journal::EventType) -> Option<&'static str> {
         AppTelemetryFieldsConfirmed => None,
         // Only a person decides a publish request (card W-3b); an agent never wrote one.
         AppApprovalDecided => None,
+        // The nodes of a setup have their own `node.created` entries, which the undo reverts;
+        // this entry on the project names counts only (card L-2).
+        TemplateInstantiated => None,
         // A type of a newer release (rolling deploy, backlog P-57): this release does not know
         // its inverse, so the undo skips it as irreversible.
         Unknown(_) => None,

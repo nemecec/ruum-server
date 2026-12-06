@@ -108,6 +108,11 @@ pub async fn services_with(
         &crate::config::WorkloadTokenSettings::from_env(),
     )?;
     install_apps(&mut services, pool.clone(), &handles)?;
+    // The setups of `instantiateTemplate` (card L-2): `template_setups` with a pool.
+    if let Some(pool) = &pool {
+        services.template_setups =
+            Arc::new(ruum_core::templates::setup::PgSetupStore::new(pool.clone()));
+    }
     install_telemetry(&mut services, pool)?;
     install_templates(&mut services, &crate::config::GallerySettings::from_env()?)?;
     Ok(services)

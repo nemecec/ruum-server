@@ -1,0 +1,1272 @@
+//! Card L-2 on the in-memory services (with the memory node22 builder and database bindings,
+//! as the server has them), and the Postgres setup store (`#[sqlx::test]`). The API-level cases
+//! on both backends are `crates/ruum-testkit/tests/templates_setup.rs`.
+//!
+//! Every refusal test has a positive control in the same test (decision 0006 G).
+
+use super::*;
+use crate::actor::{Actor, PrincipalRef};
+use crate::agents::{AgentScope, Budget, NewAgent};
+use crate::apps::deployments::node22::{Node22, Node22Settings};
+use crate::identity::VerifiedLogin;
+use crate::ids::{TenantId, UserId};
+use crate::journal::{EventType, Journal};
+use crate::runtime::{MemoryBuilder, MemoryDriver, MemoryRegistry, MemoryUsage};
+use crate::templates::source::{LoadOptions, MemoryTemplateSource, pack_tar_gz};
+use crate::templates::{DirTemplateSource, TemplateService};
+use crate::tenants::{Tenant, TenantPolicyChange};
+use std::path::PathBuf;
+
+fn gallery() -> DirTemplateSource {
+    let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../gallery");
+    DirTemplateSource::load(&dir, &LoadOptions::default()).expect("the gallery loads")
+}
+
+struct World {
+    s: Services,
+    team: Tenant,
+    owner: UserId,
+    member: UserId,
+    guest: UserId,
+    projects: NodeId,
+}
+
+fn ctx(tenant: TenantId, user: UserId) -> Context {
+    Context {
+        tenant,
+        actor: Actor::user(user),
+        scope: None,
+        idempotency_key: None,
+    }
+}
+
+fn login(name: &str) -> VerifiedLogin {
+    let run = Uuid::now_v7().simple().to_string();
+    VerifiedLogin {
+        issuer: "https://test.ruum.localhost".into(),
+        subject: format!("{name}-{run}"),
+        email: Some(format!("{name}-{run}@example.test")),
+        email_verified: true,
+        name: Some(format!("{name} {run}")),
+        id_token: None,
+    }
+}
+
+fn folder(parent: NodeId, name: &str, t: Option<&str>) -> NewNode {
+    NewNode {
+        parent_id: parent,
+        name: name.into(),
+        kind: NodeKind::Folder,
+        node_type: t.map(str::to_string),
+        link: None,
+        on_conflict: OnConflict::Fail,
+    }
+}
+
+/// The services with the gallery, the memory node22 builder and database bindings; a team with
+/// an owner, a member and a guest with `edit` on `Projects`.
+async fn world() -> World {
+    world_with(None).await
+}
+
+/// The data cluster's Postgres engine (`RUUM_DBHOST_URL`): required in CI and on the build
+/// server (`RUUM_DBENGINE_REQUIRE_POSTGRES`), else the test is skipped.
+async fn pg_engine() -> Option<Arc<dyn ruum_dbengine::DatabaseEngine>> {
+    let required = std::env::var_os("CI").is_some()
+        || std::env::var_os("RUUM_DBENGINE_REQUIRE_POSTGRES").is_some();
+    let Some(config) = ruum_dbengine::postgres::PostgresConfig::from_env() else {
+        assert!(
+            !required,
+            "RUUM_DBHOST_URL is not set: this test needs the data cluster"
+        );
+        eprintln!("skipped: RUUM_DBHOST_URL is not set");
+        return None;
+    };
+    match ruum_dbengine::postgres::PostgresEngine::connect(config).await {
+        Ok(e) => Some(Arc::new(e)),
+        Err(e) => {
+            assert!(!required, "the data cluster: {e}");
+            eprintln!("skipped: the data cluster does not answer: {e}");
+            None
+        }
+    }
+}
+
+/// [`world`] with a Postgres engine for `engine: postgres` manifests (the memory engine runs
+/// SQLite's dialect).
+async fn world_with(engine: Option<Arc<dyn ruum_dbengine::DatabaseEngine>>) -> World {
+    let (mut s, h) = Services::in_memory_with_handles();
+    if let Some(engine) = engine {
+        use crate::databases::{DatabaseParts, Engines, install};
+        let parts = DatabaseParts {
+            engines: Engines {
+                postgres: Some(engine),
+                sqlite: s.database_engines.sqlite.clone(),
+            },
+            keys: s.tenant_keys.clone(),
+            store: h.databases.clone(),
+            typed: h.typed.clone(),
+            columns: s.databases.deps().columns.clone(),
+            masking: Arc::new(crate::privacy::RecordingMaskingRules::new()),
+            grants: s.databases.deps().grants.clone(),
+            queries: s.databases.deps().queries.log.clone(),
+        };
+        install(&mut s, parts).unwrap();
+    }
+    let registry = MemoryRegistry::new();
+    let usage = Arc::new(MemoryUsage::new());
+    let mut parts = crate::apps::AppParts::memory(Some(h.journal.clone()));
+    parts.runtime = Arc::new(MemoryDriver::new(registry.clone(), usage.clone()));
+    crate::apps::install(&mut s, parts).unwrap();
+    s.apps.set_node22(Node22 {
+        builder: Arc::new(MemoryBuilder::new(registry, usage)),
+        settings: Node22Settings::default(),
+        tokens: None,
+    });
+    crate::apps::install_database_bindings(&s, None);
+    s.templates = Arc::new(TemplateService::new(Arc::new(gallery())));
+    let owner = s.identity.upsert_from_login(&login("owner")).await.unwrap();
+    let member = s
+        .identity
+        .upsert_from_login(&login("member"))
+        .await
+        .unwrap();
+    let guest = s.identity.upsert_from_login(&login("guest")).await.unwrap();
+    let team = s
+        .tenants
+        .create_team(&Actor::user(owner.id), "Garden Club".into())
+        .await
+        .unwrap();
+    let o = ctx(team.id, owner.id);
+    for (who, role) in [(&member, MemberRole::Member), (&guest, MemberRole::Guest)] {
+        let (_, token) = s
+            .tenants
+            .invite(&o, who.email.clone(), role, None)
+            .await
+            .unwrap();
+        s.tenants
+            .accept_invitation(&Actor::user(who.id), &token)
+            .await
+            .unwrap();
+    }
+    let projects = s
+        .nodes
+        .create(&o, folder(team.root_node_id, "Projects", None))
+        .await
+        .unwrap()
+        .value
+        .id;
+    s.sharing
+        .add_grant(&o, projects, Grantee::User { id: guest.id }, Role::Edit)
+        .await
+        .unwrap();
+    World {
+        s,
+        team,
+        owner: owner.id,
+        member: member.id,
+        guest: guest.id,
+        projects,
+    }
+}
+
+impl World {
+    fn o(&self) -> Context {
+        ctx(self.team.id, self.owner)
+    }
+
+    fn m(&self) -> Context {
+        ctx(self.team.id, self.member)
+    }
+
+    fn g(&self) -> Context {
+        ctx(self.team.id, self.guest)
+    }
+
+    async fn agent(&self, user: UserId, subtree: Option<NodeId>, max_role: Role) -> Context {
+        let agent = self
+            .s
+            .agents
+            .register(
+                &ctx(self.team.id, user),
+                NewAgent {
+                    name: format!("agent {}", Uuid::now_v7().simple()),
+                    description: None,
+                    scope: AgentScope {
+                        subtree,
+                        max_role,
+                        expires_at: None,
+                        budget: Budget::default(),
+                    },
+                },
+            )
+            .await
+            .unwrap();
+        Context {
+            tenant: self.team.id,
+            actor: Actor {
+                actor: PrincipalRef {
+                    kind: PrincipalKind::Agent,
+                    id: agent.id.into(),
+                },
+                on_behalf_of: Some(user),
+            },
+            scope: Some(agent.scope.as_scope()),
+            idempotency_key: None,
+        }
+    }
+
+    fn req(&self, name: &str) -> InstantiateTemplate {
+        InstantiateTemplate {
+            parent_id: self.projects,
+            name: name.into(),
+            version: None,
+            placeholders: BTreeMap::new(),
+        }
+    }
+
+    /// Starts a setup and waits for its end (at most a minute).
+    async fn run(&self, c: &Context, template: &str, req: InstantiateTemplate) -> TemplateSetup {
+        let first = instantiate(&self.s, c, template, req).await.unwrap();
+        assert_eq!(first.state, SetupState::Running);
+        self.finish(c, first.id).await
+    }
+
+    async fn finish(&self, c: &Context, id: Uuid) -> TemplateSetup {
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(60);
+        loop {
+            let now = get(&self.s, c, id, Duration::from_secs(5)).await.unwrap();
+            if now.state != SetupState::Running {
+                return now;
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "the setup ends: {now:?}"
+            );
+        }
+    }
+
+    async fn child(&self, parent: NodeId, name: &str) -> Option<Node> {
+        let page = self
+            .s
+            .nodes
+            .list_children(
+                &self.o(),
+                parent,
+                ChildOrder::Name,
+                PageRequest {
+                    cursor: None,
+                    limit: Some(200),
+                },
+            )
+            .await
+            .unwrap();
+        page.items.into_iter().find(|n| n.name == name)
+    }
+
+    async fn content(&self, id: NodeId) -> Vec<u8> {
+        let c = self
+            .s
+            .transfers
+            .open_content(&self.o(), id, None, None)
+            .await
+            .unwrap();
+        let mut out = Vec::new();
+        let mut body = c.body;
+        while let Some(chunk) = body.next().await {
+            out.extend_from_slice(&chunk.unwrap());
+        }
+        out
+    }
+
+    async fn allow_guests(&self) {
+        self.s
+            .tenants
+            .update(
+                &self.o(),
+                None,
+                Some(TenantPolicyChange {
+                    guests_create_resources: Some(true),
+                    ..TenantPolicyChange::default()
+                }),
+            )
+            .await
+            .unwrap();
+    }
+
+    /// A tenant template folder in `parent` with these files (path → bytes).
+    async fn tenant_template(&self, parent: NodeId, name: &str, files: &[(&str, &[u8])]) -> NodeId {
+        let o = self.o();
+        let root = self
+            .s
+            .nodes
+            .create(&o, folder(parent, name, Some(super::super::NODE_TYPE)))
+            .await
+            .unwrap()
+            .value
+            .id;
+        let mut dirs: HashMap<String, NodeId> = HashMap::new();
+        for (path, data) in files {
+            let (dir, file) = path.rsplit_once('/').unwrap_or(("", path));
+            let mut at = root;
+            let mut sofar = String::new();
+            for seg in dir.split('/').filter(|x| !x.is_empty()) {
+                sofar = format!("{sofar}/{seg}");
+                at = match dirs.get(&sofar) {
+                    Some(id) => *id,
+                    None => {
+                        let id = self
+                            .s
+                            .nodes
+                            .create(&o, folder(at, seg, None))
+                            .await
+                            .unwrap()
+                            .value
+                            .id;
+                        dirs.insert(sofar.clone(), id);
+                        id
+                    }
+                };
+            }
+            write_file(&self.s, &o, at, file, Bytes::copy_from_slice(data), None)
+                .await
+                .unwrap();
+        }
+        root
+    }
+}
+
+fn code<T: std::fmt::Debug>(r: Result<T>) -> (u16, String) {
+    match r {
+        Err(Error::Api(e)) => (
+            e.code.http_status(),
+            format!("{} | {}", e.message, e.hint.unwrap_or_default()),
+        ),
+        other => panic!("expected an API error, got {other:?}"),
+    }
+}
+
+fn site_archive(title: &str) -> Vec<u8> {
+    pack_tar_gz(&[
+        ("app.yaml".to_string(), false, &b"runtime: static\n"[..]),
+        (
+            "index.html".to_string(),
+            false,
+            format!("<!doctype html><h1>{title}</h1>\n").as_bytes(),
+        ),
+    ])
+    .unwrap()
+}
+
+fn states(s: &TemplateSetup) -> Vec<(StepKind, StepState)> {
+    s.steps.iter().map(|x| (x.kind, x.state)).collect()
+}
+
+// ---------------------------------------------------------------------------- gallery
+
+#[tokio::test]
+async fn the_static_site_template_reaches_a_ready_preview() {
+    let w = world().await;
+    let m = w.m();
+    let setup = w.run(&m, "gallery:static-site", w.req("Brochure")).await;
+    assert_eq!(setup.state, SetupState::Done, "{setup:?}");
+    assert_eq!(
+        states(&setup),
+        vec![
+            (StepKind::File, StepState::Done),
+            (StepKind::App, StepState::Done),
+            (StepKind::Preview, StepState::Done),
+            (StepKind::Grants, StepState::Done),
+        ]
+    );
+    assert_eq!(setup.template_id, "gallery:static-site");
+    assert_eq!(setup.template_version, "1.0.0");
+    let project = setup.project_id;
+    // project.yaml names the template; the archive is copied; its source folder and the
+    // template's own manifest are not.
+    let py = w.child(project, PROJECT_FILE).await.unwrap();
+    let text = String::from_utf8(w.content(py.id).await).unwrap();
+    assert!(
+        text.contains("\"template_id\": \"gallery:static-site\""),
+        "{text}"
+    );
+    assert!(text.contains("\"version\": \"1.0.0\""), "{text}");
+    assert!(w.child(project, "app.tar.gz").await.is_some());
+    assert!(w.child(project, "AGENTS.md").await.is_some());
+    assert!(
+        w.child(project, "app").await.is_none(),
+        "the archive's source folder"
+    );
+    assert!(w.child(project, MANIFEST_FILE).await.is_none());
+    // The app has a ready preview made by the caller (the deployer).
+    let app = w.child(project, "site").await.unwrap();
+    let a = w.s.apps.get(&m, app.id).await.unwrap();
+    assert_eq!(a.previews.len(), 1);
+    assert_eq!(
+        a.previews[0].state,
+        crate::apps::store::DeploymentState::Ready
+    );
+    assert_eq!(a.previews[0].created_by, m.actor);
+    // `template.instantiated` on the project, at the end.
+    let entries =
+        w.s.journal
+            .node_entries(
+                &m,
+                project,
+                i64::MAX,
+                &[EventType::TemplateInstantiated],
+                10,
+            )
+            .await
+            .unwrap();
+    assert_eq!(entries.len(), 1);
+    assert_eq!(entries[0].data["setup_id"], json!(setup.id));
+    assert_eq!(entries[0].data["open_placeholders"], json!(0));
+    assert!(entries[0].data["nodes_created"].as_u64().unwrap() >= 4);
+}
+
+#[tokio::test]
+async fn the_internal_tool_template_reaches_a_ready_preview() {
+    let w = world().await;
+    let setup = w
+        .run(&w.m(), "gallery:internal-tool", w.req("Files viewer"))
+        .await;
+    assert_eq!(setup.state, SetupState::Done, "{setup:?}");
+    assert_eq!(
+        states(&setup),
+        vec![
+            (StepKind::File, StepState::Done),
+            (StepKind::Folder, StepState::Done),
+            (StepKind::App, StepState::Done),
+            (StepKind::Preview, StepState::Done),
+            (StepKind::Grants, StepState::Done),
+        ]
+    );
+    let files = w.child(setup.project_id, "Files").await.unwrap();
+    assert_eq!(setup.steps[1].node_id, Some(files.id));
+}
+
+/// The gallery's "web app + Postgres + sign-in": a database with its migration and the sample
+/// data, an app with a preview, an `Issues` folder with issue templates, an open placeholder.
+/// The preview declares `app.yaml` migrations, which card W-2d makes possible: without W-2d the
+/// preview step fails with `migrations_not_ready` (a feature check, not a skip: the integrator
+/// makes it strict once both cards are on `main`).
+#[tokio::test]
+async fn the_web_app_postgres_template_makes_a_database_an_app_and_issue_templates() {
+    let Some(engine) = pg_engine().await else {
+        return;
+    };
+    let w = world_with(Some(engine)).await;
+    let m = w.m();
+    let setup = w.run(&m, "gallery:web-app-postgres", w.req("Notes")).await;
+    let project = setup.project_id;
+    assert_eq!(setup.open_placeholders, vec!["client".to_string()]);
+    let kinds: Vec<StepKind> = setup.steps.iter().map(|s| s.kind).collect();
+    assert_eq!(
+        kinds,
+        vec![
+            StepKind::File,
+            StepKind::Folder,
+            StepKind::Database,
+            StepKind::App,
+            StepKind::Preview,
+            StepKind::IssueTemplate,
+            StepKind::Grants,
+        ]
+    );
+    for i in [0, 1, 2, 3] {
+        assert_eq!(setup.steps[i].state, StepState::Done, "{setup:?}");
+    }
+    // The database: the migration and the sample data ran, as the caller.
+    let db = setup.steps[2].node_id.unwrap();
+    let d = w.s.databases.get(&m, db).await.unwrap();
+    assert_eq!(d.branch_data, None, "an empty database, not a copy");
+    let names: Vec<String> =
+        w.s.databases
+            .list_migrations(&m, db, PageRequest::default())
+            .await
+            .unwrap()
+            .items
+            .into_iter()
+            .map(|x| {
+                assert_eq!(x.by, m.actor);
+                x.name
+            })
+            .collect();
+    assert!(names.contains(&"0001_init".to_string()), "{names:?}");
+    assert!(
+        names.contains(&SAMPLE_DATA_MIGRATION.to_string()),
+        "{names:?}"
+    );
+    // The preview: ready with W-2d, else refused as not ready (the feature check).
+    let preview = &setup.steps[4];
+    match preview.state {
+        StepState::Done => {
+            assert_eq!(setup.state, SetupState::Done);
+            assert_eq!(setup.steps[5].state, StepState::Done);
+            let issues = w.child(project, "Issues").await.unwrap();
+            for f in ["bug.yaml", "feature.yaml", "question.yaml"] {
+                let n = w.child(issues.id, f).await.unwrap();
+                assert_eq!(n.node_type.as_deref(), Some("issue_template"));
+            }
+        }
+        StepState::Failed => {
+            let msg = preview.message.clone().unwrap_or_default();
+            assert!(
+                msg.contains("migrations_not_ready"),
+                "only W-2d's missing preview migrations may fail the preview: {msg}"
+            );
+            eprintln!("W-2d is not on this branch: the preview waits for it ({msg})");
+            assert_eq!(setup.state, SetupState::Failed);
+            assert_eq!(setup.steps[5].state, StepState::Skipped);
+            assert_eq!(setup.steps[6].state, StepState::Skipped);
+        }
+        other => panic!("the preview step ended as {other:?}"),
+    }
+}
+
+/// The issue templates step on its own (independent of W-2d): a tenant template with an
+/// `issues` folder and a static app.
+#[tokio::test]
+async fn an_issues_folder_gets_the_gallery_issue_templates() {
+    let w = world().await;
+    let archive = site_archive("Kit");
+    let kit = w
+        .tenant_template(
+            w.projects,
+            "kit",
+            &[
+                (
+                    "template.yaml",
+                    b"kind: project\nname: Kit\nversion: \"0\"\nsetup:\n  - folder:\n      path: Issues\n      type: issues\n  - app:\n      name: site\n      archive: site.tar.gz\n",
+                ),
+                ("site.tar.gz", &archive),
+            ],
+        )
+        .await;
+    let setup = w.run(&w.m(), &kit.to_string(), w.req("From kit")).await;
+    assert_eq!(setup.state, SetupState::Done, "{setup:?}");
+    let issues = w.child(setup.project_id, "Issues").await.unwrap();
+    assert_eq!(issues.node_type.as_deref(), Some("issues"));
+    let bug = w.child(issues.id, "bug.yaml").await.unwrap();
+    let text = String::from_utf8(w.content(bug.id).await).unwrap();
+    assert!(text.contains("gallery:issue-bug"), "{text}");
+    assert!(w.child(issues.id, "error.yaml").await.is_none());
+    // The template's version is the head version of its template.yaml.
+    let t =
+        w.s.templates
+            .get(&w.s, &w.m(), &kit.to_string())
+            .await
+            .unwrap();
+    assert_eq!(setup.template_version, t.version);
+}
+
+// ---------------------------------------------------------------------------- access
+
+#[tokio::test]
+async fn a_template_of_another_tenant_is_a_missing_template() {
+    let w = world().await;
+    let other =
+        w.s.tenants
+            .create_team(&Actor::user(w.owner), "Other club".into())
+            .await
+            .unwrap();
+    let oc = ctx(other.id, w.owner);
+    let theirs = {
+        let root =
+            w.s.nodes
+                .create(&oc, folder(other.root_node_id, "kit", Some("template")))
+                .await
+                .unwrap()
+                .value
+                .id;
+        write_file(
+            &w.s,
+            &oc,
+            root,
+            MANIFEST_FILE,
+            Bytes::from_static(b"kind: project\nname: K\nversion: \"0\"\n"),
+            None,
+        )
+        .await
+        .unwrap();
+        root
+    };
+    // The owner of both tenants, in this tenant, with the other tenant's template: 404.
+    let (status, _) = code(instantiate(&w.s, &w.o(), &theirs.to_string(), w.req("x")).await);
+    assert_eq!(status, 404);
+    assert!(
+        w.child(w.projects, "x").await.is_none(),
+        "nothing is written"
+    );
+    // Control: in its own tenant it works.
+    let setup = instantiate(
+        &w.s,
+        &oc,
+        &theirs.to_string(),
+        InstantiateTemplate {
+            parent_id: other.root_node_id,
+            ..w.req("x")
+        },
+    )
+    .await
+    .unwrap();
+    // And a setup of the other tenant is a missing setup here.
+    let (status, _) = code(get(&w.s, &w.o(), setup.id, Duration::ZERO).await);
+    assert_eq!(status, 404);
+    // An unknown gallery slug and an issue template.
+    let (status, _) = code(instantiate(&w.s, &w.m(), "gallery:nope", w.req("y")).await);
+    assert_eq!(status, 404);
+    let (status, msg) = code(instantiate(&w.s, &w.m(), "gallery:issue-bug", w.req("y")).await);
+    assert_eq!(status, 422, "{msg}");
+}
+
+#[tokio::test]
+async fn a_guest_needs_the_policy_and_a_share_link_is_refused() {
+    let w = world().await;
+    let (status, msg) = code(instantiate(&w.s, &w.g(), "gallery:static-site", w.req("g")).await);
+    assert_eq!(status, 403);
+    assert!(msg.contains("guests_create_resources"), "{msg}");
+    assert!(w.child(w.projects, "g").await.is_none());
+    // Its agent too.
+    let ga = w.agent(w.guest, None, Role::Manage).await;
+    let (status, _) = code(instantiate(&w.s, &ga, "gallery:static-site", w.req("g")).await);
+    assert_eq!(status, 403);
+    // Control: with the policy, the guest (edit on Projects) makes the project.
+    w.allow_guests().await;
+    let setup = w.run(&w.g(), "gallery:static-site", w.req("g")).await;
+    assert_eq!(setup.state, SetupState::Done, "{setup:?}");
+    // A share-link bearer calls neither operation.
+    let mut link = w.m();
+    link.actor.actor.kind = PrincipalKind::ShareLink;
+    let (status, _) = code(instantiate(&w.s, &link, "gallery:static-site", w.req("l")).await);
+    assert_eq!(status, 403);
+    let (status, _) = code(get(&w.s, &link, setup.id, Duration::ZERO).await);
+    assert_eq!(status, 403);
+}
+
+#[tokio::test]
+async fn an_agent_works_within_its_scope_only() {
+    let w = world().await;
+    let private =
+        w.s.nodes
+            .create(&w.o(), folder(w.team.root_node_id, "Private", None))
+            .await
+            .unwrap()
+            .value
+            .id;
+    // Scope Projects, max_role edit: the agent benchmark's first step.
+    let a = w.agent(w.member, Some(w.projects), Role::Edit).await;
+    let setup = w.run(&a, "gallery:static-site", w.req("by agent")).await;
+    assert_eq!(setup.state, SetupState::Done, "{setup:?}");
+    assert_eq!(setup.created_by, a.actor);
+    // Its user reads the setup; an agent of another scope does not.
+    get(&w.s, &w.m(), setup.id, Duration::ZERO).await.unwrap();
+    let out = w.agent(w.member, Some(private), Role::Manage).await;
+    let (status, _) = code(get(&w.s, &out, setup.id, Duration::ZERO).await);
+    assert_eq!(status, 404);
+    // Outside its scope: refused, nothing written.
+    let (status, _) = code(instantiate(&w.s, &out, "gallery:static-site", w.req("out")).await);
+    assert_eq!(status, 404);
+    // Scope view: refused (403: it sees Projects).
+    let v = w.agent(w.member, Some(w.projects), Role::View).await;
+    let (status, _) = code(instantiate(&w.s, &v, "gallery:static-site", w.req("view")).await);
+    assert_eq!(status, 403);
+    assert!(w.child(w.projects, "out").await.is_none());
+    assert!(w.child(w.projects, "view").await.is_none());
+}
+
+#[tokio::test]
+async fn placeholders_give_only_grants_the_caller_may_give() {
+    let w = world().await;
+    w.allow_guests().await;
+    let archive = site_archive("P");
+    let manifest = b"kind: project\nname: P\nversion: \"0\"\nsetup:\n  - app:\n      name: site\n      archive: site.tar.gz\nplaceholders:\n  client:\n    description: The client\n    role: comment\n  boss:\n    description: Runs it\n    role: manage\n  approver:\n    description: Approves\n    app_role: approver\n    on: site\n";
+    let kit = w
+        .tenant_template(
+            w.projects,
+            "pkit",
+            &[("template.yaml", manifest), ("site.tar.gz", &archive)],
+        )
+        .await
+        .to_string();
+    let member = Grantee::User { id: w.member };
+    let with = |name: &str, fill: &[(&str, Grantee)]| InstantiateTemplate {
+        placeholders: fill
+            .iter()
+            .map(|(k, g)| (k.to_string(), vec![g.clone()]))
+            .collect(),
+        ..w.req(name)
+    };
+    // An unknown placeholder and an app role placeholder with grantees: 422, nothing written.
+    let (status, msg) =
+        code(instantiate(&w.s, &w.g(), &kit, with("a", &[("nope", member.clone())])).await);
+    assert_eq!(status, 422, "{msg}");
+    let (status, msg) = code(
+        instantiate(
+            &w.s,
+            &w.g(),
+            &kit,
+            with("a", &[("approver", member.clone())]),
+        )
+        .await,
+    );
+    assert_eq!(status, 422, "{msg}");
+    assert!(w.child(w.projects, "a").await.is_none());
+    // The guest (edit) cannot give manage: the grants step fails, no grant exists.
+    let setup = w
+        .run(&w.g(), &kit, with("b", &[("boss", member.clone())]))
+        .await;
+    assert_eq!(setup.state, SetupState::Failed, "{setup:?}");
+    let last = setup.steps.last().unwrap();
+    assert_eq!(
+        (last.kind, last.state),
+        (StepKind::Grants, StepState::Failed)
+    );
+    let grants =
+        w.s.sharing
+            .list_grants(&w.o(), setup.project_id, PageRequest::default())
+            .await
+            .unwrap();
+    assert!(
+        !grants
+            .items
+            .iter()
+            .any(|g| g.inherited_from.is_none() && g.role == Role::Manage),
+        "no manage grant"
+    );
+    // Control: comment is within the guest's right; the other placeholders stay open.
+    let setup = w
+        .run(&w.g(), &kit, with("c", &[("client", member.clone())]))
+        .await;
+    assert_eq!(setup.state, SetupState::Done, "{setup:?}");
+    assert_eq!(
+        setup.open_placeholders,
+        vec!["approver".to_string(), "boss".to_string()]
+    );
+    let grants =
+        w.s.sharing
+            .list_grants(&w.o(), setup.project_id, PageRequest::default())
+            .await
+            .unwrap();
+    assert!(
+        grants
+            .items
+            .iter()
+            .any(|g| g.inherited_from.is_none() && g.role == Role::Comment && g.grantee == member)
+    );
+}
+
+// ---------------------------------------------------------------------------- rules
+
+/// Mutation "sample data copied as full": a database in a tenant template folder is never
+/// copied (its data would be full); databases come only from `database` steps, made empty.
+#[tokio::test]
+async fn the_copy_never_takes_a_database_of_the_template() {
+    let w = world().await;
+    let archive = site_archive("D");
+    let kit = w
+        .tenant_template(
+            w.projects,
+            "dkit",
+            &[
+                (
+                    "template.yaml",
+                    b"kind: project\nname: D\nversion: \"0\"\nsetup:\n  - database:\n      name: fresh-db\n      manifest: db/manifest.yaml\n",
+                ),
+                ("db/manifest.yaml", b"engine: sqlite\nversion: \"3\"\nplan: shared-small\n"),
+                ("notes.txt", b"kept"),
+                ("site.tar.gz", &archive),
+            ],
+        )
+        .await;
+    // A database with data inside the template folder.
+    let full =
+        w.s.databases
+            .create(
+                &w.o(),
+                CreateDatabase {
+                    parent_id: kit,
+                    name: "real-data".into(),
+                    manifest: json!({ "engine": "sqlite", "version": "3", "plan": "shared-small" }),
+                    source: None,
+                    on_conflict: OnConflict::Fail,
+                },
+            )
+            .await
+            .unwrap();
+    assert_eq!(full.value.node.kind, NodeKind::Typed);
+    let setup = w.run(&w.m(), &kit.to_string(), w.req("copied")).await;
+    assert_eq!(setup.state, SetupState::Done, "{setup:?}");
+    assert!(w.child(setup.project_id, "notes.txt").await.is_some());
+    assert!(
+        w.child(setup.project_id, "real-data").await.is_none(),
+        "never copied"
+    );
+    let fresh = w.child(setup.project_id, "fresh-db").await.unwrap();
+    let d = w.s.databases.get(&w.m(), fresh.id).await.unwrap();
+    assert_eq!(d.branch_data, None);
+    assert_eq!(d.branch_of, None);
+}
+
+/// Mutation "the app step skips the deployer check": the preview goes through
+/// `createAppDeployment` as the caller, so a binding to a database the caller cannot edit is
+/// refused (`binding_not_allowed`), and nothing deploys.
+#[tokio::test]
+async fn the_preview_keeps_the_deployer_check() {
+    let w = world().await;
+    w.allow_guests().await;
+    let pg = json!({ "engine": "postgres", "version": "17", "plan": "shared-small" });
+    // A database outside Projects that the guest cannot see, and one in Projects that the
+    // guest (edit on Projects) may bind.
+    let secret =
+        w.s.nodes
+            .create(&w.o(), folder(w.team.root_node_id, "Secret", None))
+            .await
+            .unwrap()
+            .value
+            .id;
+    for (parent, name) in [(secret, "ledger"), (w.projects, "open-ledger")] {
+        w.s.databases
+            .create(
+                &w.o(),
+                CreateDatabase {
+                    parent_id: parent,
+                    name: name.into(),
+                    manifest: pg.clone(),
+                    source: None,
+                    on_conflict: OnConflict::Fail,
+                },
+            )
+            .await
+            .unwrap();
+    }
+    // The app is `Projects/<project>/site`: `..` is the project folder.
+    let kit = |name: &'static str, target: &'static str| {
+        let w = &w;
+        async move {
+            let app_yaml = format!(
+                "runtime: node22\nstart: node server.js\nbindings:\n  db:\n    node: {target}\n    role: edit\n"
+            );
+            let archive = pack_tar_gz(&[
+                ("app.yaml".to_string(), false, app_yaml.as_bytes()),
+                (
+                    "server.js".to_string(),
+                    false,
+                    &b"require('http').createServer((q, s) => s.end('hi')).listen(process.env.PORT)\n"[..],
+                ),
+            ])
+            .unwrap();
+            w.tenant_template(
+                w.projects,
+                name,
+                &[
+                    (
+                        "template.yaml",
+                        b"kind: project\nname: B\nversion: \"0\"\nsetup:\n  - app:\n      name: site\n      archive: site.tar.gz\n",
+                    ),
+                    ("site.tar.gz", &archive),
+                ],
+            )
+            .await
+            .to_string()
+        }
+    };
+    let hidden = kit("hidden kit", "../../../Secret/ledger").await;
+    let open = kit("open kit", "../../open-ledger").await;
+    let preview_of = |setup: &TemplateSetup| {
+        setup
+            .steps
+            .iter()
+            .find(|s| s.kind == StepKind::Preview)
+            .cloned()
+            .unwrap()
+    };
+    let setup = w.run(&w.g(), &hidden, w.req("bound")).await;
+    assert_eq!(setup.state, SetupState::Failed, "{setup:?}");
+    let preview = preview_of(&setup);
+    assert_eq!(preview.state, StepState::Failed);
+    assert!(
+        preview
+            .message
+            .clone()
+            .unwrap_or_default()
+            .contains("binding_not_allowed"),
+        "{preview:?}"
+    );
+    let app = w.child(setup.project_id, "site").await.unwrap();
+    let a = w.s.apps.get(&w.o(), app.id).await.unwrap();
+    assert!(
+        a.previews.is_empty(),
+        "nothing deployed: {:?}",
+        preview.message
+    );
+    // Control: the same guest with a database it may edit gets past the binding check.
+    let setup = w.run(&w.g(), &open, w.req("bound open")).await;
+    let preview = preview_of(&setup);
+    assert!(
+        !preview
+            .message
+            .clone()
+            .unwrap_or_default()
+            .contains("binding_not_allowed"),
+        "{preview:?}"
+    );
+}
+
+#[tokio::test]
+async fn a_failed_step_keeps_what_the_earlier_steps_made() {
+    let w = world().await;
+    let kit = w
+        .tenant_template(
+            w.projects,
+            "fkit",
+            &[(
+                "template.yaml",
+                b"kind: project\nname: F\nversion: \"0\"\nsetup:\n  - folder:\n      path: Docs/Notes\n  - app:\n      name: site\n      archive: missing.tar.gz\n  - folder:\n      path: Later\n",
+            )],
+        )
+        .await;
+    let setup = w.run(&w.m(), &kit.to_string(), w.req("half")).await;
+    assert_eq!(setup.state, SetupState::Failed);
+    assert_eq!(
+        states(&setup),
+        vec![
+            (StepKind::File, StepState::Done),
+            (StepKind::Folder, StepState::Done),
+            (StepKind::App, StepState::Done),
+            (StepKind::Preview, StepState::Failed),
+            (StepKind::Folder, StepState::Skipped),
+            (StepKind::Grants, StepState::Skipped),
+        ]
+    );
+    assert!(
+        setup.steps[3]
+            .message
+            .as_deref()
+            .unwrap()
+            .contains("missing.tar.gz")
+    );
+    let docs = w.child(setup.project_id, "Docs").await.unwrap();
+    assert!(w.child(docs.id, "Notes").await.is_some(), "no rollback");
+    assert!(w.child(setup.project_id, "Later").await.is_none());
+}
+
+#[tokio::test]
+async fn the_body_is_checked_before_anything_is_written() {
+    let w = world().await;
+    let m = w.m();
+    let (status, _) = code(
+        instantiate(
+            &w.s,
+            &m,
+            "gallery:static-site",
+            InstantiateTemplate {
+                version: Some("9.9.9".into()),
+                ..w.req("v")
+            },
+        )
+        .await,
+    );
+    assert_eq!(status, 422);
+    let (status, _) = code(instantiate(&w.s, &m, "gallery:static-site", w.req("a/b")).await);
+    assert_eq!(status, 422);
+    assert!(w.child(w.projects, "v").await.is_none());
+    // A name clash: 409.
+    w.run(&m, "gallery:static-site", w.req("same")).await;
+    let (status, _) = code(instantiate(&w.s, &m, "gallery:static-site", w.req("same")).await);
+    assert_eq!(status, 409);
+    // The newest version given explicitly works.
+    let s = instantiate(
+        &w.s,
+        &m,
+        "gallery:static-site",
+        InstantiateTemplate {
+            version: Some("1.0.0".into()),
+            ..w.req("v")
+        },
+    )
+    .await
+    .unwrap();
+    w.finish(&m, s.id).await;
+}
+
+// ---------------------------------------------------------------------------- wait, restart
+
+#[tokio::test]
+async fn wait_returns_early_on_a_step_change() {
+    let w = world().await;
+    let m = w.m();
+    let first = instantiate(&w.s, &m, "gallery:static-site", w.req("waiting"))
+        .await
+        .unwrap();
+    let started = tokio::time::Instant::now();
+    let next = get(&w.s, &m, first.id, Duration::from_secs(30))
+        .await
+        .unwrap();
+    assert!(
+        started.elapsed() < Duration::from_secs(20),
+        "the hold ends at the change"
+    );
+    assert!(next.steps != first.steps || next.state != first.state);
+    // A finished setup answers at once.
+    let done = w.finish(&m, first.id).await;
+    let started = tokio::time::Instant::now();
+    let again = get(&w.s, &m, first.id, Duration::from_secs(30))
+        .await
+        .unwrap();
+    assert!(started.elapsed() < Duration::from_secs(2));
+    assert_eq!(again, done);
+}
+
+/// A restarted server does not continue a setup: the sweeper fails a setup that is still
+/// running long after its start, and leaves a young one alone.
+#[tokio::test]
+async fn the_sweeper_fails_setups_without_a_runner() {
+    let journal = Arc::new(crate::journal::memory::MemoryJournal::default());
+    let store = MemorySetupStore::new(Some(journal));
+    let t = TenantId::new();
+    let row = |id: Uuid| SetupRow {
+        tenant_id: t,
+        id,
+        template_id: "gallery:static-site".into(),
+        template_version: "1.0.0".into(),
+        project_node_id: NodeId::new(),
+        state: SetupState::Running,
+        steps: vec![
+            Step {
+                state: StepState::Done,
+                ..step("template files", StepKind::File)
+            },
+            Step {
+                state: StepState::Running,
+                ..step("site", StepKind::App)
+            },
+            step("site preview", StepKind::Preview),
+        ],
+        open_placeholders: vec![],
+        created_by: Actor::user(UserId::new()),
+        created_at: crate::now(),
+        finished_at: None,
+    };
+    let (old, young) = (Uuid::now_v7(), Uuid::now_v7());
+    store.insert(&row(old)).await.unwrap();
+    store.insert(&row(young)).await.unwrap();
+    store.backdate(t, old, crate::now() - time::Duration::hours(1));
+    assert_eq!(sweep_stale(&store, crate::now()).await.unwrap(), 1);
+    let o = store.get(t, old).await.unwrap().unwrap();
+    assert_eq!(o.state, SetupState::Failed);
+    assert_eq!(
+        o.steps.iter().map(|s| s.state).collect::<Vec<_>>(),
+        vec![StepState::Done, StepState::Failed, StepState::Skipped]
+    );
+    assert_eq!(o.steps[1].message.as_deref(), Some(STALE_MESSAGE));
+    assert!(o.finished_at.is_some());
+    assert_eq!(
+        store.get(t, young).await.unwrap().unwrap().state,
+        SetupState::Running
+    );
+    // A late save of the old runner changes nothing.
+    let c = ctx(t, UserId::new());
+    assert!(!store.save(&c, old, &[], None).await.unwrap());
+    assert_eq!(store.get(t, old).await.unwrap().unwrap().steps, o.steps);
+}
+
+#[test]
+fn the_plan_follows_the_manifest() {
+    let m = json!({
+        "kind": "project", "name": "x", "version": "1",
+        "setup": [
+            { "folder": { "path": "Issues", "type": "issues" } },
+            { "folder": { "path": "Saved", "type": "smart_folder" } },
+            { "app": { "name": "a", "archive": "a.tar.gz", "preview": false } },
+            { "app": { "name": "b", "archive": "src/b.tar.gz" } }
+        ]
+    });
+    let (actions, steps, folders) = plan_steps(&m);
+    assert_eq!(actions.len(), steps.len());
+    assert_eq!(
+        steps.iter().map(|s| s.kind).collect::<Vec<_>>(),
+        vec![
+            StepKind::File,
+            StepKind::Folder,
+            StepKind::SmartFolder,
+            StepKind::App,
+            StepKind::App,
+            StepKind::Preview,
+            StepKind::IssueTemplate,
+            StepKind::Grants,
+        ]
+    );
+    assert_eq!(folders, vec!["a".to_string(), "src/b".to_string()]);
+    assert!(valid_migration_name("0001_init"));
+    assert!(valid_migration_name(SAMPLE_DATA_MIGRATION));
+    assert!(!valid_migration_name("init"));
+    assert!(!valid_migration_name("0001_Init"));
+}
+
+#[test]
+fn a_memory_gallery_template_plans_too() {
+    // The memory source carries no files; the plan comes from the manifest alone.
+    let t = MemoryTemplateSource::new(vec![crate::templates::GalleryTemplate {
+        slug: "tiny".into(),
+        manifest: json!({ "kind": "project", "name": "Tiny", "version": "1.0.0" }),
+        files: BTreeMap::new(),
+    }])
+    .unwrap();
+    let g = crate::templates::TemplateSource::get(&t, "tiny").unwrap();
+    let (_, steps, _) = plan_steps(&g.manifest);
+    assert_eq!(
+        steps.iter().map(|s| s.kind).collect::<Vec<_>>(),
+        vec![StepKind::File, StepKind::Grants]
+    );
+}
+
+// ---------------------------------------------------------------------------- postgres
+
+/// A tenant with its root folder and one project folder (as the system).
+async fn seed_pg_tenant(pool: &sqlx::PgPool) -> (TenantId, NodeId) {
+    let (t, u, root, project) = (TenantId::new(), UserId::new(), NodeId::new(), NodeId::new());
+    let mut tx = pool.begin().await.unwrap();
+    for sql in [
+        "set local ruum.system = 'on'",
+        "set constraints all deferred",
+    ] {
+        sqlx::query(sql).execute(&mut *tx).await.unwrap();
+    }
+    sqlx::query(
+        "insert into tenants (id, name, kind, plan, root_node_id, created_kind, created_by) \
+         values ($1, 't', 'team', 'team', $2, 'user', $3)",
+    )
+    .bind(t)
+    .bind(root)
+    .bind(u.0)
+    .execute(&mut *tx)
+    .await
+    .unwrap();
+    sqlx::query(
+        "insert into users (id, tenant_id, email, email_verified, display_name) \
+         values ($1, $2, $3, true, 'x')",
+    )
+    .bind(u.0)
+    .bind(t)
+    .bind(format!("{}@example.test", u.0))
+    .execute(&mut *tx)
+    .await
+    .unwrap();
+    for (id, parent) in [(root, None), (project, Some(root))] {
+        sqlx::query(
+            "insert into nodes (id, tenant_id, parent_id, name, kind, owner_id, created_kind, \
+             created_by, updated_kind, updated_by) \
+             values ($1, $2, $3, $4, 'folder', $5, 'user', $5, 'user', $5)",
+        )
+        .bind(id)
+        .bind(t)
+        .bind(parent)
+        .bind(id.to_string())
+        .bind(u.0)
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+    }
+    tx.commit().await.unwrap();
+    (t, project)
+}
+
+/// The Postgres store: insert, read (tenant filter), save with the journal entry at the end, no
+/// change after the end, and the sweep of every tenant.
+#[sqlx::test(migrations = "../../migrations")]
+async fn postgres_setup_store(pool: sqlx::PgPool) {
+    let (t, node) = seed_pg_tenant(&pool).await;
+    let (t2, node2) = seed_pg_tenant(&pool).await;
+    let store = PgSetupStore::new(pool.clone());
+    let user = UserId::new();
+    let row = |tenant: TenantId, project: NodeId| SetupRow {
+        tenant_id: tenant,
+        id: Uuid::now_v7(),
+        template_id: "gallery:web-app-postgres".into(),
+        template_version: "1.0.0".into(),
+        project_node_id: project,
+        state: SetupState::Running,
+        steps: vec![
+            Step {
+                state: StepState::Running,
+                ..step("template files", StepKind::File)
+            },
+            step("app-db", StepKind::Database),
+        ],
+        open_placeholders: vec!["client".into()],
+        created_by: Actor {
+            actor: PrincipalRef::user(user),
+            on_behalf_of: None,
+        },
+        created_at: crate::now(),
+        finished_at: None,
+    };
+    let a = row(t, node);
+    store.insert(&a).await.unwrap();
+    let back = store.get(t, a.id).await.unwrap().unwrap();
+    assert_eq!(back.steps, a.steps);
+    assert_eq!(back.open_placeholders, a.open_placeholders);
+    assert_eq!(back.created_by, a.created_by);
+    assert_eq!(back.state, SetupState::Running);
+    // Another tenant does not see it.
+    assert!(store.get(t2, a.id).await.unwrap().is_none());
+    // A step change, then the end with the journal entry.
+    let c = ctx(t, user);
+    let mut steps = a.steps.clone();
+    steps[0].state = StepState::Done;
+    steps[1].state = StepState::Running;
+    assert!(store.save(&c, a.id, &steps, None).await.unwrap());
+    assert_eq!(store.get(t, a.id).await.unwrap().unwrap().steps, steps);
+    steps[1].state = StepState::Done;
+    steps[1].node_id = Some(NodeId::new());
+    let end = SetupEnd {
+        state: SetupState::Done,
+        entry: Some(json!({
+            "setup_id": a.id, "template_id": a.template_id, "template_version": "1.0.0",
+            "nodes_created": 3, "open_placeholders": 1
+        })),
+    };
+    assert!(store.save(&c, a.id, &steps, Some(end)).await.unwrap());
+    let done = store.get(t, a.id).await.unwrap().unwrap();
+    assert_eq!(done.state, SetupState::Done);
+    assert!(done.finished_at.is_some());
+    let entries = crate::journal::postgres::PgJournal::new(pool.clone())
+        .node_entries(&c, node, i64::MAX, &[EventType::TemplateInstantiated], 10)
+        .await
+        .unwrap();
+    assert_eq!(entries.len(), 1);
+    // Nothing changes after the end.
+    assert!(!store.save(&c, a.id, &a.steps, None).await.unwrap());
+    // The sweep: an old running setup of another tenant fails; a young one stays.
+    let old = row(t2, node2);
+    let young = row(t2, node2);
+    store.insert(&old).await.unwrap();
+    store.insert(&young).await.unwrap();
+    let mut tx = pool.begin().await.unwrap();
+    sqlx::query("set local ruum.system = 'on'")
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+    sqlx::query("update template_setups set created_at = now() - interval '2 hours' where id = $1")
+        .bind(old.id)
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+    tx.commit().await.unwrap();
+    assert_eq!(sweep_stale(&store, crate::now()).await.unwrap(), 1);
+    let o = store.get(t2, old.id).await.unwrap().unwrap();
+    assert_eq!(o.state, SetupState::Failed);
+    assert_eq!(o.steps[0].state, StepState::Failed);
+    assert_eq!(o.steps[0].message.as_deref(), Some(STALE_MESSAGE));
+    assert_eq!(o.steps[1].state, StepState::Skipped);
+    assert_eq!(
+        store.get(t2, young.id).await.unwrap().unwrap().state,
+        SetupState::Running
+    );
+    assert_eq!(
+        store.get(t, a.id).await.unwrap().unwrap().state,
+        SetupState::Done
+    );
+}

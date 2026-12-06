@@ -440,6 +440,8 @@ pub async fn invert(s: &Services, ctx: &Context, e: &JournalEntry) -> Result<Opt
         DatabaseBranchCreated => return Ok(None),
         // `undo_action` gives `None` (card D-2).
         DatabaseMigrationApplied | DatabaseMigrationFailed => return Ok(None),
+        // `undo_action` gives `None`: the setup's nodes have their own entries (card L-2).
+        TemplateInstantiated => return Ok(None),
         // `undo_action` gives `None`: a type of a newer release (backlog P-57).
         Unknown(_) => return Ok(None),
     };
