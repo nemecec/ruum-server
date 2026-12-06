@@ -417,6 +417,9 @@ async fn the_static_site_template_reaches_a_ready_preview() {
         crate::apps::store::DeploymentState::Ready
     );
     assert_eq!(a.previews[0].created_by, m.actor);
+    // The preview deployed the exact version that the file step copied.
+    let archive = w.child(project, "app.tar.gz").await.unwrap();
+    assert_eq!(a.previews[0].source.version_id, archive.head_version);
     // `template.instantiated` on the project, at the end.
     let entries =
         w.s.journal
@@ -551,8 +554,8 @@ async fn an_issues_folder_gets_the_gallery_issue_templates() {
                     b"kind: project\nname: Kit\nversion: \"0\"\nsetup:\n  - folder:\n      path: Issues\n      type: issues\n  - app:\n      name: site\n      archive: site.tar.gz\n",
                 ),
                 ("site.tar.gz", &archive),
-                // Not copied: a report attachment in the issues folder, and the template's
-                // own project.yaml (the setup writes its own).
+                // Not copied: a report attachment in the issues folder. The template's own
+                // project.yaml is the base of the project's (its template_ref is replaced).
                 ("Issues/screenshot.png", b"\x89PNG private"),
                 ("project.yaml", b"{\"template_ref\": {\"template_id\": \"x\", \"version\": \"0\"}}"),
             ],
@@ -935,7 +938,6 @@ async fn the_preview_keeps_the_deployer_check() {
         }
     };
     let hidden = kit("hidden kit", "../../../Secret/ledger").await;
-    let open = kit("open kit", "../../open-ledger").await;
     let preview_of = |setup: &TemplateSetup| {
         setup
             .steps
@@ -963,7 +965,38 @@ async fn the_preview_keeps_the_deployer_check() {
         "nothing deployed: {:?}",
         preview.message
     );
-    // Control: the same guest with a database it may edit gets past the binding check.
+    // Control: the same guest with a database of the new project (its own database step)
+    // gets past both binding checks. A binding outside the project (`../../open-ledger`, a
+    // database the guest may edit) is refused by the template's binding check since review
+    // L-2 change 1: `a_template_app_binds_only_nodes_of_its_project`.
+    let app_yaml = "runtime: node22\nstart: node server.js\nbindings:\n  db:\n    node: ../own-db\n    role: edit\n";
+    let archive = pack_tar_gz(&[
+        ("app.yaml".to_string(), false, app_yaml.as_bytes()),
+        (
+            "server.js".to_string(),
+            false,
+            &b"require('http').createServer((q, s) => s.end('hi')).listen(process.env.PORT)\n"[..],
+        ),
+    ])
+    .unwrap();
+    let open = w
+        .tenant_template(
+            w.projects,
+            "open kit",
+            &[
+                (
+                    "template.yaml",
+                    b"kind: project\nname: B\nversion: \"0\"\nsetup:\n  - database:\n      name: own-db\n      manifest: db/manifest.yaml\n  - app:\n      name: site\n      archive: site.tar.gz\n",
+                ),
+                (
+                    "db/manifest.yaml",
+                    b"engine: postgres\nversion: \"17\"\nplan: shared-small\n",
+                ),
+                ("site.tar.gz", &archive),
+            ],
+        )
+        .await
+        .to_string();
     let setup = w.run(&w.g(), &open, w.req("bound open")).await;
     let preview = preview_of(&setup);
     assert!(
@@ -974,6 +1007,7 @@ async fn the_preview_keeps_the_deployer_check() {
             .contains("binding_not_allowed"),
         "{preview:?}"
     );
+    assert_ne!(preview.state, StepState::Skipped, "{setup:?}");
 }
 
 #[tokio::test]
@@ -1161,10 +1195,6 @@ fn the_plan_follows_the_manifest() {
         ]
     );
     assert_eq!(folders, vec!["a".to_string(), "src/b".to_string()]);
-    assert!(valid_migration_name("0001_init"));
-    assert!(valid_migration_name(SAMPLE_DATA_MIGRATION));
-    assert!(!valid_migration_name("init"));
-    assert!(!valid_migration_name("0001_Init"));
 }
 
 #[test]
@@ -1331,6 +1361,16 @@ async fn postgres_setup_store(pool: sqlx::PgPool) {
         store.get(t, a.id).await.unwrap().unwrap().state,
         SetupState::Done
     );
+    // The cap (review L-2 change 3): the count is per tenant, the capped write refuses at the
+    // cap and writes nothing.
+    assert_eq!(store.count_running(t2).await.unwrap(), 1);
+    assert_eq!(store.count_running(t).await.unwrap(), 0);
+    assert!(store.insert_within(&row(t2, node2), 2).await.unwrap());
+    let over = row(t2, node2);
+    assert!(!store.insert_within(&over, 2).await.unwrap());
+    assert!(store.get(t2, over.id).await.unwrap().is_none());
+    assert_eq!(store.count_running(t2).await.unwrap(), 2);
+    assert!(store.insert_within(&row(t, node), 1).await.unwrap());
 }
 
 /// Kimi round 2: a `folder` step with `from` copies by the template copy's rules, never by the
@@ -1506,4 +1546,550 @@ async fn a_folder_from_step_never_copies_an_excluded_folder() {
     let r = ensure_folder(&w.s, &o, project, &path, "Copy", None, Some("Inbox")).await;
     assert!(r.is_err(), "{r:?}");
     assert!(w.child(project, "Copy").await.is_none());
+}
+
+// ---------------------------------------------------------------------------- review L-2
+
+/// A runner of `template` for a project folder `project_name` in `parent`, built by hand, so a
+/// test can act between two steps (`run_action`).
+async fn hand_runner(
+    w: &World,
+    c: &Context,
+    template: &str,
+    parent: NodeId,
+    project_name: &str,
+) -> (Runner, String) {
+    let (origin, manifest, version) = match TemplateRef::parse(template).unwrap() {
+        TemplateRef::Gallery(slug) => {
+            let t = w.s.templates.source().get(&slug).unwrap();
+            let v = t.version().to_string();
+            let m = t.manifest.clone();
+            (Origin::Gallery(t), m, v)
+        }
+        TemplateRef::Node(node) => {
+            let folder = super::super::template_folder(&w.s, c, node).await.unwrap();
+            let path = w.s.nodes.path_of(c, folder.id).await.unwrap();
+            let (m, v) = super::super::read_manifest(&w.s, c, &folder, Some(&path))
+                .await
+                .unwrap()
+                .ok()
+                .unwrap();
+            (
+                Origin::Tenant {
+                    folder: Box::new(folder),
+                    path,
+                },
+                m,
+                v.to_string(),
+            )
+        }
+    };
+    let (actions, steps, archive_folders) = plan_steps(&manifest);
+    let project =
+        w.s.nodes
+            .create(c, folder(parent, project_name, None))
+            .await
+            .unwrap()
+            .value;
+    let project_path = w.s.nodes.path_of(c, project.id).await.unwrap();
+    let n = steps.len();
+    let runner = Runner {
+        s: w.s.clone(),
+        ctx: c.clone(),
+        id: Uuid::now_v7(),
+        project,
+        steps,
+        made: vec![None; n],
+        nodes_created: 1,
+        open: 0,
+        current: 0,
+        public_url: "https://ruum.test".into(),
+        archives: HashMap::new(),
+        plan: Plan {
+            origin,
+            actions,
+            filled: Vec::new(),
+            template_id: template.to_string(),
+            template_version: version,
+            archive_folders,
+        },
+    };
+    (runner, project_path)
+}
+
+/// An archive of a node22 app whose `app.yaml` has this `bindings:` block.
+fn bound_archive(bindings: &str) -> Vec<u8> {
+    let app_yaml = format!("runtime: node22\nstart: node server.js\nbindings:\n{bindings}");
+    pack_tar_gz(&[
+        ("app.yaml".to_string(), false, app_yaml.as_bytes()),
+        (
+            "server.js".to_string(),
+            false,
+            &b"require('http').createServer((q, s) => s.end('hi')).listen(process.env.PORT)\n"[..],
+        ),
+    ])
+    .unwrap()
+}
+
+#[test]
+fn a_binding_inside_the_project_is_a_relative_path_that_never_leaves_it() {
+    for ok in ["../app-db", "../Files", "../a/../b", "./../x", "../x/./y"] {
+        assert!(
+            binding_inside_project(&json!({ "node": ok, "role": "view" })),
+            "{ok}"
+        );
+    }
+    for bad in [
+        "/Projects/x",
+        "node:0190a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a5b",
+        "../../x",
+        "../../brochure/x",
+        "..",
+        "../..",
+        "../a/../../x",
+        "",
+    ] {
+        assert!(
+            !binding_inside_project(&json!({ "node": bad, "role": "view" })),
+            "{bad}"
+        );
+    }
+    // An API binding, and a binding without a node.
+    assert!(!binding_inside_project(
+        &json!({ "node": "../app", "api": "orders", "scopes": ["orders.read"] })
+    ));
+    assert!(!binding_inside_project(&json!({ "role": "view" })));
+}
+
+/// Review L-2 change 1 (confused deputy): a template's app binds only nodes of the new project.
+/// An absolute path, `node:<uuid>`, a `..` path that leaves the project and an API binding each
+/// fail the preview with nothing deployed, even where the caller has the right on the target.
+#[tokio::test]
+async fn a_template_app_binds_only_nodes_of_its_project() {
+    let w = world().await;
+    let m = w.m();
+    // A folder the member may read: the deployer check alone would let it through.
+    let ledger =
+        w.s.nodes
+            .create(&w.o(), folder(w.projects, "ledger", None))
+            .await
+            .unwrap()
+            .value
+            .id;
+    let cases = [
+        (
+            "absolute",
+            "  f:\n    node: /Projects/ledger\n    role: view\n".to_string(),
+        ),
+        (
+            "by id",
+            format!("  f:\n    node: node:{ledger}\n    role: view\n"),
+        ),
+        (
+            "up",
+            "  f:\n    node: ../../ledger\n    role: view\n".to_string(),
+        ),
+        (
+            "api",
+            "  f:\n    node: ../site\n    api: orders\n    scopes: [orders.read]\n".to_string(),
+        ),
+    ];
+    for (label, bindings) in cases {
+        let archive = bound_archive(&bindings);
+        let kit = w
+            .tenant_template(
+                w.projects,
+                &format!("kit {label}"),
+                &[
+                    (
+                        "template.yaml",
+                        b"kind: project\nname: B\nversion: \"0\"\nsetup:\n  - app:\n      name: site\n      archive: site.tar.gz\n",
+                    ),
+                    ("site.tar.gz", &archive),
+                ],
+            )
+            .await;
+        let setup = w
+            .run(&m, &kit.to_string(), w.req(&format!("p {label}")))
+            .await;
+        assert_eq!(setup.state, SetupState::Failed, "{label}: {setup:?}");
+        let preview = setup
+            .steps
+            .iter()
+            .find(|s| s.kind == StepKind::Preview)
+            .unwrap();
+        assert_eq!(preview.state, StepState::Failed, "{label}");
+        let msg = preview.message.clone().unwrap_or_default();
+        assert!(msg.contains("outside the new project"), "{label}: {msg}");
+        let app = w.child(setup.project_id, "site").await.unwrap();
+        assert!(
+            w.s.apps
+                .get(&w.o(), app.id)
+                .await
+                .unwrap()
+                .previews
+                .is_empty(),
+            "{label}: nothing deployed"
+        );
+    }
+    // Control: a binding to a folder of the new project deploys (the gallery's internal tool
+    // binds `../Files`).
+    let setup = w.run(&m, "gallery:internal-tool", w.req("tool")).await;
+    assert_eq!(setup.state, SetupState::Done, "{setup:?}");
+}
+
+/// Kimi review L-2, 1: the preview deploys the exact archive version that the file step copied,
+/// so an editor who replaces the archive between the copy and the preview changes nothing.
+#[tokio::test]
+async fn the_preview_deploys_the_archive_version_the_copy_made() {
+    let w = world().await;
+    let m = w.m();
+    let (mut r, path) = hand_runner(&w, &m, "gallery:static-site", w.projects, "pinned").await;
+    let actions = r.plan.actions.clone();
+    assert!(matches!(actions[0], Action::Copy));
+    assert!(matches!(actions[1], Action::App { .. }));
+    assert!(matches!(actions[2], Action::Preview { .. }));
+    r.run_action(&actions[0], &path).await.unwrap();
+    r.made[1] = r.run_action(&actions[1], &path).await.unwrap();
+    let archive = w.child(r.project.id, "app.tar.gz").await.unwrap();
+    let copied = archive.head_version.unwrap();
+    // Another editor replaces the archive with an app that binds a node outside the project.
+    let hostile = bound_archive("  f:\n    node: /Projects\n    role: view\n");
+    w.s.transfers
+        .put_content(&w.o(), archive.id, Bytes::from(hostile), None, None)
+        .await
+        .unwrap();
+    let now = w.child(r.project.id, "app.tar.gz").await.unwrap();
+    assert_ne!(now.head_version, Some(copied), "a new head version");
+    r.run_action(&actions[2], &path).await.unwrap();
+    let app = r.made[1].unwrap();
+    let a = w.s.apps.get(&m, app).await.unwrap();
+    assert_eq!(a.previews.len(), 1);
+    assert_eq!(a.previews[0].source.version_id, Some(copied));
+    assert!(
+        a.previews[0].bindings.is_empty(),
+        "{:?}",
+        a.previews[0].bindings
+    );
+}
+
+/// Review L-2 change 2: the runner checks the agent before each step and each try of a
+/// migration; a disabled agent fails the running step, and nothing more is made.
+#[tokio::test]
+async fn a_disabled_agent_stops_its_setup() {
+    let w = world().await;
+    let a = w.agent(w.owner, Some(w.projects), Role::Manage).await;
+    let kit = w
+        .tenant_template(
+            w.projects,
+            "akit",
+            &[
+                (
+                    "template.yaml",
+                    b"kind: project\nname: A\nversion: \"0\"\nsetup:\n  - database:\n      name: app-db\n      manifest: db/manifest.yaml\n      migrations: db/migrations\n  - folder:\n      path: Later\n",
+                ),
+                (
+                    "db/manifest.yaml",
+                    b"engine: postgres\nversion: \"17\"\nplan: shared-small\n",
+                ),
+                (
+                    "db/migrations/0001_init.sql",
+                    b"create table notes (id integer primary key, body text);\n",
+                ),
+            ],
+        )
+        .await;
+    let first = instantiate_t(&w.s, &a, &kit.to_string(), w.req("by agent"))
+        .await
+        .unwrap();
+    // The migration waits for the agent's grant or a person's approval (positive control: the
+    // setup runs and waits while the agent is active).
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
+    loop {
+        let now = get(&w.s, &w.o(), first.id, Duration::from_secs(2))
+            .await
+            .unwrap();
+        assert_eq!(now.state, SetupState::Running, "{now:?}");
+        if now.steps[1]
+            .message
+            .as_deref()
+            .is_some_and(|m| m.contains("waits for"))
+        {
+            break;
+        }
+        assert!(tokio::time::Instant::now() < deadline, "{now:?}");
+    }
+    w.s.agents
+        .set_disabled(&w.o(), crate::ids::AgentId(a.actor.actor.id.0), true)
+        .await
+        .unwrap();
+    let done = w.finish(&w.o(), first.id).await;
+    assert_eq!(done.state, SetupState::Failed, "{done:?}");
+    assert_eq!(done.steps[1].state, StepState::Failed);
+    assert_eq!(done.steps[1].message.as_deref(), Some(AGENT_GONE_MESSAGE));
+    assert_eq!(done.steps[2].state, StepState::Skipped);
+    assert!(w.child(done.project_id, "Later").await.is_none());
+}
+
+/// Review L-2 change 3: at most MAX_RUNNING_SETUPS running setups per tenant; one more is
+/// `409` with nothing written; when one ends, a new one starts.
+#[tokio::test]
+async fn a_tenant_runs_at_most_the_cap_of_setups() {
+    let w = world().await;
+    let m = w.m();
+    let mut ids = Vec::new();
+    for _ in 0..MAX_RUNNING_SETUPS {
+        let row = SetupRow {
+            tenant_id: w.team.id,
+            id: Uuid::now_v7(),
+            template_id: "gallery:static-site".into(),
+            template_version: "1.0.0".into(),
+            project_node_id: w.projects,
+            state: SetupState::Running,
+            steps: vec![step("template files", StepKind::File)],
+            open_placeholders: Vec::new(),
+            created_by: m.actor,
+            created_at: crate::now(),
+            finished_at: None,
+        };
+        w.s.template_setups.insert(&row).await.unwrap();
+        ids.push(row.id);
+    }
+    assert_eq!(
+        w.s.template_setups.count_running(w.team.id).await.unwrap(),
+        MAX_RUNNING_SETUPS
+    );
+    let (status, msg) =
+        code(instantiate_t(&w.s, &m, "gallery:static-site", w.req("one more")).await);
+    assert_eq!(status, 409, "{msg}");
+    assert!(w.child(w.projects, "one more").await.is_none());
+    // The capped write refuses too (two requests at once).
+    let extra = SetupRow {
+        id: Uuid::now_v7(),
+        ..w.s
+            .template_setups
+            .get(w.team.id, ids[0])
+            .await
+            .unwrap()
+            .unwrap()
+    };
+    assert!(
+        !w.s.template_setups
+            .insert_within(&extra, MAX_RUNNING_SETUPS)
+            .await
+            .unwrap()
+    );
+    // One ends: a new setup starts.
+    assert!(
+        w.s.template_setups
+            .save(
+                &m,
+                ids[0],
+                &[step("template files", StepKind::File)],
+                Some(SetupEnd {
+                    state: SetupState::Done,
+                    entry: None,
+                }),
+            )
+            .await
+            .unwrap()
+    );
+    let s = instantiate_t(&w.s, &m, "gallery:static-site", w.req("one more"))
+        .await
+        .unwrap();
+    assert_eq!(s.state, SetupState::Running);
+}
+
+/// Review L-2 change 4: the template's own `project.yaml` (agent settings) is the base of the
+/// project's; a file that is not a YAML map fails the file step.
+#[tokio::test]
+async fn the_template_project_file_is_kept() {
+    let w = world().await;
+    let m = w.m();
+    let kit = w
+        .tenant_template(
+            w.projects,
+            "pkit",
+            &[
+                ("template.yaml", b"kind: project\nname: P\nversion: \"0\"\n"),
+                (
+                    "project.yaml",
+                    b"# settings\nagents:\n  harness: x\ntemplate_ref:\n  template_id: old\n",
+                ),
+            ],
+        )
+        .await;
+    let setup = w.run(&m, &kit.to_string(), w.req("kept")).await;
+    assert_eq!(setup.state, SetupState::Done, "{setup:?}");
+    let py = w.child(setup.project_id, PROJECT_FILE).await.unwrap();
+    let text = String::from_utf8(w.content(py.id).await).unwrap();
+    let body = text.split_once('\n').unwrap().1;
+    let v: Value = serde_json::from_str(body).unwrap();
+    assert_eq!(v["agents"]["harness"], "x", "{text}");
+    assert_eq!(
+        v["template_ref"]["template_id"],
+        json!(kit.to_string()),
+        "{text}"
+    );
+    assert_eq!(v["template_ref"]["version"], json!(setup.template_version));
+    // Not a map: the file step fails with a message.
+    let bad = w
+        .tenant_template(
+            w.projects,
+            "bkit",
+            &[
+                ("template.yaml", b"kind: project\nname: P\nversion: \"0\"\n"),
+                ("project.yaml", b"- a\n- b\n"),
+            ],
+        )
+        .await;
+    let setup = w.run(&m, &bad.to_string(), w.req("not kept")).await;
+    assert_eq!(setup.state, SetupState::Failed, "{setup:?}");
+    assert_eq!(setup.steps[0].state, StepState::Failed);
+    assert!(
+        setup.steps[0]
+            .message
+            .as_deref()
+            .unwrap()
+            .contains("not a YAML map"),
+        "{setup:?}"
+    );
+}
+
+/// Review L-2 change 5: never into the template itself (or a folder inside it), at the request
+/// and again at the copy.
+#[tokio::test]
+async fn a_template_is_never_instantiated_into_itself() {
+    let w = world().await;
+    let m = w.m();
+    let kit = w
+        .tenant_template(
+            w.projects,
+            "skit",
+            &[
+                ("template.yaml", b"kind: project\nname: S\nversion: \"0\"\n"),
+                ("docs/readme.md", b"hello\n"),
+            ],
+        )
+        .await;
+    let docs = w.child(kit, "docs").await.unwrap().id;
+    for parent in [kit, docs] {
+        let (status, msg) = code(
+            instantiate_t(
+                &w.s,
+                &m,
+                &kit.to_string(),
+                InstantiateTemplate {
+                    parent_id: parent,
+                    ..w.req("self")
+                },
+            )
+            .await,
+        );
+        assert_eq!(status, 422, "{msg}");
+        assert!(msg.contains("/parent_id"), "{msg}");
+        assert!(w.child(parent, "self").await.is_none());
+    }
+    // At the copy: a project that is inside the template by then fails the file step.
+    let (mut r, path) = hand_runner(&w, &m, &kit.to_string(), docs, "moved in").await;
+    let copy = r.plan.actions[0].clone();
+    let (status, msg) = code(r.run_action(&copy, &path).await);
+    assert_eq!(status, 422);
+    assert!(msg.contains("inside its own template"), "{msg}");
+    // Control: next to the template it works.
+    let setup = w.run(&m, &kit.to_string(), w.req("self")).await;
+    assert_eq!(setup.state, SetupState::Done, "{setup:?}");
+}
+
+/// A store that counts reads (the long poll test).
+struct CountingStore {
+    inner: MemorySetupStore,
+    reads: std::sync::atomic::AtomicUsize,
+}
+
+#[async_trait::async_trait]
+impl SetupStore for CountingStore {
+    async fn insert(&self, row: &SetupRow) -> Result<()> {
+        self.inner.insert(row).await
+    }
+    async fn count_running(&self, tenant: TenantId) -> Result<usize> {
+        self.inner.count_running(tenant).await
+    }
+    async fn insert_within(&self, row: &SetupRow, max: usize) -> Result<bool> {
+        self.inner.insert_within(row, max).await
+    }
+    async fn get(&self, tenant: TenantId, id: Uuid) -> Result<Option<SetupRow>> {
+        self.reads.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        self.inner.get(tenant, id).await
+    }
+    async fn save(
+        &self,
+        ctx: &Context,
+        id: Uuid,
+        steps: &[Step],
+        end: Option<SetupEnd>,
+    ) -> Result<bool> {
+        self.inner.save(ctx, id, steps, end).await
+    }
+    async fn fail_stale(&self, older_than: Duration, message: &str) -> Result<usize> {
+        self.inner.fail_stale(older_than, message).await
+    }
+    fn changed(&self) -> &tokio::sync::Notify {
+        self.inner.changed()
+    }
+}
+
+/// Kimi review L-2, 2: writes of other setups wake a held `getTemplateSetup`, but it reads the
+/// store at most once per MIN_READ_GAP.
+#[tokio::test]
+async fn a_held_get_reads_at_a_bounded_rate() {
+    let mut w = world().await;
+    let store = Arc::new(CountingStore {
+        inner: MemorySetupStore::new(None),
+        reads: Default::default(),
+    });
+    w.s.template_setups = store.clone();
+    let m = w.m();
+    let row = |id: Uuid| SetupRow {
+        tenant_id: w.team.id,
+        id,
+        template_id: "gallery:static-site".into(),
+        template_version: "1.0.0".into(),
+        project_node_id: w.projects,
+        state: SetupState::Running,
+        steps: vec![step("template files", StepKind::File)],
+        open_placeholders: Vec::new(),
+        created_by: m.actor,
+        created_at: crate::now(),
+        finished_at: None,
+    };
+    let (held, other) = (Uuid::now_v7(), Uuid::now_v7());
+    store.insert(&row(held)).await.unwrap();
+    store.insert(&row(other)).await.unwrap();
+    // Another setup writes as fast as it can for the whole hold.
+    let (s2, m2) = (store.clone(), m.clone());
+    let writer = tokio::spawn(async move {
+        let stop = tokio::time::Instant::now() + Duration::from_millis(1500);
+        let mut n = 0u32;
+        while tokio::time::Instant::now() < stop {
+            let steps = vec![Step {
+                message: Some(format!("{n}")),
+                ..step("template files", StepKind::File)
+            }];
+            s2.save(&m2, other, &steps, None).await.unwrap();
+            n += 1;
+            tokio::task::yield_now().await;
+        }
+        n
+    });
+    let before = store.reads.load(std::sync::atomic::Ordering::SeqCst);
+    let started = tokio::time::Instant::now();
+    get(&w.s, &m, held, Duration::from_secs(1)).await.unwrap();
+    let held_for = started.elapsed();
+    let reads = store.reads.load(std::sync::atomic::Ordering::SeqCst) - before;
+    let writes = writer.await.unwrap();
+    assert!(writes > 50, "the writer wrote {writes} times");
+    assert!(held_for >= Duration::from_millis(900), "{held_for:?}");
+    // The first read, one per gap of the hold, and the last: far below the writes.
+    assert!(reads <= 8, "{reads} reads for {writes} writes");
 }

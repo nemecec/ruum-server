@@ -50,6 +50,13 @@ pub struct SetupEnd {
 pub trait SetupStore: Send + Sync {
     /// Writes a new row (state `running`).
     async fn insert(&self, row: &SetupRow) -> Result<()>;
+    /// How many setups of the tenant are `running`.
+    async fn count_running(&self, tenant: TenantId) -> Result<usize>;
+    /// Writes a new row (state `running`) when the tenant has fewer than `max_running` running
+    /// setups; `false` (nothing written) otherwise. The count and the write are one step
+    /// (Postgres: a transaction lock of the tenant's setups), so two requests at once never pass
+    /// the cap together.
+    async fn insert_within(&self, row: &SetupRow, max_running: usize) -> Result<bool>;
     /// The row of the caller's tenant, or `None`.
     async fn get(&self, tenant: TenantId, id: Uuid) -> Result<Option<SetupRow>>;
     /// Writes the steps of a running setup, and with `end` its end state, `finished_at` and
@@ -133,6 +140,34 @@ impl SetupStore for MemorySetupStore {
         drop(rows);
         self.changed.notify_waiters();
         Ok(())
+    }
+
+    async fn count_running(&self, tenant: TenantId) -> Result<usize> {
+        Ok(self
+            .rows
+            .lock()
+            .expect("setups")
+            .values()
+            .filter(|r| r.tenant_id == tenant && r.state == SetupState::Running)
+            .count())
+    }
+
+    async fn insert_within(&self, row: &SetupRow, max_running: usize) -> Result<bool> {
+        let mut rows = self.rows.lock().expect("setups");
+        let running = rows
+            .values()
+            .filter(|r| r.tenant_id == row.tenant_id && r.state == SetupState::Running)
+            .count();
+        if running >= max_running {
+            return Ok(false);
+        }
+        if rows.contains_key(&(row.tenant_id, row.id)) {
+            return Err(Error::Internal("a setup with this ID exists".into()));
+        }
+        rows.insert((row.tenant_id, row.id), row.clone());
+        drop(rows);
+        self.changed.notify_waiters();
+        Ok(true)
     }
 
     async fn get(&self, tenant: TenantId, id: Uuid) -> Result<Option<SetupRow>> {
@@ -285,31 +320,74 @@ fn row_of(r: &sqlx::postgres::PgRow) -> Result<SetupRow> {
     })
 }
 
+type TenantTx = sqlx::Transaction<'static, sqlx::Postgres>;
+
+async fn insert_row(tx: &mut TenantTx, row: &SetupRow) -> Result<()> {
+    sqlx::query(
+        "insert into template_setups (tenant_id, id, template_id, template_version, \
+         project_node_id, state, steps, open_placeholders, created_kind, created_by, \
+         created_obo, created_at) values ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, now())",
+    )
+    .bind(row.tenant_id.0)
+    .bind(row.id)
+    .bind(&row.template_id)
+    .bind(&row.template_version)
+    .bind(row.project_node_id.0)
+    .bind(state_text(row.state))
+    .bind(steps_json(&row.steps)?)
+    .bind(&row.open_placeholders)
+    .bind(row.created_by.actor.kind)
+    .bind(row.created_by.actor.id.0)
+    .bind(row.created_by.on_behalf_of.map(|u| u.0))
+    .execute(&mut **tx)
+    .await?;
+    Ok(())
+}
+
+/// The tenant's running setups (the primary key `(tenant_id, id)` serves the filter).
+async fn count_running_in(tx: &mut TenantTx, tenant: TenantId) -> Result<usize> {
+    let (n,): (i64,) = sqlx::query_as(
+        "select count(*) from template_setups where tenant_id = $1 and state = 'running'",
+    )
+    .bind(tenant.0)
+    .fetch_one(&mut **tx)
+    .await?;
+    Ok(n.max(0) as usize)
+}
+
 #[async_trait]
 impl SetupStore for PgSetupStore {
     async fn insert(&self, row: &SetupRow) -> Result<()> {
         let mut tx = crate::journal::postgres::begin_tenant(&self.pool, row.tenant_id).await?;
-        sqlx::query(
-            "insert into template_setups (tenant_id, id, template_id, template_version, \
-             project_node_id, state, steps, open_placeholders, created_kind, created_by, \
-             created_obo, created_at) values ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, now())",
-        )
-        .bind(row.tenant_id.0)
-        .bind(row.id)
-        .bind(&row.template_id)
-        .bind(&row.template_version)
-        .bind(row.project_node_id.0)
-        .bind(state_text(row.state))
-        .bind(steps_json(&row.steps)?)
-        .bind(&row.open_placeholders)
-        .bind(row.created_by.actor.kind)
-        .bind(row.created_by.actor.id.0)
-        .bind(row.created_by.on_behalf_of.map(|u| u.0))
-        .execute(&mut *tx)
-        .await?;
+        insert_row(&mut tx, row).await?;
         tx.commit().await?;
         self.changed.notify_waiters();
         Ok(())
+    }
+
+    async fn count_running(&self, tenant: TenantId) -> Result<usize> {
+        let mut tx = crate::journal::postgres::begin_tenant(&self.pool, tenant).await?;
+        let n = count_running_in(&mut tx, tenant).await?;
+        tx.commit().await?;
+        Ok(n)
+    }
+
+    async fn insert_within(&self, row: &SetupRow, max_running: usize) -> Result<bool> {
+        let mut tx = crate::journal::postgres::begin_tenant(&self.pool, row.tenant_id).await?;
+        // One request of the tenant at a time from the count to the commit.
+        sqlx::query(
+            "select pg_advisory_xact_lock(hashtext('template_setups'), hashtext($1::text))",
+        )
+        .bind(row.tenant_id.0.to_string())
+        .execute(&mut *tx)
+        .await?;
+        if count_running_in(&mut tx, row.tenant_id).await? >= max_running {
+            return Ok(false);
+        }
+        insert_row(&mut tx, row).await?;
+        tx.commit().await?;
+        self.changed.notify_waiters();
+        Ok(true)
     }
 
     async fn get(&self, tenant: TenantId, id: Uuid) -> Result<Option<SetupRow>> {
