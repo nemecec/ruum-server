@@ -383,8 +383,8 @@ pub trait NodeStore: Send + Sync {
     /// [`Self::create_typed`] with the node ID `id` that the caller chose (a fresh
     /// [`NodeId::new`]). The caller knows the ID even when the call fails after its commit
     /// (the row read or the response), so it can remove a node that it cannot use (card ADDR-1,
-    /// Kimi finding 13: the address reuse of `createApp`). An ID that exists is a database
-    /// error. A store without typed nodes fails.
+    /// Kimi finding 13: the address reuse of `createApp`). An ID that exists is refused
+    /// (Postgres: the primary key, answered like any unique violation; memory: an error). A store without typed nodes fails.
     async fn create_typed_as(
         &self,
         ctx: &Context,
