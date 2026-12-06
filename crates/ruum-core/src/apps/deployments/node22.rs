@@ -564,31 +564,33 @@ impl AppService {
 /// the background (the start before a publish runs inside the request).
 const STOP_WAIT: Duration = Duration::from_secs(10);
 
-/// The waits between the tries of a stop of a start check's instance (card LIM-1: its build slot
-/// is freed only after the stop; a failed stop is tried again for about half a minute).
-const STOP_RETRIES: [Duration; 5] = [
-    Duration::ZERO,
-    Duration::from_secs(2),
-    Duration::from_secs(4),
-    Duration::from_secs(8),
-    Duration::from_secs(16),
-];
+/// The longest wait between two tries of a stop of a start check's instance (card LIM-1).
+const STOP_RETRY_MAX: Duration = Duration::from_secs(60);
 
-/// Stops `id`, trying again after a failure; `Ok` once it is stopped or gone.
+/// Stops `id`, trying again after a failure (2 s, then doubling up to [`STOP_RETRY_MAX`]) until
+/// it is stopped or gone. The build slot of the start check is freed only after this returns,
+/// so an instance that cannot be stopped keeps its place counted (Kimi re-check of LIM-1); the
+/// process's end frees the slot when its lease runs out.
 async fn stop_until_gone(
     driver: &dyn RuntimeDriver,
     tenant: TenantId,
     id: crate::runtime::InstanceId,
 ) -> std::result::Result<(), RuntimeError> {
-    let mut last = Ok(());
-    for wait in STOP_RETRIES {
-        tokio::time::sleep(wait).await;
+    let mut wait = Duration::from_secs(2);
+    let mut tries = 0u32;
+    loop {
         match driver.stop(tenant, id).await {
             Ok(()) | Err(RuntimeError::NotFound { .. }) => return Ok(()),
-            Err(e) => last = Err(e),
+            Err(e) => {
+                tries += 1;
+                if tries == 3 {
+                    tracing::warn!(target: "ruum::apps", %tenant, code = e.code(), "a node22 start check does not stop; it is tried again and keeps its build slot");
+                }
+            }
         }
+        tokio::time::sleep(wait).await;
+        wait = (wait * 2).min(STOP_RETRY_MAX);
     }
-    last
 }
 
 /// A start that runs in its own task. Dropped while the task still runs (a late start, or a

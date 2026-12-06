@@ -251,6 +251,11 @@ impl Drop for BuildSlot {
         if let Some(r) = self.renew.take() {
             r.abort();
         }
+        // A lost slot is not released: what is left of its lease is the time the dropped work
+        // has to clean up before another claim can count the place (Kimi re-check 3).
+        if *self.lost.borrow() {
+            return;
+        }
         let (store, tenant, deployment, token) =
             (self.store.clone(), self.tenant, self.deployment, self.token);
         if let Ok(rt) = tokio::runtime::Handle::try_current() {
