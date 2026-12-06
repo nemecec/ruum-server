@@ -780,6 +780,17 @@ pub struct SlotClaim {
     pub abandoned: Option<Uuid>,
 }
 
+/// The answer of [`AppStore::claim_sandbox_slot_within`] (card LIM-1).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum SlotClaimed {
+    /// Claimed and admitted: the slot names the claim's pending start, and counts as running.
+    Claimed,
+    /// Lost: the slot as it is (another instance or another start). Nothing changed.
+    Lost(SandboxSlot),
+    /// The claim would win, but the workspace runs `limit` already: nothing changed.
+    Full { limit: u32 },
+}
+
 /// The answer of a workspace limit (card LIM-1, [`AppStore::admit_sandbox`] and
 /// [`AppStore::claim_build_slot`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -979,6 +990,24 @@ pub trait AppStore: Send + Sync {
         environment: Environment,
         claim: SlotClaim,
     ) -> Result<Option<SandboxSlot>>;
+
+    /// [`Self::claim_sandbox_slot`] under the workspace limit on running sandboxes (card LIM-1),
+    /// in one transaction under the workspace's lock, so no other write can come between the
+    /// admission and the claim (Kimi review of LIM-1, run 24, finding 1). A claim that loses
+    /// needs no place: [`SlotClaimed::Lost`] with the slot as it is. A claim that would win is
+    /// admitted as by [`Self::admit_sandbox`] first: at the limit nothing changes
+    /// ([`SlotClaimed::Full`]); under it, the claim wins and the slot counts as running until
+    /// `active_for` from now ([`SlotClaimed::Claimed`]). The deployment must exist in the
+    /// tenant.
+    async fn claim_sandbox_slot_within(
+        &self,
+        tenant: TenantId,
+        deployment: Uuid,
+        environment: Environment,
+        claim: SlotClaim,
+        default_limit: u32,
+        active_for: std::time::Duration,
+    ) -> Result<SlotClaimed>;
 
     /// Ends the start of the claim `token`: `Some(instance)` serves from now on (with the
     /// secret revision of its spec); `None` frees the slot (nothing was made; it no longer

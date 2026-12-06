@@ -177,6 +177,9 @@ pub struct Fake {
     /// The next ConfigMap update that changes the record's sealed part (a launch write) answers
     /// this status and writes nothing (review of I620-G, required change 2; backlog T-103).
     pub fail_config_map_put_once: Mutex<Option<u16>>,
+    /// The next this many pod deletes answer `500` and delete nothing (Kimi review of LIM-1,
+    /// run 24, finding 2).
+    pub fail_pod_deletes: Mutex<u32>,
     /// Changes the next ConfigMap made, after the create answered with what was sent: a writer
     /// of ConfigMaps that changes a new record between its create and its first seal (backlog
     /// I620-16).
@@ -351,6 +354,7 @@ impl Fake {
             runtime_class_overhead: Mutex::new(staging_runtime_class_overhead()),
             hold_get: Mutex::new(None),
             fail_config_map_put_once: Mutex::new(None),
+            fail_pod_deletes: Mutex::new(0),
             edit_created_config_map_once: Mutex::new(None),
             get_held: Notify::new(),
             get_release: Notify::new(),
@@ -1233,6 +1237,18 @@ async fn object_delete(
             }
             None => status(StatusCode::NOT_FOUND, "NotFound"),
         };
+    }
+    let refuse = kind == "pods" && {
+        let mut n = f.fail_pod_deletes.lock().unwrap();
+        let armed = *n > 0;
+        *n = n.saturating_sub(1);
+        armed
+    };
+    if refuse {
+        return status(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "the fake refused this delete",
+        );
     }
     let found = match kind.as_str() {
         "pods" => {

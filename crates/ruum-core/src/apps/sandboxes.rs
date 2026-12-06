@@ -48,9 +48,12 @@
 //!   key's tenant, app, deployment and environment.
 //!
 //! - **The workspace limit** (card LIM-1, [`crate::apps::limits`]). With
-//!   [`SandboxDirectory::with_limit`], a start or a wake first asks the store for a place
-//!   ([`AppStore::admit_sandbox`]: the workspace's other running slots are counted under its
-//!   lock); at the limit nothing starts and the answer is `over_limit`. A running instance that
+//!   [`SandboxDirectory::with_limit`], a start or a wake first asks the store for a place: a
+//!   wake by [`AppStore::admit_sandbox`], a start by [`AppStore::claim_sandbox_slot_within`],
+//!   which counts and claims the slot in one transaction (the workspace's other running slots
+//!   are counted under its lock), so no other write comes between the place and the claim (Kimi
+//!   review of LIM-1, run 24, finding 1). At the limit nothing starts and the answer is
+//!   `over_limit`. A running instance that
 //!   serves requests moves its slot's time on ([`AppStore::mark_sandbox_active`], at most once
 //!   per [`SandboxLimit::refresh`] per process), and the sweep marks a held instance idle when
 //!   the driver says it scaled to zero, stopped or ended ([`AppStore::mark_sandbox_idle`]). The
@@ -63,7 +66,9 @@
 //! an instance started under another ID is stopped.
 
 use crate::apps::store::Environment as RecordEnv;
-use crate::apps::store::{AppRow, AppStore, DeploymentRow, DeploymentState, SlotClaim};
+use crate::apps::store::{
+    AppRow, AppStore, DeploymentRow, DeploymentState, SandboxSlot, SlotClaim, SlotClaimed,
+};
 use crate::identity::app_sign_in::AppEnv;
 use crate::identity::app_sign_in::wire::{UpstreamAnswer, UpstreamQuery};
 use crate::runtime::{
@@ -801,24 +806,79 @@ impl Inner {
             .await
         {
             Ok(crate::apps::store::Admission::Admitted) => {
-                let mut slots = self.slots.lock().expect("sandbox slots lock");
-                let slot = slots.entry(*key).or_default();
-                slot.marked = Some(tokio::time::Instant::now());
-                slot.refused_until = None;
+                self.note_admitted(key);
                 Ok(())
             }
-            Ok(crate::apps::store::Admission::Full { limit }) => {
-                tracing::info!(target: "ruum::apps", tenant = %key.0, limit, "a sandbox start waits for a free place in its workspace");
-                let mut slots = self.slots.lock().expect("sandbox slots lock");
-                slots.entry(*key).or_default().refused_until =
-                    Some(tokio::time::Instant::now() + OVER_LIMIT_CACHE);
-                Err(Flight::OverLimit)
-            }
+            Ok(crate::apps::store::Admission::Full { limit }) => Err(self.note_full(key, limit)),
             Err(e) => {
                 tracing::warn!(target: "ruum::apps", error = %e, "a sandbox admission failed");
                 Err(Flight::NotRunning)
             }
         }
+    }
+
+    /// Claims the key's slot for a start (card I6-15). With a workspace limit, the claim takes a
+    /// place under it in the same store transaction ([`AppStore::claim_sandbox_slot_within`],
+    /// card LIM-1): a claim that would win at the limit changes nothing and refuses; a claim that
+    /// loses needs no place. `Ok(None)`: claimed; `Ok(Some(slot))`: lost, with the slot as it is.
+    /// A store error refuses (fail closed).
+    async fn claim_slot(
+        &self,
+        key: &Key,
+        claim: SlotClaim,
+    ) -> std::result::Result<Option<SandboxSlot>, Flight> {
+        let (tenant, deployment, env) = *key;
+        let renv = record_env_of(env);
+        let claimed = match self.limit {
+            None => self
+                .store
+                .claim_sandbox_slot(tenant, deployment, renv, claim)
+                .await
+                .map(|lost| lost.map_or(SlotClaimed::Claimed, SlotClaimed::Lost)),
+            Some(limit) => {
+                self.store
+                    .claim_sandbox_slot_within(
+                        tenant,
+                        deployment,
+                        renv,
+                        claim,
+                        limit.max,
+                        limit.active_for,
+                    )
+                    .await
+            }
+        };
+        match claimed {
+            Ok(SlotClaimed::Claimed) => {
+                if self.limit.is_some() {
+                    self.note_admitted(key);
+                }
+                Ok(None)
+            }
+            Ok(SlotClaimed::Lost(slot)) => Ok(Some(slot)),
+            Ok(SlotClaimed::Full { limit }) => Err(self.note_full(key, limit)),
+            Err(e) => {
+                tracing::warn!(target: "ruum::apps", error = %e, "a sandbox slot claim failed");
+                Err(Flight::NotRunning)
+            }
+        }
+    }
+
+    /// An admission of the key: its time was moved on, and it is not refused any more.
+    fn note_admitted(&self, key: &Key) {
+        let mut slots = self.slots.lock().expect("sandbox slots lock");
+        let slot = slots.entry(*key).or_default();
+        slot.marked = Some(tokio::time::Instant::now());
+        slot.refused_until = None;
+    }
+
+    /// A refusal of the key at the workspace limit: remembered for [`OVER_LIMIT_CACHE`].
+    fn note_full(&self, key: &Key, limit: u32) -> Flight {
+        tracing::info!(target: "ruum::apps", tenant = %key.0, limit, "a sandbox start waits for a free place in its workspace");
+        let mut slots = self.slots.lock().expect("sandbox slots lock");
+        slots.entry(*key).or_default().refused_until =
+            Some(tokio::time::Instant::now() + OVER_LIMIT_CACHE);
+        Flight::OverLimit
     }
 
     /// Whether the key was refused by the workspace limit within [`OVER_LIMIT_CACHE`].
@@ -959,30 +1019,14 @@ impl Inner {
         mut dead: Option<InstanceId>,
         row: &DeploymentRow,
     ) -> Outcome {
-        let (tenant, deployment, env) = key;
-        let renv = record_env_of(env);
+        let tenant = key.0;
         let mut abandoned: Option<InstanceId> = None;
-        let mut admitted = false;
         loop {
-            // The workspace limit (card LIM-1), before this flight claims the slot to start an
-            // instance. Not when the shared slot names an instance that this flight has not
-            // found stopped or gone: that one is used (and woken only after an admission).
-            if !admitted && self.limit.is_some() {
-                let live_elsewhere = match self.store.sandbox_slot(tenant, deployment, renv).await {
-                    Ok(Some(slot)) => slot.instance.is_some_and(|i| Some(InstanceId(i)) != dead),
-                    Ok(None) => false,
-                    Err(e) => {
-                        tracing::warn!(target: "ruum::apps", error = %e, "a sandbox slot read failed");
-                        return (Flight::NotRunning, None);
-                    }
-                };
-                if !live_elsewhere {
-                    if let Err(refused) = self.admit(&key).await {
-                        return (refused, None);
-                    }
-                    admitted = true;
-                }
-            }
+            // The workspace limit (card LIM-1) is asked by every claim that would win, in the
+            // claim's own transaction: no admission is kept from one try to the next, since a
+            // write between them could have freed its place (Kimi review of LIM-1, run 24,
+            // finding 1). A claim that loses to an instance this flight has not found stopped or
+            // gone uses it (woken only after an admission).
             let claim = SlotClaim {
                 pending: Uuid::now_v7(),
                 token: Uuid::now_v7(),
@@ -990,24 +1034,14 @@ impl Inner {
                 replaces: dead.map(|i| i.0),
                 abandoned: abandoned.map(|i| i.0),
             };
-            let slot = match self
-                .store
-                .claim_sandbox_slot(tenant, deployment, renv, claim)
-                .await
-            {
+            let slot = match self.claim_slot(&key, claim).await {
                 Ok(None) => return self.start_claimed(key, claim, row).await,
                 Ok(Some(slot)) => slot,
-                Err(e) => {
-                    tracing::warn!(target: "ruum::apps", error = %e, "a sandbox slot claim failed");
-                    return (Flight::NotRunning, None);
-                }
+                Err(refused) => return (refused, None),
             };
             if let Some(id) = slot.instance.map(InstanceId) {
                 // Another replica's instance (or one this process does not know yet).
-                match self
-                    .use_instance(key, id, slot.secrets_rev, row, &mut admitted)
-                    .await
-                {
+                match self.use_instance(key, id, slot.secrets_rev, row).await {
                     Some(out) => return out,
                     None => {
                         dead = Some(id);
@@ -1065,7 +1099,6 @@ impl Inner {
         id: InstanceId,
         rev: Option<i64>,
         row: &DeploymentRow,
-        admitted: &mut bool,
     ) -> Option<Outcome> {
         let tenant = key.0;
         let st = match self.driver.status(tenant, id).await {
@@ -1087,12 +1120,10 @@ impl Inner {
         Some(match st.state {
             InstanceState::Stopped => return None,
             InstanceState::ScaledToZero => {
-                // A wake needs a place under the workspace limit (card LIM-1).
-                if !*admitted && self.limit.is_some() {
-                    if let Err(refused) = self.admit(&key).await {
-                        return Some((refused, None));
-                    }
-                    *admitted = true;
+                // A wake needs a place under the workspace limit (card LIM-1), asked right
+                // before it (never kept from an earlier try).
+                if let Err(refused) = self.admit(&key).await {
+                    return Some((refused, None));
                 }
                 match self.driver.wake(tenant, id).await {
                     Ok(st) => (self.settle(tenant, st).await, Some((id, rev))),
