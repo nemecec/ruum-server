@@ -1008,6 +1008,12 @@ Done when:   restore to a new node and in place work on Postgres and SQLite insi
 After:       D-1, E-4, Q-4, C-2
 ```
 
+D-4 ships before E-4 without point-in-time restore (step 3 planner, provisional, recorded at the
+run 25 integration): restore points are the engine's snapshots; `listDatabaseRestorePoints`
+answers `window: null` (the contract allows it); `restoreDatabase` with `at` answers `422
+validation_failed` with hint `point_in_time_not_available` (a hint, no new code, decision 0006-9)
+until E-4; a 7-day retention sweep drops expired snapshots of every reason (backlog T-152).
+
 ```markdown
 ID:          Q-1
 Goal:        queryDatabase for people: one statement, read-only by default, timeout, caps, the

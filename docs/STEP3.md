@@ -901,7 +901,7 @@ O-63). The trash has no scan cap (decision 0009-3): `listTrash` pages with
 |---|---|
 | Owns | `crates/ruum-gateway/` (new crate, a binary of its own; decision 0006-1), `deploy/dev/caddy/` changes for `*.ruumapps.localhost` and the `/.ruum-report/` route of the platform origin |
 | Implements | `contracts/apps/gateway.openapi.yaml`, `user-token.schema.json` |
-| Notes | Host to app and deployment lookup (a narrow system lookup with a cache fed by the journal), the `use` and `open_preview` checks (SpiceDB, with a few seconds of cache per visitor and app), the app session (`__Host-ruum_app`, bound to app and environment), visits (`__Host-ruum_visit` and the visit-to-trace map), header and cookie cleaning both ways, the user token, static files from Garage, the browser script, the report origin, WebSockets, rate limits, partner API keys, custom domains with ACME (production; the laptop uses Caddy's local CA). Scale to zero wakes the app through the driver and holds the request. No tenant keys. |
+| Notes | Host to app and deployment lookup (a narrow system lookup with a cache fed by the journal), the `use` and `open_preview` checks (SpiceDB, with a few seconds of cache per visitor and app), the app session (`__Host-ruum_app`, bound to app and environment), visits (`__Host-ruum_visit` and the visit-to-trace map), header and cookie cleaning both ways, the user token, static files from Garage, the browser script, the report origin, WebSockets, rate limits, partner API keys, custom domains with certificates from the edge's on-demand TLS (production: Caddy with `tls-ask`, ACME keys only in the `edge` namespace, so the gateway holds no keys, decision 0006-1; the laptop uses Caddy's local CA; run 25 integration, provisional). Scale to zero wakes the app through the driver and holds the request. No tenant keys. |
 
 ### 5. Telemetry
 
@@ -1298,7 +1298,9 @@ After:       W-1, R-1
 ```markdown
 ID:          W-5
 Goal:        Custom domains: listAppDomains, addAppDomain, removeAppDomain; DNS (TXT) checks;
-             ACME in the gateway (production), Caddy's local CA on the laptop.
+             certificates from the edge's on-demand TLS (production: Caddy with `tls-ask`,
+             ACME keys only in the `edge` namespace, never in the gateway), Caddy's local CA on
+             the laptop.
 May change:  crates/ruum-core/src/apps/domains.rs, routes/apps/domains.rs,
              crates/ruum-gateway/src/domains.rs (made empty by G-1a).
 Done when:   a host under a Ruum domain or an active host of another tenant is refused (409, no
@@ -1606,7 +1608,10 @@ Goal:        instantiateTemplate and getTemplateSetup (with wait): the setup ste
 May change:  crates/ruum-core/src/templates/setup.rs.
 Done when:   "web app + Postgres + sign-in" makes a database, an app with a ready preview and
              issue templates in one call; guests need guests_create_resources; an agent can do
-             it within its scope (the agent benchmark's M3 task).
+             it within its scope (the agent benchmark's M3 task): max_role edit for a template
+             without a database, manage for one with a database step, whose migrations also
+             need the user's write_live grant and a person's approval while the setup waits
+             (L2-D9, provisional, run 25).
 After:       L-1, W-2, R-2b, D-1, D-3a, D-2 (step 2)
 ```
 
@@ -1690,6 +1695,38 @@ After:       the build cards
 After run 24 (decision 0009-9), the rest of step 3 goes on without waiting for the person: M4
 issues and reports, template setup, custom domains, app API keys, project publication as far as
 V-1a allows, and database restore points.
+
+Choices of the step 3 planner and of run 25 (provisional; `docs/digests/2026-12-08-run25.md`
+lists them for the person):
+
+- **Card splits**: O-3 into O-3a (errors into issues) and O-3b (raw copy, per-end-user keys,
+  erasure); B-3 into B-3a (partner API keys at the edge) and B-3b (API bindings, with G-3); U-4
+  into U-4a (issues), U-4b (report and receipt pages) and U-4c (the screens of W-5, B-3a, D-4,
+  L-2). W-2's database previews got two more cards: W-2d (preview migrations on the database
+  branch, merged in run 25) and W-3a-m (migrations at publish).
+- **W-2d runs preview migrations only**: a preview applies its `app.yaml` migrations on its
+  database branch (stage `migrations`); a publish of a deployment with migrations answers `409`
+  with hint `migrations_not_ready` until W-3a-m. If migration N fails, 1 to N-1 stay applied on
+  the branch; W-3a-m decides that case for live databases (backlog P-175).
+- **X-1**: `listIssueEvents` answers an empty page for an issue without a fingerprint or app
+  link and reads occurrences through the `IssueEvents` trait that O-3a implements; filing
+  limits count per process (backlog T-167); a guest with `comment` may file (backlog P-176).
+- **G-2's report widget button stays hidden** (a server switch, default off) until G-4 serves
+  the handoff.
+- **L-2**: a failed step ends the setup as `failed` and keeps what earlier steps made (no
+  rollback; the person can trash the project); a restart fails a running setup, never resumes it
+  (the sweep after 30 minutes); agents need a `manage` scope for a template with a database
+  step (L2-D9, backlog P-173); the project folder has no node type yet (L2-D7, backlog P-174,
+  against design 2.1).
+- **D-4 ships without point-in-time restore** (STEP2 card D-4).
+- **Custom domains (W-5)** take their certificates from the edge's on-demand TLS, not from ACME
+  in the gateway (see W-5 and G-1).
+
+Milestones after run 25: M1 and M2 are done. M3's cards are all merged (L-2 and W-2d in run 25):
+the template makes a database, an app with a ready preview and issue templates in one call; the
+publish of an app with migrations waits for W-3a-m, and the M3 benchmark task over MCP is not
+run yet (it also needs a person, P-173). M4: X-1 is merged; O-3a, O-3b, X-2, G-2, G-4 and U-4b
+are open.
 
 Migrations go through the queue: 0011 is the only migration of the step; a change during step 3
 is made in place by a migration task (it is not released), as in step 2.
