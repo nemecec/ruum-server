@@ -40,7 +40,10 @@ pub async fn instantiate_template(
     JsonBody(b): JsonBody<InstantiateTemplate>,
 ) -> ApiResult<(StatusCode, Json<Value>)> {
     let s = &state.services;
-    let setup = s.templates.instantiate(s, &ctx, &id, b).await?;
+    let setup = s
+        .templates
+        .instantiate(s, &ctx, &id, b, &state.config.public_url)
+        .await?;
     Ok((StatusCode::ACCEPTED, Json(to_json(&setup)?)))
 }
 

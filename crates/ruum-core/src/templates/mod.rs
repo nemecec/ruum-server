@@ -255,8 +255,9 @@ impl TemplateService {
         ctx: &Context,
         template_id: &str,
         req: setup::InstantiateTemplate,
+        public_url: &str,
     ) -> Result<setup::TemplateSetup> {
-        setup::instantiate(s, ctx, template_id, req).await
+        setup::instantiate(s, ctx, template_id, req, public_url).await
     }
 
     /// `getTemplateSetup` ([`setup::get`]).
