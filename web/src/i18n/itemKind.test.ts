@@ -133,14 +133,14 @@ describe('messages about one item name its kind (en and et)', () => {
       other: ['Someone else changed this item a moment ago. Refresh to see their change.', 'Keegi teine muutis seda faili või kausta hetk tagasi. Värskenda, et näha tema muudatust.'],
     }],
     ['share.add.inSpace', { name: 'Grace', space: 'Tiim', item: 'Plaan' }, {
-      file: ['Grace is in Tiim. They find Plaan under Shared with me; Ruum sends no email for this.', 'Grace on ruumis Tiim. Faili Plaan leiab ta jaotisest „Minuga jagatud“; selle kohta e-kirja ei saadeta.'],
-      folder: ['Grace is in Tiim. They find Plaan under Shared with me; Ruum sends no email for this.', 'Grace on ruumis Tiim. Kausta Plaan leiab ta jaotisest „Minuga jagatud“; selle kohta e-kirja ei saadeta.'],
-      other: ['Grace is in Tiim. They find Plaan under Shared with me; Ruum sends no email for this.', 'Grace on ruumis Tiim. Faili või kausta Plaan leiab ta jaotisest „Minuga jagatud“; selle kohta e-kirja ei saadeta.'],
+      file: ['Grace is in Tiim. They find Plaan under Shared with me; Ruum sends no email for this.', 'Grace on ruumis Tiim. Tema jaotises „Minuga jagatud“ on fail Plaan. Selle kohta e-kirja ei saadeta.'],
+      folder: ['Grace is in Tiim. They find Plaan under Shared with me; Ruum sends no email for this.', 'Grace on ruumis Tiim. Tema jaotises „Minuga jagatud“ on kaust Plaan. Selle kohta e-kirja ei saadeta.'],
+      other: ['Grace is in Tiim. They find Plaan under Shared with me; Ruum sends no email for this.', 'Grace on ruumis Tiim. Tema jaotises „Minuga jagatud“ on Plaan. Selle kohta e-kirja ei saadeta.'],
     }],
     ['share.add.outside', { email: 'ann@example.com', space: 'Tiim', personal: 'no', item: 'Plaan' }, {
-      file: ["ann@example.com isn't in Tiim. To open Plaan, they join it as a guest.", 'Aadress ann@example.com ei kuulu ruumi Tiim. Faili Plaan avamiseks liitub ta külalisena.'],
-      folder: ["ann@example.com isn't in Tiim. To open Plaan, they join it as a guest.", 'Aadress ann@example.com ei kuulu ruumi Tiim. Kausta Plaan avamiseks liitub ta külalisena.'],
-      other: ["ann@example.com isn't in Tiim. To open Plaan, they join it as a guest.", 'Aadress ann@example.com ei kuulu ruumi Tiim. Faili või kausta Plaan avamiseks liitub ta külalisena.'],
+      file: ["ann@example.com isn't in Tiim. To open Plaan, they join it as a guest.", 'Kasutaja aadressiga ann@example.com ei kuulu ruumi Tiim. Ta liitub ruumiga külalisena, et avada fail Plaan.'],
+      folder: ["ann@example.com isn't in Tiim. To open Plaan, they join it as a guest.", 'Kasutaja aadressiga ann@example.com ei kuulu ruumi Tiim. Ta liitub ruumiga külalisena, et avada kaust Plaan.'],
+      other: ["ann@example.com isn't in Tiim. To open Plaan, they join it as a guest.", 'Kasutaja aadressiga ann@example.com ei kuulu ruumi Tiim. Ta liitub ruumiga külalisena, et avada Plaan.'],
     }],
   ]
   for (const [key, extra, texts] of one) {
@@ -159,9 +159,9 @@ describe('messages about one item name its kind (en and et)', () => {
     expect(rich('en', 'folder')).toBe(
       'Rather not have them create an account? [Use a link instead] and send it to them yourself: anyone with the link can open Plaan without signing in.',
     )
-    expect(rich('et', 'file')).toContain('saab faili Plaan avada')
-    expect(rich('et', 'folder')).toContain('saab kausta Plaan avada')
-    expect(rich('et', 'other')).toContain('saab faili või kausta Plaan avada')
+    expect(rich('et', 'file')).toContain('avaneb fail Plaan')
+    expect(rich('et', 'folder')).toContain('avaneb kaust Plaan')
+    expect(rich('et', 'other')).toContain('avaneb Plaan kõigile')
     expect(rich('et', 'other')).toContain('[Kasuta hoopis linki]')
   })
 })

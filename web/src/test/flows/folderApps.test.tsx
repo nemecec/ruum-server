@@ -177,7 +177,7 @@ describe('apps in the trash on the Apps page (card UI-3)', () => {
     await user.click(await screen.findByRole('menuitem', { name: 'Delete for good' }))
     const d = await dialog('Delete the folder Garden site for good?')
     expect(within(d).getByText(/the whole folder is deleted, with every file in it/)).toBeInTheDocument()
-    expect(within(d).getByText(/no other app gets it/)).toBeInTheDocument()
+    expect(within(d).getByText(/stays reserved for the apps of this space/)).toBeInTheDocument()
     await user.click(within(d).getByRole('button', { name: 'Delete for good' }))
     await waitFor(() => expect(db.nodes.some((n) => n.id === appIds.app)).toBe(false))
     expect(await screen.findByText('Deleted Garden site for good.')).toBeInTheDocument()
