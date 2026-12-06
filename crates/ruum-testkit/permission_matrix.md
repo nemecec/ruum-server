@@ -140,7 +140,7 @@ members with a lower content role (decision 0003-1): that role on the whole team
 | `createApp` | 401 | ok | ok | ok | 403 | 403 | ok | 404 | 403 | 403 | 403 | 403 | 403 | 403/404 | 403 | 403 | Needs edit on the parent folder (agents: max_role edit); guests and agents of guests need guests_create_resources (default false: 403) |
 | `getApp` | 401 | ok | ok | ok | ok | ok | ok | 404 | ok | ok | ok | ok | ok | 403/404 | ok | 403 | Needs view on the app |
 | `listRetiredAppAddresses` | 401 | ok | ok | ok | ok | ok | ok | 403 | 403 | 403 | 403 | 403 | 403 | 403 | 403 | 403 | users only; members and up (card ADDR-1: former app addresses are a person's choice; the list names deleted apps) |
-| `setAppMovedFrom` | 401 | ok | ok | ok | 403 | 403 | 403 | 404 | 403 | 403 | 403 | 403 | 403 | 403 | 403 | 403 | users only; Needs manage on the app, and a member, admin or owner of the tenant (card ADDR-1); the standard request sets an empty list |
+| `setAppMovedFrom` | 401 | ok | ok | ok | 403 | 403 | 403 | 404 | 403 | 403 | 403 | 403 | 403 | 403 | 403 | 403 | users only; Needs manage on the app, and a member, admin or owner of the tenant (card ADDR-1); the standard request adds nothing |
 | `updateAppSettings` | 401 | ok | ok | ok | 403 | 403 | 403 | 404 | 403 | 403 | 403 | ok | 403 | 403/404 | 403 | 403 | Needs manage; the standard request changes telemetry_mode (agents may; access is users only) |
 | `listAppDeployments` | 401 | ok | ok | ok | ok | ok | ok | 404 | ok | ok | ok | ok | ok | 403/404 | ok | 403 | Needs view on the app |
 | `createAppDeployment` | 401 | ok | ok | ok | 403 | 403 | ok | 404 | 403 | 403 | ok | ok | 403 | 403/404 | 403 | 403 | previews: Needs edit on the app and view on the source file |
