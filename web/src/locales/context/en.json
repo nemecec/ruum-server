@@ -2004,6 +2004,11 @@
       "tone": "calm",
       "maxLength": 180
     },
+    "apps.stepError.migrationsTooSlow": {
+      "description": "Apps page and app pages (web apps of a space: previews, versions, settings). Under a failed step of a preview (card W-2d): the migrations of one preview have a time budget in all (10 minutes); it ran out, so the later migrations did not run (hint migrations_too_slow).",
+      "tone": "calm",
+      "maxLength": 160
+    },
     "apps.stepError.ourSide": {
       "description": "Apps page and app pages (web apps of a space: previews, versions, settings). Under a failed step of a preview (card P-142): what went wrong and what to do. A fault of the platform, not of the app.",
       "tone": "calm",

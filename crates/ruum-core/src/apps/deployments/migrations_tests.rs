@@ -1172,3 +1172,120 @@ async fn the_gallery_postgres_app_reaches_a_ready_preview() {
     assert_eq!(title.confirmed.map(|c| c.class), Some(DataClass::Personal));
     pg_drop(&w, &[branch, live]).await;
 }
+
+// ------------------------------------------------------------------ limits (review of W-2d)
+
+/// The migrations of one deployment have a time budget, checked before each migration: past
+/// it the stage fails (`504 statement_timeout`, hint `migrations_too_slow`) and the rest does
+/// not run (Kimi review of W-2d, 1).
+#[tokio::test]
+async fn migrations_past_their_budget_stop_the_stage() {
+    let w = world().await;
+    let live = w.database(w.data, "Shop").await;
+    let app = w.app(w.data, "Shop app").await;
+    super::preview_migrations::TEST_BUDGETS
+        .lock()
+        .unwrap()
+        .get_or_insert_with(Default::default)
+        .insert(app, Duration::ZERO);
+    let d = w
+        .run(
+            &w.a(),
+            app,
+            &yaml("db", live, "edit"),
+            &[("0001_plants.sql", PLANTS)],
+            None,
+        )
+        .await;
+    assert_eq!(d.state, DeploymentState::Failed);
+    let s = stage(&d, "migrations");
+    assert_eq!(s["error"]["code"], "statement_timeout", "{s}");
+    assert_eq!(s["error"]["hint"], "migrations_too_slow");
+    assert_eq!(s["error"]["details"]["migration"], "0001_plants");
+    let branch = w.branch_of(d.id, "db").await;
+    assert!(w.tables(branch).await.is_empty(), "nothing ran");
+    assert_eq!(w.meter(app, w.a().actor), 0);
+    // Positive control: another app with the default budget runs it.
+    let other = w.app(w.data, "Other app").await;
+    let ok = w
+        .run(
+            &w.a(),
+            other,
+            &yaml("db", live, "edit"),
+            &[("0001_plants.sql", PLANTS)],
+            None,
+        )
+        .await;
+    assert_eq!(ok.state, DeploymentState::Ready, "{:?}", ok.stages);
+}
+
+/// A branch in the trash runs no migration: a preview of the same draft after its branch went
+/// to the trash fails, and the trashed branch keeps its tables (Kimi review of W-2d, 2).
+#[tokio::test]
+async fn a_trashed_branch_runs_no_migration() {
+    let w = world().await;
+    let live = w.database(w.data, "Shop").await;
+    let app = w.app(w.data, "Shop app").await;
+    let y = yaml("db", live, "edit");
+    let first = w
+        .run(
+            &w.a(),
+            app,
+            &y,
+            &[("0001_plants.sql", PLANTS)],
+            Some("feature"),
+        )
+        .await;
+    assert_eq!(first.state, DeploymentState::Ready, "{:?}", first.stages);
+    let branch = w.branch_of(first.id, "db").await;
+    w.s.nodes.trash(&w.a(), branch, None).await.unwrap();
+    let second = w
+        .run(
+            &w.a(),
+            app,
+            &y,
+            &[("0001_plants.sql", PLANTS), ("0002_beds.sql", BEDS)],
+            Some("feature"),
+        )
+        .await;
+    if second.state == DeploymentState::Ready {
+        // A new branch (the trashed one was not reused): the migrations ran there.
+        assert_ne!(w.branch_of(second.id, "db").await, branch);
+    } else {
+        assert_eq!(second.state, DeploymentState::Failed, "{:?}", second.stages);
+    }
+    assert_eq!(
+        w.tables(branch).await,
+        ["plants"],
+        "the trashed branch ran nothing"
+    );
+    assert_eq!(w.migrations(branch).await.len(), 1);
+}
+
+/// D-2's conflicts other than a changed migration keep their own code and hint (the database
+/// does not serve); only a name applied with another text is `migration_changed`.
+#[test]
+fn a_conflict_of_the_database_is_not_a_changed_migration() {
+    let m = PlannedMigration {
+        binding: "db".into(),
+        name: "0001_plants".into(),
+        file: "migrations/0001_plants.sql".into(),
+        up: PLANTS.into(),
+        classes: Default::default(),
+    };
+    let e = Error::Api(
+        crate::error::ApiError::new(
+            crate::error::ErrorCode::Conflict,
+            "the database does not serve",
+        )
+        .with_hint("try again later"),
+    );
+    let s = super::preview_migrations::run_failed(&m, &e);
+    assert_eq!(s.reason, "migrations_failed");
+    assert_eq!(s.hint.as_deref(), Some("try again later"));
+    assert!(
+        s.message.contains("the database does not serve"),
+        "{}",
+        s.message
+    );
+}

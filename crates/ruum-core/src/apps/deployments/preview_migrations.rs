@@ -59,6 +59,14 @@
 //! refused with `409 conflict`, hint `migrations_not_ready` ([`refuse_at_publish`]), until card
 //! W-3a-m runs migrations on the live database.
 //!
+//! # Limits
+//!
+//! At most [`MAX_MIGRATIONS`] migrations per deployment, and [`MIGRATIONS_BUDGET`] for all of
+//! them: the budget is checked before each migration (a migration that starts within it runs
+//! to the engine's limits of one migration), then the stage fails with `504
+//! statement_timeout`, hint `migrations_too_slow`. The branch (not in the trash, `masked` or
+//! `schema_only`) and the deployer's rights are checked again before each migration.
+//!
 //! # Meters
 //!
 //! Every migration that reached the engine in this stage (applied or failed, not the skipped
@@ -90,6 +98,29 @@ pub const MAX_UP_CHARS: usize = crate::databases::migrations::MAX_UP_CHARS;
 pub const MAX_MIGRATIONS: usize = 500;
 /// The most class entries of one migration's header (`applyDatabaseMigration`).
 pub const MAX_DATA_CLASSES: usize = crate::databases::migrations::MAX_DATA_CLASSES;
+/// The time budget of the migrations of one deployment (review of W-2d, Kimi 1). It is checked
+/// before each migration: a migration that starts within it may run to the engine's own
+/// wall-clock limit of one migration (D-2: ten statement timeouts), so a stage holds its
+/// deployment slot at most this long plus one migration.
+pub const MIGRATIONS_BUDGET: std::time::Duration = std::time::Duration::from_secs(10 * 60);
+
+/// Test seam: a smaller budget for the deployments of one app.
+#[cfg(test)]
+pub(crate) static TEST_BUDGETS: std::sync::Mutex<Option<HashMap<NodeId, std::time::Duration>>> =
+    std::sync::Mutex::new(None);
+
+fn budget_of(app: NodeId) -> std::time::Duration {
+    #[cfg(test)]
+    if let Some(b) = TEST_BUDGETS
+        .lock()
+        .ok()
+        .and_then(|m| m.as_ref().and_then(|m| m.get(&app).copied()))
+    {
+        return b;
+    }
+    let _ = app;
+    MIGRATIONS_BUDGET
+}
 
 /// One migration of the archive, checked before the `202`.
 #[derive(Clone, Debug, PartialEq)]
@@ -378,7 +409,7 @@ fn refused(m: &PlannedMigration, n: usize, r: rules::Refusal) -> StageError {
 
 /// The error of `run_migration` as a stage error. Its messages hold the SQLSTATE and D-2's
 /// fixed text (the run asked for no engine text), never a value.
-fn run_failed(m: &PlannedMigration, err: &Error) -> StageError {
+pub(super) fn run_failed(m: &PlannedMigration, err: &Error) -> StageError {
     match err {
         Error::Api(a) => {
             let (reason, hint) = match a.code {
@@ -386,8 +417,9 @@ fn run_failed(m: &PlannedMigration, err: &Error) -> StageError {
                 ErrorCode::StatementTimeout => {
                     ("migration_timed_out", Some("migration_failed".into()))
                 }
-                // The same name with another `up` (another replica wrote it in between).
-                ErrorCode::Conflict => ("migration_changed", Some("migration_changed".into())),
+                // D-2's other conflicts (the database does not serve: trashed, failed); a
+                // name taken with another `up` is told apart by the caller.
+                ErrorCode::Conflict => ("migrations_failed", a.hint.clone()),
                 ErrorCode::StatementNotAllowed | ErrorCode::ValidationFailed => {
                     ("migration_refused", a.hint.clone())
                 }
@@ -404,9 +436,6 @@ fn run_failed(m: &PlannedMigration, err: &Error) -> StageError {
             if let Some(s) = &a.sqlstate {
                 e.details["sqlstate"] = json!(s);
             }
-            if a.code == ErrorCode::Conflict {
-                e.message = changed_message(m);
-            }
             e
         }
         other => {
@@ -421,6 +450,36 @@ fn run_failed(m: &PlannedMigration, err: &Error) -> StageError {
             )
         }
     }
+}
+
+/// The stage error of a migration whose name the branch applied with another text.
+fn changed(m: &PlannedMigration) -> StageError {
+    stage_error(
+        "migration_changed",
+        ErrorCode::Conflict,
+        Some("migration_changed".into()),
+        changed_message(m),
+        &m.binding,
+        Some(m),
+    )
+}
+
+/// The stage error when the migrations of one deployment ran longer than their budget
+/// ([`MIGRATIONS_BUDGET`]); the rest did not run.
+fn over_budget(m: &PlannedMigration, budget: std::time::Duration) -> StageError {
+    stage_error(
+        "migrations_timed_out",
+        ErrorCode::StatementTimeout,
+        Some("migrations_too_slow".into()),
+        format!(
+            "the migrations of this preview ran longer than {} s in all; migration {} and the \
+             ones after it did not run",
+            budget.as_secs(),
+            m.name
+        ),
+        &m.binding,
+        Some(m),
+    )
 }
 
 fn changed_message(m: &PlannedMigration) -> String {
@@ -445,7 +504,7 @@ impl AppService {
     ) -> std::result::Result<(), StageError> {
         let mut ran: i64 = 0;
         let result = self
-            .run_preview_migrations(ctx, planned, granted, &mut ran)
+            .run_preview_migrations(ctx, planned, granted, budget_of(app), &mut ran)
             .await;
         if ran > 0 {
             match Charged::deployer(ctx.actor) {
@@ -476,20 +535,27 @@ impl AppService {
         ctx: &Context,
         planned: &[PlannedMigration],
         granted: &[BindingRow],
+        budget: std::time::Duration,
         ran: &mut i64,
     ) -> std::result::Result<(), StageError> {
+        let started = tokio::time::Instant::now();
         let mut by_binding: BTreeMap<&str, Vec<&PlannedMigration>> = BTreeMap::new();
         for m in planned {
             by_binding.entry(m.binding.as_str()).or_default().push(m);
         }
         for (binding, list) in by_binding {
-            let (branch, manage_person) = self.migration_branch(ctx, binding, granted).await?;
             let databases = match self.db() {
                 Some(db) => db.databases.clone(),
                 None => return Err(target_failed(binding)),
             };
             let store = databases.deps().store.clone();
             for m in list {
+                if started.elapsed() >= budget {
+                    return Err(over_budget(m, budget));
+                }
+                // The branch and the deployer's rights again before each migration: a branch
+                // trashed or a right revoked during the stage stops it (review of W-2d, Kimi 2).
+                let (branch, manage_person) = self.migration_branch(ctx, binding, granted).await?;
                 // Applied on this branch already (copied from the source, or by the preview
                 // this one supersedes): the same text is skipped, another text fails.
                 let applied = store
@@ -500,14 +566,7 @@ impl AppService {
                     if done.checksum == checksum(&m.up) {
                         continue;
                     }
-                    return Err(stage_error(
-                        "migration_changed",
-                        ErrorCode::Conflict,
-                        Some("migration_changed".into()),
-                        changed_message(m),
-                        &m.binding,
-                        Some(m),
-                    ));
+                    return Err(changed(m));
                 }
                 // The statement rules of `applyDatabaseMigration` (step 4 of D-2).
                 let engine = branch.engine;
@@ -548,6 +607,16 @@ impl AppService {
                             )
                         {
                             *ran += 1;
+                        }
+                        // A name that another run applied with another text in between.
+                        if let Error::Api(a) = &e
+                            && a.code == ErrorCode::Conflict
+                            && let Ok(Some(done)) = store
+                                .applied_migration(ctx.tenant, branch.node_id, &m.name)
+                                .await
+                            && done.checksum != checksum(&m.up)
+                        {
+                            return Err(changed(m));
                         }
                         return Err(run_failed(m, &e));
                     }
@@ -590,6 +659,11 @@ impl AppService {
             }
         };
         let d = &self.deps;
+        // A branch in the trash (or gone) runs nothing.
+        match d.nodes.get(ctx, branch.node_id).await {
+            Ok(n) if n.trashed_at.is_none() => {}
+            _ => return Err(target_failed(binding)),
+        }
         if authz::require(&*d.authz, &*d.nodes, ctx, branch.node_id, Role::Edit)
             .await
             .is_err()
