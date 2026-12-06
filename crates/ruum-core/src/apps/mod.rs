@@ -20,8 +20,8 @@
 //!   from the node name ([`slugs::candidates`]): a clash with a rule or with another app picks
 //!   the next free slug from the name; the name's own slug, when the tenant used it before for
 //!   another app that is gone, is `409 conflict` (hint `slug_retired`), unless a person who is a
-//!   member of the tenant sets `reuse_retired_address` (card ADDR-1, [`addresses`]; agents get
-//!   `403 user_required`). The tenant slug is fixed the first
+//!   member of the tenant with `manage` on the parent sets `reuse_retired_address` (card ADDR-1,
+//!   [`addresses`]; agents get `403 user_required`). The tenant slug is fixed the first
 //!   time an app is made, and never changes: a team tenant's comes from its name, a personal
 //!   tenant's is neutral and random ([`slugs::personal`], decision 0008-1).
 //! - The owner (or an admin) of a personal tenant may choose its slug before it is fixed
@@ -986,6 +986,21 @@ impl AppService {
             .map_err(scope_as_permission)?;
         if req.reuse_retired_address {
             self.check_reuse(ctx).await?;
+            // The address is a setting of the whole space's links: the person needs `manage`
+            // where the app goes (the right to configure apps), which the new node inherits,
+            // so a failed reuse can always remove its own node (Kimi re-check 7 of ADDR-1).
+            authz::require(&*d.authz, &*d.nodes, ctx, req.parent_id, Role::Manage)
+                .await
+                .map_err(|_| {
+                    Error::Api(
+                        ApiError::new(
+                            ErrorCode::PermissionDenied,
+                            "giving a former address to a new app needs the right to manage \
+                             the folder of the app",
+                        )
+                        .with_hint("reuse_retired_address"),
+                    )
+                })?;
         }
         let role = self.tenant_role(ctx).await?;
         self.check_guest_policy(ctx, role).await?;
@@ -1517,10 +1532,17 @@ impl AppService {
 /// the right to delete for good; without it (a member on a team plan) the node waits in the
 /// trash, which empties itself, and a restore of it fails (no app row).
 async fn discard_new_node(nodes: &dyn NodeStore, ctx: &Context, node: NodeId) {
-    if let Err(e) = nodes.trash(ctx, node, None).await {
-        tracing::warn!(tenant = %ctx.tenant, node = %node, error = %e,
-            "could not trash the node of a failed app address reuse");
-        return;
+    // The caller has `manage` on the node (checked before the reuse); a passing failure gets
+    // two more tries.
+    let mut tries = 0;
+    while let Err(e) = nodes.trash(ctx, node, None).await {
+        tries += 1;
+        if tries >= 3 {
+            tracing::warn!(tenant = %ctx.tenant, node = %node, error = %e,
+                "could not trash the node of a failed app address reuse");
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(200 * tries)).await;
     }
     if let Err(e) = nodes.purge(ctx, node).await {
         tracing::info!(tenant = %ctx.tenant, node = %node, error = %e,

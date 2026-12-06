@@ -613,7 +613,7 @@ pub fn cases() -> Vec<Case> {
             "card ADDR-1: a member who repeats createApp with reuse_retired_address gets the \
              deleted app's address (202, the same url); without it 409 slug_retired with \
              details.slug and details.used_by_name; an agent with the flag gets 403 \
-             user_required; listRetiredAppAddresses shows the address until it is reused",
+             user_required, a member with only edit on the folder 403 permission_denied; listRetiredAppAddresses shows the address until it is reused",
             |cx| {
                 let name = format!("meadow-{}", &uuid::Uuid::new_v4().simple().to_string()[..8]);
                 let first = new_folder(&cx, Who::Member, cx.a().projects, "first").await?;
@@ -667,6 +667,12 @@ pub fn cases() -> Vec<Case> {
                 super::api::set_scope(&cx, Who::Agent, Some(cx.a().projects), "edit").await?;
                 cx.refused(Who::Agent, reuse.clone(), 403, &["user_required"])
                     .await?;
+                // A member with edit, not manage, on the folder may create apps there, but not
+                // give them a former address.
+                let err = cx
+                    .refused(Who::MemberEdit, reuse.clone(), 403, &["permission_denied"])
+                    .await?;
+                super::api::hint_has(&err, "reuse_retired_address")?;
                 let made = cx.ok(Who::Member, reuse, &[202]).await?;
                 check!(
                     made["app"]["slug"] == old.slug.as_str()

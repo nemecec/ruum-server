@@ -534,7 +534,8 @@ driver on".
   (`retired_app_slugs`, kind `app`, names the tenant). `createApp` refuses the name's own slug
   when it is a former address (`409 conflict`, hint `slug_retired`, `error.details.slug`, and
   `error.details.used_by_name` for members), and gives it to the new app when a **person** who
-  is a member, admin or owner asks explicitly (`reuse_retired_address: true`; the web UI warns
+  is a member, admin or owner with `manage` on the parent folder asks explicitly
+  (`reuse_retired_address: true`; the web UI warns
   "This address was used by <app>. Old links and bookmarks will open the new app." and asks to
   confirm). Agents get `403 user_required`: the decision says a person of the space chooses,
   and an approval subject for it would add a flow for a rare, deliberate act. A trashed app
