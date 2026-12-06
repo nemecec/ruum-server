@@ -542,7 +542,8 @@ async fn lock_workspace_limit(
         .bind(workspace_limit_key(limit, tenant))
         .execute(&mut **tx)
         .await?;
-    sqlx::query("set local lock_timeout = 0")
+    // Back to the setting without this transaction's `set local` (review of LIM-1, nit).
+    sqlx::query("set local lock_timeout to default")
         .execute(&mut **tx)
         .await?;
     // One time for every statement after the wait: a bound value is an index bound, which the
@@ -550,6 +551,110 @@ async fn lock_workspace_limit(
     Ok(sqlx::query_scalar("select clock_timestamp()")
         .fetch_one(&mut **tx)
         .await?)
+}
+
+/// The claim of a sandbox slot ([`AppStore::claim_sandbox_slot`]): true when it won. The
+/// conflicting row is locked also when the condition fails, so a read after it sees the slot
+/// that won. `admitted`: the time read after the workspace's lock and the running time of the
+/// admission (card LIM-1); the lease and the conditions use that time, and the slot counts as
+/// running until the running time (never earlier than it did).
+async fn write_claim(
+    tx: &mut sqlx::Transaction<'static, sqlx::Postgres>,
+    tenant: TenantId,
+    deployment: Uuid,
+    environment: Environment,
+    claim: &SlotClaim,
+    admitted: Option<(OffsetDateTime, OffsetDateTime)>,
+) -> Result<bool> {
+    let (at, active_until) = admitted.unzip();
+    Ok(sqlx::query(
+        "insert into sandbox_slots (tenant_id, deployment_id, environment, pending_id, \
+         lease_token, lease_until, active_until) values ($1, $2, $3::text::app_environment, $4, \
+         $5, coalesce($11::timestamptz, now()) + make_interval(secs => $6), $10::timestamptz) \
+         on conflict (tenant_id, deployment_id, environment) do update set \
+         instance_id = null, pending_id = excluded.pending_id, \
+         lease_token = excluded.lease_token, lease_until = excluded.lease_until, \
+         secrets_rev = null, updated_at = now(), \
+         active_until = case when $10::timestamptz is null then sandbox_slots.active_until \
+         else greatest(coalesce(sandbox_slots.active_until, $10::timestamptz), $10::timestamptz) end, \
+         retired_ids = (sandbox_slots.retired_ids || array_remove( \
+         array[sandbox_slots.pending_id, sandbox_slots.instance_id], null)) \
+         [greatest(1, cardinality(sandbox_slots.retired_ids || array_remove( \
+         array[sandbox_slots.pending_id, sandbox_slots.instance_id], null)) - $9 + 1) :] \
+         where (sandbox_slots.instance_id is null or sandbox_slots.instance_id = $7::uuid) \
+         and (sandbox_slots.pending_id is null or (sandbox_slots.pending_id = $8::uuid \
+         and (sandbox_slots.lease_until is null \
+         or sandbox_slots.lease_until <= coalesce($11::timestamptz, now()))))",
+    )
+    .bind(tenant)
+    .bind(deployment)
+    .bind(environment.as_str())
+    .bind(claim.pending)
+    .bind(claim.token)
+    .bind(claim.lease.as_secs_f64())
+    .bind(claim.replaces)
+    .bind(claim.abandoned)
+    .bind(SLOT_RETIRED_KEPT as i32)
+    .bind(active_until)
+    .bind(at)
+    .execute(&mut **tx)
+    .await?
+    .rows_affected()
+        == 1)
+}
+
+/// The count of a sandbox admission (card LIM-1), under the workspace's lock taken at `at`:
+/// whether the deployment exists in the tenant, the tenant's limit, its other slots that run,
+/// and whether this slot runs already. Times that ran out are cleared first, so the count reads
+/// only the slots that may run (the partial indexes of migrations 0028 and 0029) and never the
+/// whole history of the tenant (Kimi review of LIM-1, finding 4).
+async fn sandbox_count(
+    tx: &mut sqlx::Transaction<'static, sqlx::Postgres>,
+    tenant: TenantId,
+    deployment: Uuid,
+    environment: Environment,
+    default_limit: u32,
+    at: OffsetDateTime,
+) -> Result<(bool, u32, i64, bool)> {
+    sqlx::query(
+        "update sandbox_slots set active_until = null \
+         where tenant_id = $1 and active_until is not null \
+         and active_until <= $2",
+    )
+    .bind(tenant)
+    .bind(at)
+    .execute(&mut **tx)
+    .await?;
+    // Two range reads: slots whose time runs, and starts whose lease runs (without a running
+    // time). Neither reads ended history.
+    let (found, limit, others, own): (bool, i64, i64, bool) = sqlx::query_as(
+        "select exists (select 1 from app_deployments where tenant_id = $1 and id = $2), \
+         coalesce((select max_sandboxes from tenants where id = $1), $4)::bigint, \
+         (select count(*) from sandbox_slots where tenant_id = $1 \
+          and active_until > $5 \
+          and not (deployment_id = $2 and environment = $3::text::app_environment)) \
+         + (select count(*) from sandbox_slots where tenant_id = $1 \
+          and pending_id is not null and lease_until > $5 \
+          and (active_until is null or active_until <= $5) \
+          and not (deployment_id = $2 and environment = $3::text::app_environment)), \
+         exists (select 1 from sandbox_slots where tenant_id = $1 and deployment_id = $2 \
+          and environment = $3::text::app_environment \
+          and (active_until > $5 \
+           or (pending_id is not null and lease_until > $5)))",
+    )
+    .bind(tenant)
+    .bind(deployment)
+    .bind(environment.as_str())
+    .bind(i64::from(default_limit))
+    .bind(at)
+    .fetch_one(&mut **tx)
+    .await?;
+    Ok((
+        found,
+        u32::try_from(limit).unwrap_or(default_limit),
+        others,
+        own,
+    ))
 }
 
 /// The longest wait for the lock of a workspace limit.
@@ -1170,35 +1275,7 @@ impl AppStore for PgAppStore {
         let mut tx = begin_tenant(&self.pool, tenant).await?;
         // The conflicting row is locked also when the condition fails, so the read below sees
         // the slot that won.
-        let won = sqlx::query(
-            "insert into sandbox_slots (tenant_id, deployment_id, environment, pending_id, \
-             lease_token, lease_until) values ($1, $2, $3::text::app_environment, $4, $5, \
-             now() + make_interval(secs => $6)) \
-             on conflict (tenant_id, deployment_id, environment) do update set \
-             instance_id = null, pending_id = excluded.pending_id, \
-             lease_token = excluded.lease_token, lease_until = excluded.lease_until, \
-             secrets_rev = null, updated_at = now(), \
-             retired_ids = (sandbox_slots.retired_ids || array_remove( \
-             array[sandbox_slots.pending_id, sandbox_slots.instance_id], null)) \
-             [greatest(1, cardinality(sandbox_slots.retired_ids || array_remove( \
-             array[sandbox_slots.pending_id, sandbox_slots.instance_id], null)) - $9 + 1) :] \
-             where (sandbox_slots.instance_id is null or sandbox_slots.instance_id = $7::uuid) \
-             and (sandbox_slots.pending_id is null or (sandbox_slots.pending_id = $8::uuid \
-             and (sandbox_slots.lease_until is null or sandbox_slots.lease_until <= now())))",
-        )
-        .bind(tenant)
-        .bind(deployment)
-        .bind(environment.as_str())
-        .bind(claim.pending)
-        .bind(claim.token)
-        .bind(claim.lease.as_secs_f64())
-        .bind(claim.replaces)
-        .bind(claim.abandoned)
-        .bind(SLOT_RETIRED_KEPT as i32)
-        .execute(&mut *tx)
-        .await?
-        .rows_affected()
-            == 1;
+        let won = write_claim(&mut tx, tenant, deployment, environment, &claim, None).await?;
         let lost = if won {
             None
         } else {
@@ -1218,6 +1295,59 @@ impl AppStore for PgAppStore {
                 activity: None,
             }))
         })
+    }
+
+    async fn claim_sandbox_slot_within(
+        &self,
+        tenant: TenantId,
+        deployment: Uuid,
+        environment: Environment,
+        claim: SlotClaim,
+        default_limit: u32,
+        active_for: std::time::Duration,
+    ) -> Result<SlotClaimed> {
+        let mut tx = begin_tenant(&self.pool, tenant).await?;
+        // Under the workspace's lock, as an admission (card LIM-1): the count, then the claim,
+        // in one transaction, so no write comes between the two (Kimi review of LIM-1, run 24,
+        // finding 1).
+        let at = lock_workspace_limit(&mut tx, "sandboxes", tenant).await?;
+        let (found, limit, others, own) =
+            sandbox_count(&mut tx, tenant, deployment, environment, default_limit, at).await?;
+        if !found {
+            tx.rollback().await?;
+            return Err(Error::not_found("deployment"));
+        }
+        let until = at + time::Duration::try_from(active_for).unwrap_or(time::Duration::ZERO);
+        let won = write_claim(
+            &mut tx,
+            tenant,
+            deployment,
+            environment,
+            &claim,
+            Some((at, until)),
+        )
+        .await?;
+        if !won {
+            // A claim that loses takes no place: the slot as it is.
+            let lost = read_slot(&mut tx, tenant, deployment, environment).await?;
+            tx.commit().await?;
+            return Ok(SlotClaimed::Lost(lost.unwrap_or(SandboxSlot {
+                instance: None,
+                pending: None,
+                lease_live: false,
+                secrets_rev: None,
+                retired: Vec::new(),
+                activity: None,
+            })));
+        }
+        // A slot that counts already takes no new place (also over a lowered limit). At the
+        // limit, the claim is undone with the transaction.
+        if !own && others >= i64::from(limit) {
+            tx.rollback().await?;
+            return Ok(SlotClaimed::Full { limit });
+        }
+        tx.commit().await?;
+        Ok(SlotClaimed::Claimed)
     }
 
     async fn end_sandbox_start(
@@ -1338,47 +1468,12 @@ impl AppStore for PgAppStore {
         // time below is read after it (`clock_timestamp()`, not the transaction's `now()`), so
         // a long wait never writes a time that ran out already (Kimi re-check of LIM-1).
         let at = lock_workspace_limit(&mut tx, "sandboxes", tenant).await?;
-        // Times that ran out are cleared under the lock, so the count below reads only the
-        // slots that may run (the partial index `sandbox_slots_running_idx`, migration 0026)
-        // and never the whole history of the tenant (Kimi review of LIM-1, finding 4).
-        sqlx::query(
-            "update sandbox_slots set active_until = null \
-             where tenant_id = $1 and active_until is not null \
-             and active_until <= $2",
-        )
-        .bind(tenant)
-        .bind(at)
-        .execute(&mut *tx)
-        .await?;
-        // Two range reads of the partial indexes of migration 0026: slots whose time runs, and
-        // starts whose lease runs (without a running time). Neither reads ended history.
-        let (found, limit, others, own): (bool, i64, i64, bool) = sqlx::query_as(
-            "select exists (select 1 from app_deployments where tenant_id = $1 and id = $2), \
-             coalesce((select max_sandboxes from tenants where id = $1), $4)::bigint, \
-             (select count(*) from sandbox_slots where tenant_id = $1 \
-              and active_until > $5 \
-              and not (deployment_id = $2 and environment = $3::text::app_environment)) \
-             + (select count(*) from sandbox_slots where tenant_id = $1 \
-              and pending_id is not null and lease_until > $5 \
-              and (active_until is null or active_until <= $5) \
-              and not (deployment_id = $2 and environment = $3::text::app_environment)), \
-             exists (select 1 from sandbox_slots where tenant_id = $1 and deployment_id = $2 \
-              and environment = $3::text::app_environment \
-              and (active_until > $5 \
-               or (pending_id is not null and lease_until > $5)))",
-        )
-        .bind(tenant)
-        .bind(deployment)
-        .bind(environment.as_str())
-        .bind(i64::from(default_limit))
-        .bind(at)
-        .fetch_one(&mut *tx)
-        .await?;
+        let (found, limit, others, own) =
+            sandbox_count(&mut tx, tenant, deployment, environment, default_limit, at).await?;
         if !found {
             tx.commit().await?;
             return Err(Error::not_found("deployment"));
         }
-        let limit = u32::try_from(limit).unwrap_or(default_limit);
         // A slot that counts already takes no new place (also over a lowered limit).
         if !own && others >= i64::from(limit) {
             tx.commit().await?;

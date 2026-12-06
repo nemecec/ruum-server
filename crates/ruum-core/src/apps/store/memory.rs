@@ -32,6 +32,33 @@ struct Inner {
     limits: HashMap<TenantId, (Option<u32>, Option<u32>)>,
 }
 
+impl Inner {
+    /// The count of a sandbox admission (card LIM-1): the tenant's limit, its other slots that
+    /// run, and whether the slot `key` runs already.
+    fn sandbox_count(
+        &self,
+        key: (TenantId, Uuid, Environment),
+        default_limit: u32,
+        now: std::time::Instant,
+    ) -> (u32, usize, bool) {
+        let (tenant, deployment, environment) = key;
+        let limit = self
+            .limits
+            .get(&tenant)
+            .and_then(|l| l.0)
+            .unwrap_or(default_limit);
+        let others = self
+            .sandbox_slots
+            .iter()
+            .filter(|((t, d, e), slot)| {
+                *t == tenant && (*d, *e) != (deployment, environment) && slot.running(now)
+            })
+            .count();
+        let own = self.sandbox_slots.get(&key).is_some_and(|s| s.running(now));
+        (limit, others, own)
+    }
+}
+
 /// One sandbox slot (the columns of `sandbox_slots`).
 #[derive(Clone, Default)]
 struct MemSlot {
@@ -48,6 +75,32 @@ struct MemSlot {
 }
 
 impl MemSlot {
+    /// Whether `claim` wins this slot ([`AppStore::claim_sandbox_slot`]).
+    fn claimable(&self, claim: &SlotClaim, now: std::time::Instant) -> bool {
+        let instance_free = self.instance.is_none() || self.instance == claim.replaces;
+        let start_free =
+            self.pending.is_none() || (!self.lease_live(now) && self.pending == claim.abandoned);
+        instance_free && start_free
+    }
+
+    /// Gives the slot to `claim`: the replaced instance and start are retired.
+    fn claim(&mut self, claim: &SlotClaim, now: std::time::Instant) {
+        let mut retired = std::mem::take(&mut self.retired);
+        retired.extend(self.pending.iter().chain(self.instance.iter()));
+        let cut = retired.len().saturating_sub(SLOT_RETIRED_KEPT);
+        retired.drain(..cut);
+        *self = MemSlot {
+            instance: None,
+            pending: Some(claim.pending),
+            token: Some(claim.token),
+            lease_until: Some(now + claim.lease),
+            secrets_rev: None,
+            retired,
+            active_until: self.active_until,
+            activity: self.activity,
+        };
+    }
+
     /// Whether the slot counts against the workspace limit (card LIM-1).
     fn running(&self, now: std::time::Instant) -> bool {
         self.active_until.is_some_and(|t| t > now) || self.lease_live(now)
@@ -679,27 +732,43 @@ impl AppStore for MemoryAppStore {
             .sandbox_slots
             .entry((tenant, deployment, environment))
             .or_default();
-        let instance_free = slot.instance.is_none() || slot.instance == claim.replaces;
-        let start_free =
-            slot.pending.is_none() || (!slot.lease_live(now) && slot.pending == claim.abandoned);
-        if !(instance_free && start_free) {
+        if !slot.claimable(&claim, now) {
             return Ok(Some(slot.view(now)));
         }
-        let mut retired = std::mem::take(&mut slot.retired);
-        retired.extend(slot.pending.iter().chain(slot.instance.iter()));
-        let cut = retired.len().saturating_sub(SLOT_RETIRED_KEPT);
-        retired.drain(..cut);
-        *slot = MemSlot {
-            instance: None,
-            pending: Some(claim.pending),
-            token: Some(claim.token),
-            lease_until: Some(now + claim.lease),
-            secrets_rev: None,
-            retired,
-            active_until: slot.active_until,
-            activity: slot.activity,
-        };
+        slot.claim(&claim, now);
         Ok(None)
+    }
+
+    async fn claim_sandbox_slot_within(
+        &self,
+        tenant: TenantId,
+        deployment: Uuid,
+        environment: Environment,
+        claim: SlotClaim,
+        default_limit: u32,
+        active_for: std::time::Duration,
+    ) -> Result<SlotClaimed> {
+        let now = std::time::Instant::now();
+        let mut st = self.st();
+        if !st.deployments.contains_key(&(tenant, deployment)) {
+            return Err(Error::not_found("deployment"));
+        }
+        let key = (tenant, deployment, environment);
+        if let Some(slot) = st.sandbox_slots.get(&key)
+            && !slot.claimable(&claim, now)
+        {
+            return Ok(SlotClaimed::Lost(slot.view(now)));
+        }
+        let (limit, others, own) = st.sandbox_count(key, default_limit, now);
+        if !own && others >= limit as usize {
+            return Ok(SlotClaimed::Full { limit });
+        }
+        let slot = st.sandbox_slots.entry(key).or_default();
+        slot.claim(&claim, now);
+        let until = now + active_for;
+        slot.active_until = Some(slot.active_until.map_or(until, |t| t.max(until)));
+        slot.activity += 1;
+        Ok(SlotClaimed::Claimed)
     }
 
     async fn end_sandbox_start(
@@ -811,23 +880,9 @@ impl AppStore for MemoryAppStore {
         if !st.deployments.contains_key(&(tenant, deployment)) {
             return Err(Error::not_found("deployment"));
         }
-        let limit = st
-            .limits
-            .get(&tenant)
-            .and_then(|l| l.0)
-            .unwrap_or(default_limit);
-        let others = st
-            .sandbox_slots
-            .iter()
-            .filter(|((t, d, e), slot)| {
-                *t == tenant && (*d, *e) != (deployment, environment) && slot.running(now)
-            })
-            .count();
+        let (limit, others, own) =
+            st.sandbox_count((tenant, deployment, environment), default_limit, now);
         // A slot that counts already takes no new place (also over a lowered limit).
-        let own = st
-            .sandbox_slots
-            .get(&(tenant, deployment, environment))
-            .is_some_and(|s| s.running(now));
         if !own && others >= limit as usize {
             return Ok(Admission::Full { limit });
         }

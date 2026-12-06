@@ -657,6 +657,8 @@ async fn another_server_process_adopts_the_instances() {
 
 /// The pod's address is registered at the egress proxy before the instance runs, unregistered
 /// before the pod goes; a failed unregistration keeps the pod until the sweep gets it through.
+/// The stop says so (an error, though the record says stopped), so a caller that tries again
+/// until the stop succeeds knows when the pod is gone (Kimi review of LIM-1, run 24, finding 2).
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn the_egress_registration_follows_the_pod() {
     let w = world(false).await;
@@ -680,11 +682,22 @@ async fn the_egress_registration_follows_the_pod() {
     );
     assert_eq!(d.upstream(s.id), Some((ip, 8080)), "the gateway's address");
     w.egress.refuse.store(true, Ordering::SeqCst);
-    d.stop(id.tenant, s.id).await.unwrap();
+    let err = d.stop(id.tenant, s.id).await.unwrap_err();
+    assert_eq!(err.code(), "runtime_unavailable", "{err}");
+    assert_eq!(
+        d.status(id.tenant, s.id).await.unwrap().state,
+        InstanceState::Stopped
+    );
     assert!(
         w.fake.pod(NS, &pod).is_some(),
         "the pod went while its address is still registered"
     );
+    // Tried again while the proxy still refuses: still an error, and the pod stays.
+    assert_eq!(
+        d.stop(id.tenant, s.id).await.unwrap_err().code(),
+        "runtime_unavailable"
+    );
+    assert!(w.fake.pod(NS, &pod).is_some());
     w.egress.refuse.store(false, Ordering::SeqCst);
     d.sweep().await;
     assert!(
@@ -698,6 +711,41 @@ async fn the_egress_registration_follows_the_pod() {
             .unwrap()
             .contains(&format!("unregister {pod}"))
     );
+}
+
+/// A stop whose pod delete fails answers an error (the record says stopped), and a stop tried
+/// again deletes the pod and succeeds: a caller that holds a place until its stop succeeds
+/// never frees it while the pod still runs (Kimi review of LIM-1, run 24, finding 2).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_stop_succeeds_only_once_its_pod_is_deleted() {
+    let w = world(false).await;
+    let d = w.quiet_driver();
+    let id = identity();
+    let s = d.start(w.spec(id, &[Step::Serve])).await.unwrap();
+    wait_state(d.as_ref(), id.tenant, s.id, |x| {
+        *x == InstanceState::Running
+    })
+    .await;
+    let pod = ruum_runtime::kube::pod_name(s.id, 1);
+    *w.fake.fail_pod_deletes.lock().unwrap() = 2;
+    let err = d.stop(id.tenant, s.id).await.unwrap_err();
+    assert_eq!(err.code(), "runtime_unavailable", "{err}");
+    assert_eq!(
+        d.status(id.tenant, s.id).await.unwrap().state,
+        InstanceState::Stopped
+    );
+    assert!(w.fake.pod(NS, &pod).is_some(), "the fake deleted the pod");
+    // The record says stopped already: the stop tries the cleanup again.
+    assert_eq!(
+        d.stop(id.tenant, s.id).await.unwrap_err().code(),
+        "runtime_unavailable"
+    );
+    assert!(w.fake.pod(NS, &pod).is_some());
+    d.stop(id.tenant, s.id).await.unwrap();
+    assert!(w.fake.pod(NS, &pod).is_none(), "the pod outlived the stop");
+    assert_unregistered(&w, &pod);
+    // A stop of a stopped instance whose pod is gone succeeds.
+    d.stop(id.tenant, s.id).await.unwrap();
 }
 
 /// A pod that disappears (a node loss, an eviction) ends its instance as killed; the run is

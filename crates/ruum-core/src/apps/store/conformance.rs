@@ -2667,6 +2667,148 @@ pub(crate) async fn workspace_limits_count_only_their_tenant(h: &dyn Harness) {
     );
 }
 
+/// A claim under the workspace limit counts and claims in one step (Kimi review of LIM-1, run
+/// 24, finding 1): a claim that loses takes no place, a claim that would win at the limit
+/// changes nothing, and a start that ends with nothing made frees its place for the next claim
+/// to count again.
+pub(crate) async fn sandbox_claims_take_their_place_with_the_claim(h: &dyn Harness) {
+    use std::time::Duration;
+    let s = h.store();
+    let (a, ua) = h.tenant().await;
+    let (b, ub) = h.tenant().await;
+    let ca = ctx(a, ua);
+    let na = h.app_node(a, ua).await;
+    s.insert_app(&ca, app(na, &unique("limc")))
+        .await
+        .unwrap()
+        .unwrap();
+    let mut deps = Vec::new();
+    for _ in 0..3 {
+        deps.push(
+            s.insert_deployment(
+                &ca,
+                deployment(na, Environment::Preview, DeploymentState::Ready),
+            )
+            .await
+            .unwrap()
+            .id,
+        );
+    }
+    let (x, y, z) = (deps[0], deps[1], deps[2]);
+    let env = Environment::Preview;
+    let long = Duration::from_secs(600);
+    let claim = || SlotClaim {
+        pending: Uuid::now_v7(),
+        token: Uuid::now_v7(),
+        lease: Duration::from_secs(60),
+        replaces: None,
+        abandoned: None,
+    };
+    // Replica A claims X at a limit of one: claimed, and X counts.
+    let ca1 = claim();
+    assert_eq!(
+        s.claim_sandbox_slot_within(a, x, env, ca1, 1, long)
+            .await
+            .unwrap(),
+        SlotClaimed::Claimed
+    );
+    let slot = s.sandbox_slot(a, x, env).await.unwrap().unwrap();
+    assert_eq!(slot.pending, Some(ca1.pending));
+    assert!(slot.activity.is_some(), "a claimed slot has a running time");
+    // Another workspace's claim is not counted against A's limit.
+    let nb = h.app_node(b, ub).await;
+    let cb = ctx(b, ub);
+    s.insert_app(&cb, app(nb, &unique("limd")))
+        .await
+        .unwrap()
+        .unwrap();
+    let db = s
+        .insert_deployment(
+            &cb,
+            deployment(nb, Environment::Preview, DeploymentState::Ready),
+        )
+        .await
+        .unwrap()
+        .id;
+    assert_eq!(
+        s.claim_sandbox_slot_within(b, db, env, claim(), 1, long)
+            .await
+            .unwrap(),
+        SlotClaimed::Claimed
+    );
+    // A claim of Y would win, but the workspace is full: nothing changes.
+    assert_eq!(
+        s.claim_sandbox_slot_within(a, y, env, claim(), 1, long)
+            .await
+            .unwrap(),
+        SlotClaimed::Full { limit: 1 }
+    );
+    assert_eq!(s.sandbox_slot(a, y, env).await.unwrap(), None);
+    // Replica B's claim of X loses to A's live start: the slot as it is, and nothing changes.
+    match s
+        .claim_sandbox_slot_within(a, x, env, claim(), 1, long)
+        .await
+        .unwrap()
+    {
+        SlotClaimed::Lost(slot) => {
+            assert_eq!(slot.pending, Some(ca1.pending));
+            assert!(slot.lease_live);
+        }
+        other => panic!("a claim of a slot with a live start won: {other:?}"),
+    }
+    // A's start ends with nothing made: X no longer counts, and Y takes the place.
+    assert!(
+        s.end_sandbox_start(a, x, env, ca1.token, None, None)
+            .await
+            .unwrap()
+    );
+    let cy = claim();
+    assert_eq!(
+        s.claim_sandbox_slot_within(a, y, env, cy, 1, long)
+            .await
+            .unwrap(),
+        SlotClaimed::Claimed
+    );
+    // B now claims X again: its claim would win, so it counts again, and the workspace is full.
+    assert_eq!(
+        s.claim_sandbox_slot_within(a, x, env, claim(), 1, long)
+            .await
+            .unwrap(),
+        SlotClaimed::Full { limit: 1 }
+    );
+    let slot = s.sandbox_slot(a, x, env).await.unwrap().unwrap();
+    assert_eq!((slot.instance, slot.pending), (None, None));
+    // A slot that counts already takes no new place: Y's instance replaced (found gone) by a
+    // new claim of Y, at a limit that Z would not get.
+    assert!(
+        s.end_sandbox_start(a, y, env, cy.token, Some(cy.pending), None)
+            .await
+            .unwrap()
+    );
+    let mut again = claim();
+    again.replaces = Some(cy.pending);
+    assert_eq!(
+        s.claim_sandbox_slot_within(a, y, env, again, 1, long)
+            .await
+            .unwrap(),
+        SlotClaimed::Claimed
+    );
+    assert_eq!(
+        s.claim_sandbox_slot_within(a, z, env, claim(), 1, long)
+            .await
+            .unwrap(),
+        SlotClaimed::Full { limit: 1 }
+    );
+    // A deployment of another tenant is not found.
+    assert_eq!(
+        s.claim_sandbox_slot_within(a, db, env, claim(), 9, long)
+            .await
+            .unwrap_err()
+            .http_status(),
+        404
+    );
+}
+
 pub(crate) async fn run_all(h: &dyn Harness) {
     tenant_slugs_span_tenants(h).await;
     apps_stay_in_their_tenant(h).await;
@@ -2686,6 +2828,7 @@ pub(crate) async fn run_all(h: &dyn Harness) {
     image_digests_are_set_once_by_their_tenant(h).await;
     sandbox_slots_follow_their_rules(h).await;
     workspace_limits_count_only_their_tenant(h).await;
+    sandbox_claims_take_their_place_with_the_claim(h).await;
 }
 
 #[cfg(test)]

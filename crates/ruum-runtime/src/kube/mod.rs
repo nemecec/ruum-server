@@ -1191,10 +1191,20 @@ impl Inner {
     /// `Ok(None)`: another process was first.
     async fn end_run(
         &self,
-        mut rec: Record,
+        rec: Record,
         rv: &str,
         to: InstanceState,
     ) -> Result<Option<Record>, RuntimeError> {
+        Ok(self.end_run_left(rec, rv, to).await?.map(|(rec, _)| rec))
+    }
+
+    /// [`Self::end_run`], with what its cleanup left ([`Self::finish_cleanup`]).
+    async fn end_run_left(
+        &self,
+        mut rec: Record,
+        rv: &str,
+        to: InstanceState,
+    ) -> Result<Option<(Record, Left)>, RuntimeError> {
         let was_running = matches!(rec.state, InstanceState::Starting | InstanceState::Running);
         let pod = pod_name(rec.instance, rec.run);
         let registered = rec.registered.clone();
@@ -1214,10 +1224,10 @@ impl Inner {
         let delete_pod = !matches!(to, InstanceState::Exited(_));
         // The record returned names no registration once the unregistration is done (or there
         // was none), so the caller may delete the pod.
-        if self
+        let left = self
             .finish_cleanup(rec.clone(), registered, delete_pod.then_some(pod.as_str()))
-            .await
-        {
+            .await;
+        if left != Left::Registration {
             rec.registered = None;
         }
         if let Some(l) = self.local(rec.instance) {
@@ -1228,7 +1238,7 @@ impl Inner {
                 _ => {}
             }
         }
-        Ok(Some(rec))
+        Ok(Some((rec, left)))
     }
 
     /// The record of `id` with its ConfigMap's uid (the seal's associated data).
@@ -1407,17 +1417,18 @@ impl Inner {
 
     /// The unregistration, then the pod. With a failed unregistration the pod stays (so its
     /// address is not reused while the proxy still names this app for it) and the record keeps
-    /// `registered`, for the sweep. `true` when no registration is left (none, done, or a key
-    /// that is not this instance's).
+    /// `registered`, for the sweep. Says what is left: [`Left::Registration`] (the pod stays
+    /// too), [`Left::Pod`] (its delete failed; the sweep tries again), or [`Left::Nothing`] (no
+    /// registration is left: none, done, or a key that is not this instance's).
     async fn finish_cleanup(
         &self,
         rec: Record,
         registered: Option<String>,
         pod: Option<&str>,
-    ) -> bool {
+    ) -> Left {
         if let Some(reg) = registered {
             if !self.unregister_recorded(rec.instance, rec.run, &reg).await {
-                return false;
+                return Left::Registration;
             }
             // Clear `registered` (best effort: a lost race leaves it for the sweep, and an
             // unregistration is idempotent).
@@ -1428,12 +1439,13 @@ impl Inner {
                 let _ = self.put(&now, &rv).await;
             }
         }
-        let Some(pod) = pod else { return true };
+        let Some(pod) = pod else { return Left::Nothing };
         let grace = self.cfg.stop_timeout.as_secs();
         if let Err(e) = self.api.delete(Kind::Pod, pod, Some(grace)).await {
             tracing::warn!(target: "ruum::runtime", code = e.code(), "deleting a sandbox pod failed; the sweep tries again");
+            return Left::Pod;
         }
-        true
+        Left::Nothing
     }
 
     /// Keeps the gateway's address of an instance only when it belongs to `run` (`None`: forgets
@@ -2032,7 +2044,8 @@ impl Inner {
                     if let Some(reg) = rec.registered.clone() {
                         live_pods.insert(reg.clone(), true);
                         let pod = pod_name(id, rec.run);
-                        self.finish_cleanup(rec.clone(), Some(reg), Some(&pod))
+                        let _ = self
+                            .finish_cleanup(rec.clone(), Some(reg), Some(&pod))
                             .await;
                     }
                     // An exited pod stays a short time, for the log followers.
@@ -3443,7 +3456,19 @@ impl RuntimeDriver for KubeDriver {
         for _ in 0..4 {
             let (rec, rv) = inner.record(tenant, instance).await?;
             match rec.state {
-                InstanceState::Stopped | InstanceState::Exited(_) => return Ok(()),
+                // An exited pod holds no address and no resources (it stays for its logs).
+                InstanceState::Exited(_) => return Ok(()),
+                // Stopped by an earlier call whose cleanup may have failed: the cleanup again
+                // (idempotent), so a caller that tries the stop again until it succeeds gets
+                // success only once the pod is gone (Kimi review of LIM-1, run 24, finding 2).
+                InstanceState::Stopped => {
+                    let pod = pod_name(rec.instance, rec.run);
+                    let registered = rec.registered.clone();
+                    return inner
+                        .finish_cleanup(rec, registered, Some(pod.as_str()))
+                        .await
+                        .stopped();
+                }
                 _ => {}
             }
             // No output after the stop: the followers end now.
@@ -3452,12 +3477,10 @@ impl RuntimeDriver for KubeDriver {
                     t.abort();
                 }
             }
-            if inner
-                .end_run(rec, &rv, InstanceState::Stopped)
-                .await?
-                .is_some()
-            {
-                return Ok(());
+            if let Some((_, left)) = inner.end_run_left(rec, &rv, InstanceState::Stopped).await? {
+                // The record says stopped; an error while a registration or the pod is left,
+                // so the caller tries again (the sweep also finishes it).
+                return left.stopped();
             }
         }
         Err(RuntimeError::Unavailable {
@@ -3897,6 +3920,32 @@ fn static_status(id: InstanceId, s: &StaticInst) -> InstanceStatus {
             limits: s.limits,
         },
         started_at: s.started_at,
+    }
+}
+
+/// What the cleanup of an ended run left ([`Inner::finish_cleanup`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Left {
+    /// Nothing: no registration, and the pod's delete was accepted (or there was no pod).
+    Nothing,
+    /// The pod: its delete failed.
+    Pod,
+    /// The registration (and so the pod, which stays while the proxy names it).
+    Registration,
+}
+
+impl Left {
+    /// The answer of a stop: success only when nothing is left.
+    fn stopped(self) -> Result<(), RuntimeError> {
+        match self {
+            Left::Nothing => Ok(()),
+            Left::Pod => Err(RuntimeError::Unavailable {
+                reason: "the instance stopped, but deleting its pod failed".to_owned(),
+            }),
+            Left::Registration => Err(RuntimeError::Unavailable {
+                reason: "the instance stopped, but its egress unregistration failed".to_owned(),
+            }),
+        }
     }
 }
 
