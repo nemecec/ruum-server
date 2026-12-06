@@ -387,7 +387,8 @@ pub fn cases() -> Vec<Case> {
                         ruum_core::issues::store::NewReport {
                             visit_id: "fedcba9876543210fedcba9876543210".into(),
                             reporter: "p_5c2e10".into(),
-                            reporter_member: false,
+                            // A member: a report of a non-member needs a receipt (X-2).
+                            reporter_member: true,
                             choices: json!({}),
                             context: json!({ "route": "/" }),
                             records: 0,
