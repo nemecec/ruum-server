@@ -461,9 +461,8 @@ async fn the_internal_tool_template_reaches_a_ready_preview() {
 
 /// The gallery's "web app + Postgres + sign-in": a database with its migration and the sample
 /// data, an app with a preview, an `Issues` folder with issue templates, an open placeholder.
-/// The preview declares `app.yaml` migrations, which card W-2d makes possible: without W-2d the
-/// preview step fails with `migrations_not_ready` (a feature check, not a skip: the integrator
-/// makes it strict once both cards are on `main`).
+/// The preview declares `app.yaml` migrations, which card W-2d makes possible: with W-2d on
+/// `main` the preview must be ready (made strict at the integration of run 25).
 #[tokio::test]
 async fn the_web_app_postgres_template_makes_a_database_an_app_and_issue_templates() {
     let Some(engine) = pg_engine().await else {
@@ -511,30 +510,16 @@ async fn the_web_app_postgres_template_makes_a_database_an_app_and_issue_templat
         names.contains(&SAMPLE_DATA_MIGRATION.to_string()),
         "{names:?}"
     );
-    // The preview: ready with W-2d, else refused as not ready (the feature check).
+    // The preview: ready (W-2d runs its migrations on the database branch).
     let preview = &setup.steps[4];
-    match preview.state {
-        StepState::Done => {
-            assert_eq!(setup.state, SetupState::Done);
-            assert_eq!(setup.steps[5].state, StepState::Done);
-            let issues = w.child(project, "Issues").await.unwrap();
-            for f in ["bug.yaml", "feature.yaml", "question.yaml"] {
-                let n = w.child(issues.id, f).await.unwrap();
-                assert_eq!(n.node_type.as_deref(), Some("issue_template"));
-            }
-        }
-        StepState::Failed => {
-            let msg = preview.message.clone().unwrap_or_default();
-            assert!(
-                msg.contains("migrations_not_ready"),
-                "only W-2d's missing preview migrations may fail the preview: {msg}"
-            );
-            eprintln!("W-2d is not on this branch: the preview waits for it ({msg})");
-            assert_eq!(setup.state, SetupState::Failed);
-            assert_eq!(setup.steps[5].state, StepState::Skipped);
-            assert_eq!(setup.steps[6].state, StepState::Skipped);
-        }
-        other => panic!("the preview step ended as {other:?}"),
+    assert_eq!(preview.state, StepState::Done, "{setup:?}");
+    assert_eq!(setup.state, SetupState::Done);
+    assert_eq!(setup.steps[5].state, StepState::Done);
+    assert_eq!(setup.steps[6].state, StepState::Done);
+    let issues = w.child(project, "Issues").await.unwrap();
+    for f in ["bug.yaml", "feature.yaml", "question.yaml"] {
+        let n = w.child(issues.id, f).await.unwrap();
+        assert_eq!(n.node_type.as_deref(), Some("issue_template"));
     }
 }
 
