@@ -1029,60 +1029,60 @@ impl AppService {
             ));
         }
         self.ensure_tenant(ctx.tenant).await?;
-        let written = d
-            .nodes
-            .create_typed(
-                ctx,
-                NewTyped {
-                    parent_id: req.parent_id,
-                    name: name.clone(),
-                    node_type: NODE_TYPE.into(),
-                    provider: PROVIDER_ID.into(),
-                    manifest: serde_json::json!({}),
-                    on_conflict: req.on_conflict,
-                },
-            )
-            .await?;
-        let node = written.value.id;
+        let new_typed = NewTyped {
+            parent_id: req.parent_id,
+            name: name.clone(),
+            node_type: NODE_TYPE.into(),
+            provider: PROVIDER_ID.into(),
+            manifest: serde_json::json!({}),
+            on_conflict: req.on_conflict,
+        };
         let mut reused = false;
-        let row = match picked {
+        let (written, row) = match picked {
             Picked::Reuse(slug) => {
                 // One try: the slug is the name's own, and a race or a deleted app whose purge
-                // has not finished holds it (card ADDR-1).
+                // has not finished holds it (card ADDR-1). The node, the reuse and, on its
+                // failure, the removal of the node run in a task of their own: a request dropped
+                // meanwhile (a timeout, a closed connection) never stops between them (Kimi
+                // re-checks 6 and 8 of ADDR-1).
                 let (log, entry) = audit.ok_or_else(|| {
                     Error::Internal("a reuse of an app address needs the audit log".into())
                 })?;
-                let entry = entry
-                    .target("node", node)
-                    .data(serde_json::json!({ "slug": slug }));
-                // The reuse, and on its failure the removal of the new node, run in a task of
-                // their own: a request dropped meanwhile (a timeout, a closed connection) never
-                // leaves the node without its app row (Kimi re-check 6 of ADDR-1).
                 let (store, nodes, c) = (d.store.clone(), d.nodes.clone(), ctx.clone());
-                let new_app = store::NewApp {
-                    node_id: node,
-                    slug,
-                    settings,
-                };
                 let task = tokio::spawn(async move {
+                    let written = nodes.create_typed(&c, new_typed).await?;
+                    let node = written.value.id;
+                    let entry = entry
+                        .target("node", node)
+                        .data(serde_json::json!({ "slug": slug }));
+                    let new_app = store::NewApp {
+                        node_id: node,
+                        slug,
+                        settings,
+                    };
                     let done = store
                         .insert_app_reusing(&c, new_app, &*log, entry)
                         .await
                         .and_then(|r| r.ok_or_else(slugs::still_held));
-                    if done.is_err() {
-                        // Nothing of the app may stay behind, so the same request can be sent
-                        // again.
-                        discard_new_node(&*nodes, &c, node).await;
+                    match done {
+                        Ok(row) => Ok((written, row)),
+                        Err(e) => {
+                            // Nothing of the app may stay behind, so the same request can be
+                            // sent again.
+                            discard_new_node(&*nodes, &c, node).await;
+                            Err(e)
+                        }
                     }
-                    done
                 });
-                let row = task
+                let out = task
                     .await
                     .map_err(|e| Error::Internal(format!("the address reuse stopped: {e}")))??;
                 reused = true;
-                row
+                out
             }
             Picked::Free(mut free) => {
+                let written = d.nodes.create_typed(ctx, new_typed).await?;
+                let node = written.value.id;
                 // A race may take a free slug between the check and the insert: take the next
                 // one.
                 let mut row = None;
@@ -1112,9 +1112,10 @@ impl AppService {
                         )
                         .await?;
                 }
-                row.expect("the loop ends with a row")
+                (written, row.expect("the loop ends with a row"))
             }
         };
+        let node = written.value.id;
         // The name for a later refusal of this address ("used by <app>"); best effort.
         if let Err(e) = d
             .store
@@ -1533,11 +1534,11 @@ impl AppService {
 /// trash, which empties itself, and a restore of it fails (no app row).
 async fn discard_new_node(nodes: &dyn NodeStore, ctx: &Context, node: NodeId) {
     // The caller has `manage` on the node (checked before the reuse); a passing failure gets
-    // two more tries.
+    // five more tries over about three seconds.
     let mut tries = 0;
     while let Err(e) = nodes.trash(ctx, node, None).await {
         tries += 1;
-        if tries >= 3 {
+        if tries >= 6 {
             tracing::warn!(tenant = %ctx.tenant, node = %node, error = %e,
                 "could not trash the node of a failed app address reuse");
             return;
