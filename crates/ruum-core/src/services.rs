@@ -87,6 +87,9 @@ pub struct Services {
     /// The templates (card L-1): the gallery of a `TemplateSource` and the template
     /// operations. Empty in memory; the server loads `RUUM_GALLERY_DIR`.
     pub templates: Arc<crate::templates::TemplateService>,
+    /// The provider `ruum.issue` and the issue operations (card X-1, `crate::issues::install`):
+    /// the memory store here; the server and the Postgres suites install the Postgres store.
+    pub issues: Arc<crate::issues::IssueService>,
 }
 
 /// The concrete in-memory stores behind a [`Services::in_memory_with_handles`] set, for tests
@@ -227,6 +230,19 @@ impl Services {
             secret_store,
             parts.keys.clone(),
         ));
+        // Issues (card X-1): the provider `ruum.issue` next to the others, over the memory
+        // node, typed-node and journal stores.
+        let issues = crate::issues::build(
+            typed.clone(),
+            &providers,
+            &apps,
+            Arc::new(crate::issues::memory::MemoryIssueStore::new(
+                nodes.clone(),
+                typed.clone(),
+                journal.clone(),
+            )),
+        )
+        .expect("the issue provider registers");
         let handles = MemoryHandles {
             authz: authz.clone(),
             journal: journal.clone(),
@@ -265,6 +281,7 @@ impl Services {
             workload_tokens: None,
             telemetry,
             templates: Arc::new(crate::templates::TemplateService::empty()),
+            issues,
         };
         (services, handles)
     }

@@ -98,6 +98,13 @@ pub enum EventType {
     /// has a feed rule of its own (`journal::feed`): it reaches only those who read publish
     /// requests, `edit` on the app, and an agent only for its own request (review R14).
     AppApprovalDecided,
+    /// An issue was filed (card X-1). On the issue node, next to its `node.created`; the
+    /// source, the template and the links only, never text. It changes no one's view of a
+    /// node, so it needs no feed rule of its own.
+    IssueCreated,
+    /// The status of an issue changed (card X-1: `updateIssue`; O-3a: `regressed`). On the
+    /// issue node, the old and new status and the reason only.
+    IssueStatusChanged,
     /// A type written by a newer release; the name as written (interned, see
     /// [`EventType::from_wire`]).
     Unknown(&'static str),
@@ -142,6 +149,8 @@ impl EventType {
         EventType::AppSecretChanged,
         EventType::AppTelemetryFieldsConfirmed,
         EventType::AppApprovalDecided,
+        EventType::IssueCreated,
+        EventType::IssueStatusChanged,
     ];
 
     /// The wire name, for example `node.created` (column `journal.type`).
@@ -184,6 +193,8 @@ impl EventType {
             AppSecretChanged => "app.secret_changed",
             AppTelemetryFieldsConfirmed => "app.telemetry_fields_confirmed",
             AppApprovalDecided => "app.approval_decided",
+            IssueCreated => "issue.created",
+            IssueStatusChanged => "issue.status_changed",
             Unknown(name) => name,
         }
     }
@@ -649,6 +660,13 @@ mod tests {
                     || matches!(
                         e,
                         EventType::AppBindingGranted | EventType::AppBindingRevoked
+                    )
+                    // The issue node's own `node.created` and `version.created` entries are
+                    // the ones an undo reverts (card X-1); these entries have nothing of their
+                    // own to revert.
+                    || matches!(
+                        e,
+                        EventType::IssueCreated | EventType::IssueStatusChanged
                     ),
                 "{e:?} has no inverse"
             );

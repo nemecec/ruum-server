@@ -21,6 +21,7 @@ pub mod authz;
 pub mod blobs;
 pub mod databases;
 pub mod identity;
+pub mod issues;
 pub mod journal;
 pub mod mailing;
 pub mod nodes;

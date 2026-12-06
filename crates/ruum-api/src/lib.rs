@@ -42,6 +42,7 @@ pub fn router(state: AppState) -> Router {
         .merge(routes::databases::router())
         .merge(routes::apps::router())
         .merge(routes::templates::router())
+        .merge(routes::issues::router())
         // The platform admin console (card ADMIN-1, contracts/admin/openapi.yaml).
         .merge(routes::admin::router())
         .fallback(error::route_not_found)

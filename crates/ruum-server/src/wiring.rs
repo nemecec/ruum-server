@@ -108,9 +108,31 @@ pub async fn services_with(
         &crate::config::WorkloadTokenSettings::from_env(),
     )?;
     install_apps(&mut services, pool.clone(), &handles)?;
+    install_issues(&mut services, pool.clone(), &handles)?;
     install_telemetry(&mut services, pool)?;
     install_templates(&mut services, &crate::config::GallerySettings::from_env()?)?;
     Ok(services)
+}
+
+/// The issues area (card X-1): the provider `ruum.issue` over the Postgres store with a pool;
+/// the memory store over the memory node, typed-node and journal stores without one. Runs after
+/// the apps area (the purge of an app clears the app link of its issues).
+pub fn install_issues(
+    services: &mut Services,
+    pool: Option<sqlx::PgPool>,
+    handles: &MemoryHandles,
+) -> anyhow::Result<()> {
+    let parts = match pool {
+        Some(pool) => ruum_core::issues::IssueParts::postgres(pool),
+        None => ruum_core::issues::IssueParts {
+            store: Arc::new(ruum_core::issues::memory::MemoryIssueStore::new(
+                handles.nodes.clone(),
+                handles.typed.clone(),
+                handles.journal.clone(),
+            )),
+        },
+    };
+    ruum_core::issues::install(services, parts).context("set up the issues area")
 }
 
 /// The gallery of templates (card L-1): the directory of `RUUM_GALLERY_DIR`, loaded once

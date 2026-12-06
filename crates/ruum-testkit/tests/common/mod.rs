@@ -38,6 +38,7 @@ pub mod apps_settings;
 pub mod apps_telemetry;
 pub mod d1;
 pub mod guests;
+pub mod issues;
 pub mod nodes;
 pub mod statements;
 

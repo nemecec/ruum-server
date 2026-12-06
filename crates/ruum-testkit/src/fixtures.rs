@@ -12,7 +12,7 @@
 //! │   ├── <prefix>-garden   (D)  a database node (SQLite 3), made by `member` (card D-1), with
 //! │   │                          the table `plants` (id, latin_name, common_name; two rows)
 //! │   ├── <prefix>-planner  (W)  a web app node, made by `member` (card W-1), one live deployment
-//! │   ├── <prefix>-bug      (I)  an issue node (step 3, planned)
+//! │   ├── <prefix>-bug      (I)  a `report` issue of W, filed by the platform (card X-1)
 //! │   ├── <prefix>-kit      (K)  a project template folder (step 3, planned)
 //! │   └── <prefix>-old.txt  (Y)  in the trash (its old parent is Projects)
 //! └── Private/             (G)  no grants
@@ -1394,6 +1394,38 @@ mod seed {
                 .await
         })
         .await;
+
+        // The issue I `<prefix>-bug` (card X-1): a `report` issue of W in `Projects`, filed by
+        // the platform with W as actor from the gallery bug template. The report row and the
+        // receipt token are card X-2's (the field name stays).
+        let (s2, app, projects, name) = (s.clone(), t.app, t.projects, t.issue_name.clone());
+        if let Some(w) = step("issue", async move {
+            let mut fields = serde_json::Map::new();
+            fields.insert("steps".into(), "Open the planner and sort by name".into());
+            fields.insert("actual".into(), "The list does not change".into());
+            s2.issues
+                .file_platform_issue(
+                    &s2,
+                    tid,
+                    app,
+                    ruum_core::issues::PlatformIssue {
+                        parent_id: projects,
+                        source: ruum_core::issues::IssueSource::Report,
+                        template_id: "gallery:issue-bug".into(),
+                        title: name,
+                        fields,
+                        body: String::new(),
+                        fingerprint: None,
+                        parent_issue_id: None,
+                        deployment_id: None,
+                    },
+                )
+                .await
+        })
+        .await
+        {
+            t.issue = w.value.node.id;
+        }
 
         // W's telemetry (card O-2): one error log with the fields `order_id` and `customer`
         // (so both are listed, unconfirmed) and one span of the trace `app_trace` (so the

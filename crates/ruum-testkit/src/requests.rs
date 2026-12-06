@@ -492,7 +492,12 @@ pub fn standard(op: &str, t: &TenantFixture) -> Option<RequestSpec> {
             "parent_id": t.projects,
             "template_id": "gallery:bug",
             "title": "The plant list does not sort",
-            "fields": { "severity": "low" },
+            // The required fields of the gallery bug template (card X-1).
+            "fields": {
+                "steps": "Open the plant list and sort by name",
+                "actual": "The order does not change",
+                "severity": "low",
+            },
         })),
         "getIssue" => RequestSpec::get(issue("")).tenant(tid),
         "updateIssue" => RequestSpec::new(Method::PATCH, issue(""))

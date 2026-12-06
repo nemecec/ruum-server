@@ -224,6 +224,13 @@ fn sample(event: EventType, user: UserId) -> Value {
             "approval_id": id(), "deployment_id": id(), "agent_id": id(),
             "decision": "approve", "telemetry_fields_confirmed": 0
         }),
+        EventType::IssueCreated => json!({
+            "source": "person", "template_id": "gallery:issue-bug", "app_id": null,
+            "fingerprint": null, "parent_issue_id": null
+        }),
+        EventType::IssueStatusChanged => {
+            json!({ "from": "open", "to": "closed", "reason": "manual" })
+        }
         // Not in `EventType::ALL`: a type of a newer release is only read, never written, and
         // its generic shape has empty data (backlog P-57).
         EventType::Unknown(_) => json!({}),

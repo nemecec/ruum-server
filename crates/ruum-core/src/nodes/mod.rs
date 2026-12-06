@@ -396,6 +396,26 @@ pub trait NodeStore: Send + Sync {
             "this node store makes no typed nodes".into(),
         ))
     }
+    /// [`Self::create_typed_as`] for a type whose own operation checked the right to create
+    /// before the call, so the store checks no role on the parent (card X-1: filing an issue
+    /// needs `comment` on the folder, not `edit`, and the platform files `monitoring` and
+    /// `report` issues with the app as actor). The rest holds: the parent is a live folder of
+    /// the tenant, the name rules, one transaction, `node.created` and `version.created` with
+    /// `ctx.actor`. `owner` is the node's owner (the caller's user, or for the platform's
+    /// issues the owner of the app). Only a type's own service calls it, never a route. A store
+    /// without typed nodes fails.
+    async fn create_typed_checked(
+        &self,
+        ctx: &Context,
+        id: NodeId,
+        req: NewTyped,
+        owner: UserId,
+    ) -> Result<Written<Node>> {
+        let _ = (ctx, id, req, owner);
+        Err(crate::error::Error::Internal(
+            "this node store makes no typed nodes".into(),
+        ))
+    }
     /// Creates a typed node as a child of the typed node `req.parent_id`, with the rules of
     /// [`Self::create_typed`] otherwise: a database branch is a child of its database
     /// (decision 0004-18). Needs `edit` on the parent. Only a type's own operation calls it

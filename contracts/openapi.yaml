@@ -6054,7 +6054,6 @@ paths:
       tags: [issues]
       operationId: listIssues
       x-ruum-area: issues
-      x-ruum-status: planned
       summary: List issues
       description: |
         Issues (typed nodes of type `issue`, design 9.7) that the caller can see, in the whole
@@ -6106,7 +6105,6 @@ paths:
       tags: [issues]
       operationId: createIssue
       x-ruum-area: issues
-      x-ruum-status: planned
       summary: File an issue
       description: |
         Creates a typed node of type `issue` (provider `ruum.issue`) under `parent_id` (the
@@ -6144,6 +6142,8 @@ paths:
           $ref: '#/components/responses/Conflict'
         '422':
           $ref: '#/components/responses/ValidationFailed'
+        '429':
+          $ref: '#/components/responses/RateLimited'
 
   /v1/issues/{node_id}:
     parameters:
@@ -6153,7 +6153,6 @@ paths:
       tags: [issues]
       operationId: getIssue
       x-ruum-area: issues
-      x-ruum-status: planned
       summary: Read an issue
       description: |
         The fields, the body, the status, the assignee, the links (error group, sessions,
@@ -6179,7 +6178,6 @@ paths:
       tags: [issues]
       operationId: updateIssue
       x-ruum-area: issues
-      x-ruum-status: planned
       summary: Change an issue (status, assignee, fields, mute)
       description: |
         Writes a new version of the issue (its history). Needs `edit`. `muted_until` is at most 30
@@ -6223,7 +6221,6 @@ paths:
       tags: [issues]
       operationId: listIssueEvents
       x-ruum-area: issues
-      x-ruum-status: planned
       summary: The error occurrences of an issue
       description: |
         For an error issue (`source: monitoring` or a report linked to an error group): the

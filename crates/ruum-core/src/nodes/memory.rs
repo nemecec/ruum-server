@@ -598,15 +598,23 @@ impl MemoryNodeStore {
         id: NodeId,
         req: NewTyped,
         typed_parent: bool,
+        checked_owner: Option<UserId>,
     ) -> Result<Written<Node>> {
         let name = validate_name(&req.name)?;
-        let owner = rules::owner_of(ctx)?;
+        // A type's own operation that checked the right to create names the owner
+        // ([`NodeStore::create_typed_checked`]); else the caller needs `edit` on the parent.
+        let owner = match checked_owner {
+            Some(o) => o,
+            None => rules::owner_of(ctx)?,
+        };
         let typed = self
             .typed
             .get()
             .cloned()
             .ok_or_else(|| Error::Internal("nodes: no typed node store".into()))?;
-        self.require(ctx, req.parent_id, Role::Edit).await?;
+        if checked_owner.is_none() {
+            self.require(ctx, req.parent_id, Role::Edit).await?;
+        }
         let parent = self.live(ctx.tenant, req.parent_id)?;
         let want = if typed_parent {
             NodeKind::Typed
@@ -810,7 +818,8 @@ impl NodeStore for MemoryNodeStore {
     }
 
     async fn create_typed(&self, ctx: &Context, req: NewTyped) -> Result<Written<Node>> {
-        self.create_typed_in(ctx, NodeId::new(), req, false).await
+        self.create_typed_in(ctx, NodeId::new(), req, false, None)
+            .await
     }
 
     async fn create_typed_as(
@@ -819,11 +828,22 @@ impl NodeStore for MemoryNodeStore {
         id: NodeId,
         req: NewTyped,
     ) -> Result<Written<Node>> {
-        self.create_typed_in(ctx, id, req, false).await
+        self.create_typed_in(ctx, id, req, false, None).await
+    }
+
+    async fn create_typed_checked(
+        &self,
+        ctx: &Context,
+        id: NodeId,
+        req: NewTyped,
+        owner: UserId,
+    ) -> Result<Written<Node>> {
+        self.create_typed_in(ctx, id, req, false, Some(owner)).await
     }
 
     async fn create_typed_child(&self, ctx: &Context, req: NewTyped) -> Result<Written<Node>> {
-        self.create_typed_in(ctx, NodeId::new(), req, true).await
+        self.create_typed_in(ctx, NodeId::new(), req, true, None)
+            .await
     }
 
     async fn get(&self, ctx: &Context, id: NodeId) -> Result<Node> {

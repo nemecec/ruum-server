@@ -9,6 +9,7 @@ pub mod auth;
 pub mod blobs;
 pub mod changes;
 pub mod databases;
+pub mod issues;
 pub mod nodes;
 pub mod search;
 pub mod sharing;
