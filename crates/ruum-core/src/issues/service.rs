@@ -984,18 +984,32 @@ impl IssueService {
         let Some(app) = content.links.app_id else {
             return Ok(Page::empty());
         };
-        // Telemetry reads need `edit` on the app the error comes from; an app the caller
-        // cannot see (or one that is gone) gives the same `403`.
+        // Telemetry reads need `edit` on the app the error comes from. The app is loaded first
+        // (a trashed app needs `manage` to be seen, as for the telemetry reads), and a missing,
+        // hidden, trashed or other node gives the same `403`.
+        let app_refused = || {
+            Error::Api(
+                ApiError::new(
+                    ErrorCode::PermissionDenied,
+                    "reading the error events needs edit on the issue's app",
+                )
+                .with_hint("ask someone with edit on the app"),
+            )
+        };
+        match s.nodes.get(ctx, app).await {
+            Ok(n)
+                if n.tenant_id == ctx.tenant
+                    && n.kind == NodeKind::Typed
+                    && n.node_type.as_deref() == Some(crate::apps::NODE_TYPE)
+                    && n.trashed_at.is_none() => {}
+            Ok(_) => return Err(app_refused()),
+            Err(Error::Api(_)) => return Err(app_refused()),
+            Err(e) => return Err(e),
+        }
         authz::require(&*s.authz, &*s.nodes, ctx, app, Role::Edit)
             .await
             .map_err(|e| match e {
-                Error::Api(_) => Error::Api(
-                    ApiError::new(
-                        ErrorCode::PermissionDenied,
-                        "reading the error events needs edit on the issue's app",
-                    )
-                    .with_hint("ask someone with edit on the app"),
-                ),
+                Error::Api(_) => app_refused(),
                 other => other,
             })?;
         let Some(fp) = content.links.fingerprint.as_deref() else {

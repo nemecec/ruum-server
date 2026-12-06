@@ -663,6 +663,8 @@ async fn the_report_is_shown_only_with_edit_and_a_copy_carries_no_report() {
     let c = w.s.issues.get(&w.s, &w.m(), copy.id).await.unwrap();
     assert!(c.report.is_none());
     assert_eq!(c.content.title, "Save does nothing");
+    // The copy is the copier's, not a platform issue.
+    assert_eq!(c.content.source, IssueSource::Person);
 }
 
 #[tokio::test]
@@ -907,6 +909,44 @@ async fn issue_events_need_edit_and_are_empty_without_a_fingerprint() {
         code(
             w.s.issues
                 .events_of(&w.s, &w.v(), i.node.id, PageRequest::default())
+                .await
+        ),
+        ErrorCode::PermissionDenied
+    );
+    // A trashed app hides its events from an editor without manage (a guest with edit).
+    let editor =
+        w.s.identity
+            .upsert_from_login(&login("editor"))
+            .await
+            .unwrap();
+    let (_, token) =
+        w.s.tenants
+            .invite(&w.o(), editor.email.clone(), MemberRole::Guest, None)
+            .await
+            .unwrap();
+    w.s.tenants
+        .accept_invitation(&Actor::user(editor.id), &token)
+        .await
+        .unwrap();
+    w.s.sharing
+        .add_grant(
+            &w.o(),
+            w.folder,
+            Grantee::User { id: editor.id },
+            Role::Edit,
+        )
+        .await
+        .unwrap();
+    let e = ctx(w.team.id, editor.id);
+    w.s.issues
+        .events_of(&w.s, &e, i.node.id, PageRequest::default())
+        .await
+        .unwrap();
+    w.s.nodes.trash(&w.o(), app, None).await.unwrap();
+    assert_eq!(
+        code(
+            w.s.issues
+                .events_of(&w.s, &e, i.node.id, PageRequest::default())
                 .await
         ),
         ErrorCode::PermissionDenied

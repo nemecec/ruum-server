@@ -7,9 +7,10 @@
 //!   `issue.created` with the creator as actor, once ([`IssueStore::insert_created`]).
 //! - `applyManifest`: nothing to do (the service writes the row with the version).
 //! - `copied`: a row for the copy from its copied content, with no counts, and never the report
-//!   rows or attachments (review R12). A copy of a `monitoring` issue is not the error group
-//!   (the fingerprint has one issue per app), so the provider writes a version of the copy that
-//!   drops the fingerprint and takes the copier as the source (`person` or `agent`).
+//!   rows or attachments (review R12). A copy of a `monitoring` or `report` issue is neither the
+//!   error group (the fingerprint has one issue per app) nor a platform issue, so the provider
+//!   writes a version of the copy that drops the fingerprint and takes the copier as the source
+//!   (`person` or `agent`).
 //! - `trashed` / `restored`: the row stays (an error issue keeps counting); the status is
 //!   `suspended` / `ready`. `listIssues` leaves trashed issues out.
 //! - `purged`: the reveal requests, the report and the row go ([`IssueStore::remove`]).
@@ -152,10 +153,16 @@ impl IssueProvider {
                 Error::Internal(format!("issue {target}: the copied content does not read"))
             })?;
             let now = crate::now();
-            if content.source == IssueSource::Monitoring || content.links.fingerprint.is_some() {
-                // The copy is a snapshot filed by the copier, not the error group.
+            let platform = matches!(
+                content.source,
+                IssueSource::Monitoring | IssueSource::Report
+            );
+            if platform || content.links.fingerprint.is_some() {
+                // The copy is a snapshot filed by the copier: not the error group, and not a
+                // platform issue (only the platform files `monitoring` and `report` issues,
+                // with the app as actor; Kimi review of X-1, finding 4).
                 content.links.fingerprint = None;
-                if content.source == IssueSource::Monitoring {
+                if platform {
                     content.source = if hook.by.is_agent() {
                         IssueSource::Agent
                     } else {
