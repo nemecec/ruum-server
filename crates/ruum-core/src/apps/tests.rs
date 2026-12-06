@@ -16,6 +16,8 @@ use store::{Archive, DeploymentSource, MovedChange, NewDeployment};
 
 struct World {
     s: Services,
+    /// The same node store as `s.nodes`, for fault tests.
+    mem_nodes: Arc<crate::nodes::memory::MemoryNodeStore>,
     team: Tenant,
     owner: UserId,
     member: UserId,
@@ -51,7 +53,8 @@ async fn world() -> World {
 }
 
 async fn world_named(name: &str) -> World {
-    let s = Services::in_memory();
+    let (s, handles) = Services::in_memory_with_handles();
+    let mem_nodes = handles.nodes.clone();
     let owner = s.identity.upsert_from_login(&login("owner")).await.unwrap();
     let member = s
         .identity
@@ -99,6 +102,7 @@ async fn world_named(name: &str) -> World {
         .unwrap();
     World {
         s,
+        mem_nodes,
         team,
         owner: owner.id,
         member: member.id,
@@ -1581,4 +1585,46 @@ async fn a_failed_reuse_leaves_no_node_and_can_be_sent_again() {
     let (again, reused) = w.create_reusing(&w.m(), "Planner").await.unwrap();
     assert!(reused);
     assert_eq!(again.slug, "planner");
+}
+
+/// Kimi finding 13 of ADDR-1: a node creation that fails after its commit (the row read) leaves
+/// no live node behind, with `fail` and with `rename`, and the same request works again.
+#[tokio::test]
+async fn a_reuse_whose_node_creation_fails_after_the_commit_leaves_no_node() {
+    let w = world().await;
+    let old = w.create(&w.m(), "Planner", json!(null)).await.unwrap();
+    w.delete_for_good(old.node.id).await;
+    for on_conflict in [OnConflict::Fail, OnConflict::Rename] {
+        w.mem_nodes.fail_next_create_after_commit();
+        let err =
+            w.s.apps
+                .create_reporting(
+                    &w.m(),
+                    CreateApp {
+                        reuse_retired_address: true,
+                        parent_id: w.folder,
+                        name: "Planner".into(),
+                        settings: None,
+                        on_conflict,
+                    },
+                    Some((w.s.audit.clone(), moved_entry("app.address_reused"))),
+                )
+                .await
+                .unwrap_err();
+        assert_eq!(err.http_status(), 500, "{on_conflict:?}");
+        let live =
+            w.s.nodes
+                .list_children(&w.m(), w.folder, Default::default(), PageRequest::default())
+                .await
+                .unwrap();
+        assert!(
+            live.items.iter().all(|n| !n.name.starts_with("Planner")),
+            "a node of the failed reuse stays ({on_conflict:?}): {:?}",
+            live.items.iter().map(|n| &n.name).collect::<Vec<_>>()
+        );
+    }
+    let (again, reused) = w.create_reusing(&w.m(), "Planner").await.unwrap();
+    assert!(reused);
+    assert_eq!(again.slug, "planner");
+    assert_eq!(again.node.name, "Planner");
 }

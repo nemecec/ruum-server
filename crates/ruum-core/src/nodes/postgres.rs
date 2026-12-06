@@ -640,6 +640,7 @@ impl PgNodeStore {
     async fn create_typed_in(
         &self,
         ctx: &Context,
+        id: NodeId,
         req: NewTyped,
         typed_parent: bool,
     ) -> Result<Written<Node>> {
@@ -675,7 +676,7 @@ impl PgNodeStore {
         let now = crate::now();
         let version = VersionId::new();
         let node = Node {
-            id: NodeId::new(),
+            id,
             tenant_id: ctx.tenant,
             parent_id: Some(req.parent_id),
             name,
@@ -859,11 +860,20 @@ impl NodeStore for PgNodeStore {
     }
 
     async fn create_typed(&self, ctx: &Context, req: NewTyped) -> Result<Written<Node>> {
-        self.create_typed_in(ctx, req, false).await
+        self.create_typed_in(ctx, NodeId::new(), req, false).await
+    }
+
+    async fn create_typed_as(
+        &self,
+        ctx: &Context,
+        id: NodeId,
+        req: NewTyped,
+    ) -> Result<Written<Node>> {
+        self.create_typed_in(ctx, id, req, false).await
     }
 
     async fn create_typed_child(&self, ctx: &Context, req: NewTyped) -> Result<Written<Node>> {
-        self.create_typed_in(ctx, req, true).await
+        self.create_typed_in(ctx, NodeId::new(), req, true).await
     }
 
     async fn get(&self, ctx: &Context, id: NodeId) -> Result<Node> {

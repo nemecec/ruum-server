@@ -380,6 +380,22 @@ pub trait NodeStore: Send + Sync {
             "this node store makes no typed nodes".into(),
         ))
     }
+    /// [`Self::create_typed`] with the node ID `id` that the caller chose (a fresh
+    /// [`NodeId::new`]). The caller knows the ID even when the call fails after its commit
+    /// (the row read or the response), so it can remove a node that it cannot use (card ADDR-1,
+    /// Kimi finding 13: the address reuse of `createApp`). An ID that exists is a database
+    /// error. A store without typed nodes fails.
+    async fn create_typed_as(
+        &self,
+        ctx: &Context,
+        id: NodeId,
+        req: NewTyped,
+    ) -> Result<Written<Node>> {
+        let _ = (ctx, id, req);
+        Err(crate::error::Error::Internal(
+            "this node store makes no typed nodes".into(),
+        ))
+    }
     /// Creates a typed node as a child of the typed node `req.parent_id`, with the rules of
     /// [`Self::create_typed`] otherwise: a database branch is a child of its database
     /// (decision 0004-18). Needs `edit` on the parent. Only a type's own operation calls it

@@ -4,6 +4,8 @@ import { t, type MessageKey } from '../../i18n'
 
 /** Readable names of the activity log's actions (ia.md: "Activity log"; never the dotted name). */
 const actions: Record<string, MessageKey> = {
+  'app.address_reused': 'audit.action.app_address_reused',
+  'app.address_moved': 'audit.action.app_address_moved',
   'auth.login': 'audit.action.auth_login',
   'auth.login_failed': 'audit.action.auth_login_failed',
   'auth.logout': 'audit.action.auth_logout',
@@ -57,6 +59,28 @@ const actions: Record<string, MessageKey> = {
 
 const str = (v: unknown) => (typeof v === 'string' && v ? v : null)
 
+/** The strings of a list in an entry's data ("planner, orchard"), or `null` when it has none. */
+const strList = (v: unknown) => {
+  const items = Array.isArray(v) ? v.filter((x): x is string => typeof x === 'string' && x !== '') : []
+  return items.length ? items.join(', ') : null
+}
+
+/**
+ * The object of the old app address entries (card ADDR-1): the address given again
+ * (`data.slug`), or the moved pages added and removed (`data.added`, `data.removed`).
+ */
+function addressObject(a: Schemas['AuditEntry'], d: Record<string, unknown>): string | null {
+  if (a.action === 'app.address_reused') return str(d.slug)
+  if (a.action !== 'app.address_moved') return null
+  const added = strList(d.added)
+  const removed = strList(d.removed)
+  const parts = [
+    ...(added ? [t('audit.app.movedAdded', { slugs: added })] : []),
+    ...(removed ? [t('audit.app.movedRemoved', { slugs: removed })] : []),
+  ]
+  return parts.length ? parts.join('; ') : null
+}
+
 /** The actions whose words take the object right after them ("moved Plan.pdf"); the others take a colon. */
 const joined = new Set([
   'invitation.created',
@@ -81,6 +105,7 @@ export function auditText(a: Schemas['AuditEntry']): string {
   const verb = key ? t(key) : a.action.replace(/[._]/g, ' ')
   const d = a.data ?? {}
   const object =
+    addressObject(a, d as Record<string, unknown>) ??
     str(d.name) ?? str(d.new_name) ?? str(d.node_name) ?? str(d.email) ?? str(d.agent_name) ?? str(d.tag_name) ?? str(d.label) ?? null
   const joins = joined.has(a.action)
   if (object) return t(joins ? 'audit.text.joined' : 'audit.text.colon', { verb, object })

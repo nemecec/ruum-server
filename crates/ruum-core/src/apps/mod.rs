@@ -914,6 +914,9 @@ impl AppService {
     /// `409 conflict`, hint `slug_retired`, for the former address `slug` of the tenant, with
     /// `details.slug` and, for a person who is a member of the tenant (not a guest, not an
     /// agent), `details.used_by_name`: the name of the deleted app that had it, when recorded.
+    /// Every member gets it, also one with a lower content role (decision 0003-1): a member of
+    /// any content role views the whole team tree (`team_viewer` in `schema.zed`; there are no
+    /// folders hidden from members), so the name was visible to them while the app existed.
     async fn retired_error(&self, ctx: &Context, slug: &str) -> Error {
         let mut details = serde_json::json!({ "slug": slug });
         let member = !ctx.actor.is_agent()
@@ -1050,8 +1053,20 @@ impl AppService {
                 })?;
                 let (store, nodes, c) = (d.store.clone(), d.nodes.clone(), ctx.clone());
                 let task = tokio::spawn(async move {
-                    let written = nodes.create_typed(&c, new_typed).await?;
-                    let node = written.value.id;
+                    // The node ID is chosen here, so a creation that fails after its commit
+                    // (the row read, the response) leaves no node that this task cannot name
+                    // and remove (Kimi finding 13 of ADDR-1). Never look a node up by its name:
+                    // another request may have made it.
+                    let node = NodeId::new();
+                    let written = match nodes.create_typed_as(&c, node, new_typed).await {
+                        Ok(w) => w,
+                        Err(e) => {
+                            if may_have_made_the_node(&e) {
+                                discard_new_node(&*nodes, &c, node).await;
+                            }
+                            return Err(e);
+                        }
+                    };
                     let entry = entry
                         .target("node", node)
                         .data(serde_json::json!({ "slug": slug }));
@@ -1525,6 +1540,17 @@ impl AppService {
             my_permissions,
             node,
         })
+    }
+}
+
+/// Whether a failed node creation may have made its node: a refusal shown to the client (a
+/// name taken, no right, an invalid parent; status below 500) comes before the commit and
+/// makes nothing. Any other error (the database, the commit, the read after it) may come after
+/// the commit.
+fn may_have_made_the_node(e: &Error) -> bool {
+    match e {
+        Error::Api(_) => e.http_status() >= 500,
+        _ => true,
     }
 }
 

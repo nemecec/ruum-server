@@ -275,6 +275,23 @@ async fn typed_nodes(w: &World, b: &dyn Backend) {
         .unwrap()
         .value;
     assert_eq!(renamed.name, "garden (2)");
+    // `create_typed_as` (card ADDR-1): the node gets the caller's ID; the same ID again makes
+    // nothing new, also with `rename`.
+    let chosen = NodeId::new();
+    let named = s
+        .create_typed_as(&m, chosen, req("Chosen", OnConflict::Fail))
+        .await
+        .unwrap()
+        .value;
+    assert_eq!(named.id, chosen);
+    assert_eq!(s.get(&m, chosen).await.unwrap().name, "Chosen");
+    assert!(b.typed().get(w.a, chosen).await.unwrap().is_some());
+    assert!(
+        s.create_typed_as(&m, chosen, req("Chosen again", OnConflict::Rename))
+            .await
+            .is_err()
+    );
+    assert_eq!(s.get(&m, chosen).await.unwrap().name, "Chosen");
     // `edit` on the parent folder: a guest without a grant does not see it; another tenant
     // neither; a viewer gets 403.
     assert_eq!(
