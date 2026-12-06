@@ -43,10 +43,17 @@ pub fn cases() -> Vec<Case> {
     vec![
         case!(
             "a_gallery_template_makes_a_project_with_a_ready_preview",
-            ["instantiateTemplate", "getTemplateSetup", "listChildren"],
+            [
+                "instantiateTemplate",
+                "getTemplateSetup",
+                "listChildren",
+                "trashNode",
+                "purgeNode"
+            ],
             "instantiateTemplate answers 202 with the setup (running, every step pending or \
              running); the static site template ends done with its app and a ready preview; the \
-             project holds project.yaml and the archive, never template.yaml (card L-2)",
+             project holds project.yaml and the archive, never template.yaml; the project can be \
+             trashed and purged with its setup (card L-2)",
             |cx| {
                 let first = cx
                     .ok(
@@ -94,6 +101,22 @@ pub fn cases() -> Vec<Case> {
                     check!(names.contains(&n), "{n} is in the project: {names:?}");
                 }
                 check!(!names.contains(&"template.yaml"), "{names:?}");
+                // The project goes to the trash and is purged; its setup goes with it.
+                cx.ok(
+                    Who::Owner,
+                    RequestSpec::post(format!("/v1/nodes/{project}/trash")).tenant(cx.a().id),
+                    &[200],
+                )
+                .await?;
+                cx.ok(
+                    Who::Owner,
+                    RequestSpec::new(axum::http::Method::DELETE, format!("/v1/nodes/{project}"))
+                        .tenant(cx.a().id),
+                    &[200, 204],
+                )
+                .await?;
+                cx.refused(Who::Member, setup(&cx, &id, 0), 404, &["not_found"])
+                    .await?;
                 Ok(())
             }
         ),
