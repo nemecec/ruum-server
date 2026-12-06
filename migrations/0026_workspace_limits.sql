@@ -26,7 +26,7 @@ alter table tenants
     add column max_builds integer check (max_builds is null or max_builds between 1 and 1000);
 
 -- The two partial indexes of the admission count (`sandbox_slots_active_idx`,
--- `sandbox_slots_lease_idx`) are built in migrations 0028 and 0029 with `CONCURRENTLY`, one
+-- `sandbox_slots_lease_idx`) are built in migrations 0027 and 0028 with `CONCURRENTLY`, one
 -- statement each outside a transaction, so the previous release's slot writes never wait for an
 -- index build (Kimi review of LIM-1, run 24, finding 3). Until they exist, the count reads the
 -- tenant's slots by the primary key; the result is the same.

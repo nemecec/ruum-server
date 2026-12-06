@@ -606,7 +606,7 @@ async fn write_claim(
 /// The count of a sandbox admission (card LIM-1), under the workspace's lock taken at `at`:
 /// whether the deployment exists in the tenant, the tenant's limit, its other slots that run,
 /// and whether this slot runs already. Times that ran out are cleared first, so the count reads
-/// only the slots that may run (the partial indexes of migrations 0028 and 0029) and never the
+/// only the slots that may run (the partial indexes of migrations 0027 and 0028) and never the
 /// whole history of the tenant (Kimi review of LIM-1, finding 4).
 async fn sandbox_count(
     tx: &mut sqlx::Transaction<'static, sqlx::Postgres>,

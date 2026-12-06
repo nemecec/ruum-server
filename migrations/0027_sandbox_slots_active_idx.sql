@@ -10,7 +10,8 @@
 -- sandbox start, so the index is built with `CONCURRENTLY` (a plain `create index` holds a SHARE
 -- lock and blocks those writes; Kimi review of LIM-1, run 24, finding 3). `CONCURRENTLY` cannot
 -- run in a transaction, so this file opts out of the migration transaction (the first line) and
--- holds this one statement only. The number 0027 is left to card ADDR-1 of the same run.
+-- holds this one statement only. Numbered 0027 by the
+-- integration of run 24 (merge order: LIM-1 before ADDR-1; the branch had 0028).
 --
 -- If the build fails, Postgres leaves an INVALID index of this name and sqlx records nothing,
 -- so the next migration step fails with "already exists". Repair: `drop index concurrently

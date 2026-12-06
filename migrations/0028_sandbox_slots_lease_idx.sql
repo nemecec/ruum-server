@@ -5,7 +5,7 @@
 -- this partial index.
 --
 -- Expand only (design 12.7, decision 42): a new index; the previous release does not read it.
--- Built with `CONCURRENTLY` for the reason in migration 0028 (Kimi review of LIM-1, run 24,
+-- Built with `CONCURRENTLY` for the reason in migration 0027 (Kimi review of LIM-1, run 24,
 -- finding 3): this file opts out of the migration transaction (the first line) and holds this
 -- one statement only.
 --
