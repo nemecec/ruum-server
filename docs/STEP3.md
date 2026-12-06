@@ -542,8 +542,9 @@ driver on".
   domains are not reusable this way. There is no rename of an app slug yet, so "renamed" in the
   decision applies once one exists.
 - **"Moved" page** (card ADDR-1, the tenant's choice): `setAppMovedFrom` (people, members and
-  up, `manage` on the target app) makes former addresses show a small Ruum page "This app has
-  moved to <new address>" with a plain link to the root of an app of the same tenant;
+  up, `manage` on the target app) adds or removes, one address at a time, former addresses that
+  show a small Ruum page "This app has moved to <new address>" with a plain link to the root of
+  an app of the same tenant (never a whole-list write, so two editors never undo each other);
   `listRetiredAppAddresses` lists the former addresses. The gateway serves the page itself
   without any sandbox: `200` for `GET` and `HEAD`, `410` for other methods. No `308`: a
   redirect would carry the path and the query (sign-in codes, tokens in links) and replay

@@ -18,8 +18,10 @@
 //!   links) who are members, admins or owners of the tenant (a guest gets `403`).
 //! - `listRetiredAppAddresses` names the deleted app that had an address (when recorded), and
 //!   names the target app's ID only to a caller who can see that app; its address is public.
-//! - `setAppMovedFrom` needs `manage` on the target app. A former address whose page links to
-//!   another app is `409` (hint `moved_elsewhere`): remove it there first.
+//! - `setAppMovedFrom` needs `manage` on the target app. It adds and removes addresses one by
+//!   one (never a whole list, so a stale editor ends no page it does not name). A former
+//!   address whose page links to another app is `409` (hint `moved_elsewhere`): remove it there
+//!   first.
 //! - Another tenant's former addresses are never visible and never in the way.
 
 use super::{AppService, Urls, refuse_share_link};
@@ -154,16 +156,16 @@ impl AppService {
         }))
     }
 
-    /// `setAppMovedFrom`: makes exactly `slugs` the former addresses that show a "moved" page
-    /// linking to the app `id` (an empty list removes them all). See the module docs.
-    /// `audit`: the log and the entry (action and client) of the change; the target and
-    /// `data.moved_from` (the new list) are added here, and the store records it in one unit
-    /// with the change.
+    /// `setAppMovedFrom`: adds and removes former addresses that show a "moved" page linking to
+    /// the app `id` (atomic per address; see [`super::store::AppStore::set_moved_from`]). The
+    /// answer is the app's whole list. `audit`: the log and the entry (action and client) of
+    /// the change; the target and `data.added` / `data.removed` are added here, and the store
+    /// records it in one unit with the change.
     pub async fn set_moved_from(
         &self,
         ctx: &Context,
         id: NodeId,
-        slugs: Vec<String>,
+        change: super::store::MovedChange,
         audit: (&dyn crate::audit::AuditLog, crate::audit::NewAuditEntry),
     ) -> Result<MovedFrom> {
         refuse_share_link(ctx)?;
@@ -171,15 +173,15 @@ impl AppService {
         self.app_node(ctx, id).await?;
         authz::require(&*self.deps.authz, &*self.deps.nodes, ctx, id, Role::Manage).await?;
         self.require_member_person(ctx).await?;
-        let wanted = super::store::moved_from_input(&slugs)?;
+        let (added, removed) = change.checked()?;
         let (log, entry) = audit;
         let entry = entry
             .target("node", id)
-            .data(serde_json::json!({ "moved_from": wanted }));
+            .data(serde_json::json!({ "added": added, "removed": removed }));
         let set = self
             .deps
             .store
-            .set_moved_from(ctx, id, &slugs, log, entry)
+            .set_moved_from(ctx, id, &change, log, entry)
             .await?;
         let base = self.address_urls(ctx).await?;
         Ok(MovedFrom {

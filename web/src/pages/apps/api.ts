@@ -125,9 +125,12 @@ export async function listRetiredAddresses(): Promise<RetiredAddress[]> {
   }
 }
 
-/** Makes exactly `slugs` the former addresses that show a "moved" page for this app. */
-export function setMovedFrom(appId: string, slugs: string[]) {
-  return unwrap(client.PUT('/v1/apps/{node_id}/moved-from', { params: { path: { node_id: appId } }, body: { slugs } }))
+/**
+ * Starts (`add`) or ends (`remove`) the "moved" page of former addresses for this app, one by one:
+ * never a whole list, so a page someone else added meanwhile stays. The answer is the app's list.
+ */
+export function setMovedFrom(appId: string, change: { add?: string[]; remove?: string[] }) {
+  return unwrap(client.PUT('/v1/apps/{node_id}/moved-from', { params: { path: { node_id: appId } }, body: change }))
 }
 
 /** A preview of the files of a folder: the platform packs its head versions (`source.kind: folder`). */

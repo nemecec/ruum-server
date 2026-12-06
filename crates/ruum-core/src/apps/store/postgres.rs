@@ -1090,15 +1090,16 @@ impl AppStore for PgAppStore {
         &self,
         ctx: &Context,
         target: NodeId,
-        slugs: &[String],
+        change: &MovedChange,
         _audit: &dyn crate::audit::AuditLog,
         entry: crate::audit::NewAuditEntry,
     ) -> Result<Vec<String>> {
         let tenant = ctx.tenant;
         let by = ctx.actor.actor.id.0;
-        let wanted = moved_from_input(slugs)?;
+        let (add, remove) = change.checked()?;
         let mut tx = begin_tenant(&self.pool, tenant).await?;
-        // The target's row is locked: a purge of the target (which clears its pages) waits.
+        // The target's row is locked: a purge of the target (which clears its pages) and other
+        // changes of its pages wait.
         let exists: Option<i32> = sqlx::query_scalar(
             "select 1 from apps where tenant_id = $1 and node_id = $2 for update",
         )
@@ -1111,7 +1112,8 @@ impl AppStore for PgAppStore {
         }
         // Locked in slug order, so two requests never wait for each other's rows (Kimi review
         // of ADDR-1, finding 3); the hint names the caller's index.
-        for s in &wanted {
+        let mut new = 0usize;
+        for s in &add {
             let row: Option<Option<Uuid>> = sqlx::query_scalar(
                 "select r.moved_to_app_node_id from retired_app_slugs r \
                  where r.tenant_id = $1 and r.kind = 'app' and r.slug = $2 \
@@ -1123,38 +1125,59 @@ impl AppStore for PgAppStore {
             .fetch_optional(&mut *tx)
             .await?;
             match row {
-                None => return Err(not_a_former_address(input_index(slugs, s))),
+                None => return Err(not_a_former_address(change.add_index(s))),
                 Some(Some(m)) if m != target.0 => return Err(moved_elsewhere(s)),
-                Some(_) => {}
+                Some(Some(_)) => {}
+                Some(None) => new += 1,
             }
         }
-        sqlx::query(
-            "update retired_app_slugs set moved_to_app_node_id = null, moved_at = null, \
-             moved_by = null where tenant_id = $1 and kind = 'app' \
+        let kept: i64 = sqlx::query_scalar(
+            "select count(*) from retired_app_slugs where tenant_id = $1 and kind = 'app' \
              and moved_to_app_node_id = $2 and not (slug = any ($3))",
         )
         .bind(tenant)
         .bind(target)
-        .bind(&wanted)
+        .bind(&remove)
+        .fetch_one(&mut *tx)
+        .await?;
+        if kept.max(0) as usize + new > MAX_MOVED_FROM {
+            return Err(too_many_moved());
+        }
+        sqlx::query(
+            "update retired_app_slugs set moved_to_app_node_id = null, moved_at = null, \
+             moved_by = null where tenant_id = $1 and kind = 'app' \
+             and moved_to_app_node_id = $2 and slug = any ($3)",
+        )
+        .bind(tenant)
+        .bind(target)
+        .bind(&remove)
         .execute(&mut *tx)
         .await?;
         sqlx::query(
             "update retired_app_slugs set moved_to_app_node_id = $2, moved_at = $4, moved_by = $5 \
              where tenant_id = $1 and kind = 'app' and slug = any ($3) \
-             and moved_to_app_node_id is distinct from $2 \
+             and moved_to_app_node_id is null \
              and not exists (select 1 from apps a where a.tenant_id = $1 \
                  and a.slug = retired_app_slugs.slug)",
         )
         .bind(tenant)
         .bind(target)
-        .bind(&wanted)
+        .bind(&add)
         .bind(crate::now())
         .bind(by)
         .execute(&mut *tx)
         .await?;
+        let list: Vec<String> = sqlx::query_scalar(
+            "select slug from retired_app_slugs where tenant_id = $1 and kind = 'app' \
+             and moved_to_app_node_id = $2 order by slug",
+        )
+        .bind(tenant)
+        .bind(target)
+        .fetch_all(&mut *tx)
+        .await?;
         crate::audit::postgres::record_in(&mut tx, ctx, entry).await?;
         tx.commit().await?;
-        Ok(wanted)
+        Ok(list)
     }
 
     async fn get_app(&self, tenant: TenantId, node: NodeId) -> Result<Option<AppRow>> {

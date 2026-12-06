@@ -3395,9 +3395,11 @@ export interface paths {
         get?: never;
         /**
          * Choose the former addresses that show a "moved" page for this app
-         * @description Makes exactly `slugs` the former addresses of the tenant that show a small Ruum page
-         *     "This app has moved" with a plain link to the address of this app (card ADDR-1; the
-         *     tenant's choice). An empty list removes every page of this app. The gateway serves the
+         * @description Adds and removes former addresses of the tenant that show a small Ruum page "This app
+         *     has moved" with a plain link to the address of this app (card ADDR-1; the tenant's
+         *     choice). Each address changes on its own (`add`, `remove`), so a request from an editor
+         *     that has not seen another person's change never ends that change; the answer is the
+         *     app's whole list. The gateway serves the
          *     page itself, without starting any sandbox: `200` for `GET` and `HEAD`, `410` for every
          *     other method (no request body is forwarded, and the link drops the path and the query,
          *     so no token in a URL moves to the other app); it names no other tenant and nothing
@@ -3406,9 +3408,9 @@ export interface paths {
          *     this app is deleted for good, or when a person removes it here. Needs `manage` on the
          *     app; users only, members and up (a guest: `403 permission_denied`). A slug that is not
          *     a former address of this tenant (never used, used by another tenant, or held by an app
-         *     now) is `422 validation_failed`, hint `/slugs/<index>`; one whose page links to another
-         *     app is `409 conflict`, hint `moved_elsewhere` (remove it there first). At most 20 per
-         *     app. The change is in the audit log (`app.address_moved`) and reaches the gateway
+         *     now) in `add` is `422 validation_failed`, hint `/add/<index>`; one whose page links to
+         *     another app is `409 conflict`, hint `moved_elsewhere` (remove it there first). An app
+         *     shows at most 20 pages (`422`, hint `/add`). The change is in the audit log (`app.address_moved`) and reaches the gateway
          *     within a few seconds.
          */
         put: operations["setAppMovedFrom"];
@@ -6746,12 +6748,15 @@ export interface components {
             items: components["schemas"]["RetiredAppAddress"][];
             next_cursor: components["schemas"]["NextCursor"];
         };
+        /** @description Former addresses to add and to remove, one by one; an address in neither list keeps its state. */
         SetAppMovedFromRequest: {
             /**
-             * @description The former addresses (app slugs of this tenant) that show a "moved" page for this
-             *     app; an empty list removes every page of this app.
+             * @description Former addresses (app slugs of this tenant) that start showing a "moved" page for
+             *     this app. One that shows it already stays.
              */
-            slugs: string[];
+            add?: string[];
+            /** @description Former addresses whose "moved" page for this app ends. Others are untouched. */
+            remove?: string[];
         };
         AppMovedFrom: {
             app_id: components["schemas"]["Uuid"];

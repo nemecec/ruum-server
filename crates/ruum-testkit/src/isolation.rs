@@ -1101,7 +1101,7 @@ pub fn case(op: &str, w: &World) -> Option<IsolationCase> {
                 Probe::new(
                     "B's owner points A's app address at B's app",
                     o,
-                    std_req(op, b).json(json!({ "slugs": [a_slug] })),
+                    std_req(op, b).json(json!({ "add": [a_slug] })),
                     Rejected,
                 )
                 .unchanged(o, std_req("listRetiredAppAddresses", a)),

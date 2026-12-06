@@ -94,20 +94,13 @@ pub async fn list_retired_app_addresses(
     Ok(Json(to_json(&p)?))
 }
 
-/// `SetAppMovedFromRequest`.
-#[derive(Debug, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct MovedFromBody {
-    pub slugs: Vec<String>,
-}
-
 /// Which former addresses show a "moved" page for this app. `PUT
 /// /v1/apps/{node_id}/moved-from` (operationId `setAppMovedFrom`).
 pub async fn set_app_moved_from(
     State(state): State<AppState>,
     RequestContext(ctx): RequestContext,
     node: Result<Path<Uuid>, PathRejection>,
-    JsonBody(b): JsonBody<MovedFromBody>,
+    JsonBody(b): JsonBody<ruum_core::apps::store::MovedChange>,
 ) -> ApiResult<Json<Value>> {
     let id = path_id(node)?;
     let c = crate::auth::current_client();
@@ -115,7 +108,7 @@ pub async fn set_app_moved_from(
     let m = state
         .services
         .apps
-        .set_moved_from(&ctx, id, b.slugs, (&*state.services.audit, entry))
+        .set_moved_from(&ctx, id, b, (&*state.services.audit, entry))
         .await?;
     Ok(Json(to_json(&m)?))
 }

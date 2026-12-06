@@ -481,7 +481,10 @@ async fn the_moved_lookup_answers_only_the_new_slug(pool: PgPool) {
         .set_moved_from(
             &ctx(s.tenant, user),
             s.garden,
-            &["orchard".to_string()],
+            &ruum_core::apps::store::MovedChange {
+                add: vec!["orchard".to_string()],
+                remove: vec![],
+            },
             &ruum_core::audit::memory::MemoryAuditLog::default(),
             ruum_core::audit::NewAuditEntry::new("app.address_moved"),
         )

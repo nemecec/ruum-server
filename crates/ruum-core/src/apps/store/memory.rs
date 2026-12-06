@@ -643,42 +643,66 @@ impl AppStore for MemoryAppStore {
         &self,
         ctx: &Context,
         target: NodeId,
-        slugs: &[String],
+        change: &MovedChange,
         audit: &dyn crate::audit::AuditLog,
         entry: crate::audit::NewAuditEntry,
     ) -> Result<Vec<String>> {
         let _unit = self.address_ops.lock().await;
         let tenant = ctx.tenant;
-        let wanted = moved_from_input(slugs)?;
-        // The rows this call changes: (key, before, after).
-        let changed: Vec<((TenantId, String), Option<NodeId>, Option<NodeId>)> = {
+        let (add, remove) = change.checked()?;
+        // The rows this call changes: (key, before, after), and the list after it.
+        let (changed, list) = {
             let mut st = self.st();
             if !st.apps.contains_key(&(tenant, target)) {
                 return Err(Error::not_found("app"));
             }
-            for s in &wanted {
+            let mut new = 0;
+            for s in &add {
                 let Some(r) = st.retired(tenant, s) else {
-                    return Err(not_a_former_address(input_index(slugs, s)));
+                    return Err(not_a_former_address(change.add_index(s)));
                 };
-                if r.moved_to.is_some_and(|m| m != target) {
-                    return Err(moved_elsewhere(s));
+                match r.moved_to {
+                    Some(m) if m != target => return Err(moved_elsewhere(s)),
+                    Some(_) => {}
+                    None => new += 1,
                 }
             }
+            let kept = st
+                .slug_meta
+                .iter()
+                .filter(|((t, s), m)| {
+                    *t == tenant && m.moved_to == Some(target) && !remove.contains(s)
+                })
+                .count();
+            if kept + new > MAX_MOVED_FROM {
+                return Err(too_many_moved());
+            }
             let mut changed = Vec::new();
-            for ((t, s), m) in st.slug_meta.iter_mut() {
-                if *t == tenant && m.moved_to == Some(target) && !wanted.contains(s) {
-                    changed.push(((*t, s.clone()), m.moved_to, None));
+            for s in &remove {
+                if let Some(m) = st.slug_meta.get_mut(&(tenant, s.clone()))
+                    && m.moved_to == Some(target)
+                {
+                    changed.push(((tenant, s.clone()), m.moved_to, None));
                     m.moved_to = None;
                 }
             }
-            for s in &wanted {
+            for s in &add {
                 let m = st.slug_meta.entry((tenant, s.clone())).or_default();
-                if m.moved_to != Some(target) {
-                    changed.push(((tenant, s.clone()), m.moved_to, Some(target)));
+                if m.moved_to.is_none() {
+                    changed.push(((tenant, s.clone()), None, Some(target)));
                     m.moved_to = Some(target);
                 }
             }
-            changed
+            let mut list: Vec<String> = st
+                .slug_meta
+                .iter()
+                .filter(|((t, s), m)| {
+                    *t == tenant && m.moved_to == Some(target) && st.retired(tenant, s).is_some()
+                })
+                .map(|((_, s), _)| s.clone())
+                .collect();
+            list.sort();
+            (changed, list)
         };
         // Undo only the rows this call changed, while they still hold what it wrote, on a
         // failed record or when this future is dropped during it. Other address changes wait
@@ -694,7 +718,7 @@ impl AppStore for MemoryAppStore {
         });
         audit.record(ctx, entry).await?;
         undo.disarm();
-        Ok(wanted)
+        Ok(list)
     }
 
     async fn get_app(&self, tenant: TenantId, node: NodeId) -> Result<Option<AppRow>> {

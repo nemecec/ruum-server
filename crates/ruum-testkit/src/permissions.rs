@@ -800,7 +800,7 @@ fn operation_rule(op: &str) -> Option<Rule> {
         ),
         "setAppMovedFrom" => app_rule(
             "users only; Needs manage on the app, and a member, admin or owner of the tenant \
-             (card ADDR-1); the standard request sets an empty list",
+             (card ADDR-1); the standard request adds nothing",
             |who| {
                 who.tenant_role().is_some_and(|r| r >= MemberRole::Member)
                     && who.role_on(Target::App).is_some_and(|r| r >= Role::Manage)

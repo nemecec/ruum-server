@@ -939,20 +939,22 @@ pub trait AppStore: Send + Sync {
         page: PageRequest,
     ) -> Result<Page<RetiredSlug>>;
 
-    /// Makes exactly `slugs` the former addresses whose "moved" page links to the app `target`
-    /// in the tenant of `ctx`, in one unit with the audit entry `entry` (as
-    /// [`AppStore::insert_app_reusing`]), recording the user of `ctx` and the time. Rows are
-    /// locked in slug order. Former addresses that pointed to
-    /// `target` and are not in `slugs` lose their page. Every slug must be a former address of
-    /// the tenant (else `422 validation_failed`, hint `/slugs/<index>`) whose page links to no
-    /// other app (else `409 conflict`, hint `moved_elsewhere`); nothing is written on an error.
-    /// `not_found` when `target` has no app row in the tenant. The answer is the new list, by
-    /// slug.
+    /// Changes which former addresses of the tenant of `ctx` show a "moved" page linking to the
+    /// app `target`: `change.add` starts a page at each (one that links to `target` already
+    /// stays), `change.remove` ends this app's page at each (others are untouched). Atomic per
+    /// address, so a stale or repeated request never ends a page it does not name (Kimi
+    /// re-check 4 of ADDR-1). In one unit with the audit entry `entry` (as
+    /// [`AppStore::insert_app_reusing`]), recording the user of `ctx` and the time; rows are
+    /// locked in slug order. Every added slug must be a former address of the tenant (else
+    /// `422 validation_failed`, hint `/add/<index>`) whose page links to no other app (else
+    /// `409 conflict`, hint `moved_elsewhere`); an app shows at most [`MAX_MOVED_FROM`] pages
+    /// (`422`, hint `/add`); nothing is written on an error. `not_found` when `target` has no
+    /// app row in the tenant. The answer is the app's whole list after the change, by slug.
     async fn set_moved_from(
         &self,
         ctx: &Context,
         target: NodeId,
-        slugs: &[String],
+        change: &MovedChange,
         audit: &dyn crate::audit::AuditLog,
         entry: crate::audit::NewAuditEntry,
     ) -> Result<Vec<String>>;
@@ -1586,14 +1588,14 @@ pub(crate) fn no_free_slug() -> Error {
     )
 }
 
-/// `422`: `slugs[index]` is not a former address of the tenant (card ADDR-1).
+/// `422`: `add[index]` is not a former address of the tenant (card ADDR-1).
 pub(crate) fn not_a_former_address(index: usize) -> Error {
     Error::Api(
         crate::error::ApiError::new(
             crate::error::ErrorCode::ValidationFailed,
             "this is not a former app address of this space, or an app has it now",
         )
-        .with_hint(format!("/slugs/{index}")),
+        .with_hint(format!("/add/{index}")),
     )
 }
 
@@ -1609,29 +1611,79 @@ pub(crate) fn moved_elsewhere(slug: &str) -> Error {
     )
 }
 
-/// Checks the `slugs` of [`AppStore::set_moved_from`]: each a valid app slug, at most
-/// [`MAX_MOVED_FROM`], no repeats. The answer is sorted (the order in which the stores lock).
-pub fn moved_from_input(slugs: &[String]) -> Result<Vec<String>> {
+/// What [`AppStore::set_moved_from`] changes (`SetAppMovedFromRequest`).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct MovedChange {
+    #[serde(default)]
+    pub add: Vec<String>,
+    #[serde(default)]
+    pub remove: Vec<String>,
+}
+
+impl MovedChange {
+    /// Checks the lists: each at most [`MAX_MOVED_FROM`] valid app slugs without repeats, and
+    /// no slug in both (`422`, hint `/add/<i>` or `/remove/<i>`). The answer is both lists
+    /// sorted (the order in which the stores lock).
+    pub fn checked(&self) -> Result<(Vec<String>, Vec<String>)> {
+        let add = sorted_slugs(&self.add, "add")?;
+        let remove = sorted_slugs(&self.remove, "remove")?;
+        if let Some(s) = add.iter().find(|s| remove.contains(s)) {
+            return Err(Error::Api(
+                crate::error::ApiError::new(
+                    crate::error::ErrorCode::ValidationFailed,
+                    "a former address is both added and removed",
+                )
+                .with_hint(format!("/remove/{}", input_index(&self.remove, s))),
+            ));
+        }
+        Ok((add, remove))
+    }
+
+    /// The index of an added slug in the caller's list (for the `/add/<index>` hint).
+    pub(crate) fn add_index(&self, slug: &str) -> usize {
+        input_index(&self.add, slug)
+    }
+}
+
+fn sorted_slugs(list: &[String], field: &str) -> Result<Vec<String>> {
     use super::slugs::{SlugKind, is_valid};
-    if slugs.len() > MAX_MOVED_FROM {
+    if list.len() > MAX_MOVED_FROM {
         return Err(Error::Api(
             crate::error::ApiError::new(
                 crate::error::ErrorCode::ValidationFailed,
-                format!("at most {MAX_MOVED_FROM} former addresses per app"),
+                format!("at most {MAX_MOVED_FROM} former addresses per request"),
             )
-            .with_hint("/slugs"),
+            .with_hint(format!("/{field}")),
         ));
     }
     let mut seen = std::collections::BTreeSet::new();
-    for (i, s) in slugs.iter().enumerate() {
+    for (i, s) in list.iter().enumerate() {
         if !is_valid(s, SlugKind::App) || !seen.insert(s.clone()) {
-            return Err(not_a_former_address(i));
+            return Err(Error::Api(
+                crate::error::ApiError::new(
+                    crate::error::ErrorCode::ValidationFailed,
+                    "not an app address slug, or named twice",
+                )
+                .with_hint(format!("/{field}/{i}")),
+            ));
         }
     }
     Ok(seen.into_iter().collect())
 }
 
-/// The index of `slug` in the caller's `slugs` (for the `/slugs/<index>` hint).
+/// `422`, hint `/add`: the app would show more than [`MAX_MOVED_FROM`] pages.
+pub(crate) fn too_many_moved() -> Error {
+    Error::Api(
+        crate::error::ApiError::new(
+            crate::error::ErrorCode::ValidationFailed,
+            format!("an app shows at most {MAX_MOVED_FROM} moved pages"),
+        )
+        .with_hint("/add"),
+    )
+}
+
+/// The index of `slug` in the caller's list (for the hints).
 pub(crate) fn input_index(slugs: &[String], slug: &str) -> usize {
     slugs.iter().position(|s| s == slug).unwrap_or(0)
 }
