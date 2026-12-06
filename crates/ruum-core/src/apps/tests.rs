@@ -1518,3 +1518,67 @@ async fn a_moved_page_points_a_former_address_to_another_app() {
 fn moved_entry(action: &str) -> crate::audit::NewAuditEntry {
     crate::audit::NewAuditEntry::new(action)
 }
+
+/// An audit log that is down.
+struct DownAudit;
+
+#[async_trait::async_trait]
+impl crate::audit::AuditLog for DownAudit {
+    async fn record(&self, _: &Context, _: crate::audit::NewAuditEntry) -> Result<()> {
+        Err(Error::Internal("the audit store is down".into()))
+    }
+    async fn record_first_use(
+        &self,
+        _: &Context,
+        _: Uuid,
+        _: crate::audit::NewAuditEntry,
+    ) -> Result<bool> {
+        Err(Error::Internal("the audit store is down".into()))
+    }
+    async fn list(
+        &self,
+        _: &Context,
+        _: crate::audit::AuditQuery,
+    ) -> Result<Page<crate::audit::AuditEntry>> {
+        Ok(Page::empty())
+    }
+}
+
+/// Kimi re-check 5 of ADDR-1: a reuse that fails after the node was made leaves no node behind,
+/// and the same request works again.
+#[tokio::test]
+async fn a_failed_reuse_leaves_no_node_and_can_be_sent_again() {
+    let w = world().await;
+    let old = w.create(&w.m(), "Planner", json!(null)).await.unwrap();
+    w.delete_for_good(old.node.id).await;
+    let req = || CreateApp {
+        reuse_retired_address: true,
+        parent_id: w.folder,
+        name: "Planner".into(),
+        settings: None,
+        on_conflict: OnConflict::Fail,
+    };
+    let err =
+        w.s.apps
+            .create_reporting(
+                &w.m(),
+                req(),
+                Some((&DownAudit, moved_entry("app.address_reused"))),
+            )
+            .await
+            .unwrap_err();
+    assert_eq!(err.http_status(), 500);
+    let live =
+        w.s.nodes
+            .list_children(&w.m(), w.folder, Default::default(), PageRequest::default())
+            .await
+            .unwrap();
+    assert!(
+        live.items.iter().all(|n| n.name != "Planner"),
+        "a node of the failed reuse stays: {:?}",
+        live.items.iter().map(|n| &n.name).collect::<Vec<_>>()
+    );
+    let (again, reused) = w.create_reusing(&w.m(), "Planner").await.unwrap();
+    assert!(reused);
+    assert_eq!(again.slug, "planner");
+}

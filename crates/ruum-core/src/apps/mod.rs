@@ -1008,6 +1008,11 @@ impl AppService {
         let picked = self
             .pick_slug(ctx, &name, placeholder, req.reuse_retired_address)
             .await?;
+        if matches!(picked, Picked::Reuse(_)) && audit.is_none() {
+            return Err(Error::Internal(
+                "a reuse of an app address needs the audit log".into(),
+            ));
+        }
         self.ensure_tenant(ctx.tenant).await?;
         let written = d
             .nodes
@@ -1035,7 +1040,7 @@ impl AppService {
                 let entry = entry
                     .target("node", node)
                     .data(serde_json::json!({ "slug": slug }));
-                let row = d
+                let done = d
                     .store
                     .insert_app_reusing(
                         ctx,
@@ -1047,10 +1052,20 @@ impl AppService {
                         log,
                         entry,
                     )
-                    .await?
-                    .ok_or_else(slugs::still_held)?;
-                reused = true;
-                row
+                    .await
+                    .and_then(|r| r.ok_or_else(slugs::still_held));
+                match done {
+                    Ok(row) => {
+                        reused = true;
+                        row
+                    }
+                    Err(e) => {
+                        // Nothing of the app may stay behind: the new node goes, so the same
+                        // request can be sent again (Kimi re-check 5 of ADDR-1).
+                        self.discard_new_node(ctx, node).await;
+                        return Err(e);
+                    }
+                }
             }
             Picked::Free(mut free) => {
                 // A race may take a free slug between the check and the insert: take the next
@@ -1126,6 +1141,21 @@ impl AppService {
             },
             reused,
         ))
+    }
+
+    /// Trashes and purges a web app node that this request made but could not give an app row
+    /// (a failed reuse of a former address). Best effort: a failure is logged; the node then
+    /// waits in the trash.
+    async fn discard_new_node(&self, ctx: &Context, node: NodeId) {
+        let nodes = &self.deps.nodes;
+        let result = match nodes.trash(ctx, node, None).await {
+            Ok(_) => nodes.purge(ctx, node).await.map(|_| ()),
+            Err(e) => Err(e),
+        };
+        if let Err(e) = result {
+            tracing::warn!(tenant = %ctx.tenant, node = %node, error = %e,
+                "could not remove the node of a failed app address reuse");
+        }
     }
 
     async fn store_status(&self, tenant: TenantId, status: crate::providers::ProviderStatus) {
