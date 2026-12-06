@@ -2142,3 +2142,59 @@ async fn a_disabled_agent_stops_inside_a_step() {
         grants.items
     );
 }
+
+/// Kimi re-check 2 of L-2: the agent is checked right before a database, an app or a
+/// deployment is made (after the reads of the step), so an agent disabled during those reads
+/// makes none of them.
+#[tokio::test]
+async fn a_disabled_agent_makes_no_database_app_or_deployment() {
+    let w = world().await;
+    let a = w.agent(w.owner, Some(w.projects), Role::Manage).await;
+    let agent = crate::ids::AgentId(a.actor.actor.id.0);
+    let (mut r, path) = hand_runner(&w, &a, "gallery:static-site", w.projects, "late").await;
+    let actions = r.plan.actions.clone();
+    r.run_action(&actions[0], &path).await.unwrap();
+    r.made[1] = r.run_action(&actions[1], &path).await.unwrap();
+    let app = r.made[1].unwrap();
+    w.s.agents.set_disabled(&w.o(), agent, true).await.unwrap();
+    // The preview: the archive check runs, then the agent check refuses the deployment.
+    let (_, msg) = code(r.run_action(&actions[2], &path).await);
+    assert!(msg.contains(AGENT_GONE_MESSAGE), "{msg}");
+    assert!(w.s.apps.get(&w.o(), app).await.unwrap().previews.is_empty());
+    // An app and a database: refused before they exist.
+    let (_, msg) = code(
+        r.run_action(
+            &Action::App {
+                name: "second".into(),
+            },
+            &path,
+        )
+        .await,
+    );
+    assert!(msg.contains(AGENT_GONE_MESSAGE), "{msg}");
+    assert!(w.child(r.project.id, "second").await.is_none());
+    let kit = w
+        .tenant_template(
+            w.projects,
+            "dkit",
+            &[
+                ("template.yaml", b"kind: project\nname: D\nversion: \"0\"\n"),
+                (
+                    "db/manifest.yaml",
+                    b"engine: postgres\nversion: \"17\"\nplan: shared-small\n",
+                ),
+            ],
+        )
+        .await;
+    let (mut d, path) = hand_runner(&w, &w.o(), &kit.to_string(), w.projects, "dbs").await;
+    d.ctx = a.clone();
+    let db = Action::Database {
+        name: "app-db".into(),
+        manifest: "db/manifest.yaml".into(),
+        migrations: None,
+        sample_data: None,
+    };
+    let (_, msg) = code(d.run_action(&db, &path).await);
+    assert!(msg.contains(AGENT_GONE_MESSAGE), "{msg}");
+    assert!(w.child(d.project.id, "app-db").await.is_none());
+}
