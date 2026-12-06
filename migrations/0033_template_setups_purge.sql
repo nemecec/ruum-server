@@ -14,3 +14,9 @@ alter table template_setups
         foreign key (tenant_id, project_node_id) references nodes (tenant_id, id)
         on delete cascade not valid;
 alter table template_setups validate constraint template_setups_project_node_fkey;
+
+-- The running setups of a tenant (the cap of `instantiateTemplate`, review L-2 change 3; Kimi
+-- re-check 4): a partial index, so the count reads only the running rows and never the history.
+-- Expand only: the previous release ignores it. The table is small (empty in every deployed
+-- release), so the plain `create index` in the migration transaction is short.
+create index template_setups_running on template_setups (tenant_id) where state = 'running';

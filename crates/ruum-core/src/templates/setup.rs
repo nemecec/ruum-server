@@ -67,8 +67,9 @@
 //! `node:<uuid>`, a `..` path that leaves the project and every API binding. An archive that
 //! cannot be read fails the step too (fail closed).
 //!
-//! **An agent's setup** checks before each step, before each try of a migration and while it
-//! waits for a preview that the agent is still active, acts for the same user and has the scope
+//! **An agent's setup** checks before each step, before every write of a step (each grant,
+//! copied file or folder, made folder and issue template), before each try of a migration,
+//! while it waits for a preview, and before the setup is `done`, that the agent is still active, acts for the same user and has the scope
 //! of the request (`AgentStore::authenticate`); else the running step fails with
 //! [`AGENT_GONE_MESSAGE`] (a wider scope does not widen the setup either).
 //!
@@ -964,6 +965,26 @@ struct Runner {
     plan: Plan,
 }
 
+/// For a setup of an agent: the agent is still active, acts for the same user and has the scope
+/// of the request; else [`AGENT_GONE_MESSAGE`]. Called before every write of a step (each grant,
+/// each copied file or folder, each issue template), not only before the step.
+async fn agent_active(s: &Services, ctx: &Context) -> Result<()> {
+    if !ctx.actor.is_agent() {
+        return Ok(());
+    }
+    let id = crate::ids::AgentId(ctx.actor.actor.id.0);
+    match s.agents.authenticate(ctx.tenant, id).await {
+        Ok(a)
+            if Some(a.owner_id) == ctx.actor.on_behalf_of
+                && Some(a.scope.as_scope()) == ctx.scope =>
+        {
+            Ok(())
+        }
+        Ok(_) | Err(Error::Api(_)) => Err(step_failed(AGENT_GONE_MESSAGE)),
+        Err(e) => Err(e),
+    }
+}
+
 /// The text of an error for a step's message.
 fn message_of(e: &Error) -> String {
     match e {
@@ -1026,20 +1047,7 @@ impl Runner {
     /// scope of the request (a wider scope does not widen the setup either). Else the running
     /// step fails with [`AGENT_GONE_MESSAGE`].
     async fn still_active(&self) -> Result<()> {
-        if !self.ctx.actor.is_agent() {
-            return Ok(());
-        }
-        let id = crate::ids::AgentId(self.ctx.actor.actor.id.0);
-        match self.s.agents.authenticate(self.ctx.tenant, id).await {
-            Ok(a)
-                if Some(a.owner_id) == self.ctx.actor.on_behalf_of
-                    && Some(a.scope.as_scope()) == self.ctx.scope =>
-            {
-                Ok(())
-            }
-            Ok(_) | Err(Error::Api(_)) => Err(step_failed(AGENT_GONE_MESSAGE)),
-            Err(e) => Err(e),
-        }
+        agent_active(&self.s, &self.ctx).await
     }
 
     async fn run_steps(&mut self) {
@@ -1080,6 +1088,14 @@ impl Runner {
                 }
             }
         }
+        // The last writes ran as the agent: it is still active before the setup is `done`.
+        if let Err(e) = self.still_active().await {
+            let last = self.steps.len() - 1;
+            self.steps[last].state = StepState::Failed;
+            self.steps[last].message = Some(message_of(&e));
+            self.finish_failed(last).await;
+            return;
+        }
         self.save(Some(SetupState::Done)).await;
     }
 
@@ -1108,6 +1124,7 @@ impl Runner {
                     .collect();
                 // project.yaml: the template's own (when it has one) with `template_ref`.
                 let base = template_project_file(&self.s, &self.ctx, &self.plan.origin).await?;
+                self.still_active().await?;
                 write_file(
                     &self.s,
                     &self.ctx,
@@ -1263,6 +1280,7 @@ impl Runner {
                             .id
                     };
                     for g in &f.grantees {
+                        self.still_active().await?;
                         self.s
                             .sharing
                             .add_grant(&self.ctx, node, g.clone(), f.role)
@@ -1594,7 +1612,7 @@ async fn check_app_bindings(
     };
     let plan = crate::apps::plan::AppPlanLimits::of(s.tenants.find(ctx.tenant).await?.plan);
     let limits = archive::Limits::of(&plan);
-    let _permit = ARCHIVE_CHECKS
+    let permit = ARCHIVE_CHECKS
         .acquire()
         .await
         .map_err(|_| Error::Internal("templates: the archive checks are closed".into()))?;
@@ -1619,7 +1637,10 @@ async fn check_app_bindings(
         bytes.extend_from_slice(&chunk);
     }
     // Unpacking inflates: CPU work on the blocking pool.
+    // The permit goes into the blocking task: a setup that is stopped (its deadline) cannot free
+    // the slot while the unpacking still runs.
     let bindings = tokio::task::spawn_blocking(move || {
+        let _permit = permit;
         let unpacked = archive::unpack(&bytes, &limits).ok()?;
         let entry = unpacked.get("app.yaml")?;
         let text = std::str::from_utf8(&entry.data).ok()?;
@@ -1784,6 +1805,7 @@ async fn copy_gallery(
             parent = match folders.get(&at) {
                 Some(id) => *id,
                 None => {
+                    agent_active(s, ctx).await?;
                     let f = s
                         .nodes
                         .create(
@@ -1806,6 +1828,7 @@ async fn copy_gallery(
                 }
             };
         }
+        agent_active(s, ctx).await?;
         let (file, version) = write_file_v(s, ctx, parent, name, data.clone(), None).await?;
         copied.note(path, file.id, Some(version));
         made += 1;
@@ -1882,6 +1905,9 @@ async fn copy_tenant(
             if issues && !(child.kind == NodeKind::File && t == super::create::ISSUE_TEMPLATE_TYPE)
             {
                 continue;
+            }
+            if matches!(child.kind, NodeKind::Folder | NodeKind::File) {
+                agent_active(s, ctx).await?;
             }
             match child.kind {
                 // Databases and apps come only from setup steps (never their data or secrets).
@@ -2027,6 +2053,7 @@ async fn ensure_folder(
             parent = n.id;
             continue;
         }
+        agent_active(s, ctx).await?;
         if last && let Some(from) = from.filter(|f| *f != path) {
             let src = child_at(s, ctx, project, project_path, from)
                 .await?
@@ -2097,6 +2124,7 @@ async fn issue_templates(s: &Services, ctx: &Context, folder: NodeId) -> Result<
         let Some(t) = s.templates.source().get(slug) else {
             continue;
         };
+        agent_active(s, ctx).await?;
         let short = slug.strip_prefix("issue-").unwrap_or(slug);
         let text = format!(
             "# An issue template of this folder, made by instantiateTemplate (template_ref names it)\n{}\n",
