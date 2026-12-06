@@ -531,6 +531,10 @@ pub async fn instantiate(
                 format!("a placeholder takes at most {MAX_GRANTEES} grantees"),
             ));
         }
+        for g in grantees {
+            crate::sharing::rules::check_grantee(g)
+                .map_err(|_| invalid(&pointer, "a grantee of the placeholder is not valid"))?;
+        }
         if grantees.is_empty() {
             continue;
         }
@@ -557,6 +561,26 @@ pub async fn instantiate(
         .cloned()
         .collect();
     let (actions, steps, archive_folders) = plan_steps(&manifest);
+    // A database step runs D-2's migrations on a live database, which need `manage`: an agent
+    // whose scope stops below `manage` is refused here, before anything is written, not after
+    // the database exists (L2-D9).
+    if ctx.actor.is_agent()
+        && ctx
+            .scope
+            .as_ref()
+            .is_some_and(|sc| sc.max_role < Role::Manage)
+        && actions.iter().any(|a| matches!(a, Action::Database { .. }))
+    {
+        return Err(Error::Api(
+            ApiError::new(
+                ErrorCode::ScopeExceeded,
+                "this template makes a database, and its migrations need an agent scope of manage",
+            )
+            .with_hint(
+                "ask the user to widen the agent's scope to manage, or to start the project",
+            ),
+        ));
+    }
 
     // Writes: the project folder, project.yaml, the setup row.
     let project = s
@@ -1121,13 +1145,25 @@ impl Runner {
         use crate::databases::migrations::{Applied, ApplyMigration};
         let s = self.s.clone();
         let ctx = self.ctx.clone();
+        let data_classes = super::manifest::parse_classes_header(&up)
+            .map_err(|e| step_failed(format!("the migration {name}: {e}")))?
+            .into_iter()
+            .map(|(k, v)| {
+                serde_json::from_value::<ruum_dbengine::DataClass>(json!(v))
+                    .map(|c| (k, c))
+                    .map_err(|_| step_failed(format!("the migration {name}: a class is not valid")))
+            })
+            .collect::<Result<HashMap<_, _>>>()?;
         let mut approval_id = None;
         loop {
             let req = ApplyMigration {
                 name: name.to_string(),
                 up: up.clone(),
                 approval_id,
-                data_classes: None,
+                // The author's classes of the `-- ruum:classes` header: D-2 checks them,
+                // confirms them for a person with `manage` and stores them as suggestions
+                // otherwise.
+                data_classes: Some(data_classes.clone()),
                 dry_run: None,
             };
             match s
@@ -1314,9 +1350,21 @@ async fn write_file(
 
 /// Whether `path` (relative, `/` separators) is inside one of `folders`, or is one.
 fn under(path: &str, folders: &[String]) -> bool {
-    folders
+    // Node names compare without case (`name_key`), so paths do too.
+    let path = crate::nodes::name_key(path);
+    folders.iter().any(|f| {
+        let f = crate::nodes::name_key(f);
+        path == f || path.starts_with(&format!("{f}/"))
+    })
+}
+
+/// The declared type of a folder path (paths compare without case).
+fn declared_type(types: &HashMap<String, String>, path: &str) -> Option<String> {
+    let key = crate::nodes::name_key(path);
+    types
         .iter()
-        .any(|f| path == f || path.starts_with(&format!("{f}/")))
+        .find(|(p, _)| crate::nodes::name_key(p) == key)
+        .map(|(_, t)| t.clone())
 }
 
 /// Copies a gallery template's files into the project. Returns how many nodes it made.
@@ -1331,7 +1379,8 @@ async fn copy_gallery(
     let mut folders: HashMap<String, NodeId> = HashMap::new();
     let mut made = 0;
     for (path, data) in &t.files {
-        if path == MANIFEST_FILE || path == PROJECT_FILE || under(path, archive_folders) {
+        let key = crate::nodes::name_key(path);
+        if key == MANIFEST_FILE || key == PROJECT_FILE || under(path, archive_folders) {
             continue;
         }
         let (dir, name) = match path.rsplit_once('/') {
@@ -1357,7 +1406,7 @@ async fn copy_gallery(
                                 parent_id: parent,
                                 name: seg.to_string(),
                                 kind: NodeKind::Folder,
-                                node_type: types.get(&at).cloned(),
+                                node_type: declared_type(types, &at),
                                 link: None,
                                 on_conflict: OnConflict::Fail,
                             },
@@ -1456,7 +1505,7 @@ async fn copy_tenant(
                     let node_type = child
                         .node_type
                         .clone()
-                        .or_else(|| types.get(&crel).cloned());
+                        .or_else(|| declared_type(types, &crel));
                     let is_issues = node_type.as_deref() == Some(super::create::ISSUES_TYPE);
                     let f = s
                         .nodes
@@ -1700,6 +1749,7 @@ async fn read_template_file(
                 .await?
                 .filter(|n| n.kind == NodeKind::File)
                 .ok_or_else(|| step_failed(format!("{rel:?} is not in the template")))?;
+            refuse_excluded(s, ctx, folder.id, &node, &rel).await?;
             read_node(s, ctx, &node, &rel).await
         }
     }
@@ -1719,6 +1769,34 @@ async fn read_node(s: &Services, ctx: &Context, node: &Node, rel: &str) -> Resul
         }
     }
     Ok(Bytes::from(out))
+}
+
+fn excluded_read(rel: &str) -> Error {
+    step_failed(format!(
+        "{rel:?} is in a folder whose files are never used by a setup (.agents, sessions, logs, memory, issues)"
+    ))
+}
+
+/// A file the setup reads from a tenant template (a manifest, a migration, sample data) is
+/// never inside an excluded folder below the template folder, as the copy never takes one.
+async fn refuse_excluded(
+    s: &Services,
+    ctx: &Context,
+    template: NodeId,
+    node: &Node,
+    rel: &str,
+) -> Result<()> {
+    let mut below = false;
+    for a in s.nodes.ancestor_nodes(ctx, node.id).await? {
+        if a.id == template {
+            below = true;
+            continue;
+        }
+        if below && excluded_container(&a) {
+            return Err(excluded_read(rel));
+        }
+    }
+    Ok(())
 }
 
 /// One migration file of a template (its content is read only when it runs).
@@ -1759,6 +1837,10 @@ async fn list_sql(s: &Services, ctx: &Context, origin: &Origin, dir: &str) -> Re
                 .await?
                 .filter(|n| n.kind == NodeKind::Folder)
                 .ok_or_else(|| step_failed(format!("{dir:?} is not a folder of the template")))?;
+            if excluded_container(&d) {
+                return Err(excluded_read(&dir));
+            }
+            refuse_excluded(s, ctx, folder.id, &d, &dir).await?;
             for n in children(s, ctx, d.id, MAX_MIGRATION_FILES * 4).await? {
                 if n.kind == NodeKind::File && n.name.ends_with(".sql") {
                     let size = n.size_bytes.max(0) as usize;

@@ -709,6 +709,11 @@ async fn an_agent_works_within_its_scope_only() {
     let out = w.agent(w.member, Some(private), Role::Manage).await;
     let (status, _) = code(get(&w.s, &out, setup.id, Duration::ZERO).await);
     assert_eq!(status, 404);
+    // A template with a database needs manage: refused before anything is written.
+    let (status, msg) =
+        code(instantiate_t(&w.s, &a, "gallery:web-app-postgres", w.req("db by agent")).await);
+    assert_eq!(status, 403, "{msg}");
+    assert!(w.child(w.projects, "db by agent").await.is_none());
     // Outside its scope: refused, nothing written.
     let (status, _) = code(instantiate_t(&w.s, &out, "gallery:static-site", w.req("out")).await);
     assert_eq!(status, 404);
@@ -1398,4 +1403,72 @@ async fn a_template_named_agents_is_refused() {
         code(instantiate_t(&w.s, &w.m(), &kit.to_string(), w.req("from agents")).await);
     assert_eq!(status, 422, "{msg}");
     assert!(w.child(w.projects, "from agents").await.is_none());
+}
+
+/// Kimi round 3: grantees are checked before anything is written; a migration inside an
+/// excluded folder of a tenant template is never read; the archive's source folder and the
+/// declared folder types match paths without case.
+#[tokio::test]
+async fn round_three_rules() {
+    let w = world().await;
+    // A bad email address: 422 and nothing written.
+    let req = InstantiateTemplate {
+        placeholders: [(
+            "client".to_string(),
+            vec![Grantee::Email {
+                email: "not an address".into(),
+            }],
+        )]
+        .into_iter()
+        .collect(),
+        ..w.req("bad email")
+    };
+    let (status, msg) = code(instantiate_t(&w.s, &w.m(), "gallery:web-app-postgres", req).await);
+    assert_eq!(status, 422, "{msg}");
+    assert!(w.child(w.projects, "bad email").await.is_none());
+    // A migration folder inside `.agents` of a tenant template: the database step refuses it.
+    let kit = w
+        .tenant_template(
+            w.projects,
+            "akit",
+            &[
+                (
+                    "template.yaml",
+                    b"kind: project\nname: A\nversion: \"0\"\nsetup:\n  - database:\n      name: data\n      manifest: db/manifest.yaml\n      migrations: .agents/sql\n",
+                ),
+                ("db/manifest.yaml", b"engine: sqlite\nversion: \"3\"\nplan: shared-small\n"),
+                (".agents/sql/0001_x.sql", b"create table x (id integer);\n"),
+            ],
+        )
+        .await;
+    let setup = w.run(&w.m(), &kit.to_string(), w.req("agents sql")).await;
+    assert_eq!(setup.state, SetupState::Failed, "{setup:?}");
+    let db = setup
+        .steps
+        .iter()
+        .find(|s| s.kind == StepKind::Database)
+        .unwrap();
+    assert!(
+        db.message.as_deref().unwrap().contains("never used"),
+        "{db:?}"
+    );
+    // Case: a source folder `App` of the archive `app.tar.gz` is not copied.
+    let archive = site_archive("Case");
+    let kit = w
+        .tenant_template(
+            w.projects,
+            "ckit",
+            &[
+                (
+                    "template.yaml",
+                    b"kind: project\nname: C\nversion: \"0\"\nsetup:\n  - app:\n      name: site\n      archive: app.tar.gz\n",
+                ),
+                ("app.tar.gz", &archive),
+                ("App/.env", b"SECRET=1"),
+            ],
+        )
+        .await;
+    let setup = w.run(&w.m(), &kit.to_string(), w.req("case")).await;
+    assert_eq!(setup.state, SetupState::Done, "{setup:?}");
+    assert!(w.child(setup.project_id, "App").await.is_none());
 }
