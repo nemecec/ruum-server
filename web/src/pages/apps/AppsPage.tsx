@@ -273,7 +273,7 @@ export function NewAppDialog(props: {
   const [error, setError] = useState<unknown>()
   // The name's own address belonged to a deleted app of this space (card ADDR-1): the person may
   // give it to the new app after the warning, or choose another name.
-  const [former, setFormer] = useState<{ slug: string; usedBy: string | null; name: string } | null>(null)
+  const [former, setFormer] = useState<{ slug: string; usedBy: string | null; name: string; folderId: string } | null>(null)
   const nameRef = useRef<HTMLInputElement>(null)
   const nameErrorId = useId()
 
@@ -287,6 +287,11 @@ export function NewAppDialog(props: {
     e?.preventDefault()
     if (!folder || presetPending) return
     const appName = name.trim()
+    // The confirm is for the folder and the name that the warning named, nothing else.
+    if (reuse && (!former || former.folderId !== folder.id || former.name !== appName)) {
+      setFormer(null)
+      return
+    }
     if (!appName) {
       setNameError(true)
       nameRef.current?.focus()
@@ -300,7 +305,7 @@ export function NewAppDialog(props: {
     } catch (err) {
       // Nothing was made: the dialog stays, with the way back to the folder.
       const f = reuse ? null : retiredAddressOf(err)
-      if (f) setFormer({ ...f, name: appName })
+      if (f) setFormer({ ...f, name: appName, folderId: folder.id })
       else setError(err)
       setBusy(false)
       return
@@ -334,6 +339,7 @@ export function NewAppDialog(props: {
             spaceName={tenant.name}
             pickLabel={(folderName) => t('picker.use', { name: folderName })}
             onPick={(f, info) => {
+              setFormer(null)
               setFolder(f)
               setApps(info?.apps ?? [])
               setError(undefined)
@@ -347,7 +353,14 @@ export function NewAppDialog(props: {
         <Stack as="form" gap={4} onSubmit={submit}>
           <Text>
             {t('apps.new.from', { folder: folder.parent_id ? folder.name : t('shell.nav.files') })}{' '}
-            <Button variant="link" disabled={busy} onClick={() => setFolder(null)}>
+            <Button
+              variant="link"
+              disabled={busy}
+              onClick={() => {
+                setFormer(null)
+                setFolder(null)
+              }}
+            >
               {t('apps.new.change')}
             </Button>
           </Text>
@@ -356,7 +369,13 @@ export function NewAppDialog(props: {
           {noManifest && (
             <Note tone="warning">
               {t('apps.error.noManifest', { hasFolder: 'yes', folder: folder.parent_id ? folder.name : t('shell.nav.files') })}{' '}
-              <Button variant="link" onClick={() => setFolder(null)}>
+              <Button
+                variant="link"
+                onClick={() => {
+                  setFormer(null)
+                  setFolder(null)
+                }}
+              >
                 {t('apps.new.pickOther')}
               </Button>
             </Note>
