@@ -981,7 +981,7 @@ impl AppService {
         &self,
         ctx: &Context,
         req: CreateApp,
-        audit: Option<(&dyn crate::audit::AuditLog, crate::audit::NewAuditEntry)>,
+        audit: Option<(Arc<dyn crate::audit::AuditLog>, crate::audit::NewAuditEntry)>,
     ) -> Result<(Written<App>, bool)> {
         refuse_share_link(ctx)?;
         let d = &self.deps;
@@ -1044,32 +1044,32 @@ impl AppService {
                 let entry = entry
                     .target("node", node)
                     .data(serde_json::json!({ "slug": slug }));
-                let done = d
-                    .store
-                    .insert_app_reusing(
-                        ctx,
-                        store::NewApp {
-                            node_id: node,
-                            slug,
-                            settings,
-                        },
-                        log,
-                        entry,
-                    )
+                // The reuse, and on its failure the removal of the new node, run in a task of
+                // their own: a request dropped meanwhile (a timeout, a closed connection) never
+                // leaves the node without its app row (Kimi re-check 6 of ADDR-1).
+                let (store, nodes, c) = (d.store.clone(), d.nodes.clone(), ctx.clone());
+                let new_app = store::NewApp {
+                    node_id: node,
+                    slug,
+                    settings,
+                };
+                let task = tokio::spawn(async move {
+                    let done = store
+                        .insert_app_reusing(&c, new_app, &*log, entry)
+                        .await
+                        .and_then(|r| r.ok_or_else(slugs::still_held));
+                    if done.is_err() {
+                        // Nothing of the app may stay behind, so the same request can be sent
+                        // again.
+                        discard_new_node(&*nodes, &c, node).await;
+                    }
+                    done
+                });
+                let row = task
                     .await
-                    .and_then(|r| r.ok_or_else(slugs::still_held));
-                match done {
-                    Ok(row) => {
-                        reused = true;
-                        row
-                    }
-                    Err(e) => {
-                        // Nothing of the app may stay behind: the new node goes, so the same
-                        // request can be sent again (Kimi re-check 5 of ADDR-1).
-                        self.discard_new_node(ctx, node).await;
-                        return Err(e);
-                    }
-                }
+                    .map_err(|e| Error::Internal(format!("the address reuse stopped: {e}")))??;
+                reused = true;
+                row
             }
             Picked::Free(mut free) => {
                 // A race may take a free slug between the check and the insert: take the next
@@ -1145,21 +1145,6 @@ impl AppService {
             },
             reused,
         ))
-    }
-
-    /// Trashes and purges a web app node that this request made but could not give an app row
-    /// (a failed reuse of a former address). Best effort: a failure is logged; the node then
-    /// waits in the trash.
-    async fn discard_new_node(&self, ctx: &Context, node: NodeId) {
-        let nodes = &self.deps.nodes;
-        let result = match nodes.trash(ctx, node, None).await {
-            Ok(_) => nodes.purge(ctx, node).await.map(|_| ()),
-            Err(e) => Err(e),
-        };
-        if let Err(e) = result {
-            tracing::warn!(tenant = %ctx.tenant, node = %node, error = %e,
-                "could not remove the node of a failed app address reuse");
-        }
     }
 
     async fn store_status(&self, tenant: TenantId, status: crate::providers::ProviderStatus) {
@@ -1528,6 +1513,22 @@ impl AppService {
             my_permissions,
             node,
         })
+    }
+}
+
+/// Trashes and purges a web app node that a request made but could not give an app row (a failed
+/// reuse of a former address), as the caller. Best effort: a failure is logged. The purge needs
+/// the right to delete for good; without it (a member on a team plan) the node waits in the
+/// trash, which empties itself, and a restore of it fails (no app row).
+async fn discard_new_node(nodes: &dyn NodeStore, ctx: &Context, node: NodeId) {
+    if let Err(e) = nodes.trash(ctx, node, None).await {
+        tracing::warn!(tenant = %ctx.tenant, node = %node, error = %e,
+            "could not trash the node of a failed app address reuse");
+        return;
+    }
+    if let Err(e) = nodes.purge(ctx, node).await {
+        tracing::info!(tenant = %ctx.tenant, node = %node, error = %e,
+            "the node of a failed app address reuse stays in the trash");
     }
 }
 

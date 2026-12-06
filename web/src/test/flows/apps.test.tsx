@@ -662,6 +662,23 @@ describe('former app addresses (card ADDR-1)', () => {
     expect(posts[2].body).toMatchObject({ name: 'Plant shop', reuse_retired_address: true })
   })
 
+  it('drops the warning when the person picks another folder (Kimi re-check 6)', async () => {
+    folder('Plant shop site', ['app.yaml', 'index.html'])
+    folder('Herb shop', ['app.yaml', 'index.html'])
+    addFormerAddress(ids.team, 'plant-shop', 'Old plant shop')
+    addFormerAddress(ids.team, 'herb-shop', 'Old herb shop')
+    const seen = recordRequests()
+    const { user } = renderApp(`${team}/apps`)
+    const d = await newApp(user, 'Plant shop site', 'Plant shop')
+    expect(await within(d).findByText(/This address was used by Old plant shop/)).toBeInTheDocument()
+    await user.click(within(d).getByRole('button', { name: 'Change' }))
+    await user.click(await within(d).findByRole('radio', { name: 'Herb shop' }))
+    await user.click(await within(d).findByRole('button', { name: 'Use “Herb shop”' }))
+    expect(within(d).queryByText(/Old links and bookmarks/)).not.toBeInTheDocument()
+    expect(within(d).queryByRole('button', { name: 'Use this address' })).not.toBeInTheDocument()
+    expect(seen.some((r) => r.method === 'POST' && r.path === '/v1/apps' && (r.body as { reuse_retired_address?: boolean }).reuse_retired_address)).toBe(false)
+  })
+
   it('shows a moved page at an old address of the space, and removes it', async () => {
     addFormerAddress(ids.team, 'old-garden', 'Old garden')
     const seen = recordRequests()

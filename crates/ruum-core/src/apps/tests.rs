@@ -194,7 +194,7 @@ impl World {
                     settings: None,
                     on_conflict: OnConflict::Fail,
                 },
-                Some((&*self.s.audit, moved_entry("app.address_reused"))),
+                Some((self.s.audit.clone(), moved_entry("app.address_reused"))),
             )
             .await
             .map(|(w, reused)| (w.value, reused))
@@ -1563,7 +1563,7 @@ async fn a_failed_reuse_leaves_no_node_and_can_be_sent_again() {
             .create_reporting(
                 &w.m(),
                 req(),
-                Some((&DownAudit, moved_entry("app.address_reused"))),
+                Some((Arc::new(DownAudit), moved_entry("app.address_reused"))),
             )
             .await
             .unwrap_err();

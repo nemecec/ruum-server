@@ -62,7 +62,7 @@ pub async fn create_app(
     let (w, _reused) = state
         .services
         .apps
-        .create_reporting(&ctx, b, Some((&*state.services.audit, entry)))
+        .create_reporting(&ctx, b, Some((state.services.audit.clone(), entry)))
         .await?;
     Ok((StatusCode::ACCEPTED, app_write(&w)?))
 }
