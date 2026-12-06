@@ -239,7 +239,7 @@ impl MemoryAppStore {
     }
 
     /// The app slug of the "moved" page of the former address `app_slug` of the tenant with
-    /// the slug `tenant_slug` (what `ruum_app_moved_lookup` of migration 0027 answers; the
+    /// the slug `tenant_slug` (what `ruum_app_moved_lookup` of migration 0029 answers; the
     /// in-memory store sees no trash).
     pub fn moved_lookup(&self, tenant_slug: &str, app_slug: &str) -> Option<String> {
         let st = self.st();

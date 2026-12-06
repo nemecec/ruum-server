@@ -3,7 +3,7 @@
 # holds the slug owns its host.
 # Needs DATABASE_URL (eval "$(scripts/dev.sh env)").
 DESCRIPTION="ruum_app_moved_lookup also answers for a slug an app holds"
-FILE="migrations/0027_app_address_reuse.sql"
+FILE="migrations/0029_app_address_reuse.sql"
 PERL='s/and not exists \(select 1 from public\.apps h\n/and true or not exists (select 1 from public.apps h\n/'
 TESTS="-p ruum-gateway --test host_lookup_pg"
 PLACEHOLDER=0

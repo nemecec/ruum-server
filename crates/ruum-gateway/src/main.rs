@@ -12,7 +12,7 @@
 //! - `RUUM_GATEWAY_INTERNAL_URL` (required): the core's internal listener (`RUUM_INTERNAL_BIND`
 //!   of `ruum-server`), never reachable from the internet.
 //! - `RUUM_GATEWAY_DATABASE_URL` (required): Postgres as the gateway's role, which may only
-//!   execute `ruum_app_host_lookup` and `ruum_app_moved_lookup` (migration 0027).
+//!   execute `ruum_app_host_lookup` and `ruum_app_moved_lookup` (migration 0029).
 //! - `RUUM_GATEWAY_TOKEN_KEY_FILE` (required): the user-token key, a file with the Ed25519 seed as
 //!   base64url (never an environment value). `RUUM_GATEWAY_JWKS_FILE` (optional): where to write
 //!   the public key set at start, for the runtime and the SDK.

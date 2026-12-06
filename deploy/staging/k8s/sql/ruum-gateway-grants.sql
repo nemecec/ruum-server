@@ -3,7 +3,7 @@
 -- superuser over the local socket, on every platform step. Every statement is idempotent.
 --
 -- The gateway holds no general system access (decision 0006-1): its role may execute
--- ruum_app_host_lookup(text, text, text) and ruum_app_moved_lookup(text, text) (migration 0027,
+-- ruum_app_host_lookup(text, text, text) and ruum_app_moved_lookup(text, text) (migration 0029,
 -- card ADDR-1: the "moved" page of a former app address) and nothing else. CNPG makes the role (managed roles,
 -- charts/platform cnpg.yaml, with LOGIN and no inherit). Migration 0013 grants EXECUTE itself when
 -- the role exists while it runs; this file grants it again for a database where 0013 ran before

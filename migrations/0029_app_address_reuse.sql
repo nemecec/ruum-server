@@ -1,5 +1,6 @@
 -- App addresses are scoped to the workspace (card ADDR-1; the person's decision of 2026-12-05,
 -- item 1, which changes decision 0006 "retired_app_slugs"; docs/STEP3.md "Host names and slugs").
+-- Numbered 0029 by the integration of run 24 (merge order: after LIM-1's 0026 to 0028; the branch had 0027).
 --
 -- A former app address of a tenant (a row of `retired_app_slugs`, kind `app`, that no app row
 -- holds) may now be given again to another app of the same tenant, when a person asks for it

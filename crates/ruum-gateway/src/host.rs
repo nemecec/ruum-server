@@ -14,7 +14,7 @@
 //! the live deployment, of the settings or the trash invalidates it at once
 //! ([`HostCache::invalidate_app`], fed by the journal events of W-1 and W-2s).
 //!
-//! [`HostLookup::moved`] is the second narrow lookup (card ADDR-1, migration 0027:
+//! [`HostLookup::moved`] is the second narrow lookup (card ADDR-1, migration 0029:
 //! `ruum_app_moved_lookup`): for a live host that serves no app, the app slug of the "moved"
 //! page that the tenant shows at that former address, if any. It returns a slug only, never an
 //! ID or a name; the gateway builds the link from it and the host's own tenant slug. Its

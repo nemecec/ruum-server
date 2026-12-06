@@ -580,7 +580,7 @@ without the system flag):
 | Lookup | Key | Who |
 |---|---|---|
 | host to app and deployment | app slug, tenant slug, short ID | gateway |
-| former address to the slug of its "moved" page (`ruum_app_moved_lookup`, migration 0027, card ADDR-1; returns one app slug) | app slug, tenant slug | gateway |
+| former address to the slug of its "moved" page (`ruum_app_moved_lookup`, migration 0029, card ADDR-1; returns one app slug) | app slug, tenant slug | gateway |
 | custom domain to app | host of an `active` domain | gateway |
 | partner key to key | `app_api_keys_hash_idx` | gateway |
 | receipt token to report | `issue_reports_receipt_idx` | core (`resolveIssueReceipt`) |

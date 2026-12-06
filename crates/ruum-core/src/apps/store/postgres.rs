@@ -840,7 +840,7 @@ impl AppStore for PgAppStore {
         .fetch_one(&mut *tx)
         .await?;
         // A former address with a "moved" page serves that page (card ADDR-1): the rule of
-        // `ruum_app_moved_lookup` (migration 0027), so it gets its certificate too.
+        // `ruum_app_moved_lookup` (migration 0029), so it gets its certificate too.
         let moved = if known || short_id.is_some() {
             false
         } else {

@@ -100,7 +100,7 @@ pub enum SlugState {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct RetiredSlug {
     pub slug: String,
-    /// The name of the app that last held it, when recorded (not for rows from before 0027).
+    /// The name of the app that last held it, when recorded (not for rows from before 0029).
     pub app_name: Option<String>,
     /// The app whose address the "moved" page links to.
     pub moved_to: Option<NodeId>,

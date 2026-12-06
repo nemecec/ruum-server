@@ -439,7 +439,7 @@ async fn the_function_returns_only_ids_and_runs_with_nothing_else(pool: PgPool) 
     tx.rollback().await.unwrap();
 }
 
-/// Card ADDR-1 (migration 0027): `ruum_app_moved_lookup` answers only the app slug of the
+/// Card ADDR-1 (migration 0029): `ruum_app_moved_lookup` answers only the app slug of the
 /// "moved" page of a former live address of the host's own tenant, never for a preview host, a
 /// held slug, a trashed target or another tenant, and the gateway's role may execute it and
 /// still read no table.
