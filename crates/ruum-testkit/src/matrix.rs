@@ -97,8 +97,6 @@ pub const PLANNED_OPERATIONS: &[&str] = &[
     "createIssueRevealRequest",
     "resolveIssueReceipt",
     "decideIssueReveal",
-    "instantiateTemplate",
-    "getTemplateSetup",
 ];
 
 /// The operations that a share-link bearer may call (the `Users only` section of

@@ -43,8 +43,9 @@
 //! through `createApp`), its live deployment (through the store) and both approvals of the
 //! tenant; card B-2 seeds W's active roles and its `approver` grant to `guest_view` (through the
 //! role store). The IDs of W's domain, API key and trace, the issue I with its
-//! receipt token, the template K and its setup are placeholders until the cards that build
-//! their operations seed them (they keep the field names). The seeded W has one live
+//! receipt token are placeholders until the cards that build their operations seed them (they
+//! keep the field names). Card L-2 seeds K's files and the finished setup of `<prefix>-from-kit`
+//! (through the setup store). The seeded W has one live
 //! deployment whose manifest declares the roles `member` (default) and `approver`, the entered
 //! secret `STRIPE_KEY` and the generated secret `SESSION_KEY`, an external API `orders` with the
 //! scopes `orders.read` and `orders.write`, and a binding `docs` with role `view` on `Projects`
@@ -1232,11 +1233,121 @@ mod seed {
                     None,
                 )
                 .await?;
+            // The files its setup names (card L-2): a SQLite database manifest (no data
+            // cluster needed) and a static site archive.
+            let db = s2
+                .nodes
+                .create(
+                    &c,
+                    NewNode {
+                        parent_id: folder,
+                        name: "db".into(),
+                        kind: NodeKind::Folder,
+                        node_type: None,
+                        link: None,
+                        on_conflict: OnConflict::Fail,
+                    },
+                )
+                .await?
+                .value
+                .id;
+            let site = ruum_core::templates::source::pack_tar_gz(&[
+                ("app.yaml".to_string(), false, &b"runtime: static\n"[..]),
+                (
+                    "index.html".to_string(),
+                    false,
+                    &b"<!doctype html><h1>Kit</h1>\n"[..],
+                ),
+            ])
+            .map_err(ruum_core::Error::Internal)?;
+            for (parent, name, data) in [
+                (
+                    db,
+                    "manifest.yaml",
+                    b"engine: sqlite\nversion: \"3\"\nplan: shared-small\n".to_vec(),
+                ),
+                (folder, "app.tar.gz", site),
+            ] {
+                let f = s2
+                    .nodes
+                    .create(
+                        &c,
+                        NewNode {
+                            parent_id: parent,
+                            name: name.into(),
+                            kind: NodeKind::File,
+                            node_type: None,
+                            link: None,
+                            on_conflict: OnConflict::Fail,
+                        },
+                    )
+                    .await?
+                    .value
+                    .id;
+                s2.transfers
+                    .put_content(&c, f, data.into(), None, None)
+                    .await?;
+            }
             Ok(folder)
         })
         .await
         {
             t.template = kit;
+        }
+
+        // The project `<prefix>-from-kit` and the finished setup that made it from K (card
+        // L-2): the folder through the node store, the setup row through the setup store (a
+        // real setup of every world would make a database and an app each time).
+        let (s2, c, req) = (
+            s.clone(),
+            member_ctx.clone(),
+            NewNode {
+                parent_id: t.projects,
+                name: format!("{}-from-kit", t.prefix),
+                kind: NodeKind::Folder,
+                node_type: None,
+                link: None,
+                on_conflict: OnConflict::Fail,
+            },
+        );
+        let (kit, setup_id, tenant) = (t.template, t.template_setup, t.id);
+        if let Some(()) = step("setup of from-kit", async move {
+            use ruum_core::templates::setup::{SetupRow, SetupState, Step, StepKind, StepState};
+            let project = s2.nodes.create(&c, req).await?.value.id;
+            let done = |name: &str, kind: StepKind| Step {
+                name: name.into(),
+                kind,
+                state: StepState::Done,
+                node_id: None,
+                message: None,
+            };
+            s2.template_setups
+                .insert(&SetupRow {
+                    tenant_id: tenant,
+                    id: setup_id,
+                    template_id: kit.to_string(),
+                    template_version: "0".into(),
+                    project_node_id: project,
+                    state: SetupState::Done,
+                    steps: vec![
+                        done("template files", StepKind::File),
+                        done("Issues", StepKind::Folder),
+                        done("app-db", StepKind::Database),
+                        done("app", StepKind::App),
+                        done("app preview", StepKind::Preview),
+                        done("Issues issue templates", StepKind::IssueTemplate),
+                        done("role placeholders", StepKind::Grants),
+                    ],
+                    open_placeholders: vec!["client".into()],
+                    created_by: c.actor,
+                    created_at: ruum_core::now(),
+                    finished_at: Some(ruum_core::now()),
+                })
+                .await
+        })
+        .await
+        {
+            t.template_setup = setup_id;
         }
 
         // The old file, in the trash.

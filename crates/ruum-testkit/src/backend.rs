@@ -467,6 +467,8 @@ impl Pg {
         // The classes of `telemetry_fields` over the world's database (card O-2); the records
         // stay in the memory telemetry store of the services.
         ruum_core::telemetry::query::install_postgres(&mut s, pool.clone());
+        // The setups of `instantiateTemplate` (card L-2).
+        s.template_setups = Arc::new(ruum_core::templates::setup::PgSetupStore::new(pool.clone()));
         s
     }
 

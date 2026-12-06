@@ -132,6 +132,10 @@ async fn main() -> anyhow::Result<()> {
     tokio::spawn(ruum_core::databases::migrations::run_lens_sweeper(
         services.databases.clone(),
     ));
+    // Template setups without a runner (a restart) end as failed (card L-2).
+    tokio::spawn(ruum_core::templates::setup::run_sweeper(
+        services.template_setups.clone(),
+    ));
     let state = AppState::new(
         services.clone(),
         ApiConfig {

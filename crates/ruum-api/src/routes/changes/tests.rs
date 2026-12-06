@@ -231,6 +231,10 @@ fn sample(event: EventType, user: UserId) -> Value {
         EventType::IssueStatusChanged => {
             json!({ "from": "open", "to": "closed", "reason": "manual" })
         }
+        EventType::TemplateInstantiated => json!({
+            "setup_id": id(), "template_id": "gallery:web-app-postgres",
+            "template_version": "1.0.0", "nodes_created": 9, "open_placeholders": 1
+        }),
         // Not in `EventType::ALL`: a type of a newer release is only read, never written, and
         // its generic shape has empty data (backlog P-57).
         EventType::Unknown(_) => json!({}),

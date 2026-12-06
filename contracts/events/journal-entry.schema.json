@@ -1488,7 +1488,6 @@
         "app.api_key_revoked",
         "issue.reveal_requested",
         "issue.reveal_decided",
-        "template.instantiated",
         "project.publication_changed"
       ]
     }

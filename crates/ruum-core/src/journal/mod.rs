@@ -105,6 +105,10 @@ pub enum EventType {
     /// The status of an issue changed (card X-1: `updateIssue`; O-3a: `regressed`). On the
     /// issue node, the old and new status and the reason only.
     IssueStatusChanged,
+    /// A project was made from a template (card L-2). On the new project folder, written when
+    /// the setup ends; IDs and counts only. Every node of the setup has its own entries, so it
+    /// changes no one's view of a node and needs no feed rule of its own.
+    TemplateInstantiated,
     /// A type written by a newer release; the name as written (interned, see
     /// [`EventType::from_wire`]).
     Unknown(&'static str),
@@ -151,6 +155,7 @@ impl EventType {
         EventType::AppApprovalDecided,
         EventType::IssueCreated,
         EventType::IssueStatusChanged,
+        EventType::TemplateInstantiated,
     ];
 
     /// The wire name, for example `node.created` (column `journal.type`).
@@ -195,6 +200,7 @@ impl EventType {
             AppApprovalDecided => "app.approval_decided",
             IssueCreated => "issue.created",
             IssueStatusChanged => "issue.status_changed",
+            TemplateInstantiated => "template.instantiated",
             Unknown(name) => name,
         }
     }
@@ -644,6 +650,9 @@ mod tests {
                     // A rotation cannot be undone: the old value is not given back (card W-4);
                     // an agent never enters or removes a value (users only).
                     || *e == EventType::AppSecretChanged
+                    // The nodes of a setup have their own `node.created` entries, which an
+                    // undo reverts; this entry on the project names counts only (card L-2).
+                    || *e == EventType::TemplateInstantiated
                     // The entry names the new settings only (its schema), so there is nothing
                     // to set back; an agent can only lower settings anyway.
                     || *e == EventType::AppSettingsChanged

@@ -41,6 +41,7 @@ pub mod guests;
 pub mod issues;
 pub mod nodes;
 pub mod statements;
+pub mod templates;
 
 use axum::Router;
 use axum::http::StatusCode;

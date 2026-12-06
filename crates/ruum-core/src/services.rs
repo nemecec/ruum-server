@@ -90,6 +90,9 @@ pub struct Services {
     /// The provider `ruum.issue` and the issue operations (card X-1, `crate::issues::install`):
     /// the memory store here; the server and the Postgres suites install the Postgres store.
     pub issues: Arc<crate::issues::IssueService>,
+    /// The setups of `instantiateTemplate` (card L-2): `template_setups` on a server, memory
+    /// here.
+    pub template_setups: Arc<dyn crate::templates::setup::SetupStore>,
 }
 
 /// The concrete in-memory stores behind a [`Services::in_memory_with_handles`] set, for tests
@@ -282,6 +285,9 @@ impl Services {
             telemetry,
             templates: Arc::new(crate::templates::TemplateService::empty()),
             issues,
+            template_setups: Arc::new(crate::templates::setup::MemorySetupStore::new(Some(
+                handles.journal.clone(),
+            ))),
         };
         (services, handles)
     }
