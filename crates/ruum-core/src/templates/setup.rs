@@ -1639,6 +1639,12 @@ async fn ensure_folder(
                 .await?
                 .filter(|n| n.kind == NodeKind::Folder)
                 .ok_or_else(|| step_failed(format!("the folder {from:?} is not in the project")))?;
+            // Never from a folder whose files are never copied (a session, log, memory, issue or
+            // `.agents` folder, or one inside it).
+            if excluded_container(&src) {
+                return Err(excluded_read(from));
+            }
+            refuse_excluded(s, ctx, project, &src, from).await?;
             let copied = s
                 .nodes
                 .create(

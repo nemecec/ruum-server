@@ -1472,3 +1472,38 @@ async fn round_three_rules() {
     assert_eq!(setup.state, SetupState::Done, "{setup:?}");
     assert!(w.child(setup.project_id, "App").await.is_none());
 }
+
+/// Kimi round 4: a `folder` step never copies `from` a folder whose files are never copied.
+#[tokio::test]
+async fn a_folder_from_step_never_copies_an_excluded_folder() {
+    let w = world().await;
+    let o = w.o();
+    let project =
+        w.s.nodes
+            .create(&o, folder(w.projects, "P", None))
+            .await
+            .unwrap()
+            .value
+            .id;
+    let inbox =
+        w.s.nodes
+            .create(&o, folder(project, "Inbox", Some("issues")))
+            .await
+            .unwrap()
+            .value
+            .id;
+    write_file(
+        &w.s,
+        &o,
+        inbox,
+        "report.png",
+        Bytes::from_static(b"private"),
+        None,
+    )
+    .await
+    .unwrap();
+    let path = w.s.nodes.path_of(&o, project).await.unwrap();
+    let r = ensure_folder(&w.s, &o, project, &path, "Copy", None, Some("Inbox")).await;
+    assert!(r.is_err(), "{r:?}");
+    assert!(w.child(project, "Copy").await.is_none());
+}
