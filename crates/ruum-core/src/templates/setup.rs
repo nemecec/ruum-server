@@ -29,7 +29,7 @@
 //!
 //! | Step `kind` | What it does |
 //! |---|---|
-//! | `file` (always first) | copies the template's files into the project: never `template.yaml`, never the folder `<base>/` of an app archive `<base>.tar.gz` (its files are in the archive; L2-D2), never a typed node, link, session, log or memory of a tenant template (so a database's data is never copied: L2-D3) |
+//! | `file` (always first) | copies the template's files into the project: never `template.yaml`, never the folder `<base>/` of an app archive `<base>.tar.gz` (its files are in the archive; L2-D2), never the template's `project.yaml` (the setup writes its own), never a typed node, link, session, log, memory or `.agents` folder of a tenant template (so a database's data is never copied: L2-D3), and in an `issues` folder only `issue_template` files (never report attachments). A folder that a `folder` step declares gets that type when the copy makes it |
 //! | `folder`, `smart_folder` | makes the folder `path` with its `type` (also the folders on the way), or keeps the copied one; with `from` other than `path`, copies the project's folder `from` there |
 //! | `database` | `createDatabase` as the caller with the template's manifest, waits until it is `ready`, then runs the `.sql` files of `migrations` in name order and the sample data through D-2's migration run (see below) |
 //! | `app` | `createApp` as the caller |
@@ -37,20 +37,22 @@
 //! | `issue_template` | for each `issues` folder of the setup without an issue template after the copy: the gallery's `bug`, `feature` and `question` as files of type `issue_template` that name the template (`template_ref`; L2-D5) |
 //! | `grants` (always last) | each named placeholder gets its grantees through `addGrant` as the caller (the normal grant rules: `share` on the node, the caller's role and scope), on `on` (default the project folder) |
 //!
-//! **Database migrations and sample data** (L2-D1). A migration of the new database runs
-//! through [`crate::databases::DatabaseService::run_migration`], D-2's run for a checked
-//! caller (the migration lock, the restore point, the statement and lock timeouts, the lens
-//! rebuild, the migration rows and journal entries), as the caller. The checks before it are
-//! the setup's: the database is the one this step made a moment ago (nothing else has written
-//! it), the caller has `edit` on it, the migration name follows D-2's pattern, and the
-//! statement rules of `applyDatabaseMigration` (and the catalog text rule for every caller who
-//! is not a person with `manage`). The author's classes (the `-- ruum:classes` header) are
-//! confirmed only for a person with `manage`, and are suggestions otherwise (the columns stay
-//! `personal` until a person confirms them, which fails safe). The `write_live` grant and the
-//! approval that `applyDatabaseMigration` asks of an agent on live data do not apply to a
-//! database without any data that the same setup made. The sample data runs last as the
-//! migration [`SAMPLE_DATA_MIGRATION`]: invented rows of the template. The database is made
-//! empty (`source` none), never as a copy of another database, so no `full` data reaches it.
+//! **Database migrations and sample data** (L2-D1). Each migration file of the new database
+//! (`.sql` files of `migrations` in name order, at most [`MAX_MIGRATION_FILES`] and
+//! [`MAX_MIGRATION_BYTES`] together, read one at a time) and then the sample data (as the
+//! migration [`SAMPLE_DATA_MIGRATION`]) goes through
+//! [`crate::databases::DatabaseService::apply_migration`] as the caller: every check of
+//! `applyDatabaseMigration` applies (the right on a live database, the trash, the body and
+//! statement rules, the class limits, the lock). An agent needs its user's `write_live` grant and
+//! a person's approval, as on any live database: the step then waits (until the setup's
+//! deadline) and its message says what it waits for (the grant prompt URL, or the approval). A
+//! failed migration shows its SQLSTATE only, never the engine's text (the setup is read with
+//! `view`). The database is made empty (`source` none), never as a copy of another database, so
+//! no `full` data reaches it.
+//!
+//! Messages are written for every reader of the setup (`view`): a failed preview names its
+//! stage, the stage's error code and the deployment, never the stage's own text (it can hold log
+//! lines, which `getAppDeployment` shows with `edit` only).
 //!
 //! A step that fails ends the setup as `failed` with the step's message; the steps after it are
 //! `skipped`, and what the earlier steps made stays (no rollback; the person can trash the
@@ -59,7 +61,8 @@
 //! of the preview, its build and the migrations are the caller's, as the deployment and
 //! migration paths emit them.
 //!
-//! **Bounded, and what a restart does** (L2-D6). A setup runs at most [`SETUP_DEADLINE`]; then
+//! **Bounded, and what a restart does** (L2-D6). A save that finds the setup no longer
+//! `running` (or fails) stops the runner before its next action. A setup runs at most [`SETUP_DEADLINE`]; then
 //! its running step fails with a fixed text. The steps and their states are in
 //! `template_setups.steps` after every change. A restarted server does **not** continue a
 //! setup: [`sweep_stale`] (at start and every [`SWEEP_EVERY`], on every replica) fails every
@@ -89,7 +92,6 @@ use crate::apps::CreateApp;
 use crate::apps::deployments::{CreateDeployment, SourceRequest};
 use crate::authz::{self, Role};
 use crate::databases::CreateDatabase;
-use crate::databases::migrations::MigrationRun;
 use crate::error::{ApiError, Error, ErrorCode, Result};
 use crate::ids::NodeId;
 use crate::nodes::{ChildOrder, CopyRequest, NewNode, Node, NodeKind, OnConflict};
@@ -126,6 +128,14 @@ pub const MAX_GRANTEES: usize = 50;
 pub const MAX_READ_BYTES: usize = 4 * 1024 * 1024;
 /// The deepest folder level that the copy of a tenant template reads.
 pub const MAX_COPY_DEPTH: usize = 16;
+/// How often a migration that waits for a grant or an approval asks again.
+const MIGRATION_RETRY: Duration = Duration::from_secs(3);
+/// The hint of D-2's answer to an approval that waits for a person's decision.
+const APPROVAL_PENDING_HINT: &str = "give the review_url of the request to your user";
+/// The most migration files of one `database` step.
+pub const MAX_MIGRATION_FILES: usize = 200;
+/// The most bytes of all migration files of one `database` step together.
+pub const MAX_MIGRATION_BYTES: usize = 16 * 1024 * 1024;
 /// The name of the sample data's migration on the new database.
 pub const SAMPLE_DATA_MIGRATION: &str = "9999_template_sample_data";
 /// The gallery's issue templates that an `issues` folder gets (not `issue-error`, the template
@@ -251,7 +261,7 @@ enum Origin {
     Gallery(Arc<GalleryTemplate>),
     /// A template folder of the tenant and its path.
     Tenant {
-        folder: Node,
+        folder: Box<Node>,
         path: String,
     },
 }
@@ -433,39 +443,64 @@ pub async fn instantiate(
     ctx: &Context,
     template_id: &str,
     req: InstantiateTemplate,
+    public_url: &str,
 ) -> Result<TemplateSetup> {
     if ctx.actor.actor.kind == PrincipalKind::ShareLink {
         return Err(Error::user_required());
     }
     // 2. The template.
-    let (origin, manifest, version, id) =
-        match TemplateRef::parse(template_id).ok_or_else(not_found)? {
-            TemplateRef::Gallery(slug) => {
-                let t = s.templates.source().get(&slug).ok_or_else(not_found)?;
-                let version = t.version().to_string();
-                let manifest = t.manifest.clone();
-                (
-                    Origin::Gallery(t),
-                    manifest,
-                    version,
-                    format!("{GALLERY_PREFIX}{slug}"),
-                )
+    let (origin, manifest, version, id) = match TemplateRef::parse(template_id)
+        .ok_or_else(not_found)?
+    {
+        TemplateRef::Gallery(slug) => {
+            let t = s.templates.source().get(&slug).ok_or_else(not_found)?;
+            let version = t.version().to_string();
+            let manifest = t.manifest.clone();
+            (
+                Origin::Gallery(t),
+                manifest,
+                version,
+                format!("{GALLERY_PREFIX}{slug}"),
+            )
+        }
+        TemplateRef::Node(node) => {
+            let folder = super::template_folder(s, ctx, node).await?;
+            // A template folder inside a folder that is never copied (sessions, logs,
+            // memory, `.agents`, an issue folder with report attachments) is refused, as
+            // createTemplate refuses such a source.
+            let excluded = |n: &Node| {
+                let t = n.node_type.as_deref().unwrap_or_default();
+                super::create::NEVER_TYPES.contains(&t)
+                    || t == super::create::ISSUES_TYPE
+                    || crate::nodes::name_key(&n.name) == super::create::AGENTS_FOLDER
+            };
+            if s.nodes
+                .ancestor_nodes(ctx, folder.id)
+                .await?
+                .iter()
+                .any(excluded)
+            {
+                return Err(invalid(
+                    "/template_id",
+                    "a template inside a .agents, session, log, memory or issue folder is not used",
+                ));
             }
-            TemplateRef::Node(node) => {
-                let folder = super::template_folder(s, ctx, node).await?;
-                let path = s.nodes.path_of(ctx, folder.id).await?;
-                let (m, v) = match super::read_manifest(s, ctx, &folder, Some(&path)).await? {
-                    Ok(x) => x,
-                    Err(p) => return Err(p.into_error()),
-                };
-                (
-                    Origin::Tenant { folder, path },
-                    m,
-                    v.to_string(),
-                    node.to_string(),
-                )
-            }
-        };
+            let path = s.nodes.path_of(ctx, folder.id).await?;
+            let (m, v) = match super::read_manifest(s, ctx, &folder, Some(&path)).await? {
+                Ok(x) => x,
+                Err(p) => return Err(p.into_error()),
+            };
+            (
+                Origin::Tenant {
+                    folder: Box::new(folder),
+                    path,
+                },
+                m,
+                v.to_string(),
+                node.to_string(),
+            )
+        }
+    };
     if TemplateKind::of_manifest(&manifest) != TemplateKind::Project {
         return Err(invalid(
             "/template_id",
@@ -597,6 +632,8 @@ pub async fn instantiate(
         made: Vec::new(),
         nodes_created: 2,
         open: row.open_placeholders.len(),
+        current: 0,
+        public_url: public_url.to_string(),
         plan,
     };
     // The steps read what the request wrote (the freshness floor of the request).
@@ -692,9 +729,8 @@ pub async fn get(s: &Services, ctx: &Context, id: Uuid, wait: Duration) -> Resul
 // ---------------------------------------------------------------------------- the sweeper
 
 /// Fails the setups that have no runner any more (see the module docs).
-pub async fn sweep_stale(store: &dyn SetupStore, now: OffsetDateTime) -> Result<usize> {
-    let before = now - time::Duration::seconds(STALE_AFTER.as_secs() as i64);
-    store.fail_stale(before, STALE_MESSAGE).await
+pub async fn sweep_stale(store: &dyn SetupStore) -> Result<usize> {
+    store.fail_stale(STALE_AFTER, STALE_MESSAGE).await
 }
 
 /// Runs [`sweep_stale`] at once and then every [`SWEEP_EVERY`], as a task of the server.
@@ -703,7 +739,7 @@ pub async fn run_sweeper(store: Arc<dyn SetupStore>) {
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     loop {
         tick.tick().await;
-        match sweep_stale(&*store, crate::now()).await {
+        match sweep_stale(&*store).await {
             Ok(0) => {}
             Ok(n) => tracing::warn!(failed = n, "template setups without a runner were failed"),
             Err(e) => tracing::warn!(error = %e, "the sweep of template setups failed"),
@@ -726,6 +762,10 @@ struct Runner {
     nodes_created: u64,
     /// The count of open placeholders (the journal entry).
     open: usize,
+    /// The index of the running step.
+    current: usize,
+    /// The public origin (the grant prompt URL of an agent's migration).
+    public_url: String,
     plan: Plan,
 }
 
@@ -768,7 +808,9 @@ impl Runner {
         }
     }
 
-    async fn save(&self, end: Option<SetupState>) {
+    /// Writes the steps; `false` when the row is no longer running (the sweeper ended it) or
+    /// the write failed: the runner then stops before any further action.
+    async fn save(&self, end: Option<SetupState>) -> bool {
         let end = end.map(|state| SetupEnd {
             state,
             entry: Some(json!({
@@ -779,13 +821,21 @@ impl Runner {
                 "open_placeholders": self.open,
             })),
         });
-        if let Err(e) = self
+        match self
             .s
             .template_setups
             .save(&self.ctx, self.id, &self.steps, end)
             .await
         {
-            tracing::warn!(tenant = %self.ctx.tenant, setup = %self.id, error = %e, "could not save a template setup");
+            Ok(true) => true,
+            Ok(false) => {
+                tracing::warn!(tenant = %self.ctx.tenant, setup = %self.id, "a template setup ended without its runner; the runner stops");
+                false
+            }
+            Err(e) => {
+                tracing::warn!(tenant = %self.ctx.tenant, setup = %self.id, error = %e, "could not save a template setup; the runner stops");
+                false
+            }
         }
     }
 
@@ -801,7 +851,10 @@ impl Runner {
         };
         for i in 0..self.steps.len() {
             self.steps[i].state = StepState::Running;
-            self.save(None).await;
+            self.current = i;
+            if !self.save(None).await {
+                return;
+            }
             let action = self.plan.actions[i].clone();
             match self.run_action(&action, &project_path).await {
                 Ok(node) => {
@@ -833,6 +886,19 @@ impl Runner {
     async fn run_action(&mut self, action: &Action, project_path: &str) -> Result<Option<NodeId>> {
         match action {
             Action::Copy => {
+                let types: HashMap<String, String> = self
+                    .plan
+                    .actions
+                    .iter()
+                    .filter_map(|a| match a {
+                        Action::Folder {
+                            path,
+                            node_type: Some(t),
+                            ..
+                        } => Some((path.clone(), t.clone())),
+                        _ => None,
+                    })
+                    .collect();
                 let n = match &self.plan.origin {
                     Origin::Gallery(t) => {
                         copy_gallery(
@@ -841,6 +907,7 @@ impl Runner {
                             self.project.id,
                             t,
                             &self.plan.archive_folders,
+                            &types,
                         )
                         .await?
                     }
@@ -851,6 +918,7 @@ impl Runner {
                             folder,
                             self.project.id,
                             &self.plan.archive_folders,
+                            &types,
                         )
                         .await?
                     }
@@ -1011,25 +1079,99 @@ impl Runner {
                 _ => tokio::time::sleep(Duration::from_millis(250)).await,
             }
         }
-        let mut runs: Vec<(String, String)> = Vec::new();
         if let Some(dir) = migrations {
-            for (file, bytes) in list_sql(&s, &ctx, &self.plan.origin, dir).await? {
-                let up = String::from_utf8(bytes.to_vec())
-                    .map_err(|_| step_failed(format!("the migration {file} is not UTF-8 text")))?;
-                let name = file.trim_end_matches(".sql").to_string();
-                runs.push((name, up));
+            // Names and sizes first (bounded), then one file at a time: read, run, drop.
+            for file in list_sql(&s, &ctx, &self.plan.origin, dir).await? {
+                let bytes = read_sql(&s, &ctx, &self.plan.origin, &file).await?;
+                let up = String::from_utf8(bytes.to_vec()).map_err(|_| {
+                    step_failed(format!("the migration {} is not UTF-8 text", file.name))
+                })?;
+                let name = file.name.trim_end_matches(".sql").to_string();
+                self.migrate(id, &name, up).await?;
             }
         }
         if let Some(path) = sample_data {
             let bytes = read_template_file(&s, &ctx, &self.plan.origin, path).await?;
             let up = String::from_utf8(bytes.to_vec())
                 .map_err(|_| step_failed("the sample data is not UTF-8 text"))?;
-            runs.push((SAMPLE_DATA_MIGRATION.to_string(), up));
-        }
-        for (name, up) in runs {
-            run_migration(&s, &ctx, id, &name, up).await?;
+            self.migrate(id, SAMPLE_DATA_MIGRATION, up).await?;
         }
         Ok(id)
+    }
+
+    /// Sets the message of the running step (what it waits for) and saves it.
+    async fn waiting(&mut self, message: String) -> Result<()> {
+        if self.steps[self.current].message.as_deref() != Some(message.as_str()) {
+            self.steps[self.current].message = Some(message);
+            if !self.save(None).await {
+                return Err(step_failed("the setup ended"));
+            }
+        }
+        Ok(())
+    }
+
+    /// One migration of the new database through `applyDatabaseMigration`'s own path (L2-D1):
+    /// every check of D-2 applies to the caller. An agent on the new (live) database needs its
+    /// user's `write_live` grant and a person's approval, as always: the step waits for them
+    /// (until the setup's deadline), and its message says what it waits for.
+    async fn migrate(&mut self, db: NodeId, name: &str, up: String) -> Result<()> {
+        use crate::databases::migrations::{Applied, ApplyMigration};
+        let s = self.s.clone();
+        let ctx = self.ctx.clone();
+        let mut approval_id = None;
+        loop {
+            let req = ApplyMigration {
+                name: name.to_string(),
+                up: up.clone(),
+                approval_id,
+                data_classes: None,
+                dry_run: None,
+            };
+            match s
+                .databases
+                .apply_migration(&ctx, db, req, &self.public_url)
+                .await
+            {
+                Ok(Applied::Ran(_)) => break,
+                Ok(Applied::Approval(a)) => {
+                    approval_id = Some(a.id);
+                    self.waiting(format!(
+                        "the migration {name} waits for a person's approval (database approval {})",
+                        a.id
+                    ))
+                    .await?;
+                }
+                Err(Error::Api(a)) if a.code == ErrorCode::WriteGrantRequired => {
+                    self.waiting(format!(
+                        "the migration {name} waits for a write grant (write_live) from the agent's user: {}",
+                        a.hint.unwrap_or_default()
+                    ))
+                    .await?;
+                }
+                Err(Error::Api(a))
+                    if a.code == ErrorCode::Conflict
+                        && approval_id.is_some()
+                        && a.hint.as_deref() == Some(APPROVAL_PENDING_HINT) => {}
+                Err(Error::Api(a))
+                    if matches!(
+                        a.code,
+                        ErrorCode::MigrationFailed | ErrorCode::StatementTimeout
+                    ) =>
+                {
+                    // Never the engine's text: the setup is read with `view`.
+                    return Err(step_failed(format!(
+                        "the migration {name} failed{}; listDatabaseMigrations shows its error",
+                        a.sqlstate
+                            .map(|c| format!(" (SQLSTATE {c})"))
+                            .unwrap_or_default()
+                    )));
+                }
+                Err(e) => return Err(e),
+            }
+            tokio::time::sleep(MIGRATION_RETRY).await;
+        }
+        self.steps[self.current].message = None;
+        Ok(())
     }
 
     /// The preview step: `createAppDeployment` as the caller, then the wait for its end.
@@ -1079,103 +1221,29 @@ impl Runner {
             .iter()
             .find(|st| st.get("state").and_then(Value::as_str) == Some("failed"))
             .cloned();
+        // The stage's own text can hold log lines (`getAppDeployment` shows it with `edit`
+        // only): the setup, read with `view`, names the stage, its code and the deployment.
         let message = stage
             .as_ref()
             .map(|st| {
                 let name = st.get("name").and_then(Value::as_str).unwrap_or("a stage");
-                let text = st
-                    .get("message")
-                    .and_then(Value::as_str)
-                    .unwrap_or("it failed");
                 let code = st
                     .get("error")
-                    .and_then(|e| e.get("hint"))
+                    .and_then(|e| e.get("code"))
                     .and_then(Value::as_str)
                     .map(|h| format!(" ({h})"))
                     .unwrap_or_default();
-                format!("the preview failed in the stage {name}: {text}{code}")
+                format!(
+                    "the preview {} failed in the stage {name}{code}; getAppDeployment shows the details",
+                    now.id
+                )
             })
-            .unwrap_or_else(|| "the preview did not become ready".into());
+            .unwrap_or_else(|| format!("the preview {} did not become ready", now.id));
         Err(step_failed(message))
     }
 }
 
 // ---------------------------------------------------------------------------- the steps
-
-/// Runs one migration of a database that the setup just made (see the module docs, L2-D1).
-async fn run_migration(
-    s: &Services,
-    ctx: &Context,
-    db: NodeId,
-    name: &str,
-    up: String,
-) -> Result<()> {
-    if !valid_migration_name(name) {
-        return Err(step_failed(format!(
-            "the migration {name:?} does not follow the name pattern 0001_name"
-        )));
-    }
-    if up.is_empty() || up.chars().count() > 1_000_000 {
-        return Err(step_failed(format!(
-            "the migration {name:?} has 1 to 1000000 characters"
-        )));
-    }
-    authz::require(&*s.authz, &*s.nodes, ctx, db, Role::Edit).await?;
-    let node = s.nodes.get(ctx, db).await?;
-    let row = s
-        .databases
-        .deps()
-        .store
-        .get(ctx.tenant, db)
-        .await?
-        .ok_or_else(|| step_failed("the database is not ready"))?;
-    let engine = row.engine;
-    let manage_person = ctx.actor.is_user() && node.my_role.is_some_and(|r| r >= Role::Manage);
-    let checked = up.clone();
-    let refusal = tokio::task::spawn_blocking(move || {
-        crate::databases::query::rules::check_migration(engine, &checked)
-            .err()
-            .map(|(n, _)| n)
-            .or_else(|| {
-                if manage_person {
-                    None
-                } else {
-                    crate::databases::query::rules::migration_catalog_text_refusal(engine, &checked)
-                        .map(|(n, _)| n)
-                }
-            })
-    })
-    .await
-    .map_err(|e| Error::Internal(format!("the statement check stopped: {e}")))?;
-    if let Some(n) = refusal {
-        return Err(step_failed(format!(
-            "statement {n} of the migration {name:?} is not allowed in a migration"
-        )));
-    }
-    let data_classes = super::manifest::parse_classes_header(&up)
-        .map_err(|e| step_failed(format!("the migration {name:?}: {e}")))?
-        .into_iter()
-        .filter_map(|(k, v)| {
-            serde_json::from_value::<ruum_dbengine::DataClass>(json!(v))
-                .ok()
-                .map(|c| (k, c))
-        })
-        .collect::<HashMap<_, _>>();
-    s.databases
-        .run_migration(MigrationRun {
-            ctx,
-            db: row,
-            name: name.to_string(),
-            up,
-            data_classes,
-            author_confirms: manage_person,
-            engine_text: manage_person,
-            dry_run: false,
-            approval: None,
-        })
-        .await?;
-    Ok(())
-}
 
 /// D-2's name pattern: four digits, `_`, then lower-case letters, digits and `_`.
 pub fn valid_migration_name(name: &str) -> bool {
@@ -1255,11 +1323,12 @@ async fn copy_gallery(
     project: NodeId,
     t: &GalleryTemplate,
     archive_folders: &[String],
+    types: &HashMap<String, String>,
 ) -> Result<u64> {
     let mut folders: HashMap<String, NodeId> = HashMap::new();
     let mut made = 0;
     for (path, data) in &t.files {
-        if path == MANIFEST_FILE || under(path, archive_folders) {
+        if path == MANIFEST_FILE || path == PROJECT_FILE || under(path, archive_folders) {
             continue;
         }
         let (dir, name) = match path.rsplit_once('/') {
@@ -1285,7 +1354,7 @@ async fn copy_gallery(
                                 parent_id: parent,
                                 name: seg.to_string(),
                                 kind: NodeKind::Folder,
-                                node_type: None,
+                                node_type: types.get(&at).cloned(),
                                 link: None,
                                 on_conflict: OnConflict::Fail,
                             },
@@ -1344,12 +1413,14 @@ async fn copy_tenant(
     folder: &Node,
     project: NodeId,
     archive_folders: &[String],
+    types: &HashMap<String, String>,
 ) -> Result<u64> {
     let max = crate::nodes::rules::MAX_COPY_NODES;
     let mut made: u64 = 0;
-    let mut queue: VecDeque<(NodeId, NodeId, String, usize)> = VecDeque::new();
-    queue.push_back((folder.id, project, String::new(), 0));
-    while let Some((src, dst, rel, depth)) = queue.pop_front() {
+    // (source, copy, path, depth, inside an issues folder)
+    let mut queue: VecDeque<(NodeId, NodeId, String, usize, bool)> = VecDeque::new();
+    queue.push_back((folder.id, project, String::new(), 0, false));
+    while let Some((src, dst, rel, depth, issues)) = queue.pop_front() {
         if depth >= MAX_COPY_DEPTH {
             return Err(step_failed(format!(
                 "the template has more than {MAX_COPY_DEPTH} levels of folders"
@@ -1367,6 +1438,11 @@ async fn copy_tenant(
             {
                 continue;
             }
+            // Inside an issues folder only issue templates (never report attachments).
+            if issues && !(child.kind == NodeKind::File && t == super::create::ISSUE_TEMPLATE_TYPE)
+            {
+                continue;
+            }
             match child.kind {
                 // Databases and apps come only from setup steps (never their data or secrets).
                 NodeKind::Typed | NodeKind::Link => continue,
@@ -1374,6 +1450,11 @@ async fn copy_tenant(
                     if under(&crel, archive_folders) {
                         continue;
                     }
+                    let node_type = child
+                        .node_type
+                        .clone()
+                        .or_else(|| types.get(&crel).cloned());
+                    let is_issues = node_type.as_deref() == Some(super::create::ISSUES_TYPE);
                     let f = s
                         .nodes
                         .create(
@@ -1382,7 +1463,7 @@ async fn copy_tenant(
                                 parent_id: dst,
                                 name: child.name.clone(),
                                 kind: NodeKind::Folder,
-                                node_type: child.node_type.clone(),
+                                node_type,
                                 link: None,
                                 on_conflict: OnConflict::Fail,
                             },
@@ -1390,12 +1471,13 @@ async fn copy_tenant(
                         .await?
                         .value
                         .id;
-                    queue.push_back((child.id, f, crel, depth + 1));
+                    queue.push_back((child.id, f, crel, depth + 1, is_issues));
                 }
                 NodeKind::File => {
-                    if (rel.is_empty() && crate::nodes::name_key(&child.name) == MANIFEST_FILE)
-                        || under(&crel, archive_folders)
-                    {
+                    let root_file = rel.is_empty()
+                        && [MANIFEST_FILE, PROJECT_FILE]
+                            .contains(&crate::nodes::name_key(&child.name).as_str());
+                    if root_file || under(&crel, archive_folders) {
                         continue;
                     }
                     s.nodes
@@ -1460,6 +1542,13 @@ async fn ensure_folder(
         if n.kind != NodeKind::Folder {
             return Err(step_failed(format!(
                 "{path:?} is in the project and is not a folder"
+            )));
+        }
+        // The copy gives a declared type to the folders it makes; a copied folder of another
+        // type is not the folder the step declares.
+        if node_type.is_some() && n.node_type.as_deref() != node_type {
+            return Err(step_failed(format!(
+                "{path:?} is in the template with another folder type than its setup step declares"
             )));
         }
         return Ok((n.id, 0));
@@ -1615,15 +1704,20 @@ async fn read_node(s: &Services, ctx: &Context, node: &Node, rel: &str) -> Resul
     Ok(Bytes::from(out))
 }
 
-/// The `.sql` files directly in a folder of the template, by name.
-async fn list_sql(
-    s: &Services,
-    ctx: &Context,
-    origin: &Origin,
-    dir: &str,
-) -> Result<Vec<(String, Bytes)>> {
+/// One migration file of a template (its content is read only when it runs).
+struct SqlFile {
+    name: String,
+    /// The path in the template.
+    rel: String,
+    node: Option<Node>,
+}
+
+/// The `.sql` files directly in a folder of the template, by name: at most
+/// [`MAX_MIGRATION_FILES`] and [`MAX_MIGRATION_BYTES`] together (checked on the sizes, before
+/// any content is read).
+async fn list_sql(s: &Services, ctx: &Context, origin: &Origin, dir: &str) -> Result<Vec<SqlFile>> {
     let dir = super::manifest::normal_path(dir);
-    let mut out = Vec::new();
+    let mut out: Vec<(SqlFile, usize)> = Vec::new();
     match origin {
         Origin::Gallery(t) => {
             let prefix = format!("{dir}/");
@@ -1632,10 +1726,14 @@ async fn list_sql(
                     && file.ends_with(".sql")
                     && !file.contains('/')
                 {
-                    if v.len() > MAX_READ_BYTES {
-                        return Err(step_failed(format!("{k:?} is too large")));
-                    }
-                    out.push((file.to_string(), v.clone()));
+                    out.push((
+                        SqlFile {
+                            name: file.to_string(),
+                            rel: k.clone(),
+                            node: None,
+                        },
+                        v.len(),
+                    ));
                 }
             }
         }
@@ -1644,14 +1742,41 @@ async fn list_sql(
                 .await?
                 .filter(|n| n.kind == NodeKind::Folder)
                 .ok_or_else(|| step_failed(format!("{dir:?} is not a folder of the template")))?;
-            for n in children(s, ctx, d.id, 1000).await? {
+            for n in children(s, ctx, d.id, MAX_MIGRATION_FILES * 4).await? {
                 if n.kind == NodeKind::File && n.name.ends_with(".sql") {
-                    let rel = format!("{dir}/{}", n.name);
-                    out.push((n.name.clone(), read_node(s, ctx, &n, &rel).await?));
+                    let size = n.size_bytes.max(0) as usize;
+                    out.push((
+                        SqlFile {
+                            name: n.name.clone(),
+                            rel: format!("{dir}/{}", n.name),
+                            node: Some(n),
+                        },
+                        size,
+                    ));
                 }
             }
         }
     }
-    out.sort_by(|a, b| a.0.cmp(&b.0));
-    Ok(out)
+    if out.len() > MAX_MIGRATION_FILES {
+        return Err(step_failed(format!(
+            "a database step runs at most {MAX_MIGRATION_FILES} migrations"
+        )));
+    }
+    let total: usize = out.iter().map(|(_, n)| *n).sum();
+    if total > MAX_MIGRATION_BYTES || out.iter().any(|(_, n)| *n > MAX_READ_BYTES) {
+        return Err(step_failed(format!(
+            "the migrations of a database step have at most {MAX_MIGRATION_BYTES} bytes together and {MAX_READ_BYTES} each"
+        )));
+    }
+    let mut files: Vec<SqlFile> = out.into_iter().map(|(f, _)| f).collect();
+    files.sort_by(|a, b| a.name.cmp(&b.name));
+    Ok(files)
+}
+
+/// The content of one migration file.
+async fn read_sql(s: &Services, ctx: &Context, origin: &Origin, f: &SqlFile) -> Result<Bytes> {
+    match (&f.node, origin) {
+        (Some(n), _) => read_node(s, ctx, n, &f.rel).await,
+        (None, _) => read_template_file(s, ctx, origin, &f.rel).await,
+    }
 }

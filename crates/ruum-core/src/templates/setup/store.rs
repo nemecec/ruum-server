@@ -61,10 +61,11 @@ pub trait SetupStore: Send + Sync {
         steps: &[Step],
         end: Option<SetupEnd>,
     ) -> Result<bool>;
-    /// Fails every running setup of every tenant that started before `before` (the system;
-    /// the sweeper of [`super::sweep_stale`]): a running step fails with `message`, the
+    /// Fails every running setup of every tenant that started more than `older_than` ago, by
+    /// the store's clock (Postgres: the database's `now()`, the same for every replica; the
+    /// system; the sweeper of [`super::sweep_stale`]): a running step fails with `message`, the
     /// pending ones are skipped. Returns how many it failed.
-    async fn fail_stale(&self, before: OffsetDateTime, message: &str) -> Result<usize>;
+    async fn fail_stale(&self, older_than: std::time::Duration, message: &str) -> Result<usize>;
     /// Woken after every write of this process (the long poll of `getTemplateSetup`; other
     /// processes are seen by the poll).
     fn changed(&self) -> &Notify;
@@ -186,7 +187,8 @@ impl SetupStore for MemorySetupStore {
         Ok(true)
     }
 
-    async fn fail_stale(&self, before: OffsetDateTime, message: &str) -> Result<usize> {
+    async fn fail_stale(&self, older_than: std::time::Duration, message: &str) -> Result<usize> {
+        let before = crate::now() - time::Duration::seconds(older_than.as_secs() as i64);
         let mut n = 0;
         {
             let mut rows = self.rows.lock().expect("setups");
@@ -290,7 +292,7 @@ impl SetupStore for PgSetupStore {
         sqlx::query(
             "insert into template_setups (tenant_id, id, template_id, template_version, \
              project_node_id, state, steps, open_placeholders, created_kind, created_by, \
-             created_obo, created_at) values ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)",
+             created_obo, created_at) values ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, now())",
         )
         .bind(row.tenant_id.0)
         .bind(row.id)
@@ -303,7 +305,6 @@ impl SetupStore for PgSetupStore {
         .bind(row.created_by.actor.kind)
         .bind(row.created_by.actor.id.0)
         .bind(row.created_by.on_behalf_of.map(|u| u.0))
-        .bind(row.created_at)
         .execute(&mut *tx)
         .await?;
         tx.commit().await?;
@@ -382,17 +383,18 @@ impl SetupStore for PgSetupStore {
         Ok(true)
     }
 
-    async fn fail_stale(&self, before: OffsetDateTime, message: &str) -> Result<usize> {
+    async fn fail_stale(&self, older_than: std::time::Duration, message: &str) -> Result<usize> {
         let mut tx = self.pool.begin().await?;
         sqlx::query("select set_config('ruum.system', 'on', true)")
             .execute(&mut *tx)
             .await?;
         // A bounded batch per call: the sweeper calls again on its next round.
         let rows = sqlx::query(sqlx::AssertSqlSafe(format!(
-            "select {COLUMNS} from template_setups where state = 'running' and created_at < $1 \
+            "select {COLUMNS} from template_setups where state = 'running' \
+             and created_at < now() - make_interval(secs => $1) \
              order by created_at limit 500 for update skip locked"
         )))
-        .bind(before)
+        .bind(older_than.as_secs() as f64)
         .fetch_all(&mut *tx)
         .await?;
         let mut n = 0;

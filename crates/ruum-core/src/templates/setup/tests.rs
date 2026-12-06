@@ -227,7 +227,7 @@ impl World {
 
     /// Starts a setup and waits for its end (at most a minute).
     async fn run(&self, c: &Context, template: &str, req: InstantiateTemplate) -> TemplateSetup {
-        let first = instantiate(&self.s, c, template, req).await.unwrap();
+        let first = instantiate_t(&self.s, c, template, req).await.unwrap();
         assert_eq!(first.state, SetupState::Running);
         self.finish(c, first.id).await
     }
@@ -334,6 +334,16 @@ impl World {
         }
         root
     }
+}
+
+/// [`instantiate`] with the public origin of the tests.
+async fn instantiate_t(
+    s: &Services,
+    c: &Context,
+    template: &str,
+    req: InstantiateTemplate,
+) -> Result<TemplateSetup> {
+    instantiate(s, c, template, req, "https://ruum.test").await
 }
 
 fn code<T: std::fmt::Debug>(r: Result<T>) -> (u16, String) {
@@ -541,13 +551,47 @@ async fn an_issues_folder_gets_the_gallery_issue_templates() {
                     b"kind: project\nname: Kit\nversion: \"0\"\nsetup:\n  - folder:\n      path: Issues\n      type: issues\n  - app:\n      name: site\n      archive: site.tar.gz\n",
                 ),
                 ("site.tar.gz", &archive),
+                // Not copied: a report attachment in the issues folder, and the template's
+                // own project.yaml (the setup writes its own).
+                ("Issues/screenshot.png", b"\x89PNG private"),
+                ("project.yaml", b"{\"template_ref\": {\"template_id\": \"x\", \"version\": \"0\"}}"),
             ],
         )
         .await;
     let setup = w.run(&w.m(), &kit.to_string(), w.req("From kit")).await;
     assert_eq!(setup.state, SetupState::Done, "{setup:?}");
+    // The copied (untyped) Issues folder gets the type its step declares.
     let issues = w.child(setup.project_id, "Issues").await.unwrap();
     assert_eq!(issues.node_type.as_deref(), Some("issues"));
+    assert!(
+        w.child(issues.id, "screenshot.png").await.is_none(),
+        "no attachment"
+    );
+    let py = w.child(setup.project_id, PROJECT_FILE).await.unwrap();
+    let text = String::from_utf8(w.content(py.id).await).unwrap();
+    assert!(
+        text.contains(&kit.to_string()),
+        "the setup's own project.yaml: {text}"
+    );
+    // A template folder inside an issues folder is refused before anything is written.
+    let inbox =
+        w.s.nodes
+            .create(&w.o(), folder(w.projects, "Inbox", Some("issues")))
+            .await
+            .unwrap()
+            .value
+            .id;
+    let hidden = w
+        .tenant_template(
+            inbox,
+            "kit",
+            &[("template.yaml", b"kind: project\nname: H\nversion: \"0\"\n")],
+        )
+        .await;
+    let (status, msg) =
+        code(instantiate_t(&w.s, &w.m(), &hidden.to_string(), w.req("hidden")).await);
+    assert_eq!(status, 422, "{msg}");
+    assert!(w.child(w.projects, "hidden").await.is_none());
     let bug = w.child(issues.id, "bug.yaml").await.unwrap();
     let text = String::from_utf8(w.content(bug.id).await).unwrap();
     assert!(text.contains("gallery:issue-bug"), "{text}");
@@ -593,14 +637,14 @@ async fn a_template_of_another_tenant_is_a_missing_template() {
         root
     };
     // The owner of both tenants, in this tenant, with the other tenant's template: 404.
-    let (status, _) = code(instantiate(&w.s, &w.o(), &theirs.to_string(), w.req("x")).await);
+    let (status, _) = code(instantiate_t(&w.s, &w.o(), &theirs.to_string(), w.req("x")).await);
     assert_eq!(status, 404);
     assert!(
         w.child(w.projects, "x").await.is_none(),
         "nothing is written"
     );
     // Control: in its own tenant it works.
-    let setup = instantiate(
+    let setup = instantiate_t(
         &w.s,
         &oc,
         &theirs.to_string(),
@@ -615,22 +659,22 @@ async fn a_template_of_another_tenant_is_a_missing_template() {
     let (status, _) = code(get(&w.s, &w.o(), setup.id, Duration::ZERO).await);
     assert_eq!(status, 404);
     // An unknown gallery slug and an issue template.
-    let (status, _) = code(instantiate(&w.s, &w.m(), "gallery:nope", w.req("y")).await);
+    let (status, _) = code(instantiate_t(&w.s, &w.m(), "gallery:nope", w.req("y")).await);
     assert_eq!(status, 404);
-    let (status, msg) = code(instantiate(&w.s, &w.m(), "gallery:issue-bug", w.req("y")).await);
+    let (status, msg) = code(instantiate_t(&w.s, &w.m(), "gallery:issue-bug", w.req("y")).await);
     assert_eq!(status, 422, "{msg}");
 }
 
 #[tokio::test]
 async fn a_guest_needs_the_policy_and_a_share_link_is_refused() {
     let w = world().await;
-    let (status, msg) = code(instantiate(&w.s, &w.g(), "gallery:static-site", w.req("g")).await);
+    let (status, msg) = code(instantiate_t(&w.s, &w.g(), "gallery:static-site", w.req("g")).await);
     assert_eq!(status, 403);
     assert!(msg.contains("guests_create_resources"), "{msg}");
     assert!(w.child(w.projects, "g").await.is_none());
     // Its agent too.
     let ga = w.agent(w.guest, None, Role::Manage).await;
-    let (status, _) = code(instantiate(&w.s, &ga, "gallery:static-site", w.req("g")).await);
+    let (status, _) = code(instantiate_t(&w.s, &ga, "gallery:static-site", w.req("g")).await);
     assert_eq!(status, 403);
     // Control: with the policy, the guest (edit on Projects) makes the project.
     w.allow_guests().await;
@@ -639,7 +683,7 @@ async fn a_guest_needs_the_policy_and_a_share_link_is_refused() {
     // A share-link bearer calls neither operation.
     let mut link = w.m();
     link.actor.actor.kind = PrincipalKind::ShareLink;
-    let (status, _) = code(instantiate(&w.s, &link, "gallery:static-site", w.req("l")).await);
+    let (status, _) = code(instantiate_t(&w.s, &link, "gallery:static-site", w.req("l")).await);
     assert_eq!(status, 403);
     let (status, _) = code(get(&w.s, &link, setup.id, Duration::ZERO).await);
     assert_eq!(status, 403);
@@ -666,11 +710,11 @@ async fn an_agent_works_within_its_scope_only() {
     let (status, _) = code(get(&w.s, &out, setup.id, Duration::ZERO).await);
     assert_eq!(status, 404);
     // Outside its scope: refused, nothing written.
-    let (status, _) = code(instantiate(&w.s, &out, "gallery:static-site", w.req("out")).await);
+    let (status, _) = code(instantiate_t(&w.s, &out, "gallery:static-site", w.req("out")).await);
     assert_eq!(status, 404);
     // Scope view: refused (403: it sees Projects).
     let v = w.agent(w.member, Some(w.projects), Role::View).await;
-    let (status, _) = code(instantiate(&w.s, &v, "gallery:static-site", w.req("view")).await);
+    let (status, _) = code(instantiate_t(&w.s, &v, "gallery:static-site", w.req("view")).await);
     assert_eq!(status, 403);
     assert!(w.child(w.projects, "out").await.is_none());
     assert!(w.child(w.projects, "view").await.is_none());
@@ -700,10 +744,10 @@ async fn placeholders_give_only_grants_the_caller_may_give() {
     };
     // An unknown placeholder and an app role placeholder with grantees: 422, nothing written.
     let (status, msg) =
-        code(instantiate(&w.s, &w.g(), &kit, with("a", &[("nope", member.clone())])).await);
+        code(instantiate_t(&w.s, &w.g(), &kit, with("a", &[("nope", member.clone())])).await);
     assert_eq!(status, 422, "{msg}");
     let (status, msg) = code(
-        instantiate(
+        instantiate_t(
             &w.s,
             &w.g(),
             &kit,
@@ -827,19 +871,32 @@ async fn the_preview_keeps_the_deployer_check() {
             .value
             .id;
     for (parent, name) in [(secret, "ledger"), (w.projects, "open-ledger")] {
-        w.s.databases
-            .create(
-                &w.o(),
-                CreateDatabase {
-                    parent_id: parent,
-                    name: name.into(),
-                    manifest: pg.clone(),
-                    source: None,
-                    on_conflict: OnConflict::Fail,
-                },
-            )
-            .await
-            .unwrap();
+        let db =
+            w.s.databases
+                .create(
+                    &w.o(),
+                    CreateDatabase {
+                        parent_id: parent,
+                        name: name.into(),
+                        manifest: pg.clone(),
+                        source: None,
+                        on_conflict: OnConflict::Fail,
+                    },
+                )
+                .await
+                .unwrap()
+                .value
+                .node
+                .id;
+        // Ready before a binding resolves to it.
+        for _ in 0..200 {
+            if w.s.databases.get(&w.o(), db).await.unwrap().status.state
+                == crate::providers::ProviderState::Ready
+            {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
     }
     // The app is `Projects/<project>/site`: `..` is the project folder.
     let kit = |name: &'static str, target: &'static str| {
@@ -957,7 +1014,7 @@ async fn the_body_is_checked_before_anything_is_written() {
     let w = world().await;
     let m = w.m();
     let (status, _) = code(
-        instantiate(
+        instantiate_t(
             &w.s,
             &m,
             "gallery:static-site",
@@ -969,15 +1026,15 @@ async fn the_body_is_checked_before_anything_is_written() {
         .await,
     );
     assert_eq!(status, 422);
-    let (status, _) = code(instantiate(&w.s, &m, "gallery:static-site", w.req("a/b")).await);
+    let (status, _) = code(instantiate_t(&w.s, &m, "gallery:static-site", w.req("a/b")).await);
     assert_eq!(status, 422);
     assert!(w.child(w.projects, "v").await.is_none());
     // A name clash: 409.
     w.run(&m, "gallery:static-site", w.req("same")).await;
-    let (status, _) = code(instantiate(&w.s, &m, "gallery:static-site", w.req("same")).await);
+    let (status, _) = code(instantiate_t(&w.s, &m, "gallery:static-site", w.req("same")).await);
     assert_eq!(status, 409);
     // The newest version given explicitly works.
-    let s = instantiate(
+    let s = instantiate_t(
         &w.s,
         &m,
         "gallery:static-site",
@@ -997,7 +1054,7 @@ async fn the_body_is_checked_before_anything_is_written() {
 async fn wait_returns_early_on_a_step_change() {
     let w = world().await;
     let m = w.m();
-    let first = instantiate(&w.s, &m, "gallery:static-site", w.req("waiting"))
+    let first = instantiate_t(&w.s, &m, "gallery:static-site", w.req("waiting"))
         .await
         .unwrap();
     let started = tokio::time::Instant::now();
@@ -1053,7 +1110,7 @@ async fn the_sweeper_fails_setups_without_a_runner() {
     store.insert(&row(old)).await.unwrap();
     store.insert(&row(young)).await.unwrap();
     store.backdate(t, old, crate::now() - time::Duration::hours(1));
-    assert_eq!(sweep_stale(&store, crate::now()).await.unwrap(), 1);
+    assert_eq!(sweep_stale(&store).await.unwrap(), 1);
     let o = store.get(t, old).await.unwrap().unwrap();
     assert_eq!(o.state, SetupState::Failed);
     assert_eq!(
@@ -1255,7 +1312,7 @@ async fn postgres_setup_store(pool: sqlx::PgPool) {
         .await
         .unwrap();
     tx.commit().await.unwrap();
-    assert_eq!(sweep_stale(&store, crate::now()).await.unwrap(), 1);
+    assert_eq!(sweep_stale(&store).await.unwrap(), 1);
     let o = store.get(t2, old.id).await.unwrap().unwrap();
     assert_eq!(o.state, SetupState::Failed);
     assert_eq!(o.steps[0].state, StepState::Failed);
