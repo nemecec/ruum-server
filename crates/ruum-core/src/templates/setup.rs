@@ -12,7 +12,8 @@
 //!    same `404` as an unknown ID). It must be a `project` template (`422` for an issue
 //!    template); a tenant folder with a broken `template.yaml` is `422` with the pointer.
 //! 3. `edit` on `parent_id` (agents within their scope: the scope's subtree and `max_role`),
-//!    which must be a live folder (`422`).
+//!    which must be a live folder (`422`), and never the tenant template folder or a folder
+//!    inside it (`422`, pointer `/parent_id`: the copy would copy the new project into itself).
 //! 4. Guests and agents of guests: the tenant policy `guests_create_resources` (`403
 //!    permission_denied`, hint `guests_create_resources`), for every template.
 //! 5. The body: the name rules of nodes, `version` (when given) equal to the template's
@@ -20,20 +21,27 @@
 //!    grantees, and no grantees for an app role placeholder (`422`; an app role goes live with
 //!    the first publish, so it stays open: provisional decision L2-D4).
 //!
-//! Then it writes the project folder `name` under the parent (`409` on a name clash), its
-//! `project.yaml` with `template_ref` (the template ID and version) and the setup row, and
-//! answers `202` with the setup. A failure after the folder exists moves it to the trash (or
-//! renames it when the caller may not trash), so no half project stays without a setup.
+//! 6. At most [`MAX_RUNNING_SETUPS`] running setups per tenant (`409 conflict`; provisional,
+//!    a benchmark sets the value with the person). The write of the setup row counts again in
+//!    the same transaction (a lock of the tenant's setups), so requests at the same time never
+//!    pass the cap together.
+//!
+//! Then it writes the project folder `name` under the parent (`409` on a name clash) and the
+//! setup row, and answers `202` with the setup. The writes run on a task of their own, so a
+//! cancelled request never stops between them. A failure after the folder exists moves it to
+//! the trash (or renames it when the caller may not trash), so no half project stays without a
+//! setup. A crash of the process between the two commits leaves an empty project folder with no
+//! setup (no data, nothing runs); the person trashes it.
 //!
 //! # The steps (a background task of the process)
 //!
 //! | Step `kind` | What it does |
 //! |---|---|
-//! | `file` (always first) | copies the template's files into the project: never `template.yaml`, never the folder `<base>/` of an app archive `<base>.tar.gz` (its files are in the archive; L2-D2), never the template's `project.yaml` (the setup writes its own), never a typed node, link, session, log, memory or `.agents` folder of a tenant template (so a database's data is never copied: L2-D3), and in an `issues` folder only `issue_template` files (never report attachments). A folder that a `folder` step declares gets that type when the copy makes it |
+//! | `file` (always first) | writes `project.yaml`: the template's own root `project.yaml` (agent settings, bindings: design 2.7) with `template_ref` (the template ID and version) set, every other key kept; a template without one gives a file with `template_ref` only; a file that is not a YAML map fails the step. Then copies the template's files into the project: never `template.yaml`, never the folder `<base>/` of an app archive `<base>.tar.gz` (its files are in the archive; L2-D2), never the template's `project.yaml` (the setup writes its own), never a typed node, link, session, log, memory or `.agents` folder of a tenant template (so a database's data is never copied: L2-D3), and in an `issues` folder only `issue_template` files (never report attachments). A folder that a `folder` step declares gets that type when the copy makes it |
 //! | `folder`, `smart_folder` | makes the folder `path` with its `type` (also the folders on the way), or keeps the copied one; with `from` other than `path`, copies the project's folder `from` there |
 //! | `database` | `createDatabase` as the caller with the template's manifest, waits until it is `ready`, then runs the `.sql` files of `migrations` in name order and the sample data through D-2's migration run (see below) |
 //! | `app` | `createApp` as the caller |
-//! | `preview` | `createAppDeployment` as the caller (the deployer) from the project's copy of the archive (`source.kind: file`): every check of that operation applies (bindings, secrets, quota, plan); waits until the preview is `ready` or `failed` |
+//! | `preview` | the binding check of the template's app (below), then `createAppDeployment` as the caller (the deployer) from the exact version of the archive that the file step copied (`source.kind: file`, `version_id` pinned, so another editor of the project cannot swap the archive): every check of that operation applies too (bindings, secrets, quota, plan); waits until the preview is `ready` or `failed` |
 //! | `issue_template` | for each `issues` folder of the setup without an issue template after the copy: the gallery's `bug`, `feature` and `question` as files of type `issue_template` that name the template (`template_ref`; L2-D5) |
 //! | `grants` (always last) | each named placeholder gets its grantees through `addGrant` as the caller (the normal grant rules: `share` on the node, the caller's role and scope), on `on` (default the project folder) |
 //!
@@ -50,9 +58,24 @@
 //! `view`). The database is made empty (`source` none), never as a copy of another database, so
 //! no `full` data reaches it.
 //!
+//! **The binding check of a template's app** (confused deputy). The preview runs the template
+//! author's code with bindings that resolve with the caller's rights, and the caller never saw
+//! the manifest. So before the deployment, the setup reads `app.yaml` from the pinned archive
+//! version (bounded by the plan's archive limits, at most two archives at once per process) and
+//! fails the step, with nothing deployed, for every binding that is not a path relative to the
+//! app node that stays inside the new project ([`binding_inside_project`]): an absolute path,
+//! `node:<uuid>`, a `..` path that leaves the project and every API binding. An archive that
+//! cannot be read fails the step too (fail closed).
+//!
+//! **An agent's setup** checks before each step, before each try of a migration and while it
+//! waits for a preview that the agent is still active, acts for the same user and has the scope
+//! of the request (`AgentStore::authenticate`); else the running step fails with
+//! [`AGENT_GONE_MESSAGE`] (a wider scope does not widen the setup either).
+//!
 //! Messages are written for every reader of the setup (`view`): a failed preview names its
 //! stage, the stage's error code and the deployment, never the stage's own text (it can hold log
-//! lines, which `getAppDeployment` shows with `edit` only).
+//! lines, which `getAppDeployment` shows with `edit` only); a deployment refused before it exists
+//! names the error code (and a hint that is a plain code, such as `binding_not_allowed`) only.
 //!
 //! A step that fails ends the setup as `failed` with the step's message; the steps after it are
 //! `skipped`, and what the earlier steps made stays (no rollback; the person can trash the
@@ -77,7 +100,8 @@
 //!
 //! `view` on the project folder (else the same `404` as an unknown setup). With `wait`, the
 //! answer is held up to 30 seconds until the setup changes (state, a step's state, a node or a
-//! message), like `getAppDeployment`.
+//! message), like `getAppDeployment`. A held call reads the store at most every
+//! `MIN_READ_GAP` (250 ms), also when writes of other setups wake it.
 
 pub mod store;
 #[cfg(test)]
@@ -93,7 +117,7 @@ use crate::apps::deployments::{CreateDeployment, SourceRequest};
 use crate::authz::{self, Role};
 use crate::databases::CreateDatabase;
 use crate::error::{ApiError, Error, ErrorCode, Result};
-use crate::ids::NodeId;
+use crate::ids::{NodeId, VersionId};
 use crate::nodes::{ChildOrder, CopyRequest, NewNode, Node, NodeKind, OnConflict};
 use crate::paging::PageRequest;
 use crate::services::Services;
@@ -150,6 +174,19 @@ pub const STALE_MESSAGE: &str =
 pub const DEADLINE_MESSAGE: &str = "the setup took too long and was stopped";
 /// The message of a step that failed on an internal error (details in the server log).
 const INTERNAL_MESSAGE: &str = "an internal error stopped this step";
+/// The message of a step of an agent's setup whose agent is disabled, deleted or has another
+/// scope than at the request.
+pub const AGENT_GONE_MESSAGE: &str =
+    "the agent that started the setup is no longer active or its scope changed";
+/// The most setups of one tenant that run at once (provisional: a benchmark sets it with the
+/// person; `review-l2-fix.md`).
+pub const MAX_RUNNING_SETUPS: usize = 5;
+/// The shortest time between two reads of a held `getTemplateSetup` (a write of another setup
+/// wakes every held call of the process).
+const MIN_READ_GAP: Duration = Duration::from_millis(250);
+/// The app archives that the setups of this process read at once (each up to the plan's archive
+/// limit in memory).
+static ARCHIVE_CHECKS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(2);
 
 // ---------------------------------------------------------------------------- the contract
 
@@ -502,6 +539,15 @@ pub async fn instantiate(
     if parent.kind != NodeKind::Folder || parent.trashed_at.is_some() {
         return Err(invalid("/parent_id", "the parent is not a folder"));
     }
+    // Never into the template itself: the copy would copy the new project again and again.
+    if let Origin::Tenant { folder, .. } = &origin
+        && inside(s, ctx, req.parent_id, folder.id).await?
+    {
+        return Err(invalid(
+            "/parent_id",
+            "the new project cannot be inside its own template",
+        ));
+    }
     // 4. Guests.
     check_guest_policy(s, ctx).await?;
     // 5. The body.
@@ -521,7 +567,11 @@ pub async fn instantiate(
         .unwrap_or_default();
     let mut filled = Vec::new();
     for (key, grantees) in &req.placeholders {
-        let pointer = format!("/placeholders/{key}");
+        // RFC 6901: `~` and `/` of the key are escaped.
+        let pointer = format!(
+            "/placeholders/{}",
+            key.replace('~', "~0").replace('/', "~1")
+        );
         let Some(p) = placeholders.get(key) else {
             return Err(invalid(&pointer, "the template has no such placeholder"));
         };
@@ -582,14 +632,76 @@ pub async fn instantiate(
         ));
     }
 
-    // Writes: the project folder, project.yaml, the setup row.
+    // At most MAX_RUNNING_SETUPS running setups per tenant: refused before anything is
+    // written (and again with the write of the setup row, for requests at the same time).
+    if s.template_setups.count_running(ctx.tenant).await? >= MAX_RUNNING_SETUPS {
+        return Err(too_many_setups());
+    }
+
+    // Writes: the project folder and the setup row (the file step writes `project.yaml`). They
+    // run on a task of their own, so a request that is cancelled (the client went away) never
+    // stops between the folder and the row or skips the clean-up.
+    let plan = Plan {
+        origin,
+        actions,
+        filled,
+        template_id: id,
+        template_version: version,
+        archive_folders,
+    };
+    let (s2, ctx2, public_url) = (s.clone(), ctx.clone(), public_url.to_string());
+    tokio::spawn(crate::authz::in_current_request(async move {
+        start(
+            s2,
+            ctx2,
+            req.parent_id,
+            name,
+            steps,
+            open_placeholders,
+            plan,
+            public_url,
+        )
+        .await
+    }))
+    .await
+    .map_err(|e| Error::Internal(format!("templates: the start of a setup stopped: {e}")))?
+}
+
+/// `409`: the tenant has [`MAX_RUNNING_SETUPS`] running setups.
+fn too_many_setups() -> Error {
+    Error::Api(
+        ApiError::new(
+            ErrorCode::Conflict,
+            format!("this space already runs {MAX_RUNNING_SETUPS} template setups"),
+        )
+        .with_hint("wait until a setup ends (getTemplateSetup), then try again"),
+    )
+}
+
+/// Whether `node` is `ancestor` or inside it.
+async fn inside(s: &Services, ctx: &Context, node: NodeId, ancestor: NodeId) -> Result<bool> {
+    Ok(node == ancestor || s.nodes.ancestors(ctx, node).await?.contains(&ancestor))
+}
+
+/// The writes of [`instantiate`] and the start of the runner.
+#[allow(clippy::too_many_arguments)]
+async fn start(
+    s: Services,
+    ctx: Context,
+    parent_id: NodeId,
+    name: String,
+    steps: Vec<Step>,
+    open_placeholders: Vec<String>,
+    plan: Plan,
+    public_url: String,
+) -> Result<TemplateSetup> {
     let project = s
         .nodes
         .create(
-            ctx,
+            &ctx,
             NewNode {
-                parent_id: req.parent_id,
-                name: name.clone(),
+                parent_id,
+                name,
                 kind: NodeKind::Folder,
                 node_type: None,
                 link: None,
@@ -601,8 +713,8 @@ pub async fn instantiate(
     let row = SetupRow {
         tenant_id: ctx.tenant,
         id: Uuid::now_v7(),
-        template_id: id.clone(),
-        template_version: version.clone(),
+        template_id: plan.template_id.clone(),
+        template_version: plan.template_version.clone(),
         project_node_id: project.id,
         state: SetupState::Running,
         steps,
@@ -611,31 +723,21 @@ pub async fn instantiate(
         created_at: crate::now(),
         finished_at: None,
     };
-    let started = async {
-        write_file(
-            s,
-            ctx,
-            project.id,
-            PROJECT_FILE,
-            Bytes::from(project_text(&id, &version)),
-            None,
-        )
-        .await?;
-        s.template_setups.insert(&row).await
+    match s
+        .template_setups
+        .insert_within(&row, MAX_RUNNING_SETUPS)
+        .await
+    {
+        Ok(true) => {}
+        Ok(false) => {
+            drop_project(&s, &ctx, &project).await;
+            return Err(too_many_setups());
+        }
+        Err(e) => {
+            drop_project(&s, &ctx, &project).await;
+            return Err(e);
+        }
     }
-    .await;
-    if let Err(e) = started {
-        drop_project(s, ctx, &project).await;
-        return Err(e);
-    }
-    let plan = Plan {
-        origin,
-        actions,
-        filled,
-        template_id: id,
-        template_version: version,
-        archive_folders,
-    };
     let runner = Runner {
         s: s.clone(),
         ctx: ctx.clone(),
@@ -643,10 +745,11 @@ pub async fn instantiate(
         project: project.clone(),
         steps: row.steps.clone(),
         made: Vec::new(),
-        nodes_created: 2,
+        nodes_created: 1,
         open: row.open_placeholders.len(),
         current: 0,
-        public_url: public_url.to_string(),
+        public_url,
+        archives: HashMap::new(),
         plan,
     };
     // The steps read what the request wrote (the freshness floor of the request).
@@ -673,15 +776,66 @@ async fn in_excluded_place(s: &Services, ctx: &Context, folder: &Node) -> Result
             .any(excluded_container))
 }
 
-/// The text of `project.yaml`: one comment line, then JSON (JSON is YAML).
-pub fn project_text(template_id: &str, version: &str) -> String {
+/// The text of `project.yaml`: one comment line, then JSON (JSON is YAML). `base` is the
+/// template's own `project.yaml` (agent settings, bindings: design 2.7) as a map: every key
+/// stays, `template_ref` is set.
+pub fn project_text(
+    template_id: &str,
+    version: &str,
+    base: Option<serde_json::Map<String, Value>>,
+) -> String {
+    let mut map = base.unwrap_or_default();
+    map.insert(
+        "template_ref".into(),
+        json!({ "template_id": template_id, "version": version }),
+    );
     format!(
         "# project.yaml, made by instantiateTemplate: the template this project came from\n{}\n",
-        serde_json::to_string_pretty(&json!({
-            "template_ref": { "template_id": template_id, "version": version }
-        }))
-        .unwrap_or_default()
+        serde_json::to_string_pretty(&Value::Object(map)).unwrap_or_default()
     )
+}
+
+/// The template's own root `project.yaml` as a map, or `None` when it has none. A file that is
+/// not a YAML map fails the step (never replaced without a word).
+async fn template_project_file(
+    s: &Services,
+    ctx: &Context,
+    origin: &Origin,
+) -> Result<Option<serde_json::Map<String, Value>>> {
+    let bytes = match origin {
+        Origin::Gallery(t) => match t
+            .files
+            .iter()
+            .find(|(p, _)| crate::nodes::name_key(p) == PROJECT_FILE)
+        {
+            Some((_, b)) if b.len() > MAX_READ_BYTES => {
+                return Err(step_failed("the template's project.yaml is too large"));
+            }
+            Some((_, b)) => b.clone(),
+            None => return Ok(None),
+        },
+        Origin::Tenant { folder, .. } => {
+            let kids = children(s, ctx, folder.id, crate::nodes::rules::MAX_COPY_NODES).await?;
+            match kids.into_iter().find(|n| {
+                n.kind == NodeKind::File && crate::nodes::name_key(&n.name) == PROJECT_FILE
+            }) {
+                Some(n) => read_node(s, ctx, &n, PROJECT_FILE).await?,
+                None => return Ok(None),
+            }
+        }
+    };
+    let not_a_map = || {
+        step_failed(
+            "the template's project.yaml is not a YAML map; fix it in the template and start again",
+        )
+    };
+    let text = std::str::from_utf8(&bytes).map_err(|_| not_a_map())?;
+    match crate::apps::deployments::yaml::parse(text) {
+        Ok(Value::Object(m)) => Ok(Some(m)),
+        // Empty, or comments only.
+        Ok(Value::Null) => Ok(None),
+        _ => Err(not_a_map()),
+    }
 }
 
 /// Moves a project folder whose setup could not start to the trash; a caller who may not trash
@@ -743,6 +897,7 @@ pub async fn get(s: &Services, ctx: &Context, id: Uuid, wait: Duration) -> Resul
         let notified = store.changed().notified();
         tokio::pin!(notified);
         notified.as_mut().enable();
+        let read_at = tokio::time::Instant::now();
         let now = store
             .get(ctx.tenant, id)
             .await?
@@ -755,6 +910,10 @@ pub async fn get(s: &Services, ctx: &Context, id: Uuid, wait: Duration) -> Resul
             _ = &mut notified => {}
             _ = tokio::time::sleep(left.min(POLL_EVERY)) => {}
         }
+        // Every write of this process wakes every held call (also of other setups and
+        // tenants): never more than one read per MIN_READ_GAP (a change in the gap is seen by
+        // the next read).
+        tokio::time::sleep_until((read_at + MIN_READ_GAP).min(deadline)).await;
     }
 }
 
@@ -790,7 +949,8 @@ struct Runner {
     steps: Vec<Step>,
     /// The node each step made (by step index).
     made: Vec<Option<NodeId>>,
-    /// The nodes the setup made (the project folder and `project.yaml` to start with).
+    /// The nodes the setup made (the project folder to start with; the file step adds
+    /// `project.yaml`).
     nodes_created: u64,
     /// The count of open placeholders (the journal entry).
     open: usize,
@@ -798,6 +958,9 @@ struct Runner {
     current: usize,
     /// The public origin (the grant prompt URL of an agent's migration).
     public_url: String,
+    /// The app archives the file step copied (`name_key` of the path in the project), with
+    /// the version it wrote: the preview deploys exactly that version.
+    archives: HashMap<String, (NodeId, VersionId)>,
     plan: Plan,
 }
 
@@ -859,6 +1022,26 @@ impl Runner {
         }
     }
 
+    /// For an agent's setup: the agent is still active, acts for the same user and has the
+    /// scope of the request (a wider scope does not widen the setup either). Else the running
+    /// step fails with [`AGENT_GONE_MESSAGE`].
+    async fn still_active(&self) -> Result<()> {
+        if !self.ctx.actor.is_agent() {
+            return Ok(());
+        }
+        let id = crate::ids::AgentId(self.ctx.actor.actor.id.0);
+        match self.s.agents.authenticate(self.ctx.tenant, id).await {
+            Ok(a)
+                if Some(a.owner_id) == self.ctx.actor.on_behalf_of
+                    && Some(a.scope.as_scope()) == self.ctx.scope =>
+            {
+                Ok(())
+            }
+            Ok(_) | Err(Error::Api(_)) => Err(step_failed(AGENT_GONE_MESSAGE)),
+            Err(e) => Err(e),
+        }
+    }
+
     async fn run_steps(&mut self) {
         let project_path = match self.s.nodes.path_of(&self.ctx, self.project.id).await {
             Ok(p) => p,
@@ -876,7 +1059,11 @@ impl Runner {
                 return;
             }
             let action = self.plan.actions[i].clone();
-            match self.run_action(&action, &project_path).await {
+            let result = match self.still_active().await {
+                Ok(()) => self.run_action(&action, &project_path).await,
+                Err(e) => Err(e),
+            };
+            match result {
                 Ok(node) => {
                     self.made[i] = node;
                     self.steps[i].node_id = node;
@@ -919,6 +1106,36 @@ impl Runner {
                         _ => None,
                     })
                     .collect();
+                // project.yaml: the template's own (when it has one) with `template_ref`.
+                let base = template_project_file(&self.s, &self.ctx, &self.plan.origin).await?;
+                write_file(
+                    &self.s,
+                    &self.ctx,
+                    self.project.id,
+                    PROJECT_FILE,
+                    Bytes::from(project_text(
+                        &self.plan.template_id,
+                        &self.plan.template_version,
+                        base,
+                    )),
+                    None,
+                )
+                .await?;
+                self.nodes_created += 1;
+                let mut copied = Copied {
+                    archives: self
+                        .plan
+                        .actions
+                        .iter()
+                        .filter_map(|a| match a {
+                            Action::Preview { archive, .. } => Some(crate::nodes::name_key(
+                                &super::manifest::normal_path(archive),
+                            )),
+                            _ => None,
+                        })
+                        .collect(),
+                    found: HashMap::new(),
+                };
                 let n = match &self.plan.origin {
                     Origin::Gallery(t) => {
                         copy_gallery(
@@ -928,6 +1145,7 @@ impl Runner {
                             t,
                             &self.plan.archive_folders,
                             &types,
+                            &mut copied,
                         )
                         .await?
                     }
@@ -939,6 +1157,12 @@ impl Runner {
                                 "the template is now inside a folder whose files are never copied",
                             ));
                         }
+                        // The project (or the template) may have moved since the `202`.
+                        if inside(&self.s, &self.ctx, self.project.id, folder.id).await? {
+                            return Err(step_failed(
+                                "the project is now inside its own template; move it out and start again",
+                            ));
+                        }
                         copy_tenant(
                             &self.s,
                             &self.ctx,
@@ -946,11 +1170,13 @@ impl Runner {
                             self.project.id,
                             &self.plan.archive_folders,
                             &types,
+                            Some(&mut copied),
                         )
                         .await?
                     }
                 };
                 self.nodes_created += n;
+                self.archives = copied.found;
                 Ok(None)
             }
             Action::Folder {
@@ -1010,7 +1236,7 @@ impl Runner {
                 let app = self.made[*app_step].ok_or_else(|| {
                     Error::Internal("templates: a preview without its app".into())
                 })?;
-                self.preview(app, project_path, archive).await?;
+                self.preview(app, archive).await?;
                 Ok(Some(app))
             }
             Action::IssueTemplates { folder_step } => {
@@ -1156,6 +1382,8 @@ impl Runner {
             .collect::<Result<HashMap<_, _>>>()?;
         let mut approval_id = None;
         loop {
+            // The agent may be disabled or its scope changed while the step waits.
+            self.still_active().await?;
             let req = ApplyMigration {
                 name: name.to_string(),
                 up: up.clone(),
@@ -1213,21 +1441,24 @@ impl Runner {
         Ok(())
     }
 
-    /// The preview step: `createAppDeployment` as the caller, then the wait for its end.
-    async fn preview(&mut self, app: NodeId, project_path: &str, archive: &str) -> Result<()> {
+    /// The preview step: the binding check of the template's app on the exact archive version
+    /// the file step copied, then `createAppDeployment` as the caller with that version, then
+    /// the wait for its end.
+    async fn preview(&mut self, app: NodeId, archive: &str) -> Result<()> {
         let s = self.s.clone();
         let ctx = self.ctx.clone();
-        let file = child_at(&s, &ctx, self.project.id, project_path, archive)
-            .await?
-            .filter(|n| n.kind == NodeKind::File)
-            .ok_or_else(|| {
-                step_failed(format!("the app archive {archive:?} is not in the project"))
-            })?;
+        let key = crate::nodes::name_key(&super::manifest::normal_path(archive));
+        let (file, version) = *self.archives.get(&key).ok_or_else(|| {
+            step_failed(format!("the app archive {archive:?} is not in the project"))
+        })?;
+        check_app_bindings(&s, &ctx, file, version, archive).await?;
         let req = || CreateDeployment {
             source: SourceRequest {
                 kind: "file".into(),
-                node_id: file.id,
-                version_id: None,
+                node_id: file,
+                // Pinned: another editor of the project cannot swap the archive between the
+                // check and the deployment.
+                version_id: Some(version),
             },
             label: Some("from the template".into()),
             draft: None,
@@ -1245,11 +1476,12 @@ impl Runner {
                     tries += 1;
                     tokio::time::sleep(Duration::from_millis(500)).await;
                 }
-                Err(e) => return Err(e),
+                Err(e) => return Err(start_failed(e)),
             }
         };
         let mut now = d;
         while now.state.is_moving() {
+            self.still_active().await?;
             now = s.apps.get_deployment(&ctx, app, now.id, MAX_WAIT).await?;
         }
         if now.state == crate::apps::store::DeploymentState::Ready {
@@ -1284,16 +1516,134 @@ impl Runner {
 
 // ---------------------------------------------------------------------------- the steps
 
-/// D-2's name pattern: four digits, `_`, then lower-case letters, digits and `_`.
-pub fn valid_migration_name(name: &str) -> bool {
-    let b = name.as_bytes();
-    b.len() >= 6
-        && b.len() <= 105
-        && b[..4].iter().all(u8::is_ascii_digit)
-        && b[4] == b'_'
-        && b[5..]
-            .iter()
-            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || *c == b'_')
+/// A refusal of `createAppDeployment` before a deployment exists, for a message that every
+/// `view` reader of the setup sees: the error code and a hint only when it is a plain code
+/// (`binding_not_allowed`), never the error's own text (archive entry names, validation text).
+fn start_failed(e: Error) -> Error {
+    match e {
+        Error::Api(a) => {
+            let hint = a
+                .hint
+                .as_deref()
+                .filter(|h| {
+                    !h.is_empty()
+                        && h.len() <= 64
+                        && h.bytes().all(|c| c.is_ascii_lowercase() || c == b'_')
+                })
+                .map(|h| format!(", {h}"))
+                .unwrap_or_default();
+            step_failed(format!(
+                "the preview could not start ({}{hint}); createAppDeployment from the project's archive shows why",
+                a.code.as_str()
+            ))
+        }
+        other => other,
+    }
+}
+
+/// Whether a binding of a template's app stays inside the new project: a `node` path relative
+/// to the app node that never goes above the project folder and ends below it. Never an
+/// absolute path, `node:<uuid>` or an API binding.
+pub fn binding_inside_project(b: &Value) -> bool {
+    if b.get("api").is_some() {
+        return false;
+    }
+    let Some(reference) = b.get("node").and_then(Value::as_str) else {
+        return false;
+    };
+    let Some(crate::apps::bindings::NodeRef::Relative(segs)) =
+        crate::apps::bindings::parse_node_ref(reference)
+    else {
+        return false;
+    };
+    // The app node is a child of the project folder (depth 1); `..` is its folder (depth 0).
+    let mut depth: i64 = 1;
+    for seg in &segs {
+        match seg.as_str() {
+            "" | "." => {}
+            ".." => {
+                depth -= 1;
+                if depth < 0 {
+                    return false;
+                }
+            }
+            _ => depth += 1,
+        }
+    }
+    depth >= 1
+}
+
+/// The binding check of a template's app (confused deputy): the preview deploys the template
+/// author's code with the caller's rights, so each binding of its `app.yaml` must name a node
+/// of the new project ([`binding_inside_project`]). Reads the exact version the file step
+/// copied, bounded by the plan's archive limits, at most [`ARCHIVE_CHECKS`] at once per process.
+/// An archive that cannot be read, or whose `app.yaml` is missing or not valid YAML, fails the
+/// step (fail closed).
+async fn check_app_bindings(
+    s: &Services,
+    ctx: &Context,
+    file: NodeId,
+    version: VersionId,
+    archive: &str,
+) -> Result<()> {
+    use crate::apps::archive;
+    let unreadable = || {
+        step_failed(format!(
+            "the app archive {archive:?} is not a valid app archive with an app.yaml; createAppDeployment from the archive shows why"
+        ))
+    };
+    let plan = crate::apps::plan::AppPlanLimits::of(s.tenants.find(ctx.tenant).await?.plan);
+    let limits = archive::Limits::of(&plan);
+    let _permit = ARCHIVE_CHECKS
+        .acquire()
+        .await
+        .map_err(|_| Error::Internal("templates: the archive checks are closed".into()))?;
+    let content = s
+        .transfers
+        .open_content(ctx, file, Some(version), None)
+        .await?;
+    if content.total_size > limits.max_total_bytes {
+        return Err(step_failed(format!(
+            "the app archive {archive:?} is larger than the plan allows"
+        )));
+    }
+    let mut bytes = Vec::with_capacity(content.total_size as usize);
+    let mut body = content.body;
+    while let Some(chunk) = body.next().await {
+        let chunk = chunk?;
+        if (bytes.len() + chunk.len()) as u64 > limits.max_total_bytes {
+            return Err(step_failed(format!(
+                "the app archive {archive:?} is larger than the plan allows"
+            )));
+        }
+        bytes.extend_from_slice(&chunk);
+    }
+    // Unpacking inflates: CPU work on the blocking pool.
+    let bindings = tokio::task::spawn_blocking(move || {
+        let unpacked = archive::unpack(&bytes, &limits).ok()?;
+        let entry = unpacked.get("app.yaml")?;
+        let text = std::str::from_utf8(&entry.data).ok()?;
+        let manifest = crate::apps::deployments::yaml::parse(text).ok()?;
+        Some(manifest.get("bindings").cloned())
+    })
+    .await
+    .map_err(|e| Error::Internal(format!("templates: the archive check stopped: {e}")))?
+    .ok_or_else(unreadable)?;
+    let Some(bindings) = bindings else {
+        return Ok(());
+    };
+    let Some(map) = bindings.as_object() else {
+        return Err(unreadable());
+    };
+    for (name, b) in map {
+        if !binding_inside_project(b) {
+            let shown: String = name.escape_debug().take(64).collect();
+            return Err(step_failed(format!(
+                "the binding \"{shown}\" of the template's app names a node outside the new project, or an API; a template's app binds only nodes of its project (binding_not_allowed)"
+            )));
+        }
+    }
+    Ok(())
 }
 
 /// The content type of a file by its name.
@@ -1326,6 +1676,18 @@ async fn write_file(
     data: Bytes,
     node_type: Option<&str>,
 ) -> Result<Node> {
+    Ok(write_file_v(s, ctx, parent, name, data, node_type).await?.0)
+}
+
+/// [`write_file`], with the version it wrote.
+async fn write_file_v(
+    s: &Services,
+    ctx: &Context,
+    parent: NodeId,
+    name: &str,
+    data: Bytes,
+    node_type: Option<&str>,
+) -> Result<(Node, VersionId)> {
     let ct = content_type(name);
     let file = s
         .nodes
@@ -1342,10 +1704,33 @@ async fn write_file(
         )
         .await?
         .value;
-    s.transfers
+    let version = s
+        .transfers
         .put_content_with(ctx, file.id, data, Some(ct.to_string()), None, false)
-        .await?;
-    Ok(file)
+        .await?
+        .value
+        .1
+        .id;
+    Ok((file, version))
+}
+
+/// The app archives that the file step copies, and what it copied of them.
+struct Copied {
+    /// `name_key` of each archive path a preview deploys.
+    archives: Vec<String>,
+    /// The copy of each, with the version the copy wrote.
+    found: HashMap<String, (NodeId, VersionId)>,
+}
+
+impl Copied {
+    fn note(&mut self, path: &str, node: NodeId, version: Option<VersionId>) {
+        let key = crate::nodes::name_key(path);
+        if let Some(v) = version
+            && self.archives.contains(&key)
+        {
+            self.found.insert(key, (node, v));
+        }
+    }
 }
 
 /// Whether `path` (relative, `/` separators) is inside one of `folders`, or is one.
@@ -1375,6 +1760,7 @@ async fn copy_gallery(
     t: &GalleryTemplate,
     archive_folders: &[String],
     types: &HashMap<String, String>,
+    copied: &mut Copied,
 ) -> Result<u64> {
     let mut folders: HashMap<String, NodeId> = HashMap::new();
     let mut made = 0;
@@ -1420,7 +1806,8 @@ async fn copy_gallery(
                 }
             };
         }
-        write_file(s, ctx, parent, name, data.clone(), None).await?;
+        let (file, version) = write_file_v(s, ctx, parent, name, data.clone(), None).await?;
+        copied.note(path, file.id, Some(version));
         made += 1;
     }
     Ok(made)
@@ -1466,6 +1853,7 @@ async fn copy_tenant(
     project: NodeId,
     archive_folders: &[String],
     types: &HashMap<String, String>,
+    mut copied: Option<&mut Copied>,
 ) -> Result<u64> {
     let max = crate::nodes::rules::MAX_COPY_NODES;
     let mut made: u64 = 0;
@@ -1532,7 +1920,8 @@ async fn copy_tenant(
                     if root_file || under(&crel, archive_folders) {
                         continue;
                     }
-                    s.nodes
+                    let copy = s
+                        .nodes
                         .copy(
                             ctx,
                             child.id,
@@ -1542,7 +1931,11 @@ async fn copy_tenant(
                                 on_conflict: OnConflict::Fail,
                             },
                         )
-                        .await?;
+                        .await?
+                        .value;
+                    if let Some(c) = copied.as_deref_mut() {
+                        c.note(&crel, copy.id, copy.head_version);
+                    }
                 }
             }
             made += 1;
@@ -1662,7 +2055,7 @@ async fn ensure_folder(
                 .value;
             // The copy rules of the template copy (never a typed node, link, session, log,
             // memory or attachment), never the generic copy (which copies a database's data).
-            let n = copy_tenant(s, ctx, &src, copied.id, &[], &HashMap::new()).await?;
+            let n = copy_tenant(s, ctx, &src, copied.id, &[], &HashMap::new(), None).await?;
             return Ok((copied.id, made + 1 + n));
         }
         parent = s
