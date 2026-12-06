@@ -118,6 +118,14 @@ impl IssueStore for MemoryIssueStore {
             .map(|n| n.owner_id))
     }
 
+    async fn app_exists(&self, tenant: TenantId, app: NodeId) -> Result<bool> {
+        Ok(self.nodes.peek(app).is_some_and(|n| {
+            n.tenant_id == tenant
+                && n.kind == NodeKind::Typed
+                && n.node_type.as_deref() == Some(crate::apps::NODE_TYPE)
+        }))
+    }
+
     async fn report(&self, tenant: TenantId, node: NodeId) -> Result<Option<ReportRow>> {
         Ok(self.lock().reports.get(&(tenant, node)).cloned())
     }
@@ -229,7 +237,17 @@ impl IssueStore for MemoryIssueStore {
                 },
             )?;
         }
-        inner.rows.insert((ctx.tenant, w.node), w.row);
+        // As on Postgres: an existing row keeps its counts and its app link.
+        let mut row = w.row;
+        if let Some(old) = inner.rows.get(&(ctx.tenant, w.node)) {
+            row.app_node_id = old.app_node_id;
+            row.occurrences = old.occurrences;
+            row.users = old.users;
+            row.first_seen_at = old.first_seen_at;
+            row.last_seen_at = old.last_seen_at;
+            row.first_version_id = old.first_version_id;
+        }
+        inner.rows.insert((ctx.tenant, w.node), row);
         Ok(Written {
             value: version,
             change: ChangeInfo {

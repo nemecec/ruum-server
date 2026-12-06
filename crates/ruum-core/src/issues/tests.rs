@@ -12,6 +12,7 @@ use crate::authz::Role;
 use crate::identity::VerifiedLogin;
 use crate::nodes::{CopyRequest, NewNode, NodeKind, OnConflict};
 use crate::paging::{Cursor, PageRequest};
+use crate::providers::Provider;
 use crate::providers::deliveries::{Backoff, DeliveryWorker};
 use crate::sharing::Grantee;
 use crate::templates::{DirTemplateSource, LoadOptions, TemplateService};
@@ -981,4 +982,219 @@ fn node_names_come_from_titles() {
     assert_eq!(service::node_name("  .. "), "issue");
     assert_eq!(service::node_name("x\u{0}y"), "x y");
     assert_eq!(service::node_name(&"z".repeat(400)).chars().count(), 120);
+}
+
+/// Review of X-1, finding 1: naming an agent as the assignee is not its use.
+#[tokio::test]
+async fn assigning_an_agent_does_not_mark_it_as_used() {
+    let w = world().await;
+    let i = w.file(&w.m(), w.req("for the agent")).await.unwrap();
+    let agent = w.agent(w.member, Role::Edit).await;
+    let id = crate::ids::AgentId(agent.actor.actor.id.0);
+    let before = w.s.agents.get(&w.m(), id).await.unwrap().last_used_at;
+    assert_eq!(before, None);
+    w.update(&w.m(), i.node.id, json!({ "assignee": id.0 }))
+        .await
+        .unwrap();
+    let after = w.s.agents.get(&w.m(), id).await.unwrap().last_used_at;
+    assert_eq!(after, None, "the assignment wrote last_used_at");
+}
+
+/// Review of X-1, finding 2: the fields follow draft 2020-12 whatever `$schema` says, as the
+/// template check (L-1) read the schema.
+#[test]
+fn issue_fields_are_checked_as_draft_2020_12() {
+    let schema = json!({
+        "$schema": "http://json-schema.org/draft-04/schema#",
+        "type": "object",
+        "properties": { "a": { "type": "integer" }, "b": { "type": "integer" } },
+        "dependentRequired": { "a": ["b"] },
+    });
+    let mut fields = Map::new();
+    fields.insert("a".into(), json!(1));
+    assert!(
+        super::service::check_fields_for_tests(&schema, &fields).is_err(),
+        "dependentRequired (2020-12) is enforced"
+    );
+    fields.insert("b".into(), json!(2));
+    assert!(super::service::check_fields_for_tests(&schema, &fields).is_ok());
+}
+
+/// Second Kimi review of X-1, finding 1: a change before the `copied` hook waits (409), and
+/// the hook makes the copy the copier's even when a row is there.
+#[tokio::test]
+async fn a_copy_cannot_be_changed_before_its_hook_and_never_keeps_a_platform_source() {
+    let w = world().await;
+    let app = w.app().await;
+    let i = w.report_issue(app).await;
+    let copy =
+        w.s.nodes
+            .copy(
+                &w.m(),
+                i.node.id,
+                CopyRequest {
+                    parent_id: w.folder,
+                    name: Some("early copy".into()),
+                    on_conflict: OnConflict::Fail,
+                },
+            )
+            .await
+            .unwrap()
+            .value;
+    assert_eq!(
+        code(
+            w.update(&w.m(), copy.id, json!({ "title": "too early" }))
+                .await
+        ),
+        ErrorCode::Conflict
+    );
+    assert!(
+        w.s.issues
+            .store()
+            .get(w.team.id, copy.id)
+            .await
+            .unwrap()
+            .is_none(),
+        "the refused change made no row"
+    );
+    w.deliver().await;
+    let row =
+        w.s.issues
+            .store()
+            .get(w.team.id, copy.id)
+            .await
+            .unwrap()
+            .unwrap();
+    assert_eq!(row.source, IssueSource::Person);
+    let c = w
+        .update(&w.m(), copy.id, json!({ "title": "now" }))
+        .await
+        .unwrap();
+    assert_eq!(c.content.source, IssueSource::Person);
+}
+
+async fn row_of(w: &World, id: NodeId) -> super::store::IssueRow {
+    w.s.issues
+        .store()
+        .get(w.team.id, id)
+        .await
+        .unwrap()
+        .unwrap()
+}
+
+/// Second Kimi review of X-1, finding 4: after the purge of its app an issue can still be
+/// changed and copied; the content keeps the link as history, the rows link no app.
+#[tokio::test]
+async fn an_issue_of_a_purged_app_is_changed_and_copied() {
+    let w = world().await;
+    let app = w.app().await;
+    let mut req = w.req("of a purged app");
+    req.app_id = Some(app);
+    let i = w.file(&w.m(), req).await.unwrap();
+    w.s.nodes.trash(&w.o(), app, None).await.unwrap();
+    w.s.nodes.purge(&w.o(), app).await.unwrap();
+    w.deliver().await;
+    assert_eq!(row_of(&w, i.node.id).await.app_node_id, None);
+    let changed = w
+        .update(&w.m(), i.node.id, json!({ "title": "still works" }))
+        .await
+        .unwrap();
+    assert_eq!(changed.content.links.app_id, Some(app));
+    assert_eq!(row_of(&w, i.node.id).await.app_node_id, None);
+    let copy =
+        w.s.nodes
+            .copy(
+                &w.m(),
+                i.node.id,
+                CopyRequest {
+                    parent_id: w.folder,
+                    name: Some("copy of purged app's".into()),
+                    on_conflict: OnConflict::Fail,
+                },
+            )
+            .await
+            .unwrap()
+            .value;
+    w.deliver().await;
+    assert_eq!(row_of(&w, copy.id).await.app_node_id, None);
+}
+
+/// Second Kimi review of X-1, finding 3: a create that never reached the provider (no row) is
+/// sent again by the reconciler, which writes the row and `issue.created`.
+#[tokio::test]
+async fn the_reconciler_recovers_an_issue_whose_create_failed() {
+    let w = world().await;
+    let model = w.file(&w.m(), w.req("model")).await.unwrap();
+    let (manifest, _) =
+        w.s.issues
+            .store()
+            .content(w.team.id, model.node.id)
+            .await
+            .unwrap()
+            .unwrap();
+    // The node and its version, as `make` writes them, but no provider call (it failed).
+    let node =
+        w.s.nodes
+            .create_typed_checked(
+                &w.m(),
+                NodeId::new(),
+                crate::nodes::NewTyped {
+                    parent_id: w.folder,
+                    name: "lost create".into(),
+                    node_type: NODE_TYPE.into(),
+                    provider: PROVIDER_ID.into(),
+                    manifest,
+                    on_conflict: OnConflict::Fail,
+                },
+                w.member,
+            )
+            .await
+            .unwrap()
+            .value;
+    let status =
+        w.s.issues
+            .provider()
+            .get_typed_node_status(w.team.id, node.id)
+            .await;
+    assert_eq!(code(status), ErrorCode::NotFound);
+    assert_eq!(
+        code(w.update(&w.m(), node.id, json!({ "title": "early" })).await),
+        ErrorCode::Conflict
+    );
+    let round = crate::providers::reconciler::Reconciler::new(
+        w.s.typed_nodes.clone(),
+        w.s.providers.clone(),
+    )
+    .settled(std::time::Duration::ZERO)
+    .run_once()
+    .await
+    .unwrap();
+    assert_eq!(round.created, 1, "{round:?}");
+    assert!(
+        w.s.issues
+            .store()
+            .get(w.team.id, node.id)
+            .await
+            .unwrap()
+            .is_some()
+    );
+    let typed =
+        w.s.typed_nodes
+            .get(w.team.id, node.id)
+            .await
+            .unwrap()
+            .unwrap();
+    assert_eq!(typed.state, crate::providers::ProviderState::Ready);
+    let entries = w.s.journal.read(&w.o(), None, 1000).await.unwrap().items;
+    assert_eq!(
+        entries
+            .iter()
+            .filter(|e| e.node_id == Some(node.id)
+                && e.event == crate::journal::EventType::IssueCreated)
+            .count(),
+        1
+    );
+    w.update(&w.m(), node.id, json!({ "title": "now" }))
+        .await
+        .unwrap();
 }

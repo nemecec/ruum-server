@@ -721,6 +721,20 @@ impl AgentStore for PgAgentStore {
         Ok(agent)
     }
 
+    async fn peek(&self, tenant: TenantId, id: AgentId) -> Result<Option<Agent>> {
+        let mut tx = self.area.system().await?;
+        let r = sqlx::query(crate::sql!(
+            "select {AGENT_COLS} from agents where tenant_id = $1 and id = $2"
+        ))
+        .bind(tenant)
+        .bind(id)
+        .fetch_optional(&mut *tx)
+        .await?;
+        tx.commit().await?;
+        let agent = r.map(|r| agent_from(&r)).transpose()?;
+        Ok(agent.filter(|a| check_live(a).is_ok()))
+    }
+
     async fn activity(
         &self,
         ctx: &Context,

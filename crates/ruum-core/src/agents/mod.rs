@@ -488,6 +488,10 @@ pub trait AgentStore: Send + Sync {
     /// A system lookup of an agent for authentication: the live row (scope, disabled). Fails
     /// with `agent_disabled` for a disabled agent and `unauthenticated` for an unknown one.
     async fn authenticate(&self, tenant: TenantId, id: AgentId) -> Result<Agent>;
+    /// A system read of a live agent of the tenant that writes nothing (no `last_used_at`):
+    /// `None` for an unknown, disabled or expired agent. For checks that name an agent
+    /// without the agent acting (the assignee of an issue, card X-1 review).
+    async fn peek(&self, tenant: TenantId, id: AgentId) -> Result<Option<Agent>>;
     /// The journal entries where the agent is the actor, newest first. The owner or a tenant
     /// admin.
     async fn activity(

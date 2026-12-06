@@ -434,6 +434,9 @@ impl TokenIssuer for MemoryTokenIssuer {
     fn open(&self, purpose: &str, sealed: &str) -> Result<serde_json::Value> {
         self.0.open(purpose, sealed)
     }
+    fn derive_key(&self, purpose: &str) -> [u8; 32] {
+        self.0.derive_key(purpose)
+    }
 }
 
 /// The in-memory identity store.

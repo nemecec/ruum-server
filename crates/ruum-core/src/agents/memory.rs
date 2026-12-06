@@ -591,6 +591,15 @@ impl AgentStore for MemoryAgentStore {
         Ok(a.clone())
     }
 
+    async fn peek(&self, tenant: TenantId, id: AgentId) -> Result<Option<Agent>> {
+        let st = self.area.lock();
+        Ok(st
+            .agents
+            .get(&id)
+            .filter(|a| a.tenant_id == tenant && check_live(a).is_ok())
+            .cloned())
+    }
+
     async fn activity(
         &self,
         ctx: &Context,

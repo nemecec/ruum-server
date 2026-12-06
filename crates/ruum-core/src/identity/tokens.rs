@@ -22,6 +22,9 @@ const ED25519_PKCS8_PREFIX: [u8; 16] = [
     0x30, 0x2e, 0x02, 0x01, 0x00, 0x30, 0x05, 0x06, 0x03, 0x2b, 0x65, 0x70, 0x04, 0x22, 0x04, 0x20,
 ];
 
+/// The BLAKE3 context of the keys that [`TokenIssuer::derive_key`] derives from the seed.
+const DERIVE_CONTEXT: &str = "ruum.space 2026-12 token issuer derived keys v1";
+
 /// Clock skew that verification accepts, in seconds.
 const LEEWAY_SECONDS: u64 = 30;
 
@@ -33,6 +36,8 @@ pub struct JwtTokenIssuer {
     encoding: EncodingKey,
     decoding: DecodingKey,
     jwk: Jwk,
+    /// The root of [`TokenIssuer::derive_key`], derived from the seed (never the seed itself).
+    derive_root: [u8; 32],
 }
 
 impl std::fmt::Debug for JwtTokenIssuer {
@@ -69,6 +74,7 @@ impl JwtTokenIssuer {
             encoding,
             decoding,
             jwk,
+            derive_root: blake3::derive_key(DERIVE_CONTEXT, &seed),
         })
     }
 
@@ -187,6 +193,10 @@ impl TokenIssuer for JwtTokenIssuer {
         };
         encode(&self.header(), &claims, &self.encoding)
             .map_err(|e| Error::Internal(format!("seal: {e}")))
+    }
+
+    fn derive_key(&self, purpose: &str) -> [u8; 32] {
+        *blake3::keyed_hash(&self.derive_root, purpose.as_bytes()).as_bytes()
     }
 
     fn open(&self, purpose: &str, sealed: &str) -> Result<Value> {

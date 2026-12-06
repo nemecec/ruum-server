@@ -2,8 +2,10 @@
 //! `listIssueEvents`): who files (comment on the folder; a commenter sets no assignee, status or
 //! links; an agent with scope `view` files nothing), the source from the caller, the filing
 //! rate limit, mutes of at most 30 days, the manual reopen and `If-Match`, paging over more
-//! than one page, the report only with `edit` and never in a copy, and an issue of tenant B
-//! named by its ID. They run on the backend of `RUUM_SUITE_BACKEND` (memory and Postgres).
+//! than one page, the report only with `edit` and never in a copy, an issue of tenant B named
+//! by its ID, the purge (no row, no tombstone), a change before the `copied` hook (`409`), and
+//! the change and copy of an issue whose app was purged. They run on the backend of
+//! `RUUM_SUITE_BACKEND` (memory and Postgres).
 
 use super::{Case, Ctx, Fail};
 use crate::{case, check};
@@ -362,5 +364,208 @@ pub fn cases() -> Vec<Case> {
                 Ok(())
             }
         ),
+        case!(
+            "a_purged_issue_leaves_no_rows_and_no_tombstone",
+            ["createIssue", "trashNode", "purgeNode", "getIssue"],
+            "purge: the issue row, its report row, its typed node row and the node go (the \
+             purged hook and finish_purge; review of X-1, finding 3)",
+            |cx| {
+                let s = &cx.state.services;
+                let v = cx
+                    .ok(Who::Member, create(&cx, bug(&cx, "to purge")), &[201])
+                    .await?;
+                let id = id_of(&v)?;
+                let node: ruum_core::ids::NodeId = match id.parse() {
+                    Ok(n) => n,
+                    Err(_) => return Err(Fail::Failed(format!("not a node ID: {id}"))),
+                };
+                s.issues
+                    .store()
+                    .insert_report(
+                        cx.a().id,
+                        node,
+                        ruum_core::issues::store::NewReport {
+                            visit_id: "fedcba9876543210fedcba9876543210".into(),
+                            reporter: "p_5c2e10".into(),
+                            reporter_member: false,
+                            choices: json!({}),
+                            context: json!({ "route": "/" }),
+                            records: 0,
+                        },
+                    )
+                    .await
+                    .map_err(|e| Fail::Failed(format!("seed the report: {e}")))?;
+                cx.ok(
+                    Who::Owner,
+                    RequestSpec::post(format!("/v1/nodes/{id}/trash")).tenant(cx.a().id),
+                    &[200],
+                )
+                .await?;
+                cx.ok(
+                    Who::Owner,
+                    RequestSpec::new(Method::DELETE, format!("/v1/nodes/{id}")).tenant(cx.a().id),
+                    &[200, 204],
+                )
+                .await?;
+                deliver(&cx).await?;
+                let store = s.issues.store();
+                let row = store.get(cx.a().id, node).await;
+                check!(matches!(row, Ok(None)), "the issue row stays: {row:?}");
+                let report = store.report(cx.a().id, node).await;
+                check!(
+                    matches!(report, Ok(None)),
+                    "the report row stays: {report:?}"
+                );
+                let typed = s.typed_nodes.get(cx.a().id, node).await;
+                check!(
+                    matches!(typed, Ok(None)),
+                    "the typed node row stays (a tombstone): {typed:?}"
+                );
+                cx.refused(
+                    Who::Owner,
+                    RequestSpec::get(format!("/v1/issues/{id}")).tenant(cx.a().id),
+                    404,
+                    &["not_found"],
+                )
+                .await?;
+                Ok(())
+            }
+        ),
+        case!(
+            "a_copy_waits_for_its_hook_and_is_the_copier_s",
+            ["copyNode", "updateIssue", "getIssue"],
+            "a change of a copied report issue before its copied hook is 409 and makes no row; \
+             after the hook the copy is the copier's (source person; second Kimi review of \
+             X-1, finding 1)",
+            |cx| {
+                let issue = cx.a().issue;
+                let copy = cx
+                    .ok(
+                        Who::Member,
+                        RequestSpec::post(format!("/v1/nodes/{issue}/copy"))
+                            .tenant(cx.a().id)
+                            .json(json!({ "parent_id": cx.a().projects, "name": "early copy" })),
+                        &[200, 201],
+                    )
+                    .await?;
+                let copy_id = copy
+                    .pointer("/node/id")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default()
+                    .to_string();
+                cx.refused(
+                    Who::Member,
+                    patch(&cx, &copy_id, json!({ "title": "too early" })),
+                    409,
+                    &["conflict"],
+                )
+                .await?;
+                deliver(&cx).await?;
+                let v = cx
+                    .ok(
+                        Who::Member,
+                        patch(&cx, &copy_id, json!({ "title": "after the hook" })),
+                        &[200],
+                    )
+                    .await?;
+                check!(
+                    v.pointer("/issue/content/source") == Some(&json!("person")),
+                    "the copy is the copier's: {v}"
+                );
+                Ok(())
+            }
+        ),
+        case!(
+            "an_issue_of_a_purged_app_is_changed_and_copied",
+            [
+                "createApp",
+                "createIssue",
+                "trashNode",
+                "purgeNode",
+                "updateIssue",
+                "copyNode"
+            ],
+            "after the purge of its app an issue is still changed and copied (the rows link no \
+             app, the content keeps it; second Kimi review of X-1, finding 4)",
+            |cx| {
+                let s = &cx.state.services;
+                let app = super::apps::app_id(
+                    &super::apps::new_app(&cx, Who::Member, cx.a().projects, "gone app").await?,
+                )?;
+                let mut body = bug(&cx, "of a purged app");
+                body["app_id"] = json!(app);
+                let v = cx.ok(Who::Member, create(&cx, body), &[201]).await?;
+                let id = id_of(&v)?;
+                cx.ok(
+                    Who::Owner,
+                    RequestSpec::post(format!("/v1/nodes/{app}/trash")).tenant(cx.a().id),
+                    &[200],
+                )
+                .await?;
+                cx.ok(
+                    Who::Owner,
+                    RequestSpec::new(Method::DELETE, format!("/v1/nodes/{app}")).tenant(cx.a().id),
+                    &[200, 204],
+                )
+                .await?;
+                deliver(&cx).await?;
+                let v = cx
+                    .ok(
+                        Who::Member,
+                        patch(&cx, &id, json!({ "title": "still changes" })),
+                        &[200],
+                    )
+                    .await?;
+                check!(
+                    v.pointer("/issue/content/links/app_id") == Some(&json!(app)),
+                    "the content keeps the app link as history: {v}"
+                );
+                let copy = cx
+                    .ok(
+                        Who::Member,
+                        RequestSpec::post(format!("/v1/nodes/{id}/copy"))
+                            .tenant(cx.a().id)
+                            .json(json!({ "parent_id": cx.a().projects, "name": "copy of it" })),
+                        &[200, 201],
+                    )
+                    .await?;
+                let copy_id = copy
+                    .pointer("/node/id")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default()
+                    .to_string();
+                deliver(&cx).await?;
+                let node: ruum_core::ids::NodeId = match copy_id.parse() {
+                    Ok(n) => n,
+                    Err(_) => return Err(Fail::Failed(format!("not a node ID: {copy_id}"))),
+                };
+                let row = s.issues.store().get(cx.a().id, node).await;
+                check!(
+                    matches!(&row, Ok(Some(r)) if r.app_node_id.is_none()),
+                    "the copy has a row without the purged app: {row:?}"
+                );
+                cx.ok(
+                    Who::Member,
+                    patch(&cx, &copy_id, json!({ "title": "copy changes" })),
+                    &[200],
+                )
+                .await?;
+                Ok(())
+            }
+        ),
     ]
+}
+
+/// One round of the hook deliveries (the server runs them as a task).
+async fn deliver(cx: &Ctx) -> Result<(), Fail> {
+    let s = &cx.state.services;
+    ruum_core::providers::deliveries::DeliveryWorker::new(
+        s.typed_nodes.clone(),
+        s.providers.clone(),
+        ruum_core::providers::deliveries::Backoff::default(),
+    )
+    .run_once(ruum_core::providers::deliveries::DeliveryWorker::ROUND_LIMIT)
+    .await
+    .map_err(|e| Fail::Failed(format!("the hook deliveries failed: {e}")))?;
+    Ok(())
 }

@@ -10,7 +10,9 @@
 //!   rows or attachments (review R12). A copy of a `monitoring` or `report` issue is neither the
 //!   error group (the fingerprint has one issue per app) nor a platform issue, so the provider
 //!   writes a version of the copy that drops the fingerprint and takes the copier as the source
-//!   (`person` or `agent`).
+//!   (`person` or `agent`). The row of a copy links the app only while the app has its row.
+//! - `getTypedNodeStatus`: `404` while the issue has no row (the reconciler then sends the
+//!   create again; a copy waits for `copied`).
 //! - `trashed` / `restored`: the row stays (an error issue keeps counting); the status is
 //!   `suspended` / `ready`. `listIssues` leaves trashed issues out.
 //! - `purged`: the reveal requests, the report and the row go ([`IssueStore::remove`]).
@@ -143,53 +145,60 @@ impl IssueProvider {
             return Err(crate::providers::bad_request("copied needs target_node_id"));
         };
         let tenant = hook.tenant_id;
-        if self.store.get(tenant, target).await?.is_none() {
-            let (manifest, head) = self
-                .store
-                .content(tenant, target)
-                .await?
-                .ok_or_else(|| node_not_found(target))?;
-            let mut content = IssueContent::from_manifest(&manifest).ok_or_else(|| {
-                Error::Internal(format!("issue {target}: the copied content does not read"))
-            })?;
-            let now = crate::now();
-            let platform = matches!(
-                content.source,
-                IssueSource::Monitoring | IssueSource::Report
-            );
-            if platform || content.links.fingerprint.is_some() {
-                // The copy is a snapshot filed by the copier: not the error group, and not a
-                // platform issue (only the platform files `monitoring` and `report` issues,
-                // with the app as actor; Kimi review of X-1, finding 4).
-                content.links.fingerprint = None;
-                if platform {
-                    content.source = if hook.by.is_agent() {
-                        IssueSource::Agent
-                    } else {
-                        IssueSource::Person
-                    };
-                }
-                // The version writes the row too, so a retry after a failure finds no row and
-                // writes it again.
-                let row = IssueRow::new(tenant, target, &content, now);
-                self.store
-                    .write_version(
-                        &ctx_of(tenant, hook.by),
-                        VersionWrite {
-                            node: target,
-                            manifest: content.to_manifest()?,
-                            row,
-                            expected_head: Some(head),
-                            if_revision: None,
-                            status_change: None,
-                        },
-                    )
-                    .await?;
-            } else {
-                self.store
-                    .insert_row(&IssueRow::new(tenant, target, &content, now))
-                    .await?;
+        let existing = self.store.get(tenant, target).await?;
+        let (manifest, head) = self
+            .store
+            .content(tenant, target)
+            .await?
+            .ok_or_else(|| node_not_found(target))?;
+        let mut content = IssueContent::from_manifest(&manifest).ok_or_else(|| {
+            Error::Internal(format!("issue {target}: the copied content does not read"))
+        })?;
+        let now = crate::now();
+        let platform = matches!(
+            content.source,
+            IssueSource::Monitoring | IssueSource::Report
+        );
+        if platform || content.links.fingerprint.is_some() {
+            // The copy is a snapshot filed by the copier: not the error group, and not a
+            // platform issue (only the platform files `monitoring` and `report` issues, with
+            // the app as actor; Kimi review of X-1, finding 4). This runs on the content, also
+            // when the copy has a row already, so no row can keep a copied platform source
+            // (second Kimi review of X-1, finding 1). A change in between is `409`, and the
+            // delivery is tried again.
+            content.links.fingerprint = None;
+            if platform {
+                content.source = if hook.by.is_agent() {
+                    IssueSource::Agent
+                } else {
+                    IssueSource::Person
+                };
             }
+            let row = match existing {
+                Some(mut r) => {
+                    r.apply(&content, now);
+                    r
+                }
+                None => self.new_copy_row(tenant, target, &content, now).await?,
+            };
+            // The version writes the row too, so a retry after a failure finds the content
+            // still to change and writes it again.
+            self.store
+                .write_version(
+                    &ctx_of(tenant, hook.by),
+                    VersionWrite {
+                        node: target,
+                        manifest: content.to_manifest()?,
+                        row,
+                        expected_head: Some(head),
+                        if_revision: None,
+                        status_change: None,
+                    },
+                )
+                .await?;
+        } else if existing.is_none() {
+            let row = self.new_copy_row(tenant, target, &content, now).await?;
+            self.store.insert_row(&row).await?;
         }
         let observed = self.desired(tenant, target).await?;
         self.report(
@@ -197,6 +206,25 @@ impl IssueProvider {
             self.status(target, ProviderState::Ready, None, observed),
         )
         .await
+    }
+
+    /// The row of a copy: the copied content, with the app link only while the app has its
+    /// row (a copy of an issue whose app was purged links no app in its row; the content keeps
+    /// the link as history; Kimi review of X-1, finding 4).
+    async fn new_copy_row(
+        &self,
+        tenant: TenantId,
+        node: NodeId,
+        content: &IssueContent,
+        now: time::OffsetDateTime,
+    ) -> Result<IssueRow> {
+        let mut row = IssueRow::new(tenant, node, content, now);
+        if let Some(app) = row.app_node_id
+            && !self.store.app_exists(tenant, app).await?
+        {
+            row.app_node_id = None;
+        }
+        Ok(row)
     }
 }
 
@@ -298,6 +326,19 @@ impl Provider for IssueProvider {
             .get(tenant, node)
             .await?
             .ok_or_else(|| node_not_found(node))?;
+        // The provider's own state is the issue row. Without it the create never reached the
+        // provider (or failed after the node was committed): `404`, so the reconciler sends
+        // `createTypedNode` again, which writes the row and `issue.created` once. A copy waits
+        // for its `copied` hook instead (the reconciler's copy-target guard). Second Kimi review
+        // of X-1, finding 3.
+        if self.store.get(tenant, node).await?.is_none() {
+            return Err(node_not_found(node));
+        }
+        // The row exists but its first status was never stored (the store failed after the
+        // create): the issue is ready with the desired version.
+        if row.state == ProviderState::Provisioning && row.observed_version.is_none() {
+            return Ok(self.status(node, ProviderState::Ready, None, Some(row.desired_version)));
+        }
         Ok(ProviderStatus {
             node_id: node,
             state: row.state,

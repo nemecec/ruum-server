@@ -43,7 +43,7 @@ pub struct IssueRow {
 
 impl IssueRow {
     /// The row of a new issue with this content (no counts yet). `closed_at` is set when the
-    /// content is closed.
+    /// content is closed. The app link comes from the content here only (see [`IssueRow::apply`]).
     pub fn new(tenant: TenantId, node: NodeId, c: &IssueContent, now: OffsetDateTime) -> Self {
         let mut row = IssueRow {
             tenant_id: tenant,
@@ -52,7 +52,7 @@ impl IssueRow {
             source: c.source,
             template_id: String::new(),
             template_version: String::new(),
-            app_node_id: None,
+            app_node_id: c.links.app_id,
             fingerprint: None,
             parent_issue_id: None,
             deployment_id: None,
@@ -72,6 +72,11 @@ impl IssueRow {
 
     /// Copies the fields of the content into the row (the counts stay). Closing sets
     /// `closed_at` (O-3a reads it for regressions); any other status clears it.
+    ///
+    /// The app link stays: it is set when the row is made, no change of an issue changes
+    /// `links.app_id`, and the purge of the app clears the row's link while the content keeps
+    /// it as history ([`IssueStore::app_purged`]). So a later change never writes a purged app
+    /// back into the row (its foreign key; Kimi review of X-1, finding 4).
     pub fn apply(&mut self, c: &IssueContent, now: OffsetDateTime) {
         self.closed_at = match (c.status, self.status, self.closed_at) {
             (IssueStatus::Closed, IssueStatus::Closed, Some(t)) => Some(t),
@@ -82,7 +87,6 @@ impl IssueRow {
         self.source = c.source;
         self.template_id = c.template_ref.template_id.clone();
         self.template_version = c.template_ref.version.clone();
-        self.app_node_id = c.links.app_id;
         self.fingerprint = c.links.fingerprint.clone();
         self.parent_issue_id = c.links.parent_issue_id;
         self.deployment_id = c.links.deployment_id;
@@ -293,6 +297,10 @@ pub trait IssueStore: Send + Sync {
     /// The owner of a live web app node of this tenant (the owner of the platform's issues).
     async fn app_owner(&self, tenant: TenantId, app: NodeId) -> Result<Option<UserId>>;
 
+    /// Whether the app of this tenant still has its app row (also in the trash): the row of a
+    /// copied issue links only such an app (the foreign key of `issues.app_node_id`).
+    async fn app_exists(&self, tenant: TenantId, app: NodeId) -> Result<bool>;
+
     /// The report row of an issue.
     async fn report(&self, tenant: TenantId, node: NodeId) -> Result<Option<ReportRow>>;
 
@@ -314,7 +322,9 @@ pub trait IssueStore: Send + Sync {
     /// desired version of its `typed_nodes` row, `version.created` (and `issue.status_changed`)
     /// with the actor of `ctx`, and the row, in one unit. A trashed or missing issue is
     /// `404`; another revision than `if_revision` is `412`; another head than `expected_head`
-    /// is `409`. Returns the new version.
+    /// is `409`. Returns the new version. An existing row keeps its counts and its app link
+    /// (see [`IssueRow::apply`]); a missing row is inserted from `w.row` (only the `copied`
+    /// hook writes a version of an issue without a row).
     async fn write_version(&self, ctx: &Context, w: VersionWrite) -> Result<Written<VersionId>>;
 
     /// Deletes the rows of a purged issue (reveal requests, report, row).
@@ -359,6 +369,17 @@ pub fn changed() -> Error {
 pub fn is_changed(e: &Error) -> bool {
     matches!(e, Error::Api(a) if a.code == ErrorCode::Conflict
         && a.hint.as_deref() == Some(CHANGED_HINT))
+}
+
+/// `409 conflict`: the provider has not made the row of the issue yet (its create or the
+/// `copied` hook of a copy is still to come). A change waits for it, so it never makes the row
+/// itself: that row would miss `issue.created` or keep a copied platform source (Kimi review
+/// of X-1, findings 1 and 3).
+pub fn not_ready() -> Error {
+    Error::Api(
+        ApiError::new(ErrorCode::Conflict, "the issue is not ready yet")
+            .with_hint("try again in a few seconds"),
+    )
 }
 
 /// `409 conflict`: the issue is in the trash.

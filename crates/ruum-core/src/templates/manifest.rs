@@ -257,10 +257,7 @@ pub fn check_issue(schema: &Value, layout: Option<&Value>, base: &str) -> Result
             ),
         ));
     }
-    if let Err(e) = jsonschema::draft202012::options()
-        .with_retriever(NoRemote)
-        .build(schema)
-    {
+    if let Err(e) = issue_validator(schema) {
         return Err(Problem::new(
             &sp,
             format!("the issue schema does not compile: {}", e.masked()),
@@ -317,6 +314,17 @@ fn remote_reference(v: &Value, at: &str) -> Option<String> {
             .find_map(|(i, c)| remote_reference(c, &format!("{at}/{i}"))),
         _ => None,
     }
+}
+
+/// The validator of an issue template's `fields` schema: JSON Schema draft 2020-12 whatever
+/// `$schema` says, and no remote document. The template check above and the filing check of
+/// the issues area (card X-1) both use it, so the schema checked is the schema enforced.
+pub fn issue_validator(
+    schema: &Value,
+) -> Result<jsonschema::Validator, jsonschema::ValidationError<'static>> {
+    jsonschema::draft202012::options()
+        .with_retriever(NoRemote)
+        .build(schema)
 }
 
 /// A retriever that fetches nothing: an issue schema never reads another document.

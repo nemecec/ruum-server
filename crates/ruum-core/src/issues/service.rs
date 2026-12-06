@@ -20,7 +20,8 @@
 //! - `updateIssue`: `edit`, `If-Match`; a new version. A mute is at most 30 days ahead (7 days
 //!   for `muted: true`); the assignee is a user or agent of the tenant who can see the issue
 //!   (`422`); `regressed` is the regression check's (O-3a), not a manual status (`422`).
-//!   Closing sets `closed_at`; reopening clears it.
+//!   Closing sets `closed_at`; reopening clears it. Before the provider made the issue's row
+//!   (its create or the `copied` hook of a copy) a change is `409 conflict` (try again).
 //! - `listIssueEvents`: `edit` on the issue and on its app; an issue without a fingerprint has
 //!   an empty page.
 
@@ -51,6 +52,9 @@ use uuid::Uuid;
 
 pub use super::store::RowFilter as IssueFilter;
 pub use super::store::Sort as IssueSort;
+
+/// The purpose of the key that seals the cursors of `listIssues`.
+const CURSOR_KEY_PURPOSE: &str = "cursor:listIssues";
 
 /// The most rows one `listIssues` call looks at (as the trash scan of card UI-3 and LIM-1).
 pub const SCAN_PAGE: usize = 500;
@@ -295,7 +299,8 @@ async fn resolve_template(s: &Services, ctx: &Context, id: &str) -> Result<Resol
 /// Checks `fields` against the template's JSON Schema. The error names the pointer only,
 /// never a value.
 fn check_fields(schema: &Value, fields: &Map<String, Value>) -> Result<()> {
-    let v = jsonschema::validator_for(schema).map_err(|_| {
+    // The rules of the template check (draft 2020-12, no remote document; L-1).
+    let v = crate::templates::manifest::issue_validator(schema).map_err(|_| {
         invalid_at(
             "the issue template's schema does not compile",
             "/template_id",
@@ -312,6 +317,12 @@ fn check_fields(schema: &Value, fields: &Map<String, Value>) -> Result<()> {
             ))
         }
     }
+}
+
+/// [`check_fields`] for the unit tests.
+#[cfg(test)]
+pub(crate) fn check_fields_for_tests(schema: &Value, fields: &Map<String, Value>) -> Result<()> {
+    check_fields(schema, fields)
 }
 
 fn invalid_assignee() -> Error {
@@ -341,8 +352,9 @@ async fn check_assignee(
             AssigneeKind::User,
         )
     } else {
-        match s.agents.authenticate(tenant, AgentId(id)).await {
-            Ok(agent) if agent.tenant_id == tenant => (
+        // `peek`, not `authenticate`: naming an agent is not its use, so `last_used_at` stays.
+        match s.agents.peek(tenant, AgentId(id)).await? {
+            Some(agent) if agent.tenant_id == tenant => (
                 Context {
                     tenant,
                     actor: Actor {
@@ -357,9 +369,7 @@ async fn check_assignee(
                 },
                 AssigneeKind::Agent,
             ),
-            Ok(_) => return Err(invalid_assignee()),
-            Err(Error::Api(_)) => return Err(invalid_assignee()),
-            Err(e) => return Err(e),
+            _ => return Err(invalid_assignee()),
         }
     };
     match authz::require(&*s.authz, &*s.nodes, &ctx, node, Role::View).await {
@@ -793,12 +803,23 @@ impl IssueService {
     pub async fn list(&self, s: &Services, ctx: &Context, q: ListIssues) -> Result<Page<Issue>> {
         refuse_share_link(ctx)?;
         let limit = q.page.limit() as usize;
-        let after = q
-            .page
-            .cursor
-            .as_ref()
-            .map(|c| SortKey::decode(q.sort, &c.0))
-            .transpose()?;
+        // The cursor is sealed: it may name the last row of a scan that the caller cannot see
+        // (second Kimi review of X-1, finding 2), so the caller can neither read nor make one.
+        let key = s.tokens.derive_key(CURSOR_KEY_PURPOSE);
+        let aad = format!(
+            "listIssues:{}:{}",
+            ctx.tenant.0,
+            ctx.actor.actor.id.0.simple()
+        );
+        let after = match q.page.cursor.as_ref() {
+            None => None,
+            Some(c) => {
+                let plain = crate::paging::open_cursor(&key, &aad, &c.0).ok_or_else(|| {
+                    Error::api(ErrorCode::BadRequest, "the cursor is not one of listIssues")
+                })?;
+                Some(SortKey::decode(q.sort, &plain)?)
+            }
+        };
         if let Some(w) = q.within {
             // A folder the caller cannot see holds no issue for them; the answer is the same as
             // for an empty folder.
@@ -852,7 +873,7 @@ impl IssueService {
         }
         Ok(Page {
             items,
-            next_cursor: next.map(Cursor),
+            next_cursor: next.map(|plain| Cursor(crate::paging::seal_cursor(&key, &aad, &plain))),
         })
     }
 
@@ -950,10 +971,14 @@ impl IssueService {
         }
         content.muted_until = mute_of(content.muted_at(now), req.muted, req.muted_until, now)?;
         let manifest = content.to_manifest()?;
-        let mut row = match self.store.get(ctx.tenant, id).await? {
-            Some(r) => r,
-            None => IssueRow::new(ctx.tenant, id, &content, now),
-        };
+        // The row comes from the provider (its create, or the `copied` hook of a copy). Until
+        // then a change waits (`409`): a row made here would miss `issue.created` or keep the
+        // platform source of a copied issue (Kimi review of X-1, findings 1 and 3).
+        let mut row = self
+            .store
+            .get(ctx.tenant, id)
+            .await?
+            .ok_or_else(super::store::not_ready)?;
         row.apply(&content, now);
         let status_change = (from != content.status).then_some((from, content.status, "manual"));
         let write = VersionWrite {

@@ -183,6 +183,19 @@ impl IssueStore for PgIssueStore {
         Ok(owner.map(UserId))
     }
 
+    async fn app_exists(&self, tenant: TenantId, app: NodeId) -> Result<bool> {
+        let mut tx = begin_tenant(&self.pool, tenant).await?;
+        let found: bool = sqlx::query_scalar(
+            "select exists (select 1 from apps where tenant_id = $1 and node_id = $2)",
+        )
+        .bind(tenant.0)
+        .bind(app.0)
+        .fetch_one(&mut *tx)
+        .await?;
+        tx.commit().await?;
+        Ok(found)
+    }
+
     async fn report(&self, tenant: TenantId, node: NodeId) -> Result<Option<ReportRow>> {
         let mut tx = begin_tenant(&self.pool, tenant).await?;
         let r = sqlx::query(
@@ -389,12 +402,14 @@ impl IssueStore for PgIssueStore {
             )
             .await?;
         }
+        // The counts and the app link stay (`IssueRow::apply`): the app may have been purged
+        // since the row was read.
         let r = &w.row;
         let done = sqlx::query(
             "update issues set status = $3, source = $4, template_id = $5, \
-             template_version = $6, app_node_id = $7, fingerprint = $8, parent_issue_id = $9, \
-             deployment_id = $10, assignee_kind = $11, assignee_id = $12, muted_until = $13, \
-             closed_at = $14, updated_at = $15 where tenant_id = $1 and node_id = $2",
+             template_version = $6, fingerprint = $7, parent_issue_id = $8, \
+             deployment_id = $9, assignee_kind = $10, assignee_id = $11, muted_until = $12, \
+             closed_at = $13, updated_at = $14 where tenant_id = $1 and node_id = $2",
         )
         .bind(ctx.tenant.0)
         .bind(w.node.0)
@@ -402,7 +417,6 @@ impl IssueStore for PgIssueStore {
         .bind(r.source)
         .bind(&r.template_id)
         .bind(&r.template_version)
-        .bind(r.app_node_id.map(|n| n.0))
         .bind(&r.fingerprint)
         .bind(r.parent_issue_id)
         .bind(r.deployment_id)
@@ -414,7 +428,8 @@ impl IssueStore for PgIssueStore {
         .execute(&mut *tx)
         .await?;
         if done.rows_affected() == 0 {
-            // The row comes with the provider's create; without it the issue is not ready.
+            // Only the `copied` hook writes a version of an issue without a row; the service
+            // refuses a change before the row exists (`store::not_ready`).
             insert(&mut tx, r).await?;
         }
         tx.commit().await?;

@@ -4431,7 +4431,9 @@ export interface paths {
          *     without a time). Closing an error issue (`status: closed`) arms the regression check: a
          *     new occurrence of its fingerprint reopens it as `regressed`. The assignee is a user or
          *     an agent of the tenant who can see the issue (`422 validation_failed`). Writes
-         *     `version.created` and, when the status changes, `issue.status_changed`.
+         *     `version.created` and, when the status changes, `issue.status_changed`. A new issue or
+         *     a fresh copy is `409 conflict` for a few seconds, until its provider has made its row
+         *     (hint: try again).
          */
         patch: operations["updateIssue"];
         trace?: never;
@@ -13531,6 +13533,7 @@ export interface operations {
             401: components["responses"]["Unauthenticated"];
             403: components["responses"]["PermissionDenied"];
             404: components["responses"]["NotFound"];
+            409: components["responses"]["Conflict"];
             412: components["responses"]["PreconditionFailed"];
             422: components["responses"]["ValidationFailed"];
         };

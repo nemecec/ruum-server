@@ -6185,7 +6185,9 @@ paths:
         without a time). Closing an error issue (`status: closed`) arms the regression check: a
         new occurrence of its fingerprint reopens it as `regressed`. The assignee is a user or
         an agent of the tenant who can see the issue (`422 validation_failed`). Writes
-        `version.created` and, when the status changes, `issue.status_changed`.
+        `version.created` and, when the status changes, `issue.status_changed`. A new issue or
+        a fresh copy is `409 conflict` for a few seconds, until its provider has made its row
+        (hint: try again).
       parameters:
         - $ref: '#/components/parameters/IdempotencyKey'
         - $ref: '#/components/parameters/IfMatch'
@@ -6208,6 +6210,8 @@ paths:
           $ref: '#/components/responses/PermissionDenied'
         '404':
           $ref: '#/components/responses/NotFound'
+        '409':
+          $ref: '#/components/responses/Conflict'
         '412':
           $ref: '#/components/responses/PreconditionFailed'
         '422':
