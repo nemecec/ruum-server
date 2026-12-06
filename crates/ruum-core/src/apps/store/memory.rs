@@ -90,7 +90,10 @@ impl Inner {
         Some(RetiredSlug {
             slug: slug.to_string(),
             app_name: meta.app_name,
-            moved_to: meta.moved_to,
+            // A link to an app that is gone counts as none (as in Postgres).
+            moved_to: meta
+                .moved_to
+                .filter(|m| self.apps.contains_key(&(tenant, *m))),
         })
     }
 
@@ -687,9 +690,10 @@ impl AppStore for MemoryAppStore {
                 }
             }
             for s in &add {
+                // `retired` above saw no live link elsewhere: a stale one is replaced.
                 let m = st.slug_meta.entry((tenant, s.clone())).or_default();
-                if m.moved_to.is_none() {
-                    changed.push(((tenant, s.clone()), None, Some(target)));
+                if m.moved_to != Some(target) {
+                    changed.push(((tenant, s.clone()), m.moved_to, Some(target)));
                     m.moved_to = Some(target);
                 }
             }

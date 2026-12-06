@@ -1042,7 +1042,8 @@ impl AppStore for PgAppStore {
     async fn retired_slug(&self, tenant: TenantId, slug: &str) -> Result<Option<RetiredSlug>> {
         let mut tx = begin_tenant(&self.pool, tenant).await?;
         let row: Option<(String, Option<String>, Option<Uuid>)> = sqlx::query_as(
-            "select r.slug, r.app_name, r.moved_to_app_node_id from retired_app_slugs r \
+            "select r.slug, r.app_name, t.node_id from retired_app_slugs r \
+             left join apps t on t.tenant_id = r.tenant_id and t.node_id = r.moved_to_app_node_id \
              where r.tenant_id = $1 and r.kind = 'app' and r.slug = $2 \
              and not exists (select 1 from apps a where a.tenant_id = $1 and a.slug = r.slug)",
         )
@@ -1064,7 +1065,8 @@ impl AppStore for PgAppStore {
         let mut tx = begin_tenant(&self.pool, tenant).await?;
         // `retired_app_slugs_app_idx` (tenant_id, slug) gives the order.
         let rows: Vec<(String, Option<String>, Option<Uuid>)> = sqlx::query_as(
-            "select r.slug, r.app_name, r.moved_to_app_node_id from retired_app_slugs r \
+            "select r.slug, r.app_name, t.node_id from retired_app_slugs r \
+             left join apps t on t.tenant_id = r.tenant_id and t.node_id = r.moved_to_app_node_id \
              where r.tenant_id = $1 and r.kind = 'app' and ($2::text is null or r.slug > $2) \
              and not exists (select 1 from apps a where a.tenant_id = $1 and a.slug = r.slug) \
              order by r.slug limit $3",
@@ -1114,8 +1116,12 @@ impl AppStore for PgAppStore {
         // of ADDR-1, finding 3); the hint names the caller's index.
         let mut new = 0usize;
         for s in &add {
+            // A link to an app that is gone counts as none (a purge by the previous release
+            // leaves it; Kimi re-check 5 of ADDR-1).
             let row: Option<Option<Uuid>> = sqlx::query_scalar(
-                "select r.moved_to_app_node_id from retired_app_slugs r \
+                "select case when exists (select 1 from apps t where t.tenant_id = $1 \
+                     and t.node_id = r.moved_to_app_node_id) then r.moved_to_app_node_id end \
+                 from retired_app_slugs r \
                  where r.tenant_id = $1 and r.kind = 'app' and r.slug = $2 \
                  and not exists (select 1 from apps a where a.tenant_id = $1 and a.slug = r.slug) \
                  for update of r",
@@ -1156,7 +1162,8 @@ impl AppStore for PgAppStore {
         sqlx::query(
             "update retired_app_slugs set moved_to_app_node_id = $2, moved_at = $4, moved_by = $5 \
              where tenant_id = $1 and kind = 'app' and slug = any ($3) \
-             and moved_to_app_node_id is null \
+             and (moved_to_app_node_id is null or not exists (select 1 from apps t \
+                 where t.tenant_id = $1 and t.node_id = retired_app_slugs.moved_to_app_node_id)) \
              and not exists (select 1 from apps a where a.tenant_id = $1 \
                  and a.slug = retired_app_slugs.slug)",
         )

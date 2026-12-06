@@ -3692,6 +3692,85 @@ pub(crate) mod tests {
         run_all(&h).await;
     }
 
+    /// Kimi re-check 5 of ADDR-1: the previous release's purge does not clear a moved page's
+    /// link; a link to an app that is gone counts as none, and another app may take the address.
+    #[sqlx::test(migrations = "../../migrations")]
+    async fn postgres_a_link_to_a_gone_app_counts_as_none(pool: sqlx::PgPool) {
+        let h = Pg {
+            store: PgAppStore::new(pool.clone()),
+            pool: pool.clone(),
+        };
+        let s = h.store();
+        let (a, ua) = h.tenant().await;
+        let c = ctx(a, ua);
+        let log = crate::audit::memory::MemoryAuditLog::default();
+        let base = unique("stale");
+        let (old, t1, t2) = (
+            h.app_node(a, ua).await,
+            h.app_node(a, ua).await,
+            h.app_node(a, ua).await,
+        );
+        for (n, slug) in [
+            (old, format!("{base}-old")),
+            (t1, format!("{base}-t1")),
+            (t2, format!("{base}-t2")),
+        ] {
+            s.insert_app(&c, app(n, &slug)).await.unwrap().unwrap();
+        }
+        let old_slug = format!("{base}-old");
+        s.remove_app(a, old).await.unwrap();
+        s.set_moved_from(
+            &c,
+            t1,
+            &add_slugs(&[old_slug.as_str()]),
+            &log,
+            entry("app.address_moved"),
+        )
+        .await
+        .unwrap();
+        // The previous release's remove_app: the rows go, the link stays.
+        let mut tx = pool.begin().await.unwrap();
+        sqlx::query("set local ruum.system = 'on'")
+            .execute(&mut *tx)
+            .await
+            .unwrap();
+        sqlx::query("delete from apps where tenant_id = $1 and node_id = $2")
+            .bind(a)
+            .bind(t1)
+            .execute(&mut *tx)
+            .await
+            .unwrap();
+        tx.commit().await.unwrap();
+        assert_eq!(
+            s.retired_slug(a, &old_slug)
+                .await
+                .unwrap()
+                .unwrap()
+                .moved_to,
+            None
+        );
+        assert_eq!(
+            s.set_moved_from(
+                &c,
+                t2,
+                &add_slugs(&[old_slug.as_str()]),
+                &log,
+                entry("app.address_moved")
+            )
+            .await
+            .unwrap(),
+            vec![old_slug.clone()]
+        );
+        assert_eq!(
+            s.retired_slug(a, &old_slug)
+                .await
+                .unwrap()
+                .unwrap()
+                .moved_to,
+            Some(t2)
+        );
+    }
+
     #[sqlx::test(migrations = "../../migrations")]
     async fn postgres_approval_changes_carry_their_audit_entry(pool: sqlx::PgPool) {
         let audit = crate::audit::postgres::PgAuditLog::new(pool.clone());
