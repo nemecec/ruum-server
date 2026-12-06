@@ -12,7 +12,7 @@ use crate::sharing::Grantee;
 use crate::tenants::Tenant;
 use crate::{Services, UserId};
 use serde_json::json;
-use store::{Archive, DeploymentSource, NewDeployment};
+use store::{Archive, DeploymentSource, MovedChange, NewDeployment};
 
 struct World {
     s: Services,
@@ -1399,7 +1399,10 @@ async fn a_moved_page_points_a_former_address_to_another_app() {
             .set_moved_from(
                 &agent,
                 grove.node.id,
-                vec!["orchard".into()],
+                MovedChange {
+                    add: vec!["orchard".into()],
+                    remove: vec![]
+                },
                 (&*w.s.audit, moved_entry("app.address_moved"))
             )
             .await
@@ -1415,19 +1418,25 @@ async fn a_moved_page_points_a_former_address_to_another_app() {
                 .set_moved_from(
                     &w.m(),
                     grove.node.id,
-                    vec!["orchard".into(), "grove".into()],
+                    MovedChange {
+                        add: vec!["orchard".into(), "grove".into()],
+                        remove: vec![]
+                    },
                     (&*w.s.audit, moved_entry("app.address_moved"))
                 )
                 .await
         ),
-        (422, "/slugs/1".into())
+        (422, "/add/1".into())
     );
     let set =
         w.s.apps
             .set_moved_from(
                 &w.m(),
                 grove.node.id,
-                vec!["orchard".into()],
+                MovedChange {
+                    add: vec!["orchard".into()],
+                    remove: vec![],
+                },
                 (&*w.s.audit, moved_entry("app.address_moved")),
             )
             .await
@@ -1465,7 +1474,10 @@ async fn a_moved_page_points_a_former_address_to_another_app() {
                 .set_moved_from(
                     &w.m(),
                     meadow.node.id,
-                    vec!["orchard".into()],
+                    MovedChange {
+                        add: vec!["orchard".into()],
+                        remove: vec![]
+                    },
                     (&*w.s.audit, moved_entry("app.address_moved"))
                 )
                 .await
@@ -1489,7 +1501,10 @@ async fn a_moved_page_points_a_former_address_to_another_app() {
             .set_moved_from(
                 &w.m(),
                 grove.node.id,
-                vec![],
+                MovedChange {
+                    add: vec![],
+                    remove: vec!["orchard".into()]
+                },
                 (&*w.s.audit, moved_entry("app.address_moved"))
             )
             .await

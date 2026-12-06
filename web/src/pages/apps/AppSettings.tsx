@@ -674,9 +674,8 @@ function MovedFromSection({ app }: { app: App }) {
   const [pick, setPick] = useState('')
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState<unknown>()
-  // The list read again after a change, before the controls open again: the edit sends the
-  // app's whole list, so it must never start from the list before the change (Kimi re-check of
-  // ADDR-1, finding 2).
+  // The list read again after a change, before the controls open again, so the page shows what
+  // the server has (a change is one address at a time, never a whole list).
   const [fresh, setFresh] = useState<RetiredAddress[] | null>(null)
   if (former.data === null) return null
   const items = fresh ?? former.data ?? []
@@ -684,12 +683,12 @@ function MovedFromSection({ app }: { app: App }) {
   const free = items.filter((a) => !a.moved_to)
   const locked = busy || former.loading || (fresh === null && former.error !== undefined)
 
-  async function change(slugs: string[], done: string) {
+  async function change(delta: { add?: string[]; remove?: string[] }, done: string) {
     setBusy(true)
     setError(undefined)
     let failed: unknown
     try {
-      await setMovedFrom(app.node.id, slugs)
+      await setMovedFrom(app.node.id, delta)
       toast(done)
       setPick('')
     } catch (e) {
@@ -728,12 +727,7 @@ function MovedFromSection({ app }: { app: App }) {
                         size="sm"
                         disabled={locked}
                         aria-label={t('apps.moved.remove.named', { address: a.url })}
-                        onClick={() =>
-                          void change(
-                            mine.filter((m) => m.slug !== a.slug).map((m) => m.slug),
-                            t('apps.moved.removed', { address: a.url }),
-                          )
-                        }
+                        onClick={() => void change({ remove: [a.slug] }, t('apps.moved.removed', { address: a.url }))}
                       >
                         {t('apps.moved.remove')}
                       </Button>
@@ -759,7 +753,7 @@ function MovedFromSection({ app }: { app: App }) {
                   busy={busy}
                   onClick={() => {
                     const address = free.find((a) => a.slug === pick)?.url ?? pick
-                    void change([...mine.map((m) => m.slug), pick], t('apps.moved.added', { address }))
+                    void change({ add: [pick] }, t('apps.moved.added', { address }))
                   }}
                 >
                   {t('apps.moved.add')}

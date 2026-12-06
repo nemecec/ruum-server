@@ -414,7 +414,7 @@ pub fn standard(op: &str, t: &TenantFixture) -> Option<RequestSpec> {
         "listRetiredAppAddresses" => RequestSpec::get("/v1/app-addresses").tenant(tid),
         "setAppMovedFrom" => RequestSpec::new(Method::PUT, app("/moved-from"))
             .tenant(tid)
-            .json(json!({ "slugs": [] })),
+            .json(json!({ "add": [] })),
         "setAppSecret" => RequestSpec::new(Method::PUT, app("/secrets/STRIPE_KEY"))
             .tenant(tid)
             .json(json!({ "value": "sk_test_ruum_fixture" })),

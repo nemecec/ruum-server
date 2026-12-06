@@ -632,10 +632,10 @@ describe('former app addresses (card ADDR-1)', () => {
     await user.click(within(card).getByRole('button', { name: 'Add' }))
     expect(await screen.findByText('https://old-garden.linn.ruumapps.net now leads to this app.')).toBeInTheDocument()
     const put = seen.find((r) => r.method === 'PUT' && r.path.endsWith('/moved-from'))
-    expect(put?.body).toEqual({ slugs: ['old-garden'] })
+    expect(put?.body).toEqual({ add: ['old-garden'] })
     await user.click(await within(card).findByRole('button', { name: 'Remove the page at https://old-garden.linn.ruumapps.net' }))
     expect(await screen.findByText('https://old-garden.linn.ruumapps.net no longer shows the moved page.')).toBeInTheDocument()
-    expect(seen.filter((r) => r.method === 'PUT' && r.path.endsWith('/moved-from')).at(-1)?.body).toEqual({ slugs: [] })
+    expect(seen.filter((r) => r.method === 'PUT' && r.path.endsWith('/moved-from')).at(-1)?.body).toEqual({ remove: ['old-garden'] })
   })
 
   it('reads the list again after a failed answer, so the next change keeps a page that was saved (Kimi re-check 3)', async () => {
@@ -660,7 +660,7 @@ describe('former app addresses (card ADDR-1)', () => {
     expect(await within(card).findByRole('button', { name: 'Remove the page at https://old-a.linn.ruumapps.net' })).toBeInTheDocument()
     await user.selectOptions(within(card).getByLabelText('Show a moved page at'), 'old-b')
     await user.click(within(card).getByRole('button', { name: 'Add' }))
-    await waitFor(() => expect(seen.filter((r) => r.method === 'PUT' && r.path.endsWith('/moved-from')).at(-1)?.body).toEqual({ slugs: ['old-a', 'old-b'] }))
+    await waitFor(() => expect(seen.filter((r) => r.method === 'PUT' && r.path.endsWith('/moved-from')).at(-1)?.body).toEqual({ add: ['old-b'] }))
   })
 
   it('hides old addresses from a person the list refuses (a guest)', async () => {

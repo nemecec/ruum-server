@@ -535,18 +535,21 @@ export const appHandlers: HttpHandler[] = [
   route('put', '/v1/apps/{node_id}/moved-from', ({ params, body, tenant }) => {
     const { s } = findApp(params.node_id, tenant)
     const m = formerOf(tenant)
-    body.slugs.forEach((slug, i) => {
+    const add = body.add ?? []
+    const remove = body.remove ?? []
+    add.forEach((slug, i) => {
       const f = m.get(slug)
-      if (!f) throw new Fail(422, 'validation_failed', 'this is not a former app address of this space', `/slugs/${i}`)
+      if (!f) throw new Fail(422, 'validation_failed', 'this is not a former app address of this space', `/add/${i}`)
       if (f.movedTo && f.movedTo !== params.node_id) throw new Fail(409, 'conflict', 'the former address shows a moved page for another app', 'moved_elsewhere')
     })
-    for (const f of m.values()) if (f.movedTo === params.node_id) f.movedTo = null
-    for (const slug of body.slugs) m.get(slug)!.movedTo = params.node_id
-    const space = s.tenant === ids.personal ? 'ws-7k2m9q' : 'linn'
-    return {
-      app_id: params.node_id,
-      moved_from: [...body.slugs].sort().map((slug) => ({ slug, url: `https://${slug}.${space}.ruumapps.net` })),
+    for (const slug of remove) {
+      const f = m.get(slug)
+      if (f?.movedTo === params.node_id) f.movedTo = null
     }
+    for (const slug of add) m.get(slug)!.movedTo = params.node_id
+    const space = s.tenant === ids.personal ? 'ws-7k2m9q' : 'linn'
+    const mine = [...m.entries()].filter(([, f]) => f.movedTo === params.node_id).map(([slug]) => slug).sort()
+    return { app_id: params.node_id, moved_from: mine.map((slug) => ({ slug, url: `https://${slug}.${space}.ruumapps.net` })) }
   }),
   route('get', '/v1/apps/{node_id}', ({ params, tenant }) => {
     const { node, s } = findApp(params.node_id, tenant)

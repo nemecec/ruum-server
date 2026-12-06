@@ -2272,7 +2272,7 @@ pub(crate) async fn former_addresses_stay_in_their_tenant(h: &dyn Harness) {
         .set_moved_from(
             &ca,
             target,
-            std::slice::from_ref(&old),
+            &add_slugs(&[old.as_str()]),
             &log,
             entry("app.address_moved"),
         )
@@ -2280,7 +2280,7 @@ pub(crate) async fn former_addresses_stay_in_their_tenant(h: &dyn Harness) {
         .unwrap_err();
     assert_eq!(
         api_code(&held),
-        (ErrorCode::ValidationFailed, Some("/slugs/0".into()))
+        (ErrorCode::ValidationFailed, Some("/add/0".into()))
     );
     // A slug the tenant never used is not reusable either.
     assert!(
@@ -2315,7 +2315,7 @@ pub(crate) async fn former_addresses_stay_in_their_tenant(h: &dyn Harness) {
         .set_moved_from(
             &cb,
             nb,
-            std::slice::from_ref(&old),
+            &add_slugs(&[old.as_str()]),
             &log,
             entry("app.address_moved"),
         )
@@ -2323,11 +2323,11 @@ pub(crate) async fn former_addresses_stay_in_their_tenant(h: &dyn Harness) {
         .unwrap_err();
     assert_eq!(
         api_code(&cross),
-        (ErrorCode::ValidationFailed, Some("/slugs/0".into()))
+        (ErrorCode::ValidationFailed, Some("/add/0".into()))
     );
     // A's target is not an app of B.
     assert!(matches!(
-        s.set_moved_from(&cb, target, &[], &log, entry("app.address_moved")).await,
+        s.set_moved_from(&cb, target, &MovedChange::default(), &log, entry("app.address_moved")).await,
         Err(Error::Api(e)) if e.code == ErrorCode::NotFound
     ));
     // B may use the same slug for its own app (hosts carry the tenant slug); A keeps its row.
@@ -2341,7 +2341,7 @@ pub(crate) async fn former_addresses_stay_in_their_tenant(h: &dyn Harness) {
         s.set_moved_from(
             &ca,
             target,
-            std::slice::from_ref(&old),
+            &add_slugs(&[old.as_str()]),
             &log,
             entry("app.address_moved")
         )
@@ -2375,7 +2375,7 @@ pub(crate) async fn former_addresses_stay_in_their_tenant(h: &dyn Harness) {
         .set_moved_from(
             &ca,
             other,
-            std::slice::from_ref(&old),
+            &add_slugs(&[old.as_str()]),
             &log,
             entry("app.address_moved"),
         )
@@ -2390,7 +2390,10 @@ pub(crate) async fn former_addresses_stay_in_their_tenant(h: &dyn Harness) {
         .set_moved_from(
             &ca,
             target,
-            &[old.clone(), old.clone()],
+            &MovedChange {
+                add: vec![old.clone(), old.clone()],
+                remove: vec![],
+            },
             &log,
             entry("app.address_moved"),
         )
@@ -2398,7 +2401,7 @@ pub(crate) async fn former_addresses_stay_in_their_tenant(h: &dyn Harness) {
         .unwrap_err();
     assert_eq!(
         api_code(&dup),
-        (ErrorCode::ValidationFailed, Some("/slugs/1".into()))
+        (ErrorCode::ValidationFailed, Some("/add/1".into()))
     );
 
     // The reuse: the row moves to Y, its name and its page end.
@@ -2413,10 +2416,16 @@ pub(crate) async fn former_addresses_stay_in_their_tenant(h: &dyn Harness) {
     assert!(!s.app_host_known(&ta, &old, None).await.unwrap());
     // The target's list no longer has it; an empty list clears the rest.
     assert!(
-        s.set_moved_from(&ca, target, &[], &log, entry("app.address_moved"))
-            .await
-            .unwrap()
-            .is_empty()
+        s.set_moved_from(
+            &ca,
+            target,
+            &MovedChange::default(),
+            &log,
+            entry("app.address_moved")
+        )
+        .await
+        .unwrap()
+        .is_empty()
     );
     // Y is purged too: the slug is a former address again, without the old name or page.
     s.remove_app(a, y).await.unwrap();
@@ -2427,7 +2436,7 @@ pub(crate) async fn former_addresses_stay_in_their_tenant(h: &dyn Harness) {
     s.set_moved_from(
         &ca,
         target,
-        std::slice::from_ref(&old),
+        &add_slugs(&[old.as_str()]),
         &log,
         entry("app.address_moved"),
     )
@@ -2445,6 +2454,22 @@ pub(crate) async fn former_addresses_stay_in_their_tenant(h: &dyn Harness) {
 /// store through the log it is given).
 fn entry(action: &str) -> crate::audit::NewAuditEntry {
     crate::audit::NewAuditEntry::new(action)
+}
+
+/// A change that adds these former addresses.
+fn add_slugs(slugs: &[&str]) -> MovedChange {
+    MovedChange {
+        add: slugs.iter().map(|s| s.to_string()).collect(),
+        remove: Vec::new(),
+    }
+}
+
+/// A change that removes these former addresses.
+fn remove_slugs(slugs: &[&str]) -> MovedChange {
+    MovedChange {
+        add: Vec::new(),
+        remove: slugs.iter().map(|s| s.to_string()).collect(),
+    }
 }
 
 /// The code and hint of an API error.
@@ -2494,6 +2519,69 @@ pub(crate) async fn former_addresses_page_by_slug(h: &dyn Harness) {
     assert_eq!(got, want);
 }
 
+/// Moved pages change one address at a time (Kimi re-check 4 of ADDR-1): an add from an editor
+/// that did not see another add keeps it, and a repeated request changes nothing more.
+pub(crate) async fn moved_pages_change_one_address_at_a_time(h: &dyn Harness) {
+    let s = h.store();
+    let (a, ua) = h.tenant().await;
+    let c = ctx(a, ua);
+    let log = crate::audit::memory::MemoryAuditLog::default();
+    let base = unique("one");
+    let (p1, p2) = (format!("{base}-p1"), format!("{base}-p2"));
+    let target = h.app_node(a, ua).await;
+    s.insert_app(&c, app(target, &format!("{base}-target")))
+        .await
+        .unwrap()
+        .unwrap();
+    for slug in [&p1, &p2] {
+        let n = h.app_node(a, ua).await;
+        s.insert_app(&c, app(n, slug)).await.unwrap().unwrap();
+        s.remove_app(a, n).await.unwrap();
+    }
+    let mv = entry("app.address_moved");
+    assert_eq!(
+        s.set_moved_from(&c, target, &add_slugs(&[p1.as_str()]), &log, mv.clone())
+            .await
+            .unwrap(),
+        vec![p1.clone()]
+    );
+    // The second editor saw no page and adds p2 only: p1 stays.
+    assert_eq!(
+        s.set_moved_from(&c, target, &add_slugs(&[p2.as_str()]), &log, mv.clone())
+            .await
+            .unwrap(),
+        vec![p1.clone(), p2.clone()]
+    );
+    // Repeats change nothing more.
+    assert_eq!(
+        s.set_moved_from(&c, target, &add_slugs(&[p2.as_str()]), &log, mv.clone())
+            .await
+            .unwrap(),
+        vec![p1.clone(), p2.clone()]
+    );
+    for _ in 0..2 {
+        assert_eq!(
+            s.set_moved_from(&c, target, &remove_slugs(&[p1.as_str()]), &log, mv.clone())
+                .await
+                .unwrap(),
+            vec![p2.clone()]
+        );
+    }
+    // A slug in both lists is refused.
+    let both = MovedChange {
+        add: vec![p1.clone()],
+        remove: vec![p1.clone()],
+    };
+    assert_eq!(
+        api_code(
+            &s.set_moved_from(&c, target, &both, &log, mv)
+                .await
+                .unwrap_err()
+        ),
+        (ErrorCode::ValidationFailed, Some("/remove/0".into()))
+    );
+}
+
 pub(crate) async fn run_all(h: &dyn Harness) {
     tenant_slugs_span_tenants(h).await;
     apps_stay_in_their_tenant(h).await;
@@ -2514,6 +2602,7 @@ pub(crate) async fn run_all(h: &dyn Harness) {
     sandbox_slots_follow_their_rules(h).await;
     former_addresses_stay_in_their_tenant(h).await;
     former_addresses_page_by_slug(h).await;
+    moved_pages_change_one_address_at_a_time(h).await;
 }
 
 #[cfg(test)]
@@ -2620,14 +2709,20 @@ pub(crate) mod tests {
         s.set_moved_from(
             &c,
             target,
-            &["orchard".into()],
+            &add_slugs(&["orchard"]),
             &log,
             entry("app.address_moved"),
         )
         .await
         .unwrap();
         let e = s
-            .set_moved_from(&c, target, &[], &FailingAudit, entry("app.address_moved"))
+            .set_moved_from(
+                &c,
+                target,
+                &remove_slugs(&["orchard"]),
+                &FailingAudit,
+                entry("app.address_moved"),
+            )
             .await
             .unwrap_err();
         assert_eq!(e.http_status(), 500);
@@ -2710,7 +2805,7 @@ pub(crate) mod tests {
                 s.set_moved_from(
                     &c,
                     a,
-                    &["old-a".into()],
+                    &add_slugs(&["old-a"]),
                     &SlowFailingAudit { go },
                     entry("app.address_moved"),
                 )
@@ -2724,8 +2819,14 @@ pub(crate) mod tests {
             let (s, c) = (s.clone(), c.clone());
             tokio::spawn(async move {
                 let log = crate::audit::memory::MemoryAuditLog::default();
-                s.set_moved_from(&c, b, &["old-b".into()], &log, entry("app.address_moved"))
-                    .await
+                s.set_moved_from(
+                    &c,
+                    b,
+                    &add_slugs(&["old-b"]),
+                    &log,
+                    entry("app.address_moved"),
+                )
+                .await
             })
         };
         tokio::time::sleep(std::time::Duration::from_millis(20)).await;
@@ -2764,7 +2865,7 @@ pub(crate) mod tests {
                 s.set_moved_from(
                     &c,
                     target,
-                    &["old-a".into()],
+                    &add_slugs(&["old-a"]),
                     &SlowFailingAudit { go },
                     entry("app.address_moved"),
                 )
@@ -2776,13 +2877,19 @@ pub(crate) mod tests {
             let (s, c) = (s.clone(), c.clone());
             tokio::spawn(async move {
                 let log = crate::audit::memory::MemoryAuditLog::default();
-                s.set_moved_from(&c, target, &[], &log, entry("app.address_moved"))
-                    .await
-                    .unwrap();
                 s.set_moved_from(
                     &c,
                     target,
-                    &["old-a".into()],
+                    &remove_slugs(&["old-a"]),
+                    &log,
+                    entry("app.address_moved"),
+                )
+                .await
+                .unwrap();
+                s.set_moved_from(
+                    &c,
+                    target,
+                    &add_slugs(&["old-a"]),
                     &log,
                     entry("app.address_moved"),
                 )
@@ -2830,7 +2937,7 @@ pub(crate) mod tests {
                 s.set_moved_from(
                     &c,
                     target,
-                    &[],
+                    &remove_slugs(&["old-a"]),
                     &SlowFailingAudit { go },
                     entry("app.address_moved"),
                 )

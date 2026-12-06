@@ -722,17 +722,29 @@ pub fn cases() -> Vec<Case> {
                     )
                     .await?;
                 let app = str_at(&made, "/app/node/id")?;
-                let set = |slugs: Value| {
+                let set = |change: Value| {
                     RequestSpec::new(Method::PUT, format!("/v1/apps/{app}/moved-from"))
                         .tenant(cx.a().id)
-                        .json(json!({ "slugs": slugs }))
+                        .json(change)
                 };
-                cx.refused(Who::Agent, set(json!([old.slug])), 403, &["user_required"])
-                    .await?;
+                cx.refused(
+                    Who::Agent,
+                    set(json!({ "add": [old.slug] })),
+                    403,
+                    &["user_required"],
+                )
+                .await?;
                 let held = str_at(&made, "/app/slug")?;
-                cx.refused(Who::Member, set(json!([held])), 422, &["validation_failed"])
+                cx.refused(
+                    Who::Member,
+                    set(json!({ "add": [held] })),
+                    422,
+                    &["validation_failed"],
+                )
+                .await?;
+                let done = cx
+                    .ok(Who::Member, set(json!({ "add": [old.slug] })), &[200])
                     .await?;
-                let done = cx.ok(Who::Member, set(json!([old.slug])), &[200]).await?;
                 check!(
                     done["moved_from"][0]["slug"] == old.slug.as_str(),
                     "setAppMovedFrom did not keep the address: {done}"
@@ -767,17 +779,19 @@ pub fn cases() -> Vec<Case> {
                     Who::Owner,
                     RequestSpec::new(Method::PUT, format!("/v1/apps/{their_app}/moved-from"))
                         .tenant(tid)
-                        .json(json!({ "slugs": [old.slug] })),
+                        .json(json!({ "add": [old.slug] })),
                     422,
                     &["validation_failed"],
                 )
                 .await?;
-                let cleared = cx.ok(Who::Member, set(json!([])), &[200]).await?;
+                let cleared = cx
+                    .ok(Who::Member, set(json!({ "remove": [old.slug] })), &[200])
+                    .await?;
                 check!(
                     cleared["moved_from"]
                         .as_array()
                         .is_some_and(|a| a.is_empty()),
-                    "an empty list did not remove the page: {cleared}"
+                    "the removal did not end the page: {cleared}"
                 );
                 Ok(())
             }
