@@ -539,8 +539,15 @@ driver on".
   "This address was used by <app>. Old links and bookmarks will open the new app." and asks to
   confirm). Agents get `403 user_required`: the decision says a person of the space chooses,
   and an approval subject for it would add a flow for a rare, deliberate act. A trashed app
-  keeps its slug (a restore gives it back). A reuse is audited (`app.address_reused`). Custom
-  domains are not reusable this way. There is no rename of an app slug yet, so "renamed" in the
+  keeps its slug (a restore gives it back). A reuse is audited (`app.address_reused`). A reused
+  address is the same web origin: the new app's code can read the data that the old app left
+  in its visitors' browsers (its own cookies, `localStorage`, IndexedDB, Cache Storage), and
+  another member may have written the new app. Platform sessions are safe: the gateway checks
+  its session against the resolved app and strips `ruum*` cookies; data that an app set itself
+  is not covered (review of ADDR-1, change 5; the warning text is the person's to change).
+  The name in `used_by_name` goes to every member, also one with a lower content role: every
+  member sees the whole team tree (`team_viewer` in `schema.zed`), so the name was never hidden
+  from them; guests and agents never get it. Custom domains are not reusable this way. There is no rename of an app slug yet, so "renamed" in the
   decision applies once one exists.
 - **"Moved" page** (card ADDR-1, the tenant's choice): `setAppMovedFrom` (people, members and
   up, `manage` on the target app) adds or removes, one address at a time, former addresses that

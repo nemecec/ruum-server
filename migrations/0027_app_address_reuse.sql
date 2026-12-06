@@ -8,8 +8,8 @@
 -- moves the row to the new app node. A slug of another tenant is never visible and never in the
 -- way (hosts have the tenant slug).
 --
--- Expand only (design 12.7, decision 42): three nullable columns, one check that holds for every
--- existing row, and one new function. The previous release inserts rows with the old column list
+-- Expand only (design 12.7, decision 42): four nullable columns, two checks added `not valid`
+-- (each holds for every existing row), and one new function. The previous release inserts rows with the old column list
 -- and never reads the new columns; its `ruum_app_host_lookup` is unchanged.
 --
 -- 1. `app_name`: the name of the app that last held the slug, so a refusal can say "this address

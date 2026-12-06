@@ -251,6 +251,31 @@ describe('tenant admin', () => {
     expect(within(row).queryByRole('link')).not.toBeInTheDocument()
   })
 
+  it('says the old app address entries in plain words, never the dotted name (ADDR-1)', async () => {
+    const entry = (id: string, action: string, data: Record<string, unknown>) => ({
+      id,
+      tenant_id: ids.team,
+      action,
+      actor: userRef(),
+      on_behalf_of: null,
+      target_type: 'node',
+      target_id: '0190a000-0000-7000-8000-00000000beef',
+      ip: null,
+      at: '2026-11-04T10:00:00Z',
+      data,
+    })
+    db.audit.unshift(
+      entry('0190a000-0000-7000-8000-000000000bfc', 'app.address_reused', { slug: 'planner' }),
+      entry('0190a000-0000-7000-8000-000000000bfb', 'app.address_moved', { added: ['orchard', 'garden'], removed: ['shed'] }),
+    )
+    renderApp(`${team}/admin/audit`)
+    expect(await screen.findByText(/gave an old app address to a new app: planner/)).toBeInTheDocument()
+    expect(
+      screen.getByText(/changed the moved pages at old app addresses: added orchard, garden; removed shed/),
+    ).toBeInTheDocument()
+    expect(screen.queryByText(/app address reused|app address moved/)).not.toBeInTheDocument()
+  })
+
   it('says the access entries in Estonian: a file, a folder and an item it cannot open (et)', async () => {
     // Estonian inflects the kind of the item, the grantee and the role (the person's wording of
     // 2026-12-05): "andis kasutajale Grace Hopper õiguse muuta faili engine-specs.txt".

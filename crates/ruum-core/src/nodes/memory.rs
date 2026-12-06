@@ -201,6 +201,10 @@ pub struct MemoryNodeStore {
     writes: tokio::sync::Mutex<()>,
     /// The most trashed nodes one `list_trash_of_type` call checks (`rules::TRASH_SCAN_PAGE`).
     trash_scan_page: std::sync::atomic::AtomicUsize,
+    /// Tests only: the next typed node creation fails after the node is made (the step that
+    /// reads the node back), as a Postgres row read after the commit can.
+    #[cfg(test)]
+    fail_after_create: std::sync::atomic::AtomicBool,
 }
 
 impl std::fmt::Debug for MemoryNodeStore {
@@ -223,6 +227,8 @@ impl MemoryNodeStore {
             state: Mutex::new(State::default()),
             writes: tokio::sync::Mutex::new(()),
             trash_scan_page: std::sync::atomic::AtomicUsize::new(rules::TRASH_SCAN_PAGE),
+            #[cfg(test)]
+            fail_after_create: std::sync::atomic::AtomicBool::new(false),
         }
     }
 
@@ -231,6 +237,13 @@ impl MemoryNodeStore {
     pub fn set_trash_scan_page(&self, n: usize) {
         self.trash_scan_page
             .store(n.max(1), std::sync::atomic::Ordering::Relaxed);
+    }
+
+    /// Tests only: the next typed node creation makes the node and then fails.
+    #[cfg(test)]
+    pub(crate) fn fail_next_create_after_commit(&self) {
+        self.fail_after_create
+            .store(true, std::sync::atomic::Ordering::SeqCst);
     }
 
     /// Sets the tenant store (plans and tenant roles). Only the first call counts.
@@ -582,6 +595,7 @@ impl MemoryNodeStore {
     async fn create_typed_in(
         &self,
         ctx: &Context,
+        id: NodeId,
         req: NewTyped,
         typed_parent: bool,
     ) -> Result<Written<Node>> {
@@ -611,12 +625,16 @@ impl MemoryNodeStore {
         let (node, change) = {
             let mut st = self.st();
             st.live(ctx.tenant, req.parent_id)?;
+            if st.rows.contains_key(&id) {
+                // As the primary key of `nodes` refuses it in Postgres.
+                return Err(Error::Internal("nodes: the node ID exists".into()));
+            }
             let taken = st.taken(ctx.tenant, req.parent_id, None);
             let name = rules::pick_name(&name, NodeKind::Typed, req.on_conflict, &taken)?;
             let now = crate::now();
             let version = VersionId::new();
             let node = Node {
-                id: NodeId::new(),
+                id,
                 tenant_id: ctx.tenant,
                 parent_id: Some(req.parent_id),
                 name,
@@ -675,6 +693,15 @@ impl MemoryNodeStore {
             (node, change)
         };
         self.relate(rules::created_tuples(&node)).await?;
+        #[cfg(test)]
+        if self
+            .fail_after_create
+            .swap(false, std::sync::atomic::Ordering::SeqCst)
+        {
+            return Err(Error::Internal(
+                "test: the read after the node creation failed".into(),
+            ));
+        }
         Ok(Written {
             value: self.out(ctx, node).await?,
             change,
@@ -783,11 +810,20 @@ impl NodeStore for MemoryNodeStore {
     }
 
     async fn create_typed(&self, ctx: &Context, req: NewTyped) -> Result<Written<Node>> {
-        self.create_typed_in(ctx, req, false).await
+        self.create_typed_in(ctx, NodeId::new(), req, false).await
+    }
+
+    async fn create_typed_as(
+        &self,
+        ctx: &Context,
+        id: NodeId,
+        req: NewTyped,
+    ) -> Result<Written<Node>> {
+        self.create_typed_in(ctx, id, req, false).await
     }
 
     async fn create_typed_child(&self, ctx: &Context, req: NewTyped) -> Result<Written<Node>> {
-        self.create_typed_in(ctx, req, true).await
+        self.create_typed_in(ctx, NodeId::new(), req, true).await
     }
 
     async fn get(&self, ctx: &Context, id: NodeId) -> Result<Node> {

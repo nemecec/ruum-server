@@ -2244,6 +2244,16 @@
       "tone": "calm",
       "maxLength": 80
     },
+    "audit.action.app_address_moved": {
+      "description": "Activity log of the space (Space settings): one line per event, \"<who> <verb phrase> <object>\". Neutral and exact: it is a security record. Verb phrase before the list of changes: a person added or removed the small \"moved\" pages at old app addresses (Old addresses in App settings).",
+      "tone": "calm",
+      "maxLength": 80
+    },
+    "audit.action.app_address_reused": {
+      "description": "Activity log of the space (Space settings): one line per event, \"<who> <verb phrase> <object>\". Neutral and exact: it is a security record. Verb phrase before the old address (a short app slug such as \"planner\"): a person gave the address of a deleted app to a new app, so old links open the new app.",
+      "tone": "calm",
+      "maxLength": 80
+    },
     "audit.action.app_password_created": {
       "description": "Activity log of the space (Space settings): one line per event, \"<who> <verb phrase> <object>\". Neutral and exact: it is a security record. Verb phrase: created an app password.",
       "tone": "calm",
@@ -2448,6 +2458,16 @@
       "description": "Activity log of the space (Space settings): one line per event, \"<who> <verb phrase> <object>\". Neutral and exact: it is a security record. Stand-in for an item whose name Ruum cannot show, inside a sentence (the one-line form of an entry, and the link and sharing rule entries; the access entries have their own words in a select).",
       "tone": "calm",
       "maxLength": 25
+    },
+    "audit.app.movedAdded": {
+      "description": "Activity log of the space, after \"changed the moved pages at old app addresses:\". {slugs} is a comma-separated list of old app addresses (short slugs) that now show a moved page.",
+      "tone": "calm",
+      "maxLength": 80
+    },
+    "audit.app.movedRemoved": {
+      "description": "Activity log of the space, after \"changed the moved pages at old app addresses:\". {slugs} is a comma-separated list of old app addresses (short slugs) that no longer show a moved page.",
+      "tone": "calm",
+      "maxLength": 80
     },
     "audit.appPassword.used": {
       "description": "Activity log of the space (Space settings): one line per event, \"<who> <verb phrase> <object>\". Neutral and exact: it is a security record. Verb phrase: connected with the app password {name}.",
