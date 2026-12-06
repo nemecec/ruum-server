@@ -984,9 +984,9 @@ impl IssueService {
         let Some(app) = content.links.app_id else {
             return Ok(Page::empty());
         };
-        // Telemetry reads need `edit` on the app the error comes from. The app is loaded first
-        // (a trashed app needs `manage` to be seen, as for the telemetry reads), and a missing,
-        // hidden, trashed or other node gives the same `403`.
+        // Telemetry reads need `edit` on the app the error comes from. The app is loaded first,
+        // as for the telemetry reads: a trashed app is seen only with `manage` (the node store's
+        // rule), and a missing, hidden or other node gives the same `403`.
         let app_refused = || {
             Error::Api(
                 ApiError::new(
@@ -1000,8 +1000,7 @@ impl IssueService {
             Ok(n)
                 if n.tenant_id == ctx.tenant
                     && n.kind == NodeKind::Typed
-                    && n.node_type.as_deref() == Some(crate::apps::NODE_TYPE)
-                    && n.trashed_at.is_none() => {}
+                    && n.node_type.as_deref() == Some(crate::apps::NODE_TYPE) => {}
             Ok(_) => return Err(app_refused()),
             Err(Error::Api(_)) => return Err(app_refused()),
             Err(e) => return Err(e),

@@ -951,6 +951,11 @@ async fn issue_events_need_edit_and_are_empty_without_a_fingerprint() {
         ),
         ErrorCode::PermissionDenied
     );
+    // A manager still reads them, as for the telemetry reads of a trashed app.
+    w.s.issues
+        .events_of(&w.s, &w.o(), i.node.id, PageRequest::default())
+        .await
+        .unwrap();
 }
 
 #[tokio::test]
