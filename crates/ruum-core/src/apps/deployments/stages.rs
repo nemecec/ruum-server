@@ -138,6 +138,21 @@ fn set(stages: &mut Value, name: &str, state: &str, err: Option<&StageError>) {
     }
 }
 
+/// After a failed stage: every stage that has not finished (`pending`, `waiting`, `running`)
+/// is `skipped`; a stage that is `done` stays `done` (review of W-2d, 2). The order of the
+/// list is not the order of the run (a node22 app runs `bindings` and `migrations` before
+/// `build`), so the stages after the failed one in the list are not the ones that did not run.
+pub(crate) fn skip_unfinished(stages: &mut Value) {
+    let Some(list) = stages.as_array_mut() else {
+        return;
+    };
+    for s in list.iter_mut() {
+        if !matches!(s["state"].as_str(), Some("done" | "skipped" | "failed")) {
+            s["state"] = json!("skipped");
+        }
+    }
+}
+
 /// The error of a stage `build` that waits for a build slot of the workspace (`waiting`), or
 /// that waited too long (card LIM-1).
 fn build_slots_busy(limit: u32, waiting: bool) -> StageError {
@@ -400,9 +415,7 @@ impl AppService {
             Err(failed) => {
                 let (e, check) = *failed;
                 set(&mut run.stages, e.stage, "failed", Some(&e));
-                for later in STAGE_NAMES.iter().skip_while(|s| **s != e.stage).skip(1) {
-                    set(&mut run.stages, later, "skipped", None);
-                }
+                skip_unfinished(&mut run.stages);
                 self.deps
                     .store
                     .fail_deployment(&ctx, run.id, &run.stages, check.as_ref(), e.stage, e.reason)

@@ -2009,6 +2009,11 @@
       "tone": "calm",
       "maxLength": 160
     },
+    "apps.stepError.tooManyMigrations": {
+      "description": "Apps page and app pages (web apps of a space: previews, versions, settings). Under a failed step of a preview (card W-2d): the preview has more new migrations (ones its database branch has not run yet) than one preview may run (hint too_many_migrations); none of them ran.",
+      "tone": "calm",
+      "maxLength": 180
+    },
     "apps.stepError.ourSide": {
       "description": "Apps page and app pages (web apps of a space: previews, versions, settings). Under a failed step of a preview (card P-142): what went wrong and what to do. A fault of the platform, not of the app.",
       "tone": "calm",

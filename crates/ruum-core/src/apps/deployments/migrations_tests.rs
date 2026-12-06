@@ -1289,3 +1289,310 @@ fn a_conflict_of_the_database_is_not_a_changed_migration() {
         s.message
     );
 }
+
+// ------------------------------------------------------------------ review fixes of W-2d
+
+/// An archive of `(path, text)` entries.
+fn unpacked(entries: &[(&str, &str)]) -> crate::apps::archive::Unpacked {
+    crate::apps::archive::Unpacked {
+        entries: entries
+            .iter()
+            .map(|(n, d)| crate::apps::archive::Entry {
+                name: (*n).into(),
+                data: bytes::Bytes::copy_from_slice(d.as_bytes()),
+            })
+            .collect(),
+    }
+}
+
+/// A manifest whose bindings `names` (database bindings, role edit) all run the folder `db/`.
+fn shared_folder_manifest(names: &[&str]) -> Value {
+    let mut bindings = serde_json::Map::new();
+    let mut migrations = serde_json::Map::new();
+    for n in names {
+        bindings.insert(
+            (*n).into(),
+            json!({ "node": format!("../{n}"), "role": "edit" }),
+        );
+        migrations.insert((*n).into(), json!("db/"));
+    }
+    json!({ "runtime": "static", "bindings": bindings, "migrations": migrations })
+}
+
+/// Bindings that name one folder share its texts: the planned SQL is never larger than the
+/// archive; the count of migrations is checked before a folder's texts are copied (review of
+/// W-2d, 1).
+#[test]
+fn bindings_that_share_a_folder_share_its_texts() {
+    let archive = unpacked(&[("db/0001_a.sql", PLANTS), ("db/0002_b.sql", BEDS)]);
+    let planned =
+        super::preview_migrations::planned(&archive, &shared_folder_manifest(&["one", "two"]))
+            .unwrap();
+    let got: Vec<(&str, &str)> = planned
+        .iter()
+        .map(|m| (m.binding.as_str(), m.name.as_str()))
+        .collect();
+    assert_eq!(
+        got,
+        [
+            ("one", "0001_a"),
+            ("one", "0002_b"),
+            ("two", "0001_a"),
+            ("two", "0002_b")
+        ]
+    );
+    assert!(Arc::ptr_eq(&planned[0].up, &planned[2].up), "one text");
+    assert!(Arc::ptr_eq(&planned[0].classes, &planned[2].classes));
+    assert_eq!(planned[2].classes.len(), 2);
+    // 300 files named by two bindings: 600 migrations, refused with the pointer of the second.
+    let files: Vec<(String, &str)> = (1..=300)
+        .map(|i| (format!("db/{i:04}_t.sql"), BEDS))
+        .collect();
+    let refs: Vec<(&str, &str)> = files.iter().map(|(n, d)| (n.as_str(), *d)).collect();
+    let archive = unpacked(&refs);
+    let e = super::preview_migrations::planned(&archive, &shared_folder_manifest(&["one", "two"]))
+        .unwrap_err();
+    let (status, code, hint, _) = refusal(&e);
+    assert_eq!((status, code.as_str()), (422, "validation_failed"));
+    assert_eq!(hint.as_deref(), Some("/migrations/two"));
+    // Positive control: one binding of the same folder.
+    let planned =
+        super::preview_migrations::planned(&archive, &shared_folder_manifest(&["one"])).unwrap();
+    assert_eq!(planned.len(), 300);
+}
+
+/// The size limit of a file is in characters: a file of two-byte characters at the limit
+/// passes (twice as many bytes), one character more is refused.
+#[test]
+fn the_size_limit_counts_characters_of_multibyte_text() {
+    let max = super::preview_migrations::MAX_UP_CHARS;
+    let at = "ä".repeat(max);
+    assert_eq!(at.len(), 2 * max);
+    let manifest = shared_folder_manifest(&["one"]);
+    let planned =
+        super::preview_migrations::planned(&unpacked(&[("db/0001_a.sql", &at)]), &manifest)
+            .unwrap();
+    assert_eq!(planned[0].up.chars().count(), max);
+    let over = format!("{at}ä");
+    let e = super::preview_migrations::planned(&unpacked(&[("db/0001_a.sql", &over)]), &manifest)
+        .unwrap_err();
+    let (status, _, _, details) = refusal(&e);
+    assert_eq!(status, 422);
+    assert_eq!(details["file"], "db/0001_a.sql");
+}
+
+/// Migration names follow the app contract's `AppMigrationRun.name`
+/// (`^[0-9]{4}_[a-z0-9_]{1,80}$`): 80 characters after `NNNN_` pass, 81 are refused with the
+/// file (review of W-2d, 3).
+#[test]
+fn migration_names_follow_the_app_contract() {
+    let manifest = shared_folder_manifest(&["one"]);
+    let ok = format!("db/0001_{}.sql", "a".repeat(80));
+    let planned = super::preview_migrations::planned(&unpacked(&[(&ok, BEDS)]), &manifest).unwrap();
+    assert_eq!(planned[0].name.len(), 85);
+    let long = format!("db/0001_{}.sql", "a".repeat(81));
+    let e = super::preview_migrations::planned(&unpacked(&[(&long, BEDS)]), &manifest).unwrap_err();
+    let (status, code, hint, details) = refusal(&e);
+    assert_eq!((status, code.as_str()), (422, "validation_failed"));
+    assert_eq!(hint.as_deref(), Some("/migrations/one"));
+    assert_eq!(details["file"], long);
+    assert!(!super::preview_migrations::valid_name("0001_"));
+    assert!(super::preview_migrations::valid_name("0001_a"));
+}
+
+/// D-2's answer for a name applied with the same text (a run that waited for the migration
+/// lock while another applied it) is not a run of the engine, so it is not metered; the real
+/// run is (review of W-2d, 4).
+#[tokio::test]
+async fn a_replay_of_d2_does_not_count_as_a_run() {
+    let w = world().await;
+    let live = w.database(w.data, "Shop").await;
+    let row =
+        w.s.databases
+            .deps()
+            .store
+            .get(w.team.id, live)
+            .await
+            .unwrap()
+            .unwrap();
+    let a = w.a();
+    let run = || crate::databases::migrations::MigrationRun {
+        ctx: &a,
+        db: row.clone(),
+        name: "0001_beds".into(),
+        up: BEDS.into(),
+        data_classes: Default::default(),
+        author_confirms: true,
+        engine_text: false,
+        dry_run: false,
+        approval: None,
+    };
+    let first = w.s.databases.run_migration(run()).await.unwrap();
+    assert!(super::preview_migrations::ran_the_engine(&first));
+    let replay = w.s.databases.run_migration(run()).await.unwrap();
+    assert!(!super::preview_migrations::ran_the_engine(&replay));
+    assert_eq!(w.migrations(live).await.len(), 1, "one run");
+}
+
+/// More new migrations than [`super::preview_migrations::MAX_NEW_RUNS`]: the stage fails
+/// before any runs (`quota_exceeded`, hint `too_many_migrations`), nothing is metered; at the
+/// limit they run (Kimi fresh pass of W-2d, 2).
+#[tokio::test]
+async fn more_new_migrations_than_the_limit_run_none() {
+    let w = world().await;
+    let live = w.database(w.data, "Shop").await;
+    let app = w.app(w.data, "Shop app").await;
+    let max = super::preview_migrations::MAX_NEW_RUNS;
+    let files: Vec<(String, String)> = (1..=max + 1)
+        .map(|i| {
+            (
+                format!("{i:04}_t.sql"),
+                format!("create table t{i} (id integer primary key)\n"),
+            )
+        })
+        .collect();
+    let all: Vec<(&str, &str)> = files
+        .iter()
+        .map(|(n, d)| (n.as_str(), d.as_str()))
+        .collect();
+    let d = w
+        .run(&w.a(), app, &yaml("db", live, "edit"), &all, None)
+        .await;
+    assert_eq!(d.state, DeploymentState::Failed);
+    let s = stage(&d, "migrations");
+    assert_eq!(s["error"]["code"], "quota_exceeded", "{s}");
+    assert_eq!(s["error"]["hint"], "too_many_migrations");
+    let branch = w.branch_of(d.id, "db").await;
+    assert!(w.tables(branch).await.is_empty(), "nothing ran");
+    assert!(w.migrations(branch).await.is_empty());
+    assert_eq!(w.meter(app, w.a().actor), 0);
+    // At the limit: all run.
+    let d = w
+        .run(&w.a(), app, &yaml("db", live, "edit"), &all[..max], None)
+        .await;
+    assert_eq!(d.state, DeploymentState::Ready, "{:?}", d.stages);
+    assert_eq!(w.meter(app, w.a().actor), max as i64);
+}
+
+/// A node22 app with migrations runs bindings, migrations, then build. After a failure the
+/// stages that did not run are `skipped` and the ones that ran stay `done` (review of W-2d, 2).
+#[tokio::test]
+async fn node22_stages_after_a_failure_tell_what_ran() {
+    let w = world_on(Services::in_memory(), true).await;
+    let live = w.database(w.data, "Shop").await;
+    let app = w.app(w.data, "Shop app").await;
+    let y = format!(
+        "runtime: node22\nstart: node server.js\nbindings:\n  db:\n    node: \"node:{live}\"\n    \
+         role: edit\nmigrations:\n  db: migrations/\n"
+    );
+    let server: &[u8] =
+        b"require('http').createServer((q, s) => s.end('hi')).listen(process.env.PORT)\n";
+    let deploy = |sql: &'static str, js: &'static [u8]| {
+        let y = y.clone();
+        let w = &w;
+        async move {
+            let files: Vec<(&str, &[u8])> = vec![
+                ("app.yaml", y.as_bytes()),
+                ("server.js", js),
+                ("migrations/0001_plants.sql", sql.as_bytes()),
+            ];
+            let d = w.deploy_files(&w.a(), app, &files, None).await.unwrap();
+            w.settled(&w.a(), app, d.id).await
+        }
+    };
+    // A failed migration: build did not run.
+    let d = deploy(FAILS, server).await;
+    assert_eq!(d.state, DeploymentState::Failed);
+    assert_eq!(stage(&d, "bindings")["state"], "done");
+    assert_eq!(stage(&d, "migrations")["state"], "failed");
+    for s in ["build", "image", "start", "check"] {
+        assert_eq!(stage(&d, s)["state"], "skipped", "{s}: {:?}", d.stages);
+    }
+    // A failed build after the migrations ran: they stay done.
+    let d = deploy(PLANTS, b"// ruum-memory-builder:fail\n").await;
+    assert_eq!(d.state, DeploymentState::Failed);
+    assert_eq!(stage(&d, "build")["state"], "failed", "{:?}", d.stages);
+    assert_eq!(stage(&d, "bindings")["state"], "done");
+    assert_eq!(stage(&d, "migrations")["state"], "done", "{:?}", d.stages);
+    for s in ["image", "start", "check"] {
+        assert_eq!(stage(&d, s)["state"], "skipped", "{s}");
+    }
+    assert_eq!(w.tables(w.branch_of(d.id, "db").await).await, ["plants"]);
+    // (A ready node22 preview with migrations: `the_gallery_postgres_app_reaches_a_ready_preview`;
+    // the memory services make no environment for a database binding.)
+}
+
+/// The stage checks the deployer on the branch itself, whatever the stage `bindings` did:
+/// an agent whose scope is `view`, a user without a right in the team and a context of another
+/// tenant run nothing on the branch; the deployer of the preview runs it (Kimi fresh pass of
+/// W-2d, 5).
+#[tokio::test]
+async fn the_stage_checks_the_deployer_on_the_branch_itself() {
+    let w = world().await;
+    let live = w.database(w.data, "Shop").await;
+    let app = w.app(w.data, "Shop app").await;
+    let d = w
+        .run(
+            &w.a(),
+            app,
+            &yaml("db", live, "edit"),
+            &[("0001_plants.sql", PLANTS)],
+            None,
+        )
+        .await;
+    assert_eq!(d.state, DeploymentState::Ready, "{:?}", d.stages);
+    let branch = w.branch_of(d.id, "db").await;
+    let granted =
+        w.s.apps
+            .store()
+            .list_bindings(
+                w.team.id,
+                &BindingQuery {
+                    principal: Some(d.id),
+                    limit: 500,
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+    let planned = vec![PlannedMigration {
+        binding: "db".into(),
+        name: "0002_beds".into(),
+        file: "migrations/0002_beds.sql".into(),
+        up: BEDS.into(),
+        classes: Default::default(),
+    }];
+    let viewer = w.agent(Role::View).await;
+    let e =
+        w.s.apps
+            .migrations_stage(&viewer, app, d.id, &planned, &granted)
+            .await
+            .unwrap_err();
+    assert_eq!(e.hint.as_deref(), Some("binding_not_allowed"), "{e:?}");
+    let bob = w.s.identity.upsert_from_login(&login("bob")).await.unwrap();
+    w.s.apps
+        .migrations_stage(&ctx(w.team.id, bob.id), app, d.id, &planned, &granted)
+        .await
+        .unwrap_err();
+    let other =
+        w.s.tenants
+            .create_team(&Actor::user(w.alice), "Other club".into())
+            .await
+            .unwrap();
+    let e =
+        w.s.apps
+            .migrations_stage(&ctx(other.id, w.alice), app, d.id, &planned, &granted)
+            .await
+            .unwrap_err();
+    assert_eq!(e.reason, "migrations_failed", "{e:?}");
+    assert_eq!(w.tables(branch).await, ["plants"], "nothing ran");
+    assert_eq!(w.migrations(branch).await.len(), 1);
+    assert_eq!(w.meter(app, viewer.actor), 0);
+    // Positive control: the deployer of the preview.
+    w.s.apps
+        .migrations_stage(&w.a(), app, d.id, &planned, &granted)
+        .await
+        .unwrap();
+    assert_eq!(w.tables(branch).await, ["beds", "plants"]);
+    assert!(w.tables(live).await.is_empty());
+}

@@ -46,6 +46,7 @@
 // | migrations | migration_refused            | statement_not_allowed or validation_failed        | migrationRefused |
 // | migrations | binding_not_allowed          | permission_denied, hint binding_not_allowed       | bindingNotAllowed|
 // | migrations | migrations_timed_out         | statement_timeout, hint migrations_too_slow       | migrationsTooSlow|
+// | migrations | too_many_migrations          | quota_exceeded, hint too_many_migrations          | tooManyMigrations|
 // | migrations | migrations_failed            | database_not_ready, conflict (branch not serving) | databaseNotReady |
 // | migrations | migrations_failed            | internal, unavailable (no restore point)          | ourSide          |
 //
@@ -82,6 +83,7 @@ export function stepProblemKey(s: Stage): MessageKey | null {
   if (s.name === 'migrations') {
     if (hint === 'migration_changed') return 'apps.stepError.migrationChanged'
     if (hint === 'migrations_too_slow') return 'apps.stepError.migrationsTooSlow'
+    if (hint === 'too_many_migrations') return 'apps.stepError.tooManyMigrations'
     if (code === 'migration_failed' || code === 'statement_timeout') return 'apps.stepError.migrationFailed'
     if (code === 'statement_not_allowed' || code === 'validation_failed') return 'apps.stepError.migrationRefused'
     if (code === 'database_not_ready' || code === 'conflict') return 'apps.stepError.databaseNotReady'
