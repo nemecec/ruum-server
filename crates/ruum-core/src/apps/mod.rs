@@ -1054,22 +1054,7 @@ impl AppService {
                 })?;
                 let (store, nodes, c) = (d.store.clone(), d.nodes.clone(), ctx.clone());
                 let task = tokio::spawn(async move {
-                    let (parent, wanted_name) = (new_typed.parent_id, new_typed.name.clone());
-                    let written = match nodes.create_typed(&c, new_typed).await {
-                        Ok(w) => w,
-                        Err(e) => {
-                            // A failure after the node's commit (a read of the new row) leaves
-                            // a node that no app row names: remove it too (Kimi re-check 9 of
-                            // ADDR-1). A refusal (a name taken, no right) made nothing.
-                            if !matches!(e, Error::Api(_))
-                                && let Some(orphan) =
-                                    find_orphan(&*nodes, &*store, &c, parent, &wanted_name).await
-                            {
-                                discard_new_node(&*nodes, &c, orphan).await;
-                            }
-                            return Err(e);
-                        }
-                    };
+                    let written = nodes.create_typed(&c, new_typed).await?;
                     let node = written.value.id;
                     let entry = entry
                         .target("node", node)
@@ -1568,40 +1553,6 @@ async fn discard_new_node(nodes: &dyn NodeStore, ctx: &Context, node: NodeId) {
         tracing::info!(tenant = %ctx.tenant, node = %node, error = %e,
             "the node of a failed app address reuse stays in the trash");
     }
-}
-
-/// The web app node named `name` in `parent` that the caller of `ctx` made and that has no app
-/// row: what a failed node creation of a reuse may leave after its commit. Pages through the
-/// folder (at most 100 pages); `None` when there is none or the folder cannot be read.
-async fn find_orphan(
-    nodes: &dyn NodeStore,
-    store: &dyn AppStore,
-    ctx: &Context,
-    parent: NodeId,
-    name: &str,
-) -> Option<NodeId> {
-    let mut page = PageRequest::default();
-    for _ in 0..100 {
-        let p = nodes
-            .list_children(ctx, parent, Default::default(), page)
-            .await
-            .ok()?;
-        for n in p.items {
-            if n.name == name
-                && n.kind == NodeKind::Typed
-                && n.node_type.as_deref() == Some(NODE_TYPE)
-                && n.created_by == ctx.actor
-                && store.get_app(ctx.tenant, n.id).await.ok()?.is_none()
-            {
-                return Some(n.id);
-            }
-        }
-        page = PageRequest {
-            cursor: Some(p.next_cursor?),
-            limit: None,
-        };
-    }
-    None
 }
 
 /// The slug that [`AppService::pick_slug`] chose.
