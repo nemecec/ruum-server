@@ -16,10 +16,18 @@ use std::sync::Arc;
 use time::OffsetDateTime;
 use uuid::Uuid;
 
-/// The stages in their order (`AppDeploymentStage.name`). `migrations` (D-2) and `switch` (a
-/// release) are added when they run.
+/// The stages in their order (`AppDeploymentStage.name`). `migrations` (card W-2d) is listed
+/// only for a manifest with migrations, and `switch` only for a release.
 pub const STAGE_NAMES: &[&str] = &[
-    "unpack", "validate", "build", "test", "bindings", "image", "start", "check",
+    "unpack",
+    "validate",
+    "build",
+    "test",
+    "bindings",
+    "migrations",
+    "image",
+    "start",
+    "check",
 ];
 
 fn time(t: OffsetDateTime) -> Value {
@@ -45,9 +53,10 @@ fn stage(name: &str, state: &str, at: Option<OffsetDateTime>) -> Value {
 /// writes the grants after the answer (card B-1); without bindings it has nothing to do (P-62:
 /// `skipped`).
 ///
-/// A node22 app (`server`, card I6-13) runs the stage `build` too.
-pub fn initial(now: OffsetDateTime, bindings: bool, server: bool) -> Value {
-    Value::Array(vec![
+/// A node22 app (`server`, card I6-13) runs the stage `build` too. A manifest with migrations
+/// (card W-2d) gets the stage `migrations` after `bindings`; without them the list is as before.
+pub fn initial(now: OffsetDateTime, bindings: bool, server: bool, migrations: bool) -> Value {
+    let mut list = vec![
         stage("unpack", "done", Some(now)),
         stage("validate", "done", Some(now)),
         if server {
@@ -61,10 +70,16 @@ pub fn initial(now: OffsetDateTime, bindings: bool, server: bool) -> Value {
         } else {
             stage("bindings", "skipped", None)
         },
+    ];
+    if migrations {
+        list.push(stage("migrations", "pending", None));
+    }
+    list.extend([
         stage("image", "pending", None),
         stage("start", "pending", None),
         stage("check", "pending", None),
-    ])
+    ]);
+    Value::Array(list)
 }
 
 /// The stages of a release (a publish or a rollback): every stage ran before the switch (the
@@ -198,6 +213,9 @@ pub(crate) struct Run {
     pub slot: Option<super::DeploySlot>,
     /// The manifest has bindings: the stage `bindings` runs (card B-1).
     pub bindings: bool,
+    /// The migrations of the archive (card W-2d): the stage `migrations` runs when there are
+    /// any.
+    pub migrations: Vec<super::preview_migrations::PlannedMigration>,
     /// A node22 app (card I6-13): the archive as uploaded, for the stage `build`; `None` for a
     /// static app. Held (with the slot) until the build has read it.
     pub archive: Option<bytes::Bytes>,
@@ -425,13 +443,26 @@ impl AppService {
     ) -> Result<Value, Box<(StageError, Option<Value>)>> {
         let tenant = ctx.tenant;
         // bindings (card B-1): the check again, then the rows and tuples of the preview.
+        let mut granted = Vec::new();
         if run.bindings {
             set(&mut run.stages, "bindings", "running", None);
             self.progress(ctx, run).await;
-            self.bindings_stage(ctx, run.app, run.id, &run.manifest)
+            granted = self
+                .bindings_stage(ctx, run.app, run.id, &run.manifest)
                 .await
                 .map_err(|e| Box::new((StageError::of_bindings(&e), None)))?;
             set(&mut run.stages, "bindings", "done", None);
+        }
+        // migrations (card W-2d): on the preview's branches only, before anything is built
+        // or started.
+        if !run.migrations.is_empty() {
+            set(&mut run.stages, "migrations", "running", None);
+            self.progress(ctx, run).await;
+            let planned = std::mem::take(&mut run.migrations);
+            self.migrations_stage(ctx, run.app, run.id, &planned, &granted)
+                .await
+                .map_err(|e| Box::new((e, None)))?;
+            set(&mut run.stages, "migrations", "done", None);
         }
         if let Some(archive) = run.archive.take() {
             return self.server_stages(ctx, run, archive).await;

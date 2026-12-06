@@ -67,7 +67,19 @@ const cases: [string, Stage, MessageKey][] = [
   ['check_failed', failed('check', 'validation_failed', '/check/routes', { pointer: '/check/routes' }), 'apps.stepError.checkRoutes'],
   ['index_unreadable', failed('check', 'internal'), 'apps.stepError.ourSide'],
   ['secret_missing', failed('start', 'conflict', 'secret_missing'), 'apps.error.secretMissing'],
-  ['migration_failed', failed('migrations', 'migration_failed'), 'apps.stepHelp.migration'],
+  ['migration_failed (a publish)', failed('switch', 'migration_failed'), 'apps.stepHelp.migration'],
+  [
+    'migration_failed (a preview, card W-2d)',
+    failed('migrations', 'migration_failed', 'migration_failed', { pointer: '/migrations/db', migration: '0002_beds', file: 'migrations/0002_beds.sql' }),
+    'apps.stepError.migrationFailed',
+  ],
+  ['migration_timed_out', failed('migrations', 'statement_timeout', 'migration_failed'), 'apps.stepError.migrationFailed'],
+  ['migration_changed', failed('migrations', 'conflict', 'migration_changed', { migration: '0001_init' }), 'apps.stepError.migrationChanged'],
+  ['migration_refused', failed('migrations', 'statement_not_allowed', 'remove_transaction_control'), 'apps.stepError.migrationRefused'],
+  ['migration_refused (catalog text)', failed('migrations', 'statement_not_allowed', 'catalog_text_needs_manage'), 'apps.stepError.migrationRefused'],
+  ['binding_not_allowed (migrations)', failed('migrations', 'permission_denied', 'binding_not_allowed', { binding: 'db' }), 'apps.error.bindingNotAllowed'],
+  ['migrations_failed (branch busy)', failed('migrations', 'database_not_ready', 'retry'), 'apps.stepError.databaseNotReady'],
+  ['migrations_failed', failed('migrations', 'internal'), 'apps.stepError.ourSide'],
   ['payload_too_large', failed('unpack', 'payload_too_large'), 'apps.error.tooLarge'],
 ]
 
