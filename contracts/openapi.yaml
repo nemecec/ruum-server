@@ -4707,9 +4707,10 @@ paths:
         `error.details.used_by_name` (the name of that deleted app, when recorded). The same
         request with `reuse_retired_address: true` gives that address to the new app: old links
         and bookmarks then open the new app, and a "moved" page at that address ends. Only a
-        person who is a member, admin or owner of the tenant may ask for it (agents and share
-        links: `403 user_required`, hint `reuse_retired_address`; a guest: `403
-        permission_denied`). While the deleted app is still being removed the address is held
+        person who is a member, admin or owner of the tenant and has `manage` on `parent_id`
+        may ask for it (agents and share links: `403 user_required`, hint
+        `reuse_retired_address`; a guest or a person with less than `manage` there: `403
+        permission_denied`, hint `reuse_retired_address`). While the deleted app is still being removed the address is held
         (`409 conflict`, hint `slug_retired`, `Retry-After`). Without a former address in the
         way the flag changes nothing. A reuse is in the audit log (`app.address_reused`).
       parameters:
@@ -10519,7 +10520,8 @@ components:
           description: |
             Give the app the name's own slug even when it is a former address of this tenant
             (card ADDR-1): old links and bookmarks then open the new app. People only, members
-            and up. Without a former address in the way it changes nothing. Absent means false.
+            and up, with `manage` on `parent_id`. Without a former address in the way it changes
+            nothing. Absent means false.
     RetiredAppAddress:
       type: object
       description: A former app address of the tenant (card ADDR-1).

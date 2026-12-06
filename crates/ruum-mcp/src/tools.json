@@ -1,6 +1,6 @@
 {
  "generated_by": "crates/ruum-mcp/scripts/gen-tools.mjs",
- "openapi_sha256": "b2a8627a1b5b35045c1801f1e2a4f5f5ec525378b641a0422a26fa48f95845f3",
+ "openapi_sha256": "590b04441876f18bbea3ac4f38ad3730b5d70011f7f63ae758486d2974f2cacd",
  "tools_sha256": "360f00871b6b624b12e994525f59c4186a3b6dc7139adcf0028877bcb1fcd383",
  "tools": [
   {
@@ -4103,7 +4103,7 @@
        },
        "reuse_retired_address": {
         "type": "boolean",
-        "description": "Give the app the name's own slug even when it is a former address of this tenant\n(card ADDR-1): old links and bookmarks then open the new app. People only, members\nand up. Without a former address in the way it changes nothing. Absent means false.\n"
+        "description": "Give the app the name's own slug even when it is a former address of this tenant\n(card ADDR-1): old links and bookmarks then open the new app. People only, members\nand up, with `manage` on `parent_id`. Without a former address in the way it changes\nnothing. Absent means false.\n"
        }
       }
      }
