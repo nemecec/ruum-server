@@ -83,6 +83,7 @@ const cases: [string, Stage, MessageKey][] = [
   ['migrations_failed (no restore point)', failed('migrations', 'unavailable'), 'apps.stepError.ourSide'],
   ['migrations_failed (the branch does not serve)', failed('migrations', 'conflict', 'try again later'), 'apps.stepError.databaseNotReady'],
   ['migrations_timed_out', failed('migrations', 'statement_timeout', 'migrations_too_slow', { migration: '0400_x' }), 'apps.stepError.migrationsTooSlow'],
+  ['too_many_migrations', failed('migrations', 'quota_exceeded', 'too_many_migrations', { migration: '0051_x' }), 'apps.stepError.tooManyMigrations'],
   ['payload_too_large', failed('unpack', 'payload_too_large'), 'apps.error.tooLarge'],
 ]
 

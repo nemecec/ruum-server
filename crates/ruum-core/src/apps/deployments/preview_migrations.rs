@@ -13,8 +13,8 @@
 //! nothing stored, when: the key names no binding of the manifest; the binding is an API
 //! binding, or its role is not `edit`; the binding's target is not a database (after the
 //! resolution of card B-1); the folder has no file `NNNN_name.sql`; a `.sql` file of the folder
-//! does not follow the name rule of `applyDatabaseMigration` (`^[0-9]{4}_[a-z0-9_]{1,100}$`), is
-//! not UTF-8, is empty or longer than [`MAX_UP_CHARS`]; or its `-- ruum:classes` header does
+//! does not follow the name rule of `AppMigrationRun.name` (`^[0-9]{4}_[a-z0-9_]{1,80}$`; stricter
+//! than the 100 of `applyDatabaseMigration`), is not UTF-8, is empty or longer than [`MAX_UP_CHARS`]; or its `-- ruum:classes` header does
 //! not parse ([`crate::templates::manifest::parse_classes_header`]). Then `details.file` names
 //! the file of the archive. Other files of the folder (a README) are left out. At most
 //! [`MAX_MIGRATIONS`] migrations per deployment.
@@ -61,16 +61,24 @@
 //!
 //! # Limits
 //!
-//! At most [`MAX_MIGRATIONS`] migrations per deployment, and [`MIGRATIONS_BUDGET`] for all of
-//! them: the budget is checked before each migration (a migration that starts within it runs
-//! to the engine's limits of one migration), then the stage fails with `504
-//! statement_timeout`, hint `migrations_too_slow`. The branch (not in the trash, `masked` or
+//! At most [`MAX_MIGRATIONS`] migrations per deployment (the bindings that name one folder
+//! share its texts, so the planned SQL is never larger than the unpacked archive). Of them, at
+//! most [`MAX_NEW_RUNS`] that the branches have not applied, counted before any runs (else
+//! `quota_exceeded`, hint `too_many_migrations`, and nothing runs): each run makes a restore
+//! point, on Postgres a full copy of the branch. [`MIGRATIONS_BUDGET`] for all of them: the
+//! budget is checked before each migration, then the stage fails with `504
+//! statement_timeout`, hint `migrations_too_slow`. A migration that starts within the budget
+//! runs to the end of D-2's run: its restore point, its `up` (the engine's statement and
+//! wall-clock limits), the catalog sync and the lens rebuild. The restore point and the lens
+//! rebuild have no deadline of their own in D-2, so the budget is not a hard bound on the
+//! stage (backlog row of the review fix of W-2d). The branch (not in the trash, `masked` or
 //! `schema_only`) and the deployer's rights are checked again before each migration.
 //!
 //! # Meters
 //!
-//! Every migration that reached the engine in this stage (applied or failed, not the skipped
-//! ones) counts one `migrations` run, charged to the deployer.
+//! Every migration that ran the engine in this stage (applied or failed; not the skipped ones,
+//! and not a name that another run applied with the same text while this one waited for the
+//! migration lock) counts one `migrations` run, charged to the deployer.
 
 use super::super::AppService;
 use super::super::archive::Unpacked;
@@ -90,6 +98,7 @@ use crate::usage::{Charged, Meter, UsageEvent};
 use ruum_dbengine::DataClass;
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, HashMap};
+use std::sync::Arc;
 use uuid::Uuid;
 
 /// The longest `up` of one migration file, in characters (`applyDatabaseMigration`).
@@ -98,10 +107,16 @@ pub const MAX_UP_CHARS: usize = crate::databases::migrations::MAX_UP_CHARS;
 pub const MAX_MIGRATIONS: usize = 500;
 /// The most class entries of one migration's header (`applyDatabaseMigration`).
 pub const MAX_DATA_CLASSES: usize = crate::databases::migrations::MAX_DATA_CLASSES;
+/// The most migrations of one deployment that reach the engine (the ones its branches have not
+/// applied), checked before any of them runs. Each run makes a restore point (D-2), on
+/// Postgres a full copy of the branch, so this bounds the copies one deployment makes (review
+/// of W-2d, Kimi fresh pass 2). Provisional: to be set from a benchmark with the person.
+pub const MAX_NEW_RUNS: usize = 50;
 /// The time budget of the migrations of one deployment (review of W-2d, Kimi 1). It is checked
-/// before each migration: a migration that starts within it may run to the engine's own
-/// wall-clock limit of one migration (D-2: ten statement timeouts), so a stage holds its
-/// deployment slot at most this long plus one migration.
+/// before each migration: a migration that starts within it runs to the end of D-2's run (the
+/// restore point, `up` within the engine's wall-clock limit of ten statement timeouts, the
+/// catalog sync and the lens rebuild; the restore point and the lens rebuild have no deadline
+/// of their own), so a stage holds its deployment slot this long plus one D-2 run.
 pub const MIGRATIONS_BUDGET: std::time::Duration = std::time::Duration::from_secs(10 * 60);
 
 /// Test seam: a smaller budget for the deployments of one app.
@@ -131,10 +146,10 @@ pub struct PlannedMigration {
     pub name: String,
     /// The path of the file in the archive.
     pub file: String,
-    /// The file's text.
-    pub up: String,
+    /// The file's text (shared by the bindings that name the same folder).
+    pub up: Arc<str>,
     /// The classes of its `-- ruum:classes` header.
-    pub classes: HashMap<String, DataClass>,
+    pub classes: Arc<HashMap<String, DataClass>>,
 }
 
 /// The `migrations` map of a manifest (empty when missing).
@@ -187,11 +202,16 @@ fn manifest_role(spec: &Value) -> Option<Role> {
     }
 }
 
-/// The migration name rule of `applyDatabaseMigration` (`^[0-9]{4}_[a-z0-9_]{1,100}$`).
-fn valid_name(name: &str) -> bool {
+/// The longest part of a migration name after `NNNN_`: the app contract's
+/// `AppMigrationRun.name` (`^[0-9]{4}_[a-z0-9_]{1,80}$`), stricter than the 100 of
+/// `applyDatabaseMigration` (review of W-2d, 3).
+pub const MAX_NAME_SUFFIX: usize = 80;
+
+/// The migration name rule of a deployment (`^[0-9]{4}_[a-z0-9_]{1,80}$`, `AppMigrationRun.name`).
+pub(crate) fn valid_name(name: &str) -> bool {
     let b = name.as_bytes();
     b.len() >= 6
-        && b.len() <= 105
+        && b.len() <= 5 + MAX_NAME_SUFFIX
         && b[..4].iter().all(u8::is_ascii_digit)
         && b[4] == b'_'
         && b[5..]
@@ -232,94 +252,137 @@ fn check_manifest(manifest: &Value) -> Result<()> {
 
 /// The migrations of the archive (see the module docs): the manifest rules, then the files of
 /// each folder in name order. A direct `422` for any problem.
+///
+/// Each folder is read once, and the bindings that name the same folder share its texts
+/// ([`Arc`]; review of W-2d, 1): the planned SQL is never larger than the unpacked archive
+/// (each entry belongs to one folder, and the archive refuses duplicate names), so the plan's
+/// archive limit bounds it. The number of migrations is checked before a folder's texts are
+/// copied.
 pub(crate) fn planned(unpacked: &Unpacked, manifest: &Value) -> Result<Vec<PlannedMigration>> {
     check_manifest(manifest)?;
+    let mut folders: HashMap<String, Vec<FolderFile>> = HashMap::new();
     let mut out = Vec::new();
     for (binding, dir) in migration_map(manifest) {
         let dir = normal_archive_path(&dir);
-        let mut files: Vec<(&str, &[u8])> = unpacked
-            .entries
-            .iter()
-            .map(|e| (e.name.as_str(), &e.data[..]))
-            .filter(|(name, _)| {
-                let parent = name.rsplit_once('/').map(|(p, _)| p).unwrap_or("");
-                parent == dir && name.ends_with(".sql")
-            })
-            .collect();
-        files.sort_by(|a, b| a.0.cmp(b.0));
-        if files.is_empty() {
+        if !folders.contains_key(&dir) {
+            let files = read_folder(unpacked, &dir, &binding)?;
+            folders.insert(dir.clone(), files);
+        }
+        let files = &folders[&dir];
+        if out.len() + files.len() > MAX_MIGRATIONS {
             return Err(invalid(
-                format!("the folder {dir:?} of migrations.{binding} has no file NNNN_name.sql"),
+                format!("a deployment has at most {MAX_MIGRATIONS} migrations"),
                 &binding,
                 None,
             ));
         }
-        for (path, data) in files {
-            let file = path.rsplit_once('/').map(|(_, f)| f).unwrap_or(path);
-            let name = file.strip_suffix(".sql").unwrap_or(file);
-            if !valid_name(name) {
-                return Err(invalid(
+        for f in files {
+            out.push(PlannedMigration {
+                binding: binding.clone(),
+                name: f.name.clone(),
+                file: f.file.clone(),
+                up: f.up.clone(),
+                classes: f.classes.clone(),
+            });
+        }
+    }
+    Ok(out)
+}
+
+/// One checked migration file of a folder.
+struct FolderFile {
+    name: String,
+    file: String,
+    up: Arc<str>,
+    classes: Arc<HashMap<String, DataClass>>,
+}
+
+/// The migration files directly in `dir`, checked, in name order (`binding`: for the `422`).
+fn read_folder(unpacked: &Unpacked, dir: &str, binding: &str) -> Result<Vec<FolderFile>> {
+    let mut files: Vec<(&str, &[u8])> = unpacked
+        .entries
+        .iter()
+        .map(|e| (e.name.as_str(), &e.data[..]))
+        .filter(|(name, _)| {
+            let parent = name.rsplit_once('/').map(|(p, _)| p).unwrap_or("");
+            parent == dir && name.ends_with(".sql")
+        })
+        .collect();
+    files.sort_by(|a, b| a.0.cmp(b.0));
+    if files.is_empty() {
+        return Err(invalid(
+            format!("the folder {dir:?} of migrations.{binding} has no file NNNN_name.sql"),
+            binding,
+            None,
+        ));
+    }
+    if files.len() > MAX_MIGRATIONS {
+        return Err(invalid(
+            format!("a deployment has at most {MAX_MIGRATIONS} migrations"),
+            binding,
+            None,
+        ));
+    }
+    let mut out = Vec::with_capacity(files.len());
+    for (path, data) in files {
+        let file = path.rsplit_once('/').map(|(_, f)| f).unwrap_or(path);
+        let name = file.strip_suffix(".sql").unwrap_or(file);
+        if !valid_name(name) {
+            return Err(invalid(
+                format!(
                     "a migration file is named like 0003_add_plant_tags.sql (four digits, _, then \
-                     lowercase letters, digits and _)",
-                    &binding,
-                    Some(path),
-                ));
-            }
-            let Ok(up) = std::str::from_utf8(data) else {
-                return Err(invalid(
-                    "a migration file is not UTF-8 text",
-                    &binding,
-                    Some(path),
-                ));
-            };
-            let chars = up.chars().count();
-            if up.trim().is_empty() || chars > MAX_UP_CHARS {
-                return Err(invalid(
-                    format!("a migration file has 1 to {MAX_UP_CHARS} characters"),
-                    &binding,
-                    Some(path),
-                ));
-            }
-            let header = crate::templates::manifest::parse_classes_header(up).map_err(|e| {
+                     1 to {MAX_NAME_SUFFIX} lowercase letters, digits and _)"
+                ),
+                binding,
+                Some(path),
+            ));
+        }
+        let Ok(up) = std::str::from_utf8(data) else {
+            return Err(invalid(
+                "a migration file is not UTF-8 text",
+                binding,
+                Some(path),
+            ));
+        };
+        let chars = up.chars().count();
+        if up.trim().is_empty() || chars > MAX_UP_CHARS {
+            return Err(invalid(
+                format!("a migration file has 1 to {MAX_UP_CHARS} characters"),
+                binding,
+                Some(path),
+            ));
+        }
+        let header = crate::templates::manifest::parse_classes_header(up).map_err(|e| {
+            invalid(
+                format!("the -- ruum:classes header of a migration file: {e}"),
+                binding,
+                Some(path),
+            )
+        })?;
+        if header.len() > MAX_DATA_CLASSES {
+            return Err(invalid(
+                format!("the -- ruum:classes header has at most {MAX_DATA_CLASSES} entries"),
+                binding,
+                Some(path),
+            ));
+        }
+        let mut classes = HashMap::new();
+        for (k, v) in header {
+            let class: DataClass = serde_json::from_value(Value::String(v)).map_err(|_| {
                 invalid(
-                    format!("the -- ruum:classes header of a migration file: {e}"),
-                    &binding,
+                    "the -- ruum:classes header names a class that is not normal, personal or secret",
+                    binding,
                     Some(path),
                 )
             })?;
-            if header.len() > MAX_DATA_CLASSES {
-                return Err(invalid(
-                    format!("the -- ruum:classes header has at most {MAX_DATA_CLASSES} entries"),
-                    &binding,
-                    Some(path),
-                ));
-            }
-            let mut classes = HashMap::new();
-            for (k, v) in header {
-                let class: DataClass = serde_json::from_value(Value::String(v)).map_err(|_| {
-                    invalid(
-                        "the -- ruum:classes header names a class that is not normal, personal or secret",
-                        &binding,
-                        Some(path),
-                    )
-                })?;
-                classes.insert(k, class);
-            }
-            out.push(PlannedMigration {
-                binding: binding.clone(),
-                name: name.to_string(),
-                file: path.to_string(),
-                up: up.to_string(),
-                classes,
-            });
-            if out.len() > MAX_MIGRATIONS {
-                return Err(invalid(
-                    format!("a deployment has at most {MAX_MIGRATIONS} migrations"),
-                    &binding,
-                    None,
-                ));
-            }
+            classes.insert(k, class);
         }
+        out.push(FolderFile {
+            name: name.to_string(),
+            file: path.to_string(),
+            up: Arc::from(up),
+            classes: Arc::new(classes),
+        });
     }
     Ok(out)
 }
@@ -482,6 +545,29 @@ fn over_budget(m: &PlannedMigration, budget: std::time::Duration) -> StageError 
     )
 }
 
+/// The stage error when a deployment has more new migrations than [`MAX_NEW_RUNS`].
+fn too_many(m: &PlannedMigration) -> StageError {
+    stage_error(
+        "too_many_migrations",
+        ErrorCode::QuotaExceeded,
+        Some("too_many_migrations".into()),
+        format!(
+            "this preview has more than {MAX_NEW_RUNS} migrations that its database branch has \
+             not applied; none ran: deploy fewer new migrations at a time"
+        ),
+        &m.binding,
+        Some(m),
+    )
+}
+
+/// True when `run_migration` ran the engine: a real run writes a journal entry; D-2's answer
+/// for a name that the database applied with the same text has none (`change.seq` is `None`).
+pub(super) fn ran_the_engine(
+    written: &crate::journal::Written<crate::databases::migrations::MigrationView>,
+) -> bool {
+    written.change.seq.is_some()
+}
+
 fn changed_message(m: &PlannedMigration) -> String {
     format!(
         "migration {} was changed after this preview's database branch applied it; a migration \
@@ -543,6 +629,7 @@ impl AppService {
         for m in planned {
             by_binding.entry(m.binding.as_str()).or_default().push(m);
         }
+        self.check_new_runs(ctx, &by_binding, granted).await?;
         for (binding, list) in by_binding {
             let databases = match self.db() {
                 Some(db) => db.databases.clone(),
@@ -570,7 +657,7 @@ impl AppService {
                 }
                 // The statement rules of `applyDatabaseMigration` (step 4 of D-2).
                 let engine = branch.engine;
-                let up = m.up.clone();
+                let up = Arc::clone(&m.up);
                 let checked = tokio::task::spawn_blocking(move || {
                     rules::check_migration(engine, &up)?;
                     if !manage_person && let Some(refusal) = rules::migration_catalog_text_refusal(engine, &up) {
@@ -590,15 +677,22 @@ impl AppService {
                     ctx,
                     db: branch.clone(),
                     name: m.name.clone(),
-                    up: m.up.clone(),
-                    data_classes: m.classes.clone(),
+                    up: m.up.to_string(),
+                    data_classes: (*m.classes).clone(),
                     author_confirms: manage_person,
                     engine_text: false,
                     dry_run: false,
                     approval: None,
                 };
                 match databases.run_migration(run).await {
-                    Ok(_) => *ran += 1,
+                    // Only a run of the engine counts: D-2 answers a name that another run
+                    // applied with the same text in between (it waited for the migration
+                    // lock) from the stored row, with no journal entry (review of W-2d, 4).
+                    Ok(written) => {
+                        if ran_the_engine(&written) {
+                            *ran += 1;
+                        }
+                    }
                     Err(e) => {
                         if let Error::Api(a) = &e
                             && matches!(
@@ -619,6 +713,39 @@ impl AppService {
                             return Err(changed(m));
                         }
                         return Err(run_failed(m, &e));
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Before any migration runs: the migrations that the branches have not applied (the ones
+    /// that would reach the engine) are at most [`MAX_NEW_RUNS`]; else the stage fails with
+    /// `quota_exceeded`, hint `too_many_migrations`, and nothing runs (review of W-2d, Kimi
+    /// fresh pass 2: every run makes a restore point, a full copy of the branch on Postgres).
+    async fn check_new_runs(
+        &self,
+        ctx: &Context,
+        by_binding: &BTreeMap<&str, Vec<&PlannedMigration>>,
+        granted: &[BindingRow],
+    ) -> std::result::Result<(), StageError> {
+        let Some(db) = self.db() else {
+            return Ok(());
+        };
+        let store = db.databases.deps().store.clone();
+        let mut new = 0usize;
+        for (binding, list) in by_binding {
+            let (branch, _) = self.migration_branch(ctx, binding, granted).await?;
+            for m in list {
+                let applied = store
+                    .applied_migration(ctx.tenant, branch.node_id, &m.name)
+                    .await
+                    .map_err(|e| run_failed(m, &e))?;
+                if applied.is_none() {
+                    new += 1;
+                    if new > MAX_NEW_RUNS {
+                        return Err(too_many(m));
                     }
                 }
             }
