@@ -66,7 +66,8 @@
 //! migrations the request listed, the classes the decider confirmed and who decided. The publish
 //! then runs each migration through `DatabaseService::run_migration` as covered by this decision
 //! (the decider held `manage` on every listed database when deciding). Today the list is always
-//! empty: a manifest with migrations is refused at deploy (`migrations_not_ready`).
+//! empty: since card W-2d a preview runs its migrations on its database branch, and a publish
+//! of a deployment with migrations is refused (`409`, hint `migrations_not_ready`) until W-3a-m.
 //!
 //! Open for W-3a-m (backlog W3B-5, a D-2 hook): `MigrationRun` takes an approval only as an A-2
 //! row of `database_approvals` (`ApprovalUse`), and confirms classes only as the run's own actor

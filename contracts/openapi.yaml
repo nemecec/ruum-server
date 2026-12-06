@@ -6479,7 +6479,9 @@ paths:
         people (`placeholders`) or stays open; an open placeholder is listed in the setup. Needs
         `view` on a tenant template (any signed-in principal for the gallery) and `edit` on the
         parent; guests and agents of guests need `guests_create_resources`. Agents may do it
-        within their scope with `max_role` `edit` (the agent benchmark's first step). The new
+        within their scope with `max_role` `edit` (the agent benchmark's first step); a template
+        with a database step needs `max_role` `manage`, because the migrations of the new live
+        database need `manage` (otherwise `403 scope_exceeded` before any write). The new
         project records the template and its version (`template_ref`). Answers `202` with the
         setup; poll `getTemplateSetup`. Writes `node.created` and `template.instantiated`.
       parameters:
