@@ -679,10 +679,12 @@ async fn migrations_need_a_database_binding_with_role_edit() {
     let folder = make(&w.s, &w.a(), w.data, "Docs", NodeKind::Folder).await;
     let app = w.app(w.data, "Shop app").await;
     let ok = [("0001_plants.sql", PLANTS)];
-    let cases: Vec<(String, Vec<(&str, &str)>, &str, Option<&str>)> = vec![
+    // (app.yaml, migration files, the pointer of the 422, the file it names)
+    type Case<'a> = (String, Vec<(&'a str, &'a str)>, &'a str, Option<&'a str>);
+    let cases: Vec<Case> = vec![
         // No binding of that name.
         (
-            format!("runtime: static\nmigrations:\n  db: migrations/\n"),
+            "runtime: static\nmigrations:\n  db: migrations/\n".to_string(),
             ok.to_vec(),
             "/migrations/db",
             None,
