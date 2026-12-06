@@ -135,7 +135,9 @@ impl IssueProvider {
             .ok_or_else(|| node_not_found(node))?;
         let content = IssueContent::from_manifest(&manifest)
             .ok_or_else(|| Error::Internal(format!("issue {node}: the content does not read")))?;
-        let row = IssueRow::new(tenant, node, &content, crate::now());
+        // A create the reconciler sends again may come after the purge of the app (third Kimi
+        // review of X-1): the row links the app only while the app has its row.
+        let row = self.new_row(tenant, node, &content, crate::now()).await?;
         self.store.insert_created(&ctx_of(tenant, by), &row).await?;
         Ok(())
     }
@@ -179,7 +181,7 @@ impl IssueProvider {
                     r.apply(&content, now);
                     r
                 }
-                None => self.new_copy_row(tenant, target, &content, now).await?,
+                None => self.new_row(tenant, target, &content, now).await?,
             };
             // The version writes the row too, so a retry after a failure finds the content
             // still to change and writes it again.
@@ -197,7 +199,7 @@ impl IssueProvider {
                 )
                 .await?;
         } else if existing.is_none() {
-            let row = self.new_copy_row(tenant, target, &content, now).await?;
+            let row = self.new_row(tenant, target, &content, now).await?;
             self.store.insert_row(&row).await?;
         }
         let observed = self.desired(tenant, target).await?;
@@ -208,10 +210,11 @@ impl IssueProvider {
         .await
     }
 
-    /// The row of a copy: the copied content, with the app link only while the app has its
-    /// row (a copy of an issue whose app was purged links no app in its row; the content keeps
-    /// the link as history; Kimi review of X-1, finding 4).
-    async fn new_copy_row(
+    /// A new row from the content (a create, also one the reconciler sends again, or a copy),
+    /// with the app link only while the app has its row: the row of an issue whose app was
+    /// purged links no app; the content keeps the link as history (Kimi review of X-1,
+    /// finding 4).
+    async fn new_row(
         &self,
         tenant: TenantId,
         node: NodeId,
@@ -331,12 +334,17 @@ impl Provider for IssueProvider {
         // `createTypedNode` again, which writes the row and `issue.created` once. A copy waits
         // for its `copied` hook instead (the reconciler's copy-target guard). Second Kimi review
         // of X-1, finding 3.
+        // A trashed issue without a row (also the hidden tombstone of a purge, whose hook has
+        // deleted the row) keeps its stored status: a create sent again would race the purge
+        // and leave the tombstone (third Kimi review of X-1). `insert_created` also refuses a
+        // trashed node.
         if self.store.get(tenant, node).await?.is_none() {
-            return Err(node_not_found(node));
-        }
-        // The row exists but its first status was never stored (the store failed after the
-        // create): the issue is ready with the desired version.
-        if row.state == ProviderState::Provisioning && row.observed_version.is_none() {
+            if self.store.is_live(tenant, node).await? {
+                return Err(node_not_found(node));
+            }
+        } else if row.state == ProviderState::Provisioning && row.observed_version.is_none() {
+            // The row exists but its first status was never stored (the store failed after the
+            // create): the issue is ready with the desired version.
             return Ok(self.status(node, ProviderState::Ready, None, Some(row.desired_version)));
         }
         Ok(ProviderStatus {

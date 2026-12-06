@@ -280,7 +280,8 @@ pub struct VersionWrite {
 #[async_trait]
 pub trait IssueStore: Send + Sync {
     /// Inserts the row of a new issue and writes `issue.created` (actor of `ctx`) in one unit.
-    /// Nothing happens when the node has a row (a retry); returns whether it inserted.
+    /// Nothing happens when the node has a row (a retry) or when the node is trashed or gone
+    /// (a create sent again must not race a purge); returns whether it inserted.
     async fn insert_created(&self, ctx: &Context, row: &IssueRow) -> Result<bool>;
 
     /// Inserts a row without a journal entry (the `copied` hook). Nothing happens when the node
@@ -289,6 +290,9 @@ pub trait IssueStore: Send + Sync {
 
     /// The row of an issue.
     async fn get(&self, tenant: TenantId, node: NodeId) -> Result<Option<IssueRow>>;
+
+    /// Whether the issue node exists in this tenant and is not in the trash.
+    async fn is_live(&self, tenant: TenantId, node: NodeId) -> Result<bool>;
 
     /// The content of the head version of a typed node of type `issue` in this tenant; `None`
     /// for another node.

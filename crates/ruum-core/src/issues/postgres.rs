@@ -109,6 +109,21 @@ fn time_of(nanos: i128) -> Result<OffsetDateTime> {
 impl IssueStore for PgIssueStore {
     async fn insert_created(&self, ctx: &Context, row: &IssueRow) -> Result<bool> {
         let mut tx = begin_tenant(&self.pool, ctx.tenant).await?;
+        // The node must be live, and stays so until the commit (`for share` waits for a trash
+        // or a purge that runs, and makes them wait): a create sent again never races a purge.
+        let live: Option<Uuid> = sqlx::query_scalar(
+            "select id from nodes where tenant_id = $1 and id = $2 and kind = 'typed' \
+             and type = $3 and trashed_at is null for share",
+        )
+        .bind(ctx.tenant.0)
+        .bind(row.node_id.0)
+        .bind(super::NODE_TYPE)
+        .fetch_optional(&mut *tx)
+        .await?;
+        if live.is_none() {
+            tx.commit().await?;
+            return Ok(false);
+        }
         let inserted = insert(&mut tx, row).await?;
         if inserted {
             append(
@@ -144,6 +159,21 @@ impl IssueStore for PgIssueStore {
             .await?;
         tx.commit().await?;
         r.as_ref().map(row_of).transpose()
+    }
+
+    async fn is_live(&self, tenant: TenantId, node: NodeId) -> Result<bool> {
+        let mut tx = begin_tenant(&self.pool, tenant).await?;
+        let live: bool = sqlx::query_scalar(
+            "select exists (select 1 from nodes where tenant_id = $1 and id = $2 \
+             and kind = 'typed' and type = $3 and trashed_at is null)",
+        )
+        .bind(tenant.0)
+        .bind(node.0)
+        .bind(super::NODE_TYPE)
+        .fetch_one(&mut *tx)
+        .await?;
+        tx.commit().await?;
+        Ok(live)
     }
 
     async fn content(&self, tenant: TenantId, node: NodeId) -> Result<Option<(Value, VersionId)>> {

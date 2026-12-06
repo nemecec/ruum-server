@@ -1198,3 +1198,92 @@ async fn the_reconciler_recovers_an_issue_whose_create_failed() {
         .await
         .unwrap();
 }
+
+/// A node of an issue whose create never reached the provider (no row), with the content of
+/// `model` and its app link.
+async fn lost_create(w: &World, model: NodeId, name: &str) -> crate::nodes::Node {
+    let (manifest, _) =
+        w.s.issues
+            .store()
+            .content(w.team.id, model)
+            .await
+            .unwrap()
+            .unwrap();
+    w.s.nodes
+        .create_typed_checked(
+            &w.m(),
+            NodeId::new(),
+            crate::nodes::NewTyped {
+                parent_id: w.folder,
+                name: name.into(),
+                node_type: NODE_TYPE.into(),
+                provider: PROVIDER_ID.into(),
+                manifest,
+                on_conflict: OnConflict::Fail,
+            },
+            w.member,
+        )
+        .await
+        .unwrap()
+        .value
+}
+
+fn reconciler(w: &World) -> crate::providers::reconciler::Reconciler {
+    crate::providers::reconciler::Reconciler::new(w.s.typed_nodes.clone(), w.s.providers.clone())
+        .settled(std::time::Duration::ZERO)
+}
+
+/// Third Kimi review of X-1: a create sent again after the purge of the issue's app makes a
+/// row without the app link.
+#[tokio::test]
+async fn a_create_sent_again_after_the_app_purge_links_no_app() {
+    let w = world().await;
+    let app = w.app().await;
+    let mut req = w.req("model with app");
+    req.app_id = Some(app);
+    let model = w.file(&w.m(), req).await.unwrap();
+    let node = lost_create(&w, model.node.id, "lost with app").await;
+    w.s.nodes.trash(&w.o(), app, None).await.unwrap();
+    w.s.nodes.purge(&w.o(), app).await.unwrap();
+    w.deliver().await;
+    let round = reconciler(&w).run_once().await.unwrap();
+    assert_eq!(round.created, 1, "{round:?}");
+    assert_eq!(row_of(&w, node.id).await.app_node_id, None);
+}
+
+/// Third Kimi review of X-1: a trashed issue without a row (also the tombstone of a purge) is
+/// not created again, so the reconciler cannot race the purge.
+#[tokio::test]
+async fn a_trashed_issue_without_a_row_is_not_created_again() {
+    let w = world().await;
+    let model = w.file(&w.m(), w.req("model")).await.unwrap();
+    let node = lost_create(&w, model.node.id, "lost then trashed").await;
+    w.s.nodes.trash(&w.o(), node.id, None).await.unwrap();
+    let status =
+        w.s.issues
+            .provider()
+            .get_typed_node_status(w.team.id, node.id)
+            .await;
+    assert!(status.is_ok(), "{status:?}");
+    let round = reconciler(&w).run_once().await.unwrap();
+    assert_eq!(round.created, 0, "{round:?}");
+    // Nor does a create that arrives anyway.
+    let inserted =
+        w.s.issues
+            .store()
+            .insert_created(
+                &w.m(),
+                &super::store::IssueRow::new(w.team.id, node.id, &model.content, crate::now()),
+            )
+            .await
+            .unwrap();
+    assert!(!inserted);
+    assert!(
+        w.s.issues
+            .store()
+            .get(w.team.id, node.id)
+            .await
+            .unwrap()
+            .is_none()
+    );
+}

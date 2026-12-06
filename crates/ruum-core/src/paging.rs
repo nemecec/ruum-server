@@ -8,6 +8,8 @@ use serde::{Deserialize, Serialize};
 
 /// The nonce of [`seal_cursor`] (AES-GCM, 96 bits).
 const CURSOR_NONCE_LEN: usize = 12;
+/// The plain text of a sealed cursor is padded to a multiple of this many bytes.
+const CURSOR_PAD: usize = 128;
 
 /// Encrypts the position `plain` of a list with `key` (AES-256-GCM, a random nonce, `aad`
 /// bound: for example the operation, the tenant and the caller). The client can neither read
@@ -15,6 +17,11 @@ const CURSOR_NONCE_LEN: usize = 12;
 /// last row a call looked at without telling the caller anything about it (review of card
 /// X-1). The key comes from [`crate::identity::TokenIssuer::derive_key`].
 pub fn seal_cursor(key: &[u8; 32], aad: &str, plain: &str) -> String {
+    // Padded with NUL bytes to a multiple of CURSOR_PAD, so the length of a cursor tells
+    // nothing about the values in it (third Kimi review of X-1).
+    let mut msg = plain.as_bytes().to_vec();
+    let padded = msg.len().div_ceil(CURSOR_PAD).max(1) * CURSOR_PAD;
+    msg.resize(padded, 0);
     let mut nonce = [0u8; CURSOR_NONCE_LEN];
     rand::fill(&mut nonce[..]);
     let cipher = Aes256Gcm::new(key.into());
@@ -22,7 +29,7 @@ pub fn seal_cursor(key: &[u8; 32], aad: &str, plain: &str) -> String {
         .encrypt(
             &Nonce::from(nonce),
             Payload {
-                msg: plain.as_bytes(),
+                msg: &msg,
                 aad: aad.as_bytes(),
             },
         )
@@ -51,7 +58,8 @@ pub fn open_cursor(key: &[u8; 32], aad: &str, text: &str) -> Option<String> {
             },
         )
         .ok()?;
-    String::from_utf8(plain).ok()
+    let end = plain.iter().position(|b| *b == 0).unwrap_or(plain.len());
+    String::from_utf8(plain[..end].to_vec()).ok()
 }
 
 /// The largest page size that a list returns.
@@ -113,6 +121,14 @@ mod tests {
         assert_eq!(open_cursor(&key, "listIssues:t1:u2", &c), None);
         assert_eq!(open_cursor(&[8u8; 32], "listIssues:t1:u1", &c), None);
         assert_eq!(open_cursor(&key, "listIssues:t1:u1", "u.123.abc"), None);
+        // The length does not depend on the values.
+        let short = seal_cursor(&key, "a", "n.1.0123456789abcdef0123456789abcdef");
+        let long = seal_cursor(
+            &key,
+            "a",
+            "l.1765000000000000000.0123456789abcdef0123456789abcdef",
+        );
+        assert_eq!(short.len(), long.len());
         let mut bytes = URL_SAFE_NO_PAD.decode(&c).unwrap();
         let last = bytes.len() - 1;
         bytes[last] ^= 1;

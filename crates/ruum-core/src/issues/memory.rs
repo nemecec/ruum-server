@@ -65,7 +65,11 @@ impl IssueStore for MemoryIssueStore {
     async fn insert_created(&self, ctx: &Context, row: &IssueRow) -> Result<bool> {
         let mut inner = self.lock();
         let key = (ctx.tenant, row.node_id);
-        if inner.rows.contains_key(&key) {
+        if inner.rows.contains_key(&key)
+            || !self
+                .issue_node(ctx.tenant, row.node_id)
+                .is_some_and(|n| n.trashed_at.is_none())
+        {
             return Ok(false);
         }
         self.journal.append(
@@ -93,6 +97,12 @@ impl IssueStore for MemoryIssueStore {
 
     async fn get(&self, tenant: TenantId, node: NodeId) -> Result<Option<IssueRow>> {
         Ok(self.lock().rows.get(&(tenant, node)).cloned())
+    }
+
+    async fn is_live(&self, tenant: TenantId, node: NodeId) -> Result<bool> {
+        Ok(self
+            .issue_node(tenant, node)
+            .is_some_and(|n| n.trashed_at.is_none()))
     }
 
     async fn content(&self, tenant: TenantId, node: NodeId) -> Result<Option<(Value, VersionId)>> {
