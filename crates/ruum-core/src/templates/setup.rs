@@ -468,21 +468,10 @@ pub async fn instantiate(
             // A template folder inside a folder that is never copied (sessions, logs,
             // memory, `.agents`, an issue folder with report attachments) is refused, as
             // createTemplate refuses such a source.
-            let excluded = |n: &Node| {
-                let t = n.node_type.as_deref().unwrap_or_default();
-                super::create::NEVER_TYPES.contains(&t)
-                    || t == super::create::ISSUES_TYPE
-                    || crate::nodes::name_key(&n.name) == super::create::AGENTS_FOLDER
-            };
-            if s.nodes
-                .ancestor_nodes(ctx, folder.id)
-                .await?
-                .iter()
-                .any(excluded)
-            {
+            if in_excluded_place(s, ctx, &folder).await? {
                 return Err(invalid(
                     "/template_id",
-                    "a template inside a .agents, session, log, memory or issue folder is not used",
+                    "a template that is, or is inside, a .agents, session, log, memory or issue folder is not used",
                 ));
             }
             let path = s.nodes.path_of(ctx, folder.id).await?;
@@ -641,6 +630,25 @@ pub async fn instantiate(
     Ok(TemplateSetup::of(&row))
 }
 
+/// A folder that is never copied: a session, log or memory folder, an issue folder (report
+/// attachments), or `.agents`.
+fn excluded_container(n: &Node) -> bool {
+    let t = n.node_type.as_deref().unwrap_or_default();
+    super::create::NEVER_TYPES.contains(&t)
+        || t == super::create::ISSUES_TYPE
+        || crate::nodes::name_key(&n.name) == super::create::AGENTS_FOLDER
+}
+
+/// Whether a tenant template folder is, or is inside, an excluded folder.
+async fn in_excluded_place(s: &Services, ctx: &Context, folder: &Node) -> Result<bool> {
+    Ok(excluded_container(folder)
+        || s.nodes
+            .ancestor_nodes(ctx, folder.id)
+            .await?
+            .iter()
+            .any(excluded_container))
+}
+
 /// The text of `project.yaml`: one comment line, then JSON (JSON is YAML).
 pub fn project_text(template_id: &str, version: &str) -> String {
     format!(
@@ -787,24 +795,12 @@ fn step_failed(message: impl Into<String>) -> Error {
 impl Runner {
     async fn run(mut self) {
         self.made = vec![None; self.steps.len()];
-        let ctx = self.ctx.clone();
-        let id = self.id;
-        let s = self.s.clone();
         let outcome = tokio::time::timeout(SETUP_DEADLINE, self.run_steps()).await;
         if outcome.is_err() {
-            // The runner's state went with the future: read the stored steps and fail them.
-            let stored = match s.template_setups.get(ctx.tenant, id).await {
-                Ok(Some(r)) => r.steps,
-                _ => Vec::new(),
-            };
-            let steps = store::failed_steps(&stored, DEADLINE_MESSAGE);
-            let end = SetupEnd {
-                state: SetupState::Failed,
-                entry: None,
-            };
-            if let Err(e) = s.template_setups.save(&ctx, id, &steps, Some(end)).await {
-                tracing::warn!(tenant = %ctx.tenant, setup = %id, error = %e, "could not fail a template setup after its deadline");
-            }
+            // The steps as the runner last had them (the dropped future only borrowed them):
+            // the running step fails, the rest is skipped, with the end entry as always.
+            self.steps = store::failed_steps(&self.steps, DEADLINE_MESSAGE);
+            self.save(Some(SetupState::Failed)).await;
         }
     }
 
@@ -912,6 +908,13 @@ impl Runner {
                         .await?
                     }
                     Origin::Tenant { folder, .. } => {
+                        // Again at the copy: the template may have moved since the `202`.
+                        let now = template_now(&self.s, &self.ctx, folder.id).await?;
+                        if in_excluded_place(&self.s, &self.ctx, &now).await? {
+                            return Err(step_failed(
+                                "the template is now inside a folder whose files are never copied",
+                            ));
+                        }
                         copy_tenant(
                             &self.s,
                             &self.ctx,
@@ -1504,6 +1507,15 @@ async fn copy_tenant(
     Ok(made)
 }
 
+/// The template folder as it is now (`view`), or the step fails.
+async fn template_now(s: &Services, ctx: &Context, id: NodeId) -> Result<Node> {
+    let n = s.nodes.get(ctx, id).await?;
+    if !super::is_template_folder(&n) {
+        return Err(step_failed("the template folder is gone or in the trash"));
+    }
+    Ok(n)
+}
+
 /// The node at `rel` in the project, or `None`.
 async fn child_at(
     s: &Services,
@@ -1580,18 +1592,23 @@ async fn ensure_folder(
                 .ok_or_else(|| step_failed(format!("the folder {from:?} is not in the project")))?;
             let copied = s
                 .nodes
-                .copy(
+                .create(
                     ctx,
-                    src.id,
-                    CopyRequest {
+                    NewNode {
                         parent_id: parent,
-                        name: Some((*seg).to_string()),
+                        name: (*seg).to_string(),
+                        kind: NodeKind::Folder,
+                        node_type: node_type.map(str::to_string),
+                        link: None,
                         on_conflict: OnConflict::Fail,
                     },
                 )
                 .await?
                 .value;
-            return Ok((copied.id, made + 1));
+            // The copy rules of the template copy (never a typed node, link, session, log,
+            // memory or attachment), never the generic copy (which copies a database's data).
+            let n = copy_tenant(s, ctx, &src, copied.id, &[], &HashMap::new()).await?;
+            return Ok((copied.id, made + 1 + n));
         }
         parent = s
             .nodes

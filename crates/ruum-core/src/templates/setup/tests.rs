@@ -1327,3 +1327,75 @@ async fn postgres_setup_store(pool: sqlx::PgPool) {
         SetupState::Done
     );
 }
+
+/// Kimi round 2: a `folder` step with `from` copies by the template copy's rules, never by the
+/// generic copy (which copies a database with its data): a database that is in the `from`
+/// folder of the project by the time the step runs stays where it is.
+#[tokio::test]
+async fn a_folder_from_step_never_copies_a_database() {
+    let w = world().await;
+    let o = w.o();
+    let project =
+        w.s.nodes
+            .create(&o, folder(w.projects, "P", None))
+            .await
+            .unwrap()
+            .value
+            .id;
+    let source =
+        w.s.nodes
+            .create(&o, folder(project, "Source", None))
+            .await
+            .unwrap()
+            .value
+            .id;
+    write_file(
+        &w.s,
+        &o,
+        source,
+        "notes.txt",
+        Bytes::from_static(b"kept"),
+        None,
+    )
+    .await
+    .unwrap();
+    w.s.databases
+        .create(
+            &o,
+            CreateDatabase {
+                parent_id: source,
+                name: "production".into(),
+                manifest: json!({ "engine": "sqlite", "version": "3", "plan": "shared-small" }),
+                source: None,
+                on_conflict: OnConflict::Fail,
+            },
+        )
+        .await
+        .unwrap();
+    let path = w.s.nodes.path_of(&o, project).await.unwrap();
+    let (dest, _) = ensure_folder(&w.s, &o, project, &path, "Dest", None, Some("Source"))
+        .await
+        .unwrap();
+    assert!(w.child(dest, "notes.txt").await.is_some());
+    assert!(w.child(dest, "production").await.is_none(), "never copied");
+}
+
+/// Kimi round 2: a template folder that is itself named `.agents` is refused, like one inside.
+#[tokio::test]
+async fn a_template_named_agents_is_refused() {
+    let w = world().await;
+    let kit = w
+        .tenant_template(
+            w.projects,
+            ".agents",
+            &[
+                ("template.yaml", b"kind: project\nname: A\nversion: \"0\"\n"),
+                ("memory.md", b"private agent memory"),
+            ],
+        )
+        .await;
+    let (status, msg) =
+        code(instantiate_t(&w.s, &w.m(), &kit.to_string(), w.req("from agents")).await);
+    assert_eq!(status, 422, "{msg}");
+    assert!(w.child(w.projects, "from agents").await.is_none());
+}
