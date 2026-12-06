@@ -16,7 +16,7 @@
 //! `unpack` ([`super::archive`], with the limits of the tenant's plan, P-58), `validate` (the
 //! YAML reader of [`yaml`], then [`super::manifest::validate`] with the tenant's plan; a bad
 //! manifest is `422` with `error.details.pointer`), the fail-closed checks of the cards that
-//! are not built yet: `migrations` (`migrations_not_ready`: D-2), a runtime other than `static`
+//! are not built yet: a runtime other than `static`
 //! (`runtime_not_ready`; `node22` is built by card I6-13 and runs only when the server set a
 //! builder, [`node22`], which also lists the parts of a node22 manifest that still refuse) and
 //! `secrets` without a secret store (`secrets_not_ready`; card W-4, [`super::secrets`]: a key
@@ -24,7 +24,12 @@
 //! bindings ([`super::bindings`], card B-1: the resolution and the deployer check, `403`
 //! `binding_not_allowed`, `422` for a role rule, `409 bindings_not_ready` for database and API
 //! bindings). With no binding the stage `bindings` is `skipped`; with node bindings it writes
-//! the preview's grants after the `202`. `test` is always `skipped` in step 3; `build` runs for
+//! the preview's grants after the `202`. `migrations` (card W-2d, [`preview_migrations`]) are
+//! checked before the answer (each key a database binding with role `edit`, the files of each
+//! folder; else `422` with the pointer) and run after the stage `bindings` in a stage
+//! `migrations` of their own, on the preview's branch only; the stage is listed only for a
+//! manifest with migrations. A publish of a deployment with migrations is `409 conflict`, hint
+//! `migrations_not_ready`, until card W-3a-m. `test` is always `skipped` in step 3; `build` runs for
 //! a node22 app ([`node22`]) and is `skipped` for a static one.
 //!
 //! A deployment holds a slot from before the source is read until its image stage has stored
@@ -97,7 +102,10 @@
 //! The image stage records the bytes of new static file objects (`storage_bytes`, charged to
 //! the app; STEP3 "Costs and metering"). No meter ever names a visitor.
 
+#[cfg(test)]
+mod migrations_tests;
 pub mod node22;
+pub mod preview_migrations;
 mod source;
 mod stages;
 #[cfg(test)]
@@ -482,13 +490,8 @@ pub(crate) fn fail_closed(m: &Value, node22_on: bool, secrets_on: bool) -> Resul
         Some(Value::Null) | None => false,
         Some(_) => true,
     };
-    if non_empty("migrations") {
-        return Err(not_ready(
-            "migrations at deploy",
-            "migrations_not_ready",
-            "/migrations",
-        ));
-    }
+    // `migrations` run on a preview's branch (card W-2d, [`preview_migrations`]); a publish
+    // refuses them ([`preview_migrations::refuse_at_publish`]).
     if non_empty("secrets") {
         if !secrets_on {
             return Err(not_ready("app secrets", "secrets_not_ready", "/secrets"));
@@ -723,11 +726,13 @@ impl AppService {
         // request cannot free the slot while the unpacking still runs (Kimi W-2s run 11, 4).
         let node22_on = self.node22().is_some();
         let secrets_on = self.secrets().is_some();
-        let ((packed, manifest, files, need, privacy), slot) =
+        let ((packed, manifest, files, need, privacy, migrations), slot) =
             blocking_with_slot(slot, move || {
                 let unpacked =
                     archive::unpack(&packed.bytes, &limits).map_err(|r| r.into_error())?;
                 let manifest = checked_manifest(&unpacked, &plan, node22_on, secrets_on)?;
+                // Card W-2d: the migrations of the archive (a direct `422` when one is bad).
+                let migrations = preview_migrations::planned(&unpacked, &manifest)?;
                 // Card O-2: the privacy file's suggestions (a direct `422` when it is bad).
                 let privacy = privacy_file(&unpacked, &manifest)?;
                 // A node22 app has no site: the builder makes its image from the archive.
@@ -739,7 +744,7 @@ impl AppService {
                         super::static_site::SiteNeed::of(&files, stages::spa_fallback(&manifest))?;
                     (files, Some(need))
                 };
-                Ok::<_, Error>((packed, manifest, files, need, privacy))
+                Ok::<_, Error>((packed, manifest, files, need, privacy, migrations))
             })
             .await?;
         let server = node22::is_server(&manifest);
@@ -761,6 +766,8 @@ impl AppService {
             )
             .await?;
         super::bindings::refuse_not_ready(&resolved)?;
+        // Card W-2d: every binding with migrations is a database binding with role edit.
+        preview_migrations::check_targets(&manifest, &resolved)?;
         let has_bindings = !resolved.is_empty();
         // Card W-4: the kinds of the manifest's secrets match the stored ones, and the
         // generated secrets have preview values before the preview starts.
@@ -815,7 +822,7 @@ impl AppService {
             chunks: archive_manifest.encode(),
         };
         let now = crate::now();
-        let stages = stages::initial(now, has_bindings, server);
+        let stages = stages::initial(now, has_bindings, server, !migrations.is_empty());
         let mut row = None;
         for _ in 0..SHORT_ID_TRIES {
             let d = NewDeployment {
@@ -863,6 +870,7 @@ impl AppService {
             stages,
             slot: Some(slot),
             bindings: has_bindings,
+            migrations,
             // The builder reads the archive as uploaded (card I6-13).
             archive: server.then(|| archive_bytes.clone()),
         };
@@ -889,6 +897,11 @@ impl AppService {
             .get_deployment(ctx.tenant, app, deployment)
             .await?
             .ok_or_else(|| Error::not_found("deployment"))?;
+        // Card W-2d: migrations run on previews only until card W-3a-m; also no approval is
+        // asked for such a deployment.
+        if let Some(m) = dep.manifest.as_ref() {
+            preview_migrations::refuse_at_publish(m)?;
+        }
         // An agent's publish with an approval (card W-3b, [`super::approvals`]); a person's
         // publish ignores `approval_id` and runs with the person's own checks.
         if ctx.actor.is_agent()
@@ -1107,6 +1120,8 @@ impl AppService {
             .ok_or_else(|| Error::Internal(format!("deployment {} has no manifest", dep.id)))?;
         // The rules of today, also for an old deployment.
         fail_closed(&manifest, self.node22().is_some(), self.secrets().is_some())?;
+        // Card W-2d: no migrations on the live database until card W-3a-m.
+        preview_migrations::refuse_at_publish(&manifest)?;
         // Card W-4: every entered secret has a value, and the generated ones get their live
         // values (made when missing) before anything switches. The options of the new manifest
         // (generator, `rotate`, `overlap`) apply under the live switch, and a release that fails

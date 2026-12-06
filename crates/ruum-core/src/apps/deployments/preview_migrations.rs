@@ -1,0 +1,612 @@
+//! The migrations of a preview (card W-2d; decision 19, decision 30, 0006-5; `docs/STEP3.md`
+//! "Deploy, publish, roll back" and rule 6 of "How an app runs").
+//!
+//! `migrations` in `app.yaml` maps a database binding to a folder of the archive with files
+//! `NNNN_name.sql` (`contracts/manifests/app.schema.json`). A preview runs them, in the order of
+//! their names, on **the preview's branch** of that binding (the masked branch that the stage
+//! `bindings` made or reused, card B-1d), after the stage `bindings` and before `build`,
+//! `image` and `start`. Never on the live database, never on a branch with `full` data.
+//!
+//! # Before the `202` ([`planned`], [`check_targets`])
+//!
+//! A direct `422 validation_failed` with `error.details.pointer` (`/migrations/<binding>`), and
+//! nothing stored, when: the key names no binding of the manifest; the binding is an API
+//! binding, or its role is not `edit`; the binding's target is not a database (after the
+//! resolution of card B-1); the folder has no file `NNNN_name.sql`; a `.sql` file of the folder
+//! does not follow the name rule of `applyDatabaseMigration` (`^[0-9]{4}_[a-z0-9_]{1,100}$`), is
+//! not UTF-8, is empty or longer than [`MAX_UP_CHARS`]; or its `-- ruum:classes` header does
+//! not parse ([`crate::templates::manifest::parse_classes_header`]). Then `details.file` names
+//! the file of the archive. Other files of the folder (a README) are left out. At most
+//! [`MAX_MIGRATIONS`] migrations per deployment.
+//!
+//! # The stage `migrations` ([`AppService::migrations_stage`])
+//!
+//! Per binding, in the order of the keys: the preview's active `database_branch` row of that
+//! binding, whose target must be a branch (`branch_of` set) with data `masked` or
+//! `schema_only` (fail closed, else `migrations_failed`); the deployer (the actor pair of the
+//! deploy; an agent with its user's right intersected with its scope) must hold `edit` on it
+//! (`403 permission_denied`, hint `binding_not_allowed`). Then per migration, in name order:
+//!
+//! - a migration whose name the branch has applied with the same checksum is skipped (a branch
+//!   copies the applied migration rows of its source, and a superseding preview of the same
+//!   `draft` reuses the branch); with another checksum the stage fails with `409 conflict`,
+//!   hint `migration_changed` (never a silent skip);
+//! - the statement rules of D-2 ([`rules::check_migration`]) and, unless the deployer is a
+//!   person with `manage` on the branch, the catalog-text rule
+//!   ([`rules::migration_catalog_text_refusal`]), as `applyDatabaseMigration` checks them:
+//!   `422 statement_not_allowed` (or `validation_failed`);
+//! - [`DatabaseService::run_migration`] (card D-2's engine path: the migration lock, a restore
+//!   point, one transaction, the statement and lock timeouts and the wall-clock limit of the
+//!   engine, the catalog sync and the lens views rebuilt after it) with the deployer as the
+//!   recorded actor. The header's classes are confirmed when the deployer is a person with
+//!   `manage` on the branch and stored as suggestions otherwise, as D-2 does for a branch.
+//!   The engine's own error text is never in the stage (`engine_text: false`): the stage
+//!   message is shown to everyone with `edit` on the app.
+//!
+//! A failed migration fails the stage: D-2 rolls that migration back, so the branch keeps the
+//! state it had before it (migrations of the same deploy that ran before it stay applied and
+//! are skipped by the next preview of the same draft). The stage error is machine-readable:
+//! `code` (`migration_failed`, `statement_timeout`, `statement_not_allowed`, `conflict`,
+//! `database_not_ready`, ...), `hint` and `details` with `pointer`, `binding`, `migration`,
+//! `file` and, for a failed `up`, `sqlstate`.
+//!
+//! The manifest has no seed data field (`app.schema.json` has none), so nothing runs after the
+//! migrations.
+//!
+//! # Publish
+//!
+//! A publish (or a rollback, or an agent's request for one) of a deployment with migrations is
+//! refused with `409 conflict`, hint `migrations_not_ready` ([`refuse_at_publish`]), until card
+//! W-3a-m runs migrations on the live database.
+//!
+//! # Meters
+//!
+//! Every migration that reached the engine in this stage (applied or failed, not the skipped
+//! ones) counts one `migrations` run, charged to the deployer.
+
+use super::super::AppService;
+use super::super::archive::Unpacked;
+use super::super::bindings::{Resolved, ResolvedKind};
+use super::super::store::{BindingKind, BindingRow};
+use super::stages::StageError;
+use super::{normal_archive_path, not_ready};
+use crate::actor::Context;
+use crate::authz::{self, Role};
+use crate::databases::DatabaseRow;
+use crate::databases::migrations::{MigrationRun, checksum};
+use crate::databases::query::rules;
+use crate::error::{ApiError, Error, ErrorCode, Result};
+use crate::ids::NodeId;
+use crate::providers::DataCopy;
+use crate::usage::{Charged, Meter, UsageEvent};
+use ruum_dbengine::DataClass;
+use serde_json::{Value, json};
+use std::collections::{BTreeMap, HashMap};
+use uuid::Uuid;
+
+/// The longest `up` of one migration file, in characters (`applyDatabaseMigration`).
+pub const MAX_UP_CHARS: usize = crate::databases::migrations::MAX_UP_CHARS;
+/// The most migrations of one deployment (all bindings together).
+pub const MAX_MIGRATIONS: usize = 500;
+/// The most class entries of one migration's header (`applyDatabaseMigration`).
+pub const MAX_DATA_CLASSES: usize = crate::databases::migrations::MAX_DATA_CLASSES;
+
+/// One migration of the archive, checked before the `202`.
+#[derive(Clone, Debug, PartialEq)]
+pub struct PlannedMigration {
+    /// The binding (a key of `migrations`).
+    pub binding: String,
+    /// The name (the file name without `.sql`), the name of the migration row.
+    pub name: String,
+    /// The path of the file in the archive.
+    pub file: String,
+    /// The file's text.
+    pub up: String,
+    /// The classes of its `-- ruum:classes` header.
+    pub classes: HashMap<String, DataClass>,
+}
+
+/// The `migrations` map of a manifest (empty when missing).
+fn migration_map(manifest: &Value) -> BTreeMap<String, String> {
+    manifest
+        .get("migrations")
+        .and_then(Value::as_object)
+        .map(|o| {
+            o.iter()
+                .filter_map(|(k, v)| v.as_str().map(|s| (k.clone(), s.to_string())))
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// True when the manifest has migrations.
+pub fn has_migrations(manifest: &Value) -> bool {
+    !migration_map(manifest).is_empty()
+}
+
+/// The `422` of a migration problem found before the `202`.
+fn invalid(message: impl Into<String>, binding: &str, file: Option<&str>) -> Error {
+    let pointer = format!("/migrations/{binding}");
+    let mut details = json!({ "stage": "validate", "pointer": pointer, "binding": binding });
+    if let Some(f) = file {
+        details["file"] = json!(f);
+    }
+    Error::Api(
+        ApiError::new(ErrorCode::ValidationFailed, message)
+            .with_hint(pointer)
+            .with_details(details),
+    )
+}
+
+/// The role a binding needs for migrations: `edit` (the app role `app_write`).
+const MIGRATION_ROLE: Role = Role::Edit;
+
+/// True when a binding with this role may have migrations. Every check of the role (the
+/// manifest, the resolved binding, the granted row) goes through here.
+fn allows_migrations(role: Option<Role>) -> bool {
+    role == Some(MIGRATION_ROLE)
+}
+
+/// The role of a binding spec of the manifest (`view` or `edit`).
+fn manifest_role(spec: &Value) -> Option<Role> {
+    match spec.get("role").and_then(Value::as_str) {
+        Some("view") => Some(Role::View),
+        Some("edit") => Some(Role::Edit),
+        _ => None,
+    }
+}
+
+/// The migration name rule of `applyDatabaseMigration` (`^[0-9]{4}_[a-z0-9_]{1,100}$`).
+fn valid_name(name: &str) -> bool {
+    let b = name.as_bytes();
+    b.len() >= 6
+        && b.len() <= 105
+        && b[..4].iter().all(u8::is_ascii_digit)
+        && b[4] == b'_'
+        && b[5..]
+            .iter()
+            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || *c == b'_')
+}
+
+/// The manifest rules of `migrations` that need no lookup: each key names a node binding of
+/// the manifest with role `edit`.
+fn check_manifest(manifest: &Value) -> Result<()> {
+    for binding in migration_map(manifest).keys() {
+        let Some(spec) = manifest.pointer(&format!("/bindings/{binding}")) else {
+            return Err(invalid(
+                format!("migrations names {binding}, which is not a binding of app.yaml"),
+                binding,
+                None,
+            ));
+        };
+        if spec.get("node").is_none() {
+            return Err(invalid(
+                format!(
+                    "the binding {binding} is not a database binding; migrations run only on a database"
+                ),
+                binding,
+                None,
+            ));
+        }
+        if !allows_migrations(manifest_role(spec)) {
+            return Err(invalid(
+                format!("migrations need the binding {binding} with role edit"),
+                binding,
+                None,
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// The migrations of the archive (see the module docs): the manifest rules, then the files of
+/// each folder in name order. A direct `422` for any problem.
+pub(crate) fn planned(unpacked: &Unpacked, manifest: &Value) -> Result<Vec<PlannedMigration>> {
+    check_manifest(manifest)?;
+    let mut out = Vec::new();
+    for (binding, dir) in migration_map(manifest) {
+        let dir = normal_archive_path(&dir);
+        let mut files: Vec<(&str, &[u8])> = unpacked
+            .entries
+            .iter()
+            .map(|e| (e.name.as_str(), &e.data[..]))
+            .filter(|(name, _)| {
+                let parent = name.rsplit_once('/').map(|(p, _)| p).unwrap_or("");
+                parent == dir && name.ends_with(".sql")
+            })
+            .collect();
+        files.sort_by(|a, b| a.0.cmp(b.0));
+        if files.is_empty() {
+            return Err(invalid(
+                format!("the folder {dir:?} of migrations.{binding} has no file NNNN_name.sql"),
+                &binding,
+                None,
+            ));
+        }
+        for (path, data) in files {
+            let file = path.rsplit_once('/').map(|(_, f)| f).unwrap_or(path);
+            let name = file.strip_suffix(".sql").unwrap_or(file);
+            if !valid_name(name) {
+                return Err(invalid(
+                    "a migration file is named like 0003_add_plant_tags.sql (four digits, _, then \
+                     lowercase letters, digits and _)",
+                    &binding,
+                    Some(path),
+                ));
+            }
+            let Ok(up) = std::str::from_utf8(data) else {
+                return Err(invalid(
+                    "a migration file is not UTF-8 text",
+                    &binding,
+                    Some(path),
+                ));
+            };
+            let chars = up.chars().count();
+            if up.trim().is_empty() || chars > MAX_UP_CHARS {
+                return Err(invalid(
+                    format!("a migration file has 1 to {MAX_UP_CHARS} characters"),
+                    &binding,
+                    Some(path),
+                ));
+            }
+            let header = crate::templates::manifest::parse_classes_header(up).map_err(|e| {
+                invalid(
+                    format!("the -- ruum:classes header of a migration file: {e}"),
+                    &binding,
+                    Some(path),
+                )
+            })?;
+            if header.len() > MAX_DATA_CLASSES {
+                return Err(invalid(
+                    format!("the -- ruum:classes header has at most {MAX_DATA_CLASSES} entries"),
+                    &binding,
+                    Some(path),
+                ));
+            }
+            let mut classes = HashMap::new();
+            for (k, v) in header {
+                let class: DataClass = serde_json::from_value(Value::String(v)).map_err(|_| {
+                    invalid(
+                        "the -- ruum:classes header names a class that is not normal, personal or secret",
+                        &binding,
+                        Some(path),
+                    )
+                })?;
+                classes.insert(k, class);
+            }
+            out.push(PlannedMigration {
+                binding: binding.clone(),
+                name: name.to_string(),
+                file: path.to_string(),
+                up: up.to_string(),
+                classes,
+            });
+            if out.len() > MAX_MIGRATIONS {
+                return Err(invalid(
+                    format!("a deployment has at most {MAX_MIGRATIONS} migrations"),
+                    &binding,
+                    None,
+                ));
+            }
+        }
+    }
+    Ok(out)
+}
+
+/// After the resolution of the bindings (before the `202`): the target of every binding with
+/// migrations is a database (card B-1d), with role `edit` after the preview cap.
+pub(crate) fn check_targets(manifest: &Value, resolved: &[Resolved]) -> Result<()> {
+    for binding in migration_map(manifest).keys() {
+        let ok = resolved.iter().any(|r| {
+            r.name == *binding && r.kind == ResolvedKind::Database && allows_migrations(r.role)
+        });
+        if !ok {
+            return Err(invalid(
+                format!(
+                    "migrations run only on a database binding with role edit; {binding} is not one"
+                ),
+                binding,
+                None,
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// `409 conflict`, hint `migrations_not_ready`: a deployment with migrations does not go live
+/// until card W-3a-m.
+pub(crate) fn refuse_at_publish(manifest: &Value) -> Result<()> {
+    if has_migrations(manifest) {
+        return Err(not_ready(
+            "migrations on the live database (a publish of a deployment with migrations)",
+            "migrations_not_ready",
+            "/migrations",
+        ));
+    }
+    Ok(())
+}
+
+/// A failed stage `migrations` with the details of the migration (or the binding).
+fn stage_error(
+    reason: &'static str,
+    code: ErrorCode,
+    hint: Option<String>,
+    message: impl Into<String>,
+    binding: &str,
+    m: Option<&PlannedMigration>,
+) -> StageError {
+    let mut e = StageError::new("migrations", reason, message);
+    e.code = code;
+    e.hint = hint;
+    let mut details = json!({ "pointer": format!("/migrations/{binding}"), "binding": binding });
+    if let Some(m) = m {
+        details["migration"] = json!(m.name);
+        details["file"] = json!(m.file);
+    }
+    e.details = details;
+    e
+}
+
+/// The failure of the stage before any migration ran (fail closed, no detail of the cause).
+fn target_failed(binding: &str) -> StageError {
+    stage_error(
+        "migrations_failed",
+        ErrorCode::Internal,
+        None,
+        "the database branch of this preview could not be found for its migrations",
+        binding,
+        None,
+    )
+}
+
+/// A refusal of the statement rules as a stage error.
+fn refused(m: &PlannedMigration, n: usize, r: rules::Refusal) -> StageError {
+    let message = if n == 0 {
+        format!("migration {}: {}", m.name, r.message)
+    } else {
+        format!("migration {}, statement {n}: {}", m.name, r.message)
+    };
+    stage_error(
+        "migration_refused",
+        r.code.error_code(),
+        r.hint,
+        message,
+        &m.binding,
+        Some(m),
+    )
+}
+
+/// The error of `run_migration` as a stage error. Its messages hold the SQLSTATE and D-2's
+/// fixed text (the run asked for no engine text), never a value.
+fn run_failed(m: &PlannedMigration, err: &Error) -> StageError {
+    match err {
+        Error::Api(a) => {
+            let (reason, hint) = match a.code {
+                ErrorCode::MigrationFailed => ("migration_failed", Some("migration_failed".into())),
+                ErrorCode::StatementTimeout => {
+                    ("migration_timed_out", Some("migration_failed".into()))
+                }
+                // The same name with another `up` (another replica wrote it in between).
+                ErrorCode::Conflict => ("migration_changed", Some("migration_changed".into())),
+                ErrorCode::StatementNotAllowed | ErrorCode::ValidationFailed => {
+                    ("migration_refused", a.hint.clone())
+                }
+                _ => ("migrations_failed", a.hint.clone()),
+            };
+            let mut e = stage_error(
+                reason,
+                a.code,
+                hint,
+                format!("migration {}: {}", m.name, a.message),
+                &m.binding,
+                Some(m),
+            );
+            if let Some(s) = &a.sqlstate {
+                e.details["sqlstate"] = json!(s);
+            }
+            if a.code == ErrorCode::Conflict {
+                e.message = changed_message(m);
+            }
+            e
+        }
+        other => {
+            tracing::warn!(error = %other, migration = %m.name, "a preview migration did not run");
+            stage_error(
+                "migrations_failed",
+                ErrorCode::Internal,
+                None,
+                format!("migration {} could not run", m.name),
+                &m.binding,
+                Some(m),
+            )
+        }
+    }
+}
+
+fn changed_message(m: &PlannedMigration) -> String {
+    format!(
+        "migration {} was changed after this preview's database branch applied it; a migration \
+         that ran never changes: put the change in a new migration file, or deploy without the \
+         draft label to get a new branch",
+        m.name
+    )
+}
+
+impl AppService {
+    /// The stage `migrations` of a preview (see the module docs). `granted`: the rows that the
+    /// stage `bindings` wrote for `deployment`.
+    pub(crate) async fn migrations_stage(
+        &self,
+        ctx: &Context,
+        app: NodeId,
+        deployment: Uuid,
+        planned: &[PlannedMigration],
+        granted: &[BindingRow],
+    ) -> std::result::Result<(), StageError> {
+        let mut ran: i64 = 0;
+        let result = self
+            .run_preview_migrations(ctx, planned, granted, &mut ran)
+            .await;
+        if ran > 0 {
+            match Charged::deployer(ctx.actor) {
+                Ok(charged) => {
+                    let event = UsageEvent {
+                        tenant: ctx.tenant,
+                        app,
+                        deployment: Some(deployment),
+                        charged,
+                        meter: Meter::Migrations,
+                        quantity: ran,
+                        at: crate::now(),
+                    };
+                    if let Err(e) = self.deps.usage.record(event).await {
+                        tracing::warn!(tenant = %ctx.tenant, error = %e,
+                            "could not record the migrations meter");
+                    }
+                }
+                Err(e) => tracing::warn!(tenant = %ctx.tenant, error = %e,
+                    "the migrations of a preview have no deployer to charge"),
+            }
+        }
+        result
+    }
+
+    async fn run_preview_migrations(
+        &self,
+        ctx: &Context,
+        planned: &[PlannedMigration],
+        granted: &[BindingRow],
+        ran: &mut i64,
+    ) -> std::result::Result<(), StageError> {
+        let mut by_binding: BTreeMap<&str, Vec<&PlannedMigration>> = BTreeMap::new();
+        for m in planned {
+            by_binding.entry(m.binding.as_str()).or_default().push(m);
+        }
+        for (binding, list) in by_binding {
+            let (branch, manage_person) = self.migration_branch(ctx, binding, granted).await?;
+            let databases = match self.db() {
+                Some(db) => db.databases.clone(),
+                None => return Err(target_failed(binding)),
+            };
+            let store = databases.deps().store.clone();
+            for m in list {
+                // Applied on this branch already (copied from the source, or by the preview
+                // this one supersedes): the same text is skipped, another text fails.
+                let applied = store
+                    .applied_migration(ctx.tenant, branch.node_id, &m.name)
+                    .await
+                    .map_err(|e| run_failed(m, &e))?;
+                if let Some(done) = applied {
+                    if done.checksum == checksum(&m.up) {
+                        continue;
+                    }
+                    return Err(stage_error(
+                        "migration_changed",
+                        ErrorCode::Conflict,
+                        Some("migration_changed".into()),
+                        changed_message(m),
+                        &m.binding,
+                        Some(m),
+                    ));
+                }
+                // The statement rules of `applyDatabaseMigration` (step 4 of D-2).
+                let engine = branch.engine;
+                let up = m.up.clone();
+                let checked = tokio::task::spawn_blocking(move || {
+                    rules::check_migration(engine, &up)?;
+                    if !manage_person && let Some(refusal) = rules::migration_catalog_text_refusal(engine, &up) {
+                        return Err(refusal);
+                    }
+                    Ok(())
+                })
+                .await
+                .map_err(|e| {
+                    tracing::warn!(error = %e, "the statement check of a preview migration stopped");
+                    target_failed(binding)
+                })?;
+                if let Err((n, r)) = checked {
+                    return Err(refused(m, n, r));
+                }
+                let run = MigrationRun {
+                    ctx,
+                    db: branch.clone(),
+                    name: m.name.clone(),
+                    up: m.up.clone(),
+                    data_classes: m.classes.clone(),
+                    author_confirms: manage_person,
+                    engine_text: false,
+                    dry_run: false,
+                    approval: None,
+                };
+                match databases.run_migration(run).await {
+                    Ok(_) => *ran += 1,
+                    Err(e) => {
+                        if let Error::Api(a) = &e
+                            && matches!(
+                                a.code,
+                                ErrorCode::MigrationFailed | ErrorCode::StatementTimeout
+                            )
+                        {
+                            *ran += 1;
+                        }
+                        return Err(run_failed(m, &e));
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// The branch of `binding` that the stage `bindings` granted to this preview, checked: a
+    /// branch with `masked` or `schema_only` data (never the live database, never `full`), on
+    /// which the deployer holds `edit`. Also whether the deployer is a person with `manage`
+    /// on it.
+    async fn migration_branch(
+        &self,
+        ctx: &Context,
+        binding: &str,
+        granted: &[BindingRow],
+    ) -> std::result::Result<(DatabaseRow, bool), StageError> {
+        let Some(db) = self.db() else {
+            return Err(target_failed(binding));
+        };
+        let Some(row) = granted.iter().find(|b| {
+            b.name == binding && b.kind == BindingKind::DatabaseBranch && allows_migrations(b.role)
+        }) else {
+            return Err(target_failed(binding));
+        };
+        let branch = match db.row(ctx.tenant, row.target_node_id).await {
+            Ok(Some(b))
+                if b.branch_of.is_some()
+                    && matches!(b.branch_data, Some(DataCopy::Masked | DataCopy::SchemaOnly)) =>
+            {
+                b
+            }
+            Ok(_) => return Err(target_failed(binding)),
+            Err(e) => {
+                tracing::warn!(tenant = %ctx.tenant, error = %e,
+                    "the branch of a preview migration could not be read");
+                return Err(target_failed(binding));
+            }
+        };
+        let d = &self.deps;
+        if authz::require(&*d.authz, &*d.nodes, ctx, branch.node_id, Role::Edit)
+            .await
+            .is_err()
+        {
+            return Err(stage_error(
+                "binding_not_allowed",
+                ErrorCode::PermissionDenied,
+                Some("binding_not_allowed".into()),
+                format!("the deployer cannot change the database branch of the binding {binding}"),
+                binding,
+                None,
+            ));
+        }
+        let manage_person = ctx.actor.is_user()
+            && authz::require(&*d.authz, &*d.nodes, ctx, branch.node_id, Role::Manage)
+                .await
+                .is_ok();
+        Ok((branch, manage_person))
+    }
+}

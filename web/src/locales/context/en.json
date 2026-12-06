@@ -1989,6 +1989,21 @@
       "tone": "neutral",
       "maxLength": 45
     },
+    "apps.stepError.migrationChanged": {
+      "description": "Apps page and app pages (web apps of a space: previews, versions, settings). Under a failed step of a preview (card W-2d): a migration file of app.yaml was changed after the preview's database branch (a copy of the database) applied it (hint migration_changed). A migration runs once and never changes.",
+      "tone": "calm",
+      "maxLength": 200
+    },
+    "apps.stepError.migrationFailed": {
+      "description": "Apps page and app pages (web apps of a space: previews, versions, settings). Under a failed step of a preview (card W-2d): a migration of app.yaml failed on the preview's database branch (a copy of the database); it was rolled back (code migration_failed or statement_timeout in the step Updating tables).",
+      "tone": "calm",
+      "maxLength": 200
+    },
+    "apps.stepError.migrationRefused": {
+      "description": "Apps page and app pages (web apps of a space: previews, versions, settings). Under a failed step of a preview (card W-2d): a migration file has a statement that the platform refuses, for example transaction control (code statement_not_allowed in the step Updating tables). Ruum is the product name.",
+      "tone": "calm",
+      "maxLength": 180
+    },
     "apps.stepError.ourSide": {
       "description": "Apps page and app pages (web apps of a space: previews, versions, settings). Under a failed step of a preview (card P-142): what went wrong and what to do. A fault of the platform, not of the app.",
       "tone": "calm",
