@@ -1231,6 +1231,7 @@ impl Runner {
                 Ok(Some(db))
             }
             Action::App { name } => {
+                self.still_active().await?;
                 let app = self
                     .s
                     .apps
@@ -1314,6 +1315,8 @@ impl Runner {
             .map_err(|_| step_failed("the database manifest is not UTF-8 text"))?;
         let manifest = crate::apps::deployments::yaml::parse(text)
             .map_err(|e| step_failed(format!("the database manifest is not valid YAML: {e}")))?;
+        // Right before the write (the reads above can take a while).
+        self.still_active().await?;
         let db = s
             .databases
             .create(
@@ -1484,6 +1487,8 @@ impl Runner {
         // A new app's row can come a moment after its node (`409`, "try again").
         let mut tries = 0;
         let d = loop {
+            // Right before each try (the archive check above can take a while).
+            self.still_active().await?;
             match s.apps.create_deployment(&ctx, app, req()).await {
                 Ok(d) => break d,
                 Err(Error::Api(a))
@@ -2065,6 +2070,7 @@ async fn ensure_folder(
                 return Err(excluded_read(from));
             }
             refuse_excluded(s, ctx, project, &src, from).await?;
+            agent_active(s, ctx).await?;
             let copied = s
                 .nodes
                 .create(
