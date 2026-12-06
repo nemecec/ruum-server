@@ -491,10 +491,12 @@ async fn refusals_come_before_the_answer_and_leave_nothing() {
             409,
             "secrets_not_ready",
         ),
+        // Migrations run on a preview's branch (card W-2d): a key that names no database
+        // binding with role edit is a direct 422 at its pointer.
         (
             b"runtime: static\nmigrations:\n  db: migrations\n",
-            409,
-            "migrations_not_ready",
+            422,
+            "/migrations/db",
         ),
         // A binding whose target does not resolve (card B-1; a resolved node binding is
         // granted now, see `apps::bindings::tests`).

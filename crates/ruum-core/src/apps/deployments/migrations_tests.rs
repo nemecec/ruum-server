@@ -1,0 +1,1172 @@
+//! Card W-2d: the migrations of a preview on its database branch ([`super::preview_migrations`]),
+//! on the in-memory services (the memory engine) and on the data cluster (`RUUM_DBHOST_URL`;
+//! skipped without it, except in CI and with `RUUM_DBENGINE_REQUIRE_POSTGRES`). Every refusal is
+//! shown next to the same deployer succeeding (decision 0006 G).
+
+use super::preview_migrations::PlannedMigration;
+use super::{CreateDeployment, PublishDeployment, Published, SourceRequest};
+use crate::actor::{Actor, Context, PrincipalKind, PrincipalRef};
+use crate::agents::{AgentScope, Budget, NewAgent};
+use crate::apps::store::{BindingKind, BindingQuery, DeploymentState};
+use crate::apps::{AppDeployment, CreateApp};
+use crate::authz::Role;
+use crate::databases::CreateDatabase;
+use crate::databases::app_roles::{AppRoleStore, AppRoles, MemoryAppRoleStore};
+use crate::databases::migrations::{MigrationRow, MigrationStatus};
+use crate::error::Error;
+use crate::identity::VerifiedLogin;
+use crate::ids::{NodeId, TenantId};
+use crate::nodes::{NewNode, NodeKind, OnConflict};
+use crate::paging::PageRequest;
+use crate::providers::{DataCopy, ProviderState};
+use crate::tenants::Tenant;
+use crate::usage::{Charged, MemoryUsageSink, Meter};
+use crate::{Services, UserId};
+use ruum_dbengine::DataClass;
+use serde_json::{Value, json};
+use std::sync::Arc;
+use std::time::Duration;
+use uuid::Uuid;
+
+const INDEX: &[u8] = b"<!doctype html><title>x</title>";
+const PLANTS: &str = "-- ruum:classes public.plants.id=normal public.plants.name=normal\n\
+                      create table plants (id integer primary key, name text)\n";
+const BEDS: &str = "create table beds (id integer primary key, note text)\n";
+const FAILS: &str =
+    "create table beds (id integer primary key);\ninsert into nope (id) values (1)\n";
+
+struct World {
+    s: Services,
+    usage: Arc<MemoryUsageSink>,
+    team: Tenant,
+    /// The team's owner (`manage` on the team tree).
+    alice: UserId,
+    /// `Data` in the team root.
+    data: NodeId,
+}
+
+fn ctx(tenant: TenantId, user: UserId) -> Context {
+    Context {
+        tenant,
+        actor: Actor::user(user),
+        scope: None,
+        idempotency_key: None,
+    }
+}
+
+fn login(name: &str) -> VerifiedLogin {
+    let run = Uuid::now_v7().simple().to_string();
+    VerifiedLogin {
+        issuer: "https://test.ruum.localhost".into(),
+        subject: format!("{name}-{run}"),
+        email: Some(format!("{name}-{run}@example.test")),
+        email_verified: true,
+        name: Some(name.into()),
+        id_token: None,
+    }
+}
+
+async fn make(s: &Services, c: &Context, parent: NodeId, name: &str, kind: NodeKind) -> NodeId {
+    s.nodes
+        .create(
+            c,
+            NewNode {
+                parent_id: parent,
+                name: name.into(),
+                kind,
+                node_type: None,
+                link: None,
+                on_conflict: OnConflict::Fail,
+            },
+        )
+        .await
+        .unwrap()
+        .value
+        .id
+}
+
+/// The apps area with a counting usage sink (and `node22` when asked), database bindings on.
+fn install(s: &mut Services, node22: bool) -> Arc<MemoryUsageSink> {
+    let usage = Arc::new(MemoryUsageSink::new());
+    let mut parts = crate::apps::AppParts::memory(None);
+    parts.usage = usage.clone();
+    let registry = crate::runtime::MemoryRegistry::new();
+    let runtime_usage = Arc::new(crate::runtime::MemoryUsage::new());
+    parts.runtime = Arc::new(crate::runtime::MemoryDriver::new(
+        registry.clone(),
+        runtime_usage.clone(),
+    ));
+    crate::apps::install(s, parts).unwrap();
+    if node22 {
+        s.apps.set_node22(super::node22::Node22 {
+            builder: Arc::new(crate::runtime::MemoryBuilder::new(registry, runtime_usage)),
+            settings: super::node22::Node22Settings {
+                start_wait: Duration::from_secs(5),
+                ..Default::default()
+            },
+            tokens: None,
+        });
+    }
+    let store: Arc<dyn AppRoleStore> = Arc::new(MemoryAppRoleStore::with_databases(
+        s.databases.deps().store.clone(),
+    ));
+    let roles = Arc::new(AppRoles::new(
+        store,
+        s.databases.deps().store.clone(),
+        s.database_engines.clone(),
+    ));
+    s.apps.set_database_bindings(Arc::new(
+        crate::apps::bindings::database::DatabaseBindings::new(roles, s.databases.clone())
+            .with_branch_wait(Duration::from_secs(60)),
+    ));
+    usage
+}
+
+async fn world_on(mut s: Services, node22: bool) -> World {
+    let usage = install(&mut s, node22);
+    let alice = s.identity.upsert_from_login(&login("alice")).await.unwrap();
+    let team = s
+        .tenants
+        .create_team(&Actor::user(alice.id), "Garden Club".into())
+        .await
+        .unwrap();
+    let a = ctx(team.id, alice.id);
+    let data = make(&s, &a, team.root_node_id, "Data", NodeKind::Folder).await;
+    World {
+        s,
+        usage,
+        team,
+        alice: alice.id,
+        data,
+    }
+}
+
+async fn world() -> World {
+    world_on(Services::in_memory(), false).await
+}
+
+impl World {
+    fn a(&self) -> Context {
+        ctx(self.team.id, self.alice)
+    }
+
+    /// An agent of Alice with `max_role` and its context.
+    async fn agent(&self, max_role: Role) -> Context {
+        let agent = self
+            .s
+            .agents
+            .register(
+                &self.a(),
+                NewAgent {
+                    name: format!("agent {}", Uuid::now_v7().simple()),
+                    description: None,
+                    scope: AgentScope {
+                        subtree: None,
+                        max_role,
+                        expires_at: None,
+                        budget: Budget::default(),
+                    },
+                },
+            )
+            .await
+            .unwrap();
+        Context {
+            tenant: agent.tenant_id,
+            actor: Actor {
+                actor: PrincipalRef {
+                    kind: PrincipalKind::Agent,
+                    id: agent.id.into(),
+                },
+                on_behalf_of: Some(agent.owner_id),
+            },
+            scope: Some(agent.scope.as_scope()),
+            idempotency_key: None,
+        }
+    }
+
+    /// A ready Postgres database named `name` in `parent`.
+    async fn database(&self, parent: NodeId, name: &str) -> NodeId {
+        let id = self
+            .s
+            .databases
+            .create(
+                &self.a(),
+                CreateDatabase {
+                    parent_id: parent,
+                    name: name.into(),
+                    manifest: json!({ "engine": "postgres", "version": "17", "plan": "shared-small" }),
+                    source: None,
+                    on_conflict: OnConflict::Fail,
+                },
+            )
+            .await
+            .unwrap()
+            .value
+            .node
+            .id;
+        for _ in 0..600 {
+            let db = self.s.databases.get(&self.a(), id).await.unwrap();
+            match db.status.state {
+                ProviderState::Ready => return id,
+                ProviderState::Provisioning => tokio::time::sleep(Duration::from_millis(100)).await,
+                other => panic!("database {id}: {other:?} {:?}", db.status),
+            }
+        }
+        panic!("database {id} is still provisioning");
+    }
+
+    async fn app(&self, parent: NodeId, name: &str) -> NodeId {
+        self.s
+            .apps
+            .create(
+                &self.a(),
+                CreateApp {
+                    reuse_retired_address: false,
+                    parent_id: parent,
+                    name: name.into(),
+                    settings: None,
+                    on_conflict: OnConflict::Fail,
+                },
+            )
+            .await
+            .unwrap()
+            .value
+            .node
+            .id
+    }
+
+    /// A source folder with `files` (paths with `/` make subfolders).
+    async fn source(&self, files: &[(&str, &[u8])]) -> NodeId {
+        let a = self.a();
+        let root = make(
+            &self.s,
+            &a,
+            self.data,
+            &format!("src {}", Uuid::now_v7().simple()),
+            NodeKind::Folder,
+        )
+        .await;
+        let mut folders: std::collections::BTreeMap<String, NodeId> = Default::default();
+        for (path, data) in files {
+            let mut parent = root;
+            let mut walked = String::new();
+            let (dirs, name) = path.rsplit_once('/').unwrap_or(("", path));
+            for seg in dirs.split('/').filter(|s| !s.is_empty()) {
+                walked.push_str(seg);
+                walked.push('/');
+                parent = match folders.get(&walked) {
+                    Some(f) => *f,
+                    None => {
+                        let f = make(&self.s, &a, parent, seg, NodeKind::Folder).await;
+                        folders.insert(walked.clone(), f);
+                        f
+                    }
+                };
+            }
+            let n = make(&self.s, &a, parent, name, NodeKind::File).await;
+            self.s
+                .transfers
+                .put_content(&a, n, bytes::Bytes::copy_from_slice(data), None, None)
+                .await
+                .unwrap();
+        }
+        root
+    }
+
+    async fn deploy_files(
+        &self,
+        c: &Context,
+        app: NodeId,
+        files: &[(&str, &[u8])],
+        draft: Option<&str>,
+    ) -> crate::error::Result<AppDeployment> {
+        let src = self.source(files).await;
+        self.s
+            .apps
+            .create_deployment(
+                c,
+                app,
+                CreateDeployment {
+                    source: SourceRequest {
+                        kind: "folder".into(),
+                        node_id: src,
+                        version_id: None,
+                    },
+                    label: None,
+                    draft: draft.map(str::to_string),
+                },
+            )
+            .await
+    }
+
+    /// A static app with `yaml` and the migration files `(name, sql)` in `migrations/`.
+    async fn deploy(
+        &self,
+        c: &Context,
+        app: NodeId,
+        yaml: &str,
+        migrations: &[(&str, &str)],
+        draft: Option<&str>,
+    ) -> crate::error::Result<AppDeployment> {
+        let paths: Vec<String> = migrations
+            .iter()
+            .map(|(n, _)| format!("migrations/{n}"))
+            .collect();
+        let mut files: Vec<(&str, &[u8])> =
+            vec![("app.yaml", yaml.as_bytes()), ("index.html", INDEX)];
+        for (p, (_, sql)) in paths.iter().zip(migrations) {
+            files.push((p.as_str(), sql.as_bytes()));
+        }
+        self.deploy_files(c, app, &files, draft).await
+    }
+
+    async fn settled(&self, c: &Context, app: NodeId, dep: Uuid) -> AppDeployment {
+        for _ in 0..200 {
+            let d = self
+                .s
+                .apps
+                .get_deployment(c, app, dep, Duration::from_secs(5))
+                .await
+                .unwrap();
+            if !d.state.is_moving() {
+                return d;
+            }
+        }
+        panic!("deployment {dep} keeps moving");
+    }
+
+    async fn run(
+        &self,
+        c: &Context,
+        app: NodeId,
+        yaml: &str,
+        migrations: &[(&str, &str)],
+        draft: Option<&str>,
+    ) -> AppDeployment {
+        let d = self.deploy(c, app, yaml, migrations, draft).await.unwrap();
+        self.settled(c, app, d.id).await
+    }
+
+    /// The branch that the preview `dep` binds as `binding`.
+    async fn branch_of(&self, dep: Uuid, binding: &str) -> NodeId {
+        self.s
+            .apps
+            .store()
+            .list_bindings(
+                self.team.id,
+                &BindingQuery {
+                    principal: Some(dep),
+                    limit: 500,
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap()
+            .into_iter()
+            .find(|b| b.name == binding && b.kind == BindingKind::DatabaseBranch)
+            .unwrap()
+            .target_node_id
+    }
+
+    async fn tables(&self, node: NodeId) -> Vec<String> {
+        let row = self
+            .s
+            .databases
+            .deps()
+            .store
+            .get(self.team.id, node)
+            .await
+            .unwrap()
+            .unwrap();
+        let engine = self.s.database_engines.get(row.engine).unwrap().clone();
+        let mut t: Vec<String> = engine
+            .catalog(&row.database_ref())
+            .await
+            .unwrap()
+            .tables
+            .into_iter()
+            .map(|t| t.name)
+            .collect();
+        t.sort();
+        t
+    }
+
+    /// The migration rows of a database, oldest first.
+    async fn migrations(&self, node: NodeId) -> Vec<MigrationRow> {
+        let mut rows = self
+            .s
+            .databases
+            .deps()
+            .store
+            .list_migrations(
+                self.team.id,
+                node,
+                &PageRequest {
+                    cursor: None,
+                    limit: Some(200),
+                },
+            )
+            .await
+            .unwrap()
+            .items;
+        rows.reverse();
+        rows
+    }
+
+    async fn column(
+        &self,
+        node: NodeId,
+        table: &str,
+        col: &str,
+    ) -> crate::databases::classes::ColumnRow {
+        self.s
+            .databases
+            .deps()
+            .columns
+            .list(self.team.id, node)
+            .await
+            .unwrap()
+            .into_iter()
+            .find(|r| r.is_live() && r.column.table == table && r.column.column == col)
+            .unwrap_or_else(|| panic!("no column {table}.{col}"))
+    }
+
+    fn meter(&self, app: NodeId, actor: Actor) -> i64 {
+        self.usage.total(
+            self.team.id,
+            app,
+            Charged::deployer(actor).unwrap(),
+            Meter::Migrations,
+        )
+    }
+}
+
+fn yaml(binding: &str, db: NodeId, role: &str) -> String {
+    format!(
+        "runtime: static\nbindings:\n  {binding}:\n    node: \"node:{db}\"\n    role: {role}\n\
+         migrations:\n  {binding}: migrations/\n"
+    )
+}
+
+fn stage<'a>(d: &'a AppDeployment, name: &str) -> &'a Value {
+    d.stages
+        .iter()
+        .find(|s| s["name"] == name)
+        .unwrap_or_else(|| panic!("no stage {name}: {:?}", d.stages))
+}
+
+fn names(d: &AppDeployment) -> Vec<String> {
+    d.stages
+        .iter()
+        .map(|s| s["name"].as_str().unwrap().to_string())
+        .collect()
+}
+
+fn refusal(e: &Error) -> (u16, String, Option<String>, Value) {
+    let a = e.to_api();
+    (
+        e.http_status(),
+        a.code.as_str().to_string(),
+        a.hint.clone(),
+        a.details.as_deref().cloned().unwrap_or(Value::Null),
+    )
+}
+
+// ------------------------------------------------------------------ the stage
+
+/// A preview with two migrations gets them on its branch, in order, through D-2 (restore
+/// points, rows with the deployer as actor, the header's classes confirmed for a person with
+/// manage); the live database is untouched; the meter counts two runs for the deployer. A
+/// manifest without migrations has no stage `migrations`.
+#[tokio::test]
+async fn a_preview_runs_its_migrations_on_its_branch_only() {
+    let w = world().await;
+    let live = w.database(w.data, "Shop").await;
+    let app = w.app(w.data, "Shop app").await;
+    let d = w
+        .run(
+            &w.a(),
+            app,
+            &yaml("db", live, "edit"),
+            &[
+                ("0002_beds.sql", BEDS),
+                ("0001_plants.sql", PLANTS),
+                ("README.md", "notes"),
+            ],
+            None,
+        )
+        .await;
+    assert_eq!(d.state, DeploymentState::Ready, "{:?}", d.stages);
+    assert_eq!(
+        names(&d),
+        [
+            "unpack",
+            "validate",
+            "build",
+            "test",
+            "bindings",
+            "migrations",
+            "image",
+            "start",
+            "check"
+        ]
+    );
+    assert_eq!(stage(&d, "migrations")["state"], "done");
+    let branch = w.branch_of(d.id, "db").await;
+    assert_ne!(branch, live);
+    let row =
+        w.s.databases
+            .deps()
+            .store
+            .get(w.team.id, branch)
+            .await
+            .unwrap()
+            .unwrap();
+    assert_eq!(row.branch_of, Some(live));
+    assert_eq!(row.branch_data, Some(DataCopy::Masked));
+    assert_eq!(w.tables(branch).await, ["beds", "plants"]);
+    // The live catalog and its migration rows are untouched.
+    assert!(
+        w.tables(live).await.is_empty(),
+        "the live database is untouched"
+    );
+    assert!(w.migrations(live).await.is_empty());
+    // The branch's rows: in name order, applied, with the deployer as actor and a restore point.
+    let rows = w.migrations(branch).await;
+    let got: Vec<(&str, MigrationStatus)> =
+        rows.iter().map(|r| (r.name.as_str(), r.status)).collect();
+    assert_eq!(
+        got,
+        [
+            ("0001_plants", MigrationStatus::Applied),
+            ("0002_beds", MigrationStatus::Applied)
+        ]
+    );
+    for r in &rows {
+        assert_eq!(r.actor, w.a().actor);
+        assert!(r.restore_point_id.is_some());
+    }
+    // The header's classes: see the data cluster test (the memory engine keeps no column rows
+    // of a Postgres database).
+    assert_eq!(w.meter(app, w.a().actor), 2);
+    // Without migrations the stages are as before.
+    let plain = w
+        .run(
+            &w.a(),
+            app,
+            &format!(
+                "runtime: static\nbindings:\n  db:\n    node: \"node:{live}\"\n    role: edit\n"
+            ),
+            &[],
+            None,
+        )
+        .await;
+    assert_eq!(plain.state, DeploymentState::Ready, "{:?}", plain.stages);
+    assert!(!names(&plain).contains(&"migrations".to_string()));
+    assert_eq!(w.meter(app, w.a().actor), 2);
+}
+
+/// A failing migration fails the stage with a machine-readable error and leaves the branch as
+/// it was before that migration; nothing later runs; the live database is untouched.
+#[tokio::test]
+async fn a_failing_migration_fails_the_stage_and_leaves_the_branch() {
+    let w = world().await;
+    let live = w.database(w.data, "Shop").await;
+    let app = w.app(w.data, "Shop app").await;
+    let d = w
+        .run(
+            &w.a(),
+            app,
+            &yaml("db", live, "edit"),
+            &[("0001_plants.sql", PLANTS), ("0002_beds.sql", FAILS)],
+            None,
+        )
+        .await;
+    assert_eq!(d.state, DeploymentState::Failed);
+    let s = stage(&d, "migrations");
+    assert_eq!(s["state"], "failed", "{s}");
+    assert_eq!(s["error"]["code"], "migration_failed", "{s}");
+    assert_eq!(s["error"]["hint"], "migration_failed");
+    assert_eq!(s["error"]["details"]["pointer"], "/migrations/db");
+    assert_eq!(s["error"]["details"]["binding"], "db");
+    assert_eq!(s["error"]["details"]["migration"], "0002_beds");
+    assert_eq!(s["error"]["details"]["file"], "migrations/0002_beds.sql");
+    assert!(s["error"]["details"]["sqlstate"].is_string(), "{s}");
+    for later in ["image", "start", "check"] {
+        assert_eq!(stage(&d, later)["state"], "skipped");
+    }
+    let branch = w.branch_of(d.id, "db").await;
+    assert_eq!(
+        w.tables(branch).await,
+        ["plants"],
+        "the failed migration left nothing"
+    );
+    let rows = w.migrations(branch).await;
+    assert_eq!(rows.len(), 2);
+    assert_eq!(rows[1].status, MigrationStatus::Failed);
+    assert!(w.tables(live).await.is_empty());
+    // Both runs reached the engine.
+    assert_eq!(w.meter(app, w.a().actor), 2);
+}
+
+/// A superseding preview of the same draft reuses the branch and runs only the migration the
+/// branch has not applied; a changed migration that the branch applied fails with
+/// `migration_changed`, never a silent skip.
+#[tokio::test]
+async fn a_superseding_preview_runs_only_new_migrations() {
+    let w = world().await;
+    let live = w.database(w.data, "Shop").await;
+    let app = w.app(w.data, "Shop app").await;
+    let y = yaml("db", live, "edit");
+    let first = w
+        .run(
+            &w.a(),
+            app,
+            &y,
+            &[("0001_plants.sql", PLANTS)],
+            Some("feature"),
+        )
+        .await;
+    assert_eq!(first.state, DeploymentState::Ready, "{:?}", first.stages);
+    let branch = w.branch_of(first.id, "db").await;
+    let second = w
+        .run(
+            &w.a(),
+            app,
+            &y,
+            &[("0001_plants.sql", PLANTS), ("0002_beds.sql", BEDS)],
+            Some("feature"),
+        )
+        .await;
+    assert_eq!(second.state, DeploymentState::Ready, "{:?}", second.stages);
+    assert_eq!(
+        w.branch_of(second.id, "db").await,
+        branch,
+        "the same branch"
+    );
+    let rows = w.migrations(branch).await;
+    let got: Vec<&str> = rows.iter().map(|r| r.name.as_str()).collect();
+    assert_eq!(got, ["0001_plants", "0002_beds"], "0001 ran once");
+    assert_eq!(w.tables(branch).await, ["beds", "plants"]);
+    assert_eq!(w.meter(app, w.a().actor), 2);
+    // A changed 0001: the stage fails, and nothing runs.
+    let changed = "create table plants (id integer primary key, name text, size integer)\n";
+    let third = w
+        .run(
+            &w.a(),
+            app,
+            &y,
+            &[("0001_plants.sql", changed), ("0002_beds.sql", BEDS)],
+            Some("feature"),
+        )
+        .await;
+    assert_eq!(third.state, DeploymentState::Failed);
+    let s = stage(&third, "migrations");
+    assert_eq!(s["error"]["code"], "conflict", "{s}");
+    assert_eq!(s["error"]["hint"], "migration_changed");
+    assert_eq!(s["error"]["details"]["migration"], "0001_plants");
+    assert_eq!(s["error"]["details"]["file"], "migrations/0001_plants.sql");
+    assert_eq!(w.migrations(branch).await.len(), 2);
+    assert_eq!(w.meter(app, w.a().actor), 2);
+}
+
+/// The refusals before the answer: `422` with the pointer, nothing stored. The same deployer
+/// with a database binding of role edit gets the `202`.
+#[tokio::test]
+async fn migrations_need_a_database_binding_with_role_edit() {
+    let w = world().await;
+    let live = w.database(w.data, "Shop").await;
+    let folder = make(&w.s, &w.a(), w.data, "Docs", NodeKind::Folder).await;
+    let app = w.app(w.data, "Shop app").await;
+    let ok = [("0001_plants.sql", PLANTS)];
+    let cases: Vec<(String, Vec<(&str, &str)>, &str, Option<&str>)> = vec![
+        // No binding of that name.
+        (
+            format!("runtime: static\nmigrations:\n  db: migrations/\n"),
+            ok.to_vec(),
+            "/migrations/db",
+            None,
+        ),
+        // A database binding with role view.
+        (
+            yaml("db", live, "view"),
+            ok.to_vec(),
+            "/migrations/db",
+            None,
+        ),
+        // A folder binding (view; edit is refused for it by the bindings rules).
+        (
+            format!(
+                "runtime: static\nbindings:\n  db:\n    node: \"node:{folder}\"\n    role: view\n\
+                 migrations:\n  db: migrations/\n"
+            ),
+            ok.to_vec(),
+            "/migrations/db",
+            None,
+        ),
+        // No migration file in the folder.
+        (
+            yaml("db", live, "edit"),
+            vec![("notes.txt", "x")],
+            "/migrations/db",
+            None,
+        ),
+        // A file name that is not NNNN_name.sql.
+        (
+            yaml("db", live, "edit"),
+            vec![("1_plants.sql", PLANTS)],
+            "/migrations/db",
+            Some("migrations/1_plants.sql"),
+        ),
+        // A header that does not parse.
+        (
+            yaml("db", live, "edit"),
+            vec![(
+                "0001_plants.sql",
+                "-- ruum:classes plants.name=normal\ncreate table x (id int)\n",
+            )],
+            "/migrations/db",
+            Some("migrations/0001_plants.sql"),
+        ),
+        // An empty file.
+        (
+            yaml("db", live, "edit"),
+            vec![("0001_plants.sql", " \n")],
+            "/migrations/db",
+            Some("migrations/0001_plants.sql"),
+        ),
+    ];
+    for (y, files, pointer, file) in cases {
+        let e = w.deploy(&w.a(), app, &y, &files, None).await.unwrap_err();
+        let (status, code, hint, details) = refusal(&e);
+        assert_eq!(
+            (status, code.as_str()),
+            (422, "validation_failed"),
+            "{y}: {e:?}"
+        );
+        assert_eq!(hint.as_deref(), Some(pointer), "{y}");
+        assert_eq!(details["pointer"], pointer, "{y}");
+        if let Some(f) = file {
+            assert_eq!(details["file"], f, "{y}");
+        }
+    }
+    let page =
+        w.s.apps
+            .list_deployments(&w.a(), app, None, PageRequest::default())
+            .await
+            .unwrap();
+    assert!(page.items.is_empty(), "nothing stored");
+    // Positive control.
+    w.deploy(&w.a(), app, &yaml("db", live, "edit"), &ok, None)
+        .await
+        .unwrap();
+}
+
+/// Publish stays refused for a deployment with migrations (`409`, hint `migrations_not_ready`),
+/// for a person and for an agent (no approval is asked); a preview without migrations
+/// publishes.
+#[tokio::test]
+async fn a_publish_of_a_deployment_with_migrations_is_refused() {
+    let w = world().await;
+    let live = w.database(w.data, "Shop").await;
+    let app = w.app(w.data, "Shop app").await;
+    let d = w
+        .run(
+            &w.a(),
+            app,
+            &yaml("db", live, "edit"),
+            &[("0001_plants.sql", PLANTS)],
+            None,
+        )
+        .await;
+    assert_eq!(d.state, DeploymentState::Ready, "{:?}", d.stages);
+    let agent = w.agent(Role::Edit).await;
+    for c in [w.a(), agent] {
+        let e =
+            w.s.apps
+                .publish_deployment(
+                    &c,
+                    app,
+                    d.id,
+                    PublishDeployment::default(),
+                    "https://ruum.test",
+                )
+                .await
+                .unwrap_err();
+        let (status, code, hint, _) = refusal(&e);
+        assert_eq!(
+            (status, code.as_str(), hint.as_deref()),
+            (409, "conflict", Some("migrations_not_ready")),
+            "{e:?}"
+        );
+    }
+    assert!(w.tables(live).await.is_empty());
+    // Positive control: a static preview without migrations goes live.
+    let plain = w.run(&w.a(), app, "runtime: static\n", &[], None).await;
+    assert_eq!(plain.state, DeploymentState::Ready);
+    let published =
+        w.s.apps
+            .publish_deployment(
+                &w.a(),
+                app,
+                plain.id,
+                PublishDeployment::default(),
+                "https://ruum.test",
+            )
+            .await
+            .unwrap();
+    assert!(matches!(published, Published::Live(_)));
+}
+
+/// An agent's preview runs the migrations as the agent (its user's right intersected with its
+/// scope): the rows name the agent pair, the header's classes are suggestions only, the meter
+/// is charged to the agent pair, and the catalog-text rule of D-2 applies (a person with
+/// manage passes it and the engine runs the statement).
+#[tokio::test]
+async fn an_agents_preview_runs_them_as_the_agent() {
+    let w = world().await;
+    let live = w.database(w.data, "Shop").await;
+    let app = w.app(w.data, "Shop app").await;
+    let agent = w.agent(Role::Edit).await;
+    let d = w
+        .run(
+            &agent,
+            app,
+            &yaml("db", live, "edit"),
+            &[("0001_plants.sql", PLANTS)],
+            None,
+        )
+        .await;
+    assert_eq!(d.state, DeploymentState::Ready, "{:?}", d.stages);
+    let branch = w.branch_of(d.id, "db").await;
+    let rows = w.migrations(branch).await;
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].actor, agent.actor);
+    // The classes of an agent's header are suggestions: see the data cluster test.
+    assert_eq!(w.meter(app, agent.actor), 1);
+    assert_eq!(w.meter(app, w.a().actor), 0);
+    assert!(w.tables(live).await.is_empty());
+    // The catalog-text rule: refused for the agent before the engine...
+    let reads = "create table copy as select prosrc from pg_proc\n";
+    let refused = w
+        .run(
+            &agent,
+            app,
+            &yaml("db", live, "edit"),
+            &[("0001_copy.sql", reads)],
+            None,
+        )
+        .await;
+    assert_eq!(refused.state, DeploymentState::Failed);
+    let s = stage(&refused, "migrations");
+    assert_eq!(s["error"]["code"], "statement_not_allowed", "{s}");
+    assert_eq!(s["error"]["hint"], "catalog_text_needs_manage", "{s}");
+    assert_eq!(w.meter(app, agent.actor), 1, "nothing reached the engine");
+    // ...and not for Alice (manage): the memory engine has no pg_proc, so the engine fails it.
+    let person = w
+        .run(
+            &w.a(),
+            app,
+            &yaml("db", live, "edit"),
+            &[("0001_copy.sql", reads)],
+            None,
+        )
+        .await;
+    assert_eq!(person.state, DeploymentState::Failed);
+    assert_eq!(
+        stage(&person, "migrations")["error"]["code"],
+        "migration_failed"
+    );
+}
+
+/// The statement rules of `applyDatabaseMigration` hold for preview migrations too.
+#[tokio::test]
+async fn refused_statements_fail_the_stage() {
+    let w = world().await;
+    let live = w.database(w.data, "Shop").await;
+    let app = w.app(w.data, "Shop app").await;
+    let d = w
+        .run(
+            &w.a(),
+            app,
+            &yaml("db", live, "edit"),
+            &[
+                ("0001_plants.sql", PLANTS),
+                ("0002_tx.sql", "commit;\ncreate table x (id int)\n"),
+            ],
+            None,
+        )
+        .await;
+    assert_eq!(d.state, DeploymentState::Failed);
+    let s = stage(&d, "migrations");
+    assert_eq!(s["error"]["code"], "statement_not_allowed", "{s}");
+    assert_eq!(s["error"]["details"]["migration"], "0002_tx");
+    let branch = w.branch_of(d.id, "db").await;
+    assert_eq!(w.tables(branch).await, ["plants"]);
+    assert_eq!(
+        w.migrations(branch).await.len(),
+        1,
+        "a refused migration writes no row"
+    );
+}
+
+#[test]
+fn planned_migrations_keep_name_order_and_classes() {
+    let unpacked = crate::apps::archive::Unpacked {
+        entries: [
+            ("app.yaml", "x"),
+            ("db/0002_b.sql", BEDS),
+            ("db/0001_a.sql", PLANTS),
+            ("db/deeper/0003_c.sql", BEDS),
+            ("db/README.md", "x"),
+        ]
+        .into_iter()
+        .map(|(n, d)| crate::apps::archive::Entry {
+            name: n.into(),
+            data: bytes::Bytes::copy_from_slice(d.as_bytes()),
+        })
+        .collect(),
+    };
+    let manifest = json!({
+        "runtime": "static",
+        "bindings": { "main": { "node": "../db", "role": "edit" } },
+        "migrations": { "main": "./db/" },
+    });
+    let planned = super::preview_migrations::planned(&unpacked, &manifest).unwrap();
+    let got: Vec<(&str, &str)> = planned
+        .iter()
+        .map(|m| (m.name.as_str(), m.file.as_str()))
+        .collect();
+    assert_eq!(
+        got,
+        [("0001_a", "db/0001_a.sql"), ("0002_b", "db/0002_b.sql")]
+    );
+    let first: &PlannedMigration = &planned[0];
+    assert_eq!(first.binding, "main");
+    assert_eq!(
+        first.classes.get("public.plants.name"),
+        Some(&DataClass::Normal)
+    );
+    assert_eq!(first.classes.len(), 2);
+}
+
+// ------------------------------------------------------------------ the data cluster
+
+/// The Postgres engine of the data cluster, or `None` (skipped; never in CI or with
+/// `RUUM_DBENGINE_REQUIRE_POSTGRES`).
+async fn pg_engine() -> Option<Arc<dyn ruum_dbengine::DatabaseEngine>> {
+    let required = std::env::var_os("CI").is_some()
+        || std::env::var_os("RUUM_DBENGINE_REQUIRE_POSTGRES").is_some();
+    let Some(mut config) = ruum_dbengine::postgres::PostgresConfig::from_env() else {
+        assert!(
+            !required,
+            "RUUM_DBHOST_URL is not set: this test needs the data cluster"
+        );
+        eprintln!("skipped: RUUM_DBHOST_URL is not set");
+        return None;
+    };
+    config.app_connection_budget = Some(1_000_000);
+    match ruum_dbengine::postgres::PostgresEngine::connect(config).await {
+        Ok(e) => Some(Arc::new(e)),
+        Err(e) => {
+            assert!(!required, "the data cluster: {e}");
+            eprintln!("skipped: the data cluster does not answer: {e}");
+            None
+        }
+    }
+}
+
+/// Services whose Postgres databases live on the data cluster of `engine`.
+fn pg_services(engine: Arc<dyn ruum_dbengine::DatabaseEngine>) -> Services {
+    use crate::databases::{DatabaseParts, Engines};
+    let mut s = Services::in_memory();
+    let parts = DatabaseParts {
+        engines: Engines {
+            postgres: Some(engine),
+            sqlite: None,
+        },
+        keys: s.tenant_keys.clone(),
+        store: s.databases.deps().store.clone(),
+        typed: s.databases.deps().typed.clone(),
+        columns: s.databases.deps().columns.clone(),
+        masking: Arc::new(crate::privacy::RecordingMaskingRules::new()),
+        grants: s.databases.deps().grants.clone(),
+        queries: s.databases.deps().queries.log.clone(),
+    };
+    crate::databases::install(&mut s, parts).unwrap();
+    s
+}
+
+async fn pg_drop(w: &World, nodes: &[NodeId]) {
+    for n in nodes {
+        if let Some(row) = w.s.databases.deps().store.get(w.team.id, *n).await.unwrap() {
+            let engine = w.s.database_engines.get(row.engine).unwrap().clone();
+            let _ = engine.drop_database(&row.database_ref()).await;
+        }
+    }
+}
+
+/// On the data cluster: two Postgres migrations on the preview's masked branch, the live
+/// catalog untouched; a failing third one rolls back and leaves the branch as it was.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn preview_migrations_on_the_data_cluster() {
+    let Some(engine) = pg_engine().await else {
+        return;
+    };
+    let w = world_on(pg_services(engine), false).await;
+    let live = w.database(w.data, "Shop").await;
+    let app = w.app(w.data, "Shop app").await;
+    let plants = "-- ruum:classes public.plants.id=normal public.plants.name=personal\n\
+                  create table plants (id bigint generated always as identity primary key, \
+                  name text not null, created_at timestamptz not null default now())";
+    let beds = "create table beds (id bigint primary key, plant bigint references plants (id));\n\
+                create index beds_plant on beds (plant)";
+    let y = yaml("db", live, "edit");
+    let d = w
+        .run(
+            &w.a(),
+            app,
+            &y,
+            &[("0001_plants.sql", plants), ("0002_beds.sql", beds)],
+            Some("pg"),
+        )
+        .await;
+    assert_eq!(d.state, DeploymentState::Ready, "{:?}", d.stages);
+    let branch = w.branch_of(d.id, "db").await;
+    assert_eq!(w.tables(branch).await, ["beds", "plants"]);
+    assert!(
+        w.tables(live).await.is_empty(),
+        "the live catalog is untouched"
+    );
+    assert!(w.migrations(live).await.is_empty());
+    // The header's classes: confirmed for Alice (manage on the branch).
+    let name = w.column(branch, "plants", "name").await;
+    assert_eq!(
+        name.confirmed.map(|c| (c.class, c.by)),
+        Some((DataClass::Personal, w.alice))
+    );
+    assert!(
+        w.column(branch, "plants", "created_at")
+            .await
+            .confirmed
+            .is_none()
+    );
+    // An agent's preview (no draft: a branch of its own): its header's classes are
+    // suggestions, and the rows name the agent pair.
+    let agent = w.agent(Role::Edit).await;
+    let by_agent = w
+        .run(&agent, app, &y, &[("0001_plants.sql", plants)], None)
+        .await;
+    assert_eq!(
+        by_agent.state,
+        DeploymentState::Ready,
+        "{:?}",
+        by_agent.stages
+    );
+    let agent_branch = w.branch_of(by_agent.id, "db").await;
+    assert_eq!(w.migrations(agent_branch).await[0].actor, agent.actor);
+    let name = w.column(agent_branch, "plants", "name").await;
+    assert!(name.confirmed.is_none(), "an agent confirms no class");
+    assert_eq!(
+        name.suggestion.map(|s| (s.class, s.by)),
+        Some((DataClass::Personal, agent.actor))
+    );
+    // A failing third migration on the same branch (the same draft).
+    let bad = "alter table beds add column size integer;\nalter table nowhere add column x int";
+    let failed = w
+        .run(
+            &w.a(),
+            app,
+            &y,
+            &[
+                ("0001_plants.sql", plants),
+                ("0002_beds.sql", beds),
+                ("0003_bad.sql", bad),
+            ],
+            Some("pg"),
+        )
+        .await;
+    assert_eq!(failed.state, DeploymentState::Failed);
+    let s = stage(&failed, "migrations");
+    assert_eq!(s["error"]["code"], "migration_failed", "{s}");
+    assert_eq!(s["error"]["details"]["sqlstate"], "42P01", "{s}");
+    // D-2's sanitized text (decision 0004-8: object names, no DETAIL or value).
+    assert!(
+        s["message"]
+            .as_str()
+            .unwrap()
+            .starts_with("migration 0003_bad: ")
+    );
+    assert_eq!(w.branch_of(failed.id, "db").await, branch);
+    let catalog = {
+        let row =
+            w.s.databases
+                .deps()
+                .store
+                .get(w.team.id, branch)
+                .await
+                .unwrap()
+                .unwrap();
+        let engine = w.s.database_engines.get(row.engine).unwrap().clone();
+        engine.catalog(&row.database_ref()).await.unwrap()
+    };
+    let beds_cols: Vec<String> = catalog
+        .tables
+        .iter()
+        .find(|t| t.name == "beds")
+        .unwrap()
+        .columns
+        .iter()
+        .map(|c| c.name.clone())
+        .collect();
+    assert!(
+        !beds_cols.contains(&"size".to_string()),
+        "rolled back: {beds_cols:?}"
+    );
+    assert!(w.tables(live).await.is_empty());
+    pg_drop(&w, &[branch, agent_branch, live]).await;
+}
+
+/// The gallery template "web app + Postgres + sign-in" (gallery/web-app-postgres/app, as in the
+/// repository): its node22 app with the binding `db` to `../app-db` and the migration
+/// `migrations/0001_init.sql` reaches a ready preview, with the table on the preview's branch
+/// and not on the live database.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_gallery_postgres_app_reaches_a_ready_preview() {
+    let Some(engine) = pg_engine().await else {
+        return;
+    };
+    const DIR: &str = concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../gallery/web-app-postgres/app"
+    );
+    let w = world_on(pg_services(engine), true).await;
+    let project = make(&w.s, &w.a(), w.data, "Notes", NodeKind::Folder).await;
+    let live = w.database(project, "app-db").await;
+    let app = w.app(project, "app").await;
+    let names = [
+        "app.yaml",
+        "server.js",
+        "package.json",
+        "telemetry-privacy.yaml",
+        "migrations/0001_init.sql",
+    ];
+    let files: Vec<(&str, Vec<u8>)> = names
+        .iter()
+        .map(|n| (*n, std::fs::read(format!("{DIR}/{n}")).unwrap()))
+        .collect();
+    let refs: Vec<(&str, &[u8])> = files.iter().map(|(n, d)| (*n, d.as_slice())).collect();
+    let d = w.deploy_files(&w.a(), app, &refs, None).await.unwrap();
+    let d = w.settled(&w.a(), app, d.id).await;
+    assert_eq!(d.state, DeploymentState::Ready, "{:?}", d.stages);
+    assert_eq!(stage(&d, "migrations")["state"], "done");
+    let branch = w.branch_of(d.id, "db").await;
+    assert_eq!(w.tables(branch).await, ["notes"]);
+    assert!(w.tables(live).await.is_empty());
+    let rows = w.migrations(branch).await;
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].name, "0001_init");
+    let title = w.column(branch, "notes", "title").await;
+    assert_eq!(title.confirmed.map(|c| c.class), Some(DataClass::Personal));
+    pg_drop(&w, &[branch, live]).await;
+}
