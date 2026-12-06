@@ -177,6 +177,9 @@ App slugs 2 to 53 characters, tenant slugs 2 to 40, no `--`, no `-` at an end, n
 `short_id` is 8 characters of lower-case base32; the reserved list of `docs/STEP3.md` applies to
 tenant and app slugs; a used slug is retired (`retired_app_slugs`); a custom domain holds its host
 across tenants only when verified, and a pending row expires after 7 days.
+**Changed by decision 0009-1 (2026-12-05):** a retired app slug may be given to another app of
+the same tenant when a person asks for it explicitly; never to another tenant. Tenant slugs stay
+retired.
 
 ### 17. Automatic rollback counts only server-side signals (review R5)
 

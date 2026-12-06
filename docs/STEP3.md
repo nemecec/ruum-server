@@ -746,7 +746,12 @@ do not federate in the first version of federation (typed nodes are read-only pl
 
 ## Public projects (design 9.9)
 
-Specified now, built **after restricted folders** (design 16, decision 8):
+**V-1a first** (decision 0009-10, 2026-12-06; card V-1a, planned for run 27): before restricted
+folders, only items **without children** can be published: an app node, and a database node
+through its public schema. A folder, issues, a repo, a file or any node that has or can have
+children is refused (`422 validation_failed`, hint `item_not_publishable`). The grant stays per
+item, so no node added later inherits it. The rest of this section (issues, the full checklist)
+is built **after restricted folders** (design 16, decision 8):
 `updateProjectPublication` writes `viewer@anonymous:*` or `viewer@user:*` on each chosen item,
 never on the folder. A database item needs a public schema; `personal` columns are the hidden
 marker for the public (no pseudonyms: outsiders could link records); public queries have a short
@@ -842,6 +847,25 @@ space's hard cap, then it is `suspended` (reason `over_limit`). `AppUsage` has `
 `check_seconds` and `storage_bytes`. The plan limits of `AppPlanLimits` are configuration, not
 code, and placeholders until the cost agent has staging costs (21.4); prices are a decision of the
 person.
+
+**Workspace limits on sandboxes and builds** (decision 0009-2, card LIM-1; migrations 0026 to
+0028). A workspace may have at most `RUUM_WORKSPACE_MAX_SANDBOXES` (default 4) node22 sandbox
+instances that run or start, live and previews together, and `RUUM_WORKSPACE_MAX_BUILDS` (default
+1) builds at once; `tenants.max_sandboxes` and `tenants.max_builds` override them per workspace
+(operator SQL only). What counts: a slot whose `active_until` has not run out (moved on while the
+instance answers, at most once per `idle / 3`; `active_for` is idle + `idle / 3` + 30 s, about 20
+minutes with the default idle of 15 minutes) or a start that holds a live lease. A sweep that sees
+an instance scaled to zero, stopped or gone stops its count (a compare-and-set on the slot's
+version, so a newer wake is kept). A start or a wake is admitted under a per-workspace advisory
+lock (`lock_timeout` 10 s, fail closed) in the same transaction as the slot claim; over the limit
+the gateway serves its own page (`503`, `Retry-After: 60`, names no app or space). A build slot
+covers the build and the start check of a node22 preview and the start before a publish; a
+preview waits (stage `build` `pending` with `workspace_limit_reached`, `details.waiting: true`;
+polled every 3 s; failed after 15 minutes, reason `build_slots_busy`); a publish answers `429
+workspace_limit_reached` (`Retry-After: 30`). A lost build lease stops the work. A build slot is
+freed when the pod deletion was accepted (backlog T-143). The defaults are provisional (backlog
+O-63). The trash has no scan cap (decision 0009-3): `listTrash` pages with
+`rules::TRASH_SCAN_PAGE` (1000 checked rows a call) and never answers a lasting `503`.
 
 ## The areas
 
@@ -1595,7 +1619,8 @@ May change:  crates/ruum-core/src/publication/, routes/projects.rs.
 Done when:   only chosen items get the tuples; personal columns are hidden markers for the
              public; issues are published without report attachments; public queries are rate
              limited and cached.
-After:       restricted folders (decision 8), W-1, C-4
+After:       restricted folders (decision 8), W-1, C-4; the narrower V-1a (items without
+             children only, decision 0009-10) does not wait for restricted folders
 ```
 
 ```markdown
@@ -1659,7 +1684,12 @@ After:       the build cards
 6. **M4 reports and more**: X-1, O-3, X-2, G-2, G-4, W-5 (after C-4), B-3, G-3, R-5, R-6, R-4.
 7. **Clients**: M-2b and U-4 as their operations land; I-7, I-8.
 8. **Harden**: T-5.
-9. **Later**: V-1 after restricted folders and C-4.
+9. **Later**: V-1 after restricted folders and C-4; V-1a (items without children) before them
+   (decision 0009-10).
+
+After run 24 (decision 0009-9), the rest of step 3 goes on without waiting for the person: M4
+issues and reports, template setup, custom domains, app API keys, project publication as far as
+V-1a allows, and database restore points.
 
 Migrations go through the queue: 0011 is the only migration of the step; a change during step 3
 is made in place by a migration task (it is not released), as in step 2.

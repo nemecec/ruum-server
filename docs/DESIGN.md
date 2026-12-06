@@ -349,6 +349,15 @@ placeholders: prices and limits will be built from measured costs (section 21).
 
 Each agent and project also has a monthly compute and egress budget with a hard stop (section 11).
 
+**Running sandboxes and builds per workspace** (decision 0009-2): at most N app sandboxes run or
+start at once in a workspace (live apps and previews together; a stopped, scaled-to-zero instance
+does not count) and at most M builds. A start over the limit gets an "over limit" page; a preview
+build waits for a free build slot; a publish is refused with `429 workspace_limit_reached`. A
+request to an instance that already runs is never refused. N and M are server settings with a
+per-workspace override; the first defaults (4 sandboxes, 1 build) come from the staging capacity
+arithmetic and wait for a measurement and the person's confirmation. There is no separate cap on
+the open previews of one app.
+
 ## 5. File storage, versions and backups
 
 ### 5.1 Blobs
@@ -1165,8 +1174,14 @@ credential.
 (decision 8), so a public grant on the project folder would expose agent sessions (transcripts can
 hold personal data or pasted secrets), the agents' memory, issues with reporters' attachments and
 logs. "Make public" therefore offers a checklist (the app, the repo, the database, optionally the
-issues) and keeps sessions, agent memory, logs and report data private. **Public projects wait for
-restricted folders** (decision 8), so the private parts are protected by the tree, not by care.
+issues) and keeps sessions, agent memory, logs and report data private. **The full public project
+waits for restricted folders** (decision 8), so the private parts are protected by the tree, not
+by care.
+
+**V-1a comes first** (decision 0009-10, 2026-12-06): before restricted folders, only items **without
+children** can be made public: an app node, and a database node through its public schema. Never a
+folder, never issues (and no repo before step 4). The public grant stays per item, never on the
+project folder, so no node added later can inherit it.
 
 **Databases are not public by default.** The owner chooses tables or views for a **public schema**;
 the public sees nothing else. `personal` columns are fully hidden for the public (the hidden-value
@@ -2061,7 +2076,8 @@ Version and diff plugins (sections 5.3 and 5.4) grow along the way: the plugin r
 JSON/XML and image diff in step 1; syntax-tree diff for code with the repos in step 4; the Kadakas
 drawing diff in step 6; DOCX/XLSX redlines and three-way merge with the sync client in step 8.
 
-**After restricted folders:** public projects (section 9.9).
+**After restricted folders:** public projects (section 9.9); the narrower V-1a (items without
+children only) comes before them (decision 0009-10).
 
 **App sharing and billing (decisions 43 and 44, provisional):** forking an app from one tenant
 into another with upstream updates (section 9.13) starts in step 3 with the TajuRuum work
