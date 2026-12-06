@@ -80,6 +80,9 @@ const cases: [string, Stage, MessageKey][] = [
   ['binding_not_allowed (migrations)', failed('migrations', 'permission_denied', 'binding_not_allowed', { binding: 'db' }), 'apps.error.bindingNotAllowed'],
   ['migrations_failed (branch busy)', failed('migrations', 'database_not_ready', 'retry'), 'apps.stepError.databaseNotReady'],
   ['migrations_failed', failed('migrations', 'internal'), 'apps.stepError.ourSide'],
+  ['migrations_failed (no restore point)', failed('migrations', 'unavailable'), 'apps.stepError.ourSide'],
+  ['migrations_failed (the branch does not serve)', failed('migrations', 'conflict', 'try again later'), 'apps.stepError.databaseNotReady'],
+  ['migrations_timed_out', failed('migrations', 'statement_timeout', 'migrations_too_slow', { migration: '0400_x' }), 'apps.stepError.migrationsTooSlow'],
   ['payload_too_large', failed('unpack', 'payload_too_large'), 'apps.error.tooLarge'],
 ]
 

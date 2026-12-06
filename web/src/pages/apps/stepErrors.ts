@@ -45,8 +45,9 @@
 // | migrations | migration_changed            | conflict, hint migration_changed                  | migrationChanged |
 // | migrations | migration_refused            | statement_not_allowed or validation_failed        | migrationRefused |
 // | migrations | binding_not_allowed          | permission_denied, hint binding_not_allowed       | bindingNotAllowed|
-// | migrations | migrations_failed            | database_not_ready                                | databaseNotReady |
-// | migrations | migrations_failed            | internal                                          | ourSide          |
+// | migrations | migrations_timed_out         | statement_timeout, hint migrations_too_slow       | migrationsTooSlow|
+// | migrations | migrations_failed            | database_not_ready, conflict (branch not serving) | databaseNotReady |
+// | migrations | migrations_failed            | internal, unavailable (no restore point)          | ourSide          |
 //
 // Also known from other cards: hint `secret_missing`, code `migration_failed` and
 // `payload_too_large`. Any other code gets the generic message with the code in it.
@@ -80,10 +81,11 @@ export function stepProblemKey(s: Stage): MessageKey | null {
   // The migrations of a preview on its database branch (card W-2d).
   if (s.name === 'migrations') {
     if (hint === 'migration_changed') return 'apps.stepError.migrationChanged'
+    if (hint === 'migrations_too_slow') return 'apps.stepError.migrationsTooSlow'
     if (code === 'migration_failed' || code === 'statement_timeout') return 'apps.stepError.migrationFailed'
     if (code === 'statement_not_allowed' || code === 'validation_failed') return 'apps.stepError.migrationRefused'
-    if (code === 'database_not_ready') return 'apps.stepError.databaseNotReady'
-    if (code === 'internal') return 'apps.stepError.ourSide'
+    if (code === 'database_not_ready' || code === 'conflict') return 'apps.stepError.databaseNotReady'
+    if (code === 'internal' || code === 'unavailable') return 'apps.stepError.ourSide'
     return null
   }
   if (code === 'migration_failed') return 'apps.stepHelp.migration'
