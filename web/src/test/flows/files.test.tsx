@@ -395,6 +395,20 @@ describe('move and trash name the kind of the items', () => {
     expect(await screen.findByText('Restored 2 items.')).toBeInTheDocument()
   })
 
+  it('a mix: "items" in the move dialog and the move toasts', async () => {
+    const { user } = renderApp(`${personal}/files`)
+    await user.click(await screen.findByRole('checkbox', { name: 'Select notes.md' }))
+    await user.click(screen.getByRole('checkbox', { name: 'Select Photos' }))
+    expect(within(bar()).getByText('2 items selected')).toBeInTheDocument()
+    await user.click(within(bar()).getByRole('button', { name: 'Move' }))
+    const d = await dialog('Move 2 items')
+    await user.click(await within(d).findByRole('radio', { name: 'Documents' }))
+    await user.click(await within(d).findByRole('button', { name: 'Move to “Documents”' }))
+    expect(await screen.findByText('Moved 2 items to Documents.')).toBeInTheDocument()
+    await user.click(screen.getByRole('button', { name: 'Undo' }))
+    expect(await screen.findByText('Moved 2 items back.')).toBeInTheDocument()
+  })
+
   it('emptying the trash names the kind of what is in it', async () => {
     const { user } = renderApp(`${personal}/trash`)
     await user.click(await screen.findByRole('button', { name: 'Empty trash' }))
