@@ -256,8 +256,9 @@ async fn initialize_and_list_every_tool_of_the_contract() {
     // (list_templates, get_template, create_template), the two migration tools of card D-2 and
     // the two approval tools of card W-3b (list_app_approvals, get_app_approval;
     // decideAppApproval is users only: no tool), and the two secret tools of card W-4
-    // (list_app_secrets, rotate_app_secret; setAppSecret and deleteAppSecret are users only).
-    assert_eq!(names.len(), 91);
+    // (list_app_secrets, rotate_app_secret; setAppSecret and deleteAppSecret are users only),
+    // and the five issue tools of card X-1.
+    assert_eq!(names.len(), 96);
     for t in [
         "create_database",
         "get_database",
@@ -280,6 +281,11 @@ async fn initialize_and_list_every_tool_of_the_contract() {
         "get_app_deployment",
         "list_app_approvals",
         "get_app_approval",
+        "list_issues",
+        "create_issue",
+        "get_issue",
+        "update_issue",
+        "list_issue_events",
     ] {
         assert!(names.contains(&t), "{t} is offered");
     }
