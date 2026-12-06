@@ -1004,9 +1004,10 @@ async fn the_provider_follows_the_contract() {
     assert_eq!(d.id, PROVIDER_ID);
     assert_eq!(d.types[0].type_name, NODE_TYPE);
     assert_eq!(d.types[0].manifest_schema, manifest::SCHEMA_ID);
-    // Both first-party providers are in the registry the node store's hooks use.
+    // The first-party providers are in the registry the node store's hooks use (`ruum.issue`
+    // since card X-1).
     let ids: Vec<String> = w.s.providers.provider_ids().collect();
-    assert_eq!(ids, ["ruum.database", "ruum.webapp"]);
+    assert_eq!(ids, ["ruum.database", "ruum.issue", "ruum.webapp"]);
     assert!(
         w.s.providers
             .wants_hook(NODE_TYPE, crate::providers::HookKind::Trashed)
