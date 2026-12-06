@@ -74,7 +74,7 @@ async fn world() -> World {
 async fn pg_engine() -> Option<Arc<dyn ruum_dbengine::DatabaseEngine>> {
     let required = std::env::var_os("CI").is_some()
         || std::env::var_os("RUUM_DBENGINE_REQUIRE_POSTGRES").is_some();
-    let Some(config) = ruum_dbengine::postgres::PostgresConfig::from_env() else {
+    let Some(mut config) = ruum_dbengine::postgres::PostgresConfig::from_env() else {
         assert!(
             !required,
             "RUUM_DBHOST_URL is not set: this test needs the data cluster"
@@ -82,6 +82,9 @@ async fn pg_engine() -> Option<Arc<dyn ruum_dbengine::DatabaseEngine>> {
         eprintln!("skipped: RUUM_DBHOST_URL is not set");
         return None;
     };
+    // The data cluster is shared by every test of the run: the app roles of other tests count
+    // against the cluster's app connection budget (as in the W-2d and B-1d tests).
+    config.app_connection_budget = Some(1_000_000);
     match ruum_dbengine::postgres::PostgresEngine::connect(config).await {
         Ok(e) => Some(Arc::new(e)),
         Err(e) => {
