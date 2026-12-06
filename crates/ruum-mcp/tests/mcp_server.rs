@@ -256,9 +256,12 @@ async fn initialize_and_list_every_tool_of_the_contract() {
     // (list_templates, get_template, create_template), the two migration tools of card D-2 and
     // the two approval tools of card W-3b (list_app_approvals, get_app_approval;
     // decideAppApproval is users only: no tool), and the two secret tools of card W-4
-    // (list_app_secrets, rotate_app_secret; setAppSecret and deleteAppSecret are users only).
-    assert_eq!(names.len(), 91);
+    // (list_app_secrets, rotate_app_secret; setAppSecret and deleteAppSecret are users only),
+    // and the two setup tools of card L-2 (create_project_from_template, get_template_setup).
+    assert_eq!(names.len(), 93);
     for t in [
+        "create_project_from_template",
+        "get_template_setup",
         "create_database",
         "get_database",
         "update_database_manifest",
