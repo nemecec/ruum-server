@@ -327,6 +327,10 @@ pub trait TenantStore: Send + Sync {
     fn set_app_role_cleanup(&self, hook: std::sync::Arc<dyn MemberCleanup>) {
         let _ = hook;
     }
+    /// Memory removes the visitor's day keys in the member-removal path.
+    /// PostgreSQL enqueues this work in the membership transaction.
+    fn set_raw_copy_cleanup(&self, _hook: std::sync::Arc<dyn MemberCleanup>) {}
+
     /// The tenants where the user is a member or guest, with the user's role.
     async fn list_for_user(&self, user: UserId) -> Result<Vec<(Tenant, MemberRole)>>;
     /// Makes a team tenant on the `team` plan; the creator becomes the owner. Users only.

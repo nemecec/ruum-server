@@ -393,8 +393,166 @@ const METRIC_SERIES: &[&str] = &[
     "cls",
 ];
 
+/// Seed an error with real encrypted fields. Keep the ciphertext for negative
+/// assertions and a trace ID for positive assertions on the public readers.
+async fn raw_visit(cx: &Ctx) -> Result<(String, Vec<String>), Fail> {
+    use ruum_core::identity::app_sign_in::pairwise;
+    use ruum_core::telemetry::{SpanEvent, memory::MemorySecretSource, raw_copy::Visit};
+    use std::sync::Arc;
+    let src = w_source(cx.a());
+    cx.ok(
+        Who::Owner,
+        update_settings(cx, src.app, json!({"raw_copy_days": 1})),
+        &[200],
+    )
+    .await?;
+    let services = &cx.state.services;
+    let root = services
+        .tenant_keys
+        .tenant_key(src.tenant)
+        .await
+        .map_err(|_| Fail::Failed("tenant key".into()))?;
+    let subject = pairwise(root.as_bytes(), src.app, cx.a().user_id(Who::Member).0);
+    let visit = Visit::new(src, &subject, Uuid::now_v7())
+        .map_err(|_| Fail::Failed("visit identity".into()))?;
+    let trace_id = hex(32);
+    let personal = "visitor@example.test";
+    let mut error = span(
+        &trace_id,
+        &hex(16),
+        None,
+        "visit error",
+        &[("contact", personal)],
+    );
+    error.status = StatusCode::Error;
+    error.events.push(SpanEvent {
+        time: error.start,
+        name: "exception".into(),
+        attributes: vec![
+            Attribute::new("exception.type", "VisitError"),
+            Attribute::new("exception.message", personal),
+        ],
+    });
+    let batch = Batch {
+        logs: vec![log(
+            Severity::Error,
+            "visit error {contact}",
+            &[("contact", personal)],
+            2,
+        )],
+        spans: vec![error],
+        ..Default::default()
+    };
+    let store = services.telemetry.store();
+    let pipeline = services
+        .telemetry
+        .pipeline(store.clone(), Arc::new(MemorySecretSource::new()));
+    let (_, ids) = pipeline
+        .ingest_visit(&src, &visit, batch)
+        .await
+        .map_err(|_| Fail::Failed("visit ingest".into()))?;
+    check!(
+        ids.len() == 2,
+        "expected private locators for the log and span"
+    );
+    let mut private = vec![
+        personal.into(),
+        "ruum.raw_copy".into(),
+        "ruum.raw_record".into(),
+    ];
+    for id in ids {
+        let payload = store
+            .raw_record(src.tenant, src.app, &id)
+            .await
+            .map_err(|_| Fail::Failed("private record lookup".into()))?
+            .ok_or_else(|| Fail::Failed("missing stored ciphertext".into()))?;
+        let env: Value =
+            serde_json::from_str(&payload).map_err(|_| Fail::Failed("invalid envelope".into()))?;
+        let fields = env["fields"]
+            .as_object()
+            .ok_or_else(|| Fail::Failed("missing encrypted fields".into()))?;
+        check!(!fields.is_empty(), "the envelope has no encrypted fields");
+        for value in fields.values() {
+            private.push(
+                value
+                    .as_str()
+                    .ok_or_else(|| Fail::Failed("missing ciphertext".into()))?
+                    .into(),
+            );
+        }
+    }
+    Ok((trace_id, private))
+}
+
 pub fn cases() -> Vec<Case> {
     vec![
+        case!(
+            "raw_copy_stays_out_of_logs_and_traces",
+            ["updateAppSettings", "searchAppLogs", "getAppTrace"],
+            "encrypted personal values stay out of public log and trace responses",
+            |cx| {
+                let (trace_id, private) = raw_visit(&cx).await?;
+                let app = cx.a().app;
+                let logs = found(&cx, cx.p(Who::Member), search(cx.a(), app, "?q=visit")).await?;
+                check!(
+                    logs.iter().any(|r| is_pseudonym(&r["fields"]["contact"])),
+                    "the expected log is missing"
+                );
+                let spans = cx
+                    .ok(Who::Member, trace(cx.a(), app, &trace_id), &[200])
+                    .await?;
+                check!(
+                    is_pseudonym(&spans["spans"][0]["attributes"]["contact"]),
+                    "the expected span is missing"
+                );
+                let answer = json!([logs, spans]).to_string();
+                check!(
+                    private.iter().all(|v| !answer.contains(v.as_str())),
+                    "public telemetry returned a private value"
+                );
+                Ok(())
+            }
+        ),
+        case!(
+            "raw_copy_stays_out_of_issue_events",
+            ["updateAppSettings", "listIssues", "listIssueEvents"],
+            "a monitoring issue exposes the occurrence while keeping raw-copy fields private",
+            |cx| {
+                let (trace_id, private) = raw_visit(&cx).await?;
+                let t = cx.a();
+                let issues = cx
+                    .ok(
+                        Who::Member,
+                        RequestSpec::get(format!("/v1/issues?app_id={}&source=monitoring", t.app))
+                            .tenant(t.id),
+                        &[200],
+                    )
+                    .await?;
+                let mut found = false;
+                for issue in items(&issues) {
+                    let id = issue["node"]["id"]
+                        .as_str()
+                        .ok_or_else(|| Fail::Failed("issue node missing".into()))?;
+                    let events = cx
+                        .ok(
+                            Who::Member,
+                            RequestSpec::get(format!("/v1/issues/{id}/events")).tenant(t.id),
+                            &[200],
+                        )
+                        .await?;
+                    found |= items(&events)
+                        .iter()
+                        .any(|e| e["trace_id"].as_str() == Some(trace_id.as_str()));
+                    let answer = events.to_string();
+                    check!(
+                        private.iter().all(|v| !answer.contains(v.as_str())),
+                        "issue events returned a private value"
+                    );
+                }
+                check!(found, "the visit's error occurrence is missing");
+                Ok(())
+            }
+        ),
         case!(
             "telemetry_fields_are_listed_with_their_classes",
             ["listAppTelemetryFields"],

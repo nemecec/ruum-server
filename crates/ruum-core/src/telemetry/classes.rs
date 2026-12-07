@@ -1024,6 +1024,24 @@ impl SeenFieldsIngest {
 impl TelemetryIngest for SeenFieldsIngest {
     async fn ingest(&self, identity: &SourceIdentity, batch: Batch) -> Result<IngestReport> {
         let report = self.inner.ingest(identity, batch).await?;
+        self.record_seen(identity, &report).await;
+        Ok(report)
+    }
+
+    async fn ingest_visit(
+        &self,
+        identity: &SourceIdentity,
+        visit: &raw_copy::Visit,
+        batch: Batch,
+    ) -> Result<(IngestReport, Vec<raw_copy::RecordId>)> {
+        let (report, records) = self.inner.ingest_visit(identity, visit, batch).await?;
+        self.record_seen(identity, &report).await;
+        Ok((report, records))
+    }
+}
+
+impl SeenFieldsIngest {
+    async fn record_seen(&self, identity: &SourceIdentity, report: &IngestReport) {
         if let Err(e) = self
             .seen
             .record(identity.tenant, identity.app, &report.unknown_fields)
@@ -1031,7 +1049,6 @@ impl TelemetryIngest for SeenFieldsIngest {
         {
             tracing::warn!(tenant = %identity.tenant, app = %identity.app, error = %e, "telemetry fields: the seen fields were not recorded");
         }
-        Ok(report)
     }
 }
 

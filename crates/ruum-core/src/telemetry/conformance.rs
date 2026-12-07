@@ -396,7 +396,7 @@ fn span_with(attributes: Vec<Attribute>) -> Span {
 
 /// A batch of one record of the signal that carries `attrs` as template fields, labels or span
 /// attributes.
-fn batch_with(s: Signal, attrs: Vec<Attribute>) -> Batch {
+pub(super) fn batch_with(s: Signal, attrs: Vec<Attribute>) -> Batch {
     match s {
         Signal::Logs => Batch {
             logs: vec![log_with(attrs, vec![])],

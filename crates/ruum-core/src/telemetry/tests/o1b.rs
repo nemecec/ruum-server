@@ -2174,10 +2174,18 @@ impl PrivacyFixture for RealFixture {
 #[ignore = "needs the telemetry stores: scripts/dev.sh up --apps (build server: RUUM_TELEMETRY_REQUIRE_STORES=1)"]
 async fn privacy_suite_passes_on_the_real_stores() {
     let Some(store) = real_store() else { return };
-    let f = RealFixture::new(store);
+    let f = RealFixture::new(store.clone());
     let report = conformance::run(&f).await;
     report.assert_ok();
+    super::raw::record_cases(store, None).await;
     assert!(report.cases.len() >= 25, "{} cases", report.cases.len());
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+#[ignore = "requires PostgreSQL and the LGTM dev stack"]
+async fn postgres_raw_copy_on_real_stores(pool: sqlx::PgPool) {
+    let Some(store) = real_store() else { return };
+    super::raw::record_cases(store, Some(pool)).await;
 }
 
 #[tokio::test]

@@ -1,0 +1,474 @@
+//! O-3b privacy cases. The same record and hold cases run on memory, on
+//! PostgreSQL keys, and in the existing dev-stack LGTM privacy suite.
+use super::*;
+use crate::apps::settings::AppSettings;
+use crate::apps::store::conformance::tests::{pg_app_node, pg_tenant};
+use crate::apps::store::{AppStore, NewApp, memory::MemoryAppStore, postgres::PgAppStore};
+use crate::identity::app_sign_in::pairwise;
+use crate::identity::tests::{Area, ctx};
+use crate::ids::UserId;
+use crate::privacy::keys::PgTenantKeyStore;
+use crate::telemetry::raw_copy::{RawCopies, RecordId, Visit};
+use crate::tenants::MemberRole;
+use sqlx::PgPool;
+use time::Duration;
+
+struct Fixture {
+    pool: Option<PgPool>,
+    apps: Arc<dyn AppStore>,
+    copies: Arc<RawCopies>,
+    ingest: PipelineIngest,
+    store: Arc<dyn TelemetryStore>,
+}
+
+impl Fixture {
+    fn new(store: Arc<dyn TelemetryStore>, pool: Option<PgPool>) -> Self {
+        let keys = match &pool {
+            Some(p) => TenantKeys::new(
+                Arc::new(PgTenantKeyStore::new(p.clone())),
+                Arc::new(LocalKekWrapper::from_bytes(&[7; 32])),
+            ),
+            None => tenant_keys(),
+        };
+        let apps: Arc<dyn AppStore> = match &pool {
+            Some(p) => Arc::new(PgAppStore::new(p.clone())),
+            None => Arc::new(MemoryAppStore::new(None)),
+        };
+        let days: Arc<dyn raw_copy::DayKeys> = match &pool {
+            Some(p) => Arc::new(raw_copy::PgDayKeys(p.clone())),
+            None => {
+                let d = Arc::new(raw_copy::MemoryDayKeys::default());
+                let hook = d.clone();
+                apps.set_raw_retention_hook(Arc::new(move |t, a, days| hook.set_days(t, a, days)));
+                d
+            }
+        };
+        let copies = Arc::new(RawCopies::new(days, keys.clone(), store.clone()));
+        let mut ingest = PipelineIngest::new(
+            store.clone(),
+            Arc::new(MemoryFieldClasses::new()),
+            Arc::new(MemorySecretSource::new()),
+            keys,
+            Arc::new(MemoryUsageSink::default()),
+        );
+        ingest.visit_keys = Some((copies.clone(), apps.clone()));
+        Self {
+            pool,
+            apps,
+            copies,
+            ingest,
+            store,
+        }
+    }
+
+    async fn app(&self, tenant: TenantId, owner: UserId, days: u32) -> SourceIdentity {
+        let app = match &self.pool {
+            Some(p) => pg_app_node(p, tenant, owner).await,
+            None => NodeId::new(),
+        };
+        let row = NewApp {
+            node_id: app,
+            slug: format!("app-{}", app.0.simple()),
+            settings: AppSettings {
+                raw_copy_days: days,
+                ..Default::default()
+            },
+        };
+        self.apps
+            .insert_app(&ctx(tenant, owner), row)
+            .await
+            .unwrap()
+            .unwrap();
+        SourceIdentity {
+            tenant,
+            app,
+            ..identity()
+        }
+    }
+
+    async fn subject(&self, source: &SourceIdentity, user: UserId) -> String {
+        let root = self.copies.keys.tenant_key(source.tenant).await.unwrap();
+        pairwise(root.as_bytes(), source.app, user.0)
+    }
+
+    async fn put(&self, source: &SourceIdentity, subject: &str, visit: Uuid) -> Vec<RecordId> {
+        let visit = Visit::new(*source, subject, visit).unwrap();
+        let batch = Batch {
+            logs: vec![text_log("sample")],
+            ..Default::default()
+        };
+        self.ingest
+            .ingest_visit(source, &visit, batch)
+            .await
+            .unwrap()
+            .1
+    }
+
+    async fn can_read(&self, source: &SourceIdentity, subject: &str, records: &[RecordId]) -> bool {
+        self.copies
+            .reveal_into_issue(
+                source.tenant,
+                source.app,
+                subject,
+                records,
+                &["text".into()],
+            )
+            .await
+            .is_ok()
+    }
+}
+
+pub(super) async fn record_cases(store: Arc<dyn TelemetryStore>, pool: Option<PgPool>) {
+    let (t, u) = match &pool {
+        Some(p) => pg_tenant(p).await,
+        None => (TenantId::new(), UserId::new()),
+    };
+    let mut f = Fixture::new(store, pool);
+    let src = f.app(t, u, 1).await;
+    let a = src.app;
+    let subject = f.subject(&src, u).await;
+    let vid = Uuid::now_v7();
+    let visit = Visit::new(src, &subject, vid).unwrap();
+    let report = raw_copy::ReportVisit {
+        visit: vid,
+        report: Uuid::now_v7(),
+        filed_at: crate::now(),
+    };
+    let classes = Arc::new(MemoryFieldClasses::new());
+    for kind in [FieldKind::LogField, FieldKind::SpanAttribute] {
+        classes.set(
+            t,
+            a,
+            kind,
+            "restricted",
+            FieldClassEntry::confirmed(FieldClass::Secret),
+        );
+        classes.set(
+            t,
+            a,
+            kind,
+            "password",
+            FieldClassEntry::confirmed(FieldClass::Normal),
+        );
+    }
+    f.ingest.classes = classes;
+    let secrets = Arc::new(MemorySecretSource::new());
+    let marker = conformance::fixture_secrets().remove(0);
+    secrets.set(t, a, vec![SecretValue::new(marker.clone())]);
+    f.ingest.secrets = secrets;
+    let attrs = vec![
+        Attribute::new("contact", "visitor@example.test"),
+        Attribute::new("restricted", "restricted value"),
+        Attribute::new("password", "deny-listed value"),
+        Attribute::new("matched", marker),
+        Attribute::new("second", "x".repeat(4096)),
+        Attribute::new(raw_copy::RAW, "forged-envelope"),
+    ];
+    let mut batch = conformance::batch_with(Signal::Traces, attrs.clone());
+    batch.logs.push(LogRecord {
+        time: crate::now(),
+        severity: Severity::Info,
+        body: LogBody::Text("sample".into()),
+        attributes: attrs,
+    });
+    let (_, ids) = f
+        .ingest
+        .ingest_visit(&src, &visit, batch.clone())
+        .await
+        .unwrap();
+    assert_eq!(ids.len(), 2);
+    // Collector ingestion and Tempo indexing can lag a successful OTLP write.
+    let until = std::time::Instant::now() + std::time::Duration::from_secs(90);
+    let ordinary = loop {
+        let page = f.store.read(t, &TelemetryFilter::app(a)).await.unwrap();
+        if !page.logs.is_empty() && !page.spans.is_empty() {
+            break page;
+        }
+        assert!(
+            std::time::Instant::now() < until,
+            "visit records did not reach both stores"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+    };
+    let serialized = serde_json::to_string(&ordinary).unwrap();
+    assert!(!serialized.contains(raw_copy::RAW) && !serialized.contains(raw_copy::RECORD));
+    for attrs in [&ordinary.logs[0].attributes, &ordinary.spans[0].attributes] {
+        assert!(attr(attrs, "contact").unwrap().as_pseudonym().is_some());
+        assert!(attr(attrs, "restricted").unwrap().is_hidden_secret());
+        assert!(attr(attrs, "password").unwrap().is_hidden_secret());
+        assert!(attr(attrs, "matched").unwrap().is_hidden_secret());
+    }
+    for id in &ids {
+        let payload = f.store.raw_record(t, a, id).await.unwrap().unwrap();
+        assert!(!payload.contains("visitor@example.test") && !payload.contains("forged-envelope"));
+        assert!(!serialized.contains(&payload));
+    }
+    let chosen = ["attributes[0].contact".into()];
+    let revealed = f
+        .copies
+        .reveal_into_issue(t, a, &subject, &ids[..1], &chosen)
+        .await
+        .unwrap();
+    assert_eq!(revealed.len(), 1);
+    assert_eq!(revealed[&ids[0].id].len(), 1);
+    assert_eq!(
+        revealed[&ids[0].id][&chosen[0]].as_str(),
+        Some("visitor@example.test")
+    );
+    for id in &ids {
+        for field in [
+            "attributes[1].restricted",
+            "attributes[2].password",
+            "attributes[3].matched",
+        ] {
+            assert!(
+                f.copies
+                    .reveal_into_issue(t, a, &subject, std::slice::from_ref(id), &[field.into()])
+                    .await
+                    .is_err()
+            );
+        }
+    }
+    let long_field = ["attributes[4].second".to_owned()];
+    let value = f
+        .copies
+        .reveal_into_issue(t, a, &subject, &ids[1..], &long_field)
+        .await
+        .unwrap();
+    assert!(
+        value[&ids[1].id][&long_field[0]]
+            .as_str()
+            .is_some_and(|s| s.len() == 4096)
+    );
+    let stranger = f.subject(&src, UserId::new()).await;
+    assert!(
+        f.copies
+            .reveal_into_issue(t, a, &stranger, &ids, &chosen)
+            .await
+            .is_err()
+    );
+    assert!(Visit::new(src, &u.to_string(), vid).is_err());
+    assert!(
+        f.copies
+            .hold_raw_copy(t, a, report, Some(crate::now() + Duration::days(31)))
+            .await
+            .is_err()
+    );
+    f.copies
+        .hold_raw_copy(t, a, report, Some(crate::now() + Duration::days(4)))
+        .await
+        .unwrap();
+    // A second visit on the same day gets no protection from the report.
+    let other = f.put(&src, &subject, Uuid::now_v7()).await;
+    assert_eq!(other.len(), 1);
+    let until = std::time::Instant::now() + std::time::Duration::from_secs(90);
+    while !f.can_read(&src, &subject, &other).await {
+        assert!(
+            std::time::Instant::now() < until,
+            "unheld record did not arrive"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+    }
+    let enabled = f.apps.get_app(t, a).await.unwrap().unwrap().settings;
+    let off = AppSettings {
+        raw_copy_days: 0,
+        ..enabled
+    };
+    for (before, after) in [(enabled, off), (off, enabled)] {
+        let data = crate::apps::store::settings_changed_data(&["raw_copy_days"], &after);
+        f.apps
+            .update_settings(&ctx(t, u), a, &before, &after, data)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(f.store.raw_record(t, a, &other[0]).await.unwrap().is_some());
+        assert!(!f.can_read(&src, &subject, &other).await);
+        assert!(
+            f.copies
+                .reveal_into_issue(t, a, &subject, &ids, &chosen)
+                .await
+                .is_ok()
+        );
+    }
+    let expired = crate::now() + Duration::days(2);
+    assert_eq!(f.copies.days.sweep(t, expired).await.unwrap(), 1);
+    assert!(
+        f.copies
+            .reveal_into_issue(t, a, &subject, &ids, &chosen)
+            .await
+            .is_ok()
+    );
+    assert!(!f.can_read(&src, &subject, &other).await);
+    // Closing one report preserves a second report's hold until its own deadline.
+    let second = raw_copy::ReportVisit {
+        report: Uuid::now_v7(),
+        ..report
+    };
+    f.copies
+        .hold_raw_copy(t, a, second, Some(expired + Duration::hours(1)))
+        .await
+        .unwrap();
+    f.copies.hold_raw_copy(t, a, report, None).await.unwrap();
+    assert_eq!(f.copies.days.sweep(t, expired).await.unwrap(), 0);
+    assert_eq!(
+        f.copies
+            .days
+            .sweep(t, expired + Duration::hours(1))
+            .await
+            .unwrap(),
+        1
+    );
+    assert!(
+        f.copies
+            .reveal_into_issue(t, a, &subject, &ids, &chosen)
+            .await
+            .is_err()
+    );
+
+    // The disabled and anonymous paths still write classified records.
+    let disabled = f.app(t, u, 0).await;
+    assert!(
+        f.ingest
+            .ingest_visit(&disabled, &visit, batch.clone())
+            .await
+            .is_err()
+    );
+    let disabled_subject = f.subject(&disabled, u).await;
+    let off_visit = Visit::new(disabled, &disabled_subject, vid).unwrap();
+    let off = f
+        .ingest
+        .ingest_visit(&disabled, &off_visit, batch.clone())
+        .await
+        .unwrap();
+    assert_eq!(off.0.stored_logs, 1);
+    assert!(off.1.is_empty());
+    assert_eq!(f.ingest.ingest(&src, batch).await.unwrap().stored_logs, 1);
+    assert_eq!(f.copies.shred_end_user(t, a, &subject).await.unwrap(), 0);
+    assert_eq!(
+        f.copies
+            .shred_end_user(t, disabled.app, &disabled_subject)
+            .await
+            .unwrap(),
+        0
+    );
+
+    // Reuse the same visit/day. The replacement key cannot open the old records.
+    assert_eq!(f.put(&src, &subject, vid).await.len(), 1);
+    assert!(
+        f.copies
+            .reveal_into_issue(t, a, &subject, &ids, &chosen)
+            .await
+            .is_err()
+    );
+    assert_eq!(f.copies.shred_end_user(t, a, &subject).await.unwrap(), 1);
+    assert!(f.store.raw_record(t, a, &ids[0]).await.unwrap().is_some());
+}
+
+async fn erasure_cases(area: Area) {
+    let pool = area.pool.clone();
+    let f = Fixture::new(Arc::new(MemoryTelemetryStore::new()), pool.clone());
+    area.tenants.set_raw_copy_cleanup(f.copies.clone());
+    let owner = crate::identity::tests::user(&area, "owner").await.id;
+    let member = crate::identity::tests::user(&area, "member").await;
+    let mut sources = Vec::new();
+    for count in [2, 1] {
+        let team = area
+            .tenants
+            .create_team(&crate::Actor::user(owner), "Test team".into())
+            .await
+            .unwrap();
+        let (_, token) = area
+            .tenants
+            .invite(
+                &ctx(team.id, owner),
+                member.email.clone(),
+                MemberRole::Member,
+                None,
+            )
+            .await
+            .unwrap();
+        area.tenants
+            .accept_invitation(&crate::Actor::user(member.id), &token)
+            .await
+            .unwrap();
+        for _ in 0..count {
+            let src = f.app(team.id, owner, 1).await;
+            let subject = f.subject(&src, member.id).await;
+            let records = f.put(&src, &subject, Uuid::now_v7()).await;
+            assert_eq!(records.len(), 1);
+            assert!(f.can_read(&src, &subject, &records).await);
+            sources.push((src, subject, records));
+        }
+    }
+    let tenant = sources[0].0.tenant;
+    let owner_subject = f.subject(&sources[0].0, owner).await;
+    let owner_records = f.put(&sources[0].0, &owner_subject, Uuid::now_v7()).await;
+    assert_eq!(owner_records.len(), 1);
+    area.tenants
+        .remove_member(&ctx(tenant, owner), member.id)
+        .await
+        .unwrap();
+    if let Some(p) = &pool {
+        erasure::process_jobs(p, &f.copies, tenant).await.unwrap();
+    }
+    assert!(
+        f.can_read(&sources[0].0, &owner_subject, &owner_records)
+            .await
+    );
+    for (src, sub, records) in &sources {
+        assert_eq!(f.can_read(src, sub, records).await, src.tenant != tenant);
+        assert!(
+            f.store
+                .raw_record(src.tenant, src.app, &records[0])
+                .await
+                .unwrap()
+                .is_some()
+        );
+    }
+    if let Some(p) = &pool {
+        // The account model uses users.deleted_at. Its home job walks the ID directory.
+        let mut tx = crate::journal::postgres::begin_tenant(p, member.home_tenant_id)
+            .await
+            .unwrap();
+        sqlx::query("update users set deleted_at=now() where tenant_id=$1 and id=$2")
+            .bind(member.home_tenant_id)
+            .bind(member.id)
+            .execute(&mut *tx)
+            .await
+            .unwrap();
+        tx.commit().await.unwrap();
+        // Each job step shreds at most one target tenant. Stop only when
+        // the durable completion marker (removal of the job) is visible.
+        for _ in 0..16 {
+            erasure::process_jobs(p, &f.copies, member.home_tenant_id)
+                .await
+                .unwrap();
+            let mut tx = crate::journal::postgres::begin_tenant(p, member.home_tenant_id)
+                .await
+                .unwrap();
+            let pending: bool = sqlx::query_scalar("select exists(select 1 from telemetry_erasure_jobs where tenant_id=$1 and user_id=$2 and all_tenants)")
+                .bind(member.home_tenant_id).bind(member.id).fetch_one(&mut *tx).await.unwrap();
+            tx.commit().await.unwrap();
+            if !pending {
+                break;
+            }
+        }
+        let (src, sub, records) = &sources[2];
+        assert!(!f.can_read(src, sub, records).await);
+        assert!(
+            f.can_read(&sources[0].0, &owner_subject, &owner_records)
+                .await
+        );
+    }
+}
+
+#[tokio::test]
+async fn removal_shreds_every_app_in_one_tenant() {
+    erasure_cases(crate::identity::tests::memory()).await;
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn postgres_raw_copy_privacy(pool: PgPool) {
+    record_cases(Arc::new(MemoryTelemetryStore::new()), Some(pool.clone())).await;
+    erasure_cases(crate::identity::tests::postgres(pool)).await;
+}

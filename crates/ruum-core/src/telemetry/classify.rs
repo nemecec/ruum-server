@@ -142,7 +142,29 @@ pub fn process(
     secrets: &SecretMatcher,
     limits: &Limits,
 ) -> (ClassifiedBatch, IngestReport) {
+    classify_batch(
+        identity,
+        batch,
+        classes,
+        pseudonymizer,
+        secrets,
+        limits,
+        None,
+    )
+}
+
+/// The trusted visit path collects only values admitted by the same pipeline.
+pub(super) fn classify_batch(
+    identity: &SourceIdentity,
+    batch: Batch,
+    classes: &FieldClasses,
+    pseudonymizer: &HmacPseudonymizer,
+    secrets: &SecretMatcher,
+    limits: &Limits,
+    mut capture: Option<&mut raw_copy::CapturedBatch>,
+) -> (ClassifiedBatch, IngestReport) {
     let mut p = Pipeline {
+        capture: capture.as_ref().map(|_| BTreeMap::new()),
         identity,
         classes,
         pseudonymizer,
@@ -160,6 +182,9 @@ pub fn process(
             && let Some(s) = p.log(rec)
         {
             p.report.stored_logs += 1;
+            if let (Some(c), Some(fields)) = (capture.as_deref_mut(), &mut p.capture) {
+                c.logs.push(std::mem::take(fields));
+            }
             out.logs.push(s);
         }
     }
@@ -176,6 +201,9 @@ pub fn process(
             && let Some(s) = p.span(rec)
         {
             p.report.stored_spans += 1;
+            if let (Some(c), Some(fields)) = (capture.as_deref_mut(), &mut p.capture) {
+                c.spans.push(std::mem::take(fields));
+            }
             out.spans.push(s);
         }
     }
@@ -194,6 +222,7 @@ struct Pipeline<'a> {
     secrets: &'a SecretMatcher,
     limits: &'a Limits,
     report: IngestReport,
+    capture: Option<raw_copy::Fields>,
 }
 
 /// The bytes the batch size cap counts for each value (attribute, field, label, event, link)
@@ -332,7 +361,13 @@ impl Pipeline<'_> {
     }
 
     /// One value of a field, attribute or label. `None` drops it.
-    fn value(&mut self, kind: FieldKind, key: &str, value: &AttrValue) -> Option<StoredValue> {
+    fn value(
+        &mut self,
+        kind: FieldKind,
+        key: &str,
+        value: &AttrValue,
+        path: &str,
+    ) -> Option<StoredValue> {
         // 1. Secrets first: before the classes, the pseudonym and the raw copy. Numbers and
         // bools are matched by their text (a secret of digits only can arrive as an `Int`).
         if self.holds_secret(value) {
@@ -345,7 +380,7 @@ impl Pipeline<'_> {
         }
         // 2 and 3. The deny-list and the classes.
         let class = effective_class(key, kind, self.classes);
-        self.apply_class(kind, key, class, value)
+        self.apply_class(kind, key, class, value, path)
     }
 
     /// Whether the secret matcher finds a secret in the text of a value: a string as it is,
@@ -370,6 +405,7 @@ impl Pipeline<'_> {
         key: &str,
         class: FieldClass,
         value: &AttrValue,
+        path: &str,
     ) -> Option<StoredValue> {
         if kind == FieldKind::MetricLabel && class != FieldClass::Normal {
             self.report.labels_dropped += 1;
@@ -381,9 +417,7 @@ impl Pipeline<'_> {
                 Some(StoredValue::Hidden(HiddenValue::SECRET))
             }
             FieldClass::Personal => {
-                // RAW COPY HOOK (card O-3): the encrypted raw copy of a `personal` value, per
-                // end user, goes here, after the secret matcher. Nothing keeps the raw value
-                // in card O-1a.
+                self.capture_personal(path, value);
                 if let AttrValue::Str(s) = value
                     && is_free_text_attribute(key)
                 {
@@ -398,6 +432,28 @@ impl Pipeline<'_> {
                 AttrValue::Bool(b) => StoredValue::Bool(*b),
             }),
         }
+    }
+
+    fn capture_personal(&mut self, path: &str, value: &AttrValue) {
+        if let Some(fields) = &mut self.capture {
+            // The scrubber also knows secret patterns outside the configured matcher.
+            if let AttrValue::Str(s) = value
+                && (s.len() > scrub::MAX_TEXT_BYTES
+                    || scrub::find(s)
+                        .iter()
+                        .any(|m| m.pattern.found() == scrub::Found::Hidden))
+            {
+                return;
+            }
+            fields.insert(path.to_owned(), value.clone());
+        }
+    }
+
+    fn personal_text(&mut self, path: &str, text: &str) -> String {
+        if self.capture.is_some() && !self.secrets.contains(text) {
+            self.capture_personal(path, &AttrValue::Str(text.to_owned()));
+        }
+        self.free_text(text)
     }
 
     /// The pseudonym of a value; the canonical text follows `privacy::canonical_text`.
@@ -439,9 +495,14 @@ impl Pipeline<'_> {
     /// The attributes of a record: `ruum.*` and invalid keys dropped, keys with a secret or a
     /// free-text pattern (a card number, an email) dropped, each value through
     /// [`Self::value`].
-    fn attributes(&mut self, kind: FieldKind, attrs: Vec<Attribute>) -> Vec<StoredAttribute> {
+    fn attributes(
+        &mut self,
+        kind: FieldKind,
+        attrs: Vec<Attribute>,
+        prefix: &str,
+    ) -> Vec<StoredAttribute> {
         let mut out = Vec::with_capacity(attrs.len());
-        for a in attrs {
+        for (index, a) in attrs.into_iter().enumerate() {
             if is_reserved(&a.key) {
                 self.report.reserved_dropped += 1;
                 continue;
@@ -461,7 +522,12 @@ impl Pipeline<'_> {
             if self.classes.get(kind, &a.key).is_none() && is_field_name(&a.key) {
                 self.report.unknown_fields.insert((kind, a.key.clone()));
             }
-            if let Some(v) = self.value(kind, &a.key, &a.value) {
+            let path = if self.capture.is_some() {
+                format!("{prefix}[{index}].{}", a.key)
+            } else {
+                String::new()
+            };
+            if let Some(v) = self.value(kind, &a.key, &a.value, &path) {
                 out.push(StoredAttribute {
                     key: a.key,
                     value: v,
@@ -479,11 +545,11 @@ impl Pipeline<'_> {
             LogBody::Template { template, fields } => (
                 Some(self.free_text(&template)),
                 None,
-                self.attributes(FieldKind::LogField, fields),
+                self.attributes(FieldKind::LogField, fields, "fields"),
             ),
-            LogBody::Text(t) => (None, Some(self.free_text(&t)), Vec::new()),
+            LogBody::Text(t) => (None, Some(self.personal_text("text", &t)), Vec::new()),
         };
-        let mut attributes = self.attributes(FieldKind::LogField, rec.attributes);
+        let mut attributes = self.attributes(FieldKind::LogField, rec.attributes, "attributes");
         attributes.extend(identity_attributes(self.identity));
         Some(StoredLog {
             source: *self.identity,
@@ -520,7 +586,7 @@ impl Pipeline<'_> {
             self.report.drop(DropReason::SecretInValue);
             return None;
         }
-        let mut labels = self.attributes(FieldKind::MetricLabel, rec.labels);
+        let mut labels = self.attributes(FieldKind::MetricLabel, rec.labels, "labels");
         labels.extend(identity_attributes(self.identity));
         Some(StoredMetric {
             source: *self.identity,
@@ -562,26 +628,39 @@ impl Pipeline<'_> {
             self.report.drop(DropReason::SecretInIdentifier);
             return None;
         }
-        let name = self.free_text(&rec.name);
-        let status_message = rec.status_message.map(|m| self.free_text(&m));
-        let mut attributes = self.attributes(FieldKind::SpanAttribute, rec.attributes);
+        let name = self.personal_text("name", &rec.name);
+        let status_message = rec
+            .status_message
+            .map(|m| self.personal_text("status_message", &m));
+        let mut attributes =
+            self.attributes(FieldKind::SpanAttribute, rec.attributes, "attributes");
         attributes.extend(identity_attributes(self.identity));
         let events = rec
             .events
             .into_iter()
-            .map(|e| StoredEvent {
+            .enumerate()
+            .map(|(i, e)| StoredEvent {
                 time: e.time,
-                name: self.free_text(&e.name),
-                attributes: self.attributes(FieldKind::SpanAttribute, e.attributes),
+                name: self.personal_text(&format!("events[{i}].name"), &e.name),
+                attributes: self.attributes(
+                    FieldKind::SpanAttribute,
+                    e.attributes,
+                    &format!("events[{i}].attributes"),
+                ),
             })
             .collect();
         let links = rec
             .links
             .into_iter()
-            .map(|l| StoredLink {
+            .enumerate()
+            .map(|(i, l)| StoredLink {
                 trace_id: l.trace_id,
                 span_id: l.span_id,
-                attributes: self.attributes(FieldKind::SpanAttribute, l.attributes),
+                attributes: self.attributes(
+                    FieldKind::SpanAttribute,
+                    l.attributes,
+                    &format!("links[{i}].attributes"),
+                ),
             })
             .collect();
         Some(StoredSpan {

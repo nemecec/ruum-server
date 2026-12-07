@@ -221,11 +221,14 @@ impl Services {
             },
         )
         .expect("the web app provider registers");
-        let telemetry = Arc::new(crate::telemetry::query::TelemetryService::memory(
+        let mut telemetry = crate::telemetry::query::TelemetryService::memory(
             (*parts.keys).clone(),
             apps.usage().clone(),
             Some(journal.clone()),
-        ));
+        );
+        telemetry.configure_visits(apps.store().clone(), None);
+        tenants.set_raw_copy_cleanup(telemetry.raw_copies.clone());
+        let telemetry = Arc::new(telemetry);
         // Deployments write the suggestions of their privacy file into it (card O-2).
         apps.set_privacy_suggestions(telemetry.suggestions());
         // App secrets (card W-4), sealed with the tenant keys.

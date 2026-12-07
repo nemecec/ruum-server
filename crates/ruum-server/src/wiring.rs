@@ -204,11 +204,11 @@ pub fn install_telemetry(
             services.telemetry.store().clone()
         }
     };
-    let fields: Arc<dyn classes::TelemetryFieldStore> = match pool {
+    let fields: Arc<dyn classes::TelemetryFieldStore> = match pool.clone() {
         Some(pool) => Arc::new(classes::PgFieldStore::new(pool)),
         None => services.telemetry.fields().clone(),
     };
-    ruum_core::telemetry::query::install(services, store, fields);
+    ruum_core::telemetry::query::install_with_pool(services, store, fields, pool);
     Ok(())
 }
 
