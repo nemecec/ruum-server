@@ -271,12 +271,39 @@ pub const VISITS_MAX: usize = 100_000;
 /// The most trace IDs it keeps per visit.
 pub const TRACES_PER_VISIT: usize = 64;
 
+/// The site a trace was started on: a visit cookie (a client may send the same value to
+/// every app) proves nothing for another app or deployment (Kimi re-check 2 of G-2).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct VisitSite {
+    pub tenant: ruum_core::TenantId,
+    pub app: ruum_core::NodeId,
+    pub deployment: uuid::Uuid,
+}
+
+impl VisitSite {
+    /// The site of a resolved host.
+    pub fn of(site: &Site) -> Self {
+        VisitSite {
+            tenant: site.resolved.tenant_id,
+            app: site.resolved.app_id,
+            deployment: site.resolved.deployment_id,
+        }
+    }
+
+    /// Same tenant and app (any deployment).
+    pub fn same_app(&self, other: &VisitSite) -> bool {
+        self.tenant == other.tenant && self.app == other.app
+    }
+}
+
 /// A trace that the gateway started for a visit (and an app session, if any).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct VisitTrace {
     pub trace_id: String,
     /// The hash of the app session secret, never the secret.
     pub session: Option<[u8; 32]>,
+    /// Where the trace was started.
+    pub site: VisitSite,
 }
 
 #[derive(Default)]
@@ -294,7 +321,7 @@ pub struct Visits {
 }
 
 impl Visits {
-    pub fn record(&self, visit: &str, session: Option<&str>, trace_id: String) {
+    pub fn record(&self, visit: &str, session: Option<&str>, site: VisitSite, trace_id: String) {
         let key = credential_key(visit);
         let mut m = self.inner.lock().expect("visits lock");
         if !m.traces.contains_key(&key) {
@@ -312,6 +339,7 @@ impl Visits {
         list.push_back(VisitTrace {
             trace_id,
             session: session.map(credential_key),
+            site,
         });
     }
 
@@ -413,8 +441,13 @@ mod tests {
     fn the_visit_map_is_bounded() {
         let m = Visits::default();
         let v = random_value();
+        let site = VisitSite {
+            tenant: ruum_core::TenantId::new(),
+            app: ruum_core::NodeId::new(),
+            deployment: uuid::Uuid::now_v7(),
+        };
         for i in 0..(TRACES_PER_VISIT + 5) {
-            m.record(&v, Some("s"), format!("{i:032x}"));
+            m.record(&v, Some("s"), site, format!("{i:032x}"));
         }
         let t = m.traces(&v);
         assert_eq!(t.len(), TRACES_PER_VISIT);
