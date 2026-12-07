@@ -733,10 +733,21 @@ pub mod gateway {
                 trace_id: ev.trace_id,
             });
         }
+        // The app's secret values: an app's API may echo one into an error that the browser
+        // records; the pipeline redacts them (Kimi review of G-2, finding 1).
+        let secrets = match s
+            .services
+            .apps
+            .secret_values_for_redaction(req.tenant_id, req.app_id)
+            .await
+        {
+            Ok(v) => v,
+            Err(e) => return failed("browser telemetry secrets", e),
+        };
         match s
             .services
             .telemetry
-            .ingest_browser(&proof, &identity, &meta, input)
+            .ingest_browser(&proof, &identity, &meta, input, secrets)
             .await
         {
             Ok(report) => {

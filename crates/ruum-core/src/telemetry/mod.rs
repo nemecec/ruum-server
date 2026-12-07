@@ -1120,6 +1120,19 @@ fn scrub_browser_route(
     if path.is_empty() {
         return None;
     }
+    // Defense in depth (the gateway already did it): a path segment that is an IP address is
+    // never stored.
+    let path = &path
+        .split('/')
+        .map(|seg| {
+            if seg.parse::<std::net::IpAddr>().is_ok() {
+                "[redacted-ip]"
+            } else {
+                seg
+            }
+        })
+        .collect::<Vec<_>>()
+        .join("/");
     if classes.get(FieldKind::LogField, "url.path").is_some() {
         let class = classify::effective_class("url.path", FieldKind::LogField, classes);
         match class {
@@ -1200,6 +1213,12 @@ impl PipelineIngest {
             );
             merge_ingest_report(&mut report, r);
             if let Some(mut stored) = classified.logs.into_iter().next() {
+                // Only the core sets these: a client field of the same name never shadows the
+                // scrubbed route or the trace ID that the gateway verified (Kimi review of G-2,
+                // finding 3).
+                stored
+                    .attributes
+                    .retain(|a| a.key != LOG_TRACE_ID && a.key != "url.path");
                 if let Some(route) = item.route.as_deref()
                     && let Some(val) =
                         scrub_browser_route(route, &classes, &pseudonymizer, &matcher, &mut report)

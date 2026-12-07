@@ -499,6 +499,7 @@ async fn rate_limits_return_429_and_count_dropped_events() {
                 visitor_events_per_window: 10,
                 app_batches_per_window: 3,
                 app_events_per_window: 20,
+                cookieless_batches_per_window: 100,
                 max_visitors: 100,
                 max_apps: 100,
                 window: Duration::from_secs(60),
@@ -727,4 +728,92 @@ async fn report_widget_switch_is_off_by_default_and_respects_app_setting() {
     let r = send_req(&w_on, Req::get(&pub_on_host, "/.ruum/v1/script.js")).await;
     assert_eq!(r.status, 200);
     assert!(r.text().contains("\"widget\":true"));
+}
+
+/// Kimi review of G-2, findings 1 to 3: an IP address inside a route segment or a longer
+/// token, a gateway cookie behind a `Cookie:` prefix, an app secret that an API echoed into an
+/// error, and a `trace_id` field next to the verified trace ID.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn ips_cookies_app_secrets_and_trace_fields_never_reach_the_store() {
+    let w = World::new().await.unwrap();
+    let (t, a, u, host) = app_scene(&w).await;
+    let (cookies, session_secret, visit_secret) = sign_in_cookies(&w, &u, &host).await;
+    let tid = World::tenant_id(&t).unwrap();
+    let aid = World::node_id(&a.id).unwrap();
+
+    // An entered secret that matches no secret pattern.
+    let app_secret = "correct-horse-battery-staple-g2";
+    let ctx = w.owner_ctx(tid).unwrap();
+    w.state
+        .services
+        .apps
+        .set_app_secret(
+            &ctx,
+            aid,
+            "PAYMENT_KEY",
+            ruum_core::apps::secrets::SetSecretInput {
+                value: Some(ruum_core::runtime::SecretValue::new(app_secret)),
+                preview: None,
+            },
+        )
+        .await
+        .unwrap();
+
+    let known_trace = "0af7651916cd43dd8448eb211c80319c";
+    let forged_trace = "22222222222222222222222222222222";
+    w.gw.visits
+        .record(&visit_secret, Some(&session_secret), known_trace.to_owned());
+    let now = ruum_core::now()
+        .format(&time::format_description::well_known::Rfc3339)
+        .unwrap();
+    let resp = send_req(
+        &w,
+        Req::post(&host, "/.ruum/v1/telemetry")
+            .header("Cookie", &cookies)
+            .json(&json!({
+                "events": [{
+                    "kind": "error",
+                    "at": now,
+                    "route": format!("/clients/203.0.113.77/keys/{app_secret}"),
+                    "message": format!(
+                        "client=203.0.113.78 ip:10.9.8.7:8080 v6=2001:db8::77 \
+                         Cookie:__Host-ruum_app={session_secret} key {app_secret}"
+                    ),
+                    "stack": format!("Error: {app_secret}\n    at pay (https://{host}/app.js:3:7)"),
+                    "trace_id": known_trace,
+                    "fields": {
+                        "trace_id": forged_trace,
+                        "detail": format!("echo {app_secret}"),
+                        "peer": "198.51.100.66"
+                    }
+                }]
+            })),
+    )
+    .await;
+    assert_eq!(resp.status, 202, "{}", resp.short_body());
+
+    let dump = String::from_utf8(w.telemetry_store.dump()).unwrap();
+    for forbidden in [
+        "203.0.113.77",
+        "203.0.113.78",
+        "10.9.8.7",
+        "2001:db8::77",
+        "198.51.100.66",
+        session_secret.as_str(),
+        visit_secret.as_str(),
+        app_secret,
+        forged_trace,
+    ] {
+        assert!(
+            !dump.contains(forbidden),
+            "privacy leak: {forbidden:?} reached the telemetry store:\n{dump}"
+        );
+    }
+    let stored = w
+        .telemetry_store
+        .read(tid, &TelemetryFilter::app(aid))
+        .await
+        .unwrap();
+    assert_eq!(stored.logs.len(), 1);
+    assert_eq!(log_trace_id(&stored.logs[0]), Some(known_trace));
 }
