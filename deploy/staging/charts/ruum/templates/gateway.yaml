@@ -72,6 +72,7 @@ spec:
             - { name: RUUM_GATEWAY_HOLD_PER_TENANT, value: {{ int .Values.gateway.holdPerTenant | quote }} }
             - { name: RUUM_GATEWAY_WS_GLOBAL, value: {{ int .Values.gateway.wsGlobal | quote }} }
             - { name: RUUM_GATEWAY_WS_PER_TENANT, value: {{ int .Values.gateway.wsPerTenant | quote }} }
+            - { name: RUUM_GATEWAY_REPORTS_WIDGET_ENABLED, value: {{ ternary "on" "off" (.Values.reports.widgetEnabled | default false) | quote }} }
           ports:
             - { name: gateway, containerPort: 8494 }
           # The gateway answers only app hosts, so the probes check the listener, not a path.

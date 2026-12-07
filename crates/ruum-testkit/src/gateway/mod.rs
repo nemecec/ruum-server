@@ -72,16 +72,6 @@ pub const CARDS: &[&str] = &[
 /// named removes the line when its code makes the case pass. Without a world a case reports
 /// planned first.
 pub const PENDING: &[(&str, &str)] = &[
-    // The browser script and telemetry: G-2.
-    ("the_browser_script_is_served", "G-2: the browser script"),
-    (
-        "telemetry_of_a_platform_app_needs_a_session",
-        "G-2: frontend telemetry",
-    ),
-    (
-        "telemetry_ignores_identity_in_the_body",
-        "G-2: frontend telemetry",
-    ),
     // The report origin: G-4.
     (
         "the_handoff_needs_a_top_level_navigation",
@@ -379,6 +369,15 @@ pub trait GatewayWorld: Send + Sync {
     /// The status of an authenticated read of the REST API (`GET /v1/me`) with
     /// `Authorization: Bearer <bearer>` (decision 0006-10: app tokens never work there).
     async fn rest_api_status(&self, bearer: &str) -> WorldResult<u16>;
+    /// Reads stored browser telemetry log records of `app` (card G-2). Each JSON object carries
+    /// `tenant_id`, `app_id`, `deployment_id`, `environment`, `origin`, `source`,
+    /// `rollback_signal`, `visit`, `user`, `route`, `message`, `fields`, `attributes`.
+    async fn telemetry_logs(&self, app: &App) -> WorldResult<Vec<Value>> {
+        let _ = app;
+        Err(WorldError::Failed(
+            "this world stores no browser telemetry (card G-2)".into(),
+        ))
+    }
 }
 
 /// Makes a fresh world for one case.
@@ -506,6 +505,9 @@ impl GatewayWorld for Guard {
     }
     async fn rest_api_status(&self, bearer: &str) -> WorldResult<u16> {
         guarded("rest_api_status", self.0.rest_api_status(bearer).await)
+    }
+    async fn telemetry_logs(&self, app: &App) -> WorldResult<Vec<Value>> {
+        guarded("telemetry_logs", self.0.telemetry_logs(app).await)
     }
 }
 

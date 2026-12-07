@@ -201,3 +201,129 @@ impl SourceAuthenticator for MemorySourceAuthenticator {
             .ok_or(SourceError::UnknownSource)
     }
 }
+
+// ---------------------------------------------------------------------------- browser source (G-2)
+
+/// The shortest gateway telemetry token accepted from a file.
+pub const MIN_BROWSER_TOKEN_BYTES: usize = 16;
+
+/// Proof that a request was authenticated as the `browser` source (the app gateway, card G-2).
+/// Only [`BrowserSourceAuthenticator::authenticate`] produces one.
+#[derive(Clone, Copy, Debug)]
+pub struct BrowserSource {
+    _private: (),
+}
+
+/// Authenticates the app gateway as the telemetry source `browser` (card G-2).
+///
+/// The gateway holds no tenant keys (decision 0006-1) and sends cleaned browser batches to the
+/// core over the internal listener with its bearer token. Without a configured token every
+/// request is refused (fail closed).
+pub struct BrowserSourceAuthenticator {
+    token: Option<SecretValue>,
+}
+
+impl fmt::Debug for BrowserSourceAuthenticator {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("BrowserSourceAuthenticator")
+            .field("configured", &self.token.is_some())
+            .finish()
+    }
+}
+
+impl BrowserSourceAuthenticator {
+    /// Refuses every request (default when no token is configured).
+    pub fn refuse_all() -> Self {
+        BrowserSourceAuthenticator { token: None }
+    }
+
+    /// Accepts only `token` (compared in constant time). An empty or too-short token refuses
+    /// every request.
+    pub fn with_token(token: SecretValue) -> Self {
+        if token.expose().len() < MIN_BROWSER_TOKEN_BYTES {
+            return Self::refuse_all();
+        }
+        BrowserSourceAuthenticator { token: Some(token) }
+    }
+
+    /// Loads the token from a mounted file (`RUUM_GATEWAY_TELEMETRY_TOKEN_FILE`, trimmed; never
+    /// logged).
+    pub fn from_file(path: &std::path::Path) -> std::result::Result<Self, String> {
+        let raw = std::fs::read_to_string(path)
+            .map_err(|e| format!("read browser telemetry token file: {}", e.kind()))?;
+        let trimmed = raw.trim();
+        if trimmed.len() < MIN_BROWSER_TOKEN_BYTES {
+            return Err(format!(
+                "browser telemetry token file must hold at least {MIN_BROWSER_TOKEN_BYTES} bytes"
+            ));
+        }
+        Ok(Self::with_token(SecretValue::new(trimmed.to_owned())))
+    }
+
+    /// Whether a token is configured.
+    pub fn is_configured(&self) -> bool {
+        self.token.is_some()
+    }
+
+    /// Authenticates `bearer` as the `browser` source in constant time.
+    pub fn authenticate(
+        &self,
+        bearer: Option<&BearerToken>,
+    ) -> std::result::Result<BrowserSource, SourceError> {
+        let Some(expected) = &self.token else {
+            return Err(SourceError::UnknownSource);
+        };
+        let Some(got) = bearer else {
+            return Err(SourceError::UnknownSource);
+        };
+        if crate::identity::secret::constant_time_eq(
+            got.expose().as_bytes(),
+            expected.expose().as_bytes(),
+        ) {
+            Ok(BrowserSource { _private: () })
+        } else {
+            Err(SourceError::UnknownSource)
+        }
+    }
+}
+
+#[cfg(test)]
+mod browser_source_tests {
+    use super::*;
+
+    #[test]
+    fn refuses_without_a_configured_token_or_with_a_wrong_one() {
+        let off = BrowserSourceAuthenticator::refuse_all();
+        assert!(!off.is_configured());
+        assert_eq!(off.authenticate(None).unwrap_err(), SourceError::UnknownSource);
+        assert_eq!(
+            off.authenticate(Some(&BearerToken::new("0123456789abcdef0123456789abcdef")))
+                .unwrap_err(),
+            SourceError::UnknownSource
+        );
+
+        let token = "gw-secret-token-0123456789abcdef";
+        let auth = BrowserSourceAuthenticator::with_token(SecretValue::new(token.into()));
+        assert!(auth.is_configured());
+        assert!(auth.authenticate(Some(&BearerToken::new(token))).is_ok());
+        assert_eq!(auth.authenticate(None).unwrap_err(), SourceError::UnknownSource);
+        assert_eq!(
+            auth.authenticate(Some(&BearerToken::new("gw-secret-token-0123456789abcde0")))
+                .unwrap_err(),
+            SourceError::UnknownSource
+        );
+        // Debug never prints the token.
+        assert!(!format!("{auth:?}").contains(token));
+    }
+
+    #[test]
+    fn rejects_short_tokens() {
+        let short = BrowserSourceAuthenticator::with_token(SecretValue::new("too-short".into()));
+        assert!(!short.is_configured());
+        assert!(
+            short
+                .authenticate(Some(&BearerToken::new("too-short")))
+                .is_err()
+        );
+    }
+}

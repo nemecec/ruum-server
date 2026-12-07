@@ -121,8 +121,8 @@ pub async fn gateway_path(
         ("GET", "/.ruum/v1/auth/start") => start(gw, site, uri),
         ("GET", "/.ruum/v1/auth/callback") => callback(gw, site, uri, headers).await,
         ("POST", "/.ruum/v1/auth/logout") => logout(gw, site, headers).await,
-        // The browser script and telemetry (G-2) and the report handoff (G-4) are not built
-        // yet; like every other path here, they never reach the app.
+        // The report handoff (G-4) is not built yet; like every other path here, it never reaches
+        // the app.
         _ => pages::not_found(site.look()),
     }
 }
@@ -256,6 +256,14 @@ pub fn visit_cookie(visit: &str) -> String {
 pub fn anonymous_subject(visit: &str) -> String {
     let h = blake3::hash(format!("ruum-visit-subject\0{visit}").as_bytes());
     format!("anonymous:{}", URL_SAFE_NO_PAD.encode(&h.as_bytes()[..16]))
+}
+
+/// The non-secret visit identifier derived from `__Host-ruum_visit` (`v_<22 chars>`), used for
+/// telemetry records and the report handoff so the raw cookie secret never leaves the gateway
+/// (card G-2).
+pub fn visit_id(visit: &str) -> String {
+    let h = blake3::hash(format!("ruum-visit-id\0{visit}").as_bytes());
+    format!("v_{}", URL_SAFE_NO_PAD.encode(&h.as_bytes()[..16]))
 }
 
 /// The most visits [`Visits`] keeps.

@@ -1355,10 +1355,12 @@ impl TelemetryStore for LgtmStore {
         if limit == 0 || raw_copy::private_filter(f) {
             return Ok(out);
         }
-        // Card O-2: `newest` keeps the newest `limit` records. Logs page backward in Loki;
-        // metrics and spans are read up to MAX_READ and the newest kept.
+        // Card O-2 / G-2: `newest` keeps the newest `limit` records. Logs page backward in Loki;
+        // metrics and spans are read up to MAX_READ and the newest kept. `log_extra_matches`
+        // applies the `origin` filter on the decoded records (backend and frontend both live in
+        // Loki).
         let read_limit = if f.newest { MAX_READ } else { limit };
-        if want(Signal::Logs) && f.origin.is_none_or(|o| o == LogOrigin::Backend) {
+        if want(Signal::Logs) {
             let mut logs = self.read_logs(tenant, f, limit).await?;
             logs.sort_by_key(|r| r.time);
             keep(&mut logs, limit, f.newest);

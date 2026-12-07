@@ -123,6 +123,8 @@ pub struct Gateway {
     pub sandboxes: SandboxHold,
     /// The settings of the proxy to an upstream.
     pub proxy: proxy::ProxyConfig,
+    /// The browser script and frontend telemetry (card G-2).
+    pub telemetry: telemetry::TelemetryState,
     upstream_http: reqwest::Client,
 }
 
@@ -144,6 +146,7 @@ impl Gateway {
             upstreams: proxy::TestUpstreams::default(),
             visits: session::Visits::default(),
             sandboxes: SandboxHold::new(Arc::new(sandbox::NoSandboxes), HoldConfig::default()),
+            telemetry: telemetry::TelemetryState::disabled(),
             upstream_http: proxy::client(&proxy),
             proxy,
         }
@@ -160,6 +163,16 @@ impl Gateway {
     pub fn with_proxy(mut self, proxy: proxy::ProxyConfig) -> Self {
         self.upstream_http = proxy::client(&proxy);
         self.proxy = proxy;
+        self
+    }
+
+    /// Wires browser telemetry ingestion and the report widget switch (card G-2).
+    pub fn with_telemetry(
+        mut self,
+        sink: Arc<dyn telemetry::TelemetrySink>,
+        config: telemetry::TelemetryConfig,
+    ) -> Self {
+        self.telemetry = telemetry::TelemetryState::new(sink, config);
         self
     }
 }
@@ -271,6 +284,12 @@ pub async fn handle(State(gw): State<Arc<Gateway>>, req: Request) -> Response {
         Err(r) => return *r,
     };
     let path = req.uri().path().to_string();
+    if path == telemetry::SCRIPT_PATH {
+        return telemetry::serve_script(&gw, &site, req.method());
+    }
+    if path == telemetry::TELEMETRY_PATH {
+        return telemetry::ingest(&gw, &site, req).await;
+    }
     if path == "/.ruum" || path.starts_with("/.ruum/") {
         return session::gateway_path(&gw, &site, req.method(), req.uri(), req.headers()).await;
     }

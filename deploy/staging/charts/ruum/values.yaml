@@ -97,6 +97,11 @@ gateway:
   wsGlobal: 1024
   wsPerTenant: 256
 
+# The report widget button in the browser script (card G-2, decision 0006-19): off until card G-4
+# serves the report page and handoff.
+reports:
+  widgetEnabled: false
+
 # The runtime driver of the sandboxes (backlog I6-1, crates/ruum-runtime src/kube): ruum-server
 # makes one pod of the runtime class gvisor per run in ruum-apps, with its ServiceAccount
 # ruum/ruum-server and the Role of charts/platform runtime-rbac.yaml (the platform step applies

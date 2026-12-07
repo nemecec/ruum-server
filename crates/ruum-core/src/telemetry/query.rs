@@ -933,6 +933,9 @@ pub struct TelemetryService {
     usage: Arc<dyn UsageSink>,
     budget: ReadBudget,
     pseudonyms: PseudonymLimiter,
+    /// Authenticates the app gateway as the `browser` source (card G-2). Defaults to refusing
+    /// every request (fail closed) until configured.
+    browser_auth: std::sync::RwLock<Arc<source::BrowserSourceAuthenticator>>,
 }
 
 impl TelemetryService {
@@ -958,7 +961,26 @@ impl TelemetryService {
             usage,
             budget: ReadBudget::new(BudgetLimits::default()),
             pseudonyms: PseudonymLimiter::new(PseudonymLimits::default()),
+            browser_auth: std::sync::RwLock::new(Arc::new(
+                source::BrowserSourceAuthenticator::refuse_all(),
+            )),
         }
+    }
+
+    /// The authenticator of the `browser` source (the app gateway, card G-2).
+    pub fn browser_auth(&self) -> Arc<source::BrowserSourceAuthenticator> {
+        self.browser_auth
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
+
+    /// Installs the authenticator of the `browser` source (card G-2).
+    pub fn set_browser_auth(&self, auth: Arc<source::BrowserSourceAuthenticator>) {
+        *self
+            .browser_auth
+            .write()
+            .unwrap_or_else(|e| e.into_inner()) = auth;
     }
 
     /// The in-memory store and field store (the journal for `app.telemetry_fields_confirmed`).
@@ -1061,6 +1083,42 @@ impl TelemetryService {
         self.pipeline(self.store.clone(), Arc::new(source))
             .ingest(identity, batch)
             .await
+    }
+
+    /// Runs the privacy pipeline on a browser telemetry batch from the authenticated `browser`
+    /// source (card G-2), records newly seen fields, meters bytes to the app, and writes to the
+    /// store.
+    pub async fn ingest_browser(
+        &self,
+        source: &source::BrowserSource,
+        identity: &SourceIdentity,
+        meta: &BrowserMeta,
+        input: BrowserBatchInput,
+    ) -> Result<IngestReport> {
+        let secrets = Arc::new(memory::MemorySecretSource::new());
+        let pipeline = PipelineIngest::new(
+            self.store.clone(),
+            self.cache.clone(),
+            secrets,
+            self.keys.clone(),
+            self.usage.clone(),
+        );
+        let report = pipeline
+            .ingest_browser(source, identity, meta, input)
+            .await?;
+        if let Err(e) = self
+            .seen
+            .record(identity.tenant, identity.app, &report.unknown_fields)
+            .await
+        {
+            tracing::warn!(
+                tenant = %identity.tenant,
+                app = %identity.app,
+                error = %e,
+                "telemetry fields: the seen browser fields were not recorded"
+            );
+        }
+        Ok(report)
     }
 
     // ------------------------------------------------------------------------ access
@@ -1648,6 +1706,7 @@ pub fn install_with_pool(
     fields: Arc<dyn TelemetryFieldStore>,
     pool: Option<sqlx::PgPool>,
 ) {
+    let browser_auth = services.telemetry.browser_auth();
     let mut t = TelemetryService::new(
         store,
         fields,
@@ -1656,6 +1715,7 @@ pub fn install_with_pool(
     );
     t.configure_visits(services.apps.store().clone(), pool);
     services.tenants.set_raw_copy_cleanup(t.raw_copies.clone());
+    t.set_browser_auth(browser_auth);
     services.apps.set_privacy_suggestions(t.suggestions());
     services.telemetry = Arc::new(t);
 }

@@ -60,7 +60,9 @@ mod tests;
 use crate::Result;
 use crate::ids::{NodeId, TenantId};
 use crate::privacy::keys::TenantKeys;
-use crate::privacy::{HiddenValue, HmacPseudonymizer, Pseudonym, PseudonymKey};
+use crate::privacy::{
+    HiddenValue, HmacPseudonymizer, Pseudonym, PseudonymKey, Pseudonymizer, SqlValue,
+};
 use crate::runtime::{Environment, SecretValue, WorkloadIdentity};
 use crate::usage::{Charged, Meter, UsageEvent, UsageSink};
 use async_trait::async_trait;
@@ -105,6 +107,20 @@ pub const ATTR_TENANT: &str = "ruum.tenant";
 pub const ATTR_APP: &str = "ruum.app";
 pub const ATTR_DEPLOYMENT: &str = "ruum.deployment";
 pub const ATTR_ENVIRONMENT: &str = "ruum.environment";
+/// The origin of a record (`backend`, `frontend`, `platform`; card G-2).
+pub const ATTR_ORIGIN: &str = "ruum.origin";
+/// The authenticated source of a record (`browser` for the app gateway; card G-2).
+pub const ATTR_SOURCE: &str = "ruum.source";
+/// Whether a record may count toward automatic rollback (`false` for browser events; decision
+/// 0006-17, card W-3c).
+pub const ATTR_ROLLBACK_SIGNAL: &str = "ruum.rollback_signal";
+/// The gateway-derived visit ID (hash of `__Host-ruum_visit`, never from the body; card G-2).
+pub const ATTR_VISIT: &str = "ruum.visit";
+/// The gateway-verified pairwise user subject (from the session or anonymous visit; card G-2).
+pub const ATTR_USER: &str = "ruum.user";
+/// The browser event kind (`error`, `unhandled_rejection`, `console_error`, `failed_request`,
+/// `breadcrumb`; card G-2).
+pub const ATTR_BROWSER_KIND: &str = "ruum.browser.kind";
 
 // ---------------------------------------------------------------------------- classes
 
@@ -685,11 +701,28 @@ impl LogOrigin {
     }
 }
 
-/// The origin of a stored log record. Every record that the processor stores today comes from
-/// an app's backend: the browser script (G-2) and platform events will mark theirs when they
-/// come.
-pub fn log_origin(_r: &StoredLog) -> LogOrigin {
-    LogOrigin::Backend
+/// The origin of a stored log record. Backend records carry no `ruum.origin` attribute; the
+/// browser pipeline (card G-2) writes `ruum.origin = "frontend"`, and platform events will
+/// write `"platform"`.
+pub fn log_origin(r: &StoredLog) -> LogOrigin {
+    match attr(&r.attributes, ATTR_ORIGIN).and_then(StoredValue::as_text) {
+        Some("frontend") => LogOrigin::Frontend,
+        Some("platform") => LogOrigin::Platform,
+        _ => LogOrigin::Backend,
+    }
+}
+
+/// Whether a stored log record came from the authenticated `browser` source (card G-2). Card
+/// O-3a uses this to cap new browser fingerprints per app and hour (decision 0006-17).
+pub fn is_browser_log(r: &StoredLog) -> bool {
+    attr(&r.attributes, ATTR_SOURCE).and_then(StoredValue::as_text) == Some("browser")
+}
+
+/// Whether a stored log record may count toward automatic rollback (decision 0006-17, card
+/// W-3c): browser events never do.
+pub fn counts_for_rollback(r: &StoredLog) -> bool {
+    !is_browser_log(r)
+        && attr(&r.attributes, ATTR_ROLLBACK_SIGNAL) != Some(&StoredValue::Bool(false))
 }
 
 /// The attribute of a log record that holds its trace ID (the OTLP log record's own trace ID
@@ -1106,5 +1139,241 @@ impl PipelineIngest {
             self.store.write(&target, out).await?;
         }
         Ok((report, records))
+    }
+}
+
+// ---------------------------------------------------------------------------- browser ingest (G-2)
+
+/// Gateway-verified identity metadata of a browser batch (card G-2). Never read from the client
+/// body.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct BrowserMeta {
+    /// Derived from `__Host-ruum_visit` (never the raw cookie value, never from the body).
+    pub visit: String,
+    /// The pairwise subject of the visitor (`pairwise:...` or `anonymous:...`), from the session.
+    pub user: String,
+}
+
+/// One browser log event ready for [`PipelineIngest::ingest_browser`].
+pub struct BrowserLogInput {
+    pub record: LogRecord,
+    /// One of `error`, `unhandled_rejection`, `console_error`, `failed_request`, `breadcrumb`.
+    pub kind: String,
+    /// The path without query string or fragment (scrubbed before storage).
+    pub route: Option<String>,
+    /// Verified by the gateway against its visit-to-trace map; `None` otherwise.
+    pub trace_id: Option<String>,
+}
+
+/// A browser telemetry batch ready for [`PipelineIngest::ingest_browser`].
+#[derive(Default)]
+pub struct BrowserBatchInput {
+    pub logs: Vec<BrowserLogInput>,
+    pub metrics: Vec<MetricPoint>,
+}
+
+fn merge_ingest_report(dst: &mut IngestReport, src: IngestReport) {
+    dst.stored_logs += src.stored_logs;
+    dst.stored_metrics += src.stored_metrics;
+    dst.stored_spans += src.stored_spans;
+    for (reason, count) in src.dropped {
+        *dst.dropped.entry(reason).or_default() += count;
+    }
+    dst.secrets_redacted += src.secrets_redacted;
+    dst.pseudonymized += src.pseudonymized;
+    dst.hidden += src.hidden;
+    dst.labels_dropped += src.labels_dropped;
+    dst.reserved_dropped += src.reserved_dropped;
+    dst.invalid_names_dropped += src.invalid_names_dropped;
+    dst.unknown_fields.extend(src.unknown_fields);
+}
+
+fn scrub_browser_route(
+    route: &str,
+    classes: &FieldClasses,
+    pseudonymizer: &HmacPseudonymizer,
+    matcher: &secrets::SecretMatcher,
+    report: &mut IngestReport,
+) -> Option<StoredValue> {
+    let path = route.split(['?', '#']).next().unwrap_or_default().trim();
+    if path.is_empty() {
+        return None;
+    }
+    if classes.get(FieldKind::LogField, "url.path").is_some() {
+        let class = classify::effective_class("url.path", FieldKind::LogField, classes);
+        match class {
+            FieldClass::Secret => {
+                report.hidden += 1;
+                return Some(StoredValue::Hidden(HiddenValue::SECRET));
+            }
+            FieldClass::Personal => {
+                if matcher.contains(path) {
+                    report.secrets_redacted += 1;
+                    return Some(StoredValue::Hidden(HiddenValue::SECRET));
+                }
+                report.pseudonymized += 1;
+                return Some(StoredValue::Pseudonym(
+                    pseudonymizer.pseudonym(&SqlValue::Text(path)),
+                ));
+            }
+            FieldClass::Normal => {}
+        }
+    }
+    let after_first = match matcher.redact(path) {
+        Some(r) => {
+            report.secrets_redacted += 1;
+            r
+        }
+        None => path.to_owned(),
+    };
+    let (scrubbed, counts) = scrub::scrub(&after_first, pseudonymizer);
+    report.hidden += counts.hidden;
+    report.pseudonymized += counts.pseudonymized;
+    let final_path = match matcher.redact(&scrubbed) {
+        Some(r) => {
+            report.secrets_redacted += 1;
+            r
+        }
+        None => scrubbed,
+    };
+    Some(StoredValue::Text(final_path))
+}
+
+impl PipelineIngest {
+    /// Runs the privacy pipeline on a batch from the authenticated `browser` source (card G-2).
+    ///
+    /// Every user-controlled message, stack, template and field goes through
+    /// [`classify::process`] before storage. After classification, the core stamps the reserved
+    /// `ruum.*` markers (`ruum.origin = "frontend"`, `ruum.source = "browser"`,
+    /// `ruum.rollback_signal = false`, `ruum.browser.kind`, `ruum.visit`, `ruum.user`), scrubbed
+    /// `url.path`, and gateway-verified `trace_id`, so browser events never count toward
+    /// automatic rollback (W-3c) and O-3a can cap their fingerprints.
+    pub async fn ingest_browser(
+        &self,
+        _source: &source::BrowserSource,
+        identity: &SourceIdentity,
+        meta: &BrowserMeta,
+        input: BrowserBatchInput,
+    ) -> Result<IngestReport> {
+        let target = *identity;
+        let classes = self.classes.classes(identity.tenant, identity.app).await?;
+        let tenant_key = self.keys.tenant_key(identity.tenant).await?;
+        let pseudonymizer = HmacPseudonymizer::new(source_telemetry_key(&tenant_key, identity));
+        let secret_values = self.secrets.secrets(identity).await?;
+        let matcher = secrets::SecretMatcher::new(secret_values.iter().map(|s| s.expose()));
+
+        let mut out = ClassifiedBatch::default();
+        let mut report = IngestReport::default();
+
+        for item in input.logs {
+            let (classified, r) = classify::process(
+                identity,
+                Batch {
+                    logs: vec![item.record],
+                    ..Default::default()
+                },
+                &classes,
+                &pseudonymizer,
+                &matcher,
+                &self.limits,
+            );
+            merge_ingest_report(&mut report, r);
+            if let Some(mut stored) = classified.logs.into_iter().next() {
+                if let Some(route) = item.route.as_deref()
+                    && let Some(val) = scrub_browser_route(
+                        route,
+                        &classes,
+                        &pseudonymizer,
+                        &matcher,
+                        &mut report,
+                    )
+                {
+                    stored.attributes.push(StoredAttribute {
+                        key: "url.path".to_owned(),
+                        value: val,
+                    });
+                }
+                if let Some(tid) = item.trace_id
+                    && is_trace_id(&tid)
+                    && !matcher.contains(&tid)
+                {
+                    stored
+                        .attributes
+                        .push(StoredAttribute::text(LOG_TRACE_ID, tid));
+                }
+                stored.attributes.push(StoredAttribute::text(
+                    ATTR_ORIGIN,
+                    LogOrigin::Frontend.as_str(),
+                ));
+                stored
+                    .attributes
+                    .push(StoredAttribute::text(ATTR_SOURCE, "browser"));
+                stored.attributes.push(StoredAttribute {
+                    key: ATTR_ROLLBACK_SIGNAL.to_owned(),
+                    value: StoredValue::Bool(false),
+                });
+                stored
+                    .attributes
+                    .push(StoredAttribute::text(ATTR_BROWSER_KIND, item.kind));
+                if !meta.visit.is_empty() && !matcher.contains(&meta.visit) {
+                    stored
+                        .attributes
+                        .push(StoredAttribute::text(ATTR_VISIT, meta.visit.clone()));
+                }
+                if !meta.user.is_empty() && !matcher.contains(&meta.user) {
+                    stored
+                        .attributes
+                        .push(StoredAttribute::text(ATTR_USER, meta.user.clone()));
+                }
+                out.logs.push(stored);
+            }
+        }
+
+        if !input.metrics.is_empty() {
+            let (classified, r) = classify::process(
+                identity,
+                Batch {
+                    metrics: input.metrics,
+                    ..Default::default()
+                },
+                &classes,
+                &pseudonymizer,
+                &matcher,
+                &self.limits,
+            );
+            merge_ingest_report(&mut report, r);
+            for mut m in classified.metrics {
+                m.labels.push(StoredAttribute::text(
+                    ATTR_ORIGIN,
+                    LogOrigin::Frontend.as_str(),
+                ));
+                m.labels
+                    .push(StoredAttribute::text(ATTR_SOURCE, "browser"));
+                m.labels.push(StoredAttribute {
+                    key: ATTR_ROLLBACK_SIGNAL.to_owned(),
+                    value: StoredValue::Bool(false),
+                });
+                out.metrics.push(m);
+            }
+        }
+
+        if !out.is_empty() {
+            let bytes = out.byte_size();
+            report.bytes = bytes as u64;
+            // Charged to the app, never a visitor (decision 0006-18, card G-2).
+            self.usage
+                .record(UsageEvent {
+                    tenant: identity.tenant,
+                    app: identity.app,
+                    deployment: None,
+                    charged: Charged::App,
+                    meter: Meter::TelemetryBytes,
+                    quantity: i64::try_from(bytes).unwrap_or(i64::MAX),
+                    at: crate::now(),
+                })
+                .await?;
+            self.store.write(&target, out).await?;
+        }
+        Ok(report)
     }
 }

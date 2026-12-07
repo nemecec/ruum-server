@@ -300,6 +300,9 @@ mod tests {
                 public_approved: false,
                 serving: true,
                 sandbox: false,
+                telemetry_mode: "privacy".into(),
+                report_widget_enabled: false,
+                report_widget_position: "bottom_right".into(),
             }))
         }
         async fn redeem(&self, _: &RedeemRequest) -> CoreResult<Option<RedeemResponse>> {
