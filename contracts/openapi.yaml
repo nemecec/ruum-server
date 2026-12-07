@@ -6231,7 +6231,7 @@ paths:
         recent occurrences with the source-mapped stack trace (`src/PlantList.tsx:42`), the
         route, browser, app version, trace ID and the pseudonymous user, masked by the telemetry
         classes as for `searchAppLogs`. Needs `edit` on the issue and on the app the error comes
-        from (telemetry reads need `edit`). Encrypted raw-copy attributes are private. Untrusted text.
+        from (telemetry reads need `edit`). Untrusted text.
       parameters:
         - $ref: '#/components/parameters/Cursor'
         - $ref: '#/components/parameters/Limit'
@@ -10476,7 +10476,7 @@ components:
           default: privacy
         raw_copy_days:
           type: integer
-          description: Days to keep the encrypted raw copy of `personal` telemetry values (each end user's values under their own key; design 9.6). `0` keeps no raw copy (the default); 7 is the usual choice; at most 30. A report can hold its visit for up to 30 days. Only consented issue fields can be revealed.
+          description: Days to keep the encrypted raw copy of `personal` telemetry values (each end user's values under their own key; design 9.6). `0` keeps no raw copy (the default); 7 is the usual choice; at most 30.
           minimum: 0
           maximum: 30
           default: 0
