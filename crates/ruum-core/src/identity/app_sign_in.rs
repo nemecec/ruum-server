@@ -185,6 +185,14 @@ pub mod wire {
         pub deployment_id: Uuid,
     }
 
+    fn default_telemetry_mode() -> String {
+        "privacy".into()
+    }
+
+    fn default_widget_position() -> String {
+        "bottom_right".into()
+    }
+
     /// The answer of `POST /deployment` (`404` when the app or the deployment is gone).
     #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
     pub struct DeploymentInfo {
@@ -202,6 +210,18 @@ pub mod wire {
         /// of an older core: a static site.
         #[serde(default)]
         pub sandbox: bool,
+        /// `privacy` or `full` (`AppSettings.telemetry_mode`; previews are always `full`, card
+        /// G-2). Absent in the answer of an older core: `privacy`.
+        #[serde(default = "default_telemetry_mode")]
+        pub telemetry_mode: String,
+        /// `AppSettings.report_widget.enabled` (card G-2). Absent in the answer of an older core:
+        /// `false`.
+        #[serde(default)]
+        pub report_widget_enabled: bool,
+        /// `AppSettings.report_widget.position` (card G-2). Absent in the answer of an older core:
+        /// `bottom_right`.
+        #[serde(default = "default_widget_position")]
+        pub report_widget_position: String,
     }
 
     /// `POST /upstream`: where the instance of a sandbox deployment is (card G-1b). The core
@@ -338,6 +358,125 @@ pub mod wire {
         Platform,
         /// Not a platform credential: the app's own scheme, passed to the app unchanged.
         Foreign,
+    }
+
+    /// The kind of a browser telemetry event (`BrowserEvent.kind` of `gateway.openapi.yaml`).
+    #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+    #[serde(rename_all = "snake_case")]
+    pub enum BrowserEventKind {
+        Error,
+        UnhandledRejection,
+        ConsoleError,
+        FailedRequest,
+        WebVital,
+        Breadcrumb,
+    }
+
+    impl BrowserEventKind {
+        pub fn as_str(self) -> &'static str {
+            match self {
+                BrowserEventKind::Error => "error",
+                BrowserEventKind::UnhandledRejection => "unhandled_rejection",
+                BrowserEventKind::ConsoleError => "console_error",
+                BrowserEventKind::FailedRequest => "failed_request",
+                BrowserEventKind::WebVital => "web_vital",
+                BrowserEventKind::Breadcrumb => "breadcrumb",
+            }
+        }
+    }
+
+    /// A Core Web Vital name (`BrowserEvent.web_vital.name` of `gateway.openapi.yaml`).
+    #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+    pub enum WebVitalName {
+        #[serde(rename = "LCP")]
+        Lcp,
+        #[serde(rename = "INP")]
+        Inp,
+        #[serde(rename = "CLS")]
+        Cls,
+        #[serde(rename = "FCP")]
+        Fcp,
+        #[serde(rename = "TTFB")]
+        Ttfb,
+    }
+
+    impl WebVitalName {
+        /// The telemetry metric name (matches `ruum_core::telemetry::query::SERIES`).
+        pub fn metric_name(self) -> &'static str {
+            match self {
+                WebVitalName::Lcp => "browser.web_vitals.lcp",
+                WebVitalName::Inp => "browser.web_vitals.inp",
+                WebVitalName::Cls => "browser.web_vitals.cls",
+                WebVitalName::Fcp => "browser.web_vitals.fcp",
+                WebVitalName::Ttfb => "browser.web_vitals.ttfb",
+            }
+        }
+    }
+
+    /// A Core Web Vital reading (`BrowserEvent.web_vital`).
+    #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+    pub struct WebVitalWire {
+        pub name: WebVitalName,
+        pub value: f64,
+    }
+
+    /// A field value of a browser event (`string | number | boolean | null`). No `Debug`, so a
+    /// raw value never ends up in a log by accident.
+    #[derive(Clone, PartialEq, Serialize, Deserialize)]
+    #[serde(untagged)]
+    pub enum BrowserFieldValue {
+        Bool(bool),
+        Int(i64),
+        Float(f64),
+        Str(String),
+        Null,
+    }
+
+    /// One cleaned browser event sent from the gateway to the core (`POST /telemetry`, card G-2).
+    /// No `Debug`, so raw event text never reaches logs.
+    #[derive(Clone, PartialEq, Serialize, Deserialize)]
+    pub struct BrowserEventWire {
+        pub kind: BrowserEventKind,
+        #[serde(with = "time::serde::rfc3339")]
+        pub at: time::OffsetDateTime,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub route: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub message: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub template: Option<String>,
+        #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+        pub fields: std::collections::BTreeMap<String, BrowserFieldValue>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub stack: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub web_vital: Option<WebVitalWire>,
+        /// Verified by the gateway against its server-side visit-to-trace map; `None` otherwise.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub trace_id: Option<String>,
+    }
+
+    /// `POST /telemetry`: a cleaned browser telemetry batch from the app gateway (card G-2).
+    /// Authenticated by the gateway's bearer credential; the core checks the deployment and runs
+    /// the telemetry privacy pipeline before storage. No `Debug`.
+    #[derive(Clone, Serialize, Deserialize)]
+    pub struct BrowserTelemetryRequest {
+        pub tenant_id: TenantId,
+        pub app_id: NodeId,
+        pub deployment_id: Uuid,
+        pub environment: AppEnv,
+        /// The gateway-derived visit ID (hash of `__Host-ruum_visit`, never from the body).
+        pub visit: String,
+        /// The gateway-verified pairwise user subject (from the session or anonymous visit).
+        pub user: String,
+        pub events: Vec<BrowserEventWire>,
+    }
+
+    /// The answer of `POST /telemetry` (`202 Accepted`).
+    #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+    pub struct BrowserTelemetryResponse {
+        pub accepted: u64,
+        pub dropped: u64,
     }
 }
 

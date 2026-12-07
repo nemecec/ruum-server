@@ -46,8 +46,11 @@ use ruum_core::runtime::{
     MemoryRegistry, MemoryUsage, OciDigest, RuntimeDriver, RuntimeError, SecretValue, ServiceSpec,
     WorkloadIdentity, WorkloadKind, WorkloadSpec,
 };
+use ruum_core::telemetry::memory::MemoryTelemetryStore;
+use ruum_core::telemetry::source::BrowserSourceAuthenticator;
 use ruum_gateway::proxy::ProxyConfig;
 use ruum_gateway::sandbox::{HoldConfig, HttpSandboxes};
+use ruum_gateway::telemetry::{HttpTelemetrySink, TelemetryConfig};
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 pub const APPS_DOMAIN: &str = "ruumapps.net";
@@ -106,6 +109,8 @@ pub struct World {
     pub instances: Arc<Instances>,
     /// The core's internal listener.
     pub internal: SocketAddr,
+    /// The in-memory telemetry store behind `state.services.telemetry` (for byte-level checks).
+    pub telemetry_store: Arc<MemoryTelemetryStore>,
 }
 
 /// The settings of a world.
@@ -115,6 +120,8 @@ pub struct Opts {
     pub proxy: ProxyConfig,
     /// The core gets no link signer: it serves no static file (the server without S3).
     pub no_static_links: bool,
+    /// Browser script and telemetry settings (card G-2).
+    pub telemetry: TelemetryConfig,
 }
 
 /// The memory driver, with counters of starts and wakes and a delay before each.
@@ -537,6 +544,17 @@ impl World {
                 .with_spec_maker(spec),
         );
         state.services.sandboxes = Some(directory.clone());
+        // Direct handle to the in-memory telemetry store plus a fresh gateway credential (G-2).
+        let telemetry_store = Arc::new(MemoryTelemetryStore::new());
+        let fields = state.services.telemetry.fields().clone();
+        ruum_core::telemetry::query::install(&mut state.services, telemetry_store.clone(), fields);
+        let gw_telemetry_token = format!("t6-gw-telemetry-{}", Uuid::now_v7().simple());
+        state
+            .services
+            .telemetry
+            .set_browser_auth(Arc::new(BrowserSourceAuthenticator::with_token(
+                SecretValue::new(gw_telemetry_token.clone()),
+            )));
         let platform_l = listen().await;
         let internal_l = listen().await;
         let gateway_l = listen().await;
@@ -565,6 +583,11 @@ impl World {
             .map_err(|e| failed("the core client", e))?;
         let sandboxes = HttpSandboxes::new(&format!("http://{internal}"))
             .map_err(|e| failed("the sandbox client", e))?;
+        let telemetry_sink = HttpTelemetrySink::new(
+            &format!("http://{internal}"),
+            Some(SecretValue::new(gw_telemetry_token)),
+        )
+        .map_err(|e| failed("the telemetry sink", e))?;
         let gw = Arc::new(
             Gateway::new(
                 Config {
@@ -578,7 +601,8 @@ impl World {
                 Arc::new(site_files),
             )
             .with_sandboxes(Arc::new(sandboxes), opts.hold)
-            .with_proxy(opts.proxy),
+            .with_proxy(opts.proxy)
+            .with_telemetry(Arc::new(telemetry_sink), opts.telemetry),
         );
         let mut tasks = Vec::new();
         tasks.push(tokio::spawn(async move {
@@ -618,6 +642,7 @@ impl World {
             directory,
             instances,
             internal,
+            telemetry_store,
         })
     }
 
@@ -1390,6 +1415,66 @@ impl GatewayWorld for World {
             .await
             .map_err(|e| failed("GET /v1/me", e.without_url()))?;
         Ok(r.status().as_u16())
+    }
+
+    async fn telemetry_logs(&self, app: &App) -> WorldResult<Vec<serde_json::Value>> {
+        use ruum_core::telemetry::{
+            ATTR_BROWSER_KIND, ATTR_SOURCE, ATTR_USER, ATTR_VISIT, Signal, StoredValue,
+            TelemetryFilter, TelemetryStore as _, attr, counts_for_rollback, log_origin,
+            log_trace_id,
+        };
+        let tid = Self::tenant_id(&app.tenant)?;
+        let aid = Self::node_id(&app.id)?;
+        let mut filter = TelemetryFilter::app(aid);
+        filter.signal = Some(Signal::Logs);
+        let batch = self
+            .telemetry_store
+            .read(tid, &filter)
+            .await
+            .map_err(|e| failed("telemetry read", e))?;
+        Ok(batch
+            .logs
+            .into_iter()
+            .map(|r| {
+                let visit = attr(&r.attributes, ATTR_VISIT)
+                    .and_then(StoredValue::as_text)
+                    .unwrap_or("")
+                    .to_owned();
+                let user = attr(&r.attributes, ATTR_USER)
+                    .and_then(StoredValue::as_text)
+                    .unwrap_or("")
+                    .to_owned();
+                let source = attr(&r.attributes, ATTR_SOURCE)
+                    .and_then(StoredValue::as_text)
+                    .unwrap_or("")
+                    .to_owned();
+                let kind = attr(&r.attributes, ATTR_BROWSER_KIND)
+                    .and_then(StoredValue::as_text)
+                    .unwrap_or("")
+                    .to_owned();
+                let route = attr(&r.attributes, "url.path")
+                    .and_then(StoredValue::as_text)
+                    .map(str::to_owned);
+                serde_json::json!({
+                    "tenant_id": r.source.tenant.to_string(),
+                    "app_id": r.source.app.to_string(),
+                    "deployment_id": r.source.deployment.to_string(),
+                    "environment": r.source.environment.as_str(),
+                    "origin": log_origin(&r).as_str(),
+                    "source": source,
+                    "kind": kind,
+                    "rollback_signal": counts_for_rollback(&r),
+                    "visit": visit,
+                    "user": user,
+                    "route": route,
+                    "trace_id": log_trace_id(&r),
+                    "message": r.text,
+                    "template": r.template,
+                    "fields": r.fields,
+                    "attributes": r.attributes,
+                })
+            })
+            .collect())
     }
 }
 

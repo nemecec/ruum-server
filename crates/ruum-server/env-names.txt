@@ -138,6 +138,8 @@ RUUM_TELEMETRY_HTTP_LISTEN optional
 RUUM_TELEMETRY_COLLECTOR_URL optional
 RUUM_TELEMETRY_COLLECTOR_TOKEN_FILE optional
 RUUM_TELEMETRY_SHIPPER_STATE optional
+# The app gateway's credential for browser telemetry (card G-2; wiring.rs). Off without the file.
+RUUM_GATEWAY_TELEMETRY_TOKEN_FILE optional
 RUUM_LOKI_URL optional
 RUUM_MIMIR_URL optional
 RUUM_TEMPO_URL optional

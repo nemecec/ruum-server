@@ -26,12 +26,20 @@
 //!   app, per tenant and in all; `RUUM_GATEWAY_UPSTREAM_TIMEOUT` (60): until the head of an app's
 //!   answer; `RUUM_GATEWAY_WS_IDLE` (600): an idle WebSocket closes. Where an instance runs comes
 //!   from the core's internal listener (`RUUM_GATEWAY_INTERNAL_URL`), never from a setting.
+//! - Browser telemetry (card G-2): `RUUM_GATEWAY_TELEMETRY_TOKEN_FILE` (optional): the file
+//!   holding the bearer credential the gateway sends to the core's internal browser-telemetry
+//!   route (never an environment value); without it telemetry batches fail closed.
+//!   `RUUM_GATEWAY_REPORTS_WIDGET_ENABLED` (`on`/`off`, default `off`): server switch for the
+//!   report widget button in `/.ruum/v1/script.js` (stays off until card G-4).
 
 use ruum_gateway::core_api::HttpCore;
 use ruum_gateway::host::PgHostLookup;
 use ruum_gateway::proxy::ProxyConfig;
 use ruum_gateway::sandbox::{HoldConfig, HttpSandboxes};
 use ruum_gateway::static_files::HttpSiteFiles;
+use ruum_gateway::telemetry::{
+    HttpTelemetrySink, NoTelemetrySink, TelemetryConfig, TelemetrySink,
+};
 use ruum_gateway::token::UserTokenSigner;
 use ruum_gateway::{Config, Gateway};
 use std::path::PathBuf;
@@ -79,6 +87,17 @@ fn hold_config() -> Result<HoldConfig, String> {
     })
 }
 
+fn switch(name: &str, default: bool) -> Result<bool, String> {
+    match var(name) {
+        None => Ok(default),
+        Some(v) => match v.to_ascii_lowercase().as_str() {
+            "on" | "true" | "1" => Ok(true),
+            "off" | "false" | "0" => Ok(false),
+            _ => Err(format!("{name} must be on or off")),
+        },
+    }
+}
+
 fn proxy_config() -> Result<ProxyConfig, String> {
     let d = ProxyConfig::default();
     Ok(ProxyConfig {
@@ -114,6 +133,17 @@ async fn run() -> Result<(), String> {
     let core = HttpCore::new(&internal).map_err(|e| e.to_string())?;
     let sandboxes = HttpSandboxes::new(&internal).map_err(|e| e.to_string())?;
     let sites = HttpSiteFiles::new(&internal).map_err(|e| e.to_string())?;
+    let telemetry_sink: Arc<dyn TelemetrySink> = match var("RUUM_GATEWAY_TELEMETRY_TOKEN_FILE") {
+        Some(path) => Arc::new(
+            HttpTelemetrySink::from_token_file(&internal, std::path::Path::new(&path))
+                .map_err(|e| e.to_string())?,
+        ),
+        None => Arc::new(NoTelemetrySink),
+    };
+    let telemetry_config = TelemetryConfig {
+        report_widget_enabled: switch("RUUM_GATEWAY_REPORTS_WIDGET_ENABLED", false)?,
+        ..TelemetryConfig::default()
+    };
     let gw = Arc::new(
         Gateway::new(
             config,
@@ -123,7 +153,8 @@ async fn run() -> Result<(), String> {
             Arc::new(sites),
         )
         .with_sandboxes(Arc::new(sandboxes), hold_config()?)
-        .with_proxy(proxy_config()?),
+        .with_proxy(proxy_config()?)
+        .with_telemetry(telemetry_sink, telemetry_config),
     );
     let listener = tokio::net::TcpListener::bind(&bind)
         .await

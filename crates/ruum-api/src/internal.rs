@@ -199,21 +199,35 @@ pub fn router(app: AppState, config: TlsAskConfig) -> Router {
 pub mod gateway {
     use crate::state::AppState;
     use axum::Router;
+    use axum::body::Body;
     use axum::extract::{Json, State};
-    use axum::http::StatusCode;
+    use axum::http::{HeaderMap, StatusCode, header};
     use axum::response::{IntoResponse, Response};
     use axum::routing::post;
-    use ruum_core::apps::settings::Access;
+    use ruum_core::apps::settings::{Access, WidgetPosition};
     use ruum_core::apps::store::{DeploymentState, Environment};
     use ruum_core::authz::{ObjectRef, Role, SubjectRef};
     use ruum_core::identity::app_sign_in::wire::{
-        AgentAnswer, AgentRequest, DeploymentInfo, DeploymentQuery, EndSessionRequest, PREFIX,
+        AgentAnswer, AgentRequest, BrowserEventKind, BrowserFieldValue, BrowserTelemetryRequest,
+        BrowserTelemetryResponse, DeploymentInfo, DeploymentQuery, EndSessionRequest, PREFIX,
         RedeemRequest, RedeemResponse, STATIC_MISSING_HEADER, SessionInfo, SessionRequest,
         StaticFileLink, StaticFileQuery, UpstreamAnswer, UpstreamQuery,
     };
     use ruum_core::identity::app_sign_in::{AppBinding, AppEnv, pairwise};
+    use ruum_core::runtime::Environment as RuntimeEnvironment;
+    use ruum_core::telemetry::source::BearerToken;
+    use ruum_core::telemetry::{
+        AttrValue, Attribute, BrowserBatchInput, BrowserLogInput, BrowserMeta, LogBody, LogRecord,
+        MetricKind, MetricPoint, Severity, SourceIdentity,
+    };
     use ruum_core::{NodeId, TenantId, UserId};
     use uuid::Uuid;
+
+    /// The largest internal browser telemetry body accepted from the gateway (64 KiB client
+    /// batch plus gateway envelope).
+    pub const MAX_INTERNAL_TELEMETRY_BYTES: usize = 128 * 1024;
+    /// The most browser events in one batch (`TelemetryBatch.events.maxItems`).
+    pub const MAX_BROWSER_EVENTS: usize = 50;
 
     /// The routes under [`PREFIX`].
     pub fn router(app: AppState) -> Router {
@@ -225,6 +239,7 @@ pub mod gateway {
             .route(&format!("{PREFIX}/agent"), post(agent))
             .route(&format!("{PREFIX}/upstream"), post(upstream))
             .route(&format!("{PREFIX}/static/file"), post(static_file))
+            .route(&format!("{PREFIX}/telemetry"), post(telemetry))
             // Each request gets its own authz freshness floor, as on the public router (decision
             // 0002-4). Without it the floor helpers do nothing here, and a check falls back to
             // this process's own last token: a revoke made on another replica could still pass.
@@ -285,6 +300,17 @@ pub mod gateway {
             public_approved,
             serving,
             sandbox: ruum_core::apps::sandboxes::is_sandbox(dep.manifest.as_ref()),
+            telemetry_mode: match environment {
+                AppEnv::Preview => "full".into(),
+                AppEnv::Live => row.settings.telemetry_mode.as_str().into(),
+            },
+            report_widget_enabled: row.settings.report_widget.enabled,
+            report_widget_position: match row.settings.report_widget.position {
+                WidgetPosition::BottomRight => "bottom_right".into(),
+                WidgetPosition::BottomLeft => "bottom_left".into(),
+                WidgetPosition::TopRight => "top_right".into(),
+                WidgetPosition::TopLeft => "top_left".into(),
+            },
         }))
     }
 
@@ -546,6 +572,186 @@ pub mod gateway {
         match agent_answer(&s, &r).await {
             Ok(a) => Json(a).into_response(),
             Err(e) => failed("agent", e),
+        }
+    }
+
+    /// Extracts a single `Authorization: Bearer <token>` header, or `None` when absent,
+    /// malformed or repeated.
+    fn gateway_bearer(headers: &HeaderMap) -> Option<BearerToken> {
+        let mut all = headers.get_all(header::AUTHORIZATION).iter();
+        let (Some(v), None) = (all.next(), all.next()) else {
+            return None;
+        };
+        let token = v
+            .to_str()
+            .ok()
+            .and_then(|s| s.split_once(' '))
+            .filter(|(scheme, _)| scheme.eq_ignore_ascii_case("bearer"))
+            .map(|(_, t)| t.trim())
+            .filter(|t| !t.is_empty())?;
+        Some(BearerToken::new(token))
+    }
+
+    fn map_field_value(v: BrowserFieldValue) -> Option<AttrValue> {
+        match v {
+            BrowserFieldValue::Str(s) => Some(AttrValue::Str(s)),
+            BrowserFieldValue::Int(i) => Some(AttrValue::Int(i)),
+            BrowserFieldValue::Float(f) if f.is_finite() => Some(AttrValue::Float(f)),
+            BrowserFieldValue::Float(_) | BrowserFieldValue::Null => None,
+            BrowserFieldValue::Bool(b) => Some(AttrValue::Bool(b)),
+        }
+    }
+
+    /// `POST /internal/gateway/v1/telemetry` (card G-2): accepts a cleaned browser telemetry
+    /// batch from the app gateway, authenticates it as the `browser` source, checks the
+    /// deployment, and runs the privacy pipeline before storage.
+    async fn telemetry(State(s): State<AppState>, headers: HeaderMap, body: Body) -> Response {
+        // 1. Authenticate the gateway credential before reading the body.
+        let bearer = gateway_bearer(&headers);
+        let Ok(proof) = s
+            .services
+            .telemetry
+            .browser_auth()
+            .authenticate(bearer.as_ref())
+        else {
+            return StatusCode::UNAUTHORIZED.into_response();
+        };
+        // 2. Enforce body size cap before parsing.
+        if let Some(len) = headers
+            .get(header::CONTENT_LENGTH)
+            .and_then(|v| v.to_str().ok())
+            .and_then(|s| s.trim().parse::<usize>().ok())
+            && len > MAX_INTERNAL_TELEMETRY_BYTES
+        {
+            return StatusCode::PAYLOAD_TOO_LARGE.into_response();
+        }
+        let Ok(bytes) = axum::body::to_bytes(body, MAX_INTERNAL_TELEMETRY_BYTES).await else {
+            return StatusCode::PAYLOAD_TOO_LARGE.into_response();
+        };
+        let Ok(req) = serde_json::from_slice::<BrowserTelemetryRequest>(&bytes) else {
+            return StatusCode::BAD_REQUEST.into_response();
+        };
+        if req.events.len() > MAX_BROWSER_EVENTS
+            || req.visit.is_empty()
+            || req.visit.len() > 128
+            || req.user.is_empty()
+            || req.user.len() > 128
+        {
+            return StatusCode::BAD_REQUEST.into_response();
+        }
+        // 3. Check the deployment in the core's own store (fail closed on unknown/non-serving).
+        let info = match deployment_info(&s, req.tenant_id, req.app_id, req.deployment_id).await {
+            Ok(Some(info)) if info.serving && info.environment == req.environment => info,
+            Ok(_) => return StatusCode::NOT_FOUND.into_response(),
+            Err(e) => return failed("browser telemetry deployment", e),
+        };
+        match app_in_trash(&s, req.tenant_id, req.app_id).await {
+            Ok(false) => {}
+            Ok(true) => return StatusCode::NOT_FOUND.into_response(),
+            Err(e) => return failed("browser telemetry app", e),
+        }
+        let identity = SourceIdentity {
+            tenant: req.tenant_id,
+            app: req.app_id,
+            deployment: req.deployment_id,
+            environment: match info.environment {
+                AppEnv::Live => RuntimeEnvironment::Live,
+                AppEnv::Preview => RuntimeEnvironment::Preview,
+            },
+        };
+        let meta = BrowserMeta {
+            visit: req.visit,
+            user: req.user,
+        };
+        // Defense in depth: enforce privacy mode on the core too.
+        let privacy_only = info.environment == AppEnv::Live && info.telemetry_mode != "full";
+        let mut input = BrowserBatchInput::default();
+        let mut pre_dropped: u64 = 0;
+        for ev in req.events {
+            if privacy_only
+                && matches!(
+                    ev.kind,
+                    BrowserEventKind::Breadcrumb | BrowserEventKind::FailedRequest
+                )
+            {
+                pre_dropped += 1;
+                continue;
+            }
+            if ev.kind == BrowserEventKind::WebVital {
+                match ev.web_vital {
+                    Some(wv) if wv.value.is_finite() && wv.value >= 0.0 => {
+                        input.metrics.push(MetricPoint {
+                            time: ev.at,
+                            name: wv.name.metric_name().to_owned(),
+                            kind: MetricKind::Histogram,
+                            value: wv.value,
+                            labels: Vec::new(),
+                        });
+                    }
+                    _ => pre_dropped += 1,
+                }
+                continue;
+            }
+            let severity = match ev.kind {
+                BrowserEventKind::Error
+                | BrowserEventKind::UnhandledRejection
+                | BrowserEventKind::ConsoleError => Severity::Error,
+                BrowserEventKind::FailedRequest => Severity::Warn,
+                BrowserEventKind::Breadcrumb => Severity::Info,
+                BrowserEventKind::WebVital => unreachable!(),
+            };
+            let fields: Vec<Attribute> = ev
+                .fields
+                .into_iter()
+                .take(30)
+                .filter_map(|(k, v)| map_field_value(v).map(|val| Attribute { key: k, value: val }))
+                .collect();
+            let (body, mut attributes) = match ev.template {
+                Some(t) if !t.is_empty() => (
+                    LogBody::Template {
+                        template: t,
+                        fields,
+                    },
+                    Vec::new(),
+                ),
+                _ => (LogBody::Text(ev.message.unwrap_or_default()), fields),
+            };
+            if let Some(stack) = ev.stack
+                && !stack.is_empty()
+            {
+                attributes.push(Attribute::new("exception.stacktrace", stack));
+            }
+            input.logs.push(BrowserLogInput {
+                record: LogRecord {
+                    time: ev.at,
+                    severity,
+                    body,
+                    attributes,
+                },
+                kind: ev.kind.as_str().to_owned(),
+                route: ev.route,
+                trace_id: ev.trace_id,
+            });
+        }
+        match s
+            .services
+            .telemetry
+            .ingest_browser(&proof, &identity, &meta, input)
+            .await
+        {
+            Ok(report) => {
+                let accepted = report.stored_logs + report.stored_metrics;
+                let pipeline_dropped: u64 = report.dropped.values().copied().sum();
+                (
+                    StatusCode::ACCEPTED,
+                    Json(BrowserTelemetryResponse {
+                        accepted,
+                        dropped: pre_dropped + pipeline_dropped,
+                    }),
+                )
+                    .into_response()
+            }
+            Err(e) => failed("browser telemetry ingest", e),
         }
     }
 }

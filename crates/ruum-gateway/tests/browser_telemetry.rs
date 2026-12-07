@@ -1,0 +1,725 @@
+//! End-to-end tests of card G-2 (browser script and frontend telemetry): real `ruum-gateway`
+//! HTTP listener -> real `ruum-api` internal listener -> real `ruum-core` `TelemetryService` ->
+//! `MemoryTelemetryStore`.
+
+mod support;
+
+use support::*;
+
+use ruum_core::apps::settings::{SettingsInput, TelemetryMode, WidgetInput};
+use ruum_core::runtime::Environment as RuntimeEnv;
+use ruum_core::telemetry::{
+    ATTR_ROLLBACK_SIGNAL, ATTR_SOURCE, ATTR_USER, ATTR_VISIT, LogOrigin, Signal, StoredValue,
+    TelemetryFilter, TelemetryStore as _, attr, counts_for_rollback, is_browser_log, log_origin,
+    log_trace_id,
+};
+use ruum_gateway::telemetry::{
+    BUILT_SCRIPT, MAX_BATCH_BYTES, TelemetryConfig, TelemetryRateLimits,
+};
+use ruum_testkit::gateway::{self, Access, Env, GatewayWorld, Relation, Req};
+use serde_json::json;
+use std::time::Duration;
+
+async fn sign_in_cookies(w: &World, u: &gateway::User, host: &str) -> (String, String, String) {
+    let (target, nonce) = code_for(w, u, host).await;
+    let cb = w
+        .gateway_get(host, &target, Some(&format!("__Host-ruum_auth={nonce}")))
+        .await
+        .unwrap();
+    assert_eq!(cb.status, 302);
+    let session = cookie_value(&cb, "__Host-ruum_app").expect("app session cookie");
+    let first = w
+        .gateway_get(host, "/", Some(&format!("__Host-ruum_app={session}")))
+        .await
+        .unwrap();
+    assert_eq!(first.status, 200);
+    let visit = cookie_value(&first, "__Host-ruum_visit").expect("visit cookie");
+    let header = format!("__Host-ruum_app={session}; __Host-ruum_visit={visit}");
+    (header, session, visit)
+}
+
+async fn send_req(w: &World, req: Req) -> gateway::Resp {
+    gateway::http::send(w.gateway, &req, Duration::from_secs(20))
+        .await
+        .expect("gateway response")
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn privacy_mode_strips_queries_ips_cookies_bodies_and_form_values_end_to_end() {
+    let w = World::new().await.unwrap();
+    let (t, a, u, host) = app_scene(&w).await;
+    let (cookies, session_secret, visit_secret) = sign_in_cookies(&w, &u, &host).await;
+
+    // Script in privacy mode: served from the gateway, matches BUILT_SCRIPT, sets no cookies.
+    let script = send_req(
+        &w,
+        Req::get(&host, "/.ruum/v1/script.js").header("Cookie", &cookies),
+    )
+    .await;
+    assert_eq!(script.status, 200);
+    assert!(
+        script
+            .header("content-type")
+            .unwrap_or("")
+            .contains("javascript")
+    );
+    assert!(script.set_cookies().is_empty(), "script sets no cookies");
+    let script_text = script.text();
+    assert!(script_text.contains(BUILT_SCRIPT));
+    assert!(script_text.contains("\"mode\":\"privacy\""));
+    assert!(script_text.contains("\"widget\":false"));
+
+    // Send a text/plain batch (as navigator.sendBeacon does) containing privacy-sensitive data
+    // plus full-mode-only events and Core Web Vitals.
+    let now = ruum_core::now()
+        .format(&time::format_description::well_known::Rfc3339)
+        .unwrap();
+    let payload = json!({
+        "visit": "forged-visit-g2",
+        "app_id": uuid::Uuid::now_v7().to_string(),
+        "tenant_id": uuid::Uuid::now_v7().to_string(),
+        "resource": { "ruum.tenant": "forged-tenant" },
+        "events": [
+            {
+                "kind": "error",
+                "at": now,
+                "route": "/plants/7?secret_q=abc123&email=kati@example.test#frag-secret",
+                "message": format!("Boom at https://{host}/plants/7?secret_q=abc123#frag-secret from 203.0.113.42 and 2001:db8::9 cookie __Host-ruum_app={session_secret}"),
+                "stack": format!("at boom (https://{host}/app.js?secret_q=abc123#frag-secret:14:9)"),
+                "fields": {
+                    "ip": "203.0.113.42",
+                    "client_ip": "198.51.100.5",
+                    "cookie": format!("__Host-ruum_app={session_secret}"),
+                    "request_body": "secret-request-body-xyz",
+                    "response_body": "secret-response-body-xyz",
+                    "form_data": "secret-form-value-xyz",
+                    "input_value": "hunter2-form-secret",
+                    "visit": "forged-visit-g2",
+                    "ruum.tenant": "forged-tenant",
+                    "note": "https://example.test/p?secret_q=in-field"
+                }
+            },
+            {
+                "kind": "breadcrumb",
+                "at": now,
+                "route": "/plants/7?secret_q=bc",
+                "message": "click button secret-breadcrumb-marker"
+            },
+            {
+                "kind": "failed_request",
+                "at": now,
+                "route": "/plants/7",
+                "message": "POST /api/save?secret_q=fr -> 500",
+                "fields": { "method": "POST", "status": 500 }
+            },
+            {
+                "kind": "web_vital",
+                "at": now,
+                "route": "/plants/7?secret_q=wv",
+                "web_vital": { "name": "LCP", "value": 1234.5 }
+            },
+            {
+                "kind": "web_vital",
+                "at": now,
+                "route": "/plants/7",
+                "web_vital": { "name": "CLS", "value": 0.04 }
+            }
+        ]
+    });
+    let resp = send_req(
+        &w,
+        Req::post(&host, "/.ruum/v1/telemetry")
+            .header("Cookie", &cookies)
+            .header("Content-Type", "text/plain; charset=utf-8")
+            .header("X-Forwarded-For", "203.0.113.99")
+            .body(serde_json::to_vec(&payload).unwrap()),
+    )
+    .await;
+    assert_eq!(resp.status, 202, "{}", resp.short_body());
+
+    // Inspect the ENTIRE in-memory store dump byte-for-byte.
+    let dump = String::from_utf8(w.telemetry_store.dump()).unwrap();
+    for forbidden in [
+        "secret_q",
+        "abc123",
+        "frag-secret",
+        "kati@example.test",
+        "203.0.113.42",
+        "203.0.113.99",
+        "198.51.100.5",
+        "2001:db8::9",
+        session_secret.as_str(),
+        visit_secret.as_str(),
+        "secret-request-body-xyz",
+        "secret-response-body-xyz",
+        "secret-form-value-xyz",
+        "hunter2-form-secret",
+        "forged-visit-g2",
+        "forged-tenant",
+        "secret-breadcrumb-marker",
+    ] {
+        assert!(
+            !dump.contains(forbidden),
+            "privacy leak: {forbidden:?} reached the telemetry store:\n{dump}"
+        );
+    }
+
+    // Verify stored log record details and rollback/source markers.
+    let tid = World::tenant_id(&t).unwrap();
+    let aid = World::node_id(&a.id).unwrap();
+    let mut filter = TelemetryFilter::app(aid);
+    filter.origin = Some(LogOrigin::Frontend);
+    let stored = w.telemetry_store.read(tid, &filter).await.unwrap();
+    assert_eq!(
+        stored.logs.len(),
+        1,
+        "privacy mode must drop breadcrumb and failed_request"
+    );
+    let log = &stored.logs[0];
+    assert_eq!(log_origin(log), LogOrigin::Frontend);
+    assert!(is_browser_log(log));
+    assert!(!counts_for_rollback(log));
+    assert_eq!(
+        attr(&log.attributes, ATTR_SOURCE).and_then(StoredValue::as_text),
+        Some("browser")
+    );
+    assert_eq!(
+        attr(&log.attributes, ATTR_ROLLBACK_SIGNAL),
+        Some(&StoredValue::Bool(false))
+    );
+    assert_eq!(
+        attr(&log.attributes, "url.path").and_then(StoredValue::as_text),
+        Some("/plants/7")
+    );
+    let stack = attr(&log.attributes, "exception.stacktrace")
+        .and_then(StoredValue::as_text)
+        .unwrap_or("");
+    assert!(
+        stack.contains(&format!("https://{host}/app.js:14:9")),
+        "stack should preserve file:line:col without query: {stack}"
+    );
+    assert!(
+        attr(&log.attributes, ATTR_VISIT)
+            .and_then(StoredValue::as_text)
+            .is_some_and(|v| v.starts_with("v_"))
+    );
+    assert!(
+        attr(&log.attributes, ATTR_USER)
+            .and_then(StoredValue::as_text)
+            .is_some_and(|u| u.starts_with("pairwise:"))
+    );
+
+    // Core Web Vitals stored as metrics and marked as non-rollback browser signals.
+    let mut mf = TelemetryFilter::app(aid);
+    mf.signal = Some(Signal::Metrics);
+    let metrics = w.telemetry_store.read(tid, &mf).await.unwrap();
+    let names: Vec<&str> = metrics.metrics.iter().map(|m| m.name.as_str()).collect();
+    assert!(names.contains(&"browser.web_vitals.lcp"), "{names:?}");
+    assert!(names.contains(&"browser.web_vitals.cls"), "{names:?}");
+    for m in &metrics.metrics {
+        assert_eq!(
+            attr(&m.labels, ATTR_ROLLBACK_SIGNAL),
+            Some(&StoredValue::Bool(false))
+        );
+    }
+
+    // Privacy-mode drops were counted.
+    let stats = w.gw.telemetry.stats.snapshot();
+    assert_eq!(stats.dropped_privacy_events, 2);
+    assert_eq!(stats.accepted_batches, 1);
+    assert_eq!(stats.accepted_events, 3);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn full_mode_records_breadcrumbs_and_failed_requests_without_queries_or_bodies() {
+    let w = World::new().await.unwrap();
+    let (t, a, u, host) = app_scene(&w).await;
+    let tid = World::tenant_id(&t).unwrap();
+    let aid = World::node_id(&a.id).unwrap();
+    let ctx = w.owner_ctx(tid).unwrap();
+    w.state
+        .services
+        .apps
+        .update_settings(
+            &ctx,
+            aid,
+            SettingsInput {
+                telemetry_mode: Some(TelemetryMode::Full),
+                ..Default::default()
+            },
+            None,
+        )
+        .await
+        .unwrap();
+
+    let (cookies, _, _) = sign_in_cookies(&w, &u, &host).await;
+    let script = send_req(
+        &w,
+        Req::get(&host, "/.ruum/v1/script.js").header("Cookie", &cookies),
+    )
+    .await;
+    assert_eq!(script.status, 200);
+    assert!(script.text().contains("\"mode\":\"full\""));
+
+    let now = ruum_core::now()
+        .format(&time::format_description::well_known::Rfc3339)
+        .unwrap();
+    let resp = send_req(
+        &w,
+        Req::post(&host, "/.ruum/v1/telemetry")
+            .header("Cookie", &cookies)
+            .json(&json!({
+                "events": [
+                    {
+                        "kind": "breadcrumb",
+                        "at": now,
+                        "route": "/orders?secret=1",
+                        "message": "click button Save"
+                    },
+                    {
+                        "kind": "failed_request",
+                        "at": now,
+                        "route": "/orders?secret=2",
+                        "message": "POST /api/orders?secret=3 -> 502",
+                        "fields": {
+                            "method": "POST",
+                            "status": 502,
+                            "request_body": "never-store-body"
+                        }
+                    }
+                ]
+            })),
+    )
+    .await;
+    assert_eq!(resp.status, 202);
+
+    let logs = w.telemetry_logs(&a).await.unwrap();
+    assert_eq!(logs.len(), 2);
+    let dump = String::from_utf8(w.telemetry_store.dump()).unwrap();
+    assert!(!dump.contains("secret="), "{dump}");
+    assert!(!dump.contains("never-store-body"), "{dump}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn preview_host_is_stored_as_preview_and_always_full() {
+    let w = World::new().await.unwrap();
+    let (t, a, u, live_host) = app_scene(&w).await;
+    // Preview needs edit (`open_preview`). App stays in default `privacy` mode.
+    w.grant(&u, &a, &Relation::Edit).await.unwrap();
+    let prev = w
+        .seed_deployment(
+            &a,
+            Env::Preview,
+            &gateway::files(&[("index.html", b"preview")]),
+            None,
+        )
+        .await
+        .unwrap();
+    let prev_host = format!("{}--garden.acme.{APPS_DOMAIN}", prev.short_id);
+    let (prev_cookies, _, _) = sign_in_cookies(&w, &u, &prev_host).await;
+    let (live_cookies, _, _) = sign_in_cookies(&w, &u, &live_host).await;
+
+    // Preview script is always full even though the app setting is privacy.
+    let script = send_req(
+        &w,
+        Req::get(&prev_host, "/.ruum/v1/script.js").header("Cookie", &prev_cookies),
+    )
+    .await;
+    assert_eq!(script.status, 200);
+    assert!(script.text().contains("\"mode\":\"full\""));
+
+    let now = ruum_core::now()
+        .format(&time::format_description::well_known::Rfc3339)
+        .unwrap();
+    let batch = json!({
+        "events": [
+            {
+                "kind": "error",
+                "at": now,
+                "route": "/checkout",
+                "message": "preview boom",
+                "fields": { "customer": "same-person-value" }
+            },
+            {
+                "kind": "breadcrumb",
+                "at": now,
+                "route": "/checkout",
+                "message": "click button Pay"
+            }
+        ]
+    });
+    assert_eq!(
+        send_req(
+            &w,
+            Req::post(&prev_host, "/.ruum/v1/telemetry")
+                .header("Cookie", &prev_cookies)
+                .json(&batch),
+        )
+        .await
+        .status,
+        202
+    );
+    assert_eq!(
+        send_req(
+            &w,
+            Req::post(&live_host, "/.ruum/v1/telemetry")
+                .header("Cookie", &live_cookies)
+                .json(&batch),
+        )
+        .await
+        .status,
+        202
+    );
+
+    let tid = World::tenant_id(&t).unwrap();
+    let aid = World::node_id(&a.id).unwrap();
+    let mut pf = TelemetryFilter::app(aid);
+    pf.environment = Some(RuntimeEnv::Preview);
+    let preview_stored = w.telemetry_store.read(tid, &pf).await.unwrap();
+    assert_eq!(
+        preview_stored.logs.len(),
+        2,
+        "preview keeps both error and breadcrumb"
+    );
+    for l in &preview_stored.logs {
+        assert_eq!(l.source.environment, RuntimeEnv::Preview);
+        assert_eq!(l.source.deployment.to_string(), prev.id);
+    }
+
+    // Preview pseudonym key is isolated from live (O-2 finding 1).
+    let mut lf = TelemetryFilter::app(aid);
+    lf.environment = Some(RuntimeEnv::Live);
+    let live_stored = w.telemetry_store.read(tid, &lf).await.unwrap();
+    assert_eq!(live_stored.logs.len(), 1);
+    let p_cust = attr(&preview_stored.logs[0].attributes, "customer").and_then(StoredValue::as_pseudonym);
+    let l_cust = attr(&live_stored.logs[0].attributes, "customer").and_then(StoredValue::as_pseudonym);
+    assert!(p_cust.is_some() && l_cust.is_some() && p_cust != l_cust);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn platform_refuses_without_session_and_public_accepts_anonymous() {
+    let w = World::new().await.unwrap();
+    let t = w.seed_tenant("acme").await.unwrap();
+    w.set_public_approval(&t, true).await.unwrap();
+    let pub_app = w.seed_app(&t, "open", Access::Public).await.unwrap();
+    let dep = w
+        .seed_deployment(
+            &pub_app,
+            Env::Live,
+            &gateway::files(&[("index.html", b"open")]),
+            None,
+        )
+        .await
+        .unwrap();
+    w.set_live(&pub_app, &dep).await.unwrap();
+    let pub_host = format!("open.acme.{APPS_DOMAIN}");
+
+    let now = ruum_core::now()
+        .format(&time::format_description::well_known::Rfc3339)
+        .unwrap();
+    let body = json!({
+        "events": [{ "kind": "error", "at": now, "message": "anon error" }]
+    });
+
+    // Cross-origin request is refused (403).
+    let cross = send_req(
+        &w,
+        Req::post(&pub_host, "/.ruum/v1/telemetry")
+            .header("Origin", "https://evil.example")
+            .json(&body),
+    )
+    .await;
+    assert_eq!(cross.status, 403);
+
+    // Same-origin anonymous request on approved public app succeeds (202) and sets visit cookie.
+    let ok = send_req(
+        &w,
+        Req::post(&pub_host, "/.ruum/v1/telemetry")
+            .header("Origin", &format!("https://{pub_host}"))
+            .json(&body),
+    )
+    .await;
+    assert_eq!(ok.status, 202);
+    assert!(cookie_value(&ok, "__Host-ruum_visit").is_some());
+
+    let logs = w.telemetry_logs(&pub_app).await.unwrap();
+    assert_eq!(logs.len(), 1);
+    assert!(
+        logs[0]["user"]
+            .as_str()
+            .unwrap_or("")
+            .starts_with("anonymous:")
+    );
+    assert!(logs[0]["visit"].as_str().unwrap_or("").starts_with("v_"));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn batch_over_64kib_gets_413_and_over_50_events_gets_400() {
+    let w = World::new().await.unwrap();
+    let (_, a, u, host) = app_scene(&w).await;
+    let (cookies, _, _) = sign_in_cookies(&w, &u, &host).await;
+
+    let big = vec![b'a'; MAX_BATCH_BYTES + 1];
+    let r = send_req(
+        &w,
+        Req::post(&host, "/.ruum/v1/telemetry")
+            .header("Cookie", &cookies)
+            .header("Content-Type", "application/json")
+            .body(big),
+    )
+    .await;
+    assert_eq!(r.status, 413);
+
+    let now = ruum_core::now()
+        .format(&time::format_description::well_known::Rfc3339)
+        .unwrap();
+    let too_many: Vec<_> = (0..51)
+        .map(|i| json!({ "kind": "error", "at": now, "message": format!("e{i}") }))
+        .collect();
+    let r = send_req(
+        &w,
+        Req::post(&host, "/.ruum/v1/telemetry")
+            .header("Cookie", &cookies)
+            .json(&json!({ "events": too_many })),
+    )
+    .await;
+    assert_eq!(r.status, 400);
+    assert!(w.telemetry_logs(&a).await.unwrap().is_empty());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn rate_limits_return_429_and_count_dropped_events() {
+    let opts = Opts {
+        telemetry: TelemetryConfig {
+            report_widget_enabled: false,
+            limits: TelemetryRateLimits {
+                visitor_batches_per_window: 2,
+                visitor_events_per_window: 10,
+                app_batches_per_window: 3,
+                app_events_per_window: 20,
+                max_visitors: 100,
+                max_apps: 100,
+                window: Duration::from_secs(60),
+            },
+        },
+        ..Opts::default()
+    };
+    let w = World::with(opts).await.unwrap();
+    let (t, a, u1, host) = app_scene(&w).await;
+    let u2 = w.seed_user(&t, "kati").await.unwrap();
+    w.grant(&u2, &a, &Relation::View).await.unwrap();
+    let (c1, _, _) = sign_in_cookies(&w, &u1, &host).await;
+    let (c2, _, _) = sign_in_cookies(&w, &u2, &host).await;
+
+    let now = ruum_core::now()
+        .format(&time::format_description::well_known::Rfc3339)
+        .unwrap();
+    let batch = json!({
+        "events": [
+            { "kind": "error", "at": now, "message": "e1" },
+            { "kind": "error", "at": now, "message": "e2" }
+        ]
+    });
+
+    // Visitor 1: 2 batches pass, 3rd gets 429 (visitor limit).
+    for _ in 0..2 {
+        assert_eq!(
+            send_req(
+                &w,
+                Req::post(&host, "/.ruum/v1/telemetry")
+                    .header("Cookie", &c1)
+                    .json(&batch),
+            )
+            .await
+            .status,
+            202
+        );
+    }
+    let refused_v = send_req(
+        &w,
+        Req::post(&host, "/.ruum/v1/telemetry")
+            .header("Cookie", &c1)
+            .json(&batch),
+    )
+    .await;
+    assert_eq!(refused_v.status, 429);
+    assert!(refused_v.header("retry-after").is_some());
+
+    // Visitor 2: 1 batch passes (app hits 3), 2nd gets 429 (app limit).
+    assert_eq!(
+        send_req(
+            &w,
+            Req::post(&host, "/.ruum/v1/telemetry")
+                .header("Cookie", &c2)
+                .json(&batch),
+        )
+        .await
+        .status,
+        202
+    );
+    let refused_a = send_req(
+        &w,
+        Req::post(&host, "/.ruum/v1/telemetry")
+            .header("Cookie", &c2)
+            .json(&batch),
+    )
+    .await;
+    assert_eq!(refused_a.status, 429);
+
+    let stats = w.gw.telemetry.stats.snapshot();
+    assert_eq!(stats.dropped_rate_limit_batches, 2);
+    assert_eq!(stats.dropped_rate_limit_events, 4);
+    assert_eq!(w.telemetry_logs(&a).await.unwrap().len(), 6);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn trace_id_is_linked_only_when_in_the_visit_map() {
+    let w = World::new().await.unwrap();
+    let (t, a, u, host) = app_scene(&w).await;
+    let (cookies, session_secret, visit_secret) = sign_in_cookies(&w, &u, &host).await;
+
+    let known_trace = "0af7651916cd43dd8448eb211c80319c";
+    let forged_trace = "11111111111111111111111111111111";
+    w.gw.visits.record(
+        &visit_secret,
+        Some(&session_secret),
+        known_trace.to_owned(),
+    );
+
+    let now = ruum_core::now()
+        .format(&time::format_description::well_known::Rfc3339)
+        .unwrap();
+    let resp = send_req(
+        &w,
+        Req::post(&host, "/.ruum/v1/telemetry")
+            .header("Cookie", &cookies)
+            .json(&json!({
+                "events": [
+                    { "kind": "error", "at": now, "message": "known", "trace_id": known_trace },
+                    { "kind": "error", "at": now, "message": "forged", "trace_id": forged_trace }
+                ]
+            })),
+    )
+    .await;
+    assert_eq!(resp.status, 202);
+
+    let tid = World::tenant_id(&t).unwrap();
+    let aid = World::node_id(&a.id).unwrap();
+    let stored = w
+        .telemetry_store
+        .read(tid, &TelemetryFilter::app(aid))
+        .await
+        .unwrap();
+    assert_eq!(stored.logs.len(), 2);
+    assert_eq!(log_trace_id(&stored.logs[0]), Some(known_trace));
+    assert_eq!(log_trace_id(&stored.logs[1]), None);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn internal_telemetry_route_requires_the_gateway_credential() {
+    let w = World::new().await.unwrap();
+    let (t, a, _, _) = app_scene(&w).await;
+    let url = format!("http://{}/internal/gateway/v1/telemetry", w.internal);
+    let body = json!({
+        "tenant_id": t.id,
+        "app_id": a.id,
+        "deployment_id": uuid::Uuid::now_v7().to_string(),
+        "environment": "live",
+        "visit": "v_fake",
+        "user": "pairwise:fake",
+        "events": []
+    });
+    let no_auth = w.http.post(&url).json(&body).send().await.unwrap();
+    assert_eq!(no_auth.status().as_u16(), 401);
+    let bad_auth = w
+        .http
+        .post(&url)
+        .header("authorization", "Bearer wrong-credential-0123456789")
+        .json(&body)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(bad_auth.status().as_u16(), 401);
+    assert!(w.telemetry_logs(&a).await.unwrap().is_empty());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn report_widget_switch_is_off_by_default_and_respects_app_setting() {
+    // 1. Default gateway: server switch is OFF, so platform app (widget enabled by default)
+    //    still gets widget: false.
+    let w_off = World::new().await.unwrap();
+    let (_, _, _, host_off) = app_scene(&w_off).await;
+    let r = send_req(&w_off, Req::get(&host_off, "/.ruum/v1/script.js")).await;
+    assert_eq!(r.status, 200);
+    assert!(r.text().contains("\"widget\":false"));
+
+    // 2. Gateway with server switch ON: platform app gets widget: true; public app gets
+    //    widget: false until a person turns it on (decision 0006 B-19).
+    let w_on = World::with(Opts {
+        telemetry: TelemetryConfig {
+            report_widget_enabled: true,
+            ..Default::default()
+        },
+        ..Opts::default()
+    })
+    .await
+    .unwrap();
+    let (t, _, _, plat_host) = app_scene(&w_on).await;
+    let r = send_req(&w_on, Req::get(&plat_host, "/.ruum/v1/script.js")).await;
+    assert_eq!(r.status, 200);
+    assert!(r.text().contains("\"widget\":true"));
+
+    w_on.set_public_approval(&t, true).await.unwrap();
+    let pub_app = w_on.seed_app(&t, "publicsite", Access::Public).await.unwrap();
+    let dep = w_on
+        .seed_deployment(
+            &pub_app,
+            Env::Live,
+            &gateway::files(&[("index.html", b"pub")]),
+            None,
+        )
+        .await
+        .unwrap();
+    w_on.set_live(&pub_app, &dep).await.unwrap();
+    let pub_host = format!("publicsite.acme.{APPS_DOMAIN}");
+    let r = send_req(&w_on, Req::get(&pub_host, "/.ruum/v1/script.js")).await;
+    assert_eq!(r.status, 200);
+    assert!(r.text().contains("\"widget\":false"));
+
+    // Manager turns widget on for a second public app (no cached DeploymentInfo).
+    let pub_on = w_on.seed_app(&t, "publicwidget", Access::Public).await.unwrap();
+    let tid = World::tenant_id(&t).unwrap();
+    let aid = World::node_id(&pub_on.id).unwrap();
+    let ctx = w_on.owner_ctx(tid).unwrap();
+    w_on.state
+        .services
+        .apps
+        .update_settings(
+            &ctx,
+            aid,
+            SettingsInput {
+                report_widget: Some(WidgetInput {
+                    enabled: Some(true),
+                    position: None,
+                }),
+                ..Default::default()
+            },
+            None,
+        )
+        .await
+        .unwrap();
+    let dep2 = w_on
+        .seed_deployment(
+            &pub_on,
+            Env::Live,
+            &gateway::files(&[("index.html", b"pub2")]),
+            None,
+        )
+        .await
+        .unwrap();
+    w_on.set_live(&pub_on, &dep2).await.unwrap();
+    let pub_on_host = format!("publicwidget.acme.{APPS_DOMAIN}");
+    let r = send_req(&w_on, Req::get(&pub_on_host, "/.ruum/v1/script.js")).await;
+    assert_eq!(r.status, 200);
+    assert!(r.text().contains("\"widget\":true"));
+}

@@ -174,7 +174,7 @@ pub fn install_telemetry(
     pool: Option<sqlx::PgPool>,
 ) -> anyhow::Result<()> {
     use ruum_core::telemetry::lgtm::{LgtmConfig, LgtmStore};
-    use ruum_core::telemetry::{TelemetryStore, classes};
+    use ruum_core::telemetry::{TelemetryStore, classes, source};
     let var = |n: &str| std::env::var(n).ok().filter(|v| !v.trim().is_empty());
     let store: Arc<dyn TelemetryStore> = match (
         var("RUUM_LOKI_URL"),
@@ -182,16 +182,24 @@ pub fn install_telemetry(
         var("RUUM_TEMPO_URL"),
     ) {
         (Some(loki_url), Some(mimir_url), Some(tempo_url)) => {
+            let collector_token = match var("RUUM_TELEMETRY_COLLECTOR_TOKEN_FILE") {
+                Some(path) => {
+                    let raw = std::fs::read_to_string(&path).with_context(|| {
+                        format!("read RUUM_TELEMETRY_COLLECTOR_TOKEN_FILE ({path})")
+                    })?;
+                    ruum_core::runtime::SecretValue::new(raw.trim().to_owned())
+                }
+                None => ruum_core::runtime::SecretValue::new(String::new()),
+            };
             tracing::info!("telemetry reads: Loki, Mimir and Tempo");
             Arc::new(
                 LgtmStore::new(LgtmConfig {
-                    // The read store never writes: no Collector credential.
                     collector_url: var("RUUM_TELEMETRY_COLLECTOR_URL")
                         .unwrap_or_else(|| "http://127.0.0.1:4318".into()),
                     loki_url,
                     mimir_url,
                     tempo_url,
-                    collector_token: ruum_core::runtime::SecretValue::new(String::new()),
+                    collector_token,
                     timeout: Duration::from_secs(30),
                 })
                 .context("set up the telemetry read store")?,
@@ -209,6 +217,12 @@ pub fn install_telemetry(
         None => services.telemetry.fields().clone(),
     };
     ruum_core::telemetry::query::install(services, store, fields);
+    if let Some(path) = var("RUUM_GATEWAY_TELEMETRY_TOKEN_FILE") {
+        let auth = source::BrowserSourceAuthenticator::from_file(std::path::Path::new(&path))
+            .map_err(|e| anyhow::anyhow!("RUUM_GATEWAY_TELEMETRY_TOKEN_FILE: {e}"))?;
+        services.telemetry.set_browser_auth(Arc::new(auth));
+        tracing::info!("browser telemetry source: configured");
+    }
     Ok(())
 }
 

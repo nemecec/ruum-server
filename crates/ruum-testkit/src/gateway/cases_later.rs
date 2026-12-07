@@ -374,13 +374,148 @@ pub fn cases() -> Vec<GatewayCase> {
              them from the session and the visit cookie",
             "gateway.openapi.yaml /.ruum/v1/telemetry and TelemetryBatch; decision 0006-13",
             ["sendBrowserTelemetry"],
-            |_cx| {
-                plan(
-                    "G-2",
-                    "post a batch with a forged visit, app and tenant in fields and resource \
-                     attributes; read the stored events through a world step; expect the \
-                     session's app, tenant and visit",
-                )
+            |cx| {
+                let mut s = scene(&cx, true).await?;
+                let other_tenant = cx.world.seed_tenant("beta").await?;
+                let other_app = cx
+                    .world
+                    .seed_app(&other_tenant, "orchard", Access::Platform)
+                    .await?;
+                // First request sets the gateway's __Host-ruum_visit cookie in s.jar.
+                let first = cx.send_jar(&mut s.jar, Req::get(&s.host, "/")).await?;
+                gw_check!(
+                    first.status == 200,
+                    "initial GET / failed with {}",
+                    first.status
+                );
+                let visit_cookie = s
+                    .jar
+                    .value(&s.host, "__Host-ruum_visit")
+                    .ok_or_else(|| Fail::Failed("no __Host-ruum_visit cookie was set".into()))?;
+                cx.secret(&visit_cookie);
+
+                let forged_batch = |visit_claim: &str, msg: &str| {
+                    json!({
+                        "visit": visit_claim,
+                        "visit_id": visit_claim,
+                        "app": other_app.id,
+                        "app_id": other_app.id,
+                        "tenant": other_tenant.id,
+                        "tenant_id": other_tenant.id,
+                        "user": "pairwise:forged",
+                        "resource": {
+                            "ruum.tenant": other_tenant.id,
+                            "ruum.app": other_app.id,
+                            "ruum.visit": visit_claim,
+                        },
+                        "resourceAttributes": {
+                            "ruum.tenant": other_tenant.id,
+                            "ruum.app": other_app.id,
+                        },
+                        "events": [{
+                            "kind": "error",
+                            "at": "2026-11-13T10:00:00Z",
+                            "route": "/plants?secret_q=1",
+                            "message": msg,
+                            "fields": {
+                                "visit": visit_claim,
+                                "visit_id": visit_claim,
+                                "app_id": other_app.id,
+                                "tenant_id": other_tenant.id,
+                                "ruum.tenant": other_tenant.id,
+                                "ruum.app": other_app.id,
+                                "ruum.visit": visit_claim,
+                                "ruum.user": "pairwise:forged",
+                            }
+                        }]
+                    })
+                };
+
+                for (claim, msg) in [
+                    ("forged-visit-t6-one", "t6 identity check one"),
+                    ("forged-visit-t6-two", "t6 identity check two"),
+                ] {
+                    let req = Req::post(&s.host, "/.ruum/v1/telemetry")
+                        .json(&forged_batch(claim, msg));
+                    let label = req.label();
+                    let resp = cx.send_jar(&mut s.jar, req).await?;
+                    gw_check!(
+                        resp.status == 202,
+                        "{label}: expected 202, got {} {}",
+                        resp.status,
+                        resp.short_body()
+                    );
+                }
+
+                let other_logs = cx.world.telemetry_logs(&other_app).await?;
+                gw_check!(
+                    other_logs.is_empty(),
+                    "forged body wrote {} records to another tenant's app",
+                    other_logs.len()
+                );
+                let logs = cx.world.telemetry_logs(&s.app).await?;
+                gw_check!(
+                    logs.len() == 2,
+                    "expected 2 stored browser logs for the app, got {}",
+                    logs.len()
+                );
+                let v0 = logs[0]["visit"].as_str().unwrap_or("");
+                let v1 = logs[1]["visit"].as_str().unwrap_or("");
+                gw_check!(
+                    !v0.is_empty() && v0 == v1,
+                    "both batches from the same visit cookie must share one visit ID: {v0:?} vs {v1:?}"
+                );
+                gw_check!(
+                    v0 != "forged-visit-t6-one" && v0 != "forged-visit-t6-two",
+                    "the gateway took the visit from the body: {v0:?}"
+                );
+                gw_check!(
+                    !v0.contains(&visit_cookie),
+                    "the raw __Host-ruum_visit cookie reached stored records"
+                );
+                for rec in &logs {
+                    gw_check!(
+                        rec["tenant_id"] == s.tenant.id,
+                        "tenant_id mismatch: {}",
+                        rec["tenant_id"]
+                    );
+                    gw_check!(
+                        rec["app_id"] == s.app.id,
+                        "app_id mismatch: {}",
+                        rec["app_id"]
+                    );
+                    gw_check!(
+                        rec["deployment_id"] == s.live.id,
+                        "deployment_id mismatch: {}",
+                        rec["deployment_id"]
+                    );
+                    gw_check!(
+                        rec["environment"] == "live",
+                        "environment mismatch: {}",
+                        rec["environment"]
+                    );
+                    gw_check!(rec["origin"] == "frontend", "origin: {}", rec["origin"]);
+                    gw_check!(rec["source"] == "browser", "source: {}", rec["source"]);
+                    gw_check!(
+                        rec["rollback_signal"] == false,
+                        "rollback_signal: {}",
+                        rec["rollback_signal"]
+                    );
+                    let user = rec["user"].as_str().unwrap_or("");
+                    gw_check!(
+                        user.starts_with("pairwise:") && user != "pairwise:forged",
+                        "unexpected user: {user:?}"
+                    );
+                    let raw = rec.to_string();
+                    gw_check!(
+                        !raw.contains("forged-visit-t6")
+                            && !raw.contains(&other_app.id)
+                            && !raw.contains(&other_tenant.id)
+                            && !raw.contains("secret_q"),
+                        "forged identity or query string leaked into stored record: {raw}"
+                    );
+                }
+                Ok(())
             }
         ),
         // ---- G-4: the report origin --------------------------------------------------------
