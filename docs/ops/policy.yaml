@@ -1439,6 +1439,20 @@ actions:
     undo: none (read only)
     runbook: runbooks/diagnostics.read.md
 
+  telemetry.delete_end_user:
+    summary: Shred one visitor's raw telemetry keys for one app.
+    class: amber
+    params:
+      request: {type: request_ref, required: true}
+      tenant: {type: tenant_ref, required: true}
+      app: {type: app_ref, required: true}
+    rules:
+      - when: not identity_verified
+        class: red
+    tags: [raises_in_security_incident]
+    undo: none
+    runbook: runbooks/telemetry.delete_end_user.md
+
   gdpr.export:
     summary: Prepare a data export for the account that asked for it, delivered only to that signed-in account.
     class: amber                    # until the export path has its own test suite (review B-8)

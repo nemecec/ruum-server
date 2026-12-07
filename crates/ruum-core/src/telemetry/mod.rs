@@ -33,9 +33,9 @@
 //! 4. the free-text patterns ([`scrub`]),
 //! 5. pseudonyms with the per-app key ([`app_telemetry_key`]; a preview has its own key,
 //!    [`source_telemetry_key`]),
-//! 6. no raw copy here (card O-3; the hook point is marked `RAW COPY HOOK` in `classify.rs`).
+//! 6. optional encrypted personal fields for a gateway-authenticated visit.
 //!
-//! No code of the pipeline keeps a raw value: the input types have no `Debug`, error texts name
+//! The input types have no `Debug`, error texts name
 //! no value, and the pipeline writes no `tracing` events.
 
 pub mod classes;
@@ -234,11 +234,11 @@ pub trait SecretSource: Send + Sync {
 
 /// A value of a field, an attribute or a label as the source sent it. It has no `Debug`, so a
 /// raw value never ends up in a log by accident.
-#[derive(Clone, PartialEq)]
+#[derive(Clone, PartialEq, Serialize, serde::Deserialize)]
 pub enum AttrValue {
     Str(String),
     Int(i64),
-    Float(f64),
+    Float(#[serde(with = "raw_copy::float_bits")] f64),
     Bool(bool),
 }
 
@@ -862,6 +862,19 @@ impl Default for Limits {
 #[async_trait]
 pub trait TelemetryIngest: Send + Sync {
     async fn ingest(&self, identity: &SourceIdentity, batch: Batch) -> Result<IngestReport>;
+
+    /// Called only with the subject and visit verified by the gateway. A workload
+    /// token alone identifies no visitor.
+    async fn ingest_visit(
+        &self,
+        _identity: &SourceIdentity,
+        _visit: &raw_copy::Visit,
+        _batch: Batch,
+    ) -> Result<(IngestReport, Vec<raw_copy::RecordId>)> {
+        Err(crate::Error::Internal(
+            "Visit ingest is unavailable.".into(),
+        ))
+    }
 }
 
 /// The telemetry store: one storage tenant per Ruum tenant.
@@ -870,6 +883,14 @@ pub trait TelemetryStore: Send + Sync {
     /// Writes classified records into the storage tenant of `identity.tenant`. The storage
     /// tenant comes only from the identity.
     async fn write(&self, identity: &SourceIdentity, batch: ClassifiedBatch) -> Result<()>;
+
+    /// Private lookup for issue consent. Ordinary reads strip both private attributes.
+    async fn raw_record(
+        &self,
+        tenant: TenantId,
+        app: NodeId,
+        record: &raw_copy::RecordId,
+    ) -> Result<Option<String>>;
 
     /// Reads records of the storage tenant `tenant` that match `filter`, oldest first. Never a
     /// record of another tenant, whatever the filter says.
@@ -963,6 +984,10 @@ pub struct PipelineIngest {
     keys: TenantKeys,
     usage: Arc<dyn UsageSink>,
     limits: Limits,
+    visit_keys: Option<(
+        Arc<raw_copy::RawCopies>,
+        Arc<dyn crate::apps::store::AppStore>,
+    )>,
 }
 
 impl PipelineIngest {
@@ -980,6 +1005,7 @@ impl PipelineIngest {
             keys,
             usage,
             limits: Limits::default(),
+            visit_keys: None,
         }
     }
 
@@ -992,6 +1018,45 @@ impl PipelineIngest {
 #[async_trait]
 impl TelemetryIngest for PipelineIngest {
     async fn ingest(&self, identity: &SourceIdentity, batch: Batch) -> Result<IngestReport> {
+        Ok(self.ingest_scoped(identity, batch, None).await?.0)
+    }
+
+    async fn ingest_visit(
+        &self,
+        identity: &SourceIdentity,
+        visit: &raw_copy::Visit,
+        batch: Batch,
+    ) -> Result<(IngestReport, Vec<raw_copy::RecordId>)> {
+        if visit.source != *identity {
+            return Err(crate::Error::api(
+                crate::ErrorCode::PermissionDenied,
+                "The visit belongs to another source.",
+            ));
+        }
+        let (copies, apps) = self
+            .visit_keys
+            .as_ref()
+            .ok_or_else(|| crate::Error::Internal("Visit ingest is unavailable.".into()))?;
+        let app = apps
+            .get_app(identity.tenant, identity.app)
+            .await?
+            .ok_or_else(|| crate::Error::not_found("app"))?;
+        self.ingest_scoped(
+            identity,
+            batch,
+            Some((copies, visit, app.settings.raw_copy_days)),
+        )
+        .await
+    }
+}
+
+impl PipelineIngest {
+    pub(super) async fn ingest_scoped(
+        &self,
+        identity: &SourceIdentity,
+        batch: Batch,
+        visit: Option<(&raw_copy::RawCopies, &raw_copy::Visit, u32)>,
+    ) -> Result<(IngestReport, Vec<raw_copy::RecordId>)> {
         // The storage tenant comes only from the identity, never from a record.
         let target = *identity;
         let classes = self.classes.classes(identity.tenant, identity.app).await?;
@@ -999,14 +1064,25 @@ impl TelemetryIngest for PipelineIngest {
         let pseudonymizer = HmacPseudonymizer::new(source_telemetry_key(&tenant_key, identity));
         let secret_values = self.secrets.secrets(identity).await?;
         let matcher = secrets::SecretMatcher::new(secret_values.iter().map(|s| s.expose()));
-        let (out, mut report) = classify::process(
+        let visit = visit.filter(|(_, _, days)| *days > 0);
+        let mut captured = raw_copy::CapturedBatch::default();
+        let (mut out, mut report) = classify::classify_batch(
             identity,
             batch,
             &classes,
             &pseudonymizer,
             &matcher,
             &self.limits,
+            visit.as_ref().map(|_| &mut captured),
         );
+        let records = match visit {
+            Some((copies, visit, days)) => {
+                copies
+                    .attach(identity, visit, days, &mut out, captured)
+                    .await?
+            }
+            None => Vec::new(),
+        };
         if !out.is_empty() {
             let bytes = out.byte_size();
             report.bytes = bytes as u64;
@@ -1026,6 +1102,6 @@ impl TelemetryIngest for PipelineIngest {
                 .await?;
             self.store.write(&target, out).await?;
         }
-        Ok(report)
+        Ok((report, records))
     }
 }

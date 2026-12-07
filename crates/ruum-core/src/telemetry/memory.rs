@@ -67,11 +67,51 @@ impl TelemetryStore for MemoryTelemetryStore {
         Ok(())
     }
 
+    async fn raw_record(
+        &self,
+        tenant: TenantId,
+        app: NodeId,
+        record: &raw_copy::RecordId,
+    ) -> Result<Option<String>> {
+        let tenants = self.tenants.lock().expect("telemetry store lock");
+        let Some(st) = tenants.get(&tenant) else {
+            return Ok(None);
+        };
+        let f = record.filter(app);
+        let attrs = if record.trace_id.is_some() {
+            st.spans
+                .iter()
+                .find(|r| {
+                    source_matches(&r.source, tenant, &f)
+                        && r.start == record.time
+                        && span_extra_matches(r, &f)
+                        && fields_match(&f, &[&r.attributes])
+                })
+                .map(|r| &r.attributes)
+        } else {
+            st.logs
+                .iter()
+                .find(|r| {
+                    source_matches(&r.source, tenant, &f)
+                        && r.time == record.time
+                        && fields_match(&f, &[&r.attributes])
+                })
+                .map(|r| &r.attributes)
+        };
+        Ok(attrs
+            .and_then(|a| attr(a, raw_copy::RAW))
+            .and_then(StoredValue::as_text)
+            .map(str::to_owned))
+    }
+
     async fn read(&self, tenant: TenantId, f: &TelemetryFilter) -> Result<ClassifiedBatch> {
         let tenants = self.tenants.lock().expect("telemetry store lock");
         let Some(st) = tenants.get(&tenant) else {
             return Ok(ClassifiedBatch::default());
         };
+        if raw_copy::private_filter(f) {
+            return Ok(ClassifiedBatch::default());
+        }
         let limit = f.limit.unwrap_or(usize::MAX);
         // Oldest first by record time, then in the order written; the limit keeps the oldest
         // (Kimi review of run 12, finding 5). The matches are sorted as references and only
@@ -119,6 +159,7 @@ impl TelemetryStore for MemoryTelemetryStore {
                 |r| r.start,
             );
         }
+        raw_copy::strip(&mut out);
         Ok(out)
     }
 }

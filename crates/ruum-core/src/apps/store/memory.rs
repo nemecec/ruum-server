@@ -176,6 +176,7 @@ impl MemSlot {
 
 /// The in-memory store. With a journal, `update_settings` appends its entry there.
 pub struct MemoryAppStore {
+    raw_retention: Mutex<Option<RawRetentionHook>>,
     journal: Option<Arc<MemoryJournal>>,
     inner: Mutex<Inner>,
     /// What one deployment row costs a read of the static sites' rows (tests: a store with a
@@ -194,6 +195,7 @@ impl MemoryAppStore {
         Self {
             journal,
             inner: Mutex::new(Inner::default()),
+            raw_retention: Mutex::new(None),
             row_read_delay: Mutex::new(std::time::Duration::ZERO),
             failing_revokes: Mutex::new(None),
             address_ops: tokio::sync::Mutex::new(()),
@@ -413,6 +415,10 @@ fn ensure(st: &mut Inner, tenant: TenantId, candidates: &[String]) -> Result<Ten
 
 #[async_trait]
 impl AppStore for MemoryAppStore {
+    fn set_raw_retention_hook(&self, hook: RawRetentionHook) {
+        *self.raw_retention.lock().expect("raw retention") = Some(hook);
+    }
+
     async fn tenant_settings(&self, tenant: TenantId) -> Result<Option<TenantAppSettings>> {
         Ok(self.st().tenants.get(&tenant).cloned())
     }
@@ -786,6 +792,11 @@ impl AppStore for MemoryAppStore {
                 at: row.updated_at,
             },
         };
+        if expected.raw_copy_days != settings.raw_copy_days
+            && let Some(hook) = &*self.raw_retention.lock().expect("raw retention")
+        {
+            hook(ctx.tenant, node, Some(settings.raw_copy_days));
+        }
         Ok(Some((row, change)))
     }
 
@@ -805,6 +816,9 @@ impl AppStore for MemoryAppStore {
         sandbox_slots.retain(|(t, d, _), _| *t != tenant || deployments.contains_key(&(*t, *d)));
         build_slots.retain(|(t, d), _| *t != tenant || deployments.contains_key(&(*t, *d)));
         st.apps.remove(&(tenant, node));
+        if let Some(hook) = &*self.raw_retention.lock().expect("raw retention") {
+            hook(tenant, node, None);
+        }
         st.purge_cursors.remove(&(tenant, node));
         for ((t, _), m) in st.slug_meta.iter_mut() {
             if *t == tenant && m.moved_to == Some(node) {

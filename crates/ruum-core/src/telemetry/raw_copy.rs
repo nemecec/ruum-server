@@ -1,4 +1,472 @@
-//! Card O-3: the encrypted raw copy of `personal` values (per end user, `telemetry_end_user_keys`).
-//! The pipeline hook point is the comment `RAW COPY HOOK` in `classify.rs`.
-//!
-//! Empty in card O-1a, so that card O-3 edits only this file.
+//! Encrypted personal fields. Only a trusted visit can collect them. Only an
+//! issue consent decision can request their clear values.
+use super::*;
+use crate::error::{ApiError, Error, ErrorCode};
+use aes_gcm::aead::{Aead, KeyInit, Payload};
+use aes_gcm::{Aes256Gcm, Nonce};
+use base64::{Engine as _, engine::general_purpose::STANDARD};
+use serde::Deserialize;
+use time::{Date, Duration};
+
+pub(super) mod float_bits {
+    use serde::{Deserialize, Deserializer, Serializer};
+    pub fn serialize<S: Serializer>(value: &f64, s: S) -> Result<S::Ok, S::Error> {
+        s.serialize_u64(value.to_bits())
+    }
+    pub fn deserialize<'de, D: Deserializer<'de>>(d: D) -> Result<f64, D::Error> {
+        Ok(f64::from_bits(u64::deserialize(d)?))
+    }
+}
+
+mod day_keys;
+pub(super) use day_keys::{DayKeys, MemoryDayKeys, PgDayKeys};
+
+pub(super) const RAW: &str = "ruum.raw_copy";
+pub(super) const RECORD: &str = "ruum.raw_record";
+
+/// The subject from an authenticated app session and the gateway-issued visit.
+/// Neither comes from the telemetry payload. The subject uses the token format.
+pub struct Visit {
+    pub(super) source: SourceIdentity,
+    subject: String,
+    id: Uuid,
+}
+
+impl Visit {
+    pub fn new(source: SourceIdentity, subject: &str, id: Uuid) -> Result<Self> {
+        check_subject(subject)?;
+        Ok(Self {
+            source,
+            subject: subject.into(),
+            id,
+        })
+    }
+}
+
+/// Trusted report metadata supplied by the report service. Each issue releases
+/// its own hold, even when two reports refer to the same visit.
+#[derive(Clone, Copy)]
+pub struct ReportVisit {
+    pub visit: Uuid,
+    pub report: Uuid,
+    pub filed_at: OffsetDateTime,
+}
+
+pub(super) fn check_subject(subject: &str) -> Result<()> {
+    if subject.strip_prefix("pairwise:").is_some_and(|s| {
+        s.len() == 22
+            && s.bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
+    }) {
+        Ok(())
+    } else {
+        Err(Error::Api(ApiError::new(
+            ErrorCode::ValidationFailed,
+            "Expected an app pairwise subject.",
+        )))
+    }
+}
+
+/// A locator for the gateway's private visit-to-record map. Logs use an exact
+/// timestamp in Loki. Spans also use a direct trace lookup in Tempo.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RecordId {
+    pub id: Uuid,
+    #[serde(with = "time::serde::rfc3339")]
+    pub time: OffsetDateTime,
+    pub trace_id: Option<String>,
+    /// Selection paths for the report page. Each index refers to the source
+    /// field list, so duplicate names remain distinct after classification.
+    #[serde(default)]
+    pub available_fields: Vec<String>,
+}
+
+impl RecordId {
+    pub(super) fn filter(&self, app: NodeId) -> TelemetryFilter {
+        TelemetryFilter {
+            signal: Some(if self.trace_id.is_some() {
+                Signal::Traces
+            } else {
+                Signal::Logs
+            }),
+            app: Some(app),
+            from: Some(self.time),
+            to: self.time.checked_add(Duration::nanoseconds(1)),
+            trace_id: self.trace_id.clone(),
+            fields: vec![FieldEquals {
+                key: RECORD.into(),
+                value: self.id.to_string(),
+            }],
+            limit: Some(1),
+            ..Default::default()
+        }
+    }
+}
+
+pub(super) type Fields = BTreeMap<String, AttrValue>;
+
+#[derive(Default)]
+pub(super) struct CapturedBatch {
+    pub logs: Vec<Fields>,
+    pub spans: Vec<Fields>,
+}
+
+#[derive(Clone, PartialEq, Eq, PartialOrd, Ord)]
+pub(super) struct Slot {
+    tenant: TenantId,
+    app: NodeId,
+    subject: String,
+    visit: Uuid,
+    day: Date,
+}
+
+impl Slot {
+    fn aad(&self) -> String {
+        format!(
+            "ruum/raw/v1/{}/{}/{}/{}/{}",
+            self.tenant, self.app, self.subject, self.visit, self.day
+        )
+    }
+}
+
+#[derive(Serialize, Deserialize)]
+struct Envelope {
+    visit: Uuid,
+    day: Date,
+    fields: BTreeMap<String, String>,
+}
+
+fn gone() -> Error {
+    Error::Api(
+        ApiError::new(ErrorCode::Conflict, "The raw copy is unavailable.")
+            .with_hint("raw_copy_gone"),
+    )
+}
+
+fn seal(key: &PseudonymKey, aad: &str, message: &[u8]) -> Result<Vec<u8>> {
+    let nonce: [u8; 12] = rand::random();
+    let cipher = Aes256Gcm::new(key.as_bytes().into());
+    let mut sealed = nonce.to_vec();
+    sealed.extend(
+        cipher
+            .encrypt(
+                &Nonce::from(nonce),
+                Payload {
+                    msg: message,
+                    aad: aad.as_bytes(),
+                },
+            )
+            .map_err(|_| Error::Internal("Could not seal a telemetry value.".into()))?,
+    );
+    Ok(sealed)
+}
+
+fn open(key: &PseudonymKey, aad: &str, sealed: &[u8]) -> Result<Vec<u8>> {
+    let (nonce, msg) = sealed.split_at_checked(12).ok_or_else(gone)?;
+    let nonce = <[u8; 12]>::try_from(nonce).map_err(|_| gone())?;
+    Aes256Gcm::new(key.as_bytes().into())
+        .decrypt(
+            &Nonce::from(nonce),
+            Payload {
+                msg,
+                aad: aad.as_bytes(),
+            },
+        )
+        .map_err(|_| gone())
+}
+
+fn unwrap_key(root: &PseudonymKey, slot: &Slot, sealed: &[u8]) -> Result<PseudonymKey> {
+    let mut bytes = open(root, &slot.aad(), sealed)?;
+    let result = PseudonymKey::from_slice(&bytes).ok_or_else(gone);
+    bytes.fill(0);
+    std::hint::black_box(&bytes);
+    result
+}
+
+fn field_aad(slot: &Slot, id: &RecordId, field: &str) -> String {
+    format!(
+        "{}/{}/{}/{}/{}",
+        slot.aad(),
+        id.id,
+        id.time.unix_timestamp_nanos(),
+        id.trace_id.as_deref().unwrap_or("log"),
+        field
+    )
+}
+
+/// No instance caches an unwrapped day key across requests.
+pub struct RawCopies {
+    pub(super) days: Arc<dyn DayKeys>,
+    pub(super) keys: TenantKeys,
+    store: Arc<dyn TelemetryStore>,
+}
+
+impl RawCopies {
+    pub(super) fn new(
+        days: Arc<dyn DayKeys>,
+        keys: TenantKeys,
+        store: Arc<dyn TelemetryStore>,
+    ) -> Self {
+        Self { days, keys, store }
+    }
+
+    pub(super) async fn attach(
+        &self,
+        identity: &SourceIdentity,
+        visit: &Visit,
+        days: u32,
+        batch: &mut ClassifiedBatch,
+        captured: CapturedBatch,
+    ) -> Result<Vec<RecordId>> {
+        let now = crate::now();
+        if days == 0
+            || captured
+                .logs
+                .iter()
+                .chain(&captured.spans)
+                .all(Fields::is_empty)
+        {
+            return Ok(vec![]);
+        }
+        let slot = Slot {
+            tenant: identity.tenant,
+            app: identity.app,
+            subject: visit.subject.clone(),
+            visit: visit.id,
+            day: now.date(),
+        };
+        let root = self.keys.telemetry_raw_key(slot.tenant).await?;
+        let candidate = PseudonymKey::from_bytes(rand::random());
+        let sealed = seal(&root, &slot.aad(), candidate.as_bytes())?;
+        let Some(winner) = self.days.acquire(&slot, days, sealed, now).await? else {
+            return Ok(vec![]);
+        };
+        let key = unwrap_key(&root, &slot, &winner)?;
+        let mut ids = Vec::new();
+        let logs = batch
+            .logs
+            .iter_mut()
+            .zip(captured.logs)
+            .map(|(r, fields)| (r.time, None, &mut r.attributes, fields));
+        let spans = batch
+            .spans
+            .iter_mut()
+            .zip(captured.spans)
+            .map(|(r, fields)| (r.start, Some(r.trace_id.clone()), &mut r.attributes, fields));
+        for (time, trace_id, attrs, fields) in logs.chain(spans) {
+            if fields.is_empty() {
+                continue;
+            }
+            let id = RecordId {
+                id: Uuid::now_v7(),
+                time,
+                trace_id,
+                available_fields: fields.keys().cloned().collect(),
+            };
+            let mut env = Envelope {
+                visit: visit.id,
+                day: slot.day,
+                fields: BTreeMap::new(),
+            };
+            for (field, value) in fields {
+                let mut bytes = serde_json::to_vec(&value)
+                    .map_err(|_| Error::Internal("Could not encode a personal value.".into()))?;
+                let encrypted = seal(&key, &field_aad(&slot, &id, &field), &bytes);
+                bytes.fill(0);
+                std::hint::black_box(&bytes);
+                env.fields.insert(field, STANDARD.encode(encrypted?));
+            }
+            attrs.push(StoredAttribute::text(RECORD, id.id.to_string()));
+            attrs.push(StoredAttribute::text(
+                RAW,
+                serde_json::to_string(&env)
+                    .map_err(|_| Error::Internal("Could not encode a raw copy.".into()))?,
+            ));
+            ids.push(id);
+        }
+        Ok(ids)
+    }
+
+    /// Set the expiry of a report hold. Pass None when the issue closes.
+    /// A retry cannot move the 30-day ceiling beyond the first hold.
+    pub async fn hold_raw_copy(
+        &self,
+        tenant: TenantId,
+        app: NodeId,
+        visit: ReportVisit,
+        until: Option<OffsetDateTime>,
+    ) -> Result<()> {
+        let now = crate::now();
+        if until.is_some_and(|t| {
+            t <= now || visit.filed_at > now || t - visit.filed_at > Duration::days(30)
+        }) {
+            return Err(Error::Api(ApiError::new(
+                ErrorCode::ValidationFailed,
+                "A hold must end within 30 days.",
+            )));
+        }
+        self.days.hold(tenant, app, visit, until, now).await
+    }
+
+    /// The caller verifies the reporter's consent and passes locators from its
+    /// trusted visit map. A missing record, key or requested field fails the whole request.
+    pub async fn reveal_into_issue(
+        &self,
+        tenant: TenantId,
+        app: NodeId,
+        subject: &str,
+        records: &[RecordId],
+        fields: &[String],
+    ) -> Result<BTreeMap<Uuid, BTreeMap<String, AttrValue>>> {
+        check_subject(subject)?;
+        if records.len() > 256 || fields.len() > 256 {
+            return Err(Error::Api(ApiError::new(
+                ErrorCode::ValidationFailed,
+                "Too many records or fields.",
+            )));
+        }
+        let mut result = BTreeMap::new();
+        for record in records {
+            let encoded = self
+                .store
+                .raw_record(tenant, app, record)
+                .await?
+                .ok_or_else(gone)?;
+            let env: Envelope = serde_json::from_str(&encoded).map_err(|_| gone())?;
+            let slot = Slot {
+                tenant,
+                app,
+                subject: subject.into(),
+                visit: env.visit,
+                day: env.day,
+            };
+            let wrapped = self
+                .days
+                .lookup(&slot, crate::now())
+                .await?
+                .ok_or_else(gone)?;
+            let root = self.keys.telemetry_raw_key(tenant).await?;
+            let key = unwrap_key(&root, &slot, &wrapped)?;
+            let mut selected = BTreeMap::new();
+            for name in fields {
+                let ciphertext = STANDARD
+                    .decode(env.fields.get(name).ok_or_else(gone)?)
+                    .map_err(|_| gone())?;
+                let mut bytes = open(&key, &field_aad(&slot, record, name), &ciphertext)?;
+                let value = serde_json::from_slice(&bytes).map_err(|_| gone());
+                bytes.fill(0);
+                std::hint::black_box(&bytes);
+                selected.insert(name.clone(), value?);
+            }
+            result.insert(record.id, selected);
+        }
+        Ok(result)
+    }
+
+    pub async fn shred_end_user(
+        &self,
+        tenant: TenantId,
+        app: NodeId,
+        subject: &str,
+    ) -> Result<u64> {
+        check_subject(subject)?;
+        self.days.shred(tenant, app, subject).await
+    }
+
+    pub async fn sweep(&self, tenant: TenantId) -> Result<u64> {
+        self.days.sweep(tenant, crate::now()).await
+    }
+}
+
+pub(super) fn private_filter(f: &TelemetryFilter) -> bool {
+    f.fields.iter().any(|eq| eq.key == RAW || eq.key == RECORD)
+}
+
+pub(super) fn strip(batch: &mut ClassifiedBatch) {
+    for attrs in batch
+        .logs
+        .iter_mut()
+        .map(|r| &mut r.attributes)
+        .chain(batch.spans.iter_mut().map(|r| &mut r.attributes))
+    {
+        attrs.retain(|a| a.key != RAW && a.key != RECORD);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_wrapped_key_and_a_field_authenticate_their_location() {
+        let tenant = PseudonymKey::from_bytes(rand::random());
+        let day_key = PseudonymKey::from_bytes(rand::random());
+        let slot = Slot {
+            tenant: TenantId::new(),
+            app: NodeId::new(),
+            subject: "pairwise:abcdefghijklmnopqrstuv".into(),
+            visit: Uuid::now_v7(),
+            day: crate::now().date(),
+        };
+        let wrapped = seal(&tenant, &slot.aad(), day_key.as_bytes()).unwrap();
+        assert!(unwrap_key(&tenant, &slot, &wrapped).unwrap() == day_key);
+        let other_visit = Slot {
+            visit: Uuid::now_v7(),
+            ..slot.clone()
+        };
+        assert!(unwrap_key(&tenant, &other_visit, &wrapped).is_err());
+        let id = RecordId {
+            id: Uuid::now_v7(),
+            time: crate::now(),
+            trace_id: None,
+            available_fields: vec![],
+        };
+        let aad = field_aad(&slot, &id, "fields[0].name");
+        let sealed = seal(&day_key, &aad, b"example").unwrap();
+        assert!(open(&day_key, &aad, &sealed).unwrap() == b"example");
+        assert!(open(&day_key, &field_aad(&slot, &id, "fields[1].name"), &sealed).is_err());
+        let other_record = RecordId {
+            id: Uuid::now_v7(),
+            ..id
+        };
+        assert!(
+            open(
+                &day_key,
+                &field_aad(&slot, &other_record, "fields[0].name"),
+                &sealed
+            )
+            .is_err()
+        );
+    }
+
+    #[tokio::test]
+    async fn sweep_advances_past_live_keys_and_bounds_each_pass() {
+        let days = MemoryDayKeys::default();
+        let now = crate::now();
+        let base = Slot {
+            tenant: TenantId::new(),
+            app: NodeId::new(),
+            subject: "pairwise:abcdefghijklmnopqrstuv".into(),
+            visit: Uuid::nil(),
+            day: now.date(),
+        };
+        for i in 0..=day_keys::SWEEP_LIMIT {
+            let slot = Slot {
+                visit: Uuid::from_u128(i as u128),
+                ..base.clone()
+            };
+            let retention = if i == 0 { 30 } else { 1 };
+            days.acquire(&slot, retention, vec![0; 60], now)
+                .await
+                .unwrap();
+        }
+        let later = now + Duration::days(2);
+        assert_eq!(
+            days.sweep(base.tenant, later).await.unwrap(),
+            day_keys::SWEEP_LIMIT as u64 - 1
+        );
+        assert_eq!(days.sweep(base.tenant, later).await.unwrap(), 1);
+        assert_eq!(days.sweep(base.tenant, later).await.unwrap(), 0);
+        assert!(days.lookup(&base, later).await.unwrap().is_some());
+    }
+}

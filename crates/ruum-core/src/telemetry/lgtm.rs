@@ -395,6 +395,55 @@ fn decoded_attrs(kvs: Vec<KeyValue>) -> Option<Vec<StoredAttribute>> {
         .collect()
 }
 
+// Keep every private span attribute below Tempo's string length limit. A
+// fragment contains only ASCII envelope metadata and base64 ciphertext.
+const RAW_PART: &str = "ruum.raw_copy.part.";
+const PART_BYTES: usize = 768;
+
+fn span_attrs(attrs: &[StoredAttribute]) -> Vec<KeyValue> {
+    let mut out = Vec::new();
+    for attr in attrs {
+        if attr.key == raw_copy::RAW
+            && let Some(text) = attr.value.as_text()
+            && text.len() > PART_BYTES
+            && text.is_ascii()
+        {
+            for (index, part) in text.as_bytes().chunks(PART_BYTES).enumerate() {
+                let part = std::str::from_utf8(part).expect("ASCII raw envelope");
+                out.push(encoded_kv(&StoredAttribute::text(
+                    &format!("{RAW_PART}{index}"),
+                    part,
+                )));
+            }
+        } else {
+            out.push(encoded_kv(attr));
+        }
+    }
+    out
+}
+
+fn stored_span_attrs(kvs: Vec<KeyValue>) -> Option<Vec<StoredAttribute>> {
+    let mut attrs = Vec::new();
+    let mut parts = BTreeMap::new();
+    for attr in decoded_attrs(kvs)? {
+        if let Some(index) = attr.key.strip_prefix(RAW_PART) {
+            parts.insert(
+                index.parse::<usize>().ok()?,
+                attr.value.as_text()?.to_owned(),
+            );
+        } else {
+            attrs.push(attr);
+        }
+    }
+    if !parts.is_empty() {
+        attrs.push(StoredAttribute::text(
+            raw_copy::RAW,
+            parts.into_values().collect::<String>(),
+        ));
+    }
+    Some(attrs)
+}
+
 fn string_attr<'a>(kvs: &'a [KeyValue], key: &str) -> Option<&'a str> {
     kvs.iter()
         .find(|kv| kv.key == key)
@@ -526,14 +575,16 @@ impl LgtmStore {
             .ok_or_else(|| store_error("a store answer is larger than the read cap"))
     }
 
-    fn logs_request(identity: &SourceIdentity, logs: &[StoredLog]) -> (Vec<u8>, usize) {
+    fn logs_request(identity: &SourceIdentity, logs: &[StoredLog]) -> Result<(Vec<u8>, usize)> {
         let mut skipped = 0;
+        let mut oversized_copy = false;
         let records = logs
             .iter()
             .filter_map(|r| {
                 let line = serde_json::to_string(&WireLog::from_stored(r))
                     .expect("a stored log serialises to JSON");
                 if line.len() > MAX_LOG_LINE {
+                    oversized_copy |= attr(&r.attributes, raw_copy::RAW).is_some();
                     skipped += 1;
                     return None;
                 }
@@ -559,7 +610,13 @@ impl LgtmStore {
                 ..Default::default()
             }],
         };
-        (req.encode_to_vec(), skipped)
+        if oversized_copy {
+            return Err(crate::Error::api(
+                crate::ErrorCode::PayloadTooLarge,
+                "Encrypted log record exceeds the Loki line limit.",
+            ));
+        }
+        Ok((req.encode_to_vec(), skipped))
     }
 
     fn metrics_request(identity: &SourceIdentity, metrics: &[StoredMetric]) -> (Vec<u8>, usize) {
@@ -656,7 +713,7 @@ impl LgtmStore {
                 },
                 start_time_unix_nano: nanos(s.start),
                 end_time_unix_nano: nanos(s.end),
-                attributes: s.attributes.iter().map(encoded_kv).collect(),
+                attributes: span_attrs(&s.attributes),
                 events: s
                     .events
                     .iter()
@@ -731,6 +788,9 @@ impl LgtmStore {
         for eq in &f.fields {
             // The key as it is in the line: "k":"<JSON-escaped key>". Only narrows the read;
             // the equality itself is checked on the decoded record.
+            if eq.key == raw_copy::RECORD {
+                q.push_str(&format!(" |= {}", quote(&eq.value)));
+            }
             let key_json = serde_json::to_string(&eq.key).expect("a string serialises");
             q.push_str(&format!(" |= {}", quote(&format!("\"k\":{key_json}"))));
         }
@@ -1195,7 +1255,7 @@ impl TelemetryStore for LgtmStore {
         let tenant = identity.tenant;
         let mut skipped = 0usize;
         if !batch.logs.is_empty() {
-            let (body, s) = Self::logs_request(identity, &batch.logs);
+            let (body, s) = Self::logs_request(identity, &batch.logs)?;
             skipped += s;
             self.post("/v1/logs", tenant, body).await?;
         }
@@ -1220,11 +1280,38 @@ impl TelemetryStore for LgtmStore {
         Ok(())
     }
 
+    async fn raw_record(
+        &self,
+        tenant: TenantId,
+        app: NodeId,
+        record: &raw_copy::RecordId,
+    ) -> Result<Option<String>> {
+        let f = record.filter(app);
+        let attrs = if record.trace_id.is_some() {
+            self.read_spans(tenant, &f, 1)
+                .await?
+                .into_iter()
+                .next()
+                .map(|r| r.attributes)
+        } else {
+            self.read_logs(tenant, &f, 1)
+                .await?
+                .into_iter()
+                .next()
+                .map(|r| r.attributes)
+        };
+        Ok(attrs
+            .as_deref()
+            .and_then(|a| attr(a, raw_copy::RAW))
+            .and_then(StoredValue::as_text)
+            .map(str::to_owned))
+    }
+
     async fn read(&self, tenant: TenantId, f: &TelemetryFilter) -> Result<ClassifiedBatch> {
         let limit = f.limit.unwrap_or(MAX_READ).min(MAX_READ);
         let want = |s: Signal| f.signal.is_none_or(|w| w == s);
         let mut out = ClassifiedBatch::default();
-        if limit == 0 {
+        if limit == 0 || raw_copy::private_filter(f) {
             return Ok(out);
         }
         // Card O-2: `newest` keeps the newest `limit` records. Logs page backward in Loki;
@@ -1250,6 +1337,7 @@ impl TelemetryStore for LgtmStore {
             keep(&mut spans, limit, f.newest);
             out.spans = spans;
         }
+        raw_copy::strip(&mut out);
         Ok(out)
     }
 }
@@ -1500,7 +1588,7 @@ fn decode_span(s: otlp_trace::Span, source: SourceIdentity) -> Option<StoredSpan
         end,
         status,
         status_message,
-        attributes: decoded_attrs(s.attributes)?,
+        attributes: stored_span_attrs(s.attributes)?,
         events: s
             .events
             .into_iter()

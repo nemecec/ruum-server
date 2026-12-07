@@ -19,11 +19,15 @@ use uuid::Uuid;
 #[derive(Clone, Default)]
 pub struct MemoryTenantStore {
     area: Arc<MemoryArea>,
+    raw_cleanup: Arc<std::sync::RwLock<Option<Arc<dyn MemberCleanup>>>>,
 }
 
 impl MemoryTenantStore {
     pub fn new(area: Arc<MemoryArea>) -> Self {
-        Self { area }
+        Self {
+            area,
+            raw_cleanup: Default::default(),
+        }
     }
 
     fn member(&self, t: TenantId, u: UserId) -> Option<Member> {
@@ -44,6 +48,10 @@ impl MemoryTenantStore {
 
 #[async_trait]
 impl TenantStore for MemoryTenantStore {
+    fn set_raw_copy_cleanup(&self, hook: Arc<dyn MemberCleanup>) {
+        *self.raw_cleanup.write().expect("raw cleanup") = Some(hook);
+    }
+
     fn set_app_role_cleanup(&self, hook: Arc<dyn MemberCleanup>) {
         self.area.set_role_cleanup(hook);
     }
@@ -502,6 +510,10 @@ impl TenantStore for MemoryTenantStore {
         // Then the user's app role grants and their `holder` tuples (backlog S-43).
         if let Some(c) = self.area.role_cleanup_hook() {
             c.member_removed(ctx, user).await?;
+        }
+        let cleanup = self.raw_cleanup.read().expect("raw cleanup").clone();
+        if let Some(cleanup) = cleanup {
+            cleanup.member_removed(ctx, user).await?;
         }
         let ended_agents: Vec<AgentId> = {
             let mut st = self.area.lock();

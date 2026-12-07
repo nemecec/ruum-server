@@ -4459,7 +4459,7 @@ export interface paths {
          *     recent occurrences with the source-mapped stack trace (`src/PlantList.tsx:42`), the
          *     route, browser, app version, trace ID and the pseudonymous user, masked by the telemetry
          *     classes as for `searchAppLogs`. Needs `edit` on the issue and on the app the error comes
-         *     from (telemetry reads need `edit`). Untrusted text.
+         *     from (telemetry reads need `edit`). Encrypted raw-copy attributes are private. Untrusted text.
          */
         get: operations["listIssueEvents"];
         put?: never;
@@ -6690,7 +6690,7 @@ export interface components {
              */
             telemetry_mode: "privacy" | "full";
             /**
-             * @description Days to keep the encrypted raw copy of `personal` telemetry values (each end user's values under their own key; design 9.6). `0` keeps no raw copy (the default); 7 is the usual choice; at most 30.
+             * @description Days to keep the encrypted raw copy of `personal` telemetry values (each end user's values under their own key; design 9.6). `0` keeps no raw copy (the default); 7 is the usual choice; at most 30. A report can hold its visit for up to 30 days. Only consented issue fields can be revealed.
              * @default 0
              */
             raw_copy_days: number;

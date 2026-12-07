@@ -708,6 +708,12 @@ impl TenantKeys {
         TenantKeys { store, wrapper }
     }
 
+    /// The platform-only wrapping key for encrypted telemetry. Engine databases
+    /// receive only pseudonym keys.
+    pub(crate) async fn telemetry_raw_key(&self, tenant: TenantId) -> Result<PseudonymKey> {
+        self.key_for(tenant, "telemetry-raw").await
+    }
+
     /// The pseudonym key of the tenant. The first call makes it: a random key, wrapped and
     /// stored unless another call stored one first; every call then returns the stored key.
     pub async fn tenant_key(&self, tenant: TenantId) -> Result<PseudonymKey> {

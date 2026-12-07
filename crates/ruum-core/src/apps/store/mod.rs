@@ -821,9 +821,16 @@ pub enum Admission {
     Full { limit: u32 },
 }
 
+/// A committed change of raw retention, or None when an app is purged.
+pub type RawRetentionHook = std::sync::Arc<dyn Fn(TenantId, NodeId, Option<u32>) + Send + Sync>;
+
 /// The store of the apps area. See the module docs.
 #[async_trait]
 pub trait AppStore: Send + Sync {
+    /// The memory backend applies retention reductions inside its settings lock.
+    /// PostgreSQL uses the settings trigger in migration 0030.
+    fn set_raw_retention_hook(&self, _hook: RawRetentionHook) {}
+
     /// The apps-domain settings of a tenant, if it has any yet.
     async fn tenant_settings(&self, tenant: TenantId) -> Result<Option<TenantAppSettings>>;
 

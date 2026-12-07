@@ -92,6 +92,7 @@ async fn privacy_suite_passes_in_memory() {
     let f = Fixture::new();
     let report = conformance::run(&f).await;
     report.assert_ok();
+    raw::record_cases(f.store.clone(), None).await;
     assert!(report.cases.len() >= 25, "{} cases", report.cases.len());
 }
 
@@ -1425,3 +1426,4 @@ async fn reads_are_oldest_first_by_record_time() {
 
 // Card O-1b.
 mod o1b;
+mod raw;

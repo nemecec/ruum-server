@@ -923,6 +923,8 @@ fn not_an_app() -> Error {
 /// The telemetry of the services: the store, the field store and the pipeline that writes into
 /// them, and the read operations of the API.
 pub struct TelemetryService {
+    pub raw_copies: Arc<raw_copy::RawCopies>,
+    apps: Option<Arc<dyn crate::apps::store::AppStore>>,
     store: Arc<dyn TelemetryStore>,
     fields: Arc<dyn TelemetryFieldStore>,
     cache: Arc<ClassCache>,
@@ -942,6 +944,12 @@ impl TelemetryService {
     ) -> Self {
         let cache = Arc::new(ClassCache::new(Arc::new(StoreClasses::new(fields.clone()))));
         TelemetryService {
+            raw_copies: Arc::new(raw_copy::RawCopies::new(
+                Arc::new(raw_copy::MemoryDayKeys::default()),
+                keys.clone(),
+                store.clone(),
+            )),
+            apps: None,
             seen: Arc::new(SeenFields::new(fields.clone())),
             store,
             fields,
@@ -965,6 +973,28 @@ impl TelemetryService {
             keys,
             usage,
         )
+    }
+
+    pub(crate) fn configure_visits(
+        &mut self,
+        apps: Arc<dyn crate::apps::store::AppStore>,
+        pool: Option<sqlx::PgPool>,
+    ) {
+        let days: Arc<dyn raw_copy::DayKeys> = match pool {
+            Some(pool) => Arc::new(raw_copy::PgDayKeys(pool)),
+            None => {
+                let keys = Arc::new(raw_copy::MemoryDayKeys::default());
+                let store = keys.clone();
+                apps.set_raw_retention_hook(Arc::new(move |t, a, d| store.set_days(t, a, d)));
+                keys
+            }
+        };
+        self.raw_copies = Arc::new(raw_copy::RawCopies::new(
+            days,
+            self.keys.clone(),
+            self.store.clone(),
+        ));
+        self.apps = Some(apps);
     }
 
     /// The store the reads go to.
@@ -998,14 +1028,18 @@ impl TelemetryService {
         store: Arc<dyn TelemetryStore>,
         secrets: Arc<dyn SecretSource>,
     ) -> Arc<dyn TelemetryIngest> {
-        let inner = Arc::new(PipelineIngest::new(
+        let mut inner = PipelineIngest::new(
             store,
             self.cache.clone(),
             secrets,
             self.keys.clone(),
             self.usage.clone(),
-        ));
-        Arc::new(SeenFieldsIngest::new(inner, self.seen.clone()))
+        );
+        inner.visit_keys = self
+            .apps
+            .clone()
+            .map(|apps| (self.raw_copies.clone(), apps));
+        Arc::new(SeenFieldsIngest::new(Arc::new(inner), self.seen.clone()))
     }
 
     /// Runs the pipeline on a batch of `identity` and writes it to the store (the processor's
@@ -1238,6 +1272,29 @@ impl TelemetryService {
             )
             .await?;
         Ok(answer)
+    }
+
+    /// Operator entry for the amber runbook. The operator verifies the identity
+    /// on the request. The service checks that person's current app permission.
+    pub async fn erase_for_manager(
+        &self,
+        s: &crate::Services,
+        ctx: &Context,
+        app: NodeId,
+        subject: &str,
+    ) -> Result<u64> {
+        crate::actor::require_user_actor(ctx)?;
+        self.app(s, ctx, app, Role::Manage).await?;
+        raw_copy::check_subject(subject)?;
+        s.audit
+            .record(
+                ctx,
+                NewAuditEntry::new("telemetry.erasure_requested").target("node", app),
+            )
+            .await?;
+        self.raw_copies
+            .shred_end_user(ctx.tenant, app, subject)
+            .await
     }
 
     // ------------------------------------------------------------------------ logs
@@ -1582,20 +1639,36 @@ pub fn install(
     store: Arc<dyn TelemetryStore>,
     fields: Arc<dyn TelemetryFieldStore>,
 ) {
-    let t = Arc::new(TelemetryService::new(
+    install_with_pool(services, store, fields, None);
+}
+
+pub fn install_with_pool(
+    services: &mut crate::Services,
+    store: Arc<dyn TelemetryStore>,
+    fields: Arc<dyn TelemetryFieldStore>,
+    pool: Option<sqlx::PgPool>,
+) {
+    let mut t = TelemetryService::new(
         store,
         fields,
         (*services.tenant_keys).clone(),
         services.apps.usage().clone(),
-    ));
+    );
+    t.configure_visits(services.apps.store().clone(), pool);
+    services.tenants.set_raw_copy_cleanup(t.raw_copies.clone());
     services.apps.set_privacy_suggestions(t.suggestions());
-    services.telemetry = t;
+    services.telemetry = Arc::new(t);
 }
 
 /// [`install`] with the Postgres field store over `pool`, keeping the current store.
 pub fn install_postgres(services: &mut crate::Services, pool: sqlx::PgPool) {
     let store = services.telemetry.store().clone();
-    install(services, store, Arc::new(PgFieldStore::new(pool)));
+    install_with_pool(
+        services,
+        store,
+        Arc::new(PgFieldStore::new(pool.clone())),
+        Some(pool),
+    );
 }
 
 #[cfg(test)]

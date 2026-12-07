@@ -56,14 +56,23 @@ async fn main() -> anyhow::Result<()> {
     let mut migrate_only = false;
     let mut telemetry_only = false;
     let mut storage_check = false;
+    let mut erasure = None;
     match args.as_slice() {
         [] => {}
         [cmd, out] if cmd == "seed-dev" => seed_out = Some(out.clone()),
         [cmd] if cmd == "migrate" => migrate_only = true,
+        [cmd, tenant, app, manager, subject] if cmd == "telemetry-shred" => {
+            erasure = Some((
+                tenant.parse::<ruum_core::TenantId>()?,
+                app.parse::<ruum_core::NodeId>()?,
+                manager.parse::<ruum_core::UserId>()?,
+                subject.as_str(),
+            ));
+        }
         [cmd] if cmd == "telemetry" => telemetry_only = true,
         [cmd] if cmd == "storage-check" => storage_check = true,
         _ => anyhow::bail!(
-            "usage: ruum-server [seed-dev <file> | migrate | telemetry | storage-check]"
+            "usage: ruum-server [seed-dev <file> | migrate | telemetry | telemetry-shred <tenant> <app> <manager> <pairwise-subject> | storage-check]"
         ),
     }
     if storage_check {
@@ -103,6 +112,24 @@ async fn main() -> anyhow::Result<()> {
 
     let sweep_pool = pool.clone();
     let services = wiring::services(&config.public_url, pool).await?;
+    if let Some((tenant, app, manager, subject)) = erasure {
+        anyhow::ensure!(
+            sweep_pool.is_some(),
+            "telemetry-shred needs persistent storage"
+        );
+        let ctx = ruum_core::Context {
+            tenant,
+            actor: ruum_core::Actor::user(manager),
+            scope: None,
+            idempotency_key: None,
+        };
+        let count = services
+            .telemetry
+            .erase_for_manager(&services, &ctx, app, subject)
+            .await?;
+        println!("{count} raw-copy keys removed");
+        return Ok(());
+    }
     if let Some(out) = seed_out {
         return seed::run(&services, &config.public_url, &out).await;
     }
@@ -173,6 +200,12 @@ async fn main() -> anyhow::Result<()> {
         ),
         None => tracing::info!("sign-up is open (RUUM_SIGNUP_ALLOWED_EMAILS is not set)"),
     }
+
+    tokio::spawn(ruum_core::telemetry::erasure::run(
+        sweep_pool.clone(),
+        services.tenants.clone(),
+        services.telemetry.raw_copies.clone(),
+    ));
 
     // The sweeper deletes what has ended: unused OAuth clients, OAuth codes, idempotency keys
     // and sessions.
