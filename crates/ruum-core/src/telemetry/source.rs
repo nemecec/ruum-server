@@ -295,7 +295,10 @@ mod browser_source_tests {
     fn refuses_without_a_configured_token_or_with_a_wrong_one() {
         let off = BrowserSourceAuthenticator::refuse_all();
         assert!(!off.is_configured());
-        assert_eq!(off.authenticate(None).unwrap_err(), SourceError::UnknownSource);
+        assert_eq!(
+            off.authenticate(None).unwrap_err(),
+            SourceError::UnknownSource
+        );
         assert_eq!(
             off.authenticate(Some(&BearerToken::new("0123456789abcdef0123456789abcdef")))
                 .unwrap_err(),
@@ -303,10 +306,13 @@ mod browser_source_tests {
         );
 
         let token = "gw-secret-token-0123456789abcdef";
-        let auth = BrowserSourceAuthenticator::with_token(SecretValue::new(token.into()));
+        let auth = BrowserSourceAuthenticator::with_token(SecretValue::new(token));
         assert!(auth.is_configured());
         assert!(auth.authenticate(Some(&BearerToken::new(token))).is_ok());
-        assert_eq!(auth.authenticate(None).unwrap_err(), SourceError::UnknownSource);
+        assert_eq!(
+            auth.authenticate(None).unwrap_err(),
+            SourceError::UnknownSource
+        );
         assert_eq!(
             auth.authenticate(Some(&BearerToken::new("gw-secret-token-0123456789abcde0")))
                 .unwrap_err(),
@@ -318,7 +324,7 @@ mod browser_source_tests {
 
     #[test]
     fn rejects_short_tokens() {
-        let short = BrowserSourceAuthenticator::with_token(SecretValue::new("too-short".into()));
+        let short = BrowserSourceAuthenticator::with_token(SecretValue::new("too-short"));
         assert!(!short.is_configured());
         assert!(
             short

@@ -549,12 +549,9 @@ impl World {
         let fields = state.services.telemetry.fields().clone();
         ruum_core::telemetry::query::install(&mut state.services, telemetry_store.clone(), fields);
         let gw_telemetry_token = format!("t6-gw-telemetry-{}", Uuid::now_v7().simple());
-        state
-            .services
-            .telemetry
-            .set_browser_auth(Arc::new(BrowserSourceAuthenticator::with_token(
-                SecretValue::new(gw_telemetry_token.clone()),
-            )));
+        state.services.telemetry.set_browser_auth(Arc::new(
+            BrowserSourceAuthenticator::with_token(SecretValue::new(gw_telemetry_token.clone())),
+        ));
         let platform_l = listen().await;
         let internal_l = listen().await;
         let gateway_l = listen().await;

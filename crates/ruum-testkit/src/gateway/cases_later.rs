@@ -435,8 +435,8 @@ pub fn cases() -> Vec<GatewayCase> {
                     ("forged-visit-t6-one", "t6 identity check one"),
                     ("forged-visit-t6-two", "t6 identity check two"),
                 ] {
-                    let req = Req::post(&s.host, "/.ruum/v1/telemetry")
-                        .json(&forged_batch(claim, msg));
+                    let req =
+                        Req::post(&s.host, "/.ruum/v1/telemetry").json(&forged_batch(claim, msg));
                     let label = req.label();
                     let resp = cx.send_jar(&mut s.jar, req).await?;
                     gw_check!(

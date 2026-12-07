@@ -969,10 +969,7 @@ impl TelemetryService {
 
     /// Installs the authenticator of the `browser` source (card G-2).
     pub fn set_browser_auth(&self, auth: Arc<source::BrowserSourceAuthenticator>) {
-        *self
-            .browser_auth
-            .write()
-            .unwrap_or_else(|e| e.into_inner()) = auth;
+        *self.browser_auth.write().unwrap_or_else(|e| e.into_inner()) = auth;
     }
 
     /// The in-memory store and field store (the journal for `app.telemetry_fields_confirmed`).

@@ -391,8 +391,10 @@ async fn preview_host_is_stored_as_preview_and_always_full() {
     lf.environment = Some(RuntimeEnv::Live);
     let live_stored = w.telemetry_store.read(tid, &lf).await.unwrap();
     assert_eq!(live_stored.logs.len(), 1);
-    let p_cust = attr(&preview_stored.logs[0].attributes, "customer").and_then(StoredValue::as_pseudonym);
-    let l_cust = attr(&live_stored.logs[0].attributes, "customer").and_then(StoredValue::as_pseudonym);
+    let p_cust =
+        attr(&preview_stored.logs[0].attributes, "customer").and_then(StoredValue::as_pseudonym);
+    let l_cust =
+        attr(&live_stored.logs[0].attributes, "customer").and_then(StoredValue::as_pseudonym);
     assert!(p_cust.is_some() && l_cust.is_some() && p_cust != l_cust);
 }
 
@@ -580,11 +582,8 @@ async fn trace_id_is_linked_only_when_in_the_visit_map() {
 
     let known_trace = "0af7651916cd43dd8448eb211c80319c";
     let forged_trace = "11111111111111111111111111111111";
-    w.gw.visits.record(
-        &visit_secret,
-        Some(&session_secret),
-        known_trace.to_owned(),
-    );
+    w.gw.visits
+        .record(&visit_secret, Some(&session_secret), known_trace.to_owned());
 
     let now = ruum_core::now()
         .format(&time::format_description::well_known::Rfc3339)
@@ -670,7 +669,10 @@ async fn report_widget_switch_is_off_by_default_and_respects_app_setting() {
     assert!(r.text().contains("\"widget\":true"));
 
     w_on.set_public_approval(&t, true).await.unwrap();
-    let pub_app = w_on.seed_app(&t, "publicsite", Access::Public).await.unwrap();
+    let pub_app = w_on
+        .seed_app(&t, "publicsite", Access::Public)
+        .await
+        .unwrap();
     let dep = w_on
         .seed_deployment(
             &pub_app,
@@ -687,7 +689,10 @@ async fn report_widget_switch_is_off_by_default_and_respects_app_setting() {
     assert!(r.text().contains("\"widget\":false"));
 
     // Manager turns widget on for a second public app (no cached DeploymentInfo).
-    let pub_on = w_on.seed_app(&t, "publicwidget", Access::Public).await.unwrap();
+    let pub_on = w_on
+        .seed_app(&t, "publicwidget", Access::Public)
+        .await
+        .unwrap();
     let tid = World::tenant_id(&t).unwrap();
     let aid = World::node_id(&pub_on.id).unwrap();
     let ctx = w_on.owner_ctx(tid).unwrap();

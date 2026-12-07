@@ -108,7 +108,9 @@ impl HttpTelemetrySink {
         })?;
         let trimmed = raw.trim();
         if trimmed.is_empty() {
-            return Err(CoreError("the browser telemetry token file is empty".into()));
+            return Err(CoreError(
+                "the browser telemetry token file is empty".into(),
+            ));
         }
         Self::new(base, Some(SecretValue::new(trimmed.to_owned())))
     }
@@ -318,7 +320,9 @@ impl TelemetryLimiter {
         // other bucket.
         if let Some(a) = st.apps.get_mut(&app_key) {
             a.roll(now, l.window);
-            if a.batches + 1 > l.app_batches_per_window || a.events + events > l.app_events_per_window {
+            if a.batches + 1 > l.app_batches_per_window
+                || a.events + events > l.app_events_per_window
+            {
                 return Err((RateRefusal::App, retry));
             }
         } else if 1 > l.app_batches_per_window || events > l.app_events_per_window {
@@ -336,7 +340,10 @@ impl TelemetryLimiter {
             return Err((RateRefusal::Visitor, retry));
         }
 
-        let a = st.apps.entry(app_key).or_insert_with(|| WindowCount::new(now));
+        let a = st
+            .apps
+            .entry(app_key)
+            .or_insert_with(|| WindowCount::new(now));
         a.batches += 1;
         a.events += events;
         let v = st
@@ -500,6 +507,24 @@ fn strip_url_token(token: &str) -> String {
     format!("{clean}{suffix}")
 }
 
+/// Drops the user info of a URL in `token` and replaces an IP address host with
+/// `[redacted-ip]` (`https://user:pw@10.0.0.1:8080/x` becomes `https://[redacted-ip]/x`).
+fn redact_url_host(token: &str) -> String {
+    let Some(i) = token.find("://") else {
+        return token.to_owned();
+    };
+    let start = i + 3;
+    let end = token[start..].find('/').map_or(token.len(), |j| start + j);
+    let authority = &token[start..end];
+    let host = authority.rsplit_once('@').map_or(authority, |(_, h)| h);
+    let host = if is_ipv4_token(host) || is_ipv6_token(host) {
+        "[redacted-ip]"
+    } else {
+        host
+    };
+    format!("{}{host}{}", &token[..start], &token[end..])
+}
+
 /// Whether `token` looks like an IPv4 address (optionally with `:port`).
 fn is_ipv4_token(token: &str) -> bool {
     let host = token
@@ -544,10 +569,12 @@ pub fn strip_text(raw: &str, max_chars: usize) -> String {
     let push_token = |tok: &str, out: &mut String| {
         if is_gateway_cookie_token(tok) {
             out.push_str("[redacted-cookie]");
-        } else if tok.starts_with("http://") || tok.starts_with("https://") {
-            out.push_str(&strip_url_token(tok));
-        } else if tok.starts_with('/') && (tok.contains('?') || tok.contains('#')) {
-            out.push_str(&strip_url_token(tok));
+        } else if tok.contains("://")
+            || (tok.contains('/') && (tok.contains('?') || tok.contains('#')))
+        {
+            // A URL or a path anywhere in the token (`https://..`, `/api?..`, `url=https://..`,
+            // `api/orders?..`): cut its query string and fragment, its user info and an IP host.
+            out.push_str(&redact_url_host(&strip_url_token(tok)));
         } else if is_ipv4_token(tok) || is_ipv6_token(tok) {
             out.push_str("[redacted-ip]");
         } else {
@@ -727,9 +754,11 @@ fn verified_trace_id(
         return None;
     }
     let session_hash = session_secret.map(credential_key);
-    let found = gw.visits.traces(visit_cookie).into_iter().any(|t| {
-        t.trace_id == raw && (session_hash.is_none() || t.session == session_hash)
-    });
+    let found = gw
+        .visits
+        .traces(visit_cookie)
+        .into_iter()
+        .any(|t| t.trace_id == raw && (session_hash.is_none() || t.session == session_hash));
     found.then(|| raw.to_owned())
 }
 
@@ -906,10 +935,7 @@ pub async fn ingest(gw: &Gateway, site: &Site, req: Request) -> Response {
             .template
             .as_deref()
             .map(|t| strip_text(t, MAX_TEMPLATE_CHARS));
-        let stack = ev
-            .stack
-            .as_deref()
-            .map(|s| strip_text(s, MAX_STACK_CHARS));
+        let stack = ev.stack.as_deref().map(|s| strip_text(s, MAX_STACK_CHARS));
         let fields = clean_fields(ev.fields);
         let trace_id = verified_trace_id(gw, &visit_cookie, session_secret, ev.trace_id.as_deref());
         cleaned.push(BrowserEventWire {
@@ -1009,12 +1035,23 @@ mod tests {
             "at boom (https://garden.acme.ruumapps.localhost/app.js:14:9)"
         );
         assert_eq!(
-            strip_text("GET /api/orders?secret=123#top from 203.0.113.7", MAX_MESSAGE_CHARS),
+            strip_text(
+                "GET /api/orders?secret=123#top from 203.0.113.7",
+                MAX_MESSAGE_CHARS
+            ),
             "GET /api/orders from [redacted-ip]"
         );
         assert_eq!(
             strip_text("peer [2001:db8::1]:443 or 2001:db8::2", MAX_MESSAGE_CHARS),
             "peer [redacted-ip] or [redacted-ip]"
+        );
+        assert_eq!(
+            strip_text(
+                "fetch https://u:pw@10.1.2.3:8080/api?k=1 and url=https://a.test/b?c=d and \
+                 api/orders?id=7 issue #12",
+                MAX_MESSAGE_CHARS
+            ),
+            "fetch https://[redacted-ip]/api and url=https://a.test/b and api/orders issue #12"
         );
         assert_eq!(
             strip_text("saw __Host-ruum_app=secretvalue here", MAX_MESSAGE_CHARS),
@@ -1068,7 +1105,10 @@ mod tests {
         assert!(limiter.admit(t, a, v1, 2).is_ok());
         assert!(limiter.admit(t, a, v1, 2).is_ok());
         // Third batch for v1 exceeds visitor_batches_per_window (2).
-        assert_eq!(limiter.admit(t, a, v1, 1).unwrap_err().0, RateRefusal::Visitor);
+        assert_eq!(
+            limiter.admit(t, a, v1, 1).unwrap_err().0,
+            RateRefusal::Visitor
+        );
         // v2 still passes (app has 2 batches so far, cap 3).
         assert!(limiter.admit(t, a, v2, 1).is_ok());
         // Fourth batch for app exceeds app_batches_per_window (3).
