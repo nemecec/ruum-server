@@ -1280,13 +1280,8 @@ impl PipelineIngest {
             merge_ingest_report(&mut report, r);
             if let Some(mut stored) = classified.logs.into_iter().next() {
                 if let Some(route) = item.route.as_deref()
-                    && let Some(val) = scrub_browser_route(
-                        route,
-                        &classes,
-                        &pseudonymizer,
-                        &matcher,
-                        &mut report,
-                    )
+                    && let Some(val) =
+                        scrub_browser_route(route, &classes, &pseudonymizer, &matcher, &mut report)
                 {
                     stored.attributes.push(StoredAttribute {
                         key: "url.path".to_owned(),
@@ -1347,8 +1342,7 @@ impl PipelineIngest {
                     ATTR_ORIGIN,
                     LogOrigin::Frontend.as_str(),
                 ));
-                m.labels
-                    .push(StoredAttribute::text(ATTR_SOURCE, "browser"));
+                m.labels.push(StoredAttribute::text(ATTR_SOURCE, "browser"));
                 m.labels.push(StoredAttribute {
                     key: ATTR_ROLLBACK_SIGNAL.to_owned(),
                     value: StoredValue::Bool(false),

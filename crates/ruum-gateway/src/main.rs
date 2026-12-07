@@ -37,9 +37,7 @@ use ruum_gateway::host::PgHostLookup;
 use ruum_gateway::proxy::ProxyConfig;
 use ruum_gateway::sandbox::{HoldConfig, HttpSandboxes};
 use ruum_gateway::static_files::HttpSiteFiles;
-use ruum_gateway::telemetry::{
-    HttpTelemetrySink, NoTelemetrySink, TelemetryConfig, TelemetrySink,
-};
+use ruum_gateway::telemetry::{HttpTelemetrySink, NoTelemetrySink, TelemetryConfig, TelemetrySink};
 use ruum_gateway::token::UserTokenSigner;
 use ruum_gateway::{Config, Gateway};
 use std::path::PathBuf;
