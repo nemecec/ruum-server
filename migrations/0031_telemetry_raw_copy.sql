@@ -21,6 +21,22 @@ create index telemetry_visit_keys on telemetry_end_user_day_keys (tenant_id, app
 create index telemetry_expired_keys on telemetry_end_user_day_keys
     (tenant_id, (greatest(expires_at, hold_until)));
 
+-- An erased end user of an app. Key creation checks it, so a delayed batch or a
+-- later visit cannot start a new raw copy after a shred.
+create table telemetry_shredded_subjects (
+    tenant_id uuid not null,
+    app_node_id uuid not null,
+    end_user text not null check (end_user ~ '^pairwise:[A-Za-z0-9_-]{22}$'),
+    shredded_at timestamptz not null,
+    primary key (tenant_id, app_node_id, end_user),
+    foreign key (tenant_id, app_node_id) references apps (tenant_id, node_id) on delete cascade
+);
+alter table telemetry_shredded_subjects enable row level security;
+alter table telemetry_shredded_subjects force row level security;
+create policy tenant_isolation on telemetry_shredded_subjects
+    using (tenant_id = ruum_current_tenant() or ruum_is_system())
+    with check (tenant_id = ruum_current_tenant() or ruum_is_system());
+
 create table telemetry_raw_holds (
     tenant_id uuid not null,
     app_node_id uuid not null,

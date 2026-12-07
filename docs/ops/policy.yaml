@@ -1446,10 +1446,12 @@ actions:
       request: {type: request_ref, required: true}
       tenant: {type: tenant_ref, required: true}
       app: {type: app_ref, required: true}
+      manager: {type: principal_ref, required: true}
+      subject: {type: text, max_length: 31, required: true}
     rules:
       - when: not identity_verified
         class: red
-    tags: [raises_in_security_incident]
+    tags: [deletes, raises_in_security_incident]
     undo: none
     runbook: runbooks/telemetry.delete_end_user.md
 

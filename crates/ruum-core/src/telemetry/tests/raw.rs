@@ -343,7 +343,6 @@ pub(super) async fn record_cases(store: Arc<dyn TelemetryStore>, pool: Option<Pg
     assert_eq!(off.0.stored_logs, 1);
     assert!(off.1.is_empty());
     assert_eq!(f.ingest.ingest(&src, batch).await.unwrap().stored_logs, 1);
-    assert_eq!(f.copies.shred_end_user(t, a, &subject).await.unwrap(), 0);
     assert_eq!(
         f.copies
             .shred_end_user(t, disabled.app, &disabled_subject)
@@ -380,6 +379,14 @@ pub(super) async fn record_cases(store: Arc<dyn TelemetryStore>, pool: Option<Pg
             .is_some()
     );
     assert!(!f.can_read(&src, &subject, &replaced).await);
+    // An erased end user gets no new key: a delayed batch or a later visit keeps no raw copy
+    // (Kimi review finding 1). The classified records are still written.
+    assert!(f.put(&src, &subject, vid).await.is_empty());
+    assert!(f.put(&src, &subject, Uuid::now_v7()).await.is_empty());
+    assert_eq!(f.copies.shred_end_user(t, a, &subject).await.unwrap(), 0);
+    // Another end user of the same app is not affected.
+    let other_user = f.subject(&src, UserId::new()).await;
+    assert_eq!(f.put(&src, &other_user, Uuid::now_v7()).await.len(), 1);
 }
 
 async fn erasure_cases(area: Area) {
@@ -435,6 +442,10 @@ async fn erasure_cases(area: Area) {
     );
     for (src, sub, records) in &sources {
         assert_eq!(f.can_read(src, sub, records).await, src.tenant != tenant);
+        // A removed member's later batches start no new raw copy in that tenant.
+        if src.tenant == tenant {
+            assert!(f.put(src, sub, Uuid::now_v7()).await.is_empty());
+        }
         assert!(
             f.store
                 .raw_record(src.tenant, src.app, &records[0])
