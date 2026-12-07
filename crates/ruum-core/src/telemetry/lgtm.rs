@@ -331,6 +331,25 @@ struct WireLog {
 }
 
 /// The Loki line of a stored log (tests of the read path on a fake Loki).
+/// (records written, written with a raw copy, skipped, written without their raw copy).
+#[cfg(test)]
+pub(crate) fn logs_request_counts(
+    identity: &SourceIdentity,
+    logs: &[StoredLog],
+) -> (usize, usize, usize, usize) {
+    let (body, skipped, stripped) = LgtmStore::logs_request(identity, logs);
+    let req = ExportLogsServiceRequest::decode(body.as_slice()).expect("a logs request");
+    let records = &req.resource_logs[0].scope_logs[0].log_records;
+    let with_copy = records
+        .iter()
+        .filter(|r| match r.body.as_ref().and_then(|b| b.value.as_ref()) {
+            Some(any_value::Value::StringValue(line)) => line.contains(raw_copy::RAW),
+            _ => false,
+        })
+        .count();
+    (records.len(), with_copy, skipped, stripped)
+}
+
 #[cfg(test)]
 pub(crate) fn wire_log_line(r: &StoredLog) -> String {
     serde_json::to_string(&WireLog::from_stored(r)).expect("a stored log serialises to JSON")
@@ -575,16 +594,32 @@ impl LgtmStore {
             .ok_or_else(|| store_error("a store answer is larger than the read cap"))
     }
 
-    fn logs_request(identity: &SourceIdentity, logs: &[StoredLog]) -> Result<(Vec<u8>, usize)> {
+    /// Returns the request, the records over [`MAX_LOG_LINE`] that were not written, and the
+    /// records written without their raw copy. [`raw_copy::MAX_RAW_ENVELOPE`] keeps the
+    /// envelope small, so the second case is only a backstop: a line that is over the limit
+    /// only because of its raw copy is written without it, never refused as a batch (review
+    /// O-3b item 2). Its `RecordId` then reads as `raw_copy_gone`, which fails closed.
+    fn logs_request(identity: &SourceIdentity, logs: &[StoredLog]) -> (Vec<u8>, usize, usize) {
         let mut skipped = 0;
-        let mut oversized_copy = false;
+        let mut stripped = 0;
+        let line_of = |r: &StoredLog| {
+            serde_json::to_string(&WireLog::from_stored(r))
+                .expect("a stored log serialises to JSON")
+        };
         let records = logs
             .iter()
             .filter_map(|r| {
-                let line = serde_json::to_string(&WireLog::from_stored(r))
-                    .expect("a stored log serialises to JSON");
+                let mut line = line_of(r);
+                if line.len() > MAX_LOG_LINE && attr(&r.attributes, raw_copy::RAW).is_some() {
+                    let mut lean = r.clone();
+                    lean.attributes
+                        .retain(|a| a.key != raw_copy::RAW && a.key != raw_copy::RECORD);
+                    line = line_of(&lean);
+                    if line.len() <= MAX_LOG_LINE {
+                        stripped += 1;
+                    }
+                }
                 if line.len() > MAX_LOG_LINE {
-                    oversized_copy |= attr(&r.attributes, raw_copy::RAW).is_some();
                     skipped += 1;
                     return None;
                 }
@@ -610,13 +645,7 @@ impl LgtmStore {
                 ..Default::default()
             }],
         };
-        if oversized_copy {
-            return Err(crate::Error::api(
-                crate::ErrorCode::PayloadTooLarge,
-                "Encrypted log record exceeds the Loki line limit.",
-            ));
-        }
-        Ok((req.encode_to_vec(), skipped))
+        (req.encode_to_vec(), skipped, stripped)
     }
 
     fn metrics_request(identity: &SourceIdentity, metrics: &[StoredMetric]) -> (Vec<u8>, usize) {
@@ -1255,8 +1284,16 @@ impl TelemetryStore for LgtmStore {
         let tenant = identity.tenant;
         let mut skipped = 0usize;
         if !batch.logs.is_empty() {
-            let (body, s) = Self::logs_request(identity, &batch.logs)?;
+            let (body, s, stripped) = Self::logs_request(identity, &batch.logs);
             skipped += s;
+            if stripped > 0 {
+                tracing::warn!(
+                    tenant = %identity.tenant,
+                    app = %identity.app,
+                    stripped,
+                    "telemetry store: log records over the line limit were written without their raw copy"
+                );
+            }
             self.post("/v1/logs", tenant, body).await?;
         }
         if !batch.metrics.is_empty() {

@@ -815,6 +815,9 @@ pub struct IngestReport {
     pub unknown_fields: BTreeSet<(FieldKind, String)>,
     /// The bytes metered ([`ClassifiedBatch::byte_size`]).
     pub bytes: u64,
+    /// Records stored without a raw copy because their encrypted envelope was
+    /// larger than [`raw_copy::MAX_RAW_ENVELOPE`] (card O-3b).
+    pub raw_copies_skipped: u64,
 }
 
 impl IngestReport {
@@ -1078,7 +1081,7 @@ impl PipelineIngest {
         let records = match visit {
             Some((copies, visit, days)) => {
                 copies
-                    .attach(identity, visit, days, &mut out, captured)
+                    .attach(identity, visit, days, &mut out, captured, &mut report)
                     .await?
             }
             None => Vec::new(),

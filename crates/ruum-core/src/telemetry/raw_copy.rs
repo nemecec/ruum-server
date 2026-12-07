@@ -24,6 +24,21 @@ pub(super) use day_keys::{DayKeys, MemoryDayKeys, PgDayKeys};
 pub(super) const RAW: &str = "ruum.raw_copy";
 pub(super) const RECORD: &str = "ruum.raw_record";
 
+/// The largest encrypted envelope (the `ruum.raw_copy` attribute) of one record,
+/// in bytes. A record over it is stored without a raw copy, gets no
+/// [`RecordId`] and counts in [`IngestReport::raw_copies_skipped`].
+///
+/// Size of an envelope: about 60 bytes of visit and day, plus for each captured
+/// field its JSON name and the base64 of (12 nonce + JSON value + 16 tag), so
+/// 4/3 of the value plus about 45 bytes. One value at the largest allowed size
+/// ([`Limits::max_value_bytes`], 32 KiB) makes an envelope of about 43 KiB
+/// (the test `an_oversized_raw_copy_keeps_the_record` measures it), so it
+/// always fits. About 48 KiB of personal values per record fit in all. The cap
+/// keeps a log line with a raw copy far below Loki's 250 KiB line limit
+/// ([`super::lgtm::MAX_LOG_LINE`]) and a span at no more than 86 Tempo
+/// attribute fragments of 768 bytes (review O-3b item 2).
+pub const MAX_RAW_ENVELOPE: usize = 64 * 1024;
+
 /// The subject from an authenticated app session and the gateway-issued visit.
 /// Neither comes from the telemetry payload. The subject uses the token format.
 pub struct Visit {
@@ -217,6 +232,7 @@ impl RawCopies {
         days: u32,
         batch: &mut ClassifiedBatch,
         captured: CapturedBatch,
+        report: &mut IngestReport,
     ) -> Result<Vec<RecordId>> {
         let now = crate::now();
         if days == 0
@@ -276,12 +292,15 @@ impl RawCopies {
                 std::hint::black_box(&bytes);
                 env.fields.insert(field, STANDARD.encode(encrypted?));
             }
+            let encoded = serde_json::to_string(&env)
+                .map_err(|_| Error::Internal("Could not encode a raw copy.".into()))?;
+            if encoded.len() > MAX_RAW_ENVELOPE {
+                // Keep the classified record; only its raw copy is left out.
+                report.raw_copies_skipped += 1;
+                continue;
+            }
             attrs.push(StoredAttribute::text(RECORD, id.id.to_string()));
-            attrs.push(StoredAttribute::text(
-                RAW,
-                serde_json::to_string(&env)
-                    .map_err(|_| Error::Internal("Could not encode a raw copy.".into()))?,
-            ));
+            attrs.push(StoredAttribute::text(RAW, encoded));
             ids.push(id);
         }
         Ok(ids)
