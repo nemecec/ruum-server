@@ -45,6 +45,8 @@ struct TenantDays {
     rows: BTreeMap<Slot, Row>,
     settings: BTreeMap<NodeId, u32>,
     sweep_after: Option<Slot>,
+    /// Erased end users per app: no new key for them (Kimi review finding 1).
+    shredded: BTreeSet<(NodeId, String)>,
 }
 
 #[derive(Default)]
@@ -59,6 +61,7 @@ impl MemoryDayKeys {
         let Some(days) = days else {
             tenant.settings.insert(app, 0);
             tenant.rows.retain(|s, _| s.app != app);
+            tenant.shredded.retain(|(a, _)| *a != app);
             return;
         };
         tenant.settings.insert(app, days);
@@ -85,7 +88,7 @@ impl DayKeys for MemoryDayKeys {
         let tenant = tenants.entry(s.tenant).or_default();
         let days = days.min(tenant.settings.get(&s.app).copied().unwrap_or(days));
         let expires = deadline(s.day, days);
-        if expires <= now {
+        if expires <= now || tenant.shredded.contains(&(s.app, s.subject.clone())) {
             return Ok(None);
         }
         if let Some(row) = tenant.rows.get(s).filter(|r| r.live(now)) {
@@ -143,9 +146,8 @@ impl DayKeys for MemoryDayKeys {
     }
     async fn shred(&self, t: TenantId, a: NodeId, subject: &str) -> Result<u64> {
         let mut tenants = self.tenants.lock().expect("day keys");
-        let Some(tenant) = tenants.get_mut(&t) else {
-            return Ok(0);
-        };
+        let tenant = tenants.entry(t).or_default();
+        tenant.shredded.insert((a, subject.to_owned()));
         let before = tenant.rows.len();
         tenant
             .rows
@@ -221,6 +223,20 @@ impl DayKeys for PgDayKeys {
         .await?;
         let expires = deadline(s.day, days.min(configured.unwrap_or(0).clamp(0, 30) as u32));
         if expires <= now {
+            return Ok(None);
+        }
+        // An erased end user gets no new key. The shred locks the app row for update, so it
+        // cannot interleave with this transaction (Kimi review finding 1).
+        let shredded: bool = sqlx::query_scalar(
+            "select exists(select 1 from telemetry_shredded_subjects
+             where tenant_id=$1 and app_node_id=$2 and end_user=$3)",
+        )
+        .bind(s.tenant)
+        .bind(s.app)
+        .bind(&s.subject)
+        .fetch_one(&mut *tx)
+        .await?;
+        if shredded {
             return Ok(None);
         }
         // Cascade away the expired key's report holds before starting a new generation.
@@ -316,6 +332,26 @@ impl DayKeys for PgDayKeys {
     }
     async fn shred(&self, t: TenantId, a: NodeId, subject: &str) -> Result<u64> {
         let mut tx = begin_tenant(&self.0, t).await?;
+        // Wait for key creations of this app that are in flight (they hold the row for share);
+        // the statements below then see their keys, and later creations see the marker.
+        let app: Option<Uuid> = sqlx::query_scalar(
+            "select node_id from apps where tenant_id=$1 and node_id=$2 for update",
+        )
+        .bind(t)
+        .bind(a)
+        .fetch_optional(&mut *tx)
+        .await?;
+        if app.is_some() {
+            sqlx::query(
+                "insert into telemetry_shredded_subjects (tenant_id,app_node_id,end_user,shredded_at)
+                 values ($1,$2,$3,now()) on conflict do nothing",
+            )
+            .bind(t)
+            .bind(a)
+            .bind(subject)
+            .execute(&mut *tx)
+            .await?;
+        }
         let n = sqlx::query("delete from telemetry_end_user_day_keys where tenant_id=$1 and app_node_id=$2 and end_user=$3")
             .bind(t).bind(a).bind(subject).execute(&mut *tx).await?.rows_affected();
         tx.commit().await?;
