@@ -353,7 +353,17 @@ pub(super) async fn record_cases(store: Arc<dyn TelemetryStore>, pool: Option<Pg
     );
 
     // Reuse the same visit/day. The replacement key cannot open the old records.
-    assert_eq!(f.put(&src, &subject, vid).await.len(), 1);
+    let replaced = f.put(&src, &subject, vid).await;
+    assert_eq!(replaced.len(), 1);
+    // The LGTM store can lag a successful write.
+    let until = std::time::Instant::now() + std::time::Duration::from_secs(90);
+    while !f.can_read(&src, &subject, &replaced).await {
+        assert!(
+            std::time::Instant::now() < until,
+            "the replacement record did not arrive"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+    }
     assert!(
         f.copies
             .reveal_into_issue(t, a, &subject, &ids, &chosen)
@@ -361,7 +371,15 @@ pub(super) async fn record_cases(store: Arc<dyn TelemetryStore>, pool: Option<Pg
             .is_err()
     );
     assert_eq!(f.copies.shred_end_user(t, a, &subject).await.unwrap(), 1);
-    assert!(f.store.raw_record(t, a, &ids[0]).await.unwrap().is_some());
+    // The ciphertext stays in the store, but nothing can open it after the shred.
+    assert!(
+        f.store
+            .raw_record(t, a, &replaced[0])
+            .await
+            .unwrap()
+            .is_some()
+    );
+    assert!(!f.can_read(&src, &subject, &replaced).await);
 }
 
 async fn erasure_cases(area: Area) {

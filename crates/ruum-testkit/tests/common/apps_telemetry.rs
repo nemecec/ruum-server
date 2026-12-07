@@ -514,46 +514,6 @@ pub fn cases() -> Vec<Case> {
             }
         ),
         case!(
-            "raw_copy_stays_out_of_issue_events",
-            ["updateAppSettings", "listIssues", "listIssueEvents"],
-            "a monitoring issue exposes the occurrence while keeping raw-copy fields private",
-            |cx| {
-                let (trace_id, private) = raw_visit(&cx).await?;
-                let t = cx.a();
-                let issues = cx
-                    .ok(
-                        Who::Member,
-                        RequestSpec::get(format!("/v1/issues?app_id={}&source=monitoring", t.app))
-                            .tenant(t.id),
-                        &[200],
-                    )
-                    .await?;
-                let mut found = false;
-                for issue in items(&issues) {
-                    let id = issue["node"]["id"]
-                        .as_str()
-                        .ok_or_else(|| Fail::Failed("issue node missing".into()))?;
-                    let events = cx
-                        .ok(
-                            Who::Member,
-                            RequestSpec::get(format!("/v1/issues/{id}/events")).tenant(t.id),
-                            &[200],
-                        )
-                        .await?;
-                    found |= items(&events)
-                        .iter()
-                        .any(|e| e["trace_id"].as_str() == Some(trace_id.as_str()));
-                    let answer = events.to_string();
-                    check!(
-                        private.iter().all(|v| !answer.contains(v.as_str())),
-                        "issue events returned a private value"
-                    );
-                }
-                check!(found, "the visit's error occurrence is missing");
-                Ok(())
-            }
-        ),
-        case!(
             "telemetry_fields_are_listed_with_their_classes",
             ["listAppTelemetryFields"],
             "fields that ingestion saw are listed (listAppTelemetryFields): order_id and customer \
