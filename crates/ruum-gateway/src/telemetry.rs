@@ -161,11 +161,14 @@ pub struct TelemetryRateLimits {
     pub visitor_events_per_window: usize,
     pub app_batches_per_window: usize,
     pub app_events_per_window: usize,
-    /// Batches per app and window from anonymous visitors that came without a visit cookie.
-    /// A browser that loaded a page of the app has the cookie, so these are rare; without this
-    /// bucket a client that drops the cookie gets a new visitor bucket with every batch and
-    /// drains the app's bucket (Kimi review of G-2, finding 4).
-    pub cookieless_batches_per_window: usize,
+    /// Batches and events per app and window of anonymous visitors whose visit the gateway
+    /// cannot prove it issued (no cookie, or a cookie its visit map does not know). A client
+    /// can mint a new well-formed visit cookie for every batch and so a new visitor bucket;
+    /// this shared bucket keeps such clients to a part of the app's bucket, so signed-in
+    /// visitors and known visits still get through (Kimi review of G-2, finding 4 and re-check
+    /// finding 2).
+    pub unverified_batches_per_window: usize,
+    pub unverified_events_per_window: usize,
     pub max_visitors: usize,
     pub max_apps: usize,
     pub window: Duration,
@@ -178,7 +181,8 @@ impl Default for TelemetryRateLimits {
             visitor_events_per_window: 300,
             app_batches_per_window: 600,
             app_events_per_window: 6_000,
-            cookieless_batches_per_window: 30,
+            unverified_batches_per_window: 300,
+            unverified_events_per_window: 3_000,
             max_visitors: 100_000,
             max_apps: 10_000,
             window: Duration::from_secs(60),
@@ -262,7 +266,7 @@ impl WindowCount {
 struct LimiterState {
     visitors: HashMap<(TenantId, NodeId, [u8; 32]), WindowCount>,
     apps: HashMap<(TenantId, NodeId), WindowCount>,
-    cookieless: HashMap<(TenantId, NodeId), WindowCount>,
+    unverified: HashMap<(TenantId, NodeId), WindowCount>,
 }
 
 /// Bounded fixed-window rate limiter per visitor and per app.
@@ -275,7 +279,7 @@ struct TelemetryLimiter {
 enum RateRefusal {
     Visitor,
     App,
-    Cookieless,
+    Unverified,
     Capacity,
 }
 
@@ -284,7 +288,7 @@ impl RateRefusal {
         match self {
             RateRefusal::Visitor => "visitor",
             RateRefusal::App => "app",
-            RateRefusal::Cookieless => "cookieless",
+            RateRefusal::Unverified => "unverified_visit",
             RateRefusal::Capacity => "capacity",
         }
     }
@@ -304,7 +308,7 @@ impl TelemetryLimiter {
         app: NodeId,
         visitor_key: [u8; 32],
         events: usize,
-        cookieless: bool,
+        unverified: bool,
     ) -> Result<(), (RateRefusal, u64)> {
         let now = Instant::now();
         let l = self.limits;
@@ -326,24 +330,27 @@ impl TelemetryLimiter {
             }
         }
 
-        if cookieless && !st.cookieless.contains_key(&app_key) && st.cookieless.len() >= l.max_apps
+        if unverified && !st.unverified.contains_key(&app_key) && st.unverified.len() >= l.max_apps
         {
-            st.cookieless.retain(|_, c| !c.expired(now, l.window));
-            if st.cookieless.len() >= l.max_apps {
+            st.unverified.retain(|_, c| !c.expired(now, l.window));
+            if st.unverified.len() >= l.max_apps {
                 return Err((RateRefusal::Capacity, retry));
             }
         }
 
         // Check every limit before mutating any counter so a refusal never charges another
         // bucket.
-        if cookieless {
-            if let Some(c) = st.cookieless.get_mut(&app_key) {
+        if unverified {
+            if let Some(c) = st.unverified.get_mut(&app_key) {
                 c.roll(now, l.window);
-                if c.batches + 1 > l.cookieless_batches_per_window {
-                    return Err((RateRefusal::Cookieless, retry));
+                if c.batches + 1 > l.unverified_batches_per_window
+                    || c.events + events > l.unverified_events_per_window
+                {
+                    return Err((RateRefusal::Unverified, retry));
                 }
-            } else if 1 > l.cookieless_batches_per_window {
-                return Err((RateRefusal::Cookieless, retry));
+            } else if 1 > l.unverified_batches_per_window || events > l.unverified_events_per_window
+            {
+                return Err((RateRefusal::Unverified, retry));
             }
         }
         if let Some(a) = st.apps.get_mut(&app_key) {
@@ -380,9 +387,9 @@ impl TelemetryLimiter {
             .or_insert_with(|| WindowCount::new(now));
         v.batches += 1;
         v.events += events;
-        if cookieless {
+        if unverified {
             let c = st
-                .cookieless
+                .unverified
                 .entry(app_key)
                 .or_insert_with(|| WindowCount::new(now));
             c.batches += 1;
@@ -519,23 +526,40 @@ pub fn strip_route(raw: &str) -> String {
 }
 
 /// Replaces every IPv4 and IPv6 address inside `raw` with `[redacted-ip]`, also inside a longer
-/// token (`client=203.0.113.42`, `ip:10.0.0.1:8080`, `/peer/2001:db8::1`). Linear in the input.
+/// token (`client=203.0.113.42`, `ip:10.0.0.1:8080`, `/peer/2001:db8::1`, `peer=[::1]:443`).
+/// Linear in the input.
 pub fn redact_ips(raw: &str) -> String {
     let v6 = redact_runs(
         raw,
         |c| c.is_ascii_hexdigit() || c == ':' || c == '.',
-        |run| run.matches(':').count() >= 2 && Ipv6Addr::from_str(run).is_ok(),
+        |cand, prev, next| {
+            // A name like `std::fmt` holds the run `d::f`: a run with hex letters counts only
+            // when no other letter or digit touches it.
+            let lettered = cand.bytes().any(|b| b.is_ascii_alphabetic());
+            let touched = prev.is_some_and(|c| c.is_ascii_alphanumeric())
+                || next.is_some_and(|c| c.is_ascii_alphanumeric());
+            cand.matches(':').count() >= 2
+                && cand.bytes().any(|b| b.is_ascii_hexdigit())
+                && !(lettered && touched)
+                && Ipv6Addr::from_str(cand).is_ok()
+        },
     );
     redact_runs(
         &v6,
         |c| c.is_ascii_digit() || c == '.',
-        |run| Ipv4Addr::from_str(run).is_ok(),
+        |cand, _, _| Ipv4Addr::from_str(cand).is_ok(),
     )
 }
 
-/// Replaces each maximal run of `in_run` characters (without leading or trailing `:` and `.`)
-/// for which `is_ip` holds.
-fn redact_runs(raw: &str, in_run: impl Fn(char) -> bool, is_ip: impl Fn(&str) -> bool) -> String {
+/// Replaces the IP address in each maximal run of `in_run` characters. The whole run is tried
+/// first (`::1` and `2001:db8::` keep their colons), then the run without leading and trailing
+/// dots, then without leading and trailing colons and dots (`:10.0.0.1:`). `is_ip` gets the
+/// candidate and the characters just before and after it.
+fn redact_runs(
+    raw: &str,
+    in_run: impl Fn(char) -> bool,
+    is_ip: impl Fn(&str, Option<char>, Option<char>) -> bool,
+) -> String {
     let mut out = String::with_capacity(raw.len());
     let mut chars = raw.char_indices().peekable();
     while let Some((i, c)) = chars.next() {
@@ -552,13 +576,25 @@ fn redact_runs(raw: &str, in_run: impl Fn(char) -> bool, is_ip: impl Fn(&str) ->
             chars.next();
         }
         let run = &raw[i..end];
-        let core = run.trim_matches([':', '.']);
-        let lead = run.len() - run.trim_start_matches([':', '.']).len();
-        if !core.is_empty() && is_ip(core) {
-            out.push_str(&run[..lead]);
-            out.push_str("[redacted-ip]");
-            out.push_str(&run[lead + core.len()..]);
-        } else {
+        let trims: [&[char]; 3] = [&[], &['.'], &[':', '.']];
+        let mut done = false;
+        for t in trims {
+            let lead = run.len() - run.trim_start_matches(t).len();
+            let cand = run.trim_matches(t);
+            if cand.is_empty() {
+                continue;
+            }
+            let prev = raw[..i + lead].chars().next_back();
+            let next = raw[i + lead + cand.len()..].chars().next();
+            if is_ip(cand, prev, next) {
+                out.push_str(&run[..lead]);
+                out.push_str("[redacted-ip]");
+                out.push_str(&run[lead + cand.len()..]);
+                done = true;
+                break;
+            }
+        }
+        if !done {
             out.push_str(run);
         }
     }
@@ -955,7 +991,8 @@ pub async fn ingest(gw: &Gateway, site: &Site, req: Request) -> Response {
         site.resolved.app_id,
         visitor_key,
         event_count.max(1),
-        new_visit && matches!(visitor, Visitor::Anonymous),
+        matches!(visitor, Visitor::Anonymous)
+            && (new_visit || gw.visits.traces(&visit_cookie).is_empty()),
     ) {
         gw.telemetry
             .stats
@@ -1156,6 +1193,14 @@ mod tests {
             "[redacted-cookie]; other=1"
         );
         assert_eq!(
+            strip_text(
+                "client=::1 peer=[::1]:443 net 2001:db8:: at std::fmt and Foo::bar ip::1",
+                MAX_MESSAGE_CHARS
+            ),
+            "client=[redacted-ip] peer=[[redacted-ip]]:443 net [redacted-ip] at std::fmt and \
+             Foo::bar ip[redacted-ip]"
+        );
+        assert_eq!(
             strip_route("/clients/203.0.113.42/peer/2001:db8::1?x=1"),
             "/clients/[redacted-ip]/peer/[redacted-ip]"
         );
@@ -1204,7 +1249,8 @@ mod tests {
             visitor_events_per_window: 5,
             app_batches_per_window: 3,
             app_events_per_window: 10,
-            cookieless_batches_per_window: 100,
+            unverified_batches_per_window: 100,
+            unverified_events_per_window: 1_000,
             max_visitors: 100,
             max_apps: 100,
             window: Duration::from_secs(60),
@@ -1230,14 +1276,14 @@ mod tests {
     }
 
     #[test]
-    fn cookieless_batches_have_their_own_app_bucket() {
+    fn unverified_visits_share_one_app_bucket() {
         let limiter = TelemetryLimiter::new(TelemetryRateLimits {
-            cookieless_batches_per_window: 2,
+            unverified_batches_per_window: 2,
             ..TelemetryRateLimits::default()
         });
         let t = TenantId::new();
         let a = NodeId::new();
-        // Each batch without a cookie comes with a fresh visit: a new visitor bucket each time.
+        // Each batch with a minted cookie is a new visitor bucket, but one shared app bucket.
         for i in 0..2 {
             let v = credential_key(&format!("fresh-{i}"));
             assert!(limiter.admit(t, a, v, 50, true).is_ok());
@@ -1245,7 +1291,7 @@ mod tests {
         let v = credential_key("fresh-3");
         assert_eq!(
             limiter.admit(t, a, v, 50, true).unwrap_err().0,
-            RateRefusal::Cookieless
+            RateRefusal::Unverified
         );
         // Visitors with a cookie still pass.
         assert!(
