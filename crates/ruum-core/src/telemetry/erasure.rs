@@ -55,9 +55,34 @@ async fn next_tenant(pool: &PgPool, after: Option<TenantId>) -> Result<Option<Te
     Ok(id)
 }
 
-/// Process up to sixteen jobs in a tenant. For an account deletion, advance by
-/// one target tenant. A crash before checkpoint replays that tenant.
-pub async fn process_jobs(pool: &PgPool, copies: &RawCopies, home: TenantId) -> Result<()> {
+/// The most target tenants that one call of [`process_jobs`] shreds for account
+/// jobs. A target with no raw-copy keys costs one short tenant transaction.
+pub const TARGETS_PER_STEP: usize = 256;
+
+/// The most home tenants with an unfinished account job that one tick of
+/// [`run`] continues, before the tick goes on with the directory walk.
+const PENDING_HOMES_PER_TICK: usize = 8;
+
+/// Process up to sixteen jobs in a tenant. A member job shreds the home tenant.
+/// An account job walks the tenant ID directory from its cursor and shreds one
+/// target tenant per transaction. It checkpoints the cursor after each target,
+/// so a crash replays at most one tenant. All account jobs of the call share a
+/// budget of [`TARGETS_PER_STEP`] targets.
+///
+/// A job that fails is logged and stays in the table. The other jobs go on.
+/// Returns `true` when an account job is not finished, so the caller can come
+/// back to this home tenant at once (see [`run`]).
+pub async fn process_jobs(pool: &PgPool, copies: &RawCopies, home: TenantId) -> Result<bool> {
+    process_jobs_within(pool, copies, home, TARGETS_PER_STEP).await
+}
+
+/// [`process_jobs`] with a given target budget (tests use a small one).
+pub(crate) async fn process_jobs_within(
+    pool: &PgPool,
+    copies: &RawCopies,
+    home: TenantId,
+    mut budget: usize,
+) -> Result<bool> {
     let mut tx = begin_tenant(pool, home).await?;
     let jobs: Vec<(UserId, bool, Option<TenantId>, i64)> = sqlx::query_as(
         "select user_id, all_tenants, after_tenant, generation from telemetry_erasure_jobs
@@ -67,49 +92,148 @@ pub async fn process_jobs(pool: &PgPool, copies: &RawCopies, home: TenantId) -> 
     .fetch_all(&mut *tx)
     .await?;
     tx.commit().await?;
+    let mut pending = false;
     for (user, all, cursor, generation) in jobs {
-        let next = if all {
-            next_tenant(pool, cursor).await?
-        } else {
-            Some(home)
+        let job = Job {
+            home,
+            user,
+            all,
+            generation,
         };
-        if let Some(target) = next {
-            copies.shred_person(target, user).await?;
-        }
-        let mut tx = begin_tenant(pool, home).await?;
-        if all && next.is_some() {
-            sqlx::query("update telemetry_erasure_jobs set after_tenant=$6 where tenant_id=$1
-                and user_id=$2 and all_tenants=$3 and after_tenant is not distinct from $4 and generation=$5")
-                .bind(home).bind(user).bind(all).bind(cursor).bind(generation)
-                .bind(next).execute(&mut *tx).await?;
+        let done = if all {
+            job.walk(pool, copies, cursor, &mut budget).await
         } else {
-            sqlx::query(
-                "delete from telemetry_erasure_jobs where tenant_id=$1 and user_id=$2
-                and all_tenants=$3 and after_tenant is not distinct from $4 and generation=$5",
-            )
-            .bind(home)
-            .bind(user)
-            .bind(all)
-            .bind(cursor)
-            .bind(generation)
-            .execute(&mut *tx)
-            .await?;
+            job.member(pool, copies).await.map(|()| true)
+        };
+        match done {
+            Ok(true) => {}
+            Ok(false) => pending |= all,
+            Err(_) => {
+                pending |= all;
+                tracing::warn!(%home, all_tenants = all, "Telemetry erasure job failed; it will retry");
+            }
         }
-        tx.commit().await?;
     }
-    Ok(())
+    Ok(pending)
 }
 
+/// One row of `telemetry_erasure_jobs`. `generation` changes when the trigger
+/// enqueues the same job again, so a stale step never deletes or moves it.
+struct Job {
+    home: TenantId,
+    user: UserId,
+    all: bool,
+    generation: i64,
+}
+
+impl Job {
+    async fn member(&self, pool: &PgPool, copies: &RawCopies) -> Result<()> {
+        copies.shred_person(self.home, self.user).await?;
+        self.finish(pool, None).await?;
+        Ok(())
+    }
+
+    /// Returns `Ok(true)` when the walk reached the end of the directory and the
+    /// job is gone, `Ok(false)` when the budget ran out or the job changed.
+    async fn walk(
+        &self,
+        pool: &PgPool,
+        copies: &RawCopies,
+        mut cursor: Option<TenantId>,
+        budget: &mut usize,
+    ) -> Result<bool> {
+        while *budget > 0 {
+            let Some(target) = next_tenant(pool, cursor).await? else {
+                self.finish(pool, cursor).await?;
+                return Ok(true);
+            };
+            *budget -= 1;
+            copies.shred_person(target, self.user).await?;
+            let mut tx = begin_tenant(pool, self.home).await?;
+            let moved = sqlx::query(
+                "update telemetry_erasure_jobs set after_tenant=$6 where tenant_id=$1
+                 and user_id=$2 and all_tenants=$3 and after_tenant is not distinct from $4
+                 and generation=$5",
+            )
+            .bind(self.home)
+            .bind(self.user)
+            .bind(self.all)
+            .bind(cursor)
+            .bind(self.generation)
+            .bind(target)
+            .execute(&mut *tx)
+            .await?
+            .rows_affected();
+            tx.commit().await?;
+            if moved == 0 {
+                // Enqueued again (or gone): the next call starts from the new row.
+                return Ok(false);
+            }
+            cursor = Some(target);
+        }
+        Ok(false)
+    }
+
+    async fn finish(&self, pool: &PgPool, cursor: Option<TenantId>) -> Result<()> {
+        let mut tx = begin_tenant(pool, self.home).await?;
+        sqlx::query(
+            "delete from telemetry_erasure_jobs where tenant_id=$1 and user_id=$2
+             and all_tenants=$3 and after_tenant is not distinct from $4 and generation=$5",
+        )
+        .bind(self.home)
+        .bind(self.user)
+        .bind(self.all)
+        .bind(cursor)
+        .bind(self.generation)
+        .execute(&mut *tx)
+        .await?;
+        tx.commit().await?;
+        Ok(())
+    }
+}
+
+/// The erasure and retention worker. Each 5-second tick does two things:
+///
+/// 1. It continues the account jobs of up to [`PENDING_HOMES_PER_TICK`] home
+///    tenants that an earlier call left unfinished, each by up to
+///    [`TARGETS_PER_STEP`] target tenants.
+/// 2. It walks the next 32 tenants of the directory. For each it runs the
+///    tenant's jobs and the retention sweep.
+///
+/// Bound for an account deletion with N tenants: the walk finds the job within
+/// one walk cycle (ceil(N / 32) ticks, about 13 minutes at 5,000 tenants).
+/// After that, the job advances by [`TARGETS_PER_STEP`] tenants every tick, so
+/// the full pass over the directory takes ceil(N / 256) more ticks (about 100
+/// seconds at 5,000 tenants), while fewer than eight home tenants have account
+/// jobs open. A restart forgets the pending list; the walk finds the jobs again
+/// from their durable cursors. Member jobs finish when the walk reaches the
+/// home tenant.
 pub async fn run(
     pool: Option<PgPool>,
     tenants: Arc<dyn crate::tenants::TenantStore>,
     copies: Arc<RawCopies>,
 ) {
     let mut after = None;
+    let mut pending: std::collections::VecDeque<TenantId> = Default::default();
     let mut tick = tokio::time::interval(Duration::from_secs(5));
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     loop {
         tick.tick().await;
+        if let Some(pool) = &pool {
+            for _ in 0..pending.len().min(PENDING_HOMES_PER_TICK) {
+                let Some(home) = pending.pop_front() else {
+                    break;
+                };
+                match process_jobs(pool, &copies, home).await {
+                    Ok(false) => {}
+                    Ok(true) => pending.push_back(home),
+                    Err(_) => {
+                        tracing::warn!(%home, "Telemetry erasure job will retry");
+                        pending.push_back(home);
+                    }
+                }
+            }
+        }
         for _ in 0..32 {
             let next = match &pool {
                 Some(pool) => next_tenant(pool, after).await,
@@ -131,9 +255,13 @@ pub async fn run(
             };
             after = Some(tenant);
             if let Some(pool) = &pool
-                && process_jobs(pool, &copies, tenant).await.is_err()
+                && !pending.contains(&tenant)
             {
-                tracing::warn!(%tenant, "Telemetry erasure job will retry");
+                match process_jobs(pool, &copies, tenant).await {
+                    Ok(false) => {}
+                    Ok(true) => pending.push_back(tenant),
+                    Err(_) => tracing::warn!(%tenant, "Telemetry erasure job will retry"),
+                }
             }
             if copies.sweep(tenant).await.is_err() {
                 tracing::warn!(%tenant, "Telemetry key sweep will retry");

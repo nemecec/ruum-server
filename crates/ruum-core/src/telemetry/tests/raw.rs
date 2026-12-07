@@ -434,7 +434,7 @@ async fn erasure_cases(area: Area) {
         .await
         .unwrap();
     if let Some(p) = &pool {
-        erasure::process_jobs(p, &f.copies, tenant).await.unwrap();
+        assert!(!erasure::process_jobs(p, &f.copies, tenant).await.unwrap());
     }
     assert!(
         f.can_read(&sources[0].0, &owner_subject, &owner_records)
@@ -466,22 +466,48 @@ async fn erasure_cases(area: Area) {
             .await
             .unwrap();
         tx.commit().await.unwrap();
-        // Each job step shreds at most one target tenant. Stop only when
-        // the durable completion marker (removal of the job) is visible.
-        for _ in 0..16 {
-            erasure::process_jobs(p, &f.copies, member.home_tenant_id)
+        // One job step walks many target tenants (review O-3b item 1): this
+        // database has at least four (two homes and two teams), and a single
+        // call finishes the walk and removes the job.
+        let tenants_in_directory: i64 = {
+            let mut tx = p.begin().await.unwrap();
+            sqlx::query("set local ruum.system = 'on'")
+                .execute(&mut *tx)
                 .await
                 .unwrap();
-            let mut tx = crate::journal::postgres::begin_tenant(p, member.home_tenant_id)
+            let n = sqlx::query_scalar("select count(*) from tenants")
+                .fetch_one(&mut *tx)
                 .await
                 .unwrap();
-            let pending: bool = sqlx::query_scalar("select exists(select 1 from telemetry_erasure_jobs where tenant_id=$1 and user_id=$2 and all_tenants)")
-                .bind(member.home_tenant_id).bind(member.id).fetch_one(&mut *tx).await.unwrap();
             tx.commit().await.unwrap();
-            if !pending {
-                break;
-            }
-        }
+            n
+        };
+        assert!(tenants_in_directory >= 4);
+        assert!(tenants_in_directory < erasure::TARGETS_PER_STEP as i64);
+        // A step that runs out of budget keeps the job and its durable cursor.
+        assert!(
+            erasure::process_jobs_within(p, &f.copies, member.home_tenant_id, 1)
+                .await
+                .unwrap()
+        );
+        let mut tx = crate::journal::postgres::begin_tenant(p, member.home_tenant_id)
+            .await
+            .unwrap();
+        let cursor: Option<Uuid> = sqlx::query_scalar("select after_tenant from telemetry_erasure_jobs where tenant_id=$1 and user_id=$2 and all_tenants")
+            .bind(member.home_tenant_id).bind(member.id).fetch_one(&mut *tx).await.unwrap();
+        tx.commit().await.unwrap();
+        assert!(cursor.is_some(), "the cursor moved by one target tenant");
+        let unfinished = erasure::process_jobs(p, &f.copies, member.home_tenant_id)
+            .await
+            .unwrap();
+        assert!(!unfinished, "one step covers the whole directory");
+        let mut tx = crate::journal::postgres::begin_tenant(p, member.home_tenant_id)
+            .await
+            .unwrap();
+        let pending: bool = sqlx::query_scalar("select exists(select 1 from telemetry_erasure_jobs where tenant_id=$1 and user_id=$2 and all_tenants)")
+            .bind(member.home_tenant_id).bind(member.id).fetch_one(&mut *tx).await.unwrap();
+        tx.commit().await.unwrap();
+        assert!(!pending, "the finished account job is removed");
         let (src, sub, records) = &sources[2];
         assert!(!f.can_read(src, sub, records).await);
         assert!(
@@ -500,4 +526,90 @@ async fn removal_shreds_every_app_in_one_tenant() {
 async fn postgres_raw_copy_privacy(pool: PgPool) {
     record_cases(Arc::new(MemoryTelemetryStore::new()), Some(pool.clone())).await;
     erasure_cases(crate::identity::tests::postgres(pool)).await;
+}
+
+fn log_with(attributes: Vec<Attribute>) -> LogRecord {
+    LogRecord {
+        time: crate::now(),
+        severity: Severity::Info,
+        body: LogBody::Text("sample".into()),
+        attributes,
+    }
+}
+
+/// Review O-3b item 2: the envelope is capped per record. A record over the cap
+/// is stored without a raw copy and counted; the rest of the batch keeps theirs.
+#[tokio::test]
+async fn an_oversized_raw_copy_keeps_the_record() {
+    let store = Arc::new(MemoryTelemetryStore::new());
+    let f = Fixture::new(store.clone(), None);
+    let (t, u) = (TenantId::new(), UserId::new());
+    let src = f.app(t, u, 1).await;
+    let subject = f.subject(&src, u).await;
+    let visit = Visit::new(src, &subject, Uuid::now_v7()).unwrap();
+    let largest = "x".repeat(crate::telemetry::scrub::MAX_TEXT_BYTES);
+
+    // One value of the largest allowed size always fits (the measurement behind
+    // the doc of `MAX_RAW_ENVELOPE`).
+    let batch = Batch {
+        logs: vec![log_with(vec![Attribute::new("first", largest.as_str())])],
+        ..Default::default()
+    };
+    let (report, ids) = f.ingest.ingest_visit(&src, &visit, batch).await.unwrap();
+    assert_eq!((ids.len(), report.raw_copies_skipped), (1, 0));
+    let envelope = store
+        .raw_record(t, src.app, &ids[0])
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(
+        (42 * 1024..44 * 1024).contains(&envelope.len()),
+        "envelope of one 32 KiB value: {} bytes",
+        envelope.len()
+    );
+    assert!(envelope.len() < raw_copy::MAX_RAW_ENVELOPE);
+
+    // Two such values go over the cap. That record is stored without a raw
+    // copy; the small record of the same batch keeps its raw copy.
+    let batch = Batch {
+        logs: vec![
+            log_with(vec![
+                Attribute::new("first", largest.as_str()),
+                Attribute::new("second", largest.as_str()),
+            ]),
+            log_with(vec![Attribute::new("contact", "visitor@example.test")]),
+        ],
+        ..Default::default()
+    };
+    let (report, ids) = f.ingest.ingest_visit(&src, &visit, batch).await.unwrap();
+    assert_eq!(report.stored_logs, 2);
+    assert_eq!(report.raw_copies_skipped, 1);
+    assert_eq!(ids.len(), 1);
+    assert_eq!(ids[0].available_fields.len(), 2, "contact and text");
+    assert!(f.can_read(&src, &subject, &ids).await);
+    let page = store.read(t, &TelemetryFilter::app(src.app)).await.unwrap();
+    assert_eq!(page.logs.len(), 3);
+}
+
+/// Review O-3b item 2, backstop in the LGTM store: a log line that is over the
+/// Loki limit only because of its raw copy is written without it. The batch is
+/// never refused as a whole.
+#[test]
+fn a_loki_line_over_the_limit_loses_only_its_raw_copy() {
+    let log = |text_len: usize| StoredLog {
+        source: identity(),
+        time: crate::now(),
+        severity: Severity::Info,
+        template: None,
+        text: Some("t".repeat(text_len)),
+        fields: vec![],
+        attributes: vec![
+            StoredAttribute::text(raw_copy::RECORD, Uuid::now_v7().to_string()),
+            StoredAttribute::text(raw_copy::RAW, "e".repeat(raw_copy::MAX_RAW_ENVELOPE)),
+        ],
+    };
+    let near = lgtm::MAX_LOG_LINE - raw_copy::MAX_RAW_ENVELOPE / 2;
+    let logs = vec![log(10), log(near), log(lgtm::MAX_LOG_LINE + 1)];
+    // (written, with a raw copy, skipped, written without the raw copy)
+    assert_eq!(lgtm::logs_request_counts(&identity(), &logs), (2, 1, 1, 1));
 }
