@@ -161,6 +161,11 @@ pub struct TelemetryRateLimits {
     pub visitor_events_per_window: usize,
     pub app_batches_per_window: usize,
     pub app_events_per_window: usize,
+    /// Batches per app and window from anonymous visitors that came without a visit cookie.
+    /// A browser that loaded a page of the app has the cookie, so these are rare; without this
+    /// bucket a client that drops the cookie gets a new visitor bucket with every batch and
+    /// drains the app's bucket (Kimi review of G-2, finding 4).
+    pub cookieless_batches_per_window: usize,
     pub max_visitors: usize,
     pub max_apps: usize,
     pub window: Duration,
@@ -173,6 +178,7 @@ impl Default for TelemetryRateLimits {
             visitor_events_per_window: 300,
             app_batches_per_window: 600,
             app_events_per_window: 6_000,
+            cookieless_batches_per_window: 30,
             max_visitors: 100_000,
             max_apps: 10_000,
             window: Duration::from_secs(60),
@@ -256,6 +262,7 @@ impl WindowCount {
 struct LimiterState {
     visitors: HashMap<(TenantId, NodeId, [u8; 32]), WindowCount>,
     apps: HashMap<(TenantId, NodeId), WindowCount>,
+    cookieless: HashMap<(TenantId, NodeId), WindowCount>,
 }
 
 /// Bounded fixed-window rate limiter per visitor and per app.
@@ -268,6 +275,7 @@ struct TelemetryLimiter {
 enum RateRefusal {
     Visitor,
     App,
+    Cookieless,
     Capacity,
 }
 
@@ -276,6 +284,7 @@ impl RateRefusal {
         match self {
             RateRefusal::Visitor => "visitor",
             RateRefusal::App => "app",
+            RateRefusal::Cookieless => "cookieless",
             RateRefusal::Capacity => "capacity",
         }
     }
@@ -295,6 +304,7 @@ impl TelemetryLimiter {
         app: NodeId,
         visitor_key: [u8; 32],
         events: usize,
+        cookieless: bool,
     ) -> Result<(), (RateRefusal, u64)> {
         let now = Instant::now();
         let l = self.limits;
@@ -316,8 +326,26 @@ impl TelemetryLimiter {
             }
         }
 
-        // Check both limits before mutating either counter so a refusal never charges the
-        // other bucket.
+        if cookieless && !st.cookieless.contains_key(&app_key) && st.cookieless.len() >= l.max_apps
+        {
+            st.cookieless.retain(|_, c| !c.expired(now, l.window));
+            if st.cookieless.len() >= l.max_apps {
+                return Err((RateRefusal::Capacity, retry));
+            }
+        }
+
+        // Check every limit before mutating any counter so a refusal never charges another
+        // bucket.
+        if cookieless {
+            if let Some(c) = st.cookieless.get_mut(&app_key) {
+                c.roll(now, l.window);
+                if c.batches + 1 > l.cookieless_batches_per_window {
+                    return Err((RateRefusal::Cookieless, retry));
+                }
+            } else if 1 > l.cookieless_batches_per_window {
+                return Err((RateRefusal::Cookieless, retry));
+            }
+        }
         if let Some(a) = st.apps.get_mut(&app_key) {
             a.roll(now, l.window);
             if a.batches + 1 > l.app_batches_per_window
@@ -352,6 +380,14 @@ impl TelemetryLimiter {
             .or_insert_with(|| WindowCount::new(now));
         v.batches += 1;
         v.events += events;
+        if cookieless {
+            let c = st
+                .cookieless
+                .entry(app_key)
+                .or_insert_with(|| WindowCount::new(now));
+            c.batches += 1;
+            c.events += events;
+        }
         Ok(())
     }
 }
@@ -474,11 +510,59 @@ fn truncate_chars(s: &str, max_chars: usize) -> String {
     }
 }
 
-/// Strips any `?query` or `#fragment` from a route path.
+/// Strips any `?query` or `#fragment` from a route path and IP addresses anywhere in it
+/// (`/clients/203.0.113.42` becomes `/clients/[redacted-ip]`).
 pub fn strip_route(raw: &str) -> String {
     let clean = raw.split(['?', '#']).next().unwrap_or_default().trim();
     let clean = if clean.is_empty() { "/" } else { clean };
-    truncate_chars(clean, MAX_ROUTE_CHARS)
+    truncate_chars(&redact_ips(clean), MAX_ROUTE_CHARS)
+}
+
+/// Replaces every IPv4 and IPv6 address inside `raw` with `[redacted-ip]`, also inside a longer
+/// token (`client=203.0.113.42`, `ip:10.0.0.1:8080`, `/peer/2001:db8::1`). Linear in the input.
+pub fn redact_ips(raw: &str) -> String {
+    let v6 = redact_runs(
+        raw,
+        |c| c.is_ascii_hexdigit() || c == ':' || c == '.',
+        |run| run.matches(':').count() >= 2 && Ipv6Addr::from_str(run).is_ok(),
+    );
+    redact_runs(
+        &v6,
+        |c| c.is_ascii_digit() || c == '.',
+        |run| Ipv4Addr::from_str(run).is_ok(),
+    )
+}
+
+/// Replaces each maximal run of `in_run` characters (without leading or trailing `:` and `.`)
+/// for which `is_ip` holds.
+fn redact_runs(raw: &str, in_run: impl Fn(char) -> bool, is_ip: impl Fn(&str) -> bool) -> String {
+    let mut out = String::with_capacity(raw.len());
+    let mut chars = raw.char_indices().peekable();
+    while let Some((i, c)) = chars.next() {
+        if !in_run(c) {
+            out.push(c);
+            continue;
+        }
+        let mut end = i + c.len_utf8();
+        while let Some(&(j, d)) = chars.peek() {
+            if !in_run(d) {
+                break;
+            }
+            end = j + d.len_utf8();
+            chars.next();
+        }
+        let run = &raw[i..end];
+        let core = run.trim_matches([':', '.']);
+        let lead = run.len() - run.trim_start_matches([':', '.']).len();
+        if !core.is_empty() && is_ip(core) {
+            out.push_str(&run[..lead]);
+            out.push_str("[redacted-ip]");
+            out.push_str(&run[lead + core.len()..]);
+        } else {
+            out.push_str(run);
+        }
+    }
+    out
 }
 
 /// Peels a trailing `:line` or `:line:col` suffix from a URL token (for stack frames).
@@ -547,14 +631,16 @@ fn is_ipv6_token(token: &str) -> bool {
     Ipv6Addr::from_str(inner).is_ok()
 }
 
+/// Whether `token` holds a gateway cookie anywhere (`Cookie:__Host-ruum_app=...` too).
 fn is_gateway_cookie_token(token: &str) -> bool {
     let lower = token.to_ascii_lowercase();
-    (lower.starts_with("__host-ruum")
-        || lower.starts_with("__secure-ruum")
-        || lower.starts_with("ruum_app=")
-        || lower.starts_with("ruum_visit=")
-        || lower.starts_with("ruum_session="))
-        && lower.contains('=')
+    lower.contains('=')
+        && (lower.contains("__host-ruum")
+            || lower.contains("__secure-ruum")
+            || lower.contains("ruum_app=")
+            || lower.contains("ruum_visit=")
+            || lower.contains("ruum_session=")
+            || lower.contains("ruum_report="))
 }
 
 fn is_token_sep(c: char) -> bool {
@@ -594,7 +680,7 @@ pub fn strip_text(raw: &str, max_chars: usize) -> String {
     if let Some(s) = start {
         push_token(&raw[s..], &mut out);
     }
-    truncate_chars(&out, max_chars)
+    truncate_chars(&redact_ips(&out), max_chars)
 }
 
 /// Normalized field key (lowercase ASCII alphanumeric only) for privacy/identity filtering.
@@ -638,6 +724,10 @@ pub fn allowed_field_key(key: &str) -> bool {
             | "sessionid"
             | "resource"
             | "resourceattributes"
+            | "traceid"
+            | "spanid"
+            | "traceparent"
+            | "tracestate"
             | "ip"
             | "ipaddress"
             | "clientip"
@@ -865,6 +955,7 @@ pub async fn ingest(gw: &Gateway, site: &Site, req: Request) -> Response {
         site.resolved.app_id,
         visitor_key,
         event_count.max(1),
+        new_visit && matches!(visitor, Visitor::Anonymous),
     ) {
         gw.telemetry
             .stats
@@ -1054,6 +1145,21 @@ mod tests {
             "fetch https://[redacted-ip]/api and url=https://a.test/b and api/orders issue #12"
         );
         assert_eq!(
+            strip_text(
+                "client=203.0.113.42 ip:10.0.0.1:8080 v6=2001:db8::7 at 12:30:45 v1.2",
+                MAX_MESSAGE_CHARS
+            ),
+            "client=[redacted-ip] ip:[redacted-ip]:8080 v6=[redacted-ip] at 12:30:45 v1.2"
+        );
+        assert_eq!(
+            strip_text("Cookie:__Host-ruum_app=aaaa; other=1", MAX_MESSAGE_CHARS),
+            "[redacted-cookie]; other=1"
+        );
+        assert_eq!(
+            strip_route("/clients/203.0.113.42/peer/2001:db8::1?x=1"),
+            "/clients/[redacted-ip]/peer/[redacted-ip]"
+        );
+        assert_eq!(
             strip_text("saw __Host-ruum_app=secretvalue here", MAX_MESSAGE_CHARS),
             "saw [redacted-cookie] here"
         );
@@ -1079,6 +1185,10 @@ mod tests {
             "input_value",
             "resource",
             "resourceAttributes",
+            "trace_id",
+            "traceId",
+            "span_id",
+            "traceparent",
         ] {
             assert!(!allowed_field_key(bad), "{bad} must be dropped");
         }
@@ -1094,6 +1204,7 @@ mod tests {
             visitor_events_per_window: 5,
             app_batches_per_window: 3,
             app_events_per_window: 10,
+            cookieless_batches_per_window: 100,
             max_visitors: 100,
             max_apps: 100,
             window: Duration::from_secs(60),
@@ -1102,16 +1213,45 @@ mod tests {
         let a = NodeId::new();
         let v1 = credential_key("visitor-1");
         let v2 = credential_key("visitor-2");
-        assert!(limiter.admit(t, a, v1, 2).is_ok());
-        assert!(limiter.admit(t, a, v1, 2).is_ok());
+        assert!(limiter.admit(t, a, v1, 2, false).is_ok());
+        assert!(limiter.admit(t, a, v1, 2, false).is_ok());
         // Third batch for v1 exceeds visitor_batches_per_window (2).
         assert_eq!(
-            limiter.admit(t, a, v1, 1).unwrap_err().0,
+            limiter.admit(t, a, v1, 1, false).unwrap_err().0,
             RateRefusal::Visitor
         );
         // v2 still passes (app has 2 batches so far, cap 3).
-        assert!(limiter.admit(t, a, v2, 1).is_ok());
+        assert!(limiter.admit(t, a, v2, 1, false).is_ok());
         // Fourth batch for app exceeds app_batches_per_window (3).
-        assert_eq!(limiter.admit(t, a, v2, 1).unwrap_err().0, RateRefusal::App);
+        assert_eq!(
+            limiter.admit(t, a, v2, 1, false).unwrap_err().0,
+            RateRefusal::App
+        );
+    }
+
+    #[test]
+    fn cookieless_batches_have_their_own_app_bucket() {
+        let limiter = TelemetryLimiter::new(TelemetryRateLimits {
+            cookieless_batches_per_window: 2,
+            ..TelemetryRateLimits::default()
+        });
+        let t = TenantId::new();
+        let a = NodeId::new();
+        // Each batch without a cookie comes with a fresh visit: a new visitor bucket each time.
+        for i in 0..2 {
+            let v = credential_key(&format!("fresh-{i}"));
+            assert!(limiter.admit(t, a, v, 50, true).is_ok());
+        }
+        let v = credential_key("fresh-3");
+        assert_eq!(
+            limiter.admit(t, a, v, 50, true).unwrap_err().0,
+            RateRefusal::Cookieless
+        );
+        // Visitors with a cookie still pass.
+        assert!(
+            limiter
+                .admit(t, a, credential_key("kept"), 1, false)
+                .is_ok()
+        );
     }
 }
