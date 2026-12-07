@@ -13,6 +13,7 @@ use ruum_core::telemetry::{
     TelemetryFilter, TelemetryStore as _, attr, counts_for_rollback, is_browser_log, log_origin,
     log_trace_id,
 };
+use ruum_gateway::session::VisitSite;
 use ruum_gateway::telemetry::{
     BUILT_SCRIPT, MAX_BATCH_BYTES, TelemetryConfig, TelemetryRateLimits,
 };
@@ -36,6 +37,26 @@ async fn sign_in_cookies(w: &World, u: &gateway::User, host: &str) -> (String, S
     let visit = cookie_value(&first, "__Host-ruum_visit").expect("visit cookie");
     let header = format!("__Host-ruum_app={session}; __Host-ruum_visit={visit}");
     (header, session, visit)
+}
+
+/// The visit site of the live deployment of `a` (where the proxy would record its traces).
+async fn live_site(w: &World, t: &gateway::Tenant, a: &gateway::App) -> VisitSite {
+    let tenant = World::tenant_id(t).unwrap();
+    let app = World::node_id(&a.id).unwrap();
+    let row = w
+        .state
+        .services
+        .apps
+        .store()
+        .get_app(tenant, app)
+        .await
+        .unwrap()
+        .expect("the app row");
+    VisitSite {
+        tenant,
+        app,
+        deployment: row.live_deployment_id.expect("a live deployment"),
+    }
 }
 
 async fn send_req(w: &World, req: Req) -> gateway::Resp {
@@ -584,8 +605,25 @@ async fn trace_id_is_linked_only_when_in_the_visit_map() {
 
     let known_trace = "0af7651916cd43dd8448eb211c80319c";
     let forged_trace = "11111111111111111111111111111111";
-    w.gw.visits
-        .record(&visit_secret, Some(&session_secret), known_trace.to_owned());
+    let other_app_trace = "33333333333333333333333333333333";
+    let here = live_site(&w, &t, &a).await;
+    w.gw.visits.record(
+        &visit_secret,
+        Some(&session_secret),
+        here,
+        known_trace.to_owned(),
+    );
+    // The same visit cookie traced on another app proves nothing here.
+    let elsewhere = VisitSite {
+        app: ruum_core::NodeId::new(),
+        ..here
+    };
+    w.gw.visits.record(
+        &visit_secret,
+        Some(&session_secret),
+        elsewhere,
+        other_app_trace.to_owned(),
+    );
 
     let now = ruum_core::now()
         .format(&time::format_description::well_known::Rfc3339)
@@ -597,7 +635,8 @@ async fn trace_id_is_linked_only_when_in_the_visit_map() {
             .json(&json!({
                 "events": [
                     { "kind": "error", "at": now, "message": "known", "trace_id": known_trace },
-                    { "kind": "error", "at": now, "message": "forged", "trace_id": forged_trace }
+                    { "kind": "error", "at": now, "message": "forged", "trace_id": forged_trace },
+                    { "kind": "error", "at": now, "message": "other app", "trace_id": other_app_trace }
                 ]
             })),
     )
@@ -611,9 +650,10 @@ async fn trace_id_is_linked_only_when_in_the_visit_map() {
         .read(tid, &TelemetryFilter::app(aid))
         .await
         .unwrap();
-    assert_eq!(stored.logs.len(), 2);
+    assert_eq!(stored.logs.len(), 3);
     assert_eq!(log_trace_id(&stored.logs[0]), Some(known_trace));
     assert_eq!(log_trace_id(&stored.logs[1]), None);
+    assert_eq!(log_trace_id(&stored.logs[2]), None);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -762,8 +802,13 @@ async fn ips_cookies_app_secrets_and_trace_fields_never_reach_the_store() {
 
     let known_trace = "0af7651916cd43dd8448eb211c80319c";
     let forged_trace = "22222222222222222222222222222222";
-    w.gw.visits
-        .record(&visit_secret, Some(&session_secret), known_trace.to_owned());
+    let here = live_site(&w, &t, &a).await;
+    w.gw.visits.record(
+        &visit_secret,
+        Some(&session_secret),
+        here,
+        known_trace.to_owned(),
+    );
     let now = ruum_core::now()
         .format(&time::format_description::well_known::Rfc3339)
         .unwrap();
@@ -860,6 +905,17 @@ async fn minted_visit_cookies_share_one_app_bucket() {
     for i in 0..5u8 {
         // 43 base64url characters: the shape of a gateway visit cookie.
         let minted = format!("{:A<42}{}", "minted", (b'a' + i) as char);
+        // Traced on another app (an attacker's own sandbox): no proof for this app.
+        let elsewhere = VisitSite {
+            app: ruum_core::NodeId::new(),
+            ..live_site(&w, &t, &a).await
+        };
+        w.gw.visits.record(
+            &minted,
+            None,
+            elsewhere,
+            format!("{:032x}", u128::from(i) + 1),
+        );
         let r = send_req(
             &w,
             Req::post(&host, "/.ruum/v1/telemetry")

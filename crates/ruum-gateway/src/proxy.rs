@@ -575,7 +575,12 @@ pub async fn send(
         Visitor::User { session, .. } => Some(session.as_str()),
         _ => None,
     };
-    gw.visits.record(from.visit, session, trace_id);
+    gw.visits.record(
+        from.visit,
+        session,
+        crate::session::VisitSite::of(site),
+        trace_id,
+    );
     let mut headers = clean_request(&out.headers, from.strip_authorization);
     // One framing only: the validated length, or chunked; no length without a body.
     if out.chunked || out.body.is_none() {

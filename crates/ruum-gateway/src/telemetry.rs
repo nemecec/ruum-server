@@ -871,6 +871,7 @@ fn normalize_time(raw: &str) -> OffsetDateTime {
 /// `visit_cookie` (and `session_secret`, if signed in).
 fn verified_trace_id(
     gw: &Gateway,
+    site: &Site,
     visit_cookie: &str,
     session_secret: Option<&str>,
     candidate: Option<&str>,
@@ -880,11 +881,11 @@ fn verified_trace_id(
         return None;
     }
     let session_hash = session_secret.map(credential_key);
-    let found = gw
-        .visits
-        .traces(visit_cookie)
-        .into_iter()
-        .any(|t| t.trace_id == raw && (session_hash.is_none() || t.session == session_hash));
+    // Only a trace started on this tenant, app and deployment (Kimi re-check 2 of G-2).
+    let here = session::VisitSite::of(site);
+    let found = gw.visits.traces(visit_cookie).into_iter().any(|t| {
+        t.trace_id == raw && t.site == here && (session_hash.is_none() || t.session == session_hash)
+    });
     found.then(|| raw.to_owned())
 }
 
@@ -992,7 +993,14 @@ pub async fn ingest(gw: &Gateway, site: &Site, req: Request) -> Response {
         visitor_key,
         event_count.max(1),
         matches!(visitor, Visitor::Anonymous)
-            && (new_visit || gw.visits.traces(&visit_cookie).is_empty()),
+            && (new_visit || {
+                // Known only when the gateway traced this visit on this app.
+                let here = session::VisitSite::of(site);
+                !gw.visits
+                    .traces(&visit_cookie)
+                    .iter()
+                    .any(|t| t.site.same_app(&here))
+            }),
     ) {
         gw.telemetry
             .stats
@@ -1065,7 +1073,13 @@ pub async fn ingest(gw: &Gateway, site: &Site, req: Request) -> Response {
             .map(|t| strip_text(t, MAX_TEMPLATE_CHARS));
         let stack = ev.stack.as_deref().map(|s| strip_text(s, MAX_STACK_CHARS));
         let fields = clean_fields(ev.fields);
-        let trace_id = verified_trace_id(gw, &visit_cookie, session_secret, ev.trace_id.as_deref());
+        let trace_id = verified_trace_id(
+            gw,
+            site,
+            &visit_cookie,
+            session_secret,
+            ev.trace_id.as_deref(),
+        );
         cleaned.push(BrowserEventWire {
             kind: ev.kind,
             at: normalize_time(&ev.at),
