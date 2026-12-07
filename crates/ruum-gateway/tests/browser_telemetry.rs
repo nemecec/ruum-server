@@ -499,7 +499,8 @@ async fn rate_limits_return_429_and_count_dropped_events() {
                 visitor_events_per_window: 10,
                 app_batches_per_window: 3,
                 app_events_per_window: 20,
-                cookieless_batches_per_window: 100,
+                unverified_batches_per_window: 100,
+                unverified_events_per_window: 1_000,
                 max_visitors: 100,
                 max_apps: 100,
                 window: Duration::from_secs(60),
@@ -777,7 +778,8 @@ async fn ips_cookies_app_secrets_and_trace_fields_never_reach_the_store() {
                     "route": format!("/clients/203.0.113.77/keys/{entered_value}"),
                     "message": format!(
                         "client=203.0.113.78 ip:10.9.8.7:8080 v6=2001:db8::77 \
-                         Cookie:__Host-ruum_app={session_secret} key {entered_value}"
+                         Cookie:__Host-ruum_app={session_secret} key {entered_value} \
+                         client=::1 peer=[::1]:443 net 2001:db8:77::"
                     ),
                     "stack": format!("Error: {entered_value}\n    at pay (https://{host}/app.js:3:7)"),
                     "trace_id": known_trace,
@@ -798,6 +800,8 @@ async fn ips_cookies_app_secrets_and_trace_fields_never_reach_the_store() {
         "203.0.113.78",
         "10.9.8.7",
         "2001:db8::77",
+        "2001:db8:77::",
+        "::1",
         "198.51.100.66",
         session_secret.as_str(),
         visit_secret.as_str(),
@@ -816,4 +820,58 @@ async fn ips_cookies_app_secrets_and_trace_fields_never_reach_the_store() {
         .unwrap();
     assert_eq!(stored.logs.len(), 1);
     assert_eq!(log_trace_id(&stored.logs[0]), Some(known_trace));
+}
+
+/// Kimi re-check of G-2, finding 2: an anonymous client that mints a new well-formed visit
+/// cookie for every batch gets a new visitor bucket each time, but all such batches share one
+/// bucket of the app, so they cannot use up the whole app bucket.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn minted_visit_cookies_share_one_app_bucket() {
+    let w = World::with(Opts {
+        telemetry: TelemetryConfig {
+            limits: TelemetryRateLimits {
+                unverified_batches_per_window: 3,
+                ..TelemetryRateLimits::default()
+            },
+            ..Default::default()
+        },
+        ..Opts::default()
+    })
+    .await
+    .unwrap();
+    let t = w.seed_tenant("acme").await.unwrap();
+    w.set_public_approval(&t, true).await.unwrap();
+    let a = w.seed_app(&t, "openshop", Access::Public).await.unwrap();
+    let d = w
+        .seed_deployment(
+            &a,
+            Env::Live,
+            &gateway::files(&[("index.html", b"pub")]),
+            None,
+        )
+        .await
+        .unwrap();
+    w.set_live(&a, &d).await.unwrap();
+    let host = format!("openshop.acme.{APPS_DOMAIN}");
+    let now = ruum_core::now()
+        .format(&time::format_description::well_known::Rfc3339)
+        .unwrap();
+    let mut statuses = Vec::new();
+    for i in 0..5u8 {
+        // 43 base64url characters: the shape of a gateway visit cookie.
+        let minted = format!("{:A<42}{}", "minted", (b'a' + i) as char);
+        let r = send_req(
+            &w,
+            Req::post(&host, "/.ruum/v1/telemetry")
+                .header("Cookie", &format!("__Host-ruum_visit={minted}"))
+                .json(&json!({ "events": [{ "kind": "error", "at": now, "message": "x" }] })),
+        )
+        .await;
+        statuses.push(r.status);
+    }
+    assert_eq!(statuses, vec![202, 202, 202, 429, 429], "{statuses:?}");
+    assert_eq!(
+        w.gw.telemetry.stats.snapshot().dropped_rate_limit_batches,
+        2
+    );
 }
