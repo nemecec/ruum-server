@@ -1084,15 +1084,18 @@ impl TelemetryService {
 
     /// Runs the privacy pipeline on a browser telemetry batch from the authenticated `browser`
     /// source (card G-2), records newly seen fields, meters bytes to the app, and writes to the
-    /// store.
+    /// store. `secrets` are the app's stored secret values: the pipeline redacts them.
     pub async fn ingest_browser(
         &self,
         source: &source::BrowserSource,
         identity: &SourceIdentity,
         meta: &BrowserMeta,
         input: BrowserBatchInput,
+        secrets: Vec<SecretValue>,
     ) -> Result<IngestReport> {
-        let secrets = Arc::new(memory::MemorySecretSource::new());
+        let source_secrets = memory::MemorySecretSource::new();
+        source_secrets.set(identity.tenant, identity.app, secrets);
+        let secrets = Arc::new(source_secrets);
         let pipeline = PipelineIngest::new(
             self.store.clone(),
             self.cache.clone(),

@@ -867,6 +867,31 @@ impl AppService {
         self.secrets().ok_or_else(secrets_off)
     }
 
+    /// Every stored value of `app` that has not ended (current and previous, both
+    /// environments), for the telemetry pipeline to redact (card G-2: browser events may echo
+    /// a secret that an app's API put in an error). Empty when app secrets are off. The values
+    /// stay in memory and are never logged.
+    pub async fn secret_values_for_redaction(
+        &self,
+        tenant: TenantId,
+        app: NodeId,
+    ) -> Result<Vec<SecretValue>> {
+        let Some(secrets) = self.secrets() else {
+            return Ok(Vec::new());
+        };
+        let values = secrets.store.values(tenant, app).await?;
+        if values.is_empty() {
+            return Ok(Vec::new());
+        }
+        let sealer = secrets.sealer(tenant, app).await?;
+        let now = crate::now();
+        values
+            .iter()
+            .filter(|v| v.expires_at.is_none_or(|t| t > now))
+            .map(|v| sealer.open(v))
+            .collect()
+    }
+
     /// The declarations of the live manifest only, by name.
     async fn declared_live(
         &self,
