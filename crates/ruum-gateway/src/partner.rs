@@ -186,7 +186,8 @@ impl PartnerKeyCache {
 
 /// The length of a partner key rate-limit window (1 minute).
 pub const RATE_WINDOW: Duration = Duration::from_secs(60);
-const RATE_PRUNE_AT: usize = 50_000;
+/// The most keys with a live window in one gateway process (about 50 bytes each).
+pub const RATE_PRUNE_AT: usize = 50_000;
 
 #[derive(Clone, Copy)]
 struct RateWindow {
@@ -213,10 +214,15 @@ impl PartnerRateLimiter {
             return Some(RATE_WINDOW.as_secs());
         }
         let mut w = self.windows.lock().unwrap_or_else(|e| e.into_inner());
-        if w.len() >= RATE_PRUNE_AT {
+        if w.len() >= RATE_PRUNE_AT && !w.contains_key(&key_id) {
             w.retain(|_, x| now.duration_since(x.start) < RATE_WINDOW);
+            // Never drop a live counter: that would reset keys that are over their limit (Kimi
+            // review of B-3a, finding 3). When every slot holds a live window, a key without one
+            // waits until a window ends (fail closed).
             if w.len() >= RATE_PRUNE_AT {
-                w.clear();
+                let oldest = w.values().map(|x| x.start).min().unwrap_or(now);
+                let left = RATE_WINDOW.saturating_sub(now.duration_since(oldest));
+                return Some(left.as_secs().max(1));
             }
         }
         let x = w.entry(key_id).or_insert(RateWindow {
@@ -260,6 +266,24 @@ mod tests {
 
         // After 60 s the window resets.
         assert_eq!(limiter.hit_at(k1, 2, t0 + RATE_WINDOW), None);
+    }
+
+    #[test]
+    fn a_full_rate_limiter_keeps_live_counters_and_refuses_new_keys() {
+        let limiter = PartnerRateLimiter::default();
+        let t0 = Instant::now();
+        let over = Uuid::now_v7();
+        assert_eq!(limiter.hit_at(over, 1, t0), None);
+        assert!(limiter.hit_at(over, 1, t0).is_some());
+        for _ in 1..RATE_PRUNE_AT {
+            assert_eq!(limiter.hit_at(Uuid::now_v7(), 10, t0), None);
+        }
+        // Full: a new key is refused, and the key over its limit stays refused.
+        assert!(limiter.hit_at(Uuid::now_v7(), 10, t0).is_some());
+        assert!(limiter.hit_at(over, 1, t0).is_some());
+        // When the windows end, slots free up again.
+        assert_eq!(limiter.hit_at(Uuid::now_v7(), 10, t0 + RATE_WINDOW), None);
+        assert_eq!(limiter.hit_at(over, 1, t0 + RATE_WINDOW), None);
     }
 
     #[tokio::test]

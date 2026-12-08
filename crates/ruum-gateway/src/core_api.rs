@@ -201,7 +201,88 @@ pub struct CoreCache {
     deployments: TtlMap<(TenantId, uuid::Uuid), Option<DeploymentInfo>>,
     sessions: TtlMap<([u8; 32], AppBinding), Option<SessionInfo>>,
     agents: TtlMap<([u8; 32], AppBinding), AgentAnswer>,
-    partner_keys: TtlMap<(TenantId, NodeId, uuid::Uuid), Option<PartnerKeyInfo>>,
+    partner_keys: PartnerAnswers,
+}
+
+type PartnerKey = (TenantId, NodeId, uuid::Uuid);
+
+/// The core's answers about partner keys (card B-3a). Unlike [`TtlMap`], an entry ages from the
+/// moment its question was sent, an older answer never replaces a newer one, and an answer to a
+/// question sent before an invalidation is not kept: so a slow answer from before a revocation
+/// cannot bring the key back (Kimi review of B-3a, finding 2).
+struct PartnerAnswers {
+    state: Mutex<PartnerState>,
+}
+
+#[derive(Default)]
+struct PartnerState {
+    /// Advances at every invalidation.
+    epoch: u64,
+    entries: HashMap<PartnerKey, PartnerAnswer>,
+}
+
+struct PartnerAnswer {
+    asked: Instant,
+    ttl: Duration,
+    value: Option<PartnerKeyInfo>,
+}
+
+impl PartnerAnswers {
+    fn new() -> Self {
+        Self {
+            state: Mutex::new(PartnerState::default()),
+        }
+    }
+
+    fn get(&self, k: &PartnerKey) -> Option<Option<PartnerKeyInfo>> {
+        let s = self.state.lock().expect("cache lock");
+        s.entries
+            .get(k)
+            .filter(|a| a.asked.elapsed() < a.ttl)
+            .map(|a| a.value.clone())
+    }
+
+    /// The epoch to pass to [`Self::put`] with an answer to a question sent now.
+    fn epoch(&self) -> u64 {
+        self.state.lock().expect("cache lock").epoch
+    }
+
+    fn put(
+        &self,
+        k: PartnerKey,
+        v: Option<PartnerKeyInfo>,
+        asked: Instant,
+        epoch: u64,
+        ttl: Duration,
+    ) {
+        let mut s = self.state.lock().expect("cache lock");
+        if s.epoch != epoch {
+            return;
+        }
+        if s.entries.get(&k).is_some_and(|a| a.asked > asked) {
+            return;
+        }
+        if s.entries.len() >= CACHE_MAX {
+            s.entries.retain(|_, a| a.asked.elapsed() < a.ttl);
+            if s.entries.len() >= CACHE_MAX {
+                s.entries.clear();
+            }
+        }
+        s.entries.insert(
+            k,
+            PartnerAnswer {
+                asked,
+                ttl: ttl.min(Duration::from_secs(5)),
+                value: v,
+            },
+        );
+    }
+
+    fn invalidate(&self, f: impl Fn(&PartnerKey) -> bool) {
+        let mut s = self.state.lock().expect("cache lock");
+        s.epoch = s.epoch.wrapping_add(1);
+        s.entries.retain(|k, _| !f(k));
+    }
 }
 
 impl CoreCache {
@@ -211,7 +292,7 @@ impl CoreCache {
             deployments: TtlMap::new(),
             sessions: TtlMap::new(),
             agents: TtlMap::new(),
-            partner_keys: TtlMap::new(),
+            partner_keys: PartnerAnswers::new(),
         }
     }
 
@@ -272,26 +353,28 @@ impl CoreCache {
         if let Some(v) = self.partner_keys.get(&k) {
             return Ok(v);
         }
+        let asked = Instant::now();
+        let epoch = self.partner_keys.epoch();
         let v = self.inner.partner_key(q).await?;
         let ttl = match &v {
             Some(info) if !info.revoked && info.api_open => CHECK_TTL,
             _ => REFUSAL_TTL,
         };
-        self.partner_keys.put(k, v.clone(), ttl);
+        self.partner_keys.put(k, v.clone(), asked, epoch, ttl);
         Ok(v)
     }
 
     /// Forgets cached partner key state for `(tenant, key_id)` (on `app.api_key_revoked`).
     pub fn invalidate_partner_key(&self, tenant: TenantId, key_id: uuid::Uuid) {
         self.partner_keys
-            .retain(|(t, _, id)| !(*t == tenant && *id == key_id));
+            .invalidate(|(t, _, id)| *t == tenant && *id == key_id);
     }
 
     /// Forgets cached partner key state for every key of `(tenant, app)` (on live manifest
     /// changes, rollbacks, or trash).
     pub fn invalidate_app_partner_keys(&self, tenant: TenantId, app: NodeId) {
         self.partner_keys
-            .retain(|(t, a, _)| !(*t == tenant && *a == app));
+            .invalidate(|(t, a, _)| *t == tenant && *a == app);
     }
 
     pub async fn redeem(&self, r: &RedeemRequest) -> CoreResult<Option<RedeemResponse>> {
@@ -379,5 +462,49 @@ mod tests {
         c.session(&b, "s1").await.unwrap();
         assert_eq!(core.sessions.load(Ordering::SeqCst), 4);
         assert!(CHECK_TTL <= Duration::from_secs(5));
+    }
+
+    fn info(revoked: bool) -> PartnerKeyInfo {
+        PartnerKeyInfo {
+            key_id: uuid::Uuid::nil(),
+            app_id: NodeId(uuid::Uuid::nil()),
+            name: "k".into(),
+            api: "orders".into(),
+            scopes: vec!["orders.read".into()],
+            rate_limit_per_minute: 60,
+            expires_at: i64::MAX,
+            revoked,
+            api_open: true,
+        }
+    }
+
+    /// A slow answer from before a revocation never replaces a newer refusal, and an answer to
+    /// a question sent before an invalidation is not kept (Kimi review of B-3a, finding 2).
+    #[test]
+    fn a_late_partner_answer_never_brings_a_revoked_key_back() {
+        let a = PartnerAnswers::new();
+        let k = (TenantId::new(), NodeId::new(), uuid::Uuid::now_v7());
+        // Request A asks first; request B asks later and gets the revoked state first.
+        let asked_a = Instant::now();
+        let epoch_a = a.epoch();
+        let asked_b = asked_a + Duration::from_millis(10);
+        a.put(k, Some(info(true)), asked_b, a.epoch(), REFUSAL_TTL);
+        // A's older "active" answer arrives late: it is dropped.
+        a.put(k, Some(info(false)), asked_a, epoch_a, CHECK_TTL);
+        assert!(a.get(&k).unwrap().unwrap().revoked);
+
+        // An invalidation while a question is in flight: its answer is not kept.
+        let k2 = (k.0, k.1, uuid::Uuid::now_v7());
+        let asked = Instant::now();
+        let epoch = a.epoch();
+        a.invalidate(|(_, _, id)| *id == k2.2);
+        a.put(k2, Some(info(false)), asked, epoch, CHECK_TTL);
+        assert!(a.get(&k2).is_none());
+
+        // The age counts from the question: an answer older than its TTL is never served.
+        let k3 = (k.0, k.1, uuid::Uuid::now_v7());
+        let old = Instant::now() - CHECK_TTL;
+        a.put(k3, Some(info(false)), old, a.epoch(), CHECK_TTL);
+        assert!(a.get(&k3).is_none());
     }
 }

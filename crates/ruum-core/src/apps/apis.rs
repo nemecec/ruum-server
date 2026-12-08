@@ -109,11 +109,21 @@ pub fn encode_base32_lower(bytes: &[u8]) -> String {
 }
 
 /// A freshly generated partner API key: the one-time secret, its display prefix, and its SHA-256.
-#[derive(Clone, Debug)]
+/// Its `Debug` output never shows the secret (Kimi review of B-3a, finding 4).
+#[derive(Clone)]
 pub struct GeneratedKey {
     pub secret: String,
     pub prefix: String,
     pub key_hash: [u8; 32],
+}
+
+impl std::fmt::Debug for GeneratedKey {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("GeneratedKey")
+            .field("secret", &"[redacted]")
+            .field("prefix", &self.prefix)
+            .finish_non_exhaustive()
+    }
 }
 
 /// Generates a new partner API key with 256 random bits from the OS CSPRNG.
@@ -315,11 +325,20 @@ pub struct AppApiKeyView {
     pub revoked_at: Option<OffsetDateTime>,
 }
 
-/// `AppApiKeyCreated` of `contracts/openapi.yaml`.
-#[derive(Clone, Debug, PartialEq, Serialize)]
+/// `AppApiKeyCreated` of `contracts/openapi.yaml`. Its `Debug` output never shows the secret.
+#[derive(Clone, PartialEq, Serialize)]
 pub struct AppApiKeyCreated {
     pub key: AppApiKeyView,
     pub secret: String,
+}
+
+impl std::fmt::Debug for AppApiKeyCreated {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("AppApiKeyCreated")
+            .field("key", &self.key)
+            .field("secret", &"[redacted]")
+            .finish()
+    }
 }
 
 fn default_rate_limit() -> i32 {

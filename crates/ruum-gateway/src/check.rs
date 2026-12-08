@@ -13,7 +13,8 @@
 //! - `access: public` (live only) passes everybody, but only while the tenant's public approval
 //!   is current (backlog S-33); without it the app is treated as `access: platform`.
 //! - Partner keys (`ruum_appkey_...`, card B-3a) work only on **live** apps-domain hosts (never
-//!   previews; custom domains wait until W-5's tests cover them). The gateway resolves the key's
+//!   previews; custom domains wait until W-5's tests cover them) whose deployment runs code (a
+//!   sandbox): a static site cannot enforce the key's API and scopes, so it answers `403`. The gateway resolves the key's
 //!   SHA-256 through the narrow lookup `ruum_partner_key_lookup` (`(tenant_id, key_id)` only),
 //!   checks tenant isolation, asks the core's internal API for the key's app, API, scopes, rate,
 //!   expiry and revoked state, enforces the per-key rate limit (`429`), strips `Authorization`,
@@ -130,6 +131,12 @@ async fn check_partner(gw: &Gateway, site: &Site, token: &str, count_rate: bool)
     // Partner keys work on live apps-domain hosts only (never previews; custom domains wait until
     // W-5's tests cover them).
     if site.info.environment != AppEnv::Live {
+        return Outcome::Forbidden;
+    }
+    // Only code can enforce the token's `api` and `scopes`: a static site would serve any of its
+    // files to the key (Kimi review of B-3a, finding 1). So a partner key passes only to a
+    // sandbox deployment (or the fixed upstream of the gateway's own tests).
+    if !site.info.sandbox && gw.upstreams.get(site.resolved.deployment_id).is_none() {
         return Outcome::Forbidden;
     }
     let hash = ruum_core::identity::secret::sha256(token);
