@@ -145,6 +145,8 @@ pub struct FullReportRow {
     pub revealed: Value,
     pub refused_fields: Vec<String>,
     pub created_at: OffsetDateTime,
+    /// The issue closed and O-3b has not confirmed the release of the hold yet.
+    pub raw_hold_release_due: bool,
 }
 
 impl FullReportRow {
@@ -236,6 +238,9 @@ pub struct ExpiredHold {
 pub struct SweepResult {
     pub emails_deleted: u64,
     pub expired_holds: Vec<ExpiredHold>,
+    /// Reports of closed issues whose hold release is not confirmed (at most a page), with the
+    /// app of their issue.
+    pub due_releases: Vec<(Option<NodeId>, FullReportRow)>,
 }
 
 /// A new report row: for tests and the fixtures until X-2 and G-4 write reports.
@@ -484,6 +489,9 @@ pub trait IssueStore: Send + Sync {
     /// Deletes `reporter_email` where `reporter_email_delete_at <= now`, and clears expired
     /// `raw_copy_hold_until` values (`<= now`).
     async fn sweep_reports(&self, now: OffsetDateTime) -> Result<SweepResult>;
+
+    /// O-3b confirmed the release of the hold of the report of `node`.
+    async fn clear_release_due(&self, tenant: TenantId, node: NodeId) -> Result<()>;
 
     /// Display name (node name) of an app in this tenant, for reveal-request emails.
     async fn app_name(&self, tenant: TenantId, app: NodeId) -> Result<Option<String>>;

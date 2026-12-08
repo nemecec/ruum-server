@@ -181,6 +181,7 @@ impl IssueStore for MemoryIssueStore {
                 revealed: json!({}),
                 refused_fields: Vec::new(),
                 created_at: crate::now(),
+                raw_hold_release_due: false,
             },
         );
         Ok(())
@@ -230,6 +231,7 @@ impl IssueStore for MemoryIssueStore {
                 revealed: r.revealed,
                 refused_fields: r.refused_fields,
                 created_at: r.created_at,
+                raw_hold_release_due: false,
             },
         );
         Ok(())
@@ -415,10 +417,25 @@ impl IssueStore for MemoryIssueStore {
                 });
             }
         }
+        let due_releases = inner
+            .reports
+            .iter()
+            .filter(|(_, r)| r.raw_hold_release_due)
+            .take(100)
+            .map(|(k, r)| (app_ids.get(k).copied().flatten(), r.clone()))
+            .collect();
         Ok(SweepResult {
             emails_deleted,
             expired_holds,
+            due_releases,
         })
+    }
+
+    async fn clear_release_due(&self, tenant: TenantId, node: NodeId) -> Result<()> {
+        if let Some(r) = self.lock().reports.get_mut(&(tenant, node)) {
+            r.raw_hold_release_due = false;
+        }
+        Ok(())
     }
 
     async fn app_name(&self, tenant: TenantId, app: NodeId) -> Result<Option<String>> {
@@ -536,12 +553,14 @@ impl IssueStore for MemoryIssueStore {
             match hold {
                 ReportHoldChange::Close { delete_email_at } => {
                     r.raw_copy_hold_until = None;
+                    r.raw_hold_release_due = true;
                     if r.reporter_email.is_some() {
                         r.reporter_email_delete_at = Some(delete_email_at);
                     }
                 }
                 ReportHoldChange::Reopen { hold_until } => {
                     r.reporter_email_delete_at = None;
+                    r.raw_hold_release_due = false;
                     r.raw_copy_hold_until = hold_until;
                 }
             }

@@ -168,6 +168,8 @@ pub struct IssueService {
     /// A test replacement of the raw copies of telemetry ([`Self::set_raw_copy`]); `None`
     /// uses `Services::telemetry` (card O-3b).
     raw_copy: RwLock<Option<Arc<dyn RawCopy>>>,
+    /// The memory border of [`Self::memory_raw_copy`] (tests and test fixtures).
+    memory_raw: std::sync::OnceLock<Arc<super::reports::MemoryRawCopy>>,
     mailer: RwLock<Option<Arc<dyn Mailer>>>,
     limiter: RwLock<Arc<FilingLimiter>>,
     scan_page: AtomicUsize,
@@ -476,6 +478,7 @@ impl IssueService {
             provider,
             events: RwLock::new(Arc::new(NoIssueEvents)),
             raw_copy: RwLock::new(None),
+            memory_raw: std::sync::OnceLock::new(),
             mailer: RwLock::new(None),
             limiter: RwLock::new(Arc::new(FilingLimiter::new(FilingLimits::default()))),
             scan_page: AtomicUsize::new(SCAN_PAGE),
@@ -499,6 +502,17 @@ impl IssueService {
     /// Replaces the raw copies of telemetry (tests: [`super::reports::MemoryRawCopy`]).
     pub fn set_raw_copy(&self, raw_copy: Arc<dyn RawCopy>) {
         *self.raw_copy.write().unwrap_or_else(|e| e.into_inner()) = Some(raw_copy);
+    }
+
+    /// Installs one shared memory border for the raw copies and returns it, so test fixtures of
+    /// several tenants add their values to the same one (tests and test fixtures only).
+    pub fn memory_raw_copy(&self) -> Arc<super::reports::MemoryRawCopy> {
+        let m = self
+            .memory_raw
+            .get_or_init(|| Arc::new(super::reports::MemoryRawCopy::new()))
+            .clone();
+        self.set_raw_copy(m.clone());
+        m
     }
 
     /// The raw copies: the test replacement, else the ones of `s.telemetry` (card O-3b).
@@ -951,15 +965,8 @@ impl IssueService {
                 Err(e) => return Err(e),
             }
         };
-        if let Some(raw) = release_hold
-            && let Err(e) = self.raw_copy(s).hold(&raw, None).await
-        {
-            tracing::warn!(
-                tenant = %ctx.tenant,
-                issue = %id,
-                error = %e,
-                "releasing raw-copy hold after issue close failed"
-            );
+        if let Some(after) = release_hold {
+            self.apply_hold_after_write(s, ctx.tenant, id, after).await;
         }
         let status = crate::providers::ProviderStatus {
             node_id: id,
@@ -994,7 +1001,7 @@ impl IssueService {
         IssueContent,
         IssueRow,
         VersionWrite,
-        Option<super::reports::ReportRawCopy>,
+        Option<super::reports::HoldAfterWrite>,
     )> {
         let (mut content, head) = self.content_of(ctx.tenant, id).await?;
         let now = crate::now();

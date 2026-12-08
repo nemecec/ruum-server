@@ -575,14 +575,13 @@ pub fn cases() -> Vec<Case> {
                 let b = &cx.w.b;
                 let issue_id = a.issue;
 
-                // Install an in-memory raw copy for A's fixture report.
-                let raw = std::sync::Arc::new(ruum_core::issues::MemoryRawCopy::new());
+                // Give A's fixture report a known value in the shared memory raw copy.
+                let raw = s.issues.memory_raw_copy();
                 let visit_id = format!("{:032x}", issue_id.0.as_u128());
                 let secret_val = "kati-live-customer@example.test";
                 let pseudo = ruum_core::privacy::Pseudonym::parse("p_cafebabe1234").unwrap();
-                raw.insert(
+                raw.set(
                     a.id,
-                    Some(a.app),
                     &visit_id,
                     "p_fixture000001",
                     "customer",
@@ -591,7 +590,6 @@ pub fn cases() -> Vec<Case> {
                         pseudonym: pseudo,
                     },
                 );
-                s.issues.set_raw_copy(raw);
 
                 // Member edits the issue title; the receipt must NOT leak the member's edit.
                 cx.ok(

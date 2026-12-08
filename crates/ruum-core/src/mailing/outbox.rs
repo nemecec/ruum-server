@@ -183,6 +183,19 @@ pub async fn run_once(pool: &PgPool, mailer: &dyn Mailer, public_url: &str) -> R
         let attempts: i32 = row.try_get("attempts")?;
         let too_old: bool = row.try_get("too_old")?;
 
+        // A kind of a newer release (during a rolling deploy, design 12.7) is left for a worker
+        // that knows it, not dropped (Kimi review of X-2, finding 2).
+        if !matches!(kind.as_str(), "share" | "invitation" | "issue_reveal") {
+            sqlx::query(
+                "update mail_outbox set next_attempt_at = now() + interval '10 minutes' \
+                 where id = $1",
+            )
+            .bind(id)
+            .execute(&mut *tx)
+            .await?;
+            tx.commit().await?;
+            continue;
+        }
         let alive = match (kind.as_str(), node, invitation) {
             ("share", Some(n), _) => share_alive(&mut tx, tenant, n, &to).await?,
             ("invitation", _, Some(i)) => invitation_pending(&mut tx, i).await?,

@@ -112,7 +112,7 @@ async fn insert(conn: &mut sqlx::PgConnection, row: &IssueRow) -> Result<bool> {
 const FULL_REPORT_COLS: &str = "tenant_id, issue_node_id, visit_id, reporter, reporter_member, \
     reporter_email, reporter_email_delete_at, choices, context, report_title, screenshot_node_id, \
     records, raw_records, raw_copy_hold_until, receipt_token_hash, receipt_expires_at, revealed, \
-    refused_fields, created_at";
+    refused_fields, created_at, raw_hold_release_due";
 
 fn full_report_of(r: &sqlx::postgres::PgRow) -> Result<FullReportRow> {
     let hash_bytes: Option<Vec<u8>> = r.try_get("receipt_token_hash")?;
@@ -149,6 +149,7 @@ fn full_report_of(r: &sqlx::postgres::PgRow) -> Result<FullReportRow> {
         revealed: r.try_get("revealed")?,
         refused_fields: r.try_get("refused_fields")?,
         created_at: r.try_get("created_at")?,
+        raw_hold_release_due: r.try_get("raw_hold_release_due")?,
     })
 }
 
@@ -674,7 +675,24 @@ impl IssueStore for PgIssueStore {
         .bind(now)
         .fetch_all(&mut *tx)
         .await?;
+        let cols = FULL_REPORT_COLS
+            .split(", ")
+            .map(|c| format!("r.{}", c.trim()))
+            .collect::<Vec<_>>()
+            .join(", ");
+        let due = sqlx::query(sqlx::AssertSqlSafe(format!(
+            "select {cols}, i.app_node_id from issue_reports r \
+             join issues i on i.tenant_id = r.tenant_id and i.node_id = r.issue_node_id \
+             where r.raw_hold_release_due order by r.tenant_id, r.issue_node_id limit 100"
+        )))
+        .fetch_all(&mut *tx)
+        .await?;
         tx.commit().await?;
+        let mut due_releases = Vec::with_capacity(due.len());
+        for r in &due {
+            let app: Option<Uuid> = r.try_get("app_node_id")?;
+            due_releases.push((app.map(NodeId), full_report_of(r)?));
+        }
         let mut expired_holds = Vec::with_capacity(rows.len());
         for r in rows {
             expired_holds.push(ExpiredHold {
@@ -687,7 +705,22 @@ impl IssueStore for PgIssueStore {
         Ok(SweepResult {
             emails_deleted,
             expired_holds,
+            due_releases,
         })
+    }
+
+    async fn clear_release_due(&self, tenant: TenantId, node: NodeId) -> Result<()> {
+        let mut tx = begin_tenant(&self.pool, tenant).await?;
+        sqlx::query(
+            "update issue_reports set raw_hold_release_due = false \
+             where tenant_id = $1 and issue_node_id = $2",
+        )
+        .bind(tenant.0)
+        .bind(node.0)
+        .execute(&mut *tx)
+        .await?;
+        tx.commit().await?;
+        Ok(())
     }
 
     async fn app_name(&self, tenant: TenantId, app: NodeId) -> Result<Option<String>> {
@@ -901,7 +934,7 @@ impl IssueStore for PgIssueStore {
                 ReportHoldChange::Close { delete_email_at } => {
                     sqlx::query(
                         "update issue_reports set raw_copy_hold_until = null, \
-                         reporter_email_delete_at = case when reporter_email is not null \
+                         raw_hold_release_due = true, reporter_email_delete_at = case when reporter_email is not null \
                          then $3 else null end \
                          where tenant_id = $1 and issue_node_id = $2",
                     )
@@ -914,7 +947,7 @@ impl IssueStore for PgIssueStore {
                 ReportHoldChange::Reopen { hold_until } => {
                     sqlx::query(
                         "update issue_reports set raw_copy_hold_until = $3, \
-                         reporter_email_delete_at = null \
+                         reporter_email_delete_at = null, raw_hold_release_due = false \
                          where tenant_id = $1 and issue_node_id = $2",
                     )
                     .bind(ctx.tenant.0)

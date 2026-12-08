@@ -1577,6 +1577,21 @@ mod seed {
                     },
                 )
                 .await?;
+            // The encrypted raw copy of the report's visit (card X-2): a memory border with one
+            // `customer` value, as the testkit sends no visit telemetry through O-3b (G-4 wires
+            // the report page). O-3b's own border is tested in ruum-core (`telemetry/tests/raw.rs`).
+            s2.issues.memory_raw_copy().insert(
+                tid,
+                Some(app),
+                &format!("{:032x}", issue_id.0.as_u128()),
+                "p_fixture000001",
+                "customer",
+                ruum_core::issues::RevealedEntry {
+                    value: serde_json::json!("fixture-customer@example.test"),
+                    pseudonym: ruum_core::privacy::Pseudonym::parse("p_f1a7c5e00001")
+                        .expect("a pseudonym"),
+                },
+            );
             Ok(written)
         })
         .await
