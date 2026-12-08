@@ -17,6 +17,7 @@
 //!   `suspended` / `ready`. `listIssues` leaves trashed issues out.
 //! - `purged`: the reveal requests, the report and the row go ([`IssueStore::remove`]).
 
+use super::reports::RawCopy;
 use super::store::{IssueRow, IssueStore, VersionWrite};
 use super::{IssueContent, IssueSource, NODE_TYPE, PROVIDER_ID, SCHEMA_ID};
 use crate::actor::{Actor, Context, PrincipalKind, PrincipalRef};
@@ -32,13 +33,14 @@ use crate::providers::{
     conflict, node_not_found,
 };
 use async_trait::async_trait;
-use std::sync::Arc;
+use std::sync::{Arc, RwLock};
 
 /// The provider `ruum.issue`.
 pub struct IssueProvider {
     store: Arc<dyn IssueStore>,
     typed: Arc<dyn TypedNodeStore>,
     platform: Arc<dyn PlatformApi>,
+    raw_copy: Arc<RwLock<Arc<dyn RawCopy>>>,
 }
 
 /// The platform principal pair of a hook or a provider request.
@@ -73,11 +75,13 @@ impl IssueProvider {
         store: Arc<dyn IssueStore>,
         typed: Arc<dyn TypedNodeStore>,
         platform: Arc<dyn PlatformApi>,
+        raw_copy: Arc<RwLock<Arc<dyn RawCopy>>>,
     ) -> Self {
         Self {
             store,
             typed,
             platform,
+            raw_copy,
         }
     }
 
@@ -195,6 +199,7 @@ impl IssueProvider {
                         expected_head: Some(head),
                         if_revision: None,
                         status_change: None,
+                        report_hold: None,
                     },
                 )
                 .await?;
@@ -396,6 +401,31 @@ impl Provider for IssueProvider {
             }
             HookKind::Purged => {
                 if let Some(node) = hook.node_id {
+                    if let Ok(Some(report)) = self.store.report_full(tenant, node).await {
+                        let app_id = self
+                            .store
+                            .get(tenant, node)
+                            .await
+                            .ok()
+                            .flatten()
+                            .and_then(|r| r.app_node_id);
+                        let rc = self
+                            .raw_copy
+                            .read()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .clone();
+                        if let Err(e) = rc
+                            .release_hold(tenant, app_id, &report.visit_id, node)
+                            .await
+                        {
+                            tracing::warn!(
+                                %tenant,
+                                node = %node,
+                                error = %e,
+                                "releasing raw-copy hold on issue purge failed"
+                            );
+                        }
+                    }
                     self.store.remove(tenant, node).await?;
                 }
             }

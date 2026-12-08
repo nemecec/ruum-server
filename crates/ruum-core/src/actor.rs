@@ -19,6 +19,9 @@ pub enum PrincipalKind {
     Agent,
     /// The bearer of a share link.
     ShareLink,
+    /// The bearer of an issue receipt token (decision 0006, open question 24): the actor of
+    /// `issue.reveal_decided`, with `id` = the issue node.
+    IssueReceipt,
 }
 
 /// A reference to a principal: its kind and its ID.
@@ -51,6 +54,18 @@ impl Actor {
     pub fn user(id: UserId) -> Self {
         Self {
             actor: PrincipalRef::user(id),
+            on_behalf_of: None,
+        }
+    }
+
+    /// The bearer of an issue receipt token (`id` = the issue node, `on_behalf_of` = none;
+    /// decision 0006, open question 24).
+    pub fn issue_receipt(issue: crate::ids::NodeId) -> Self {
+        Self {
+            actor: PrincipalRef {
+                kind: PrincipalKind::IssueReceipt,
+                id: PrincipalId(issue.0),
+            },
             on_behalf_of: None,
         }
     }

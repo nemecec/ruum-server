@@ -2,19 +2,28 @@
 //! statement runs in a transaction with the tenant set (`ruum.tenant_id`, row-level security)
 //! and filters by `tenant_id` too.
 
+use super::reports::raw_copy_gone;
+use super::reveal::{
+    RevealFieldState, check_reveal_request_against_report, receipt_not_found, reveal_decided_data,
+    reveal_requested_data,
+};
 use super::store::{
-    IssueRow, IssueStore, KeyValue, NewReport, ReportRow, RowFilter, Sort, SortKey, VersionWrite,
-    changed, in_trash, issue_created_data, precondition_failed,
+    ExpiredHold, FullReportRow, IssueRow, IssueStore, KeyValue, NewFullReport, NewReport,
+    ReportHoldChange, ReportRow, RevealDecisionWrite, RevealRequestRow, RowFilter, Sort, SortKey,
+    SweepResult, VersionWrite, changed, in_trash, issue_created_data, precondition_failed,
 };
 use super::{Assignee, AssigneeKind, IssueSource, IssueStatus};
-use crate::actor::{Context, PrincipalKind};
+use crate::actor::{Actor, Context, PrincipalKind};
 use crate::error::{Error, Result};
 use crate::ids::{NodeId, TenantId, UserId, VersionId};
 use crate::journal::postgres::{append, begin_tenant};
 use crate::journal::{ChangeInfo, EventType, NewEntry, Written};
+use crate::mailing::IssueRevealFields;
+use crate::mailing::outbox::{Queued, queue as queue_mail, wake as wake_mail};
 use async_trait::async_trait;
 use serde_json::{Value, json};
 use sqlx::{PgPool, Row};
+use std::collections::BTreeMap;
 use time::OffsetDateTime;
 use uuid::Uuid;
 
@@ -98,6 +107,64 @@ async fn insert(conn: &mut sqlx::PgConnection, row: &IssueRow) -> Result<bool> {
     .execute(&mut *conn)
     .await?;
     Ok(done.rows_affected() == 1)
+}
+
+const FULL_REPORT_COLS: &str = "tenant_id, issue_node_id, visit_id, reporter, reporter_member, \
+    reporter_email, reporter_email_delete_at, choices, context, report_title, screenshot_node_id, \
+    records, raw_copy_hold_until, receipt_token_hash, receipt_expires_at, revealed, \
+    refused_fields, created_at";
+
+fn full_report_of(r: &sqlx::postgres::PgRow) -> Result<FullReportRow> {
+    let hash_bytes: Option<Vec<u8>> = r.try_get("receipt_token_hash")?;
+    let receipt_token_hash = match hash_bytes {
+        Some(b) if b.len() == 32 => {
+            let mut arr = [0u8; 32];
+            arr.copy_from_slice(&b);
+            Some(arr)
+        }
+        Some(_) => {
+            return Err(Error::Internal(
+                "issue_reports.receipt_token_hash is not 32 bytes".into(),
+            ));
+        }
+        None => None,
+    };
+    Ok(FullReportRow {
+        tenant_id: TenantId(r.try_get("tenant_id")?),
+        issue_node_id: NodeId(r.try_get("issue_node_id")?),
+        visit_id: r.try_get("visit_id")?,
+        reporter: r.try_get("reporter")?,
+        reporter_member: r.try_get("reporter_member")?,
+        reporter_email: r.try_get("reporter_email")?,
+        reporter_email_delete_at: r.try_get("reporter_email_delete_at")?,
+        choices: r.try_get("choices")?,
+        context: r.try_get("context")?,
+        report_title: r.try_get("report_title")?,
+        screenshot_node_id: r.try_get("screenshot_node_id")?,
+        records: r.try_get("records")?,
+        raw_copy_hold_until: r.try_get("raw_copy_hold_until")?,
+        receipt_token_hash,
+        receipt_expires_at: r.try_get("receipt_expires_at")?,
+        revealed: r.try_get("revealed")?,
+        refused_fields: r.try_get("refused_fields")?,
+        created_at: r.try_get("created_at")?,
+    })
+}
+
+fn reveal_request_of(r: &sqlx::postgres::PgRow) -> Result<RevealRequestRow> {
+    let fields_val: Value = r.try_get("fields")?;
+    let fields: BTreeMap<String, RevealFieldState> = serde_json::from_value(fields_val)
+        .map_err(|e| Error::Internal(format!("issue_reveal_requests.fields: {e}")))?;
+    Ok(RevealRequestRow {
+        tenant_id: TenantId(r.try_get("tenant_id")?),
+        id: r.try_get("id")?,
+        issue_node_id: NodeId(r.try_get("issue_node_id")?),
+        fields,
+        reason: r.try_get("reason")?,
+        requested_by: UserId(r.try_get("requested_by")?),
+        created_at: r.try_get("created_at")?,
+        decided_at: r.try_get("decided_at")?,
+    })
 }
 
 fn time_of(nanos: i128) -> Result<OffsetDateTime> {
@@ -230,7 +297,7 @@ impl IssueStore for PgIssueStore {
         let mut tx = begin_tenant(&self.pool, tenant).await?;
         let r = sqlx::query(
             "select reporter, reporter_member, reporter_email is not null as email_given, \
-             choices, context, screenshot_node_id, records, raw_copy_hold_until \
+             choices, context, screenshot_node_id, records, raw_copy_hold_until, revealed \
              from issue_reports where tenant_id = $1 and issue_node_id = $2",
         )
         .bind(tenant.0)
@@ -248,6 +315,7 @@ impl IssueStore for PgIssueStore {
             screenshot_node_id: r.try_get("screenshot_node_id")?,
             records: r.try_get("records")?,
             raw_copy_hold_until: r.try_get("raw_copy_hold_until")?,
+            revealed: r.try_get("revealed")?,
         }))
     }
 
@@ -255,7 +323,14 @@ impl IssueStore for PgIssueStore {
         let mut tx = begin_tenant(&self.pool, tenant).await?;
         sqlx::query(
             "insert into issue_reports (tenant_id, issue_node_id, visit_id, reporter, \
-             reporter_member, choices, context, records) values ($1, $2, $3, $4, $5, $6, $7, $8)",
+             reporter_member, choices, context, records) values ($1, $2, $3, $4, $5, $6, $7, $8) \
+             on conflict (tenant_id, issue_node_id) do update set \
+             visit_id = excluded.visit_id, reporter = excluded.reporter, \
+             reporter_member = excluded.reporter_member, reporter_email = null, \
+             reporter_email_delete_at = null, choices = excluded.choices, \
+             context = excluded.context, report_title = '', screenshot_node_id = null, \
+             records = excluded.records, raw_copy_hold_until = null, receipt_token_hash = null, \
+             receipt_expires_at = null, revealed = '{}'::jsonb, refused_fields = '{}'",
         )
         .bind(tenant.0)
         .bind(node.0)
@@ -269,6 +344,365 @@ impl IssueStore for PgIssueStore {
         .await?;
         tx.commit().await?;
         Ok(())
+    }
+
+    async fn insert_full_report(
+        &self,
+        tenant: TenantId,
+        node: NodeId,
+        r: NewFullReport,
+    ) -> Result<()> {
+        let mut tx = begin_tenant(&self.pool, tenant).await?;
+        sqlx::query(
+            "insert into issue_reports (tenant_id, issue_node_id, visit_id, reporter, \
+             reporter_member, reporter_email, reporter_email_delete_at, choices, context, \
+             report_title, screenshot_node_id, records, raw_copy_hold_until, receipt_token_hash, \
+             receipt_expires_at, revealed, refused_fields, created_at) \
+             values ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, \
+             $17, $18)",
+        )
+        .bind(tenant.0)
+        .bind(node.0)
+        .bind(&r.visit_id)
+        .bind(&r.reporter)
+        .bind(r.reporter_member)
+        .bind(&r.reporter_email)
+        .bind(r.reporter_email_delete_at)
+        .bind(&r.choices)
+        .bind(&r.context)
+        .bind(&r.report_title)
+        .bind(r.screenshot_node_id)
+        .bind(r.records)
+        .bind(r.raw_copy_hold_until)
+        .bind(r.receipt_token_hash.as_ref().map(|h| h.as_slice()))
+        .bind(r.receipt_expires_at)
+        .bind(&r.revealed)
+        .bind(&r.refused_fields)
+        .bind(r.created_at)
+        .execute(&mut *tx)
+        .await?;
+        tx.commit().await?;
+        Ok(())
+    }
+
+    async fn report_full(&self, tenant: TenantId, node: NodeId) -> Result<Option<FullReportRow>> {
+        let mut tx = begin_tenant(&self.pool, tenant).await?;
+        let sql = format!(
+            "select {FULL_REPORT_COLS} from issue_reports \
+             where tenant_id = $1 and issue_node_id = $2"
+        );
+        let r = sqlx::query(sqlx::AssertSqlSafe(sql))
+            .bind(tenant.0)
+            .bind(node.0)
+            .fetch_optional(&mut *tx)
+            .await?;
+        tx.commit().await?;
+        r.as_ref().map(full_report_of).transpose()
+    }
+
+    async fn lookup_receipt(
+        &self,
+        token_hash: &[u8; 32],
+        _now: OffsetDateTime,
+    ) -> Result<Option<(TenantId, NodeId)>> {
+        let r = sqlx::query(
+            "select tenant_id, issue_node_id from ruum_issue_receipt_lookup($1)",
+        )
+        .bind(&token_hash[..])
+        .fetch_optional(&self.pool)
+        .await?;
+        let Some(r) = r else { return Ok(None) };
+        let tenant: Uuid = r.try_get("tenant_id")?;
+        let issue: Uuid = r.try_get("issue_node_id")?;
+        Ok(Some((TenantId(tenant), NodeId(issue))))
+    }
+
+    async fn list_reveal_requests(
+        &self,
+        tenant: TenantId,
+        issue: NodeId,
+    ) -> Result<Vec<RevealRequestRow>> {
+        let mut tx = begin_tenant(&self.pool, tenant).await?;
+        let rows = sqlx::query(
+            "select tenant_id, id, issue_node_id, fields, reason, requested_by, created_at, \
+             decided_at from issue_reveal_requests \
+             where tenant_id = $1 and issue_node_id = $2 \
+             order by created_at asc, id asc",
+        )
+        .bind(tenant.0)
+        .bind(issue.0)
+        .fetch_all(&mut *tx)
+        .await?;
+        tx.commit().await?;
+        rows.iter().map(reveal_request_of).collect()
+    }
+
+    async fn create_reveal_request(
+        &self,
+        ctx: &Context,
+        req: &RevealRequestRow,
+        mail: Option<(String, IssueRevealFields)>,
+    ) -> Result<bool> {
+        let mut tx = begin_tenant(&self.pool, ctx.tenant).await?;
+        let sql = format!(
+            "select {FULL_REPORT_COLS} from issue_reports \
+             where tenant_id = $1 and issue_node_id = $2 for update"
+        );
+        let row = sqlx::query(sqlx::AssertSqlSafe(sql))
+            .bind(ctx.tenant.0)
+            .bind(req.issue_node_id.0)
+            .fetch_optional(&mut *tx)
+            .await?
+            .ok_or_else(super::reveal::not_a_report)?;
+        let report = full_report_of(&row)?;
+        let field_names: Vec<String> = req.fields.keys().cloned().collect();
+        check_reveal_request_against_report(&report, &field_names, req.created_at)?;
+
+        let fields_json = serde_json::to_value(&req.fields)
+            .map_err(|e| Error::Internal(format!("reveal request fields: {e}")))?;
+        sqlx::query(
+            "insert into issue_reveal_requests (tenant_id, id, issue_node_id, fields, reason, \
+             requested_by, created_at, decided_at) \
+             values ($1, $2, $3, $4, $5, $6, $7, $8)",
+        )
+        .bind(ctx.tenant.0)
+        .bind(req.id)
+        .bind(req.issue_node_id.0)
+        .bind(&fields_json)
+        .bind(&req.reason)
+        .bind(req.requested_by.0)
+        .bind(req.created_at)
+        .bind(req.decided_at)
+        .execute(&mut *tx)
+        .await?;
+
+        append(
+            &mut tx,
+            ctx,
+            NewEntry {
+                node_id: Some(req.issue_node_id),
+                revision: None,
+                event: EventType::IssueRevealRequested,
+                data: reveal_requested_data(req.id, &field_names),
+            },
+        )
+        .await?;
+
+        let has_mail = mail.is_some();
+        if let Some((to_email, mail_fields)) = mail {
+            queue_mail(
+                &mut tx,
+                ctx.tenant,
+                &to_email,
+                Some(req.requested_by.0),
+                &Queued::IssueReveal {
+                    issue_node_id: req.issue_node_id.0,
+                    fields: mail_fields,
+                },
+            )
+            .await?;
+        }
+
+        tx.commit().await?;
+        if has_mail {
+            wake_mail();
+        }
+        Ok(true)
+    }
+
+    async fn apply_reveal_decision(&self, w: RevealDecisionWrite) -> Result<()> {
+        let mut tx = begin_tenant(&self.pool, w.tenant).await?;
+        let sql = format!(
+            "select {FULL_REPORT_COLS} from issue_reports \
+             where tenant_id = $1 and issue_node_id = $2 for update"
+        );
+        let row = sqlx::query(sqlx::AssertSqlSafe(sql))
+            .bind(w.tenant.0)
+            .bind(w.issue_node_id.0)
+            .fetch_optional(&mut *tx)
+            .await?
+            .ok_or_else(receipt_not_found)?;
+        let mut report = full_report_of(&row)?;
+        if !w.allowed.is_empty() && !report.raw_copy_hold_until.is_some_and(|t| t > w.now) {
+            return Err(raw_copy_gone());
+        }
+
+        let choices = match report.choices.as_object_mut() {
+            Some(m) => m,
+            None => {
+                report.choices = json!({});
+                report.choices.as_object_mut().unwrap()
+            }
+        };
+        let revealed = match report.revealed.as_object_mut() {
+            Some(m) => m,
+            None => {
+                report.revealed = json!({});
+                report.revealed.as_object_mut().unwrap()
+            }
+        };
+        for f in &w.allowed {
+            choices.insert(f.clone(), Value::String("include".into()));
+            report.refused_fields.retain(|r| r != f);
+            if let Some(entry) = w.revealed_entries.get(f) {
+                revealed.insert(
+                    f.clone(),
+                    serde_json::to_value(entry)
+                        .map_err(|e| Error::Internal(format!("revealed entry: {e}")))?,
+                );
+            }
+        }
+        for f in &w.refused {
+            if choices.get(f).and_then(Value::as_str) == Some("include") {
+                choices.insert(f.clone(), Value::String("pseudonymise".into()));
+            }
+            revealed.remove(f);
+            if !report.refused_fields.iter().any(|r| r == f) {
+                report.refused_fields.push(f.clone());
+            }
+        }
+
+        sqlx::query(
+            "update issue_reports set choices = $3, revealed = $4, refused_fields = $5 \
+             where tenant_id = $1 and issue_node_id = $2",
+        )
+        .bind(w.tenant.0)
+        .bind(w.issue_node_id.0)
+        .bind(&report.choices)
+        .bind(&report.revealed)
+        .bind(&report.refused_fields)
+        .execute(&mut *tx)
+        .await?;
+
+        let req_rows = sqlx::query(
+            "select tenant_id, id, issue_node_id, fields, reason, requested_by, created_at, \
+             decided_at from issue_reveal_requests \
+             where tenant_id = $1 and issue_node_id = $2 for update",
+        )
+        .bind(w.tenant.0)
+        .bind(w.issue_node_id.0)
+        .fetch_all(&mut *tx)
+        .await?;
+        for r_row in &req_rows {
+            let mut r = reveal_request_of(r_row)?;
+            let targeted = w.request_id == Some(r.id);
+            if !targeted && r.decided_at.is_some() {
+                continue;
+            }
+            let mut changed = false;
+            for f in &w.allowed {
+                if let Some(st) = r.fields.get_mut(f)
+                    && *st != RevealFieldState::Allowed
+                {
+                    *st = RevealFieldState::Allowed;
+                    changed = true;
+                }
+            }
+            for f in &w.refused {
+                if let Some(st) = r.fields.get_mut(f)
+                    && *st != RevealFieldState::Refused
+                {
+                    *st = RevealFieldState::Refused;
+                    changed = true;
+                }
+            }
+            if r.decided_at.is_none()
+                && r.fields.values().all(|st| *st != RevealFieldState::Pending)
+            {
+                r.decided_at = Some(w.now);
+                changed = true;
+            }
+            if changed {
+                let fields_json = serde_json::to_value(&r.fields)
+                    .map_err(|e| Error::Internal(format!("reveal request fields: {e}")))?;
+                sqlx::query(
+                    "update issue_reveal_requests set fields = $3, decided_at = $4 \
+                     where tenant_id = $1 and id = $2",
+                )
+                .bind(w.tenant.0)
+                .bind(r.id)
+                .bind(&fields_json)
+                .bind(r.decided_at)
+                .execute(&mut *tx)
+                .await?;
+            }
+        }
+
+        let actor_ctx = Context {
+            tenant: w.tenant,
+            actor: Actor::issue_receipt(w.issue_node_id),
+            scope: None,
+            idempotency_key: None,
+        };
+        append(
+            &mut tx,
+            &actor_ctx,
+            NewEntry {
+                node_id: Some(w.issue_node_id),
+                revision: None,
+                event: EventType::IssueRevealDecided,
+                data: reveal_decided_data(w.request_id, &w.allowed, &w.refused),
+            },
+        )
+        .await?;
+
+        tx.commit().await?;
+        Ok(())
+    }
+
+    async fn sweep_reports(&self, now: OffsetDateTime) -> Result<SweepResult> {
+        let mut tx = self.pool.begin().await?;
+        sqlx::query("set local ruum.system = 'on'")
+            .execute(&mut *tx)
+            .await?;
+        let emails_deleted = sqlx::query(
+            "update issue_reports set reporter_email = null, reporter_email_delete_at = null \
+             where reporter_email is not null and reporter_email_delete_at is not null \
+             and reporter_email_delete_at <= $1",
+        )
+        .bind(now)
+        .execute(&mut *tx)
+        .await?
+        .rows_affected();
+        let rows = sqlx::query(
+            "update issue_reports r set raw_copy_hold_until = null \
+             from issues i \
+             where i.tenant_id = r.tenant_id and i.node_id = r.issue_node_id \
+             and r.raw_copy_hold_until is not null and r.raw_copy_hold_until <= $1 \
+             returning r.tenant_id, i.app_node_id, r.issue_node_id, r.visit_id",
+        )
+        .bind(now)
+        .fetch_all(&mut *tx)
+        .await?;
+        tx.commit().await?;
+        let mut expired_holds = Vec::with_capacity(rows.len());
+        for r in rows {
+            expired_holds.push(ExpiredHold {
+                tenant_id: TenantId(r.try_get("tenant_id")?),
+                app_node_id: r.try_get::<Option<Uuid>, _>("app_node_id")?.map(NodeId),
+                issue_node_id: NodeId(r.try_get("issue_node_id")?),
+                visit_id: r.try_get("visit_id")?,
+            });
+        }
+        Ok(SweepResult {
+            emails_deleted,
+            expired_holds,
+        })
+    }
+
+    async fn app_name(&self, tenant: TenantId, app: NodeId) -> Result<Option<String>> {
+        let mut tx = begin_tenant(&self.pool, tenant).await?;
+        let name: Option<String> = sqlx::query_scalar(
+            "select name from nodes where tenant_id = $1 and id = $2 \
+             and kind = 'typed' and type = $3",
+        )
+        .bind(tenant.0)
+        .bind(app.0)
+        .bind(crate::apps::NODE_TYPE)
+        .fetch_optional(&mut *tx)
+        .await?;
+        tx.commit().await?;
+        Ok(name)
     }
 
     async fn scan(
@@ -462,6 +896,35 @@ impl IssueStore for PgIssueStore {
             // refuses a change before the row exists (`store::not_ready`).
             insert(&mut tx, r).await?;
         }
+        if let Some(hold) = w.report_hold {
+            match hold {
+                ReportHoldChange::Close { delete_email_at } => {
+                    sqlx::query(
+                        "update issue_reports set raw_copy_hold_until = null, \
+                         reporter_email_delete_at = case when reporter_email is not null \
+                         then $3 else null end \
+                         where tenant_id = $1 and issue_node_id = $2",
+                    )
+                    .bind(ctx.tenant.0)
+                    .bind(w.node.0)
+                    .bind(delete_email_at)
+                    .execute(&mut *tx)
+                    .await?;
+                }
+                ReportHoldChange::Reopen { hold_until } => {
+                    sqlx::query(
+                        "update issue_reports set raw_copy_hold_until = $3, \
+                         reporter_email_delete_at = null \
+                         where tenant_id = $1 and issue_node_id = $2",
+                    )
+                    .bind(ctx.tenant.0)
+                    .bind(w.node.0)
+                    .bind(hold_until)
+                    .execute(&mut *tx)
+                    .await?;
+                }
+            }
+        }
         tx.commit().await?;
         Ok(Written {
             value: version,
@@ -501,5 +964,279 @@ impl IssueStore for PgIssueStore {
         .await?;
         tx.commit().await?;
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::identity::secret;
+    use crate::issues::reports::{MAX_RAW_COPY_HOLD, REPORTER_EMAIL_RETENTION, StoredReveal};
+    use crate::mailing::outbox;
+    use crate::privacy::Pseudonym;
+    use crate::tenants::mail::MemoryMailer;
+
+    async fn seed_pg_issue(
+        pool: &PgPool,
+        tenant: TenantId,
+        user: UserId,
+        issue_node: NodeId,
+    ) {
+        let mut tx = pool.begin().await.unwrap();
+        sqlx::query("set local ruum.system = 'on'")
+            .execute(&mut *tx)
+            .await
+            .unwrap();
+        sqlx::query(
+            "insert into tenants (id, name, kind, created_kind, created_by) \
+             values ($1, 'pg-issues', 'team', 'user', $2)",
+        )
+        .bind(tenant.0)
+        .bind(user.0)
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+        sqlx::query("insert into journal_counters (tenant_id, last_seq) values ($1, 0)")
+            .bind(tenant.0)
+            .execute(&mut *tx)
+            .await
+            .unwrap();
+        sqlx::query(
+            "insert into users (id, tenant_id, email, email_verified, display_name) \
+             values ($1, $2, $3, true, 'Tester')",
+        )
+        .bind(user.0)
+        .bind(tenant.0)
+        .bind(format!("u-{}@example.test", user.0.simple()))
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+        sqlx::query(
+            "insert into nodes (id, tenant_id, parent_id, name, kind, type, owner_id, \
+             created_kind, created_by, updated_kind, updated_by) \
+             values ($1, $2, null, 'bug', 'typed', 'issue', $3, 'user', $3, 'user', $3)",
+        )
+        .bind(issue_node.0)
+        .bind(tenant.0)
+        .bind(user.0)
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+        let ver = Uuid::now_v7();
+        sqlx::query(
+            "insert into versions (id, tenant_id, node_id, manifest, encoding, size_bytes, \
+             content_hash, content_type, actor_kind, actor) \
+             values ($1, $2, $3, $4, 'typed_manifest_v1', 2, $5, 'application/json', 'user', $6)",
+        )
+        .bind(ver)
+        .bind(tenant.0)
+        .bind(issue_node.0)
+        .bind(b"{}".as_slice())
+        .bind(vec![0u8; 32])
+        .bind(user.0)
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+        sqlx::query(
+            "insert into typed_nodes (tenant_id, node_id, type, provider, desired_version, \
+             state, generation) values ($1, $2, 'issue', 'ruum.issue', $3, 'ready', 1)",
+        )
+        .bind(tenant.0)
+        .bind(issue_node.0)
+        .bind(ver)
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+        sqlx::query(
+            "insert into issues (tenant_id, node_id, status, source, template_id, \
+             template_version) values ($1, $2, 'open', 'report', 'gallery:issue-bug', '1.0.0')",
+        )
+        .bind(tenant.0)
+        .bind(issue_node.0)
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+        tx.commit().await.unwrap();
+    }
+
+    #[sqlx::test(migrations = "../../migrations")]
+    async fn pg_receipt_lookup_reveal_mail_outbox_and_sweep(pool: PgPool) {
+        let store = PgIssueStore::new(pool.clone());
+        let tenant = TenantId::new();
+        let user = UserId::new();
+        let issue = NodeId::new();
+        seed_pg_issue(&pool, tenant, user, issue).await;
+
+        let now = crate::now();
+        let token = secret::random_secret("ruum_rcpt_");
+        let token_hash = secret::sha256(&token);
+        store
+            .insert_full_report(
+                tenant,
+                issue,
+                NewFullReport {
+                    visit_id: "0123456789abcdef0123456789abcdef".into(),
+                    reporter: "p_pgreporter01".into(),
+                    reporter_member: false,
+                    reporter_email: Some("pg-reporter@example.test".into()),
+                    reporter_email_delete_at: None,
+                    choices: json!({ "customer": "pseudonymise" }),
+                    context: json!({ "route": "/orders" }),
+                    report_title: "Order failed".into(),
+                    screenshot_node_id: None,
+                    records: 1,
+                    raw_copy_hold_until: Some(now + MAX_RAW_COPY_HOLD),
+                    receipt_token_hash: Some(token_hash),
+                    receipt_expires_at: Some(now + time::Duration::days(90)),
+                    revealed: json!({}),
+                    refused_fields: Vec::new(),
+                    created_at: now,
+                },
+            )
+            .await
+            .unwrap();
+
+        // Lookup through `ruum_issue_receipt_lookup` resolves to `(tenant, issue)`; unknown is None.
+        assert_eq!(
+            store.lookup_receipt(&token_hash, now).await.unwrap(),
+            Some((tenant, issue))
+        );
+        let unknown_hash = secret::sha256("ruum_rcpt_not_a_real_token_000000000000000000");
+        assert_eq!(store.lookup_receipt(&unknown_hash, now).await.unwrap(), None);
+
+        // No plaintext token anywhere in `issue_reports`.
+        let mut tx = pool.begin().await.unwrap();
+        sqlx::query("set local ruum.system = 'on'")
+            .execute(&mut *tx)
+            .await
+            .unwrap();
+        let raw_row_text: String = sqlx::query_scalar(
+            "select coalesce(choices::text, '') || coalesce(context::text, '') || \
+             coalesce(report_title, '') || coalesce(revealed::text, '') \
+             from issue_reports where tenant_id = $1 and issue_node_id = $2",
+        )
+        .bind(tenant.0)
+        .bind(issue.0)
+        .fetch_one(&mut *tx)
+        .await
+        .unwrap();
+        tx.commit().await.unwrap();
+        assert!(!raw_row_text.contains(&token));
+
+        // Create reveal request queues `issue_reveal` mail in `mail_outbox`.
+        let ctx = Context {
+            tenant,
+            actor: Actor::user(user),
+            scope: None,
+            idempotency_key: None,
+        };
+        let req_id = Uuid::now_v7();
+        let mut fields = BTreeMap::new();
+        fields.insert("customer".into(), RevealFieldState::Pending);
+        let queued = store
+            .create_reveal_request(
+                &ctx,
+                &RevealRequestRow {
+                    tenant_id: tenant,
+                    id: req_id,
+                    issue_node_id: issue,
+                    fields,
+                    reason: "Check failing checkout".into(),
+                    requested_by: user,
+                    created_at: now,
+                    decided_at: None,
+                },
+                Some((
+                    "pg-reporter@example.test".into(),
+                    IssueRevealFields {
+                        app_name: "Shop".into(),
+                        fields: vec!["customer".into()],
+                        reason: "Check failing checkout".into(),
+                    },
+                )),
+            )
+            .await
+            .unwrap();
+        assert!(queued);
+
+        // Outbox worker sends the email through the mailer.
+        let mailer = MemoryMailer::default();
+        let round = outbox::run_once(&pool, &mailer, "https://ruum.localhost")
+            .await
+            .unwrap();
+        assert_eq!(round.sent, 1);
+        let sent = mailer.sent();
+        assert_eq!(sent.len(), 1);
+        assert_eq!(sent[0].to, "pg-reporter@example.test");
+        assert!(sent[0].body.contains("Shop"));
+        assert!(sent[0].body.contains("Check failing checkout"));
+        assert!(!sent[0].body.contains(&token));
+
+        // Apply reveal decision: writes `issue.reveal_decided` with actor `issue_receipt`.
+        let mut revealed_entries = BTreeMap::new();
+        revealed_entries.insert(
+            "customer".into(),
+            StoredReveal {
+                values: vec![json!("alice@example.test")],
+                pseudonyms: vec![Pseudonym::parse("p_123456789abc").unwrap()],
+                allow_agents: false,
+            },
+        );
+        store
+            .apply_reveal_decision(RevealDecisionWrite {
+                tenant,
+                issue_node_id: issue,
+                request_id: Some(req_id),
+                allowed: vec!["customer".into()],
+                refused: Vec::new(),
+                revealed_entries,
+                now,
+            })
+            .await
+            .unwrap();
+
+        let mut tx = begin_tenant(&pool, tenant).await.unwrap();
+        let j_row = sqlx::query(
+            "select actor_kind::text as kind, actor, on_behalf_of, data \
+             from journal where tenant_id = $1 and node_id = $2 and type = 'issue.reveal_decided'",
+        )
+        .bind(tenant.0)
+        .bind(issue.0)
+        .fetch_one(&mut *tx)
+        .await
+        .unwrap();
+        tx.commit().await.unwrap();
+        assert_eq!(j_row.try_get::<String, _>("kind").unwrap(), "issue_receipt");
+        assert_eq!(j_row.try_get::<Uuid, _>("actor").unwrap(), issue.0);
+        assert_eq!(j_row.try_get::<Option<Uuid>, _>("on_behalf_of").unwrap(), None);
+        let j_data: Value = j_row.try_get("data").unwrap();
+        assert!(!j_data.to_string().contains("alice@example.test"));
+
+        // Expire the receipt token -> lookup returns None.
+        let mut tx = begin_tenant(&pool, tenant).await.unwrap();
+        sqlx::query(
+            "update issue_reports set receipt_expires_at = now() - interval '1 minute', \
+             reporter_email_delete_at = $3 where tenant_id = $1 and issue_node_id = $2",
+        )
+        .bind(tenant.0)
+        .bind(issue.0)
+        .bind(now + REPORTER_EMAIL_RETENTION)
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+        tx.commit().await.unwrap();
+        assert_eq!(store.lookup_receipt(&token_hash, now).await.unwrap(), None);
+
+        // Sweep at +31 days deletes `reporter_email` and expires the 30-day raw-copy hold.
+        let swept = store
+            .sweep_reports(now + time::Duration::days(31))
+            .await
+            .unwrap();
+        assert_eq!(swept.emails_deleted, 1);
+        assert_eq!(swept.expired_holds.len(), 1);
+        let after = store.report_full(tenant, issue).await.unwrap().unwrap();
+        assert!(after.reporter_email.is_none());
+        assert!(after.reporter_email_delete_at.is_none());
+        assert!(after.raw_copy_hold_until.is_none());
     }
 }

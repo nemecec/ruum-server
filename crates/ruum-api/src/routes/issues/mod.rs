@@ -3,9 +3,8 @@
 //! of `contracts/openapi.yaml`.
 //!
 //! Card X-1 builds `listIssues`, `createIssue`, `getIssue`, `updateIssue` and
-//! `listIssueEvents` (in [`issues`]). The three operations of card X-2
-//! (`createIssueRevealRequest`, `resolveIssueReceipt`, `decideIssueReveal`) are `501` stubs in
-//! [`receipts`], so X-2 changes only its own file.
+//! `listIssueEvents` (in [`issues`]). Card X-2 builds `createIssueRevealRequest`,
+//! `resolveIssueReceipt` and `decideIssueReveal` (in [`receipts`]).
 
 // The handlers of card X-1 (the file name the card gives).
 #[allow(clippy::module_inception)]

@@ -250,6 +250,12 @@ fn sample(event: EventType, user: UserId) -> Value {
         EventType::IssueStatusChanged => {
             json!({ "from": "open", "to": "closed", "reason": "manual" })
         }
+        EventType::IssueRevealRequested => {
+            json!({ "request_id": id(), "fields": ["customer"] })
+        }
+        EventType::IssueRevealDecided => {
+            json!({ "request_id": id(), "allowed": ["customer"], "refused": [] })
+        }
         EventType::TemplateInstantiated => json!({
             "setup_id": id(), "template_id": "gallery:web-app-postgres",
             "template_version": "1.0.0", "nodes_created": 9, "open_placeholders": 1

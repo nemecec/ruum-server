@@ -6,13 +6,17 @@
 //! content) is written with the node, its `typed_nodes` row, the journal entries and the row in
 //! one unit ([`IssueStore::write_version`]).
 
+use super::reports::StoredReveal;
+use super::reveal::RevealFieldState;
 use super::{Assignee, IssueContent, IssueSource, IssueStatus};
 use crate::actor::Context;
 use crate::error::{ApiError, Error, ErrorCode, Result};
 use crate::ids::{NodeId, TenantId, UserId, VersionId};
 use crate::journal::Written;
+use crate::mailing::IssueRevealFields;
 use async_trait::async_trait;
 use serde_json::Value;
+use std::collections::BTreeMap;
 use time::OffsetDateTime;
 use uuid::Uuid;
 
@@ -110,6 +114,123 @@ pub struct ReportRow {
     pub screenshot_node_id: Option<Uuid>,
     pub records: i32,
     pub raw_copy_hold_until: Option<OffsetDateTime>,
+    /// Revealed `personal` field values (`field -> StoredReveal` JSONB). Never sent raw to agents.
+    pub revealed: Value,
+}
+
+/// Full row of `issue_reports`, used internally by receipt lookup, reveal requests, holds, and
+/// `reporter_email` deletion (card X-2).
+#[derive(Clone, Debug, PartialEq)]
+pub struct FullReportRow {
+    pub tenant_id: TenantId,
+    pub issue_node_id: NodeId,
+    pub visit_id: String,
+    pub reporter: String,
+    pub reporter_member: bool,
+    pub reporter_email: Option<String>,
+    pub reporter_email_delete_at: Option<OffsetDateTime>,
+    pub choices: Value,
+    pub context: Value,
+    /// Reporter-authored title at filing time (never overwritten by later edits to the issue).
+    pub report_title: String,
+    pub screenshot_node_id: Option<Uuid>,
+    pub records: i32,
+    pub raw_copy_hold_until: Option<OffsetDateTime>,
+    /// SHA-256 of the receipt token (never plaintext).
+    pub receipt_token_hash: Option<[u8; 32]>,
+    pub receipt_expires_at: Option<OffsetDateTime>,
+    pub revealed: Value,
+    pub refused_fields: Vec<String>,
+    pub created_at: OffsetDateTime,
+}
+
+impl FullReportRow {
+    /// Projects this full row to the [`ReportRow`] view used by `getIssue`.
+    pub fn as_view(&self) -> ReportRow {
+        ReportRow {
+            reporter: self.reporter.clone(),
+            reporter_member: self.reporter_member,
+            email_given: self.reporter_email.is_some(),
+            choices: self.choices.clone(),
+            context: self.context.clone(),
+            screenshot_node_id: self.screenshot_node_id,
+            records: self.records,
+            raw_copy_hold_until: self.raw_copy_hold_until,
+            revealed: self.revealed.clone(),
+        }
+    }
+}
+
+/// Full report row to insert (card X-2 `file_report`, fixtures, and tests).
+#[derive(Clone, Debug)]
+pub struct NewFullReport {
+    pub visit_id: String,
+    pub reporter: String,
+    pub reporter_member: bool,
+    pub reporter_email: Option<String>,
+    pub reporter_email_delete_at: Option<OffsetDateTime>,
+    pub choices: Value,
+    pub context: Value,
+    pub report_title: String,
+    pub screenshot_node_id: Option<Uuid>,
+    pub records: i32,
+    pub raw_copy_hold_until: Option<OffsetDateTime>,
+    pub receipt_token_hash: Option<[u8; 32]>,
+    pub receipt_expires_at: Option<OffsetDateTime>,
+    pub revealed: Value,
+    pub refused_fields: Vec<String>,
+    pub created_at: OffsetDateTime,
+}
+
+/// One row of `issue_reveal_requests` (migration 0011, card X-2).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RevealRequestRow {
+    pub tenant_id: TenantId,
+    pub id: Uuid,
+    pub issue_node_id: NodeId,
+    pub fields: BTreeMap<String, RevealFieldState>,
+    pub reason: String,
+    pub requested_by: UserId,
+    pub created_at: OffsetDateTime,
+    pub decided_at: Option<OffsetDateTime>,
+}
+
+/// Atomic decision update applied by [`IssueStore::apply_reveal_decision`].
+#[derive(Clone, Debug)]
+pub struct RevealDecisionWrite {
+    pub tenant: TenantId,
+    pub issue_node_id: NodeId,
+    pub request_id: Option<Uuid>,
+    pub allowed: Vec<String>,
+    pub refused: Vec<String>,
+    pub revealed_entries: BTreeMap<String, StoredReveal>,
+    pub now: OffsetDateTime,
+}
+
+/// Side effect on `issue_reports` committed atomically with an issue status change.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ReportHoldChange {
+    /// Issue closed: release raw-copy hold and schedule `reporter_email` deletion in 30 days.
+    Close { delete_email_at: OffsetDateTime },
+    /// Issue reopened within 30 days of report creation: clear `reporter_email_delete_at` and
+    /// restore the raw-copy hold (if the raw copy still exists).
+    Reopen { hold_until: Option<OffsetDateTime> },
+}
+
+/// A raw-copy hold that expired during [`IssueStore::sweep_reports`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ExpiredHold {
+    pub tenant_id: TenantId,
+    pub app_node_id: Option<NodeId>,
+    pub issue_node_id: NodeId,
+    pub visit_id: String,
+}
+
+/// Result of [`IssueStore::sweep_reports`].
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct SweepResult {
+    pub emails_deleted: u64,
+    pub expired_holds: Vec<ExpiredHold>,
 }
 
 /// A new report row: for tests and the fixtures until X-2 and G-4 write reports.
@@ -274,6 +395,8 @@ pub struct VersionWrite {
     pub if_revision: Option<i64>,
     /// `issue.status_changed` (`from`, `to`, `reason`), when the status changes.
     pub status_change: Option<(IssueStatus, IssueStatus, &'static str)>,
+    /// Atomic update to `issue_reports` (hold & `reporter_email_delete_at`) on close/reopen.
+    pub report_hold: Option<ReportHoldChange>,
 }
 
 /// The rows of the issues area.
@@ -310,6 +433,55 @@ pub trait IssueStore: Send + Sync {
 
     /// Writes a report row (tests and fixtures until X-2 and G-4).
     async fn insert_report(&self, tenant: TenantId, node: NodeId, r: NewReport) -> Result<()>;
+
+    /// Writes a full report row (receipt hash, email, hold, reporter title, revealed values).
+    async fn insert_full_report(
+        &self,
+        tenant: TenantId,
+        node: NodeId,
+        r: NewFullReport,
+    ) -> Result<()>;
+
+    /// Reads the full report row of an issue (card X-2).
+    async fn report_full(&self, tenant: TenantId, node: NodeId) -> Result<Option<FullReportRow>>;
+
+    /// Narrow system lookup from the SHA-256 hash of a receipt token to `(tenant_id,
+    /// issue_node_id)`. Returns `None` for unknown, expired, or trashed-issue tokens.
+    async fn lookup_receipt(
+        &self,
+        token_hash: &[u8; 32],
+        now: OffsetDateTime,
+    ) -> Result<Option<(TenantId, NodeId)>>;
+
+    /// Lists reveal requests of an issue, oldest first.
+    async fn list_reveal_requests(
+        &self,
+        tenant: TenantId,
+        issue: NodeId,
+    ) -> Result<Vec<RevealRequestRow>>;
+
+    /// Re-validates the report under lock, inserts a reveal request, writes
+    /// `issue.reveal_requested`, and (on Postgres) queues the email in `mail_outbox` inside the
+    /// same transaction. Returns `true` when the store queued the mail itself (Postgres), or
+    /// `false` when the caller should send via an in-memory mailer.
+    async fn create_reveal_request(
+        &self,
+        ctx: &Context,
+        req: &RevealRequestRow,
+        mail: Option<(String, IssueRevealFields)>,
+    ) -> Result<bool>;
+
+    /// Applies the reporter's reveal decision atomically: updates `choices`, `refused_fields`,
+    /// `revealed`, and open `issue_reveal_requests`, and writes `issue.reveal_decided` with actor
+    /// `{kind: issue_receipt, id: issue_node}`.
+    async fn apply_reveal_decision(&self, w: RevealDecisionWrite) -> Result<()>;
+
+    /// Deletes `reporter_email` where `reporter_email_delete_at <= now`, and clears expired
+    /// `raw_copy_hold_until` values (`<= now`).
+    async fn sweep_reports(&self, now: OffsetDateTime) -> Result<SweepResult>;
+
+    /// Display name (node name) of an app in this tenant, for reveal-request emails.
+    async fn app_name(&self, tenant: TenantId, app: NodeId) -> Result<Option<String>>;
 
     /// At most `limit` rows of live (not trashed) issue nodes of the tenant that match
     /// `filter`, in the order of `sort`, after `after`.

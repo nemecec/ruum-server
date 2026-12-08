@@ -15,7 +15,7 @@ pub mod rate;
 
 use crate::authz::Role;
 use crate::tenants::MemberRole;
-use crate::tenants::mail::{self, InvitationMail, Mail, ShareMail};
+use crate::tenants::mail::{self, InvitationMail, Mail, RevealRequestMail, ShareMail};
 use serde::{Deserialize, Serialize};
 use time::OffsetDateTime;
 
@@ -78,6 +78,26 @@ impl InvitationFields {
             expires_at: self.expires_at,
             accept_url,
             message: self.message.as_deref(),
+        })
+    }
+}
+
+/// The fields of an issue reveal-request email (card X-2): names the app, the requested field
+/// names, and the reason as untrusted text. Never carries values or receipt tokens.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct IssueRevealFields {
+    pub app_name: String,
+    pub fields: Vec<String>,
+    pub reason: String,
+}
+
+impl IssueRevealFields {
+    pub fn render(&self, to: &str) -> Mail {
+        mail::reveal_request_mail(&RevealRequestMail {
+            to,
+            app_name: &self.app_name,
+            fields: &self.fields,
+            reason: &self.reason,
         })
     }
 }

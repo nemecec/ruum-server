@@ -45,6 +45,14 @@ pub mod store;
 #[cfg(test)]
 mod tests;
 
+pub use reports::{
+    FieldChoice, FileReport, FiledReport, MemoryRawCopy, NoRawCopy, RawCopy, ReportSweep,
+    RevealedEntry, StoredReveal,
+};
+pub use reveal::{
+    CreateRevealRequest, DecideIssueReveal, FieldDecision, IssueReceiptView, ReceiptRevealRequest,
+    ResolveReceipt, RevealChoice, RevealField, RevealFieldState, RevealRequestView,
+};
 pub use service::{
     CreateIssue, IssueFilter, IssueService, IssueSort, ListIssues, PlatformIssue, UpdateIssue,
 };
@@ -298,6 +306,18 @@ pub struct IssueReport {
     pub choices: Vec<ReportChoice>,
     #[serde(with = "time::serde::rfc3339::option")]
     pub raw_copy_until: Option<OffsetDateTime>,
+    /// Decrypted values of `personal` fields the reporter included or later allowed (card X-2).
+    /// People with `edit` see values; agents with `edit` see pseudonyms unless consent says
+    /// otherwise. Untrusted text.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub revealed: Vec<RevealedField>,
+}
+
+/// One revealed `personal` field of a report (`IssueReport.revealed[*]`).
+#[derive(Clone, Debug, PartialEq, Serialize)]
+pub struct RevealedField {
+    pub field: String,
+    pub values: Vec<Value>,
 }
 
 /// `IssueReport.reporter`.
@@ -372,10 +392,17 @@ pub fn build(
             typed.clone(),
             Arc::new(crate::apps::provider::NoPlatformCalls),
         ));
-    let provider = Arc::new(provider::IssueProvider::new(store.clone(), typed, platform));
+    let raw_copy: Arc<std::sync::RwLock<Arc<dyn reports::RawCopy>>> =
+        Arc::new(std::sync::RwLock::new(Arc::new(reports::NoRawCopy)));
+    let provider = Arc::new(provider::IssueProvider::new(
+        store.clone(),
+        typed,
+        platform,
+        raw_copy.clone(),
+    ));
     registry.register_shared(provider.clone())?;
     apps.deps()
         .provider
         .add_purge_hook(Arc::new(provider::AppPurged::new(store.clone())));
-    Ok(Arc::new(IssueService::new(store, provider)))
+    Ok(Arc::new(IssueService::new(store, provider, raw_copy)))
 }

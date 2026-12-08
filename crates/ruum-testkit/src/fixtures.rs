@@ -1542,15 +1542,22 @@ mod seed {
         })
         .await;
 
-        // The issue I `<prefix>-bug` (card X-1): a `report` issue of W in `Projects`, filed by
-        // the platform with W as actor from the gallery bug template. The report row and the
-        // receipt token are card X-2's (the field name stays).
-        let (s2, app, projects, name) = (s.clone(), t.app, t.projects, t.issue_name.clone());
+        // The issue I `<prefix>-bug` (card X-1) and its report row with receipt token (card X-2):
+        // a `report` issue of W in `Projects`, filed by the platform with W as actor from the
+        // gallery bug template.
+        let (s2, app, projects, name, receipt_token) = (
+            s.clone(),
+            t.app,
+            t.projects,
+            t.issue_name.clone(),
+            t.issue_receipt_token.clone(),
+        );
         if let Some(w) = step("issue", async move {
             let mut fields = serde_json::Map::new();
             fields.insert("steps".into(), "Open the planner and sort by name".into());
             fields.insert("actual".into(), "The list does not change".into());
-            s2.issues
+            let written = s2
+                .issues
                 .file_platform_issue(
                     &s2,
                     tid,
@@ -1567,7 +1574,45 @@ mod seed {
                         deployment_id: None,
                     },
                 )
-                .await
+                .await?;
+            let issue_id = written.value.node.id;
+            let now = ruum_core::now();
+            s2.issues
+                .store()
+                .insert_full_report(
+                    tid,
+                    issue_id,
+                    ruum_core::issues::store::NewFullReport {
+                        visit_id: format!("{:032x}", issue_id.0.as_u128()),
+                        reporter: "p_fixture000001".into(),
+                        reporter_member: false,
+                        reporter_email: None,
+                        reporter_email_delete_at: None,
+                        choices: serde_json::json!({ "customer": "pseudonymise" }),
+                        context: serde_json::json!({
+                            "route": "/plants",
+                            "browser": "Firefox",
+                            "screen": "1280x800",
+                        }),
+                        report_title: "The planner list does not sort".into(),
+                        screenshot_node_id: None,
+                        records: 1,
+                        raw_copy_hold_until: Some(
+                            now + ruum_core::issues::reports::MAX_RAW_COPY_HOLD,
+                        ),
+                        receipt_token_hash: Some(ruum_core::identity::secret::sha256(
+                            &receipt_token,
+                        )),
+                        receipt_expires_at: Some(
+                            now + ruum_core::issues::reports::DEFAULT_RECEIPT_LIFETIME,
+                        ),
+                        revealed: serde_json::json!({}),
+                        refused_fields: Vec::new(),
+                        created_at: now,
+                    },
+                )
+                .await?;
+            Ok(written)
         })
         .await
         {

@@ -108,6 +108,14 @@ pub enum EventType {
     /// The status of an issue changed (card X-1: `updateIssue`; O-3a: `regressed`). On the
     /// issue node, the old and new status and the reason only.
     IssueStatusChanged,
+    /// A person asked a reporter to reveal fields of a report (card X-2). On the issue node;
+    /// request ID and field names only, never values or reason. Reaches only callers with `edit`
+    /// on the issue (`journal::feed`).
+    IssueRevealRequested,
+    /// The reporter allowed or refused fields on their receipt (card X-2). On the issue node,
+    /// actor `{kind: issue_receipt, id: issue_node}`; request ID, field names and choices only,
+    /// never values. Reaches only callers with `edit` on the issue (`journal::feed`).
+    IssueRevealDecided,
     /// A project was made from a template (card L-2). On the new project folder, written when
     /// the setup ends; IDs and counts only. Every node of the setup has its own entries, so it
     /// changes no one's view of a node and needs no feed rule of its own.
@@ -161,6 +169,8 @@ impl EventType {
         EventType::AppApprovalDecided,
         EventType::IssueCreated,
         EventType::IssueStatusChanged,
+        EventType::IssueRevealRequested,
+        EventType::IssueRevealDecided,
         EventType::TemplateInstantiated,
     ];
 
@@ -209,6 +219,8 @@ impl EventType {
             AppApprovalDecided => "app.approval_decided",
             IssueCreated => "issue.created",
             IssueStatusChanged => "issue.status_changed",
+            IssueRevealRequested => "issue.reveal_requested",
+            IssueRevealDecided => "issue.reveal_decided",
             TemplateInstantiated => "template.instantiated",
             Unknown(name) => name,
         }
@@ -682,11 +694,14 @@ mod tests {
                         EventType::AppBindingGranted | EventType::AppBindingRevoked
                     )
                     // The issue node's own `node.created` and `version.created` entries are
-                    // the ones an undo reverts (card X-1); these entries have nothing of their
-                    // own to revert.
+                    // the ones an undo reverts (card X-1); reveal requests and reporter consent
+                    // decisions are never undone by an agent (card X-2).
                     || matches!(
                         e,
-                        EventType::IssueCreated | EventType::IssueStatusChanged
+                        EventType::IssueCreated
+                            | EventType::IssueStatusChanged
+                            | EventType::IssueRevealRequested
+                            | EventType::IssueRevealDecided
                     ),
                 "{e:?} has no inverse"
             );

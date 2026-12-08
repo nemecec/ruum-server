@@ -7350,6 +7350,15 @@ export interface components {
             }[];
             /** @description The raw copies of the visit are held until this time (the issue closes, at most 30 days). */
             raw_copy_until: components["schemas"]["Timestamp"] | null;
+            /**
+             * @description Values of `personal` fields the reporter chose to include or later allowed, decrypted
+             *     only into this issue (design 9.7). People with `edit` see the values; agents with `edit`
+             *     see the keyed pseudonyms unless the consent text says otherwise.
+             */
+            revealed?: {
+                field: string;
+                values: components["schemas"]["TelemetryValue"][];
+            }[];
         };
         Issue: {
             node: components["schemas"]["Node"];
