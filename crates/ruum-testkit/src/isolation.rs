@@ -1207,8 +1207,23 @@ pub fn case(op: &str, w: &World) -> Option<IsolationCase> {
             );
             plain("addressed resource of tenant A", p)
         }
-        "createAppApiKey" | "revokeAppApiKey" => {
-            addressed_case(NotFound, Some(("listAppApiKeys", o)))
+        "createAppApiKey" => addressed_case(NotFound, Some(("listAppApiKeys", o))),
+        "revokeAppApiKey" => {
+            let mut p = addressed(op, w, NotFound, Some(("listAppApiKeys", o)));
+            p.push(
+                Probe::new(
+                    "B's owner, A's partner API key under B's app",
+                    o,
+                    RequestSpec::new(
+                        Method::DELETE,
+                        format!("/v1/apps/{}/api-keys/{}", b.app, a.app_api_key),
+                    )
+                    .tenant(b.id),
+                    NotFound,
+                )
+                .unchanged(o, std_req("listAppApiKeys", a)),
+            );
+            plain("addressed resource of tenant A", p)
         }
         "confirmAppTelemetryFields" => {
             addressed_case(NotFound, Some(("listAppTelemetryFields", o)))

@@ -40,7 +40,8 @@ pub fn preview_aud(app: NodeId, deployment: Uuid) -> String {
     format!("app:{}/preview/{deployment}", app.0)
 }
 
-/// The claims of a user token (the required ones of the schema, and `on_behalf_of`).
+/// The claims of a user token (the required ones of the schema, plus `name`, `on_behalf_of`,
+/// `api` and `scopes` when present).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct UserClaims {
     pub iss: String,
@@ -49,11 +50,17 @@ pub struct UserClaims {
     pub env: String,
     pub sub: String,
     pub tenant: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
     pub roles: Vec<String>,
     pub node_roles: serde_json::Map<String, Value>,
     pub actor: String,
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub on_behalf_of: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub api: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scopes: Option<Vec<String>>,
     pub iat: i64,
     pub exp: i64,
     pub jti: String,
@@ -64,8 +71,11 @@ pub struct UserClaims {
 pub struct TokenSubject {
     pub sub: String,
     pub actor: &'static str,
+    pub name: Option<String>,
     pub on_behalf_of: Option<String>,
     pub roles: Vec<String>,
+    pub api: Option<String>,
+    pub scopes: Option<Vec<String>>,
 }
 
 /// Signs user tokens and the gateway's sealed values with one Ed25519 key.
@@ -181,10 +191,13 @@ impl UserTokenSigner {
             env: env.into(),
             sub: subject.sub.clone(),
             tenant: tenant.into(),
+            name: subject.name.clone(),
             roles: subject.roles.clone(),
             node_roles: serde_json::Map::new(),
             actor: subject.actor.into(),
             on_behalf_of: subject.on_behalf_of.clone(),
+            api: subject.api.clone(),
+            scopes: subject.scopes.clone(),
             iat: now,
             exp: now + USER_TOKEN_SECONDS,
             jti: Uuid::now_v7().to_string(),
@@ -244,8 +257,11 @@ mod tests {
         let who = TokenSubject {
             sub: "pairwise:abc".into(),
             actor: "user",
+            name: None,
             on_behalf_of: None,
             roles: vec![],
+            api: None,
+            scopes: None,
         };
         let c = s.claims(live_aud(app), "live", "acme", &who);
         let t = s.sign(&c).unwrap();
@@ -283,8 +299,11 @@ mod tests {
         let who = TokenSubject {
             sub: "pairwise:abc".into(),
             actor: "user",
+            name: None,
             on_behalf_of: None,
             roles: vec![],
+            api: None,
+            scopes: None,
         };
         let t = s
             .sign(&s.claims(live_aud(NodeId::new()), "live", "acme", &who))

@@ -12,7 +12,13 @@
 //!   session but without the right, the `403` page; the app sees nothing in both cases.
 //! - `access: public` (live only) passes everybody, but only while the tenant's public approval
 //!   is current (backlog S-33); without it the app is treated as `access: platform`.
-//! - Partner keys (`ruum_appkey_...`) are refused with `403` until card B-3.
+//! - Partner keys (`ruum_appkey_...`, card B-3a) work only on **live** apps-domain hosts (never
+//!   previews; custom domains wait until W-5's tests cover them). The gateway resolves the key's
+//!   SHA-256 through the narrow lookup `ruum_partner_key_lookup` (`(tenant_id, key_id)` only),
+//!   checks tenant isolation, asks the core's internal API for the key's app, API, scopes, rate,
+//!   expiry and revoked state, enforces the per-key rate limit (`429`), strips `Authorization`,
+//!   and signs a `Ruum-User` token with `actor: partner`, `sub: partner:<key-id>`, `name`, `api`
+//!   and `scopes`, no roles and no visit.
 //! - More than one `Authorization` header gets `400` before anything else: the gateway decides
 //!   on the one credential it checked, so a second value (a platform token behind an app's
 //!   `Basic` value) can never pass unchecked to the app (review-g1a 2; the same rule as for two
@@ -26,7 +32,8 @@ use crate::proxy::gateway_cookie;
 use crate::session::APP_COOKIE;
 use axum::http::HeaderMap;
 use ruum_core::identity::app_sign_in::AppEnv;
-use ruum_core::identity::app_sign_in::wire::{AgentAnswer, SessionInfo};
+use ruum_core::identity::app_sign_in::wire::{AgentAnswer, PartnerKeyQuery, SessionInfo};
+use uuid::Uuid;
 
 /// Who passed the check.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -41,6 +48,13 @@ pub enum Visitor {
     },
     /// An agent with an agent token (previews only).
     Agent { sub: String, on_behalf_of: String },
+    /// A partner calling an external API with a partner API key (live hosts only, card B-3a).
+    Partner {
+        key_id: Uuid,
+        name: String,
+        api: String,
+        scopes: Vec<String>,
+    },
 }
 
 /// The result of the check.
@@ -54,10 +68,13 @@ pub enum Outcome {
     },
     /// No credentials: go to the sign-in (`GET`/`HEAD`) or `401`.
     SignIn,
-    /// A credential of the platform that may not open apps.
+    /// A credential of the platform that may not open apps (or an unknown/revoked/expired/wrong
+    /// partner key).
     Unauthorized,
     /// Known, but without the right.
     Forbidden,
+    /// Partner key exceeded its per-minute rate limit: `429` with `Retry-After`.
+    RateLimited { retry_after: u64 },
     /// The core could not answer: fail closed.
     Unavailable,
     /// The request is ambiguous (more than one `Authorization` header): `400`.
@@ -100,13 +117,84 @@ fn one_authorization(headers: &HeaderMap) -> bool {
 
 /// The check of one request (see the module docs).
 pub async fn check(gw: &Gateway, site: &Site, headers: &HeaderMap) -> Outcome {
+    check_inner(gw, site, headers, true).await
+}
+
+/// Rechecks credentials for an already-open WebSocket without counting against partner rate
+/// limits.
+pub(crate) async fn recheck(gw: &Gateway, site: &Site, headers: &HeaderMap) -> Outcome {
+    check_inner(gw, site, headers, false).await
+}
+
+async fn check_partner(gw: &Gateway, site: &Site, token: &str, count_rate: bool) -> Outcome {
+    // Partner keys work on live apps-domain hosts only (never previews; custom domains wait until
+    // W-5's tests cover them).
+    if site.info.environment != AppEnv::Live {
+        return Outcome::Forbidden;
+    }
+    let hash = ruum_core::identity::secret::sha256(token);
+    let resolved = match gw.partner_keys.lookup(hash).await {
+        Ok(Some(r)) => r,
+        Ok(None) => return Outcome::Unauthorized,
+        Err(e) => {
+            tracing::warn!(target: "ruum::gateway", error = %e, "the partner key lookup failed");
+            return Outcome::Unavailable;
+        }
+    };
+    // Isolation: a key of tenant A on tenant B's app host is refused like an unknown key.
+    if resolved.tenant_id != site.resolved.tenant_id {
+        return Outcome::Unauthorized;
+    }
+    let info = match gw
+        .core
+        .partner_key(&PartnerKeyQuery {
+            tenant_id: site.resolved.tenant_id,
+            app_id: site.resolved.app_id,
+            key_id: resolved.key_id,
+        })
+        .await
+    {
+        Ok(Some(info)) => info,
+        Ok(None) => return Outcome::Unauthorized,
+        Err(e) => {
+            tracing::warn!(target: "ruum::gateway", error = %e, "the partner key check failed");
+            return Outcome::Unavailable;
+        }
+    };
+    if info.app_id != site.resolved.app_id
+        || info.revoked
+        || info.expires_at <= ruum_core::now().unix_timestamp()
+    {
+        return Outcome::Unauthorized;
+    }
+    if !info.api_open {
+        return Outcome::Forbidden;
+    }
+    if count_rate
+        && let Some(retry_after) = gw
+            .partner_rates
+            .hit(info.key_id, info.rate_limit_per_minute)
+    {
+        return Outcome::RateLimited { retry_after };
+    }
+    Outcome::Pass {
+        visitor: Visitor::Partner {
+            key_id: info.key_id,
+            name: info.name,
+            api: info.api,
+            scopes: info.scopes,
+        },
+        strip_authorization: true,
+    }
+}
+
+async fn check_inner(gw: &Gateway, site: &Site, headers: &HeaderMap, count_rate: bool) -> Outcome {
     if !one_authorization(headers) {
         return Outcome::BadRequest;
     }
     if let Some(token) = bearer(headers) {
         if token.starts_with(PARTNER_KEY_PREFIX) {
-            // Partner keys reach only their external API: card B-3.
-            return Outcome::Forbidden;
+            return check_partner(gw, site, token, count_rate).await;
         }
         match gw.core.agent(&site.binding, token).await {
             Err(e) => {

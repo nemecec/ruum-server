@@ -657,8 +657,11 @@ impl World {
         let subject = TokenSubject {
             sub: self.subject(seed, user).await?,
             actor,
+            name: None,
             on_behalf_of: None,
             roles,
+            api: None,
+            scopes: None,
         };
         let (aud, env) = match env {
             Env::Live => (live_aud(seed.app), "live"),

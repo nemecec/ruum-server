@@ -440,11 +440,11 @@ pub fn is_websocket_upgrade(method: &Method, headers: &HeaderMap) -> bool {
 }
 
 /// The `Origin` rule of WebSocket upgrades (see the module docs): exactly one `Origin`, equal to
-/// `https://<host>`; none only for an agent token.
+/// `https://<host>`; none only for an agent token or a partner API key.
 pub fn websocket_origin_ok(headers: &HeaderMap, host: &str, visitor: &Visitor) -> bool {
     let mut all = headers.get_all(header::ORIGIN).iter();
     match (all.next(), all.next()) {
-        (None, _) => matches!(visitor, Visitor::Agent { .. }),
+        (None, _) => matches!(visitor, Visitor::Agent { .. } | Visitor::Partner { .. }),
         (Some(v), None) => v
             .to_str()
             .map(|o| o.eq_ignore_ascii_case(&format!("https://{host}")))
@@ -575,12 +575,14 @@ pub async fn send(
         Visitor::User { session, .. } => Some(session.as_str()),
         _ => None,
     };
-    gw.visits.record(
-        from.visit,
-        session,
-        crate::session::VisitSite::of(site),
-        trace_id,
-    );
+    if !from.visit.is_empty() {
+        gw.visits.record(
+            from.visit,
+            session,
+            crate::session::VisitSite::of(site),
+            trace_id,
+        );
+    }
     let mut headers = clean_request(&out.headers, from.strip_authorization);
     // One framing only: the validated length, or chunked; no length without a body.
     if out.chunked || out.body.is_none() {

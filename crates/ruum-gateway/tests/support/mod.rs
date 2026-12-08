@@ -14,6 +14,7 @@ use bytes::Bytes;
 use ruum_api::AppState;
 use ruum_core::actor::{Actor, Context};
 use ruum_core::agents::{AgentScope, NewAgent};
+use ruum_core::apps::apis::{CreateAppApiKey, NewApiKey, generate_partner_key};
 use ruum_core::apps::roles::AddRoleGrant;
 use ruum_core::apps::static_site::StaticSites;
 use ruum_core::apps::store::{
@@ -25,6 +26,7 @@ use ruum_core::nodes::OnConflict;
 use ruum_core::sharing::Grantee;
 use ruum_core::{NodeId, TenantId, UserId};
 use ruum_gateway::host::{AppHost, MemoryHostLookup, Resolved};
+use ruum_gateway::partner::{MemoryPartnerKeyLookup, ResolvedPartnerKey};
 use ruum_gateway::token::UserTokenSigner;
 use ruum_gateway::{Config, Gateway};
 use ruum_testkit::gateway::{
@@ -90,6 +92,7 @@ pub struct Seeds {
 pub struct World {
     pub state: AppState,
     pub hosts: Arc<MemoryHostLookup>,
+    pub partner_keys: Arc<MemoryPartnerKeyLookup>,
     /// The core's static sites (the gateway never holds them).
     pub sites: StaticSites,
     /// The stand-in of the object store that the core's links point at.
@@ -564,6 +567,7 @@ impl World {
             ruum_api::internal::TlsAskConfig::for_content_url("https://content.ruumapps.net", 20),
         );
         let hosts = Arc::new(MemoryHostLookup::default());
+        let partner_keys = Arc::new(MemoryPartnerKeyLookup::default());
         // The core's static sites, with links to a small object server that stands for the
         // object store (decision 0008-4: the gateway holds no key and reads only through them).
         let sites = state.services.apps.sites().clone();
@@ -597,6 +601,7 @@ impl World {
                 UserTokenSigner::generate(ISSUER),
                 Arc::new(site_files),
             )
+            .with_partner_keys(partner_keys.clone())
             .with_sandboxes(Arc::new(sandboxes), opts.hold)
             .with_proxy(opts.proxy)
             .with_telemetry(Arc::new(telemetry_sink), opts.telemetry),
@@ -623,6 +628,7 @@ impl World {
         Ok(World {
             state,
             hosts,
+            partner_keys,
             sites,
             objects,
             gw,
@@ -859,6 +865,192 @@ impl World {
             .sessions
             .insert(user, (session.id, secret.clone()));
         Ok(secret)
+    }
+
+    /// Creates a partner API key with custom settings and registers its hash in the gateway's
+    /// narrow lookup, as `ruum_partner_key_lookup` finds it on Postgres.
+    pub async fn create_partner_key_with(
+        &self,
+        app: &App,
+        req: CreateAppApiKey,
+    ) -> WorldResult<(Uuid, Secret)> {
+        let tid = Self::tenant_id(&app.tenant)?;
+        let node = Self::node_id(&app.id)?;
+        let ctx = self.owner_ctx(tid)?;
+        let created = self
+            .state
+            .services
+            .apps
+            .create_app_api_key(&ctx, node, req)
+            .await
+            .map_err(|e| failed("createAppApiKey", e))?
+            .value;
+        let hash = ruum_core::identity::secret::sha256(&created.secret);
+        self.partner_keys.insert(
+            hash,
+            ResolvedPartnerKey {
+                tenant_id: tid,
+                key_id: created.key.id,
+            },
+        );
+        Ok((created.key.id, Secret(created.secret)))
+    }
+
+    /// Inserts an already-expired partner API key directly into the store and registers its hash
+    /// in the gateway's lookup so tests can verify expiry enforcement.
+    pub async fn seed_expired_partner_key(
+        &self,
+        app: &App,
+        api: &str,
+        scopes: Vec<String>,
+    ) -> WorldResult<(Uuid, Secret)> {
+        let tid = Self::tenant_id(&app.tenant)?;
+        let node = Self::node_id(&app.id)?;
+        let ctx = self.owner_ctx(tid)?;
+        let owner = ctx
+            .actor
+            .effective_user()
+            .ok_or_else(|| WorldError::Failed("owner is not a user".into()))?;
+        let generated = generate_partner_key();
+        let now = ruum_core::now();
+        let id = Uuid::now_v7();
+        self.state
+            .services
+            .apps
+            .api_keys()
+            .insert(
+                &ctx,
+                NewApiKey {
+                    id,
+                    app_id: node,
+                    name: "Expired partner key".into(),
+                    prefix: generated.prefix,
+                    key_hash: generated.key_hash,
+                    api: api.to_string(),
+                    scopes,
+                    rate_limit_per_minute: 60,
+                    created_at: now - time::Duration::days(2),
+                    expires_at: now - time::Duration::seconds(5),
+                    created_by: owner,
+                },
+            )
+            .await
+            .map_err(|e| failed("expired partner key", e))?;
+        self.partner_keys.insert(
+            generated.key_hash,
+            ResolvedPartnerKey {
+                tenant_id: tid,
+                key_id: id,
+            },
+        );
+        Ok((id, Secret(generated.secret)))
+    }
+
+    /// Revokes a partner API key through `AppService::revoke_app_api_key`.
+    pub async fn revoke_partner_key(&self, app: &App, key_id: Uuid) -> WorldResult<()> {
+        let tid = Self::tenant_id(&app.tenant)?;
+        let node = Self::node_id(&app.id)?;
+        let ctx = self.owner_ctx(tid)?;
+        self.state
+            .services
+            .apps
+            .revoke_app_api_key(&ctx, node, key_id)
+            .await
+            .map(|_| ())
+            .map_err(|e| failed("revokeAppApiKey", e))
+    }
+
+    /// Replaces the live deployment's manifest in the store (for testing live manifest changes
+    /// such as removing `partners` from an API's audience).
+    pub async fn seed_live_with_manifest(
+        &self,
+        app: &App,
+        manifest: serde_json::Value,
+        upstream: &str,
+    ) -> WorldResult<Deployment> {
+        let tid = Self::tenant_id(&app.tenant)?;
+        let node = Self::node_id(&app.id)?;
+        let ctx = self.owner_ctx(tid)?;
+        let id = Uuid::now_v7();
+        let short_id = ruum_core::apps::slugs::short_id();
+        let tenant_slug = self
+            .seeds
+            .lock()
+            .expect("seeds")
+            .tenants
+            .get(&tid)
+            .map(|t| t.0.clone())
+            .ok_or_else(|| WorldError::Failed("an unknown tenant".into()))?;
+        let archive = format!("{id} manifest archive");
+        self.state
+            .services
+            .apps
+            .store()
+            .insert_deployment(
+                &ctx,
+                NewDeployment {
+                    image_digest: None,
+                    id,
+                    app_node_id: node,
+                    environment: Environment::Live,
+                    state: DeploymentState::Live,
+                    short_id: short_id.clone(),
+                    label: None,
+                    draft: None,
+                    new_chunks: Vec::new(),
+                    source: DeploymentSource {
+                        kind: "folder".into(),
+                        node_id: None,
+                        version_id: None,
+                        files: Some(Vec::new()),
+                    },
+                    archive: Archive {
+                        content_hash: *blake3::hash(archive.as_bytes()).as_bytes(),
+                        size: archive.len() as i64,
+                        chunks: Vec::new(),
+                    },
+                    manifest: Some(manifest),
+                    stages: serde_json::json!([]),
+                    published_from: None,
+                    expires_at: None,
+                },
+            )
+            .await
+            .map_err(|e| failed("manifest deployment", e))?;
+        let app_slug = self
+            .seeds
+            .lock()
+            .expect("seeds")
+            .app_slugs
+            .get(&node)
+            .cloned()
+            .unwrap_or_else(|| app.slug.clone());
+        self.hosts.set(
+            AppHost {
+                tenant_slug: tenant_slug.clone(),
+                app_slug,
+                short_id: None,
+            },
+            Resolved {
+                tenant_id: tid,
+                app_id: node,
+                deployment_id: id,
+            },
+        );
+        self.gw.upstreams.set(id, upstream);
+        self.gw.hosts.invalidate_tenant_slug(&tenant_slug);
+        self.gw.on_journal_event(
+            tid,
+            node,
+            ruum_core::journal::EventType::AppDeployed,
+            &serde_json::json!({}),
+        );
+        Ok(Deployment {
+            id: id.to_string(),
+            short_id,
+            env: Env::Live,
+            app_id: app.id.clone(),
+        })
     }
 
     pub async fn gateway_get(
@@ -1234,11 +1426,21 @@ impl GatewayWorld for World {
             .map_err(|e| failed("an agent token", e))
     }
 
-    async fn partner_key(&self, _app: &App, _api: &str) -> WorldResult<Secret> {
-        Err(WorldError::Pending {
-            card: "B-3".into(),
-            why: "partner keys come with card B-3".into(),
-        })
+    async fn partner_key(&self, app: &App, api: &str) -> WorldResult<Secret> {
+        let n = self.next();
+        let (_, secret) = self
+            .create_partner_key_with(
+                app,
+                CreateAppApiKey {
+                    name: format!("t6 partner {n}"),
+                    api: api.to_string(),
+                    scopes: vec![format!("{api}.read")],
+                    rate_limit_per_minute: 60,
+                    expires_in_days: 30,
+                },
+            )
+            .await?;
+        Ok(secret)
     }
 
     async fn set_upstream(&self, deployment: &Deployment, url: &str) -> WorldResult<()> {
@@ -1491,17 +1693,29 @@ impl World {
         };
         let archive = format!("{id} archive");
         // Two app roles (B-2) that the role cases grant; neither is the default role, so a
-        // visitor with `view` alone has no role.
+        // visitor with `view` alone has no role. Plus one external HTTP API (`orders`) open to
+        // partners (B-3a) so partner-key cases can mint keys against the live deployment.
         let roles = serde_json::json!({
             "member": { "description": "A member of the app" },
             "approver": { "description": "Approves requests" },
         });
+        let apis = serde_json::json!({
+            "orders": {
+                "visibility": "external",
+                "protocol": "http",
+                "spec": "openapi/orders.yaml",
+                "scopes": ["orders.read", "orders.write"],
+                "preview_scopes": ["orders.read"],
+                "audience": ["users", "partners"],
+            }
+        });
         let manifest = match &s.runtime {
-            None => serde_json::json!({ "static": { "root": "." }, "roles": roles }),
+            None => serde_json::json!({ "static": { "root": "." }, "roles": roles, "apis": apis }),
             Some(_) => serde_json::json!({
                 "runtime": "node22",
                 "start": "node server.js",
                 "roles": roles,
+                "apis": apis,
             }),
         };
         self.state

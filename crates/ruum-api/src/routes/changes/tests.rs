@@ -217,6 +217,13 @@ fn sample(event: EventType, user: UserId) -> Value {
         EventType::AppSecretChanged => json!({
             "name": "STRIPE_KEY", "kind": "entered", "action": "entered"
         }),
+        EventType::AppApiKeyCreated => json!({
+            "credential_id": id(), "api": "orders", "scopes": ["orders.read"],
+            "expires_at": "2027-02-08T10:15:00Z"
+        }),
+        EventType::AppApiKeyRevoked => json!({
+            "credential_id": id(), "api": "orders"
+        }),
         EventType::AppTelemetryFieldsConfirmed => {
             json!({ "normal": 2, "personal": 1, "secret": 0 })
         }

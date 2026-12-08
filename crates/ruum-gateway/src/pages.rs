@@ -63,6 +63,21 @@ pub fn unauthorized(look: Look) -> Response {
     )
 }
 
+/// Partner API key exceeded its per-minute rate limit (card B-3a): `429` with `Retry-After`.
+pub fn rate_limited(look: Look, retry_after_secs: u64) -> Response {
+    let mut r = page(
+        StatusCode::TOO_MANY_REQUESTS,
+        "Too many requests. Try again in a moment.",
+        look.0,
+        look.1,
+    );
+    r.headers_mut().insert(
+        header::RETRY_AFTER,
+        HeaderValue::from(retry_after_secs.max(1)),
+    );
+    r
+}
+
 pub fn unavailable(look: Look) -> Response {
     page(
         StatusCode::SERVICE_UNAVAILABLE,

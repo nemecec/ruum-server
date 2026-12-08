@@ -1484,8 +1484,6 @@
         "database.restore_failed",
         "app.domain_added",
         "app.domain_removed",
-        "app.api_key_created",
-        "app.api_key_revoked",
         "issue.reveal_requested",
         "issue.reveal_decided",
         "project.publication_changed"

@@ -74,6 +74,10 @@ export interface RuumUser {
   locale?: string;
   /** The user an agent or a calling app acts for. */
   on_behalf_of?: string;
+  /** The API name when authenticated with a partner API key (`actor === "partner"`). */
+  api?: string;
+  /** Granted API scopes (`actor === "partner"` or `actor === "app"`). */
+  scopes?: string[];
   /** All claims of the token, also the ones this SDK does not know. */
   claims: Readonly<Record<string, unknown>>;
 }
@@ -161,8 +165,9 @@ function hasOwn(o: object, k: string): boolean {
   return Object.prototype.hasOwnProperty.call(o, k);
 }
 
-/** `roles` items, `on_behalf_of` and `chain` items (`user-token.schema.json`). */
+/** `roles` items, `api`, `on_behalf_of` and `chain` items (`user-token.schema.json`). */
 const ROLE = /^[a-z][a-z0-9_]{0,31}$/;
+const API_NAME = /^[a-z][a-z0-9_]{0,31}$/;
 const ON_BEHALF_OF = /^pairwise:[A-Za-z0-9_-]{1,64}$/;
 const CHAIN_APP = /^app:[0-9a-f-]{36}$/;
 /** The values of `node_roles` (`user-token.schema.json`). */
@@ -323,6 +328,10 @@ export class UserTokenVerifier {
         throw new RuumTokenError("bad_claims");
       }
     }
+    if (hasOwn(c, "api")) {
+      const api = c["api"];
+      if (!isString(api) || !API_NAME.test(api)) throw new RuumTokenError("bad_claims");
+    }
     if (hasOwn(c, "scopes")) {
       const scopes = c["scopes"];
       if (!Array.isArray(scopes) || !scopes.every(isString)) throw new RuumTokenError("bad_claims");
@@ -342,6 +351,8 @@ export class UserTokenVerifier {
     if (isString(c["email"])) user.email = c["email"];
     if (isString(c["locale"])) user.locale = c["locale"];
     if (isString(c["on_behalf_of"])) user.on_behalf_of = c["on_behalf_of"];
+    if (isString(c["api"])) user.api = c["api"];
+    if (Array.isArray(c["scopes"])) user.scopes = [...(c["scopes"] as string[])];
     return user;
   }
 }

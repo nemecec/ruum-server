@@ -107,6 +107,11 @@
         "pattern": "^app:[0-9a-f-]{36}$"
       }
     },
+    "api": {
+      "type": "string",
+      "pattern": "^[a-z][a-z0-9_]{0,31}$",
+      "description": "For `partner` actors: the declared API name that the partner API key belongs to."
+    },
     "scopes": {
       "type": "array",
       "description": "For `app` and `partner` actors: the API scopes of the binding or the key.",

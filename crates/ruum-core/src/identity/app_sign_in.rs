@@ -478,6 +478,33 @@ pub mod wire {
         pub accepted: u64,
         pub dropped: u64,
     }
+
+    /// `POST /partner-key`: resolves the state of a partner API key that the gateway found through
+    /// the narrow lookup `ruum_partner_key_lookup` (card B-3a).
+    #[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+    pub struct PartnerKeyQuery {
+        pub tenant_id: TenantId,
+        pub app_id: NodeId,
+        pub key_id: Uuid,
+    }
+
+    /// The answer of `POST /partner-key` (`404` when no such key exists in `tenant_id`).
+    #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+    pub struct PartnerKeyInfo {
+        pub key_id: Uuid,
+        pub app_id: NodeId,
+        pub name: String,
+        pub api: String,
+        pub scopes: Vec<String>,
+        pub rate_limit_per_minute: u32,
+        /// Expiry timestamp as Unix seconds (UTC).
+        pub expires_at: i64,
+        pub revoked: bool,
+        /// True only when `app_id` matches the queried app, the app is not in the trash, the API
+        /// is still declared in the live manifest as `external` + `http` with `partners` in
+        /// `audience`, and at least one of the key's scopes is still declared on that API.
+        pub api_open: bool,
+    }
 }
 
 #[cfg(test)]

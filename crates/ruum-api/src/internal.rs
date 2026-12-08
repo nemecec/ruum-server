@@ -210,8 +210,9 @@ pub mod gateway {
     use ruum_core::identity::app_sign_in::wire::{
         AgentAnswer, AgentRequest, BrowserEventKind, BrowserFieldValue, BrowserTelemetryRequest,
         BrowserTelemetryResponse, DeploymentInfo, DeploymentQuery, EndSessionRequest, PREFIX,
-        RedeemRequest, RedeemResponse, STATIC_MISSING_HEADER, SessionInfo, SessionRequest,
-        StaticFileLink, StaticFileQuery, UpstreamAnswer, UpstreamQuery,
+        PartnerKeyInfo, PartnerKeyQuery, RedeemRequest, RedeemResponse, STATIC_MISSING_HEADER,
+        SessionInfo, SessionRequest, StaticFileLink, StaticFileQuery, UpstreamAnswer,
+        UpstreamQuery,
     };
     use ruum_core::identity::app_sign_in::{AppBinding, AppEnv, pairwise};
     use ruum_core::runtime::Environment as RuntimeEnvironment;
@@ -240,6 +241,7 @@ pub mod gateway {
             .route(&format!("{PREFIX}/session"), post(session))
             .route(&format!("{PREFIX}/session/end"), post(end_session))
             .route(&format!("{PREFIX}/agent"), post(agent))
+            .route(&format!("{PREFIX}/partner-key"), post(partner_key))
             .route(&format!("{PREFIX}/upstream"), post(upstream))
             .route(&format!("{PREFIX}/static/file"), post(static_file))
             .route(&format!("{PREFIX}/telemetry"), post(telemetry))
@@ -776,6 +778,58 @@ pub mod gateway {
                     .into_response()
             }
             Err(e) => failed("browser telemetry ingest", e),
+        }
+    }
+
+    async fn partner_key_info(
+        s: &AppState,
+        q: &PartnerKeyQuery,
+    ) -> ruum_core::Result<Option<PartnerKeyInfo>> {
+        let Some((row, mut api_open, scopes)) = s
+            .services
+            .apps
+            .gateway_partner_key(q.tenant_id, q.app_id, q.key_id)
+            .await?
+        else {
+            return Ok(None);
+        };
+        if api_open && app_in_trash(s, q.tenant_id, q.app_id).await? {
+            api_open = false;
+        }
+        let now = ruum_core::now();
+        let revoked = row.revoked_at.is_some();
+        let active = row.app_id == q.app_id && !revoked && row.expires_at > now && api_open;
+        if active
+            && let Err(e) = s
+                .services
+                .apps
+                .touch_api_key_last_used(q.tenant_id, q.key_id, now)
+                .await
+        {
+            tracing::warn!(
+                target: "ruum::gateway_api",
+                error = %e,
+                "could not update partner API key last_used_at"
+            );
+        }
+        Ok(Some(PartnerKeyInfo {
+            key_id: row.id,
+            app_id: row.app_id,
+            name: row.name,
+            api: row.api,
+            scopes,
+            rate_limit_per_minute: u32::try_from(row.rate_limit_per_minute).unwrap_or(1),
+            expires_at: row.expires_at.unix_timestamp(),
+            revoked,
+            api_open,
+        }))
+    }
+
+    async fn partner_key(State(s): State<AppState>, Json(q): Json<PartnerKeyQuery>) -> Response {
+        match partner_key_info(&s, &q).await {
+            Ok(Some(info)) => Json(info).into_response(),
+            Ok(None) => StatusCode::NOT_FOUND.into_response(),
+            Err(e) => failed("partner key", e),
         }
     }
 }

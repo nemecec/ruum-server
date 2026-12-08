@@ -612,3 +612,165 @@ async fn the_moved_lookup_answers_only_the_new_slug(pool: PgPool) {
     tx.commit().await.unwrap();
     assert_eq!(moved(host("orchard", "acme", None)).await, None);
 }
+
+/// Card B-3a (migration 0031): `ruum_partner_key_lookup` returns only `(tenant_id, key_id)` for
+/// an existing 32-byte SHA-256 key hash, runs with the system flag of its own body only, and is
+/// executable by `ruum_gateway` without granting any direct read on `app_api_keys`.
+#[sqlx::test(migrations = "../../migrations")]
+async fn the_partner_key_lookup_returns_only_tenant_and_key_id(pool: PgPool) {
+    use ruum_core::apps::apis::postgres::PgApiKeyStore;
+    use ruum_core::apps::apis::{ApiKeyStore, NewApiKey, generate_partner_key};
+    use ruum_gateway::partner::{PartnerKeyLookup, PgPartnerKeyLookup, ResolvedPartnerKey};
+
+    let s = seed(&pool).await;
+    let store = PgApiKeyStore::new(pool.clone());
+    let ctx = Context {
+        tenant: s.tenant,
+        actor: Actor::user(s.user),
+        scope: None,
+        idempotency_key: None,
+    };
+    let generated = generate_partner_key();
+    let now = ruum_core::now();
+    let key_id = Uuid::now_v7();
+    store
+        .insert(
+            &ctx,
+            NewApiKey {
+                id: key_id,
+                app_id: s.garden,
+                name: "ERP partner".into(),
+                prefix: generated.prefix.clone(),
+                key_hash: generated.key_hash,
+                api: "orders".into(),
+                scopes: vec!["orders.read".into()],
+                rate_limit_per_minute: 60,
+                created_at: now,
+                expires_at: now + time::Duration::days(30),
+                created_by: s.user,
+            },
+        )
+        .await
+        .unwrap();
+
+    // The test connection has no tenant context and no system flag.
+    let lookup = PgPartnerKeyLookup::new(pool.clone());
+    assert_eq!(
+        lookup.lookup(generated.key_hash).await.unwrap(),
+        Some(ResolvedPartnerKey {
+            tenant_id: s.tenant,
+            key_id,
+        })
+    );
+    assert_eq!(lookup.lookup([0u8; 32]).await.unwrap(), None);
+
+    // Wrong-length bytea answers nothing.
+    let short: Option<(Uuid, Uuid)> =
+        sqlx::query_as("select tenant_id, key_id from ruum_partner_key_lookup($1)")
+            .bind([1u8; 16].as_slice())
+            .fetch_optional(&pool)
+            .await
+            .unwrap();
+    assert_eq!(short, None);
+
+    // Exactly two result columns, both UUIDs.
+    let cols: Vec<(String, String)> = sqlx::query_as(
+        "select p.parameter_name::text, p.data_type::text \
+         from information_schema.parameters p join information_schema.routines r \
+         on r.specific_name = p.specific_name \
+         where r.routine_name = 'ruum_partner_key_lookup' and p.parameter_mode = 'OUT' \
+         order by p.ordinal_position",
+    )
+    .fetch_all(&pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        cols,
+        vec![
+            ("tenant_id".to_string(), "uuid".to_string()),
+            ("key_id".to_string(), "uuid".to_string()),
+        ]
+    );
+
+    // SECURITY DEFINER with fixed search_path and its own scoped system flag.
+    let (definer, config, body): (bool, Vec<String>, String) = sqlx::query_as(
+        "select prosecdef, coalesce(proconfig, '{}'), prosrc from pg_proc \
+         where proname = 'ruum_partner_key_lookup'",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert!(definer, "the lookup runs as its owner");
+    assert!(
+        config
+            .iter()
+            .any(|c| c == "search_path=pg_catalog, pg_temp"),
+        "{config:?}"
+    );
+    assert!(body.contains("set_config('ruum.system', 'on', true)"));
+
+    // PUBLIC may not execute it.
+    let public: bool = sqlx::query_scalar(
+        "select has_function_privilege('public', 'ruum_partner_key_lookup(bytea)', 'execute')",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert!(!public, "PUBLIC may execute ruum_partner_key_lookup");
+
+    // The system flag does not leak into the caller's transaction.
+    let mut tx = pool.begin().await.unwrap();
+    let found: Option<(Uuid, Uuid)> =
+        sqlx::query_as("select tenant_id, key_id from ruum_partner_key_lookup($1)")
+            .bind(generated.key_hash.as_slice())
+            .fetch_optional(&mut *tx)
+            .await
+            .unwrap();
+    assert_eq!(found, Some((s.tenant.0, key_id)));
+    let flag: Option<String> = sqlx::query_scalar("select current_setting('ruum.system', true)")
+        .fetch_one(&mut *tx)
+        .await
+        .unwrap();
+    assert_ne!(flag.as_deref(), Some("on"));
+    let rows: i64 = sqlx::query_scalar("select count(*) from app_api_keys")
+        .fetch_one(&mut *tx)
+        .await
+        .unwrap();
+    assert_eq!(
+        rows, 0,
+        "a transaction without a tenant reads no app_api_keys row"
+    );
+    tx.rollback().await.unwrap();
+
+    // As ruum_gateway: the lookup works and app_api_keys stays closed.
+    let require = std::env::var("RUUM_REQUIRE_GATEWAY_ROLE").is_ok_and(|v| v == "1");
+    let mut tx = pool.begin().await.unwrap();
+    match sqlx::query("set local role ruum_gateway")
+        .execute(&mut *tx)
+        .await
+    {
+        Ok(_) => {
+            let found: Option<(Uuid, Uuid)> =
+                sqlx::query_as("select tenant_id, key_id from ruum_partner_key_lookup($1)")
+                    .bind(generated.key_hash.as_slice())
+                    .fetch_optional(&mut *tx)
+                    .await
+                    .unwrap();
+            assert_eq!(found, Some((s.tenant.0, key_id)));
+            sqlx::query("savepoint t").execute(&mut *tx).await.unwrap();
+            let read = sqlx::query("select 1 from app_api_keys limit 1")
+                .execute(&mut *tx)
+                .await;
+            assert!(read.is_err(), "the gateway's role reads app_api_keys");
+            sqlx::query("rollback to savepoint t")
+                .execute(&mut *tx)
+                .await
+                .unwrap();
+        }
+        Err(e) => assert!(
+            !require,
+            "RUUM_REQUIRE_GATEWAY_ROLE=1, but the role ruum_gateway is not usable: {e}"
+        ),
+    }
+    tx.rollback().await.unwrap();
+}

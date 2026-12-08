@@ -1,0 +1,277 @@
+//! Partner API key lookup, cache and per-key rate limiter at the gateway edge (card B-3a;
+//! `docs/STEP3.md` "System lookups" and "Apps calling apps"; migration 0031; decision 0006-1).
+//!
+//! The gateway holds no tenant keys and no general system access:
+//! - [`PartnerKeyLookup`] resolves a key's 32-byte SHA-256 hash to `(tenant_id, key_id)` only
+//!   through `ruum_partner_key_lookup` (migration 0031, `SECURITY DEFINER`, executable only by
+//!   `ruum_gateway`).
+//! - [`PartnerKeyCache`] keeps lookup answers for at most [`crate::core_api::CHECK_TTL`] (3 s;
+//!   1 s for misses) and supports immediate invalidation when `app.api_key_revoked` arrives.
+//! - [`PartnerRateLimiter`] enforces each key's `rate_limit_per_minute` (fixed 1-minute window
+//!   per key ID).
+
+use crate::core_api::{CACHE_MAX, CHECK_TTL, REFUSAL_TTL};
+use async_trait::async_trait;
+use ruum_core::TenantId;
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+use uuid::Uuid;
+
+/// The only values returned by the narrow system lookup `ruum_partner_key_lookup`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ResolvedPartnerKey {
+    pub tenant_id: TenantId,
+    pub key_id: Uuid,
+}
+
+/// Narrow system lookup "partner key hash to `(tenant_id, key_id)`".
+#[async_trait]
+pub trait PartnerKeyLookup: Send + Sync {
+    async fn lookup(&self, key_hash: [u8; 32]) -> ruum_core::Result<Option<ResolvedPartnerKey>>;
+}
+
+/// Postgres implementation calling `ruum_partner_key_lookup($1)` as the gateway's role.
+pub struct PgPartnerKeyLookup {
+    pool: sqlx::PgPool,
+}
+
+impl PgPartnerKeyLookup {
+    pub fn new(pool: sqlx::PgPool) -> Self {
+        Self { pool }
+    }
+}
+
+#[async_trait]
+impl PartnerKeyLookup for PgPartnerKeyLookup {
+    async fn lookup(&self, key_hash: [u8; 32]) -> ruum_core::Result<Option<ResolvedPartnerKey>> {
+        let row: Option<(Uuid, Uuid)> =
+            sqlx::query_as("select tenant_id, key_id from ruum_partner_key_lookup($1)")
+                .bind(key_hash.as_slice())
+                .fetch_optional(&self.pool)
+                .await?;
+        Ok(row.map(|(tenant_id, key_id)| ResolvedPartnerKey {
+            tenant_id: TenantId(tenant_id),
+            key_id,
+        }))
+    }
+}
+
+/// Lookup that knows no partner keys (default when not configured).
+#[derive(Default)]
+pub struct NoPartnerKeys;
+
+#[async_trait]
+impl PartnerKeyLookup for NoPartnerKeys {
+    async fn lookup(&self, _key_hash: [u8; 32]) -> ruum_core::Result<Option<ResolvedPartnerKey>> {
+        Ok(None)
+    }
+}
+
+/// In-memory lookup for tests and the T-6 world.
+#[derive(Default)]
+pub struct MemoryPartnerKeyLookup {
+    keys: Mutex<HashMap<[u8; 32], ResolvedPartnerKey>>,
+}
+
+impl MemoryPartnerKeyLookup {
+    pub fn insert(&self, key_hash: [u8; 32], resolved: ResolvedPartnerKey) {
+        self.keys
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(key_hash, resolved);
+    }
+
+    pub fn remove_hash(&self, key_hash: &[u8; 32]) {
+        self.keys
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(key_hash);
+    }
+
+    pub fn remove_key(&self, tenant_id: TenantId, key_id: Uuid) {
+        self.keys
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .retain(|_, v| !(v.tenant_id == tenant_id && v.key_id == key_id));
+    }
+}
+
+#[async_trait]
+impl PartnerKeyLookup for MemoryPartnerKeyLookup {
+    async fn lookup(&self, key_hash: [u8; 32]) -> ruum_core::Result<Option<ResolvedPartnerKey>> {
+        Ok(self
+            .keys
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&key_hash)
+            .copied())
+    }
+}
+
+struct CachedLookup {
+    at: Instant,
+    ttl: Duration,
+    value: Option<ResolvedPartnerKey>,
+}
+
+/// Short-lived cache over [`PartnerKeyLookup`], bounded to at most 5 s (`CHECK_TTL` = 3 s).
+pub struct PartnerKeyCache {
+    inner: Arc<dyn PartnerKeyLookup>,
+    entries: Mutex<HashMap<[u8; 32], CachedLookup>>,
+}
+
+impl PartnerKeyCache {
+    pub fn new(inner: Arc<dyn PartnerKeyLookup>) -> Self {
+        Self {
+            inner,
+            entries: Mutex::new(HashMap::new()),
+        }
+    }
+
+    pub async fn lookup(&self, key_hash: [u8; 32]) -> ruum_core::Result<Option<ResolvedPartnerKey>> {
+        {
+            let e = self.entries.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(c) = e.get(&key_hash)
+                && c.at.elapsed() < c.ttl
+            {
+                return Ok(c.value);
+            }
+        }
+        let value = self.inner.lookup(key_hash).await?;
+        let ttl = if value.is_some() {
+            CHECK_TTL
+        } else {
+            REFUSAL_TTL
+        };
+        let mut e = self.entries.lock().unwrap_or_else(|e| e.into_inner());
+        if e.len() >= CACHE_MAX {
+            e.retain(|_, c| c.at.elapsed() < c.ttl);
+            if e.len() >= CACHE_MAX {
+                e.clear();
+            }
+        }
+        e.insert(
+            key_hash,
+            CachedLookup {
+                at: Instant::now(),
+                ttl: ttl.min(Duration::from_secs(5)),
+                value,
+            },
+        );
+        Ok(value)
+    }
+
+    /// Forgets cached entries for `(tenant_id, key_id)` (on `app.api_key_revoked`).
+    pub fn invalidate_key(&self, tenant_id: TenantId, key_id: Uuid) {
+        self.entries
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .retain(|_, c| {
+                !c.value
+                    .is_some_and(|v| v.tenant_id == tenant_id && v.key_id == key_id)
+            });
+    }
+
+    pub fn invalidate_all(&self) {
+        self.entries.lock().unwrap_or_else(|e| e.into_inner()).clear();
+    }
+}
+
+/// The length of a partner key rate-limit window (1 minute).
+pub const RATE_WINDOW: Duration = Duration::from_secs(60);
+const RATE_PRUNE_AT: usize = 50_000;
+
+#[derive(Clone, Copy)]
+struct RateWindow {
+    start: Instant,
+    count: u32,
+}
+
+/// Fixed 1-minute per-key rate limiter for partner API keys.
+#[derive(Default)]
+pub struct PartnerRateLimiter {
+    windows: Mutex<HashMap<Uuid, RateWindow>>,
+}
+
+impl PartnerRateLimiter {
+    /// Counts one request for `key_id` against `limit` requests per minute.
+    /// Returns `None` when allowed, or `Some(retry_after_seconds)` when over the limit.
+    pub fn hit(&self, key_id: Uuid, limit: u32) -> Option<u64> {
+        self.hit_at(key_id, limit, Instant::now())
+    }
+
+    /// Same as [`Self::hit`] at a given clock instant (for deterministic unit tests).
+    pub fn hit_at(&self, key_id: Uuid, limit: u32, now: Instant) -> Option<u64> {
+        if limit == 0 {
+            return Some(RATE_WINDOW.as_secs());
+        }
+        let mut w = self.windows.lock().unwrap_or_else(|e| e.into_inner());
+        if w.len() >= RATE_PRUNE_AT {
+            w.retain(|_, x| now.duration_since(x.start) < RATE_WINDOW);
+            if w.len() >= RATE_PRUNE_AT {
+                w.clear();
+            }
+        }
+        let x = w.entry(key_id).or_insert(RateWindow {
+            start: now,
+            count: 0,
+        });
+        if now.duration_since(x.start) >= RATE_WINDOW {
+            *x = RateWindow {
+                start: now,
+                count: 0,
+            };
+        }
+        if x.count >= limit {
+            let left = RATE_WINDOW.saturating_sub(now.duration_since(x.start));
+            return Some(left.as_secs().max(1));
+        }
+        x.count += 1;
+        None
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rate_limiter_enforces_per_key_and_resets_after_a_minute() {
+        let limiter = PartnerRateLimiter::default();
+        let k1 = Uuid::now_v7();
+        let k2 = Uuid::now_v7();
+        let t0 = Instant::now();
+
+        assert_eq!(limiter.hit_at(k1, 2, t0), None);
+        assert_eq!(limiter.hit_at(k1, 2, t0), None);
+        let retry = limiter.hit_at(k1, 2, t0);
+        assert!(retry.is_some_and(|s| (1..=60).contains(&s)));
+
+        // Another key has its own window.
+        assert_eq!(limiter.hit_at(k2, 1, t0), None);
+        assert!(limiter.hit_at(k2, 1, t0).is_some());
+
+        // After 60 s the window resets.
+        assert_eq!(limiter.hit_at(k1, 2, t0 + RATE_WINDOW), None);
+    }
+
+    #[tokio::test]
+    async fn lookup_cache_forgets_invalidated_keys() {
+        let mem = Arc::new(MemoryPartnerKeyLookup::default());
+        let cache = PartnerKeyCache::new(mem.clone());
+        let hash = [9u8; 32];
+        let resolved = ResolvedPartnerKey {
+            tenant_id: TenantId::new(),
+            key_id: Uuid::now_v7(),
+        };
+        mem.insert(hash, resolved);
+        assert_eq!(cache.lookup(hash).await.unwrap(), Some(resolved));
+        mem.remove_hash(&hash);
+        // Still cached briefly.
+        assert_eq!(cache.lookup(hash).await.unwrap(), Some(resolved));
+        // Invalidating the key forgets it immediately.
+        cache.invalidate_key(resolved.tenant_id, resolved.key_id);
+        assert_eq!(cache.lookup(hash).await.unwrap(), None);
+    }
+}

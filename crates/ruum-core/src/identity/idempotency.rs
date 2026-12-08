@@ -41,6 +41,7 @@ pub struct StoredResponse {
 /// The visible prefixes of the secrets that Ruum shows once.
 pub const SECRET_PREFIXES: &[&str] = &[
     crate::agents::API_KEY_PREFIX,
+    crate::apps::apis::PARTNER_KEY_PREFIX,
     crate::identity::APP_PASSWORD_PREFIX,
     crate::agents::oauth::REFRESH_PREFIX,
     crate::agents::oauth::CLIENT_PREFIX,
