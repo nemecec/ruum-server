@@ -41,7 +41,7 @@ use super::app_roles;
 use super::errors::{internal, sqlstate};
 use super::lens::{self, ident};
 use super::setup::{self, run};
-use super::{DbState, Meta, PostgresEngine, neutral_name};
+use super::{DbState, Meta, PostgresEngine, is_db_name, neutral_name};
 use crate::error::EngineError;
 use crate::key::PseudonymKey;
 use crate::model::*;
@@ -2297,6 +2297,42 @@ pub(crate) async fn create_restore_point(
         at,
         wal_lsn: Some(lsn),
     })
+}
+
+/// `reopen_after_interrupted_restore`: a process that stopped between the drain and the
+/// `resume` of [`restore_in_place`] (or of the drain of a restore point) leaves the database
+/// closed to connections, so [`PostgresEngine::resolve`] cannot read it. Under the lifecycle
+/// lock (no snapshot, restore or binding change of it runs on any replica), allow connections
+/// again, then check that the database is the one of `db`.
+pub(crate) async fn reopen_after_interrupted_restore(
+    engine: &PostgresEngine,
+    db: &DatabaseRef,
+) -> Result<(), EngineError> {
+    if db.cluster != engine.config.cluster || !is_db_name(&db.engine_name) {
+        return Err(EngineError::NotFound);
+    }
+    let lock = app_roles::lifecycle_lock(engine, &db.engine_name).await?;
+    let result = async {
+        let mut admin = engine.admin().await?;
+        let closed: Option<bool> = sqlx::query_scalar(
+            "select not datallowconn from pg_catalog.pg_database where datname = $1",
+        )
+        .persistent(false)
+        .bind(&db.engine_name)
+        .fetch_optional(&mut *admin)
+        .await
+        .map_err(|e| internal("read the connection flag", e))?;
+        drop(admin);
+        match closed {
+            None => Err(EngineError::NotFound),
+            Some(true) => resume(engine, &db.engine_name).await,
+            Some(false) => Ok(()),
+        }
+    }
+    .await;
+    app_roles::unlock(lock).await;
+    result?;
+    engine.resolve(db).await.map(|_| ())
 }
 
 /// Keep the engine mapping until DROP succeeds so an interrupted sweep can retry.

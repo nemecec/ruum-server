@@ -175,6 +175,15 @@ pub trait DatabaseEngine: Send + Sync {
         at: &RestorePointMark,
     ) -> Result<(), EngineError>;
 
+    /// Opens a database again that an interrupted in-place restore (or its drain) left closed
+    /// to connections, so the recovery can install the safety snapshot. The caller must hold
+    /// the platform's lock of the database (no restore of it runs). Opening an open database
+    /// changes nothing.
+    async fn reopen_after_interrupted_restore(&self, db: &DatabaseRef) -> Result<(), EngineError> {
+        let _ = db;
+        Ok(())
+    }
+
     /// Restores the state of `source` at a restore point into a new database, with `key`
     /// installed. Point-in-time restore at any time inside the window is card E-4.
     async fn restore_into_new(

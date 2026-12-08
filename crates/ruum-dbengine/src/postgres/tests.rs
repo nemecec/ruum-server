@@ -333,3 +333,45 @@ async fn snapshot_cost_small_and_100_mb() {
     }
     engine.drop_database(f.db()).await.unwrap();
 }
+
+/// Review D-4: a process that stopped inside the swap of an in-place restore leaves the
+/// database closed to connections. A restarted engine cannot read it until the recovery opens
+/// it again; then the safety snapshot can be installed.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_database_closed_by_an_interrupted_restore_is_opened_again() {
+    let Some(engine) = engine().await else { return };
+    let f = Fixture::new(&engine).await;
+    f.seed_users().await;
+    let before = f.user_names(f.db()).await;
+    let point = engine.create_restore_point(f.db()).await.unwrap();
+    f.run(
+        RoleKind::Owner,
+        StatementMode::Write,
+        "insert into users (id, name) values (99, 'Zed')",
+        vec![],
+    )
+    .await
+    .unwrap();
+    copy::set_allow_connections(&engine, &f.db().engine_name, false)
+        .await
+        .unwrap();
+    let restarted = super::tests::engine()
+        .await
+        .expect("the first engine had a data cluster");
+    assert!(restarted.resolve(f.db()).await.is_err());
+    restarted
+        .reopen_after_interrupted_restore(f.db())
+        .await
+        .unwrap();
+    // Opening an open database changes nothing.
+    restarted
+        .reopen_after_interrupted_restore(f.db())
+        .await
+        .unwrap();
+    restarted
+        .restore_in_place(f.db(), &point, &f.key)
+        .await
+        .unwrap();
+    assert_eq!(f.user_names(f.db()).await, before);
+    engine.drop_database(f.db()).await.unwrap();
+}
