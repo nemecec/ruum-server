@@ -8,13 +8,13 @@
 //! 5 seconds (card G-1a). Errors fail closed: the request gets the gateway's `503` page.
 
 use async_trait::async_trait;
+use ruum_core::identity::app_sign_in::AppBinding;
 use ruum_core::identity::app_sign_in::wire::{
     ActivateDomainAnswer, ActivateDomainQuery, AgentAnswer, AgentRequest, DeploymentInfo,
     DeploymentQuery, EndSessionRequest, LiveDeploymentInfo, LiveDeploymentQuery, PREFIX,
     RedeemRequest, RedeemResponse, SessionInfo, SessionRequest,
 };
 use ruum_core::{NodeId, TenantId};
-use ruum_core::identity::app_sign_in::AppBinding;
 use std::collections::HashMap;
 use std::sync::Mutex;
 use std::time::{Duration, Instant};

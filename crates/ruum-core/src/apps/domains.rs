@@ -310,7 +310,8 @@ pub struct NewDomain {
     pub created_at: OffsetDateTime,
 }
 
-/// Outcome of [`DomainStore::insert`].
+/// Outcome of [`DomainStore::insert`] (a short-lived answer, so the row is not boxed).
+#[allow(clippy::large_enum_variant)]
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum InsertOutcome {
     Inserted(DomainRow),
@@ -360,9 +361,8 @@ pub struct VerifyStats {
 /// - enforces the exact OpenAPI / database pattern:
 ///   `^(?=.{4,253}$)([a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,63}$`.
 pub fn normalize_host(raw: &str) -> Result<String> {
-    let bad = |msg: &str| {
-        Error::Api(ApiError::new(ErrorCode::ValidationFailed, msg).with_hint("host"))
-    };
+    let bad =
+        |msg: &str| Error::Api(ApiError::new(ErrorCode::ValidationFailed, msg).with_hint("host"));
     let trimmed = raw.trim();
     if trimmed.is_empty() {
         return Err(bad("host name must not be empty"));
@@ -383,7 +383,9 @@ pub fn normalize_host(raw: &str) -> Result<String> {
         ));
     }
     if trimmed.starts_with('.') || trimmed.ends_with('.') || trimmed.contains("..") {
-        return Err(bad("host must not start or end with a dot or have empty labels"));
+        return Err(bad(
+            "host must not start or end with a dot or have empty labels",
+        ));
     }
     // IDNA UTS #46 validation and ASCII punycode conversion via `url::Host::parse`.
     let ascii = match url::Host::parse(&trimmed.to_lowercase()) {
@@ -748,6 +750,27 @@ impl AppService {
         Ok(activated)
     }
 
+    /// Runs [`Self::verify_domains_once`] now and then every [`VERIFY_EVERY`] (a task of its
+    /// own, started by [`AppService::run_sweeper`]).
+    pub async fn run_domain_verifier(self: Arc<Self>) {
+        loop {
+            match self.verify_domains_once().await {
+                Ok(stats) if stats.expired > 0 || stats.verified > 0 || stats.revoked > 0 => {
+                    tracing::info!(
+                        expired = stats.expired,
+                        checked = stats.checked,
+                        verified = stats.verified,
+                        revoked = stats.revoked,
+                        "custom domains verified"
+                    );
+                }
+                Ok(_) => {}
+                Err(e) => tracing::warn!(error = %e, "the custom domain verifier failed"),
+            }
+            tokio::time::sleep(VERIFY_EVERY).await;
+        }
+    }
+
     /// Runs one pass of the custom-domain verifier and pending-expiry sweeper:
     /// 1. Expires pending rows (`pending_dns` and `pending_certificate`) past 7 days to `failed`.
     /// 2. Checks due `pending_dns` and daily-due `active` domains using the configured
@@ -852,20 +875,24 @@ async fn check_one_domain(
                 Err(_) => false,
             };
             let cname_ok = match &cname_res {
-                Ok(targets) => targets
-                    .iter()
-                    .any(|t| t.trim().trim_end_matches('.').eq_ignore_ascii_case(cname_target)),
+                Ok(targets) => targets.iter().any(|t| {
+                    t.trim()
+                        .trim_end_matches('.')
+                        .eq_ignore_ascii_case(cname_target)
+                }),
                 Err(_) => false,
             };
             if txt_ok && cname_ok {
                 Some(CheckUpdate::PendingVerified { now })
             } else {
                 let err = match (txt_ok, cname_ok) {
-                    (false, false) => format!(
-                        "waiting for CNAME to {cname_target} and TXT record at {txt_name}"
-                    ),
+                    (false, false) => {
+                        format!("waiting for CNAME to {cname_target} and TXT record at {txt_name}")
+                    }
                     (false, true) => format!("TXT verification record at {txt_name} not found"),
-                    (true, false) => format!("CNAME record for {} must point to {cname_target}", row.host),
+                    (true, false) => {
+                        format!("CNAME record for {} must point to {cname_target}", row.host)
+                    }
                     (true, true) => unreachable!(),
                 };
                 Some(CheckUpdate::PendingStillWaiting { now, error: err })

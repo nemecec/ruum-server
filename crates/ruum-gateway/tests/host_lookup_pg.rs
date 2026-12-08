@@ -613,7 +613,7 @@ async fn the_moved_lookup_answers_only_the_new_slug(pool: PgPool) {
     assert_eq!(moved(host("orchard", "acme", None)).await, None);
 }
 
-/// Card W-5 (migration 0031): `ruum_app_domain_lookup` answers only `(tenant_id, app_node_id)`
+/// Card W-5 (migration 0032): `ruum_app_domain_lookup` answers only `(tenant_id, app_node_id)`
 /// for a custom host in state `active` whose app is not in the trash, never for `pending_dns`,
 /// `pending_certificate` or `failed`, and the gateway's role may execute it and still read no
 /// table (including `app_domains`).
@@ -648,13 +648,17 @@ async fn the_custom_domain_lookup_answers_only_active_domains(pool: PgPool) {
         }
     };
 
-    let InsertOutcome::Inserted(pending_dns) =
-        store.insert(&ctx, mk("pending-dns.example.ee")).await.unwrap()
+    let InsertOutcome::Inserted(pending_dns) = store
+        .insert(&ctx, mk("pending-dns.example.ee"))
+        .await
+        .unwrap()
     else {
         panic!("insert pending_dns");
     };
-    let InsertOutcome::Inserted(pending_cert) =
-        store.insert(&ctx, mk("pending-cert.example.ee")).await.unwrap()
+    let InsertOutcome::Inserted(pending_cert) = store
+        .insert(&ctx, mk("pending-cert.example.ee"))
+        .await
+        .unwrap()
     else {
         panic!("insert pending_cert");
     };
@@ -672,18 +676,28 @@ async fn the_custom_domain_lookup_answers_only_active_domains(pool: PgPool) {
         panic!("insert active");
     };
     store
-        .record_check(s.tenant, active_row.id, CheckUpdate::PendingVerified { now })
+        .record_check(
+            s.tenant,
+            active_row.id,
+            CheckUpdate::PendingVerified { now },
+        )
         .await
         .unwrap();
     assert_eq!(
-        store.activate_pending("active.example.ee", now).await.unwrap(),
+        store
+            .activate_pending("active.example.ee", now)
+            .await
+            .unwrap(),
         Some((s.tenant, s.garden))
     );
     let _ = pending_dns;
 
     // Pending and unknown hosts MUST return None.
     assert_eq!(lookup.lookup("pending-dns.example.ee").await.unwrap(), None);
-    assert_eq!(lookup.lookup("pending-cert.example.ee").await.unwrap(), None);
+    assert_eq!(
+        lookup.lookup("pending-cert.example.ee").await.unwrap(),
+        None
+    );
     assert_eq!(lookup.lookup("unknown.example.ee").await.unwrap(), None);
     // Active host returns ONLY (tenant_id, app_node_id).
     assert_eq!(

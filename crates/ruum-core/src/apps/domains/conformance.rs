@@ -56,7 +56,10 @@ pub(crate) async fn insert_list_remove_and_journal(h: &dyn Harness) {
     let list = s.list_for_app(t, app).await.unwrap();
     assert_eq!(list.len(), 1);
     assert_eq!(list[0].id, id);
-    assert_eq!(s.get(t, app, id).await.unwrap().unwrap().host, "plants.example.ee");
+    assert_eq!(
+        s.get(t, app, id).await.unwrap().unwrap().host,
+        "plants.example.ee"
+    );
 
     // Duplicate host inside the same tenant is refused.
     assert_eq!(
@@ -110,12 +113,27 @@ pub(crate) async fn pending_does_not_block_other_tenant_but_active_does(h: &dyn 
 
     // Cross-tenant isolation: tenant B cannot see or remove tenant A's row.
     assert!(s.get(tb, app_a, ra.id).await.unwrap().is_none());
-    assert!(s.remove(&ctx(tb, ub), app_a, ra.id).await.unwrap().is_none());
+    assert!(
+        s.remove(&ctx(tb, ub), app_a, ra.id)
+            .await
+            .unwrap()
+            .is_none()
+    );
 
     // Neither is eligible for tls_ask or active lookup yet (`pending_dns`).
     assert!(!s.tls_ask_known("shared.example.ee").await.unwrap());
-    assert!(s.lookup_active("shared.example.ee").await.unwrap().is_none());
-    assert!(s.activate_pending("shared.example.ee", now).await.unwrap().is_none());
+    assert!(
+        s.lookup_active("shared.example.ee")
+            .await
+            .unwrap()
+            .is_none()
+    );
+    assert!(
+        s.activate_pending("shared.example.ee", now)
+            .await
+            .unwrap()
+            .is_none()
+    );
 
     // Tenant A proves DNS -> pending_certificate.
     s.record_check(ta, ra.id, CheckUpdate::PendingVerified { now })
@@ -123,7 +141,12 @@ pub(crate) async fn pending_does_not_block_other_tenant_but_active_does(h: &dyn 
         .unwrap();
     assert!(s.tls_ask_known("shared.example.ee").await.unwrap());
     // Still NOT active in lookup_active until activated!
-    assert!(s.lookup_active("shared.example.ee").await.unwrap().is_none());
+    assert!(
+        s.lookup_active("shared.example.ee")
+            .await
+            .unwrap()
+            .is_none()
+    );
 
     // Activate on first TLS request -> active (only once).
     assert_eq!(
@@ -140,8 +163,16 @@ pub(crate) async fn pending_does_not_block_other_tenant_but_active_does(h: &dyn 
         s.lookup_active("shared.example.ee").await.unwrap(),
         Some((ta, app_a))
     );
-    assert!(s.is_active_for_app(ta, app_a, "shared.example.ee").await.unwrap());
-    assert!(!s.is_active_for_app(tb, app_b, "shared.example.ee").await.unwrap());
+    assert!(
+        s.is_active_for_app(ta, app_a, "shared.example.ee")
+            .await
+            .unwrap()
+    );
+    assert!(
+        !s.is_active_for_app(tb, app_b, "shared.example.ee")
+            .await
+            .unwrap()
+    );
 
     // Now tenant B trying to verify its pending row sees it fail because A holds it active.
     s.record_check(tb, rb.id, CheckUpdate::PendingVerified { now })
@@ -310,7 +341,10 @@ mod runner {
         let (tb, _ub) = pg_tenant(&pool).await;
         let app_a = pg_app(&pool, ta, ua).await;
         let InsertOutcome::Inserted(row) = store
-            .insert(&ctx(ta, ua), new_domain(app_a, "rls.example.ee", crate::now()))
+            .insert(
+                &ctx(ta, ua),
+                new_domain(app_a, "rls.example.ee", crate::now()),
+            )
             .await
             .unwrap()
         else {

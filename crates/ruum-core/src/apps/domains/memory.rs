@@ -239,7 +239,11 @@ impl DomainStore for MemoryDomainStore {
             })
             .cloned()
             .collect();
-        due.sort_by(|a, b| a.last_checked_at.cmp(&b.last_checked_at).then(a.id.cmp(&b.id)));
+        due.sort_by(|a, b| {
+            a.last_checked_at
+                .cmp(&b.last_checked_at)
+                .then(a.id.cmp(&b.id))
+        });
         due.truncate(limit as usize);
         Ok(due)
     }
@@ -247,15 +251,13 @@ impl DomainStore for MemoryDomainStore {
     async fn record_check(&self, tenant: TenantId, id: Uuid, update: CheckUpdate) -> Result<()> {
         let mut rows = self.rows();
         let conflict_active = matches!(update, CheckUpdate::PendingVerified { .. })
-            && rows
-                .get(&(tenant, id))
-                .is_some_and(|cur| {
-                    rows.values().any(|other| {
-                        other.host == cur.host
-                            && other.state == DomainState::Active
-                            && (other.tenant_id, other.id) != (tenant, id)
-                    })
-                });
+            && rows.get(&(tenant, id)).is_some_and(|cur| {
+                rows.values().any(|other| {
+                    other.host == cur.host
+                        && other.state == DomainState::Active
+                        && (other.tenant_id, other.id) != (tenant, id)
+                })
+            });
         let Some(row) = rows.get_mut(&(tenant, id)) else {
             return Ok(());
         };

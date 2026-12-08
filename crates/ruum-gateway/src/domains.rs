@@ -1,4 +1,4 @@
-//! Custom domains in the app gateway (card W-5; `docs/STEP3.md` "System lookups"; migration 0031).
+//! Custom domains in the app gateway (card W-5; `docs/STEP3.md` "System lookups"; migration 0032).
 //!
 //! [`CustomDomainLookup`] is the narrow system lookup "custom domain to app": on Postgres
 //! ([`PgCustomDomainLookup`]) it calls `ruum_app_domain_lookup(p_host text)` as the gateway's
@@ -124,7 +124,12 @@ impl MemoryCustomDomainLookup {
 #[async_trait]
 impl CustomDomainLookup for MemoryCustomDomainLookup {
     async fn lookup(&self, host: &str) -> ruum_core::Result<Option<ResolvedDomain>> {
-        Ok(self.hosts.lock().expect("custom domain lock").get(host).copied())
+        Ok(self
+            .hosts
+            .lock()
+            .expect("custom domain lock")
+            .get(host)
+            .copied())
     }
 }
 
@@ -189,7 +194,10 @@ impl CustomDomainCache {
 
     /// Immediately forgets every cached custom domain.
     pub fn invalidate_all(&self) {
-        self.entries.lock().expect("custom domain cache lock").clear();
+        self.entries
+            .lock()
+            .expect("custom domain cache lock")
+            .clear();
     }
 
     /// Invalidates cached custom-domain entries in response to a journal event (as `HostCache`

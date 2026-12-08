@@ -1166,9 +1166,7 @@ async fn tls_ask(State(s): State<AskState>, Query(q): Query<AskQuery>) -> Status
                     .app_host_known(tenant, app, short_id)
                     .await
             }
-            Wanted::CustomDomain(host) => {
-                s.app.services.apps.custom_domain_tls_known(host).await
-            }
+            Wanted::CustomDomain(host) => s.app.services.apps.custom_domain_tls_known(host).await,
         }
     };
     let exists = match tokio::time::timeout(ASK_LOOKUP_TIMEOUT, lookup).await {
@@ -1835,7 +1833,11 @@ mod tests {
             }
         };
 
-        let pending_dns = match domains.insert(&ctx, mk("pending.example.ee")).await.unwrap() {
+        let pending_dns = match domains
+            .insert(&ctx, mk("pending.example.ee"))
+            .await
+            .unwrap()
+        {
             ruum_core::apps::domains::InsertOutcome::Inserted(r) => r,
             _ => panic!("insert pending_dns"),
         };
@@ -1844,7 +1846,11 @@ mod tests {
             _ => panic!("insert pending_cert"),
         };
         domains
-            .record_check(ctx.tenant, pending_cert.id, CheckUpdate::PendingVerified { now })
+            .record_check(
+                ctx.tenant,
+                pending_cert.id,
+                CheckUpdate::PendingVerified { now },
+            )
             .await
             .unwrap();
         let active_dom = match domains.insert(&ctx, mk("active.example.ee")).await.unwrap() {
@@ -1852,7 +1858,11 @@ mod tests {
             _ => panic!("insert active"),
         };
         domains
-            .record_check(ctx.tenant, active_dom.id, CheckUpdate::PendingVerified { now })
+            .record_check(
+                ctx.tenant,
+                active_dom.id,
+                CheckUpdate::PendingVerified { now },
+            )
             .await
             .unwrap();
         domains

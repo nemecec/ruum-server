@@ -295,7 +295,7 @@ async fn exchange_tcp(server: SocketAddr, tx_id: u16, packet: &[u8]) -> Result<V
         .await
         .map_err(|e| Error::Internal(format!("DNS TCP read failed: {e}")))?;
     let resp_len = usize::from(u16::from_be_bytes(hdr));
-    if resp_len < 12 || resp_len > MAX_TCP_PACKET {
+    if !(12..=MAX_TCP_PACKET).contains(&resp_len) {
         return Err(Error::Internal("DNS TCP response length invalid".into()));
     }
     let mut buf = vec![0u8; resp_len];
@@ -363,7 +363,9 @@ fn decode_name(msg: &[u8], start: usize) -> Result<(String, usize)> {
             }
             let ptr = usize::from(u16::from_be_bytes([len & 0x3F, msg[pos + 1]]));
             if ptr >= msg.len() {
-                return Err(Error::Internal("DNS compression pointer out of bounds".into()));
+                return Err(Error::Internal(
+                    "DNS compression pointer out of bounds".into(),
+                ));
             }
             if next_offset.is_none() {
                 next_offset = Some(pos + 2);
@@ -414,7 +416,9 @@ fn parse_answers(msg: &[u8]) -> Result<Vec<AnswerRecord<'_>>> {
         return Ok(Vec::new());
     }
     if rcode != 0 {
-        return Err(Error::Internal(format!("DNS server returned RCODE {rcode}")));
+        return Err(Error::Internal(format!(
+            "DNS server returned RCODE {rcode}"
+        )));
     }
     let qdcount = usize::from(u16::from_be_bytes([msg[4], msg[5]]));
     let ancount = usize::from(u16::from_be_bytes([msg[6], msg[7]]));
@@ -454,7 +458,10 @@ fn parse_answers(msg: &[u8]) -> Result<Vec<AnswerRecord<'_>>> {
 }
 
 pub(crate) fn parse_txt_response(msg: &[u8], wanted_name: &str) -> Result<Vec<String>> {
-    let wanted = wanted_name.trim().trim_end_matches('.').to_ascii_lowercase();
+    let wanted = wanted_name
+        .trim()
+        .trim_end_matches('.')
+        .to_ascii_lowercase();
     let answers = parse_answers(msg)?;
     let mut out = Vec::new();
     for ans in answers {
@@ -485,7 +492,10 @@ pub(crate) fn parse_txt_response(msg: &[u8], wanted_name: &str) -> Result<Vec<St
 }
 
 pub(crate) fn parse_cname_response(msg: &[u8], wanted_name: &str) -> Result<Vec<String>> {
-    let wanted = wanted_name.trim().trim_end_matches('.').to_ascii_lowercase();
+    let wanted = wanted_name
+        .trim()
+        .trim_end_matches('.')
+        .to_ascii_lowercase();
     let answers = parse_answers(msg)?;
     let mut out = Vec::new();
     for ans in answers {
@@ -591,8 +601,16 @@ mod tests {
         let mut resp = vec![0u8; 12];
         resp[2] = 0x81;
         resp[3] = 0x83; // RCODE=3 (NXDOMAIN)
-        assert!(parse_txt_response(&resp, "x.example.test").unwrap().is_empty());
-        assert!(parse_cname_response(&resp, "x.example.test").unwrap().is_empty());
+        assert!(
+            parse_txt_response(&resp, "x.example.test")
+                .unwrap()
+                .is_empty()
+        );
+        assert!(
+            parse_cname_response(&resp, "x.example.test")
+                .unwrap()
+                .is_empty()
+        );
     }
 
     #[test]

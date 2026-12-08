@@ -238,13 +238,25 @@ async fn custom_domain_activates_serves_and_stops_on_removal() {
     assert_eq!(status, StatusCode::NOT_FOUND, "pending_dns must not serve");
 
     // 2. Verify DNS -> pending_certificate -> first request activates & serves 200 & meters 1 cert!
-    let txt = added.dns_records.iter().find(|r| r.kind == DnsRecordKind::Txt).unwrap();
-    let cname = added.dns_records.iter().find(|r| r.kind == DnsRecordKind::Cname).unwrap();
+    let txt = added
+        .dns_records
+        .iter()
+        .find(|r| r.kind == DnsRecordKind::Txt)
+        .unwrap();
+    let cname = added
+        .dns_records
+        .iter()
+        .find(|r| r.kind == DnsRecordKind::Cname)
+        .unwrap();
     resolver.set_txt(&txt.name, vec![txt.value.clone()]);
     resolver.set_cname(&cname.name, vec![cname.value.clone()]);
     services
         .apps
-        .verify_domains_at(ruum_core::now(), time::Duration::ZERO, time::Duration::hours(24))
+        .verify_domains_at(
+            ruum_core::now(),
+            time::Duration::ZERO,
+            time::Duration::hours(24),
+        )
         .await
         .unwrap();
     gw.domains.invalidate_host("plants.example.ee");
@@ -255,7 +267,12 @@ async fn custom_domain_activates_serves_and_stops_on_removal() {
     assert!(body.contains("host=plants.example.ee"), "{body}");
     assert!(body.contains("has_user=true"), "{body}");
     assert_eq!(
-        usage.total(team.id, app.node.id, Charged::App, Meter::DomainCertificates),
+        usage.total(
+            team.id,
+            app.node.id,
+            Charged::App,
+            Meter::DomainCertificates
+        ),
         1,
         "one certificate usage event recorded"
     );
@@ -285,9 +302,19 @@ async fn custom_domain_activates_serves_and_stops_on_removal() {
         .unwrap();
     let resp = ruum_gateway::handle(State(gw.clone()), req).await;
     assert_eq!(resp.status(), StatusCode::FOUND);
-    let loc = resp.headers().get(header::LOCATION).unwrap().to_str().unwrap();
+    let loc = resp
+        .headers()
+        .get(header::LOCATION)
+        .unwrap()
+        .to_str()
+        .unwrap();
     assert!(loc.contains("app_host=plants.example.ee"), "{loc}");
-    let cookie = resp.headers().get(header::SET_COOKIE).unwrap().to_str().unwrap();
+    let cookie = resp
+        .headers()
+        .get(header::SET_COOKIE)
+        .unwrap()
+        .to_str()
+        .unwrap();
     assert!(cookie.starts_with("__Host-ruum_auth="), "{cookie}");
     assert!(!cookie.to_ascii_lowercase().contains("domain="), "{cookie}");
 
@@ -304,5 +331,9 @@ async fn custom_domain_activates_serves_and_stops_on_removal() {
         &serde_json::json!({ "domain_id": added.id, "host": "plants.example.ee" }),
     );
     let (status, _) = send_get("plants.example.ee", "/").await;
-    assert_eq!(status, StatusCode::NOT_FOUND, "removed domain must 404 immediately");
+    assert_eq!(
+        status,
+        StatusCode::NOT_FOUND,
+        "removed domain must 404 immediately"
+    );
 }

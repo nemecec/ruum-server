@@ -1479,6 +1479,9 @@ impl AppService {
     /// collection never holds up the expiry of previews.
     pub async fn run_sweeper(self: Arc<Self>, every: std::time::Duration) {
         tokio::spawn(self.clone().run_static_gc());
+        // The custom domain verifier (card W-5) asks DNS with timeouts: a task of its own, so a
+        // slow DNS server never holds up the expiry of previews.
+        tokio::spawn(self.clone().run_domain_verifier());
         loop {
             if let Err(e) = self.sweep_previews().await {
                 tracing::warn!(error = %e, "the preview sweeper failed");
@@ -1488,22 +1491,6 @@ impl AppService {
                 Ok(0) => {}
                 Ok(n) => tracing::info!(rotated = n, "app secrets rotated on schedule"),
                 Err(e) => tracing::warn!(error = %e, "the rotation of app secrets failed"),
-            }
-            // Pending expiry, DNS verification, and daily re-checks of custom domains (card W-5).
-            match self.verify_domains_once().await {
-                Ok(stats)
-                    if stats.expired > 0 || stats.verified > 0 || stats.revoked > 0 =>
-                {
-                    tracing::info!(
-                        expired = stats.expired,
-                        checked = stats.checked,
-                        verified = stats.verified,
-                        revoked = stats.revoked,
-                        "custom domains verified"
-                    );
-                }
-                Ok(_) => {}
-                Err(e) => tracing::warn!(error = %e, "the custom domain verifier failed"),
             }
             // Static objects that a server of an earlier release wrote into the blob bucket
             // (decision 0008-4) are copied; the copies there stay, so a rollback to that release
