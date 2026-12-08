@@ -22,10 +22,20 @@ fn put_pub(tenant: TenantId, project: NodeId, body: Value) -> RequestSpec {
 }
 
 async fn can_view(cx: &Ctx, subject: &SubjectRef, node: NodeId) -> Result<bool, Fail> {
+    can(cx, subject, "view", node).await
+}
+
+/// `use` is what the gateway checks for a live app session (`may_open`), so it is how a
+/// signed-in outsider reaches an app that keeps `access: platform` (audience `signed_in`).
+async fn can_use(cx: &Ctx, subject: &SubjectRef, node: NodeId) -> Result<bool, Fail> {
+    can(cx, subject, "use", node).await
+}
+
+async fn can(cx: &Ctx, subject: &SubjectRef, perm: &str, node: NodeId) -> Result<bool, Fail> {
     cx.state
         .services
         .authz
-        .check(subject, "view", &ObjectRef::node(node), None)
+        .check(subject, perm, &ObjectRef::node(node), None)
         .await
         .map_err(|e| Fail::Failed(format!("authz check failed: {e}")))
 }
@@ -48,7 +58,12 @@ pub fn cases() -> Vec<Case> {
     vec![
         case!(
             "unpublishable_items_refused_with_422_and_no_tuples",
-            ["updateProjectPublication", "createNode", "createApp"],
+            [
+                "updateProjectPublication",
+                "getProjectPublication",
+                "createNode",
+                "createApp"
+            ],
             "a folder, a file, an issue node, the issues and repo kinds, a database (it can have branch children), a mismatched kind and an app outside the project are 422 validation_failed with hint item_not_publishable at /items/0, and no public tuple is written (card V-1a)",
             |cx| {
                 let tid = cx.a().id;
@@ -133,6 +148,12 @@ pub fn cases() -> Vec<Case> {
                         "{label}: expected pointer /items/0, got {err}"
                     );
                 }
+
+                // getProjectPublication declares no 422: a node that is not a folder is 404.
+                cx.refused(Who::Owner, get_pub(tid, cx.a().plan), 404, &["not_found"])
+                    .await?;
+                cx.refused(Who::Owner, get_pub(tid, cx.a().app), 404, &["not_found"])
+                    .await?;
 
                 for n in [
                     projects,
@@ -515,6 +536,10 @@ pub fn cases() -> Vec<Case> {
                     can_view(&cx, &stranger, app).await?,
                     "signed_in tuple must exist"
                 );
+                check!(
+                    can_use(&cx, &stranger, app).await?,
+                    "audience signed_in: a user of no tenant must have use on the app (the gateway checks use)"
+                );
 
                 cx.ok(
                     Who::Owner,
@@ -525,6 +550,10 @@ pub fn cases() -> Vec<Case> {
                 check!(
                     !can_view(&cx, &stranger, app).await?,
                     "audience private must remove every tuple"
+                );
+                check!(
+                    !can_use(&cx, &stranger, app).await?,
+                    "audience private: the outsider must lose use on the app"
                 );
                 check!(
                     !has_public_tuple(&cx, app).await?,
