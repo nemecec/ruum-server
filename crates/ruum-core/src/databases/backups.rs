@@ -589,6 +589,11 @@ impl DatabaseService {
             .keys
             .engine_key(ctx.tenant, row.key_node_id)
             .await?;
+        // A process that stopped inside the swap left the database closed to connections.
+        engine
+            .reopen_after_interrupted_restore(&row.database_ref())
+            .await
+            .map_err(snapshot_error)?;
         self.install_snapshot(ctx, job, &row, &**engine, &mark(&point), &key)
             .await
     }

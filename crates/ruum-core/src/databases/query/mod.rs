@@ -1274,6 +1274,12 @@ async fn run(
         .map_or(s.statement_timeout_ms, |ms| ms.min(s.statement_timeout_ms));
     let max_rows = req.max_rows.map_or(s.max_rows, |n| n.min(s.max_rows));
     let timeout = Duration::from_millis(timeout_ms);
+    // 7b. Check for a restore again right before the engine runs the statement (review D-4):
+    // the checks above can take a while, and an in-place restore that became visible since
+    // must not lose a write that runs after its safety snapshot.
+    if d.store.restoring(ctx.tenant, id).await? {
+        return Err(not_ready_error().into());
+    }
     // 8. A schema change by a person with manage: the migration path, with card K-1's sync and
     // the manifest's classes on top (card Q-2).
     if statement == rules::StatementKind::SchemaChange && kind == RoleKind::Owner {

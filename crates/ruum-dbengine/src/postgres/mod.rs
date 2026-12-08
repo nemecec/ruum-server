@@ -602,6 +602,10 @@ impl DatabaseEngine for PostgresEngine {
             .collect())
     }
 
+    async fn reopen_after_interrupted_restore(&self, db: &DatabaseRef) -> Result<(), EngineError> {
+        copy::reopen_after_interrupted_restore(self, db).await
+    }
+
     async fn drop_restore_point(
         &self,
         db: &DatabaseRef,
