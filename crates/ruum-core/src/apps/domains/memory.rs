@@ -276,22 +276,32 @@ impl DomainStore for MemoryDomainStore {
                         && (other.tenant_id, other.id) != (tenant, id)
                 })
             });
-        // The newest proof decides: a verified row moves other tenants' `pending_certificate`
-        // rows of the host back to `pending_dns` (as in Postgres).
-        if let CheckUpdate::PendingVerified { .. } = update
+        // The newest proof decides (as in Postgres): an older proof never supersedes a newer
+        // one, and a verified row moves other tenants' older `pending_certificate` rows of the
+        // host back to `pending_dns`.
+        let mut superseded = false;
+        if let CheckUpdate::PendingVerified { now } = update
             && !conflict_active
             && let Some(host) = rows
                 .get(&(tenant, id))
                 .filter(|r| r.state == DomainState::PendingDns)
                 .map(|r| r.host.clone())
         {
-            for other in rows.values_mut() {
-                if other.host == host
-                    && other.tenant_id != tenant
-                    && other.state == DomainState::PendingCertificate
-                {
-                    other.state = DomainState::PendingDns;
-                    other.error = Some(PROOF_SUPERSEDED_ERROR.into());
+            superseded = rows.values().any(|o| {
+                o.host == host
+                    && o.tenant_id != tenant
+                    && o.state == DomainState::PendingCertificate
+                    && o.last_checked_at.is_some_and(|t| t >= now)
+            });
+            if !superseded {
+                for other in rows.values_mut() {
+                    if other.host == host
+                        && other.tenant_id != tenant
+                        && other.state == DomainState::PendingCertificate
+                    {
+                        other.state = DomainState::PendingDns;
+                        other.error = Some(PROOF_SUPERSEDED_ERROR.into());
+                    }
                 }
             }
         }
@@ -303,7 +313,10 @@ impl DomainStore for MemoryDomainStore {
                 if row.state != DomainState::PendingDns {
                     return Ok(());
                 }
-                if conflict_active {
+                if superseded {
+                    row.last_checked_at = Some(now);
+                    row.error = Some(PROOF_SUPERSEDED_ERROR.into());
+                } else if conflict_active {
                     row.state = DomainState::Failed;
                     row.pending_expires_at = None;
                     row.last_checked_at = Some(now);

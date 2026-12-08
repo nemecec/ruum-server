@@ -876,6 +876,13 @@ enum CheckOutcome {
     Skipped,
 }
 
+/// The time of a DNS proof: when the answers arrived, never before the round's clock (tests pass
+/// a clock in the future). Proofs of one round are ordered by their own answers, not by the start
+/// of the round (Kimi re-check of W-5).
+fn proof_time(round: OffsetDateTime) -> OffsetDateTime {
+    round.max(crate::now())
+}
+
 async fn check_one_domain(
     resolver: &dyn resolver::DomainResolver,
     row: &DomainRow,
@@ -893,6 +900,7 @@ async fn check_one_domain(
             ) else {
                 return None;
             };
+            let now = proof_time(now);
             let txt_ok = txts
                 .iter()
                 .any(|v| txt_token_matches(v, &row.txt_token_hash));
@@ -916,6 +924,7 @@ async fn check_one_domain(
         DomainState::PendingDns => {
             let txt_res = resolver.lookup_txt(&txt_name).await;
             let cname_res = resolver.lookup_cname(&row.host).await;
+            let now = proof_time(now);
             let txt_ok = match &txt_res {
                 Ok(values) => values
                     .iter()

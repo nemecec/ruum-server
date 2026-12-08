@@ -273,6 +273,18 @@ pub(crate) async fn the_newest_fresh_proof_decides(h: &dyn Harness) {
     let rb_now = s.get(tb, app_b, rb.id).await.unwrap().unwrap();
     assert_eq!(rb_now.state, DomainState::PendingDns);
     assert_eq!(rb_now.error.as_deref(), Some(PROOF_SUPERSEDED_ERROR));
+    // B's older proof committing late (a slow verification) never supersedes A's newer one.
+    s.record_check(tb, rb.id, CheckUpdate::PendingVerified { now: earlier })
+        .await
+        .unwrap();
+    assert_eq!(
+        s.get(tb, app_b, rb.id).await.unwrap().unwrap().state,
+        DomainState::PendingDns
+    );
+    assert_eq!(
+        s.get(ta, app_a, ra.id).await.unwrap().unwrap().state,
+        DomainState::PendingCertificate
+    );
     assert_eq!(
         s.activate_pending(host, now).await.unwrap(),
         Some((ta, app_a))
