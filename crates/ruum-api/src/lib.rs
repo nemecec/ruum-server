@@ -41,6 +41,7 @@ pub fn router(state: AppState) -> Router {
         .merge(routes::audit::router())
         .merge(routes::databases::router())
         .merge(routes::apps::router())
+        .merge(routes::projects::router())
         .merge(routes::templates::router())
         .merge(routes::issues::router())
         // The platform admin console (card ADMIN-1, contracts/admin/openapi.yaml).

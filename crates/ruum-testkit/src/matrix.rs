@@ -85,8 +85,6 @@ pub const PLANNED_OPERATIONS: &[&str] = &[
     "listAppDomains",
     "addAppDomain",
     "removeAppDomain",
-    "getProjectPublication",
-    "updateProjectPublication",
 ];
 
 /// The operations that a share-link bearer may call (the `Users only` section of

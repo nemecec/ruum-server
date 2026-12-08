@@ -1577,6 +1577,25 @@ mod seed {
         })
         .await;
 
+        // The fixture project publication on `Projects` (card V-1a): seeded as `private` so
+        // `getProjectPublication` reads a stored row with `updated_by` set, while `t.app` keeps
+        // no `user:*` / `anonymous:*` tuple (so `GuestNone` still gets 404 on `Target::App`).
+        let (s2, c, projects) = (s.clone(), owner_ctx.clone(), t.projects);
+        step("project publication", async move {
+            s2.publications
+                .update(
+                    &c,
+                    projects,
+                    ruum_core::publication::UpdatePublicationRequest {
+                        audience: ruum_core::publication::Audience::Private,
+                        items: Vec::new(),
+                    },
+                    None,
+                )
+                .await
+        })
+        .await;
+
         // The issue I `<prefix>-bug` (card X-1) and its report row with receipt token (card X-2):
         // a `report` issue of W in `Projects`, filed by the platform with W as actor from the
         // gallery bug template.

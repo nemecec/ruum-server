@@ -41,6 +41,7 @@ pub mod d1;
 pub mod guests;
 pub mod issues;
 pub mod nodes;
+pub mod publication;
 pub mod statements;
 pub mod templates;
 

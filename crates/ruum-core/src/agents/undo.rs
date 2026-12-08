@@ -453,6 +453,8 @@ pub async fn invert(s: &Services, ctx: &Context, e: &JournalEntry) -> Result<Opt
         DatabaseMigrationApplied | DatabaseMigrationFailed => return Ok(None),
         // `undo_action` gives `None`: the setup's nodes have their own entries (card L-2).
         TemplateInstantiated => return Ok(None),
+        // `undo_action` gives `None`: only a person publishes a project (card V-1a).
+        ProjectPublicationChanged => return Ok(None),
         // `undo_action` gives `None`: a type of a newer release (backlog P-57).
         Unknown(_) => return Ok(None),
     };

@@ -1,0 +1,1087 @@
+//! Unit, in-memory service and Postgres store tests for card V-1a (public projects, childless
+//! items only).
+
+use super::*;
+use crate::actor::PrincipalRef;
+use crate::apps::CreateApp;
+use crate::apps::settings::SettingsInput;
+use crate::apps::store::ApprovalChange;
+use crate::authz::memory::MemoryAuthz;
+use crate::authz::{ObjectRef, Relationship, Scope};
+use crate::databases::CreateDatabase;
+use crate::identity::VerifiedLogin;
+use crate::journal::{EventType, Journal};
+use crate::nodes::{CopyRequest, MoveRequest, NewNode, OnConflict, RestoreRequest};
+use crate::tenants::Tenant;
+use crate::{PrincipalId, Services};
+use uuid::Uuid;
+
+fn ctx(tenant: TenantId, user: UserId) -> Context {
+    Context {
+        tenant,
+        actor: Actor::user(user),
+        scope: None,
+        idempotency_key: None,
+    }
+}
+
+fn agent_ctx(tenant: TenantId, user: UserId) -> Context {
+    Context {
+        tenant,
+        actor: Actor {
+            actor: PrincipalRef {
+                kind: PrincipalKind::Agent,
+                id: PrincipalId::new(),
+            },
+            on_behalf_of: Some(user),
+        },
+        scope: Some(Scope {
+            subtree: None,
+            max_role: Role::Manage,
+            expires_at: None,
+        }),
+        idempotency_key: None,
+    }
+}
+
+fn login(name: &str) -> VerifiedLogin {
+    let run = Uuid::now_v7().simple().to_string();
+    VerifiedLogin {
+        issuer: "https://test.ruum.localhost".into(),
+        subject: format!("{name}-{run}"),
+        email: Some(format!("{name}-{run}@example.test")),
+        email_verified: true,
+        name: Some(name.into()),
+        id_token: None,
+    }
+}
+
+struct World {
+    s: Services,
+    authz: Arc<MemoryAuthz>,
+    team: Tenant,
+    owner: UserId,
+    admin: UserId,
+    member: UserId,
+    project: NodeId,
+    other_folder: NodeId,
+    app: NodeId,
+}
+
+impl World {
+    fn owner_ctx(&self) -> Context {
+        ctx(self.team.id, self.owner)
+    }
+    fn admin_ctx(&self) -> Context {
+        ctx(self.team.id, self.admin)
+    }
+    fn member_ctx(&self) -> Context {
+        ctx(self.team.id, self.member)
+    }
+
+    async fn approve_public_apps(&self, on: bool) {
+        self.s
+            .apps
+            .set_tenant_approval(
+                self.team.id,
+                ApprovalChange {
+                    public_apps: Some(on),
+                    custom_domains: None,
+                    by: "admin@ruum.test".into(),
+                },
+            )
+            .await
+            .unwrap();
+    }
+
+    async fn make_folder(&self, parent: NodeId, name: &str) -> NodeId {
+        self.s
+            .nodes
+            .create(
+                &self.owner_ctx(),
+                NewNode {
+                    parent_id: parent,
+                    name: name.into(),
+                    kind: NodeKind::Folder,
+                    node_type: None,
+                    link: None,
+                    on_conflict: OnConflict::Fail,
+                },
+            )
+            .await
+            .unwrap()
+            .value
+            .id
+    }
+
+    async fn make_file(&self, parent: NodeId, name: &str) -> NodeId {
+        self.s
+            .nodes
+            .create(
+                &self.owner_ctx(),
+                NewNode {
+                    parent_id: parent,
+                    name: name.into(),
+                    kind: NodeKind::File,
+                    node_type: Some("text/plain".into()),
+                    link: None,
+                    on_conflict: OnConflict::Fail,
+                },
+            )
+            .await
+            .unwrap()
+            .value
+            .id
+    }
+
+    async fn make_app(&self, parent: NodeId, name: &str) -> NodeId {
+        self.s
+            .apps
+            .create(
+                &self.owner_ctx(),
+                CreateApp {
+                    reuse_retired_address: false,
+                    parent_id: parent,
+                    name: name.into(),
+                    settings: None,
+                    on_conflict: OnConflict::Fail,
+                },
+            )
+            .await
+            .unwrap()
+            .value
+            .node
+            .id
+    }
+
+    async fn make_db(&self, parent: NodeId, name: &str) -> NodeId {
+        self.s
+            .databases
+            .create(
+                &self.owner_ctx(),
+                CreateDatabase {
+                    parent_id: parent,
+                    name: name.into(),
+                    manifest: json!({
+                        "engine": "sqlite",
+                        "version": "3",
+                        "plan": "shared-small"
+                    }),
+                    source: None,
+                    on_conflict: OnConflict::Fail,
+                },
+            )
+            .await
+            .unwrap()
+            .value
+            .node
+            .id
+    }
+
+    fn public_tuples(&self) -> Vec<Relationship> {
+        self.authz
+            .all()
+            .into_iter()
+            .filter(|r| {
+                r.relation == "viewer"
+                    && (r.subject == SubjectRef::any_anonymous()
+                        || r.subject == SubjectRef::any_user())
+            })
+            .collect()
+    }
+}
+
+async fn world_with(s: Services, authz: Arc<MemoryAuthz>) -> World {
+    let owner = s.identity.upsert_from_login(&login("owner")).await.unwrap();
+    let admin = s.identity.upsert_from_login(&login("admin")).await.unwrap();
+    let member = s
+        .identity
+        .upsert_from_login(&login("member"))
+        .await
+        .unwrap();
+    let team = s
+        .tenants
+        .create_team(&Actor::user(owner.id), "Garden".into())
+        .await
+        .unwrap();
+    let o = ctx(team.id, owner.id);
+    for (who, role) in [(&admin, MemberRole::Admin), (&member, MemberRole::Member)] {
+        let (_, token) = s
+            .tenants
+            .invite(&o, who.email.clone(), role, None)
+            .await
+            .unwrap();
+        s.tenants
+            .accept_invitation(&Actor::user(who.id), &token)
+            .await
+            .unwrap();
+    }
+    let project = s
+        .nodes
+        .create(
+            &o,
+            NewNode {
+                parent_id: team.root_node_id,
+                name: "Project".into(),
+                kind: NodeKind::Folder,
+                node_type: None,
+                link: None,
+                on_conflict: OnConflict::Fail,
+            },
+        )
+        .await
+        .unwrap()
+        .value
+        .id;
+    let other_folder = s
+        .nodes
+        .create(
+            &o,
+            NewNode {
+                parent_id: team.root_node_id,
+                name: "Other".into(),
+                kind: NodeKind::Folder,
+                node_type: None,
+                link: None,
+                on_conflict: OnConflict::Fail,
+            },
+        )
+        .await
+        .unwrap()
+        .value
+        .id;
+    let app = s
+        .apps
+        .create(
+            &o,
+            CreateApp {
+                reuse_retired_address: false,
+                parent_id: project,
+                name: "Planner".into(),
+                settings: None,
+                on_conflict: OnConflict::Fail,
+            },
+        )
+        .await
+        .unwrap()
+        .value
+        .node
+        .id;
+    let w = World {
+        s,
+        authz,
+        team,
+        owner: owner.id,
+        admin: admin.id,
+        member: member.id,
+        project,
+        other_folder,
+        app,
+    };
+    w.approve_public_apps(true).await;
+    w
+}
+
+async fn world() -> World {
+    let (s, handles) = Services::in_memory_with_handles();
+    world_with(s, handles.authz).await
+}
+
+fn api_error(e: Error) -> ApiError {
+    match e {
+        Error::Api(a) => a,
+        other => panic!("expected ApiError, got {other:?}"),
+    }
+}
+
+fn app_item(id: NodeId) -> PublicationItem {
+    PublicationItem {
+        node_id: id,
+        kind: ItemKind::App,
+        public_schema: None,
+    }
+}
+
+#[test]
+fn pure_tuple_diff_only_targets_items_and_respects_other_publications() {
+    let a = NodeId::new();
+    let b = NodeId::new();
+    let other_proj = NodeId::new();
+    let tenant = TenantId::new();
+
+    // Private -> Public adds anonymous:* on item a only.
+    let ups = tuple_diff(Audience::Private, &[], Audience::Public, &[app_item(a)], &[]);
+    assert_eq!(
+        ups,
+        vec![RelationshipUpdate::Touch(tuples::public_viewer(
+            a,
+            SubjectRef::any_anonymous()
+        ))]
+    );
+
+    // Public -> SignedIn swaps anonymous:* for user:*.
+    let ups = tuple_diff(
+        Audience::Public,
+        &[app_item(a)],
+        Audience::SignedIn,
+        &[app_item(a)],
+        &[],
+    );
+    assert_eq!(
+        ups,
+        vec![
+            RelationshipUpdate::Delete(tuples::public_viewer(a, SubjectRef::any_anonymous())),
+            RelationshipUpdate::Touch(tuples::public_viewer(a, SubjectRef::any_user())),
+        ]
+    );
+
+    // Another publication still holds a@anonymous:*, so removing a here does not delete it.
+    let other = PublicationRow {
+        tenant_id: tenant,
+        project_node_id: other_proj,
+        audience: Audience::Public,
+        items: vec![app_item(a)],
+        app_previous_access: BTreeMap::new(),
+        updated_by: None,
+        updated_at: crate::now(),
+    };
+    let ups = tuple_diff(
+        Audience::Public,
+        &[app_item(a), app_item(b)],
+        Audience::Private,
+        &[],
+        &[other],
+    );
+    assert_eq!(
+        ups,
+        vec![RelationshipUpdate::Delete(tuples::public_viewer(
+            b,
+            SubjectRef::any_anonymous()
+        ))]
+    );
+}
+
+#[tokio::test]
+async fn unpublishable_items_are_refused_with_422_and_write_no_tuples() {
+    let w = world().await;
+    let sub = w.make_folder(w.project, "Sub").await;
+    let file = w.make_file(w.project, "notes.txt").await;
+    let db = w.make_db(w.project, "garden-db").await;
+    let outside_app = w.make_app(w.other_folder, "Outside").await;
+
+    let cases = [
+        (
+            "folder as app",
+            PublicationItem {
+                node_id: sub,
+                kind: ItemKind::App,
+                public_schema: None,
+            },
+        ),
+        (
+            "file as app",
+            PublicationItem {
+                node_id: file,
+                kind: ItemKind::App,
+                public_schema: None,
+            },
+        ),
+        (
+            "database as app (mismatched kind)",
+            PublicationItem {
+                node_id: db,
+                kind: ItemKind::App,
+                public_schema: None,
+            },
+        ),
+        (
+            "database as database (can have branch children)",
+            PublicationItem {
+                node_id: db,
+                kind: ItemKind::Database,
+                public_schema: Some(vec!["public.plants".into()]),
+            },
+        ),
+        (
+            "issues kind",
+            PublicationItem {
+                node_id: w.project,
+                kind: ItemKind::Issues,
+                public_schema: None,
+            },
+        ),
+        (
+            "repo kind",
+            PublicationItem {
+                node_id: w.project,
+                kind: ItemKind::Repo,
+                public_schema: None,
+            },
+        ),
+        (
+            "app outside project",
+            PublicationItem {
+                node_id: outside_app,
+                kind: ItemKind::App,
+                public_schema: None,
+            },
+        ),
+        (
+            "project folder itself",
+            PublicationItem {
+                node_id: w.project,
+                kind: ItemKind::App,
+                public_schema: None,
+            },
+        ),
+    ];
+
+    for (label, item) in cases {
+        let err = api_error(
+            w.s.publications
+                .update(
+                    &w.owner_ctx(),
+                    w.project,
+                    UpdatePublicationRequest {
+                        audience: Audience::Public,
+                        items: vec![item],
+                    },
+                    None,
+                )
+                .await
+                .unwrap_err(),
+        );
+        assert_eq!(err.code, ErrorCode::ValidationFailed, "{label}");
+        assert_eq!(err.hint.as_deref(), Some("item_not_publishable"), "{label}");
+        assert_eq!(
+            err.details.as_deref(),
+            Some(&json!({ "pointer": "/items/0" })),
+            "{label}"
+        );
+        assert!(
+            w.public_tuples().is_empty(),
+            "{label}: must write no public tuples"
+        );
+    }
+}
+
+#[tokio::test]
+async fn grant_is_on_item_only_and_later_siblings_and_copies_stay_private() {
+    let w = world().await;
+    let sub = w.make_folder(w.project, "Sub").await;
+    let nested_app = w.make_app(sub, "Nested").await;
+
+    let (pub_view, _) = w
+        .s
+        .publications
+        .update(
+            &w.owner_ctx(),
+            w.project,
+            UpdatePublicationRequest {
+                audience: Audience::Public,
+                items: vec![app_item(w.app), app_item(nested_app)],
+            },
+            None,
+        )
+        .await
+        .unwrap();
+    assert_eq!(pub_view.audience, Audience::Public);
+    assert_eq!(pub_view.items.len(), 2);
+
+    let anon = SubjectRef::anonymous("visitor-1");
+    let stranger = SubjectRef::user(UserId::new());
+    // Published items are viewable by anonymous:*; project folder and subfolder are NOT.
+    assert!(
+        w.authz
+            .check(&anon, "view", &ObjectRef::node(w.app), None)
+            .await
+            .unwrap()
+    );
+    assert!(
+        w.authz
+            .check(&anon, "view", &ObjectRef::node(nested_app), None)
+            .await
+            .unwrap()
+    );
+    assert!(
+        !w.authz
+            .check(&anon, "view", &ObjectRef::node(w.project), None)
+            .await
+            .unwrap()
+    );
+    assert!(
+        !w.authz
+            .check(&anon, "view", &ObjectRef::node(sub), None)
+            .await
+            .unwrap()
+    );
+    // No public tuple on the project folder itself.
+    assert!(
+        !w.public_tuples()
+            .iter()
+            .any(|r| r.object == ObjectRef::node(w.project))
+    );
+
+    // App's live settings.access became Public (and report widget turned off).
+    let app_row = w.s.apps.store().get_app(w.team.id, w.app).await.unwrap().unwrap();
+    assert_eq!(app_row.settings.access, Access::Public);
+    assert!(!app_row.settings.report_widget.enabled);
+
+    // A node created later in the project folder and inside a subfolder next to the app is private.
+    let later_file = w.make_file(w.project, "secret-notes.txt").await;
+    let later_sub_file = w.make_file(sub, "sub-secret.txt").await;
+    for node in [later_file, later_sub_file] {
+        assert!(
+            !w.authz
+                .check(&anon, "view", &ObjectRef::node(node), None)
+                .await
+                .unwrap()
+        );
+        assert!(
+            !w.authz
+                .check(&stranger, "view", &ObjectRef::node(node), None)
+                .await
+                .unwrap()
+        );
+    }
+
+    // A copy of a published item never copies its public tuple.
+    let copied = w
+        .s
+        .nodes
+        .copy(
+            &w.owner_ctx(),
+            w.app,
+            CopyRequest {
+                parent_id: w.project,
+                name: Some("Planner copy".into()),
+                on_conflict: OnConflict::Fail,
+            },
+        )
+        .await
+        .unwrap()
+        .value
+        .id;
+    assert!(
+        !w.authz
+            .check(&anon, "view", &ObjectRef::node(copied), None)
+            .await
+            .unwrap()
+    );
+    assert!(
+        !w.authz
+            .check(&stranger, "view", &ObjectRef::node(copied), None)
+            .await
+            .unwrap()
+    );
+
+    // Audience `private` removes every tuple and restores the app's previous `platform` access.
+    let (priv_view, _) = w
+        .s
+        .publications
+        .update(
+            &w.owner_ctx(),
+            w.project,
+            UpdatePublicationRequest {
+                audience: Audience::Private,
+                items: Vec::new(),
+            },
+            None,
+        )
+        .await
+        .unwrap();
+    assert_eq!(priv_view.audience, Audience::Private);
+    assert!(priv_view.items.is_empty());
+    assert!(w.public_tuples().is_empty());
+    let restored = w.s.apps.store().get_app(w.team.id, w.app).await.unwrap().unwrap();
+    assert_eq!(restored.settings.access, Access::Platform);
+}
+
+#[tokio::test]
+async fn moving_out_of_project_or_trashing_removes_item_and_tuple() {
+    let w = world().await;
+    let sub = w.make_folder(w.project, "Sub").await;
+    let app2 = w.make_app(sub, "SubApp").await;
+
+    w.s.publications
+        .update(
+            &w.owner_ctx(),
+            w.project,
+            UpdatePublicationRequest {
+                audience: Audience::Public,
+                items: vec![app_item(w.app), app_item(app2)],
+            },
+            None,
+        )
+        .await
+        .unwrap();
+
+    let anon = SubjectRef::anonymous("v");
+    assert!(
+        w.authz
+            .check(&anon, "view", &ObjectRef::node(w.app), None)
+            .await
+            .unwrap()
+    );
+
+    // Moving w.app out of the project removes it from the publication and deletes its tuple.
+    w.s.nodes
+        .move_node(
+            &w.owner_ctx(),
+            w.app,
+            MoveRequest {
+                parent_id: w.other_folder,
+                name: None,
+                on_conflict: OnConflict::Fail,
+                if_revision: None,
+            },
+        )
+        .await
+        .unwrap();
+    assert!(
+        !w.authz
+            .check(&anon, "view", &ObjectRef::node(w.app), None)
+            .await
+            .unwrap()
+    );
+    let app_row = w.s.apps.store().get_app(w.team.id, w.app).await.unwrap().unwrap();
+    assert_eq!(app_row.settings.access, Access::Platform);
+    let (after_move, _) = w.s.publications.get(&w.owner_ctx(), w.project).await.unwrap();
+    assert_eq!(after_move.audience, Audience::Public);
+    assert_eq!(after_move.items, vec![app_item(app2)]);
+
+    // Trashing app2 removes it from the publication; restoring it keeps it private.
+    w.s.nodes.trash(&w.owner_ctx(), app2, None).await.unwrap();
+    assert!(
+        !w.authz
+            .check(&anon, "view", &ObjectRef::node(app2), None)
+            .await
+            .unwrap()
+    );
+    let app2_row = w.s.apps.store().get_app(w.team.id, app2).await.unwrap().unwrap();
+    assert_eq!(app2_row.settings.access, Access::Platform);
+    let (after_trash, _) = w.s.publications.get(&w.owner_ctx(), w.project).await.unwrap();
+    assert_eq!(after_trash.audience, Audience::Private);
+    assert!(after_trash.items.is_empty());
+
+    w.s.nodes
+        .restore(&w.owner_ctx(), app2, RestoreRequest::default())
+        .await
+        .unwrap();
+    assert!(
+        !w.authz
+            .check(&anon, "view", &ObjectRef::node(app2), None)
+            .await
+            .unwrap()
+    );
+    assert!(w.public_tuples().is_empty());
+
+    // Journal recorded `project.publication_changed` for publish, move and trash.
+    let entries = w
+        .s
+        .journal
+        .node_entries(
+            &w.owner_ctx(),
+            w.project,
+            i64::MAX,
+            &[EventType::ProjectPublicationChanged],
+            20,
+        )
+        .await
+        .unwrap();
+    assert_eq!(entries.len(), 3);
+}
+
+#[tokio::test]
+async fn permissions_approval_agents_and_if_match_are_enforced() {
+    let w = world().await;
+
+    // Agent gets 403 user_required.
+    let err = api_error(
+        w.s.publications
+            .update(
+                &agent_ctx(w.team.id, w.owner),
+                w.project,
+                UpdatePublicationRequest {
+                    audience: Audience::SignedIn,
+                    items: vec![app_item(w.app)],
+                },
+                None,
+            )
+            .await
+            .unwrap_err(),
+    );
+    assert_eq!(err.code, ErrorCode::UserRequired);
+
+    // Non-admin team member gets 403 tenant_admin_required.
+    let err = api_error(
+        w.s.publications
+            .update(
+                &w.member_ctx(),
+                w.project,
+                UpdatePublicationRequest {
+                    audience: Audience::SignedIn,
+                    items: vec![app_item(w.app)],
+                },
+                None,
+            )
+            .await
+            .unwrap_err(),
+    );
+    assert_eq!(err.code, ErrorCode::PermissionDenied);
+    assert_eq!(err.hint.as_deref(), Some("tenant_admin_required"));
+
+    // Without public_apps approval, owner gets 403 public_apps_not_allowed.
+    w.approve_public_apps(false).await;
+    let err = api_error(
+        w.s.publications
+            .update(
+                &w.owner_ctx(),
+                w.project,
+                UpdatePublicationRequest {
+                    audience: Audience::Public,
+                    items: vec![app_item(w.app)],
+                },
+                None,
+            )
+            .await
+            .unwrap_err(),
+    );
+    assert_eq!(err.code, ErrorCode::PermissionDenied);
+    assert_eq!(err.hint.as_deref(), Some("public_apps_not_allowed"));
+
+    // Re-enable approval; admin succeeds with matching If-Match, stale If-Match is 412.
+    w.approve_public_apps(true).await;
+    let (_, rev) = w.s.publications.get(&w.admin_ctx(), w.project).await.unwrap();
+    let err = api_error(
+        w.s.publications
+            .update(
+                &w.admin_ctx(),
+                w.project,
+                UpdatePublicationRequest {
+                    audience: Audience::SignedIn,
+                    items: vec![app_item(w.app)],
+                },
+                Some(rev + 99),
+            )
+            .await
+            .unwrap_err(),
+    );
+    assert_eq!(err.code, ErrorCode::PreconditionFailed);
+
+    let (pub_view, new_rev) = w
+        .s
+        .publications
+        .update(
+            &w.admin_ctx(),
+            w.project,
+            UpdatePublicationRequest {
+                audience: Audience::SignedIn,
+                items: vec![app_item(w.app)],
+            },
+            Some(rev),
+        )
+        .await
+        .unwrap();
+    assert_eq!(pub_view.audience, Audience::SignedIn);
+    assert!(new_rev > rev);
+
+    // Reusing the old revision now fails with 412.
+    let err = api_error(
+        w.s.publications
+            .update(
+                &w.admin_ctx(),
+                w.project,
+                UpdatePublicationRequest {
+                    audience: Audience::Private,
+                    items: Vec::new(),
+                },
+                Some(rev),
+            )
+            .await
+            .unwrap_err(),
+    );
+    assert_eq!(err.code, ErrorCode::PreconditionFailed);
+}
+
+#[tokio::test]
+async fn already_public_app_stays_public_when_project_unpublishes() {
+    let w = world().await;
+    // Owner explicitly sets the app to access: public first (APP-1 path).
+    w.s.apps
+        .update_settings(
+            &w.owner_ctx(),
+            w.app,
+            SettingsInput {
+                access: Some(Access::Public),
+                ..SettingsInput::default()
+            },
+            None,
+        )
+        .await
+        .unwrap();
+    // Publish and unpublish the project.
+    w.s.publications
+        .update(
+            &w.owner_ctx(),
+            w.project,
+            UpdatePublicationRequest {
+                audience: Audience::Public,
+                items: vec![app_item(w.app)],
+            },
+            None,
+        )
+        .await
+        .unwrap();
+    w.s.publications
+        .update(
+            &w.owner_ctx(),
+            w.project,
+            UpdatePublicationRequest {
+                audience: Audience::Private,
+                items: Vec::new(),
+            },
+            None,
+        )
+        .await
+        .unwrap();
+    // App keeps its prior `public` setting, while the publication tuple is gone.
+    let row = w.s.apps.store().get_app(w.team.id, w.app).await.unwrap().unwrap();
+    assert_eq!(row.settings.access, Access::Public);
+    assert!(w.public_tuples().is_empty());
+}
+
+#[tokio::test]
+async fn tenant_isolation_refuses_other_tenant_item_and_isolates_reads() {
+    let w = world().await;
+    let owner_b = w
+        .s
+        .identity
+        .upsert_from_login(&login("owner-b"))
+        .await
+        .unwrap();
+    let team_b = w
+        .s
+        .tenants
+        .create_team(&Actor::user(owner_b.id), "Beta".into())
+        .await
+        .unwrap();
+    let ctx_b = ctx(team_b.id, owner_b.id);
+    w.s.apps
+        .set_tenant_approval(
+            team_b.id,
+            ApprovalChange {
+                public_apps: Some(true),
+                custom_domains: None,
+                by: "admin@ruum.test".into(),
+            },
+        )
+        .await
+        .unwrap();
+    let proj_b = w
+        .s
+        .nodes
+        .create(
+            &ctx_b,
+            NewNode {
+                parent_id: team_b.root_node_id,
+                name: "B Project".into(),
+                kind: NodeKind::Folder,
+                node_type: None,
+                link: None,
+                on_conflict: OnConflict::Fail,
+            },
+        )
+        .await
+        .unwrap()
+        .value
+        .id;
+
+    // Tenant B cannot publish tenant A's app (looks like a missing node: 404).
+    let err = api_error(
+        w.s.publications
+            .update(
+                &ctx_b,
+                proj_b,
+                UpdatePublicationRequest {
+                    audience: Audience::Public,
+                    items: vec![app_item(w.app)],
+                },
+                None,
+            )
+            .await
+            .unwrap_err(),
+    );
+    assert_eq!(err.code, ErrorCode::NotFound);
+
+    // Publishing tenant A's app gives tenant B nothing on tenant B's context.
+    w.s.publications
+        .update(
+            &w.owner_ctx(),
+            w.project,
+            UpdatePublicationRequest {
+                audience: Audience::SignedIn,
+                items: vec![app_item(w.app)],
+            },
+            None,
+        )
+        .await
+        .unwrap();
+    let err = api_error(w.s.nodes.get(&ctx_b, w.app).await.unwrap_err());
+    assert_eq!(err.code, ErrorCode::NotFound);
+    let err = api_error(w.s.publications.get(&ctx_b, w.project).await.unwrap_err());
+    assert_eq!(err.code, ErrorCode::NotFound);
+}
+
+/// Postgres end-to-end test: `PgPublicationStore` atomic save + outbox + `PgNodeStore` move,
+/// trash and purge cleanup + tenant isolation.
+#[sqlx::test(migrations = "../../migrations")]
+async fn postgres_publication_lifecycle_and_isolation(pool: sqlx::PgPool) {
+    let mut s = Services::in_memory();
+    let authz = Arc::new(MemoryAuthz::default());
+    s.authz = authz.clone();
+    s.freshness = Arc::new(crate::authz::outbox::PgFreshness::new(pool.clone()));
+    s.journal = Arc::new(crate::journal::postgres::PgJournal::new(pool.clone()));
+    let nodes: Arc<dyn NodeStore> = Arc::new(crate::nodes::postgres::PgNodeStore::new(
+        pool.clone(),
+        authz.clone(),
+    ));
+    s.nodes = nodes.clone();
+    s.typed_nodes = Arc::new(crate::providers::postgres::PgTypedNodeStore::new(
+        pool.clone(),
+    ));
+    let id_settings = crate::identity::setup::IdentitySettings::default();
+    crate::identity::setup::install(&mut s, &id_settings, Some(pool.clone())).unwrap();
+    crate::apps::install(&mut s, crate::apps::AppParts::postgres(pool.clone())).unwrap();
+    install_postgres(&mut s, pool.clone());
+
+    let w = world_with(s, authz).await;
+    let anon = SubjectRef::anonymous("pg-visitor");
+
+    // Publish app -> tuple in authz, access raised to Public, stored in Postgres.
+    let (pub_row, rev) = w
+        .s
+        .publications
+        .update(
+            &w.owner_ctx(),
+            w.project,
+            UpdatePublicationRequest {
+                audience: Audience::Public,
+                items: vec![app_item(w.app)],
+            },
+            None,
+        )
+        .await
+        .unwrap();
+    assert_eq!(pub_row.audience, Audience::Public);
+    assert!(
+        w.authz
+            .check(&anon, "view", &ObjectRef::node(w.app), None)
+            .await
+            .unwrap()
+    );
+    assert!(
+        !w.authz
+            .check(&anon, "view", &ObjectRef::node(w.project), None)
+            .await
+            .unwrap()
+    );
+    let app_row = w.s.apps.store().get_app(w.team.id, w.app).await.unwrap().unwrap();
+    assert_eq!(app_row.settings.access, Access::Public);
+
+    // Another tenant cannot read this row even directly from the store.
+    assert!(
+        w.s
+            .publications
+            .store()
+            .get(TenantId::new(), w.project)
+            .await
+            .unwrap()
+            .is_none()
+    );
+
+    // If-Match mismatch returns 412.
+    let err = api_error(
+        w.s.publications
+            .update(
+                &w.owner_ctx(),
+                w.project,
+                UpdatePublicationRequest {
+                    audience: Audience::Private,
+                    items: Vec::new(),
+                },
+                Some(rev - 1),
+            )
+            .await
+            .unwrap_err(),
+    );
+    assert_eq!(err.code, ErrorCode::PreconditionFailed);
+
+    // Moving the app out of the project removes it and its tuple in the same transaction.
+    w.s.nodes
+        .move_node(
+            &w.owner_ctx(),
+            w.app,
+            MoveRequest {
+                parent_id: w.other_folder,
+                name: None,
+                on_conflict: OnConflict::Fail,
+                if_revision: None,
+            },
+        )
+        .await
+        .unwrap();
+    assert!(
+        !w.authz
+            .check(&anon, "view", &ObjectRef::node(w.app), None)
+            .await
+            .unwrap()
+    );
+    let app_row = w.s.apps.store().get_app(w.team.id, w.app).await.unwrap().unwrap();
+    assert_eq!(app_row.settings.access, Access::Platform);
+    let (after_move, _) = w.s.publications.get(&w.owner_ctx(), w.project).await.unwrap();
+    assert_eq!(after_move.audience, Audience::Private);
+    assert!(after_move.items.is_empty());
+
+    // Move back, republish, then trash the project folder and purge it (verifies FK cleanup).
+    w.s.nodes
+        .move_node(
+            &w.owner_ctx(),
+            w.app,
+            MoveRequest {
+                parent_id: w.project,
+                name: None,
+                on_conflict: OnConflict::Fail,
+                if_revision: None,
+            },
+        )
+        .await
+        .unwrap();
+    w.s.publications
+        .update(
+            &w.owner_ctx(),
+            w.project,
+            UpdatePublicationRequest {
+                audience: Audience::SignedIn,
+                items: vec![app_item(w.app)],
+            },
+            None,
+        )
+        .await
+        .unwrap();
+    let stranger = SubjectRef::user(UserId::new());
+    assert!(
+        w.authz
+            .check(&stranger, "view", &ObjectRef::node(w.app), None)
+            .await
+            .unwrap()
+    );
+    w.s.nodes.trash(&w.owner_ctx(), w.project, None).await.unwrap();
+    assert!(
+        !w.authz
+            .check(&stranger, "view", &ObjectRef::node(w.app), None)
+            .await
+            .unwrap()
+    );
+    w.s.nodes.purge(&w.owner_ctx(), w.project).await.unwrap();
+}

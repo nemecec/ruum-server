@@ -7,7 +7,7 @@
 //! `getAppDeployment` (in [`apps`]). Every other handler of the tag exists as a `501` stub in
 //! the submodule of its card, so later cards change only their own file: `deployments` (W-2,
 //! W-3a), `secrets` (W-4), `domains` (W-5), `approvals` (W-3b), `roles` (B-2), `apis` (B-3) and
-//! `telemetry` (the O cards). The project publication (V-1) is stubbed here.
+//! `telemetry` (the O cards). Project publication (card V-1a) lives in `routes::projects`.
 
 pub mod apis;
 pub mod approvals;
@@ -22,7 +22,6 @@ pub mod telemetry;
 
 use crate::state::AppState;
 use axum::Router;
-use axum::routing::get;
 
 pub fn router() -> Router<AppState> {
     Router::new()
@@ -34,10 +33,6 @@ pub fn router() -> Router<AppState> {
         .merge(roles::router())
         .merge(apis::router())
         .merge(telemetry::router())
-        .route(
-            "/v1/projects/{node_id}/publication",
-            get(get_project_publication).put(update_project_publication),
-        )
 }
 
 /// A stub of an operation of a later card: `501` for every caller, before any check, as the
@@ -52,6 +47,3 @@ macro_rules! stub {
     };
 }
 pub(crate) use stub;
-
-stub!(get_project_publication, "getProjectPublication");
-stub!(update_project_publication, "updateProjectPublication");

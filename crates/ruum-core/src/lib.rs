@@ -27,6 +27,7 @@ pub mod mailing;
 pub mod nodes;
 pub mod privacy;
 pub mod providers;
+pub mod publication;
 pub mod runtime;
 pub mod search;
 pub mod sharing;
