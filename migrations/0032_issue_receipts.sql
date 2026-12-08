@@ -20,12 +20,16 @@ alter table issue_reports
     -- attached records, from the gateway's trusted visit-to-record map (card G-4). The raw copy
     -- is found and decrypted only through them.
     add column if not exists raw_records jsonb not null default '[]'::jsonb,
-    -- True from the close of the issue until O-3b confirmed the release of the hold; the close
-    -- writes it with the status, and the report sweep retries the release until it succeeds.
-    add column if not exists raw_hold_release_due boolean not null default false;
+    -- The O-3b hold must follow the last committed status (released when closed, held until
+    -- `raw_copy_hold_until` when open). A close or reopen sets `raw_hold_sync_due` and counts
+    -- `raw_hold_gen` up in the status write; a sync that read generation g clears the flag only
+    -- when the generation is still g, so a stale sync leaves it set and the report sweep
+    -- reconciles again.
+    add column if not exists raw_hold_sync_due boolean not null default false,
+    add column if not exists raw_hold_gen bigint not null default 0;
 
-create index if not exists issue_reports_release_due_idx
-    on issue_reports (tenant_id, issue_node_id) where raw_hold_release_due;
+create index if not exists issue_reports_hold_sync_idx
+    on issue_reports (tenant_id, issue_node_id) where raw_hold_sync_due;
 
 -- 2. Indexes for the `reporter_email` deletion sweep (30 days after close) and for listing
 --    reveal requests of an issue.

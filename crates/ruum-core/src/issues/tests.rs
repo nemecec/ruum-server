@@ -2278,10 +2278,11 @@ async fn receipt_tokens_are_isolated_across_tenants() {
     assert_eq!(rb_after.reveal_requests[0].id, req_b.id);
 }
 
-/// Card X-2 (Kimi review, finding 3): a hold release that fails after the close stays due and
-/// the report sweep retries it until O-3b confirms it.
+/// Card X-2 (Kimi review, finding 3, and its re-check): the O-3b hold follows the committed
+/// status. A sync that fails stays due and the report sweep retries it; a sync that read an older
+/// generation leaves the flag set, so the sweep reconciles to the newest status.
 #[tokio::test]
-async fn a_failed_release_after_close_is_retried_by_the_sweep() {
+async fn the_hold_follows_the_committed_status_and_the_sweep_retries() {
     let w = world().await;
     let raw = Arc::new(MemoryRawCopy::new());
     w.s.issues.set_raw_copy(raw.clone());
@@ -2298,28 +2299,47 @@ async fn a_failed_release_after_close_is_retried_by_the_sweep() {
         now,
     )
     .await;
-    raw.fail_holds(true);
-    w.update(&w.m(), issue.node.id, json!({ "status": "closed" }))
-        .await
-        .unwrap();
-    let row = |w: &World| {
-        let store = w.s.issues.store().clone();
-        let (t, i) = (w.team.id, issue.node.id);
+    let store = w.s.issues.store().clone();
+    let (t, i) = (w.team.id, issue.node.id);
+    let row = || {
+        let store = store.clone();
         async move { store.report_full(t, i).await.unwrap().unwrap() }
     };
-    assert!(row(&w).await.raw_hold_release_due);
-    assert_eq!(raw.released_count(w.team.id, issue.node.id), 0);
 
-    // While O-3b fails, the sweep keeps the release due.
+    // The release after the close fails: the sync stays due.
+    raw.fail_holds(true);
+    w.update(&w.m(), i, json!({ "status": "closed" }))
+        .await
+        .unwrap();
+    assert!(row().await.raw_hold_sync_due);
+    assert_eq!(raw.released_count(t, i), 0);
     let s1 = w.s.issues.sweep_reports(&w.s, crate::now()).await.unwrap();
-    assert_eq!(s1.releases_retried, 0);
-    assert!(row(&w).await.raw_hold_release_due);
+    assert_eq!(s1.holds_synced, 0);
+    assert!(row().await.raw_hold_sync_due);
 
+    // O-3b works again: the sweep releases the hold and clears the flag.
     raw.fail_holds(false);
     let s2 = w.s.issues.sweep_reports(&w.s, crate::now()).await.unwrap();
-    assert_eq!(s2.releases_retried, 1);
-    assert_eq!(raw.released_count(w.team.id, issue.node.id), 1);
-    assert!(!row(&w).await.raw_hold_release_due);
+    assert_eq!(s2.holds_synced, 1);
+    assert_eq!(raw.released_count(t, i), 1);
+    assert!(!row().await.raw_hold_sync_due);
     let s3 = w.s.issues.sweep_reports(&w.s, crate::now()).await.unwrap();
-    assert_eq!(s3.releases_retried, 0);
+    assert_eq!(s3.holds_synced, 0);
+
+    // A stale sync: it read the closed state (generation g), then a reopen committed. Finishing
+    // generation g leaves the flag set, and the sweep holds again for the open issue.
+    let closed = row().await;
+    w.update(&w.m(), i, json!({ "status": "open" }))
+        .await
+        .unwrap();
+    assert!(raw.hold_until(t, i).is_some());
+    store
+        .finish_hold_sync(t, i, closed.raw_hold_gen)
+        .await
+        .unwrap();
+    assert!(row().await.raw_hold_sync_due);
+    let s4 = w.s.issues.sweep_reports(&w.s, crate::now()).await.unwrap();
+    assert_eq!(s4.holds_synced, 1);
+    assert!(raw.hold_until(t, i).is_some());
+    assert!(!row().await.raw_hold_sync_due);
 }

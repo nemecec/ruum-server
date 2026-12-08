@@ -965,8 +965,8 @@ impl IssueService {
                 Err(e) => return Err(e),
             }
         };
-        if let Some(after) = release_hold {
-            self.apply_hold_after_write(s, ctx.tenant, id, after).await;
+        if release_hold {
+            self.sync_hold(s, ctx.tenant, id).await;
         }
         let status = crate::providers::ProviderStatus {
             node_id: id,
@@ -997,12 +997,7 @@ impl IssueService {
         id: NodeId,
         req: &UpdateIssue,
         if_revision: Option<i64>,
-    ) -> Result<(
-        IssueContent,
-        IssueRow,
-        VersionWrite,
-        Option<super::reports::HoldAfterWrite>,
-    )> {
+    ) -> Result<(IssueContent, IssueRow, VersionWrite, bool)> {
         let (mut content, head) = self.content_of(ctx.tenant, id).await?;
         let now = crate::now();
         let from = content.status;
@@ -1047,7 +1042,7 @@ impl IssueService {
             .ok_or_else(super::store::not_ready)?;
         row.apply(&content, now);
         let status_change = (from != content.status).then_some((from, content.status, "manual"));
-        let (report_hold, release_hold) = self
+        let report_hold = self
             .plan_report_hold_change(
                 s,
                 ctx.tenant,
@@ -1067,7 +1062,8 @@ impl IssueService {
             status_change,
             report_hold,
         };
-        Ok((content, row, write, release_hold))
+        let sync_hold = write.report_hold.is_some();
+        Ok((content, row, write, sync_hold))
     }
 
     /// `listIssueEvents` (see the module docs).

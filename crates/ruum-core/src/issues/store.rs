@@ -145,8 +145,10 @@ pub struct FullReportRow {
     pub revealed: Value,
     pub refused_fields: Vec<String>,
     pub created_at: OffsetDateTime,
-    /// The issue closed and O-3b has not confirmed the release of the hold yet.
-    pub raw_hold_release_due: bool,
+    /// The O-3b hold has not been synced with the last committed status yet.
+    pub raw_hold_sync_due: bool,
+    /// Counts the status changes that move the hold (close, reopen).
+    pub raw_hold_gen: i64,
 }
 
 impl FullReportRow {
@@ -234,13 +236,13 @@ pub struct ExpiredHold {
 }
 
 /// Result of [`IssueStore::sweep_reports`].
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct SweepResult {
     pub emails_deleted: u64,
     pub expired_holds: Vec<ExpiredHold>,
-    /// Reports of closed issues whose hold release is not confirmed (at most a page), with the
-    /// app of their issue.
-    pub due_releases: Vec<(Option<NodeId>, FullReportRow)>,
+    /// Reports whose O-3b hold is not synced with the status (at most a page), with the app and
+    /// the status of their issue.
+    pub due_syncs: Vec<(Option<NodeId>, IssueStatus, FullReportRow)>,
 }
 
 /// A new report row: for tests and the fixtures until X-2 and G-4 write reports.
@@ -490,8 +492,10 @@ pub trait IssueStore: Send + Sync {
     /// `raw_copy_hold_until` values (`<= now`).
     async fn sweep_reports(&self, now: OffsetDateTime) -> Result<SweepResult>;
 
-    /// O-3b confirmed the release of the hold of the report of `node`.
-    async fn clear_release_due(&self, tenant: TenantId, node: NodeId) -> Result<()>;
+    /// O-3b follows the state of generation `generation`: clears `raw_hold_sync_due` when the
+    /// generation is unchanged, and sets it when a later status change came in between.
+    async fn finish_hold_sync(&self, tenant: TenantId, node: NodeId, generation: i64)
+    -> Result<()>;
 
     /// Display name (node name) of an app in this tenant, for reveal-request emails.
     async fn app_name(&self, tenant: TenantId, app: NodeId) -> Result<Option<String>>;

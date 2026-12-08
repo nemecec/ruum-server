@@ -19,7 +19,7 @@ use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 use std::collections::{BTreeMap, HashMap, HashSet};
-use std::sync::{Arc, Mutex};
+use std::sync::Mutex;
 use time::{Duration, OffsetDateTime};
 use uuid::Uuid;
 
@@ -441,8 +441,8 @@ impl std::fmt::Debug for FiledReport {
 pub struct ReportSweep {
     pub emails_deleted: u64,
     pub holds_expired: u64,
-    /// Hold releases of closed issues done by the sweep (a release after the close failed).
-    pub releases_retried: u64,
+    /// O-3b holds the sweep synced with their issue's status (after a failed or stale sync).
+    pub holds_synced: u64,
 }
 
 fn check_visit_id(v: &str) -> Result<()> {
@@ -608,13 +608,15 @@ impl IssueService {
     /// Computes the `issue_reports` hold/email update when an issue's status changes (card X-2):
     ///
     /// - Closing (`from != Closed`, `to == Closed`): clears `raw_copy_hold_until` and schedules
-    ///   `reporter_email` deletion for `now + 30 days`; the caller releases the O-3b hold after
-    ///   the write (the returned [`ReportRawCopy`]).
+    ///   `reporter_email` deletion for `now + 30 days`.
     /// - Reopening (`from == Closed`, `to != Closed`): if `now < report.created_at + 30 days` (so
-    ///   the 30-day hold window can still apply), clears `reporter_email_delete_at` and holds the
-    ///   raw copy again up to `report.created_at + 30 days` when it still exists. Once 30 days
-    ///   have passed since the report, reopening neither holds again nor stops the email
+    ///   the 30-day hold window can still apply) and the raw copy still exists, clears
+    ///   `reporter_email_delete_at` and shows the hold until `report.created_at + 30 days`. Once
+    ///   30 days have passed since the report, reopening neither holds again nor stops the email
     ///   deletion (the 30-day cap and data minimisation).
+    ///
+    /// Only reads here: the O-3b hold follows the committed status afterwards
+    /// ([`Self::sync_hold`]), so a refused write (`412`) changes no hold (Kimi review of X-2).
     #[allow(clippy::too_many_arguments)]
     pub(crate) async fn plan_report_hold_change(
         &self,
@@ -625,106 +627,106 @@ impl IssueService {
         from: super::IssueStatus,
         to: super::IssueStatus,
         now: OffsetDateTime,
-    ) -> Result<(Option<ReportHoldChange>, Option<HoldAfterWrite>)> {
+    ) -> Result<Option<ReportHoldChange>> {
         if from == to {
-            return Ok((None, None));
+            return Ok(None);
         }
         let Some(report) = self.store().report_full(tenant, issue_id).await? else {
-            return Ok((None, None));
+            return Ok(None);
         };
-        let raw = report_raw_copy(tenant, app_id, &report);
         if to == super::IssueStatus::Closed {
-            let change = ReportHoldChange::Close {
+            return Ok(Some(ReportHoldChange::Close {
                 delete_email_at: now + REPORTER_EMAIL_RETENTION,
-            };
-            return Ok((Some(change), raw.map(HoldAfterWrite::Release)));
+            }));
         }
         if from == super::IssueStatus::Closed {
             let cap = report.created_at + MAX_RAW_COPY_HOLD;
             if now < cap {
-                // Only a read here: the hold itself is set after the status write commits, so a
-                // refused write (`412`) leaves no hold behind (Kimi review of X-2, finding 3).
-                let raw = match raw {
-                    Some(raw) if self.raw_copy(s).exists(&raw).await? => Some(raw),
-                    _ => None,
+                let exists = match report_raw_copy(tenant, app_id, &report) {
+                    Some(raw) => self.raw_copy(s).exists(&raw).await?,
+                    None => false,
                 };
-                let hold_until = raw.as_ref().map(|_| cap);
-                return Ok((
-                    Some(ReportHoldChange::Reopen { hold_until }),
-                    raw.map(|r| HoldAfterWrite::Hold(r, cap)),
-                ));
+                return Ok(Some(ReportHoldChange::Reopen {
+                    hold_until: exists.then_some(cap),
+                }));
             }
         }
-        Ok((None, None))
+        Ok(None)
     }
 
-    /// Applies the hold change of a status change after its write committed. A release that
-    /// fails stays due (`issue_reports.raw_hold_release_due`) and the report sweep retries it.
-    pub(crate) async fn apply_hold_after_write(
+    /// Makes the O-3b hold of one report follow its last committed status: released when the
+    /// issue is closed, held until `raw_copy_hold_until` when it is open. The flag
+    /// `raw_hold_sync_due` is cleared only when no status change came in between (the
+    /// generation); else it stays set and the report sweep syncs again.
+    async fn sync_report_hold(
         &self,
         s: &Services,
-        tenant: TenantId,
-        issue: NodeId,
-        after: HoldAfterWrite,
-    ) {
-        let rc = self.raw_copy(s);
-        let result = match after {
-            HoldAfterWrite::Release(raw) => match rc.hold(&raw, None).await {
-                Ok(()) => self.store().clear_release_due(tenant, issue).await,
-                Err(e) => Err(e),
-            },
-            HoldAfterWrite::Hold(raw, until) => rc.hold(&raw, Some(until)).await,
-        };
+        app: Option<NodeId>,
+        status: super::IssueStatus,
+        report: &FullReportRow,
+        now: OffsetDateTime,
+    ) -> Result<()> {
+        let (tenant, issue) = (report.tenant_id, report.issue_node_id);
+        if let Some(raw) = report_raw_copy(tenant, app, report) {
+            let until = if status == super::IssueStatus::Closed {
+                None
+            } else {
+                report.raw_copy_hold_until.filter(|t| *t > now)
+            };
+            self.raw_copy(s).hold(&raw, until).await?;
+        }
+        self.store()
+            .finish_hold_sync(tenant, issue, report.raw_hold_gen)
+            .await
+    }
+
+    /// [`Self::sync_report_hold`] for `issue` after its status write committed, from fresh
+    /// reads. A failure is logged; the flag stays set and the report sweep retries.
+    pub(crate) async fn sync_hold(&self, s: &Services, tenant: TenantId, issue: NodeId) {
+        let result = async {
+            let (Some(row), Some(report)) = (
+                self.store().get(tenant, issue).await?,
+                self.store().report_full(tenant, issue).await?,
+            ) else {
+                return Ok(());
+            };
+            self.sync_report_hold(s, row.app_node_id, row.status, &report, crate::now())
+                .await
+        }
+        .await;
         if let Err(e) = result {
             tracing::warn!(
                 %tenant,
                 %issue,
                 error = %e,
-                "changing the raw-copy hold after an issue status change failed"
+                "syncing the raw-copy hold after an issue status change failed; the sweep retries"
             );
         }
     }
 
     /// Deletes due `reporter_email` values (30 days after close), clears the shown hold time of
-    /// holds that reached their end (O-3b ends a hold at its `until` by itself), and retries the
-    /// hold releases of closed issues that O-3b has not confirmed.
+    /// holds that reached their end (O-3b ends a hold at its `until` by itself), and syncs the
+    /// O-3b holds that do not follow their issue's status yet (a failed or stale sync).
     pub async fn sweep_reports(&self, s: &Services, now: OffsetDateTime) -> Result<ReportSweep> {
         let res = self.store().sweep_reports(now).await?;
-        let mut releases_retried = 0;
-        for (app, report) in res.due_releases {
-            let (tenant, issue) = (report.tenant_id, report.issue_node_id);
-            let released = match report_raw_copy(tenant, app, &report) {
-                Some(raw) => self.raw_copy(s).hold(&raw, None).await,
-                // Nothing names a raw copy: nothing to release.
-                None => Ok(()),
-            };
-            match released {
-                Ok(()) => {
-                    self.store().clear_release_due(tenant, issue).await?;
-                    releases_retried += 1;
-                }
+        let mut holds_synced = 0;
+        for (app, status, report) in res.due_syncs {
+            match self.sync_report_hold(s, app, status, &report, now).await {
+                Ok(()) => holds_synced += 1,
                 Err(e) => tracing::warn!(
-                    %tenant,
-                    %issue,
+                    tenant = %report.tenant_id,
+                    issue = %report.issue_node_id,
                     error = %e,
-                    "releasing the raw-copy hold of a closed issue failed; the next sweep retries"
+                    "syncing a raw-copy hold failed; the next sweep retries"
                 ),
             }
         }
         Ok(ReportSweep {
             emails_deleted: res.emails_deleted,
             holds_expired: res.expired_holds.len() as u64,
-            releases_retried,
+            holds_synced,
         })
     }
-}
-
-/// What a status change does to the O-3b hold once its write committed.
-pub(crate) enum HoldAfterWrite {
-    /// The issue closed: release the hold.
-    Release(ReportRawCopy),
-    /// The issue reopened within 30 days of the report: hold until then.
-    Hold(ReportRawCopy, OffsetDateTime),
 }
 
 /// Runs [`IssueService::sweep_reports`] every `every`, for ever.
