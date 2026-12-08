@@ -411,10 +411,14 @@ pub trait PublicationStore: Send + Sync {
 ///
 /// The Postgres node store runs [`postgres::cleanup_after_move`] and
 /// [`postgres::cleanup_after_trash`] directly inside its own database transaction instead.
+///
+/// An implementation may write the tuples itself, under its own write lock, and return no
+/// updates: the in-memory store does, so a later save's tuple is never undone by an older
+/// cleanup (Kimi re-check of V-1a). The caller applies whatever updates are returned.
 #[async_trait]
 pub trait PublicationCleanup: Send + Sync {
     /// Removes any published items in `moved_subtree` whose project folder is no longer in
-    /// `new_ancestors`. Returns relationship updates to apply.
+    /// `ancestors_of`. Returns relationship updates the caller still applies.
     async fn on_moved(
         &self,
         ctx: &Context,
@@ -423,7 +427,7 @@ pub trait PublicationCleanup: Send + Sync {
     ) -> Result<Vec<RelationshipUpdate>>;
 
     /// Removes any published items in `trashed_ids` (and clears any publication whose project
-    /// folder is in `trashed_ids`). Returns relationship updates to apply.
+    /// folder is in `trashed_ids`). Returns relationship updates the caller still applies.
     async fn on_trashed(
         &self,
         ctx: &Context,
