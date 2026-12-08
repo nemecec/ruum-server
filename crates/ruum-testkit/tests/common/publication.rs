@@ -47,9 +47,10 @@ async fn has_public_tuple(cx: &Ctx, node: NodeId) -> Result<bool, Fail> {
 pub fn cases() -> Vec<Case> {
     vec![
         case!(
-            unpublishable_items_refused_with_422_and_no_tuples,
-            &["updateProjectPublication", "createNode", "createApp"],
-            |cx: Ctx| async move {
+            "unpublishable_items_refused_with_422_and_no_tuples",
+            ["updateProjectPublication", "createNode", "createApp"],
+            "a folder, a file, an issue node, the issues and repo kinds, a database (it can have branch children), a mismatched kind and an app outside the project are 422 validation_failed with hint item_not_publishable at /items/0, and no public tuple is written (card V-1a)",
+            |cx| {
                 let tid = cx.a().id;
                 let projects = cx.a().projects;
                 // Make a subfolder inside Projects and an app outside Projects (under Archive).
@@ -76,14 +77,21 @@ pub fn cases() -> Vec<Case> {
                         &[202],
                     )
                     .await?;
-                let outside_id: NodeId = serde_json::from_value(outside_app["app"]["node"]["id"].clone())
-                    .map_err(|e| Fail::Failed(format!("outside app id: {e}")))?;
+                let outside_id: NodeId =
+                    serde_json::from_value(outside_app["app"]["node"]["id"].clone())
+                        .map_err(|e| Fail::Failed(format!("outside app id: {e}")))?;
 
                 let bad_items = [
                     ("folder", json!({ "node_id": sub_id, "kind": "app" })),
                     ("file", json!({ "node_id": cx.a().plan, "kind": "app" })),
-                    ("issue as app", json!({ "node_id": cx.a().issue, "kind": "app" })),
-                    ("issues kind", json!({ "node_id": projects, "kind": "issues" })),
+                    (
+                        "issue as app",
+                        json!({ "node_id": cx.a().issue, "kind": "app" }),
+                    ),
+                    (
+                        "issues kind",
+                        json!({ "node_id": projects, "kind": "issues" }),
+                    ),
                     ("repo kind", json!({ "node_id": projects, "kind": "repo" })),
                     (
                         "database kind (has branch child_types)",
@@ -93,15 +101,25 @@ pub fn cases() -> Vec<Case> {
                             "public_schema": ["public.plants"],
                         }),
                     ),
-                    ("mismatched kind (database as app)", json!({ "node_id": cx.a().database, "kind": "app" })),
-                    ("app outside project", json!({ "node_id": outside_id, "kind": "app" })),
+                    (
+                        "mismatched kind (database as app)",
+                        json!({ "node_id": cx.a().database, "kind": "app" }),
+                    ),
+                    (
+                        "app outside project",
+                        json!({ "node_id": outside_id, "kind": "app" }),
+                    ),
                 ];
 
                 for (label, item) in bad_items {
                     let err = cx
                         .refused(
                             Who::Owner,
-                            put_pub(tid, projects, json!({ "audience": "public", "items": [item] })),
+                            put_pub(
+                                tid,
+                                projects,
+                                json!({ "audience": "public", "items": [item] }),
+                            ),
                             422,
                             &["validation_failed"],
                         )
@@ -116,7 +134,15 @@ pub fn cases() -> Vec<Case> {
                     );
                 }
 
-                for n in [projects, sub_id, cx.a().plan, cx.a().issue, cx.a().database, cx.a().app, outside_id] {
+                for n in [
+                    projects,
+                    sub_id,
+                    cx.a().plan,
+                    cx.a().issue,
+                    cx.a().database,
+                    cx.a().app,
+                    outside_id,
+                ] {
                     check!(
                         !has_public_tuple(&cx, n).await?,
                         "no public tuple should be written on {n}"
@@ -126,8 +152,8 @@ pub fn cases() -> Vec<Case> {
             }
         ),
         case!(
-            publish_app_isolation_later_nodes_copy_move_and_trash,
-            &[
+            "publish_app_isolation_later_nodes_copy_move_and_trash",
+            [
                 "getProjectPublication",
                 "updateProjectPublication",
                 "getApp",
@@ -137,7 +163,8 @@ pub fn cases() -> Vec<Case> {
                 "trashNode",
                 "restoreNode",
             ],
-            |cx: Ctx| async move {
+            "a published app is viewable by anonymous:* and gets access public; the project folder, later nodes (also in a subfolder) and a copy stay private; moving the app out removes it from the publication, its tuple and restores its access; trashing removes the tuple and restore does not publish it again (card V-1a)",
+            |cx| {
                 let tid = cx.a().id;
                 let projects = cx.a().projects;
                 let app = cx.a().app;
@@ -159,15 +186,34 @@ pub fn cases() -> Vec<Case> {
                         &[200],
                     )
                     .await?;
-                check!(published["audience"] == "public", "expected public: {published}");
-                check!(published["items"].as_array().map(|a| a.len()) == Some(1), "expected 1 item: {published}");
-                check!(can_view(&cx, &anon, app).await?, "published app must be viewable by anonymous:*");
-                check!(!can_view(&cx, &anon, projects).await?, "project folder must stay private");
-                check!(!has_public_tuple(&cx, projects).await?, "project folder must have no public tuple");
+                check!(
+                    published["audience"] == "public",
+                    "expected public: {published}"
+                );
+                check!(
+                    published["items"].as_array().map(|a| a.len()) == Some(1),
+                    "expected 1 item: {published}"
+                );
+                check!(
+                    can_view(&cx, &anon, app).await?,
+                    "published app must be viewable by anonymous:*"
+                );
+                check!(
+                    !can_view(&cx, &anon, projects).await?,
+                    "project folder must stay private"
+                );
+                check!(
+                    !has_public_tuple(&cx, projects).await?,
+                    "project folder must have no public tuple"
+                );
 
                 // App live access is now `public` through APP-1's path.
                 let app_view = cx
-                    .ok(Who::Owner, RequestSpec::get(format!("/v1/apps/{app}")).tenant(tid), &[200])
+                    .ok(
+                        Who::Owner,
+                        RequestSpec::get(format!("/v1/apps/{app}")).tenant(tid),
+                        &[200],
+                    )
                     .await?;
                 check!(
                     app_view["settings"]["access"] == "public",
@@ -186,8 +232,9 @@ pub fn cases() -> Vec<Case> {
                         &[201],
                     )
                     .await?;
-                let later_file_id: NodeId = serde_json::from_value(later_file["node"]["id"].clone())
-                    .map_err(|e| Fail::Failed(format!("later file id: {e}")))?;
+                let later_file_id: NodeId =
+                    serde_json::from_value(later_file["node"]["id"].clone())
+                        .map_err(|e| Fail::Failed(format!("later file id: {e}")))?;
                 let sub = cx
                     .ok(
                         Who::Owner,
@@ -212,11 +259,18 @@ pub fn cases() -> Vec<Case> {
                         &[201],
                     )
                     .await?;
-                let nested_file_id: NodeId = serde_json::from_value(nested_file["node"]["id"].clone())
-                    .map_err(|e| Fail::Failed(format!("nested file id: {e}")))?;
+                let nested_file_id: NodeId =
+                    serde_json::from_value(nested_file["node"]["id"].clone())
+                        .map_err(|e| Fail::Failed(format!("nested file id: {e}")))?;
                 for n in [later_file_id, sub_id, nested_file_id] {
-                    check!(!can_view(&cx, &anon, n).await?, "later node {n} must not be readable by anonymous:*");
-                    check!(!can_view(&cx, &stranger, n).await?, "later node {n} must not be readable by user:*");
+                    check!(
+                        !can_view(&cx, &anon, n).await?,
+                        "later node {n} must not be readable by anonymous:*"
+                    );
+                    check!(
+                        !can_view(&cx, &stranger, n).await?,
+                        "later node {n} must not be readable by user:*"
+                    );
                 }
 
                 // Copy of the published app stays private.
@@ -231,8 +285,14 @@ pub fn cases() -> Vec<Case> {
                     .await?;
                 let copied_id: NodeId = serde_json::from_value(copied["node"]["id"].clone())
                     .map_err(|e| Fail::Failed(format!("copied id: {e}")))?;
-                check!(!can_view(&cx, &anon, copied_id).await?, "copy of published app must stay private");
-                check!(!can_view(&cx, &stranger, copied_id).await?, "copy of published app must stay private to user:*");
+                check!(
+                    !can_view(&cx, &anon, copied_id).await?,
+                    "copy of published app must stay private"
+                );
+                check!(
+                    !can_view(&cx, &stranger, copied_id).await?,
+                    "copy of published app must stay private to user:*"
+                );
 
                 // Moving the app out of the project removes it from the publication and removes its tuple.
                 cx.ok(
@@ -243,12 +303,25 @@ pub fn cases() -> Vec<Case> {
                     &[200],
                 )
                 .await?;
-                check!(!can_view(&cx, &anon, app).await?, "moved-out app must lose its anonymous:* tuple");
+                check!(
+                    !can_view(&cx, &anon, app).await?,
+                    "moved-out app must lose its anonymous:* tuple"
+                );
                 let after_move = cx.ok(Who::Owner, get_pub(tid, projects), &[200]).await?;
-                check!(after_move["audience"] == "private", "expected private after last item moved out: {after_move}");
-                check!(after_move["items"].as_array().map(|a| a.is_empty()) == Some(true), "expected empty items: {after_move}");
+                check!(
+                    after_move["audience"] == "private",
+                    "expected private after last item moved out: {after_move}"
+                );
+                check!(
+                    after_move["items"].as_array().map(|a| a.is_empty()) == Some(true),
+                    "expected empty items: {after_move}"
+                );
                 let app_after_move = cx
-                    .ok(Who::Owner, RequestSpec::get(format!("/v1/apps/{app}")).tenant(tid), &[200])
+                    .ok(
+                        Who::Owner,
+                        RequestSpec::get(format!("/v1/apps/{app}")).tenant(tid),
+                        &[200],
+                    )
                     .await?;
                 check!(
                     app_after_move["settings"]["access"] == "platform",
@@ -277,14 +350,20 @@ pub fn cases() -> Vec<Case> {
                     &[200],
                 )
                 .await?;
-                check!(can_view(&cx, &stranger, app).await?, "republished app should be viewable by user:*");
+                check!(
+                    can_view(&cx, &stranger, app).await?,
+                    "republished app should be viewable by user:*"
+                );
                 cx.ok(
                     Who::Owner,
                     RequestSpec::post(format!("/v1/nodes/{app}/trash")).tenant(tid),
                     &[200],
                 )
                 .await?;
-                check!(!can_view(&cx, &stranger, app).await?, "trashed app must lose its user:* tuple");
+                check!(
+                    !can_view(&cx, &stranger, app).await?,
+                    "trashed app must lose its user:* tuple"
+                );
                 cx.ok(
                     Who::Owner,
                     RequestSpec::post(format!("/v1/nodes/{app}/restore"))
@@ -293,14 +372,18 @@ pub fn cases() -> Vec<Case> {
                     &[200],
                 )
                 .await?;
-                check!(!can_view(&cx, &stranger, app).await?, "restored app must stay private");
+                check!(
+                    !can_view(&cx, &stranger, app).await?,
+                    "restored app must stay private"
+                );
                 Ok(())
             }
         ),
         case!(
-            approval_role_agent_if_match_and_private_audience,
-            &["getProjectPublication", "updateProjectPublication"],
-            |cx: Ctx| async move {
+            "approval_role_agent_if_match_and_private_audience",
+            ["getProjectPublication", "updateProjectPublication"],
+            "an agent is 403 user_required, a member is 403 tenant_admin_required, no approval is 403 public_apps_not_allowed, a stale If-Match is 412, and audience private removes every tuple (card V-1a)",
+            |cx| {
                 let tid = cx.a().id;
                 let projects = cx.a().projects;
                 let app = cx.a().app;
@@ -428,7 +511,10 @@ pub fn cases() -> Vec<Case> {
                     &[200],
                 )
                 .await?;
-                check!(can_view(&cx, &stranger, app).await?, "signed_in tuple must exist");
+                check!(
+                    can_view(&cx, &stranger, app).await?,
+                    "signed_in tuple must exist"
+                );
 
                 cx.ok(
                     Who::Owner,
@@ -436,15 +522,26 @@ pub fn cases() -> Vec<Case> {
                     &[200],
                 )
                 .await?;
-                check!(!can_view(&cx, &stranger, app).await?, "audience private must remove every tuple");
-                check!(!has_public_tuple(&cx, app).await?, "no public tuple left on app");
+                check!(
+                    !can_view(&cx, &stranger, app).await?,
+                    "audience private must remove every tuple"
+                );
+                check!(
+                    !has_public_tuple(&cx, app).await?,
+                    "no public tuple left on app"
+                );
                 Ok(())
             }
         ),
         case!(
-            cross_tenant_isolation_for_publications,
-            &["updateProjectPublication", "getProjectPublication", "getNode"],
-            |cx: Ctx| async move {
+            "cross_tenant_isolation_for_publications",
+            [
+                "updateProjectPublication",
+                "getProjectPublication",
+                "getNode"
+            ],
+            "an app of tenant A is a missing node in tenant B, also after tenant A publishes it, and tenant A's project publication is 404 in tenant B (card V-1a)",
+            |cx| {
                 let owner_b = cx.w.b.principal(Who::Owner).clone();
                 // Tenant B cannot publish tenant A's app in tenant B's project: looks like a missing node (404).
                 cx.refused_as(

@@ -4336,8 +4336,7 @@ export interface paths {
         /**
          * What of a project is public
          * @description The audience (`private`, `signed_in`, `public`) and the chosen items of a project folder
-         *     (design 9.9: the app, the repo, the database with its public schema, optionally the
-         *     issues). Needs `view` on the project folder.
+         *     (design 9.9). Needs `view` on the project folder.
          */
         get: operations["getProjectPublication"];
         /**
@@ -4346,11 +4345,12 @@ export interface paths {
          *     (`user:*` for `signed_in`, `anonymous:*` for `public`) on each chosen item only, never on
          *     the folder, so sessions, agent memory, logs and report data stay private. Needs `manage`
          *     on the project folder and on each item, the platform admin's approval of public apps for
-         *     the tenant (hint `public_apps_not_allowed`) and, in a team tenant, an owner or admin.
-         *     Users only. **Waits for restricted folders** (decision 8, design 16): until they exist the
-         *     operation stays planned. A database item needs a public schema (tables or views the
-         *     person names); `personal` columns of those are always the hidden-value marker for the
-         *     public. Published issues never carry report attachments (design 9.9). Writes
+         *     the tenant (hint `public_apps_not_allowed`) and, in a team tenant, an owner or admin
+         *     (hint `tenant_admin_required`). Users only. Until restricted folders exist (decision 8,
+         *     decision 0009-10), only items that cannot have children can be public (a web app node);
+         *     folders, databases (which can have branch children), issues, repos, files, nodes outside
+         *     the project or mismatched kinds are refused with `422 validation_failed`,
+         *     `error.details.pointer` `/items/<n>`, hint `item_not_publishable`. Writes
          *     `project.publication_changed`.
          */
         put: operations["updateProjectPublication"];
