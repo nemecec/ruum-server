@@ -320,3 +320,367 @@ async fn a_second_authorization_header_never_passes() {
         "the platform token reached the app"
     );
 }
+
+// ---------------------------------------------------------------------------------------------
+// Partner API keys at the gateway edge (card B-3a).
+// ---------------------------------------------------------------------------------------------
+
+/// A valid partner API key reaches the live app with `Authorization` stripped, a verified
+/// `Ruum-User` token (`actor: partner`, `sub: partner:<key-id>`, `name`, `api`, `scopes`, no
+/// roles), no visit cookie, `last_used_at` updated, and per-key rate limiting (`429` with
+/// `Retry-After`).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_partner_key_works_strips_auth_rate_limits_and_updates_last_used() {
+    use ruum_core::apps::apis::CreateAppApiKey;
+    use ruum_testkit::gateway::token::{Expect, verify_user_token};
+
+    let w = World::new().await.unwrap();
+    let (t, a, _, host) = app_scene(&w).await;
+    let live = w
+        .seed_deployment(
+            &a,
+            Env::Live,
+            &gateway::files(&[("index.html", b"hi")]),
+            None,
+        )
+        .await
+        .unwrap();
+    w.set_live(&a, &live).await.unwrap();
+    let echo = gateway::Echo::start().await;
+    w.set_upstream(&live, &echo.url).await.unwrap();
+
+    let (k1_id, k1) = w
+        .create_partner_key_with(
+            &a,
+            CreateAppApiKey {
+                name: "ERP sync".into(),
+                api: "orders".into(),
+                scopes: vec!["orders.read".into()],
+                rate_limit_per_minute: 2,
+                expires_in_days: 30,
+            },
+        )
+        .await
+        .unwrap();
+    let (_, k2) = w
+        .create_partner_key_with(
+            &a,
+            CreateAppApiKey {
+                name: "BI export".into(),
+                api: "orders".into(),
+                scopes: vec!["orders.write".into()],
+                rate_limit_per_minute: 2,
+                expires_in_days: 30,
+            },
+        )
+        .await
+        .unwrap();
+
+    let send = |secret: &str, path: &str| {
+        let req = Req::get(&host, path).header("Authorization", &format!("Bearer {secret}"));
+        let addr = w.gateway;
+        async move { gateway::http::send(addr, &req, Duration::from_secs(20)).await.unwrap() }
+    };
+
+    let r1 = send(k1.expose(), "/api/orders").await;
+    let v1 = gateway::echoed("partner request 1", &r1).unwrap();
+    assert!(
+        gateway::echoed_header(&v1, "authorization").is_empty(),
+        "Authorization must be stripped before forwarding"
+    );
+    assert!(
+        cookie_value(&r1, "__Host-ruum_visit").is_none(),
+        "partner requests must not receive a visit cookie"
+    );
+    let user_hdrs = gateway::echoed_header(&v1, "ruum-user");
+    assert_eq!(user_hdrs.len(), 1);
+    let claims = verify_user_token(&user_hdrs[0], &w.gw.tokens.jwks(), &Expect::live(ISSUER, &a.id))
+        .expect("partner Ruum-User token must verify");
+    assert_eq!(claims["actor"], "partner");
+    assert_eq!(claims["sub"], format!("partner:{k1_id}"));
+    assert_eq!(claims["name"], "ERP sync");
+    assert_eq!(claims["api"], "orders");
+    assert_eq!(claims["scopes"], serde_json::json!(["orders.read"]));
+    assert_eq!(claims["roles"], serde_json::json!([]));
+
+    // last_used_at was recorded.
+    let tid = World::tenant_id(&t).unwrap();
+    let row = w
+        .state
+        .services
+        .apps
+        .api_keys()
+        .get(tid, k1_id)
+        .await
+        .unwrap()
+        .expect("key row");
+    assert!(row.last_used_at.is_some(), "last_used_at should be set");
+
+    // Second request with key 1 hits the limit of 2/min; third is rate-limited (429 + Retry-After).
+    let r2 = send(k1.expose(), "/api/orders").await;
+    assert_eq!(r2.status, 200);
+    let r3 = send(k1.expose(), "/api/orders").await;
+    assert_eq!(r3.status, 429);
+    let retry_after = r3
+        .header("retry-after")
+        .and_then(|s| s.parse::<u64>().ok())
+        .unwrap_or(0);
+    assert!(
+        retry_after >= 1,
+        "429 must include a positive Retry-After header"
+    );
+    assert_eq!(echo.hits(), 2, "rate-limited request must not reach the app");
+
+    // A second key on the same app has its own rate limit and still succeeds.
+    let r4 = send(k2.expose(), "/api/orders").await;
+    assert_eq!(r4.status, 200);
+    assert_eq!(echo.hits(), 3);
+}
+
+/// Revoking a partner key stops it immediately on the journal event AND within `REVOKE_BOUND`
+/// (5 s) by cache expiry alone without manual invalidation.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_revoked_partner_key_stops_working_immediately_and_within_the_ttl() {
+    use ruum_core::apps::apis::CreateAppApiKey;
+    use ruum_core::journal::EventType;
+
+    let w = World::new().await.unwrap();
+    let (t, a, _, host) = app_scene(&w).await;
+    let live = w
+        .seed_deployment(
+            &a,
+            Env::Live,
+            &gateway::files(&[("index.html", b"hi")]),
+            None,
+        )
+        .await
+        .unwrap();
+    w.set_live(&a, &live).await.unwrap();
+    let echo = gateway::Echo::start().await;
+    w.set_upstream(&live, &echo.url).await.unwrap();
+
+    let make_key = |name: &str| {
+        w.create_partner_key_with(
+            &a,
+            CreateAppApiKey {
+                name: name.into(),
+                api: "orders".into(),
+                scopes: vec!["orders.read".into()],
+                rate_limit_per_minute: 60,
+                expires_in_days: 30,
+            },
+        )
+    };
+    let (k1_id, k1) = make_key("immediate").await.unwrap();
+    let (k2_id, k2) = make_key("ttl-bound").await.unwrap();
+
+    let call = |secret: &str| {
+        let req =
+            Req::get(&host, "/api/orders").header("Authorization", &format!("Bearer {secret}"));
+        let addr = w.gateway;
+        async move { gateway::http::send(addr, &req, Duration::from_secs(20)).await.unwrap() }
+    };
+
+    // Warm the gateway cache for both keys.
+    assert_eq!(call(k1.expose()).await.status, 200);
+    assert_eq!(call(k2.expose()).await.status, 200);
+    assert_eq!(echo.hits(), 2);
+
+    // 1. Immediate invalidation on `app.api_key_revoked`.
+    w.revoke_partner_key(&a, k1_id).await.unwrap();
+    let tid = World::tenant_id(&t).unwrap();
+    let app_id = World::node_id(&a.id).unwrap();
+    w.gw.on_journal_event(
+        tid,
+        app_id,
+        EventType::AppApiKeyRevoked,
+        &serde_json::json!({ "credential_id": k1_id }),
+    );
+    let r = call(k1.expose()).await;
+    assert_eq!(r.status, 401, "revoked key must stop immediately on event");
+    assert_eq!(echo.hits(), 2);
+
+    // 2. Worst-case cache expiry without push invalidation: bounded by REVOKE_BOUND (5 s).
+    w.revoke_partner_key(&a, k2_id).await.unwrap();
+    let start = std::time::Instant::now();
+    let bound = gateway::cases_access::REVOKE_BOUND;
+    let mut refused = false;
+    while start.elapsed() <= bound {
+        let r = call(k2.expose()).await;
+        if r.status == 401 {
+            refused = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+    assert!(
+        refused,
+        "revoked partner key kept working past REVOKE_BOUND ({bound:?})"
+    );
+}
+
+/// Expired keys, preview hosts, another app in the same tenant, and another tenant's app are all
+/// refused and never reach the upstream app; cross-tenant refusal is indistinguishable from an
+/// unknown key.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_expired_or_preview_or_cross_app_or_cross_tenant_partner_key_is_refused() {
+    let w = World::new().await.unwrap();
+    let (t_a, app_a, _, host_a) = app_scene(&w).await;
+    let live_a = w
+        .seed_deployment(
+            &app_a,
+            Env::Live,
+            &gateway::files(&[("index.html", b"a")]),
+            None,
+        )
+        .await
+        .unwrap();
+    w.set_live(&app_a, &live_a).await.unwrap();
+    let echo_a = gateway::Echo::start().await;
+    w.set_upstream(&live_a, &echo_a.url).await.unwrap();
+
+    // Preview of app A.
+    let preview_a = w
+        .seed_deployment(
+            &app_a,
+            Env::Preview,
+            &gateway::files(&[("index.html", b"p")]),
+            None,
+        )
+        .await
+        .unwrap();
+    let echo_preview = gateway::Echo::start().await;
+    w.set_upstream(&preview_a, &echo_preview.url).await.unwrap();
+    let preview_host = format!("{}--garden.acme.{APPS_DOMAIN}", preview_a.short_id);
+
+    // Second app in tenant A.
+    let app_a2 = w.seed_app(&t_a, "orchard", Access::Platform).await.unwrap();
+    let live_a2 = w
+        .seed_deployment(
+            &app_a2,
+            Env::Live,
+            &gateway::files(&[("index.html", b"a2")]),
+            None,
+        )
+        .await
+        .unwrap();
+    w.set_live(&app_a2, &live_a2).await.unwrap();
+    let echo_a2 = gateway::Echo::start().await;
+    w.set_upstream(&live_a2, &echo_a2.url).await.unwrap();
+    let host_a2 = format!("orchard.acme.{APPS_DOMAIN}");
+
+    // Tenant B with its own live app.
+    let t_b = w.seed_tenant("beta").await.unwrap();
+    let app_b = w.seed_app(&t_b, "garden", Access::Platform).await.unwrap();
+    let live_b = w
+        .seed_deployment(
+            &app_b,
+            Env::Live,
+            &gateway::files(&[("index.html", b"b")]),
+            None,
+        )
+        .await
+        .unwrap();
+    w.set_live(&app_b, &live_b).await.unwrap();
+    let echo_b = gateway::Echo::start().await;
+    w.set_upstream(&live_b, &echo_b.url).await.unwrap();
+    let host_b = format!("garden.beta.{APPS_DOMAIN}");
+
+    let valid_a = w.partner_key(&app_a, "orders").await.unwrap();
+    let (_, expired_a) = w
+        .seed_expired_partner_key(&app_a, "orders", vec!["orders.read".into()])
+        .await
+        .unwrap();
+    let unknown = ruum_core::apps::apis::generate_partner_key().secret;
+
+    let call = |host: &str, secret: &str| {
+        let req =
+            Req::get(host, "/api/orders").header("Authorization", &format!("Bearer {secret}"));
+        let addr = w.gateway;
+        async move { gateway::http::send(addr, &req, Duration::from_secs(20)).await.unwrap() }
+    };
+
+    // Expired key on live app A -> 401.
+    let r = call(&host_a, expired_a.expose()).await;
+    assert_eq!(r.status, 401, "expired key must be refused");
+    assert_eq!(echo_a.hits(), 0);
+
+    // Valid key on preview of app A -> 403.
+    let r = call(&preview_host, valid_a.expose()).await;
+    assert_eq!(r.status, 403, "partner key on a preview must be refused");
+    assert_eq!(echo_preview.hits(), 0);
+
+    // Valid key of app A on app A2 -> 401.
+    let r = call(&host_a2, valid_a.expose()).await;
+    assert_eq!(r.status, 401, "partner key on another app must be refused");
+    assert_eq!(echo_a2.hits(), 0);
+
+    // Tenant A's key on tenant B's app == unknown key on tenant B's app.
+    let cross = call(&host_b, valid_a.expose()).await;
+    let nope = call(&host_b, &unknown).await;
+    assert_eq!(cross.status, 401);
+    assert_eq!(cross.status, nope.status);
+    assert_eq!(
+        cross.body, nope.body,
+        "cross-tenant key must be indistinguishable from an unknown key"
+    );
+    assert_eq!(echo_b.hits(), 0);
+}
+
+/// When a new live manifest drops `partners` from an API's audience, existing partner keys for
+/// that API stop working.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_partner_key_stops_working_when_the_live_manifest_drops_partners() {
+    let w = World::new().await.unwrap();
+    let (_, a, _, host) = app_scene(&w).await;
+    let live = w
+        .seed_deployment(
+            &a,
+            Env::Live,
+            &gateway::files(&[("index.html", b"hi")]),
+            None,
+        )
+        .await
+        .unwrap();
+    w.set_live(&a, &live).await.unwrap();
+    let echo = gateway::Echo::start().await;
+    w.set_upstream(&live, &echo.url).await.unwrap();
+
+    let key = w.partner_key(&a, "orders").await.unwrap();
+    let call = || {
+        let req = Req::get(&host, "/api/orders")
+            .header("Authorization", &format!("Bearer {}", key.expose()));
+        let addr = w.gateway;
+        async move { gateway::http::send(addr, &req, Duration::from_secs(20)).await.unwrap() }
+    };
+
+    assert_eq!(call().await.status, 200);
+    assert_eq!(echo.hits(), 1);
+
+    // Publish a new live manifest where `orders` is only open to users (no `partners`).
+    w.seed_live_with_manifest(
+        &a,
+        serde_json::json!({
+            "static": { "root": "." },
+            "apis": {
+                "orders": {
+                    "visibility": "external",
+                    "protocol": "http",
+                    "spec": "openapi/orders.yaml",
+                    "scopes": ["orders.read"],
+                    "audience": ["users"]
+                }
+            }
+        }),
+        &echo.url,
+    )
+    .await
+    .unwrap();
+
+    let r = call().await;
+    assert_eq!(
+        r.status, 403,
+        "key must be refused once the live manifest removes partners from audience"
+    );
+    assert_eq!(echo.hits(), 1);
+}

@@ -1481,8 +1481,6 @@
         "typed_node.status_changed",
         "app.domain_added",
         "app.domain_removed",
-        "app.api_key_created",
-        "app.api_key_revoked",
         "project.publication_changed"
       ]
     }

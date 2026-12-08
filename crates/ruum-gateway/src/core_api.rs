@@ -8,11 +8,11 @@
 //! 5 seconds (card G-1a). Errors fail closed: the request gets the gateway's `503` page.
 
 use async_trait::async_trait;
-use ruum_core::TenantId;
+use ruum_core::{NodeId, TenantId};
 use ruum_core::identity::app_sign_in::AppBinding;
 use ruum_core::identity::app_sign_in::wire::{
     AgentAnswer, AgentRequest, DeploymentInfo, DeploymentQuery, EndSessionRequest, PREFIX,
-    RedeemRequest, RedeemResponse, SessionInfo, SessionRequest,
+    PartnerKeyInfo, PartnerKeyQuery, RedeemRequest, RedeemResponse, SessionInfo, SessionRequest,
 };
 use std::collections::HashMap;
 use std::sync::Mutex;
@@ -45,6 +45,7 @@ pub trait CoreApi: Send + Sync {
     async fn session(&self, r: &SessionRequest) -> CoreResult<Option<SessionInfo>>;
     async fn end_session(&self, r: &EndSessionRequest) -> CoreResult<()>;
     async fn agent(&self, r: &AgentRequest) -> CoreResult<AgentAnswer>;
+    async fn partner_key(&self, q: &PartnerKeyQuery) -> CoreResult<Option<PartnerKeyInfo>>;
 }
 
 /// The core's internal listener over HTTP.
@@ -134,6 +135,11 @@ impl CoreApi for HttpCore {
             .await?
             .ok_or_else(|| CoreError("/agent: no answer".into()))
     }
+
+    async fn partner_key(&self, q: &PartnerKeyQuery) -> CoreResult<Option<PartnerKeyInfo>> {
+        let r = self.post("/partner-key", q).await?;
+        Self::json_or_none("/partner-key", r, reqwest::StatusCode::NOT_FOUND).await
+    }
 }
 
 /// A key of a credential in the caches: a hash, never the value itself.
@@ -195,6 +201,7 @@ pub struct CoreCache {
     deployments: TtlMap<(TenantId, uuid::Uuid), Option<DeploymentInfo>>,
     sessions: TtlMap<([u8; 32], AppBinding), Option<SessionInfo>>,
     agents: TtlMap<([u8; 32], AppBinding), AgentAnswer>,
+    partner_keys: TtlMap<(TenantId, NodeId, uuid::Uuid), Option<PartnerKeyInfo>>,
 }
 
 impl CoreCache {
@@ -204,6 +211,7 @@ impl CoreCache {
             deployments: TtlMap::new(),
             sessions: TtlMap::new(),
             agents: TtlMap::new(),
+            partner_keys: TtlMap::new(),
         }
     }
 
@@ -257,6 +265,36 @@ impl CoreCache {
             .await?;
         self.agents.put(k, v.clone(), CHECK_TTL);
         Ok(v)
+    }
+
+    pub async fn partner_key(
+        &self,
+        q: &PartnerKeyQuery,
+    ) -> CoreResult<Option<PartnerKeyInfo>> {
+        let k = (q.tenant_id, q.app_id, q.key_id);
+        if let Some(v) = self.partner_keys.get(&k) {
+            return Ok(v);
+        }
+        let v = self.inner.partner_key(q).await?;
+        let ttl = match &v {
+            Some(info) if !info.revoked && info.api_open => CHECK_TTL,
+            _ => REFUSAL_TTL,
+        };
+        self.partner_keys.put(k, v.clone(), ttl);
+        Ok(v)
+    }
+
+    /// Forgets cached partner key state for `(tenant, key_id)` (on `app.api_key_revoked`).
+    pub fn invalidate_partner_key(&self, tenant: TenantId, key_id: uuid::Uuid) {
+        self.partner_keys
+            .retain(|(t, _, id)| !(*t == tenant && *id == key_id));
+    }
+
+    /// Forgets cached partner key state for every key of `(tenant, app)` (on live manifest
+    /// changes, rollbacks, or trash).
+    pub fn invalidate_app_partner_keys(&self, tenant: TenantId, app: NodeId) {
+        self.partner_keys
+            .retain(|(t, a, _)| !(*t == tenant && *a == app));
     }
 
     pub async fn redeem(&self, r: &RedeemRequest) -> CoreResult<Option<RedeemResponse>> {
@@ -321,6 +359,9 @@ mod tests {
         }
         async fn agent(&self, _: &AgentRequest) -> CoreResult<AgentAnswer> {
             Ok(AgentAnswer::Foreign)
+        }
+        async fn partner_key(&self, _: &PartnerKeyQuery) -> CoreResult<Option<PartnerKeyInfo>> {
+            Ok(None)
         }
     }
 

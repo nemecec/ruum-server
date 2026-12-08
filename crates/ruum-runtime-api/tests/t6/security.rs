@@ -893,8 +893,11 @@ async fn the_exchange_rules() {
         &ruum_gateway::token::TokenSubject {
             sub: sub.clone(),
             actor: "user",
+            name: None,
             on_behalf_of: None,
             roles: vec![],
+            api: None,
+            scopes: None,
         },
     );
     c.iat -= 120;
@@ -914,8 +917,11 @@ async fn the_exchange_rules() {
         &ruum_gateway::token::TokenSubject {
             sub,
             actor: "user",
+            name: None,
             on_behalf_of: None,
             roles: vec![],
+            api: None,
+            scopes: None,
         },
     );
     c2.jti = Uuid::now_v7().to_string();
@@ -1005,8 +1011,11 @@ async fn the_exchange_rules() {
         &ruum_gateway::token::TokenSubject {
             sub: w.subject(&seed, v).await.unwrap(),
             actor: "user",
+            name: None,
             on_behalf_of: None,
             roles: vec![],
+            api: None,
+            scopes: None,
         },
     );
     ce.jti = Uuid::now_v7().to_string();

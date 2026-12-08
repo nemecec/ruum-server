@@ -42,10 +42,12 @@
 //!
 //! Fail closed: parts of a node22 manifest whose cards are not built refuse the deployment
 //! before the answer (`409 runtime_not_ready` with the pointer): `static` (the gateway does not
-//! serve static files next to a server yet), `jobs` (R-5), `events` (R-6), `apis` (B-3) and
-//! `egress.allow` (no runtime path narrows the egress proxy's allow list yet: the app would get
-//! more than it asked for; also an empty list) and `resources.min_instances` above zero (an
-//! always-on instance would outlive a retired deployment until a stop reaches it).
+//! serve static files next to a server yet), `jobs` (R-5), `events` (R-6), `apis` entries with
+//! `visibility: internal` (B-3b) or `protocol: events` (R-6) — `external` `http` APIs are
+//! accepted by card B-3a — and `egress.allow` (no runtime path narrows the egress proxy's allow
+//! list yet: the app would get more than it asked for; also an empty list) and
+//! `resources.min_instances` above zero (an always-on instance would outlive a retired deployment
+//! until a stop reaches it).
 
 use super::super::AppService;
 use super::super::plan::AppPlanLimits;
@@ -153,10 +155,31 @@ pub(crate) fn refuse_unbuilt(m: &Value) -> Result<()> {
         ("static", "static files next to a node22 server"),
         ("jobs", "scheduled jobs"),
         ("events", "events"),
-        ("apis", "app APIs"),
     ] {
         if present(key) {
             return Err(not_ready(what, "runtime_not_ready", &format!("/{key}")));
+        }
+    }
+    // Card B-3a accepts `external` + `http` APIs; `internal` waits for B-3b and `events` for R-6.
+    if let Some(apis) = m.get("apis").and_then(Value::as_object) {
+        let mut names: Vec<&String> = apis.keys().collect();
+        names.sort();
+        for name in names {
+            let api = &apis[name];
+            if api.get("visibility").and_then(Value::as_str) != Some("external") {
+                return Err(not_ready(
+                    "internal app APIs",
+                    "runtime_not_ready",
+                    &format!("/apis/{name}/visibility"),
+                ));
+            }
+            if api.get("protocol").and_then(Value::as_str) != Some("http") {
+                return Err(not_ready(
+                    "event app APIs",
+                    "runtime_not_ready",
+                    &format!("/apis/{name}/protocol"),
+                ));
+            }
         }
     }
     // Any allow list, also an empty one (which asks for no egress at all): no runtime path

@@ -39,6 +39,7 @@ pub mod core_api;
 pub mod domains;
 pub mod host;
 pub mod pages;
+pub mod partner;
 pub mod proxy;
 pub mod reports;
 pub mod sandbox;
@@ -119,6 +120,10 @@ pub struct Gateway {
     pub sites: Arc<dyn static_files::SiteFiles>,
     pub upstreams: proxy::TestUpstreams,
     pub visits: session::Visits,
+    /// Narrow partner API key hash lookup with short TTL cache (card B-3a).
+    pub partner_keys: partner::PartnerKeyCache,
+    /// Per-key 1-minute rate limiter for partner API keys (card B-3a).
+    pub partner_rates: partner::PartnerRateLimiter,
     /// The core's answers where sandboxes run, and the hold of cold starts (card G-1b).
     pub sandboxes: SandboxHold,
     /// The settings of the proxy to an upstream.
@@ -145,10 +150,57 @@ impl Gateway {
             sites,
             upstreams: proxy::TestUpstreams::default(),
             visits: session::Visits::default(),
+            partner_keys: partner::PartnerKeyCache::new(Arc::new(partner::NoPartnerKeys)),
+            partner_rates: partner::PartnerRateLimiter::default(),
             sandboxes: SandboxHold::new(Arc::new(sandbox::NoSandboxes), HoldConfig::default()),
             telemetry: telemetry::TelemetryState::disabled(),
             upstream_http: proxy::client(&proxy),
             proxy,
+        }
+    }
+
+    /// Wires the narrow partner API key lookup (card B-3a: `PgPartnerKeyLookup` in production,
+    /// `MemoryPartnerKeyLookup` in tests). Without it every partner key is refused (`401`).
+    pub fn with_partner_keys(mut self, lookup: Arc<dyn partner::PartnerKeyLookup>) -> Self {
+        self.partner_keys = partner::PartnerKeyCache::new(lookup);
+        self
+    }
+
+    /// Forgets cached partner key lookups and core answers for `(tenant, key_id)` when a journal
+    /// event (`app.api_key_revoked`) arrives.
+    pub fn invalidate_partner_key(&self, tenant: ruum_core::TenantId, key_id: uuid::Uuid) {
+        self.partner_keys.invalidate_key(tenant, key_id);
+        self.core.invalidate_partner_key(tenant, key_id);
+    }
+
+    /// Handles a journal event for cache invalidation (host, deployments, and partner API keys).
+    pub fn on_journal_event(
+        &self,
+        tenant: ruum_core::TenantId,
+        app: ruum_core::NodeId,
+        event: ruum_core::journal::EventType,
+        data: &serde_json::Value,
+    ) {
+        use ruum_core::journal::EventType;
+        match event {
+            EventType::AppApiKeyRevoked => {
+                if let Some(id) = data
+                    .get("credential_id")
+                    .and_then(|v| v.as_str())
+                    .and_then(|s| s.parse::<uuid::Uuid>().ok())
+                {
+                    self.invalidate_partner_key(tenant, id);
+                }
+            }
+            EventType::AppDeployed
+            | EventType::AppRolledBack
+            | EventType::AppSettingsChanged
+            | EventType::NodeTrashed
+            | EventType::NodePurged => {
+                self.hosts.invalidate_app(tenant, app);
+                self.core.invalidate_app_partner_keys(tenant, app);
+            }
+            _ => {}
         }
     }
 
@@ -319,10 +371,17 @@ pub async fn handle(State(gw): State<Arc<Gateway>>, req: Request) -> Response {
         }
         check::Outcome::Unauthorized => return pages::unauthorized(site.look()),
         check::Outcome::Forbidden => return pages::forbidden(site.look()),
+        check::Outcome::RateLimited { retry_after } => {
+            return pages::rate_limited(site.look(), retry_after);
+        }
         check::Outcome::Unavailable => return pages::unavailable(site.look()),
         check::Outcome::BadRequest => return pages::bad_request(site.look()),
     };
-    let (visit, new_visit) = session::visit_of(req.headers());
+    let (visit, new_visit) = if matches!(visitor, check::Visitor::Partner { .. }) {
+        (String::new(), false)
+    } else {
+        session::visit_of(req.headers())
+    };
     let from = proxy::Sender {
         visitor: &visitor,
         visit: &visit,
@@ -348,20 +407,43 @@ pub(crate) fn subject_of(visitor: &check::Visitor, visit: &str) -> TokenSubject 
         check::Visitor::Anonymous => TokenSubject {
             sub: session::anonymous_subject(visit),
             actor: "anonymous",
+            name: None,
             on_behalf_of: None,
             roles: Vec::new(),
+            api: None,
+            scopes: None,
         },
         check::Visitor::User { info, .. } => TokenSubject {
             sub: info.sub.clone(),
             actor: "user",
+            name: None,
             on_behalf_of: None,
             roles: info.roles.clone(),
+            api: None,
+            scopes: None,
         },
         check::Visitor::Agent { sub, on_behalf_of } => TokenSubject {
             sub: sub.clone(),
             actor: "agent",
+            name: None,
             on_behalf_of: Some(on_behalf_of.clone()),
             roles: Vec::new(),
+            api: None,
+            scopes: None,
+        },
+        check::Visitor::Partner {
+            key_id,
+            name,
+            api,
+            scopes,
+        } => TokenSubject {
+            sub: format!("partner:{key_id}"),
+            actor: "partner",
+            name: Some(name.clone()),
+            on_behalf_of: None,
+            roles: Vec::new(),
+            api: Some(api.clone()),
+            scopes: Some(scopes.clone()),
         },
     }
 }
@@ -438,17 +520,17 @@ async fn forward_sandbox(
 /// again. These are the values of the handshake's `Ruum-User` token ([`subject_of`]), which the
 /// app keeps acting on while the WebSocket is open.
 pub(crate) fn same_visitor(then: &check::Visitor, now: &check::Visitor) -> bool {
-    use check::Visitor::{Agent, Anonymous, User};
+    use check::Visitor::{Agent, Anonymous, Partner, User};
+    let sorted = |r: &[String]| {
+        let mut v = r.to_vec();
+        v.sort();
+        v.dedup();
+        v
+    };
     match (then, now) {
         (Anonymous, Anonymous) => true,
         (User { info: a, .. }, User { info: b, .. }) => {
-            let roles = |r: &[String]| {
-                let mut v = r.to_vec();
-                v.sort();
-                v.dedup();
-                v
-            };
-            a.sub == b.sub && roles(&a.roles) == roles(&b.roles)
+            a.sub == b.sub && sorted(&a.roles) == sorted(&b.roles)
         }
         (
             Agent {
@@ -460,6 +542,20 @@ pub(crate) fn same_visitor(then: &check::Visitor, now: &check::Visitor) -> bool 
                 on_behalf_of: y,
             },
         ) => a == b && x == y,
+        (
+            Partner {
+                key_id: ka,
+                api: aa,
+                scopes: sa,
+                ..
+            },
+            Partner {
+                key_id: kb,
+                api: ab,
+                scopes: sb,
+                ..
+            },
+        ) => ka == kb && aa == ab && sorted(sa) == sorted(sb),
         _ => false,
     }
 }
@@ -480,7 +576,7 @@ pub(crate) async fn still_allowed(
     if now.resolved != site.resolved {
         return false;
     }
-    match check::check(gw, &now, headers).await {
+    match check::recheck(gw, &now, headers).await {
         check::Outcome::Pass { visitor: again, .. } => same_visitor(visitor, &again),
         _ => false,
     }

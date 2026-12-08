@@ -85,9 +85,6 @@ pub const PLANNED_OPERATIONS: &[&str] = &[
     "listAppDomains",
     "addAppDomain",
     "removeAppDomain",
-    "listAppApiKeys",
-    "createAppApiKey",
-    "revokeAppApiKey",
     "getProjectPublication",
     "updateProjectPublication",
 ];

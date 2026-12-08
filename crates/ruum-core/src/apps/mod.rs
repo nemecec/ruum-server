@@ -308,6 +308,8 @@ pub struct AppDeps {
     pub runtime: Arc<dyn crate::runtime::RuntimeDriver>,
     /// The app role grants (card B-2, [`roles`]).
     pub roles: Arc<dyn roles::RoleStore>,
+    /// The partner API keys of external app APIs (card B-3a, [`apis`]).
+    pub api_keys: Arc<dyn apis::ApiKeyStore>,
 }
 
 /// The parts of the apps area for [`install`].
@@ -321,6 +323,8 @@ pub struct AppParts {
     /// The runtime driver: the in-memory driver until card R-2a/I-4 give the real ones.
     pub runtime: Arc<dyn crate::runtime::RuntimeDriver>,
     pub roles: Arc<dyn roles::RoleStore>,
+    /// The store of partner API keys (card B-3a, [`apis`]).
+    pub api_keys: Arc<dyn apis::ApiKeyStore>,
     /// The store of the app roles of database bindings (card B-1d): the Postgres store with a
     /// pool; `None` in memory, where [`install`] builds the memory store over the memory
     /// database rows (backlog D5-9).
@@ -352,6 +356,7 @@ impl AppParts {
     pub fn memory(journal: Option<Arc<crate::journal::memory::MemoryJournal>>) -> Self {
         Self {
             roles: Arc::new(roles::memory::MemoryRoleStore::new(journal.clone())),
+            api_keys: Arc::new(apis::memory::MemoryApiKeyStore::new(journal.clone())),
             secrets: Arc::new(secrets::memory::MemorySecretStore::new(journal.clone())),
             store: Arc::new(store::memory::MemoryAppStore::new(journal)),
             usage: Arc::new(MemoryUsageSink::new()),
@@ -366,6 +371,7 @@ impl AppParts {
     pub fn postgres(pool: sqlx::PgPool) -> Self {
         Self {
             roles: Arc::new(roles::postgres::PgRoleStore::new(pool.clone())),
+            api_keys: Arc::new(apis::postgres::PgApiKeyStore::new(pool.clone())),
             secrets: Arc::new(secrets::postgres::PgSecretStore::new(pool.clone())),
             app_roles: Some(Arc::new(crate::databases::app_roles::PgAppRoleStore::new(
                 pool.clone(),
@@ -469,6 +475,7 @@ pub fn build(
         sites: parts.sites,
         runtime: parts.runtime,
         roles: parts.roles,
+        api_keys: parts.api_keys,
     }));
     // The active flags of app roles follow the live manifest, and a purge deletes the role
     // grants before the app rows (card B-2).
@@ -477,6 +484,11 @@ pub fn build(
         .deps
         .provider
         .add_purge_hook(Arc::new(service.role_purge()));
+    // A purge deletes the app's partner API keys before the app rows (card B-3a).
+    service
+        .deps
+        .provider
+        .add_purge_hook(Arc::new(service.api_key_purge()));
     // A purge deletes the app's site indexes and the file objects only it used (W2S-1).
     service
         .deps
@@ -521,6 +533,8 @@ pub struct AppService {
     /// The secret store and the tenant keys (card W-4), once [`AppService::set_secrets`] ran;
     /// without them a manifest with `secrets` is `secrets_not_ready`.
     secrets: std::sync::RwLock<Option<Arc<secrets::AppSecrets>>>,
+    /// In-process throttle for partner API key `last_used_at` updates (card B-3a).
+    pub(crate) api_key_touches: apis::LastUsedThrottle,
     /// A storage limit for every tenant instead of the plan's (the tests of the static quota).
     #[cfg(test)]
     storage_limit_override: std::sync::Mutex<Option<i64>>,
@@ -621,6 +635,7 @@ impl AppService {
             db_bindings: Default::default(),
             node22: std::sync::RwLock::new(None),
             secrets: std::sync::RwLock::new(None),
+            api_key_touches: apis::LastUsedThrottle::default(),
             #[cfg(test)]
             storage_limit_override: std::sync::Mutex::new(None),
             #[cfg(test)]

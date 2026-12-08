@@ -92,6 +92,11 @@ pub enum EventType {
     /// app node; the name, the kind and the action only, never a value. It changes no person's
     /// or agent's view of any node, so it needs no feed rule of its own.
     AppSecretChanged,
+    /// A partner API key was created for an external API of the app (card B-3a). On the app node;
+    /// the key ID, API, scopes and expiry only, never the key.
+    AppApiKeyCreated,
+    /// A partner API key was revoked (card B-3a). On the app node; the key ID and API only.
+    AppApiKeyRevoked,
     /// A person confirmed the classes of telemetry fields (card O-2). On the app node, counts
     /// per class only; it changes no person's or agent's view of any node, so it needs no feed
     /// rule of its own.
@@ -165,6 +170,8 @@ impl EventType {
         EventType::AppRoleGranted,
         EventType::AppRoleRevoked,
         EventType::AppSecretChanged,
+        EventType::AppApiKeyCreated,
+        EventType::AppApiKeyRevoked,
         EventType::AppTelemetryFieldsConfirmed,
         EventType::AppApprovalDecided,
         EventType::IssueCreated,
@@ -215,6 +222,8 @@ impl EventType {
             AppRoleGranted => "app.role_granted",
             AppRoleRevoked => "app.role_revoked",
             AppSecretChanged => "app.secret_changed",
+            AppApiKeyCreated => "app.api_key_created",
+            AppApiKeyRevoked => "app.api_key_revoked",
             AppTelemetryFieldsConfirmed => "app.telemetry_fields_confirmed",
             AppApprovalDecided => "app.approval_decided",
             IssueCreated => "issue.created",
@@ -673,6 +682,9 @@ mod tests {
                     // A rotation cannot be undone: the old value is not given back (card W-4);
                     // an agent never enters or removes a value (users only).
                     || *e == EventType::AppSecretChanged
+                    // Only a person creates partner API keys (`createAppApiKey` is users only,
+                    // card B-3a), and a revoked key is never restored.
+                    || matches!(e, EventType::AppApiKeyCreated | EventType::AppApiKeyRevoked)
                     // The nodes of a setup have their own `node.created` entries, which an
                     // undo reverts; this entry on the project names counts only (card L-2).
                     || *e == EventType::TemplateInstantiated

@@ -95,9 +95,6 @@ pub const PENDING: &[(&str, &str)] = &[
     ),
     // Receipts of reports: X-2.
     ("a_receipt_token_is_shown_once", "X-2: receipts"),
-    // Partner keys: B-3.
-    ("a_partner_key_reaches_only_its_api", "B-3: partner keys"),
-    ("a_partner_key_never_reaches_the_app", "B-3: partner keys"),
     // Custom domains: W-5.
     (
         "a_custom_domain_serves_only_when_verified",
@@ -125,10 +122,9 @@ pub fn pending_reason(case: &str) -> Option<&'static str> {
 /// and remove app roles now.
 pub const WORLD_PENDING: &[(&str, &str)] = &[];
 
-/// The world steps that may answer [`WorldError::Pending`], each with the one card it may name:
-/// a partner key (B-3). Every other step that answers `Pending` fails the case (see [`Guard`]);
-/// granting or removing an app role no longer may (B-2 is merged).
-pub const WORLD_PENDING_STEPS: &[(&str, &str)] = &[("partner_key", "B-3")];
+/// The world steps that may answer [`WorldError::Pending`], each with the one card it may name.
+/// Empty: B-2 app roles and B-3a partner keys are merged, so every world step runs.
+pub const WORLD_PENDING_STEPS: &[(&str, &str)] = &[];
 
 /// Whether a world may answer pending with `card` in `case`.
 pub fn world_pending_allowed(case: &str, card: &str) -> bool {

@@ -1464,6 +1464,7 @@ mod seed {
                     "spec": "openapi/orders.yaml",
                     "scopes": ["orders.read", "orders.write"],
                     "preview_scopes": ["orders.read"],
+                    "audience": ["users", "partners"],
                 } },
             });
             let check = ruum_core::apps::manifest::validate(
@@ -1539,6 +1540,40 @@ mod seed {
                     },
                 )
                 .await
+        })
+        .await;
+        // Partner API key of W's `orders` API (card B-3a), seeded with deterministic ID
+        // `t.app_api_key` so permission and isolation tests can target it.
+        let (s2, c, app, api_key_id, creator) = (
+            s.clone(),
+            member_ctx.clone(),
+            t.app,
+            t.app_api_key,
+            t.user_id(Who::Member),
+        );
+        step("app partner api key", async move {
+            let generated = ruum_core::apps::apis::generate_partner_key();
+            let now = ruum_core::now();
+            s2.apps
+                .api_keys()
+                .insert(
+                    &c,
+                    ruum_core::apps::apis::NewApiKey {
+                        id: api_key_id,
+                        app_id: app,
+                        name: "fixture partner key".into(),
+                        prefix: generated.prefix,
+                        key_hash: generated.key_hash,
+                        api: "orders".into(),
+                        scopes: vec!["orders.read".into()],
+                        rate_limit_per_minute: 60,
+                        created_at: now,
+                        expires_at: now + time::Duration::days(90),
+                        created_by: creator,
+                    },
+                )
+                .await
+                .map(|_| ())
         })
         .await;
 

@@ -204,6 +204,15 @@ fn provider_rules(m: &Value, plan: &AppPlanLimits, problems: &mut Vec<Problem>) 
                 format!("{role} is not a role of this app"),
             ));
         }
+        if api.get("visibility").and_then(Value::as_str) == Some("internal")
+            && api.get("audience").is_some()
+        {
+            problems.push(problem(
+                format!("/apis/{}/audience", token(name)),
+                "audience_on_internal",
+                "audience is only for external APIs",
+            ));
+        }
     }
 }
 

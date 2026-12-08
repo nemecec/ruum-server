@@ -7,6 +7,7 @@
 //! removes the `PENDING` line writes the body (it can never pass by accident).
 
 use super::echo::{WsOpen, ws_open};
+use super::token::{Expect, verify_user_token};
 use super::{
     Access, Ctx, Echo, Env, Fail, GatewayCase, REQUEST_TIMEOUT, Relation, Req, SIGN_IN_OR_REFUSED,
     WsEcho, check_security_headers, echoed, echoed_header, echoed_headers, expect_refusal, files,
@@ -662,19 +663,144 @@ pub fn cases() -> Vec<GatewayCase> {
         // ---- B-3: partner keys -------------------------------------------------------------
         case!(
             "a_partner_key_reaches_only_its_api",
-            "A partner key reaches only the external API it was made for (actor partner); on \
-             another path or another app it is refused",
+            "A partner key reaches only its live app with actor partner and its API and scopes; \
+             on a preview, another app or another tenant it is refused and never reaches the app",
             "gateway.openapi.yaml securitySchemes partnerKey; decision 0006-10",
             [],
             |cx| {
                 let s = scene(&cx, true).await?;
                 let key = cx.world.partner_key(&s.app, "orders").await?;
                 cx.secret(key.expose());
-                plan(
-                    "B-3",
-                    "call the orders API path with the key (actor partner, scopes of the key), \
-                     another path and another app's host with it (403)",
+                let auth = format!("Bearer {}", key.expose());
+
+                // 1. Live host of its own app: succeeds with verified partner Ruum-User claims.
+                let req = Req::get(&s.host, "/api/orders").header("Authorization", &auth);
+                let label = req.label();
+                let resp = cx.send(req).await?;
+                let v = echoed(&label, &resp)?;
+                let tokens = echoed_header(&v, "ruum-user");
+                gw_check!(
+                    tokens.len() == 1,
+                    "{label}: expected 1 Ruum-User header, got {}",
+                    tokens.len()
+                );
+                cx.secret(&tokens[0]);
+                let claims = verify_user_token(
+                    &tokens[0],
+                    &cx.gw.user_token_jwks,
+                    &Expect::live(&cx.gw.issuer, &s.app.id),
                 )
+                .map_err(|e| Fail::Failed(format!("{label}: partner Ruum-User failed: {e}")))?;
+                gw_check!(
+                    claims["actor"] == "partner",
+                    "{label}: expected actor partner, got {}",
+                    claims["actor"]
+                );
+                gw_check!(
+                    claims["sub"]
+                        .as_str()
+                        .is_some_and(|sub| sub.starts_with("partner:")),
+                    "{label}: expected sub partner:<key-id>"
+                );
+                gw_check!(
+                    claims["api"] == "orders",
+                    "{label}: expected api orders, got {}",
+                    claims["api"]
+                );
+                gw_check!(
+                    claims["scopes"] == json!(["orders.read"]),
+                    "{label}: expected scopes [orders.read], got {}",
+                    claims["scopes"]
+                );
+                gw_check!(
+                    claims["roles"] == json!([]),
+                    "{label}: partner token must carry no roles, got {}",
+                    claims["roles"]
+                );
+                gw_check!(
+                    resp.set_cookies()
+                        .iter()
+                        .all(|c| !c.starts_with("__Host-ruum_visit=")),
+                    "{label}: partner request must not set a visit cookie"
+                );
+
+                // 2. Preview host of the same app: refused, never reaches the preview.
+                let preview = cx
+                    .world
+                    .seed_deployment(
+                        &s.app,
+                        Env::Preview,
+                        &files(&[("index.html", &page("p"))]),
+                        None,
+                    )
+                    .await?;
+                let preview_echo = Echo::start().await;
+                cx.world.set_upstream(&preview, &preview_echo.url).await?;
+                let preview_host = cx.preview_host(&s.app, &preview);
+                let req = Req::get(&preview_host, "/api/orders").header("Authorization", &auth);
+                let label = format!("{} (preview)", req.label());
+                let resp = cx.send(req).await?;
+                expect_refusal(&label, &resp, &[401, 403])?;
+                gw_check!(
+                    preview_echo.hits() == 0,
+                    "{label}: partner key reached a preview deployment"
+                );
+
+                // 3. Another live app of the same tenant: refused, never reaches it.
+                let other_app = cx
+                    .world
+                    .seed_app(&s.tenant, "orchard", Access::Platform)
+                    .await?;
+                let other_dep = cx
+                    .world
+                    .seed_deployment(
+                        &other_app,
+                        Env::Live,
+                        &files(&[("index.html", &page("o"))]),
+                        None,
+                    )
+                    .await?;
+                cx.world.set_live(&other_app, &other_dep).await?;
+                let other_echo = Echo::start().await;
+                cx.world.set_upstream(&other_dep, &other_echo.url).await?;
+                let other_host = cx.live_host(&other_app);
+                let req = Req::get(&other_host, "/api/orders").header("Authorization", &auth);
+                let label = format!("{} (other app)", req.label());
+                let resp = cx.send(req).await?;
+                expect_refusal(&label, &resp, &[401, 403])?;
+                gw_check!(
+                    other_echo.hits() == 0,
+                    "{label}: partner key reached another app"
+                );
+
+                // 4. Another tenant's live app: refused, never reaches it.
+                let tenant_b = cx.world.seed_tenant("beta").await?;
+                let app_b = cx
+                    .world
+                    .seed_app(&tenant_b, "garden", Access::Platform)
+                    .await?;
+                let dep_b = cx
+                    .world
+                    .seed_deployment(
+                        &app_b,
+                        Env::Live,
+                        &files(&[("index.html", &page("b"))]),
+                        None,
+                    )
+                    .await?;
+                cx.world.set_live(&app_b, &dep_b).await?;
+                let echo_b = Echo::start().await;
+                cx.world.set_upstream(&dep_b, &echo_b.url).await?;
+                let host_b = cx.live_host(&app_b);
+                let req = Req::get(&host_b, "/api/orders").header("Authorization", &auth);
+                let label = format!("{} (other tenant)", req.label());
+                let resp = cx.send(req).await?;
+                expect_refusal(&label, &resp, &[401])?;
+                gw_check!(
+                    echo_b.hits() == 0,
+                    "{label}: partner key reached another tenant's app"
+                );
+                Ok(())
             }
         ),
         case!(

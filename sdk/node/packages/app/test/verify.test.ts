@@ -318,14 +318,52 @@ test("the known claims are checked against user-token.schema.json", async () => 
     claims({ chain: Array.from({ length: 4 }, () => `app:${APP_B}`) }),
     claims({ scopes: "read" }),
     claims({ scopes: [1] }),
+    claims({ api: 42 }),
+    claims({ api: "Bad-Api" }),
+    claims({ api: "" }),
   ];
   for (const c of bad) await refused(v, token(c), "bad_claims");
   // Positive control: every known optional claim with a valid value.
   const user = await v.verify(
-    token(claims({ on_behalf_of: "pairwise:aa11", chain: [`app:${APP_B}`], scopes: ["nodes:read"], node_roles: { db: "manage", docs: "comment" } })),
+    token(
+      claims({
+        on_behalf_of: "pairwise:aa11",
+        chain: [`app:${APP_B}`],
+        api: "orders",
+        scopes: ["nodes:read"],
+        node_roles: { db: "manage", docs: "comment" },
+      }),
+    ),
   );
   assert.equal(user.on_behalf_of, "pairwise:aa11");
+  assert.equal(user.api, "orders");
+  assert.deepEqual(user.scopes, ["nodes:read"]);
   assert.deepEqual(user.node_roles, { db: "manage", docs: "comment" });
+});
+
+test("partner tokens expose actor partner, sub partner:<id>, name, api and scopes", async () => {
+  const v = verifier();
+  const user = await v.verify(
+    token(
+      claims({
+        actor: "partner",
+        sub: "partner:0190b6c4-5f3e-7cc1-9a4b-1f2e3d4c5b6a",
+        name: "ERP sync",
+        api: "orders",
+        scopes: ["orders.read", "orders.write"],
+        roles: [],
+        node_roles: {},
+      }),
+    ),
+  );
+  assert.equal(user.actor, "partner");
+  assert.equal(user.actorKnown, true);
+  assert.equal(user.anonymous, false);
+  assert.equal(user.sub, "partner:0190b6c4-5f3e-7cc1-9a4b-1f2e3d4c5b6a");
+  assert.equal(user.name, "ERP sync");
+  assert.equal(user.api, "orders");
+  assert.deepEqual(user.scopes, ["orders.read", "orders.write"]);
+  assert.deepEqual(user.roles, []);
 });
 
 test("a node_roles binding named __proto__ is kept as an own member, never as a prototype", async () => {

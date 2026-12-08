@@ -258,13 +258,16 @@ async fn initialize_and_list_every_tool_of_the_contract() {
     // decideAppApproval is users only: no tool), and the two secret tools of card W-4
     // (list_app_secrets, rotate_app_secret; setAppSecret and deleteAppSecret are users only),
     // the five issue tools of card X-1, and the two setup tools of card L-2
-    // (create_project_from_template, get_template_setup), and the two restore point tools of
+    // (create_project_from_template, get_template_setup), the two restore point tools of
     // card D-4 (list_database_restore_points, create_database_restore_point; restoreDatabase is
-    // users only: no tool).
-    assert_eq!(names.len(), 100);
+    // users only: no tool), and the two partner API key tools of card B-3a (list_app_api_keys,
+    // remove_app_api_key; createAppApiKey is users only).
+    assert_eq!(names.len(), 102);
     for t in [
         "list_database_restore_points",
         "create_database_restore_point",
+        "list_app_api_keys",
+        "remove_app_api_key",
         "create_project_from_template",
         "get_template_setup",
         "create_database",
