@@ -499,6 +499,33 @@ async fn create_validates_live_manifest_api_scopes_rate_and_expiry() {
                 .unwrap_err();
         assert_eq!(err.http_status(), 422, "{what}: {err:?}");
     }
+
+    // A refused value is never echoed: a real key sent as a scope or an API name must not come
+    // back in the answer (Kimi review of B-3a, minor finding).
+    let secret = generate_partner_key().secret;
+    assert!(valid_scope_name(&secret));
+    for (what, bad_req) in [
+        ("key as unknown scope", req("orders", &[secret.as_str()])),
+        (
+            "key as invalid scope",
+            req("orders", &[format!("{secret}X").as_str()]),
+        ),
+        ("key prefix as api", req(&secret[..32], &["orders.read"])),
+    ] {
+        let err =
+            w.s.apps
+                .create_app_api_key(&owner, w.app, bad_req)
+                .await
+                .unwrap_err();
+        assert_eq!(err.http_status(), 422, "{what}");
+        let shown = format!("{err} {err:?}");
+        let tail = &secret[secret.len() - 20..];
+        assert!(!shown.contains(tail), "{what}: the answer echoes the key");
+        assert!(
+            !shown.contains(&secret[..32]),
+            "{what}: the answer echoes the key"
+        );
+    }
 }
 
 #[tokio::test]
@@ -526,14 +553,13 @@ async fn gateway_partner_key_follows_live_manifest_changes() {
     assert_eq!(row.api, "orders");
     assert_eq!(scopes, vec!["orders.read", "orders.write"]);
 
-    // Another app in the same tenant: not open.
-    let (_, open_other, _) =
+    // Another app in the same tenant: answered like an unknown key (nothing about the key).
+    let other =
         w.s.apps
             .gateway_partner_key(w.tenant, NodeId::new(), created.key.id)
             .await
-            .unwrap()
             .unwrap();
-    assert!(!open_other);
+    assert!(other.is_none());
 
     // New live manifest drops `orders.write`: only `orders.read` stays effective.
     w.set_live_manifest(json!({

@@ -452,7 +452,7 @@ async fn a_partner_key_works_strips_auth_rate_limits_and_updates_last_used() {
 /// Revoking a partner key stops it immediately on the journal event AND within `REVOKE_BOUND`
 /// (5 s) by cache expiry alone without manual invalidation.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_revoked_partner_key_stops_working_immediately_and_within_the_ttl() {
+async fn a_revoked_partner_key_stops_working_on_the_test_hook_and_within_the_ttl() {
     use ruum_core::apps::apis::CreateAppApiKey;
     use ruum_core::journal::EventType;
 
@@ -645,6 +645,41 @@ async fn an_expired_or_preview_or_cross_app_or_cross_tenant_partner_key_is_refus
         "cross-tenant key must be indistinguishable from an unknown key"
     );
     assert_eq!(echo_b.hits(), 0);
+
+    // A value that cannot be a partner key gets the unknown-key page with no lookup at all
+    // (review of B-3a, required change 3).
+    let unknown_on_a = call(&host_a, &unknown).await;
+    assert_eq!(unknown_on_a.status, 401);
+    let lookups_before = w.partner_keys.lookups();
+    let real = valid_a.expose();
+    let long = format!("ruum_appkey_{}", "a".repeat(4000));
+    let upper = format!(
+        "ruum_appkey_{}",
+        real["ruum_appkey_".len()..].to_ascii_uppercase()
+    );
+    let short = real[..real.len() - 1].to_string();
+    let pad = format!("{short}=");
+    let slash = format!("{short}/");
+    for malformed in [
+        "ruum_appkey_".to_string(),
+        "ruum_appkey_abc".to_string(),
+        long,
+        upper,
+        short.clone(),
+        format!("{real}a"),
+        pad,
+        slash,
+    ] {
+        let r = call(&host_a, &malformed).await;
+        assert_eq!(r.status, 401, "{malformed:.40}");
+        assert_eq!(r.body, unknown_on_a.body, "{malformed:.40}");
+    }
+    assert_eq!(
+        w.partner_keys.lookups(),
+        lookups_before,
+        "a malformed partner key must not reach the lookup"
+    );
+    assert_eq!(echo_a.hits(), 0);
 }
 
 /// When a new live manifest drops `partners` from an API's audience, existing partner keys for

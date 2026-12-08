@@ -613,7 +613,7 @@ async fn the_moved_lookup_answers_only_the_new_slug(pool: PgPool) {
     assert_eq!(moved(host("orchard", "acme", None)).await, None);
 }
 
-/// Card B-3a (migration 0032): `ruum_partner_key_lookup` returns only `(tenant_id, key_id)` for
+/// Card B-3a (migration 0038): `ruum_partner_key_lookup` returns only `(tenant_id, key_id)` for
 /// an existing 32-byte SHA-256 key hash, runs with the system flag of its own body only, and is
 /// executable by `ruum_gateway` without granting any direct read on `app_api_keys`.
 #[sqlx::test(migrations = "../../migrations")]

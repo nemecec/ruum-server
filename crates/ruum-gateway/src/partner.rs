@@ -1,12 +1,15 @@
 //! Partner API key lookup, cache and per-key rate limiter at the gateway edge (card B-3a;
-//! `docs/STEP3.md` "System lookups" and "Apps calling apps"; migration 0032; decision 0006-1).
+//! `docs/STEP3.md` "System lookups" and "Apps calling apps"; migration 0038; decision 0006-1).
 //!
 //! The gateway holds no tenant keys and no general system access:
 //! - [`PartnerKeyLookup`] resolves a key's 32-byte SHA-256 hash to `(tenant_id, key_id)` only
-//!   through `ruum_partner_key_lookup` (migration 0032, `SECURITY DEFINER`, executable only by
+//!   through `ruum_partner_key_lookup` (migration 0038, `SECURITY DEFINER`, executable only by
 //!   `ruum_gateway`).
 //! - [`PartnerKeyCache`] keeps lookup answers for at most [`crate::core_api::CHECK_TTL`] (3 s;
-//!   1 s for misses) and supports immediate invalidation when `app.api_key_revoked` arrives.
+//!   1 s for misses). [`crate::Gateway::invalidate_partner_key`] drops an entry at once, but in
+//!   production nothing calls it yet: the gateway has no journal feed, so a revoked key stops
+//!   within `CHECK_TTL` plus one request (the immediate path is a test hook until a gateway
+//!   journal subscription is built).
 //! - [`PartnerRateLimiter`] enforces each key's `rate_limit_per_minute` (fixed 1-minute window
 //!   per key ID).
 
@@ -72,9 +75,15 @@ impl PartnerKeyLookup for NoPartnerKeys {
 #[derive(Default)]
 pub struct MemoryPartnerKeyLookup {
     keys: Mutex<HashMap<[u8; 32], ResolvedPartnerKey>>,
+    lookups: std::sync::atomic::AtomicUsize,
 }
 
 impl MemoryPartnerKeyLookup {
+    /// How many lookups reached this store (tests: a malformed key must never reach it).
+    pub fn lookups(&self) -> usize {
+        self.lookups.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
     pub fn insert(&self, key_hash: [u8; 32], resolved: ResolvedPartnerKey) {
         self.keys
             .lock()
@@ -100,6 +109,8 @@ impl MemoryPartnerKeyLookup {
 #[async_trait]
 impl PartnerKeyLookup for MemoryPartnerKeyLookup {
     async fn lookup(&self, key_hash: [u8; 32]) -> ruum_core::Result<Option<ResolvedPartnerKey>> {
+        self.lookups
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         Ok(self
             .keys
             .lock()

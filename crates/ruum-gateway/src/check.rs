@@ -85,6 +85,29 @@ pub enum Outcome {
 /// The visible prefix of a partner API key (`createAppApiKey`, card B-3).
 pub const PARTNER_KEY_PREFIX: &str = "ruum_appkey_";
 
+/// How many lower-case base32 characters (`[a-z2-7]`) follow [`PARTNER_KEY_PREFIX`] in a real
+/// partner key (256 random bits; `ruum_core::apps::apis::generate_partner_key`).
+const PARTNER_KEY_SECRET_LEN: usize = 52;
+
+/// Whether `token` has the exact form of a partner key: [`PARTNER_KEY_PREFIX`] and 52 characters
+/// of `[a-z2-7]`. Any other value is refused like an unknown key, with no hash and no database
+/// lookup (review of B-3a, required change 3).
+fn well_formed_partner_key(token: &str) -> bool {
+    token.strip_prefix(PARTNER_KEY_PREFIX).is_some_and(|rest| {
+        rest.len() == PARTNER_KEY_SECRET_LEN
+            && rest
+                .bytes()
+                .all(|b| b.is_ascii_lowercase() || (b'2'..=b'7').contains(&b))
+    })
+}
+
+/// Whether the site was reached through its own apps-domain host name. A site resolved any
+/// other way (a custom domain, card W-5, names the site by the custom host) is refused to
+/// partner keys until a test covers that path (review of B-3a, required change 2).
+fn on_apps_domain_host(site_name: &str, host: &crate::host::AppHost, apps_domain: &str) -> bool {
+    site_name == host.name(&apps_domain.trim_matches('.').to_ascii_lowercase())
+}
+
 /// The token of `Authorization: Bearer <token>` when it has the form of a JWT (three base64url
 /// parts), or a partner key; `None` for any other value (the app's own scheme).
 fn bearer(headers: &HeaderMap) -> Option<&str> {
@@ -133,11 +156,21 @@ async fn check_partner(gw: &Gateway, site: &Site, token: &str, count_rate: bool)
     if site.info.environment != AppEnv::Live {
         return Outcome::Forbidden;
     }
+    // Choice for custom domains (card B-3a; W-5 adds them): partner keys are refused there. The
+    // guard does not depend on W-5's `Site.custom_domain` field: a custom-domain site carries the
+    // custom host as its name, which never equals its apps-domain host name.
+    if !on_apps_domain_host(&site.name, &site.host, &gw.config.apps_domain) {
+        return Outcome::Forbidden;
+    }
     // Only code can enforce the token's `api` and `scopes`: a static site would serve any of its
     // files to the key (Kimi review of B-3a, finding 1). So a partner key passes only to a
     // sandbox deployment (or the fixed upstream of the gateway's own tests).
     if !site.info.sandbox && gw.upstreams.get(site.resolved.deployment_id).is_none() {
         return Outcome::Forbidden;
+    }
+    // A value that cannot be a key costs no hash, no cache slot and no database call.
+    if !well_formed_partner_key(token) {
+        return Outcome::Unauthorized;
     }
     let hash = ruum_core::identity::secret::sha256(token);
     let resolved = match gw.partner_keys.lookup(hash).await {
@@ -287,6 +320,82 @@ mod tests {
             assert_eq!(bearer(&auth(other)), None, "{other}");
         }
         assert_eq!(bearer(&HeaderMap::new()), None);
+    }
+
+    #[test]
+    fn only_well_formed_partner_keys_are_looked_up() {
+        let good = format!("{PARTNER_KEY_PREFIX}{}", "a2b3c4d5e6f7".repeat(4) + "abcd");
+        assert_eq!(
+            good.len(),
+            PARTNER_KEY_PREFIX.len() + PARTNER_KEY_SECRET_LEN
+        );
+        assert!(well_formed_partner_key(&good));
+        let real = ruum_core::apps::apis::generate_partner_key();
+        assert!(well_formed_partner_key(&real.secret));
+        let long = format!("{PARTNER_KEY_PREFIX}{}", "a".repeat(10_000));
+        let short = &good[..good.len() - 1];
+        let longer = format!("{good}a");
+        let upper = good
+            .to_ascii_uppercase()
+            .replace("RUUM_APPKEY_", PARTNER_KEY_PREFIX);
+        let digit = format!("{}1", &good[..good.len() - 1]);
+        let eight = format!("{}8", &good[..good.len() - 1]);
+        let pad = format!("{}=", &good[..good.len() - 1]);
+        let slash = format!("{}/", &good[..good.len() - 1]);
+        let underscore = format!("{}_", &good[..good.len() - 1]);
+        let non_ascii = format!("{}\u{e9}", &good[..good.len() - 2]);
+        for bad in [
+            PARTNER_KEY_PREFIX,
+            "ruum_appkey_abc",
+            short,
+            &longer,
+            &long,
+            &upper,
+            &digit,
+            &eight,
+            &pad,
+            &slash,
+            &underscore,
+            &non_ascii,
+            "RUUM_APPKEY_aaaa",
+        ] {
+            assert!(!well_formed_partner_key(bad), "{bad:.40}");
+        }
+    }
+
+    #[test]
+    fn only_the_apps_domain_host_name_of_a_site_takes_partner_keys() {
+        let host = crate::host::AppHost {
+            tenant_slug: "acme".into(),
+            app_slug: "orders".into(),
+            short_id: None,
+        };
+        assert!(on_apps_domain_host(
+            "orders.acme.apps.example",
+            &host,
+            "apps.example"
+        ));
+        assert!(on_apps_domain_host(
+            "orders.acme.apps.example",
+            &host,
+            ".Apps.Example."
+        ));
+        // A custom-domain site (card W-5) names the site by the custom host.
+        assert!(!on_apps_domain_host(
+            "shop.example.com",
+            &host,
+            "apps.example"
+        ));
+        let custom = crate::host::AppHost {
+            tenant_slug: "acme".into(),
+            app_slug: String::new(),
+            short_id: None,
+        };
+        assert!(!on_apps_domain_host(
+            "shop.example.com",
+            &custom,
+            "apps.example"
+        ));
     }
 
     #[test]

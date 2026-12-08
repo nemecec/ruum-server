@@ -24,7 +24,8 @@
 //!    `Retry-After`), not running or crashed (`502`), timeout (`504`).
 //!
 //! The gateway holds **no tenant keys and no general system access**: the host lookups (its
-//! database role may only execute `ruum_app_host_lookup` and `ruum_app_moved_lookup`), the core's small internal API
+//! database role may only execute `ruum_app_host_lookup`, `ruum_app_moved_lookup` and
+//! `ruum_partner_key_lookup`), the core's small internal API
 //! ([`core_api`]; the core runs the SpiceDB checks and holds the pseudonym keys of the pairwise
 //! subjects) and the user-token signing key. It holds no object store key: static files come
 //! through links that the core signs for one object and one minute ([`static_files`], decision

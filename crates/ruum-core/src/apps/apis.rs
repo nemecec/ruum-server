@@ -399,7 +399,7 @@ pub fn parse_key_cursor(c: &Cursor) -> Result<Uuid> {
 ///
 /// Every method takes a `TenantId` (or `Context`) and filters by `tenant_id` inside a tenant
 /// transaction (forced row-level security). Cross-tenant lookup by hash lives exclusively in
-/// migration 0032's `ruum_partner_key_lookup`, executed only by the gateway.
+/// migration 0038's `ruum_partner_key_lookup`, executed only by the gateway.
 #[async_trait]
 pub trait ApiKeyStore: Send + Sync {
     /// Inserts a partner API key and writes `app.api_key_created` in the same transaction.
@@ -521,7 +521,9 @@ fn validate_create(req: &CreateAppApiKey) -> Result<(String, Vec<String>)> {
     for (i, scope) in req.scopes.iter().enumerate() {
         if !valid_scope_name(scope) {
             return Err(bad(
-                format!("{scope} is not a valid scope name"),
+                // Never echo the value: a pasted key would come back in the answer (Kimi review
+                // of B-3a, minor finding).
+                "this scope is not a valid scope name",
                 format!("/scopes/{i}"),
             ));
         }
@@ -640,7 +642,7 @@ impl AppService {
             .ok_or_else(|| bad("the app has no live release with that API", "/api"))?;
         let api = find_manifest_api(&manifest, &req.api).ok_or_else(|| {
             bad(
-                format!("{} is not an API of the live release of this app", req.api),
+                "this API is not an API of the live release of this app",
                 "/api",
             )
         })?;
@@ -657,7 +659,7 @@ impl AppService {
         for (i, scope) in scopes.iter().enumerate() {
             if !allowed.contains(scope.as_str()) {
                 return Err(bad(
-                    format!("{scope} is not a scope of the API {}", req.api),
+                    format!("this scope is not a scope of the API {}", req.api),
                     format!("/scopes/{i}"),
                 ));
             }
@@ -715,7 +717,8 @@ impl AppService {
     /// Resolves a partner key's state for the core's internal gateway API (`POST
     /// /internal/gateway/v1/partner-key`).
     ///
-    /// Returns `None` when no key with `(tenant, key_id)` exists. Otherwise returns the key's row,
+    /// Returns `None` when no key with `(tenant, key_id)` exists or the key belongs to another
+    /// app than `app`. Otherwise returns the key's row,
     /// whether its API is currently open to partners in the live manifest of `app`, and the
     /// effective scopes (the intersection of the key's scopes and the live API's scopes).
     pub async fn gateway_partner_key(
@@ -728,7 +731,9 @@ impl AppService {
             return Ok(None);
         };
         if row.app_id != app {
-            return Ok(Some((row, false, Vec::new())));
+            // A key of another app answers like an unknown key: nothing about it leaves the
+            // core (review of B-3a, note 6).
+            return Ok(None);
         }
         let Some(manifest) = live_manifest(self, tenant, app).await? else {
             return Ok(Some((row, false, Vec::new())));
