@@ -95,6 +95,23 @@ impl SecretMatcher {
             if v.is_empty() {
                 continue;
             }
+            // The browser script and the app gateway cut a query string or fragment where it
+            // starts and keep the `?` or `#` (card G-2): a value with one inside reaches the
+            // core as its part up to and including the first `?` or `#`. A long cut form is a
+            // needle; a short one (and the part before the `?` or `#`) matches as a whole word
+            // or run, so even a few bytes never show (Kimi re-checks of the G-2 review fixes).
+            if let Some(i) = v.find(['?', '#'])
+                && i + 1 < v.len()
+            {
+                if i + 1 >= MIN_ENCODED_BYTES {
+                    needles.push(v[..=i].to_owned());
+                } else {
+                    whole.insert(v[..=i].to_owned());
+                    if i > 0 {
+                        whole.insert(v[..i].to_owned());
+                    }
+                }
+            }
             if v.len() < MIN_RAW_BYTES {
                 whole.insert(v.to_owned());
                 whole.extend(
@@ -105,16 +122,6 @@ impl SecretMatcher {
                 continue;
             }
             needles.push(v.to_owned());
-            // The browser script and the app gateway cut a query string or fragment where it
-            // starts and keep the `?` or `#` (card G-2): a value with one inside reaches the
-            // core as its part up to and including the first `?` or `#`. That part is a needle
-            // too, so it never shows (Kimi re-check of the G-2 review fixes, finding 1).
-            if let Some(i) = v.find(['?', '#'])
-                && i + 1 >= MIN_ENCODED_BYTES
-                && i + 1 < v.len()
-            {
-                needles.push(v[..=i].to_owned());
-            }
             needles.extend(encodings(v));
             whole.extend(
                 all_encodings(v)

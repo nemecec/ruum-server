@@ -950,7 +950,11 @@ pub const MAX_BROWSER_SECRET_KIB_IN_FLIGHT: u32 = 64 * 1024;
 
 /// The estimate of memory per byte of secret values in one browser batch: the copy for the
 /// pipeline and the matcher's raw, encoded and hex forms.
-const BROWSER_SECRET_EXPANSION: usize = 16;
+/// The raw, cut, hex (two cases and a lowercase copy), two percent, base64 and one- and
+/// two-round JSON forms of hostile text can reach about 20 times the value; with the copies
+/// and the temporary forms of the build, 32 is the bound (Kimi re-check 2 of the G-2 review
+/// fixes, finding 2).
+const BROWSER_SECRET_EXPANSION: usize = 32;
 
 /// The most browser batches the core works on at once in one process (independent review of
 /// G-2, finding 6). Not measured: a guess to revisit with the per-app limits (review note 5).
@@ -1151,7 +1155,10 @@ impl TelemetryService {
         secrets: &[SecretValue],
     ) -> Option<tokio::sync::OwnedSemaphorePermit> {
         let bytes: usize = secrets.iter().map(|s| s.expose().len()).sum();
-        let kib = (bytes.saturating_mul(BROWSER_SECRET_EXPANSION) / 1024).max(1);
+        let kib = bytes
+            .saturating_mul(BROWSER_SECRET_EXPANSION)
+            .div_ceil(1024)
+            .max(1);
         let kib = u32::try_from(kib)
             .unwrap_or(u32::MAX)
             .min(MAX_BROWSER_SECRET_KIB_IN_FLIGHT);
