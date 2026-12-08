@@ -2958,7 +2958,7 @@ export interface paths {
         /**
          * Restore points and the point-in-time window
          * @description The named and automatic restore points inside the backup window (7 days, decision 17)
-         *     and the window itself. Automatic points are made before each granted write session,
+         *     and the window itself (currently null). Automatic points are made before each granted write session,
          *     each migration and each in-place restore. These are the provider versions of a database
          *     (design section 5.3); the manifest versions stay in `listVersions`. Needs `view`.
          */
@@ -2967,7 +2967,7 @@ export interface paths {
         /**
          * Name the current point in time
          * @description Records a named restore point ("Before import"). Needs `edit`. It lives as long as the
-         *     backup window; a restore point is not a copy.
+         *     backup window. Each current restore point uses a full snapshot.
          */
         post: operations["createDatabaseRestorePoint"];
         delete?: never;
@@ -2995,8 +2995,8 @@ export interface paths {
         put?: never;
         /**
          * Restore a database to a point in time
-         * @description Point-in-time restore inside the backup window (decision 17). Give `at` or
-         *     `restore_point_id`. `target: new_node` (the default) restores into a new database node
+         * @description Restore from a snapshot inside the backup window (decision 17). Give `restore_point_id`.
+         *     Until point-in-time recovery is available, `at` returns 422 with hint `point_in_time_not_available`. `target: new_node` (the default) restores into a new database node
          *     next to this one (named `name`), and leaves this one as it is. `target: in_place`
          *     first records a restore point of the current state (so the restore can be undone),
          *     then replaces the data; the database refuses queries while it runs. Needs `manage`.
@@ -11672,6 +11672,7 @@ export interface operations {
             };
             401: components["responses"]["Unauthenticated"];
             404: components["responses"]["NotFound"];
+            409: components["responses"]["Conflict"];
         };
     };
     createDatabaseRestorePoint: {

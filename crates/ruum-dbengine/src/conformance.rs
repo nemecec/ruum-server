@@ -1236,6 +1236,19 @@ pub async fn restore_point(engine: &dyn DatabaseEngine) {
     engine.restore_in_place(f.db(), &p1, &f.key).await.unwrap();
     assert_eq!(f.user_names(f.db()).await, ["Ann", "Bob", "Cid"]);
 
+    engine
+        .drop_restore_point(&restored.database, &p2)
+        .await
+        .unwrap();
+    engine.restore_in_place(f.db(), &p2, &f.key).await.unwrap();
+    engine.drop_restore_point(f.db(), &p2).await.unwrap();
+    engine.drop_restore_point(f.db(), &p2).await.unwrap();
+    assert!(matches!(
+        engine.restore_in_place(f.db(), &p2, &f.key).await,
+        Err(EngineError::RestorePointNotFound)
+    ));
+    engine.restore_in_place(f.db(), &p1, &f.key).await.unwrap();
+
     let unknown = RestorePointMark {
         at: p1.at - time::Duration::days(30),
         wal_lsn: None,

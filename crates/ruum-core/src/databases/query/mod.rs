@@ -950,6 +950,9 @@ async fn target(svc: &DatabaseService, ctx: &Context, id: NodeId) -> Result<Targ
     let node = svc.database_node(ctx, id).await?;
     authz::require(&*d.authz, &*d.nodes, ctx, id, Role::View).await?;
     let typed = svc.typed_row(ctx.tenant, id).await?;
+    if typed.reason.as_deref() == Some("restoring") {
+        return Err(not_ready_error().into());
+    }
     let manifest = d
         .store
         .manifest(ctx.tenant, typed.desired_version)
@@ -991,6 +994,9 @@ async fn wait_ready(
     let deadline = Instant::now() + d.queries.not_ready_wait;
     loop {
         let typed = svc.typed_row(tenant, id).await?;
+        if typed.reason.as_deref() == Some("restoring") {
+            return Err(not_ready_error().into());
+        }
         let state = DatabaseStatus::of(&typed, false).state;
         let serving = match state {
             ProviderState::Ready | ProviderState::Degraded => true,

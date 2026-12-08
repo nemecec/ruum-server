@@ -284,6 +284,7 @@ pub async fn install_databases(
                 handles.nodes.clone(),
                 handles.journal.clone(),
                 handles.typed.clone(),
+                handles.databases.clone(),
             )),
             queries: Arc::new(databases::query::MemoryQueryLog::new()),
         },

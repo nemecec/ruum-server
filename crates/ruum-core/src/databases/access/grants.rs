@@ -518,6 +518,7 @@ pub struct MemoryGrantStore {
     nodes: Arc<crate::nodes::memory::MemoryNodeStore>,
     journal: Arc<crate::journal::memory::MemoryJournal>,
     typed: Arc<crate::providers::store::MemoryTypedNodeStore>,
+    databases: Arc<super::super::MemoryDatabaseStore>,
     state: Mutex<MemGrants>,
     /// Held across a whole write, so two writes never act on the same old state (the tuple
     /// write is async).
@@ -527,7 +528,6 @@ pub struct MemoryGrantStore {
 #[derive(Default)]
 struct MemGrants {
     grants: Vec<DatabaseAccessGrant>,
-    points: Vec<RestorePointRow>,
 }
 
 impl MemoryGrantStore {
@@ -535,11 +535,13 @@ impl MemoryGrantStore {
         nodes: Arc<crate::nodes::memory::MemoryNodeStore>,
         journal: Arc<crate::journal::memory::MemoryJournal>,
         typed: Arc<crate::providers::store::MemoryTypedNodeStore>,
+        databases: Arc<super::super::MemoryDatabaseStore>,
     ) -> Self {
         Self {
             nodes,
             journal,
             typed,
+            databases,
             state: Mutex::new(MemGrants::default()),
             writes: tokio::sync::Mutex::new(()),
         }
@@ -662,7 +664,7 @@ impl GrantStore for MemoryGrantStore {
         {
             let mut st = self.lock();
             if let Some(p) = point {
-                st.points.push(p);
+                self.databases.lock().restore_points.push(p);
             }
             st.grants.push(g.clone());
         }
@@ -819,8 +821,9 @@ impl GrantStore for MemoryGrantStore {
 
     async fn restore_point(&self, tenant: TenantId, id: Uuid) -> Result<Option<RestorePointRow>> {
         Ok(self
+            .databases
             .lock()
-            .points
+            .restore_points
             .iter()
             .find(|p| p.tenant_id == tenant && p.id == id)
             .cloned())
@@ -1510,14 +1513,7 @@ impl DatabaseService {
         engine
             .create_restore_point(&row.database_ref())
             .await
-            .map_err(|e| {
-                // The engine text stays in the log (decision 0004-8).
-                tracing::warn!(%tenant, %node, error = %e, "the restore point before a grant failed");
-                Error::api(
-                    ErrorCode::Unavailable,
-                    "the database could not record a restore point; try again",
-                )
-            })
+            .map_err(crate::databases::backups::snapshot_error)
     }
 
     /// `listDatabaseAccessGrants`: `view`; an agent lists only its own grants.

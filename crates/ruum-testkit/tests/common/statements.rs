@@ -31,6 +31,127 @@ async fn trail(cx: &Ctx, db: &str) -> Result<(usize, usize, Value), Fail> {
 pub fn cases() -> Vec<Case> {
     vec![
         case!(
+            "snapshot_restores_reproduce_data_and_keep_the_safety_point",
+            [
+                "getDatabase",
+                "createDatabase",
+                "applyDatabaseMigration",
+                "queryDatabase",
+                "createDatabaseRestorePoint",
+                "listDatabaseRestorePoints",
+                "restoreDatabase"
+            ],
+            "a snapshot restores its data on either target, and the safety point undoes an in-place restore",
+            |cx| {
+                let g = garden(&cx, "snapshot round trip").await?;
+                let probe = "select id from t1 where id = 914";
+                cx.ok(
+                    Who::Member,
+                    write(&cx, &g.id, "insert into t1 (id) values (914)"),
+                    &[200],
+                )
+                .await?;
+                let point = cx
+                    .ok(Who::Member, restore_point(&cx, &g.id, "checkpoint"), &[201])
+                    .await?;
+                let id = point["restore_point"]["id"].clone();
+                cx.ok(
+                    Who::Member,
+                    write(&cx, &g.id, "delete from t1 where id = 914"),
+                    &[200],
+                )
+                .await?;
+                let err = cx
+                    .refused(
+                        Who::Member,
+                        restore(&cx, &g.id, json!({"at": point["restore_point"]["at"]})),
+                        422,
+                        &["validation_failed"],
+                    )
+                    .await?;
+                hint_has(&err, "point_in_time_not_available")?;
+                let err = cx
+                    .refused(
+                        Who::Agent,
+                        restore(&cx, &g.id, json!({"restore_point_id":id})),
+                        403,
+                        &["user_required"],
+                    )
+                    .await?;
+                hint_has(
+                    &err,
+                    &format!("/t/{}/databases/{}/backups", cx.a().id, g.id),
+                )?;
+                let copy = cx
+                    .ok(
+                        Who::Member,
+                        restore(&cx, &g.id, json!({"restore_point_id":id})),
+                        &[202],
+                    )
+                    .await?;
+                let target = written_id(&copy)?;
+                wait_ready(&cx, &target).await?;
+                let read_value = cx
+                    .ok(Who::Member, read(&cx, &target, probe), &[200])
+                    .await?;
+                check!(
+                    first_cell(&read_value) == json!(914)
+                        || first_cell(&read_value) == json!("914"),
+                    "the copy lost the checkpoint row"
+                );
+                let live = cx.ok(Who::Member, read(&cx, &g.id, probe), &[200]).await?;
+                check!(
+                    live["rows"] == json!([]),
+                    "a new-node restore changed the source"
+                );
+                cx.ok(
+                    Who::Member,
+                    restore(
+                        &cx,
+                        &g.id,
+                        json!({"restore_point_id":id, "target":"in_place"}),
+                    ),
+                    &[202],
+                )
+                .await?;
+                wait_ready(&cx, &g.id).await?;
+                let live = cx.ok(Who::Member, read(&cx, &g.id, probe), &[200]).await?;
+                check!(
+                    live["rows"] == read_value["rows"],
+                    "the in-place restore lost the checkpoint row"
+                );
+                let page = cx
+                    .ok(Who::Owner, list(&cx, &g.id, "/restore-points"), &[200])
+                    .await?;
+                check!(
+                    page.get("window") == Some(&Value::Null),
+                    "PITR window must be null"
+                );
+                let undo = &page["items"][0];
+                check!(
+                    undo["reason"] == "before_restore",
+                    "missing the safety point"
+                );
+                cx.ok(
+                    Who::Member,
+                    restore(
+                        &cx,
+                        &g.id,
+                        json!({"restore_point_id":undo["id"], "target":"in_place"}),
+                    ),
+                    &[202],
+                )
+                .await?;
+                wait_ready(&cx, &g.id).await?;
+                let live = cx.ok(Who::Member, read(&cx, &g.id, probe), &[200]).await?;
+                check!(
+                    live["rows"] == json!([]),
+                    "the safety point did not capture the state before replacement"
+                );
+                Ok(())
+            }
+        ),
+        case!(
             "qualified_names_are_refused_in_queries",
             [
                 "getDatabase",

@@ -76,12 +76,13 @@ impl MemoryLocks {
     }
 }
 
-/// The restore point rows of the memory store, written by [`mem_insert_restore_point`].
+/// Inserts a named or automatic restore point in the memory store.
 pub(crate) fn mem_insert_restore_point(
     s: &MemoryDatabaseStore,
     ctx: &Context,
     node: NodeId,
     reason: &str,
+    label: Option<&str>,
     mark: &RestorePointMark,
 ) -> Result<Uuid> {
     let mut inner = s.lock();
@@ -93,7 +94,7 @@ pub(crate) fn mem_insert_restore_point(
         id,
         tenant_id: ctx.tenant,
         node_id: node,
-        label: None,
+        label: label.map(str::to_owned),
         reason: reason.to_string(),
         at: micros(mark.at),
         wal_lsn: mark.wal_lsn.clone(),
@@ -334,14 +335,15 @@ pub(crate) async fn pg_insert_restore_point(
     ctx: &Context,
     node: NodeId,
     reason: &str,
+    label: Option<&str>,
     mark: &RestorePointMark,
 ) -> Result<Uuid> {
     let id = Uuid::now_v7();
     let mut tx = crate::sharing::postgres::begin(pool, ctx).await?;
     sqlx::query(
         "insert into database_restore_points (id, tenant_id, node_id, reason, at, wal_lsn, \
-         actor_kind, actor, on_behalf_of) \
-         values ($1, $2, $3, $4::restore_point_reason, $5, $6::pg_lsn, $7, $8, $9)",
+         actor_kind, actor, on_behalf_of, label) \
+         values ($1, $2, $3, $4::restore_point_reason, $5, $6::pg_lsn, $7, $8, $9, $10)",
     )
     .bind(id)
     .bind(ctx.tenant.0)
@@ -352,6 +354,7 @@ pub(crate) async fn pg_insert_restore_point(
     .bind(ctx.actor.actor.kind)
     .bind(ctx.actor.actor.id.0)
     .bind(ctx.actor.on_behalf_of.map(|u| u.0))
+    .bind(label)
     .execute(&mut *tx)
     .await?;
     tx.commit().await?;

@@ -2,7 +2,7 @@
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "https://ruum.space/contracts/events/database.restore_started.schema.json",
   "title": "database.restore_started",
-  "description": "A point-in-time restore started (`restoreDatabase`). `node_id` of the entry is the source database. Names, IDs and counts only: never a row value, a parameter or an engine message (decision 0004-8). This schema is the `data` of a journal entry with `type` `database.restore_started`. Step 2, planned (decision 0004-21).",
+  "description": "A database restore started (`restoreDatabase`). `node_id` of the entry is the source database. Names, IDs and counts only: never a row value, a parameter or an engine message (decision 0004-8). This schema is the `data` of a journal entry with `type` `database.restore_started`.",
   "type": "object",
   "required": [
     "restore_id",

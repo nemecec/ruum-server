@@ -153,9 +153,27 @@ pub trait DatabaseEngine: Send + Sync {
         key: &PseudonymKey,
     ) -> Result<CreatedDatabase, EngineError>;
 
+    /// True for engines that implement snapshot restore points.
+    fn supports_restore_points(&self) -> bool {
+        false
+    }
+
     /// Records a restore point and returns its mark.
     async fn create_restore_point(&self, db: &DatabaseRef)
     -> Result<RestorePointMark, EngineError>;
+
+    /// Enumerates physical snapshots, including a snapshot whose metadata write was interrupted.
+    async fn restore_point_marks(
+        &self,
+        db: &DatabaseRef,
+    ) -> Result<Vec<RestorePointMark>, EngineError>;
+
+    /// Removes this database's snapshot. Repeating a completed drop succeeds.
+    async fn drop_restore_point(
+        &self,
+        db: &DatabaseRef,
+        at: &RestorePointMark,
+    ) -> Result<(), EngineError>;
 
     /// Restores the state of `source` at a restore point into a new database, with `key`
     /// installed. Point-in-time restore at any time inside the window is card E-4.
@@ -234,4 +252,18 @@ pub trait DatabaseEngine: Send + Sync {
     /// Ends the sessions of the app role, takes back its grants and drops it. A role that does
     /// not exist is not an error.
     async fn drop_app_role(&self, role: &RoleRef) -> Result<(), EngineError>;
+}
+
+/// Full snapshots share the data host with live databases. Enforce the limit
+/// under the same lock as creation, including for automatic points.
+fn check_snapshot_capacity(count: usize) -> Result<(), EngineError> {
+    let cap = std::env::var("RUUM_DATABASE_RESTORE_POINT_CAP")
+        .ok()
+        .and_then(|v| v.parse::<usize>().ok())
+        .filter(|&v| v > 0)
+        .unwrap_or(32);
+    if count >= cap {
+        return Err(EngineError::RestorePointLimit(cap));
+    }
+    Ok(())
 }

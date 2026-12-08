@@ -368,7 +368,7 @@ impl DatabaseRow {
 /// The platform side of database nodes: the manifest versions and the `databases` and
 /// `database_roles` rows. Every method reads and writes the rows of one tenant.
 #[async_trait]
-pub trait DatabaseStore: Send + Sync {
+pub trait DatabaseStore: backups::BackupStore + Send + Sync {
     /// The manifest of a version of a typed node of the tenant.
     async fn manifest(&self, tenant: TenantId, version: VersionId) -> Result<Option<Value>>;
 
@@ -412,7 +412,14 @@ pub trait DatabaseStore: Send + Sync {
 
     /// Writes the `databases` row and its `database_roles` rows (the provider, when the engine
     /// made the database). `conflict` when the node has a row.
-    async fn insert(&self, row: &DatabaseRow, roles: &[EngineRole]) -> Result<()>;
+    async fn insert(&self, row: &DatabaseRow, roles: &[EngineRole]) -> Result<()> {
+        self.insert_with_columns(row, roles, &[]).await
+    }
+
+    /// Publish a restored database and its confirmed column classes together.
+    async fn insert_with_columns(
+        &self, row: &DatabaseRow, roles: &[EngineRole], columns: &[classes::ColumnRow],
+    ) -> Result<()>;
 
     /// Writes the `databases` row of a branch (`row.branch_of` set; `branch_at` = now), its
     /// `database_roles` rows, copies of the source's applied `database_migrations` rows and
@@ -472,7 +479,9 @@ pub trait DatabaseStore: Send + Sync {
         node: NodeId,
         reason: &str,
         mark: &ruum_dbengine::RestorePointMark,
-    ) -> Result<uuid::Uuid>;
+    ) -> Result<uuid::Uuid> {
+        self.save_point(ctx, node, reason, None, mark).await
+    }
 
     /// Writes a migration in one transaction: the take of its approval (`approvals` is the
     /// approval store of this backend; Postgres takes in the same transaction), the
@@ -584,8 +593,11 @@ struct MemDbInner {
     branches: std::collections::HashSet<(TenantId, NodeId)>,
     /// `database_migrations` (card D-2).
     migrations: Vec<migrations::MigrationRow>,
-    /// `database_restore_points` of migrations (card D-2).
+    /// Restore points of every reason, including audit references after expiry.
     restore_points: Vec<access::grants::RestorePointRow>,
+    dropped_points: std::collections::HashSet<uuid::Uuid>,
+    restores: Vec<(backups::RestoreJob, Option<bool>)>,
+    restore_preparing: std::collections::HashSet<(TenantId, NodeId)>,
 }
 
 impl MemoryDatabaseStore {
@@ -671,7 +683,12 @@ impl DatabaseStore for MemoryDatabaseStore {
         if let Some(e) = engine_of(manifest) {
             inner.nodes.insert((tenant, node.id), e);
         }
-        if manifest.get("template").is_some() {
+        if manifest
+            .pointer("/template/node_id")
+            .and_then(Value::as_str)
+            .and_then(|id| id.parse::<NodeId>().ok())
+            .is_some_and(|id| Some(id) == node.parent_id)
+        {
             inner.branches.insert((tenant, node.id));
         }
     }
@@ -799,7 +816,7 @@ impl DatabaseStore for MemoryDatabaseStore {
             .map(|(r, _)| r.clone()))
     }
 
-    async fn insert(&self, row: &DatabaseRow, roles: &[EngineRole]) -> Result<()> {
+    async fn insert_with_columns(&self, row: &DatabaseRow, roles: &[EngineRole], columns: &[classes::ColumnRow]) -> Result<()> {
         let mut inner = self.lock();
         let key = (row.tenant_id, row.node_id);
         if inner.rows.contains_key(&key) {
@@ -807,6 +824,9 @@ impl DatabaseStore for MemoryDatabaseStore {
                 ErrorCode::Conflict,
                 format!("database {} has a row", row.node_id),
             ));
+        }
+        if !columns.is_empty() {
+            self.columns.put_new(row.tenant_id, row.node_id, columns)?;
         }
         inner.rows.insert(key, (row.clone(), roles.to_vec()));
         inner.nodes.entry(key).or_insert(row.engine);
@@ -863,6 +883,21 @@ impl DatabaseStore for MemoryDatabaseStore {
 
     async fn delete(&self, tenant: TenantId, node: NodeId) -> Result<Option<DatabaseRow>> {
         let mut inner = self.lock();
+        inner.restore_preparing.remove(&(tenant, node));
+        let MemDbInner {
+            restore_points,
+            dropped_points,
+            ..
+        } = &mut *inner;
+        restore_points.retain(|p| {
+            if p.tenant_id == tenant && p.node_id == node {
+                dropped_points.remove(&p.id);
+                false
+            } else {
+                true
+            }
+        });
+        inner.restores.retain(|(j, _)| !j.references(tenant, node));
         inner.nodes.remove(&(tenant, node));
         inner.branches.remove(&(tenant, node));
         Ok(inner.rows.remove(&(tenant, node)).map(|(r, _)| r))
@@ -909,16 +944,6 @@ impl DatabaseStore for MemoryDatabaseStore {
         wait: std::time::Duration,
     ) -> Result<migrations::MigrationLock> {
         self.migration_locks.lock(tenant, node, wait).await
-    }
-
-    async fn insert_restore_point(
-        &self,
-        ctx: &Context,
-        node: NodeId,
-        reason: &str,
-        mark: &ruum_dbengine::RestorePointMark,
-    ) -> Result<uuid::Uuid> {
-        migrations::store::mem_insert_restore_point(self, ctx, node, reason, mark)
     }
 
     async fn record_migration(
@@ -1427,9 +1452,12 @@ impl DatabaseStore for PgDatabaseStore {
         row.as_ref().map(database_row).transpose()
     }
 
-    async fn insert(&self, row: &DatabaseRow, roles: &[EngineRole]) -> Result<()> {
+    async fn insert_with_columns(&self, row: &DatabaseRow, roles: &[EngineRole], columns: &[classes::ColumnRow]) -> Result<()> {
         let mut tx = crate::journal::postgres::begin_tenant(&self.pool, row.tenant_id).await?;
         insert_database_row(&mut tx, row, roles).await?;
+        for column in columns {
+            classes::postgres::insert_row(&mut tx, row.tenant_id, row.node_id, column).await?;
+        }
         tx.commit().await?;
         Ok(())
     }
@@ -1530,10 +1558,11 @@ impl DatabaseStore for PgDatabaseStore {
         let rows = sqlx::query(
             "select coalesce(d.engine::text, convert_from(v.manifest, 'UTF8')::jsonb ->> 'engine') \
              as engine, (d.branch_of is not null \
-             or (convert_from(v.manifest, 'UTF8')::jsonb -> 'template') is not null) as branch, \
+             or (convert_from(v.manifest, 'UTF8')::jsonb #>> '{template,node_id}') = n.parent_id::text) is true as branch, \
              count(*) as n, \
              coalesce(sum(d.size_bytes), 0)::bigint as size \
              from typed_nodes t \
+             join nodes n on n.tenant_id=t.tenant_id and n.id=t.node_id \
              join versions v on v.tenant_id = t.tenant_id and v.id = t.desired_version \
              left join databases d on d.tenant_id = t.tenant_id and d.node_id = t.node_id \
              where t.tenant_id = $1 and t.type = 'database' and t.state <> 'deleted' \
@@ -1568,16 +1597,6 @@ impl DatabaseStore for PgDatabaseStore {
         wait: std::time::Duration,
     ) -> Result<migrations::MigrationLock> {
         migrations::store::pg_lock(self.lock_pool(), tenant, node, wait).await
-    }
-
-    async fn insert_restore_point(
-        &self,
-        ctx: &Context,
-        node: NodeId,
-        reason: &str,
-        mark: &ruum_dbengine::RestorePointMark,
-    ) -> Result<uuid::Uuid> {
-        migrations::store::pg_insert_restore_point(&self.pool, ctx, node, reason, mark).await
     }
 
     async fn record_migration(
@@ -1955,11 +1974,21 @@ impl DatabaseService {
     }
 
     async fn typed_row(&self, tenant: TenantId, id: NodeId) -> Result<TypedNodeRow> {
-        self.deps
+        let mut typed = self
+            .deps
             .typed
             .get(tenant, id)
             .await?
-            .ok_or_else(|| Error::not_found("database"))
+            .ok_or_else(|| Error::not_found("database"))?;
+        if self.deps.store.restoring(tenant, id).await? {
+            typed.state = if typed.observed_version.is_some() {
+                ProviderState::Updating
+            } else {
+                ProviderState::Provisioning
+            };
+            typed.reason = Some("restoring".into());
+        }
+        Ok(typed)
     }
 
     async fn store_status(&self, tenant: TenantId, status: ProviderStatus) {

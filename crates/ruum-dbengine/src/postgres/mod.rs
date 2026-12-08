@@ -579,11 +579,35 @@ impl DatabaseEngine for PostgresEngine {
         copy::copy_database(self, source, source_key, new, data, key).await
     }
 
+    fn supports_restore_points(&self) -> bool {
+        true
+    }
+
     async fn create_restore_point(
         &self,
         db: &DatabaseRef,
     ) -> Result<RestorePointMark, EngineError> {
         copy::create_restore_point(self, db).await
+    }
+
+    async fn restore_point_marks(
+        &self,
+        db: &DatabaseRef,
+    ) -> Result<Vec<RestorePointMark>, EngineError> {
+        let state = self.resolve(db).await?;
+        Ok(copy::restore_points(self, &state.name)
+            .await?
+            .into_iter()
+            .map(|(at, wal_lsn, _)| RestorePointMark { at, wal_lsn })
+            .collect())
+    }
+
+    async fn drop_restore_point(
+        &self,
+        db: &DatabaseRef,
+        mark: &RestorePointMark,
+    ) -> Result<(), EngineError> {
+        copy::drop_restore_point(self, db, mark).await
     }
 
     async fn restore_into_new(

@@ -74,6 +74,9 @@ pub enum EventType {
     /// has its own `node.created`, so this entry changes no one's view of a node and needs no
     /// feed rule of its own.
     DatabaseBranchCreated,
+    DatabaseRestoreStarted,
+    DatabaseRestored,
+    DatabaseRestoreFailed,
     AppSettingsChanged,
     AppDeployed,
     AppDeploymentFailed,
@@ -142,6 +145,9 @@ impl EventType {
         EventType::DatabaseGrantRevoked,
         EventType::DatabaseApprovalDecided,
         EventType::DatabaseBranchCreated,
+        EventType::DatabaseRestoreStarted,
+        EventType::DatabaseRestored,
+        EventType::DatabaseRestoreFailed,
         EventType::AppSettingsChanged,
         EventType::AppDeployed,
         EventType::AppDeploymentFailed,
@@ -187,6 +193,9 @@ impl EventType {
             DatabaseGrantRevoked => "database.grant_revoked",
             DatabaseApprovalDecided => "database.approval_decided",
             DatabaseBranchCreated => "database.branch_created",
+            DatabaseRestoreStarted => "database.restore_started",
+            DatabaseRestored => "database.restored",
+            DatabaseRestoreFailed => "database.restore_failed",
             AppSettingsChanged => "app.settings_changed",
             AppDeployed => "app.deployed",
             AppDeploymentFailed => "app.deployment_failed",
@@ -631,6 +640,8 @@ mod tests {
                     // The branch node's own `node.created` entry is the one an undo reverts
                     // (it trashes the branch); this entry on the source has nothing to revert.
                     || *e == EventType::DatabaseBranchCreated
+                    // Restores require a user. Their journal entries cannot be agent changes.
+                    || matches!(e, EventType::DatabaseRestoreStarted | EventType::DatabaseRestored | EventType::DatabaseRestoreFailed)
                     // Only a person confirms classes (`confirmColumnClasses` is users only), so
                     // `undoAgent` never meets this entry among an agent's changes.
                     || *e == EventType::DatabaseColumnsConfirmed

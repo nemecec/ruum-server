@@ -295,3 +295,41 @@ pub(super) async fn vector_fixture(engine: &PostgresEngine) -> Fixture<'_> {
         key_bytes: std::array::from_fn(|i| i as u8),
     }
 }
+
+/// D-4 sizing fixture. Run explicitly on a host with a disposable data cluster.
+#[tokio::test]
+#[ignore = "allocates a 100 MB database and a full snapshot on the data host"]
+async fn snapshot_cost_small_and_100_mb() {
+    let engine = engine()
+        .await
+        .expect("snapshot sizing needs a data cluster");
+    let f = Fixture::new(&engine).await;
+    f.seed_users().await;
+    for large in [false, true] {
+        if large {
+            // Fixed-size rows avoid TOAST compression. Stop at 100 MB of actual database size.
+            f.migrate("create table snapshot_sizing (payload text)")
+                .await
+                .unwrap();
+            while engine.size_bytes(f.db()).await.unwrap() < 100_000_000 {
+                f.run(RoleKind::Owner, StatementMode::Write,
+                    "insert into snapshot_sizing select repeat(md5(i::text), 32) from generate_series(1,4096) as g(i)", vec![]).await.unwrap();
+            }
+        }
+        let source_bytes = engine.size_bytes(f.db()).await.unwrap();
+        let start = std::time::Instant::now();
+        let point = engine.create_restore_point(f.db()).await.unwrap();
+        let elapsed = start.elapsed();
+        let points = copy::restore_points(&engine, &f.db().engine_name)
+            .await
+            .unwrap();
+        let snapshot = points.iter().find(|p| p.0 == point.at).unwrap();
+        let snapshot_bytes = engine.database_size(&snapshot.2).await.unwrap();
+        eprintln!(
+            "source_bytes={source_bytes} snapshot_bytes={snapshot_bytes} snapshot_ms={}",
+            elapsed.as_millis()
+        );
+        engine.drop_restore_point(f.db(), &point).await.unwrap();
+    }
+    engine.drop_database(f.db()).await.unwrap();
+}

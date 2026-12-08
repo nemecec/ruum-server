@@ -1600,19 +1600,7 @@ impl DatabaseService {
         engine
             .create_restore_point(&row.database_ref())
             .await
-            .map_err(|e| {
-                // The engine text stays in the log (decision 0004-8).
-                tracing::warn!(
-                    tenant = %row.tenant_id,
-                    node = %row.node_id,
-                    error = %e,
-                    "the restore point before an approved grant failed"
-                );
-                Error::api(
-                    ErrorCode::Unavailable,
-                    "the database could not record a restore point; try again",
-                )
-            })
+            .map_err(crate::databases::backups::snapshot_error)
     }
 
     /// The engine of a database, or `None` when its row is not found.

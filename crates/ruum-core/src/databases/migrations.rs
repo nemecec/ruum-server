@@ -484,6 +484,7 @@ fn copy_engine_error(e: &EngineError) -> EngineError {
     match e {
         NotFound => NotFound,
         RestorePointNotFound => RestorePointNotFound,
+        RestorePointLimit(cap) => RestorePointLimit(*cap),
         InvalidRole(s) => InvalidRole(s.clone()),
         ReadOnly => ReadOnly,
         Timeout => Timeout,
@@ -541,20 +542,24 @@ fn failed_answer(e: Error) -> Error {
 
 // ---------------------------------------------------------------------------- the cursor
 
-fn cursor_of(node: NodeId, r: &MigrationRow) -> Cursor {
+pub(super) fn page_cursor(kind: &str, node: NodeId, at: OffsetDateTime, id: Uuid) -> Cursor {
     use base64::Engine as _;
     Cursor(
-        base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(format!(
-            "m1.{}.{}.{}",
-            node,
-            r.at.unix_timestamp_nanos(),
-            r.id
-        )),
+        base64::engine::general_purpose::URL_SAFE_NO_PAD
+            .encode(format!("{kind}.{node}.{}.{id}", at.unix_timestamp_nanos())),
     )
 }
 
 /// The position of a cursor of `node`'s list; a cursor of another list is `400`.
 pub(crate) fn decode_cursor(node: NodeId, c: &Cursor) -> Result<(OffsetDateTime, Uuid)> {
+    decode_page_cursor("m1", node, c)
+}
+
+pub(super) fn decode_page_cursor(
+    kind: &str,
+    node: NodeId,
+    c: &Cursor,
+) -> Result<(OffsetDateTime, Uuid)> {
     use base64::Engine as _;
     let bad = || {
         Error::Api(
@@ -568,7 +573,7 @@ pub(crate) fn decode_cursor(node: NodeId, c: &Cursor) -> Result<(OffsetDateTime,
         .and_then(|b| String::from_utf8(b).ok())
         .ok_or_else(bad)?;
     let mut parts = text.splitn(4, '.');
-    if parts.next() != Some("m1") {
+    if parts.next() != Some(kind) {
         return Err(bad());
     }
     let of: NodeId = parts.next().and_then(|n| n.parse().ok()).ok_or_else(bad)?;
@@ -589,7 +594,7 @@ pub(crate) fn page_of(
 ) -> Page<MigrationRow> {
     let next_cursor = if items.len() > limit {
         items.truncate(limit);
-        items.last().map(|r| cursor_of(node, r))
+        items.last().map(|r| page_cursor("m1", node, r.at, r.id))
     } else {
         None
     };
@@ -1061,14 +1066,7 @@ impl DatabaseService {
             let mark = engine
                 .create_restore_point(&db.database_ref())
                 .await
-                .map_err(|e| {
-                    // The engine text stays in the log (decision 0004-8).
-                    tracing::warn!(%tenant, %node, error = %e, "the restore point before a migration failed");
-                    Error::api(
-                        ErrorCode::Unavailable,
-                        "the database could not record a restore point; nothing ran; try again",
-                    )
-                })?;
+                .map_err(crate::databases::backups::snapshot_error)?;
             Some(
                 d.store
                     .insert_restore_point(ctx, node, RESTORE_POINT_REASON, &mark)

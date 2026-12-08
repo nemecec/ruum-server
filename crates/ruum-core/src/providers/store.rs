@@ -582,6 +582,14 @@ impl TypedNodeStore for MemoryTypedNodeStore {
         row.generation = status.generation;
         row.observed_version = status.observed_version_id;
         row.state_at = crate::now();
+        if row.type_name == "database"
+            && status.state == ProviderState::Ready
+            && let Some(obj) = row.provider_state.as_object_mut()
+        {
+            obj.entry("first_ready_at").or_insert_with(|| {
+                serde_json::json!(row.state_at.unix_timestamp_nanos().to_string())
+            });
+        }
         Ok(ReportOutcome::Stored)
     }
 

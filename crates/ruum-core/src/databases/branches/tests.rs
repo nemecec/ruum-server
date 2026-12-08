@@ -72,7 +72,12 @@ async fn garden(w: &World) -> NodeId {
 }
 
 /// Runs statements as `owner` and returns the rows of the last one.
-async fn run_sql(s: &Services, tenant: TenantId, id: NodeId, sqls: &[&str]) -> Vec<Vec<Cell>> {
+pub(in crate::databases) async fn run_sql(
+    s: &Services,
+    tenant: TenantId,
+    id: NodeId,
+    sqls: &[&str],
+) -> Vec<Vec<Cell>> {
     let row = s
         .databases
         .deps()
@@ -935,7 +940,8 @@ async fn a_branch_without_its_row_counts_as_a_branch() {
 
 /// The Postgres engine of the data cluster, or `None` (the test is skipped; never in CI or
 /// with `RUUM_DBENGINE_REQUIRE_POSTGRES`).
-async fn pg_engine() -> Option<std::sync::Arc<dyn ruum_dbengine::DatabaseEngine>> {
+pub(in crate::databases) async fn pg_engine()
+-> Option<std::sync::Arc<dyn ruum_dbengine::DatabaseEngine>> {
     let required = std::env::var_os("CI").is_some()
         || std::env::var_os("RUUM_DBENGINE_REQUIRE_POSTGRES").is_some();
     let Some(config) = ruum_dbengine::postgres::PostgresConfig::from_env() else {
