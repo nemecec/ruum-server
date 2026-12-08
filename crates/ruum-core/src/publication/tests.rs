@@ -977,6 +977,13 @@ async fn tenant_isolation_refuses_other_tenant_item_and_isolates_reads() {
 /// trash and purge cleanup + tenant isolation.
 #[sqlx::test(migrations = "../../migrations")]
 async fn postgres_publication_lifecycle_and_isolation(pool: sqlx::PgPool) {
+    // Row-level security is not forced on `project_publications` here, so only the queries'
+    // `tenant_id` filters keep another tenant away from the rows (the mutation
+    // `publication-tenant-filter-postgres`).
+    sqlx::query("alter table project_publications no force row level security")
+        .execute(&pool)
+        .await
+        .unwrap();
     let mut s = Services::in_memory();
     let authz = Arc::new(MemoryAuthz::default());
     s.authz = authz.clone();
