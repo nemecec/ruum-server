@@ -40,3 +40,74 @@ This page never overrides the policy. When they differ, the policy wins, and the
 ## Stop and escalate
 
 - Tenant data may be lost or exposed: open a security or data incident and page the person.
+
+## Tenant database restore points (card D-4)
+
+A person restores one tenant database to one of its restore points (`restoreDatabase`), into a
+new database next to it or in place. The steps below are for an operator when such a restore
+does not end. Run the SQL on the control database as the platform owner (`ruum.system` on), and
+on the data cluster as `ruum_dbhost`. Never copy a label or engine text into a ticket: IDs only.
+
+### Settings
+
+- `RUUM_DATABASE_RESTORE_POINT_CAP` (optional, default 64): live restore points per database,
+  of every reason, with the staging copies of a running restore. It must be the same on every
+  replica. Named (`manual`) points may fill a quarter of it, so automatic safety points
+  (`before_write_grant`, `before_migration`, `before_restore`) keep room.
+- Each point is a full copy of the database on the data host (a 100 MB database costs 100 MB per
+  point). The sweep drops points older than 7 days, except the safety point of the newest restore.
+
+### A restore that does not end
+
+Queries answer `503 database_not_ready` while a restore job is unfinished. The sweeper (every 5
+minutes, under the database's migration lock) finishes a job that no worker holds: it puts the
+safety point back, and the database as it was then becomes the safety point in turn, so no write
+is lost. A rollback that fails is retried; the log line is "the rollback of a failed restore
+failed; it will be retried" with the restore, tenant and node IDs.
+
+```sql
+select id, tenant_id, node_id, target_node_id, in_place, created_at, before_point_id
+from database_restores where finished_at is null order by created_at;
+```
+
+A job that stays here for more than 15 minutes needs a person: read the log lines of its ID.
+Typical causes: the data cluster is full or down (fix that; the next sweep finishes the job), or
+the safety point is gone (`database_restore_points.dropped_at` is set for `before_point_id`).
+In the last case, do not mark the job finished by hand before you have checked the data of the
+live database with the tenant; escalate.
+
+### A preparation that stuck
+
+`databases.restore_preparing = true` with no unfinished job means a process stopped while it took
+the safety point. The sweep opens the database again and clears the flag. Check:
+
+```sql
+select tenant_id, node_id from databases where restore_preparing;
+```
+
+### A database closed to connections
+
+A process that stopped inside a drain (a restore point, the swap of a restore) can leave the
+database with `datallowconn = false`. The sweep and the recovery open it again under the
+database's lifecycle lock. On the data cluster:
+
+```sql
+select datname from pg_database where not datallowconn and datname like 'd\_%';
+```
+
+A name that stays here and is a live database (`databases.engine_name`) for more than 15 minutes
+needs a person. Do not open it by hand while a restore job of it is unfinished.
+
+### A new database that failed
+
+A restore into a new database that fails leaves that new node `failed` (reason `restore_failed`).
+Its source is not changed. The person trashes the failed node; its engine database (if one was
+made) goes with the purge. An in-place restore never ends `failed`: it ends restored, or rolled
+back to its safety point, or stays unfinished (above).
+
+### Copies that a stopped process left
+
+Each snapshot and staging copy is registered in the live database's
+`ruum_meta.restore_points` before it is made. A copy left by a stopped process stays registered,
+counts against the cap and is dropped by the sweep after 7 days. A purge of a database drops its
+registered copies; a purge that stopped half way can leave some (follow-up: a cluster-wide scan).

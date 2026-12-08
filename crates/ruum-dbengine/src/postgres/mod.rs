@@ -633,6 +633,16 @@ impl DatabaseEngine for PostgresEngine {
         copy::restore_in_place(self, db, at, key).await
     }
 
+    async fn restore_in_place_keeping(
+        &self,
+        db: &DatabaseRef,
+        at: &RestorePointMark,
+        key: &PseudonymKey,
+        safety: &RestorePointMark,
+    ) -> Result<(), crate::RestoreFailure> {
+        copy::restore_in_place_keeping(self, db, at, key, Some(safety)).await
+    }
+
     async fn export(&self, db: &DatabaseRef, format: ExportFormat) -> Result<Export, EngineError> {
         export::export(self, db, format).await
     }
