@@ -184,8 +184,23 @@ pub async fn run_once(pool: &PgPool, mailer: &dyn Mailer, public_url: &str) -> R
         let too_old: bool = row.try_get("too_old")?;
 
         // A kind of a newer release (during a rolling deploy, design 12.7) is left for a worker
-        // that knows it, not dropped (Kimi review of X-2, finding 2).
+        // that knows it, not dropped (Kimi review of X-2, finding 2). After GIVE_UP_HOURS (for
+        // example after a rollback) the row is given up like a failed one and its payload is
+        // deleted, so it does not wait for ever (review of X-2, note N2).
         if !matches!(kind.as_str(), "share" | "invitation" | "issue_reveal") {
+            if too_old {
+                sqlx::query(
+                    "update mail_outbox set given_up_at = now(), payload = null, \
+                     last_error = 'a mail kind this release does not know' where id = $1",
+                )
+                .bind(id)
+                .execute(&mut *tx)
+                .await?;
+                tx.commit().await?;
+                tracing::warn!(mail = %id, kind = %kind, "gave up on a mail of an unknown kind");
+                round.given_up += 1;
+                continue;
+            }
             sqlx::query(
                 "update mail_outbox set next_attempt_at = now() + interval '10 minutes' \
                  where id = $1",
