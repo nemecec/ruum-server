@@ -427,6 +427,70 @@ mod runner {
         run_all(&h).await;
     }
 
+    /// Kimi re-check 2 of W-5: verification, re-checks and activation of one host run at the
+    /// same time without a deadlock (one lock order: the host lock, then rows) and end with one
+    /// active row at most.
+    #[sqlx::test(migrations = "../../migrations")]
+    async fn postgres_concurrent_verification_and_activation_never_deadlock(pool: sqlx::PgPool) {
+        let store = Arc::new(postgres::PgDomainStore::new(pool.clone()));
+        let host = "busy.example.ee";
+        let mut rows = Vec::new();
+        for _ in 0..4 {
+            let (t, u) = pg_tenant(&pool).await;
+            let app = pg_app(&pool, t, u).await;
+            let InsertOutcome::Inserted(r) = store
+                .insert(&ctx(t, u), new_domain(app, host, crate::now()))
+                .await
+                .unwrap()
+            else {
+                panic!("insert");
+            };
+            rows.push(r);
+        }
+        let mut tasks = Vec::new();
+        for round in 0..3 {
+            for r in &rows {
+                let (s, t, id) = (store.clone(), r.tenant_id, r.id);
+                tasks.push(tokio::spawn(async move {
+                    let now = crate::now() + time::Duration::milliseconds(round);
+                    s.record_check(t, id, CheckUpdate::PendingVerified { now })
+                        .await
+                }));
+                let (s, t, id) = (store.clone(), r.tenant_id, r.id);
+                tasks.push(tokio::spawn(async move {
+                    s.record_check(
+                        t,
+                        id,
+                        CheckUpdate::CertificateStillVerified { now: crate::now() },
+                    )
+                    .await
+                }));
+                let s = store.clone();
+                tasks.push(tokio::spawn(async move {
+                    s.activate_pending(host, crate::now()).await.map(|_| ())
+                }));
+            }
+        }
+        for t in tasks {
+            t.await.unwrap().unwrap();
+        }
+        let active: i64 = {
+            let mut tx = pool.begin().await.unwrap();
+            sqlx::query("set local ruum.system = 'on'")
+                .execute(&mut *tx)
+                .await
+                .unwrap();
+            sqlx::query_scalar(
+                "select count(*) from app_domains where host = $1 and state = 'active'",
+            )
+            .bind(host)
+            .fetch_one(&mut *tx)
+            .await
+            .unwrap()
+        };
+        assert!(active <= 1, "{active} active rows for one host");
+    }
+
     /// Mutation test target: even with FORCE RLS disabled on `app_domains`, every tenant query
     /// still filters by `tenant_id` so tenant B never reads tenant A's rows.
     #[sqlx::test(migrations = "../../migrations")]
