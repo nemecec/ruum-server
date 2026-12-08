@@ -181,7 +181,8 @@ impl IssueStore for MemoryIssueStore {
                 revealed: json!({}),
                 refused_fields: Vec::new(),
                 created_at: crate::now(),
-                raw_hold_release_due: false,
+                raw_hold_sync_due: false,
+                raw_hold_gen: 0,
             },
         );
         Ok(())
@@ -231,7 +232,8 @@ impl IssueStore for MemoryIssueStore {
                 revealed: r.revealed,
                 refused_fields: r.refused_fields,
                 created_at: r.created_at,
-                raw_hold_release_due: false,
+                raw_hold_sync_due: false,
+                raw_hold_gen: 0,
             },
         );
         Ok(())
@@ -417,23 +419,31 @@ impl IssueStore for MemoryIssueStore {
                 });
             }
         }
-        let due_releases = inner
+        let due_syncs = inner
             .reports
             .iter()
-            .filter(|(_, r)| r.raw_hold_release_due)
+            .filter(|(_, r)| r.raw_hold_sync_due)
+            .filter_map(|(k, r)| {
+                let row = inner.rows.get(k)?;
+                Some((row.app_node_id, row.status, r.clone()))
+            })
             .take(100)
-            .map(|(k, r)| (app_ids.get(k).copied().flatten(), r.clone()))
             .collect();
         Ok(SweepResult {
             emails_deleted,
             expired_holds,
-            due_releases,
+            due_syncs,
         })
     }
 
-    async fn clear_release_due(&self, tenant: TenantId, node: NodeId) -> Result<()> {
+    async fn finish_hold_sync(
+        &self,
+        tenant: TenantId,
+        node: NodeId,
+        generation: i64,
+    ) -> Result<()> {
         if let Some(r) = self.lock().reports.get_mut(&(tenant, node)) {
-            r.raw_hold_release_due = false;
+            r.raw_hold_sync_due = r.raw_hold_gen != generation;
         }
         Ok(())
     }
@@ -553,14 +563,16 @@ impl IssueStore for MemoryIssueStore {
             match hold {
                 ReportHoldChange::Close { delete_email_at } => {
                     r.raw_copy_hold_until = None;
-                    r.raw_hold_release_due = true;
+                    r.raw_hold_sync_due = true;
+                    r.raw_hold_gen += 1;
                     if r.reporter_email.is_some() {
                         r.reporter_email_delete_at = Some(delete_email_at);
                     }
                 }
                 ReportHoldChange::Reopen { hold_until } => {
                     r.reporter_email_delete_at = None;
-                    r.raw_hold_release_due = false;
+                    r.raw_hold_sync_due = true;
+                    r.raw_hold_gen += 1;
                     r.raw_copy_hold_until = hold_until;
                 }
             }
