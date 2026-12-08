@@ -280,12 +280,14 @@ impl DomainStore for PgDomainStore {
                  and n.trashed_at is null \
              where d.host = $1 and d.state = 'pending_certificate' \
                  and d.pending_expires_at > $2 \
-             order by d.created_at, d.id \
+                 and d.last_checked_at >= $3 \
+             order by d.last_checked_at desc, d.id desc \
              limit 1 \
              for update of d skip locked",
         )
         .bind(host)
         .bind(now)
+        .bind(now - time::Duration::seconds(PROOF_FRESH_SECONDS))
         .fetch_optional(&mut *tx)
         .await?;
         let Some((tenant, id, app)) = candidate else {
@@ -309,6 +311,21 @@ impl DomainStore for PgDomainStore {
         .await;
         match res {
             Ok(done) if done.rows_affected() == 1 => {
+                // The host is now held: every other pending row of it (other tenants; a tenant
+                // has one row per host) fails, so no older proof can win later.
+                sqlx::query(
+                    "update app_domains \
+                     set state = 'failed'::app_domain_state, \
+                         pending_expires_at = null, \
+                         error = $3 \
+                     where host = $1 and state in ('pending_dns', 'pending_certificate') \
+                       and tenant_id <> $2",
+                )
+                .bind(host)
+                .bind(tenant)
+                .bind(DOMAIN_IN_USE_ERROR)
+                .execute(&mut *tx)
+                .await?;
                 tx.commit().await?;
                 Ok(Some((tenant, app)))
             }
@@ -382,7 +399,7 @@ impl DomainStore for PgDomainStore {
              from app_domains d \
              join nodes n on n.tenant_id = d.tenant_id and n.id = d.app_node_id \
                  and n.trashed_at is null \
-             where (d.state = 'pending_dns' \
+             where (d.state in ('pending_dns', 'pending_certificate') \
                     and (d.pending_expires_at is null or d.pending_expires_at > $1) \
                     and (d.last_checked_at is null or d.last_checked_at <= $2)) \
                 or (d.state = 'active' \
@@ -401,12 +418,16 @@ impl DomainStore for PgDomainStore {
     }
 
     async fn record_check(&self, tenant: TenantId, id: Uuid, update: CheckUpdate) -> Result<()> {
-        // For PendingVerified, check if another tenant already holds this host as active.
+        // PendingVerified: one system transaction reads the host, checks that no other tenant
+        // holds it as active, moves the row on, and moves every other tenant's
+        // `pending_certificate` row of the host back to `pending_dns` (the newest proof decides;
+        // Kimi review of W-5, finding 1). It writes only rows of that one host.
         if let CheckUpdate::PendingVerified { now } = update {
             let mut stx = begin_system(&self.pool).await?;
             let host: Option<String> = sqlx::query_scalar(
                 "select host from app_domains \
-                 where tenant_id = $1 and id = $2 and state = 'pending_dns'",
+                 where tenant_id = $1 and id = $2 and state = 'pending_dns' \
+                 for update",
             )
             .bind(tenant)
             .bind(id)
@@ -426,9 +447,6 @@ impl DomainStore for PgDomainStore {
             .bind(id)
             .fetch_one(&mut *stx)
             .await?;
-            stx.commit().await?;
-
-            let mut tx = begin_tenant(&self.pool, tenant).await?;
             if active_elsewhere {
                 sqlx::query(
                     "update app_domains \
@@ -442,7 +460,7 @@ impl DomainStore for PgDomainStore {
                 .bind(id)
                 .bind(now)
                 .bind(DOMAIN_IN_USE_ERROR)
-                .execute(&mut *tx)
+                .execute(&mut *stx)
                 .await?;
             } else {
                 sqlx::query(
@@ -455,10 +473,21 @@ impl DomainStore for PgDomainStore {
                 .bind(tenant)
                 .bind(id)
                 .bind(now)
-                .execute(&mut *tx)
+                .execute(&mut *stx)
+                .await?;
+                sqlx::query(
+                    "update app_domains \
+                     set state = 'pending_dns'::app_domain_state, \
+                         error = $3 \
+                     where host = $1 and state = 'pending_certificate' and tenant_id <> $2",
+                )
+                .bind(&host)
+                .bind(tenant)
+                .bind(PROOF_SUPERSEDED_ERROR)
+                .execute(&mut *stx)
                 .await?;
             }
-            tx.commit().await?;
+            stx.commit().await?;
             return Ok(());
         }
 
@@ -470,6 +499,31 @@ impl DomainStore for PgDomainStore {
                     "update app_domains \
                      set last_checked_at = $3, error = $4 \
                      where tenant_id = $1 and id = $2 and state = 'pending_dns'",
+                )
+                .bind(tenant)
+                .bind(id)
+                .bind(now)
+                .bind(error)
+                .execute(&mut *tx)
+                .await?;
+            }
+            CheckUpdate::CertificateStillVerified { now } => {
+                sqlx::query(
+                    "update app_domains \
+                     set last_checked_at = $3, error = null \
+                     where tenant_id = $1 and id = $2 and state = 'pending_certificate'",
+                )
+                .bind(tenant)
+                .bind(id)
+                .bind(now)
+                .execute(&mut *tx)
+                .await?;
+            }
+            CheckUpdate::CertificateLost { now, error } => {
+                sqlx::query(
+                    "update app_domains \
+                     set state = 'pending_dns'::app_domain_state, last_checked_at = $3, error = $4 \
+                     where tenant_id = $1 and id = $2 and state = 'pending_certificate'",
                 )
                 .bind(tenant)
                 .bind(id)

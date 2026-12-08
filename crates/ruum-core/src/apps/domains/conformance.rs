@@ -231,8 +231,89 @@ pub(crate) async fn pending_expires_after_seven_days_and_remove_app_cleans_up(h:
     assert!(s.list_for_app(t, app).await.unwrap().is_empty());
 }
 
+/// Kimi review of W-5, finding 1: a stale DNS proof never takes a host. Tenant B (a former DNS
+/// controller) verified first and left its row in `pending_certificate`; tenant A verifies later.
+/// A's newer proof moves B's row back to `pending_dns`, the first request activates A, and B's
+/// row fails. A proof older than `PROOF_FRESH_SECONDS` activates nothing, and a re-check that no
+/// longer sees the records moves a `pending_certificate` row back to `pending_dns`.
+pub(crate) async fn the_newest_fresh_proof_decides(h: &dyn Harness) {
+    let s = h.store();
+    let (ta, ua) = h.tenant().await;
+    let (tb, ub) = h.tenant().await;
+    let app_a = h.app(ta, ua).await;
+    let app_b = h.app(tb, ub).await;
+    let now = crate::now();
+    let host = "contested.example.ee";
+
+    let InsertOutcome::Inserted(rb) = s
+        .insert(&ctx(tb, ub), new_domain(app_b, host, now))
+        .await
+        .unwrap()
+    else {
+        panic!("B inserts");
+    };
+    let InsertOutcome::Inserted(ra) = s
+        .insert(&ctx(ta, ua), new_domain(app_a, host, now))
+        .await
+        .unwrap()
+    else {
+        panic!("A inserts");
+    };
+    let earlier = now - time::Duration::minutes(5);
+    s.record_check(tb, rb.id, CheckUpdate::PendingVerified { now: earlier })
+        .await
+        .unwrap();
+    assert_eq!(
+        s.get(tb, app_b, rb.id).await.unwrap().unwrap().state,
+        DomainState::PendingCertificate
+    );
+    s.record_check(ta, ra.id, CheckUpdate::PendingVerified { now })
+        .await
+        .unwrap();
+    let rb_now = s.get(tb, app_b, rb.id).await.unwrap().unwrap();
+    assert_eq!(rb_now.state, DomainState::PendingDns);
+    assert_eq!(rb_now.error.as_deref(), Some(PROOF_SUPERSEDED_ERROR));
+    assert_eq!(
+        s.activate_pending(host, now).await.unwrap(),
+        Some((ta, app_a))
+    );
+    let rb_end = s.get(tb, app_b, rb.id).await.unwrap().unwrap();
+    assert_eq!(rb_end.state, DomainState::Failed);
+    assert_eq!(s.lookup_active(host).await.unwrap(), Some((ta, app_a)));
+
+    // A stale proof activates nothing; a lost record goes back to pending_dns.
+    let stale_host = "stale.example.ee";
+    let InsertOutcome::Inserted(rs) = s
+        .insert(&ctx(ta, ua), new_domain(app_a, stale_host, now))
+        .await
+        .unwrap()
+    else {
+        panic!("stale inserts");
+    };
+    let old = now - time::Duration::seconds(PROOF_FRESH_SECONDS + 60);
+    s.record_check(ta, rs.id, CheckUpdate::PendingVerified { now: old })
+        .await
+        .unwrap();
+    assert_eq!(s.activate_pending(stale_host, now).await.unwrap(), None);
+    assert!(s.tls_ask_known(stale_host).await.unwrap());
+    s.record_check(
+        ta,
+        rs.id,
+        CheckUpdate::CertificateLost {
+            now,
+            error: "gone".into(),
+        },
+    )
+    .await
+    .unwrap();
+    let rs_now = s.get(ta, app_a, rs.id).await.unwrap().unwrap();
+    assert_eq!(rs_now.state, DomainState::PendingDns);
+    assert!(!s.tls_ask_known(stale_host).await.unwrap());
+}
+
 pub(crate) async fn run_all(h: &dyn Harness) {
     insert_list_remove_and_journal(h).await;
+    the_newest_fresh_proof_decides(h).await;
     pending_does_not_block_other_tenant_but_active_does(h).await;
     pending_expires_after_seven_days_and_remove_app_cleans_up(h).await;
 }

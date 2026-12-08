@@ -171,13 +171,16 @@ impl DomainStore for MemoryDomainStore {
         {
             return Ok(None);
         }
+        let fresh = now - time::Duration::seconds(PROOF_FRESH_SECONDS);
         let target_key = rows
             .iter()
-            .find(|(_, r)| {
+            .filter(|(_, r)| {
                 r.host == host
                     && r.state == DomainState::PendingCertificate
                     && r.pending_expires_at.is_some_and(|exp| exp > now)
+                    && r.last_checked_at.is_some_and(|t| t >= fresh)
             })
+            .max_by_key(|(_, r)| (r.last_checked_at, r.id))
             .map(|(k, _)| *k);
         let Some(key) = target_key else {
             return Ok(None);
@@ -189,7 +192,22 @@ impl DomainStore for MemoryDomainStore {
         row.last_checked_at = Some(now);
         row.txt_missing_since = None;
         row.error = None;
-        Ok(Some((row.tenant_id, row.app_node_id)))
+        let held = (row.tenant_id, row.app_node_id);
+        // The host is now held: every other pending row of it fails (as in Postgres).
+        for other in rows.values_mut() {
+            if other.host == host
+                && other.tenant_id != held.0
+                && matches!(
+                    other.state,
+                    DomainState::PendingDns | DomainState::PendingCertificate
+                )
+            {
+                other.state = DomainState::Failed;
+                other.pending_expires_at = None;
+                other.error = Some(DOMAIN_IN_USE_ERROR.into());
+            }
+        }
+        Ok(Some(held))
     }
 
     async fn expire_pending(&self, now: OffsetDateTime, limit: u32) -> Result<u64> {
@@ -230,12 +248,12 @@ impl DomainStore for MemoryDomainStore {
         let mut due: Vec<DomainRow> = rows
             .values()
             .filter(|r| match r.state {
-                DomainState::PendingDns => {
+                DomainState::PendingDns | DomainState::PendingCertificate => {
                     r.pending_expires_at.is_none_or(|exp| exp > now)
                         && r.last_checked_at.is_none_or(|t| t <= pending_before)
                 }
                 DomainState::Active => r.last_checked_at.is_none_or(|t| t <= active_before),
-                DomainState::PendingCertificate | DomainState::Failed => false,
+                DomainState::Failed => false,
             })
             .cloned()
             .collect();
@@ -258,6 +276,25 @@ impl DomainStore for MemoryDomainStore {
                         && (other.tenant_id, other.id) != (tenant, id)
                 })
             });
+        // The newest proof decides: a verified row moves other tenants' `pending_certificate`
+        // rows of the host back to `pending_dns` (as in Postgres).
+        if let CheckUpdate::PendingVerified { .. } = update
+            && !conflict_active
+            && let Some(host) = rows
+                .get(&(tenant, id))
+                .filter(|r| r.state == DomainState::PendingDns)
+                .map(|r| r.host.clone())
+        {
+            for other in rows.values_mut() {
+                if other.host == host
+                    && other.tenant_id != tenant
+                    && other.state == DomainState::PendingCertificate
+                {
+                    other.state = DomainState::PendingDns;
+                    other.error = Some(PROOF_SUPERSEDED_ERROR.into());
+                }
+            }
+        }
         let Some(row) = rows.get_mut(&(tenant, id)) else {
             return Ok(());
         };
@@ -281,6 +318,21 @@ impl DomainStore for MemoryDomainStore {
                 if row.state != DomainState::PendingDns {
                     return Ok(());
                 }
+                row.last_checked_at = Some(now);
+                row.error = Some(error);
+            }
+            CheckUpdate::CertificateStillVerified { now } => {
+                if row.state != DomainState::PendingCertificate {
+                    return Ok(());
+                }
+                row.last_checked_at = Some(now);
+                row.error = None;
+            }
+            CheckUpdate::CertificateLost { now, error } => {
+                if row.state != DomainState::PendingCertificate {
+                    return Ok(());
+                }
+                row.state = DomainState::PendingDns;
                 row.last_checked_at = Some(now);
                 row.error = Some(error);
             }

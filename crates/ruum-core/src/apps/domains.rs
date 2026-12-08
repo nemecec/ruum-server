@@ -78,6 +78,10 @@ pub const ACTIVE_RECHECK_HOURS: i64 = 24;
 pub const TXT_MISSING_GRACE_DAYS: i64 = 3;
 /// Minimum interval between DNS checks for a `pending_dns` row in the background sweeper.
 pub const PENDING_RECHECK_SECONDS: i64 = 30;
+/// How fresh the DNS proof of a `pending_certificate` row must be for the gateway's first request
+/// to activate it (the verifier re-checks such rows every round, so a proof older than this means
+/// the verifier has not seen the records lately; Kimi review of W-5, finding 1).
+pub const PROOF_FRESH_SECONDS: i64 = 15 * 60;
 /// Maximum number of custom domains allowed per app (`403 quota_exceeded` beyond this).
 pub const MAX_DOMAINS_PER_APP: usize = 20;
 /// Prefix of the DNS TXT verification record name (`_ruum-challenge.<host>`).
@@ -106,6 +110,10 @@ pub const PENDING_EXPIRED_ERROR: &str =
     "DNS verification timed out after 7 days; remove and add the domain again to retry";
 /// Error recorded when another tenant already activated the host.
 pub const DOMAIN_IN_USE_ERROR: &str = "this domain is already active";
+/// Error recorded on a `pending_certificate` row of another space when a newer DNS proof for the
+/// same host wins (the TXT proof decides; the message names no space).
+pub const PROOF_SUPERSEDED_ERROR: &str =
+    "a newer DNS verification of this domain was seen; check the TXT record";
 /// Warning recorded on an active domain while its TXT record is missing during the 3-day grace.
 pub const TXT_MISSING_WARNING: &str =
     "TXT verification record not found; domain will stop serving if missing for 3 days";
@@ -328,6 +336,11 @@ pub enum CheckUpdate {
     PendingVerified { now: OffsetDateTime },
     /// One or both DNS records are still missing/wrong; stay `pending_dns`.
     PendingStillWaiting { now: OffsetDateTime, error: String },
+    /// The re-check of a `pending_certificate` row still saw both records; refresh the proof time.
+    CertificateStillVerified { now: OffsetDateTime },
+    /// The re-check of a `pending_certificate` row no longer saw both records; back to
+    /// `pending_dns`, so a stale proof never activates.
+    CertificateLost { now: OffsetDateTime, error: String },
     /// Daily re-check of an `active` domain saw a matching TXT record; clear `txt_missing_since`.
     ActiveVerified { now: OffsetDateTime },
     /// Daily re-check of an `active` domain did not find the TXT record, still within 3-day grace.
@@ -542,9 +555,11 @@ pub trait DomainStore: Send + Sync {
     /// `pending_certificate` or `active`, not expired, and its app is not trashed.
     async fn tls_ask_known(&self, host: &str) -> Result<bool>;
 
-    /// Atomically transitions a `pending_certificate` row for `host` (not expired, app not
-    /// trashed) to `active`. Returns `Some((tenant_id, app_node_id))` only when this call
-    /// performed the transition (so the certificate meter is recorded once).
+    /// Atomically transitions the `pending_certificate` row for `host` with the newest DNS proof
+    /// (not expired, app not trashed, proof checked at or after `now - PROOF_FRESH_SECONDS`) to
+    /// `active`, and fails every other pending row of that host in other tenants. Returns
+    /// `Some((tenant_id, app_node_id))` only when this call performed the transition (so the
+    /// certificate meter is recorded once).
     async fn activate_pending(
         &self,
         host: &str,
@@ -555,8 +570,8 @@ pub trait DomainStore: Send + Sync {
     /// `pending_expires_at <= now` to `failed`.
     async fn expire_pending(&self, now: OffsetDateTime, limit: u32) -> Result<u64>;
 
-    /// Returns up to `limit` domains due for DNS verification (`pending_dns` not yet expired and
-    /// `active` domains due for daily re-check).
+    /// Returns up to `limit` domains due for DNS verification (`pending_dns` and
+    /// `pending_certificate` not yet expired, and `active` domains due for daily re-check).
     async fn due_for_verification(
         &self,
         now: OffsetDateTime,
@@ -565,7 +580,9 @@ pub trait DomainStore: Send + Sync {
         limit: u32,
     ) -> Result<Vec<DomainRow>>;
 
-    /// Applies the result of a DNS verification check to one row.
+    /// Applies the result of a DNS verification check to one row. `PendingVerified` also moves
+    /// every other tenant's `pending_certificate` row of the same host back to `pending_dns`
+    /// (the newest proof decides).
     async fn record_check(&self, tenant: TenantId, id: Uuid, update: CheckUpdate) -> Result<()>;
 
     /// Narrow active-only host lookup returning `(tenant_id, app_node_id)` (mirrors
@@ -816,7 +833,9 @@ impl AppService {
                     let update = check_one_domain(&*resolver, &row, &cname_target, now).await;
                     let outcome = match &update {
                         Some(CheckUpdate::PendingVerified { .. }) => CheckOutcome::Verified,
-                        Some(CheckUpdate::ActiveRevoked { .. }) => CheckOutcome::Revoked,
+                        Some(
+                            CheckUpdate::ActiveRevoked { .. } | CheckUpdate::CertificateLost { .. },
+                        ) => CheckOutcome::Revoked,
                         Some(_) => CheckOutcome::Checked,
                         None => CheckOutcome::Skipped,
                     };
@@ -865,6 +884,35 @@ async fn check_one_domain(
 ) -> Option<CheckUpdate> {
     let txt_name = format!("{TXT_PREFIX}{}", row.host);
     match row.state {
+        DomainState::PendingCertificate => {
+            // Re-check the proof until the first request activates the row; transport errors
+            // skip the round (the activation then waits for a fresh proof).
+            let (Ok(txts), Ok(cnames)) = (
+                resolver.lookup_txt(&txt_name).await,
+                resolver.lookup_cname(&row.host).await,
+            ) else {
+                return None;
+            };
+            let txt_ok = txts
+                .iter()
+                .any(|v| txt_token_matches(v, &row.txt_token_hash));
+            let cname_ok = cnames.iter().any(|t| {
+                t.trim()
+                    .trim_end_matches('.')
+                    .eq_ignore_ascii_case(cname_target)
+            });
+            if txt_ok && cname_ok {
+                Some(CheckUpdate::CertificateStillVerified { now })
+            } else {
+                Some(CheckUpdate::CertificateLost {
+                    now,
+                    error: format!(
+                        "the DNS records are no longer found; check the CNAME to {cname_target} \
+                         and the TXT record at {txt_name}"
+                    ),
+                })
+            }
+        }
         DomainState::PendingDns => {
             let txt_res = resolver.lookup_txt(&txt_name).await;
             let cname_res = resolver.lookup_cname(&row.host).await;
@@ -921,6 +969,6 @@ async fn check_one_domain(
                 }
             }
         }
-        DomainState::PendingCertificate | DomainState::Failed => None,
+        DomainState::Failed => None,
     }
 }
