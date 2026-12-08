@@ -5,6 +5,9 @@ create index database_restore_points_live_idx on database_restore_points
 create index database_restores_newest_idx on database_restores(tenant_id, node_id, created_at desc, id desc);
 create index database_restores_running_idx on database_restores(tenant_id, target_node_id)
     where finished_at is null;
+-- A recovery claims an unfinished restore before it rolls back; the worker of the restore then
+-- may no longer settle it (review D-4).
+alter table database_restores add column recovery_claimed_at timestamptz;
 
 -- The first ready report closes the interval during which a masked branch held real values.
 alter table databases add column first_ready_at timestamptz,

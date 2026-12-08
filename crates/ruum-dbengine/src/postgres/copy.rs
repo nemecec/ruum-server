@@ -2553,7 +2553,32 @@ pub(crate) async fn restore_into_new(
     }
     .await;
     if let Err(e) = unregistered {
+        // The delete may have committed although its answer was lost: register the copy again
+        // before the discard, so a copy that cannot be dropped stays registered (review D-4
+        // re-check 2, Kimi finding 5).
+        let registered = async {
+            let mut conn = engine.dbhost(&state.name).await?;
+            let present: bool = sqlx::query_scalar(
+                "select exists(select 1 from ruum_meta.restore_points where snapshot = $1)",
+            )
+            .persistent(false)
+            .bind(&name)
+            .fetch_one(&mut conn)
+            .await
+            .map_err(|e| internal("look for the staging copy", e))?;
+            let r = if present {
+                Ok(())
+            } else {
+                staging_row(&mut conn, &name).await.map(|_| ())
+            };
+            let _ = conn.close().await;
+            r
+        }
+        .await;
         setup::discard(engine, &name, &new_roles).await;
+        if registered.is_ok() {
+            forget_copy(engine, &state.name, &name).await;
+        }
         return Err(e);
     }
     finish(engine, name, new, new_roles, Vec::new())
@@ -2748,7 +2773,15 @@ pub(crate) async fn restore_in_place_keeping(
     .await;
     drop(guard);
     if earlier.is_some() {
-        keep_old_as_safety(engine, &state.name, &old, &leaving).await;
+        let logins: Vec<String> = state
+            .meta
+            .roles
+            .iter()
+            .filter(|r| r.kind != RoleKind::Mask)
+            .map(|r| r.role_name.clone())
+            .chain(apps.iter().map(|r| r.role_name.clone()))
+            .collect();
+        keep_old_as_safety(engine, &state.name, &old, &leaving, &logins).await;
     } else {
         forget_copy(engine, &state.name, &old).await;
     }
@@ -2764,6 +2797,28 @@ pub(crate) async fn restore_in_place_keeping(
     Ok(())
 }
 
+/// Takes CONNECT and TEMPORARY on the database `name` from PUBLIC and from `logins`.
+async fn revoke_connect(
+    engine: &PostgresEngine,
+    name: &str,
+    logins: &[String],
+) -> Result<(), EngineError> {
+    let from: Vec<String> = std::iter::once("public".to_string())
+        .chain(logins.iter().map(|l| ident(l)))
+        .collect();
+    let mut admin = engine.admin().await?;
+    run(
+        &mut admin,
+        "take the connect grants of a safety copy",
+        format!(
+            "revoke connect, temporary on database {} from {}",
+            ident(name),
+            from.join(", ")
+        ),
+    )
+    .await
+}
+
 /// After the swap of [`restore_in_place_keeping`]: `old` (the database as it was right before
 /// the swap) is the snapshot of the safety point already (the registry of `live` names it); mark
 /// it, then drop `earlier` (its snapshot before). When `old` cannot be marked, nothing is dropped
@@ -2771,7 +2826,21 @@ pub(crate) async fn restore_in_place_keeping(
 /// safety point. It stays registered unmarked, which is safe: no reference names it, and every
 /// copy made from a snapshot is made live and gets an empty registry. `earlier` stays registered
 /// as a staging copy until the sweep drops it.
-async fn keep_old_as_safety(engine: &PostgresEngine, live: &str, old: &str, earlier: &str) {
+async fn keep_old_as_safety(
+    engine: &PostgresEngine,
+    live: &str,
+    old: &str,
+    earlier: &str,
+    logins: &[String],
+) {
+    // `old` still carries the CONNECT grants of the live database (its roles and app roles):
+    // take them away before it is opened for the mark, so no app can connect to the safety
+    // copy, not even while it is open (review D-4 re-check 2). When that fails it stays closed
+    // and unmarked.
+    if let Err(e) = revoke_connect(engine, old, logins).await {
+        tracing::warn!(database = %live, error = %e, "the database before the restore is kept unmarked");
+        return;
+    }
     match mark_snapshot(engine, old).await {
         Ok(()) => forget_copy(engine, live, earlier).await,
         Err(e) => {

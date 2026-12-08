@@ -404,7 +404,7 @@ async fn a_failed_rollback_leaves_the_restore_unfinished() {
         .lock_migrations(c.tenant, node, migrations::LOCK_WAIT)
         .await
         .unwrap();
-    s.finish_restore(&c, &job, Outcome::FailedMaybeChanged, &mut lock)
+    s.finish_restore(&c, &job, Outcome::FailedMaybeChanged, &mut lock, true)
         .await
         .unwrap_err();
     assert!(store.restoring(c.tenant, node).await.unwrap());
@@ -419,7 +419,12 @@ async fn a_failed_rollback_leaves_the_restore_unfinished() {
         s.get(&c, node).await.unwrap().status.state,
         ProviderState::Failed
     );
-    s.finish_restore(&c, &job, Outcome::FailedUnchanged, &mut lock)
+    // The recovery claimed the job: its worker can no longer settle it (review D-4 re-check 2).
+    s.finish_restore(&c, &job, Outcome::Restored, &mut lock, false)
+        .await
+        .unwrap_err();
+    assert!(store.restoring(c.tenant, node).await.unwrap());
+    s.finish_restore(&c, &job, Outcome::FailedUnchanged, &mut lock, true)
         .await
         .unwrap();
     assert!(!store.restoring(c.tenant, node).await.unwrap());
@@ -672,6 +677,12 @@ async fn postgres_metadata_keeps_restore_jobs_and_scopes_points(pool: sqlx::PgPo
     );
     assert!(store.restoring(a, node).await.unwrap());
     assert_eq!(store.protected_point(a, node).await.unwrap(), Some(before));
+    // Another tenant cannot claim the job; once a recovery claimed it, its worker cannot settle
+    // it, and the recovery can (review D-4 re-check 2).
+    assert!(!store.claim_recovery(b, node, job.id).await.unwrap());
+    assert!(store.claim_recovery(a, node, job.id).await.unwrap());
+    assert!(store.record_worker_outcome(&c, &job, true).await.is_err());
+    assert!(store.restoring(a, node).await.unwrap());
     assert_eq!(
         store
             .record_restore(&c, &job, Some(true))
@@ -681,6 +692,7 @@ async fn postgres_metadata_keeps_restore_jobs_and_scopes_points(pool: sqlx::PgPo
         EventType::DatabaseRestored
     );
     assert!(!store.restoring(a, node).await.unwrap());
+    assert!(!store.claim_recovery(a, node, job.id).await.unwrap());
     store.forget_point(a, node, id).await.unwrap();
     assert!(
         store

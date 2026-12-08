@@ -39,6 +39,17 @@ pub trait BackupStore: Send + Sync {
         job: &RestoreJob,
         outcome: Option<bool>,
     ) -> Result<JournalEntry>;
+    /// The worker's outcome of its restore: like `record_restore` with an outcome, but refused
+    /// (`404`) once a recovery claimed the job.
+    async fn record_worker_outcome(
+        &self,
+        ctx: &Context,
+        job: &RestoreJob,
+        ok: bool,
+    ) -> Result<JournalEntry>;
+    /// A recovery claims an unfinished job before it rolls back (again). False when the job is
+    /// finished already.
+    async fn claim_recovery(&self, tenant: TenantId, source: NodeId, id: Uuid) -> Result<bool>;
     async fn protected_point(&self, tenant: TenantId, node: NodeId) -> Result<Option<Uuid>>;
     async fn snapshot_databases(&self) -> Result<Vec<(TenantId, NodeId)>>;
     async fn forget_point(&self, tenant: TenantId, node: NodeId, id: Uuid) -> Result<()>;
@@ -152,6 +163,30 @@ impl BackupStore for MemoryDatabaseStore {
             inner.restores.push((job.clone(), None));
         }
         self.journal.append(ctx, job.entry(outcome, revision))
+    }
+
+    async fn record_worker_outcome(
+        &self,
+        ctx: &Context,
+        job: &RestoreJob,
+        ok: bool,
+    ) -> Result<JournalEntry> {
+        if self.lock().restore_claims.contains(&job.id) {
+            return Err(Error::not_found("running restore"));
+        }
+        self.record_restore(ctx, job, Some(ok)).await
+    }
+
+    async fn claim_recovery(&self, tenant: TenantId, source: NodeId, id: Uuid) -> Result<bool> {
+        let mut inner = self.lock();
+        let open = inner
+            .restores
+            .iter()
+            .any(|(j, s)| j.tenant == tenant && j.source == source && j.id == id && s.is_none());
+        if open {
+            inner.restore_claims.insert(id);
+        }
+        Ok(open)
     }
 
     async fn protected_point(&self, tenant: TenantId, node: NodeId) -> Result<Option<Uuid>> {
@@ -315,43 +350,33 @@ impl BackupStore for PgDatabaseStore {
         job: &RestoreJob,
         outcome: Option<bool>,
     ) -> Result<JournalEntry> {
-        let mut tx = crate::sharing::postgres::begin(&self.pool, ctx).await?;
-        if let Some(ok) = outcome {
-            let updated = sqlx::query(
-                "update database_restores set finished_at=now(), state=$4::provider_state, error=$5
-                where tenant_id=$1 and node_id=$2 and id=$3 and finished_at is null",
-            )
-            .bind(ctx.tenant)
-            .bind(job.source)
-            .bind(job.id)
-            .bind(if ok { "ready" } else { "failed" })
-            .bind((!ok).then_some("restore_failed"))
-            .execute(&mut *tx)
-            .await?;
-            if updated.rows_affected() != 1 {
-                return Err(Error::not_found("running restore"));
-            }
-        } else {
-            if job.source == job.target {
-                sqlx::query("update databases set restore_preparing=false where tenant_id=$1 and node_id=$2")
-                    .bind(ctx.tenant).bind(job.source).execute(&mut *tx).await?;
-            }
-            sqlx::query("insert into database_restores(id,tenant_id,node_id,target_node_id,in_place,restore_to,
-                restore_point_id,before_point_id,actor_kind,actor,on_behalf_of) values($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11)")
-                .bind(job.id).bind(ctx.tenant).bind(job.source).bind(job.target).bind(job.source == job.target)
-                .bind(job.at).bind(job.point).bind(job.before).bind(ctx.actor.actor.kind).bind(ctx.actor.actor.id.0)
-                .bind(ctx.actor.on_behalf_of.map(|u| u.0)).execute(&mut *tx).await?;
-        }
-        let revision =
-            sqlx::query_scalar("select revision from nodes where tenant_id=$1 and id=$2 for share")
-                .bind(ctx.tenant)
-                .bind(job.source)
-                .fetch_one(&mut *tx)
-                .await?;
-        let event =
-            crate::journal::postgres::append(&mut tx, ctx, job.entry(outcome, revision)).await?;
+        pg_record_restore(&self.pool, ctx, job, outcome, false).await
+    }
+
+    async fn record_worker_outcome(
+        &self,
+        ctx: &Context,
+        job: &RestoreJob,
+        ok: bool,
+    ) -> Result<JournalEntry> {
+        pg_record_restore(&self.pool, ctx, job, Some(ok), true).await
+    }
+
+    async fn claim_recovery(&self, tenant: TenantId, source: NodeId, id: Uuid) -> Result<bool> {
+        let mut tx = begin_tenant(&self.pool, tenant).await?;
+        let claimed = sqlx::query(
+            "update database_restores set recovery_claimed_at=now()
+            where tenant_id=$1 and node_id=$2 and id=$3 and finished_at is null",
+        )
+        .bind(tenant)
+        .bind(source)
+        .bind(id)
+        .execute(&mut *tx)
+        .await?
+        .rows_affected()
+            == 1;
         tx.commit().await?;
-        Ok(event)
+        Ok(claimed)
     }
 
     async fn protected_point(&self, tenant: TenantId, node: NodeId) -> Result<Option<Uuid>> {
@@ -444,4 +469,58 @@ impl BackupStore for PgDatabaseStore {
         tx.commit().await?;
         Ok(running)
     }
+}
+
+/// `record_restore` on Postgres; `worker`: refused once a recovery claimed the job.
+async fn pg_record_restore(
+    pool: &sqlx::PgPool,
+    ctx: &Context,
+    job: &RestoreJob,
+    outcome: Option<bool>,
+    worker: bool,
+) -> Result<JournalEntry> {
+    let mut tx = crate::sharing::postgres::begin(pool, ctx).await?;
+    if let Some(ok) = outcome {
+        let updated = sqlx::query(
+            "update database_restores set finished_at=now(), state=$4::provider_state, error=$5
+            where tenant_id=$1 and node_id=$2 and id=$3 and finished_at is null
+            and (not $6 or recovery_claimed_at is null)",
+        )
+        .bind(ctx.tenant)
+        .bind(job.source)
+        .bind(job.id)
+        .bind(if ok { "ready" } else { "failed" })
+        .bind((!ok).then_some("restore_failed"))
+        .bind(worker)
+        .execute(&mut *tx)
+        .await?;
+        if updated.rows_affected() != 1 {
+            return Err(Error::not_found("running restore"));
+        }
+    } else {
+        if job.source == job.target {
+            sqlx::query(
+                "update databases set restore_preparing=false where tenant_id=$1 and node_id=$2",
+            )
+            .bind(ctx.tenant)
+            .bind(job.source)
+            .execute(&mut *tx)
+            .await?;
+        }
+        sqlx::query("insert into database_restores(id,tenant_id,node_id,target_node_id,in_place,restore_to,
+                restore_point_id,before_point_id,actor_kind,actor,on_behalf_of) values($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11)")
+                .bind(job.id).bind(ctx.tenant).bind(job.source).bind(job.target).bind(job.source == job.target)
+                .bind(job.at).bind(job.point).bind(job.before).bind(ctx.actor.actor.kind).bind(ctx.actor.actor.id.0)
+                .bind(ctx.actor.on_behalf_of.map(|u| u.0)).execute(&mut *tx).await?;
+    }
+    let revision =
+        sqlx::query_scalar("select revision from nodes where tenant_id=$1 and id=$2 for share")
+            .bind(ctx.tenant)
+            .bind(job.source)
+            .fetch_one(&mut *tx)
+            .await?;
+    let event =
+        crate::journal::postgres::append(&mut tx, ctx, job.entry(outcome, revision)).await?;
+    tx.commit().await?;
+    Ok(event)
 }

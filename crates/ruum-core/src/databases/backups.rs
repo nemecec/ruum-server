@@ -590,7 +590,7 @@ impl DatabaseService {
                     // Nothing changed yet: the restore fails, and the database serves as it was.
                     tracing::warn!(restore = %job.id, error = %e, "the safety point could not be read");
                     if self
-                        .finish_restore(ctx, job, Outcome::FailedUnchanged, lock)
+                        .finish_restore(ctx, job, Outcome::FailedUnchanged, lock, false)
                         .await
                         .is_err()
                     {
@@ -618,7 +618,11 @@ impl DatabaseService {
                 }
             }
         };
-        if self.finish_restore(ctx, job, outcome, lock).await.is_err() {
+        if self
+            .finish_restore(ctx, job, outcome, lock, false)
+            .await
+            .is_err()
+        {
             tracing::warn!(restore = %job.id, "the restore sweeper must settle this job");
         }
     }
@@ -720,7 +724,19 @@ impl DatabaseService {
         job: &RestoreJob,
         outcome: Outcome,
         lock: &mut migrations::MigrationLock,
+        recovery: bool,
     ) -> Result<()> {
+        // A recovery claims the job first; from then on the worker cannot settle it (review
+        // D-4 re-check 2, Kimi finding 3). A job settled already needs nothing.
+        if recovery
+            && !self
+                .deps
+                .store
+                .claim_recovery(ctx.tenant, job.source, job.id)
+                .await?
+        {
+            return Ok(());
+        }
         let serving = match outcome {
             Outcome::Restored => true,
             // A new node that did not come up never served.
@@ -744,14 +760,32 @@ impl DatabaseService {
                 true
             }
         };
-        self.deps
-            .provider
-            .restore_status(ctx.tenant, job.target, serving)
-            .await?;
-        self.deps
-            .store
-            .record_restore(ctx, job, Some(outcome == Outcome::Restored))
-            .await?;
+        let ok = outcome == Outcome::Restored;
+        if recovery {
+            self.deps
+                .provider
+                .restore_status(ctx.tenant, job.target, serving)
+                .await?;
+            self.deps.store.record_restore(ctx, job, Some(ok)).await?;
+            return Ok(());
+        }
+        // The worker records first, refused once a recovery claimed the job; only then does
+        // it report the status, so a late worker never overwrites the recovery's status.
+        self.deps.store.record_worker_outcome(ctx, job, ok).await?;
+        for attempt in 0..3 {
+            match self
+                .deps
+                .provider
+                .restore_status(ctx.tenant, job.target, serving)
+                .await
+            {
+                Ok(()) => break,
+                Err(e) => {
+                    tracing::warn!(restore = %job.id, attempt, error = %e, "the status of a settled restore was not reported");
+                    tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+                }
+            }
+        }
         Ok(())
     }
 
@@ -926,7 +960,7 @@ pub async fn run_sweeper(svc: Arc<DatabaseService>) {
                         idempotency_key: None,
                     };
                     if svc
-                        .finish_restore(&ctx, &job, Outcome::FailedMaybeChanged, &mut lock)
+                        .finish_restore(&ctx, &job, Outcome::FailedMaybeChanged, &mut lock, true)
                         .await
                         .is_err()
                     {
