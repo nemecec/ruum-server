@@ -8,9 +8,9 @@ use super::reveal::{
     reveal_requested_data,
 };
 use super::store::{
-    ExpiredHold, FullReportRow, HoldSync, IssueRow, IssueStore, KeyValue, NewFullReport, NewReport,
-    ReportHoldChange, ReportRow, RevealDecisionWrite, RevealRequestRow, RowFilter, Sort, SortKey,
-    SweepResult, VersionWrite, changed, in_trash, issue_created_data, precondition_failed,
+    ExpiredHold, FullReportRow, HoldSyncClaim, IssueRow, IssueStore, KeyValue, NewFullReport,
+    NewReport, ReportHoldChange, ReportRow, RevealDecisionWrite, RevealRequestRow, RowFilter, Sort,
+    SortKey, SweepResult, VersionWrite, changed, in_trash, issue_created_data, precondition_failed,
 };
 use super::{Assignee, AssigneeKind, IssueSource, IssueStatus};
 use crate::actor::{Actor, Context, PrincipalKind};
@@ -112,7 +112,8 @@ async fn insert(conn: &mut sqlx::PgConnection, row: &IssueRow) -> Result<bool> {
 const FULL_REPORT_COLS: &str = "tenant_id, issue_node_id, visit_id, reporter, reporter_member, \
     reporter_email, reporter_email_delete_at, choices, context, report_title, screenshot_node_id, \
     records, raw_records, raw_copy_hold_until, receipt_token_hash, receipt_expires_at, revealed, \
-    refused_fields, created_at, raw_hold_sync_due, raw_hold_gen";
+    refused_fields, created_at, raw_hold_sync_due, raw_hold_gen, raw_hold_sync_seq, \
+    raw_hold_sync_fin";
 
 fn full_report_of(r: &sqlx::postgres::PgRow) -> Result<FullReportRow> {
     let hash_bytes: Option<Vec<u8>> = r.try_get("receipt_token_hash")?;
@@ -151,6 +152,8 @@ fn full_report_of(r: &sqlx::postgres::PgRow) -> Result<FullReportRow> {
         created_at: r.try_get("created_at")?,
         raw_hold_sync_due: r.try_get("raw_hold_sync_due")?,
         raw_hold_gen: r.try_get("raw_hold_gen")?,
+        raw_hold_sync_seq: r.try_get("raw_hold_sync_seq")?,
+        raw_hold_sync_fin: r.try_get("raw_hold_sync_fin")?,
     })
 }
 
@@ -168,36 +171,6 @@ fn reveal_request_of(r: &sqlx::postgres::PgRow) -> Result<RevealRequestRow> {
         created_at: r.try_get("created_at")?,
         decided_at: r.try_get("decided_at")?,
     })
-}
-
-/// A hold sync holding the report row's lock in its transaction.
-struct PgHoldSync {
-    tx: sqlx::Transaction<'static, sqlx::Postgres>,
-    app: Option<NodeId>,
-    status: IssueStatus,
-    report: FullReportRow,
-}
-
-#[async_trait]
-impl HoldSync for PgHoldSync {
-    fn state(&self) -> (Option<NodeId>, IssueStatus, &FullReportRow) {
-        (self.app, self.status, &self.report)
-    }
-
-    async fn finish(self: Box<Self>) -> Result<()> {
-        let mut this = *self;
-        sqlx::query(
-            "update issue_reports set raw_hold_sync_due = (raw_hold_gen <> $3) \
-             where tenant_id = $1 and issue_node_id = $2",
-        )
-        .bind(this.report.tenant_id.0)
-        .bind(this.report.issue_node_id.0)
-        .bind(this.report.raw_hold_gen)
-        .execute(&mut *this.tx)
-        .await?;
-        this.tx.commit().await?;
-        Ok(())
-    }
 }
 
 fn time_of(nanos: i128) -> Result<OffsetDateTime> {
@@ -743,42 +716,61 @@ impl IssueStore for PgIssueStore {
         })
     }
 
-    async fn begin_hold_sync(
+    async fn claim_hold_sync(
         &self,
         tenant: TenantId,
         node: NodeId,
-    ) -> Result<Option<Box<dyn HoldSync>>> {
+    ) -> Result<Option<HoldSyncClaim>> {
         let mut tx = begin_tenant(&self.pool, tenant).await?;
         let cols = FULL_REPORT_COLS
             .split(", ")
             .map(|c| format!("r.{}", c.trim()))
             .collect::<Vec<_>>()
             .join(", ");
-        // `for update of r`: a status write that moves the hold updates this row too, so it
-        // waits until the sync commits (Kimi re-check 2 of X-2).
         let row = sqlx::query(sqlx::AssertSqlSafe(format!(
-            "select {cols}, i.app_node_id, i.status::text as issue_status from issue_reports r \
-             join issues i on i.tenant_id = r.tenant_id and i.node_id = r.issue_node_id \
-             where r.tenant_id = $1 and r.issue_node_id = $2 for update of r"
+            "update issue_reports r set raw_hold_sync_seq = r.raw_hold_sync_seq + 1 \
+             from issues i where i.tenant_id = r.tenant_id and i.node_id = r.issue_node_id \
+             and r.tenant_id = $1 and r.issue_node_id = $2 \
+             returning {cols}, i.app_node_id, i.status::text as issue_status"
         )))
         .bind(tenant.0)
         .bind(node.0)
         .fetch_optional(&mut *tx)
         .await?;
+        tx.commit().await?;
         let Some(row) = row else {
-            tx.commit().await?;
             return Ok(None);
         };
         let app: Option<Uuid> = row.try_get("app_node_id")?;
         let status: String = row.try_get("issue_status")?;
         let status = IssueStatus::parse(&status)
             .ok_or_else(|| Error::Internal(format!("issue status {status}")))?;
-        Ok(Some(Box::new(PgHoldSync {
-            tx,
+        Ok(Some(HoldSyncClaim {
             app: app.map(NodeId),
             status,
             report: full_report_of(&row)?,
-        })))
+            ticket: row.try_get("raw_hold_sync_seq")?,
+            finished_before: row.try_get("raw_hold_sync_fin")?,
+        }))
+    }
+
+    async fn finish_hold_sync(&self, claim: &HoldSyncClaim) -> Result<()> {
+        let mut tx = begin_tenant(&self.pool, claim.report.tenant_id).await?;
+        sqlx::query(
+            "update issue_reports set raw_hold_sync_due = not (raw_hold_gen = $3 \
+             and raw_hold_sync_seq = $4 and raw_hold_sync_fin = $5), \
+             raw_hold_sync_fin = raw_hold_sync_fin + 1 \
+             where tenant_id = $1 and issue_node_id = $2",
+        )
+        .bind(claim.report.tenant_id.0)
+        .bind(claim.report.issue_node_id.0)
+        .bind(claim.report.raw_hold_gen)
+        .bind(claim.ticket)
+        .bind(claim.finished_before)
+        .execute(&mut *tx)
+        .await?;
+        tx.commit().await?;
+        Ok(())
     }
 
     async fn app_name(&self, tenant: TenantId, app: NodeId) -> Result<Option<String>> {
@@ -891,6 +883,40 @@ impl IssueStore for PgIssueStore {
         if previous != w.expected_head {
             return Err(changed());
         }
+        // The report row first, before the journal counter: the reveal paths lock
+        // `issue_reports` and then append, so every path takes the two in one order (Kimi
+        // re-check 3 of X-2).
+        if let Some(hold) = &w.report_hold {
+            match hold {
+                ReportHoldChange::Close { delete_email_at } => {
+                    sqlx::query(
+                        "update issue_reports set raw_copy_hold_until = null, \
+                         raw_hold_sync_due = true, raw_hold_gen = raw_hold_gen + 1, \
+                         reporter_email_delete_at = case when reporter_email is not null \
+                         then $3 else null end \
+                         where tenant_id = $1 and issue_node_id = $2",
+                    )
+                    .bind(ctx.tenant.0)
+                    .bind(w.node.0)
+                    .bind(*delete_email_at)
+                    .execute(&mut *tx)
+                    .await?;
+                }
+                ReportHoldChange::Reopen { hold_until } => {
+                    sqlx::query(
+                        "update issue_reports set raw_copy_hold_until = $3, \
+                         reporter_email_delete_at = null, raw_hold_sync_due = true, \
+                         raw_hold_gen = raw_hold_gen + 1 \
+                         where tenant_id = $1 and issue_node_id = $2",
+                    )
+                    .bind(ctx.tenant.0)
+                    .bind(w.node.0)
+                    .bind(*hold_until)
+                    .execute(&mut *tx)
+                    .await?;
+                }
+            }
+        }
         let (bytes, hash) = crate::nodes::typed_manifest_bytes(&w.manifest);
         let version = VersionId::new();
         let now = crate::now();
@@ -986,37 +1012,6 @@ impl IssueStore for PgIssueStore {
             // Only the `copied` hook writes a version of an issue without a row; the service
             // refuses a change before the row exists (`store::not_ready`).
             insert(&mut tx, r).await?;
-        }
-        if let Some(hold) = w.report_hold {
-            match hold {
-                ReportHoldChange::Close { delete_email_at } => {
-                    sqlx::query(
-                        "update issue_reports set raw_copy_hold_until = null, \
-                         raw_hold_sync_due = true, raw_hold_gen = raw_hold_gen + 1, \
-                         reporter_email_delete_at = case when reporter_email is not null \
-                         then $3 else null end \
-                         where tenant_id = $1 and issue_node_id = $2",
-                    )
-                    .bind(ctx.tenant.0)
-                    .bind(w.node.0)
-                    .bind(delete_email_at)
-                    .execute(&mut *tx)
-                    .await?;
-                }
-                ReportHoldChange::Reopen { hold_until } => {
-                    sqlx::query(
-                        "update issue_reports set raw_copy_hold_until = $3, \
-                         reporter_email_delete_at = null, raw_hold_sync_due = true, \
-                         raw_hold_gen = raw_hold_gen + 1 \
-                         where tenant_id = $1 and issue_node_id = $2",
-                    )
-                    .bind(ctx.tenant.0)
-                    .bind(w.node.0)
-                    .bind(hold_until)
-                    .execute(&mut *tx)
-                    .await?;
-                }
-            }
         }
         tx.commit().await?;
         Ok(Written {

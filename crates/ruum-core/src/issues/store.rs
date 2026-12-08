@@ -149,6 +149,10 @@ pub struct FullReportRow {
     pub raw_hold_sync_due: bool,
     /// Counts the status changes that move the hold (close, reopen).
     pub raw_hold_gen: i64,
+    /// Counts the claimed hold syncs.
+    pub raw_hold_sync_seq: i64,
+    /// Counts the finished hold syncs.
+    pub raw_hold_sync_fin: i64,
 }
 
 impl FullReportRow {
@@ -235,15 +239,16 @@ pub struct ExpiredHold {
     pub visit_id: String,
 }
 
-/// One hold sync in progress ([`IssueStore::begin_hold_sync`]): the state it read, under the
-/// report's lock. Dropping it without [`HoldSync::finish`] keeps `raw_hold_sync_due` set.
-#[async_trait]
-pub trait HoldSync: Send {
-    /// The app and the status of the issue, and its report row.
-    fn state(&self) -> (Option<NodeId>, IssueStatus, &FullReportRow);
-
-    /// O-3b follows the state read: clears `raw_hold_sync_due` and releases the lock.
-    async fn finish(self: Box<Self>) -> Result<()>;
+/// A claimed hold sync ([`IssueStore::claim_hold_sync`]): the state read with the claim.
+#[derive(Clone, Debug)]
+pub struct HoldSyncClaim {
+    pub app: Option<NodeId>,
+    pub status: IssueStatus,
+    pub report: FullReportRow,
+    /// `raw_hold_sync_seq` after this claim.
+    pub ticket: i64,
+    /// `raw_hold_sync_fin` at the claim.
+    pub finished_before: i64,
 }
 
 /// Result of [`IssueStore::sweep_reports`].
@@ -503,14 +508,19 @@ pub trait IssueStore: Send + Sync {
     /// `raw_copy_hold_until` values (`<= now`).
     async fn sweep_reports(&self, now: OffsetDateTime) -> Result<SweepResult>;
 
-    /// Starts the hold sync of the report of `node`: locks the report row (a status write that
-    /// moves the hold waits until the sync ends) and reads the issue's app and status. `None`
-    /// when the issue has no report row.
-    async fn begin_hold_sync(
+    /// Claims a hold sync of the report of `node`: counts `raw_hold_sync_seq` up and reads the
+    /// issue's app and status with the report row, in one short transaction (no lock is kept).
+    /// `None` when the issue has no report row.
+    async fn claim_hold_sync(
         &self,
         tenant: TenantId,
         node: NodeId,
-    ) -> Result<Option<Box<dyn HoldSync>>>;
+    ) -> Result<Option<HoldSyncClaim>>;
+
+    /// Ends a claimed sync: counts `raw_hold_sync_fin` up and clears `raw_hold_sync_due` only
+    /// when the generation and the ticket are unchanged and no other sync finished since the
+    /// claim; else sets it, so the report sweep syncs again.
+    async fn finish_hold_sync(&self, claim: &HoldSyncClaim) -> Result<()>;
 
     /// Display name (node name) of an app in this tenant, for reveal-request emails.
     async fn app_name(&self, tenant: TenantId, app: NodeId) -> Result<Option<String>>;

@@ -7,7 +7,7 @@ use super::reveal::{
     reveal_requested_data,
 };
 use super::store::{
-    ExpiredHold, FullReportRow, HoldSync, IssueRow, IssueStore, NewFullReport, NewReport,
+    ExpiredHold, FullReportRow, HoldSyncClaim, IssueRow, IssueStore, NewFullReport, NewReport,
     ReportHoldChange, ReportRow, RevealDecisionWrite, RevealRequestRow, RowFilter, Sort, SortKey,
     SweepResult, VersionWrite, changed, in_trash, issue_created_data, precondition_failed,
 };
@@ -39,10 +39,7 @@ pub struct MemoryIssueStore {
     nodes: Arc<MemoryNodeStore>,
     typed: Arc<MemoryTypedNodeStore>,
     journal: Arc<MemoryJournal>,
-    inner: Arc<Mutex<Inner>>,
-    /// Serialises hold syncs with the status writes that move a hold (as the row lock of the
-    /// Postgres store does).
-    hold_sync: Arc<tokio::sync::Mutex<()>>,
+    inner: Mutex<Inner>,
 }
 
 impl MemoryIssueStore {
@@ -55,8 +52,7 @@ impl MemoryIssueStore {
             nodes,
             typed,
             journal,
-            inner: Arc::new(Mutex::new(Inner::default())),
-            hold_sync: Arc::new(tokio::sync::Mutex::new(())),
+            inner: Mutex::new(Inner::default()),
         }
     }
 
@@ -187,6 +183,8 @@ impl IssueStore for MemoryIssueStore {
                 created_at: crate::now(),
                 raw_hold_sync_due: false,
                 raw_hold_gen: 0,
+                raw_hold_sync_seq: 0,
+                raw_hold_sync_fin: 0,
             },
         );
         Ok(())
@@ -238,6 +236,8 @@ impl IssueStore for MemoryIssueStore {
                 created_at: r.created_at,
                 raw_hold_sync_due: false,
                 raw_hold_gen: 0,
+                raw_hold_sync_seq: 0,
+                raw_hold_sync_fin: 0,
             },
         );
         Ok(())
@@ -440,26 +440,41 @@ impl IssueStore for MemoryIssueStore {
         })
     }
 
-    async fn begin_hold_sync(
+    async fn claim_hold_sync(
         &self,
         tenant: TenantId,
         node: NodeId,
-    ) -> Result<Option<Box<dyn HoldSync>>> {
-        let guard = self.hold_sync.clone().lock_owned().await;
-        let inner = self.lock();
-        let (Some(row), Some(report)) = (
-            inner.rows.get(&(tenant, node)),
-            inner.reports.get(&(tenant, node)),
-        ) else {
+    ) -> Result<Option<HoldSyncClaim>> {
+        let mut inner = self.lock();
+        let Some((app, status)) = inner
+            .rows
+            .get(&(tenant, node))
+            .map(|r| (r.app_node_id, r.status))
+        else {
             return Ok(None);
         };
-        Ok(Some(Box::new(MemoryHoldSync {
-            inner: self.inner.clone(),
-            _guard: guard,
-            app: row.app_node_id,
-            status: row.status,
-            report: report.clone(),
-        })))
+        let Some(r) = inner.reports.get_mut(&(tenant, node)) else {
+            return Ok(None);
+        };
+        r.raw_hold_sync_seq += 1;
+        Ok(Some(HoldSyncClaim {
+            app,
+            status,
+            report: r.clone(),
+            ticket: r.raw_hold_sync_seq,
+            finished_before: r.raw_hold_sync_fin,
+        }))
+    }
+
+    async fn finish_hold_sync(&self, claim: &HoldSyncClaim) -> Result<()> {
+        let key = (claim.report.tenant_id, claim.report.issue_node_id);
+        if let Some(r) = self.lock().reports.get_mut(&key) {
+            r.raw_hold_sync_due = !(r.raw_hold_gen == claim.report.raw_hold_gen
+                && r.raw_hold_sync_seq == claim.ticket
+                && r.raw_hold_sync_fin == claim.finished_before);
+            r.raw_hold_sync_fin += 1;
+        }
+        Ok(())
     }
 
     async fn app_name(&self, tenant: TenantId, app: NodeId) -> Result<Option<String>> {
@@ -512,10 +527,6 @@ impl IssueStore for MemoryIssueStore {
     }
 
     async fn write_version(&self, ctx: &Context, w: VersionWrite) -> Result<Written<VersionId>> {
-        let _sync = match w.report_hold {
-            Some(_) => Some(self.hold_sync.clone().lock_owned().await),
-            None => None,
-        };
         let mut inner = self.lock();
         let node = self
             .issue_node(ctx.tenant, w.node)
@@ -619,31 +630,6 @@ impl IssueStore for MemoryIssueStore {
             if *t == tenant && r.app_node_id == Some(app) {
                 r.app_node_id = None;
             }
-        }
-        Ok(())
-    }
-}
-
-/// A memory hold sync: holds the store's sync lock until it ends.
-struct MemoryHoldSync {
-    inner: Arc<Mutex<Inner>>,
-    _guard: tokio::sync::OwnedMutexGuard<()>,
-    app: Option<NodeId>,
-    status: super::IssueStatus,
-    report: FullReportRow,
-}
-
-#[async_trait]
-impl HoldSync for MemoryHoldSync {
-    fn state(&self) -> (Option<NodeId>, super::IssueStatus, &FullReportRow) {
-        (self.app, self.status, &self.report)
-    }
-
-    async fn finish(self: Box<Self>) -> Result<()> {
-        let key = (self.report.tenant_id, self.report.issue_node_id);
-        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(r) = inner.reports.get_mut(&key) {
-            r.raw_hold_sync_due = r.raw_hold_gen != self.report.raw_hold_gen;
         }
         Ok(())
     }

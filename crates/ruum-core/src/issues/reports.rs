@@ -655,10 +655,11 @@ impl IssueService {
     }
 
     /// Makes the O-3b hold of one report follow its last committed status: released when the
-    /// issue is closed, held until `raw_copy_hold_until` when it is open. The sync holds the
-    /// report's lock from the read to the end ([`super::store::IssueStore::begin_hold_sync`]), so
-    /// no status write lands in between and two syncs never interleave; a failure keeps
-    /// `raw_hold_sync_due` set for the report sweep. `false` when the issue has no report.
+    /// issue is closed, held until `raw_copy_hold_until` when it is open. The sync claims a
+    /// ticket with the state it reads, applies it without holding a database lock or connection,
+    /// and its finish clears `raw_hold_sync_due` only when nothing came in between (a status
+    /// change, a later claim, another finish); else the report sweep syncs again
+    /// ([`super::store::IssueStore::finish_hold_sync`]). `false` when the issue has no report.
     async fn sync_report_hold(
         &self,
         s: &Services,
@@ -666,24 +667,18 @@ impl IssueService {
         issue: NodeId,
         now: OffsetDateTime,
     ) -> Result<bool> {
-        let Some(sync) = self.store().begin_hold_sync(tenant, issue).await? else {
+        let Some(claim) = self.store().claim_hold_sync(tenant, issue).await? else {
             return Ok(false);
         };
-        let target = {
-            let (app, status, report) = sync.state();
-            report_raw_copy(tenant, app, report).map(|raw| {
-                let until = if status == super::IssueStatus::Closed {
-                    None
-                } else {
-                    report.raw_copy_hold_until.filter(|t| *t > now)
-                };
-                (raw, until)
-            })
-        };
-        if let Some((raw, until)) = target {
+        if let Some(raw) = report_raw_copy(tenant, claim.app, &claim.report) {
+            let until = if claim.status == super::IssueStatus::Closed {
+                None
+            } else {
+                claim.report.raw_copy_hold_until.filter(|t| *t > now)
+            };
             self.raw_copy(s).hold(&raw, until).await?;
         }
-        sync.finish().await?;
+        self.store().finish_hold_sync(&claim).await?;
         Ok(true)
     }
 
