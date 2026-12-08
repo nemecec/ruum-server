@@ -235,6 +235,17 @@ pub struct ExpiredHold {
     pub visit_id: String,
 }
 
+/// One hold sync in progress ([`IssueStore::begin_hold_sync`]): the state it read, under the
+/// report's lock. Dropping it without [`HoldSync::finish`] keeps `raw_hold_sync_due` set.
+#[async_trait]
+pub trait HoldSync: Send {
+    /// The app and the status of the issue, and its report row.
+    fn state(&self) -> (Option<NodeId>, IssueStatus, &FullReportRow);
+
+    /// O-3b follows the state read: clears `raw_hold_sync_due` and releases the lock.
+    async fn finish(self: Box<Self>) -> Result<()>;
+}
+
 /// Result of [`IssueStore::sweep_reports`].
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct SweepResult {
@@ -492,10 +503,14 @@ pub trait IssueStore: Send + Sync {
     /// `raw_copy_hold_until` values (`<= now`).
     async fn sweep_reports(&self, now: OffsetDateTime) -> Result<SweepResult>;
 
-    /// O-3b follows the state of generation `generation`: clears `raw_hold_sync_due` when the
-    /// generation is unchanged, and sets it when a later status change came in between.
-    async fn finish_hold_sync(&self, tenant: TenantId, node: NodeId, generation: i64)
-    -> Result<()>;
+    /// Starts the hold sync of the report of `node`: locks the report row (a status write that
+    /// moves the hold waits until the sync ends) and reads the issue's app and status. `None`
+    /// when the issue has no report row.
+    async fn begin_hold_sync(
+        &self,
+        tenant: TenantId,
+        node: NodeId,
+    ) -> Result<Option<Box<dyn HoldSync>>>;
 
     /// Display name (node name) of an app in this tenant, for reveal-request emails.
     async fn app_name(&self, tenant: TenantId, app: NodeId) -> Result<Option<String>>;
