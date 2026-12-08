@@ -438,8 +438,7 @@ impl DomainStore for PgDomainStore {
             let mut stx = begin_system(&self.pool).await?;
             let host: Option<String> = sqlx::query_scalar(
                 "select host from app_domains \
-                 where tenant_id = $1 and id = $2 and state = 'pending_dns' \
-                 for update",
+                 where tenant_id = $1 and id = $2 and state = 'pending_dns'",
             )
             .bind(tenant)
             .bind(id)
@@ -450,16 +449,19 @@ impl DomainStore for PgDomainStore {
                 return Ok(());
             };
             lock_host(&mut stx, &host).await?;
-            // Under the host lock: the row may have changed while this waited.
-            let still_pending: bool = sqlx::query_scalar(
-                "select exists (select 1 from app_domains \
-                 where tenant_id = $1 and id = $2 and state = 'pending_dns')",
+            // Under the host lock (taken before any row lock, as activation does, so the two never
+            // wait for each other in opposite order): the row may have changed while this waited.
+            let still_pending: Option<i32> = sqlx::query_scalar(
+                "select 1 from app_domains \
+                 where tenant_id = $1 and id = $2 and state = 'pending_dns' and host = $3 \
+                 for update",
             )
             .bind(tenant)
             .bind(id)
-            .fetch_one(&mut *stx)
+            .bind(&host)
+            .fetch_optional(&mut *stx)
             .await?;
-            if !still_pending {
+            if still_pending.is_none() {
                 stx.rollback().await?;
                 return Ok(());
             }
