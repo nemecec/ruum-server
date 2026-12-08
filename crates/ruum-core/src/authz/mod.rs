@@ -522,6 +522,14 @@ impl SubjectRef {
     pub fn any_user() -> Self {
         Self::object(ObjectRef::new("user", "*"))
     }
+    /// `anonymous:*`, every unauthenticated visitor (card V-1a, design 9.9).
+    pub fn any_anonymous() -> Self {
+        Self::object(ObjectRef::new("anonymous", "*"))
+    }
+    /// `anonymous:<id>`, one anonymous visitor subject for permission checks.
+    pub fn anonymous(id: impl ToString) -> Self {
+        Self::object(ObjectRef::new("anonymous", id))
+    }
     /// A subject set, for example `tenant:<id>#member`.
     pub fn set(object: ObjectRef, relation: &str) -> Self {
         Self {

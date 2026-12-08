@@ -109,6 +109,9 @@ pub enum EventType {
     /// the setup ends; IDs and counts only. Every node of the setup has its own entries, so it
     /// changes no one's view of a node and needs no feed rule of its own.
     TemplateInstantiated,
+    /// What of a project is public changed (card V-1a, design 9.9). On the project folder; the
+    /// audience and the published items (IDs and kinds only).
+    ProjectPublicationChanged,
     /// A type written by a newer release; the name as written (interned, see
     /// [`EventType::from_wire`]).
     Unknown(&'static str),
@@ -156,6 +159,7 @@ impl EventType {
         EventType::IssueCreated,
         EventType::IssueStatusChanged,
         EventType::TemplateInstantiated,
+        EventType::ProjectPublicationChanged,
     ];
 
     /// The wire name, for example `node.created` (column `journal.type`).
@@ -201,6 +205,7 @@ impl EventType {
             IssueCreated => "issue.created",
             IssueStatusChanged => "issue.status_changed",
             TemplateInstantiated => "template.instantiated",
+            ProjectPublicationChanged => "project.publication_changed",
             Unknown(name) => name,
         }
     }
@@ -653,6 +658,9 @@ mod tests {
                     // The nodes of a setup have their own `node.created` entries, which an
                     // undo reverts; this entry on the project names counts only (card L-2).
                     || *e == EventType::TemplateInstantiated
+                    // Only a person publishes a project (`updateProjectPublication` is users
+                    // only, card V-1a), and a move/trash cleanup is not re-published on undo.
+                    || *e == EventType::ProjectPublicationChanged
                     // The entry names the new settings only (its schema), so there is nothing
                     // to set back; an agent can only lower settings anyway.
                     || *e == EventType::AppSettingsChanged

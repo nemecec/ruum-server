@@ -231,6 +231,9 @@ pub fn undo_action(event: crate::journal::EventType) -> Option<&'static str> {
         // The nodes of a setup have their own `node.created` entries, which the undo reverts;
         // this entry on the project names counts only (card L-2).
         TemplateInstantiated => None,
+        // Only a person publishes a project (card V-1a); cleanup after a move or trash does not
+        // publish items again on undo.
+        ProjectPublicationChanged => None,
         // A type of a newer release (rolling deploy, backlog P-57): this release does not know
         // its inverse, so the undo skips it as irreversible.
         Unknown(_) => None,

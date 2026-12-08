@@ -92,8 +92,6 @@ pub const PLANNED_OPERATIONS: &[&str] = &[
     "listAppApiKeys",
     "createAppApiKey",
     "revokeAppApiKey",
-    "getProjectPublication",
-    "updateProjectPublication",
     "createIssueRevealRequest",
     "resolveIssueReceipt",
     "decideIssueReveal",
