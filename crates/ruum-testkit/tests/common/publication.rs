@@ -53,7 +53,7 @@ pub fn cases() -> Vec<Case> {
             |cx| {
                 let tid = cx.a().id;
                 let projects = cx.a().projects;
-                // Make a subfolder inside Projects and an app outside Projects (under Archive).
+                // Make a subfolder inside Projects and an app outside Projects (under Private (Archive is inside Projects)).
                 let sub = cx
                     .ok(
                         Who::Owner,
@@ -71,7 +71,7 @@ pub fn cases() -> Vec<Case> {
                     .ok(
                         Who::Owner,
                         RequestSpec::post("/v1/apps").tenant(tid).json(json!({
-                            "parent_id": cx.a().archive,
+                            "parent_id": cx.a().private,
                             "name": "outside-app",
                         })),
                         &[202],
@@ -299,7 +299,7 @@ pub fn cases() -> Vec<Case> {
                     Who::Owner,
                     RequestSpec::post(format!("/v1/nodes/{app}/move"))
                         .tenant(tid)
-                        .json(json!({ "parent_id": cx.a().archive })),
+                        .json(json!({ "parent_id": cx.a().private })),
                     &[200],
                 )
                 .await?;
