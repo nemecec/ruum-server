@@ -600,10 +600,7 @@ async fn postgres_metadata_keeps_restore_jobs_and_scopes_points(pool: sqlx::PgPo
 
 /// One app deployment may run `MAX_NEW_RUNS` migrations on its preview branch, each with a
 /// restore point (W-2d): the default cap must leave room for all of them.
-#[test]
-fn the_default_cap_leaves_room_for_one_deployment() {
-    assert!(
-        ruum_dbengine::DEFAULT_RESTORE_POINT_CAP
-            > crate::apps::deployments::preview_migrations::MAX_NEW_RUNS
-    );
-}
+const _: () = assert!(
+    ruum_dbengine::DEFAULT_RESTORE_POINT_CAP
+        > crate::apps::deployments::preview_migrations::MAX_NEW_RUNS
+);
