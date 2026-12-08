@@ -2,10 +2,7 @@
 //! `ruum_core::databases` (the `DatabaseService` of the services); these handlers parse the
 //! request and render the JSON of `contracts/openapi.yaml`.
 //!
-//! Card D-1 builds `createDatabase`, `getDatabase` and `updateDatabaseManifest` here. Every
-//! other handler of the area exists as a `501` stub in the submodule of its card, so later
-//! cards change only their own file: `query` (Q-1), `classes` (K-1), `migrations` (D-2),
-//! `branches` (D-3), `backups` (D-4) and `access` (A-1, A-2).
+//! Each database operation has a handler in the module for its area.
 
 pub mod access;
 pub mod backups;
@@ -97,16 +94,3 @@ pub async fn update_database_manifest(
         .await?;
     Ok((StatusCode::ACCEPTED, database_write(&w)?))
 }
-
-/// A stub of an operation of a later card: `501` for every caller, before any check, as the
-/// suites expect of a planned operation (decision 0004-21). It reads nothing, so it shows no
-/// data to anyone.
-macro_rules! stub {
-    ($name:ident, $op:literal) => {
-        #[doc = concat!("`", $op, "`: not built yet (`501`).")]
-        pub async fn $name() -> crate::error::ApiResult<axum::Json<serde_json::Value>> {
-            Err(crate::error::not_implemented($op))
-        }
-    };
-}
-pub(crate) use stub;

@@ -26,11 +26,6 @@ pub const CODE_CHALLENGE: &str = "E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM";
 /// A fixed time in the past, for `since` parameters.
 pub const SINCE: &str = "2026-01-01T00:00:00Z";
 
-/// A time inside the point-in-time window of a database made by the fixture (the restore of
-/// `restoreDatabase`). The window is 7 days; card D-4 replaces this with a time from the
-/// fixture database's window when it seeds one.
-pub const SINCE_RECENT: &str = "2026-11-06T00:00:00Z";
-
 /// The standard request of `op` against tenant `t`. `None` if the operation is unknown here.
 pub fn standard(op: &str, t: &TenantFixture) -> Option<RequestSpec> {
     let tid = t.id;
@@ -349,7 +344,7 @@ pub fn standard(op: &str, t: &TenantFixture) -> Option<RequestSpec> {
             .tenant(tid)
             .json(json!({ "label": "before import" })),
         "restoreDatabase" => RequestSpec::post(db("/restore")).tenant(tid).json(json!({
-            "at": SINCE_RECENT, "target": "new_node", "name": "garden restored",
+            "restore_point_id": t.database_restore_point, "target": "new_node",
         })),
         "listDatabaseAccessGrants" => RequestSpec::get(db("/access-grants")).tenant(tid),
         "createDatabaseAccessGrant" => RequestSpec::post(db("/access-grants"))

@@ -439,7 +439,10 @@ pub async fn invert(s: &Services, ctx: &Context, e: &JournalEntry) -> Result<Opt
         // `undo_action` gives `None`: only a person decides an approval.
         DatabaseApprovalDecided => return Ok(None),
         // `undo_action` gives `None`: the branch's `node.created` entry trashes the branch.
-        DatabaseBranchCreated => return Ok(None),
+        DatabaseBranchCreated
+        | DatabaseRestoreStarted
+        | DatabaseRestored
+        | DatabaseRestoreFailed => return Ok(None),
         // `undo_action` gives `None` (card D-2).
         DatabaseMigrationApplied | DatabaseMigrationFailed => return Ok(None),
         // `undo_action` gives `None`: the setup's nodes have their own entries (card L-2).

@@ -12,6 +12,8 @@ pub enum EngineError {
     /// No restore point at this mark (or outside what the engine keeps).
     #[error("restore point not found")]
     RestorePointNotFound,
+    #[error("the database has reached its limit of {0} restore points")]
+    RestorePointLimit(usize),
     /// The role reference is not valid (for example the kind `mask`).
     #[error("invalid role reference: {0}")]
     InvalidRole(String),

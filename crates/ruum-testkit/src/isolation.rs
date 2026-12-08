@@ -987,8 +987,16 @@ pub fn case(op: &str, w: &World) -> Option<IsolationCase> {
         }
         "suggestColumnClasses" => addressed_case(NotFound, Some(("listDatabaseColumns", o))),
         "createDatabaseBranch" => addressed_case(NotFound, Some(("listDatabaseBranches", o))),
-        "createDatabaseRestorePoint" | "restoreDatabase" => {
+        "createDatabaseRestorePoint" => {
             addressed_case(NotFound, Some(("listDatabaseRestorePoints", o)))
+        }
+        "restoreDatabase" => {
+            let mut probes = addressed(op, w, NotFound, Some(("listDatabaseRestorePoints", o)));
+            probes.push(Probe::new("B's owner restores A's point under B's database", o,
+                RequestSpec::post(format!("/v1/databases/{}/restore", b.database)).tenant(b.id)
+                    .json(json!({"restore_point_id":a.database_restore_point, "target":"in_place"})),
+                NotFound).unchanged(o, std_req("listDatabaseRestorePoints", a)));
+            plain("database or restore point in tenant A", probes)
         }
         "createDatabaseAccessGrant" => {
             let mut p = addressed(op, w, NotFound, Some(("listDatabaseAccessGrants", o)));

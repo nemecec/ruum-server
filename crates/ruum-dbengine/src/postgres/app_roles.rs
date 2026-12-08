@@ -426,25 +426,24 @@ async fn grant(
 /// lands between the strip and the `DROP ROLE` of [`drop_role`].
 pub(crate) async fn regrant_all(engine: &PostgresEngine, state: &DbState) {
     let _ops = state.ops.lock().await;
-    regrant_all_held(engine, state).await
-}
-
-/// [`regrant_all`] for a caller that holds `state.ops` (a restore in place).
-pub(crate) async fn regrant_all_held(engine: &PostgresEngine, state: &DbState) {
-    let result = async {
-        let mut conn = engine.dbhost(&state.name).await?;
-        let r = async {
-            let rows = read_rows(&mut conn).await?;
-            grant(engine, state, &mut conn, &rows).await
-        }
-        .await;
-        let _ = conn.close().await;
-        r
-    }
-    .await;
-    if let Err(e) = result {
+    if let Err(e) = regrant_all_held(engine, state).await {
         tracing::warn!(database = %state.name, error = %e, "app role grants not renewed");
     }
+}
+
+/// A restore can only complete once the bindings of the live database work again.
+pub(crate) async fn regrant_all_held(
+    engine: &PostgresEngine,
+    state: &DbState,
+) -> Result<(), EngineError> {
+    let mut conn = engine.dbhost(&state.name).await?;
+    let result = async {
+        let rows = read_rows(&mut conn).await?;
+        grant(engine, state, &mut conn, &rows).await
+    }
+    .await;
+    let _ = conn.close().await;
+    result
 }
 
 // ------------------------------------------------------------- the apps of a database in the trash

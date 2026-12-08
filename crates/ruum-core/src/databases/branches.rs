@@ -411,7 +411,13 @@ impl DatabaseService {
             if child.kind != NodeKind::Typed || child.node_type.as_deref() != Some(NODE_TYPE) {
                 continue;
             }
-            items.push(self.view(ctx, child).await?);
+            let db = self.view(ctx, child).await?;
+            // A restore of a branch creates its sibling under the same database.
+            if db.branch_of == Some(id)
+                || db.manifest.pointer("/template/node_id") == Some(&json!(id))
+            {
+                items.push(db);
+            }
         }
         Ok(Page {
             items,
@@ -549,4 +555,4 @@ impl DatabaseService {
 }
 
 #[cfg(test)]
-mod tests;
+pub(super) mod tests;

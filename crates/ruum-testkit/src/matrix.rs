@@ -81,10 +81,6 @@ pub fn is_batch(method: &str, uri: &str) -> bool {
 /// `RUUM_REQUIRE_IMPLEMENTED=1`. A data leak in any answer still fails. The task that builds an
 /// operation removes its mark in the contract and its name here (a test keeps the two equal).
 pub const PLANNED_OPERATIONS: &[&str] = &[
-    // Step 2 (databases, docs/STEP2.md).
-    "listDatabaseRestorePoints",
-    "createDatabaseRestorePoint",
-    "restoreDatabase",
     // Step 3 (web apps, issues, templates; docs/STEP3.md).
     "listAppDomains",
     "addAppDomain",

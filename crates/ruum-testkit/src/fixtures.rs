@@ -357,6 +357,7 @@ pub struct TenantFixture {
     /// card D-1), and its name.
     pub database: NodeId,
     pub database_name: String,
+    pub database_restore_point: Uuid,
     /// A `read_personal` grant of `agent` on the database, given by `member` for 8 hours (card
     /// A-1; `write_live` needs an agent scope of `edit`).
     pub database_grant: Uuid,
@@ -474,6 +475,7 @@ impl TenantFixture {
             share_link_token: format!("{prefix}-share-link-token-{}", Uuid::now_v7().simple()),
             database: NodeId::new(),
             database_name: format!("{prefix}-garden"),
+            database_restore_point: Uuid::now_v7(),
             database_grant: Uuid::now_v7(),
             database_approval: Uuid::now_v7(),
             app: NodeId::new(),
@@ -572,6 +574,7 @@ impl TenantFixture {
             self.share_link_token.clone(),
             self.database.to_string(),
             self.database_name.clone(),
+            self.database_restore_point.to_string(),
             self.database_grant.to_string(),
             self.database_approval.to_string(),
             self.app.to_string(),
@@ -1094,6 +1097,22 @@ mod seed {
                 Ok(())
             })
             .await;
+            let (s2, c, id) = (s.clone(), member_ctx.clone(), t.database);
+            if let Some(point) = step("database restore point", async move {
+                s2.databases
+                    .create_restore_point(
+                        &c,
+                        id,
+                        ruum_core::databases::backups::CreatePoint {
+                            label: "Fixture checkpoint".into(),
+                        },
+                    )
+                    .await
+            })
+            .await
+            {
+                t.database_restore_point = point.value.id;
+            }
         }
 
         // The plan with two versions (by two actors, so they do not coalesce).

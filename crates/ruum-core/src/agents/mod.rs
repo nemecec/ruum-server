@@ -207,7 +207,10 @@ pub fn undo_action(event: crate::journal::EventType) -> Option<&'static str> {
         DatabaseApprovalDecided => None,
         // The undo of a branch is the undo of its `node.created` entry (trash the branch node);
         // this entry on the source database has nothing of its own to revert (card D-3b).
-        DatabaseBranchCreated => None,
+        DatabaseBranchCreated
+        | DatabaseRestoreStarted
+        | DatabaseRestored
+        | DatabaseRestoreFailed => None,
         // `app.settings_changed` names the new values only, so there is no old value to set
         // back (card W-1); an agent can only lower the settings anyway.
         AppSettingsChanged => None,

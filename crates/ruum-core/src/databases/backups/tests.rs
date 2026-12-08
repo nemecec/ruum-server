@@ -1,0 +1,599 @@
+use super::*;
+use crate::databases::branches::CreateBranch;
+use crate::databases::tests::{ctx, settled, world};
+use std::time::Duration;
+
+fn request(point: Uuid, target: Target) -> RestoreRequest {
+    RestoreRequest {
+        at: None,
+        restore_point_id: Some(point),
+        target,
+        name: Some("Restored copy".into()),
+    }
+}
+
+async fn ready(s: &DatabaseService, c: &Context, node: NodeId) {
+    tokio::time::timeout(Duration::from_secs(120), async {
+        loop {
+            let state = s.get(c, node).await.unwrap().status;
+            assert_ne!(state.state, ProviderState::Failed, "{state:?}");
+            if state.state == ProviderState::Ready {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("restore completed");
+}
+
+#[tokio::test]
+async fn restores_preserve_the_branch_key_and_protect_only_the_latest_safety_point() {
+    let w = world().await;
+    let c = ctx(w.team.id, w.alice);
+    let s = &w.s.databases;
+    let root = s
+        .create(
+            &c,
+            CreateDatabase {
+                parent_id: w.folder,
+                name: "Source".into(),
+                manifest: json!({"engine":"sqlite","version":"3","plan":"shared-small"}),
+                source: None,
+                on_conflict: OnConflict::Fail,
+            },
+        )
+        .await
+        .unwrap()
+        .value
+        .node
+        .id;
+    settled(&w.s, &c, root).await;
+    let branch = s
+        .create_branch(
+            &c,
+            root,
+            CreateBranch {
+                name: "Masked".into(),
+                data: DataCopy::Masked,
+                on_conflict: OnConflict::Fail,
+            },
+        )
+        .await
+        .unwrap()
+        .value
+        .node
+        .id;
+    ready(s, &c, branch).await;
+    let store = &s.deps.store;
+    let early = store
+        .insert_restore_point(
+            &c,
+            branch,
+            "before_migration",
+            &RestorePointMark {
+                at: crate::now() - time::Duration::days(1),
+                wal_lsn: None,
+            },
+        )
+        .await
+        .unwrap();
+    let err = s
+        .restore_database(&c, branch, request(early, Target::NewNode), "")
+        .await
+        .unwrap_err();
+    assert_eq!(err.http_status(), 422);
+
+    let p = s
+        .create_restore_point(
+            &c,
+            branch,
+            CreatePoint {
+                label: "Restore me".into(),
+            },
+        )
+        .await
+        .unwrap()
+        .value;
+    // A real point belongs to just one database and tenant.
+    assert!(
+        store
+            .points(TenantId::new(), branch, None, 1, Some(p.id))
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    assert_eq!(
+        s.restore_database(&c, root, request(p.id, Target::InPlace), "")
+            .await
+            .unwrap_err()
+            .http_status(),
+        404
+    );
+
+    let restored = s
+        .restore_database(&c, branch, request(p.id, Target::NewNode), "")
+        .await
+        .unwrap()
+        .value;
+    assert_eq!(restored.node.parent_id, Some(root));
+    ready(s, &c, restored.node.id).await;
+    let copy = store
+        .get(c.tenant, restored.node.id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(copy.key_node_id, Some(branch));
+    let before = s
+        .restore_database(&c, branch, request(p.id, Target::InPlace), "")
+        .await
+        .unwrap();
+    assert_eq!(before.value.status.state, ProviderState::Updating);
+    ready(s, &c, branch).await;
+    let first = store
+        .protected_point(c.tenant, branch)
+        .await
+        .unwrap()
+        .expect("safety point");
+    s.restore_database(&c, branch, request(p.id, Target::InPlace), "")
+        .await
+        .unwrap();
+    ready(s, &c, branch).await;
+    let second = store
+        .protected_point(c.tenant, branch)
+        .await
+        .unwrap()
+        .expect("safety point");
+    assert_ne!(first, second);
+
+    let pg = s
+        .list_restore_points(
+            &c,
+            branch,
+            PageRequest {
+                limit: Some(1),
+                cursor: None,
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(pg.items[0].id, second);
+    let next = s
+        .list_restore_points(
+            &c,
+            branch,
+            PageRequest {
+                limit: Some(1),
+                cursor: pg.next_cursor,
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(next.items[0].id, first);
+    s.sweep_restore_points(crate::now() + time::Duration::days(8))
+        .await
+        .unwrap();
+    let remaining = s
+        .list_restore_points(&c, branch, PageRequest::default())
+        .await
+        .unwrap()
+        .items;
+    assert_eq!(remaining.len(), 1);
+    assert_eq!(remaining[0].id, second);
+    let row = store.get(c.tenant, branch).await.unwrap().unwrap();
+    let engine = s.deps.engines.get(row.engine).unwrap();
+    let physical = engine
+        .restore_point_marks(&row.database_ref())
+        .await
+        .unwrap();
+    assert_eq!(physical.len(), 1);
+    assert_eq!(physical[0].at, remaining[0].at);
+}
+
+#[tokio::test]
+async fn queries_refuse_a_restore_and_the_snapshot_cap_is_reported() {
+    let w = world().await;
+    let c = ctx(w.team.id, w.alice);
+    let s = &w.s.databases;
+    let node = s
+        .create(
+            &c,
+            CreateDatabase {
+                parent_id: w.folder,
+                name: "Query gate".into(),
+                manifest: json!({"engine":"sqlite","version":"3","plan":"shared-small"}),
+                source: None,
+                on_conflict: OnConflict::Fail,
+            },
+        )
+        .await
+        .unwrap()
+        .value
+        .node
+        .id;
+    ready(s, &c, node).await;
+    let disabled = DatabaseService::new(DatabaseDeps {
+        engines: Engines::none(),
+        ..s.deps().clone()
+    });
+    let missing = disabled
+        .list_restore_points(&c, node, PageRequest::default())
+        .await
+        .unwrap_err();
+    assert_eq!(
+        missing.to_api().hint.as_deref(),
+        Some("restore_points_not_supported")
+    );
+    let missing = disabled
+        .create_restore_point(
+            &c,
+            node,
+            CreatePoint {
+                label: "Disabled".into(),
+            },
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(missing.http_status(), 409);
+    let missing = disabled
+        .restore_database(&c, node, request(Uuid::now_v7(), Target::InPlace), "")
+        .await
+        .unwrap_err();
+    assert_eq!(
+        missing.to_api().hint.as_deref(),
+        Some("restore_points_not_supported")
+    );
+    s.deps
+        .store
+        .set_preparing(c.tenant, node, true)
+        .await
+        .unwrap();
+    let err = s
+        .create_restore_point(
+            &c,
+            node,
+            CreatePoint {
+                label: "Busy".into(),
+            },
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(err.http_status(), 503);
+    // Recording the job clears preparation. Queries must still refuse service
+    // until the worker records a terminal outcome, including for the owner.
+    let safety = s
+        .deps
+        .store
+        .insert_restore_point(
+            &c,
+            node,
+            "before_restore",
+            &RestorePointMark {
+                at: crate::now(),
+                wal_lsn: None,
+            },
+        )
+        .await
+        .unwrap();
+    let job = RestoreJob {
+        id: Uuid::now_v7(),
+        tenant: c.tenant,
+        source: node,
+        target: node,
+        at: crate::now(),
+        point: safety,
+        before: Some(safety),
+        user: w.alice,
+    };
+    s.deps.store.record_restore(&c, &job, None).await.unwrap();
+    let err = query::query(
+        s,
+        &c,
+        node,
+        serde_json::from_value(json!({"sql":"select 1"})).unwrap(),
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(err.to_api().code, ErrorCode::DatabaseNotReady);
+    s.deps
+        .store
+        .record_restore(&c, &job, Some(true))
+        .await
+        .unwrap();
+    let cap = std::env::var("RUUM_DATABASE_RESTORE_POINT_CAP")
+        .ok()
+        .and_then(|n| n.parse::<usize>().ok())
+        .filter(|n| *n > 0)
+        .unwrap_or(32);
+    for _ in 0..cap {
+        s.create_restore_point(
+            &c,
+            node,
+            CreatePoint {
+                label: "Full snapshot".into(),
+            },
+        )
+        .await
+        .unwrap();
+    }
+    let err = s
+        .create_restore_point(
+            &c,
+            node,
+            CreatePoint {
+                label: "One more".into(),
+            },
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(err.http_status(), 409);
+    assert!(err.to_api().hint.unwrap().contains(&cap.to_string()));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn postgres_restores_the_rows_and_installs_the_derived_key() {
+    use crate::databases::branches::tests::{pg_engine, run_sql};
+    use ruum_dbengine::{RoleKind, RoleRef, StatementMode, StatementRequest, Value as Cell};
+    let Some(engine) = pg_engine().await else {
+        return;
+    };
+    let mut w = world().await;
+    let parts = DatabaseParts {
+        engines: Engines {
+            postgres: Some(engine.clone()),
+            sqlite: None,
+        },
+        keys: w.s.tenant_keys.clone(),
+        store: w.handles.databases.clone(),
+        typed: w.handles.typed.clone(),
+        columns: w.s.databases.deps().columns.clone(),
+        masking: Arc::new(crate::privacy::RecordingMaskingRules::new()),
+        grants: w.s.databases.deps().grants.clone(),
+        queries: w.s.databases.deps().queries.log.clone(),
+    };
+    install(&mut w.s, parts).unwrap();
+    let c = ctx(w.team.id, w.alice);
+    let s = &w.s.databases;
+    let root = s
+        .create(
+            &c,
+            CreateDatabase {
+                parent_id: w.folder,
+                name: "PG snapshots".into(),
+                manifest: json!({"engine":"postgres","version":"17","plan":"shared-small"}),
+                source: None,
+                on_conflict: OnConflict::Fail,
+            },
+        )
+        .await
+        .unwrap()
+        .value
+        .node
+        .id;
+    ready(s, &c, root).await;
+    let source = s
+        .create_branch(
+            &c,
+            root,
+            CreateBranch {
+                name: "Masked preview".into(),
+                data: DataCopy::Masked,
+                on_conflict: OnConflict::Fail,
+            },
+        )
+        .await
+        .unwrap()
+        .value
+        .node
+        .id;
+    ready(s, &c, source).await;
+    let store = &s.deps.store;
+    let early = store
+        .insert_restore_point(
+            &c,
+            source,
+            "before_migration",
+            &RestorePointMark {
+                at: crate::now() - time::Duration::days(1),
+                wal_lsn: None,
+            },
+        )
+        .await
+        .unwrap();
+    let err = s
+        .restore_database(&c, source, request(early, Target::NewNode), "")
+        .await
+        .unwrap_err();
+    assert_eq!(err.http_status(), 422);
+    run_sql(
+        &w.s,
+        c.tenant,
+        source,
+        &[
+            "create table marker (email text)",
+            "insert into marker values ('snapshot@example.test')",
+        ],
+    )
+    .await;
+    let src = store.get(c.tenant, source).await.unwrap().unwrap();
+    let key = s
+        .deps
+        .queries
+        .keys
+        .engine_key(c.tenant, src.key_node_id)
+        .await
+        .unwrap();
+    let sync = crate::privacy::postgres::strict_sync(s, c.tenant, source, src.engine)
+        .await
+        .unwrap();
+    engine
+        .sync_lens(&src.database_ref(), &key, &sync)
+        .await
+        .unwrap();
+    let masked = |row: DatabaseRow| {
+        let engine = engine.clone();
+        let key = key.clone();
+        async move {
+            engine
+                .execute(
+                    &RoleRef::new(row.database_ref(), RoleKind::MaskedRead).unwrap(),
+                    &key,
+                    &StatementRequest {
+                        sql: "select email from marker".into(),
+                        params: vec![],
+                        mode: StatementMode::Read,
+                        timeout: Duration::from_secs(20),
+                        max_rows: 10,
+                        max_bytes: None,
+                    },
+                )
+                .await
+                .unwrap()
+                .rows
+        }
+    };
+    let expected = masked(src.clone()).await;
+    assert!(
+        matches!(&expected[0][0], Cell::Text(p) if crate::privacy::Pseudonym::parse(p).is_some())
+    );
+    let point = s
+        .create_restore_point(
+            &c,
+            source,
+            CreatePoint {
+                label: "Before edit".into(),
+            },
+        )
+        .await
+        .unwrap()
+        .value;
+    run_sql(
+        &w.s,
+        c.tenant,
+        source,
+        &["update marker set email='later@example.test'"],
+    )
+    .await;
+    let later = masked(src.clone()).await;
+    assert_ne!(expected, later);
+    let copy_id = s
+        .restore_database(&c, source, request(point.id, Target::NewNode), "")
+        .await
+        .unwrap()
+        .value
+        .node
+        .id;
+    ready(s, &c, copy_id).await;
+    let copy = store.get(c.tenant, copy_id).await.unwrap().unwrap();
+    assert_eq!(copy.key_node_id, Some(source));
+    assert_eq!(masked(copy.clone()).await, expected);
+    assert_eq!(masked(src.clone()).await, later);
+    s.restore_database(&c, source, request(point.id, Target::InPlace), "")
+        .await
+        .unwrap();
+    ready(s, &c, source).await;
+    assert_eq!(masked(src.clone()).await, expected);
+    let safety = store
+        .protected_point(c.tenant, source)
+        .await
+        .unwrap()
+        .unwrap();
+    s.restore_database(&c, source, request(safety, Target::InPlace), "")
+        .await
+        .unwrap();
+    ready(s, &c, source).await;
+    assert_eq!(masked(src.clone()).await, later);
+    let original = store.get(c.tenant, root).await.unwrap().unwrap();
+    for row in [copy, src, original] {
+        engine.drop_database(&row.database_ref()).await.unwrap();
+    }
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn postgres_metadata_keeps_restore_jobs_and_scopes_points(pool: sqlx::PgPool) {
+    use crate::databases::tests::{row, seed_pg_database};
+    let store = PgDatabaseStore::new(pool.clone());
+    let (a, node, _) = seed_pg_database(&pool, "postgres").await;
+    let (b, _, _) = seed_pg_database(&pool, "postgres").await;
+    sqlx::query("alter table database_restore_points no force row level security")
+        .execute(&pool)
+        .await
+        .unwrap();
+    store
+        .insert(&row(a, node, EngineKind::Postgres), &[])
+        .await
+        .unwrap();
+    let user = UserId::new();
+    let c = ctx(a, user);
+    let mark = RestorePointMark {
+        at: crate::now(),
+        wal_lsn: Some("0/A".into()),
+    };
+    let id = store
+        .save_point(&c, node, "manual", Some("Before edit"), &mark)
+        .await
+        .unwrap();
+    assert!(
+        store
+            .points(b, node, None, 1, Some(id))
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    let points = store.points(a, node, None, 1, Some(id)).await.unwrap();
+    assert_eq!(points[0].label.as_deref(), Some("Before edit"));
+    let before = store
+        .save_point(
+            &c,
+            node,
+            "before_restore",
+            None,
+            &RestorePointMark {
+                at: crate::now(),
+                wal_lsn: Some("0/B".into()),
+            },
+        )
+        .await
+        .unwrap();
+    let job = RestoreJob {
+        id: Uuid::now_v7(),
+        tenant: a,
+        source: node,
+        target: node,
+        at: mark.at,
+        point: id,
+        before: Some(before),
+        user,
+    };
+    store.set_preparing(a, node, true).await.unwrap();
+    assert!(store.restoring(a, node).await.unwrap());
+    assert_eq!(
+        store.record_restore(&c, &job, None).await.unwrap().event,
+        EventType::DatabaseRestoreStarted
+    );
+    assert!(store.restoring(a, node).await.unwrap());
+    assert_eq!(store.protected_point(a, node).await.unwrap(), Some(before));
+    assert_eq!(
+        store
+            .record_restore(&c, &job, Some(true))
+            .await
+            .unwrap()
+            .event,
+        EventType::DatabaseRestored
+    );
+    assert!(!store.restoring(a, node).await.unwrap());
+    store.forget_point(a, node, id).await.unwrap();
+    assert!(
+        store
+            .points(a, node, None, 1, Some(id))
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    let mut tx = crate::journal::postgres::begin_tenant(&pool, a)
+        .await
+        .unwrap();
+    let reference: Uuid = sqlx::query_scalar("select restore_point_id from database_restores where tenant_id=$1 and id=$2 and finished_at is not null")
+        .bind(a).bind(job.id).fetch_one(&mut *tx).await.unwrap();
+    assert_eq!(reference, id);
+}

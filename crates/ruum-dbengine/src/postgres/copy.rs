@@ -2208,12 +2208,13 @@ pub(crate) async fn create_restore_point(
     db: &DatabaseRef,
 ) -> Result<RestorePointMark, EngineError> {
     let state = engine.resolve(db).await?;
+    // Serialize snapshot and binding lifecycle operations across server replicas.
+    let _lifecycle = app_roles::lifecycle_lock(engine, &state.name).await?;
     let _ops = state.ops.lock().await;
     let snapshot = neutral_name("d_");
-    let last = restore_points(engine, &state.name)
-        .await?
-        .last()
-        .map(|p| p.0);
+    let points = restore_points(engine, &state.name).await?;
+    crate::check_snapshot_capacity(points.len())?;
+    let last = points.last().map(|p| p.0);
     let (mut at, lsn) = {
         let guard = drain(engine, &state).await?;
         let marked = async {
@@ -2298,6 +2299,38 @@ pub(crate) async fn create_restore_point(
     })
 }
 
+/// Keep the engine mapping until DROP succeeds so an interrupted sweep can retry.
+pub(crate) async fn drop_restore_point(
+    engine: &PostgresEngine,
+    db: &DatabaseRef,
+    mark: &RestorePointMark,
+) -> Result<(), EngineError> {
+    let state = engine.resolve(db).await?;
+    let _lifecycle = app_roles::lifecycle_lock(engine, &state.name).await?;
+    let _ops = state.ops.lock().await;
+    let points = restore_points(engine, &state.name).await?;
+    let Ok(name) = find_point(&points, mark) else {
+        return Ok(());
+    };
+    let mut admin = engine.admin().await?;
+    run(
+        &mut admin,
+        "drop the restore point",
+        format!("drop database if exists {}", ident(&name)),
+    )
+    .await?;
+    drop(admin);
+    let mut conn = engine.dbhost(&state.name).await?;
+    sqlx::query("delete from ruum_meta.restore_points where at = $1 and snapshot = $2")
+        .persistent(false)
+        .bind(mark.at)
+        .bind(name)
+        .execute(&mut conn)
+        .await
+        .map_err(|e| internal("forget the restore point", e))?;
+    Ok(())
+}
+
 async fn drop_snapshot(engine: &PostgresEngine, name: &str) {
     if let Ok(mut admin) = engine.admin().await {
         let _ = run(
@@ -2318,6 +2351,8 @@ pub(crate) async fn restore_into_new(
     key: &PseudonymKey,
 ) -> Result<CreatedDatabase, EngineError> {
     let state = engine.resolve(source).await?;
+    // Serialize snapshot and binding lifecycle operations across server replicas.
+    let _lifecycle = app_roles::lifecycle_lock(engine, &state.name).await?;
     let snapshot = {
         let _gate = engine.enter(&state).await?;
         find_point(&restore_points(engine, &state.name).await?, at)?
@@ -2366,6 +2401,8 @@ pub(crate) async fn restore_in_place(
     key: &PseudonymKey,
 ) -> Result<(), EngineError> {
     let state = engine.resolve(db).await?;
+    // Serialize snapshot and binding lifecycle operations across server replicas.
+    let _lifecycle = app_roles::lifecycle_lock(engine, &state.name).await?;
     let _ops = state.ops.lock().await;
     let points = restore_points(engine, &state.name).await?;
     let snapshot = find_point(&points, at)?;
@@ -2471,8 +2508,7 @@ pub(crate) async fn restore_in_place(
     drop(guard);
     drop_snapshot(engine, &old).await;
     opened?;
-    app_roles::regrant_all_held(engine, &state).await;
-    Ok(())
+    app_roles::regrant_all_held(engine, &state).await
 }
 
 /// `drop_database`: the drain, the snapshots, the database, its roles.

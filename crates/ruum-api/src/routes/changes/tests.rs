@@ -182,6 +182,25 @@ fn sample(event: EventType, user: UserId) -> Value {
             "approval_id": id(), "subject": "grant", "decision": "approve",
             "reasons": ["grant"], "classes_confirmed": 0
         }),
+        EventType::DatabaseRestoreStarted => json!({
+            "restore_id": "0190b6c4-9008-7cc1-9a4b-1f2e3d4c5b71",
+            "target": "new_node",
+            "target_node_id": "0190b6c4-9009-7cc1-9a4b-1f2e3d4c5b71",
+            "to": "2026-11-05T22:00:00Z",
+            "restore_point_id": null,
+            "safety_restore_point_id": null
+        }),
+        EventType::DatabaseRestored => json!({
+            "restore_id": "0190b6c4-9010-7cc1-9a4b-1f2e3d4c5b71",
+            "target": "new_node",
+            "target_node_id": "0190b6c4-9011-7cc1-9a4b-1f2e3d4c5b71"
+        }),
+        EventType::DatabaseRestoreFailed => json!({
+            "restore_id": "0190b6c4-9012-7cc1-9a4b-1f2e3d4c5b71",
+            "target": "in_place",
+            "target_node_id": "0190b6c4-8a00-7cc1-9a4b-1f2e3d4c5b70",
+            "reason": "backup_not_found"
+        }),
         EventType::DatabaseBranchCreated => json!({
             "branch_id": id(), "data": "masked", "branch_at": "2026-11-08T12:00:00Z",
             "constraints_left_out": 0

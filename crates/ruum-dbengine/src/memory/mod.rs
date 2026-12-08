@@ -429,13 +429,22 @@ impl DatabaseEngine for MemoryEngine {
         self.make(new, Some(dump), key, mask).await
     }
 
+    fn supports_restore_points(&self) -> bool {
+        true
+    }
+
     async fn create_restore_point(
         &self,
         db: &DatabaseRef,
     ) -> Result<RestorePointMark, EngineError> {
         self.run(db, |db| {
+            crate::check_snapshot_capacity(db.points.len())?;
             let snapshot = dump::dump(&db.conn, true).map_err(conn::internal)?;
-            let mut at = OffsetDateTime::now_utc();
+            let now = OffsetDateTime::now_utc();
+            // The control database stores microseconds.
+            let mut at = now
+                .replace_nanosecond(now.nanosecond() / 1000 * 1000)
+                .unwrap();
             if let Some((last, _)) = db.points.last()
                 && at <= last.at
             {
@@ -444,6 +453,29 @@ impl DatabaseEngine for MemoryEngine {
             let mark = RestorePointMark { at, wal_lsn: None };
             db.points.push((mark.clone(), snapshot));
             Ok(mark)
+        })
+        .await
+    }
+
+    async fn restore_point_marks(
+        &self,
+        db: &DatabaseRef,
+    ) -> Result<Vec<RestorePointMark>, EngineError> {
+        self.run(db, |db| {
+            Ok(db.points.iter().map(|(m, _)| m.clone()).collect())
+        })
+        .await
+    }
+
+    async fn drop_restore_point(
+        &self,
+        db: &DatabaseRef,
+        mark: &RestorePointMark,
+    ) -> Result<(), EngineError> {
+        let mark = mark.clone();
+        self.run(db, move |db| {
+            db.points.retain(|(m, _)| m != &mark);
+            Ok(())
         })
         .await
     }

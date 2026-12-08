@@ -199,6 +199,7 @@ impl Services {
                 nodes.clone(),
                 journal.clone(),
                 typed.clone(),
+                database_store.clone(),
             )),
             queries: Arc::new(crate::databases::query::MemoryQueryLog::new()),
         };

@@ -161,6 +161,35 @@ impl DatabaseProvider {
         }
     }
 
+    pub(super) async fn restore_status(
+        &self,
+        tenant: TenantId,
+        node: NodeId,
+        ok: bool,
+    ) -> Result<()> {
+        let d = &self.inner.deps;
+        let typed = d
+            .typed
+            .get(tenant, node)
+            .await?
+            .ok_or_else(|| node_not_found(node))?;
+        let generation = self.inner.next_generation(tenant, node).await?;
+        let state = if ok {
+            ProviderState::Ready
+        } else {
+            ProviderState::Failed
+        };
+        let mut s = status(node, state, generation, Some(typed.desired_version));
+        if !ok {
+            s.reason = Some("restore_failed".into());
+        }
+        if d.typed.report(tenant, &s).await? == crate::providers::store::ReportOutcome::Ignored {
+            return Err(super::query::not_ready_error().into());
+        }
+        self.inner.set(tenant, &s);
+        Ok(())
+    }
+
     /// What the provider works with (tests).
     #[cfg(test)]
     pub(crate) fn deps(&self) -> &ProviderDeps {
@@ -950,6 +979,28 @@ impl Provider for DatabaseProvider {
         tenant: TenantId,
         node: NodeId,
     ) -> Result<ProviderStatus> {
+        let typed = self.inner.deps.typed.get(tenant, node).await?;
+        if self.inner.deps.store.restoring(tenant, node).await? {
+            let row = typed.ok_or_else(|| node_not_found(node))?;
+            let state = if row.observed_version.is_some() {
+                ProviderState::Updating
+            } else {
+                ProviderState::Provisioning
+            };
+            let mut s = status(node, state, row.generation, row.observed_version);
+            s.reason = Some("restoring".into());
+            return Ok(s);
+        }
+        // A database row can survive a failed swap or lens rebuild. A restarted
+        // provider must preserve that failure until the database is repaired.
+        if let Some(row) = &typed
+            && row.state == ProviderState::Failed
+            && row.reason.as_deref() == Some("restore_failed")
+        {
+            let mut s = status(node, row.state, row.generation, row.observed_version);
+            s.reason = row.reason.clone();
+            return Ok(s);
+        }
         if let Some(l) = self.inner.lock().get(&(tenant, node)) {
             return Ok(l.status.clone());
         }
@@ -958,13 +1009,7 @@ impl Provider for DatabaseProvider {
         };
         // Made before a restart: the content matches the newest manifest (nothing of a step 2
         // manifest change needs engine work).
-        let desired = self
-            .inner
-            .deps
-            .typed
-            .get(tenant, node)
-            .await?
-            .map(|r| r.desired_version);
+        let desired = typed.map(|r| r.desired_version);
         let generation = self.inner.next_generation(tenant, node).await?;
         let s = status(node, ProviderState::Ready, generation, desired);
         self.inner.set(tenant, &s);
