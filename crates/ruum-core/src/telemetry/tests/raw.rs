@@ -258,6 +258,7 @@ pub(super) async fn record_cases(store: Arc<dyn TelemetryStore>, pool: Option<Pg
             subject: subject.clone(),
             visit: report,
             records: ids.clone(),
+            generation: 0,
         };
         assert!(RawCopy::exists(f.copies.as_ref(), &border).await.unwrap());
         let asked = [chosen[0].clone(), "attributes[9].absent".to_owned()];

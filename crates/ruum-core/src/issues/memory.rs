@@ -181,6 +181,7 @@ impl IssueStore for MemoryIssueStore {
                 revealed: json!({}),
                 refused_fields: Vec::new(),
                 created_at: crate::now(),
+                raw_hold_gen: 0,
             },
         );
         Ok(())
@@ -230,6 +231,7 @@ impl IssueStore for MemoryIssueStore {
                 revealed: r.revealed,
                 refused_fields: r.refused_fields,
                 created_at: r.created_at,
+                raw_hold_gen: 0,
             },
         );
         Ok(())
@@ -421,6 +423,19 @@ impl IssueStore for MemoryIssueStore {
         })
     }
 
+    async fn report_with_issue(
+        &self,
+        tenant: TenantId,
+        node: NodeId,
+    ) -> Result<Option<(Option<NodeId>, super::IssueStatus, FullReportRow)>> {
+        let inner = self.lock();
+        let key = (tenant, node);
+        Ok(match (inner.rows.get(&key), inner.reports.get(&key)) {
+            (Some(row), Some(r)) => Some((row.app_node_id, row.status, r.clone())),
+            _ => None,
+        })
+    }
+
     async fn recent_reports(
         &self,
         since: OffsetDateTime,
@@ -555,12 +570,14 @@ impl IssueStore for MemoryIssueStore {
             match hold {
                 ReportHoldChange::Close { delete_email_at } => {
                     r.raw_copy_hold_until = None;
+                    r.raw_hold_gen += 1;
                     if r.reporter_email.is_some() {
                         r.reporter_email_delete_at = Some(delete_email_at);
                     }
                 }
                 ReportHoldChange::Reopen { hold_until } => {
                     r.reporter_email_delete_at = None;
+                    r.raw_hold_gen += 1;
                     r.raw_copy_hold_until = hold_until;
                 }
             }

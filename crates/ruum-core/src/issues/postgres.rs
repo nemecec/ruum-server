@@ -112,7 +112,7 @@ async fn insert(conn: &mut sqlx::PgConnection, row: &IssueRow) -> Result<bool> {
 const FULL_REPORT_COLS: &str = "tenant_id, issue_node_id, visit_id, reporter, reporter_member, \
     reporter_email, reporter_email_delete_at, choices, context, report_title, screenshot_node_id, \
     records, raw_records, raw_copy_hold_until, receipt_token_hash, receipt_expires_at, revealed, \
-    refused_fields, created_at";
+    refused_fields, created_at, raw_hold_gen";
 
 fn full_report_of(r: &sqlx::postgres::PgRow) -> Result<FullReportRow> {
     let hash_bytes: Option<Vec<u8>> = r.try_get("receipt_token_hash")?;
@@ -149,6 +149,7 @@ fn full_report_of(r: &sqlx::postgres::PgRow) -> Result<FullReportRow> {
         revealed: r.try_get("revealed")?,
         refused_fields: r.try_get("refused_fields")?,
         created_at: r.try_get("created_at")?,
+        raw_hold_gen: r.try_get("raw_hold_gen")?,
     })
 }
 
@@ -690,6 +691,37 @@ impl IssueStore for PgIssueStore {
         })
     }
 
+    async fn report_with_issue(
+        &self,
+        tenant: TenantId,
+        node: NodeId,
+    ) -> Result<Option<(Option<NodeId>, IssueStatus, FullReportRow)>> {
+        let mut tx = begin_tenant(&self.pool, tenant).await?;
+        let cols = FULL_REPORT_COLS
+            .split(", ")
+            .map(|c| format!("r.{}", c.trim()))
+            .collect::<Vec<_>>()
+            .join(", ");
+        let row = sqlx::query(sqlx::AssertSqlSafe(format!(
+            "select {cols}, i.app_node_id, i.status::text as issue_status from issue_reports r \
+             join issues i on i.tenant_id = r.tenant_id and i.node_id = r.issue_node_id \
+             where r.tenant_id = $1 and r.issue_node_id = $2"
+        )))
+        .bind(tenant.0)
+        .bind(node.0)
+        .fetch_optional(&mut *tx)
+        .await?;
+        tx.commit().await?;
+        let Some(r) = row else {
+            return Ok(None);
+        };
+        let app: Option<Uuid> = r.try_get("app_node_id")?;
+        let status: String = r.try_get("issue_status")?;
+        let status = IssueStatus::parse(&status)
+            .ok_or_else(|| Error::Internal(format!("issue status {status}")))?;
+        Ok(Some((app.map(NodeId), status, full_report_of(&r)?)))
+    }
+
     async fn recent_reports(
         &self,
         since: OffsetDateTime,
@@ -849,7 +881,7 @@ impl IssueStore for PgIssueStore {
                 ReportHoldChange::Close { delete_email_at } => {
                     sqlx::query(
                         "update issue_reports set raw_copy_hold_until = null, \
-                         reporter_email_delete_at = case when reporter_email is not null \
+                         raw_hold_gen = raw_hold_gen + 1, reporter_email_delete_at = case when reporter_email is not null \
                          then $3 else null end \
                          where tenant_id = $1 and issue_node_id = $2",
                     )
@@ -862,7 +894,7 @@ impl IssueStore for PgIssueStore {
                 ReportHoldChange::Reopen { hold_until } => {
                     sqlx::query(
                         "update issue_reports set raw_copy_hold_until = $3, \
-                         reporter_email_delete_at = null \
+                         reporter_email_delete_at = null, raw_hold_gen = raw_hold_gen + 1 \
                          where tenant_id = $1 and issue_node_id = $2",
                     )
                     .bind(ctx.tenant.0)
