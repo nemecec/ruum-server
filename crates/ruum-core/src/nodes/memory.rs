@@ -268,10 +268,7 @@ impl MemoryNodeStore {
     /// Sets the publication cleanup hook (card V-1a: moving out of a project, trashing or
     /// purging removes affected items from `project_publications` and deletes their tuples).
     pub fn set_publications(&self, publications: Arc<dyn crate::publication::PublicationCleanup>) {
-        *self
-            .publications
-            .write()
-            .unwrap_or_else(|e| e.into_inner()) = Some(publications);
+        *self.publications.write().unwrap_or_else(|e| e.into_inner()) = Some(publications);
     }
 
     fn publications(&self) -> Option<Arc<dyn crate::publication::PublicationCleanup>> {
