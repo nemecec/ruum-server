@@ -4,8 +4,9 @@
 # The Collector only forwards (decision 0006 answer 4). It has no classification, redaction or
 # pseudonym processor: the processor role of ruum-server does that before the data comes here.
 #
-# Tenancy: the processor is the only writer. It sends each request with the header
-# X-Scope-OrgID, the storage tenant that it took from the workload identity. The Collector copies
+# Tenancy: the processor is the only writer, and for browser batches (card G-2) the API process.
+# Each sends every request with the header X-Scope-OrgID, the storage tenant that it took from the
+# verified identity (the workload identity, or the app the gateway resolved). The Collector copies
 # that header from the incoming request to the outgoing request (include_metadata on the receiver,
 # headers_setter with from_context on each exporter). It never sets a tenant itself. A request
 # without the header goes to the store without one, the store refuses it (401), and the Collector

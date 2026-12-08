@@ -666,14 +666,35 @@ build and deploy events ──────────────────�
   ingestion drops the label). Free text without a template is `personal` and scrubbed with
   patterns only in step 3 (emails, phones, card numbers, IBANs, tokens; no name recognition).
 - **The raw copy** (off by default, `raw_copy_days` up to 30; only a person raises it): each end
-  user's raw `personal` values are encrypted under their own key (`telemetry_end_user_keys`,
-  wrapped by the tenant key); deleting the key shreds them. In step 3 a raw value is decrypted
-  only into an issue, by the reporter's own choice (`include`) or answer to a reveal request.
+  user's raw `personal` values are encrypted under a random key per end user, visit and UTC day
+  (`telemetry_end_user_day_keys`, migration 0031, wrapped by the tenant key purpose
+  `telemetry-raw`, not the pseudonym key; card O-3b). The 0011 table `telemetry_end_user_keys`
+  stays unused. The ciphertext is a record attribute in the telemetry store, which every ordinary
+  read strips and no filter may name. Expired day keys are deleted (a bounded sweep; a report
+  hold keeps them up to 30 days, also when `raw_copy_days` falls to 0); deleting a subject's keys
+  shreds them, and a marker (`telemetry_shredded_subjects`) keeps that subject from getting a new
+  key in that app (backlog P-179). In step 3 a raw value is decrypted only into an issue, by the
+  reporter's own choice (`include`) or answer to a reveal request (`reveal_into_issue`). Capture
+  needs a gateway-verified visit (`TelemetryIngest::ingest_visit`); browser batches do not use
+  it yet, so no raw copy is written until G-4 wires it (backlog T-168).
 - **Erasure** (GDPR, review R13): when a user's account is deleted, or a tenant removes a member,
   a platform job shreds that user's pairwise end-user keys in every app of each tenant. It runs
   per tenant as the system, so no operation reads two tenants. A manager can start it for one end
   user of an app through an ops runbook in step 3 (an additive operation later). Pseudonyms stay
-  until `telemetry_days` ends; the privacy notice says so.
+  until `telemetry_days` ends; the privacy notice says so. Built by O-3b: database triggers on
+  member removal and account deletion queue `telemetry_erasure_jobs`; the worker in
+  `ruum-server` runs each shred in one tenant; the manager's entry is `ruum-server
+  telemetry-shred` with the runbook `docs/ops/runbooks/telemetry.delete_end_user.md` (policy action
+  `telemetry.delete_end_user`, no API operation).
+- **Browser batches** (card G-2): the app includes `<script src="/.ruum/v1/script.js">` itself;
+  the gateway does not inject it (backlog P-180: the gateway contract text says it injects, the
+  T-6 cases need live HTML byte for byte). The gateway cleans each batch (no query strings, IPs,
+  cookies, bodies or form values in privacy mode; long values dropped whole), adds identity only
+  from its own state and forwards it to the core's internal route `POST
+  /internal/gateway/v1/telemetry` with the browser source credential
+  (`RUUM_GATEWAY_TELEMETRY_TOKEN_FILE`). The API process classifies the batch and writes it
+  through the Collector, so the API role holds the Collector token too (the processor is no
+  longer the only writer). Browser field names never enter the seen-field list (backlog P-182).
 - **Access**: `edit` on the app; every API answer marks log text as untrusted. Every filter of the
   read operations is escaped into the store's query language by the server, which builds the
   selector (tenant, app, environment); no LogQL, PromQL or TraceQL is passed through.
@@ -909,7 +930,7 @@ O-63). The trash has no scan cap (decision 0009-3): `listTrash` pages with
 |---|---|
 | Owns | `crates/ruum-core/src/telemetry/` (traits, the in-memory store, classes, the pseudonym step, the processor logic), the `telemetry` role of `ruum-server` (`crates/ruum-server/src/telemetry.rs`), `crates/ruum-api/src/routes/apps/telemetry.rs`, `deploy/dev/otel/` (collector config) |
 | Implements (OpenAPI) | area `telemetry` |
-| Tables | `telemetry_fields`, `telemetry_end_user_keys` |
+| Tables | `telemetry_fields`, `telemetry_end_user_day_keys`, `telemetry_shredded_subjects`, `telemetry_raw_holds`, `telemetry_erasure_jobs` (0031; the 0011 `telemetry_end_user_keys` is unused) |
 | Notes | The Rust processor (question 4): source authentication, attribute overwrite, the deny-list, classes from `telemetry_fields`, pseudonyms, the raw copy. The logging helpers for Node (`@ruum/log`) and the SDK (`@ruum/app`: checks `Ruum-User`), prepared in `sdk/node/` and vendored until a person publishes them. Error grouping (fingerprints), source maps, the post-deploy check (Playwright on the build host, as a `job` workload). |
 
 ### 6. Issues
@@ -1487,6 +1508,9 @@ Done when:   T-6's report cases pass: an app script cannot read the preview, pos
              a code; only the visitor's own records are offered; include works only with a raw
              copy and only into the issue; non-members get a receipt token once; public apps are
              rate limited.
+             Also (run 25b): signed-in browser batches go through `ingest_visit`, so they keep a
+             raw copy (backlog T-168), but only after the erasure job marks every app of the
+             tenant, not only apps with keys (T-183, Kimi finding on O-3b).
 After:       G-1a, O-3, X-2
 ```
 
@@ -1722,11 +1746,29 @@ lists them for the person):
 - **Custom domains (W-5)** take their certificates from the edge's on-demand TLS, not from ACME
   in the gateway (see W-5 and G-1).
 
+Choices of run 25b (O-3b and G-2; provisional, `docs/digests/2026-12-08-run25b.md`):
+
+- **O-3b**: keys per end user, visit and UTC day under a separate tenant key purpose
+  `telemetry-raw`; holds per report (`hold_raw_copy` with `ReportVisit`, `None` releases);
+  the envelope is capped at 64 KiB per record (a record over it is stored without a raw copy and
+  counted); a shred leaves a permanent marker per subject and app (P-179); an account erasure
+  walks every tenant, one shred transaction per tenant; the operator entry is a CLI command, not
+  an API operation; the `listIssueEvents` raw-copy assertion moves to O-3a.
+- **G-2**: opt-in script, no HTML injection (P-180); browser field names are not recorded as
+  seen fields (P-182); all anonymous batches of an app share one bucket, signed-in visitors get
+  their own (T-181); privacy mode keeps `console_error` (P-181); the widget button stays off
+  (`reports.widget_enabled`, off on staging); the API process writes browser records.
+- **The two halves are not joined yet**: browser batches keep no raw copy until G-4 routes
+  signed-in batches through `ingest_visit` (T-168). Before that, the erasure job must write the
+  shred marker in every app of the tenant (T-183): O-3b's independent Kimi pass found that it
+  marks only apps where the person already has keys. No production path writes a raw copy
+  today, so the integration kept O-3b and made T-183 a condition of G-4.
+
 Milestones after run 25: M1 and M2 are done. M3's cards are all merged (L-2 and W-2d in run 25):
 the template makes a database, an app with a ready preview and issue templates in one call; the
 publish of an app with migrations waits for W-3a-m, and the M3 benchmark task over MCP is not
-run yet (it also needs a person, P-173). M4: X-1 is merged; O-3a, O-3b, X-2, G-2, G-4 and U-4b
-are open.
+run yet (it also needs a person, P-173). M4 after run 25b: X-1, G-2 and O-3b (the second half
+of O-3) are merged; O-3a, X-2, G-4 and U-4b are open, and the report widget stays off until G-4.
 
 Migrations go through the queue: 0011 is the only migration of the step; a change during step 3
 is made in place by a migration task (it is not released), as in step 2.
