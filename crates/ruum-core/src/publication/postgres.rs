@@ -1,0 +1,604 @@
+//! Postgres publication store (`project_publications`, migrations 0011 and 0031).
+//!
+//! Every write runs in one transaction with `ruum.tenant_id` set (forced row-level security):
+//! locks the project folder row, checks `If-Match`, re-verifies that every published item is
+//! still live, inside the project folder and childless, updates `project_publications`, updates
+//! affected `apps.settings` / `apps.access`, enqueues the relationship tuple diff in
+//! `authz_outbox` and appends `project.publication_changed` to the journal.
+//!
+//! [`cleanup_after_move`] and [`cleanup_after_trash`] run inside `PgNodeStore`'s own move and
+//! trash transactions so removing an escaped or trashed item and its tuple commits atomically
+//! with the node change.
+
+use super::{
+    Audience, PublicationItem, PublicationRow, PublicationStore, app_access_plan,
+    item_not_publishable, next_app_settings, publication_changed_data, tuple_diff,
+};
+use crate::actor::Context;
+use crate::apps::settings::{Access, AppSettings};
+use crate::apps::store::settings_changed_data;
+use crate::authz::{Authz, RelationshipUpdate, outbox};
+use crate::error::{Error, Result};
+use crate::ids::{NodeId, TenantId, UserId};
+use crate::journal::postgres::{append, begin_tenant};
+use crate::journal::{ChangeInfo, EventType, NewEntry};
+use crate::nodes::{NodeKind, rules as node_rules};
+use async_trait::async_trait;
+use serde_json::Value;
+use sqlx::postgres::PgRow;
+use sqlx::{PgConnection, PgPool, Row};
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::sync::Arc;
+use uuid::Uuid;
+
+/// Postgres `project_publications` store.
+pub struct PgPublicationStore {
+    pool: PgPool,
+    authz: Arc<dyn Authz>,
+}
+
+impl PgPublicationStore {
+    pub fn new(pool: PgPool, authz: Arc<dyn Authz>) -> Self {
+        Self { pool, authz }
+    }
+}
+
+fn decode_row(r: &PgRow) -> Result<PublicationRow> {
+    let items_json: Value = r.try_get("items")?;
+    let items: Vec<PublicationItem> = serde_json::from_value(items_json)
+        .map_err(|e| Error::Internal(format!("project_publications.items: {e}")))?;
+    let prev_json: Value = r.try_get("app_previous_access")?;
+    let app_previous_access: BTreeMap<NodeId, Access> = serde_json::from_value(prev_json)
+        .map_err(|e| Error::Internal(format!("project_publications.app_previous_access: {e}")))?;
+    Ok(PublicationRow {
+        tenant_id: TenantId(r.try_get("tenant_id")?),
+        project_node_id: NodeId(r.try_get("project_node_id")?),
+        audience: r.try_get("audience")?,
+        items,
+        app_previous_access,
+        updated_by: r.try_get::<Option<Uuid>, _>("updated_by")?.map(UserId),
+        updated_at: r.try_get("updated_at")?,
+    })
+}
+
+async fn load_all_locked(conn: &mut PgConnection, tenant: TenantId) -> Result<Vec<PublicationRow>> {
+    let rows = sqlx::query(
+        "select tenant_id, project_node_id, audience, items, app_previous_access, \
+         updated_by, updated_at from project_publications where tenant_id = $1 \
+         order by project_node_id for update",
+    )
+    .bind(tenant.0)
+    .fetch_all(conn)
+    .await?;
+    rows.iter().map(decode_row).collect()
+}
+
+async fn load_app_settings_locked(
+    conn: &mut PgConnection,
+    tenant: TenantId,
+    ids: &[NodeId],
+) -> Result<HashMap<NodeId, AppSettings>> {
+    if ids.is_empty() {
+        return Ok(HashMap::new());
+    }
+    let mut sorted: Vec<Uuid> = ids.iter().map(|id| id.0).collect();
+    sorted.sort();
+    sorted.dedup();
+    let rows = sqlx::query(
+        "select node_id, settings from apps where tenant_id = $1 and node_id = any($2) \
+         order by node_id for update",
+    )
+    .bind(tenant.0)
+    .bind(sorted)
+    .fetch_all(conn)
+    .await?;
+    let mut out = HashMap::with_capacity(rows.len());
+    for r in rows {
+        let id = NodeId(r.try_get("node_id")?);
+        let settings: Value = r.try_get("settings")?;
+        out.insert(id, AppSettings::from_stored(&settings));
+    }
+    Ok(out)
+}
+
+async fn apply_app_access_tx(
+    conn: &mut PgConnection,
+    ctx: &Context,
+    current: &HashMap<NodeId, AppSettings>,
+    changes: &[(NodeId, Access)],
+) -> Result<()> {
+    for &(app_id, target) in changes {
+        let Some(cur) = current.get(&app_id) else {
+            continue;
+        };
+        if cur.access == target {
+            continue;
+        }
+        let next = next_app_settings(cur, target);
+        let stored = serde_json::to_value(next)
+            .map_err(|e| Error::Internal(format!("settings: {e}")))?;
+        sqlx::query(
+            "update apps set settings = $3, access = $4, updated_at = now() \
+             where tenant_id = $1 and node_id = $2",
+        )
+        .bind(ctx.tenant.0)
+        .bind(app_id.0)
+        .bind(stored)
+        .bind(next.access.as_str())
+        .execute(&mut *conn)
+        .await?;
+        let data = settings_changed_data(&["access"], &next);
+        append(
+            &mut *conn,
+            ctx,
+            NewEntry {
+                node_id: Some(app_id),
+                revision: None,
+                event: EventType::AppSettingsChanged,
+                data,
+            },
+        )
+        .await?;
+    }
+    Ok(())
+}
+
+/// Checks inside the transaction that `item_id` is a live `webapp` node inside `project_id` with
+/// no live children (closes TOCTOU races between service validation and commit).
+async fn verify_item_in_tx(
+    conn: &mut PgConnection,
+    tenant: TenantId,
+    project_id: NodeId,
+    item_id: NodeId,
+    index: usize,
+) -> Result<()> {
+    let row: Option<(NodeKind, Option<String>)> = sqlx::query_as(
+        "select kind, type from nodes \
+         where tenant_id = $1 and id = $2 and trashed_at is null for share",
+    )
+    .bind(tenant.0)
+    .bind(item_id.0)
+    .fetch_optional(&mut *conn)
+    .await?;
+    let Some((kind, node_type)) = row else {
+        return Err(node_rules::node_not_found());
+    };
+    if kind != NodeKind::Typed || node_type.as_deref() != Some(crate::apps::NODE_TYPE) {
+        return Err(item_not_publishable(
+            index,
+            "only web app nodes can be published as kind app",
+        ));
+    }
+    let has_child: bool = sqlx::query_scalar(
+        "select exists (select 1 from nodes \
+         where tenant_id = $1 and parent_id = $2 and trashed_at is null)",
+    )
+    .bind(tenant.0)
+    .bind(item_id.0)
+    .fetch_one(&mut *conn)
+    .await?;
+    if has_child {
+        return Err(item_not_publishable(
+            index,
+            "a node with child nodes cannot be published",
+        ));
+    }
+    let inside: bool = sqlx::query_scalar(
+        "with recursive anc(id, parent_id, depth) as ( \
+             select id, parent_id, 0 from nodes where tenant_id = $1 and id = $2 \
+             union all \
+             select n.id, n.parent_id, anc.depth + 1 from nodes n \
+             join anc on n.id = anc.parent_id \
+             where n.tenant_id = $1 and anc.depth < 1000 \
+         ) \
+         select exists (select 1 from anc where parent_id = $3)",
+    )
+    .bind(tenant.0)
+    .bind(item_id.0)
+    .bind(project_id.0)
+    .fetch_one(&mut *conn)
+    .await?;
+    if !inside {
+        return Err(item_not_publishable(
+            index,
+            "the item is not inside this project folder",
+        ));
+    }
+    Ok(())
+}
+
+async fn upsert_publication_tx(conn: &mut PgConnection, row: &PublicationRow) -> Result<()> {
+    let items_json = serde_json::to_value(&row.items)
+        .map_err(|e| Error::Internal(format!("project_publications.items: {e}")))?;
+    let prev_json = serde_json::to_value(&row.app_previous_access)
+        .map_err(|e| Error::Internal(format!("project_publications.app_previous_access: {e}")))?;
+    sqlx::query(
+        "insert into project_publications \
+             (tenant_id, project_node_id, audience, items, app_previous_access, \
+              updated_by, updated_at) \
+         values ($1, $2, $3, $4, $5, $6, $7) \
+         on conflict (tenant_id, project_node_id) do update set \
+             audience = excluded.audience, \
+             items = excluded.items, \
+             app_previous_access = excluded.app_previous_access, \
+             updated_by = excluded.updated_by, \
+             updated_at = excluded.updated_at",
+    )
+    .bind(row.tenant_id.0)
+    .bind(row.project_node_id.0)
+    .bind(row.audience)
+    .bind(items_json)
+    .bind(prev_json)
+    .bind(row.updated_by.map(|u| u.0))
+    .bind(row.updated_at)
+    .execute(&mut *conn)
+    .await?;
+    Ok(())
+}
+
+#[async_trait]
+impl PublicationStore for PgPublicationStore {
+    async fn get(&self, tenant: TenantId, project: NodeId) -> Result<Option<PublicationRow>> {
+        let mut tx = begin_tenant(&self.pool, tenant).await?;
+        let row = sqlx::query(
+            "select tenant_id, project_node_id, audience, items, app_previous_access, \
+             updated_by, updated_at from project_publications \
+             where tenant_id = $1 and project_node_id = $2",
+        )
+        .bind(tenant.0)
+        .bind(project.0)
+        .fetch_optional(&mut *tx)
+        .await?;
+        tx.commit().await?;
+        row.as_ref().map(decode_row).transpose()
+    }
+
+    async fn save(
+        &self,
+        ctx: &Context,
+        project: NodeId,
+        if_revision: Option<i64>,
+        audience: Audience,
+        items: Vec<PublicationItem>,
+        updated_by: UserId,
+    ) -> Result<(PublicationRow, i64, ChangeInfo)> {
+        let mut tx = begin_tenant(&self.pool, ctx.tenant).await?;
+
+        // Lock the project folder and check `If-Match` atomically.
+        let folder: Option<(i64, NodeKind)> = sqlx::query_as(
+            "select revision, kind from nodes \
+             where tenant_id = $1 and id = $2 and trashed_at is null for update",
+        )
+        .bind(ctx.tenant.0)
+        .bind(project.0)
+        .fetch_optional(&mut *tx)
+        .await?;
+        let Some((current_rev, kind)) = folder else {
+            return Err(node_rules::node_not_found());
+        };
+        if kind != NodeKind::Folder {
+            return Err(super::validation_at(
+                "/",
+                "only a folder can be published as a project",
+                "project_not_a_folder",
+            ));
+        }
+        if if_revision.is_some_and(|r| r != current_rev) {
+            return Err(node_rules::precondition_failed());
+        }
+
+        for (idx, item) in items.iter().enumerate() {
+            verify_item_in_tx(&mut tx, ctx.tenant, project, item.node_id, idx).await?;
+        }
+
+        let all = load_all_locked(&mut tx, ctx.tenant).await?;
+        let old = all.iter().find(|r| r.project_node_id == project).cloned();
+        let others: Vec<PublicationRow> = all
+            .into_iter()
+            .filter(|r| r.project_node_id != project)
+            .collect();
+
+        let old_audience = old.as_ref().map_or(Audience::Private, |r| r.audience);
+        let old_items = old.as_ref().map_or_else(Vec::new, |r| r.items.clone());
+        let old_prev = old
+            .as_ref()
+            .map_or_else(BTreeMap::new, |r| r.app_previous_access.clone());
+
+        let app_ids: Vec<NodeId> = old_items
+            .iter()
+            .chain(items.iter())
+            .map(|i| i.node_id)
+            .collect();
+        let app_settings = load_app_settings_locked(&mut tx, ctx.tenant, &app_ids).await?;
+        let current_access: HashMap<NodeId, Access> = app_settings
+            .iter()
+            .map(|(&id, s)| (id, s.access))
+            .collect();
+
+        let updates = tuple_diff(old_audience, &old_items, audience, &items, &others);
+        let (new_prev, access_changes) = app_access_plan(
+            old_audience,
+            &old_items,
+            &old_prev,
+            audience,
+            &items,
+            &others,
+            &current_access,
+        );
+
+        let now = crate::now();
+        let row = PublicationRow {
+            tenant_id: ctx.tenant,
+            project_node_id: project,
+            audience,
+            items,
+            app_previous_access: new_prev,
+            updated_by: Some(updated_by),
+            updated_at: now,
+        };
+        upsert_publication_tx(&mut tx, &row).await?;
+
+        let new_revision: i64 = sqlx::query_scalar(
+            "update nodes set revision = revision + 1, updated_at = $3, \
+             updated_kind = $4, updated_by = $5, updated_obo = $6 \
+             where tenant_id = $1 and id = $2 returning revision",
+        )
+        .bind(ctx.tenant.0)
+        .bind(project.0)
+        .bind(now)
+        .bind(ctx.actor.actor.kind)
+        .bind(ctx.actor.actor.id.0)
+        .bind(ctx.actor.on_behalf_of.map(|u| u.0))
+        .fetch_one(&mut *tx)
+        .await?;
+
+        apply_app_access_tx(&mut tx, ctx, &app_settings, &access_changes).await?;
+
+        let outbox_id = if !updates.is_empty() {
+            Some(outbox::enqueue(&mut tx, ctx.tenant, &updates).await?)
+        } else {
+            None
+        };
+
+        let data = publication_changed_data(row.audience, &row.items);
+        let entry = append(
+            &mut tx,
+            ctx,
+            NewEntry {
+                node_id: Some(project),
+                revision: Some(new_revision),
+                event: EventType::ProjectPublicationChanged,
+                data,
+            },
+        )
+        .await?;
+
+        tx.commit().await?;
+        if let Some(oid) = outbox_id {
+            outbox::apply_after_commit(&self.pool, self.authz.as_ref(), ctx.tenant, &[oid]).await;
+        }
+
+        let change = ChangeInfo {
+            seq: Some(entry.seq),
+            actor: ctx.actor,
+            at: entry.at,
+        };
+        Ok((row, new_revision, change))
+    }
+}
+
+/// Runs inside `PgNodeStore::move_node`'s transaction after `nodes.parent_id` is updated.
+///
+/// Any published item inside the moved subtree (`moved_root` and its live descendants) whose
+/// project folder is no longer one of its ancestors is removed from that publication, its public
+/// viewer tuple is queued in `outbox_updates`, its app `access` is restored if needed, and
+/// `project.publication_changed` is written in the same transaction.
+pub(crate) async fn cleanup_after_move(
+    conn: &mut PgConnection,
+    ctx: &Context,
+    moved_root: NodeId,
+    outbox_updates: &mut Vec<RelationshipUpdate>,
+) -> Result<()> {
+    let mut all = load_all_locked(conn, ctx.tenant).await?;
+    if !all
+        .iter()
+        .any(|r| r.audience != Audience::Private || !r.items.is_empty())
+    {
+        return Ok(());
+    }
+    // Live subtree of the moved node.
+    let moved_ids: Vec<Uuid> = sqlx::query_scalar(
+        "with recursive sub(id, depth) as ( \
+             select id, 0 from nodes where tenant_id = $1 and id = $2 and trashed_at is null \
+             union all \
+             select c.id, sub.depth + 1 from nodes c join sub on c.parent_id = sub.id \
+             where c.tenant_id = $1 and c.trashed_at is null and sub.depth < 10000 \
+         ) select id from sub",
+    )
+    .bind(ctx.tenant.0)
+    .bind(moved_root.0)
+    .fetch_all(&mut *conn)
+    .await?;
+    let moved_set: HashSet<NodeId> = moved_ids.into_iter().map(NodeId).collect();
+
+    // Determine which published items in the moved subtree left their project folder.
+    let mut to_remove: Vec<(NodeId, HashSet<NodeId>)> = Vec::new();
+    for pub_row in &all {
+        if pub_row.audience == Audience::Private || pub_row.items.is_empty() {
+            continue;
+        }
+        let mut escaped = HashSet::new();
+        for item in &pub_row.items {
+            if !moved_set.contains(&item.node_id) {
+                continue;
+            }
+            let still_inside: bool = sqlx::query_scalar(
+                "with recursive anc(id, parent_id, depth) as ( \
+                     select id, parent_id, 0 from nodes where tenant_id = $1 and id = $2 \
+                     union all \
+                     select n.id, n.parent_id, anc.depth + 1 from nodes n \
+                     join anc on n.id = anc.parent_id \
+                     where n.tenant_id = $1 and anc.depth < 1000 \
+                 ) select exists (select 1 from anc where parent_id = $3)",
+            )
+            .bind(ctx.tenant.0)
+            .bind(item.node_id.0)
+            .bind(pub_row.project_node_id.0)
+            .fetch_one(&mut *conn)
+            .await?;
+            if !still_inside {
+                escaped.insert(item.node_id);
+            }
+        }
+        if !escaped.is_empty() {
+            to_remove.push((pub_row.project_node_id, escaped));
+        }
+    }
+
+    if to_remove.is_empty() {
+        return Ok(());
+    }
+    apply_removals_tx(conn, ctx, &mut all, &to_remove, &HashSet::new(), outbox_updates).await
+}
+
+/// Runs inside `PgNodeStore::trash`'s transaction after `nodes.trashed_at` is set.
+///
+/// Any published item in `trashed_ids` is removed from its publication (and any publication whose
+/// project folder is in `trashed_ids` is set to `private` with no items), its public viewer tuple
+/// is queued in `outbox_updates`, its app `access` is restored if needed, and
+/// `project.publication_changed` is written in the same transaction.
+pub(crate) async fn cleanup_after_trash(
+    conn: &mut PgConnection,
+    ctx: &Context,
+    trashed_ids: &[NodeId],
+    outbox_updates: &mut Vec<RelationshipUpdate>,
+) -> Result<()> {
+    if trashed_ids.is_empty() {
+        return Ok(());
+    }
+    let mut all = load_all_locked(conn, ctx.tenant).await?;
+    if !all
+        .iter()
+        .any(|r| r.audience != Audience::Private || !r.items.is_empty())
+    {
+        return Ok(());
+    }
+    let trashed_set: HashSet<NodeId> = trashed_ids.iter().copied().collect();
+    let mut clear_projects = HashSet::new();
+    let mut to_remove: Vec<(NodeId, HashSet<NodeId>)> = Vec::new();
+    for pub_row in &all {
+        if pub_row.audience == Audience::Private && pub_row.items.is_empty() {
+            continue;
+        }
+        if trashed_set.contains(&pub_row.project_node_id) {
+            clear_projects.insert(pub_row.project_node_id);
+            to_remove.push((pub_row.project_node_id, HashSet::new()));
+        } else {
+            let gone: HashSet<NodeId> = pub_row
+                .items
+                .iter()
+                .filter(|item| trashed_set.contains(&item.node_id))
+                .map(|item| item.node_id)
+                .collect();
+            if !gone.is_empty() {
+                to_remove.push((pub_row.project_node_id, gone));
+            }
+        }
+    }
+    if to_remove.is_empty() {
+        return Ok(());
+    }
+    apply_removals_tx(conn, ctx, &mut all, &to_remove, &clear_projects, outbox_updates).await
+}
+
+async fn apply_removals_tx(
+    conn: &mut PgConnection,
+    ctx: &Context,
+    all: &mut [PublicationRow],
+    to_remove: &[(NodeId, HashSet<NodeId>)],
+    clear_projects: &HashSet<NodeId>,
+    outbox_updates: &mut Vec<RelationshipUpdate>,
+) -> Result<()> {
+    let affected_apps: Vec<NodeId> = all
+        .iter()
+        .filter(|r| to_remove.iter().any(|(p, _)| *p == r.project_node_id))
+        .flat_map(|r| r.items.iter().map(|i| i.node_id))
+        .collect();
+    let mut app_settings = load_app_settings_locked(conn, ctx.tenant, &affected_apps).await?;
+    let now = crate::now();
+
+    for (project_id, remove_set) in to_remove {
+        let Some(pos) = all.iter().position(|r| r.project_node_id == *project_id) else {
+            continue;
+        };
+        let old = all[pos].clone();
+        let clear_all = clear_projects.contains(project_id);
+        let new_items: Vec<PublicationItem> = if clear_all {
+            Vec::new()
+        } else {
+            old.items
+                .iter()
+                .filter(|i| !remove_set.contains(&i.node_id))
+                .cloned()
+                .collect()
+        };
+        let new_audience = if clear_all || new_items.is_empty() {
+            Audience::Private
+        } else {
+            old.audience
+        };
+        if new_audience == old.audience && new_items == old.items {
+            continue;
+        }
+        let others: Vec<PublicationRow> = all
+            .iter()
+            .filter(|r| r.project_node_id != *project_id)
+            .cloned()
+            .collect();
+        let current_access: HashMap<NodeId, Access> = app_settings
+            .iter()
+            .map(|(&id, s)| (id, s.access))
+            .collect();
+        let updates = tuple_diff(old.audience, &old.items, new_audience, &new_items, &others);
+        let (new_prev, changes) = app_access_plan(
+            old.audience,
+            &old.items,
+            &old.app_previous_access,
+            new_audience,
+            &new_items,
+            &others,
+            &current_access,
+        );
+        outbox_updates.extend(updates);
+        apply_app_access_tx(conn, ctx, &app_settings, &changes).await?;
+        for &(app_id, target) in &changes {
+            if let Some(s) = app_settings.get_mut(&app_id) {
+                *s = next_app_settings(s, target);
+            }
+        }
+        let updated = PublicationRow {
+            tenant_id: ctx.tenant,
+            project_node_id: *project_id,
+            audience: new_audience,
+            items: new_items,
+            app_previous_access: new_prev,
+            updated_by: ctx.actor.effective_user(),
+            updated_at: now,
+        };
+        upsert_publication_tx(conn, &updated).await?;
+        let data = publication_changed_data(updated.audience, &updated.items);
+        append(
+            conn,
+            ctx,
+            NewEntry {
+                node_id: Some(*project_id),
+                revision: None,
+                event: EventType::ProjectPublicationChanged,
+                data,
+            },
+        )
+        .await?;
+        all[pos] = updated;
+    }
+    Ok(())
+}

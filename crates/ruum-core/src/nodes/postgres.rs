@@ -588,6 +588,7 @@ impl PgNodeStore {
             .await?;
         }
         for stmt in [
+            "delete from project_publications where tenant_id = $1 and project_node_id = any($2)",
             "delete from node_tags where tenant_id = $1 and node_id = any($2)",
             "delete from share_index where tenant_id = $1 and node_id = any($2)",
             "delete from grants where tenant_id = $1 and node_id = any($2)",
@@ -1238,6 +1239,10 @@ impl NodeStore for PgNodeStore {
             &data,
         );
         Self::enqueue(&mut t, ds).await?;
+        if old_parent != req.parent_id {
+            crate::publication::postgres::cleanup_after_move(&mut t.tx, ctx, id, &mut t.updates)
+                .await?;
+        }
         self.commit(ctx, t).await?;
         let node = self.row(ctx, id).await?.node;
         Ok(Written {
@@ -1634,6 +1639,14 @@ impl NodeStore for PgNodeStore {
             &data,
         );
         Self::enqueue(&mut t, ds).await?;
+        let trashed_ids: Vec<NodeId> = rows.iter().map(|r| NodeId(r.0)).collect();
+        crate::publication::postgres::cleanup_after_trash(
+            &mut t.tx,
+            ctx,
+            &trashed_ids,
+            &mut t.updates,
+        )
+        .await?;
         self.commit(ctx, t).await?;
         Ok(Written {
             value: self.out(ctx, node).await?,

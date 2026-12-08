@@ -11,6 +11,7 @@ pub mod changes;
 pub mod databases;
 pub mod issues;
 pub mod nodes;
+pub mod projects;
 pub mod search;
 pub mod sharing;
 pub mod system;

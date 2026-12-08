@@ -93,6 +93,9 @@ pub struct Services {
     /// The setups of `instantiateTemplate` (card L-2): `template_setups` on a server, memory
     /// here.
     pub template_setups: Arc<dyn crate::templates::setup::SetupStore>,
+    /// Public projects, limited to childless items (card V-1a): `project_publications` on a
+    /// server, memory here.
+    pub publications: Arc<crate::publication::PublicationService>,
 }
 
 /// The concrete in-memory stores behind a [`Services::in_memory_with_handles`] set, for tests
@@ -255,6 +258,23 @@ impl Services {
         issues.set_events(Arc::new(crate::telemetry::errors::EventReader::new(
             telemetry.store().clone(),
         )));
+        let pub_store = Arc::new(crate::publication::memory::MemoryPublicationStore::new(
+            nodes.clone(),
+            apps.store().clone(),
+            authz.clone(),
+            journal.clone(),
+        ));
+        nodes.set_publications(pub_store.clone());
+        let publications = Arc::new(crate::publication::PublicationService::new(
+            crate::publication::PublicationDeps {
+                nodes: nodes.clone(),
+                authz: authz.clone(),
+                tenants: tenants.clone(),
+                apps: apps.store().clone(),
+                providers: providers.clone(),
+                store: pub_store,
+            },
+        ));
         let handles = MemoryHandles {
             authz: authz.clone(),
             journal: journal.clone(),
@@ -297,6 +317,7 @@ impl Services {
             template_setups: Arc::new(crate::templates::setup::MemorySetupStore::new(Some(
                 handles.journal.clone(),
             ))),
+            publications,
         };
         (services, handles)
     }
