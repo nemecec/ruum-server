@@ -108,9 +108,9 @@ pub(crate) async fn process_jobs_within(
         match done {
             Ok(true) => {}
             Ok(false) => pending |= all,
-            Err(_) => {
+            Err(error) => {
                 pending |= all;
-                tracing::warn!(%home, all_tenants = all, "Telemetry erasure job failed; it will retry");
+                tracing::warn!(%home, all_tenants = all, error = %crate::providers::store::error_text(&error), "Telemetry erasure job failed; it will retry");
             }
         }
     }
