@@ -189,8 +189,13 @@ async fn rows(w: &World, node: NodeId) -> Vec<MigrationRow> {
         .items
 }
 
+/// The migration restore points of `node`. Since D-4 the memory store also holds the points of
+/// write grants (as Postgres does), so the helper keeps only the migration reason.
 fn restore_points(w: &World, node: NodeId) -> Vec<grants::RestorePointRow> {
     store::mem_restore_points(&w.handles.databases, w.team.id, node)
+        .into_iter()
+        .filter(|p| p.reason == RESTORE_POINT_REASON)
+        .collect()
 }
 
 async fn column(w: &World, node: NodeId, table: &str, col: &str) -> Option<ColumnRow> {
@@ -292,7 +297,7 @@ fn cursors_are_bound_to_their_database() {
         actor: Actor::user(UserId::new()),
         at: micros(crate::now()),
     };
-    let c = cursor_of(node, &r);
+    let c = page_cursor("m1", node, r.at, r.id);
     assert_eq!(decode_cursor(node, &c).unwrap(), (r.at, r.id));
     assert_eq!(code(decode_cursor(NodeId::new(), &c)).0, 400);
     assert_eq!(code(decode_cursor(node, &Cursor("eA".into()))).0, 400);

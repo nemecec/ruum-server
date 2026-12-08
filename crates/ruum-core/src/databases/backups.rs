@@ -125,7 +125,14 @@ pub(super) fn snapshot_error(e: EngineError) -> Error {
         EngineError::NotReady => query::not_ready_error().into(),
         EngineError::Unsupported(_) => unsupported(),
         EngineError::RestorePointNotFound => Error::not_found("restore point"),
-        _ => Error::api(ErrorCode::Unavailable, "the snapshot operation failed"),
+        other => {
+            // The engine text stays in the log (decision 0004-8).
+            tracing::warn!(error = %other, "a snapshot operation failed");
+            Error::api(
+                ErrorCode::Unavailable,
+                "the snapshot operation failed; try again",
+            )
+        }
     }
 }
 
@@ -347,17 +354,17 @@ impl DatabaseService {
         if source.trashed_at.is_some() {
             return Err(in_trash());
         }
+        if req.at.is_some() {
+            return Err(invalid(
+                "point-in-time restore is not available yet; choose a restore point",
+                "point_in_time_not_available",
+            ));
+        }
         if req.target == Target::NewNode {
             self.check_guest_policy(ctx).await?;
         }
         let lock = self.lock_snapshot_source(ctx.tenant, id).await?;
         let (row, engine) = self.snapshot_source(ctx.tenant, id).await?;
-        if req.at.is_some() {
-            return Err(invalid(
-                "choose a restore point",
-                "point_in_time_not_available",
-            ));
-        }
         let point_id = req
             .restore_point_id
             .ok_or_else(|| invalid("choose a restore point", "/restore_point_id"))?;
