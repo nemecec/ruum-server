@@ -102,6 +102,13 @@ gateway:
 reports:
   widgetEnabled: false
 
+# Custom domains for web apps (card W-5): off by default. On: the edge adds a catch-all HTTPS
+# site with on-demand TLS (gated by ruum-server's /internal/tls-ask) proxying to the gateway,
+# and ruum-server sets RUUM_APPS_CUSTOM_DOMAINS=on.
+apps:
+  customDomains:
+    enabled: false
+
 # The runtime driver of the sandboxes (backlog I6-1, crates/ruum-runtime src/kube): ruum-server
 # makes one pod of the runtime class gvisor per run in ruum-apps, with its ServiceAccount
 # ruum/ruum-server and the Role of charts/platform runtime-rbac.yaml (the platform step applies

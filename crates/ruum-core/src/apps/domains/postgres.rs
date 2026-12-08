@@ -1,0 +1,541 @@
+//! The Postgres [`DomainStore`]: table `app_domains` (migration 0011 and 0031).
+//!
+//! Every tenant query filters by `tenant_id` and runs in a tenant transaction (forced row-level
+//! security). Only the narrow cross-tenant checks (`tls_ask_known`, `activate_pending`,
+//! `expire_pending`, `due_for_verification`, and the 1-bit active-host conflict check before
+//! insert) run as the system.
+
+use super::*;
+use crate::actor::{PrincipalKind, PrincipalRef};
+use crate::ids::{PrincipalId, UserId};
+use crate::journal::postgres::{append, begin_tenant};
+use crate::journal::{EventType, NewEntry};
+use sqlx::Row;
+use sqlx::postgres::PgRow;
+use uuid::Uuid;
+
+/// The Postgres store of custom domains.
+#[derive(Clone, Debug)]
+pub struct PgDomainStore {
+    pool: sqlx::PgPool,
+}
+
+impl PgDomainStore {
+    pub fn new(pool: sqlx::PgPool) -> Self {
+        Self { pool }
+    }
+}
+
+const COLUMNS: &str = "tenant_id, id, app_node_id, host, state::text as state, txt_token_hash, \
+    txt_token, error, certificate_expires_at, pending_expires_at, last_checked_at, \
+    txt_missing_since, activated_at, created_kind, created_by, created_obo, created_at";
+
+fn domain_row(r: &PgRow) -> Result<DomainRow> {
+    let state_str: String = r.try_get("state")?;
+    let state = DomainState::parse(&state_str)
+        .ok_or_else(|| Error::Internal(format!("unknown domain state {state_str}")))?;
+    let hash_vec: Vec<u8> = r.try_get("txt_token_hash")?;
+    let txt_token_hash: [u8; 32] = hash_vec
+        .try_into()
+        .map_err(|_| Error::Internal("txt_token_hash is not 32 bytes".into()))?;
+    let created_kind: PrincipalKind = r.try_get("created_kind")?;
+    let created_by: Uuid = r.try_get("created_by")?;
+    let created_obo: Option<Uuid> = r.try_get("created_obo")?;
+    Ok(DomainRow {
+        tenant_id: r.try_get("tenant_id")?,
+        id: r.try_get("id")?,
+        app_node_id: r.try_get("app_node_id")?,
+        host: r.try_get("host")?,
+        state,
+        txt_token_hash,
+        txt_token: r.try_get("txt_token")?,
+        error: r.try_get("error")?,
+        certificate_expires_at: r.try_get("certificate_expires_at")?,
+        pending_expires_at: r.try_get("pending_expires_at")?,
+        last_checked_at: r.try_get("last_checked_at")?,
+        txt_missing_since: r.try_get("txt_missing_since")?,
+        activated_at: r.try_get("activated_at")?,
+        created_by: Actor {
+            actor: PrincipalRef {
+                kind: created_kind,
+                id: PrincipalId(created_by),
+            },
+            on_behalf_of: created_obo.map(UserId),
+        },
+        created_at: r.try_get("created_at")?,
+    })
+}
+
+fn is_unique_violation(e: &sqlx::Error) -> bool {
+    matches!(e, sqlx::Error::Database(d) if d.code().as_deref() == Some("23505"))
+}
+
+fn unique_constraint_name(e: &sqlx::Error) -> Option<&str> {
+    match e {
+        sqlx::Error::Database(d) if d.code().as_deref() == Some("23505") => d.constraint(),
+        _ => None,
+    }
+}
+
+async fn begin_system(pool: &sqlx::PgPool) -> Result<sqlx::Transaction<'static, sqlx::Postgres>> {
+    let mut tx = pool.begin().await?;
+    sqlx::query("select set_config('ruum.system', 'on', true)")
+        .execute(&mut *tx)
+        .await?;
+    Ok(tx)
+}
+
+#[async_trait]
+impl DomainStore for PgDomainStore {
+    async fn list_for_app(&self, tenant: TenantId, app: NodeId) -> Result<Vec<DomainRow>> {
+        let mut tx = begin_tenant(&self.pool, tenant).await?;
+        let rows = sqlx::query(sqlx::AssertSqlSafe(format!(
+            "select {COLUMNS} from app_domains \
+             where tenant_id = $1 and app_node_id = $2 \
+             order by created_at, id"
+        )))
+        .bind(tenant)
+        .bind(app)
+        .fetch_all(&mut *tx)
+        .await?;
+        tx.commit().await?;
+        rows.iter().map(domain_row).collect()
+    }
+
+    async fn get(&self, tenant: TenantId, app: NodeId, id: Uuid) -> Result<Option<DomainRow>> {
+        let mut tx = begin_tenant(&self.pool, tenant).await?;
+        let row = sqlx::query(sqlx::AssertSqlSafe(format!(
+            "select {COLUMNS} from app_domains \
+             where tenant_id = $1 and app_node_id = $2 and id = $3"
+        )))
+        .bind(tenant)
+        .bind(app)
+        .bind(id)
+        .fetch_optional(&mut *tx)
+        .await?;
+        tx.commit().await?;
+        row.as_ref().map(domain_row).transpose()
+    }
+
+    async fn insert(&self, ctx: &Context, domain: NewDomain) -> Result<InsertOutcome> {
+        // 1-bit cross-tenant check: is this host already active in any tenant? Never names which.
+        {
+            let mut stx = begin_system(&self.pool).await?;
+            let active: bool = sqlx::query_scalar(
+                "select exists (select 1 from app_domains where host = $1 and state = 'active')",
+            )
+            .bind(&domain.host)
+            .fetch_one(&mut *stx)
+            .await?;
+            stx.commit().await?;
+            if active {
+                return Ok(InsertOutcome::ConflictActive);
+            }
+        }
+
+        let mut tx = begin_tenant(&self.pool, ctx.tenant).await?;
+        let inserted = sqlx::query(sqlx::AssertSqlSafe(format!(
+            "insert into app_domains (tenant_id, id, app_node_id, host, state, txt_token_hash, \
+                txt_token, pending_expires_at, created_kind, created_by, created_obo, created_at) \
+             values ($1, $2, $3, $4, 'pending_dns'::app_domain_state, $5, $6, $7, $8, $9, $10, $11) \
+             returning {COLUMNS}"
+        )))
+        .bind(ctx.tenant)
+        .bind(domain.id)
+        .bind(domain.app_node_id)
+        .bind(&domain.host)
+        .bind(domain.txt_token_hash.as_slice())
+        .bind(&domain.txt_token)
+        .bind(domain.pending_expires_at)
+        .bind(ctx.actor.actor.kind)
+        .bind(ctx.actor.actor.id.0)
+        .bind(ctx.actor.on_behalf_of.map(|u| u.0))
+        .bind(domain.created_at)
+        .fetch_one(&mut *tx)
+        .await;
+
+        let row = match inserted {
+            Ok(r) => domain_row(&r)?,
+            Err(e) if is_unique_violation(&e) => {
+                tx.rollback().await?;
+                if unique_constraint_name(&e) == Some("app_domains_host_idx") {
+                    return Ok(InsertOutcome::ConflictActive);
+                }
+                return Ok(InsertOutcome::ConflictTenantHost);
+            }
+            Err(e) => return Err(e.into()),
+        };
+
+        append(
+            &mut tx,
+            ctx,
+            NewEntry {
+                node_id: Some(domain.app_node_id),
+                revision: None,
+                event: EventType::AppDomainAdded,
+                data: serde_json::json!({
+                    "domain_id": row.id,
+                    "host": row.host,
+                }),
+            },
+        )
+        .await?;
+        tx.commit().await?;
+        Ok(InsertOutcome::Inserted(row))
+    }
+
+    async fn remove(&self, ctx: &Context, app: NodeId, id: Uuid) -> Result<Option<DomainRow>> {
+        let mut tx = begin_tenant(&self.pool, ctx.tenant).await?;
+        let deleted = sqlx::query(sqlx::AssertSqlSafe(format!(
+            "delete from app_domains \
+             where tenant_id = $1 and app_node_id = $2 and id = $3 \
+             returning {COLUMNS}"
+        )))
+        .bind(ctx.tenant)
+        .bind(app)
+        .bind(id)
+        .fetch_optional(&mut *tx)
+        .await?;
+        let Some(r) = deleted else {
+            tx.rollback().await?;
+            return Ok(None);
+        };
+        let row = domain_row(&r)?;
+        append(
+            &mut tx,
+            ctx,
+            NewEntry {
+                node_id: Some(app),
+                revision: None,
+                event: EventType::AppDomainRemoved,
+                data: serde_json::json!({
+                    "domain_id": row.id,
+                    "host": row.host,
+                }),
+            },
+        )
+        .await?;
+        tx.commit().await?;
+        Ok(Some(row))
+    }
+
+    async fn remove_app(&self, tenant: TenantId, app: NodeId) -> Result<()> {
+        let mut tx = begin_tenant(&self.pool, tenant).await?;
+        sqlx::query("delete from app_domains where tenant_id = $1 and app_node_id = $2")
+            .bind(tenant)
+            .bind(app)
+            .execute(&mut *tx)
+            .await?;
+        tx.commit().await?;
+        Ok(())
+    }
+
+    async fn is_active_for_app(&self, tenant: TenantId, app: NodeId, host: &str) -> Result<bool> {
+        let mut tx = begin_tenant(&self.pool, tenant).await?;
+        let active: bool = sqlx::query_scalar(
+            "select exists (select 1 from app_domains d \
+             join nodes n on n.tenant_id = d.tenant_id and n.id = d.app_node_id \
+                 and n.trashed_at is null \
+             where d.tenant_id = $1 and d.app_node_id = $2 and d.host = $3 \
+                 and d.state = 'active')",
+        )
+        .bind(tenant)
+        .bind(app)
+        .bind(host)
+        .fetch_one(&mut *tx)
+        .await?;
+        tx.commit().await?;
+        Ok(active)
+    }
+
+    async fn tls_ask_known(&self, host: &str) -> Result<bool> {
+        let mut tx = begin_system(&self.pool).await?;
+        let known: bool = sqlx::query_scalar(
+            "select exists (select 1 from app_domains d \
+             join apps a on a.tenant_id = d.tenant_id and a.node_id = d.app_node_id \
+             join nodes n on n.tenant_id = a.tenant_id and n.id = a.node_id \
+                 and n.trashed_at is null \
+             where d.host = $1 \
+                 and d.state in ('pending_certificate', 'active') \
+                 and (d.pending_expires_at is null or d.pending_expires_at > now()))",
+        )
+        .bind(host)
+        .fetch_one(&mut *tx)
+        .await?;
+        tx.commit().await?;
+        Ok(known)
+    }
+
+    async fn activate_pending(
+        &self,
+        host: &str,
+        now: OffsetDateTime,
+    ) -> Result<Option<(TenantId, NodeId)>> {
+        let mut tx = begin_system(&self.pool).await?;
+        let candidate: Option<(TenantId, Uuid, NodeId)> = sqlx::query_as(
+            "select d.tenant_id, d.id, d.app_node_id \
+             from app_domains d \
+             join apps a on a.tenant_id = d.tenant_id and a.node_id = d.app_node_id \
+             join nodes n on n.tenant_id = a.tenant_id and n.id = a.node_id \
+                 and n.trashed_at is null \
+             where d.host = $1 and d.state = 'pending_certificate' \
+                 and d.pending_expires_at > $2 \
+             order by d.created_at, d.id \
+             limit 1 \
+             for update of d skip locked",
+        )
+        .bind(host)
+        .bind(now)
+        .fetch_optional(&mut *tx)
+        .await?;
+        let Some((tenant, id, app)) = candidate else {
+            tx.rollback().await?;
+            return Ok(None);
+        };
+        let res = sqlx::query(
+            "update app_domains \
+             set state = 'active'::app_domain_state, \
+                 pending_expires_at = null, \
+                 activated_at = $3, \
+                 last_checked_at = $3, \
+                 txt_missing_since = null, \
+                 error = null \
+             where tenant_id = $1 and id = $2 and state = 'pending_certificate'",
+        )
+        .bind(tenant)
+        .bind(id)
+        .bind(now)
+        .execute(&mut *tx)
+        .await;
+        match res {
+            Ok(done) if done.rows_affected() == 1 => {
+                tx.commit().await?;
+                Ok(Some((tenant, app)))
+            }
+            Ok(_) => {
+                tx.rollback().await?;
+                Ok(None)
+            }
+            Err(e) if is_unique_violation(&e) => {
+                // Another tenant already activated this host concurrently.
+                tx.rollback().await?;
+                let mut ftx = begin_tenant(&self.pool, tenant).await?;
+                let _ = sqlx::query(
+                    "update app_domains \
+                     set state = 'failed'::app_domain_state, \
+                         pending_expires_at = null, \
+                         error = $3 \
+                     where tenant_id = $1 and id = $2 and state = 'pending_certificate'",
+                )
+                .bind(tenant)
+                .bind(id)
+                .bind(DOMAIN_IN_USE_ERROR)
+                .execute(&mut *ftx)
+                .await;
+                let _ = ftx.commit().await;
+                Ok(None)
+            }
+            Err(e) => Err(e.into()),
+        }
+    }
+
+    async fn expire_pending(&self, now: OffsetDateTime, limit: u32) -> Result<u64> {
+        let mut tx = begin_system(&self.pool).await?;
+        let done = sqlx::query(
+            "update app_domains d \
+             set state = 'failed'::app_domain_state, \
+                 pending_expires_at = null, \
+                 error = $2 \
+             where (d.tenant_id, d.id) in ( \
+                 select tenant_id, id from app_domains \
+                 where state in ('pending_dns', 'pending_certificate') \
+                   and pending_expires_at <= $1 \
+                 order by pending_expires_at \
+                 limit $3 \
+                 for update skip locked \
+             )",
+        )
+        .bind(now)
+        .bind(PENDING_EXPIRED_ERROR)
+        .bind(i64::from(limit))
+        .execute(&mut *tx)
+        .await?;
+        tx.commit().await?;
+        Ok(done.rows_affected())
+    }
+
+    async fn due_for_verification(
+        &self,
+        now: OffsetDateTime,
+        pending_recheck: time::Duration,
+        active_recheck: time::Duration,
+        limit: u32,
+    ) -> Result<Vec<DomainRow>> {
+        let pending_before = now - pending_recheck;
+        let active_before = now - active_recheck;
+        let mut tx = begin_system(&self.pool).await?;
+        let rows = sqlx::query(
+            "select d.tenant_id, d.id, d.app_node_id, d.host, d.state::text as state, \
+                d.txt_token_hash, d.txt_token, d.error, d.certificate_expires_at, \
+                d.pending_expires_at, d.last_checked_at, d.txt_missing_since, d.activated_at, \
+                d.created_kind, d.created_by, d.created_obo, d.created_at \
+             from app_domains d \
+             join nodes n on n.tenant_id = d.tenant_id and n.id = d.app_node_id \
+                 and n.trashed_at is null \
+             where (d.state = 'pending_dns' \
+                    and (d.pending_expires_at is null or d.pending_expires_at > $1) \
+                    and (d.last_checked_at is null or d.last_checked_at <= $2)) \
+                or (d.state = 'active' \
+                    and (d.last_checked_at is null or d.last_checked_at <= $3)) \
+             order by d.last_checked_at nulls first, d.id \
+             limit $4",
+        )
+        .bind(now)
+        .bind(pending_before)
+        .bind(active_before)
+        .bind(i64::from(limit))
+        .fetch_all(&mut *tx)
+        .await?;
+        tx.commit().await?;
+        rows.iter().map(domain_row).collect()
+    }
+
+    async fn record_check(&self, tenant: TenantId, id: Uuid, update: CheckUpdate) -> Result<()> {
+        // For PendingVerified, check if another tenant already holds this host as active.
+        if let CheckUpdate::PendingVerified { now } = update {
+            let mut stx = begin_system(&self.pool).await?;
+            let host: Option<String> = sqlx::query_scalar(
+                "select host from app_domains \
+                 where tenant_id = $1 and id = $2 and state = 'pending_dns'",
+            )
+            .bind(tenant)
+            .bind(id)
+            .fetch_optional(&mut *stx)
+            .await?;
+            let Some(host) = host else {
+                stx.rollback().await?;
+                return Ok(());
+            };
+            let active_elsewhere: bool = sqlx::query_scalar(
+                "select exists (select 1 from app_domains \
+                 where host = $1 and state = 'active' \
+                   and not (tenant_id = $2 and id = $3))",
+            )
+            .bind(&host)
+            .bind(tenant)
+            .bind(id)
+            .fetch_one(&mut *stx)
+            .await?;
+            stx.commit().await?;
+
+            let mut tx = begin_tenant(&self.pool, tenant).await?;
+            if active_elsewhere {
+                sqlx::query(
+                    "update app_domains \
+                     set state = 'failed'::app_domain_state, \
+                         pending_expires_at = null, \
+                         last_checked_at = $3, \
+                         error = $4 \
+                     where tenant_id = $1 and id = $2 and state = 'pending_dns'",
+                )
+                .bind(tenant)
+                .bind(id)
+                .bind(now)
+                .bind(DOMAIN_IN_USE_ERROR)
+                .execute(&mut *tx)
+                .await?;
+            } else {
+                sqlx::query(
+                    "update app_domains \
+                     set state = 'pending_certificate'::app_domain_state, \
+                         last_checked_at = $3, \
+                         error = null \
+                     where tenant_id = $1 and id = $2 and state = 'pending_dns'",
+                )
+                .bind(tenant)
+                .bind(id)
+                .bind(now)
+                .execute(&mut *tx)
+                .await?;
+            }
+            tx.commit().await?;
+            return Ok(());
+        }
+
+        let mut tx = begin_tenant(&self.pool, tenant).await?;
+        match update {
+            CheckUpdate::PendingVerified { .. } => unreachable!(),
+            CheckUpdate::PendingStillWaiting { now, error } => {
+                sqlx::query(
+                    "update app_domains \
+                     set last_checked_at = $3, error = $4 \
+                     where tenant_id = $1 and id = $2 and state = 'pending_dns'",
+                )
+                .bind(tenant)
+                .bind(id)
+                .bind(now)
+                .bind(error)
+                .execute(&mut *tx)
+                .await?;
+            }
+            CheckUpdate::ActiveVerified { now } => {
+                sqlx::query(
+                    "update app_domains \
+                     set last_checked_at = $3, txt_missing_since = null, error = null \
+                     where tenant_id = $1 and id = $2 and state = 'active'",
+                )
+                .bind(tenant)
+                .bind(id)
+                .bind(now)
+                .execute(&mut *tx)
+                .await?;
+            }
+            CheckUpdate::ActiveTxtMissing { now, first_seen } => {
+                sqlx::query(
+                    "update app_domains \
+                     set last_checked_at = $3, txt_missing_since = $4, error = $5 \
+                     where tenant_id = $1 and id = $2 and state = 'active'",
+                )
+                .bind(tenant)
+                .bind(id)
+                .bind(now)
+                .bind(first_seen)
+                .bind(TXT_MISSING_WARNING)
+                .execute(&mut *tx)
+                .await?;
+            }
+            CheckUpdate::ActiveRevoked {
+                now,
+                pending_expires_at,
+            } => {
+                sqlx::query(
+                    "update app_domains \
+                     set state = 'pending_dns'::app_domain_state, \
+                         pending_expires_at = $3, \
+                         txt_missing_since = null, \
+                         last_checked_at = $4, \
+                         error = $5 \
+                     where tenant_id = $1 and id = $2 and state = 'active'",
+                )
+                .bind(tenant)
+                .bind(id)
+                .bind(pending_expires_at)
+                .bind(now)
+                .bind(TXT_MISSING_REVOKED_ERROR)
+                .execute(&mut *tx)
+                .await?;
+            }
+        }
+        tx.commit().await?;
+        Ok(())
+    }
+
+    async fn lookup_active(&self, host: &str) -> Result<Option<(TenantId, NodeId)>> {
+        let row: Option<(TenantId, NodeId)> =
+            sqlx::query_as("select tenant_id, app_node_id from ruum_app_domain_lookup($1)")
+                .bind(host)
+                .fetch_optional(&self.pool)
+                .await?;
+        Ok(row)
+    }
+}

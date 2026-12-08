@@ -376,6 +376,16 @@ pub fn install_apps(
         parts.runtime = k.clone();
     }
     ruum_core::apps::install(services, parts).context("set up the apps area")?;
+    // Custom domains (card W-5): real DNS resolver for the background verifier worker.
+    services.apps.set_domain_resolver(Arc::new(
+        ruum_core::apps::domains::resolver::DnsDomainResolver::from_env(),
+    ));
+    if services.apps.custom_domains_enabled() {
+        tracing::info!(
+            cname = %services.apps.deps().config.custom_domains.cname_target,
+            "custom domains are enabled (RUUM_APPS_CUSTOM_DOMAINS)"
+        );
+    }
     if let Some(k) = kube {
         // node22 deployments (card I6-13): only with the Kubernetes builder, whose images the
         // driver runs from the same registry.

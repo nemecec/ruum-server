@@ -68,6 +68,9 @@ pub struct TlsAskConfig {
     /// The apps domain (`RUUM_APPS_DOMAIN`, for example `apps.staging.ruumapps.net`), lower case
     /// without dots at the ends. `None`: no app host gets a certificate (card I-6).
     pub apps_domain: Option<String>,
+    /// Whether custom domains may get on-demand TLS certificates (`RUUM_APPS_CUSTOM_DOMAINS`,
+    /// card W-5; default `false`).
+    pub custom_domains: bool,
     /// How long an allowed name stays allowed before the store is asked again
     /// ([`ALLOWED_RECHECK`]; tests set it shorter).
     pub allowed_recheck: Duration,
@@ -86,6 +89,7 @@ impl TlsAskConfig {
             content_host: host,
             new_hosts_per_hour,
             apps_domain: None,
+            custom_domains: false,
             allowed_recheck: ALLOWED_RECHECK,
             denied_for: DENIED_FOR,
         }
@@ -95,6 +99,12 @@ impl TlsAskConfig {
     pub fn with_apps_domain(mut self, apps_domain: &str) -> Self {
         let d = apps_domain.trim().trim_matches('.').to_ascii_lowercase();
         self.apps_domain = (!d.is_empty()).then_some(d);
+        self
+    }
+
+    /// Enables or disables on-demand TLS certificates for verified custom domains (card W-5).
+    pub fn with_custom_domains(mut self, enabled: bool) -> Self {
+        self.custom_domains = enabled;
         self
     }
 }
@@ -208,8 +218,9 @@ pub mod gateway {
     use ruum_core::apps::store::{DeploymentState, Environment};
     use ruum_core::authz::{ObjectRef, Role, SubjectRef};
     use ruum_core::identity::app_sign_in::wire::{
-        AgentAnswer, AgentRequest, BrowserEventKind, BrowserFieldValue, BrowserTelemetryRequest,
-        BrowserTelemetryResponse, DeploymentInfo, DeploymentQuery, EndSessionRequest, PREFIX,
+        ActivateDomainAnswer, ActivateDomainQuery, AgentAnswer, AgentRequest, BrowserEventKind,
+        BrowserFieldValue, BrowserTelemetryRequest, BrowserTelemetryResponse, DeploymentInfo,
+        DeploymentQuery, EndSessionRequest, LiveDeploymentInfo, LiveDeploymentQuery, PREFIX,
         RedeemRequest, RedeemResponse, STATIC_MISSING_HEADER, SessionInfo, SessionRequest,
         StaticFileLink, StaticFileQuery, UpstreamAnswer, UpstreamQuery,
     };
@@ -236,6 +247,8 @@ pub mod gateway {
     pub fn router(app: AppState) -> Router {
         Router::new()
             .route(&format!("{PREFIX}/deployment"), post(deployment))
+            .route(&format!("{PREFIX}/live-deployment"), post(live_deployment))
+            .route(&format!("{PREFIX}/domain/activate"), post(activate_domain))
             .route(&format!("{PREFIX}/redeem"), post(redeem))
             .route(&format!("{PREFIX}/session"), post(session))
             .route(&format!("{PREFIX}/session/end"), post(end_session))
@@ -399,6 +412,64 @@ pub mod gateway {
             Ok(Some(info)) => Json(info).into_response(),
             Ok(None) => StatusCode::NOT_FOUND.into_response(),
             Err(e) => failed("deployment", e),
+        }
+    }
+
+    /// The live deployment and tenant slug of an app resolved from a custom domain (card W-5).
+    async fn live_deployment(
+        State(s): State<AppState>,
+        Json(q): Json<LiveDeploymentQuery>,
+    ) -> Response {
+        let store = s.services.apps.store();
+        let settings = match store.tenant_settings(q.tenant_id).await {
+            Ok(Some(t)) => t,
+            Ok(None) => return StatusCode::NOT_FOUND.into_response(),
+            Err(e) => return failed("live deployment settings", e),
+        };
+        let row = match store.get_app(q.tenant_id, q.app_id).await {
+            Ok(Some(r)) => r,
+            Ok(None) => return StatusCode::NOT_FOUND.into_response(),
+            Err(e) => return failed("live deployment app", e),
+        };
+        let Some(live_id) = row.live_deployment_id else {
+            return StatusCode::NOT_FOUND.into_response();
+        };
+        match app_in_trash(&s, q.tenant_id, q.app_id).await {
+            Ok(false) => {}
+            Ok(true) => return StatusCode::NOT_FOUND.into_response(),
+            Err(e) => return failed("live deployment trash", e),
+        }
+        match deployment_info(&s, q.tenant_id, q.app_id, live_id).await {
+            Ok(Some(info)) if info.serving && info.environment == AppEnv::Live => {
+                Json(LiveDeploymentInfo {
+                    deployment_id: live_id,
+                    tenant_slug: settings.slug,
+                    info,
+                })
+                .into_response()
+            }
+            Ok(_) => StatusCode::NOT_FOUND.into_response(),
+            Err(e) => failed("live deployment", e),
+        }
+    }
+
+    /// Moves a `pending_certificate` custom domain to `active` on the first HTTPS request reaching
+    /// the gateway after Caddy's TLS handshake succeeds, and emits one certificate meter event
+    /// (card W-5).
+    async fn activate_domain(
+        State(s): State<AppState>,
+        Json(q): Json<ActivateDomainQuery>,
+    ) -> Response {
+        let host = q.host.trim().trim_end_matches('.').to_ascii_lowercase();
+        if !ruum_core::apps::domains::is_valid_ascii_host(&host) {
+            return StatusCode::NOT_FOUND.into_response();
+        }
+        match s.services.apps.activate_custom_domain(&host).await {
+            Ok(Some((tenant_id, app_id))) => {
+                Json(ActivateDomainAnswer { tenant_id, app_id }).into_response()
+            }
+            Ok(None) => StatusCode::NOT_FOUND.into_response(),
+            Err(e) => failed("activate domain", e),
         }
     }
 
@@ -999,8 +1070,8 @@ async fn tls_ask(State(s): State<AskState>, Query(q): Query<AskQuery>) -> Status
     else {
         return StatusCode::BAD_REQUEST;
     };
-    // What the name must be: a content host of an existing tenant, or an app host of an
-    // existing app (card I-6).
+    // What the name must be: a content host of an existing tenant, an app host of an
+    // existing app (card I-6), or a verified custom domain (card W-5).
     enum Wanted<'a> {
         Content(TenantId),
         App {
@@ -1008,6 +1079,7 @@ async fn tls_ask(State(s): State<AskState>, Query(q): Query<AskQuery>) -> Status
             app: &'a str,
             short_id: Option<&'a str>,
         },
+        CustomDomain(&'a str),
     }
     let content = domain
         .strip_suffix(&s.config.content_host)
@@ -1032,6 +1104,18 @@ async fn tls_ask(State(s): State<AskState>, Query(q): Query<AskQuery>) -> Status
             app,
             short_id,
         }
+    } else if s.config.custom_domains
+        && ruum_core::apps::domains::is_valid_ascii_host(&domain)
+        && !s
+            .app
+            .services
+            .apps
+            .deps()
+            .config
+            .custom_domains
+            .is_forbidden_host(&domain)
+    {
+        Wanted::CustomDomain(&domain)
     } else {
         return StatusCode::NOT_FOUND;
     };
@@ -1081,6 +1165,9 @@ async fn tls_ask(State(s): State<AskState>, Query(q): Query<AskQuery>) -> Status
                     .store()
                     .app_host_known(tenant, app, short_id)
                     .await
+            }
+            Wanted::CustomDomain(host) => {
+                s.app.services.apps.custom_domain_tls_known(host).await
             }
         }
     };
@@ -1720,5 +1807,75 @@ mod tests {
     fn the_content_host_comes_from_the_url() {
         let c = TlsAskConfig::for_content_url("https://Content.Staging.ruumapps.net/", 5);
         assert_eq!(c.content_host, "content.staging.ruumapps.net");
+    }
+
+    /// Card W-5: `tls_ask` answers `200` for custom domains only when the switch is on and the
+    /// host is verified (`pending_certificate` or `active`, not expired). `pending_dns`, `failed`,
+    /// unknown hosts, and forbidden Ruum domains all get `404`.
+    #[tokio::test]
+    async fn only_verified_custom_domains_get_a_certificate() {
+        use ruum_core::apps::domains::{CheckUpdate, NewDomain, generate_txt_token};
+        let AppHosts {
+            state, ctx, plants, ..
+        } = app_hosts().await;
+        state.services.apps.set_custom_domains_enabled(true);
+        let domains = state.services.apps.domains().clone();
+        let now = ruum_core::now();
+
+        let mk = |host: &str| {
+            let (tok, hash) = generate_txt_token();
+            NewDomain {
+                id: uuid::Uuid::now_v7(),
+                app_node_id: plants,
+                host: host.into(),
+                txt_token_hash: hash,
+                txt_token: tok,
+                pending_expires_at: now + time::Duration::days(7),
+                created_at: now,
+            }
+        };
+
+        let pending_dns = match domains.insert(&ctx, mk("pending.example.ee")).await.unwrap() {
+            ruum_core::apps::domains::InsertOutcome::Inserted(r) => r,
+            _ => panic!("insert pending_dns"),
+        };
+        let pending_cert = match domains.insert(&ctx, mk("cert.example.ee")).await.unwrap() {
+            ruum_core::apps::domains::InsertOutcome::Inserted(r) => r,
+            _ => panic!("insert pending_cert"),
+        };
+        domains
+            .record_check(ctx.tenant, pending_cert.id, CheckUpdate::PendingVerified { now })
+            .await
+            .unwrap();
+        let active_dom = match domains.insert(&ctx, mk("active.example.ee")).await.unwrap() {
+            ruum_core::apps::domains::InsertOutcome::Inserted(r) => r,
+            _ => panic!("insert active"),
+        };
+        domains
+            .record_check(ctx.tenant, active_dom.id, CheckUpdate::PendingVerified { now })
+            .await
+            .unwrap();
+        domains
+            .activate_pending("active.example.ee", now)
+            .await
+            .unwrap();
+        let _ = pending_dns;
+
+        // Switch off in TlsAskConfig: even active custom host is refused.
+        let mut off_cfg = TlsAskConfig::for_content_url("https://content.staging.ruumapps.net", 20)
+            .with_apps_domain("apps.staging.ruumapps.net");
+        off_cfg.denied_for = Duration::ZERO;
+        let off = router(state.clone(), off_cfg.clone());
+        assert_eq!(ask(&off, "active.example.ee").await, StatusCode::NOT_FOUND);
+        assert_eq!(ask(&off, "cert.example.ee").await, StatusCode::NOT_FOUND);
+
+        // Switch on: pending_certificate and active get 200; pending_dns, unknown and Ruum names get 404.
+        let on = router(state.clone(), off_cfg.with_custom_domains(true));
+        assert_eq!(ask(&on, "cert.example.ee").await, StatusCode::OK);
+        assert_eq!(ask(&on, "ACTIVE.Example.EE.").await, StatusCode::OK);
+        assert_eq!(ask(&on, "pending.example.ee").await, StatusCode::NOT_FOUND);
+        assert_eq!(ask(&on, "unknown.example.ee").await, StatusCode::NOT_FOUND);
+        assert_eq!(ask(&on, "evil.ruum.space").await, StatusCode::NOT_FOUND);
+        assert_eq!(ask(&on, "evil.ruumapps.net").await, StatusCode::NOT_FOUND);
     }
 }

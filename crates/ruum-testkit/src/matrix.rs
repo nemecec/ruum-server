@@ -86,9 +86,6 @@ pub const PLANNED_OPERATIONS: &[&str] = &[
     "createDatabaseRestorePoint",
     "restoreDatabase",
     // Step 3 (web apps, issues, templates; docs/STEP3.md).
-    "listAppDomains",
-    "addAppDomain",
-    "removeAppDomain",
     "listAppApiKeys",
     "createAppApiKey",
     "revokeAppApiKey",

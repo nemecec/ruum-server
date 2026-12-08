@@ -248,15 +248,20 @@ pub struct AppConfig {
     pub max_wait: Duration,
     /// The workspace limits on running sandboxes and builds (card LIM-1, [`limits`]).
     pub limits: limits::WorkspaceLimits,
+    /// Custom domains settings and feature switch (card W-5, [`domains::CustomDomainsConfig`]).
+    pub custom_domains: domains::CustomDomainsConfig,
 }
 
 impl Default for AppConfig {
     fn default() -> Self {
+        let apps_domain = "ruumapps.net".to_string();
+        let custom_domains = domains::CustomDomainsConfig::for_apps_domain(&apps_domain);
         Self {
-            apps_domain: "ruumapps.net".into(),
+            apps_domain,
             poll_every: Duration::from_secs(1),
             max_wait: MAX_WAIT,
             limits: limits::WorkspaceLimits::default(),
+            custom_domains,
         }
     }
 }
@@ -267,7 +272,9 @@ impl AppConfig {
     /// (backlog G1A-4, card I-6). The sign-in redirect to an app origin and the app addresses in
     /// answers use it, so a server and its gateway must agree.
     pub fn from_env() -> Self {
-        Self::with_apps_domain(std::env::var("RUUM_APPS_DOMAIN").ok().as_deref())
+        let mut c = Self::with_apps_domain(std::env::var("RUUM_APPS_DOMAIN").ok().as_deref());
+        c.custom_domains = domains::CustomDomainsConfig::from_env(&c.apps_domain);
+        c
     }
 
     /// The settings with `domain` as the apps domain (lower case, without dots at the ends);
@@ -280,6 +287,7 @@ impl AppConfig {
         {
             c.apps_domain = d;
         }
+        c.custom_domains = domains::CustomDomainsConfig::for_apps_domain(&c.apps_domain);
         c
     }
 }
@@ -308,6 +316,8 @@ pub struct AppDeps {
     pub runtime: Arc<dyn crate::runtime::RuntimeDriver>,
     /// The app role grants (card B-2, [`roles`]).
     pub roles: Arc<dyn roles::RoleStore>,
+    /// The custom domains store (card W-5, [`domains`]).
+    pub domains: Arc<dyn domains::DomainStore>,
 }
 
 /// The parts of the apps area for [`install`].
@@ -328,6 +338,8 @@ pub struct AppParts {
     /// The store of app secret values (card W-4): Postgres with a pool, memory without.
     /// [`install`] turns secrets on with it and the tenant keys of the services.
     pub secrets: Arc<dyn secrets::SecretStore>,
+    /// The store of custom domains (card W-5): Postgres with a pool, memory without.
+    pub domains: Arc<dyn domains::DomainStore>,
 }
 
 /// The in-memory runtime driver, whose usage records go nowhere yet (a static image runs no
@@ -353,6 +365,7 @@ impl AppParts {
         Self {
             roles: Arc::new(roles::memory::MemoryRoleStore::new(journal.clone())),
             secrets: Arc::new(secrets::memory::MemorySecretStore::new(journal.clone())),
+            domains: Arc::new(domains::memory::MemoryDomainStore::new(journal.clone())),
             store: Arc::new(store::memory::MemoryAppStore::new(journal)),
             usage: Arc::new(MemoryUsageSink::new()),
             config: AppConfig::default(),
@@ -367,6 +380,7 @@ impl AppParts {
         Self {
             roles: Arc::new(roles::postgres::PgRoleStore::new(pool.clone())),
             secrets: Arc::new(secrets::postgres::PgSecretStore::new(pool.clone())),
+            domains: Arc::new(domains::postgres::PgDomainStore::new(pool.clone())),
             app_roles: Some(Arc::new(crate::databases::app_roles::PgAppRoleStore::new(
                 pool.clone(),
             ))),
@@ -469,6 +483,7 @@ pub fn build(
         sites: parts.sites,
         runtime: parts.runtime,
         roles: parts.roles,
+        domains: parts.domains,
     }));
     // The active flags of app roles follow the live manifest, and a purge deletes the role
     // grants before the app rows (card B-2).
@@ -486,6 +501,11 @@ pub fn build(
     let bindings = Arc::new(service.binding_hooks());
     service.deps.provider.add_purge_hook(bindings.clone());
     service.deps.provider.add_lifecycle_hook(bindings);
+    // A purge deletes the app's custom domains (card W-5).
+    service
+        .deps
+        .provider
+        .add_purge_hook(Arc::new(domains::DomainPurge(service.deps.domains.clone())));
     // A member or guest who leaves loses the app role grants (backlog S-43).
     service
         .deps
@@ -521,6 +541,10 @@ pub struct AppService {
     /// The secret store and the tenant keys (card W-4), once [`AppService::set_secrets`] ran;
     /// without them a manifest with `secrets` is `secrets_not_ready`.
     secrets: std::sync::RwLock<Option<Arc<secrets::AppSecrets>>>,
+    /// Runtime switch for custom domains (card W-5; initialized from `config.custom_domains.enabled`).
+    custom_domains_enabled: std::sync::atomic::AtomicBool,
+    /// The DNS resolver used by the custom-domain verifier (card W-5).
+    domain_resolver: std::sync::RwLock<Arc<dyn domains::resolver::DomainResolver>>,
     /// A storage limit for every tenant instead of the plan's (the tests of the static quota).
     #[cfg(test)]
     storage_limit_override: std::sync::Mutex<Option<i64>>,
@@ -606,6 +630,8 @@ fn tenant_slug_taken() -> Error {
 
 impl AppService {
     pub fn new(deps: AppDeps) -> Self {
+        let custom_domains_enabled =
+            std::sync::atomic::AtomicBool::new(deps.config.custom_domains.enabled);
         Self {
             deps,
             changed: tokio::sync::Notify::new(),
@@ -621,11 +647,48 @@ impl AppService {
             db_bindings: Default::default(),
             node22: std::sync::RwLock::new(None),
             secrets: std::sync::RwLock::new(None),
+            custom_domains_enabled,
+            domain_resolver: std::sync::RwLock::new(Arc::new(
+                domains::resolver::MemoryDomainResolver::new(),
+            )),
             #[cfg(test)]
             storage_limit_override: std::sync::Mutex::new(None),
             #[cfg(test)]
             purge_page_override: std::sync::Mutex::new(None),
         }
+    }
+
+    /// The custom domains store (card W-5).
+    pub fn domains(&self) -> &Arc<dyn domains::DomainStore> {
+        &self.deps.domains
+    }
+
+    /// Whether custom domains are enabled by the server switch (`RUUM_APPS_CUSTOM_DOMAINS`).
+    pub fn custom_domains_enabled(&self) -> bool {
+        self.custom_domains_enabled
+            .load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// Overrides the server switch for custom domains (used by testkit suites and unit tests).
+    pub fn set_custom_domains_enabled(&self, enabled: bool) {
+        self.custom_domains_enabled
+            .store(enabled, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    /// Sets the [`domains::resolver::DomainResolver`] used by the custom-domain verifier.
+    pub fn set_domain_resolver(&self, resolver: Arc<dyn domains::resolver::DomainResolver>) {
+        *self
+            .domain_resolver
+            .write()
+            .unwrap_or_else(|e| e.into_inner()) = resolver;
+    }
+
+    /// The current [`domains::resolver::DomainResolver`].
+    pub fn domain_resolver(&self) -> Arc<dyn domains::resolver::DomainResolver> {
+        self.domain_resolver
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
     }
 
     /// Registers a hook that is called on every change of a live deployment (see

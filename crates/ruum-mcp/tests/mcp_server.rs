@@ -258,8 +258,9 @@ async fn initialize_and_list_every_tool_of_the_contract() {
     // decideAppApproval is users only: no tool), and the two secret tools of card W-4
     // (list_app_secrets, rotate_app_secret; setAppSecret and deleteAppSecret are users only),
     // the five issue tools of card X-1, and the two setup tools of card L-2
-    // (create_project_from_template, get_template_setup).
-    assert_eq!(names.len(), 98);
+    // (create_project_from_template, get_template_setup), and the two custom domain tools of
+    // card W-5 (list_app_domains, remove_app_domain; addAppDomain is users only).
+    assert_eq!(names.len(), 100);
     for t in [
         "create_project_from_template",
         "get_template_setup",
@@ -284,6 +285,8 @@ async fn initialize_and_list_every_tool_of_the_contract() {
         "get_app_deployment",
         "list_app_approvals",
         "get_app_approval",
+        "list_app_domains",
+        "remove_app_domain",
         "list_issues",
         "create_issue",
         "get_issue",

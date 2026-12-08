@@ -221,6 +221,8 @@ pub fn undo_action(event: crate::journal::EventType) -> Option<&'static str> {
         // A rotation does not give the old value back, and only people enter or remove values
         // (card W-4): nothing to revert.
         AppSecretChanged => None,
+        // Adding a custom domain is users only and removing one cannot re-verify DNS (card W-5).
+        AppDomainAdded | AppDomainRemoved => None,
         // Only a person confirms telemetry classes (card O-2); an agent never wrote one.
         AppTelemetryFieldsConfirmed => None,
         // Only a person decides a publish request (card W-3b); an agent never wrote one.

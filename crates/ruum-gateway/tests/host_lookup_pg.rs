@@ -612,3 +612,170 @@ async fn the_moved_lookup_answers_only_the_new_slug(pool: PgPool) {
     tx.commit().await.unwrap();
     assert_eq!(moved(host("orchard", "acme", None)).await, None);
 }
+
+/// Card W-5 (migration 0031): `ruum_app_domain_lookup` answers only `(tenant_id, app_node_id)`
+/// for a custom host in state `active` whose app is not in the trash, never for `pending_dns`,
+/// `pending_certificate` or `failed`, and the gateway's role may execute it and still read no
+/// table (including `app_domains`).
+#[sqlx::test(migrations = "../../migrations")]
+async fn the_custom_domain_lookup_answers_only_active_domains(pool: PgPool) {
+    use ruum_core::apps::domains::postgres::PgDomainStore;
+    use ruum_core::apps::domains::{
+        CheckUpdate, DomainStore, InsertOutcome, NewDomain, generate_txt_token,
+    };
+    use ruum_gateway::domains::{CustomDomainLookup, PgCustomDomainLookup, ResolvedDomain};
+
+    let s = seed(&pool).await;
+    let store = PgDomainStore::new(pool.clone());
+    let lookup = PgCustomDomainLookup::new(pool.clone());
+    let ctx = Context {
+        tenant: s.tenant,
+        actor: Actor::user(s.user),
+        scope: None,
+        idempotency_key: None,
+    };
+    let now = ruum_core::now();
+    let mk = |host: &str| {
+        let (tok, hash) = generate_txt_token();
+        NewDomain {
+            id: Uuid::now_v7(),
+            app_node_id: s.garden,
+            host: host.into(),
+            txt_token_hash: hash,
+            txt_token: tok,
+            pending_expires_at: now + time::Duration::days(7),
+            created_at: now,
+        }
+    };
+
+    let InsertOutcome::Inserted(pending_dns) =
+        store.insert(&ctx, mk("pending-dns.example.ee")).await.unwrap()
+    else {
+        panic!("insert pending_dns");
+    };
+    let InsertOutcome::Inserted(pending_cert) =
+        store.insert(&ctx, mk("pending-cert.example.ee")).await.unwrap()
+    else {
+        panic!("insert pending_cert");
+    };
+    store
+        .record_check(
+            s.tenant,
+            pending_cert.id,
+            CheckUpdate::PendingVerified { now },
+        )
+        .await
+        .unwrap();
+    let InsertOutcome::Inserted(active_row) =
+        store.insert(&ctx, mk("active.example.ee")).await.unwrap()
+    else {
+        panic!("insert active");
+    };
+    store
+        .record_check(s.tenant, active_row.id, CheckUpdate::PendingVerified { now })
+        .await
+        .unwrap();
+    assert_eq!(
+        store.activate_pending("active.example.ee", now).await.unwrap(),
+        Some((s.tenant, s.garden))
+    );
+    let _ = pending_dns;
+
+    // Pending and unknown hosts MUST return None.
+    assert_eq!(lookup.lookup("pending-dns.example.ee").await.unwrap(), None);
+    assert_eq!(lookup.lookup("pending-cert.example.ee").await.unwrap(), None);
+    assert_eq!(lookup.lookup("unknown.example.ee").await.unwrap(), None);
+    // Active host returns ONLY (tenant_id, app_node_id).
+    assert_eq!(
+        lookup.lookup("active.example.ee").await.unwrap(),
+        Some(ResolvedDomain {
+            tenant_id: s.tenant,
+            app_id: s.garden,
+        })
+    );
+
+    // Function properties: SECURITY DEFINER, fixed search_path, PUBLIC has no execute.
+    let (definer, config): (bool, Vec<String>) = sqlx::query_as(
+        "select prosecdef, coalesce(proconfig, '{}') \
+         from pg_proc where oid = 'ruum_app_domain_lookup(text)'::regprocedure",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert!(definer);
+    assert!(
+        config
+            .iter()
+            .any(|c| c == "search_path=pg_catalog, pg_temp"),
+        "{config:?}"
+    );
+    let public: bool = sqlx::query_scalar(
+        "select has_function_privilege('public', 'ruum_app_domain_lookup(text)', 'execute')",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert!(!public, "PUBLIC may execute the custom domain lookup");
+
+    // The system flag does not leak out of the function.
+    let mut tx = pool.begin().await.unwrap();
+    let _: Option<(Uuid, Uuid)> =
+        sqlx::query_as("select * from ruum_app_domain_lookup('active.example.ee')")
+            .fetch_optional(&mut *tx)
+            .await
+            .unwrap();
+    let flag: Option<String> = sqlx::query_scalar("select current_setting('ruum.system', true)")
+        .fetch_one(&mut *tx)
+        .await
+        .unwrap();
+    assert_ne!(flag.as_deref(), Some("on"));
+    tx.rollback().await.unwrap();
+
+    // As ruum_gateway: may execute ruum_app_domain_lookup and still cannot read app_domains.
+    let require = std::env::var("RUUM_REQUIRE_GATEWAY_ROLE").is_ok_and(|v| v == "1");
+    let mut tx = pool.begin().await.unwrap();
+    match sqlx::query("set local role ruum_gateway")
+        .execute(&mut *tx)
+        .await
+    {
+        Ok(_) => {
+            let found: Option<(Uuid, Uuid)> =
+                sqlx::query_as("select * from ruum_app_domain_lookup('active.example.ee')")
+                    .fetch_optional(&mut *tx)
+                    .await
+                    .unwrap();
+            assert_eq!(found, Some((s.tenant.0, s.garden.0)));
+            sqlx::query("savepoint t").execute(&mut *tx).await.unwrap();
+            let read = sqlx::query("select 1 from app_domains limit 1")
+                .execute(&mut *tx)
+                .await;
+            assert!(read.is_err(), "the gateway's role reads app_domains");
+            sqlx::query("rollback to savepoint t")
+                .execute(&mut *tx)
+                .await
+                .unwrap();
+        }
+        Err(e) => assert!(
+            !require,
+            "RUUM_REQUIRE_GATEWAY_ROLE=1, but the role ruum_gateway is not usable: {e}"
+        ),
+    }
+    tx.rollback().await.unwrap();
+
+    // Trashed app: custom domain lookup returns None.
+    let mut tx = pool.begin().await.unwrap();
+    sqlx::query("set local ruum.system = 'on'")
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+    sqlx::query(
+        "update nodes set trashed_at = now(), trash_root = id where tenant_id = $1 and id = $2",
+    )
+    .bind(s.tenant)
+    .bind(s.garden)
+    .execute(&mut *tx)
+    .await
+    .unwrap();
+    tx.commit().await.unwrap();
+    assert_eq!(lookup.lookup("active.example.ee").await.unwrap(), None);
+}

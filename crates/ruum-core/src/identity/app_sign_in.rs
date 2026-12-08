@@ -193,6 +193,38 @@ pub mod wire {
         "bottom_right".into()
     }
 
+    /// `POST /live-deployment`: what the gateway needs about the live deployment of an app
+    /// resolved from a custom domain (card W-5: `ruum_app_domain_lookup` returns only
+    /// `(tenant_id, app_node_id)`).
+    #[derive(Clone, Debug, Serialize, Deserialize)]
+    pub struct LiveDeploymentQuery {
+        pub tenant_id: TenantId,
+        pub app_id: NodeId,
+    }
+
+    /// The answer of `POST /live-deployment` (`404` when the app has no live serving deployment
+    /// or is in the trash).
+    #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+    pub struct LiveDeploymentInfo {
+        pub deployment_id: Uuid,
+        pub tenant_slug: String,
+        pub info: DeploymentInfo,
+    }
+
+    /// `POST /domain/activate`: notifies the core when a `pending_certificate` custom domain
+    /// receives its first HTTPS request through the edge (card W-5).
+    #[derive(Clone, Debug, Serialize, Deserialize)]
+    pub struct ActivateDomainQuery {
+        pub host: String,
+    }
+
+    /// The answer of `POST /domain/activate` (`404` when no pending-certificate domain matches).
+    #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+    pub struct ActivateDomainAnswer {
+        pub tenant_id: TenantId,
+        pub app_id: NodeId,
+    }
+
     /// The answer of `POST /deployment` (`404` when the app or the deployment is gone).
     #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
     pub struct DeploymentInfo {

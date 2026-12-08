@@ -1138,6 +1138,39 @@ otherwise. To remove an admin, take the entry out of `STG_PLATFORM_ADMINS` and r
 steps. Each approval change is in the changed space's audit log (`platform.app_approval_changed`,
 with the reason; the actor is the admin's user, with no IP, user agent or sign-in identity).
 
+## Custom domains (card W-5; the person's checklist)
+
+Custom domains are off by default (`apps.customDomains.enabled: false` in the Helm chart and
+`RUUM_APPS_CUSTOM_DOMAINS` off on `ruum-server`). Certificates are issued by the edge's on-demand
+TLS (Caddy calling `/internal/tls-ask`, keys only in the `edge` namespace; never ACME in the
+gateway).
+
+Without a real domain, an agent can turn on the switch on staging and test the API flow up to
+`pending_dns` (validation, approvals, conflicts, 7-day expiry). End-to-end verification and
+certificate issuance need one host on a domain the person owns:
+
+1. **Turn on the approval for the test space.** Open `https://staging.ruum.space/platform` (with a
+   sign-in from the last hour) and enable **Custom domains** (`custom_domains`) for the test space.
+2. **Deploy with custom domains enabled.** Render and roll out with
+   `--set apps.customDomains.enabled=true` (adds the catch-all `https://` on-demand TLS block to
+   the edge Caddyfile and sets `RUUM_APPS_CUSTOM_DOMAINS=on` on `ruum-server`).
+3. **Add the custom domain and create its two DNS records.** Call `POST /v1/apps/<app_id>/domains`
+   with `{"host": "<your-host>"}`. The response returns two records to create in your DNS provider:
+   - `CNAME` `<your-host>` -> `edge.apps.staging.ruumapps.net` (or the configured
+     `RUUM_APPS_CUSTOM_DOMAIN_CNAME`; `*.apps.staging.ruumapps.net` already points at the staging
+     load balancer)
+   - `TXT` `_ruum-challenge.<your-host>` -> `ruum-verify=<token>`
+4. **Check CAA records.** If your domain (or its parent zone) publishes `CAA` records, confirm they
+   allow `0 issue "letsencrypt.org"` (for `letsencrypt-staging`) or `0 issue "sectigo.com"` (for
+   ZeroSSL). Wildcard issuance (`issuewild`) is not needed because Caddy issues per-host
+   certificates.
+5. **Let the agent finish the test.** Once DNS propagates, the verifier moves the domain from
+   `pending_dns` to `pending_certificate`. The first HTTPS request to `https://<your-host>/`
+   triggers `/internal/tls-ask` (`200`), Caddy issues the certificate, the gateway activates the
+   domain (`active`, recording one `domain_certificates` usage event), and the live app answers.
+   Keep the `TXT` record in place: active domains are re-checked daily, and a domain whose `TXT`
+   record is missing for 3 days returns to `pending_dns` and stops serving.
+
 ## Costs
 
 `up.sh` prints the plan's price from the live `GET /pricing` (gross, VAT included as the API

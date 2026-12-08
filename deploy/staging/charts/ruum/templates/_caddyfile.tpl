@@ -150,6 +150,21 @@
 	header -Server
 	reverse_proxy ruum-gateway.ruum.svc.cluster.local:8494
 }
+{{- if .Values.apps.customDomains.enabled }}
+
+# Custom domains of web apps (card W-5, decision 0006-1): catch-all HTTPS site with on-demand
+# TLS, gated by ruum-server's /internal/tls-ask (200 only for verified hosts in state
+# pending_certificate or active). Every explicit host block above takes precedence over https://.
+# ACME keys stay in the edge namespace only (backlog O-26, S-4), never in the gateway. No HSTS
+# on the edge: the gateway sets per-host security headers itself.
+https:// {
+	tls {
+		on_demand
+	}
+	header -Server
+	reverse_proxy ruum-gateway.ruum.svc.cluster.local:8494
+}
+{{- end }}
 {{- end }}
 
 # Port 80 as an explicit site. Without it, automatic HTTPS creates the HTTP redirect server at

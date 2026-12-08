@@ -1,0 +1,325 @@
+//! The in-memory [`DomainStore`] (card W-5).
+//!
+//! One lock over all rows; every tenant method reads and writes only the rows of its tenant.
+//! Writes append `app.domain_added` and `app.domain_removed` to the memory journal when given one.
+
+use super::*;
+use crate::journal::memory::MemoryJournal;
+use crate::journal::{EventType, NewEntry};
+use std::collections::BTreeMap;
+use std::sync::Mutex;
+
+type Key = (TenantId, Uuid);
+
+/// The in-memory custom domain store.
+pub struct MemoryDomainStore {
+    journal: Option<Arc<MemoryJournal>>,
+    rows: Mutex<BTreeMap<Key, DomainRow>>,
+}
+
+impl MemoryDomainStore {
+    pub fn new(journal: Option<Arc<MemoryJournal>>) -> Self {
+        Self {
+            journal,
+            rows: Mutex::new(BTreeMap::new()),
+        }
+    }
+
+    fn rows(&self) -> std::sync::MutexGuard<'_, BTreeMap<Key, DomainRow>> {
+        self.rows.lock().unwrap_or_else(|e| e.into_inner())
+    }
+}
+
+#[async_trait]
+impl DomainStore for MemoryDomainStore {
+    async fn list_for_app(&self, tenant: TenantId, app: NodeId) -> Result<Vec<DomainRow>> {
+        let rows = self.rows();
+        let mut out: Vec<DomainRow> = rows
+            .values()
+            .filter(|r| r.tenant_id == tenant && r.app_node_id == app)
+            .cloned()
+            .collect();
+        out.sort_by(|a, b| a.created_at.cmp(&b.created_at).then(a.id.cmp(&b.id)));
+        Ok(out)
+    }
+
+    async fn get(&self, tenant: TenantId, app: NodeId, id: Uuid) -> Result<Option<DomainRow>> {
+        let rows = self.rows();
+        Ok(rows
+            .get(&(tenant, id))
+            .filter(|r| r.app_node_id == app)
+            .cloned())
+    }
+
+    async fn insert(&self, ctx: &Context, domain: NewDomain) -> Result<InsertOutcome> {
+        let mut rows = self.rows();
+        // Global uniqueness of an active host across tenants (app_domains_host_idx).
+        if rows
+            .values()
+            .any(|r| r.host == domain.host && r.state == DomainState::Active)
+        {
+            return Ok(InsertOutcome::ConflictActive);
+        }
+        // Per-tenant uniqueness of a host (app_domains_tenant_host_idx).
+        if rows
+            .values()
+            .any(|r| r.tenant_id == ctx.tenant && r.host == domain.host)
+        {
+            return Ok(InsertOutcome::ConflictTenantHost);
+        }
+        let row = DomainRow {
+            tenant_id: ctx.tenant,
+            id: domain.id,
+            app_node_id: domain.app_node_id,
+            host: domain.host.clone(),
+            state: DomainState::PendingDns,
+            txt_token_hash: domain.txt_token_hash,
+            txt_token: Some(domain.txt_token),
+            error: None,
+            certificate_expires_at: None,
+            pending_expires_at: Some(domain.pending_expires_at),
+            last_checked_at: None,
+            txt_missing_since: None,
+            activated_at: None,
+            created_by: ctx.actor,
+            created_at: domain.created_at,
+        };
+        if let Some(j) = &self.journal {
+            j.append(
+                ctx,
+                NewEntry {
+                    node_id: Some(domain.app_node_id),
+                    revision: None,
+                    event: EventType::AppDomainAdded,
+                    data: serde_json::json!({
+                        "domain_id": domain.id,
+                        "host": domain.host,
+                    }),
+                },
+            )?;
+        }
+        rows.insert((ctx.tenant, row.id), row.clone());
+        Ok(InsertOutcome::Inserted(row))
+    }
+
+    async fn remove(&self, ctx: &Context, app: NodeId, id: Uuid) -> Result<Option<DomainRow>> {
+        let mut rows = self.rows();
+        let Some(existing) = rows
+            .get(&(ctx.tenant, id))
+            .filter(|r| r.app_node_id == app)
+            .cloned()
+        else {
+            return Ok(None);
+        };
+        if let Some(j) = &self.journal {
+            j.append(
+                ctx,
+                NewEntry {
+                    node_id: Some(app),
+                    revision: None,
+                    event: EventType::AppDomainRemoved,
+                    data: serde_json::json!({
+                        "domain_id": existing.id,
+                        "host": existing.host,
+                    }),
+                },
+            )?;
+        }
+        rows.remove(&(ctx.tenant, id));
+        Ok(Some(existing))
+    }
+
+    async fn remove_app(&self, tenant: TenantId, app: NodeId) -> Result<()> {
+        let mut rows = self.rows();
+        rows.retain(|_, r| !(r.tenant_id == tenant && r.app_node_id == app));
+        Ok(())
+    }
+
+    async fn is_active_for_app(&self, tenant: TenantId, app: NodeId, host: &str) -> Result<bool> {
+        let rows = self.rows();
+        Ok(rows.values().any(|r| {
+            r.tenant_id == tenant
+                && r.app_node_id == app
+                && r.host == host
+                && r.state == DomainState::Active
+        }))
+    }
+
+    async fn tls_ask_known(&self, host: &str) -> Result<bool> {
+        let now = crate::now();
+        let rows = self.rows();
+        Ok(rows.values().any(|r| {
+            r.host == host
+                && matches!(
+                    r.state,
+                    DomainState::PendingCertificate | DomainState::Active
+                )
+                && r.pending_expires_at.is_none_or(|exp| exp > now)
+        }))
+    }
+
+    async fn activate_pending(
+        &self,
+        host: &str,
+        now: OffsetDateTime,
+    ) -> Result<Option<(TenantId, NodeId)>> {
+        let mut rows = self.rows();
+        // If another row already holds this host as active, fail any pending_certificate row for it.
+        if rows
+            .values()
+            .any(|r| r.host == host && r.state == DomainState::Active)
+        {
+            return Ok(None);
+        }
+        let target_key = rows
+            .iter()
+            .find(|(_, r)| {
+                r.host == host
+                    && r.state == DomainState::PendingCertificate
+                    && r.pending_expires_at.is_some_and(|exp| exp > now)
+            })
+            .map(|(k, _)| *k);
+        let Some(key) = target_key else {
+            return Ok(None);
+        };
+        let row = rows.get_mut(&key).expect("key exists");
+        row.state = DomainState::Active;
+        row.pending_expires_at = None;
+        row.activated_at = Some(now);
+        row.last_checked_at = Some(now);
+        row.txt_missing_since = None;
+        row.error = None;
+        Ok(Some((row.tenant_id, row.app_node_id)))
+    }
+
+    async fn expire_pending(&self, now: OffsetDateTime, limit: u32) -> Result<u64> {
+        let mut rows = self.rows();
+        let keys: Vec<Key> = rows
+            .iter()
+            .filter(|(_, r)| {
+                matches!(
+                    r.state,
+                    DomainState::PendingDns | DomainState::PendingCertificate
+                ) && r.pending_expires_at.is_some_and(|exp| exp <= now)
+            })
+            .take(limit as usize)
+            .map(|(k, _)| *k)
+            .collect();
+        let mut expired = 0u64;
+        for k in keys {
+            if let Some(r) = rows.get_mut(&k) {
+                r.state = DomainState::Failed;
+                r.pending_expires_at = None;
+                r.error = Some(PENDING_EXPIRED_ERROR.into());
+                expired += 1;
+            }
+        }
+        Ok(expired)
+    }
+
+    async fn due_for_verification(
+        &self,
+        now: OffsetDateTime,
+        pending_recheck: time::Duration,
+        active_recheck: time::Duration,
+        limit: u32,
+    ) -> Result<Vec<DomainRow>> {
+        let pending_before = now - pending_recheck;
+        let active_before = now - active_recheck;
+        let rows = self.rows();
+        let mut due: Vec<DomainRow> = rows
+            .values()
+            .filter(|r| match r.state {
+                DomainState::PendingDns => {
+                    r.pending_expires_at.is_none_or(|exp| exp > now)
+                        && r.last_checked_at.is_none_or(|t| t <= pending_before)
+                }
+                DomainState::Active => r.last_checked_at.is_none_or(|t| t <= active_before),
+                DomainState::PendingCertificate | DomainState::Failed => false,
+            })
+            .cloned()
+            .collect();
+        due.sort_by(|a, b| a.last_checked_at.cmp(&b.last_checked_at).then(a.id.cmp(&b.id)));
+        due.truncate(limit as usize);
+        Ok(due)
+    }
+
+    async fn record_check(&self, tenant: TenantId, id: Uuid, update: CheckUpdate) -> Result<()> {
+        let mut rows = self.rows();
+        let conflict_active = matches!(update, CheckUpdate::PendingVerified { .. })
+            && rows
+                .get(&(tenant, id))
+                .is_some_and(|cur| {
+                    rows.values().any(|other| {
+                        other.host == cur.host
+                            && other.state == DomainState::Active
+                            && (other.tenant_id, other.id) != (tenant, id)
+                    })
+                });
+        let Some(row) = rows.get_mut(&(tenant, id)) else {
+            return Ok(());
+        };
+        match update {
+            CheckUpdate::PendingVerified { now } => {
+                if row.state != DomainState::PendingDns {
+                    return Ok(());
+                }
+                if conflict_active {
+                    row.state = DomainState::Failed;
+                    row.pending_expires_at = None;
+                    row.last_checked_at = Some(now);
+                    row.error = Some(DOMAIN_IN_USE_ERROR.into());
+                } else {
+                    row.state = DomainState::PendingCertificate;
+                    row.last_checked_at = Some(now);
+                    row.error = None;
+                }
+            }
+            CheckUpdate::PendingStillWaiting { now, error } => {
+                if row.state != DomainState::PendingDns {
+                    return Ok(());
+                }
+                row.last_checked_at = Some(now);
+                row.error = Some(error);
+            }
+            CheckUpdate::ActiveVerified { now } => {
+                if row.state != DomainState::Active {
+                    return Ok(());
+                }
+                row.last_checked_at = Some(now);
+                row.txt_missing_since = None;
+                row.error = None;
+            }
+            CheckUpdate::ActiveTxtMissing { now, first_seen } => {
+                if row.state != DomainState::Active {
+                    return Ok(());
+                }
+                row.last_checked_at = Some(now);
+                row.txt_missing_since = Some(first_seen);
+                row.error = Some(TXT_MISSING_WARNING.into());
+            }
+            CheckUpdate::ActiveRevoked {
+                now,
+                pending_expires_at,
+            } => {
+                if row.state != DomainState::Active {
+                    return Ok(());
+                }
+                row.state = DomainState::PendingDns;
+                row.pending_expires_at = Some(pending_expires_at);
+                row.txt_missing_since = None;
+                row.last_checked_at = Some(now);
+                row.error = Some(TXT_MISSING_REVOKED_ERROR.into());
+            }
+        }
+        Ok(())
+    }
+
+    async fn lookup_active(&self, host: &str) -> Result<Option<(TenantId, NodeId)>> {
+        let rows = self.rows();
+        Ok(rows
+            .values()
+            .find(|r| r.host == host && r.state == DomainState::Active)
+            .map(|r| (r.tenant_id, r.app_node_id)))
+    }
+}

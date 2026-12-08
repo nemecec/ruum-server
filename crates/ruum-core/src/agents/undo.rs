@@ -434,6 +434,8 @@ pub async fn invert(s: &Services, ctx: &Context, e: &JournalEntry) -> Result<Opt
         AppBindingGranted | AppBindingRevoked => return Ok(None),
         // `undo_action` gives `None`: a rotation is not undone (card W-4).
         AppSecretChanged => return Ok(None),
+        // `undo_action` gives `None`: custom domains need DNS proof (card W-5).
+        AppDomainAdded | AppDomainRemoved => return Ok(None),
         // `undo_action` gives `None` (card X-1).
         IssueCreated | IssueStatusChanged => return Ok(None),
         // `undo_action` gives `None`: only a person decides an approval.

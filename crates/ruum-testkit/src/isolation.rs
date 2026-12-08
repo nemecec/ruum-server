@@ -1155,7 +1155,24 @@ pub fn case(op: &str, w: &World) -> Option<IsolationCase> {
                 p,
             )
         }
-        "addAppDomain" | "removeAppDomain" => addressed_case(NotFound, Some(("listAppDomains", o))),
+        "addAppDomain" => addressed_case(NotFound, Some(("listAppDomains", o))),
+        "removeAppDomain" => {
+            let mut p = addressed(op, w, NotFound, Some(("listAppDomains", o)));
+            p.push(
+                Probe::new(
+                    "B's owner, A's custom domain under B's app",
+                    o,
+                    RequestSpec::new(
+                        Method::DELETE,
+                        format!("/v1/apps/{}/domains/{}", b.app, a.app_domain),
+                    )
+                    .tenant(b.id),
+                    NotFound,
+                )
+                .unchanged(o, std_req("listAppDomains", a)),
+            );
+            plain("addressed custom domain of tenant A", p)
+        }
         "addAppRoleGrant" => {
             let mut p = addressed(op, w, NotFound, Some(("listAppRoleGrants", o)));
             p.push(

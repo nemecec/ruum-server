@@ -12,7 +12,8 @@
 //! - `RUUM_GATEWAY_INTERNAL_URL` (required): the core's internal listener (`RUUM_INTERNAL_BIND`
 //!   of `ruum-server`), never reachable from the internet.
 //! - `RUUM_GATEWAY_DATABASE_URL` (required): Postgres as the gateway's role, which may only
-//!   execute `ruum_app_host_lookup` and `ruum_app_moved_lookup` (migration 0029).
+//!   execute `ruum_app_host_lookup`, `ruum_app_moved_lookup` (migration 0029), and
+//!   `ruum_app_domain_lookup` (migration 0031).
 //! - `RUUM_GATEWAY_TOKEN_KEY_FILE` (required): the user-token key, a file with the Ed25519 seed as
 //!   base64url (never an environment value). `RUUM_GATEWAY_JWKS_FILE` (optional): where to write
 //!   the public key set at start, for the runtime and the SDK.
@@ -33,6 +34,7 @@
 //!   report widget button in `/.ruum/v1/script.js` (stays off until card G-4).
 
 use ruum_gateway::core_api::HttpCore;
+use ruum_gateway::domains::PgCustomDomainLookup;
 use ruum_gateway::host::PgHostLookup;
 use ruum_gateway::proxy::ProxyConfig;
 use ruum_gateway::sandbox::{HoldConfig, HttpSandboxes};
@@ -145,11 +147,12 @@ async fn run() -> Result<(), String> {
     let gw = Arc::new(
         Gateway::new(
             config,
-            Arc::new(PgHostLookup::new(pool)),
+            Arc::new(PgHostLookup::new(pool.clone())),
             Arc::new(core),
             tokens,
             Arc::new(sites),
         )
+        .with_custom_domains(Arc::new(PgCustomDomainLookup::new(pool)))
         .with_sandboxes(Arc::new(sandboxes), hold_config()?)
         .with_proxy(proxy_config()?)
         .with_telemetry(telemetry_sink, telemetry_config),
