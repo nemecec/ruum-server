@@ -203,6 +203,27 @@ pub trait DatabaseEngine: Send + Sync {
         key: &PseudonymKey,
     ) -> Result<(), EngineError>;
 
+    /// [`DatabaseEngine::restore_in_place`] that keeps the database as it was right before the
+    /// swap as the snapshot of the restore point `safety` (in place of its earlier snapshot). So
+    /// a write that an app commits after `safety` was made, and before the swap, stays in the
+    /// safety point (review D-4, Kimi finding 1). The error says whether the live database may
+    /// have changed already ([`RestoreFailure::changed`]); when it did not, no rollback is due.
+    async fn restore_in_place_keeping(
+        &self,
+        db: &DatabaseRef,
+        at: &RestorePointMark,
+        key: &PseudonymKey,
+        safety: &RestorePointMark,
+    ) -> Result<(), RestoreFailure> {
+        let _ = safety;
+        self.restore_in_place(db, at, key)
+            .await
+            .map_err(|error| RestoreFailure {
+                error,
+                changed: true,
+            })
+    }
+
     /// Exports the content of the database: no Ruum schema, no role, no grant, no key
     /// (decision 0004-29).
     async fn export(&self, db: &DatabaseRef, format: ExportFormat) -> Result<Export, EngineError>;
@@ -268,14 +289,30 @@ pub trait DatabaseEngine: Send + Sync {
 /// restore point. Provisional: the person confirms it from the D-4 measurements.
 pub const DEFAULT_RESTORE_POINT_CAP: usize = 64;
 
-/// Full snapshots share the data host with live databases. Enforce the limit
-/// under the same lock as creation, including for automatic points.
-fn check_snapshot_capacity(count: usize) -> Result<(), EngineError> {
-    let cap = std::env::var("RUUM_DATABASE_RESTORE_POINT_CAP")
+/// A failed [`DatabaseEngine::restore_in_place_keeping`].
+#[derive(Debug)]
+pub struct RestoreFailure {
+    pub error: EngineError,
+    /// False only when the live database is certainly as it was (the failure came before the
+    /// swap); true when it may hold the restored data.
+    pub changed: bool,
+}
+
+/// The limit of live restore points per database (snapshots of every reason and the staging
+/// copies of a running restore): `RUUM_DATABASE_RESTORE_POINT_CAP`, else
+/// [`DEFAULT_RESTORE_POINT_CAP`]. It must be the same on every replica.
+pub fn restore_point_cap() -> usize {
+    std::env::var("RUUM_DATABASE_RESTORE_POINT_CAP")
         .ok()
         .and_then(|v| v.parse::<usize>().ok())
         .filter(|&v| v > 0)
-        .unwrap_or(DEFAULT_RESTORE_POINT_CAP);
+        .unwrap_or(DEFAULT_RESTORE_POINT_CAP)
+}
+
+/// Full snapshots share the data host with live databases. Enforce the limit
+/// under the same lock as creation, including for automatic points.
+fn check_snapshot_capacity(count: usize) -> Result<(), EngineError> {
+    let cap = restore_point_cap();
     if count >= cap {
         return Err(EngineError::RestorePointLimit(cap));
     }

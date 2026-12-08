@@ -305,7 +305,10 @@ async fn queries_refuse_a_restore_and_the_snapshot_cap_is_reported() {
         .and_then(|n| n.parse::<usize>().ok())
         .filter(|n| *n > 0)
         .unwrap_or(ruum_dbengine::DEFAULT_RESTORE_POINT_CAP);
-    for _ in 0..cap {
+    // Named points fill a quarter of the cap (review D-4, 2) ...
+    let manual = manual_point_cap();
+    assert!(manual < cap, "named points leave room for automatic ones");
+    for _ in 0..manual {
         s.create_restore_point(
             &c,
             node,
@@ -327,7 +330,85 @@ async fn queries_refuse_a_restore_and_the_snapshot_cap_is_reported() {
         .await
         .unwrap_err();
     assert_eq!(err.http_status(), 409);
+    assert!(err.to_api().hint.unwrap().contains(&manual.to_string()));
+    // ... and an automatic safety point still works then; the automatic ones fill the cap.
+    let (row, engine) = s.snapshot_source(c.tenant, node).await.unwrap();
+    for _ in manual..cap {
+        s.point_at_head(&c, &row, &*engine, "before_restore", None)
+            .await
+            .unwrap();
+    }
+    let err = s
+        .point_at_head(&c, &row, &*engine, "before_migration", None)
+        .await
+        .unwrap_err();
+    assert_eq!(err.http_status(), 409);
     assert!(err.to_api().hint.unwrap().contains(&cap.to_string()));
+}
+
+/// Review D-4 (Kimi finding 4, review 1 b): a rollback that fails leaves the job unfinished, so
+/// queries stay refused and the sweeper tries again; the database is never settled as `failed`
+/// or reported "as before" while it may hold the restored data. A failure from before the swap
+/// needs no rollback: the database serves again at once.
+#[tokio::test]
+async fn a_failed_rollback_leaves_the_restore_unfinished() {
+    let w = world().await;
+    let c = ctx(w.team.id, w.alice);
+    let s = &w.s.databases;
+    let node = s
+        .create(
+            &c,
+            CreateDatabase {
+                parent_id: w.folder,
+                name: "Rollback".into(),
+                manifest: json!({"engine":"sqlite","version":"3","plan":"shared-small"}),
+                source: None,
+                on_conflict: OnConflict::Fail,
+            },
+        )
+        .await
+        .unwrap()
+        .value
+        .node
+        .id;
+    ready(s, &c, node).await;
+    let store = &s.deps.store;
+    // The safety point is gone, so the rollback cannot work.
+    let missing = Uuid::now_v7();
+    let job = RestoreJob {
+        id: Uuid::now_v7(),
+        tenant: c.tenant,
+        source: node,
+        target: node,
+        at: crate::now(),
+        point: missing,
+        before: Some(missing),
+        user: w.alice,
+    };
+    store.record_restore(&c, &job, None).await.unwrap();
+    s.finish_restore(&c, &job, Outcome::FailedMaybeChanged)
+        .await
+        .unwrap_err();
+    assert!(store.restoring(c.tenant, node).await.unwrap());
+    assert!(
+        store
+            .unfinished_restore(c.tenant, node, job.id)
+            .await
+            .unwrap()
+            .is_some()
+    );
+    assert_ne!(
+        s.get(&c, node).await.unwrap().status.state,
+        ProviderState::Failed
+    );
+    s.finish_restore(&c, &job, Outcome::FailedUnchanged)
+        .await
+        .unwrap();
+    assert!(!store.restoring(c.tenant, node).await.unwrap());
+    assert_eq!(
+        s.get(&c, node).await.unwrap().status.state,
+        ProviderState::Ready
+    );
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

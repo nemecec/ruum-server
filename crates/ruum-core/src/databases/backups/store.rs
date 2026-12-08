@@ -26,6 +26,8 @@ pub trait BackupStore: Send + Sync {
         limit: i64,
         id: Option<Uuid>,
     ) -> Result<Vec<RestorePointRow>>;
+    /// The live (not dropped) restore points of a database with this reason.
+    async fn count_points(&self, tenant: TenantId, node: NodeId, reason: &str) -> Result<i64>;
     async fn branch_ready_time(
         &self,
         tenant: TenantId,
@@ -95,6 +97,20 @@ impl BackupStore for MemoryDatabaseStore {
         points.sort_by_key(|p| std::cmp::Reverse((p.at, p.id)));
         points.truncate(limit as usize);
         Ok(points)
+    }
+
+    async fn count_points(&self, tenant: TenantId, node: NodeId, reason: &str) -> Result<i64> {
+        let inner = self.lock();
+        Ok(inner
+            .restore_points
+            .iter()
+            .filter(|p| {
+                p.tenant_id == tenant
+                    && p.node_id == node
+                    && p.reason == reason
+                    && !inner.dropped_points.contains(&p.id)
+            })
+            .count() as i64)
     }
 
     async fn branch_ready_time(
@@ -259,6 +275,21 @@ impl BackupStore for PgDatabaseStore {
                 })
             })
             .collect()
+    }
+
+    async fn count_points(&self, tenant: TenantId, node: NodeId, reason: &str) -> Result<i64> {
+        let mut tx = begin_tenant(&self.pool, tenant).await?;
+        let n = sqlx::query_scalar(
+            "select count(*) from database_restore_points
+            where tenant_id=$1 and node_id=$2 and reason::text=$3 and dropped_at is null",
+        )
+        .bind(tenant)
+        .bind(node)
+        .bind(reason)
+        .fetch_one(&mut *tx)
+        .await?;
+        tx.commit().await?;
+        Ok(n)
     }
 
     async fn branch_ready_time(

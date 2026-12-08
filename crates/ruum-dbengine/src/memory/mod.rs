@@ -528,6 +528,44 @@ impl DatabaseEngine for MemoryEngine {
         .await
     }
 
+    async fn restore_in_place_keeping(
+        &self,
+        db: &DatabaseRef,
+        at: &RestorePointMark,
+        key: &PseudonymKey,
+        safety: &RestorePointMark,
+    ) -> Result<(), crate::RestoreFailure> {
+        let (at, safety, key) = (at.clone(), safety.clone(), key.clone());
+        // The safety point gets the database as it is right before the swap (its snapshot is
+        // read first: `at` may be `safety`).
+        self.run(db, move |db| {
+            let find = |db: &MemDb, mark: &RestorePointMark| {
+                db.points
+                    .iter()
+                    .position(|(m, _)| m == mark)
+                    .ok_or(EngineError::RestorePointNotFound)
+            };
+            let snapshot = db.points[find(db, &at)?].1.clone();
+            let slot = find(db, &safety)?;
+            let now = dump::dump(&db.conn, true).map_err(conn::internal)?;
+            let guard = Guard::new();
+            let fresh = conn::open(&guard)?;
+            conn::install_ruum_objects(&fresh, &db.roles)?;
+            conn::load(&fresh, &snapshot)?;
+            db.points[slot].1 = now;
+            db.conn = fresh;
+            db.guard = guard;
+            db.key = key;
+            db.connection_key = None;
+            Ok(())
+        })
+        .await
+        .map_err(|error| crate::RestoreFailure {
+            error,
+            changed: false,
+        })
+    }
+
     async fn export(&self, db: &DatabaseRef, format: ExportFormat) -> Result<Export, EngineError> {
         if format != ExportFormat::Sql {
             return Err(EngineError::Unsupported(

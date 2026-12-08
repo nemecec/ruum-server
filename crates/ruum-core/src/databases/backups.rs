@@ -6,7 +6,7 @@ use super::*;
 use crate::actor::{Actor, require_user_actor};
 use crate::ids::UserId;
 use crate::providers::invalid;
-use ruum_dbengine::{EngineError, NewDatabase, RestorePointMark};
+use ruum_dbengine::{EngineError, NewDatabase, RestoreFailure, RestorePointMark};
 use serde_json::json;
 use time::format_description::well_known::Rfc3339;
 use uuid::Uuid;
@@ -132,6 +132,38 @@ pub(super) fn snapshot_error(e: EngineError) -> Error {
                 ErrorCode::Unavailable,
                 "the snapshot operation failed; try again",
             )
+        }
+    }
+}
+
+/// The manual points of one database may fill a quarter of the restore point cap (review D-4,
+/// 2): the rest stays free for the automatic safety points (write grants, migrations on live
+/// data, restores). Provisional, like the cap: the person confirms it.
+pub fn manual_point_cap() -> usize {
+    (ruum_dbengine::restore_point_cap() / 4).max(1)
+}
+
+/// How a restore worker ended.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Outcome {
+    Restored,
+    /// Failed before the target changed: no rollback is due.
+    FailedUnchanged,
+    /// Failed, and the target may hold restored data (or nobody knows: a recovery).
+    FailedMaybeChanged,
+}
+
+/// A failed [`DatabaseService::install_snapshot`].
+struct InstallFailure {
+    error: Error,
+    changed: bool,
+}
+
+impl InstallFailure {
+    fn changed(error: Error) -> Self {
+        Self {
+            error,
+            changed: true,
         }
     }
 }
@@ -290,6 +322,25 @@ impl DatabaseService {
         }
         let _lock = self.lock_snapshot_source(ctx.tenant, id).await?;
         let (row, engine) = self.snapshot_source(ctx.tenant, id).await?;
+        let cap = manual_point_cap();
+        if self
+            .deps
+            .store
+            .count_points(ctx.tenant, id, "manual")
+            .await?
+            >= cap as i64
+        {
+            return Err(Error::Api(
+                ApiError::new(
+                    ErrorCode::Conflict,
+                    "the database has reached its limit of named restore points",
+                )
+                .with_hint(format!(
+                    "The limit is {cap} named restore points per database, so automatic safety \
+                     points keep room. Try again after older points expire."
+                )),
+            ));
+        }
         let point = self
             .point_at_head(ctx, &row, &*engine, "manual", Some(&req.label))
             .await?;
@@ -360,14 +411,14 @@ impl DatabaseService {
                 "point_in_time_not_available",
             ));
         }
+        let point_id = req
+            .restore_point_id
+            .ok_or_else(|| invalid("choose a restore point", "/restore_point_id"))?;
         if req.target == Target::NewNode {
             self.check_guest_policy(ctx).await?;
         }
         let lock = self.lock_snapshot_source(ctx.tenant, id).await?;
         let (row, engine) = self.snapshot_source(ctx.tenant, id).await?;
-        let point_id = req
-            .restore_point_id
-            .ok_or_else(|| invalid("choose a restore point", "/restore_point_id"))?;
         let p = d
             .store
             .points(ctx.tenant, id, None, 1, Some(point_id))
@@ -477,17 +528,9 @@ impl DatabaseService {
         let svc = self.clone();
         let ctx = ctx.clone();
         tokio::spawn(async move {
-            let _lock = lock;
-            let result = svc
-                .install_snapshot(&ctx, &job, &row, &*engine, &mark(&p), &key)
+            let mut lock = lock;
+            svc.run_restore(&ctx, &job, &row, &*engine, &mark(&p), &key, &mut lock)
                 .await;
-            if svc
-                .finish_restore(&ctx, &job, result.is_ok())
-                .await
-                .is_err()
-            {
-                tracing::warn!(restore = %job.id, "the restore sweeper must settle this job");
-            }
         });
         Ok(Written {
             value: answer?,
@@ -499,6 +542,83 @@ impl DatabaseService {
         })
     }
 
+    /// The worker of a restore. It checks before each step that it still holds the lock of the
+    /// source: a worker that lost it (its control-database session ended) stops, and the
+    /// sweeper, which then holds the lock, settles the job (review D-4, Kimi finding 3).
+    #[allow(clippy::too_many_arguments)]
+    async fn run_restore(
+        &self,
+        ctx: &Context,
+        job: &RestoreJob,
+        row: &DatabaseRow,
+        engine: &dyn DatabaseEngine,
+        mark: &RestorePointMark,
+        key: &ruum_dbengine::PseudonymKey,
+        lock: &mut migrations::MigrationLock,
+    ) {
+        let lost = || tracing::warn!(restore = %job.id, "the restore lost its lock; the sweeper settles it");
+        if !lock.held().await {
+            return lost();
+        }
+        let safety = match job.before {
+            Some(before) => match self.safety_mark(ctx, job, before).await {
+                Ok(m) => Some(m),
+                Err(e) => {
+                    // Nothing changed yet: the restore fails, and the database serves as it was.
+                    tracing::warn!(restore = %job.id, error = %e, "the safety point could not be read");
+                    if self
+                        .finish_restore(ctx, job, Outcome::FailedUnchanged)
+                        .await
+                        .is_err()
+                    {
+                        tracing::warn!(restore = %job.id, "the restore sweeper must settle this job");
+                    }
+                    return;
+                }
+            },
+            None => None,
+        };
+        let result = self
+            .install_snapshot(ctx, job, row, engine, mark, key, safety.as_ref())
+            .await;
+        if !lock.held().await {
+            return lost();
+        }
+        let outcome = match result {
+            Ok(()) => Outcome::Restored,
+            Err(f) => {
+                tracing::warn!(restore = %job.id, error = %f.error, changed = f.changed, "a restore failed");
+                if f.changed {
+                    Outcome::FailedMaybeChanged
+                } else {
+                    Outcome::FailedUnchanged
+                }
+            }
+        };
+        if self.finish_restore(ctx, job, outcome).await.is_err() {
+            tracing::warn!(restore = %job.id, "the restore sweeper must settle this job");
+        }
+    }
+
+    async fn safety_mark(
+        &self,
+        ctx: &Context,
+        job: &RestoreJob,
+        before: Uuid,
+    ) -> Result<RestorePointMark> {
+        self.deps
+            .store
+            .points(ctx.tenant, job.source, None, 1, Some(before))
+            .await?
+            .pop()
+            .map(|p| mark(&p))
+            .ok_or_else(|| Error::not_found("safety point"))
+    }
+
+    /// Installs the snapshot `mark` into the target of `job`. In place, with `safety`, the
+    /// database as it was right before the swap becomes the snapshot of the safety point, so no
+    /// write is lost (review D-4, Kimi finding 1).
+    #[allow(clippy::too_many_arguments)]
     async fn install_snapshot(
         &self,
         ctx: &Context,
@@ -507,13 +627,28 @@ impl DatabaseService {
         engine: &dyn DatabaseEngine,
         mark: &RestorePointMark,
         key: &ruum_dbengine::PseudonymKey,
-    ) -> Result<()> {
+        safety: Option<&RestorePointMark>,
+    ) -> std::result::Result<(), InstallFailure> {
         let db = row.database_ref();
         let target = if job.source == job.target {
-            engine
-                .restore_in_place(&db, mark, key)
-                .await
-                .map_err(snapshot_error)?;
+            let restored = match safety {
+                Some(safety) => {
+                    engine
+                        .restore_in_place_keeping(&db, mark, key, safety)
+                        .await
+                }
+                None => engine
+                    .restore_in_place(&db, mark, key)
+                    .await
+                    .map_err(|error| RestoreFailure {
+                        error,
+                        changed: true,
+                    }),
+            };
+            restored.map_err(|f| InstallFailure {
+                error: snapshot_error(f.error),
+                changed: f.changed,
+            })?;
             db
         } else {
             let new = NewDatabase {
@@ -525,7 +660,7 @@ impl DatabaseService {
             let made = engine
                 .restore_into_new(&db, mark, &new, key)
                 .await
-                .map_err(snapshot_error)?;
+                .map_err(|e| InstallFailure::changed(snapshot_error(e)))?;
             let target = DatabaseRow {
                 node_id: job.target,
                 cluster: made.database.cluster.clone(),
@@ -539,53 +674,63 @@ impl DatabaseService {
                 engine
                     .drop_database(&made.database)
                     .await
-                    .map_err(snapshot_error)?;
-                return Err(e);
+                    .map_err(|e| InstallFailure::changed(snapshot_error(e)))?;
+                return Err(InstallFailure::changed(e));
             }
             made.database
         };
-        let sync =
-            crate::privacy::postgres::strict_sync(self, ctx.tenant, job.target, row.engine).await?;
+        let sync = crate::privacy::postgres::strict_sync(self, ctx.tenant, job.target, row.engine)
+            .await
+            .map_err(InstallFailure::changed)?;
         engine
             .sync_lens(&target, key, &sync)
             .await
-            .map_err(snapshot_error)?;
+            .map_err(|e| InstallFailure::changed(snapshot_error(e)))?;
         Ok(())
     }
 
-    async fn finish_restore(&self, ctx: &Context, job: &RestoreJob, ok: bool) -> Result<()> {
-        // An interrupted swap might already have replaced the live database. Put
-        // its safety snapshot back before reporting that the failed job is over.
-        let serving = if ok {
-            true
-        } else if job.before.is_some() {
-            match self.undo_failed_restore(ctx, job).await {
-                Ok(()) => true,
-                // The database could not be reached yet (review D-4): leave the job
-                // unfinished, so queries stay refused and the sweeper tries again.
-                Err(e) if e.to_api().code == ErrorCode::DatabaseNotReady => return Err(e),
-                Err(_) => false,
+    async fn finish_restore(
+        &self,
+        ctx: &Context,
+        job: &RestoreJob,
+        outcome: Outcome,
+    ) -> Result<()> {
+        let serving = match outcome {
+            Outcome::Restored => true,
+            // A new node that did not come up never served.
+            _ if job.before.is_none() => false,
+            Outcome::FailedUnchanged => true,
+            // An interrupted swap might already have replaced the live database. Put its
+            // safety snapshot back before reporting that the failed job is over. Any failure
+            // leaves the job unfinished (review D-4, Kimi finding 4): queries stay refused,
+            // the database is never reported "as before" while it may not be, and the sweeper
+            // tries again (runbook database.restore).
+            Outcome::FailedMaybeChanged => {
+                if let Err(e) = self.undo_failed_restore(ctx, job).await {
+                    tracing::error!(restore = %job.id, tenant = %ctx.tenant, node = %job.source, error = %e, "the rollback of a failed restore failed; it will be retried");
+                    return Err(e);
+                }
+                true
             }
-        } else {
-            false
         };
         self.deps
             .provider
             .restore_status(ctx.tenant, job.target, serving)
             .await?;
-        self.deps.store.record_restore(ctx, job, Some(ok)).await?;
+        self.deps
+            .store
+            .record_restore(ctx, job, Some(outcome == Outcome::Restored))
+            .await?;
         Ok(())
     }
 
+    /// Installs the safety snapshot again. The database as it is now becomes the snapshot of
+    /// the safety point in turn, so a rollback loses no write either (also when the failure
+    /// came before the swap, which a recovery cannot tell).
     async fn undo_failed_restore(&self, ctx: &Context, job: &RestoreJob) -> Result<()> {
         let d = &self.deps;
         let before = job.before.ok_or_else(|| Error::not_found("safety point"))?;
-        let point = d
-            .store
-            .points(ctx.tenant, job.source, None, 1, Some(before))
-            .await?
-            .pop()
-            .ok_or_else(|| Error::not_found("safety point"))?;
+        let safety = self.safety_mark(ctx, job, before).await?;
         let row = d
             .store
             .get(ctx.tenant, job.source)
@@ -601,7 +746,7 @@ impl DatabaseService {
             .engine_key(ctx.tenant, row.key_node_id)
             .await?;
         // A process that stopped inside the swap left the database closed to connections.
-        // Any failure here keeps the job unfinished (not ready), so the sweeper tries again.
+        // Any failure here keeps the job unfinished, so the sweeper tries again.
         engine
             .reopen_after_interrupted_restore(&row.database_ref())
             .await
@@ -609,8 +754,9 @@ impl DatabaseService {
                 tracing::warn!(restore = %job.id, error = %e, "the database could not be opened for the rollback");
                 Error::Api(query::not_ready_error())
             })?;
-        self.install_snapshot(ctx, job, &row, &**engine, &mark(&point), &key)
+        self.install_snapshot(ctx, job, &row, &**engine, &safety, &key, Some(&safety))
             .await
+            .map_err(|f| f.error)
     }
 
     pub async fn sweep_restore_points(&self, now: OffsetDateTime) -> Result<usize> {
@@ -713,7 +859,7 @@ pub async fn run_sweeper(svc: Arc<DatabaseService>) {
         if let Ok(jobs) = svc.deps.store.unfinished_restores().await {
             for (tenant, source, id) in jobs {
                 // A live worker owns this lock. Recheck after acquiring it.
-                let Ok(_lock) = svc
+                let Ok(mut lock) = svc
                     .deps
                     .store
                     .lock_migrations(tenant, source, migrations::SWEEP_LOCK_WAIT)
@@ -721,14 +867,20 @@ pub async fn run_sweeper(svc: Arc<DatabaseService>) {
                 else {
                     continue;
                 };
-                if let Ok(Some(job)) = svc.deps.store.unfinished_restore(tenant, source, id).await {
+                if let Ok(Some(job)) = svc.deps.store.unfinished_restore(tenant, source, id).await
+                    && lock.held().await
+                {
                     let ctx = Context {
                         tenant,
                         actor: Actor::user(job.user),
                         scope: None,
                         idempotency_key: None,
                     };
-                    if svc.finish_restore(&ctx, &job, false).await.is_err() {
+                    if svc
+                        .finish_restore(&ctx, &job, Outcome::FailedMaybeChanged)
+                        .await
+                        .is_err()
+                    {
                         tracing::warn!(%tenant, %source, restore=%id, "restore recovery will be retried");
                     }
                 }

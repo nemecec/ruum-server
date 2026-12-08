@@ -337,6 +337,87 @@ async fn snapshot_cost_small_and_100_mb() {
 /// Review D-4: a process that stopped inside the swap of an in-place restore leaves the
 /// database closed to connections. A restarted engine cannot read it until the recovery opens
 /// it again; then the safety snapshot can be installed.
+/// Review D-4 (Kimi findings 1 and 5): a write after the safety point, before the swap, stays in
+/// the safety point; a rollback keeps the state it replaces in turn; no staging row or copy is
+/// left behind.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_restore_in_place_keeps_the_writes_after_its_safety_point() {
+    let Some(engine) = engine().await else { return };
+    let f = Fixture::new(&engine).await;
+    f.seed_users().await;
+    let name = f.db().engine_name.clone();
+    let before = f.user_names(f.db()).await;
+    let point = engine.create_restore_point(f.db()).await.unwrap();
+    f.run(
+        RoleKind::Owner,
+        StatementMode::Write,
+        "insert into users (id, name) values (99, 'Zed')",
+        vec![],
+    )
+    .await
+    .unwrap();
+    let safety = engine.create_restore_point(f.db()).await.unwrap();
+    // An app's write after the safety point.
+    f.run(
+        RoleKind::Owner,
+        StatementMode::Write,
+        "insert into users (id, name) values (98, 'Late')",
+        vec![],
+    )
+    .await
+    .unwrap();
+    let latest = f.user_names(f.db()).await;
+    let snapshot_of = |points: &[(time::OffsetDateTime, Option<String>, String)],
+                       m: &RestorePointMark| {
+        points
+            .iter()
+            .find(|(at, _, _)| *at == m.at)
+            .map(|(_, _, s)| s.clone())
+            .expect("the point is registered")
+    };
+    let points = copy::restore_points(&engine, &name).await.unwrap();
+    assert_eq!(points.len(), 2, "no staging row: {points:?}");
+    assert!(points.iter().all(|(_, lsn, _)| lsn.is_some()));
+    let earlier = snapshot_of(&points, &safety);
+
+    engine
+        .restore_in_place_keeping(f.db(), &point, &f.key, &safety)
+        .await
+        .unwrap();
+    assert_eq!(f.user_names(f.db()).await, before);
+    let points = copy::restore_points(&engine, &name).await.unwrap();
+    assert_eq!(points.len(), 2, "no staging row: {points:?}");
+    let kept = snapshot_of(&points, &safety);
+    assert_ne!(kept, earlier, "the old database is the safety snapshot now");
+    let mut admin = engine.admin().await.unwrap();
+    let exists = |n: String| {
+        sqlx::query_scalar::<_, bool>(
+            "select exists(select 1 from pg_catalog.pg_database where datname = $1)",
+        )
+        .bind(n)
+    };
+    assert!(!exists(earlier).fetch_one(&mut *admin).await.unwrap());
+    assert!(exists(kept.clone()).fetch_one(&mut *admin).await.unwrap());
+    drop(admin);
+
+    // The rollback to the safety point: every write is back, and the restored state it replaces
+    // is the safety snapshot in turn.
+    engine
+        .restore_in_place_keeping(f.db(), &safety, &f.key, &safety)
+        .await
+        .unwrap();
+    assert_eq!(f.user_names(f.db()).await, latest);
+    let points = copy::restore_points(&engine, &name).await.unwrap();
+    assert_eq!(points.len(), 2, "no staging row: {points:?}");
+    assert_ne!(snapshot_of(&points, &safety), kept);
+    engine
+        .restore_in_place(f.db(), &safety, &f.key)
+        .await
+        .unwrap();
+    assert_eq!(f.user_names(f.db()).await, before);
+    engine.drop_database(f.db()).await.unwrap();
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_database_closed_by_an_interrupted_restore_is_opened_again() {
     let Some(engine) = engine().await else { return };

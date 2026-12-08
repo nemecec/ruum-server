@@ -385,6 +385,12 @@ pub struct MigrationRecord {
 pub trait LockGuard: Send {
     /// Releases the lock now.
     async fn release(self: Box<Self>);
+
+    /// Whether the lock is still held (Postgres: its session still answers). A worker that
+    /// outlives its lock must stop before its next step (review D-4, Kimi finding 3).
+    async fn held(&mut self) -> bool {
+        true
+    }
 }
 
 /// The migration lock of one database (DB-2): a migration holds it while it runs, and a branch
@@ -401,6 +407,14 @@ impl MigrationLock {
     pub async fn release(mut self) {
         if let Some(g) = self.0.take() {
             g.release().await;
+        }
+    }
+
+    /// [`LockGuard::held`].
+    pub async fn held(&mut self) -> bool {
+        match self.0.as_mut() {
+            Some(g) => g.held().await,
+            None => false,
         }
     }
 }

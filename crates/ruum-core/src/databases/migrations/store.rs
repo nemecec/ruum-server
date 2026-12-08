@@ -282,6 +282,12 @@ impl LockGuard for PgLock {
             tracing::warn!(error = %e, "the migration lock was not released at once; the connection ends it");
         }
     }
+
+    async fn held(&mut self) -> bool {
+        // The lock lives as long as this transaction: a session that still answers inside it
+        // still holds the lock.
+        sqlx::query("select 1").execute(&mut *self.0).await.is_ok()
+    }
 }
 
 /// The advisory lock key of a database's migration lock.

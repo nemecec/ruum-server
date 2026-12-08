@@ -42,6 +42,7 @@ use super::errors::{internal, sqlstate};
 use super::lens::{self, ident};
 use super::setup::{self, run};
 use super::{DbState, Meta, PostgresEngine, is_db_name, neutral_name};
+use crate::RestoreFailure;
 use crate::error::EngineError;
 use crate::key::PseudonymKey;
 use crate::model::*;
@@ -2210,8 +2211,54 @@ fn find_point(
         .ok_or(EngineError::RestorePointNotFound)
 }
 
+/// Registers `name` (a copy about to be made) in the restore point registry of the database
+/// `live` before its `CREATE DATABASE`, with a time later than every row and no WAL position.
+/// A process that stops before the copy is recorded or dropped leaves a registered name, so the
+/// cap counts it and the sweep drops it under the retention rule (review D-4, Kimi finding 5).
+async fn register_staging(
+    engine: &PostgresEngine,
+    live: &str,
+    name: &str,
+) -> Result<OffsetDateTime, EngineError> {
+    let mut conn = engine.dbhost(live).await?;
+    let at = staging_row(&mut conn, name).await;
+    let _ = conn.close().await;
+    at
+}
+
+/// The row of [`register_staging`], on a connection to the database that keeps it.
+async fn staging_row(conn: &mut PgConnection, name: &str) -> Result<OffsetDateTime, EngineError> {
+    Ok(sqlx::query(
+        "insert into ruum_meta.restore_points (at, lsn, snapshot) \
+         select greatest(pg_catalog.clock_timestamp(), \
+                         coalesce(max(at) + interval '1 microsecond', '-infinity')), null, $1 \
+         from ruum_meta.restore_points returning at",
+    )
+    .persistent(false)
+    .bind(name)
+    .fetch_one(&mut *conn)
+    .await
+    .map_err(|e| internal("register a staging copy", e))?
+    .get(0))
+}
+
+/// Takes the row of [`register_staging`] out again (best effort: a row left behind only costs a
+/// sweep that finds nothing to drop).
+async fn unregister_staging(engine: &PostgresEngine, live: &str, name: &str) {
+    if let Ok(mut conn) = engine.dbhost(live).await {
+        let _ = sqlx::query("delete from ruum_meta.restore_points where snapshot = $1")
+            .persistent(false)
+            .bind(name)
+            .execute(&mut conn)
+            .await;
+        let _ = conn.close().await;
+    }
+}
+
 /// `create_restore_point`: the WAL position (`pg_create_restore_point` when `ruum_dbhost` may
-/// call it, else `pg_current_wal_lsn`) and a snapshot database.
+/// call it, else `pg_current_wal_lsn`) and a snapshot database. The snapshot's name is
+/// registered before it is made ([`register_staging`]); its row gets the real time and WAL
+/// position at the end.
 pub(crate) async fn create_restore_point(
     engine: &PostgresEngine,
     db: &DatabaseRef,
@@ -2224,8 +2271,24 @@ pub(crate) async fn create_restore_point(
     let points = restore_points(engine, &state.name).await?;
     crate::check_snapshot_capacity(points.len())?;
     let last = points.last().map(|p| p.0);
+    register_staging(engine, &state.name, &snapshot).await?;
+    let made = make_restore_point(engine, &state, &snapshot, last).await;
+    if made.is_err() {
+        drop_snapshot(engine, &snapshot).await;
+        unregister_staging(engine, &state.name, &snapshot).await;
+    }
+    made
+}
+
+/// The steps of [`create_restore_point`] after the registration of `snapshot`.
+async fn make_restore_point(
+    engine: &PostgresEngine,
+    state: &DbState,
+    snapshot: &str,
+    last: Option<OffsetDateTime>,
+) -> Result<RestorePointMark, EngineError> {
     let (mut at, lsn) = {
-        let guard = drain(engine, &state).await?;
+        let guard = drain(engine, state).await?;
         let marked = async {
             let mut admin = engine.admin().await?;
             let label = format!("ruum {snapshot}");
@@ -2253,7 +2316,7 @@ pub(crate) async fn create_restore_point(
                 .map_err(|e| internal("read the time", e))?
                 .get(0);
             drop(admin);
-            setup::create_closed_database(engine, &snapshot, Some(&state.name), false).await?;
+            setup::create_closed_database(engine, snapshot, Some(&state.name), false).await?;
             Ok::<_, EngineError>((at, lsn))
         }
         .await;
@@ -2269,9 +2332,35 @@ pub(crate) async fn create_restore_point(
         at = last + time::Duration::microseconds(1);
     }
     // Mark the snapshot, so no reference ever resolves to it, and close it.
+    mark_snapshot(engine, snapshot).await?;
+    let mut conn = engine.dbhost(&state.name).await?;
+    let recorded =
+        sqlx::query("update ruum_meta.restore_points set at = $1, lsn = $2 where snapshot = $3")
+            .persistent(false)
+            .bind(at)
+            .bind(&lsn)
+            .bind(snapshot)
+            .execute(&mut conn)
+            .await;
+    let _ = conn.close().await;
+    match recorded {
+        Ok(done) if done.rows_affected() == 1 => Ok(RestorePointMark {
+            at,
+            wal_lsn: Some(lsn),
+        }),
+        Ok(_) => Err(EngineError::Internal(
+            "the staging row of the restore point is gone".to_string(),
+        )),
+        Err(e) => Err(internal("record the restore point", e)),
+    }
+}
+
+/// Marks the copy `name` as a snapshot (`ident.state`, an empty registry), so no reference ever
+/// resolves to it, and closes it to connections.
+async fn mark_snapshot(engine: &PostgresEngine, name: &str) -> Result<(), EngineError> {
+    set_allow_connections(engine, name, true).await?;
     let marked = async {
-        set_allow_connections(engine, &snapshot, true).await?;
-        let mut conn = engine.dbhost(&snapshot).await?;
+        let mut conn = engine.dbhost(name).await?;
         let r = run(
             &mut conn,
             "mark the snapshot",
@@ -2280,32 +2369,12 @@ pub(crate) async fn create_restore_point(
         )
         .await;
         let _ = conn.close().await;
-        r?;
-        set_allow_connections(engine, &snapshot, false).await
+        r
     }
     .await;
-    if let Err(e) = marked {
-        drop_snapshot(engine, &snapshot).await;
-        return Err(e);
-    }
-    let mut conn = engine.dbhost(&state.name).await?;
-    let recorded =
-        sqlx::query("insert into ruum_meta.restore_points (at, lsn, snapshot) values ($1, $2, $3)")
-            .persistent(false)
-            .bind(at)
-            .bind(&lsn)
-            .bind(&snapshot)
-            .execute(&mut conn)
-            .await;
-    let _ = conn.close().await;
-    if let Err(e) = recorded {
-        drop_snapshot(engine, &snapshot).await;
-        return Err(internal("record the restore point", e));
-    }
-    Ok(RestorePointMark {
-        at,
-        wal_lsn: Some(lsn),
-    })
+    let closed = set_allow_connections(engine, name, false).await;
+    marked?;
+    closed
 }
 
 /// `reopen_after_interrupted_restore`: a process that stopped between the drain and the
@@ -2417,14 +2486,24 @@ pub(crate) async fn restore_into_new(
     };
     let name = neutral_name("d_");
     let new_roles = setup::new_roles();
-    setup::create_closed_database(engine, &name, Some(&snapshot), true).await?;
+    // Registered in the source until the copy is handed over, so a process that stops half way
+    // leaves no copy that the cap and the sweep cannot see (review D-4, Kimi finding 5).
+    register_staging(engine, &state.name, &name).await?;
+    if let Err(e) = setup::create_closed_database(engine, &name, Some(&snapshot), true).await {
+        drop_snapshot(engine, &name).await;
+        unregister_staging(engine, &state.name, &name).await;
+        return Err(e);
+    }
     let made = async {
-        // The snapshot is marked; make the copy live before the hand-over.
+        // The snapshot is marked; make the copy live before the hand-over. Its registry is
+        // emptied too: a snapshot that an interrupted restore left unmarked may still name the
+        // snapshots of its source.
         let mut conn = engine.dbhost(&name).await?;
         let r = run(
             &mut conn,
             "make the copy live",
-            "update ruum_meta.ident set state = 'live'".to_string(),
+            "update ruum_meta.ident set state = 'live'; delete from ruum_meta.restore_points"
+                .to_string(),
         )
         .await;
         let _ = conn.close().await;
@@ -2443,6 +2522,25 @@ pub(crate) async fn restore_into_new(
     .await;
     if let Err(e) = made {
         setup::discard(engine, &name, &new_roles).await;
+        unregister_staging(engine, &state.name, &name).await;
+        return Err(e);
+    }
+    // The registration must go before the copy is handed to the caller: a name left in the
+    // registry is dropped by the sweep. So a failure here discards the copy.
+    let unregistered = async {
+        let mut conn = engine.dbhost(&state.name).await?;
+        let r = sqlx::query("delete from ruum_meta.restore_points where snapshot = $1")
+            .persistent(false)
+            .bind(&name)
+            .execute(&mut conn)
+            .await
+            .map_err(|e| internal("take the staging copy out of the registry", e));
+        let _ = conn.close().await;
+        r.map(|_| ())
+    }
+    .await;
+    if let Err(e) = unregistered {
+        setup::discard(engine, &name, &new_roles).await;
         return Err(e);
     }
     finish(engine, name, new, new_roles, Vec::new())
@@ -2458,24 +2556,62 @@ pub(crate) async fn restore_in_place(
     at: &RestorePointMark,
     key: &PseudonymKey,
 ) -> Result<(), EngineError> {
-    let state = engine.resolve(db).await?;
+    restore_in_place_keeping(engine, db, at, key, None)
+        .await
+        .map_err(|f| f.error)
+}
+
+/// [`restore_in_place`]; with `safety`, the old database is not dropped after the swap: it
+/// becomes the snapshot of the restore point `safety`, and the earlier snapshot of that point
+/// is dropped. So the safety point holds every write up to the swap (review D-4, Kimi finding
+/// 1). The copies made here are registered before they exist ([`register_staging`]): the new
+/// copy in the live database until the swap, the database that leaves (the old one, or the
+/// earlier snapshot of `safety`) in the new one from the swap on.
+pub(crate) async fn restore_in_place_keeping(
+    engine: &PostgresEngine,
+    db: &DatabaseRef,
+    at: &RestorePointMark,
+    key: &PseudonymKey,
+    safety: Option<&RestorePointMark>,
+) -> Result<(), RestoreFailure> {
+    let unchanged = |error| RestoreFailure {
+        error,
+        changed: false,
+    };
+    let state = engine.resolve(db).await.map_err(unchanged)?;
     // Serialize snapshot and binding lifecycle operations across server replicas.
-    let _lifecycle = app_roles::lifecycle_lock(engine, &state.name).await?;
+    let _lifecycle = app_roles::lifecycle_lock(engine, &state.name)
+        .await
+        .map_err(unchanged)?;
     let _ops = state.ops.lock().await;
-    let points = restore_points(engine, &state.name).await?;
-    let snapshot = find_point(&points, at)?;
+    let points = restore_points(engine, &state.name)
+        .await
+        .map_err(unchanged)?;
+    let snapshot = find_point(&points, at).map_err(unchanged)?;
+    let earlier = safety
+        .map(|m| find_point(&points, m))
+        .transpose()
+        .map_err(unchanged)?;
     // The app roles of now stay (card D-5), not those of the restore point, and so does the
     // flag of a database in the trash.
-    let (apps, apps_suspended) = {
+    let (apps, apps_suspended) = async {
         let mut conn = engine.dbhost(&state.name).await?;
         let rows = app_roles::read_rows(&mut conn).await;
         let suspended = app_roles::access_suspended(&mut conn).await;
         let _ = conn.close().await;
-        (rows?, suspended?)
-    };
+        Ok::<_, EngineError>((rows?, suspended?))
+    }
+    .await
+    .map_err(unchanged)?;
     let fresh = neutral_name("d_");
-    setup::create_closed_database(engine, &fresh, Some(&snapshot), true).await?;
+    let old = neutral_name("d_");
+    // The database that leaves at the swap: the old one, or the earlier safety snapshot.
+    let leaving = earlier.clone().unwrap_or_else(|| old.clone());
+    register_staging(engine, &state.name, &fresh)
+        .await
+        .map_err(unchanged)?;
     let prepared = async {
+        setup::create_closed_database(engine, &fresh, Some(&snapshot), true).await?;
         let mut conn = engine.dbhost(&fresh).await?;
         let membership = engine.membership.lock().await;
         let r = async {
@@ -2488,6 +2624,12 @@ pub(crate) async fn restore_in_place(
             )
             .await?;
             for (t, lsn, snap) in &points {
+                // The safety point names the old database from the swap on.
+                let snap = if earlier.as_ref() == Some(snap) {
+                    &old
+                } else {
+                    snap
+                };
                 sqlx::query(
                     "insert into ruum_meta.restore_points (at, lsn, snapshot) values ($1, $2, $3)",
                 )
@@ -2499,6 +2641,7 @@ pub(crate) async fn restore_in_place(
                 .await
                 .map_err(|e| internal("keep the restore points", e))?;
             }
+            staging_row(&mut conn, &leaving).await?;
             // The snapshot holds the objects of mask as they were then (also from before a
             // fix, review-masking-2 F-1): make them again, with the key, and build the lens.
             setup::rebuild_lens(&mut conn, &state.meta.roles, key).await?;
@@ -2526,15 +2669,18 @@ pub(crate) async fn restore_in_place(
         drop(membership);
         let _ = conn.close().await;
         r?;
-        set_allow_connections(engine, &fresh, false).await
+        set_allow_connections(engine, &fresh, false).await?;
+        drain(engine, &state).await
     }
     .await;
-    if let Err(e) = prepared {
-        drop_snapshot(engine, &fresh).await;
-        return Err(e);
-    }
-    let guard = drain(engine, &state).await?;
-    let old = neutral_name("d_");
+    let guard = match prepared {
+        Ok(guard) => guard,
+        Err(e) => {
+            drop_snapshot(engine, &fresh).await;
+            unregister_staging(engine, &state.name, &fresh).await;
+            return Err(unchanged(e));
+        }
+    };
     let swapped = async {
         let mut admin = engine.admin().await?;
         run(
@@ -2552,10 +2698,16 @@ pub(crate) async fn restore_in_place(
     }
     .await;
     if let Err(e) = swapped {
+        // The answer may be lost after the swap: the caller must treat the database as changed.
+        // Every name stays registered in the database that serves now, so nothing leaks.
         let _ = resume(engine, &state.name).await;
         drop(guard);
         drop_snapshot(engine, &fresh).await;
-        return Err(e);
+        unregister_staging(engine, &state.name, &fresh).await;
+        return Err(RestoreFailure {
+            error: e,
+            changed: true,
+        });
     }
     let opened = async {
         setup::grant_connect(engine, &state.name, &state.meta.roles).await?;
@@ -2564,9 +2716,59 @@ pub(crate) async fn restore_in_place(
     }
     .await;
     drop(guard);
-    drop_snapshot(engine, &old).await;
-    opened?;
-    app_roles::regrant_all_held(engine, &state).await
+    if earlier.is_some() {
+        keep_old_as_safety(engine, &state.name, &old, &leaving).await;
+    } else {
+        drop_snapshot(engine, &old).await;
+        unregister_staging(engine, &state.name, &old).await;
+    }
+    opened.map_err(|error| RestoreFailure {
+        error,
+        changed: true,
+    })?;
+    // Best effort, as before D-4 (review D-4, 1): the data is restored already, and the catalog
+    // sync of the caller (`sync_lens`) grants the app roles again.
+    if let Err(e) = app_roles::regrant_all_held(engine, &state).await {
+        tracing::warn!(database = %state.name, error = %e, "app role grants not renewed after a restore");
+    }
+    Ok(())
+}
+
+/// After the swap of [`restore_in_place_keeping`]: `old` (the database as it was right before
+/// the swap) becomes the safety snapshot, and `earlier` (its snapshot before) goes. When `old`
+/// cannot be marked, the safety point names `earlier` again and `old` goes (the behaviour
+/// without `safety`). Best effort: a step left undone keeps every name registered in `live`.
+async fn keep_old_as_safety(engine: &PostgresEngine, live: &str, old: &str, earlier: &str) {
+    match mark_snapshot(engine, old).await {
+        Ok(()) => {
+            drop_snapshot(engine, earlier).await;
+            unregister_staging(engine, live, earlier).await;
+        }
+        Err(e) => {
+            tracing::warn!(database = %live, error = %e, "the database before the restore is not kept");
+            let reverted = async {
+                let mut conn = engine.dbhost(live).await?;
+                let r = run(
+                    &mut conn,
+                    "name the earlier safety snapshot again",
+                    format!(
+                        "begin; delete from ruum_meta.restore_points where snapshot = {e}; \
+                         update ruum_meta.restore_points set snapshot = {e} where snapshot = {o}; \
+                         commit",
+                        e = lens::literal(earlier),
+                        o = lens::literal(old),
+                    ),
+                )
+                .await;
+                let _ = conn.close().await;
+                r
+            }
+            .await;
+            if reverted.is_ok() {
+                drop_snapshot(engine, old).await;
+            }
+        }
+    }
 }
 
 /// `drop_database`: the drain, the snapshots, the database, its roles.
