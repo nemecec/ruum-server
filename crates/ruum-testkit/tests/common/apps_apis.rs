@@ -30,8 +30,11 @@ fn revoke_api_key(
     app: impl std::fmt::Display,
     key_id: impl std::fmt::Display,
 ) -> RequestSpec {
-    RequestSpec::new(Method::DELETE, app_path(app, &format!("/api-keys/{key_id}")))
-        .tenant(cx.a().id)
+    RequestSpec::new(
+        Method::DELETE,
+        app_path(app, &format!("/api-keys/{key_id}")),
+    )
+    .tenant(cx.a().id)
 }
 
 pub fn cases() -> Vec<Case> {
@@ -98,7 +101,7 @@ pub fn cases() -> Vec<Case> {
                     "partner key suffix must carry at least 128 random bits in [A-Za-z0-9]"
                 );
                 check!(
-                    prefix == &secret[.."ruum_appkey_".len() + 6],
+                    *prefix == secret[.."ruum_appkey_".len() + 6],
                     "prefix must be ruum_appkey_ + first 6 random chars"
                 );
                 check!(created["key"]["name"] == "ERP partner", "key name");
@@ -126,9 +129,17 @@ pub fn cases() -> Vec<Case> {
                 let found = items(&listed)
                     .into_iter()
                     .find(|k| k["id"].as_str() == Some(key_id.as_str()))
-                    .ok_or_else(|| Fail::Failed("created key missing from listAppApiKeys".into()))?;
-                check!(found.get("secret").is_none(), "list item must not hold secret");
-                check!(found.get("key_hash").is_none(), "list item must not hold key_hash");
+                    .ok_or_else(|| {
+                        Fail::Failed("created key missing from listAppApiKeys".into())
+                    })?;
+                check!(
+                    found.get("secret").is_none(),
+                    "list item must not hold secret"
+                );
+                check!(
+                    found.get("key_hash").is_none(),
+                    "list item must not hold key_hash"
+                );
                 check!(found["prefix"] == prefix, "list item prefix");
 
                 // Revoke twice: both 204, only one app.api_key_revoked journal entry.
@@ -162,9 +173,9 @@ pub fn cases() -> Vec<Case> {
                     leaked(&changes_text, &secrets).is_none(),
                     "journal leaked the partner API key secret"
                 );
-                let changes = changes_res.json().ok_or_else(|| {
-                    Fail::Failed("listChanges did not return JSON".to_string())
-                })?;
+                let changes = changes_res
+                    .json()
+                    .ok_or_else(|| Fail::Failed("listChanges did not return JSON".to_string()))?;
                 let created_events: Vec<Value> = items(&changes)
                     .into_iter()
                     .filter(|e| {
@@ -211,9 +222,11 @@ pub fn cases() -> Vec<Case> {
              a live deployment are refused (card B-3a)",
             |cx| {
                 let app = cx.a().app;
+                // The agent acts for `member` with `manage` on Projects (W's folder).
+                super::api::set_scope(&cx, Who::Agent, Some(cx.a().projects), "manage").await?;
                 // Agents with manage cannot create partner keys.
                 cx.refused(
-                    Who::AgentManage,
+                    Who::Agent,
                     create_api_key(
                         &cx,
                         app,
@@ -245,14 +258,10 @@ pub fn cases() -> Vec<Case> {
                     )
                     .await?;
                 let key_id = str_at(&created, "/key/id")?;
-                cx.ok(Who::AgentManage, list_api_keys(&cx, app, ""), &[200])
+                cx.ok(Who::Agent, list_api_keys(&cx, app, ""), &[200])
                     .await?;
-                cx.ok(
-                    Who::AgentManage,
-                    revoke_api_key(&cx, app, &key_id),
-                    &[204],
-                )
-                .await?;
+                cx.ok(Who::Agent, revoke_api_key(&cx, app, &key_id), &[204])
+                    .await?;
 
                 // Validation refusals.
                 let bad_bodies: &[(&str, Value)] = &[
@@ -302,7 +311,7 @@ pub fn cases() -> Vec<Case> {
                 }
 
                 // A fresh app without a live deployment refuses partner key creation.
-                let fresh = new_app(&cx, Who::Member, "no-live-yet").await?;
+                let fresh = new_app(&cx, Who::Member, cx.a().projects, "no-live-yet").await?;
                 let fresh_id = app_id(&fresh)?;
                 let res = cx
                     .send(

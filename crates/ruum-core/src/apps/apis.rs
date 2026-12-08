@@ -380,7 +380,7 @@ pub fn parse_key_cursor(c: &Cursor) -> Result<Uuid> {
 ///
 /// Every method takes a `TenantId` (or `Context`) and filters by `tenant_id` inside a tenant
 /// transaction (forced row-level security). Cross-tenant lookup by hash lives exclusively in
-/// migration 0031's `ruum_partner_key_lookup`, executed only by the gateway.
+/// migration 0032's `ruum_partner_key_lookup`, executed only by the gateway.
 #[async_trait]
 pub trait ApiKeyStore: Send + Sync {
     /// Inserts a partner API key and writes `app.api_key_created` in the same transaction.
@@ -411,12 +411,8 @@ pub trait ApiKeyStore: Send + Sync {
 
     /// Updates `last_used_at` to `at` only when it is null or at least [`LAST_USED_MIN_INTERVAL`]
     /// older than `at`. Returns whether the row was updated.
-    async fn touch_last_used(
-        &self,
-        tenant: TenantId,
-        id: Uuid,
-        at: OffsetDateTime,
-    ) -> Result<bool>;
+    async fn touch_last_used(&self, tenant: TenantId, id: Uuid, at: OffsetDateTime)
+    -> Result<bool>;
 
     /// Deletes all partner API keys of `app` in `tenant` (app purge).
     async fn remove_app(&self, tenant: TenantId, app: NodeId) -> Result<usize>;
@@ -573,7 +569,14 @@ impl AppService {
     ) -> Result<Page<AppApiKeyView>> {
         refuse_share_link(ctx)?;
         self.app_node(ctx, app).await?;
-        authz::require(&*self.deps().authz, &*self.deps().nodes, ctx, app, Role::Manage).await?;
+        authz::require(
+            &*self.deps().authz,
+            &*self.deps().nodes,
+            ctx,
+            app,
+            Role::Manage,
+        )
+        .await?;
         let p = self.api_keys().list(ctx.tenant, app, page).await?;
         Ok(Page {
             items: p.items.iter().map(ApiKeyRow::view).collect(),
@@ -592,7 +595,14 @@ impl AppService {
     ) -> Result<Written<AppApiKeyCreated>> {
         let user_id = crate::actor::require_user_actor(ctx)?;
         let node = self.app_node(ctx, app).await?;
-        authz::require(&*self.deps().authz, &*self.deps().nodes, ctx, app, Role::Manage).await?;
+        authz::require(
+            &*self.deps().authz,
+            &*self.deps().nodes,
+            ctx,
+            app,
+            Role::Manage,
+        )
+        .await?;
         if node.trashed_at.is_some() {
             return Err(Error::Api(
                 ApiError::new(ErrorCode::Conflict, "the app is in the trash")
@@ -606,12 +616,9 @@ impl AppService {
             ));
         }
         let (name, scopes) = validate_create(&req)?;
-        let manifest = live_manifest(self, ctx.tenant, app).await?.ok_or_else(|| {
-            bad(
-                "the app has no live release with that API",
-                "/api",
-            )
-        })?;
+        let manifest = live_manifest(self, ctx.tenant, app)
+            .await?
+            .ok_or_else(|| bad("the app has no live release with that API", "/api"))?;
         let api = find_manifest_api(&manifest, &req.api).ok_or_else(|| {
             bad(
                 format!("{} is not an API of the live release of this app", req.api),
@@ -619,22 +626,13 @@ impl AppService {
             )
         })?;
         if api.visibility != "external" {
-            return Err(bad(
-                "partner API keys work only for external APIs",
-                "/api",
-            ));
+            return Err(bad("partner API keys work only for external APIs", "/api"));
         }
         if api.protocol != "http" {
-            return Err(bad(
-                "partner API keys work only for HTTP APIs",
-                "/api",
-            ));
+            return Err(bad("partner API keys work only for HTTP APIs", "/api"));
         }
         if !api.allows_partners() {
-            return Err(bad(
-                "this API's audience does not include partners",
-                "/api",
-            ));
+            return Err(bad("this API's audience does not include partners", "/api"));
         }
         let allowed: BTreeSet<&str> = api.scopes.iter().map(String::as_str).collect();
         for (i, scope) in scopes.iter().enumerate() {
@@ -678,15 +676,17 @@ impl AppService {
 
     /// `revokeAppApiKey`: needs `manage` on the app (agents with `manage` may revoke; share links
     /// get `403 user_required`). Idempotent if already revoked.
-    pub async fn revoke_app_api_key(
-        &self,
-        ctx: &Context,
-        app: NodeId,
-        key_id: Uuid,
-    ) -> Result<()> {
+    pub async fn revoke_app_api_key(&self, ctx: &Context, app: NodeId, key_id: Uuid) -> Result<()> {
         refuse_share_link(ctx)?;
         self.app_node(ctx, app).await?;
-        authz::require(&*self.deps().authz, &*self.deps().nodes, ctx, app, Role::Manage).await?;
+        authz::require(
+            &*self.deps().authz,
+            &*self.deps().nodes,
+            ctx,
+            app,
+            Role::Manage,
+        )
+        .await?;
         match self.api_keys().revoke(ctx, app, key_id).await? {
             None => Err(Error::not_found("API key")),
             Some(_) => Ok(()),

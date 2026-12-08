@@ -8,12 +8,12 @@
 //! 5 seconds (card G-1a). Errors fail closed: the request gets the gateway's `503` page.
 
 use async_trait::async_trait;
-use ruum_core::{NodeId, TenantId};
 use ruum_core::identity::app_sign_in::AppBinding;
 use ruum_core::identity::app_sign_in::wire::{
     AgentAnswer, AgentRequest, DeploymentInfo, DeploymentQuery, EndSessionRequest, PREFIX,
     PartnerKeyInfo, PartnerKeyQuery, RedeemRequest, RedeemResponse, SessionInfo, SessionRequest,
 };
+use ruum_core::{NodeId, TenantId};
 use std::collections::HashMap;
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
@@ -267,10 +267,7 @@ impl CoreCache {
         Ok(v)
     }
 
-    pub async fn partner_key(
-        &self,
-        q: &PartnerKeyQuery,
-    ) -> CoreResult<Option<PartnerKeyInfo>> {
+    pub async fn partner_key(&self, q: &PartnerKeyQuery) -> CoreResult<Option<PartnerKeyInfo>> {
         let k = (q.tenant_id, q.app_id, q.key_id);
         if let Some(v) = self.partner_keys.get(&k) {
             return Ok(v);

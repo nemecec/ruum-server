@@ -379,7 +379,11 @@ async fn a_partner_key_works_strips_auth_rate_limits_and_updates_last_used() {
     let send = |secret: &str, path: &str| {
         let req = Req::get(&host, path).header("Authorization", &format!("Bearer {secret}"));
         let addr = w.gateway;
-        async move { gateway::http::send(addr, &req, Duration::from_secs(20)).await.unwrap() }
+        async move {
+            gateway::http::send(addr, &req, Duration::from_secs(20))
+                .await
+                .unwrap()
+        }
     };
 
     let r1 = send(k1.expose(), "/api/orders").await;
@@ -394,8 +398,12 @@ async fn a_partner_key_works_strips_auth_rate_limits_and_updates_last_used() {
     );
     let user_hdrs = gateway::echoed_header(&v1, "ruum-user");
     assert_eq!(user_hdrs.len(), 1);
-    let claims = verify_user_token(&user_hdrs[0], &w.gw.tokens.jwks(), &Expect::live(ISSUER, &a.id))
-        .expect("partner Ruum-User token must verify");
+    let claims = verify_user_token(
+        &user_hdrs[0],
+        &w.gw.tokens.jwks(),
+        &Expect::live(ISSUER, &a.id),
+    )
+    .expect("partner Ruum-User token must verify");
     assert_eq!(claims["actor"], "partner");
     assert_eq!(claims["sub"], format!("partner:{k1_id}"));
     assert_eq!(claims["name"], "ERP sync");
@@ -429,7 +437,11 @@ async fn a_partner_key_works_strips_auth_rate_limits_and_updates_last_used() {
         retry_after >= 1,
         "429 must include a positive Retry-After header"
     );
-    assert_eq!(echo.hits(), 2, "rate-limited request must not reach the app");
+    assert_eq!(
+        echo.hits(),
+        2,
+        "rate-limited request must not reach the app"
+    );
 
     // A second key on the same app has its own rate limit and still succeeds.
     let r4 = send(k2.expose(), "/api/orders").await;
@@ -478,7 +490,11 @@ async fn a_revoked_partner_key_stops_working_immediately_and_within_the_ttl() {
         let req =
             Req::get(&host, "/api/orders").header("Authorization", &format!("Bearer {secret}"));
         let addr = w.gateway;
-        async move { gateway::http::send(addr, &req, Duration::from_secs(20)).await.unwrap() }
+        async move {
+            gateway::http::send(addr, &req, Duration::from_secs(20))
+                .await
+                .unwrap()
+        }
     };
 
     // Warm the gateway cache for both keys.
@@ -597,7 +613,11 @@ async fn an_expired_or_preview_or_cross_app_or_cross_tenant_partner_key_is_refus
         let req =
             Req::get(host, "/api/orders").header("Authorization", &format!("Bearer {secret}"));
         let addr = w.gateway;
-        async move { gateway::http::send(addr, &req, Duration::from_secs(20)).await.unwrap() }
+        async move {
+            gateway::http::send(addr, &req, Duration::from_secs(20))
+                .await
+                .unwrap()
+        }
     };
 
     // Expired key on live app A -> 401.
@@ -651,7 +671,11 @@ async fn a_partner_key_stops_working_when_the_live_manifest_drops_partners() {
         let req = Req::get(&host, "/api/orders")
             .header("Authorization", &format!("Bearer {}", key.expose()));
         let addr = w.gateway;
-        async move { gateway::http::send(addr, &req, Duration::from_secs(20)).await.unwrap() }
+        async move {
+            gateway::http::send(addr, &req, Duration::from_secs(20))
+                .await
+                .unwrap()
+        }
     };
 
     assert_eq!(call().await.status, 200);

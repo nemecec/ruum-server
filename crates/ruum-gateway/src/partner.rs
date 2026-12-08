@@ -1,9 +1,9 @@
 //! Partner API key lookup, cache and per-key rate limiter at the gateway edge (card B-3a;
-//! `docs/STEP3.md` "System lookups" and "Apps calling apps"; migration 0031; decision 0006-1).
+//! `docs/STEP3.md` "System lookups" and "Apps calling apps"; migration 0032; decision 0006-1).
 //!
 //! The gateway holds no tenant keys and no general system access:
 //! - [`PartnerKeyLookup`] resolves a key's 32-byte SHA-256 hash to `(tenant_id, key_id)` only
-//!   through `ruum_partner_key_lookup` (migration 0031, `SECURITY DEFINER`, executable only by
+//!   through `ruum_partner_key_lookup` (migration 0032, `SECURITY DEFINER`, executable only by
 //!   `ruum_gateway`).
 //! - [`PartnerKeyCache`] keeps lookup answers for at most [`crate::core_api::CHECK_TTL`] (3 s;
 //!   1 s for misses) and supports immediate invalidation when `app.api_key_revoked` arrives.
@@ -129,7 +129,10 @@ impl PartnerKeyCache {
         }
     }
 
-    pub async fn lookup(&self, key_hash: [u8; 32]) -> ruum_core::Result<Option<ResolvedPartnerKey>> {
+    pub async fn lookup(
+        &self,
+        key_hash: [u8; 32],
+    ) -> ruum_core::Result<Option<ResolvedPartnerKey>> {
         {
             let e = self.entries.lock().unwrap_or_else(|e| e.into_inner());
             if let Some(c) = e.get(&key_hash)
@@ -174,7 +177,10 @@ impl PartnerKeyCache {
     }
 
     pub fn invalidate_all(&self) {
-        self.entries.lock().unwrap_or_else(|e| e.into_inner()).clear();
+        self.entries
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clear();
     }
 }
 

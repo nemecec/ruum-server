@@ -134,7 +134,10 @@ pub(crate) async fn last_used_updates_at_most_once_a_minute(h: &dyn Harness) {
     let (t, u) = h.tenant().await;
     let app = h.app(t, u).await;
     let c = ctx(t, u);
-    let w = s.insert(&c, new_key(app, u, "rate-check", 30)).await.unwrap();
+    let w = s
+        .insert(&c, new_key(app, u, "rate-check", 30))
+        .await
+        .unwrap();
     let t0 = crate::now();
 
     assert!(s.touch_last_used(t, w.value.id, t0).await.unwrap());
@@ -162,8 +165,14 @@ pub(crate) async fn tenant_and_app_isolation(h: &dyn Harness) {
 
     let ca = ctx(ta, ua);
     let cb = ctx(tb, ub);
-    let ka = s.insert(&ca, new_key(app_a1, ua, "alpha", 30)).await.unwrap();
-    let kb = s.insert(&cb, new_key(app_b, ub, "bravo", 30)).await.unwrap();
+    let ka = s
+        .insert(&ca, new_key(app_a1, ua, "alpha", 30))
+        .await
+        .unwrap();
+    let kb = s
+        .insert(&cb, new_key(app_b, ub, "bravo", 30))
+        .await
+        .unwrap();
 
     // Tenant B cannot read, list, revoke, touch or purge tenant A's key.
     assert!(s.get(tb, ka.value.id).await.unwrap().is_none());
@@ -177,12 +186,23 @@ pub(crate) async fn tenant_and_app_isolation(h: &dyn Harness) {
     );
     assert!(s.revoke(&cb, app_b, ka.value.id).await.unwrap().is_none());
     assert!(s.revoke(&cb, app_a1, ka.value.id).await.unwrap().is_none());
-    assert!(!s.touch_last_used(tb, ka.value.id, crate::now()).await.unwrap());
+    assert!(
+        !s.touch_last_used(tb, ka.value.id, crate::now())
+            .await
+            .unwrap()
+    );
     assert_eq!(s.remove_app(tb, app_a1).await.unwrap(), 0);
 
     // Same tenant, another app: cannot revoke A1's key under A2.
     assert!(s.revoke(&ca, app_a2, ka.value.id).await.unwrap().is_none());
-    assert!(s.get(ta, ka.value.id).await.unwrap().unwrap().revoked_at.is_none());
+    assert!(
+        s.get(ta, ka.value.id)
+            .await
+            .unwrap()
+            .unwrap()
+            .revoked_at
+            .is_none()
+    );
 
     // Purge of app A1 deletes only A1's keys; B's stay.
     assert_eq!(s.remove_app(ta, app_a1).await.unwrap(), 1);
