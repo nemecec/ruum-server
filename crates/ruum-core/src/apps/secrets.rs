@@ -699,6 +699,11 @@ pub const REDACTION_CACHE_TTL: std::time::Duration = std::time::Duration::from_s
 /// The most apps whose opened values are kept at once; a full cache starts again empty.
 pub const REDACTION_CACHE_APPS: usize = 1024;
 
+/// The most bytes of opened values kept for all apps together (Kimi re-check of the G-2 review
+/// fixes): an app may hold several MiB of values, so the app count alone does not bound the
+/// memory. A set larger than this is used once and not kept.
+pub const REDACTION_CACHE_BYTES: usize = 32 * 1024 * 1024;
+
 type RedactionCache =
     std::collections::HashMap<(TenantId, NodeId), (std::time::Instant, Arc<Vec<SecretValue>>)>;
 
@@ -925,12 +930,17 @@ impl AppService {
                 .collect::<Result<_>>()?
         };
         let opened = Arc::new(opened);
+        let size = |v: &[SecretValue]| v.iter().map(|s| s.expose().len()).sum::<usize>();
+        let new_bytes = size(&opened);
+        if new_bytes > REDACTION_CACHE_BYTES {
+            return Ok(opened);
+        }
         let mut cache = secrets.redaction.lock().unwrap_or_else(|e| e.into_inner());
-        if !cache.contains_key(&key) && cache.len() >= REDACTION_CACHE_APPS {
-            cache.retain(|_, (at, _)| at.elapsed() < REDACTION_CACHE_TTL);
-            if cache.len() >= REDACTION_CACHE_APPS {
-                cache.clear();
-            }
+        // Expired entries go at every insert (the cache never holds values longer than needed).
+        cache.retain(|k, (at, _)| *k != key && at.elapsed() < REDACTION_CACHE_TTL);
+        let held: usize = cache.values().map(|(_, v)| size(v)).sum();
+        if cache.len() >= REDACTION_CACHE_APPS || held + new_bytes > REDACTION_CACHE_BYTES {
+            cache.clear();
         }
         cache.insert(key, (opened_at, opened.clone()));
         Ok(opened)

@@ -570,12 +570,26 @@ pub fn redact_exact(raw: &str, needles: &[&str]) -> String {
     out
 }
 
-/// Strips any `?query` or `#fragment` from a route path and IP addresses anywhere in it
+/// The part of `s` before its first `?` or `#`, and that character (`""` when there is none).
+/// The scrubbers keep the character, so the core still finds an app secret with a `?` or `#`
+/// inside (it holds the cut form as a needle; Kimi re-check of the G-2 review fixes, finding 1).
+fn cut_query(s: &str) -> (&str, &str) {
+    match s.find(['?', '#']) {
+        Some(i) => (&s[..i], &s[i..=i]),
+        None => (s, ""),
+    }
+}
+
+/// Strips any `?query` or `#fragment` from a route path (keeping the `?` or `#`, which the
+/// core removes after its secret check) and IP addresses anywhere in it
 /// (`/clients/203.0.113.42` becomes `/clients/[redacted-ip]`).
 pub fn strip_route(raw: &str) -> String {
-    let clean = raw.split(['?', '#']).next().unwrap_or_default().trim();
-    let clean = if clean.is_empty() { "/" } else { clean };
-    fit_chars(redact_ips(clean), MAX_ROUTE_CHARS)
+    let (path, cut) = cut_query(raw.trim());
+    let path = path.trim();
+    if path.is_empty() {
+        return "/".to_owned();
+    }
+    fit_chars(redact_ips(&format!("{path}{cut}")), MAX_ROUTE_CHARS)
 }
 
 /// Replaces every IPv4 and IPv6 address inside `raw` with `[redacted-ip]`, also inside a longer
@@ -702,11 +716,12 @@ fn split_line_col(token: &str) -> (&str, &str) {
     (&token[..end], &token[end..])
 }
 
-/// Strips `?query` and `#fragment` from a URL or path token, preserving trailing `:line:col`.
+/// Strips `?query` and `#fragment` from a URL or path token (keeping the `?` or `#`, see
+/// [`cut_query`]), preserving trailing `:line:col`.
 fn strip_url_token(token: &str) -> String {
     let (base, suffix) = split_line_col(token);
-    let clean = base.split(['?', '#']).next().unwrap_or_default();
-    format!("{clean}{suffix}")
+    let (clean, cut) = cut_query(base);
+    format!("{clean}{cut}{suffix}")
 }
 
 /// Drops the user info of a URL in `token` and replaces an IP address host with
@@ -1286,7 +1301,7 @@ mod tests {
     fn routes_and_text_strip_queries_fragments_ips_and_cookies() {
         assert_eq!(
             strip_route("/plants/7?token=secret&email=a@b.test#section"),
-            "/plants/7"
+            "/plants/7?"
         );
         assert_eq!(strip_route("?only=query"), "/");
         assert_eq!(
@@ -1294,14 +1309,14 @@ mod tests {
                 "at boom (https://garden.acme.ruumapps.localhost/app.js?token=abc#frag:14:9)",
                 MAX_STACK_CHARS
             ),
-            "at boom (https://garden.acme.ruumapps.localhost/app.js:14:9)"
+            "at boom (https://garden.acme.ruumapps.localhost/app.js?:14:9)"
         );
         assert_eq!(
             strip_text(
                 "GET /api/orders?secret=123#top from 203.0.113.7",
                 MAX_MESSAGE_CHARS
             ),
-            "GET /api/orders from [redacted-ip]"
+            "GET /api/orders? from [redacted-ip]"
         );
         assert_eq!(
             strip_text("peer [2001:db8::1]:443 or 2001:db8::2", MAX_MESSAGE_CHARS),
@@ -1314,7 +1329,7 @@ mod tests {
                 MAX_MESSAGE_CHARS
             ),
             // A bare `#12` is cut like any fragment (independent review of G-2, finding 2).
-            "fetch https://[redacted-ip]/api and url=https://a.test/b and api/orders issue "
+            "fetch https://[redacted-ip]/api? and url=https://a.test/b? and api/orders? issue #"
         );
         assert_eq!(
             strip_text(
@@ -1337,7 +1352,7 @@ mod tests {
         );
         assert_eq!(
             strip_route("/clients/203.0.113.42/peer/2001:db8::1?x=1"),
-            "/clients/[redacted-ip]/peer/[redacted-ip]"
+            "/clients/[redacted-ip]/peer/[redacted-ip]?"
         );
         assert_eq!(
             strip_text("saw __Host-ruum_app=secretvalue here", MAX_MESSAGE_CHARS),
@@ -1366,7 +1381,7 @@ mod tests {
                 "bad ?token=abc123 and foo?token=abc123 at #private-fragment. Why?",
                 MAX_MESSAGE_CHARS
             ),
-            "bad  and foo at  Why?"
+            "bad ? and foo? at # Why?"
         );
         // 3. Any cookie header, whatever the cookie name; to the end of its line only.
         assert_eq!(

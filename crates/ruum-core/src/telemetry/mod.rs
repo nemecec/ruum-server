@@ -1116,6 +1116,15 @@ fn scrub_browser_route(
     matcher: &secrets::SecretMatcher,
     report: &mut IngestReport,
 ) -> Option<StoredValue> {
+    // Secrets first, on the route as sent: the gateway keeps the `?` or `#` where it cut, so a
+    // secret with one inside still matches (Kimi re-check of the G-2 review fixes, finding 1).
+    let route = match matcher.redact(route) {
+        Some(r) => {
+            report.secrets_redacted += 1;
+            r
+        }
+        None => route.to_owned(),
+    };
     let path = route.split(['?', '#']).next().unwrap_or_default().trim();
     if path.is_empty() {
         return None;

@@ -35,7 +35,8 @@
 //! # What it cannot catch
 //!
 //! - A value split across two records or two values (`"sk_" + rest` in two fields).
-//! - A value that app code transformed in another way: hashed, encrypted, compressed, cut,
+//! - A value that app code transformed in another way: hashed, encrypted, compressed, cut (except
+//!   the cut of a query string or fragment, which keeps the `?` or `#`: see [`SecretMatcher::new`]),
 //!   reversed, upper-cased, or in an encoding not listed above (base32, UTF-16, a custom
 //!   escape, more than two rounds of percent-encoding, a mix of two encodings other than the
 //!   decoded forms above).
@@ -104,6 +105,16 @@ impl SecretMatcher {
                 continue;
             }
             needles.push(v.to_owned());
+            // The browser script and the app gateway cut a query string or fragment where it
+            // starts and keep the `?` or `#` (card G-2): a value with one inside reaches the
+            // core as its part up to and including the first `?` or `#`. That part is a needle
+            // too, so it never shows (Kimi re-check of the G-2 review fixes, finding 1).
+            if let Some(i) = v.find(['?', '#'])
+                && i + 1 >= MIN_ENCODED_BYTES
+                && i + 1 < v.len()
+            {
+                needles.push(v[..=i].to_owned());
+            }
             needles.extend(encodings(v));
             whole.extend(
                 all_encodings(v)

@@ -88,8 +88,9 @@
       lineCol = match[1];
       base = raw.slice(0, raw.length - lineCol.length);
     }
+    // Keep the `?` or `#` itself: the core then still finds an app secret with one inside.
     var cut = base.search(/[?#]/);
-    var clean = cut === -1 ? base : base.slice(0, cut);
+    var clean = cut === -1 ? base : base.slice(0, cut + 1);
     return clean + lineCol;
   }
 

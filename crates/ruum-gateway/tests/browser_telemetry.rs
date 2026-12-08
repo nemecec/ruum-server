@@ -217,7 +217,8 @@ async fn privacy_mode_strips_queries_ips_cookies_bodies_and_form_values_end_to_e
         .and_then(StoredValue::as_text)
         .unwrap_or("");
     assert!(
-        stack.contains(&format!("https://{host}/app.js:14:9")),
+        // The `?` where the query was cut stays (the core's secret check needs it).
+        stack.contains(&format!("https://{host}/app.js?:14:9")),
         "stack should preserve file:line:col without query: {stack}"
     );
     assert!(
@@ -1098,6 +1099,26 @@ async fn long_secrets_bare_queries_any_cookie_and_touched_ipv6_never_reach_the_s
         )
         .await
         .unwrap();
+    // Secrets with a `?` and a `#` inside: the scrubbers cut there (Kimi re-check of the review
+    // fixes, finding 1); neither the part before nor the part after may be stored.
+    let q_secret = "quiet-lantern-orchard-g2?tail=after-q";
+    let h_secret = "silent-meadow-harbor-g2#after-hash";
+    for (name, value) in [("Q_KEY", q_secret), ("H_KEY", h_secret)] {
+        w.state
+            .services
+            .apps
+            .set_app_secret(
+                &ctx,
+                aid,
+                name,
+                ruum_core::apps::secrets::SetSecretInput {
+                    value: Some(ruum_core::runtime::SecretValue::new(value)),
+                    preview: None,
+                },
+            )
+            .await
+            .unwrap();
+    }
     let now = ruum_core::now()
         .format(&time::format_description::well_known::Rfc3339)
         .unwrap();
@@ -1108,6 +1129,14 @@ async fn long_secrets_bare_queries_any_cookie_and_touched_ipv6_never_reach_the_s
             .json(&json!({
                 "events": [
                     { "kind": "error", "at": now, "message": format!("echo {long_secret}") },
+                    {
+                        "kind": "error",
+                        "at": now,
+                        "route": format!("/keys/{q_secret}"),
+                        "message": format!("key={q_secret} and {h_secret}"),
+                        "stack": format!("Error: {h_secret}\n    at f (https://{host}/a.js?{q_secret}:1:2)"),
+                        "fields": { "detail": format!("got {q_secret}") }
+                    },
                     {
                         "kind": "error",
                         "at": now,
@@ -1127,6 +1156,10 @@ async fn long_secrets_bare_queries_any_cookie_and_touched_ipv6_never_reach_the_s
     for forbidden in [
         &long_secret[..64],
         &long_secret[1000..1064],
+        "quiet-lantern-orchard",
+        "after-q",
+        "silent-meadow-harbor",
+        "after-hash",
         "bare111",
         "rel222",
         "frag333",
