@@ -143,6 +143,69 @@ async fn apply_app_access_tx(
     Ok(())
 }
 
+/// Takes the tenant's publication lock (a transaction-scoped advisory lock). Every writer of
+/// `project_publications` takes it before it reads the rows: `load_all_locked` locks only rows
+/// that exist, so without it two first publications of the same app (nested projects) would not
+/// see each other and could record `public` as the app's previous access (Kimi review of V-1a, 2).
+async fn lock_publications(conn: &mut PgConnection, tenant: TenantId) -> Result<()> {
+    sqlx::query("select pg_advisory_xact_lock(hashtextextended('ruum.project_publications:' || $1::text, 0))")
+        .bind(tenant.0)
+        .execute(conn)
+        .await?;
+    Ok(())
+}
+
+/// True when some publication of the tenant publishes anything (the cheap check of the move and
+/// trash hooks, before they take the publication lock).
+async fn any_published(conn: &mut PgConnection, tenant: TenantId) -> Result<bool> {
+    Ok(sqlx::query_scalar(
+        "select exists (select 1 from project_publications where tenant_id = $1 \
+         and (audience <> 'private' or items <> '[]'::jsonb))",
+    )
+    .bind(tenant.0)
+    .fetch_one(conn)
+    .await?)
+}
+
+/// Locks (`for share`) each item and every folder between it and `project_id`, so a concurrent
+/// move or trash of the item or of a folder on that path waits for this transaction, or this
+/// transaction waits for it and then sees the new tree (Kimi review of V-1a, 1). A move or trash
+/// updates the row of the node it moves or trashes, which these share locks block. Rows are
+/// locked in id order. Called before the project folder is locked, so a move of a folder on the
+/// path into the project folder cannot deadlock with the publication.
+async fn lock_item_paths(
+    conn: &mut PgConnection,
+    tenant: TenantId,
+    project_id: NodeId,
+    items: &[PublicationItem],
+) -> Result<()> {
+    if items.is_empty() {
+        return Ok(());
+    }
+    let item_ids: Vec<Uuid> = items.iter().map(|i| i.node_id.0).collect();
+    let mut path: Vec<Uuid> = sqlx::query_scalar(
+        "with recursive anc(id, parent_id, depth) as ( \
+             select id, parent_id, 0 from nodes where tenant_id = $1 and id = any($2) \
+             union all \
+             select n.id, n.parent_id, anc.depth + 1 from nodes n \
+             join anc on n.id = anc.parent_id \
+             where n.tenant_id = $1 and n.id <> $3 and anc.depth < 1000 \
+         ) select distinct id from anc",
+    )
+    .bind(tenant.0)
+    .bind(&item_ids)
+    .bind(project_id.0)
+    .fetch_all(&mut *conn)
+    .await?;
+    path.sort();
+    sqlx::query("select id from nodes where tenant_id = $1 and id = any($2) order by id for share")
+        .bind(tenant.0)
+        .bind(&path)
+        .fetch_all(&mut *conn)
+        .await?;
+    Ok(())
+}
+
 /// Checks inside the transaction that `item_id` is a live `webapp` node inside `project_id` with
 /// no live children (closes TOCTOU races between service validation and commit).
 async fn verify_item_in_tx(
@@ -264,6 +327,9 @@ impl PublicationStore for PgPublicationStore {
     ) -> Result<(PublicationRow, i64, ChangeInfo)> {
         let mut tx = begin_tenant(&self.pool, ctx.tenant).await?;
 
+        // Lock the paths from the items up to the project folder first (see `lock_item_paths`).
+        lock_item_paths(&mut tx, ctx.tenant, project, &items).await?;
+
         // Lock the project folder and check `If-Match` atomically.
         let folder: Option<(i64, NodeKind)> = sqlx::query_as(
             "select revision, kind from nodes \
@@ -291,6 +357,7 @@ impl PublicationStore for PgPublicationStore {
             verify_item_in_tx(&mut tx, ctx.tenant, project, item.node_id, idx).await?;
         }
 
+        lock_publications(&mut tx, ctx.tenant).await?;
         let all = load_all_locked(&mut tx, ctx.tenant).await?;
         let old = all.iter().find(|r| r.project_node_id == project).cloned();
         let others: Vec<PublicationRow> = all
@@ -397,13 +464,11 @@ pub(crate) async fn cleanup_after_move(
     moved_root: NodeId,
     outbox_updates: &mut Vec<RelationshipUpdate>,
 ) -> Result<()> {
-    let mut all = load_all_locked(conn, ctx.tenant).await?;
-    if !all
-        .iter()
-        .any(|r| r.audience != Audience::Private || !r.items.is_empty())
-    {
+    if !any_published(conn, ctx.tenant).await? {
         return Ok(());
     }
+    lock_publications(conn, ctx.tenant).await?;
+    let mut all = load_all_locked(conn, ctx.tenant).await?;
     // Live subtree of the moved node.
     let moved_ids: Vec<Uuid> = sqlx::query_scalar(
         "with recursive sub(id, depth) as ( \
@@ -482,13 +547,11 @@ pub(crate) async fn cleanup_after_trash(
     if trashed_ids.is_empty() {
         return Ok(());
     }
-    let mut all = load_all_locked(conn, ctx.tenant).await?;
-    if !all
-        .iter()
-        .any(|r| r.audience != Audience::Private || !r.items.is_empty())
-    {
+    if !any_published(conn, ctx.tenant).await? {
         return Ok(());
     }
+    lock_publications(conn, ctx.tenant).await?;
+    let mut all = load_all_locked(conn, ctx.tenant).await?;
     let trashed_set: HashSet<NodeId> = trashed_ids.iter().copied().collect();
     let mut clear_projects = HashSet::new();
     let mut to_remove: Vec<(NodeId, HashSet<NodeId>)> = Vec::new();
