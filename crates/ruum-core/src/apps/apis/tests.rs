@@ -122,6 +122,30 @@ async fn known_user(s: &Services, name: &str) -> UserId {
         .id
 }
 
+#[test]
+fn debug_output_never_shows_the_secret() {
+    let g = generate_partner_key();
+    let tail = &g.secret[PARTNER_KEY_PREFIX.len()..];
+    assert!(!format!("{g:?}").contains(tail));
+    let created = AppApiKeyCreated {
+        key: AppApiKeyView {
+            id: Uuid::now_v7(),
+            name: "k".into(),
+            prefix: g.prefix.clone(),
+            api: "orders".into(),
+            scopes: vec!["orders.read".into()],
+            rate_limit_per_minute: 60,
+            expires_at: crate::now(),
+            last_used_at: None,
+            created_by: Actor::user(UserId::new()),
+            created_at: crate::now(),
+            revoked_at: None,
+        },
+        secret: g.secret.clone(),
+    };
+    assert!(!format!("{created:?}").contains(tail));
+}
+
 struct TestWorld {
     s: Services,
     tenant: TenantId,

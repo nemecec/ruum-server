@@ -708,3 +708,44 @@ async fn a_partner_key_stops_working_when_the_live_manifest_drops_partners() {
     );
     assert_eq!(echo.hits(), 1);
 }
+
+/// A static live site has no code that could enforce the key's `api` and `scopes`: a partner key
+/// is refused there (`403`) and never gets a file (Kimi review of B-3a, finding 1).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_partner_key_is_refused_by_a_static_site() {
+    use ruum_core::apps::apis::CreateAppApiKey;
+
+    let w = World::new().await.unwrap();
+    let (_, a, _, host) = app_scene(&w).await;
+    let live = w
+        .seed_deployment(
+            &a,
+            Env::Live,
+            &gateway::files(&[("private.txt", b"static secret page")]),
+            None,
+        )
+        .await
+        .unwrap();
+    w.set_live(&a, &live).await.unwrap();
+    // No fixed upstream: the gateway serves the static site itself, as in production.
+    let (_, key) = w
+        .create_partner_key_with(
+            &a,
+            CreateAppApiKey {
+                name: "static".into(),
+                api: "orders".into(),
+                scopes: vec!["orders.read".into()],
+                rate_limit_per_minute: 60,
+                expires_in_days: 30,
+            },
+        )
+        .await
+        .unwrap();
+    let req = Req::get(&host, "/private.txt")
+        .header("Authorization", &format!("Bearer {}", key.expose()));
+    let r = gateway::http::send(w.gateway, &req, Duration::from_secs(20))
+        .await
+        .unwrap();
+    assert_eq!(r.status, 403);
+    assert!(!r.text().contains("static secret page"));
+}
