@@ -418,7 +418,10 @@ pub trait DatabaseStore: backups::BackupStore + Send + Sync {
 
     /// Publish a restored database and its confirmed column classes together.
     async fn insert_with_columns(
-        &self, row: &DatabaseRow, roles: &[EngineRole], columns: &[classes::ColumnRow],
+        &self,
+        row: &DatabaseRow,
+        roles: &[EngineRole],
+        columns: &[classes::ColumnRow],
     ) -> Result<()>;
 
     /// Writes the `databases` row of a branch (`row.branch_of` set; `branch_at` = now), its
@@ -816,7 +819,12 @@ impl DatabaseStore for MemoryDatabaseStore {
             .map(|(r, _)| r.clone()))
     }
 
-    async fn insert_with_columns(&self, row: &DatabaseRow, roles: &[EngineRole], columns: &[classes::ColumnRow]) -> Result<()> {
+    async fn insert_with_columns(
+        &self,
+        row: &DatabaseRow,
+        roles: &[EngineRole],
+        columns: &[classes::ColumnRow],
+    ) -> Result<()> {
         let mut inner = self.lock();
         let key = (row.tenant_id, row.node_id);
         if inner.rows.contains_key(&key) {
@@ -1452,7 +1460,12 @@ impl DatabaseStore for PgDatabaseStore {
         row.as_ref().map(database_row).transpose()
     }
 
-    async fn insert_with_columns(&self, row: &DatabaseRow, roles: &[EngineRole], columns: &[classes::ColumnRow]) -> Result<()> {
+    async fn insert_with_columns(
+        &self,
+        row: &DatabaseRow,
+        roles: &[EngineRole],
+        columns: &[classes::ColumnRow],
+    ) -> Result<()> {
         let mut tx = crate::journal::postgres::begin_tenant(&self.pool, row.tenant_id).await?;
         insert_database_row(&mut tx, row, roles).await?;
         for column in columns {
