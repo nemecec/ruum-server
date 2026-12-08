@@ -188,7 +188,13 @@ impl MemoryPublicationStore {
                 },
             )?;
         }
-        Ok(all_updates)
+        // The tuples change here, under the write lock, not later in the node store's `relate`:
+        // a save that runs after this cleanup must never have its tuple undone by an older
+        // cleanup write (Kimi re-check of V-1a, 1).
+        if !all_updates.is_empty() {
+            self.authz.write(all_updates).await?;
+        }
+        Ok(Vec::new())
     }
 }
 
