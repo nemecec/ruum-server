@@ -329,7 +329,9 @@ impl RawCopies {
 
     /// The caller verifies the reporter's consent and passes locators from its
     /// trusted visit map. A missing record, key or requested field fails the whole request.
-    pub async fn reveal_into_issue(
+    /// Crate-private: the issue reveal (`telemetry/issue_reveal.rs`, card X-2) is the only
+    /// caller outside tests (backlog T-173).
+    pub(crate) async fn reveal_into_issue(
         &self,
         tenant: TenantId,
         app: NodeId,

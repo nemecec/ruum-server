@@ -247,6 +247,50 @@ pub(super) async fn record_cases(store: Arc<dyn TelemetryStore>, pool: Option<Pg
             .await
             .is_err()
     );
+    // Card X-2: the issue border (`telemetry/issue_reveal.rs`) asks each record only for the
+    // fields it carries, gives the pseudonym that the stored record shows, and says "gone" for
+    // another subject.
+    {
+        use crate::issues::reports::{RawCopy, ReportRawCopy};
+        let border = ReportRawCopy {
+            tenant: t,
+            app: a,
+            subject: subject.clone(),
+            visit: report,
+            records: ids.clone(),
+        };
+        assert!(RawCopy::exists(f.copies.as_ref(), &border).await.unwrap());
+        let asked = [chosen[0].clone(), "attributes[9].absent".to_owned()];
+        let opened = RawCopy::reveal(f.copies.as_ref(), &border, &asked)
+            .await
+            .unwrap();
+        assert_eq!(opened.keys().collect::<Vec<_>>(), vec![&chosen[0]]);
+        let shown = attr(&ordinary.logs[0].attributes, "contact")
+            .unwrap()
+            .as_pseudonym()
+            .unwrap()
+            .id()
+            .to_owned();
+        for e in &opened[&chosen[0]] {
+            assert_eq!(e.value, serde_json::json!("visitor@example.test"));
+            assert_eq!(e.pseudonym.id(), shown);
+        }
+        let foreign = ReportRawCopy {
+            subject: stranger.clone(),
+            ..border.clone()
+        };
+        assert!(!RawCopy::exists(f.copies.as_ref(), &foreign).await.unwrap());
+        assert!(
+            RawCopy::reveal(f.copies.as_ref(), &foreign, &chosen)
+                .await
+                .is_err()
+        );
+        let empty = ReportRawCopy {
+            records: vec![],
+            ..border
+        };
+        assert!(!RawCopy::exists(f.copies.as_ref(), &empty).await.unwrap());
+    }
     assert!(Visit::new(src, &u.to_string(), vid).is_err());
     assert!(
         f.copies

@@ -2,7 +2,7 @@
 //! `createIssueRevealRequest`, `resolveIssueReceipt`, and `decideIssueReveal` (actor
 //! `issue_receipt`).
 
-use super::reports::{FieldChoice, StoredReveal, raw_copy_gone};
+use super::reports::{FieldChoice, StoredReveal, raw_copy_gone, report_raw_copy};
 use super::service::IssueService;
 use super::store::{FullReportRow, RevealDecisionWrite, RevealRequestRow};
 use super::{IssueStatus, ReportChoice, invalid_at};
@@ -210,6 +210,16 @@ pub fn reveal_decided_data(
     })
 }
 
+/// A token outside the contract's length (20 to 200) gets the same `404` as an unknown one, so
+/// nothing about stored tokens shows.
+fn check_token(token: &str) -> Result<()> {
+    if (20..=200).contains(&token.len()) {
+        Ok(())
+    } else {
+        Err(receipt_not_found())
+    }
+}
+
 fn check_reason(reason: &str) -> Result<String> {
     let trimmed = reason.trim();
     let len = trimmed.chars().count();
@@ -377,11 +387,10 @@ impl IssueService {
         let now = crate::now();
         check_reveal_request_against_report(&report, &fields, now)?;
 
-        if !self
-            .raw_copy()
-            .has_raw_copy(ctx.tenant, issue.app_node_id, &report.visit_id, &report.reporter)
-            .await?
-        {
+        let Some(raw) = report_raw_copy(ctx.tenant, issue.app_node_id, &report) else {
+            return Err(raw_copy_gone());
+        };
+        if !self.raw_copy(s).exists(&raw).await? {
             return Err(raw_copy_gone());
         }
 
@@ -457,6 +466,7 @@ impl IssueService {
     /// the same code path.
     pub async fn resolve_receipt(&self, token: &str) -> Result<IssueReceiptView> {
         let now = crate::now();
+        check_token(token)?;
         let hash = secret::sha256(token);
         let (tenant, issue_id) = self
             .store()
@@ -469,10 +479,15 @@ impl IssueService {
     /// `decideIssueReveal`: public; the receipt token is the credential, and the journal actor is
     /// `{kind: issue_receipt, id: issue_node}`. Allows or refuses fields (and supports "allow
     /// after all" while the raw copy exists). Allowed fields are decrypted through
-    /// [`super::reports::RawCopy::reveal_into_issue`] into this issue's report only. Writes
+    /// [`super::reports::RawCopy::reveal`] into this issue's report only. Writes
     /// `issue.reveal_decided` with field names and choices only, never values.
-    pub async fn decide_reveal(&self, req: DecideIssueReveal) -> Result<IssueReceiptView> {
+    pub async fn decide_reveal(
+        &self,
+        s: &Services,
+        req: DecideIssueReveal,
+    ) -> Result<IssueReceiptView> {
         let now = crate::now();
+        check_token(&req.token)?;
         let hash = secret::sha256(&req.token);
         let (tenant, issue_id) = self
             .store()
@@ -517,7 +532,9 @@ impl IssueService {
 
         let choices = report.choices.as_object();
         for d in &req.fields {
-            let Some(current) = choices.and_then(|m| m.get(&d.field)).and_then(Value::as_str)
+            let Some(current) = choices
+                .and_then(|m| m.get(&d.field))
+                .and_then(Value::as_str)
             else {
                 return Err(invalid_at(
                     "every field must be a personal field of the report",
@@ -552,16 +569,9 @@ impl IssueService {
             if !report.raw_copy_hold_until.is_some_and(|t| t > now) {
                 return Err(raw_copy_gone());
             }
-            let decrypted = self
-                .raw_copy()
-                .reveal_into_issue(
-                    tenant,
-                    issue.app_node_id,
-                    &report.visit_id,
-                    &report.reporter,
-                    &allowed,
-                )
-                .await?;
+            let raw =
+                report_raw_copy(tenant, issue.app_node_id, &report).ok_or_else(raw_copy_gone)?;
+            let decrypted = self.raw_copy(s).reveal(&raw, &allowed).await?;
             for (field, entries) in decrypted {
                 revealed_entries.insert(field, StoredReveal::from_entries(entries, false));
             }

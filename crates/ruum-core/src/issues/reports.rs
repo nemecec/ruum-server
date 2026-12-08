@@ -1,10 +1,11 @@
 //! Reports from the report widget (card X-2, with G-4): the `issue_reports` rows, the hold of
-//! the encrypted raw copies (hook point for card O-3b), [`IssueService::file_report`] for G-4,
-//! revealed-value projection (people with `edit` see values; agents see pseudonyms), and the
-//! sweep that deletes `reporter_email` 30 days after close (decision 0006-19, review R13).
+//! the encrypted raw copies through the [`RawCopy`] border (O-3b's `RawCopies`,
+//! `telemetry/issue_reveal.rs`), [`IssueService::file_report`] for G-4, revealed-value
+//! projection (people with `edit` see values; agents see pseudonyms), and the sweep that deletes
+//! `reporter_email` 30 days after close (decision 0006-19, review R13).
 
 use super::service::{IssueService, PlatformIssue};
-use super::store::{NewFullReport, ReportHoldChange};
+use super::store::{FullReportRow, NewFullReport, ReportHoldChange};
 use super::{Issue, IssueSource, RevealedField, invalid_at};
 use crate::error::{ApiError, Error, ErrorCode, Result};
 use crate::identity::secret;
@@ -12,6 +13,7 @@ use crate::ids::{NodeId, TenantId};
 use crate::journal::Written;
 use crate::privacy::Pseudonym;
 use crate::services::Services;
+use crate::telemetry::raw_copy::{RecordId, ReportVisit};
 use crate::tenants::mail::check_address;
 use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
@@ -148,116 +150,76 @@ pub fn project_revealed(raw: &Value, caller_is_user: bool) -> Vec<RevealedField>
     out
 }
 
-/// Border to the encrypted raw-copy store of telemetry (card O-3b,
-/// `crates/ruum-core/src/telemetry/raw_copy.rs`).
-///
-/// Card O-3b implements this trait and registers it with [`IssueService::set_raw_copy`]. Until
-/// O-3b lands, [`NoRawCopy`] is installed; unit and integration tests use [`MemoryRawCopy`].
+/// Where the encrypted raw copy of a report lives (card O-3b): the app, the reporter's pairwise
+/// subject, the visit and the record locators of the gateway's visit map. Built from the
+/// `issue_reports` row ([`report_raw_copy`]), never from a client value.
+#[derive(Clone)]
+pub struct ReportRawCopy {
+    pub tenant: TenantId,
+    pub app: NodeId,
+    /// `pairwise:<reporter>` (the token format of an app session subject).
+    pub subject: String,
+    pub visit: ReportVisit,
+    pub records: Vec<RecordId>,
+}
+
+/// The `ReportRawCopy` of a report row, or `None` when the row cannot name its raw copy (no app,
+/// or a visit ID that is not 32 hex characters). `None` means "the raw copy is gone".
+pub fn report_raw_copy(
+    tenant: TenantId,
+    app: Option<NodeId>,
+    report: &FullReportRow,
+) -> Option<ReportRawCopy> {
+    let app = app?;
+    let visit = Uuid::try_parse(&report.visit_id).ok()?;
+    let records: Vec<RecordId> = serde_json::from_value(report.raw_records.clone()).ok()?;
+    Some(ReportRawCopy {
+        tenant,
+        app,
+        subject: format!("pairwise:{}", report.reporter),
+        visit: ReportVisit {
+            visit,
+            report: report.issue_node_id.0,
+            filed_at: report.created_at,
+        },
+        records,
+    })
+}
+
+/// Border to the encrypted raw copies of telemetry (card O-3b,
+/// `crates/ruum-core/src/telemetry/raw_copy.rs`). The real implementation is
+/// `telemetry::raw_copy::RawCopies` (`telemetry/issue_reveal.rs`); unit tests use
+/// [`MemoryRawCopy`] through [`IssueService::set_raw_copy`].
 #[async_trait]
 pub trait RawCopy: Send + Sync {
-    /// Holds the raw copies of `visit_id` until `until` (at most 30 days from report creation).
-    /// Returns `Ok(true)` if the raw copy exists and is held, or `Ok(false)` if it was already
-    /// deleted/expired.
-    async fn hold_raw_copy(
-        &self,
-        tenant: TenantId,
-        app: Option<NodeId>,
-        visit_id: &str,
-        issue: NodeId,
-        until: OffsetDateTime,
-    ) -> Result<bool>;
+    /// Sets this report's hold on its visit: `Some(until)` holds until then (at most 30 days
+    /// after the report), `None` releases it (the issue closed).
+    async fn hold(&self, r: &ReportRawCopy, until: Option<OffsetDateTime>) -> Result<()>;
 
-    /// Releases this issue's hold on `visit_id` (called when the issue closes, expires after 30
-    /// days, or is purged).
-    async fn release_hold(
-        &self,
-        tenant: TenantId,
-        app: Option<NodeId>,
-        visit_id: &str,
-        issue: NodeId,
-    ) -> Result<()>;
+    /// Whether the encrypted values of the report can still be decrypted.
+    async fn exists(&self, r: &ReportRawCopy) -> Result<bool>;
 
-    /// Returns whether the encrypted raw copy of `(tenant, app, visit_id, reporter)` still exists.
-    async fn has_raw_copy(
+    /// Decrypts the named `fields` of the reporter's own records, only for this issue: per
+    /// field, the values with their keyed pseudonyms. A record or key that is gone fails the
+    /// whole call with [`raw_copy_gone`].
+    async fn reveal(
         &self,
-        tenant: TenantId,
-        app: Option<NodeId>,
-        visit_id: &str,
-        reporter: &str,
-    ) -> Result<bool>;
-
-    /// Decrypts the named `fields` from the reporter's own encrypted raw copy of `visit_id`, only
-    /// into this issue. Returns [`raw_copy_gone`] if the raw copy or end-user key is gone.
-    async fn reveal_into_issue(
-        &self,
-        tenant: TenantId,
-        app: Option<NodeId>,
-        visit_id: &str,
-        reporter: &str,
+        r: &ReportRawCopy,
         fields: &[String],
     ) -> Result<BTreeMap<String, Vec<RevealedEntry>>>;
 }
 
-/// Default no-op [`RawCopy`] used until card O-3b wires its implementation. Defers hold checks
-/// to `issue_reports.raw_copy_hold_until`.
-pub struct NoRawCopy;
-
-#[async_trait]
-impl RawCopy for NoRawCopy {
-    async fn hold_raw_copy(
-        &self,
-        _tenant: TenantId,
-        _app: Option<NodeId>,
-        _visit_id: &str,
-        _issue: NodeId,
-        _until: OffsetDateTime,
-    ) -> Result<bool> {
-        Ok(true)
-    }
-
-    async fn release_hold(
-        &self,
-        _tenant: TenantId,
-        _app: Option<NodeId>,
-        _visit_id: &str,
-        _issue: NodeId,
-    ) -> Result<()> {
-        Ok(())
-    }
-
-    async fn has_raw_copy(
-        &self,
-        _tenant: TenantId,
-        _app: Option<NodeId>,
-        _visit_id: &str,
-        _reporter: &str,
-    ) -> Result<bool> {
-        Ok(true)
-    }
-
-    async fn reveal_into_issue(
-        &self,
-        _tenant: TenantId,
-        _app: Option<NodeId>,
-        _visit_id: &str,
-        _reporter: &str,
-        _fields: &[String],
-    ) -> Result<BTreeMap<String, Vec<RevealedEntry>>> {
-        Ok(BTreeMap::new())
-    }
-}
-
-type VisitKey = (TenantId, Option<NodeId>, String, String);
+type VisitKey = (TenantId, Uuid, String);
 
 #[derive(Default)]
 struct MemoryRawCopyInner {
-    /// `(tenant, app, visit_id, reporter) -> field -> entries`.
+    /// `(tenant, visit, subject) -> field -> entries`.
     records: HashMap<VisitKey, BTreeMap<String, Vec<RevealedEntry>>>,
     /// Visits whose raw copy has been deleted/shredded.
     gone: HashSet<VisitKey>,
     /// Active holds keyed by `(tenant, issue_node_id)`.
     holds: HashMap<(TenantId, NodeId), OffsetDateTime>,
-    /// Number of times `release_hold` was called for `(tenant, issue_node_id)`.
+    /// Number of releases (`hold(None)`) for `(tenant, issue_node_id)`.
     releases: HashMap<(TenantId, NodeId), usize>,
 }
 
@@ -269,6 +231,14 @@ pub struct MemoryRawCopy {
     inner: Mutex<MemoryRawCopyInner>,
 }
 
+fn memory_key(tenant: TenantId, visit_id: &str, reporter: &str) -> VisitKey {
+    (
+        tenant,
+        Uuid::try_parse(visit_id).unwrap_or_default(),
+        format!("pairwise:{reporter}"),
+    )
+}
+
 impl MemoryRawCopy {
     pub fn new() -> Self {
         Self::default()
@@ -278,17 +248,18 @@ impl MemoryRawCopy {
         self.inner.lock().unwrap_or_else(|e| e.into_inner())
     }
 
-    /// Inserts a personal field entry for a visit.
+    /// Inserts a personal field entry for the visit `visit_id` of `reporter` (the
+    /// `issue_reports` values). `app` is not part of the memory key.
     pub fn insert(
         &self,
         tenant: TenantId,
-        app: Option<NodeId>,
-        visit_id: impl Into<String>,
-        reporter: impl Into<String>,
+        _app: Option<NodeId>,
+        visit_id: &str,
+        reporter: &str,
         field: impl Into<String>,
         entry: RevealedEntry,
     ) {
-        let key = (tenant, app, visit_id.into(), reporter.into());
+        let key = memory_key(tenant, visit_id, reporter);
         let mut inner = self.lock();
         inner.gone.remove(&key);
         inner
@@ -301,14 +272,8 @@ impl MemoryRawCopy {
     }
 
     /// Marks the raw copy of a visit as deleted/shredded (simulating TTL expiry or erasure).
-    pub fn expire_raw_copy(
-        &self,
-        tenant: TenantId,
-        app: Option<NodeId>,
-        visit_id: &str,
-        reporter: &str,
-    ) {
-        let key = (tenant, app, visit_id.to_string(), reporter.to_string());
+    pub fn expire_raw_copy(&self, tenant: TenantId, visit_id: &str, reporter: &str) {
+        let key = memory_key(tenant, visit_id, reporter);
         let mut inner = self.lock();
         inner.records.remove(&key);
         inner.gone.insert(key);
@@ -319,7 +284,7 @@ impl MemoryRawCopy {
         self.lock().holds.get(&(tenant, issue)).copied()
     }
 
-    /// How many times `release_hold` ran for an issue.
+    /// How many times the hold of an issue was released.
     pub fn released_count(&self, tenant: TenantId, issue: NodeId) -> usize {
         self.lock()
             .releases
@@ -331,59 +296,32 @@ impl MemoryRawCopy {
 
 #[async_trait]
 impl RawCopy for MemoryRawCopy {
-    async fn hold_raw_copy(
-        &self,
-        tenant: TenantId,
-        app: Option<NodeId>,
-        visit_id: &str,
-        issue: NodeId,
-        until: OffsetDateTime,
-    ) -> Result<bool> {
+    async fn hold(&self, r: &ReportRawCopy, until: Option<OffsetDateTime>) -> Result<()> {
+        let issue = (r.tenant, NodeId(r.visit.report));
         let mut inner = self.lock();
-        let any_gone = inner
-            .gone
-            .iter()
-            .any(|(t, a, v, _)| *t == tenant && *a == app && v == visit_id);
-        if any_gone {
-            return Ok(false);
+        match until {
+            Some(t) => {
+                inner.holds.insert(issue, t);
+            }
+            None => {
+                inner.holds.remove(&issue);
+                *inner.releases.entry(issue).or_insert(0) += 1;
+            }
         }
-        inner.holds.insert((tenant, issue), until);
-        Ok(true)
-    }
-
-    async fn release_hold(
-        &self,
-        tenant: TenantId,
-        _app: Option<NodeId>,
-        _visit_id: &str,
-        issue: NodeId,
-    ) -> Result<()> {
-        let mut inner = self.lock();
-        inner.holds.remove(&(tenant, issue));
-        *inner.releases.entry((tenant, issue)).or_insert(0) += 1;
         Ok(())
     }
 
-    async fn has_raw_copy(
-        &self,
-        tenant: TenantId,
-        app: Option<NodeId>,
-        visit_id: &str,
-        reporter: &str,
-    ) -> Result<bool> {
-        let key = (tenant, app, visit_id.to_string(), reporter.to_string());
+    async fn exists(&self, r: &ReportRawCopy) -> Result<bool> {
+        let key = (r.tenant, r.visit.visit, r.subject.clone());
         Ok(!self.lock().gone.contains(&key))
     }
 
-    async fn reveal_into_issue(
+    async fn reveal(
         &self,
-        tenant: TenantId,
-        app: Option<NodeId>,
-        visit_id: &str,
-        reporter: &str,
+        r: &ReportRawCopy,
         fields: &[String],
     ) -> Result<BTreeMap<String, Vec<RevealedEntry>>> {
-        let key = (tenant, app, visit_id.to_string(), reporter.to_string());
+        let key = (r.tenant, r.visit.visit, r.subject.clone());
         let inner = self.lock();
         if inner.gone.contains(&key) {
             return Err(raw_copy_gone());
@@ -413,8 +351,9 @@ pub fn capped_hold_until(
     }
 }
 
-/// Input of [`IssueService::file_report`] (internal API for card G-4, run 27).
-#[derive(Clone, Debug)]
+/// Input of [`IssueService::file_report`] (internal API for card G-4, run 27). No `Debug`: it
+/// holds the reporter's email.
+#[derive(Clone)]
 pub struct FileReport {
     pub parent_id: NodeId,
     pub template_id: String,
@@ -427,7 +366,8 @@ pub struct FileReport {
     pub deployment_id: Option<Uuid>,
     /// Gateway-issued visit ID (`^[0-9a-f]{32}$`; never a client value).
     pub visit_id: String,
-    /// Pairwise pseudonym of the reporter (`^[A-Za-z0-9_-]{1,64}$`).
+    /// The reporter: the 22 characters after `pairwise:` of the app session subject (the
+    /// `issue_reports.reporter` column holds no colon). The raw copy is keyed by the full subject.
     pub reporter: String,
     /// True when the reporter is a signed-in member/guest of the tenant.
     pub reporter_member: bool,
@@ -439,6 +379,9 @@ pub struct FileReport {
     pub context: Value,
     pub screenshot_node_id: Option<Uuid>,
     pub records: i32,
+    /// The locators of the attached records from the gateway's trusted visit-to-record map
+    /// (O-3b `RecordId`); never from a client.
+    pub raw_records: Vec<RecordId>,
     /// Whether the app keeps encrypted raw copies and this report should place a hold.
     pub hold_raw_copy: bool,
 }
@@ -483,14 +426,14 @@ fn check_visit_id(v: &str) -> Result<()> {
 }
 
 fn check_reporter(r: &str) -> Result<()> {
-    if (1..=64).contains(&r.len())
+    if r.len() == 22
         && r.bytes()
             .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
     {
         Ok(())
     } else {
         Err(invalid_at(
-            "reporter must be 1 to 64 identifier characters",
+            "reporter must be the 22 characters of a pairwise subject",
             "/reporter",
         ))
     }
@@ -518,7 +461,10 @@ impl IssueService {
         check_reporter(&req.reporter)?;
         if let Some(email) = req.reporter_email.as_deref() {
             check_address(email).map_err(|_| {
-                invalid_at("reporter_email is not a valid email address", "/reporter_email")
+                invalid_at(
+                    "reporter_email is not a valid email address",
+                    "/reporter_email",
+                )
             })?;
         }
         let written = self
@@ -546,33 +492,41 @@ impl IssueService {
         } else {
             let token = secret::random_secret(RECEIPT_TOKEN_PREFIX);
             let hash = secret::sha256(&token);
-            (Some(token), Some(hash), Some(now + DEFAULT_RECEIPT_LIFETIME))
+            (
+                Some(token),
+                Some(hash),
+                Some(now + DEFAULT_RECEIPT_LIFETIME),
+            )
+        };
+        let raw = ReportRawCopy {
+            tenant,
+            app,
+            subject: format!("pairwise:{}", req.reporter),
+            visit: ReportVisit {
+                visit: Uuid::try_parse(&req.visit_id)
+                    .map_err(|_| invalid_at("visit_id must be 32 hex characters", "/visit_id"))?,
+                report: issue_id.0,
+                filed_at: now,
+            },
+            records: req.raw_records.clone(),
         };
         let raw_copy_hold_until = if req.hold_raw_copy {
             let until = capped_hold_until(now, None);
-            if self
-                .raw_copy()
-                .hold_raw_copy(tenant, Some(app), &req.visit_id, issue_id, until)
-                .await?
-            {
-                Some(until)
-            } else {
-                None
-            }
+            let rc = self.raw_copy(s);
+            rc.hold(&raw, Some(until)).await?;
+            rc.exists(&raw).await?.then_some(until)
         } else {
             None
         };
         let included: Vec<String> = req
             .choices
             .iter()
-            .filter_map(|(f, c)| (*c == FieldChoice::Include).then(|| f.clone()))
+            .filter(|(_, c)| **c == FieldChoice::Include)
+            .map(|(f, _)| f.clone())
             .collect();
         let mut revealed_map = Map::new();
         if !included.is_empty() && raw_copy_hold_until.is_some() {
-            let decrypted = self
-                .raw_copy()
-                .reveal_into_issue(tenant, Some(app), &req.visit_id, &req.reporter, &included)
-                .await?;
+            let decrypted = self.raw_copy(s).reveal(&raw, &included).await?;
             for (field, entries) in decrypted {
                 let stored = StoredReveal::from_entries(entries, false);
                 revealed_map.insert(
@@ -603,6 +557,8 @@ impl IssueService {
                     report_title: req.title,
                     screenshot_node_id: req.screenshot_node_id,
                     records: req.records,
+                    raw_records: serde_json::to_value(&req.raw_records)
+                        .map_err(|e| Error::Internal(format!("record locators: {e}")))?,
                     raw_copy_hold_until,
                     receipt_token_hash,
                     receipt_expires_at,
@@ -621,45 +577,47 @@ impl IssueService {
     /// Computes the `issue_reports` hold/email update when an issue's status changes (card X-2):
     ///
     /// - Closing (`from != Closed`, `to == Closed`): clears `raw_copy_hold_until` and schedules
-    ///   `reporter_email` deletion for `now + 30 days`.
+    ///   `reporter_email` deletion for `now + 30 days`; the caller releases the O-3b hold after
+    ///   the write (the returned [`ReportRawCopy`]).
     /// - Reopening (`from == Closed`, `to != Closed`): if `now < report.created_at + 30 days` (so
-    ///   the 30-day hold window can still apply), clears `reporter_email_delete_at` and re-applies
-    ///   the hold up to `report.created_at + 30 days` when the raw copy still exists. Once 30 days
-    ///   have passed since the report, reopening neither re-applies a hold nor resets the email
-    ///   deletion clock (preserving the 30-day cap and data minimization).
+    ///   the 30-day hold window can still apply), clears `reporter_email_delete_at` and holds the
+    ///   raw copy again up to `report.created_at + 30 days` when it still exists. Once 30 days
+    ///   have passed since the report, reopening neither holds again nor stops the email
+    ///   deletion (the 30-day cap and data minimisation).
+    #[allow(clippy::too_many_arguments)]
     pub(crate) async fn plan_report_hold_change(
         &self,
+        s: &Services,
         tenant: TenantId,
         issue_id: NodeId,
         app_id: Option<NodeId>,
         from: super::IssueStatus,
         to: super::IssueStatus,
         now: OffsetDateTime,
-    ) -> Result<(Option<ReportHoldChange>, Option<(Option<NodeId>, String)>)> {
+    ) -> Result<(Option<ReportHoldChange>, Option<ReportRawCopy>)> {
         if from == to {
             return Ok((None, None));
         }
         let Some(report) = self.store().report_full(tenant, issue_id).await? else {
             return Ok((None, None));
         };
+        let raw = report_raw_copy(tenant, app_id, &report);
         if to == super::IssueStatus::Closed {
             let change = ReportHoldChange::Close {
                 delete_email_at: now + REPORTER_EMAIL_RETENTION,
             };
-            let release = Some((app_id, report.visit_id));
-            return Ok((Some(change), release));
+            return Ok((Some(change), raw));
         }
         if from == super::IssueStatus::Closed {
             let cap = report.created_at + MAX_RAW_COPY_HOLD;
             if now < cap {
-                let hold_until = if self
-                    .raw_copy()
-                    .hold_raw_copy(tenant, app_id, &report.visit_id, issue_id, cap)
-                    .await?
-                {
-                    Some(cap)
-                } else {
-                    None
+                let hold_until = match &raw {
+                    Some(raw) => {
+                        let rc = self.raw_copy(s);
+                        rc.hold(raw, Some(cap)).await?;
+                        rc.exists(raw).await?.then_some(cap)
+                    }
+                    _ => None,
                 };
                 return Ok((Some(ReportHoldChange::Reopen { hold_until }), None));
             }
@@ -667,28 +625,14 @@ impl IssueService {
         Ok((None, None))
     }
 
-    /// Deletes due `reporter_email` values (30 days after close) and releases raw-copy holds that
-    /// have reached their 30-day deadline.
+    /// Deletes due `reporter_email` values (30 days after close) and clears the shown hold time
+    /// of holds that reached their end. O-3b ends a hold at its `until` by itself, so the sweep
+    /// releases nothing.
     pub async fn sweep_reports(&self, now: OffsetDateTime) -> Result<ReportSweep> {
         let res = self.store().sweep_reports(now).await?;
-        let holds_expired = res.expired_holds.len() as u64;
-        for h in res.expired_holds {
-            if let Err(e) = self
-                .raw_copy()
-                .release_hold(h.tenant_id, h.app_node_id, &h.visit_id, h.issue_node_id)
-                .await
-            {
-                tracing::warn!(
-                    tenant = %h.tenant_id,
-                    issue = %h.issue_node_id,
-                    error = %e,
-                    "releasing an expired raw-copy hold failed"
-                );
-            }
-        }
         Ok(ReportSweep {
             emails_deleted: res.emails_deleted,
-            holds_expired,
+            holds_expired: res.expired_holds.len() as u64,
         })
     }
 }

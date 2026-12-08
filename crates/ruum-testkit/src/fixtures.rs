@@ -1561,6 +1561,7 @@ mod seed {
                         report_title: "The planner list does not sort".into(),
                         screenshot_node_id: None,
                         records: 1,
+                        raw_records: serde_json::json!([]),
                         raw_copy_hold_until: Some(
                             now + ruum_core::issues::reports::MAX_RAW_COPY_HOLD,
                         ),

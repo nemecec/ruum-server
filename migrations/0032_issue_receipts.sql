@@ -2,20 +2,24 @@
 -- docs/DESIGN.md 9.7; docs/STEP3.md "Issues and reports" and "System lookups"; decision 0006-15,
 -- 0006-19, answer 24).
 --
--- Expand only (design 12.7, decision 42): nullable/defaulted columns on `issue_reports`, two
+-- Expand only (design 12.7, decision 42): nullable or defaulted columns on `issue_reports`, two
 -- indexes, one `SECURITY DEFINER` narrow system lookup function, and widened check constraints on
 -- `mail_outbox` for `issue_reveal` mail. The previous release reads and writes none of the new
 -- columns or the new mail kind.
 
 -- 1. Columns on `issue_reports` for receipt expiry, reporter-authored title (so `resolveIssueReceipt`
 --    never leaks edits made by others to `issue.content.title`), revealed values (stored only on
---    this issue's report, never copied or published), and fields the reporter refused (cannot be
---    asked again).
+--    this issue's report, never copied or published), fields the reporter refused (cannot be
+--    asked again), and the locators of the encrypted raw copies.
 alter table issue_reports
     add column if not exists receipt_expires_at timestamptz,
     add column if not exists report_title text not null default '',
     add column if not exists revealed jsonb not null default '{}'::jsonb,
-    add column if not exists refused_fields text[] not null default '{}';
+    add column if not exists refused_fields text[] not null default '{}',
+    -- The O-3b record locators (`RecordId`: id, time, trace_id, available_fields) of the
+    -- attached records, from the gateway's trusted visit-to-record map (card G-4). The raw copy
+    -- is found and decrypted only through them.
+    add column if not exists raw_records jsonb not null default '[]'::jsonb;
 
 -- 2. Indexes for the `reporter_email` deletion sweep (30 days after close) and for listing
 --    reveal requests of an issue.

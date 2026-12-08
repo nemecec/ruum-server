@@ -436,6 +436,9 @@ pub async fn invert(s: &Services, ctx: &Context, e: &JournalEntry) -> Result<Opt
         AppSecretChanged => return Ok(None),
         // `undo_action` gives `None` (card X-1).
         IssueCreated | IssueStatusChanged => return Ok(None),
+        // `undo_action` gives `None`: a reveal request is a user's, a decision the reporter's
+        // consent (card X-2); an agent never undoes either.
+        IssueRevealRequested | IssueRevealDecided => return Ok(None),
         // `undo_action` gives `None`: only a person decides an approval.
         DatabaseApprovalDecided => return Ok(None),
         // `undo_action` gives `None`: the branch's `node.created` entry trashes the branch.

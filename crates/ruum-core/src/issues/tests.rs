@@ -479,6 +479,7 @@ async fn mutes_expire_and_are_at_most_30_days() {
                 expected_head: Some(head),
                 if_revision: None,
                 status_change: None,
+                report_hold: None,
             },
         )
         .await
@@ -1322,6 +1323,7 @@ async fn seed_report(
                 report_title: "Reporter wrote: checkout froze".into(),
                 screenshot_node_id: None,
                 records: 2,
+                raw_records: serde_json::json!([]),
                 raw_copy_hold_until: hold_until,
                 receipt_token_hash: Some(crate::identity::secret::sha256(token)),
                 receipt_expires_at: expires_at,
@@ -1375,105 +1377,102 @@ async fn a_refused_field_cannot_be_asked_again_and_allow_after_all_works() {
     );
 
     // Ask to reveal `customer`.
-    let req = w
-        .s
-        .issues
-        .create_reveal_request(
-            &w.s,
-            &w.m(),
-            issue.node.id,
-            CreateRevealRequest {
-                fields: vec!["customer".into()],
-                reason: "Need to find which order failed".into(),
-            },
-        )
-        .await
-        .unwrap();
+    let req =
+        w.s.issues
+            .create_reveal_request(
+                &w.s,
+                &w.m(),
+                issue.node.id,
+                CreateRevealRequest {
+                    fields: vec!["customer".into()],
+                    reason: "Need to find which order failed".into(),
+                },
+            )
+            .await
+            .unwrap();
     assert_eq!(req.fields.len(), 1);
     assert_eq!(req.fields[0].state, RevealFieldState::Pending);
 
     // A removed field cannot be asked for.
-    let removed_err = w
-        .s
-        .issues
-        .create_reveal_request(
-            &w.s,
-            &w.m(),
-            issue.node.id,
-            CreateRevealRequest {
-                fields: vec!["address".into()],
-                reason: "Need address".into(),
-            },
-        )
-        .await;
+    let removed_err =
+        w.s.issues
+            .create_reveal_request(
+                &w.s,
+                &w.m(),
+                issue.node.id,
+                CreateRevealRequest {
+                    fields: vec!["address".into()],
+                    reason: "Need address".into(),
+                },
+            )
+            .await;
     assert_eq!(code(removed_err), ErrorCode::Conflict);
 
     // The reporter refuses `customer`.
-    let receipt = w
-        .s
-        .issues
-        .decide_reveal(DecideIssueReveal {
-            token: token.clone(),
-            request_id: Some(req.id),
-            fields: vec![FieldDecision {
-                field: "customer".into(),
-                choice: RevealChoice::Refuse,
-            }],
-        })
-        .await
-        .unwrap();
+    let receipt =
+        w.s.issues
+            .decide_reveal(
+                &w.s,
+                DecideIssueReveal {
+                    token: token.clone(),
+                    request_id: Some(req.id),
+                    fields: vec![FieldDecision {
+                        field: "customer".into(),
+                        choice: RevealChoice::Refuse,
+                    }],
+                },
+            )
+            .await
+            .unwrap();
     assert!(receipt.reveal_requests.is_empty());
 
     // Nobody can ask again about `customer` (`409 conflict`, hint `field_refused`).
-    let again = w
-        .s
-        .issues
-        .create_reveal_request(
-            &w.s,
-            &w.m(),
-            issue.node.id,
-            CreateRevealRequest {
-                fields: vec!["customer".into()],
-                reason: "Asking again".into(),
-            },
-        )
-        .await;
-    assert_eq!(
-        api_hint(again).as_deref(),
-        Some(reveal::FIELD_REFUSED_HINT)
-    );
+    let again =
+        w.s.issues
+            .create_reveal_request(
+                &w.s,
+                &w.m(),
+                issue.node.id,
+                CreateRevealRequest {
+                    fields: vec!["customer".into()],
+                    reason: "Asking again".into(),
+                },
+            )
+            .await;
+    assert_eq!(api_hint(again).as_deref(), Some(reveal::FIELD_REFUSED_HINT));
 
     // Other fields can still be asked for.
-    let phone_req = w
-        .s
-        .issues
-        .create_reveal_request(
-            &w.s,
-            &w.m(),
-            issue.node.id,
-            CreateRevealRequest {
-                fields: vec!["phone".into()],
-                reason: "To check SMS delivery".into(),
-            },
-        )
-        .await
-        .unwrap();
+    let phone_req =
+        w.s.issues
+            .create_reveal_request(
+                &w.s,
+                &w.m(),
+                issue.node.id,
+                CreateRevealRequest {
+                    fields: vec!["phone".into()],
+                    reason: "To check SMS delivery".into(),
+                },
+            )
+            .await
+            .unwrap();
     assert_eq!(phone_req.fields[0].field, "phone");
 
     // The reporter changes their mind on the receipt ("allow after all").
-    let after = w
-        .s
-        .issues
-        .decide_reveal(DecideIssueReveal {
-            token: token.clone(),
-            request_id: None,
-            fields: vec![FieldDecision {
-                field: "customer".into(),
-                choice: RevealChoice::Allow,
-            }],
-        })
-        .await
-        .unwrap();
+    let after =
+        w.s.issues
+            .decide_reveal(
+                &w.s,
+                DecideIssueReveal {
+                    token: token.clone(),
+                    request_id: None,
+                    fields: vec![FieldDecision {
+                        field: "customer".into(),
+                        choice: RevealChoice::Allow,
+                    }],
+                },
+            )
+            .await
+            .unwrap();
     assert!(
         after
             .choices
@@ -1522,30 +1521,32 @@ async fn allowed_field_is_decrypted_only_into_the_issue_and_never_in_the_event()
         },
     );
 
-    let req = w
-        .s
-        .issues
-        .create_reveal_request(
-            &w.s,
-            &w.m(),
-            issue.node.id,
-            CreateRevealRequest {
-                fields: vec!["customer".into()],
-                reason: "Investigating payment failure".into(),
-            },
-        )
-        .await
-        .unwrap();
+    let req =
+        w.s.issues
+            .create_reveal_request(
+                &w.s,
+                &w.m(),
+                issue.node.id,
+                CreateRevealRequest {
+                    fields: vec!["customer".into()],
+                    reason: "Investigating payment failure".into(),
+                },
+            )
+            .await
+            .unwrap();
 
     w.s.issues
-        .decide_reveal(DecideIssueReveal {
-            token: token.clone(),
-            request_id: Some(req.id),
-            fields: vec![FieldDecision {
-                field: "customer".into(),
-                choice: RevealChoice::Allow,
-            }],
-        })
+        .decide_reveal(
+            &w.s,
+            DecideIssueReveal {
+                token: token.clone(),
+                request_id: Some(req.id),
+                fields: vec![FieldDecision {
+                    field: "customer".into(),
+                    choice: RevealChoice::Allow,
+                }],
+            },
+        )
         .await
         .unwrap();
 
@@ -1576,12 +1577,11 @@ async fn allowed_field_is_decrypted_only_into_the_issue_and_never_in_the_event()
     );
 
     // Also via `listIssues`, an agent sees only the pseudonym.
-    let listed = w
-        .s
-        .issues
-        .list(&w.s, &agent, ListIssues::default())
-        .await
-        .unwrap();
+    let listed =
+        w.s.issues
+            .list(&w.s, &agent, ListIssues::default())
+            .await
+            .unwrap();
     let listed_json = serde_json::to_string(&listed).unwrap();
     assert!(
         !listed_json.contains(secret_email),
@@ -1589,21 +1589,20 @@ async fn allowed_field_is_decrypted_only_into_the_issue_and_never_in_the_event()
     );
 
     // Copying the issue does NOT copy the report or revealed values (review R12).
-    let copy = w
-        .s
-        .nodes
-        .copy(
-            &w.m(),
-            issue.node.id,
-            CopyRequest {
-                parent_id: w.folder,
-                name: Some("copied report".into()),
-                on_conflict: OnConflict::Rename,
-            },
-        )
-        .await
-        .unwrap()
-        .value;
+    let copy =
+        w.s.nodes
+            .copy(
+                &w.m(),
+                issue.node.id,
+                CopyRequest {
+                    parent_id: w.folder,
+                    name: Some("copied report".into()),
+                    on_conflict: OnConflict::Rename,
+                },
+            )
+            .await
+            .unwrap()
+            .value;
     w.deliver().await;
     let copied_issue = w.s.issues.get(&w.s, &w.m(), copy.id).await.unwrap();
     assert!(copied_issue.report.is_none());
@@ -1707,14 +1706,13 @@ async fn receipt_hides_edits_by_others_and_stores_only_hashes() {
     assert_eq!(receipt.status, IssueStatus::Open);
 
     // Stored report holds ONLY the SHA-256 hash, never plaintext.
-    let stored = w
-        .s
-        .issues
-        .store()
-        .report_full(w.team.id, issue.node.id)
-        .await
-        .unwrap()
-        .unwrap();
+    let stored =
+        w.s.issues
+            .store()
+            .report_full(w.team.id, issue.node.id)
+            .await
+            .unwrap()
+            .unwrap();
     assert_eq!(
         stored.receipt_token_hash,
         Some(crate::identity::secret::sha256(&token))
@@ -1751,7 +1749,10 @@ async fn receipt_hides_edits_by_others_and_stores_only_hashes() {
     let d_exp = t_exp.elapsed().as_nanos().max(1);
     // Crude check: neither path is orders of magnitude slower than the other.
     let ratio = d_unk.max(d_exp) / d_unk.min(d_exp);
-    assert!(ratio < 20, "timing ratio too large: unk={d_unk}ns exp={d_exp}ns");
+    assert!(
+        ratio < 20,
+        "timing ratio too large: unk={d_unk}ns exp={d_exp}ns"
+    );
 }
 
 /// Card X-2: the hold ends at close (releasing in O-3b and scheduling `reporter_email` deletion
@@ -1775,12 +1776,19 @@ async fn hold_ends_at_close_or_30_days_and_reporter_email_sweeps_after_30_days()
         now,
     )
     .await;
-    raw.hold_raw_copy(
-        w.team.id,
-        Some(app),
-        &visit_id,
-        issue.node.id,
-        now + reports::MAX_RAW_COPY_HOLD,
+    let row =
+        w.s.issues
+            .store()
+            .report_full(w.team.id, issue.node.id)
+            .await
+            .unwrap()
+            .unwrap();
+    assert_eq!(row.visit_id, visit_id);
+    let located = reports::report_raw_copy(w.team.id, Some(app), &row).unwrap();
+    reports::RawCopy::hold(
+        raw.as_ref(),
+        &located,
+        Some(now + reports::MAX_RAW_COPY_HOLD),
     )
     .await
     .unwrap();
@@ -1791,14 +1799,13 @@ async fn hold_ends_at_close_or_30_days_and_reporter_email_sweeps_after_30_days()
         .unwrap();
     assert_eq!(raw.released_count(w.team.id, issue.node.id), 1);
     assert!(raw.hold_until(w.team.id, issue.node.id).is_none());
-    let after_close = w
-        .s
-        .issues
-        .store()
-        .report_full(w.team.id, issue.node.id)
-        .await
-        .unwrap()
-        .unwrap();
+    let after_close =
+        w.s.issues
+            .store()
+            .report_full(w.team.id, issue.node.id)
+            .await
+            .unwrap()
+            .unwrap();
     assert!(after_close.raw_copy_hold_until.is_none());
     assert!(after_close.reporter_email.is_some());
     let delete_at = after_close
@@ -1808,19 +1815,18 @@ async fn hold_ends_at_close_or_30_days_and_reporter_email_sweeps_after_30_days()
     assert!(delete_at <= now + time::Duration::days(31));
 
     // Asking for a reveal after close fails with `409 conflict`, hint `raw_copy_gone`.
-    let err = w
-        .s
-        .issues
-        .create_reveal_request(
-            &w.s,
-            &w.m(),
-            issue.node.id,
-            CreateRevealRequest {
-                fields: vec!["customer".into()],
-                reason: "Too late".into(),
-            },
-        )
-        .await;
+    let err =
+        w.s.issues
+            .create_reveal_request(
+                &w.s,
+                &w.m(),
+                issue.node.id,
+                CreateRevealRequest {
+                    fields: vec!["customer".into()],
+                    reason: "Too late".into(),
+                },
+            )
+            .await;
     assert_eq!(api_hint(err).as_deref(), Some(reports::RAW_COPY_GONE_HINT));
 
     // Reopening within 30 days of report creation clears `reporter_email_delete_at` and restores
@@ -1828,57 +1834,54 @@ async fn hold_ends_at_close_or_30_days_and_reporter_email_sweeps_after_30_days()
     w.update(&w.m(), issue.node.id, json!({ "status": "open" }))
         .await
         .unwrap();
-    let reopened = w
-        .s
-        .issues
-        .store()
-        .report_full(w.team.id, issue.node.id)
-        .await
-        .unwrap()
-        .unwrap();
+    let reopened =
+        w.s.issues
+            .store()
+            .report_full(w.team.id, issue.node.id)
+            .await
+            .unwrap()
+            .unwrap();
     assert!(reopened.reporter_email_delete_at.is_none());
     assert!(reopened.raw_copy_hold_until.is_some());
-    assert!(reopened.raw_copy_hold_until.unwrap() <= reopened.created_at + reports::MAX_RAW_COPY_HOLD);
+    assert!(
+        reopened.raw_copy_hold_until.unwrap() <= reopened.created_at + reports::MAX_RAW_COPY_HOLD
+    );
 
     // Close again, then sweep before 30 days (keeps email) and after 30 days (deletes email).
     w.update(&w.m(), issue.node.id, json!({ "status": "closed" }))
         .await
         .unwrap();
-    let s1 = w
-        .s
-        .issues
-        .sweep_reports(now + time::Duration::days(29))
-        .await
-        .unwrap();
+    let s1 =
+        w.s.issues
+            .sweep_reports(now + time::Duration::days(29))
+            .await
+            .unwrap();
     assert_eq!(s1.emails_deleted, 0);
-    let still_there = w
-        .s
-        .issues
-        .store()
-        .report_full(w.team.id, issue.node.id)
-        .await
-        .unwrap()
-        .unwrap();
+    let still_there =
+        w.s.issues
+            .store()
+            .report_full(w.team.id, issue.node.id)
+            .await
+            .unwrap()
+            .unwrap();
     assert_eq!(
         still_there.reporter_email.as_deref(),
         Some("reporter@example.test")
     );
 
-    let s2 = w
-        .s
-        .issues
-        .sweep_reports(now + time::Duration::days(31))
-        .await
-        .unwrap();
+    let s2 =
+        w.s.issues
+            .sweep_reports(now + time::Duration::days(31))
+            .await
+            .unwrap();
     assert_eq!(s2.emails_deleted, 1);
-    let gone = w
-        .s
-        .issues
-        .store()
-        .report_full(w.team.id, issue.node.id)
-        .await
-        .unwrap()
-        .unwrap();
+    let gone =
+        w.s.issues
+            .store()
+            .report_full(w.team.id, issue.node.id)
+            .await
+            .unwrap()
+            .unwrap();
     assert!(gone.reporter_email.is_none());
     assert!(gone.reporter_email_delete_at.is_none());
 
@@ -1894,14 +1897,23 @@ async fn hold_ends_at_close_or_30_days_and_reporter_email_sweeps_after_30_days()
         now,
     )
     .await;
-    let s3 = w
-        .s
-        .issues
-        .sweep_reports(now + time::Duration::days(31))
-        .await
-        .unwrap();
+    let s3 =
+        w.s.issues
+            .sweep_reports(now + time::Duration::days(31))
+            .await
+            .unwrap();
     assert_eq!(s3.holds_expired, 1);
-    assert_eq!(raw.released_count(w.team.id, open_issue.node.id), 1);
+    // O-3b ends the hold at its own `until` (at most 30 days after the report), so the sweep
+    // releases nothing; it clears the shown end of the hold.
+    assert_eq!(raw.released_count(w.team.id, open_issue.node.id), 0);
+    let swept =
+        w.s.issues
+            .store()
+            .report_full(w.team.id, open_issue.node.id)
+            .await
+            .unwrap()
+            .unwrap();
+    assert!(swept.raw_copy_hold_until.is_none());
 
     // An issue older than 30 days that is reopened does NOT restore a hold or clear delete_at.
     let old_created = now - time::Duration::days(35);
@@ -1922,14 +1934,13 @@ async fn hold_ends_at_close_or_30_days_and_reporter_email_sweeps_after_30_days()
     w.update(&w.m(), old_issue.node.id, json!({ "status": "open" }))
         .await
         .unwrap();
-    let old_after = w
-        .s
-        .issues
-        .store()
-        .report_full(w.team.id, old_issue.node.id)
-        .await
-        .unwrap()
-        .unwrap();
+    let old_after =
+        w.s.issues
+            .store()
+            .report_full(w.team.id, old_issue.node.id)
+            .await
+            .unwrap()
+            .unwrap();
     assert!(old_after.raw_copy_hold_until.is_none());
     assert!(old_after.reporter_email_delete_at.is_some());
 }
@@ -1939,6 +1950,8 @@ async fn hold_ends_at_close_or_30_days_and_reporter_email_sweeps_after_30_days()
 #[tokio::test]
 async fn reveal_request_is_users_only_and_emails_reporter_safely() {
     let w = world().await;
+    // The raw copy of the report exists (memory border; the seed has no O-3b records).
+    w.s.issues.set_raw_copy(Arc::new(MemoryRawCopy::new()));
     let mailer = Arc::new(crate::tenants::mail::MemoryMailer::default());
     w.s.issues.set_mailer(mailer.clone());
     let app = w.app().await;
@@ -1957,19 +1970,18 @@ async fn reveal_request_is_users_only_and_emails_reporter_safely() {
 
     // An agent (even with manage scope) gets `403 user_required`.
     let agent = w.agent(w.member, Role::Manage).await;
-    let agent_err = w
-        .s
-        .issues
-        .create_reveal_request(
-            &w.s,
-            &agent,
-            issue.node.id,
-            CreateRevealRequest {
-                fields: vec!["customer".into()],
-                reason: "Agent asking".into(),
-            },
-        )
-        .await;
+    let agent_err =
+        w.s.issues
+            .create_reveal_request(
+                &w.s,
+                &agent,
+                issue.node.id,
+                CreateRevealRequest {
+                    fields: vec!["customer".into()],
+                    reason: "Agent asking".into(),
+                },
+            )
+            .await;
     assert_eq!(code(agent_err), ErrorCode::UserRequired);
     assert!(mailer.sent().is_empty());
 
@@ -2011,7 +2023,8 @@ async fn file_report_mints_token_holds_raw_copy_and_decrypts_included_fields() {
     w.s.issues.set_raw_copy(raw.clone());
     let app = w.app().await;
     let visit_id = "abcdef0123456789abcdef0123456789".to_string();
-    let reporter = "p_reporter999999".to_string();
+    // The 22 characters of a pairwise subject (`pairwise:<reporter>`).
+    let reporter = "Reporter_999999-abcdef".to_string();
     raw.insert(
         w.team.id,
         Some(app),
@@ -2030,51 +2043,58 @@ async fn file_report_mints_token_holds_raw_copy_and_decrypts_included_fields() {
     choices.insert("customer".into(), FieldChoice::Include);
     choices.insert("phone".into(), FieldChoice::Pseudonymise);
 
-    let filed = w
-        .s
-        .issues
-        .file_report(
-            &w.s,
-            w.team.id,
-            app,
-            FileReport {
-                parent_id: w.folder,
-                template_id: "gallery:issue-bug".into(),
-                title: "Checkout failed".into(),
-                fields,
-                body: String::new(),
-                fingerprint: None,
-                deployment_id: None,
-                visit_id: visit_id.clone(),
-                reporter: reporter.clone(),
-                reporter_member: false,
-                reporter_email: Some("buyer@example.test".into()),
-                choices,
-                context: json!({ "route": "/buy" }),
-                screenshot_node_id: None,
-                records: 1,
-                hold_raw_copy: true,
-            },
-        )
-        .await
-        .unwrap();
+    let filed =
+        w.s.issues
+            .file_report(
+                &w.s,
+                w.team.id,
+                app,
+                FileReport {
+                    parent_id: w.folder,
+                    template_id: "gallery:issue-bug".into(),
+                    title: "Checkout failed".into(),
+                    fields,
+                    body: String::new(),
+                    fingerprint: None,
+                    deployment_id: None,
+                    visit_id: visit_id.clone(),
+                    reporter: reporter.clone(),
+                    reporter_member: false,
+                    reporter_email: Some("buyer@example.test".into()),
+                    choices,
+                    context: json!({ "route": "/buy" }),
+                    screenshot_node_id: None,
+                    records: 1,
+                    raw_records: vec![crate::telemetry::raw_copy::RecordId {
+                        id: uuid::Uuid::now_v7(),
+                        time: crate::now(),
+                        trace_id: None,
+                        available_fields: vec!["customer".into(), "phone".into()],
+                    }],
+                    hold_raw_copy: true,
+                },
+            )
+            .await
+            .unwrap();
 
     let token = filed.receipt_token.as_ref().expect("non-member gets token");
     assert!(token.starts_with(reports::RECEIPT_TOKEN_PREFIX));
     // 256 random bits base64url (43 chars) + prefix >= 53 chars (well over 128 bits).
     assert!(token.len() >= 53);
-    assert!(raw.hold_until(w.team.id, filed.issue.value.node.id).is_some());
+    assert!(
+        raw.hold_until(w.team.id, filed.issue.value.node.id)
+            .is_some()
+    );
 
     let receipt = w.s.issues.resolve_receipt(token).await.unwrap();
     assert_eq!(receipt.issue_title, "Checkout failed");
     assert!(receipt.raw_copy_until.is_some());
 
-    let read = w
-        .s
-        .issues
-        .get(&w.s, &w.m(), filed.issue.value.node.id)
-        .await
-        .unwrap();
+    let read =
+        w.s.issues
+            .get(&w.s, &w.m(), filed.issue.value.node.id)
+            .await
+            .unwrap();
     let rep = read.report.unwrap();
     assert_eq!(rep.revealed.len(), 1);
     assert_eq!(
@@ -2087,6 +2107,8 @@ async fn file_report_mints_token_holds_raw_copy_and_decrypts_included_fields() {
 #[tokio::test]
 async fn receipt_tokens_are_isolated_across_tenants() {
     let w = world().await;
+    // The raw copy of the reports exists (memory border; the seeds have no O-3b records).
+    w.s.issues.set_raw_copy(Arc::new(MemoryRawCopy::new()));
     let app_a = w.app().await;
     let tok_a = crate::identity::secret::random_secret(reports::RECEIPT_TOKEN_PREFIX);
     let now = crate::now();
@@ -2102,80 +2124,75 @@ async fn receipt_tokens_are_isolated_across_tenants() {
     .await;
 
     // Create a second tenant B in the same Services.
-    let owner_b = w
-        .s
-        .identity
-        .upsert_from_login(&login("owner-b"))
-        .await
-        .unwrap();
-    let team_b = w
-        .s
-        .tenants
-        .create_team(&Actor::user(owner_b.id), "Other Club".into())
-        .await
-        .unwrap();
+    let owner_b =
+        w.s.identity
+            .upsert_from_login(&login("owner-b"))
+            .await
+            .unwrap();
+    let team_b =
+        w.s.tenants
+            .create_team(&Actor::user(owner_b.id), "Other Club".into())
+            .await
+            .unwrap();
     let ob = ctx(team_b.id, owner_b.id);
-    let folder_b = w
-        .s
-        .nodes
-        .create(
-            &ob,
-            NewNode {
-                parent_id: team_b.root_node_id,
-                name: "Projects".into(),
-                kind: NodeKind::Folder,
-                node_type: None,
-                link: None,
-                on_conflict: OnConflict::Fail,
-            },
-        )
-        .await
-        .unwrap()
-        .value
-        .id;
-    let app_b = w
-        .s
-        .apps
-        .create(
-            &ob,
-            crate::apps::CreateApp {
-                reuse_retired_address: false,
-                parent_id: folder_b,
-                name: format!("bravo-{}", &Uuid::now_v7().simple().to_string()[24..]),
-                settings: None,
-                on_conflict: OnConflict::Fail,
-            },
-        )
-        .await
-        .unwrap()
-        .value
-        .node
-        .id;
+    let folder_b =
+        w.s.nodes
+            .create(
+                &ob,
+                NewNode {
+                    parent_id: team_b.root_node_id,
+                    name: "Projects".into(),
+                    kind: NodeKind::Folder,
+                    node_type: None,
+                    link: None,
+                    on_conflict: OnConflict::Fail,
+                },
+            )
+            .await
+            .unwrap()
+            .value
+            .id;
+    let app_b =
+        w.s.apps
+            .create(
+                &ob,
+                crate::apps::CreateApp {
+                    reuse_retired_address: false,
+                    parent_id: folder_b,
+                    name: format!("bravo-{}", &Uuid::now_v7().simple().to_string()[24..]),
+                    settings: None,
+                    on_conflict: OnConflict::Fail,
+                },
+            )
+            .await
+            .unwrap()
+            .value
+            .node
+            .id;
     let mut fields_b = Map::new();
     fields_b.insert("steps".into(), json!("open"));
     fields_b.insert("actual".into(), json!("oops"));
-    let issue_b = w
-        .s
-        .issues
-        .file_platform_issue(
-            &w.s,
-            team_b.id,
-            app_b,
-            PlatformIssue {
-                parent_id: folder_b,
-                source: IssueSource::Report,
-                template_id: "gallery:issue-bug".into(),
-                title: "Bravo secret bug".into(),
-                fields: fields_b,
-                body: String::new(),
-                fingerprint: None,
-                parent_issue_id: None,
-                deployment_id: None,
-            },
-        )
-        .await
-        .unwrap()
-        .value;
+    let issue_b =
+        w.s.issues
+            .file_platform_issue(
+                &w.s,
+                team_b.id,
+                app_b,
+                PlatformIssue {
+                    parent_id: folder_b,
+                    source: IssueSource::Report,
+                    template_id: "gallery:issue-bug".into(),
+                    title: "Bravo secret bug".into(),
+                    fields: fields_b,
+                    body: String::new(),
+                    fingerprint: None,
+                    parent_issue_id: None,
+                    deployment_id: None,
+                },
+            )
+            .await
+            .unwrap()
+            .value;
     let tok_b = crate::identity::secret::random_secret(reports::RECEIPT_TOKEN_PREFIX);
     w.s.issues
         .store()
@@ -2193,6 +2210,7 @@ async fn receipt_tokens_are_isolated_across_tenants() {
                 report_title: "Bravo reporter title".into(),
                 screenshot_node_id: None,
                 records: 1,
+                raw_records: serde_json::json!([]),
                 raw_copy_hold_until: Some(now + reports::MAX_RAW_COPY_HOLD),
                 receipt_token_hash: Some(crate::identity::secret::sha256(&tok_b)),
                 receipt_expires_at: Some(now + reports::DEFAULT_RECEIPT_LIFETIME),
@@ -2211,48 +2229,48 @@ async fn receipt_tokens_are_isolated_across_tenants() {
     assert_eq!(rb.issue_title, "Bravo reporter title");
 
     // Tenant B's owner cannot ask for a reveal on A's issue (`404`).
-    let cross = w
-        .s
-        .issues
-        .create_reveal_request(
-            &w.s,
-            &ob,
-            issue_a.node.id,
-            CreateRevealRequest {
-                fields: vec!["customer".into()],
-                reason: "Cross tenant attempt".into(),
-            },
-        )
-        .await;
+    let cross =
+        w.s.issues
+            .create_reveal_request(
+                &w.s,
+                &ob,
+                issue_a.node.id,
+                CreateRevealRequest {
+                    fields: vec!["customer".into()],
+                    reason: "Cross tenant attempt".into(),
+                },
+            )
+            .await;
     assert_eq!(code(cross), ErrorCode::NotFound);
 
     // Tenant A's token deciding cannot answer a reveal request belonging to tenant B.
-    let req_b = w
-        .s
-        .issues
-        .create_reveal_request(
-            &w.s,
-            &ob,
-            issue_b.node.id,
-            CreateRevealRequest {
-                fields: vec!["customer".into()],
-                reason: "Legit B request".into(),
-            },
-        )
-        .await
-        .unwrap();
-    let cross_decide = w
-        .s
-        .issues
-        .decide_reveal(DecideIssueReveal {
-            token: tok_a.clone(),
-            request_id: Some(req_b.id),
-            fields: vec![FieldDecision {
-                field: "customer".into(),
-                choice: RevealChoice::Refuse,
-            }],
-        })
-        .await;
+    let req_b =
+        w.s.issues
+            .create_reveal_request(
+                &w.s,
+                &ob,
+                issue_b.node.id,
+                CreateRevealRequest {
+                    fields: vec!["customer".into()],
+                    reason: "Legit B request".into(),
+                },
+            )
+            .await
+            .unwrap();
+    let cross_decide =
+        w.s.issues
+            .decide_reveal(
+                &w.s,
+                DecideIssueReveal {
+                    token: tok_a.clone(),
+                    request_id: Some(req_b.id),
+                    fields: vec![FieldDecision {
+                        field: "customer".into(),
+                        choice: RevealChoice::Refuse,
+                    }],
+                },
+            )
+            .await;
     assert_eq!(code(cross_decide), ErrorCode::NotFound);
     // B's reveal request is still open and untouched.
     let rb_after = w.s.issues.resolve_receipt(&tok_b).await.unwrap();

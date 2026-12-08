@@ -46,7 +46,7 @@ pub mod store;
 mod tests;
 
 pub use reports::{
-    FieldChoice, FileReport, FiledReport, MemoryRawCopy, NoRawCopy, RawCopy, ReportSweep,
+    FieldChoice, FileReport, FiledReport, MemoryRawCopy, RawCopy, ReportRawCopy, ReportSweep,
     RevealedEntry, StoredReveal,
 };
 pub use reveal::{
@@ -329,7 +329,7 @@ pub struct ReporterView {
 }
 
 /// One choice of a reporter.
-#[derive(Clone, Debug, PartialEq, Serialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct ReportChoice {
     pub field: String,
     pub choice: String,
@@ -392,17 +392,10 @@ pub fn build(
             typed.clone(),
             Arc::new(crate::apps::provider::NoPlatformCalls),
         ));
-    let raw_copy: Arc<std::sync::RwLock<Arc<dyn reports::RawCopy>>> =
-        Arc::new(std::sync::RwLock::new(Arc::new(reports::NoRawCopy)));
-    let provider = Arc::new(provider::IssueProvider::new(
-        store.clone(),
-        typed,
-        platform,
-        raw_copy.clone(),
-    ));
+    let provider = Arc::new(provider::IssueProvider::new(store.clone(), typed, platform));
     registry.register_shared(provider.clone())?;
     apps.deps()
         .provider
         .add_purge_hook(Arc::new(provider::AppPurged::new(store.clone())));
-    Ok(Arc::new(IssueService::new(store, provider, raw_copy)))
+    Ok(Arc::new(IssueService::new(store, provider)))
 }

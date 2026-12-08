@@ -174,6 +174,7 @@ impl IssueStore for MemoryIssueStore {
                 report_title: String::new(),
                 screenshot_node_id: None,
                 records: r.records,
+                raw_records: json!([]),
                 raw_copy_hold_until: None,
                 receipt_token_hash: None,
                 receipt_expires_at: None,
@@ -222,6 +223,7 @@ impl IssueStore for MemoryIssueStore {
                 report_title: r.report_title,
                 screenshot_node_id: r.screenshot_node_id,
                 records: r.records,
+                raw_records: r.raw_records,
                 raw_copy_hold_until: r.raw_copy_hold_until,
                 receipt_token_hash: r.receipt_token_hash,
                 receipt_expires_at: r.receipt_expires_at,
@@ -298,7 +300,11 @@ impl IssueStore for MemoryIssueStore {
                 data: reveal_requested_data(req.id, &field_names),
             },
         )?;
-        inner.reveal_requests.entry(key).or_default().push(req.clone());
+        inner
+            .reveal_requests
+            .entry(key)
+            .or_default()
+            .push(req.clone());
         Ok(false)
     }
 
@@ -394,9 +400,7 @@ impl IssueStore for MemoryIssueStore {
             .map(|(k, r)| (*k, r.app_node_id))
             .collect();
         for ((tenant, issue), r) in inner.reports.iter_mut() {
-            if r.reporter_email.is_some()
-                && r.reporter_email_delete_at.is_some_and(|t| t <= now)
-            {
+            if r.reporter_email.is_some() && r.reporter_email_delete_at.is_some_and(|t| t <= now) {
                 r.reporter_email = None;
                 r.reporter_email_delete_at = None;
                 emails_deleted += 1;
