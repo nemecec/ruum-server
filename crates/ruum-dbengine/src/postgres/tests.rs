@@ -359,6 +359,25 @@ async fn a_database_closed_by_an_interrupted_restore_is_opened_again() {
         .await
         .expect("the first engine had a data cluster");
     assert!(restarted.resolve(f.db()).await.is_err());
+    // A reference of another node with the same engine name: refused, and the database is
+    // closed again (fail closed).
+    let other = DatabaseRef {
+        node_id: uuid::Uuid::now_v7(),
+        ..f.db().clone()
+    };
+    assert!(matches!(
+        restarted.reopen_after_interrupted_restore(&other).await,
+        Err(EngineError::NotFound)
+    ));
+    let mut admin = restarted.admin().await.unwrap();
+    let allowed: bool =
+        sqlx::query_scalar("select datallowconn from pg_catalog.pg_database where datname = $1")
+            .bind(&f.db().engine_name)
+            .fetch_one(&mut *admin)
+            .await
+            .unwrap();
+    drop(admin);
+    assert!(!allowed, "a refused reopen left the database open");
     restarted
         .reopen_after_interrupted_restore(f.db())
         .await
