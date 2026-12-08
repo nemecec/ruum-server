@@ -1853,7 +1853,7 @@ async fn hold_ends_at_close_or_30_days_and_reporter_email_sweeps_after_30_days()
         .unwrap();
     let s1 =
         w.s.issues
-            .sweep_reports(now + time::Duration::days(29))
+            .sweep_reports(&w.s, now + time::Duration::days(29))
             .await
             .unwrap();
     assert_eq!(s1.emails_deleted, 0);
@@ -1871,7 +1871,7 @@ async fn hold_ends_at_close_or_30_days_and_reporter_email_sweeps_after_30_days()
 
     let s2 =
         w.s.issues
-            .sweep_reports(now + time::Duration::days(31))
+            .sweep_reports(&w.s, now + time::Duration::days(31))
             .await
             .unwrap();
     assert_eq!(s2.emails_deleted, 1);
@@ -1899,7 +1899,7 @@ async fn hold_ends_at_close_or_30_days_and_reporter_email_sweeps_after_30_days()
     .await;
     let s3 =
         w.s.issues
-            .sweep_reports(now + time::Duration::days(31))
+            .sweep_reports(&w.s, now + time::Duration::days(31))
             .await
             .unwrap();
     assert_eq!(s3.holds_expired, 1);
@@ -2276,4 +2276,50 @@ async fn receipt_tokens_are_isolated_across_tenants() {
     let rb_after = w.s.issues.resolve_receipt(&tok_b).await.unwrap();
     assert_eq!(rb_after.reveal_requests.len(), 1);
     assert_eq!(rb_after.reveal_requests[0].id, req_b.id);
+}
+
+/// Card X-2 (Kimi review, finding 3): a hold release that fails after the close stays due and
+/// the report sweep retries it until O-3b confirms it.
+#[tokio::test]
+async fn a_failed_release_after_close_is_retried_by_the_sweep() {
+    let w = world().await;
+    let raw = Arc::new(MemoryRawCopy::new());
+    w.s.issues.set_raw_copy(raw.clone());
+    let app = w.app().await;
+    let token = crate::identity::secret::random_secret(reports::RECEIPT_TOKEN_PREFIX);
+    let now = crate::now();
+    let (issue, _, _) = seed_report(
+        &w,
+        app,
+        &token,
+        None,
+        Some(now + reports::MAX_RAW_COPY_HOLD),
+        Some(now + reports::DEFAULT_RECEIPT_LIFETIME),
+        now,
+    )
+    .await;
+    raw.fail_holds(true);
+    w.update(&w.m(), issue.node.id, json!({ "status": "closed" }))
+        .await
+        .unwrap();
+    let row = |w: &World| {
+        let store = w.s.issues.store().clone();
+        let (t, i) = (w.team.id, issue.node.id);
+        async move { store.report_full(t, i).await.unwrap().unwrap() }
+    };
+    assert!(row(&w).await.raw_hold_release_due);
+    assert_eq!(raw.released_count(w.team.id, issue.node.id), 0);
+
+    // While O-3b fails, the sweep keeps the release due.
+    let s1 = w.s.issues.sweep_reports(&w.s, crate::now()).await.unwrap();
+    assert_eq!(s1.releases_retried, 0);
+    assert!(row(&w).await.raw_hold_release_due);
+
+    raw.fail_holds(false);
+    let s2 = w.s.issues.sweep_reports(&w.s, crate::now()).await.unwrap();
+    assert_eq!(s2.releases_retried, 1);
+    assert_eq!(raw.released_count(w.team.id, issue.node.id), 1);
+    assert!(!row(&w).await.raw_hold_release_due);
+    let s3 = w.s.issues.sweep_reports(&w.s, crate::now()).await.unwrap();
+    assert_eq!(s3.releases_retried, 0);
 }

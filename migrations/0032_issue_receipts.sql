@@ -19,7 +19,13 @@ alter table issue_reports
     -- The O-3b record locators (`RecordId`: id, time, trace_id, available_fields) of the
     -- attached records, from the gateway's trusted visit-to-record map (card G-4). The raw copy
     -- is found and decrypted only through them.
-    add column if not exists raw_records jsonb not null default '[]'::jsonb;
+    add column if not exists raw_records jsonb not null default '[]'::jsonb,
+    -- True from the close of the issue until O-3b confirmed the release of the hold; the close
+    -- writes it with the status, and the report sweep retries the release until it succeeds.
+    add column if not exists raw_hold_release_due boolean not null default false;
+
+create index if not exists issue_reports_release_due_idx
+    on issue_reports (tenant_id, issue_node_id) where raw_hold_release_due;
 
 -- 2. Indexes for the `reporter_email` deletion sweep (30 days after close) and for listing
 --    reveal requests of an issue.
@@ -67,6 +73,17 @@ end
 $$;
 
 revoke all on function ruum_issue_receipt_lookup(bytea) from public;
+
+-- The serving pods connect as `ruum_app` (deploy/staging/k8s/sql/ruum-runtime-grants.sql), which
+-- owns nothing: it gets EXECUTE on this one function, when the role exists. In the dev stack and
+-- the tests the server connects as the owner.
+do $$
+begin
+    if exists (select 1 from pg_roles where rolname = 'ruum_app') then
+        execute 'grant execute on function ruum_issue_receipt_lookup(bytea) to ruum_app';
+    end if;
+end
+$$;
 
 -- 4. Allow `issue_reveal` rows in `mail_outbox` (with `node_id` = the issue node, and
 --    `invitation_id` null). Existing rows stay valid.
