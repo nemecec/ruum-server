@@ -19,24 +19,11 @@ alter table issue_reports
     -- The O-3b record locators (`RecordId`: id, time, trace_id, available_fields) of the
     -- attached records, from the gateway's trusted visit-to-record map (card G-4). The raw copy
     -- is found and decrypted only through them.
-    add column if not exists raw_records jsonb not null default '[]'::jsonb,
-    -- The O-3b hold must follow the last committed status (released when closed, held until
-    -- `raw_copy_hold_until` when open). A close or reopen sets `raw_hold_sync_due` and counts
-    -- `raw_hold_gen` up in the status write. A sync claims a ticket (`raw_hold_sync_seq`) with
-    -- the state it reads, applies it to O-3b without holding a lock, and clears the flag only
-    -- when no status change, no later claim, no other finish (`raw_hold_sync_fin`) came in
-    -- between and no other claim is open (`raw_hold_sync_open`); else the flag stays set and the
-    -- report sweep syncs again. Open claims older than 10 minutes
-    -- (`raw_hold_sync_open_since`) count as abandoned (a crash between claim and finish).
-    add column if not exists raw_hold_sync_due boolean not null default false,
-    add column if not exists raw_hold_gen bigint not null default 0,
-    add column if not exists raw_hold_sync_seq bigint not null default 0,
-    add column if not exists raw_hold_sync_fin bigint not null default 0,
-    add column if not exists raw_hold_sync_open integer not null default 0,
-    add column if not exists raw_hold_sync_open_since timestamptz;
+    add column if not exists raw_records jsonb not null default '[]'::jsonb;
 
-create index if not exists issue_reports_hold_sync_idx
-    on issue_reports (tenant_id, issue_node_id) where raw_hold_sync_due;
+-- Reports of the last 30 days, for the report sweep that makes each O-3b hold follow its issue's
+-- status.
+create index if not exists issue_reports_created_idx on issue_reports (created_at);
 
 -- 2. Indexes for the `reporter_email` deletion sweep (30 days after close) and for listing
 --    reveal requests of an issue.

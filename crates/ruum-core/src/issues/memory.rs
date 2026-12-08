@@ -7,9 +7,9 @@ use super::reveal::{
     reveal_requested_data,
 };
 use super::store::{
-    ExpiredHold, FullReportRow, HoldSyncClaim, IssueRow, IssueStore, NewFullReport, NewReport,
-    ReportHoldChange, ReportRow, RevealDecisionWrite, RevealRequestRow, RowFilter, Sort, SortKey,
-    SweepResult, VersionWrite, changed, in_trash, issue_created_data, precondition_failed,
+    ExpiredHold, FullReportRow, IssueRow, IssueStore, NewFullReport, NewReport, ReportHoldChange,
+    ReportRow, RevealDecisionWrite, RevealRequestRow, RowFilter, Sort, SortKey, SweepResult,
+    VersionWrite, changed, in_trash, issue_created_data, precondition_failed,
 };
 use crate::actor::{Actor, Context};
 use crate::error::{Error, Result};
@@ -181,12 +181,6 @@ impl IssueStore for MemoryIssueStore {
                 revealed: json!({}),
                 refused_fields: Vec::new(),
                 created_at: crate::now(),
-                raw_hold_sync_due: false,
-                raw_hold_gen: 0,
-                raw_hold_sync_seq: 0,
-                raw_hold_sync_fin: 0,
-                raw_hold_sync_open: 0,
-                raw_hold_sync_open_since: None,
             },
         );
         Ok(())
@@ -236,12 +230,6 @@ impl IssueStore for MemoryIssueStore {
                 revealed: r.revealed,
                 refused_fields: r.refused_fields,
                 created_at: r.created_at,
-                raw_hold_sync_due: false,
-                raw_hold_gen: 0,
-                raw_hold_sync_seq: 0,
-                raw_hold_sync_fin: 0,
-                raw_hold_sync_open: 0,
-                raw_hold_sync_open_since: None,
             },
         );
         Ok(())
@@ -427,76 +415,29 @@ impl IssueStore for MemoryIssueStore {
                 });
             }
         }
-        let due_syncs = inner
+        Ok(SweepResult {
+            emails_deleted,
+            expired_holds,
+        })
+    }
+
+    async fn recent_reports(
+        &self,
+        since: OffsetDateTime,
+        after: Option<(TenantId, NodeId)>,
+        limit: i64,
+    ) -> Result<Vec<(Option<NodeId>, super::IssueStatus, FullReportRow)>> {
+        let inner = self.lock();
+        Ok(inner
             .reports
             .iter()
-            .filter(|(_, r)| r.raw_hold_sync_due)
+            .filter(|(k, r)| r.created_at > since && after.is_none_or(|a| **k > a))
             .filter_map(|(k, r)| {
                 let row = inner.rows.get(k)?;
                 Some((row.app_node_id, row.status, r.clone()))
             })
-            .take(100)
-            .collect();
-        Ok(SweepResult {
-            emails_deleted,
-            expired_holds,
-            due_syncs,
-        })
-    }
-
-    async fn claim_hold_sync(
-        &self,
-        tenant: TenantId,
-        node: NodeId,
-        now: OffsetDateTime,
-    ) -> Result<Option<HoldSyncClaim>> {
-        let mut inner = self.lock();
-        let Some((app, status)) = inner
-            .rows
-            .get(&(tenant, node))
-            .map(|r| (r.app_node_id, r.status))
-        else {
-            return Ok(None);
-        };
-        let Some(r) = inner.reports.get_mut(&(tenant, node)) else {
-            return Ok(None);
-        };
-        r.raw_hold_sync_seq += 1;
-        let abandoned = r
-            .raw_hold_sync_open_since
-            .is_some_and(|t| t < now - super::reports::ABANDONED_SYNC);
-        if r.raw_hold_sync_open == 0 || abandoned {
-            r.raw_hold_sync_open_since = Some(now);
-        }
-        r.raw_hold_sync_open = if abandoned {
-            1
-        } else {
-            r.raw_hold_sync_open + 1
-        };
-        Ok(Some(HoldSyncClaim {
-            app,
-            status,
-            report: r.clone(),
-            ticket: r.raw_hold_sync_seq,
-            finished_before: r.raw_hold_sync_fin,
-        }))
-    }
-
-    async fn finish_hold_sync(&self, claim: &HoldSyncClaim, applied: bool) -> Result<()> {
-        let key = (claim.report.tenant_id, claim.report.issue_node_id);
-        if let Some(r) = self.lock().reports.get_mut(&key) {
-            r.raw_hold_sync_due = !(applied
-                && r.raw_hold_gen == claim.report.raw_hold_gen
-                && r.raw_hold_sync_seq == claim.ticket
-                && r.raw_hold_sync_fin == claim.finished_before
-                && r.raw_hold_sync_open == 1);
-            r.raw_hold_sync_fin += 1;
-            if r.raw_hold_sync_open <= 1 {
-                r.raw_hold_sync_open_since = None;
-            }
-            r.raw_hold_sync_open = (r.raw_hold_sync_open - 1).max(0);
-        }
-        Ok(())
+            .take(limit.max(0) as usize)
+            .collect())
     }
 
     async fn app_name(&self, tenant: TenantId, app: NodeId) -> Result<Option<String>> {
@@ -614,16 +555,12 @@ impl IssueStore for MemoryIssueStore {
             match hold {
                 ReportHoldChange::Close { delete_email_at } => {
                     r.raw_copy_hold_until = None;
-                    r.raw_hold_sync_due = true;
-                    r.raw_hold_gen += 1;
                     if r.reporter_email.is_some() {
                         r.reporter_email_delete_at = Some(delete_email_at);
                     }
                 }
                 ReportHoldChange::Reopen { hold_until } => {
                     r.reporter_email_delete_at = None;
-                    r.raw_hold_sync_due = true;
-                    r.raw_hold_gen += 1;
                     r.raw_copy_hold_until = hold_until;
                 }
             }

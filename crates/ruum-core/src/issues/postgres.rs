@@ -8,9 +8,9 @@ use super::reveal::{
     reveal_requested_data,
 };
 use super::store::{
-    ExpiredHold, FullReportRow, HoldSyncClaim, IssueRow, IssueStore, KeyValue, NewFullReport,
-    NewReport, ReportHoldChange, ReportRow, RevealDecisionWrite, RevealRequestRow, RowFilter, Sort,
-    SortKey, SweepResult, VersionWrite, changed, in_trash, issue_created_data, precondition_failed,
+    ExpiredHold, FullReportRow, IssueRow, IssueStore, KeyValue, NewFullReport, NewReport,
+    ReportHoldChange, ReportRow, RevealDecisionWrite, RevealRequestRow, RowFilter, Sort, SortKey,
+    SweepResult, VersionWrite, changed, in_trash, issue_created_data, precondition_failed,
 };
 use super::{Assignee, AssigneeKind, IssueSource, IssueStatus};
 use crate::actor::{Actor, Context, PrincipalKind};
@@ -112,8 +112,7 @@ async fn insert(conn: &mut sqlx::PgConnection, row: &IssueRow) -> Result<bool> {
 const FULL_REPORT_COLS: &str = "tenant_id, issue_node_id, visit_id, reporter, reporter_member, \
     reporter_email, reporter_email_delete_at, choices, context, report_title, screenshot_node_id, \
     records, raw_records, raw_copy_hold_until, receipt_token_hash, receipt_expires_at, revealed, \
-    refused_fields, created_at, raw_hold_sync_due, raw_hold_gen, raw_hold_sync_seq, \
-    raw_hold_sync_fin, raw_hold_sync_open, raw_hold_sync_open_since";
+    refused_fields, created_at";
 
 fn full_report_of(r: &sqlx::postgres::PgRow) -> Result<FullReportRow> {
     let hash_bytes: Option<Vec<u8>> = r.try_get("receipt_token_hash")?;
@@ -150,12 +149,6 @@ fn full_report_of(r: &sqlx::postgres::PgRow) -> Result<FullReportRow> {
         revealed: r.try_get("revealed")?,
         refused_fields: r.try_get("refused_fields")?,
         created_at: r.try_get("created_at")?,
-        raw_hold_sync_due: r.try_get("raw_hold_sync_due")?,
-        raw_hold_gen: r.try_get("raw_hold_gen")?,
-        raw_hold_sync_seq: r.try_get("raw_hold_sync_seq")?,
-        raw_hold_sync_fin: r.try_get("raw_hold_sync_fin")?,
-        raw_hold_sync_open: r.try_get("raw_hold_sync_open")?,
-        raw_hold_sync_open_since: r.try_get("raw_hold_sync_open_since")?,
     })
 }
 
@@ -681,27 +674,7 @@ impl IssueStore for PgIssueStore {
         .bind(now)
         .fetch_all(&mut *tx)
         .await?;
-        let cols = FULL_REPORT_COLS
-            .split(", ")
-            .map(|c| format!("r.{}", c.trim()))
-            .collect::<Vec<_>>()
-            .join(", ");
-        let due = sqlx::query(sqlx::AssertSqlSafe(format!(
-            "select {cols}, i.app_node_id, i.status::text as issue_status from issue_reports r \
-             join issues i on i.tenant_id = r.tenant_id and i.node_id = r.issue_node_id \
-             where r.raw_hold_sync_due order by r.tenant_id, r.issue_node_id limit 100"
-        )))
-        .fetch_all(&mut *tx)
-        .await?;
         tx.commit().await?;
-        let mut due_syncs = Vec::with_capacity(due.len());
-        for r in &due {
-            let app: Option<Uuid> = r.try_get("app_node_id")?;
-            let status: String = r.try_get("issue_status")?;
-            let status = IssueStatus::parse(&status)
-                .ok_or_else(|| Error::Internal(format!("issue status {status}")))?;
-            due_syncs.push((app.map(NodeId), status, full_report_of(r)?));
-        }
         let mut expired_holds = Vec::with_capacity(rows.len());
         for r in rows {
             expired_holds.push(ExpiredHold {
@@ -714,76 +687,48 @@ impl IssueStore for PgIssueStore {
         Ok(SweepResult {
             emails_deleted,
             expired_holds,
-            due_syncs,
         })
     }
 
-    async fn claim_hold_sync(
+    async fn recent_reports(
         &self,
-        tenant: TenantId,
-        node: NodeId,
-        now: OffsetDateTime,
-    ) -> Result<Option<HoldSyncClaim>> {
-        let mut tx = begin_tenant(&self.pool, tenant).await?;
+        since: OffsetDateTime,
+        after: Option<(TenantId, NodeId)>,
+        limit: i64,
+    ) -> Result<Vec<(Option<NodeId>, IssueStatus, FullReportRow)>> {
+        let mut tx = self.pool.begin().await?;
+        sqlx::query("set local ruum.system = 'on'")
+            .execute(&mut *tx)
+            .await?;
         let cols = FULL_REPORT_COLS
             .split(", ")
             .map(|c| format!("r.{}", c.trim()))
             .collect::<Vec<_>>()
             .join(", ");
-        let row = sqlx::query(sqlx::AssertSqlSafe(format!(
-            "update issue_reports r set raw_hold_sync_seq = r.raw_hold_sync_seq + 1, \
-             raw_hold_sync_open = case when r.raw_hold_sync_open_since < $3 then 1 \
-             else r.raw_hold_sync_open + 1 end, \
-             raw_hold_sync_open_since = case when r.raw_hold_sync_open = 0 \
-             or r.raw_hold_sync_open_since < $3 then $4 else r.raw_hold_sync_open_since end \
-             from issues i where i.tenant_id = r.tenant_id and i.node_id = r.issue_node_id \
-             and r.tenant_id = $1 and r.issue_node_id = $2 \
-             returning {cols}, i.app_node_id, i.status::text as issue_status"
+        let (at, an) = after.map_or((None, None), |(t, n)| (Some(t.0), Some(n.0)));
+        let rows = sqlx::query(sqlx::AssertSqlSafe(format!(
+            "select {cols}, i.app_node_id, i.status::text as issue_status from issue_reports r \
+             join issues i on i.tenant_id = r.tenant_id and i.node_id = r.issue_node_id \
+             where r.created_at > $1 \
+             and ($2::uuid is null or (r.tenant_id, r.issue_node_id) > ($2, $3)) \
+             order by r.tenant_id, r.issue_node_id limit $4"
         )))
-        .bind(tenant.0)
-        .bind(node.0)
-        .bind(now - super::reports::ABANDONED_SYNC)
-        .bind(now)
-        .fetch_optional(&mut *tx)
+        .bind(since)
+        .bind(at)
+        .bind(an)
+        .bind(limit)
+        .fetch_all(&mut *tx)
         .await?;
         tx.commit().await?;
-        let Some(row) = row else {
-            return Ok(None);
-        };
-        let app: Option<Uuid> = row.try_get("app_node_id")?;
-        let status: String = row.try_get("issue_status")?;
-        let status = IssueStatus::parse(&status)
-            .ok_or_else(|| Error::Internal(format!("issue status {status}")))?;
-        Ok(Some(HoldSyncClaim {
-            app: app.map(NodeId),
-            status,
-            report: full_report_of(&row)?,
-            ticket: row.try_get("raw_hold_sync_seq")?,
-            finished_before: row.try_get("raw_hold_sync_fin")?,
-        }))
-    }
-
-    async fn finish_hold_sync(&self, claim: &HoldSyncClaim, applied: bool) -> Result<()> {
-        let mut tx = begin_tenant(&self.pool, claim.report.tenant_id).await?;
-        sqlx::query(
-            "update issue_reports set raw_hold_sync_due = not ($6 and raw_hold_gen = $3 \
-             and raw_hold_sync_seq = $4 and raw_hold_sync_fin = $5 and raw_hold_sync_open = 1), \
-             raw_hold_sync_fin = raw_hold_sync_fin + 1, \
-             raw_hold_sync_open = greatest(raw_hold_sync_open - 1, 0), \
-             raw_hold_sync_open_since = case when raw_hold_sync_open <= 1 then null \
-             else raw_hold_sync_open_since end \
-             where tenant_id = $1 and issue_node_id = $2",
-        )
-        .bind(claim.report.tenant_id.0)
-        .bind(claim.report.issue_node_id.0)
-        .bind(claim.report.raw_hold_gen)
-        .bind(claim.ticket)
-        .bind(claim.finished_before)
-        .bind(applied)
-        .execute(&mut *tx)
-        .await?;
-        tx.commit().await?;
-        Ok(())
+        let mut out = Vec::with_capacity(rows.len());
+        for r in &rows {
+            let app: Option<Uuid> = r.try_get("app_node_id")?;
+            let status: String = r.try_get("issue_status")?;
+            let status = IssueStatus::parse(&status)
+                .ok_or_else(|| Error::Internal(format!("issue status {status}")))?;
+            out.push((app.map(NodeId), status, full_report_of(r)?));
+        }
+        Ok(out)
     }
 
     async fn app_name(&self, tenant: TenantId, app: NodeId) -> Result<Option<String>> {
@@ -904,7 +849,6 @@ impl IssueStore for PgIssueStore {
                 ReportHoldChange::Close { delete_email_at } => {
                     sqlx::query(
                         "update issue_reports set raw_copy_hold_until = null, \
-                         raw_hold_sync_due = true, raw_hold_gen = raw_hold_gen + 1, \
                          reporter_email_delete_at = case when reporter_email is not null \
                          then $3 else null end \
                          where tenant_id = $1 and issue_node_id = $2",
@@ -918,8 +862,7 @@ impl IssueStore for PgIssueStore {
                 ReportHoldChange::Reopen { hold_until } => {
                     sqlx::query(
                         "update issue_reports set raw_copy_hold_until = $3, \
-                         reporter_email_delete_at = null, raw_hold_sync_due = true, \
-                         raw_hold_gen = raw_hold_gen + 1 \
+                         reporter_email_delete_at = null \
                          where tenant_id = $1 and issue_node_id = $2",
                     )
                     .bind(ctx.tenant.0)
@@ -1337,6 +1280,25 @@ mod tests {
             .unwrap();
         assert_eq!(swept.emails_deleted, 1);
         assert_eq!(swept.expired_holds.len(), 1);
+
+        // The report sweep's page of recent reports (all tenants, keyset after a key).
+        let recent = store
+            .recent_reports(now - time::Duration::days(1), None, 10)
+            .await
+            .unwrap();
+        assert_eq!(recent.len(), 1);
+        assert_eq!(recent[0].1, IssueStatus::Open);
+        assert_eq!(recent[0].2.issue_node_id, issue);
+        let next = store
+            .recent_reports(now - time::Duration::days(1), Some((tenant, issue)), 10)
+            .await
+            .unwrap();
+        assert!(next.is_empty());
+        let old = store
+            .recent_reports(now + time::Duration::days(1), None, 10)
+            .await
+            .unwrap();
+        assert!(old.is_empty());
         let after = store.report_full(tenant, issue).await.unwrap().unwrap();
         assert!(after.reporter_email.is_none());
         assert!(after.reporter_email_delete_at.is_none());

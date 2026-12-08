@@ -41,9 +41,8 @@ pub const RECEIPT_TOKEN_PREFIX: &str = "ruum_rcpt_";
 /// How often the background sweeper checks for due `reporter_email` deletions and expired holds.
 pub const SWEEP_EVERY: std::time::Duration = std::time::Duration::from_secs(300);
 
-/// A hold sync claimed longer ago than this and not finished counts as abandoned (a crash
-/// between claim and finish). An O-3b hold call takes seconds; the pool times out sooner.
-pub const ABANDONED_SYNC: Duration = Duration::minutes(10);
+/// Reports per page of the hold sync of the report sweep.
+pub const SYNC_PAGE: i64 = 200;
 
 /// Hint of `409 conflict` when the encrypted raw copy is no longer available.
 pub const RAW_COPY_GONE_HINT: &str = "raw_copy_gone";
@@ -445,7 +444,7 @@ impl std::fmt::Debug for FiledReport {
 pub struct ReportSweep {
     pub emails_deleted: u64,
     pub holds_expired: u64,
-    /// O-3b holds the sweep synced with their issue's status (after a failed or stale sync).
+    /// Reports of the last 30 days whose O-3b hold the sweep set to their issue's status.
     pub holds_synced: u64,
 }
 
@@ -658,43 +657,43 @@ impl IssueService {
         Ok(None)
     }
 
-    /// Makes the O-3b hold of one report follow its last committed status: released when the
-    /// issue is closed, held until `raw_copy_hold_until` when it is open. The sync claims a
-    /// ticket with the state it reads, applies it without holding a database lock or connection,
-    /// and its finish clears `raw_hold_sync_due` only when nothing came in between (a status
-    /// change, a later claim, another finish) and no other claim is open; else the report
-    /// sweep syncs again
-    /// ([`super::store::IssueStore::finish_hold_sync`]). `false` when the issue has no report.
+    /// Makes the O-3b hold of one report follow its issue's status as read: released when the
+    /// issue is closed, held until `raw_copy_hold_until` when it is open. O-3b's hold call is
+    /// idempotent and keeps its 30-day ceiling.
     async fn sync_report_hold(
         &self,
         s: &Services,
-        tenant: TenantId,
-        issue: NodeId,
+        app: Option<NodeId>,
+        status: super::IssueStatus,
+        report: &FullReportRow,
         now: OffsetDateTime,
-    ) -> Result<bool> {
-        let Some(claim) = self.store().claim_hold_sync(tenant, issue, now).await? else {
-            return Ok(false);
+    ) -> Result<()> {
+        let Some(raw) = report_raw_copy(report.tenant_id, app, report) else {
+            return Ok(());
         };
-        if let Some(raw) = report_raw_copy(tenant, claim.app, &claim.report) {
-            let until = if claim.status == super::IssueStatus::Closed {
-                None
-            } else {
-                claim.report.raw_copy_hold_until.filter(|t| *t > now)
-            };
-            if let Err(e) = self.raw_copy(s).hold(&raw, until).await {
-                // The claim ends either way; the flag stays set for the sweep.
-                self.store().finish_hold_sync(&claim, false).await?;
-                return Err(e);
-            }
-        }
-        self.store().finish_hold_sync(&claim, true).await?;
-        Ok(true)
+        let until = if status == super::IssueStatus::Closed {
+            None
+        } else {
+            report.raw_copy_hold_until.filter(|t| *t > now)
+        };
+        self.raw_copy(s).hold(&raw, until).await
     }
 
-    /// [`Self::sync_report_hold`] for `issue` after its status write committed. A failure is
-    /// logged; the flag stays set and the report sweep retries.
+    /// [`Self::sync_report_hold`] for `issue` right after its status write committed, from
+    /// fresh reads. A failure is logged; the report sweep syncs every recent report anyway.
     pub(crate) async fn sync_hold(&self, s: &Services, tenant: TenantId, issue: NodeId) {
-        if let Err(e) = self.sync_report_hold(s, tenant, issue, crate::now()).await {
+        let result = async {
+            let (Some(row), Some(report)) = (
+                self.store().get(tenant, issue).await?,
+                self.store().report_full(tenant, issue).await?,
+            ) else {
+                return Ok(());
+            };
+            self.sync_report_hold(s, row.app_node_id, row.status, &report, crate::now())
+                .await
+        }
+        .await;
+        if let Err(e) = result {
             tracing::warn!(
                 %tenant,
                 %issue,
@@ -705,24 +704,33 @@ impl IssueService {
     }
 
     /// Deletes due `reporter_email` values (30 days after close), clears the shown hold time of
-    /// holds that reached their end (O-3b ends a hold at its `until` by itself), and syncs the
-    /// O-3b holds that do not follow their issue's status yet (a failed or stale sync).
+    /// holds that reached their end (O-3b ends a hold at its `until` by itself), and makes the
+    /// O-3b hold of every report of the last 30 days follow its issue's status. A sync after a
+    /// status change that failed, crashed or raced with another one is therefore corrected by
+    /// the next sweep, at most [`SWEEP_EVERY`] later (Kimi reviews of X-2: no flag protocol, so
+    /// nothing can leave a report out of the sweep).
     pub async fn sweep_reports(&self, s: &Services, now: OffsetDateTime) -> Result<ReportSweep> {
         let res = self.store().sweep_reports(now).await?;
+        let since = now - MAX_RAW_COPY_HOLD - Duration::days(1);
+        let mut after = None;
         let mut holds_synced = 0;
-        for (_, _, report) in res.due_syncs {
-            match self
-                .sync_report_hold(s, report.tenant_id, report.issue_node_id, now)
-                .await
-            {
-                Ok(true) => holds_synced += 1,
-                Ok(false) => {}
-                Err(e) => tracing::warn!(
-                    tenant = %report.tenant_id,
-                    issue = %report.issue_node_id,
-                    error = %e,
-                    "syncing a raw-copy hold failed; the next sweep retries"
-                ),
+        loop {
+            let page = self.store().recent_reports(since, after, SYNC_PAGE).await?;
+            let full = page.len() as i64 == SYNC_PAGE;
+            for (app, status, report) in &page {
+                match self.sync_report_hold(s, *app, *status, report, now).await {
+                    Ok(()) => holds_synced += 1,
+                    Err(e) => tracing::warn!(
+                        tenant = %report.tenant_id,
+                        issue = %report.issue_node_id,
+                        error = %e,
+                        "syncing a raw-copy hold failed; the next sweep retries"
+                    ),
+                }
+            }
+            match page.last() {
+                Some((_, _, r)) if full => after = Some((r.tenant_id, r.issue_node_id)),
+                _ => break,
             }
         }
         Ok(ReportSweep {

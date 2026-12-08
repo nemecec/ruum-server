@@ -145,18 +145,6 @@ pub struct FullReportRow {
     pub revealed: Value,
     pub refused_fields: Vec<String>,
     pub created_at: OffsetDateTime,
-    /// The O-3b hold has not been synced with the last committed status yet.
-    pub raw_hold_sync_due: bool,
-    /// Counts the status changes that move the hold (close, reopen).
-    pub raw_hold_gen: i64,
-    /// Counts the claimed hold syncs.
-    pub raw_hold_sync_seq: i64,
-    /// Counts the finished hold syncs.
-    pub raw_hold_sync_fin: i64,
-    /// Claimed hold syncs that have not finished (abandoned ones count until
-    /// [`super::reports::ABANDONED_SYNC`] after `raw_hold_sync_open_since`).
-    pub raw_hold_sync_open: i32,
-    pub raw_hold_sync_open_since: Option<OffsetDateTime>,
 }
 
 impl FullReportRow {
@@ -243,26 +231,11 @@ pub struct ExpiredHold {
     pub visit_id: String,
 }
 
-/// A claimed hold sync ([`IssueStore::claim_hold_sync`]): the state read with the claim.
-#[derive(Clone, Debug)]
-pub struct HoldSyncClaim {
-    pub app: Option<NodeId>,
-    pub status: IssueStatus,
-    pub report: FullReportRow,
-    /// `raw_hold_sync_seq` after this claim.
-    pub ticket: i64,
-    /// `raw_hold_sync_fin` at the claim.
-    pub finished_before: i64,
-}
-
 /// Result of [`IssueStore::sweep_reports`].
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct SweepResult {
     pub emails_deleted: u64,
     pub expired_holds: Vec<ExpiredHold>,
-    /// Reports whose O-3b hold is not synced with the status (at most a page), with the app and
-    /// the status of their issue.
-    pub due_syncs: Vec<(Option<NodeId>, IssueStatus, FullReportRow)>,
 }
 
 /// A new report row: for tests and the fixtures until X-2 and G-4 write reports.
@@ -512,23 +485,14 @@ pub trait IssueStore: Send + Sync {
     /// `raw_copy_hold_until` values (`<= now`).
     async fn sweep_reports(&self, now: OffsetDateTime) -> Result<SweepResult>;
 
-    /// Claims a hold sync of the report of `node` at `now`: counts `raw_hold_sync_seq` and
-    /// `raw_hold_sync_open` up (open claims older than [`super::reports::ABANDONED_SYNC`] are
-    /// dropped first) and reads the issue's app and status with the report row, in one short
-    /// transaction (no lock is kept). `None` when the issue has no report row.
-    async fn claim_hold_sync(
+    /// A page of the reports filed after `since` (all tenants, the report sweep), after the
+    /// key `after`, with the app and the status of their issue.
+    async fn recent_reports(
         &self,
-        tenant: TenantId,
-        node: NodeId,
-        now: OffsetDateTime,
-    ) -> Result<Option<HoldSyncClaim>>;
-
-    /// Ends a claimed sync: counts `raw_hold_sync_fin` up and `raw_hold_sync_open` down, and
-    /// clears `raw_hold_sync_due` only when the generation and the ticket are unchanged, no
-    /// other sync finished since the claim and no other claim is open; else sets it, so the
-    /// report sweep syncs again. `applied` is false when the O-3b call failed: the claim ends
-    /// and the flag stays set.
-    async fn finish_hold_sync(&self, claim: &HoldSyncClaim, applied: bool) -> Result<()>;
+        since: OffsetDateTime,
+        after: Option<(TenantId, NodeId)>,
+        limit: i64,
+    ) -> Result<Vec<(Option<NodeId>, IssueStatus, FullReportRow)>>;
 
     /// Display name (node name) of an app in this tenant, for reveal-request emails.
     async fn app_name(&self, tenant: TenantId, app: NodeId) -> Result<Option<String>>;
