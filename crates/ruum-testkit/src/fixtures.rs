@@ -1099,15 +1099,32 @@ mod seed {
             .await;
             let (s2, c, id) = (s.clone(), member_ctx.clone(), t.database);
             if let Some(point) = step("database restore point", async move {
-                s2.databases
-                    .create_restore_point(
-                        &c,
-                        id,
-                        ruum_core::databases::backups::CreatePoint {
-                            label: "Fixture checkpoint".into(),
-                        },
-                    )
-                    .await
+                // The migration lock is busy now and then while many worlds seed at once (the
+                // permission suite on Postgres): `503 database_not_ready` is retryable, so retry
+                // it before the step gives up (CI of D-4 review fixes).
+                let mut tries = 0;
+                loop {
+                    let made = s2
+                        .databases
+                        .create_restore_point(
+                            &c,
+                            id,
+                            ruum_core::databases::backups::CreatePoint {
+                                label: "Fixture checkpoint".into(),
+                            },
+                        )
+                        .await;
+                    match made {
+                        Err(e)
+                            if tries < 10
+                                && e.to_api().code == ruum_core::ErrorCode::DatabaseNotReady =>
+                        {
+                            tries += 1;
+                            tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+                        }
+                        other => break other,
+                    }
+                }
             })
             .await
             {
