@@ -2326,25 +2326,40 @@ async fn the_hold_follows_the_committed_status_and_the_sweep_retries() {
     let s3 = w.s.issues.sweep_reports(&w.s, crate::now()).await.unwrap();
     assert_eq!(s3.holds_synced, 0);
 
-    // A sync in progress (it read the closed state and holds the report's lock) and a reopen
-    // at the same time: the reopen's status write waits for the sync, so the stale release
-    // lands first and the reopen's own sync holds again afterwards (Kimi re-check 2).
-    let stale = store.begin_hold_sync(t, i).await.unwrap().unwrap();
-    assert_eq!(stale.state().1, IssueStatus::Closed);
-    let stale_raw = reports::report_raw_copy(t, Some(app), stale.state().2).unwrap();
-    let raw2 = raw.clone();
-    let member = w.m();
-    let (reopened, ()) = tokio::join!(
-        w.update(&member, i, json!({ "status": "open" })),
-        async move {
-            tokio::task::yield_now().await;
-            reports::RawCopy::hold(raw2.as_ref(), &stale_raw, None)
-                .await
-                .unwrap();
-            stale.finish().await.unwrap();
-        }
+    // Kimi re-check 2: a stale sync (claimed in the closed state) and the reopen's sync
+    // interleave as "newer applies, stale applies, stale finishes, newer finishes". The stale
+    // release lands last, so the newer finish must not clear the flag; the sweep holds again.
+    let stale = store.claim_hold_sync(t, i).await.unwrap().unwrap();
+    assert_eq!(stale.status, IssueStatus::Closed);
+    w.update(&w.m(), i, json!({ "status": "open" }))
+        .await
+        .unwrap();
+    // The reopen's own sync ran in `update` (claim, hold, finish). Model the interleaving with
+    // explicit claims: a newer claim, the stale release, the stale finish, the newer finish.
+    let newer = store.claim_hold_sync(t, i).await.unwrap().unwrap();
+    assert_eq!(newer.status, IssueStatus::Open);
+    let located = reports::report_raw_copy(t, Some(app), &newer.report).unwrap();
+    reports::RawCopy::hold(raw.as_ref(), &located, newer.report.raw_copy_hold_until)
+        .await
+        .unwrap();
+    reports::RawCopy::hold(raw.as_ref(), &located, None)
+        .await
+        .unwrap();
+    store.finish_hold_sync(&stale).await.unwrap();
+    store.finish_hold_sync(&newer).await.unwrap();
+    assert!(
+        raw.hold_until(t, i).is_none(),
+        "the stale release landed last"
     );
-    reopened.unwrap();
-    assert!(raw.hold_until(t, i).is_some(), "the reopen's hold survives");
+    assert!(
+        row().await.raw_hold_sync_due,
+        "the newer finish saw the other finish"
+    );
+    let s4 = w.s.issues.sweep_reports(&w.s, crate::now()).await.unwrap();
+    assert_eq!(s4.holds_synced, 1);
+    assert!(
+        raw.hold_until(t, i).is_some(),
+        "the sweep held again for the open issue"
+    );
     assert!(!row().await.raw_hold_sync_due);
 }

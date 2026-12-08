@@ -22,11 +22,14 @@ alter table issue_reports
     add column if not exists raw_records jsonb not null default '[]'::jsonb,
     -- The O-3b hold must follow the last committed status (released when closed, held until
     -- `raw_copy_hold_until` when open). A close or reopen sets `raw_hold_sync_due` and counts
-    -- `raw_hold_gen` up in the status write; a sync that read generation g clears the flag only
-    -- when the generation is still g, so a stale sync leaves it set and the report sweep
-    -- reconciles again.
+    -- `raw_hold_gen` up in the status write. A sync claims a ticket (`raw_hold_sync_seq`) with
+    -- the state it reads, applies it to O-3b without holding a lock, and clears the flag only
+    -- when no status change, no later claim and no other finish (`raw_hold_sync_fin`) came in
+    -- between; else the flag stays set and the report sweep syncs again.
     add column if not exists raw_hold_sync_due boolean not null default false,
-    add column if not exists raw_hold_gen bigint not null default 0;
+    add column if not exists raw_hold_gen bigint not null default 0,
+    add column if not exists raw_hold_sync_seq bigint not null default 0,
+    add column if not exists raw_hold_sync_fin bigint not null default 0;
 
 create index if not exists issue_reports_hold_sync_idx
     on issue_reports (tenant_id, issue_node_id) where raw_hold_sync_due;
