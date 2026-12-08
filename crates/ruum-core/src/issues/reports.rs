@@ -41,6 +41,10 @@ pub const RECEIPT_TOKEN_PREFIX: &str = "ruum_rcpt_";
 /// How often the background sweeper checks for due `reporter_email` deletions and expired holds.
 pub const SWEEP_EVERY: std::time::Duration = std::time::Duration::from_secs(300);
 
+/// A hold sync claimed longer ago than this and not finished counts as abandoned (a crash
+/// between claim and finish). An O-3b hold call takes seconds; the pool times out sooner.
+pub const ABANDONED_SYNC: Duration = Duration::minutes(10);
+
 /// Hint of `409 conflict` when the encrypted raw copy is no longer available.
 pub const RAW_COPY_GONE_HINT: &str = "raw_copy_gone";
 
@@ -658,7 +662,8 @@ impl IssueService {
     /// issue is closed, held until `raw_copy_hold_until` when it is open. The sync claims a
     /// ticket with the state it reads, applies it without holding a database lock or connection,
     /// and its finish clears `raw_hold_sync_due` only when nothing came in between (a status
-    /// change, a later claim, another finish); else the report sweep syncs again
+    /// change, a later claim, another finish) and no other claim is open; else the report
+    /// sweep syncs again
     /// ([`super::store::IssueStore::finish_hold_sync`]). `false` when the issue has no report.
     async fn sync_report_hold(
         &self,
@@ -667,7 +672,7 @@ impl IssueService {
         issue: NodeId,
         now: OffsetDateTime,
     ) -> Result<bool> {
-        let Some(claim) = self.store().claim_hold_sync(tenant, issue).await? else {
+        let Some(claim) = self.store().claim_hold_sync(tenant, issue, now).await? else {
             return Ok(false);
         };
         if let Some(raw) = report_raw_copy(tenant, claim.app, &claim.report) {
@@ -676,9 +681,13 @@ impl IssueService {
             } else {
                 claim.report.raw_copy_hold_until.filter(|t| *t > now)
             };
-            self.raw_copy(s).hold(&raw, until).await?;
+            if let Err(e) = self.raw_copy(s).hold(&raw, until).await {
+                // The claim ends either way; the flag stays set for the sweep.
+                self.store().finish_hold_sync(&claim, false).await?;
+                return Err(e);
+            }
         }
-        self.store().finish_hold_sync(&claim).await?;
+        self.store().finish_hold_sync(&claim, true).await?;
         Ok(true)
     }
 

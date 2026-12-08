@@ -185,6 +185,8 @@ impl IssueStore for MemoryIssueStore {
                 raw_hold_gen: 0,
                 raw_hold_sync_seq: 0,
                 raw_hold_sync_fin: 0,
+                raw_hold_sync_open: 0,
+                raw_hold_sync_open_since: None,
             },
         );
         Ok(())
@@ -238,6 +240,8 @@ impl IssueStore for MemoryIssueStore {
                 raw_hold_gen: 0,
                 raw_hold_sync_seq: 0,
                 raw_hold_sync_fin: 0,
+                raw_hold_sync_open: 0,
+                raw_hold_sync_open_since: None,
             },
         );
         Ok(())
@@ -444,6 +448,7 @@ impl IssueStore for MemoryIssueStore {
         &self,
         tenant: TenantId,
         node: NodeId,
+        now: OffsetDateTime,
     ) -> Result<Option<HoldSyncClaim>> {
         let mut inner = self.lock();
         let Some((app, status)) = inner
@@ -457,6 +462,17 @@ impl IssueStore for MemoryIssueStore {
             return Ok(None);
         };
         r.raw_hold_sync_seq += 1;
+        let abandoned = r
+            .raw_hold_sync_open_since
+            .is_some_and(|t| t < now - super::reports::ABANDONED_SYNC);
+        if r.raw_hold_sync_open == 0 || abandoned {
+            r.raw_hold_sync_open_since = Some(now);
+        }
+        r.raw_hold_sync_open = if abandoned {
+            1
+        } else {
+            r.raw_hold_sync_open + 1
+        };
         Ok(Some(HoldSyncClaim {
             app,
             status,
@@ -466,13 +482,19 @@ impl IssueStore for MemoryIssueStore {
         }))
     }
 
-    async fn finish_hold_sync(&self, claim: &HoldSyncClaim) -> Result<()> {
+    async fn finish_hold_sync(&self, claim: &HoldSyncClaim, applied: bool) -> Result<()> {
         let key = (claim.report.tenant_id, claim.report.issue_node_id);
         if let Some(r) = self.lock().reports.get_mut(&key) {
-            r.raw_hold_sync_due = !(r.raw_hold_gen == claim.report.raw_hold_gen
+            r.raw_hold_sync_due = !(applied
+                && r.raw_hold_gen == claim.report.raw_hold_gen
                 && r.raw_hold_sync_seq == claim.ticket
-                && r.raw_hold_sync_fin == claim.finished_before);
+                && r.raw_hold_sync_fin == claim.finished_before
+                && r.raw_hold_sync_open == 1);
             r.raw_hold_sync_fin += 1;
+            if r.raw_hold_sync_open <= 1 {
+                r.raw_hold_sync_open_since = None;
+            }
+            r.raw_hold_sync_open = (r.raw_hold_sync_open - 1).max(0);
         }
         Ok(())
     }

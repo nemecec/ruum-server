@@ -2329,14 +2329,22 @@ async fn the_hold_follows_the_committed_status_and_the_sweep_retries() {
     // Kimi re-check 2: a stale sync (claimed in the closed state) and the reopen's sync
     // interleave as "newer applies, stale applies, stale finishes, newer finishes". The stale
     // release lands last, so the newer finish must not clear the flag; the sweep holds again.
-    let stale = store.claim_hold_sync(t, i).await.unwrap().unwrap();
+    let stale = store
+        .claim_hold_sync(t, i, crate::now())
+        .await
+        .unwrap()
+        .unwrap();
     assert_eq!(stale.status, IssueStatus::Closed);
     w.update(&w.m(), i, json!({ "status": "open" }))
         .await
         .unwrap();
     // The reopen's own sync ran in `update` (claim, hold, finish). Model the interleaving with
     // explicit claims: a newer claim, the stale release, the stale finish, the newer finish.
-    let newer = store.claim_hold_sync(t, i).await.unwrap().unwrap();
+    let newer = store
+        .claim_hold_sync(t, i, crate::now())
+        .await
+        .unwrap()
+        .unwrap();
     assert_eq!(newer.status, IssueStatus::Open);
     let located = reports::report_raw_copy(t, Some(app), &newer.report).unwrap();
     reports::RawCopy::hold(raw.as_ref(), &located, newer.report.raw_copy_hold_until)
@@ -2345,8 +2353,8 @@ async fn the_hold_follows_the_committed_status_and_the_sweep_retries() {
     reports::RawCopy::hold(raw.as_ref(), &located, None)
         .await
         .unwrap();
-    store.finish_hold_sync(&stale).await.unwrap();
-    store.finish_hold_sync(&newer).await.unwrap();
+    store.finish_hold_sync(&stale, true).await.unwrap();
+    store.finish_hold_sync(&newer, true).await.unwrap();
     assert!(
         raw.hold_until(t, i).is_none(),
         "the stale release landed last"
@@ -2362,4 +2370,40 @@ async fn the_hold_follows_the_committed_status_and_the_sweep_retries() {
         "the sweep held again for the open issue"
     );
     assert!(!row().await.raw_hold_sync_due);
+
+    // Kimi re-check 4: the newer sync finishes first while an older, opposite one is still open
+    // and never finishes (a crash). The newer finish keeps the flag; the sweep keeps it while the
+    // old claim may still apply, and syncs to the status once the claim counts as abandoned.
+    let older = store
+        .claim_hold_sync(t, i, crate::now())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(older.status, IssueStatus::Open);
+    w.update(&w.m(), i, json!({ "status": "closed" }))
+        .await
+        .unwrap();
+    assert!(
+        row().await.raw_hold_sync_due,
+        "the older claim is still open"
+    );
+    let located = reports::report_raw_copy(t, Some(app), &older.report).unwrap();
+    reports::RawCopy::hold(raw.as_ref(), &located, older.report.raw_copy_hold_until)
+        .await
+        .unwrap();
+    // `older` never finishes.
+    let s5 = w.s.issues.sweep_reports(&w.s, crate::now()).await.unwrap();
+    assert_eq!(s5.holds_synced, 1);
+    assert!(raw.hold_until(t, i).is_none());
+    assert!(
+        row().await.raw_hold_sync_due,
+        "still open within the abandonment time"
+    );
+    let later = crate::now() + reports::ABANDONED_SYNC + time::Duration::minutes(1);
+    w.s.issues.sweep_reports(&w.s, later).await.unwrap();
+    assert!(raw.hold_until(t, i).is_none());
+    assert!(
+        !row().await.raw_hold_sync_due,
+        "the abandoned claim no longer counts"
+    );
 }

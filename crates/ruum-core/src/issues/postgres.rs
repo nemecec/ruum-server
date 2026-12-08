@@ -113,7 +113,7 @@ const FULL_REPORT_COLS: &str = "tenant_id, issue_node_id, visit_id, reporter, re
     reporter_email, reporter_email_delete_at, choices, context, report_title, screenshot_node_id, \
     records, raw_records, raw_copy_hold_until, receipt_token_hash, receipt_expires_at, revealed, \
     refused_fields, created_at, raw_hold_sync_due, raw_hold_gen, raw_hold_sync_seq, \
-    raw_hold_sync_fin";
+    raw_hold_sync_fin, raw_hold_sync_open, raw_hold_sync_open_since";
 
 fn full_report_of(r: &sqlx::postgres::PgRow) -> Result<FullReportRow> {
     let hash_bytes: Option<Vec<u8>> = r.try_get("receipt_token_hash")?;
@@ -154,6 +154,8 @@ fn full_report_of(r: &sqlx::postgres::PgRow) -> Result<FullReportRow> {
         raw_hold_gen: r.try_get("raw_hold_gen")?,
         raw_hold_sync_seq: r.try_get("raw_hold_sync_seq")?,
         raw_hold_sync_fin: r.try_get("raw_hold_sync_fin")?,
+        raw_hold_sync_open: r.try_get("raw_hold_sync_open")?,
+        raw_hold_sync_open_since: r.try_get("raw_hold_sync_open_since")?,
     })
 }
 
@@ -720,6 +722,7 @@ impl IssueStore for PgIssueStore {
         &self,
         tenant: TenantId,
         node: NodeId,
+        now: OffsetDateTime,
     ) -> Result<Option<HoldSyncClaim>> {
         let mut tx = begin_tenant(&self.pool, tenant).await?;
         let cols = FULL_REPORT_COLS
@@ -728,13 +731,19 @@ impl IssueStore for PgIssueStore {
             .collect::<Vec<_>>()
             .join(", ");
         let row = sqlx::query(sqlx::AssertSqlSafe(format!(
-            "update issue_reports r set raw_hold_sync_seq = r.raw_hold_sync_seq + 1 \
+            "update issue_reports r set raw_hold_sync_seq = r.raw_hold_sync_seq + 1, \
+             raw_hold_sync_open = case when r.raw_hold_sync_open_since < $3 then 1 \
+             else r.raw_hold_sync_open + 1 end, \
+             raw_hold_sync_open_since = case when r.raw_hold_sync_open = 0 \
+             or r.raw_hold_sync_open_since < $3 then $4 else r.raw_hold_sync_open_since end \
              from issues i where i.tenant_id = r.tenant_id and i.node_id = r.issue_node_id \
              and r.tenant_id = $1 and r.issue_node_id = $2 \
              returning {cols}, i.app_node_id, i.status::text as issue_status"
         )))
         .bind(tenant.0)
         .bind(node.0)
+        .bind(now - super::reports::ABANDONED_SYNC)
+        .bind(now)
         .fetch_optional(&mut *tx)
         .await?;
         tx.commit().await?;
@@ -754,12 +763,15 @@ impl IssueStore for PgIssueStore {
         }))
     }
 
-    async fn finish_hold_sync(&self, claim: &HoldSyncClaim) -> Result<()> {
+    async fn finish_hold_sync(&self, claim: &HoldSyncClaim, applied: bool) -> Result<()> {
         let mut tx = begin_tenant(&self.pool, claim.report.tenant_id).await?;
         sqlx::query(
-            "update issue_reports set raw_hold_sync_due = not (raw_hold_gen = $3 \
-             and raw_hold_sync_seq = $4 and raw_hold_sync_fin = $5), \
-             raw_hold_sync_fin = raw_hold_sync_fin + 1 \
+            "update issue_reports set raw_hold_sync_due = not ($6 and raw_hold_gen = $3 \
+             and raw_hold_sync_seq = $4 and raw_hold_sync_fin = $5 and raw_hold_sync_open = 1), \
+             raw_hold_sync_fin = raw_hold_sync_fin + 1, \
+             raw_hold_sync_open = greatest(raw_hold_sync_open - 1, 0), \
+             raw_hold_sync_open_since = case when raw_hold_sync_open <= 1 then null \
+             else raw_hold_sync_open_since end \
              where tenant_id = $1 and issue_node_id = $2",
         )
         .bind(claim.report.tenant_id.0)
@@ -767,6 +779,7 @@ impl IssueStore for PgIssueStore {
         .bind(claim.report.raw_hold_gen)
         .bind(claim.ticket)
         .bind(claim.finished_before)
+        .bind(applied)
         .execute(&mut *tx)
         .await?;
         tx.commit().await?;
