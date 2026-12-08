@@ -506,6 +506,8 @@ impl Pg {
         ruum_core::telemetry::query::install_postgres(&mut s, pool.clone());
         // The setups of `instantiateTemplate` (card L-2).
         s.template_setups = Arc::new(ruum_core::templates::setup::PgSetupStore::new(pool.clone()));
+        // Project publications (card V-1a).
+        ruum_core::publication::install_postgres(&mut s, pool.clone());
         s
     }
 

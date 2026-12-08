@@ -178,9 +178,10 @@ jobs:
       # Card X-1: --test issues (the issue cases on the in-memory services).
       # Card L-2: --test templates_setup (the cases of tests/common/templates.rs).
       # Card B-3a: --test apps_apis (the partner API key cases of tests/common/apps_apis.rs).
+      # Card V-1a: --test publication (the public-project cases of tests/common/publication.rs).
       - name: Tenant isolation and permission matrix (in-memory services)
         if: matrix.part == 'suites'
-        run: cargo test -p ruum-testkit --no-fail-fast --test isolation --test permissions --test databases_d1 --test databases_guests --test databases_agents --test databases_nodes --test databases_statements --test databases_classes_api --test databases_grants_api --test databases_approvals_api --test databases_query_api --test apps_settings --test apps_deployments --test apps_publish --test apps_roles --test apps_bindings --test apps_telemetry --test apps_approvals --test apps_apis --test issues --test apps_meta --test privacy --test gateway --test runtime_api --test names --test batch --test templates_setup --locked -- --nocapture
+        run: cargo test -p ruum-testkit --no-fail-fast --test isolation --test permissions --test databases_d1 --test databases_guests --test databases_agents --test databases_nodes --test databases_statements --test databases_classes_api --test databases_grants_api --test databases_approvals_api --test databases_query_api --test apps_settings --test apps_deployments --test apps_publish --test apps_roles --test apps_bindings --test apps_telemetry --test apps_approvals --test apps_apis --test issues --test apps_meta --test privacy --test gateway --test runtime_api --test names --test batch --test templates_setup --test publication --locked -- --nocapture
       # The data cluster (as in the unit job): the privacy suite runs its Postgres cases on the
       # Postgres engine (card Q-2); without it they fail in CI, never skip.
       - name: Start the data cluster (postgres-data)
@@ -205,6 +206,7 @@ jobs:
       # Card X-1: --test issues (the issue cases on the Postgres stores).
       # Card L-2: --test templates_setup, as above.
       # Card B-3a: --test apps_apis, as above.
+      # Card V-1a: --test publication, as above.
       # Card OPS-5: the part "suites" runs the permission suite's other tests here; its matrix
       # runs in the shards below.
       - name: Tenant isolation and permission matrix (Postgres stores)
@@ -215,7 +217,7 @@ jobs:
           RUUM_DBHOST_URL: postgres://ruum_dbhost:ci-dbhost@127.0.0.1:5435/postgres
         run: |
           cargo test -p ruum-testkit --locked --test permissions -- --skip permission_matrix --nocapture
-          cargo test -p ruum-testkit --no-fail-fast --test isolation --test databases_d1 --test databases_guests --test databases_agents --test databases_nodes --test databases_statements --test databases_classes_api --test databases_grants_api --test databases_approvals_api --test databases_query_api --test apps_settings --test apps_deployments --test apps_publish --test apps_roles --test apps_bindings --test apps_telemetry --test apps_approvals --test apps_apis --test issues --test apps_meta --test privacy --test gateway --test runtime_api --test names --test batch --test templates_setup --locked -- --nocapture
+          cargo test -p ruum-testkit --no-fail-fast --test isolation --test databases_d1 --test databases_guests --test databases_agents --test databases_nodes --test databases_statements --test databases_classes_api --test databases_grants_api --test databases_approvals_api --test databases_query_api --test apps_settings --test apps_deployments --test apps_publish --test apps_roles --test apps_bindings --test apps_telemetry --test apps_approvals --test apps_apis --test issues --test apps_meta --test privacy --test gateway --test runtime_api --test names --test batch --test templates_setup --test publication --locked -- --nocapture
       # Card OPS-5 (backlog T-198): one shard of the Postgres permission matrix.
       - name: Permission matrix (Postgres stores), shard ${{ matrix.shard }}
         if: matrix.part != 'suites'

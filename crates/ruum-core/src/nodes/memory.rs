@@ -196,6 +196,7 @@ pub struct MemoryNodeStore {
     content: OnceLock<Arc<dyn ContentCopy>>,
     typed: OnceLock<Arc<MemoryTypedNodeStore>>,
     hooks: OnceLock<Arc<dyn TypedHooks>>,
+    publications: std::sync::RwLock<Option<Arc<dyn crate::publication::PublicationCleanup>>>,
     state: Mutex<State>,
     /// Held across a whole write, so the checks and the change of one write see one state.
     writes: tokio::sync::Mutex<()>,
@@ -224,6 +225,7 @@ impl MemoryNodeStore {
             content: OnceLock::new(),
             typed: OnceLock::new(),
             hooks: OnceLock::new(),
+            publications: std::sync::RwLock::new(None),
             state: Mutex::new(State::default()),
             writes: tokio::sync::Mutex::new(()),
             trash_scan_page: std::sync::atomic::AtomicUsize::new(rules::TRASH_SCAN_PAGE),
@@ -261,6 +263,38 @@ impl MemoryNodeStore {
     /// call counts.
     pub fn set_typed(&self, typed: Arc<MemoryTypedNodeStore>) {
         let _ = self.typed.set(typed);
+    }
+
+    /// Sets the publication cleanup hook (card V-1a: moving out of a project, trashing or
+    /// purging removes affected items from `project_publications` and deletes their tuples).
+    pub fn set_publications(&self, publications: Arc<dyn crate::publication::PublicationCleanup>) {
+        *self
+            .publications
+            .write()
+            .unwrap_or_else(|e| e.into_inner()) = Some(publications);
+    }
+
+    fn publications(&self) -> Option<Arc<dyn crate::publication::PublicationCleanup>> {
+        self.publications
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
+
+    /// Checks `if_revision` against a live node's revision and bumps it atomically under the
+    /// state lock (for `updateProjectPublication` `If-Match`).
+    pub(crate) fn bump_revision_if_matches(
+        &self,
+        ctx: &Context,
+        id: NodeId,
+        if_revision: Option<i64>,
+    ) -> Result<i64> {
+        let mut st = self.st();
+        let row = st.live(ctx.tenant, id)?;
+        rules::check_revision(&row.node, if_revision)?;
+        let r = st.row_mut(ctx.tenant, id)?;
+        touch(&mut r.node, ctx);
+        Ok(r.node.revision)
     }
 
     /// Sets the head version and the size of a file (for the blobs and versions area: a new
@@ -524,6 +558,9 @@ impl MemoryNodeStore {
             change
         };
         self.relate(updates).await?;
+        if let Some(pubs) = self.publications() {
+            pubs.on_purged(ctx.tenant, &ids);
+        }
         // The versions of purged files go too, so garbage collection can free their chunks.
         if let Some(content) = self.content.get() {
             content.purged(&ids);
@@ -1074,13 +1111,26 @@ impl NodeStore for MemoryNodeStore {
                 )?;
                 let ds = self.deliveries_of(&st, ctx, HookKind::Moved, &[id], &change, &data);
                 self.enqueue(ds)?;
-                Ok((node, change))
+                let moved_info = if old_parent != req.parent_id {
+                    let sub = st.subtree(ctx.tenant, id, true);
+                    let mut ancs = HashMap::with_capacity(sub.len());
+                    for n in &sub {
+                        ancs.insert(*n, st.ancestors(ctx.tenant, *n)?);
+                    }
+                    Some((sub, ancs))
+                } else {
+                    None
+                };
+                Ok((node, change, moved_info))
             }
         };
-        let (node, change) = match done {
+        let (node, change, moved_info) = match done {
             Ok(v) => v,
-            Err(node) => (node, no_change(ctx)),
+            Err(node) => (node, no_change(ctx), None),
         };
+        if let (Some((sub, ancs)), Some(pubs)) = (moved_info, self.publications()) {
+            updates.extend(pubs.on_moved(ctx, &sub, &ancs).await?);
+        }
         self.relate(updates).await?;
         Ok(Written {
             value: self.out(ctx, node).await?,
@@ -1409,13 +1459,18 @@ impl NodeStore for MemoryNodeStore {
                 // Each typed node of the subtree gets its own `trashed` (decision 0004-18).
                 let ds = self.deliveries_of(&st, ctx, HookKind::Trashed, &ids, &change, &data);
                 self.enqueue(ds)?;
-                Ok((node, change))
+                Ok((node, change, ids))
             }
         };
-        let (node, change) = match done {
+        let (node, change, trashed_ids) = match done {
             Ok(v) => v,
-            Err(node) => (node, no_change(ctx)),
+            Err(node) => (node, no_change(ctx), Vec::new()),
         };
+        if !trashed_ids.is_empty()
+            && let Some(pubs) = self.publications()
+        {
+            updates.extend(pubs.on_trashed(ctx, &trashed_ids).await?);
+        }
         self.relate(updates).await?;
         Ok(Written {
             value: self.out(ctx, node).await?,
