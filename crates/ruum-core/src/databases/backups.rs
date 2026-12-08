@@ -769,8 +769,21 @@ impl DatabaseService {
             self.deps.store.record_restore(ctx, job, Some(ok)).await?;
             return Ok(());
         }
-        // The worker records first, refused once a recovery claimed the job; only then does
-        // it report the status, so a late worker never overwrites the recovery's status.
+        // A target that does not serve (a new node that failed) gets its `failed` status before
+        // the job ends: once the job is finished, nothing else would keep the reconciler from
+        // taking the node's database row for a ready database (review D-4 re-check 3). A
+        // recovery would report the same status.
+        if !serving {
+            self.deps
+                .provider
+                .restore_status(ctx.tenant, job.target, false)
+                .await?;
+            self.deps.store.record_worker_outcome(ctx, job, ok).await?;
+            return Ok(());
+        }
+        // A serving target: the worker records first, refused once a recovery claimed the job;
+        // only then does it report the status, so a late worker never overwrites the
+        // recovery's status (a status left unreported heals: the target serves).
         self.deps.store.record_worker_outcome(ctx, job, ok).await?;
         for attempt in 0..3 {
             match self
