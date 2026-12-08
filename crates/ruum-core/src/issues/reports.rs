@@ -655,46 +655,42 @@ impl IssueService {
     }
 
     /// Makes the O-3b hold of one report follow its last committed status: released when the
-    /// issue is closed, held until `raw_copy_hold_until` when it is open. The flag
-    /// `raw_hold_sync_due` is cleared only when no status change came in between (the
-    /// generation); else it stays set and the report sweep syncs again.
+    /// issue is closed, held until `raw_copy_hold_until` when it is open. The sync holds the
+    /// report's lock from the read to the end ([`super::store::IssueStore::begin_hold_sync`]), so
+    /// no status write lands in between and two syncs never interleave; a failure keeps
+    /// `raw_hold_sync_due` set for the report sweep. `false` when the issue has no report.
     async fn sync_report_hold(
         &self,
         s: &Services,
-        app: Option<NodeId>,
-        status: super::IssueStatus,
-        report: &FullReportRow,
+        tenant: TenantId,
+        issue: NodeId,
         now: OffsetDateTime,
-    ) -> Result<()> {
-        let (tenant, issue) = (report.tenant_id, report.issue_node_id);
-        if let Some(raw) = report_raw_copy(tenant, app, report) {
-            let until = if status == super::IssueStatus::Closed {
-                None
-            } else {
-                report.raw_copy_hold_until.filter(|t| *t > now)
-            };
+    ) -> Result<bool> {
+        let Some(sync) = self.store().begin_hold_sync(tenant, issue).await? else {
+            return Ok(false);
+        };
+        let target = {
+            let (app, status, report) = sync.state();
+            report_raw_copy(tenant, app, report).map(|raw| {
+                let until = if status == super::IssueStatus::Closed {
+                    None
+                } else {
+                    report.raw_copy_hold_until.filter(|t| *t > now)
+                };
+                (raw, until)
+            })
+        };
+        if let Some((raw, until)) = target {
             self.raw_copy(s).hold(&raw, until).await?;
         }
-        self.store()
-            .finish_hold_sync(tenant, issue, report.raw_hold_gen)
-            .await
+        sync.finish().await?;
+        Ok(true)
     }
 
-    /// [`Self::sync_report_hold`] for `issue` after its status write committed, from fresh
-    /// reads. A failure is logged; the flag stays set and the report sweep retries.
+    /// [`Self::sync_report_hold`] for `issue` after its status write committed. A failure is
+    /// logged; the flag stays set and the report sweep retries.
     pub(crate) async fn sync_hold(&self, s: &Services, tenant: TenantId, issue: NodeId) {
-        let result = async {
-            let (Some(row), Some(report)) = (
-                self.store().get(tenant, issue).await?,
-                self.store().report_full(tenant, issue).await?,
-            ) else {
-                return Ok(());
-            };
-            self.sync_report_hold(s, row.app_node_id, row.status, &report, crate::now())
-                .await
-        }
-        .await;
-        if let Err(e) = result {
+        if let Err(e) = self.sync_report_hold(s, tenant, issue, crate::now()).await {
             tracing::warn!(
                 %tenant,
                 %issue,
@@ -710,9 +706,13 @@ impl IssueService {
     pub async fn sweep_reports(&self, s: &Services, now: OffsetDateTime) -> Result<ReportSweep> {
         let res = self.store().sweep_reports(now).await?;
         let mut holds_synced = 0;
-        for (app, status, report) in res.due_syncs {
-            match self.sync_report_hold(s, app, status, &report, now).await {
-                Ok(()) => holds_synced += 1,
+        for (_, _, report) in res.due_syncs {
+            match self
+                .sync_report_hold(s, report.tenant_id, report.issue_node_id, now)
+                .await
+            {
+                Ok(true) => holds_synced += 1,
+                Ok(false) => {}
                 Err(e) => tracing::warn!(
                     tenant = %report.tenant_id,
                     issue = %report.issue_node_id,
