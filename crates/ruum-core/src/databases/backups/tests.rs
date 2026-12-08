@@ -304,7 +304,7 @@ async fn queries_refuse_a_restore_and_the_snapshot_cap_is_reported() {
         .ok()
         .and_then(|n| n.parse::<usize>().ok())
         .filter(|n| *n > 0)
-        .unwrap_or(32);
+        .unwrap_or(ruum_dbengine::DEFAULT_RESTORE_POINT_CAP);
     for _ in 0..cap {
         s.create_restore_point(
             &c,
@@ -596,4 +596,14 @@ async fn postgres_metadata_keeps_restore_jobs_and_scopes_points(pool: sqlx::PgPo
     let reference: Uuid = sqlx::query_scalar("select restore_point_id from database_restores where tenant_id=$1 and id=$2 and finished_at is not null")
         .bind(a).bind(job.id).fetch_one(&mut *tx).await.unwrap();
     assert_eq!(reference, id);
+}
+
+/// One app deployment may run `MAX_NEW_RUNS` migrations on its preview branch, each with a
+/// restore point (W-2d): the default cap must leave room for all of them.
+#[test]
+fn the_default_cap_leaves_room_for_one_deployment() {
+    assert!(
+        ruum_dbengine::DEFAULT_RESTORE_POINT_CAP
+            > crate::apps::deployments::preview_migrations::MAX_NEW_RUNS
+    );
 }

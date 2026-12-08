@@ -80,6 +80,9 @@ RUUM_WORKSPACE_MAX_BUILDS optional
 RUUM_DBHOST_URL optional
 RUUM_DATA_CLUSTER optional
 RUUM_PG_DUMP optional
+# Restore points (card D-4): live snapshots per database (default 64, ruum-dbengine lib.rs).
+# Set the same value on every replica.
+RUUM_DATABASE_RESTORE_POINT_CAP optional
 # Database bindings of apps (card B-1d): the address in the credentials, a tenant's share of the
 # app connection budget, the sslmode of the URLs and the wait for a preview's masked branch.
 RUUM_DATA_APP_HOST optional
