@@ -676,6 +676,14 @@ impl Memo<'_> {
                     == Some(self.ctx.actor.actor.id.to_string().as_str());
             return Ok(now && own && self.access.can_edit(node).await?);
         }
+        // Reveal requests and reporter decisions belong to report attachments, which need `edit`
+        // on the issue (design 9.7, card X-2).
+        if matches!(
+            entry.event,
+            EventType::IssueRevealRequested | EventType::IssueRevealDecided
+        ) {
+            return Ok(now && self.access.can_edit(node).await?);
+        }
         let old_parent = self.old_parent(entry).await?;
         let before_place = self.can_view_opt(old_parent).await?;
         let mut before = before_place;

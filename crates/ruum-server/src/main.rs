@@ -163,6 +163,12 @@ async fn main() -> anyhow::Result<()> {
     tokio::spawn(ruum_core::templates::setup::run_sweeper(
         services.template_setups.clone(),
     ));
+    // Issue reports: deletes `reporter_email` 30 days after close and ends expired raw-copy
+    // holds (card X-2).
+    tokio::spawn(ruum_core::issues::reports::run_sweeper(
+        services.issues.clone(),
+        ruum_core::issues::reports::SWEEP_EVERY,
+    ));
     let state = AppState::new(
         services.clone(),
         ApiConfig {

@@ -85,6 +85,7 @@ const UNTRUSTED_FIELDS: &[&str] = &[
     "IssueEvent.route",
     "IssueReceipt.issue_title",
     "IssueReport.browser",
+    "IssueReport.revealed",
     "IssueReport.route",
     "JournalEntry.data", // names, labels
     "Node.name",

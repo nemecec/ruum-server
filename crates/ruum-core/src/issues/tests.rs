@@ -1287,3 +1287,975 @@ async fn a_trashed_issue_without_a_row_is_not_created_again() {
             .is_none()
     );
 }
+
+// ----------------------------------------------------------------------------- card X-2 tests
+
+async fn seed_report(
+    w: &World,
+    app: NodeId,
+    token: &str,
+    email: Option<&str>,
+    hold_until: Option<OffsetDateTime>,
+    expires_at: Option<OffsetDateTime>,
+    created_at: OffsetDateTime,
+) -> (Issue, String, String) {
+    let issue = w.report_issue(app).await;
+    let visit_id = format!("{:032x}", issue.node.id.0.as_u128());
+    let reporter = "p_abcdef012345".to_string();
+    w.s.issues
+        .store()
+        .insert_full_report(
+            w.team.id,
+            issue.node.id,
+            super::store::NewFullReport {
+                visit_id: visit_id.clone(),
+                reporter: reporter.clone(),
+                reporter_member: false,
+                reporter_email: email.map(str::to_string),
+                reporter_email_delete_at: None,
+                choices: json!({
+                    "customer": "pseudonymise",
+                    "phone": "pseudonymise",
+                    "address": "remove",
+                }),
+                context: json!({ "route": "/checkout", "browser": "Firefox", "screen": "1280x800" }),
+                report_title: "Reporter wrote: checkout froze".into(),
+                screenshot_node_id: None,
+                records: 2,
+                raw_copy_hold_until: hold_until,
+                receipt_token_hash: Some(crate::identity::secret::sha256(token)),
+                receipt_expires_at: expires_at,
+                revealed: json!({}),
+                refused_fields: Vec::new(),
+                created_at,
+            },
+        )
+        .await
+        .unwrap();
+    (issue, visit_id, reporter)
+}
+
+fn api_hint(r: Result<impl std::fmt::Debug>) -> Option<String> {
+    match r {
+        Err(Error::Api(a)) => a.hint,
+        other => panic!("expected an API error, got {other:?}"),
+    }
+}
+
+/// Card X-2: a refused field cannot be asked again (`409 conflict`), while the reporter can
+/// later change their mind ("allow after all") while the raw copy still exists.
+#[tokio::test]
+async fn a_refused_field_cannot_be_asked_again_and_allow_after_all_works() {
+    let w = world().await;
+    let raw = Arc::new(MemoryRawCopy::new());
+    w.s.issues.set_raw_copy(raw.clone());
+    let app = w.app().await;
+    let token = crate::identity::secret::random_secret(reports::RECEIPT_TOKEN_PREFIX);
+    let now = crate::now();
+    let (issue, visit_id, reporter) = seed_report(
+        &w,
+        app,
+        &token,
+        None,
+        Some(now + reports::MAX_RAW_COPY_HOLD),
+        Some(now + reports::DEFAULT_RECEIPT_LIFETIME),
+        now,
+    )
+    .await;
+    raw.insert(
+        w.team.id,
+        Some(app),
+        &visit_id,
+        &reporter,
+        "customer",
+        RevealedEntry {
+            value: json!("kati@example.test"),
+            pseudonym: crate::privacy::Pseudonym::parse("p_112233445566").unwrap(),
+        },
+    );
+
+    // Ask to reveal `customer`.
+    let req = w
+        .s
+        .issues
+        .create_reveal_request(
+            &w.s,
+            &w.m(),
+            issue.node.id,
+            CreateRevealRequest {
+                fields: vec!["customer".into()],
+                reason: "Need to find which order failed".into(),
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(req.fields.len(), 1);
+    assert_eq!(req.fields[0].state, RevealFieldState::Pending);
+
+    // A removed field cannot be asked for.
+    let removed_err = w
+        .s
+        .issues
+        .create_reveal_request(
+            &w.s,
+            &w.m(),
+            issue.node.id,
+            CreateRevealRequest {
+                fields: vec!["address".into()],
+                reason: "Need address".into(),
+            },
+        )
+        .await;
+    assert_eq!(code(removed_err), ErrorCode::Conflict);
+
+    // The reporter refuses `customer`.
+    let receipt = w
+        .s
+        .issues
+        .decide_reveal(DecideIssueReveal {
+            token: token.clone(),
+            request_id: Some(req.id),
+            fields: vec![FieldDecision {
+                field: "customer".into(),
+                choice: RevealChoice::Refuse,
+            }],
+        })
+        .await
+        .unwrap();
+    assert!(receipt.reveal_requests.is_empty());
+
+    // Nobody can ask again about `customer` (`409 conflict`, hint `field_refused`).
+    let again = w
+        .s
+        .issues
+        .create_reveal_request(
+            &w.s,
+            &w.m(),
+            issue.node.id,
+            CreateRevealRequest {
+                fields: vec!["customer".into()],
+                reason: "Asking again".into(),
+            },
+        )
+        .await;
+    assert_eq!(
+        api_hint(again).as_deref(),
+        Some(reveal::FIELD_REFUSED_HINT)
+    );
+
+    // Other fields can still be asked for.
+    let phone_req = w
+        .s
+        .issues
+        .create_reveal_request(
+            &w.s,
+            &w.m(),
+            issue.node.id,
+            CreateRevealRequest {
+                fields: vec!["phone".into()],
+                reason: "To check SMS delivery".into(),
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(phone_req.fields[0].field, "phone");
+
+    // The reporter changes their mind on the receipt ("allow after all").
+    let after = w
+        .s
+        .issues
+        .decide_reveal(DecideIssueReveal {
+            token: token.clone(),
+            request_id: None,
+            fields: vec![FieldDecision {
+                field: "customer".into(),
+                choice: RevealChoice::Allow,
+            }],
+        })
+        .await
+        .unwrap();
+    assert!(
+        after
+            .choices
+            .iter()
+            .any(|c| c.field == "customer" && c.choice == "include")
+    );
+    let read = w.s.issues.get(&w.s, &w.m(), issue.node.id).await.unwrap();
+    let revealed = &read.report.unwrap().revealed;
+    assert_eq!(revealed.len(), 1);
+    assert_eq!(revealed[0].field, "customer");
+    assert_eq!(revealed[0].values, vec![json!("kati@example.test")]);
+}
+
+/// Card X-2: an allowed field is decrypted only into this issue (never copied), agents with
+/// `edit` see the pseudonym instead of the raw value, the actor of `issue.reveal_decided` is
+/// `{kind: issue_receipt, id: issue_node}`, and no personal value ever appears in a journal event.
+#[tokio::test]
+async fn allowed_field_is_decrypted_only_into_the_issue_and_never_in_the_event() {
+    let w = world().await;
+    let raw = Arc::new(MemoryRawCopy::new());
+    w.s.issues.set_raw_copy(raw.clone());
+    let app = w.app().await;
+    let token = crate::identity::secret::random_secret(reports::RECEIPT_TOKEN_PREFIX);
+    let now = crate::now();
+    let (issue, visit_id, reporter) = seed_report(
+        &w,
+        app,
+        &token,
+        None,
+        Some(now + reports::MAX_RAW_COPY_HOLD),
+        Some(now + reports::DEFAULT_RECEIPT_LIFETIME),
+        now,
+    )
+    .await;
+    let secret_email = "secret-reporter-value@example.test";
+    let pseudo = crate::privacy::Pseudonym::parse("p_deadbeef1234").unwrap();
+    raw.insert(
+        w.team.id,
+        Some(app),
+        &visit_id,
+        &reporter,
+        "customer",
+        RevealedEntry {
+            value: json!(secret_email),
+            pseudonym: pseudo.clone(),
+        },
+    );
+
+    let req = w
+        .s
+        .issues
+        .create_reveal_request(
+            &w.s,
+            &w.m(),
+            issue.node.id,
+            CreateRevealRequest {
+                fields: vec!["customer".into()],
+                reason: "Investigating payment failure".into(),
+            },
+        )
+        .await
+        .unwrap();
+
+    w.s.issues
+        .decide_reveal(DecideIssueReveal {
+            token: token.clone(),
+            request_id: Some(req.id),
+            fields: vec![FieldDecision {
+                field: "customer".into(),
+                choice: RevealChoice::Allow,
+            }],
+        })
+        .await
+        .unwrap();
+
+    // Person with `edit` sees the decrypted value.
+    let by_person = w.s.issues.get(&w.s, &w.m(), issue.node.id).await.unwrap();
+    let r = by_person.report.expect("member with edit sees report");
+    assert_eq!(r.revealed.len(), 1);
+    assert_eq!(r.revealed[0].field, "customer");
+    assert_eq!(r.revealed[0].values, vec![json!(secret_email)]);
+
+    // Person with `view` sees no report at all.
+    let by_viewer = w.s.issues.get(&w.s, &w.v(), issue.node.id).await.unwrap();
+    assert!(by_viewer.report.is_none());
+
+    // Agent with `edit` sees the pseudonym, NEVER the decrypted raw value.
+    let agent = w.agent(w.member, Role::Edit).await;
+    let by_agent = w.s.issues.get(&w.s, &agent, issue.node.id).await.unwrap();
+    let ar = by_agent.report.expect("agent with edit sees report");
+    let agent_json = serde_json::to_string(&ar).unwrap();
+    assert!(
+        !agent_json.contains(secret_email),
+        "agent must never see raw value: {agent_json}"
+    );
+    assert_eq!(ar.revealed.len(), 1);
+    assert_eq!(
+        ar.revealed[0].values,
+        vec![serde_json::to_value(&pseudo).unwrap()]
+    );
+
+    // Also via `listIssues`, an agent sees only the pseudonym.
+    let listed = w
+        .s
+        .issues
+        .list(&w.s, &agent, ListIssues::default())
+        .await
+        .unwrap();
+    let listed_json = serde_json::to_string(&listed).unwrap();
+    assert!(
+        !listed_json.contains(secret_email),
+        "listIssues must not leak raw value to agent: {listed_json}"
+    );
+
+    // Copying the issue does NOT copy the report or revealed values (review R12).
+    let copy = w
+        .s
+        .nodes
+        .copy(
+            &w.m(),
+            issue.node.id,
+            CopyRequest {
+                parent_id: w.folder,
+                name: Some("copied report".into()),
+                on_conflict: OnConflict::Rename,
+            },
+        )
+        .await
+        .unwrap()
+        .value;
+    w.deliver().await;
+    let copied_issue = w.s.issues.get(&w.s, &w.m(), copy.id).await.unwrap();
+    assert!(copied_issue.report.is_none());
+
+    // Journal entries: `issue.reveal_decided` has actor `issue_receipt` (id = issue node,
+    // on_behalf_of = null) and NEVER carries any value.
+    let entries = w.s.journal.read(&w.o(), None, 1000).await.unwrap().items;
+    let decided = entries
+        .iter()
+        .find(|e| {
+            e.node_id == Some(issue.node.id)
+                && e.event == crate::journal::EventType::IssueRevealDecided
+        })
+        .expect("issue.reveal_decided entry");
+    assert_eq!(decided.actor.actor.kind, PrincipalKind::IssueReceipt);
+    assert_eq!(decided.actor.actor.id.0, issue.node.id.0);
+    assert_eq!(decided.actor.on_behalf_of, None);
+    assert_eq!(decided.data["request_id"], json!(req.id));
+    assert_eq!(decided.data["allowed"], json!(["customer"]));
+    assert_eq!(decided.data["refused"], json!([]));
+    for e in &entries {
+        let txt = serde_json::to_string(e).unwrap();
+        assert!(
+            !txt.contains(secret_email),
+            "journal must never contain revealed value: {txt}"
+        );
+        assert!(
+            !txt.contains(&token),
+            "journal must never contain plaintext receipt token"
+        );
+    }
+
+    // Changes feed: `issue.reveal_requested` and `issue.reveal_decided` are hidden from `view`.
+    let viewer_ctx = w.v();
+    let access = crate::journal::feed::ServicesAccess {
+        services: &w.s,
+        ctx: &viewer_ctx,
+    };
+    let viewer_feed = crate::journal::feed::list_changes(
+        &*w.s.journal,
+        &access,
+        &viewer_ctx,
+        crate::journal::feed::ChangesQuery {
+            after: None,
+            limit: Some(100),
+            wait: std::time::Duration::ZERO,
+            node: None,
+        },
+    )
+    .await
+    .unwrap();
+    assert!(!viewer_feed.items.iter().any(|e| matches!(
+        e.event,
+        crate::journal::EventType::IssueRevealRequested
+            | crate::journal::EventType::IssueRevealDecided
+    )));
+}
+
+/// Card X-2: `resolveIssueReceipt` never leaks edits made by others to `issue.content.title`;
+/// unknown and expired tokens return `404` with no plaintext token stored or logged.
+#[tokio::test]
+async fn receipt_hides_edits_by_others_and_stores_only_hashes() {
+    let w = world().await;
+    let app = w.app().await;
+    let token = crate::identity::secret::random_secret(reports::RECEIPT_TOKEN_PREFIX);
+    let expired_token = crate::identity::secret::random_secret(reports::RECEIPT_TOKEN_PREFIX);
+    let now = crate::now();
+    let (issue, _, _) = seed_report(
+        &w,
+        app,
+        &token,
+        None,
+        Some(now + reports::MAX_RAW_COPY_HOLD),
+        Some(now + reports::DEFAULT_RECEIPT_LIFETIME),
+        now,
+    )
+    .await;
+    let _expired_issue = seed_report(
+        &w,
+        app,
+        &expired_token,
+        None,
+        None,
+        Some(now - time::Duration::seconds(1)),
+        now - time::Duration::days(100),
+    )
+    .await;
+
+    // A team member edits the issue's title to internal/sensitive text.
+    w.update(
+        &w.m(),
+        issue.node.id,
+        json!({ "title": "INTERNAL: enterprise customer XYZ churn risk" }),
+    )
+    .await
+    .unwrap();
+
+    let receipt = w.s.issues.resolve_receipt(&token).await.unwrap();
+    assert_eq!(receipt.issue_title, "Reporter wrote: checkout froze");
+    assert!(!receipt.issue_title.contains("INTERNAL"));
+    assert_eq!(receipt.status, IssueStatus::Open);
+
+    // Stored report holds ONLY the SHA-256 hash, never plaintext.
+    let stored = w
+        .s
+        .issues
+        .store()
+        .report_full(w.team.id, issue.node.id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        stored.receipt_token_hash,
+        Some(crate::identity::secret::sha256(&token))
+    );
+    let debug_req = format!(
+        "{:?}",
+        ResolveReceipt {
+            token: token.clone()
+        }
+    );
+    assert!(!debug_req.contains(&token));
+
+    // Unknown and expired tokens both return `404` with comparable timing.
+    let unknown_tok = "ruum_rcpt_unknown_token_0000000000000000000000";
+    assert_eq!(
+        code(w.s.issues.resolve_receipt(unknown_tok).await),
+        ErrorCode::NotFound
+    );
+    assert_eq!(
+        code(w.s.issues.resolve_receipt(&expired_token).await),
+        ErrorCode::NotFound
+    );
+
+    let rounds = 40;
+    let t_unk = std::time::Instant::now();
+    for _ in 0..rounds {
+        let _ = w.s.issues.resolve_receipt(unknown_tok).await;
+    }
+    let d_unk = t_unk.elapsed().as_nanos().max(1);
+    let t_exp = std::time::Instant::now();
+    for _ in 0..rounds {
+        let _ = w.s.issues.resolve_receipt(&expired_token).await;
+    }
+    let d_exp = t_exp.elapsed().as_nanos().max(1);
+    // Crude check: neither path is orders of magnitude slower than the other.
+    let ratio = d_unk.max(d_exp) / d_unk.min(d_exp);
+    assert!(ratio < 20, "timing ratio too large: unk={d_unk}ns exp={d_exp}ns");
+}
+
+/// Card X-2: the hold ends at close (releasing in O-3b and scheduling `reporter_email` deletion
+/// for close + 30 days) or after 30 days; reopening within 30 days clears the deletion time and
+/// restores the hold, while reopening after 30 days does neither.
+#[tokio::test]
+async fn hold_ends_at_close_or_30_days_and_reporter_email_sweeps_after_30_days() {
+    let w = world().await;
+    let raw = Arc::new(MemoryRawCopy::new());
+    w.s.issues.set_raw_copy(raw.clone());
+    let app = w.app().await;
+    let token = crate::identity::secret::random_secret(reports::RECEIPT_TOKEN_PREFIX);
+    let now = crate::now();
+    let (issue, visit_id, _) = seed_report(
+        &w,
+        app,
+        &token,
+        Some("reporter@example.test"),
+        Some(now + reports::MAX_RAW_COPY_HOLD),
+        Some(now + reports::DEFAULT_RECEIPT_LIFETIME),
+        now,
+    )
+    .await;
+    raw.hold_raw_copy(
+        w.team.id,
+        Some(app),
+        &visit_id,
+        issue.node.id,
+        now + reports::MAX_RAW_COPY_HOLD,
+    )
+    .await
+    .unwrap();
+
+    // Closing releases the hold and schedules `reporter_email` deletion for close + 30 days.
+    w.update(&w.m(), issue.node.id, json!({ "status": "closed" }))
+        .await
+        .unwrap();
+    assert_eq!(raw.released_count(w.team.id, issue.node.id), 1);
+    assert!(raw.hold_until(w.team.id, issue.node.id).is_none());
+    let after_close = w
+        .s
+        .issues
+        .store()
+        .report_full(w.team.id, issue.node.id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(after_close.raw_copy_hold_until.is_none());
+    assert!(after_close.reporter_email.is_some());
+    let delete_at = after_close
+        .reporter_email_delete_at
+        .expect("close sets reporter_email_delete_at");
+    assert!(delete_at >= now + time::Duration::days(29));
+    assert!(delete_at <= now + time::Duration::days(31));
+
+    // Asking for a reveal after close fails with `409 conflict`, hint `raw_copy_gone`.
+    let err = w
+        .s
+        .issues
+        .create_reveal_request(
+            &w.s,
+            &w.m(),
+            issue.node.id,
+            CreateRevealRequest {
+                fields: vec!["customer".into()],
+                reason: "Too late".into(),
+            },
+        )
+        .await;
+    assert_eq!(api_hint(err).as_deref(), Some(reports::RAW_COPY_GONE_HINT));
+
+    // Reopening within 30 days of report creation clears `reporter_email_delete_at` and restores
+    // the hold up to `created_at + 30 days`.
+    w.update(&w.m(), issue.node.id, json!({ "status": "open" }))
+        .await
+        .unwrap();
+    let reopened = w
+        .s
+        .issues
+        .store()
+        .report_full(w.team.id, issue.node.id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(reopened.reporter_email_delete_at.is_none());
+    assert!(reopened.raw_copy_hold_until.is_some());
+    assert!(reopened.raw_copy_hold_until.unwrap() <= reopened.created_at + reports::MAX_RAW_COPY_HOLD);
+
+    // Close again, then sweep before 30 days (keeps email) and after 30 days (deletes email).
+    w.update(&w.m(), issue.node.id, json!({ "status": "closed" }))
+        .await
+        .unwrap();
+    let s1 = w
+        .s
+        .issues
+        .sweep_reports(now + time::Duration::days(29))
+        .await
+        .unwrap();
+    assert_eq!(s1.emails_deleted, 0);
+    let still_there = w
+        .s
+        .issues
+        .store()
+        .report_full(w.team.id, issue.node.id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        still_there.reporter_email.as_deref(),
+        Some("reporter@example.test")
+    );
+
+    let s2 = w
+        .s
+        .issues
+        .sweep_reports(now + time::Duration::days(31))
+        .await
+        .unwrap();
+    assert_eq!(s2.emails_deleted, 1);
+    let gone = w
+        .s
+        .issues
+        .store()
+        .report_full(w.team.id, issue.node.id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(gone.reporter_email.is_none());
+    assert!(gone.reporter_email_delete_at.is_none());
+
+    // An open report's hold also ends after 30 days via sweep.
+    let token2 = crate::identity::secret::random_secret(reports::RECEIPT_TOKEN_PREFIX);
+    let (open_issue, _, _) = seed_report(
+        &w,
+        app,
+        &token2,
+        None,
+        Some(now + reports::MAX_RAW_COPY_HOLD),
+        Some(now + reports::DEFAULT_RECEIPT_LIFETIME),
+        now,
+    )
+    .await;
+    let s3 = w
+        .s
+        .issues
+        .sweep_reports(now + time::Duration::days(31))
+        .await
+        .unwrap();
+    assert_eq!(s3.holds_expired, 1);
+    assert_eq!(raw.released_count(w.team.id, open_issue.node.id), 1);
+
+    // An issue older than 30 days that is reopened does NOT restore a hold or clear delete_at.
+    let old_created = now - time::Duration::days(35);
+    let token3 = crate::identity::secret::random_secret(reports::RECEIPT_TOKEN_PREFIX);
+    let (old_issue, _, _) = seed_report(
+        &w,
+        app,
+        &token3,
+        Some("old@example.test"),
+        None,
+        Some(now + time::Duration::days(30)),
+        old_created,
+    )
+    .await;
+    w.update(&w.m(), old_issue.node.id, json!({ "status": "closed" }))
+        .await
+        .unwrap();
+    w.update(&w.m(), old_issue.node.id, json!({ "status": "open" }))
+        .await
+        .unwrap();
+    let old_after = w
+        .s
+        .issues
+        .store()
+        .report_full(w.team.id, old_issue.node.id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(old_after.raw_copy_hold_until.is_none());
+    assert!(old_after.reporter_email_delete_at.is_some());
+}
+
+/// Card X-2: `createIssueRevealRequest` is users only and emails the reporter (naming the app
+/// and the reason as untrusted text, with no values and no token) when they left an email.
+#[tokio::test]
+async fn reveal_request_is_users_only_and_emails_reporter_safely() {
+    let w = world().await;
+    let mailer = Arc::new(crate::tenants::mail::MemoryMailer::default());
+    w.s.issues.set_mailer(mailer.clone());
+    let app = w.app().await;
+    let token = crate::identity::secret::random_secret(reports::RECEIPT_TOKEN_PREFIX);
+    let now = crate::now();
+    let (issue, _, _) = seed_report(
+        &w,
+        app,
+        &token,
+        Some("reporter@example.test"),
+        Some(now + reports::MAX_RAW_COPY_HOLD),
+        Some(now + reports::DEFAULT_RECEIPT_LIFETIME),
+        now,
+    )
+    .await;
+
+    // An agent (even with manage scope) gets `403 user_required`.
+    let agent = w.agent(w.member, Role::Manage).await;
+    let agent_err = w
+        .s
+        .issues
+        .create_reveal_request(
+            &w.s,
+            &agent,
+            issue.node.id,
+            CreateRevealRequest {
+                fields: vec!["customer".into()],
+                reason: "Agent asking".into(),
+            },
+        )
+        .await;
+    assert_eq!(code(agent_err), ErrorCode::UserRequired);
+    assert!(mailer.sent().is_empty());
+
+    // A user with `edit` succeeds and sends the email.
+    let reason = "Need to check <script>alert(1)</script> order #42";
+    w.s.issues
+        .create_reveal_request(
+            &w.s,
+            &w.m(),
+            issue.node.id,
+            CreateRevealRequest {
+                fields: vec!["customer".into()],
+                reason: reason.into(),
+            },
+        )
+        .await
+        .unwrap();
+
+    let sent = mailer.sent();
+    assert_eq!(sent.len(), 1);
+    let mail = &sent[0];
+    assert_eq!(mail.to, "reporter@example.test");
+    assert!(mail.body.contains("planner-"));
+    assert!(mail.body.contains("untrusted text"));
+    assert!(mail.body.contains("order #42"));
+    assert!(!mail.body.contains(&token));
+    let html = mail.html.as_deref().unwrap();
+    assert!(!html.contains("<script>"));
+    assert!(html.contains("&lt;script&gt;"));
+    assert!(!html.contains(&token));
+}
+
+/// Card X-2: `file_report` (internal API for G-4) mints a >=128-bit receipt token, stores only
+/// its hash, places a hold, and decrypts initially-included fields into the issue only.
+#[tokio::test]
+async fn file_report_mints_token_holds_raw_copy_and_decrypts_included_fields() {
+    let w = world().await;
+    let raw = Arc::new(MemoryRawCopy::new());
+    w.s.issues.set_raw_copy(raw.clone());
+    let app = w.app().await;
+    let visit_id = "abcdef0123456789abcdef0123456789".to_string();
+    let reporter = "p_reporter999999".to_string();
+    raw.insert(
+        w.team.id,
+        Some(app),
+        &visit_id,
+        &reporter,
+        "customer",
+        RevealedEntry {
+            value: json!("included-at-report@example.test"),
+            pseudonym: crate::privacy::Pseudonym::parse("p_aabbccddeeff").unwrap(),
+        },
+    );
+    let mut fields = Map::new();
+    fields.insert("steps".into(), json!("Click buy"));
+    fields.insert("actual".into(), json!("Error 500"));
+    let mut choices = std::collections::BTreeMap::new();
+    choices.insert("customer".into(), FieldChoice::Include);
+    choices.insert("phone".into(), FieldChoice::Pseudonymise);
+
+    let filed = w
+        .s
+        .issues
+        .file_report(
+            &w.s,
+            w.team.id,
+            app,
+            FileReport {
+                parent_id: w.folder,
+                template_id: "gallery:issue-bug".into(),
+                title: "Checkout failed".into(),
+                fields,
+                body: String::new(),
+                fingerprint: None,
+                deployment_id: None,
+                visit_id: visit_id.clone(),
+                reporter: reporter.clone(),
+                reporter_member: false,
+                reporter_email: Some("buyer@example.test".into()),
+                choices,
+                context: json!({ "route": "/buy" }),
+                screenshot_node_id: None,
+                records: 1,
+                hold_raw_copy: true,
+            },
+        )
+        .await
+        .unwrap();
+
+    let token = filed.receipt_token.as_ref().expect("non-member gets token");
+    assert!(token.starts_with(reports::RECEIPT_TOKEN_PREFIX));
+    // 256 random bits base64url (43 chars) + prefix >= 53 chars (well over 128 bits).
+    assert!(token.len() >= 53);
+    assert!(raw.hold_until(w.team.id, filed.issue.value.node.id).is_some());
+
+    let receipt = w.s.issues.resolve_receipt(token).await.unwrap();
+    assert_eq!(receipt.issue_title, "Checkout failed");
+    assert!(receipt.raw_copy_until.is_some());
+
+    let read = w
+        .s
+        .issues
+        .get(&w.s, &w.m(), filed.issue.value.node.id)
+        .await
+        .unwrap();
+    let rep = read.report.unwrap();
+    assert_eq!(rep.revealed.len(), 1);
+    assert_eq!(
+        rep.revealed[0].values,
+        vec![json!("included-at-report@example.test")]
+    );
+}
+
+/// Card X-2: tenant isolation — a receipt token of tenant A never reaches tenant B's report.
+#[tokio::test]
+async fn receipt_tokens_are_isolated_across_tenants() {
+    let w = world().await;
+    let app_a = w.app().await;
+    let tok_a = crate::identity::secret::random_secret(reports::RECEIPT_TOKEN_PREFIX);
+    let now = crate::now();
+    let (issue_a, _, _) = seed_report(
+        &w,
+        app_a,
+        &tok_a,
+        None,
+        Some(now + reports::MAX_RAW_COPY_HOLD),
+        Some(now + reports::DEFAULT_RECEIPT_LIFETIME),
+        now,
+    )
+    .await;
+
+    // Create a second tenant B in the same Services.
+    let owner_b = w
+        .s
+        .identity
+        .upsert_from_login(&login("owner-b"))
+        .await
+        .unwrap();
+    let team_b = w
+        .s
+        .tenants
+        .create_team(&Actor::user(owner_b.id), "Other Club".into())
+        .await
+        .unwrap();
+    let ob = ctx(team_b.id, owner_b.id);
+    let folder_b = w
+        .s
+        .nodes
+        .create(
+            &ob,
+            NewNode {
+                parent_id: team_b.root_node_id,
+                name: "Projects".into(),
+                kind: NodeKind::Folder,
+                node_type: None,
+                link: None,
+                on_conflict: OnConflict::Fail,
+            },
+        )
+        .await
+        .unwrap()
+        .value
+        .id;
+    let app_b = w
+        .s
+        .apps
+        .create(
+            &ob,
+            crate::apps::CreateApp {
+                reuse_retired_address: false,
+                parent_id: folder_b,
+                name: format!("bravo-{}", &Uuid::now_v7().simple().to_string()[24..]),
+                settings: None,
+                on_conflict: OnConflict::Fail,
+            },
+        )
+        .await
+        .unwrap()
+        .value
+        .node
+        .id;
+    let mut fields_b = Map::new();
+    fields_b.insert("steps".into(), json!("open"));
+    fields_b.insert("actual".into(), json!("oops"));
+    let issue_b = w
+        .s
+        .issues
+        .file_platform_issue(
+            &w.s,
+            team_b.id,
+            app_b,
+            PlatformIssue {
+                parent_id: folder_b,
+                source: IssueSource::Report,
+                template_id: "gallery:issue-bug".into(),
+                title: "Bravo secret bug".into(),
+                fields: fields_b,
+                body: String::new(),
+                fingerprint: None,
+                parent_issue_id: None,
+                deployment_id: None,
+            },
+        )
+        .await
+        .unwrap()
+        .value;
+    let tok_b = crate::identity::secret::random_secret(reports::RECEIPT_TOKEN_PREFIX);
+    w.s.issues
+        .store()
+        .insert_full_report(
+            team_b.id,
+            issue_b.node.id,
+            super::store::NewFullReport {
+                visit_id: format!("{:032x}", issue_b.node.id.0.as_u128()),
+                reporter: "p_bravo000001".into(),
+                reporter_member: false,
+                reporter_email: None,
+                reporter_email_delete_at: None,
+                choices: json!({ "customer": "pseudonymise" }),
+                context: json!({}),
+                report_title: "Bravo reporter title".into(),
+                screenshot_node_id: None,
+                records: 1,
+                raw_copy_hold_until: Some(now + reports::MAX_RAW_COPY_HOLD),
+                receipt_token_hash: Some(crate::identity::secret::sha256(&tok_b)),
+                receipt_expires_at: Some(now + reports::DEFAULT_RECEIPT_LIFETIME),
+                revealed: json!({}),
+                refused_fields: Vec::new(),
+                created_at: now,
+            },
+        )
+        .await
+        .unwrap();
+
+    // Token A resolves only A's report and never touches B.
+    let ra = w.s.issues.resolve_receipt(&tok_a).await.unwrap();
+    assert_eq!(ra.issue_title, "Reporter wrote: checkout froze");
+    let rb = w.s.issues.resolve_receipt(&tok_b).await.unwrap();
+    assert_eq!(rb.issue_title, "Bravo reporter title");
+
+    // Tenant B's owner cannot ask for a reveal on A's issue (`404`).
+    let cross = w
+        .s
+        .issues
+        .create_reveal_request(
+            &w.s,
+            &ob,
+            issue_a.node.id,
+            CreateRevealRequest {
+                fields: vec!["customer".into()],
+                reason: "Cross tenant attempt".into(),
+            },
+        )
+        .await;
+    assert_eq!(code(cross), ErrorCode::NotFound);
+
+    // Tenant A's token deciding cannot answer a reveal request belonging to tenant B.
+    let req_b = w
+        .s
+        .issues
+        .create_reveal_request(
+            &w.s,
+            &ob,
+            issue_b.node.id,
+            CreateRevealRequest {
+                fields: vec!["customer".into()],
+                reason: "Legit B request".into(),
+            },
+        )
+        .await
+        .unwrap();
+    let cross_decide = w
+        .s
+        .issues
+        .decide_reveal(DecideIssueReveal {
+            token: tok_a.clone(),
+            request_id: Some(req_b.id),
+            fields: vec![FieldDecision {
+                field: "customer".into(),
+                choice: RevealChoice::Refuse,
+            }],
+        })
+        .await;
+    assert_eq!(code(cross_decide), ErrorCode::NotFound);
+    // B's reveal request is still open and untouched.
+    let rb_after = w.s.issues.resolve_receipt(&tok_b).await.unwrap();
+    assert_eq!(rb_after.reveal_requests.len(), 1);
+    assert_eq!(rb_after.reveal_requests[0].id, req_b.id);
+}

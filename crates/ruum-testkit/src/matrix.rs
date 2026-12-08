@@ -94,9 +94,6 @@ pub const PLANNED_OPERATIONS: &[&str] = &[
     "revokeAppApiKey",
     "getProjectPublication",
     "updateProjectPublication",
-    "createIssueRevealRequest",
-    "resolveIssueReceipt",
-    "decideIssueReveal",
 ];
 
 /// The operations that a share-link bearer may call (the `Users only` section of

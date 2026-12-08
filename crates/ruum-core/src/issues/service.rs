@@ -28,6 +28,7 @@
 use super::events::{IssueEvents, NoIssueEvents};
 use super::limits::{FilingLimiter, FilingLimits};
 use super::provider::IssueProvider;
+use super::reports::{RawCopy, project_revealed};
 use super::store::{IssueRow, IssueStore, ReportRow, RowFilter, SortKey, VersionWrite, is_changed};
 use super::{
     Assignee, AssigneeKind, Issue, IssueContent, IssueCounts, IssueLinks, IssueReport, IssueSource,
@@ -43,6 +44,7 @@ use crate::nodes::{NewTyped, Node, NodeKind, OnConflict};
 use crate::paging::{Cursor, Page, PageRequest};
 use crate::providers::{CreateTypedNodeRequest, Provider, Source};
 use crate::services::Services;
+use crate::tenants::mail::Mailer;
 use serde::Deserialize;
 use serde_json::{Map, Value, json};
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -163,6 +165,8 @@ pub struct IssueService {
     store: Arc<dyn IssueStore>,
     provider: Arc<IssueProvider>,
     events: RwLock<Arc<dyn IssueEvents>>,
+    raw_copy: Arc<RwLock<Arc<dyn RawCopy>>>,
+    mailer: RwLock<Option<Arc<dyn Mailer>>>,
     limiter: RwLock<Arc<FilingLimiter>>,
     scan_page: AtomicUsize,
 }
@@ -414,7 +418,7 @@ fn mute_of(
     }
 }
 
-fn report_view(r: ReportRow) -> IssueReport {
+fn report_view(r: ReportRow, caller_is_user: bool, now: OffsetDateTime) -> IssueReport {
     let text = |k: &str| r.context.get(k).and_then(Value::as_str).map(str::to_string);
     let mut choices: Vec<ReportChoice> = r
         .choices
@@ -444,7 +448,8 @@ fn report_view(r: ReportRow) -> IssueReport {
         screenshot_node_id: r.screenshot_node_id,
         records: r.records,
         choices,
-        raw_copy_until: r.raw_copy_hold_until,
+        raw_copy_until: r.raw_copy_hold_until.filter(|t| *t > now),
+        revealed: project_revealed(&r.revealed, caller_is_user),
     }
 }
 
@@ -463,11 +468,17 @@ fn counts_of(row: &IssueRow) -> Option<IssueCounts> {
 }
 
 impl IssueService {
-    pub fn new(store: Arc<dyn IssueStore>, provider: Arc<IssueProvider>) -> Self {
+    pub fn new(
+        store: Arc<dyn IssueStore>,
+        provider: Arc<IssueProvider>,
+        raw_copy: Arc<RwLock<Arc<dyn RawCopy>>>,
+    ) -> Self {
         Self {
             store,
             provider,
             events: RwLock::new(Arc::new(NoIssueEvents)),
+            raw_copy,
+            mailer: RwLock::new(None),
             limiter: RwLock::new(Arc::new(FilingLimiter::new(FilingLimits::default()))),
             scan_page: AtomicUsize::new(SCAN_PAGE),
         }
@@ -485,6 +496,31 @@ impl IssueService {
     /// Sets the reader of occurrences (card O-3a).
     pub fn set_events(&self, events: Arc<dyn IssueEvents>) {
         *self.events.write().unwrap_or_else(|e| e.into_inner()) = events;
+    }
+
+    /// Sets the raw-copy backend (card O-3b, or [`super::reports::MemoryRawCopy`] in tests).
+    pub fn set_raw_copy(&self, raw_copy: Arc<dyn RawCopy>) {
+        *self.raw_copy.write().unwrap_or_else(|e| e.into_inner()) = raw_copy;
+    }
+
+    /// Returns the active raw-copy backend.
+    pub(crate) fn raw_copy(&self) -> Arc<dyn RawCopy> {
+        self.raw_copy
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
+
+    /// Sets the in-memory mailer used when the store does not queue to Postgres `mail_outbox`.
+    pub fn set_mailer(&self, mailer: Arc<dyn Mailer>) {
+        *self.mailer.write().unwrap_or_else(|e| e.into_inner()) = Some(mailer);
+    }
+
+    pub(crate) fn mailer(&self) -> Option<Arc<dyn Mailer>> {
+        self.mailer
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
     }
 
     /// Sets the filing limits (tests; a later card may read them from the configuration).
@@ -587,16 +623,21 @@ impl IssueService {
         node: Node,
         mut content: IssueContent,
         role: Option<Role>,
+        caller_is_user: bool,
     ) -> Result<Issue> {
         let tenant = node.tenant_id;
+        let now = crate::now();
         let row = self.store.get(tenant, node.id).await?;
         let counts = row.as_ref().and_then(counts_of);
         let report = if content.source == IssueSource::Report && role >= Some(Role::Edit) {
-            self.store.report(tenant, node.id).await?.map(report_view)
+            self.store
+                .report(tenant, node.id)
+                .await?
+                .map(|r| report_view(r, caller_is_user, now))
         } else {
             None
         };
-        content.muted_until = content.muted_at(crate::now());
+        content.muted_until = content.muted_at(now);
         Ok(Issue {
             node,
             content,
@@ -606,7 +647,7 @@ impl IssueService {
     }
 
     /// The live issue node `id` as the caller sees it (`view`), or the one `404`.
-    async fn issue_node(&self, s: &Services, ctx: &Context, id: NodeId) -> Result<Node> {
+    pub(crate) async fn issue_node(&self, s: &Services, ctx: &Context, id: NodeId) -> Result<Node> {
         let node = match s.nodes.get(ctx, id).await {
             Ok(n) => n,
             Err(e) if is_hidden(&e) => return Err(not_found()),
@@ -714,7 +755,9 @@ impl IssueService {
         };
         let owner = crate::nodes::rules::owner_of(ctx)?;
         let written = self.make(s, ctx, req.parent_id, &content, owner).await?;
-        let issue = self.view(written.value, content, role).await?;
+        let issue = self
+            .view(written.value, content, role, ctx.actor.is_user())
+            .await?;
         Ok(Written {
             value: issue,
             change: written.change,
@@ -783,7 +826,7 @@ impl IssueService {
             muted_until: None,
         };
         let written = self.make(s, &ctx, req.parent_id, &content, owner).await?;
-        let issue = self.view(written.value, content, None).await?;
+        let issue = self.view(written.value, content, None, false).await?;
         Ok(Written {
             value: issue,
             change: written.change,
@@ -796,7 +839,7 @@ impl IssueService {
         let node = self.issue_node(s, ctx, id).await?;
         let (content, _) = self.content_of(ctx.tenant, id).await?;
         let role = node.my_role;
-        self.view(node, content, role).await
+        self.view(node, content, role, ctx.actor.is_user()).await
     }
 
     /// `listIssues` (see the module docs).
@@ -857,7 +900,7 @@ impl IssueService {
                 Err(e) => return Err(e),
             };
             let role = node.my_role;
-            items.push(self.view(node, content, role).await?);
+            items.push(self.view(node, content, role, ctx.actor.is_user()).await?);
             if items.len() >= limit {
                 if i + 1 < rows.len() || rows.len() >= scan {
                     next = Some(SortKey::of(q.sort, row).encode());
@@ -897,16 +940,30 @@ impl IssueService {
         // Without `If-Match`, a change made in between is not an error: the change is applied
         // again to the new head (a few times), so no other change is lost.
         let mut attempt = 0;
-        let (content, w, now) = loop {
+        let (content, w, now, release_hold) = loop {
             attempt += 1;
-            let (content, row, write) = self.change(s, ctx, id, &req, if_revision).await?;
+            let (content, row, write, release_hold) =
+                self.change(s, ctx, id, &req, if_revision).await?;
             let now = row.updated_at;
             match self.store.write_version(ctx, write).await {
-                Ok(w) => break (content, w, now),
+                Ok(w) => break (content, w, now, release_hold),
                 Err(e) if is_changed(&e) && if_revision.is_none() && attempt < 3 => continue,
                 Err(e) => return Err(e),
             }
         };
+        if let Some((app_id, visit_id)) = release_hold
+            && let Err(e) = self
+                .raw_copy()
+                .release_hold(ctx.tenant, app_id, &visit_id, id)
+                .await
+        {
+            tracing::warn!(
+                tenant = %ctx.tenant,
+                issue = %id,
+                error = %e,
+                "releasing raw-copy hold after issue close failed"
+            );
+        }
         let status = crate::providers::ProviderStatus {
             node_id: id,
             state: crate::providers::ProviderState::Ready,
@@ -921,7 +978,7 @@ impl IssueService {
         self.store_status(s, ctx.tenant, status).await;
         let node = s.nodes.get(ctx, id).await?;
         let role = node.my_role;
-        let issue = self.view(node, content, role).await?;
+        let issue = self.view(node, content, role, ctx.actor.is_user()).await?;
         Ok(Written {
             value: issue,
             change: w.change,
@@ -936,7 +993,12 @@ impl IssueService {
         id: NodeId,
         req: &UpdateIssue,
         if_revision: Option<i64>,
-    ) -> Result<(IssueContent, IssueRow, VersionWrite)> {
+    ) -> Result<(
+        IssueContent,
+        IssueRow,
+        VersionWrite,
+        Option<(Option<NodeId>, String)>,
+    )> {
         let (mut content, head) = self.content_of(ctx.tenant, id).await?;
         let now = crate::now();
         let from = content.status;
@@ -981,6 +1043,9 @@ impl IssueService {
             .ok_or_else(super::store::not_ready)?;
         row.apply(&content, now);
         let status_change = (from != content.status).then_some((from, content.status, "manual"));
+        let (report_hold, release_hold) = self
+            .plan_report_hold_change(ctx.tenant, id, row.app_node_id, from, content.status, now)
+            .await?;
         let write = VersionWrite {
             node: id,
             manifest,
@@ -988,8 +1053,9 @@ impl IssueService {
             expected_head: head,
             if_revision,
             status_change,
+            report_hold,
         };
-        Ok((content, row, write))
+        Ok((content, row, write, release_hold))
     }
 
     /// `listIssueEvents` (see the module docs).

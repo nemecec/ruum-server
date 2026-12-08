@@ -23,7 +23,7 @@
 //! [`KEEP_DAYS`] days, the token rows of invitations that ended [`KEEP_DAYS`] days ago (the
 //! invitation row keeps its state), and rate counter windows older than a day.
 
-use super::{InvitationFields, ShareFields};
+use super::{InvitationFields, IssueRevealFields, ShareFields};
 use crate::error::{Error, Result};
 use crate::identity::secret;
 use crate::ids::TenantId;
@@ -61,6 +61,10 @@ pub enum Queued {
         invitation_id: Uuid,
         fields: InvitationFields,
     },
+    IssueReveal {
+        issue_node_id: Uuid,
+        fields: IssueRevealFields,
+    },
 }
 
 /// Writes a mail row in the caller's transaction (which has set `ruum.tenant_id`). `sender` is
@@ -79,6 +83,10 @@ pub async fn queue(
             invitation_id,
             fields,
         } => ("invitation", None, Some(*invitation_id), json(fields)?),
+        Queued::IssueReveal {
+            issue_node_id,
+            fields,
+        } => ("issue_reveal", Some(*issue_node_id), None, json(fields)?),
     };
     sqlx::query(
         "insert into mail_outbox (tenant_id, id, kind, to_email, node_id, invitation_id, \
@@ -178,6 +186,7 @@ pub async fn run_once(pool: &PgPool, mailer: &dyn Mailer, public_url: &str) -> R
         let alive = match (kind.as_str(), node, invitation) {
             ("share", Some(n), _) => share_alive(&mut tx, tenant, n, &to).await?,
             ("invitation", _, Some(i)) => invitation_pending(&mut tx, i).await?,
+            ("issue_reveal", Some(n), _) => issue_reveal_alive(&mut tx, tenant, n, &to).await?,
             _ => false,
         };
         if !alive || payload.is_none() {
@@ -198,6 +207,11 @@ pub async fn run_once(pool: &PgPool, mailer: &dyn Mailer, public_url: &str) -> R
                 let fields: ShareFields = serde_json::from_value(payload)
                     .map_err(|e| Error::Internal(format!("mail_outbox payload: {e}")))?;
                 fields.render(&to, public_url, tenant, n)
+            }
+            ("issue_reveal", Some(_), _) => {
+                let fields: IssueRevealFields = serde_json::from_value(payload)
+                    .map_err(|e| Error::Internal(format!("mail_outbox payload: {e}")))?;
+                fields.render(&to)
             }
             (_, _, Some(i)) => {
                 let fields: InvitationFields = serde_json::from_value(payload)
@@ -287,6 +301,30 @@ async fn invitation_pending(conn: &mut PgConnection, invitation: Uuid) -> Result
          and revoked_at is null and expires_at > now())",
     )
     .bind(invitation)
+    .fetch_one(conn)
+    .await?)
+}
+
+/// The report issue is live, still holds the reporter's email and an active raw-copy hold, and
+/// still has an open reveal request (card X-2).
+async fn issue_reveal_alive(
+    conn: &mut PgConnection,
+    tenant: Uuid,
+    issue: Uuid,
+    to: &str,
+) -> Result<bool> {
+    Ok(sqlx::query_scalar(
+        "select exists (select 1 from nodes n \
+             join issue_reports r on r.tenant_id = n.tenant_id and r.issue_node_id = n.id \
+             where n.tenant_id = $1 and n.id = $2 and n.trashed_at is null \
+             and r.reporter_email is not null and lower(r.reporter_email) = lower($3) \
+             and r.raw_copy_hold_until is not null and r.raw_copy_hold_until > now()) \
+         and exists (select 1 from issue_reveal_requests req \
+             where req.tenant_id = $1 and req.issue_node_id = $2 and req.decided_at is null)",
+    )
+    .bind(tenant)
+    .bind(issue)
+    .bind(to)
     .fetch_one(conn)
     .await?)
 }

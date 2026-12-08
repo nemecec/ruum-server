@@ -96,7 +96,9 @@ impl From<PrincipalKind> for ProviderPrincipalKind {
             PrincipalKind::Group => Self::Group,
             PrincipalKind::App => Self::App,
             PrincipalKind::Agent => Self::Agent,
-            PrincipalKind::ShareLink => Self::ShareLink,
+            // Receipt bearers never call typed-node providers; `ProviderPrincipalKind` follows
+            // `contracts/providers/openapi.yaml`.
+            PrincipalKind::ShareLink | PrincipalKind::IssueReceipt => Self::ShareLink,
         }
     }
 }

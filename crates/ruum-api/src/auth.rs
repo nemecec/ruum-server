@@ -536,7 +536,7 @@ fn keeps_no_request_hash(method: &Method, path: &str) -> bool {
 /// handler's platform admin check (Kimi review of ADMIN-1, finding 1). Its only write sets
 /// absolute values, so a retry without a key is harmless.
 fn outside_idempotency(path: &str) -> bool {
-    path.starts_with("/v1/platform/")
+    path.starts_with("/v1/platform/") || path.starts_with("/v1/issue-receipts/")
 }
 
 /// The idempotency layer (`Idempotency-Key`, table `idempotency_keys`). For a write with the

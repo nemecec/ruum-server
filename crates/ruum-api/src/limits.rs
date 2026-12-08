@@ -32,6 +32,8 @@ pub const LIMITS: &[(&str, u32)] = &[
     ("/v1/oauth/token", 60),
     ("/v1/share-links/resolve", 30),
     ("/v1/invitations/preview", 30),
+    ("/v1/issue-receipts/resolve", 30),
+    ("/v1/issue-receipts/decision", 30),
 ];
 
 /// When the table holds this many windows, the ended ones are dropped.
@@ -259,6 +261,37 @@ mod tests {
             send(&app, "/v1/invitations/preview", "203.0.113.21:1", None).await,
             StatusCode::OK
         );
+    }
+
+    /// Card X-2: `resolveIssueReceipt` and `decideIssueReveal` are limited per client IP, 30 per
+    /// minute, like `resolveShareLink` and `previewInvitation`.
+    #[tokio::test]
+    async fn issue_receipts_are_limited_per_client_ip() {
+        let app = Router::new()
+            .route("/v1/issue-receipts/resolve", post(|| async { "ok" }))
+            .route("/v1/issue-receipts/decision", post(|| async { "ok" }))
+            .layer(axum::middleware::from_fn_with_state(
+                RateLimiter::new(),
+                rate_limit,
+            ));
+        for path in ["/v1/issue-receipts/resolve", "/v1/issue-receipts/decision"] {
+            let limit = LIMITS.iter().find(|(p, _)| *p == path).unwrap().1;
+            assert_eq!(limit, 30);
+            for _ in 0..limit {
+                assert_eq!(
+                    send(&app, path, "203.0.113.30:1", None).await,
+                    StatusCode::OK
+                );
+            }
+            assert_eq!(
+                send(&app, path, "203.0.113.30:2", None).await,
+                StatusCode::TOO_MANY_REQUESTS
+            );
+            assert_eq!(
+                send(&app, path, "203.0.113.31:1", None).await,
+                StatusCode::OK
+            );
+        }
     }
 
     #[test]

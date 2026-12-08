@@ -276,6 +276,7 @@ pub fn subject_of(ctx: &Context) -> SubjectRef {
     let (object_type, id) = match (ctx.actor.effective_user(), ctx.actor.actor.kind) {
         (Some(user), _) => ("user", user.0),
         (None, PrincipalKind::ShareLink) => ("share_link", ctx.actor.actor.id.0),
+        (None, PrincipalKind::IssueReceipt) => ("issue_receipt", ctx.actor.actor.id.0),
         (None, PrincipalKind::App) => ("app", ctx.actor.actor.id.0),
         (None, PrincipalKind::Group) => ("group", ctx.actor.actor.id.0),
         (None, PrincipalKind::Agent | PrincipalKind::User) => ("user", ctx.actor.actor.id.0),

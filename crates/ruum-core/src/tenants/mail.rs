@@ -503,6 +503,72 @@ pub fn invitation_mail(m: &InvitationMail<'_>) -> Mail {
     }
 }
 
+/// What a reveal-request email says (design 9.7, card X-2).
+///
+/// Names the app, the requested field names, and the requester's reason as untrusted text. Never
+/// carries field values or the receipt token.
+#[derive(Clone, Debug)]
+pub struct RevealRequestMail<'a> {
+    pub to: &'a str,
+    pub app_name: &'a str,
+    pub fields: &'a [String],
+    pub reason: &'a str,
+}
+
+/// The reveal-request email to a reporter who left an email address (card X-2): names the app and
+/// the reason as untrusted plain text; never includes personal values or receipt tokens.
+pub fn reveal_request_mail(m: &RevealRequestMail<'_>) -> Mail {
+    let app = header_text(m.app_name, MAX_HEADER_NAME);
+    let app = if app.is_empty() {
+        "an app".to_string()
+    } else {
+        app
+    };
+    let clean_fields: Vec<String> = m
+        .fields
+        .iter()
+        .map(|f| header_text(f, MAX_HEADER_NAME))
+        .filter(|f| !f.is_empty())
+        .collect();
+    let field_list = clean_fields.join(", ");
+    let reason = message_text(m.reason);
+    let mut text = format!(
+        "The team of \"{app}\" asked you to reveal fields from your report on Ruum.\n\n\
+         Fields requested: {field_list}\n\n"
+    );
+    let mut html = format!(
+        "<p>The team of &ldquo;{}&rdquo; asked you to reveal fields from your report on Ruum.</p>\n\
+         <p>Fields requested: <code>{}</code></p>\n",
+        html_escape(&app),
+        html_escape(&field_list)
+    );
+    if !reason.is_empty() {
+        text.push_str(&format!(
+            "Reason written by the app's team (untrusted text):\n{reason}\n\n"
+        ));
+        html.push_str(&format!(
+            "<p>Reason written by the app&rsquo;s team (untrusted text):</p>\n\
+             <blockquote style=\"white-space: pre-wrap\">{}</blockquote>\n",
+            html_escape(&reason)
+        ));
+    }
+    text.push_str(
+        "Open the receipt link you saved when you filed your report to allow or refuse each field.\n\n\
+         If you didn't expect this email, you can ignore it.\n",
+    );
+    html.push_str(
+        "<p>Open the receipt link you saved when you filed your report to allow or refuse each field.</p>\n\
+         <p>If you didn&rsquo;t expect this email, you can ignore it.</p>\n",
+    );
+    Mail {
+        to: m.to.to_string(),
+        subject: format!("Request to reveal fields on your report for \"{app}\""),
+        body: text,
+        html: Some(html),
+        reply_to: None,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
