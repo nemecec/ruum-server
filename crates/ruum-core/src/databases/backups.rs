@@ -601,10 +601,14 @@ impl DatabaseService {
             .engine_key(ctx.tenant, row.key_node_id)
             .await?;
         // A process that stopped inside the swap left the database closed to connections.
+        // Any failure here keeps the job unfinished (not ready), so the sweeper tries again.
         engine
             .reopen_after_interrupted_restore(&row.database_ref())
             .await
-            .map_err(snapshot_error)?;
+            .map_err(|e| {
+                tracing::warn!(restore = %job.id, error = %e, "the database could not be opened for the rollback");
+                Error::Api(query::not_ready_error())
+            })?;
         self.install_snapshot(ctx, job, &row, &**engine, &mark(&point), &key)
             .await
     }

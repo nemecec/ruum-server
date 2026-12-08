@@ -2123,13 +2123,22 @@ pub(crate) async fn copy_database(
     let name = neutral_name("d_");
     let new_roles = setup::new_roles();
     {
-        let _ops = state.ops.lock().await;
-        let guard = drain(engine, &state).await?;
-        let copied = setup::create_closed_database(engine, &name, Some(&state.name), true).await;
-        let resumed = resume(engine, &state.name).await;
-        drop(guard);
-        copied?;
-        resumed?;
+        // The lifecycle lock too (review D-4): the restore point sweep opens a database that
+        // it finds closed under this lock, so it must never see this drain half way.
+        let lifecycle = app_roles::lifecycle_lock(engine, &state.name).await?;
+        let drained = async {
+            let _ops = state.ops.lock().await;
+            let guard = drain(engine, &state).await?;
+            let copied =
+                setup::create_closed_database(engine, &name, Some(&state.name), true).await;
+            let resumed = resume(engine, &state.name).await;
+            drop(guard);
+            copied?;
+            resumed
+        }
+        .await;
+        app_roles::unlock(lifecycle).await;
+        drained?;
     }
     let how = match data {
         CopyData::Full => Data::Keep,
@@ -2327,7 +2336,12 @@ pub(crate) async fn reopen_after_interrupted_restore(
         let opened = match closed {
             None => return Err(EngineError::NotFound),
             Some(true) => {
-                resume(engine, &db.engine_name).await?;
+                if let Err(e) = resume(engine, &db.engine_name).await {
+                    // The server may have applied it although the answer was lost: close
+                    // again (best effort), so an error never leaves the database open.
+                    let _ = set_allow_connections(engine, &db.engine_name, false).await;
+                    return Err(e);
+                }
                 true
             }
             Some(false) => false,
