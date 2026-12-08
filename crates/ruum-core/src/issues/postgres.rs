@@ -1314,6 +1314,21 @@ mod tests {
         );
         let j_data: Value = j_row.try_get("data").unwrap();
         assert!(!j_data.to_string().contains("alice@example.test"));
+        // Field names and choices only (mutation issues-value-in-reveal-event-postgres): exactly
+        // these keys, no revealed value, no pseudonym.
+        let mut keys: Vec<&str> = j_data
+            .as_object()
+            .expect("reveal_decided data is an object")
+            .keys()
+            .map(String::as_str)
+            .collect();
+        keys.sort_unstable();
+        assert_eq!(keys, vec!["allowed", "refused", "request_id"]);
+        assert_eq!(
+            j_data,
+            json!({ "request_id": req_id, "allowed": ["customer"], "refused": [] })
+        );
+        assert!(!j_data.to_string().contains("p_123456789abc"));
 
         // Expire the receipt token -> lookup returns None.
         let mut tx = begin_tenant(&pool, tenant).await.unwrap();
@@ -1360,5 +1375,193 @@ mod tests {
         assert!(after.reporter_email.is_none());
         assert!(after.reporter_email_delete_at.is_none());
         assert!(after.raw_copy_hold_until.is_none());
+    }
+
+    /// `ruum_issue_receipt_lookup` (`docs/STEP3.md` "System lookups"): exactly
+    /// `(tenant_id, issue_node_id)`, a SECURITY DEFINER body with a fixed search path that turns
+    /// the system flag on for itself only, no EXECUTE for PUBLIC. Kills the mutations
+    /// `issues-receipt-lookup-extra-column` and `issues-receipt-lookup-without-system-flag`.
+    #[sqlx::test(migrations = "../../migrations")]
+    async fn pg_receipt_lookup_returns_only_ids_and_sets_the_flag(pool: PgPool) {
+        let store = PgIssueStore::new(pool.clone());
+        let tenant = TenantId::new();
+        let user = UserId::new();
+        let issue = NodeId::new();
+        seed_pg_issue(&pool, tenant, user, issue).await;
+        let now = crate::now();
+        let token = secret::random_secret("ruum_rcpt_");
+        let token_hash = secret::sha256(&token);
+        store
+            .insert_full_report(
+                tenant,
+                issue,
+                NewFullReport {
+                    visit_id: "0123456789abcdef0123456789abcdef".into(),
+                    reporter: "p_pgreporter02".into(),
+                    reporter_member: false,
+                    reporter_email: Some("pg-reporter2@example.test".into()),
+                    reporter_email_delete_at: None,
+                    choices: json!({ "customer": "pseudonymise" }),
+                    context: json!({}),
+                    report_title: "Order failed".into(),
+                    screenshot_node_id: None,
+                    records: 1,
+                    raw_records: json!([]),
+                    raw_copy_hold_until: Some(now + MAX_RAW_COPY_HOLD),
+                    receipt_token_hash: Some(token_hash),
+                    receipt_expires_at: Some(now + time::Duration::days(90)),
+                    revealed: json!({}),
+                    refused_fields: Vec::new(),
+                    created_at: now,
+                },
+            )
+            .await
+            .unwrap();
+
+        // Exactly two result columns, both IDs.
+        let cols: Vec<(String, String)> = sqlx::query_as(
+            "select p.parameter_name::text, p.data_type::text \
+             from information_schema.parameters p join information_schema.routines r \
+             on r.specific_name = p.specific_name \
+             where r.routine_name = 'ruum_issue_receipt_lookup' and p.parameter_mode = 'OUT' \
+             order by p.ordinal_position",
+        )
+        .fetch_all(&pool)
+        .await
+        .unwrap();
+        assert_eq!(
+            cols,
+            vec![
+                ("tenant_id".to_string(), "uuid".to_string()),
+                ("issue_node_id".to_string(), "uuid".to_string()),
+            ]
+        );
+
+        // SECURITY DEFINER with a fixed search_path; the body turns the system flag on for itself.
+        let (definer, config, body): (bool, Vec<String>, String) = sqlx::query_as(
+            "select prosecdef, coalesce(proconfig, '{}'), prosrc from pg_proc \
+             where proname = 'ruum_issue_receipt_lookup'",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert!(definer, "the lookup runs as its owner");
+        assert!(
+            config
+                .iter()
+                .any(|c| c == "search_path=pg_catalog, pg_temp"),
+            "{config:?}"
+        );
+        assert!(body.contains("set_config('ruum.system', 'on', true)"));
+        let public: bool = sqlx::query_scalar(
+            "select has_function_privilege('public', 'ruum_issue_receipt_lookup(bytea)', \
+             'execute')",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert!(!public, "PUBLIC may execute the lookup");
+
+        // A call in a transaction without a tenant: the whole row is the two IDs, and the flag
+        // does not leak to the rest of the transaction. Under FORCE row-level security (the test
+        // role is not a superuser in CI) only the flag the body sets finds the row.
+        let mut tx = pool.begin().await.unwrap();
+        let row = sqlx::query("select * from ruum_issue_receipt_lookup($1)")
+            .bind(&token_hash[..])
+            .fetch_one(&mut *tx)
+            .await
+            .unwrap();
+        assert_eq!(row.len(), 2, "the lookup returns exactly two columns");
+        assert_eq!(row.try_get::<Uuid, _>(0).unwrap(), tenant.0);
+        assert_eq!(row.try_get::<Uuid, _>(1).unwrap(), issue.0);
+        let flag: Option<String> =
+            sqlx::query_scalar("select current_setting('ruum.system', true)")
+                .fetch_one(&mut *tx)
+                .await
+                .unwrap();
+        assert_ne!(flag.as_deref(), Some("on"));
+        let superuser: bool =
+            sqlx::query_scalar("select rolsuper from pg_roles where rolname = current_user")
+                .fetch_one(&mut *tx)
+                .await
+                .unwrap();
+        if !superuser {
+            let rows: i64 = sqlx::query_scalar("select count(*) from issue_reports")
+                .fetch_one(&mut *tx)
+                .await
+                .unwrap();
+            assert_eq!(
+                rows, 0,
+                "a transaction without a tenant reads no report row"
+            );
+        }
+        tx.rollback().await.unwrap();
+    }
+
+    /// A `mail_outbox` row of a kind this release does not know (a newer release's row during a
+    /// rolling deploy, or one left after a rollback) is postponed, and given up with its payload
+    /// deleted once it is older than `GIVE_UP_HOURS` (review of X-2, note N2).
+    #[sqlx::test(migrations = "../../migrations")]
+    async fn pg_outbox_unknown_kind_is_postponed_then_given_up(pool: PgPool) {
+        let tenant = TenantId::new();
+        let user = UserId::new();
+        let issue = NodeId::new();
+        seed_pg_issue(&pool, tenant, user, issue).await;
+        // This database is the test's own: drop the kind check to write a kind of "a newer
+        // release".
+        sqlx::query("alter table mail_outbox drop constraint mail_outbox_kind_check")
+            .execute(&pool)
+            .await
+            .unwrap();
+        let (fresh, old) = (Uuid::now_v7(), Uuid::now_v7());
+        let mut tx = pool.begin().await.unwrap();
+        sqlx::query("set local ruum.system = 'on'")
+            .execute(&mut *tx)
+            .await
+            .unwrap();
+        for (id, age_hours) in [(fresh, 1i32), (old, outbox::GIVE_UP_HOURS as i32 + 1)] {
+            sqlx::query(
+                "insert into mail_outbox (tenant_id, id, kind, to_email, payload, created_at) \
+                 values ($1, $2, 'future_kind', 'someone@example.test', '{\"x\": 1}', \
+                 now() - make_interval(hours => $3))",
+            )
+            .bind(tenant.0)
+            .bind(id)
+            .bind(age_hours)
+            .execute(&mut *tx)
+            .await
+            .unwrap();
+        }
+        tx.commit().await.unwrap();
+
+        let mailer = MemoryMailer::default();
+        let round = outbox::run_once(&pool, &mailer, "https://ruum.localhost")
+            .await
+            .unwrap();
+        assert_eq!(round.sent, 0);
+        assert_eq!(round.dropped, 0);
+        assert_eq!(round.given_up, 1);
+        assert!(mailer.sent().is_empty());
+
+        let mut tx = pool.begin().await.unwrap();
+        sqlx::query("set local ruum.system = 'on'")
+            .execute(&mut *tx)
+            .await
+            .unwrap();
+        let rows: Vec<(Uuid, bool, bool, bool, bool)> = sqlx::query_as(
+            "select id, given_up_at is not null, dropped_at is not null, payload is null, \
+             next_attempt_at > now() from mail_outbox where tenant_id = $1 order by id",
+        )
+        .bind(tenant.0)
+        .fetch_all(&mut *tx)
+        .await
+        .unwrap();
+        tx.commit().await.unwrap();
+        let get = |id: Uuid| *rows.iter().find(|r| r.0 == id).unwrap();
+        // The fresh row waits for a worker that knows its kind, payload kept.
+        assert_eq!(get(fresh), (fresh, false, false, false, true));
+        // The old row is given up and its payload deleted.
+        let (_, given_up, dropped, payload_gone, _) = get(old);
+        assert!(given_up && !dropped && payload_gone);
     }
 }
