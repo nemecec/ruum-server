@@ -212,6 +212,7 @@ pub fn cases() -> Vec<Case> {
         case!(
             "partner_api_key_validation_and_agent_rules",
             [
+                "updateAgent",
                 "createApp",
                 "createAppApiKey",
                 "listAppApiKeys",
