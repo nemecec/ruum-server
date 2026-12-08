@@ -97,20 +97,15 @@ impl SecretMatcher {
             }
             // The browser script and the app gateway cut a query string or fragment where it
             // starts and keep the `?` or `#` (card G-2): a value with one inside reaches the
-            // core as its part up to and including the first `?` or `#`. A long cut form is a
-            // needle; a short one (and the part before the `?` or `#`) matches as a whole word
-            // or run, so even a few bytes never show (Kimi re-checks of the G-2 review fixes).
+            // core as its part up to and including the first `?` or `#`. That cut form is a
+            // needle at any length (at least one byte before the `?` or `#`), also when the
+            // `?` or `#` ends the value: the scrubbers keep it right after the part, so a
+            // short one may hide a few more bytes of ordinary text, never show a secret (Kimi
+            // re-checks of the G-2 review fixes).
             if let Some(i) = v.find(['?', '#'])
-                && i + 1 < v.len()
+                && i > 0
             {
-                if i + 1 >= MIN_ENCODED_BYTES {
-                    needles.push(v[..=i].to_owned());
-                } else {
-                    whole.insert(v[..=i].to_owned());
-                    if i > 0 {
-                        whole.insert(v[..i].to_owned());
-                    }
-                }
+                needles.push(v[..=i].to_owned());
             }
             if v.len() < MIN_RAW_BYTES {
                 whole.insert(v.to_owned());
@@ -436,4 +431,43 @@ fn json_escape(value: &str) -> String {
         .and_then(|s| s.strip_suffix('"'))
         .unwrap_or_default()
         .to_owned()
+}
+
+#[cfg(test)]
+mod cut_tests {
+    use super::*;
+
+    /// Kimi re-checks of the G-2 review fixes: the cut form of a secret with a `?` or `#`, at
+    /// any length, with punctuation, and when the `?` or `#` ends the value.
+    #[test]
+    fn cut_forms_of_secrets_are_redacted() {
+        for (secret, text) in [
+            (
+                "quiet-lantern-orchard?tail",
+                "key=quiet-lantern-orchard? end",
+            ),
+            ("ab_cd?tail", "/keys/ab_cd?"),
+            ("a-b c#tail", "x a-b c# y"),
+            ("ab?", "/keys/ab?"),
+            ("kq7zw?tail", "key=kq7zw?"),
+        ] {
+            let m = SecretMatcher::new([secret]);
+            let out = m.redact(text).unwrap_or_else(|| text.to_owned());
+            let before = &secret[..secret.find(['?', '#']).unwrap()];
+            assert!(!out.contains(before), "{secret:?}: {out:?}");
+        }
+    }
+
+    /// The memory estimate of a browser batch (`BROWSER_SECRET_EXPANSION` in `query.rs`, 128)
+    /// covers the forms of hostile text: control characters (6-byte JSON escapes) and `/`.
+    #[test]
+    fn encoded_forms_stay_within_the_browser_estimate() {
+        let n = 4096;
+        let v = format!("{}{}", "\u{1f}".repeat(n - 4), " /?x");
+        let forms: usize = all_encodings(&v).iter().map(String::len).sum();
+        // Two builds of the forms (`encodings` and the short forms), the raw value and its cut
+        // form, the extra hex copy, and two copies of the value.
+        let peak = 2 * forms + 2 * n + 2 * n + 2 * n;
+        assert!(peak <= 128 * n, "{} bytes per byte", peak / n);
+    }
 }
