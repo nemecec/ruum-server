@@ -12,6 +12,7 @@ use crate::error::Result;
 use crate::ids::{NodeId, TenantId, UserId};
 use crate::journal::memory::MemoryJournal;
 use crate::journal::{ChangeInfo, EventType, NewEntry};
+use crate::nodes::NodeStore;
 use crate::nodes::memory::MemoryNodeStore;
 use async_trait::async_trait;
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -20,6 +21,11 @@ use std::sync::{Arc, Mutex};
 /// In-memory `project_publications` store.
 pub struct MemoryPublicationStore {
     rows: Mutex<HashMap<(TenantId, NodeId), PublicationRow>>,
+    /// Held across a whole write (a save or a move/trash cleanup), so the read of the old row,
+    /// the app access reads and the write are one step (Kimi review of V-1a, 3). The node store
+    /// calls the cleanup while it holds its own write lock; a save never takes that lock, so the
+    /// order is always node store first, then this one.
+    writes: tokio::sync::Mutex<()>,
     nodes: Arc<MemoryNodeStore>,
     apps: Arc<dyn AppStore>,
     authz: Arc<dyn Authz>,
@@ -35,6 +41,7 @@ impl MemoryPublicationStore {
     ) -> Self {
         Self {
             rows: Mutex::new(HashMap::new()),
+            writes: tokio::sync::Mutex::new(()),
             nodes,
             apps,
             authz,
@@ -205,6 +212,27 @@ impl PublicationStore for MemoryPublicationStore {
         items: Vec<PublicationItem>,
         updated_by: UserId,
     ) -> Result<(PublicationRow, i64, ChangeInfo)> {
+        let _w = self.writes.lock().await;
+        // Check again under the lock that each item is live and inside the project folder: a
+        // move or trash that landed after the service's checks has run its cleanup already (it
+        // takes the same lock), so the item must not be published now (Kimi review of V-1a, 1).
+        for (idx, item) in items.iter().enumerate() {
+            let node = self.nodes.get(ctx, item.node_id).await?;
+            if node.trashed_at.is_some() {
+                return Err(crate::nodes::rules::node_not_found());
+            }
+            if !self
+                .nodes
+                .ancestors(ctx, item.node_id)
+                .await?
+                .contains(&project)
+            {
+                return Err(super::item_not_publishable(
+                    idx,
+                    "the item is not inside this project folder",
+                ));
+            }
+        }
         // Check and bump the project folder's revision atomically under the node store lock.
         let revision = self
             .nodes
@@ -291,6 +319,7 @@ impl PublicationCleanup for MemoryPublicationStore {
         moved_subtree: &[NodeId],
         ancestors_of: &HashMap<NodeId, Vec<NodeId>>,
     ) -> Result<Vec<RelationshipUpdate>> {
+        let _w = self.writes.lock().await;
         let moved_set: HashSet<NodeId> = moved_subtree.iter().copied().collect();
         let affected: Vec<(NodeId, bool, HashSet<NodeId>)> = {
             let map = self.rows.lock().expect("publication lock");
@@ -327,6 +356,7 @@ impl PublicationCleanup for MemoryPublicationStore {
         ctx: &Context,
         trashed_ids: &[NodeId],
     ) -> Result<Vec<RelationshipUpdate>> {
+        let _w = self.writes.lock().await;
         let trashed_set: HashSet<NodeId> = trashed_ids.iter().copied().collect();
         let affected: Vec<(NodeId, bool, HashSet<NodeId>)> = {
             let map = self.rows.lock().expect("publication lock");
