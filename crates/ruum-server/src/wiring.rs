@@ -113,6 +113,9 @@ pub async fn services_with(
     if let Some(pool) = &pool {
         services.template_setups =
             Arc::new(ruum_core::templates::setup::PgSetupStore::new(pool.clone()));
+        ruum_core::publication::install_postgres(&mut services, pool.clone());
+    } else {
+        ruum_core::publication::install_memory(&mut services, &handles);
     }
     install_telemetry(&mut services, pool)?;
     install_templates(&mut services, &crate::config::GallerySettings::from_env()?)?;

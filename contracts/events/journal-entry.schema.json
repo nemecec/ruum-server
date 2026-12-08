@@ -1480,8 +1480,7 @@
       "enum": [
         "typed_node.status_changed",
         "app.domain_added",
-        "app.domain_removed",
-        "project.publication_changed"
+        "app.domain_removed"
       ]
     }
   }

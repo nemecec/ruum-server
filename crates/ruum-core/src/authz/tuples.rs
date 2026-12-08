@@ -96,6 +96,12 @@ pub fn grant(node: NodeId, role: Role, subject: SubjectRef) -> Relationship {
     rel(ObjectRef::node(node), role.relation(), subject)
 }
 
+/// `node:N#viewer@anonymous:*` or `node:N#viewer@user:*`: a public-project viewer tuple on one
+/// published leaf item, never on a folder (card V-1a, design 9.9).
+pub fn public_viewer(node: NodeId, subject: SubjectRef) -> Relationship {
+    rel(ObjectRef::node(node), "viewer", subject)
+}
+
 /// `node:N#link_<viewer|commenter|editor>@share_link:S`.
 pub fn share_link(node: NodeId, link: ShareLinkId, role: ShareLinkRole) -> Relationship {
     rel(

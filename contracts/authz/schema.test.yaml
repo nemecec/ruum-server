@@ -114,6 +114,7 @@ relationships: |-
   node:public_item#viewer@anonymous:*
   node:signed_in_item#parent@node:projects
   node:signed_in_item#viewer@user:*
+  node:private_sibling#parent@node:projects
 assertions:
   assertTrue:
     - node:plan#share@user:mari
@@ -303,6 +304,9 @@ assertions:
     - app_api_scope:shop_app/orders/orders|write#call@app:garden_app
     - app_api_scope:shop_app/orders/orders|write#grant@user:jaan
     # A public item is not visible to anonymous visitors through its folder, and the folder
-    # stays private.
+    # and private siblings stay private (card V-1a).
     - node:projects#view@anonymous:any
+    - node:projects#view@user:stranger
     - node:signed_in_item#view@anonymous:any
+    - node:private_sibling#view@anonymous:any
+    - node:private_sibling#view@user:stranger
