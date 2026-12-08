@@ -52,8 +52,10 @@ on the data cluster as `ruum_dbhost`. Never copy a label or engine text into a t
 
 - `RUUM_DATABASE_RESTORE_POINT_CAP` (optional, default 64): live restore points per database,
   of every reason, with the staging copies of a running restore. It must be the same on every
-  replica. Named (`manual`) points may fill a quarter of it, so automatic safety points
-  (`before_write_grant`, `before_migration`, `before_restore`) keep room.
+  replica. Named (`manual`) points may fill a quarter of it (none below a cap of 4), so
+  automatic safety points (`before_write_grant`, `before_migration`, `before_restore`) keep
+  room. A restore starts only when its copies fit (in place: the safety point and a staging
+  copy; new database: one copy); only a rollback may go one copy above the cap while it runs.
 - Each point is a full copy of the database on the data host (a 100 MB database costs 100 MB per
   point). The sweep drops points older than 7 days, except the safety point of the newest restore.
 
@@ -108,6 +110,10 @@ back to its safety point, or stays unfinished (above).
 ### Copies that a stopped process left
 
 Each snapshot and staging copy is registered in the live database's
-`ruum_meta.restore_points` before it is made. A copy left by a stopped process stays registered,
-counts against the cap and is dropped by the sweep after 7 days. A purge of a database drops its
+`ruum_meta.restore_points` before it is made, and its row goes only after the copy is dropped. A
+copy left by a stopped process or a failed drop stays registered, counts against the cap and is
+dropped by the sweep after 7 days. After an in-place restore the database as it was before the
+swap is the safety point; if it could not be marked as a snapshot (log line "the database before
+the restore is kept unmarked"), it stays the safety point unmarked, and the earlier safety copy
+stays registered until the sweep drops it. Nothing needs to be done by hand. A purge of a database drops its
 registered copies; a purge that stopped half way can leave some (follow-up: a cluster-wide scan).

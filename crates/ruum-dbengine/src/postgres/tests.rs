@@ -381,7 +381,7 @@ async fn a_restore_in_place_keeps_the_writes_after_its_safety_point() {
     let earlier = snapshot_of(&points, &safety);
 
     engine
-        .restore_in_place_keeping(f.db(), &point, &f.key, &safety)
+        .restore_in_place_keeping(f.db(), &point, &f.key, &safety, &crate::NoFence)
         .await
         .unwrap();
     assert_eq!(f.user_names(f.db()).await, before);
@@ -403,7 +403,7 @@ async fn a_restore_in_place_keeps_the_writes_after_its_safety_point() {
     // The rollback to the safety point: every write is back, and the restored state it replaces
     // is the safety snapshot in turn.
     engine
-        .restore_in_place_keeping(f.db(), &safety, &f.key, &safety)
+        .restore_in_place_keeping(f.db(), &safety, &f.key, &safety, &crate::NoFence)
         .await
         .unwrap();
     assert_eq!(f.user_names(f.db()).await, latest);
@@ -415,6 +415,22 @@ async fn a_restore_in_place_keeps_the_writes_after_its_safety_point() {
         .await
         .unwrap();
     assert_eq!(f.user_names(f.db()).await, before);
+    // A caller that lost its fence never swaps (review D-4 re-check, Kimi finding 3).
+    struct Lost;
+    #[async_trait::async_trait]
+    impl crate::Fence for Lost {
+        async fn holds(&self) -> bool {
+            false
+        }
+    }
+    let failure = engine
+        .restore_in_place_keeping(f.db(), &safety, &f.key, &safety, &Lost)
+        .await
+        .unwrap_err();
+    assert!(!failure.changed);
+    assert_eq!(f.user_names(f.db()).await, before);
+    let points = copy::restore_points(&engine, &name).await.unwrap();
+    assert_eq!(points.len(), 2, "no staging row: {points:?}");
     engine.drop_database(f.db()).await.unwrap();
 }
 

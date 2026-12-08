@@ -208,14 +208,26 @@ pub trait DatabaseEngine: Send + Sync {
     /// a write that an app commits after `safety` was made, and before the swap, stays in the
     /// safety point (review D-4, Kimi finding 1). The error says whether the live database may
     /// have changed already ([`RestoreFailure::changed`]); when it did not, no rollback is due.
+    ///
+    /// `fence` is the caller's proof that it still owns the restore (its platform lock). The
+    /// engine checks it under its own lifecycle lock right before the swap and stops, unchanged,
+    /// when it no longer holds: a worker that lost its lock never swaps after a recovery ran
+    /// (review D-4, Kimi finding 3).
     async fn restore_in_place_keeping(
         &self,
         db: &DatabaseRef,
         at: &RestorePointMark,
         key: &PseudonymKey,
         safety: &RestorePointMark,
+        fence: &dyn Fence,
     ) -> Result<(), RestoreFailure> {
         let _ = safety;
+        if !fence.holds().await {
+            return Err(RestoreFailure {
+                error: EngineError::NotReady,
+                changed: false,
+            });
+        }
         self.restore_in_place(db, at, key)
             .await
             .map_err(|error| RestoreFailure {
@@ -289,6 +301,23 @@ pub trait DatabaseEngine: Send + Sync {
 /// restore point. Provisional: the person confirms it from the D-4 measurements.
 pub const DEFAULT_RESTORE_POINT_CAP: usize = 64;
 
+/// The caller's ownership of a running restore ([`DatabaseEngine::restore_in_place_keeping`]).
+#[async_trait]
+pub trait Fence: Send + Sync {
+    /// Whether the caller still owns the restore.
+    async fn holds(&self) -> bool;
+}
+
+/// A fence that always holds (tests, callers without a platform lock).
+pub struct NoFence;
+
+#[async_trait]
+impl Fence for NoFence {
+    async fn holds(&self) -> bool {
+        true
+    }
+}
+
 /// A failed [`DatabaseEngine::restore_in_place_keeping`].
 #[derive(Debug)]
 pub struct RestoreFailure {
@@ -299,8 +328,10 @@ pub struct RestoreFailure {
 }
 
 /// The limit of live restore points per database (snapshots of every reason and the staging
-/// copies of a running restore): `RUUM_DATABASE_RESTORE_POINT_CAP`, else
-/// [`DEFAULT_RESTORE_POINT_CAP`]. It must be the same on every replica.
+/// copies of restores): `RUUM_DATABASE_RESTORE_POINT_CAP`, else [`DEFAULT_RESTORE_POINT_CAP`].
+/// It must be the same on every replica. A restore checks for room for its copies before it
+/// starts; only the rollback of a failed restore may go one staging copy above it for its run
+/// (a rollback is never refused).
 pub fn restore_point_cap() -> usize {
     std::env::var("RUUM_DATABASE_RESTORE_POINT_CAP")
         .ok()

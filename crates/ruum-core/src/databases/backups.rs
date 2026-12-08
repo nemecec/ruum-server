@@ -139,8 +139,19 @@ pub(super) fn snapshot_error(e: EngineError) -> Error {
 /// The manual points of one database may fill a quarter of the restore point cap (review D-4,
 /// 2): the rest stays free for the automatic safety points (write grants, migrations on live
 /// data, restores). Provisional, like the cap: the person confirms it.
+/// Below a cap of 4 no named point is allowed (review D-4 re-check, new defect 2).
 pub fn manual_point_cap() -> usize {
-    (ruum_dbengine::restore_point_cap() / 4).max(1)
+    ruum_dbengine::restore_point_cap() / 4
+}
+
+/// The migration lock of a restore as the engine's fence ([`ruum_dbengine::Fence`]).
+struct LockFence<'a>(tokio::sync::Mutex<&'a mut migrations::MigrationLock>);
+
+#[async_trait]
+impl ruum_dbengine::Fence for LockFence<'_> {
+    async fn holds(&self) -> bool {
+        self.0.lock().await.held().await
+    }
 }
 
 /// How a restore worker ended.
@@ -436,6 +447,18 @@ impl DatabaseService {
                 "/restore_point_id",
             ));
         }
+        // Room for the copies of the restore: in place a safety point and a staging copy, else
+        // the new copy until it is handed over (review D-4 re-check, new defect 1).
+        let copies = if req.target == Target::InPlace { 2 } else { 1 };
+        let live = engine
+            .restore_point_marks(&row.database_ref())
+            .await
+            .map_err(snapshot_error)?
+            .len();
+        let cap = ruum_dbengine::restore_point_cap();
+        if live + copies > cap {
+            return Err(snapshot_error(EngineError::RestorePointLimit(cap)));
+        }
         let key = d
             .queries
             .keys
@@ -567,7 +590,7 @@ impl DatabaseService {
                     // Nothing changed yet: the restore fails, and the database serves as it was.
                     tracing::warn!(restore = %job.id, error = %e, "the safety point could not be read");
                     if self
-                        .finish_restore(ctx, job, Outcome::FailedUnchanged)
+                        .finish_restore(ctx, job, Outcome::FailedUnchanged, lock)
                         .await
                         .is_err()
                     {
@@ -579,7 +602,7 @@ impl DatabaseService {
             None => None,
         };
         let result = self
-            .install_snapshot(ctx, job, row, engine, mark, key, safety.as_ref())
+            .install_snapshot(ctx, job, row, engine, mark, key, safety.as_ref(), lock)
             .await;
         if !lock.held().await {
             return lost();
@@ -595,7 +618,7 @@ impl DatabaseService {
                 }
             }
         };
-        if self.finish_restore(ctx, job, outcome).await.is_err() {
+        if self.finish_restore(ctx, job, outcome, lock).await.is_err() {
             tracing::warn!(restore = %job.id, "the restore sweeper must settle this job");
         }
     }
@@ -628,13 +651,15 @@ impl DatabaseService {
         mark: &RestorePointMark,
         key: &ruum_dbengine::PseudonymKey,
         safety: Option<&RestorePointMark>,
+        lock: &mut migrations::MigrationLock,
     ) -> std::result::Result<(), InstallFailure> {
         let db = row.database_ref();
         let target = if job.source == job.target {
             let restored = match safety {
                 Some(safety) => {
+                    let fence = LockFence(tokio::sync::Mutex::new(lock));
                     engine
-                        .restore_in_place_keeping(&db, mark, key, safety)
+                        .restore_in_place_keeping(&db, mark, key, safety, &fence)
                         .await
                 }
                 None => engine
@@ -694,19 +719,25 @@ impl DatabaseService {
         ctx: &Context,
         job: &RestoreJob,
         outcome: Outcome,
+        lock: &mut migrations::MigrationLock,
     ) -> Result<()> {
         let serving = match outcome {
             Outcome::Restored => true,
             // A new node that did not come up never served.
             _ if job.before.is_none() => false,
-            Outcome::FailedUnchanged => true,
+            // The data is as it was, but a drain whose answer was lost may have left the
+            // database closed: open it before it is reported as serving (review D-4 re-check).
+            Outcome::FailedUnchanged => {
+                self.reopen_source(ctx, job).await?;
+                true
+            }
             // An interrupted swap might already have replaced the live database. Put its
             // safety snapshot back before reporting that the failed job is over. Any failure
             // leaves the job unfinished (review D-4, Kimi finding 4): queries stay refused,
             // the database is never reported "as before" while it may not be, and the sweeper
             // tries again (runbook database.restore).
             Outcome::FailedMaybeChanged => {
-                if let Err(e) = self.undo_failed_restore(ctx, job).await {
+                if let Err(e) = self.undo_failed_restore(ctx, job, lock).await {
                     tracing::error!(restore = %job.id, tenant = %ctx.tenant, node = %job.source, error = %e, "the rollback of a failed restore failed; it will be retried");
                     return Err(e);
                 }
@@ -727,10 +758,36 @@ impl DatabaseService {
     /// Installs the safety snapshot again. The database as it is now becomes the snapshot of
     /// the safety point in turn, so a rollback loses no write either (also when the failure
     /// came before the swap, which a recovery cannot tell).
-    async fn undo_failed_restore(&self, ctx: &Context, job: &RestoreJob) -> Result<()> {
-        let d = &self.deps;
+    async fn undo_failed_restore(
+        &self,
+        ctx: &Context,
+        job: &RestoreJob,
+        lock: &mut migrations::MigrationLock,
+    ) -> Result<()> {
         let before = job.before.ok_or_else(|| Error::not_found("safety point"))?;
         let safety = self.safety_mark(ctx, job, before).await?;
+        // A process that stopped inside the swap left the database closed to connections.
+        let (row, engine) = self.reopen_source(ctx, job).await?;
+        let key = self
+            .deps
+            .queries
+            .keys
+            .engine_key(ctx.tenant, row.key_node_id)
+            .await?;
+        self.install_snapshot(ctx, job, &row, &*engine, &safety, &key, Some(&safety), lock)
+            .await
+            .map_err(|f| f.error)
+    }
+
+    /// Opens the source of `job` again if an interrupted drain or swap left it closed to
+    /// connections (a no-op when it is open). Any failure keeps the job unfinished, so the
+    /// sweeper tries again.
+    async fn reopen_source(
+        &self,
+        ctx: &Context,
+        job: &RestoreJob,
+    ) -> Result<(DatabaseRow, Arc<dyn DatabaseEngine>)> {
+        let d = &self.deps;
         let row = d
             .store
             .get(ctx.tenant, job.source)
@@ -739,24 +796,16 @@ impl DatabaseService {
         let engine = d
             .engines
             .get(row.engine)
+            .cloned()
             .ok_or_else(|| engine_not_available(row.engine))?;
-        let key = d
-            .queries
-            .keys
-            .engine_key(ctx.tenant, row.key_node_id)
-            .await?;
-        // A process that stopped inside the swap left the database closed to connections.
-        // Any failure here keeps the job unfinished, so the sweeper tries again.
         engine
             .reopen_after_interrupted_restore(&row.database_ref())
             .await
             .map_err(|e| {
-                tracing::warn!(restore = %job.id, error = %e, "the database could not be opened for the rollback");
+                tracing::warn!(restore = %job.id, error = %e, "the database could not be opened");
                 Error::Api(query::not_ready_error())
             })?;
-        self.install_snapshot(ctx, job, &row, &**engine, &safety, &key, Some(&safety))
-            .await
-            .map_err(|f| f.error)
+        Ok((row, engine))
     }
 
     pub async fn sweep_restore_points(&self, now: OffsetDateTime) -> Result<usize> {
@@ -877,7 +926,7 @@ pub async fn run_sweeper(svc: Arc<DatabaseService>) {
                         idempotency_key: None,
                     };
                     if svc
-                        .finish_restore(&ctx, &job, Outcome::FailedMaybeChanged)
+                        .finish_restore(&ctx, &job, Outcome::FailedMaybeChanged, &mut lock)
                         .await
                         .is_err()
                     {
