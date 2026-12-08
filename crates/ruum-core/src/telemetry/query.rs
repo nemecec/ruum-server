@@ -950,11 +950,12 @@ pub const MAX_BROWSER_SECRET_KIB_IN_FLIGHT: u32 = 64 * 1024;
 
 /// The estimate of memory per byte of secret values in one browser batch: the copy for the
 /// pipeline and the matcher's raw, encoded and hex forms.
-/// The raw, cut, hex (two cases and a lowercase copy), two percent, base64 and one- and
-/// two-round JSON forms of hostile text can reach about 20 times the value; with the copies
-/// and the temporary forms of the build, 32 is the bound (Kimi re-check 2 of the G-2 review
-/// fixes, finding 2).
-const BROWSER_SECRET_EXPANSION: usize = 32;
+/// The forms of hostile text (control characters escape to 6 bytes in JSON) reach about 45
+/// times the value, the matcher builds them twice, and the raw value, its cut form, the hex
+/// copy and two copies of the value come on top: under 100 times. 128 is the bound (Kimi
+/// re-checks of the G-2 review fixes; the test `cut_tests::encoded_forms_stay_within_the_
+/// browser_estimate` in `secrets.rs` checks it).
+const BROWSER_SECRET_EXPANSION: usize = 128;
 
 /// The most browser batches the core works on at once in one process (independent review of
 /// G-2, finding 6). Not measured: a guess to revisit with the per-app limits (review note 5).
