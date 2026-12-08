@@ -45,7 +45,10 @@
 //!   check or attempt, oldest first, so rows that never answer take turns with the others and
 //!   cannot hold every batch (Kimi review 2 of W-5).
 //! - Each outcome carries the time its DNS answers arrived; a store applies it only when the row
-//!   has no newer check, so a slow, older answer never overrides a newer one.
+//!   has no newer check, so a slow, older answer never overrides a newer one. Activation keeps
+//!   the proof time in `last_checked_at`, and a newer "records missing" outcome moves the row
+//!   back to `pending_dns` from any live state, also after an older proof verified or activated
+//!   it meanwhile.
 //!
 //! # Edge certificates and activation
 //!
@@ -372,12 +375,14 @@ pub struct Activation {
 pub enum CheckUpdate {
     /// Both TXT and CNAME records matched; transition `pending_dns` -> `pending_certificate`.
     PendingVerified { now: OffsetDateTime },
-    /// One or both DNS records are still missing/wrong; stay `pending_dns`.
+    /// One or both DNS records are missing/wrong; stay (or go back to) `pending_dns`, also when
+    /// an older proof moved the row on meanwhile.
     PendingStillWaiting { now: OffsetDateTime, error: String },
     /// The re-check of a `pending_certificate` row still saw both records; refresh the proof time.
     CertificateStillVerified { now: OffsetDateTime },
     /// The re-check of a `pending_certificate` row no longer saw both records; back to
-    /// `pending_dns`, so a stale proof never activates.
+    /// `pending_dns`, so a stale proof never activates (also when the row was activated
+    /// meanwhile with the older proof).
     CertificateLost { now: OffsetDateTime, error: String },
     /// Daily re-check of an `active` domain saw a matching TXT record; clear `txt_missing_since`.
     ActiveVerified { now: OffsetDateTime },

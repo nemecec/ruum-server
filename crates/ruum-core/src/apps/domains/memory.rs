@@ -201,7 +201,6 @@ impl DomainStore for MemoryDomainStore {
         row.state = DomainState::Active;
         row.pending_expires_at = None;
         row.activated_at = row.activated_at.or(Some(now));
-        row.last_checked_at = Some(now);
         row.txt_missing_since = None;
         row.error = None;
         let held = (row.tenant_id, row.app_node_id);
@@ -355,12 +354,20 @@ impl DomainStore for MemoryDomainStore {
                     row.error = None;
                 }
             }
-            CheckUpdate::PendingStillWaiting { now, error } => {
-                if row.state != DomainState::PendingDns {
+            CheckUpdate::PendingStillWaiting { now, error }
+            | CheckUpdate::CertificateLost { now, error } => {
+                // Records missing at `now`: back to `pending_dns` from any live state whose proof
+                // is older (as in Postgres).
+                if row.state == DomainState::Failed {
                     return Ok(());
                 }
+                row.state = DomainState::PendingDns;
                 row.last_checked_at = Some(now);
                 row.error = Some(error);
+                row.pending_expires_at = row
+                    .pending_expires_at
+                    .or(Some(now + time::Duration::days(PENDING_EXPIRY_DAYS)));
+                row.txt_missing_since = None;
             }
             CheckUpdate::CertificateStillVerified { now } => {
                 if row.state != DomainState::PendingCertificate {
@@ -368,14 +375,6 @@ impl DomainStore for MemoryDomainStore {
                 }
                 row.last_checked_at = Some(now);
                 row.error = None;
-            }
-            CheckUpdate::CertificateLost { now, error } => {
-                if row.state != DomainState::PendingCertificate {
-                    return Ok(());
-                }
-                row.state = DomainState::PendingDns;
-                row.last_checked_at = Some(now);
-                row.error = Some(error);
             }
             CheckUpdate::ActiveVerified { now } => {
                 if row.state != DomainState::Active {

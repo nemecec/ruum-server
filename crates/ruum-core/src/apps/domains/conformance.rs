@@ -451,6 +451,80 @@ pub(crate) async fn older_outcomes_lose_and_reactivation_is_not_first(h: &dyn Ha
     s.remove(&ctx(t, u), app, r.id).await.unwrap();
 }
 
+/// Kimi re-check of the W-5 review fixes: a "records missing" outcome that is newer than the
+/// proof wins also when it commits after an older proof moved the row on (verified, or even
+/// activated): activation keeps the proof time, so the late loss still revokes.
+pub(crate) async fn a_newer_loss_wins_over_an_older_advance(h: &dyn Harness) {
+    let s = h.store();
+    let (t, u) = h.tenant().await;
+    let app = h.app(t, u).await;
+    let t0 = crate::now();
+    let t1 = t0 + time::Duration::seconds(30);
+
+    // Activated with the proof of t0; the loss seen at t1 commits after the activation.
+    let host = "late-loss.example.ee";
+    let InsertOutcome::Inserted(r) = s
+        .insert(&ctx(t, u), new_domain(app, host, t0))
+        .await
+        .unwrap()
+    else {
+        panic!("insert");
+    };
+    s.record_check(t, r.id, CheckUpdate::PendingVerified { now: t0 })
+        .await
+        .unwrap();
+    assert!(
+        s.activate_pending(host, t0 + time::Duration::minutes(1))
+            .await
+            .unwrap()
+            .is_some()
+    );
+    s.record_check(
+        t,
+        r.id,
+        CheckUpdate::CertificateLost {
+            now: t1,
+            error: "gone".into(),
+        },
+    )
+    .await
+    .unwrap();
+    let row = s.get(t, app, r.id).await.unwrap().unwrap();
+    assert_eq!(row.state, DomainState::PendingDns);
+    assert!(row.pending_expires_at.is_some());
+    assert_eq!(s.lookup_active(host).await.unwrap(), None);
+    assert!(!s.is_active_for_app(t, app, host).await.unwrap());
+
+    // Verified with the proof of t0; a newer "still waiting" at t1 commits afterwards.
+    let host2 = "late-wait.example.ee";
+    let InsertOutcome::Inserted(r2) = s
+        .insert(&ctx(t, u), new_domain(app, host2, t0))
+        .await
+        .unwrap()
+    else {
+        panic!("insert 2");
+    };
+    s.record_check(t, r2.id, CheckUpdate::PendingVerified { now: t0 })
+        .await
+        .unwrap();
+    s.record_check(
+        t,
+        r2.id,
+        CheckUpdate::PendingStillWaiting {
+            now: t1,
+            error: "waiting".into(),
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        s.get(t, app, r2.id).await.unwrap().unwrap().state,
+        DomainState::PendingDns
+    );
+    assert!(!s.tls_ask_known(host2).await.unwrap());
+    s.remove_app(t, app).await.unwrap();
+}
+
 /// Kimi review 2 of W-5, finding 2: a row whose DNS gives no answer records only an attempt and
 /// goes to the back of the due queue, so such rows cannot hold every batch.
 pub(crate) async fn unanswered_rows_take_turns(h: &dyn Harness) {
@@ -544,6 +618,7 @@ pub(crate) async fn run_all(h: &dyn Harness) {
     insert_list_remove_and_journal(h).await;
     the_newest_fresh_proof_decides(h).await;
     older_outcomes_lose_and_reactivation_is_not_first(h).await;
+    a_newer_loss_wins_over_an_older_advance(h).await;
     unanswered_rows_take_turns(h).await;
     the_per_app_limit_holds(h).await;
     pending_does_not_block_other_tenant_but_active_does(h).await;

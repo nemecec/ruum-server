@@ -362,7 +362,6 @@ impl DomainStore for PgDomainStore {
              set state = 'active'::app_domain_state, \
                  pending_expires_at = null, \
                  activated_at = coalesce(activated_at, $3), \
-                 last_checked_at = $3, \
                  txt_missing_since = null, \
                  error = null \
              where tenant_id = $1 and id = $2 and state = 'pending_certificate'",
@@ -632,17 +631,27 @@ impl DomainStore for PgDomainStore {
         .await?;
         match update {
             CheckUpdate::PendingVerified { .. } => unreachable!(),
-            CheckUpdate::PendingStillWaiting { now, error } => {
+            CheckUpdate::PendingStillWaiting { now, error }
+            | CheckUpdate::CertificateLost { now, error } => {
+                // Records missing at `now`: the row goes (back) to `pending_dns` from any live
+                // state whose proof is older, also when an older proof moved it on meanwhile
+                // (verified, or even activated; Kimi re-check of the W-5 review fixes).
                 sqlx::query(
                     "update app_domains \
-                     set last_checked_at = $3, error = $4 \
-                     where tenant_id = $1 and id = $2 and state = 'pending_dns' \
+                     set state = 'pending_dns'::app_domain_state, \
+                         last_checked_at = $3, \
+                         error = $4, \
+                         pending_expires_at = coalesce(pending_expires_at, $5), \
+                         txt_missing_since = null \
+                     where tenant_id = $1 and id = $2 \
+                       and state in ('pending_dns', 'pending_certificate', 'active') \
                        and (last_checked_at is null or last_checked_at <= $3)",
                 )
                 .bind(tenant)
                 .bind(id)
                 .bind(now)
                 .bind(error)
+                .bind(now + time::Duration::days(PENDING_EXPIRY_DAYS))
                 .execute(&mut *tx)
                 .await?;
             }
@@ -656,20 +665,6 @@ impl DomainStore for PgDomainStore {
                 .bind(tenant)
                 .bind(id)
                 .bind(now)
-                .execute(&mut *tx)
-                .await?;
-            }
-            CheckUpdate::CertificateLost { now, error } => {
-                sqlx::query(
-                    "update app_domains \
-                     set state = 'pending_dns'::app_domain_state, last_checked_at = $3, error = $4 \
-                     where tenant_id = $1 and id = $2 and state = 'pending_certificate' \
-                       and (last_checked_at is null or last_checked_at <= $3)",
-                )
-                .bind(tenant)
-                .bind(id)
-                .bind(now)
-                .bind(error)
                 .execute(&mut *tx)
                 .await?;
             }
