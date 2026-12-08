@@ -754,6 +754,9 @@ pub mod gateway {
             Ok(v) => v,
             Err(e) => return failed("browser telemetry secrets", e),
         };
+        let Some(_budget) = s.services.telemetry.browser_secret_budget(&secrets) else {
+            return StatusCode::SERVICE_UNAVAILABLE.into_response();
+        };
         match s
             .services
             .telemetry

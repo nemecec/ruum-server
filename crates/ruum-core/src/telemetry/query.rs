@@ -938,7 +938,19 @@ pub struct TelemetryService {
     browser_auth: std::sync::RwLock<Arc<source::BrowserSourceAuthenticator>>,
     /// The browser batches in work in this process ([`Self::browser_slot`]).
     browser_slots: Arc<tokio::sync::Semaphore>,
+    /// The estimated secret bytes (KiB) of the browser batches in work
+    /// ([`Self::browser_secret_budget`]).
+    browser_secret_kib: Arc<tokio::sync::Semaphore>,
 }
+
+/// The estimated memory, in KiB, that the secret values of all browser batches in work may
+/// take together in one process (Kimi re-check of the G-2 review fixes, finding 2): each batch
+/// copies the app's values and builds a matcher of their encoded forms.
+pub const MAX_BROWSER_SECRET_KIB_IN_FLIGHT: u32 = 64 * 1024;
+
+/// The estimate of memory per byte of secret values in one browser batch: the copy for the
+/// pipeline and the matcher's raw, encoded and hex forms.
+const BROWSER_SECRET_EXPANSION: usize = 16;
 
 /// The most browser batches the core works on at once in one process (independent review of
 /// G-2, finding 6). Not measured: a guess to revisit with the per-app limits (review note 5).
@@ -971,6 +983,9 @@ impl TelemetryService {
                 source::BrowserSourceAuthenticator::refuse_all(),
             )),
             browser_slots: Arc::new(tokio::sync::Semaphore::new(MAX_BROWSER_INGESTS_IN_FLIGHT)),
+            browser_secret_kib: Arc::new(tokio::sync::Semaphore::new(
+                MAX_BROWSER_SECRET_KIB_IN_FLIGHT as usize,
+            )),
         }
     }
 
@@ -1125,6 +1140,25 @@ impl TelemetryService {
     /// the work of all apps together stays bounded (independent review of G-2, finding 6).
     pub fn browser_slot(&self) -> Option<tokio::sync::OwnedSemaphorePermit> {
         self.browser_slots.clone().try_acquire_owned().ok()
+    }
+
+    /// The memory budget of one browser batch whose app holds `secrets`, or `None` when the
+    /// batches in work already hold it (the internal route then answers `503`). The estimate
+    /// is capped at the whole budget, so an app with very many values still gets its batches
+    /// through, one at a time (Kimi re-check of the G-2 review fixes, finding 2).
+    pub fn browser_secret_budget(
+        &self,
+        secrets: &[SecretValue],
+    ) -> Option<tokio::sync::OwnedSemaphorePermit> {
+        let bytes: usize = secrets.iter().map(|s| s.expose().len()).sum();
+        let kib = (bytes.saturating_mul(BROWSER_SECRET_EXPANSION) / 1024).max(1);
+        let kib = u32::try_from(kib)
+            .unwrap_or(u32::MAX)
+            .min(MAX_BROWSER_SECRET_KIB_IN_FLIGHT);
+        self.browser_secret_kib
+            .clone()
+            .try_acquire_many_owned(kib)
+            .ok()
     }
 
     // ------------------------------------------------------------------------ access
