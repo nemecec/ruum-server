@@ -340,13 +340,17 @@ pub(crate) fn logs_request_counts(
     let (body, skipped, stripped) = LgtmStore::logs_request(identity, logs);
     let req = ExportLogsServiceRequest::decode(body.as_slice()).expect("a logs request");
     let records = &req.resource_logs[0].scope_logs[0].log_records;
-    let with_copy = records
-        .iter()
-        .filter(|r| match r.body.as_ref().and_then(|b| b.value.as_ref()) {
-            Some(any_value::Value::StringValue(line)) => line.contains(raw_copy::RAW),
-            _ => false,
-        })
-        .count();
+    let lines =
+        records
+            .iter()
+            .filter_map(|r| match r.body.as_ref().and_then(|b| b.value.as_ref()) {
+                Some(any_value::Value::StringValue(line)) => Some(line),
+                _ => None,
+            });
+    let with_copy = lines.clone().filter(|l| l.contains(raw_copy::RAW)).count();
+    // A stripped line loses both private attributes, never only one of them.
+    let with_record = lines.filter(|l| l.contains(raw_copy::RECORD)).count();
+    assert_eq!(with_copy, with_record);
     (records.len(), with_copy, skipped, stripped)
 }
 
