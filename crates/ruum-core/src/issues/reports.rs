@@ -688,7 +688,17 @@ impl IssueService {
         } else {
             report.raw_copy_hold_until.filter(|t| *t > now)
         };
-        self.raw_copy(s).hold(&raw, until).await
+        let rc = self.raw_copy(s);
+        rc.hold(&raw, until).await?;
+        // An open issue whose raw copy is gone (its close released the hold and the base
+        // retention had passed before the reopen's hold landed: the close did happen, and O-3b
+        // never revives a key) shows no hold; reveal requests already answer `raw_copy_gone`.
+        if until.is_some() && !rc.exists(&raw).await? {
+            self.store()
+                .clear_shown_hold(report.tenant_id, report.issue_node_id, report.raw_hold_gen)
+                .await?;
+        }
+        Ok(())
     }
 
     /// [`Self::sync_report_hold`] for `issue` right after its status write committed, from
