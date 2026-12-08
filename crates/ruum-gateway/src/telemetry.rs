@@ -58,6 +58,14 @@ pub const MAX_TEMPLATE_CHARS: usize = 500;
 pub const MAX_STACK_CHARS: usize = 8000;
 pub const MAX_FIELDS: usize = 30;
 /// Maximum allowed clock skew for event timestamps.
+/// The largest Web Vital value kept (an hour in milliseconds; CLS is far below it). A larger
+/// one is not a measurement (review of G-2, note 12).
+pub const MAX_WEB_VITAL: f64 = 3_600_000.0;
+/// The largest body the gateway forwards to the core: the core's cap
+/// (`MAX_INTERNAL_TELEMETRY_BYTES` of the internal route). Cleaning can make text longer
+/// (`::1` becomes `[redacted-ip]`); a batch that grows past it answers `413` here instead of a
+/// `503` from the core (review of G-2, note 7).
+pub const MAX_FORWARD_BYTES: usize = 128 * 1024;
 const MAX_FUTURE_SKEW: time::Duration = time::Duration::minutes(5);
 const MAX_PAST_SKEW: time::Duration = time::Duration::hours(24);
 
@@ -161,14 +169,14 @@ pub struct TelemetryRateLimits {
     pub visitor_events_per_window: usize,
     pub app_batches_per_window: usize,
     pub app_events_per_window: usize,
-    /// Batches and events per app and window of anonymous visitors whose visit the gateway
-    /// cannot prove it issued (no cookie, or a cookie its visit map does not know). A client
-    /// can mint a new well-formed visit cookie for every batch and so a new visitor bucket;
-    /// this shared bucket keeps such clients to a part of the app's bucket, so signed-in
-    /// visitors and known visits still get through (Kimi review of G-2, finding 4 and re-check
-    /// finding 2).
-    pub unverified_batches_per_window: usize,
-    pub unverified_events_per_window: usize,
+    /// Batches and events per app and window of all anonymous visitors together. An anonymous
+    /// visitor has no credential the gateway can trust: a client can mint a new well-formed visit
+    /// cookie for every batch, and one GET through the proxy puts any cookie in the visit map.
+    /// So anonymous batches get no bucket of their own; they share this part of the app's
+    /// bucket, and signed-in visitors and agents keep the rest (Kimi review of G-2, finding 4;
+    /// re-check finding 2; independent review finding 5).
+    pub anonymous_batches_per_window: usize,
+    pub anonymous_events_per_window: usize,
     pub max_visitors: usize,
     pub max_apps: usize,
     pub window: Duration,
@@ -181,8 +189,8 @@ impl Default for TelemetryRateLimits {
             visitor_events_per_window: 300,
             app_batches_per_window: 600,
             app_events_per_window: 6_000,
-            unverified_batches_per_window: 300,
-            unverified_events_per_window: 3_000,
+            anonymous_batches_per_window: 300,
+            anonymous_events_per_window: 3_000,
             max_visitors: 100_000,
             max_apps: 10_000,
             window: Duration::from_secs(60),
@@ -266,7 +274,7 @@ impl WindowCount {
 struct LimiterState {
     visitors: HashMap<(TenantId, NodeId, [u8; 32]), WindowCount>,
     apps: HashMap<(TenantId, NodeId), WindowCount>,
-    unverified: HashMap<(TenantId, NodeId), WindowCount>,
+    anonymous: HashMap<(TenantId, NodeId), WindowCount>,
 }
 
 /// Bounded fixed-window rate limiter per visitor and per app.
@@ -279,7 +287,7 @@ struct TelemetryLimiter {
 enum RateRefusal {
     Visitor,
     App,
-    Unverified,
+    Anonymous,
     Capacity,
 }
 
@@ -288,9 +296,27 @@ impl RateRefusal {
         match self {
             RateRefusal::Visitor => "visitor",
             RateRefusal::App => "app",
-            RateRefusal::Unverified => "unverified_visit",
+            RateRefusal::Anonymous => "anonymous",
             RateRefusal::Capacity => "capacity",
         }
+    }
+}
+
+/// Whether `c` (if any) can take one more batch of `events` within `batches` and `max_events`.
+fn fits(
+    c: Option<&mut WindowCount>,
+    now: Instant,
+    l: &TelemetryRateLimits,
+    batches: usize,
+    max_events: usize,
+    events: usize,
+) -> bool {
+    match c {
+        Some(c) => {
+            c.roll(now, l.window);
+            c.batches < batches && c.events + events <= max_events
+        }
+        None => batches >= 1 && events <= max_events,
     }
 }
 
@@ -302,20 +328,22 @@ impl TelemetryLimiter {
         }
     }
 
+    /// Admits a batch of `events`. `visitor_key` is the key of a signed-in visitor or an agent
+    /// (a credential the gateway verified); `None` is an anonymous visitor, who is charged to
+    /// the app's shared anonymous bucket and gets no entry of its own (so minted cookies never
+    /// fill the visitor map: review of G-2, note 4).
     fn admit(
         &self,
         tenant: TenantId,
         app: NodeId,
-        visitor_key: [u8; 32],
+        visitor_key: Option<[u8; 32]>,
         events: usize,
-        unverified: bool,
     ) -> Result<(), (RateRefusal, u64)> {
         let now = Instant::now();
         let l = self.limits;
         let retry = l.window.as_secs().max(1);
         let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
         let app_key = (tenant, app);
-        let v_key = (tenant, app, visitor_key);
 
         if !st.apps.contains_key(&app_key) && st.apps.len() >= l.max_apps {
             st.apps.retain(|_, c| !c.expired(now, l.window));
@@ -323,77 +351,82 @@ impl TelemetryLimiter {
                 return Err((RateRefusal::Capacity, retry));
             }
         }
-        if !st.visitors.contains_key(&v_key) && st.visitors.len() >= l.max_visitors {
-            st.visitors.retain(|_, c| !c.expired(now, l.window));
-            if st.visitors.len() >= l.max_visitors {
-                return Err((RateRefusal::Capacity, retry));
+        match visitor_key {
+            Some(v) => {
+                let v_key = (tenant, app, v);
+                if !st.visitors.contains_key(&v_key) && st.visitors.len() >= l.max_visitors {
+                    st.visitors.retain(|_, c| !c.expired(now, l.window));
+                    if st.visitors.len() >= l.max_visitors {
+                        return Err((RateRefusal::Capacity, retry));
+                    }
+                }
             }
-        }
-
-        if unverified && !st.unverified.contains_key(&app_key) && st.unverified.len() >= l.max_apps
-        {
-            st.unverified.retain(|_, c| !c.expired(now, l.window));
-            if st.unverified.len() >= l.max_apps {
-                return Err((RateRefusal::Capacity, retry));
+            None => {
+                if !st.anonymous.contains_key(&app_key) && st.anonymous.len() >= l.max_apps {
+                    st.anonymous.retain(|_, c| !c.expired(now, l.window));
+                    if st.anonymous.len() >= l.max_apps {
+                        return Err((RateRefusal::Capacity, retry));
+                    }
+                }
             }
         }
 
         // Check every limit before mutating any counter so a refusal never charges another
         // bucket.
-        if unverified {
-            if let Some(c) = st.unverified.get_mut(&app_key) {
-                c.roll(now, l.window);
-                if c.batches + 1 > l.unverified_batches_per_window
-                    || c.events + events > l.unverified_events_per_window
-                {
-                    return Err((RateRefusal::Unverified, retry));
+        match visitor_key {
+            None => {
+                if !fits(
+                    st.anonymous.get_mut(&app_key),
+                    now,
+                    &l,
+                    l.anonymous_batches_per_window,
+                    l.anonymous_events_per_window,
+                    events,
+                ) {
+                    return Err((RateRefusal::Anonymous, retry));
                 }
-            } else if 1 > l.unverified_batches_per_window || events > l.unverified_events_per_window
-            {
-                return Err((RateRefusal::Unverified, retry));
+            }
+            Some(v) => {
+                if !fits(
+                    st.visitors.get_mut(&(tenant, app, v)),
+                    now,
+                    &l,
+                    l.visitor_batches_per_window,
+                    l.visitor_events_per_window,
+                    events,
+                ) {
+                    return Err((RateRefusal::Visitor, retry));
+                }
             }
         }
-        if let Some(a) = st.apps.get_mut(&app_key) {
-            a.roll(now, l.window);
-            if a.batches + 1 > l.app_batches_per_window
-                || a.events + events > l.app_events_per_window
-            {
-                return Err((RateRefusal::App, retry));
-            }
-        } else if 1 > l.app_batches_per_window || events > l.app_events_per_window {
+        if !fits(
+            st.apps.get_mut(&app_key),
+            now,
+            &l,
+            l.app_batches_per_window,
+            l.app_events_per_window,
+            events,
+        ) {
             return Err((RateRefusal::App, retry));
         }
 
-        if let Some(v) = st.visitors.get_mut(&v_key) {
-            v.roll(now, l.window);
-            if v.batches + 1 > l.visitor_batches_per_window
-                || v.events + events > l.visitor_events_per_window
-            {
-                return Err((RateRefusal::Visitor, retry));
-            }
-        } else if 1 > l.visitor_batches_per_window || events > l.visitor_events_per_window {
-            return Err((RateRefusal::Visitor, retry));
-        }
-
-        let a = st
-            .apps
-            .entry(app_key)
-            .or_insert_with(|| WindowCount::new(now));
-        a.batches += 1;
-        a.events += events;
-        let v = st
-            .visitors
-            .entry(v_key)
-            .or_insert_with(|| WindowCount::new(now));
-        v.batches += 1;
-        v.events += events;
-        if unverified {
-            let c = st
-                .unverified
-                .entry(app_key)
-                .or_insert_with(|| WindowCount::new(now));
+        let add = |c: &mut WindowCount| {
             c.batches += 1;
             c.events += events;
+        };
+        add(st
+            .apps
+            .entry(app_key)
+            .or_insert_with(|| WindowCount::new(now)));
+        match visitor_key {
+            Some(v) => add(st
+                .visitors
+                .entry((tenant, app, v))
+                .or_insert_with(|| WindowCount::new(now))),
+            None => add(st
+                .anonymous
+                .entry(app_key)
+                .or_insert_with(|| WindowCount::new(now))),
         }
         Ok(())
     }
@@ -510,11 +543,31 @@ pub fn serve_script(gw: &Gateway, site: &Site, method: &Method) -> Response {
 
 // ---------------------------------------------------------------------------- sanitization
 
-fn truncate_chars(s: &str, max_chars: usize) -> String {
-    match s.char_indices().nth(max_chars) {
-        Some((idx, _)) => s[..idx].to_owned(),
-        None => s.to_owned(),
+/// What a value longer than its limit becomes: the whole value goes. A cut value could keep the
+/// first part of a secret, which the core's exact matcher no longer finds (independent review of
+/// G-2, finding 1).
+pub const DROPPED_TOO_LONG: &str = "[dropped: too long]";
+
+/// `s` when it has at most `max_chars` characters, else [`DROPPED_TOO_LONG`] (never a prefix).
+fn fit_chars(s: String, max_chars: usize) -> String {
+    if s.chars().nth(max_chars).is_some() {
+        DROPPED_TOO_LONG.to_owned()
+    } else {
+        s
     }
+}
+
+/// Replaces every occurrence of a `needle` (the visitor's own raw visit cookie and app session,
+/// which the gateway knows and the core does not) with `[redacted-cookie]`. Needles shorter than
+/// 16 bytes are ignored (no gateway credential is that short).
+pub fn redact_exact(raw: &str, needles: &[&str]) -> String {
+    let mut out = raw.to_owned();
+    for n in needles.iter().filter(|n| n.len() >= 16) {
+        if out.contains(n) {
+            out = out.replace(n, "[redacted-cookie]");
+        }
+    }
+    out
 }
 
 /// Strips any `?query` or `#fragment` from a route path and IP addresses anywhere in it
@@ -522,7 +575,7 @@ fn truncate_chars(s: &str, max_chars: usize) -> String {
 pub fn strip_route(raw: &str) -> String {
     let clean = raw.split(['?', '#']).next().unwrap_or_default().trim();
     let clean = if clean.is_empty() { "/" } else { clean };
-    truncate_chars(&redact_ips(clean), MAX_ROUTE_CHARS)
+    fit_chars(redact_ips(clean), MAX_ROUTE_CHARS)
 }
 
 /// Replaces every IPv4 and IPv6 address inside `raw` with `[redacted-ip]`, also inside a longer
@@ -533,14 +586,19 @@ pub fn redact_ips(raw: &str) -> String {
         raw,
         |c| c.is_ascii_hexdigit() || c == ':' || c == '.',
         |cand, prev, next| {
-            // A name like `std::fmt` holds the run `d::f`: a run with hex letters counts only
-            // when no other letter or digit touches it.
+            // A name like `std::fmt` holds the run `d::f`, and `Vec::new` the run `ec::`: a run
+            // with hex letters that another letter or digit touches counts only when it looks
+            // like an address, not a path of short names: two groups or more, one of them at
+            // least three hex digits (`x2001:db8::1` is redacted, `std::fmt` is kept;
+            // independent review of G-2, finding 4).
             let lettered = cand.bytes().any(|b| b.is_ascii_alphabetic());
             let touched = prev.is_some_and(|c| c.is_ascii_alphanumeric())
                 || next.is_some_and(|c| c.is_ascii_alphanumeric());
+            let groups = || cand.split([':', '.']).filter(|g| !g.is_empty());
+            let address_like = groups().count() >= 2 && groups().any(|g| g.len() >= 3);
             cand.matches(':').count() >= 2
                 && cand.bytes().any(|b| b.is_ascii_hexdigit())
-                && !(lettered && touched)
+                && (!(lettered && touched) || address_like)
                 && Ipv6Addr::from_str(cand).is_ok()
         },
     );
@@ -551,10 +609,13 @@ pub fn redact_ips(raw: &str) -> String {
     )
 }
 
-/// Replaces the IP address in each maximal run of `in_run` characters. The whole run is tried
-/// first (`::1` and `2001:db8::` keep their colons), then the run without leading and trailing
-/// dots, then without leading and trailing colons and dots (`:10.0.0.1:`). `is_ip` gets the
-/// candidate and the characters just before and after it.
+/// Replaces the IP address in each maximal run of `in_run` characters (ASCII only). The whole
+/// run is tried first (`::1` and `2001:db8::` keep their colons), then the run without leading
+/// and trailing dots, then without leading and trailing colons and dots (`:10.0.0.1:`). Last,
+/// when the first or last group of that run is too long to be part of an address, up to four
+/// of its outer characters are kept as they are (`a2001:db8::1`, `1203.0.113.7`; independent
+/// review of G-2, finding 4). `is_ip` gets the candidate and the characters just before and
+/// after it. Each run gets a fixed number of tries, so the scan stays linear.
 fn redact_runs(
     raw: &str,
     in_run: impl Fn(char) -> bool,
@@ -576,20 +637,41 @@ fn redact_runs(
             chars.next();
         }
         let run = &raw[i..end];
+        // Candidates as (start, end) byte offsets inside `run`.
+        let mut cands: Vec<(usize, usize)> = Vec::with_capacity(28);
         let trims: [&[char]; 3] = [&[], &['.'], &[':', '.']];
-        let mut done = false;
         for t in trims {
             let lead = run.len() - run.trim_start_matches(t).len();
-            let cand = run.trim_matches(t);
-            if cand.is_empty() {
+            let len = run.trim_matches(t).len();
+            cands.push((lead, lead + len));
+        }
+        let (core_start, core_end) = cands[2];
+        let core = &run[core_start..core_end];
+        let first = core.find([':', '.']).unwrap_or(core.len());
+        let last = core.len() - core.rfind([':', '.']).map_or(0, |k| k + 1);
+        if first < core.len() {
+            for a in (first.saturating_sub(4)..first).filter(|&a| first - a <= 4) {
+                for b in (last.saturating_sub(4)..last).filter(|&b| last - b <= 4) {
+                    for (sa, sb) in [(a, 0), (0, b), (a, b)] {
+                        if sa > 0 || sb > 0 {
+                            cands.push((core_start + sa, core_end - sb));
+                        }
+                    }
+                }
+            }
+        }
+        let mut done = false;
+        for (start, stop) in cands {
+            if start >= stop {
                 continue;
             }
-            let prev = raw[..i + lead].chars().next_back();
-            let next = raw[i + lead + cand.len()..].chars().next();
+            let cand = &run[start..stop];
+            let prev = raw[..i + start].chars().next_back();
+            let next = raw[i + stop..].chars().next();
             if is_ip(cand, prev, next) {
-                out.push_str(&run[..lead]);
+                out.push_str(&run[..start]);
                 out.push_str("[redacted-ip]");
-                out.push_str(&run[lead + cand.len()..]);
+                out.push_str(&run[stop..]);
                 done = true;
                 break;
             }
@@ -679,23 +761,64 @@ fn is_gateway_cookie_token(token: &str) -> bool {
             || lower.contains("ruum_report="))
 }
 
+/// Whether `token` has a `?` or `#` with more after it: a query string or a fragment, also of
+/// a relative or bare reference (`?token=..`, `foo?token=..`, `#private`; independent review of
+/// G-2, finding 2). A trailing `?` (`Why?`) is kept.
+fn has_query_or_fragment(token: &str) -> bool {
+    token.find(['?', '#']).is_some_and(|i| i + 1 < token.len())
+}
+
+/// Replaces the value of every `Cookie:` or `Set-Cookie:` header (and `cookie=` assignment) in
+/// `raw` with `[redacted-cookie]`, to the end of its line: whatever the cookie names are
+/// (independent review of G-2, finding 3). Linear in the input.
+fn redact_cookie_headers(raw: &str) -> String {
+    // ASCII lower case keeps every byte position.
+    let lower = raw.to_ascii_lowercase();
+    let b = lower.as_bytes();
+    let mut out = String::with_capacity(raw.len());
+    let mut pos = 0;
+    let mut search = 0;
+    while let Some(off) = lower[search..].find("cookie") {
+        let at = search + off;
+        let mut k = at + "cookie".len();
+        if k < b.len() && b[k] == b's' {
+            k += 1;
+        }
+        while k < b.len() && matches!(b[k], b'"' | b'\'' | b' ' | b'\t') {
+            k += 1;
+        }
+        if k < b.len() && matches!(b[k], b':' | b'=') {
+            let end = lower[k..].find(['\n', '\r']).map_or(b.len(), |e| k + e);
+            out.push_str(&raw[pos..=k]);
+            out.push_str(" [redacted-cookie]");
+            pos = end;
+            search = end;
+        } else {
+            search = at + "cookie".len();
+        }
+    }
+    out.push_str(&raw[pos..]);
+    out
+}
+
 fn is_token_sep(c: char) -> bool {
     c.is_whitespace() || matches!(c, '"' | '\'' | '<' | '>' | '(' | ')' | ',' | ';')
 }
 
-/// Strips query strings, fragments, IP addresses and gateway cookie fragments from free text
-/// (messages, templates, stacks, and string fields). Linear in the input length.
+/// Strips query strings, fragments, IP addresses, cookie headers and gateway cookie fragments
+/// from free text (messages, templates, stacks, and string fields). A result longer than
+/// `max_chars` is dropped as a whole ([`DROPPED_TOO_LONG`]). Linear in the input length.
 pub fn strip_text(raw: &str, max_chars: usize) -> String {
+    let raw = &redact_cookie_headers(raw);
     let mut out = String::with_capacity(raw.len());
     let mut start: Option<usize> = None;
     let push_token = |tok: &str, out: &mut String| {
         if is_gateway_cookie_token(tok) {
             out.push_str("[redacted-cookie]");
-        } else if tok.contains("://")
-            || (tok.contains('/') && (tok.contains('?') || tok.contains('#')))
-        {
-            // A URL or a path anywhere in the token (`https://..`, `/api?..`, `url=https://..`,
-            // `api/orders?..`): cut its query string and fragment, its user info and an IP host.
+        } else if tok.contains("://") || has_query_or_fragment(tok) {
+            // A URL, a path or any reference with a query or fragment anywhere in the token
+            // (`https://..`, `/api?..`, `url=https://..`, `api/orders?..`, `?token=..`,
+            // `#private`): cut its query string and fragment, its user info and an IP host.
             out.push_str(&redact_url_host(&strip_url_token(tok)));
         } else if is_ipv4_token(tok) || is_ipv6_token(tok) {
             out.push_str("[redacted-ip]");
@@ -716,7 +839,7 @@ pub fn strip_text(raw: &str, max_chars: usize) -> String {
     if let Some(s) = start {
         push_token(&raw[s..], &mut out);
     }
-    truncate_chars(&redact_ips(&out), max_chars)
+    fit_chars(redact_ips(&out), max_chars)
 }
 
 /// Normalized field key (lowercase ASCII alphanumeric only) for privacy/identity filtering.
@@ -836,22 +959,19 @@ fn content_type_allowed(headers: &HeaderMap) -> bool {
     media.eq_ignore_ascii_case("application/json") || media.eq_ignore_ascii_case("text/plain")
 }
 
-/// If `Origin` is present, it must be an `http(s)` origin whose host matches `site.name`.
+/// If `Origin` is present, there is exactly one and it is the app's own origin
+/// `https://<host>`: scheme, host and (default) port, the rule of WebSocket upgrades. Another
+/// port or `http` on the same host is another origin (independent review of G-2, finding 7).
 fn origin_allowed(headers: &HeaderMap, site: &Site) -> bool {
-    let Some(raw) = headers.get(header::ORIGIN) else {
-        return true;
-    };
-    let Ok(s) = raw.to_str() else {
-        return false;
-    };
-    let Ok(u) = url::Url::parse(s.trim()) else {
-        return false;
-    };
-    if !matches!(u.scheme(), "https" | "http") {
-        return false;
+    let mut all = headers.get_all(header::ORIGIN).iter();
+    match (all.next(), all.next()) {
+        (None, _) => true,
+        (Some(v), None) => v
+            .to_str()
+            .map(|o| o.eq_ignore_ascii_case(&format!("https://{}", site.name)))
+            .unwrap_or(false),
+        (Some(_), Some(_)) => false,
     }
-    u.host_str()
-        .is_some_and(|h| h.eq_ignore_ascii_case(&site.name))
 }
 
 fn normalize_time(raw: &str) -> OffsetDateTime {
@@ -889,7 +1009,10 @@ fn verified_trace_id(
     found.then(|| raw.to_owned())
 }
 
-fn clean_fields(raw: BTreeMap<String, BrowserFieldValue>) -> BTreeMap<String, BrowserFieldValue> {
+fn clean_fields(
+    raw: BTreeMap<String, BrowserFieldValue>,
+    needles: &[&str],
+) -> BTreeMap<String, BrowserFieldValue> {
     let mut out = BTreeMap::new();
     for (k, v) in raw {
         if out.len() >= MAX_FIELDS {
@@ -901,7 +1024,7 @@ fn clean_fields(raw: BTreeMap<String, BrowserFieldValue>) -> BTreeMap<String, Br
         let cleaned = match v {
             BrowserFieldValue::Str(s) => {
                 // Always strip query strings, fragments, IPs and gateway cookies from strings.
-                BrowserFieldValue::Str(strip_text(&s, MAX_MESSAGE_CHARS))
+                BrowserFieldValue::Str(strip_text(&redact_exact(&s, needles), MAX_MESSAGE_CHARS))
             }
             BrowserFieldValue::Float(f) if !f.is_finite() => continue,
             other => other,
@@ -960,18 +1083,16 @@ pub async fn ingest(gw: &Gateway, site: &Site, req: Request) -> Response {
     // 3. Visit and pairwise user come strictly from gateway cookies/session, never the body.
     let (visit_cookie, new_visit) = session::visit_of(req.headers());
     let visit = session::visit_id(&visit_cookie);
+    // An anonymous visitor has no key of its own: its cookie proves nothing (see
+    // `TelemetryRateLimits::anonymous_batches_per_window`).
     let (user, session_secret, visitor_key) = match &visitor {
         Visitor::User { info, session } => (
             info.sub.clone(),
             Some(session.as_str()),
-            credential_key(session),
+            Some(credential_key(session)),
         ),
-        Visitor::Anonymous => (
-            session::anonymous_subject(&visit_cookie),
-            None,
-            credential_key(&visit_cookie),
-        ),
-        Visitor::Agent { sub, .. } => (sub.clone(), None, credential_key(sub)),
+        Visitor::Anonymous => (session::anonymous_subject(&visit_cookie), None, None),
+        Visitor::Agent { sub, .. } => (sub.clone(), None, Some(credential_key(sub))),
     };
 
     let (_, body) = req.into_parts();
@@ -992,15 +1113,6 @@ pub async fn ingest(gw: &Gateway, site: &Site, req: Request) -> Response {
         site.resolved.app_id,
         visitor_key,
         event_count.max(1),
-        matches!(visitor, Visitor::Anonymous)
-            && (new_visit || {
-                // Known only when the gateway traced this visit on this app.
-                let here = session::VisitSite::of(site);
-                !gw.visits
-                    .traces(&visit_cookie)
-                    .iter()
-                    .any(|t| t.site.same_app(&here))
-            }),
     ) {
         gw.telemetry
             .stats
@@ -1031,6 +1143,11 @@ pub async fn ingest(gw: &Gateway, site: &Site, req: Request) -> Response {
 
     // 5. Clean every event according to effective mode (previews always full).
     let privacy_mode = effective_mode(site) == "privacy";
+    // The visitor's raw visit cookie and app session never reach the core, under any name
+    // (independent review of G-2, finding 3).
+    let needles: Vec<&str> = std::iter::once(visit_cookie.as_str())
+        .chain(session_secret)
+        .collect();
     let mut cleaned = Vec::with_capacity(event_count);
     for ev in inbound.events {
         if privacy_mode
@@ -1047,10 +1164,12 @@ pub async fn ingest(gw: &Gateway, site: &Site, req: Request) -> Response {
         }
         let web_vital = if ev.kind == BrowserEventKind::WebVital {
             match ev.web_vital {
-                Some(wv) if wv.value.is_finite() && wv.value >= 0.0 => Some(WebVitalWire {
-                    name: wv.name,
-                    value: wv.value,
-                }),
+                Some(wv) if wv.value.is_finite() && (0.0..=MAX_WEB_VITAL).contains(&wv.value) => {
+                    Some(WebVitalWire {
+                        name: wv.name,
+                        value: wv.value,
+                    })
+                }
                 _ => {
                     gw.telemetry
                         .stats
@@ -1062,17 +1181,15 @@ pub async fn ingest(gw: &Gateway, site: &Site, req: Request) -> Response {
         } else {
             None
         };
-        let route = ev.route.as_deref().map(strip_route);
-        let message = ev
-            .message
+        let text = |raw: &str, max: usize| strip_text(&redact_exact(raw, &needles), max);
+        let route = ev
+            .route
             .as_deref()
-            .map(|m| strip_text(m, MAX_MESSAGE_CHARS));
-        let template = ev
-            .template
-            .as_deref()
-            .map(|t| strip_text(t, MAX_TEMPLATE_CHARS));
-        let stack = ev.stack.as_deref().map(|s| strip_text(s, MAX_STACK_CHARS));
-        let fields = clean_fields(ev.fields);
+            .map(|r| strip_route(&redact_exact(r, &needles)));
+        let message = ev.message.as_deref().map(|m| text(m, MAX_MESSAGE_CHARS));
+        let template = ev.template.as_deref().map(|t| text(t, MAX_TEMPLATE_CHARS));
+        let stack = ev.stack.as_deref().map(|s| text(s, MAX_STACK_CHARS));
+        let fields = clean_fields(ev.fields, &needles);
         let trace_id = verified_trace_id(
             gw,
             site,
@@ -1104,6 +1221,9 @@ pub async fn ingest(gw: &Gateway, site: &Site, req: Request) -> Response {
             user,
             events: cleaned,
         };
+        if serde_json::to_vec(&out).map_or(true, |b| b.len() > MAX_FORWARD_BYTES) {
+            return pages::too_large(site.look());
+        }
         if let Err(e) = gw.telemetry.sink.send(&out).await {
             tracing::warn!(
                 target: "ruum::gateway",
@@ -1193,7 +1313,8 @@ mod tests {
                  api/orders?id=7 issue #12",
                 MAX_MESSAGE_CHARS
             ),
-            "fetch https://[redacted-ip]/api and url=https://a.test/b and api/orders issue #12"
+            // A bare `#12` is cut like any fragment (independent review of G-2, finding 2).
+            "fetch https://[redacted-ip]/api and url=https://a.test/b and api/orders issue "
         );
         assert_eq!(
             strip_text(
@@ -1204,7 +1325,7 @@ mod tests {
         );
         assert_eq!(
             strip_text("Cookie:__Host-ruum_app=aaaa; other=1", MAX_MESSAGE_CHARS),
-            "[redacted-cookie]; other=1"
+            "Cookie: [redacted-cookie]"
         );
         assert_eq!(
             strip_text(
@@ -1221,6 +1342,66 @@ mod tests {
         assert_eq!(
             strip_text("saw __Host-ruum_app=secretvalue here", MAX_MESSAGE_CHARS),
             "saw [redacted-cookie] here"
+        );
+    }
+
+    /// Independent review of G-2, findings 1 to 4.
+    #[test]
+    fn text_drops_long_values_bare_queries_any_cookie_header_and_touched_ipv6() {
+        // 1. Too long: the whole value goes, never a prefix.
+        let long = "s".repeat(MAX_MESSAGE_CHARS + 1);
+        assert_eq!(strip_text(&long, MAX_MESSAGE_CHARS), DROPPED_TOO_LONG);
+        let fits = "s".repeat(MAX_MESSAGE_CHARS);
+        assert_eq!(strip_text(&fits, MAX_MESSAGE_CHARS), fits);
+        assert_eq!(
+            strip_route(&format!("/{}", "p".repeat(MAX_ROUTE_CHARS))),
+            DROPPED_TOO_LONG
+        );
+        // Cleaning that grows a value past its limit drops it too.
+        let grows = "::1 ".repeat(MAX_MESSAGE_CHARS / 4);
+        assert_eq!(strip_text(&grows, MAX_MESSAGE_CHARS), DROPPED_TOO_LONG);
+        // 2. Relative, query-only and fragment-only references.
+        assert_eq!(
+            strip_text(
+                "bad ?token=abc123 and foo?token=abc123 at #private-fragment. Why?",
+                MAX_MESSAGE_CHARS
+            ),
+            "bad  and foo at  Why?"
+        );
+        // 3. Any cookie header, whatever the cookie name; to the end of its line only.
+        assert_eq!(
+            strip_text(
+                "Cookie: session=supersecret\nSet-Cookie: sid=abc; Path=/\n\"cookie\": \"a=b\"\nok",
+                MAX_MESSAGE_CHARS
+            ),
+            "Cookie: [redacted-cookie]\nSet-Cookie: [redacted-cookie]\n\"cookie\": [redacted-cookie]\nok"
+        );
+        assert_eq!(
+            strip_text("document.cookie = token=1", MAX_MESSAGE_CHARS),
+            "document.cookie = [redacted-cookie]"
+        );
+        assert_eq!(
+            strip_text("cookies are off", MAX_MESSAGE_CHARS),
+            "cookies are off"
+        );
+        // The visitor's own raw cookie values, under any name or none.
+        let visit = "Zm9vYmFyYmF6cXV4cXV1eGNvcmdlZ3JhdWx0Z2FycGx5";
+        assert_eq!(
+            redact_exact(&format!("v={visit}/{visit}"), &[visit, "short"]),
+            "v=[redacted-cookie]/[redacted-cookie]"
+        );
+        assert_eq!(redact_exact("short text", &["short"]), "short text");
+        // 4. An IPv6 address that a letter or digit touches.
+        assert_eq!(
+            strip_text(
+                "x2001:db8::1 and id7fe80::1:2 near std::fmt, Vec::new, Self::deref",
+                MAX_MESSAGE_CHARS
+            ),
+            "x[redacted-ip] and id7[redacted-ip] near std::fmt, Vec::new, Self::deref"
+        );
+        assert_eq!(
+            strip_route("/clients/x2001:db8::1"),
+            "/clients/x[redacted-ip]"
         );
     }
 
@@ -1263,8 +1444,8 @@ mod tests {
             visitor_events_per_window: 5,
             app_batches_per_window: 3,
             app_events_per_window: 10,
-            unverified_batches_per_window: 100,
-            unverified_events_per_window: 1_000,
+            anonymous_batches_per_window: 100,
+            anonymous_events_per_window: 1_000,
             max_visitors: 100,
             max_apps: 100,
             window: Duration::from_secs(60),
@@ -1273,45 +1454,41 @@ mod tests {
         let a = NodeId::new();
         let v1 = credential_key("visitor-1");
         let v2 = credential_key("visitor-2");
-        assert!(limiter.admit(t, a, v1, 2, false).is_ok());
-        assert!(limiter.admit(t, a, v1, 2, false).is_ok());
+        assert!(limiter.admit(t, a, Some(v1), 2).is_ok());
+        assert!(limiter.admit(t, a, Some(v1), 2).is_ok());
         // Third batch for v1 exceeds visitor_batches_per_window (2).
         assert_eq!(
-            limiter.admit(t, a, v1, 1, false).unwrap_err().0,
+            limiter.admit(t, a, Some(v1), 1).unwrap_err().0,
             RateRefusal::Visitor
         );
         // v2 still passes (app has 2 batches so far, cap 3).
-        assert!(limiter.admit(t, a, v2, 1, false).is_ok());
+        assert!(limiter.admit(t, a, Some(v2), 1).is_ok());
         // Fourth batch for app exceeds app_batches_per_window (3).
         assert_eq!(
-            limiter.admit(t, a, v2, 1, false).unwrap_err().0,
+            limiter.admit(t, a, Some(v2), 1).unwrap_err().0,
             RateRefusal::App
         );
     }
 
     #[test]
-    fn unverified_visits_share_one_app_bucket() {
+    fn anonymous_visitors_share_one_app_bucket_and_hold_no_visitor_entries() {
         let limiter = TelemetryLimiter::new(TelemetryRateLimits {
-            unverified_batches_per_window: 2,
+            anonymous_batches_per_window: 2,
             ..TelemetryRateLimits::default()
         });
         let t = TenantId::new();
         let a = NodeId::new();
-        // Each batch with a minted cookie is a new visitor bucket, but one shared app bucket.
-        for i in 0..2 {
-            let v = credential_key(&format!("fresh-{i}"));
-            assert!(limiter.admit(t, a, v, 50, true).is_ok());
+        // Whatever cookie an anonymous visitor sends, it is charged to one shared bucket.
+        for _ in 0..2 {
+            assert!(limiter.admit(t, a, None, 50).is_ok());
         }
-        let v = credential_key("fresh-3");
         assert_eq!(
-            limiter.admit(t, a, v, 50, true).unwrap_err().0,
-            RateRefusal::Unverified
+            limiter.admit(t, a, None, 50).unwrap_err().0,
+            RateRefusal::Anonymous
         );
-        // Visitors with a cookie still pass.
-        assert!(
-            limiter
-                .admit(t, a, credential_key("kept"), 1, false)
-                .is_ok()
-        );
+        // No visitor entry was made for them (minted cookies cannot fill the visitor map).
+        assert!(limiter.state.lock().unwrap().visitors.is_empty());
+        // Signed-in visitors still pass.
+        assert!(limiter.admit(t, a, Some(credential_key("kept")), 1).is_ok());
     }
 }
