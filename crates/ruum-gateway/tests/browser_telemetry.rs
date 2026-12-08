@@ -15,7 +15,8 @@ use ruum_core::telemetry::{
 };
 use ruum_gateway::session::VisitSite;
 use ruum_gateway::telemetry::{
-    BUILT_SCRIPT, MAX_BATCH_BYTES, TelemetryConfig, TelemetryRateLimits,
+    BUILT_SCRIPT, DROPPED_TOO_LONG, MAX_BATCH_BYTES, MAX_FORWARD_BYTES, TelemetryConfig,
+    TelemetryRateLimits,
 };
 use ruum_testkit::gateway::{self, Access, Env, GatewayWorld, Relation, Req};
 use serde_json::json;
@@ -453,6 +454,30 @@ async fn platform_refuses_without_session_and_public_accepts_anonymous() {
     )
     .await;
     assert_eq!(cross.status, 403);
+    // The same host on another port, over http, or two Origin headers: another origin
+    // (independent review of G-2, finding 7).
+    for origin in [
+        format!("https://{pub_host}:4443"),
+        format!("http://{pub_host}"),
+    ] {
+        let r = send_req(
+            &w,
+            Req::post(&pub_host, "/.ruum/v1/telemetry")
+                .header("Origin", &origin)
+                .json(&body),
+        )
+        .await;
+        assert_eq!(r.status, 403, "{origin}");
+    }
+    let two = send_req(
+        &w,
+        Req::post(&pub_host, "/.ruum/v1/telemetry")
+            .header("Origin", &format!("https://{pub_host}"))
+            .header("Origin", &format!("https://{pub_host}"))
+            .json(&body),
+    )
+    .await;
+    assert_eq!(two.status, 403);
 
     // Same-origin anonymous request on approved public app succeeds (202) and sets visit cookie.
     let ok = send_req(
@@ -520,8 +545,8 @@ async fn rate_limits_return_429_and_count_dropped_events() {
                 visitor_events_per_window: 10,
                 app_batches_per_window: 3,
                 app_events_per_window: 20,
-                unverified_batches_per_window: 100,
-                unverified_events_per_window: 1_000,
+                anonymous_batches_per_window: 100,
+                anonymous_events_per_window: 1_000,
                 max_visitors: 100,
                 max_apps: 100,
                 window: Duration::from_secs(60),
@@ -868,14 +893,14 @@ async fn ips_cookies_app_secrets_and_trace_fields_never_reach_the_store() {
 }
 
 /// Kimi re-check of G-2, finding 2: an anonymous client that mints a new well-formed visit
-/// cookie for every batch gets a new visitor bucket each time, but all such batches share one
-/// bucket of the app, so they cannot use up the whole app bucket.
+/// cookie for every batch gets no bucket of its own: all anonymous batches share one bucket of
+/// the app, so they cannot use up the whole app bucket.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn minted_visit_cookies_share_one_app_bucket() {
     let w = World::with(Opts {
         telemetry: TelemetryConfig {
             limits: TelemetryRateLimits {
-                unverified_batches_per_window: 3,
+                anonymous_batches_per_window: 3,
                 ..TelemetryRateLimits::default()
             },
             ..Default::default()
@@ -930,4 +955,191 @@ async fn minted_visit_cookies_share_one_app_bucket() {
         w.gw.telemetry.stats.snapshot().dropped_rate_limit_batches,
         2
     );
+}
+
+/// Independent review of G-2, finding 5: one GET through the proxy puts any chosen cookie in
+/// the visit map. A visit traced on this very app still proves nothing: anonymous batches share
+/// one bucket whatever their cookie, and signed-in visitors keep the rest of the app's bucket.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_visit_primed_on_the_same_app_still_shares_the_anonymous_bucket() {
+    let w = World::with(Opts {
+        telemetry: TelemetryConfig {
+            limits: TelemetryRateLimits {
+                anonymous_batches_per_window: 3,
+                ..TelemetryRateLimits::default()
+            },
+            ..Default::default()
+        },
+        ..Opts::default()
+    })
+    .await
+    .unwrap();
+    let t = w.seed_tenant("acme").await.unwrap();
+    w.set_public_approval(&t, true).await.unwrap();
+    let a = w.seed_app(&t, "openshop", Access::Public).await.unwrap();
+    let d = w
+        .seed_deployment(
+            &a,
+            Env::Live,
+            &gateway::files(&[("index.html", b"pub")]),
+            None,
+        )
+        .await
+        .unwrap();
+    w.set_live(&a, &d).await.unwrap();
+    let host = format!("openshop.acme.{APPS_DOMAIN}");
+    let here = live_site(&w, &t, &a).await;
+    let now = ruum_core::now()
+        .format(&time::format_description::well_known::Rfc3339)
+        .unwrap();
+    let mut statuses = Vec::new();
+    for i in 0..5u8 {
+        let minted = format!("{:A<42}{}", "primed", (b'a' + i) as char);
+        // As the proxy records it after a GET of this app with the chosen cookie.
+        w.gw.visits
+            .record(&minted, None, here, format!("{:032x}", u128::from(i) + 1));
+        let r = send_req(
+            &w,
+            Req::post(&host, "/.ruum/v1/telemetry")
+                .header("Cookie", &format!("__Host-ruum_visit={minted}"))
+                .json(&json!({ "events": [{ "kind": "error", "at": now, "message": "x" }] })),
+        )
+        .await;
+        statuses.push(r.status);
+    }
+    assert_eq!(statuses, vec![202, 202, 202, 429, 429], "{statuses:?}");
+}
+
+/// Review of G-2, finding 1: browser field names never reach the app's seen-field list (the
+/// person's publish approval, the tenant's per-minute budget, the app's row cap).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn browser_field_names_are_not_recorded_as_seen_fields() {
+    let w = World::new().await.unwrap();
+    let t = w.seed_tenant("acme").await.unwrap();
+    w.set_public_approval(&t, true).await.unwrap();
+    let a = w.seed_app(&t, "openshop", Access::Public).await.unwrap();
+    let d = w
+        .seed_deployment(
+            &a,
+            Env::Live,
+            &gateway::files(&[("index.html", b"pub")]),
+            None,
+        )
+        .await
+        .unwrap();
+    w.set_live(&a, &d).await.unwrap();
+    let host = format!("openshop.acme.{APPS_DOMAIN}");
+    let site = live_site(&w, &t, &a).await;
+    let fields_store = w.state.services.telemetry.fields().clone();
+    let before = fields_store
+        .page(site.tenant, site.app, false, None, 10_000)
+        .await
+        .unwrap()
+        .len();
+    let now = ruum_core::now()
+        .format(&time::format_description::well_known::Rfc3339)
+        .unwrap();
+    let events: Vec<_> = (0..50)
+        .map(|e| {
+            let fields: serde_json::Map<String, serde_json::Value> = (0..30)
+                .map(|f| (format!("invented_{e}_{f}"), json!(1)))
+                .collect();
+            json!({ "kind": "error", "at": now, "message": "x", "fields": fields })
+        })
+        .collect();
+    let r = send_req(
+        &w,
+        Req::post(&host, "/.ruum/v1/telemetry").json(&json!({ "events": events })),
+    )
+    .await;
+    assert_eq!(r.status, 202, "{}", r.short_body());
+    assert_eq!(w.telemetry_logs(&a).await.unwrap().len(), 50);
+    let after = fields_store
+        .page(site.tenant, site.app, false, None, 10_000)
+        .await
+        .unwrap();
+    assert_eq!(
+        after.len(),
+        before,
+        "browser field names were recorded as seen"
+    );
+}
+
+/// Independent review of G-2, findings 1 to 4, end to end: a secret longer than the message
+/// limit, bare queries and fragments, a cookie header of any name, the visitor's raw cookies
+/// without their names, and an IPv6 address that a letter touches never reach the store.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn long_secrets_bare_queries_any_cookie_and_touched_ipv6_never_reach_the_store() {
+    assert_eq!(
+        MAX_FORWARD_BYTES,
+        ruum_api::internal::gateway::MAX_INTERNAL_TELEMETRY_BYTES
+    );
+    let w = World::new().await.unwrap();
+    let (t, a, u, host) = app_scene(&w).await;
+    let (cookies, session_secret, visit_secret) = sign_in_cookies(&w, &u, &host).await;
+    let tid = World::tenant_id(&t).unwrap();
+    let aid = World::node_id(&a.id).unwrap();
+    // Longer than the message limit (2000), within the secret limit (8192); no secret pattern.
+    let long_secret: String = (0..2100)
+        .map(|i| (b'a' + (i * 7 % 26) as u8) as char)
+        .collect();
+    let ctx = w.owner_ctx(tid).unwrap();
+    w.state
+        .services
+        .apps
+        .set_app_secret(
+            &ctx,
+            aid,
+            "LONG_KEY",
+            ruum_core::apps::secrets::SetSecretInput {
+                value: Some(ruum_core::runtime::SecretValue::new(long_secret.clone())),
+                preview: None,
+            },
+        )
+        .await
+        .unwrap();
+    let now = ruum_core::now()
+        .format(&time::format_description::well_known::Rfc3339)
+        .unwrap();
+    let resp = send_req(
+        &w,
+        Req::post(&host, "/.ruum/v1/telemetry")
+            .header("Cookie", &cookies)
+            .json(&json!({
+                "events": [
+                    { "kind": "error", "at": now, "message": format!("echo {long_secret}") },
+                    {
+                        "kind": "error",
+                        "at": now,
+                        "message": format!(
+                            "q ?token=bare111 rel foo?token=rel222 frag #frag333 \
+                             peer x2001:db8::99 raw {visit_secret} and {session_secret}"
+                        ),
+                        "stack": "Error\nCookie: session=cookie444",
+                        "fields": { "detail": "Set-Cookie: sid=cookie555; Path=/" }
+                    }
+                ]
+            })),
+    )
+    .await;
+    assert_eq!(resp.status, 202, "{}", resp.short_body());
+    let dump = String::from_utf8(w.telemetry_store.dump()).unwrap();
+    for forbidden in [
+        &long_secret[..64],
+        &long_secret[1000..1064],
+        "bare111",
+        "rel222",
+        "frag333",
+        "2001:db8::99",
+        "cookie444",
+        "cookie555",
+        session_secret.as_str(),
+        visit_secret.as_str(),
+    ] {
+        assert!(
+            !dump.contains(forbidden),
+            "privacy leak: {forbidden:?} reached the telemetry store:\n{dump}"
+        );
+    }
+    assert!(dump.contains(DROPPED_TOO_LONG), "{dump}");
 }

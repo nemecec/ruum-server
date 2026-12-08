@@ -28,11 +28,15 @@
   var origFetch =
     typeof window.fetch === "function" ? window.fetch.bind(window) : null;
 
+  // A value longer than its limit goes as a whole: a cut value could keep the first part of a
+  // secret, which the core's exact matcher no longer finds.
+  var DROPPED = "[dropped: too long]";
+
   function truncate(s, max) {
     if (typeof s !== "string") {
       return "";
     }
-    return s.length > max ? s.slice(0, max) : s;
+    return s.length > max ? DROPPED : s;
   }
 
   function utf8Length(s) {
@@ -89,16 +93,25 @@
     return clean + lineCol;
   }
 
+  // A query string or fragment of any reference: a URL, a path, a relative or bare one
+  // (`?token=..`, `foo?token=..`, `#private`). A trailing `?` (`Why?`) is kept.
+  function hasQueryOrFragment(token) {
+    var i = token.search(/[?#]/);
+    return i !== -1 && i + 1 < token.length;
+  }
+
   function stripText(raw, maxLen) {
     if (typeof raw !== "string") {
       return "";
     }
-    var out = raw.replace(/https?:\/\/[^\s"'<>)]+/g, function (m) {
-      return stripUrl(m);
-    });
-    out = out.replace(/(^|[\s("'])(\/[^\s"'<>)]*[?#][^\s"'<>)]*)/g, function (_m, pre, p) {
-      return pre + stripUrl(p);
-    });
+    // The value of a Cookie or Set-Cookie header, whatever the cookie names are.
+    var out = raw.replace(/(cookies?["' \t]*[:=])[^\r\n]*/gi, "$1 [redacted-cookie]");
+    out = out
+      .split(/([\s"'<>(),;]+)/)
+      .map(function (tok) {
+        return tok.indexOf("://") !== -1 || hasQueryOrFragment(tok) ? stripUrl(tok) : tok;
+      })
+      .join("");
     out = out.replace(/\b(?:\d{1,3}\.){3}\d{1,3}\b/g, "[redacted-ip]");
     return truncate(out, maxLen);
   }

@@ -686,11 +686,29 @@ fn generate(generator: &str) -> Result<String> {
 pub struct AppSecrets {
     store: Arc<dyn SecretStore>,
     keys: Arc<TenantKeys>,
+    /// The opened values of recent apps for the telemetry redaction (card G-2), with the time
+    /// they were opened ([`AppService::secret_values_for_redaction`]).
+    redaction: std::sync::Mutex<RedactionCache>,
 }
+
+/// How long [`AppService::secret_values_for_redaction`] keeps an app's opened values. A new
+/// value reaches a running app only when its instance starts again (the sandbox sweep runs
+/// every 30 seconds), so the app cannot echo a value before this time ends.
+pub const REDACTION_CACHE_TTL: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// The most apps whose opened values are kept at once; a full cache starts again empty.
+pub const REDACTION_CACHE_APPS: usize = 1024;
+
+type RedactionCache =
+    std::collections::HashMap<(TenantId, NodeId), (std::time::Instant, Arc<Vec<SecretValue>>)>;
 
 impl AppSecrets {
     pub fn new(store: Arc<dyn SecretStore>, keys: Arc<TenantKeys>) -> Self {
-        Self { store, keys }
+        Self {
+            store,
+            keys,
+            redaction: std::sync::Mutex::default(),
+        }
     }
 
     pub fn store(&self) -> &Arc<dyn SecretStore> {
@@ -871,25 +889,51 @@ impl AppService {
     /// environments), for the telemetry pipeline to redact (card G-2: browser events may echo
     /// a secret that an app's API put in an error). Empty when app secrets are off. The values
     /// stay in memory and are never logged.
+    ///
+    /// The opened values of an app are kept for [`REDACTION_CACHE_TTL`], so a stream of
+    /// browser batches does not read and open every value again for each batch (independent
+    /// review of G-2, finding 6). The set is bounded by the app's own limits
+    /// ([`MAX_SECRET_NAMES`], [`MAX_VALUE_CHARS`]).
     pub async fn secret_values_for_redaction(
         &self,
         tenant: TenantId,
         app: NodeId,
-    ) -> Result<Vec<SecretValue>> {
+    ) -> Result<Arc<Vec<SecretValue>>> {
         let Some(secrets) = self.secrets() else {
-            return Ok(Vec::new());
+            return Ok(Arc::default());
         };
-        let values = secrets.store.values(tenant, app).await?;
-        if values.is_empty() {
-            return Ok(Vec::new());
+        let key = (tenant, app);
+        {
+            let cache = secrets.redaction.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some((at, values)) = cache.get(&key)
+                && at.elapsed() < REDACTION_CACHE_TTL
+            {
+                return Ok(values.clone());
+            }
         }
-        let sealer = secrets.sealer(tenant, app).await?;
+        let opened_at = std::time::Instant::now();
+        let values = secrets.store.values(tenant, app).await?;
         let now = crate::now();
-        values
-            .iter()
-            .filter(|v| v.expires_at.is_none_or(|t| t > now))
-            .map(|v| sealer.open(v))
-            .collect()
+        let opened: Vec<SecretValue> = if values.is_empty() {
+            Vec::new()
+        } else {
+            let sealer = secrets.sealer(tenant, app).await?;
+            values
+                .iter()
+                .filter(|v| v.expires_at.is_none_or(|t| t > now))
+                .map(|v| sealer.open(v))
+                .collect::<Result<_>>()?
+        };
+        let opened = Arc::new(opened);
+        let mut cache = secrets.redaction.lock().unwrap_or_else(|e| e.into_inner());
+        if !cache.contains_key(&key) && cache.len() >= REDACTION_CACHE_APPS {
+            cache.retain(|_, (at, _)| at.elapsed() < REDACTION_CACHE_TTL);
+            if cache.len() >= REDACTION_CACHE_APPS {
+                cache.clear();
+            }
+        }
+        cache.insert(key, (opened_at, opened.clone()));
+        Ok(opened)
     }
 
     /// The declarations of the live manifest only, by name.

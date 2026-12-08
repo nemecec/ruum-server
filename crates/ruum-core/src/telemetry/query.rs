@@ -936,7 +936,13 @@ pub struct TelemetryService {
     /// Authenticates the app gateway as the `browser` source (card G-2). Defaults to refusing
     /// every request (fail closed) until configured.
     browser_auth: std::sync::RwLock<Arc<source::BrowserSourceAuthenticator>>,
+    /// The browser batches in work in this process ([`Self::browser_slot`]).
+    browser_slots: Arc<tokio::sync::Semaphore>,
 }
+
+/// The most browser batches the core works on at once in one process (independent review of
+/// G-2, finding 6). Not measured: a guess to revisit with the per-app limits (review note 5).
+pub const MAX_BROWSER_INGESTS_IN_FLIGHT: usize = 32;
 
 impl TelemetryService {
     pub fn new(
@@ -964,6 +970,7 @@ impl TelemetryService {
             browser_auth: std::sync::RwLock::new(Arc::new(
                 source::BrowserSourceAuthenticator::refuse_all(),
             )),
+            browser_slots: Arc::new(tokio::sync::Semaphore::new(MAX_BROWSER_INGESTS_IN_FLIGHT)),
         }
     }
 
@@ -1083,18 +1090,24 @@ impl TelemetryService {
     }
 
     /// Runs the privacy pipeline on a browser telemetry batch from the authenticated `browser`
-    /// source (card G-2), records newly seen fields, meters bytes to the app, and writes to the
-    /// store. `secrets` are the app's stored secret values: the pipeline redacts them.
+    /// source (card G-2), meters bytes to the app, and writes to the store. `secrets` are the
+    /// app's stored secret values: the pipeline redacts them.
+    ///
+    /// Browser field names are **not** recorded as seen fields: any internet visitor of a public
+    /// app can invent them, and the seen list has a budget per tenant and a row cap per app that
+    /// the app's own backend fields need, and it feeds the person's publish approval. An
+    /// unrecorded browser field keeps the default class (`personal`: pseudonymized) unless a
+    /// person classifies it by name (review of G-2, finding 1).
     pub async fn ingest_browser(
         &self,
         source: &source::BrowserSource,
         identity: &SourceIdentity,
         meta: &BrowserMeta,
         input: BrowserBatchInput,
-        secrets: Vec<SecretValue>,
+        secrets: Arc<Vec<SecretValue>>,
     ) -> Result<IngestReport> {
         let source_secrets = memory::MemorySecretSource::new();
-        source_secrets.set(identity.tenant, identity.app, secrets);
+        source_secrets.set(identity.tenant, identity.app, secrets.as_ref().clone());
         let secrets = Arc::new(source_secrets);
         let pipeline = PipelineIngest::new(
             self.store.clone(),
@@ -1103,22 +1116,15 @@ impl TelemetryService {
             self.keys.clone(),
             self.usage.clone(),
         );
-        let report = pipeline
-            .ingest_browser(source, identity, meta, input)
-            .await?;
-        if let Err(e) = self
-            .seen
-            .record(identity.tenant, identity.app, &report.unknown_fields)
-            .await
-        {
-            tracing::warn!(
-                tenant = %identity.tenant,
-                app = %identity.app,
-                error = %e,
-                "telemetry fields: the seen browser fields were not recorded"
-            );
-        }
-        Ok(report)
+        pipeline.ingest_browser(source, identity, meta, input).await
+    }
+
+    /// A slot for one browser batch in this process, or `None` when
+    /// [`MAX_BROWSER_INGESTS_IN_FLIGHT`] batches are already in work (the internal route then
+    /// answers `503`). Each batch reads and opens the app's secrets and builds a matcher, so
+    /// the work of all apps together stays bounded (independent review of G-2, finding 6).
+    pub fn browser_slot(&self) -> Option<tokio::sync::OwnedSemaphorePermit> {
+        self.browser_slots.clone().try_acquire_owned().ok()
     }
 
     // ------------------------------------------------------------------------ access

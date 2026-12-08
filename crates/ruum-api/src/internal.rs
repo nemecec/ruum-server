@@ -226,6 +226,9 @@ pub mod gateway {
     /// The largest internal browser telemetry body accepted from the gateway (64 KiB client
     /// batch plus gateway envelope).
     pub const MAX_INTERNAL_TELEMETRY_BYTES: usize = 128 * 1024;
+    /// The largest Web Vital value kept (an hour in milliseconds; CLS is far below it; review of
+    /// G-2, note 12). The gateway drops larger ones too.
+    pub const MAX_WEB_VITAL: f64 = 3_600_000.0;
     /// The most browser events in one batch (`TelemetryBatch.events.maxItems`).
     pub const MAX_BROWSER_EVENTS: usize = 50;
 
@@ -639,6 +642,11 @@ pub mod gateway {
         {
             return StatusCode::BAD_REQUEST.into_response();
         }
+        // A slot of this process: the work of all browser batches together stays bounded
+        // (independent review of G-2, finding 6). The gateway answers the visitor `503`.
+        let Some(_slot) = s.services.telemetry.browser_slot() else {
+            return StatusCode::SERVICE_UNAVAILABLE.into_response();
+        };
         // 3. Check the deployment in the core's own store (fail closed on unknown/non-serving).
         let info = match deployment_info(&s, req.tenant_id, req.app_id, req.deployment_id).await {
             Ok(Some(info)) if info.serving && info.environment == req.environment => info,
@@ -679,7 +687,9 @@ pub mod gateway {
             }
             if ev.kind == BrowserEventKind::WebVital {
                 match ev.web_vital {
-                    Some(wv) if wv.value.is_finite() && wv.value >= 0.0 => {
+                    Some(wv)
+                        if wv.value.is_finite() && (0.0..=MAX_WEB_VITAL).contains(&wv.value) =>
+                    {
                         input.metrics.push(MetricPoint {
                             time: ev.at,
                             name: wv.name.metric_name().to_owned(),
