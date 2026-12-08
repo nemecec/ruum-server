@@ -263,6 +263,11 @@ pub trait DatabaseEngine: Send + Sync {
     async fn drop_app_role(&self, role: &RoleRef) -> Result<(), EngineError>;
 }
 
+/// The default limit of live restore points per database. Above the 50 migrations that one app
+/// deployment may run on its preview branch (W-2d `MAX_NEW_RUNS`), each of which makes a
+/// restore point. Provisional: the person confirms it from the D-4 measurements.
+pub const DEFAULT_RESTORE_POINT_CAP: usize = 64;
+
 /// Full snapshots share the data host with live databases. Enforce the limit
 /// under the same lock as creation, including for automatic points.
 fn check_snapshot_capacity(count: usize) -> Result<(), EngineError> {
@@ -270,7 +275,7 @@ fn check_snapshot_capacity(count: usize) -> Result<(), EngineError> {
         .ok()
         .and_then(|v| v.parse::<usize>().ok())
         .filter(|&v| v > 0)
-        .unwrap_or(32);
+        .unwrap_or(DEFAULT_RESTORE_POINT_CAP);
     if count >= cap {
         return Err(EngineError::RestorePointLimit(cap));
     }
