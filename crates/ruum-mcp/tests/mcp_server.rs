@@ -261,14 +261,16 @@ async fn initialize_and_list_every_tool_of_the_contract() {
     // (create_project_from_template, get_template_setup), the two restore point tools of
     // card D-4 (list_database_restore_points, create_database_restore_point; restoreDatabase is
     // users only: no tool), the two partner API key tools of card B-3a (list_app_api_keys,
-    // remove_app_api_key; createAppApiKey is users only), and the two custom domain tools of
-    // card W-5 (list_app_domains, remove_app_domain; addAppDomain is users only).
-    assert_eq!(names.len(), 104);
+    // remove_app_api_key; createAppApiKey is users only), the two custom domain tools of card W-5
+    // (list_app_domains, remove_app_domain; addAppDomain is users only), and
+    // get_project_publication of card V-1a (updateProjectPublication is users only: no tool).
+    assert_eq!(names.len(), 105);
     for t in [
         "list_database_restore_points",
         "create_database_restore_point",
         "list_app_api_keys",
         "remove_app_api_key",
+        "get_project_publication",
         "create_project_from_template",
         "get_template_setup",
         "create_database",

@@ -138,13 +138,8 @@ impl MemoryPublicationStore {
                     .filter(|r| r.tenant_id == ctx.tenant && r.project_node_id != project_id)
                     .cloned()
                     .collect();
-                let updates = tuple_diff(
-                    old.audience,
-                    &old.items,
-                    new_audience,
-                    &new_items,
-                    &others,
-                );
+                let updates =
+                    tuple_diff(old.audience, &old.items, new_audience, &new_items, &others);
                 let (new_prev, changes) = app_access_plan(
                     old.audience,
                     &old.items,
