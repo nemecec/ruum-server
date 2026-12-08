@@ -722,6 +722,26 @@ impl IssueStore for PgIssueStore {
         Ok(Some((app.map(NodeId), status, full_report_of(&r)?)))
     }
 
+    async fn clear_shown_hold(
+        &self,
+        tenant: TenantId,
+        node: NodeId,
+        generation: i64,
+    ) -> Result<()> {
+        let mut tx = begin_tenant(&self.pool, tenant).await?;
+        sqlx::query(
+            "update issue_reports set raw_copy_hold_until = null \
+             where tenant_id = $1 and issue_node_id = $2 and raw_hold_gen = $3",
+        )
+        .bind(tenant.0)
+        .bind(node.0)
+        .bind(generation)
+        .execute(&mut *tx)
+        .await?;
+        tx.commit().await?;
+        Ok(())
+    }
+
     async fn recent_reports(
         &self,
         since: OffsetDateTime,

@@ -436,6 +436,20 @@ impl IssueStore for MemoryIssueStore {
         })
     }
 
+    async fn clear_shown_hold(
+        &self,
+        tenant: TenantId,
+        node: NodeId,
+        generation: i64,
+    ) -> Result<()> {
+        if let Some(r) = self.lock().reports.get_mut(&(tenant, node))
+            && r.raw_hold_gen == generation
+        {
+            r.raw_copy_hold_until = None;
+        }
+        Ok(())
+    }
+
     async fn recent_reports(
         &self,
         since: OffsetDateTime,

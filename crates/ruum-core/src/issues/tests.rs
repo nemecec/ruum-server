@@ -2349,6 +2349,20 @@ async fn the_hold_follows_the_status_and_the_sweep_corrects_it() {
         "the sweep holds the open issue until the shown time"
     );
 
+    // The close's release landed before the reopen's hold and the base retention had passed:
+    // the raw copy is gone although the reopen showed a hold. The next sync shows none.
+    w.update(&w.m(), i, json!({ "status": "closed" }))
+        .await
+        .unwrap();
+    w.update(&w.m(), i, json!({ "status": "open" }))
+        .await
+        .unwrap();
+    assert!(report().await.raw_copy_hold_until.is_some());
+    let r = report().await;
+    raw.expire_raw_copy(t, &r.visit_id, &r.reporter);
+    w.s.issues.sweep_reports(&w.s, crate::now()).await.unwrap();
+    assert!(report().await.raw_copy_hold_until.is_none());
+
     // A report older than 30 days is no longer synced (O-3b's ceiling has passed).
     let later = now + reports::MAX_RAW_COPY_HOLD + time::Duration::days(2);
     let s3 = w.s.issues.sweep_reports(&w.s, later).await.unwrap();
