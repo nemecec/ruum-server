@@ -10,7 +10,7 @@ use crate::authz::memory::MemoryAuthz;
 use crate::authz::{ObjectRef, Relationship, Scope};
 use crate::databases::CreateDatabase;
 use crate::identity::VerifiedLogin;
-use crate::journal::{EventType, Journal};
+use crate::journal::EventType;
 use crate::nodes::{CopyRequest, MoveRequest, NewNode, OnConflict, RestoreRequest};
 use crate::tenants::Tenant;
 use crate::{PrincipalId, Services};
@@ -310,7 +310,13 @@ fn pure_tuple_diff_only_targets_items_and_respects_other_publications() {
     let tenant = TenantId::new();
 
     // Private -> Public adds anonymous:* on item a only.
-    let ups = tuple_diff(Audience::Private, &[], Audience::Public, &[app_item(a)], &[]);
+    let ups = tuple_diff(
+        Audience::Private,
+        &[],
+        Audience::Public,
+        &[app_item(a)],
+        &[],
+    );
     assert_eq!(
         ups,
         vec![RelationshipUpdate::Touch(tuples::public_viewer(
@@ -471,20 +477,19 @@ async fn grant_is_on_item_only_and_later_siblings_and_copies_stay_private() {
     let sub = w.make_folder(w.project, "Sub").await;
     let nested_app = w.make_app(sub, "Nested").await;
 
-    let (pub_view, _) = w
-        .s
-        .publications
-        .update(
-            &w.owner_ctx(),
-            w.project,
-            UpdatePublicationRequest {
-                audience: Audience::Public,
-                items: vec![app_item(w.app), app_item(nested_app)],
-            },
-            None,
-        )
-        .await
-        .unwrap();
+    let (pub_view, _) =
+        w.s.publications
+            .update(
+                &w.owner_ctx(),
+                w.project,
+                UpdatePublicationRequest {
+                    audience: Audience::Public,
+                    items: vec![app_item(w.app), app_item(nested_app)],
+                },
+                None,
+            )
+            .await
+            .unwrap();
     assert_eq!(pub_view.audience, Audience::Public);
     assert_eq!(pub_view.items.len(), 2);
 
@@ -523,7 +528,13 @@ async fn grant_is_on_item_only_and_later_siblings_and_copies_stay_private() {
     );
 
     // App's live settings.access became Public (and report widget turned off).
-    let app_row = w.s.apps.store().get_app(w.team.id, w.app).await.unwrap().unwrap();
+    let app_row =
+        w.s.apps
+            .store()
+            .get_app(w.team.id, w.app)
+            .await
+            .unwrap()
+            .unwrap();
     assert_eq!(app_row.settings.access, Access::Public);
     assert!(!app_row.settings.report_widget.enabled);
 
@@ -546,22 +557,21 @@ async fn grant_is_on_item_only_and_later_siblings_and_copies_stay_private() {
     }
 
     // A copy of a published item never copies its public tuple.
-    let copied = w
-        .s
-        .nodes
-        .copy(
-            &w.owner_ctx(),
-            w.app,
-            CopyRequest {
-                parent_id: w.project,
-                name: Some("Planner copy".into()),
-                on_conflict: OnConflict::Fail,
-            },
-        )
-        .await
-        .unwrap()
-        .value
-        .id;
+    let copied =
+        w.s.nodes
+            .copy(
+                &w.owner_ctx(),
+                w.app,
+                CopyRequest {
+                    parent_id: w.project,
+                    name: Some("Planner copy".into()),
+                    on_conflict: OnConflict::Fail,
+                },
+            )
+            .await
+            .unwrap()
+            .value
+            .id;
     assert!(
         !w.authz
             .check(&anon, "view", &ObjectRef::node(copied), None)
@@ -576,24 +586,29 @@ async fn grant_is_on_item_only_and_later_siblings_and_copies_stay_private() {
     );
 
     // Audience `private` removes every tuple and restores the app's previous `platform` access.
-    let (priv_view, _) = w
-        .s
-        .publications
-        .update(
-            &w.owner_ctx(),
-            w.project,
-            UpdatePublicationRequest {
-                audience: Audience::Private,
-                items: Vec::new(),
-            },
-            None,
-        )
-        .await
-        .unwrap();
+    let (priv_view, _) =
+        w.s.publications
+            .update(
+                &w.owner_ctx(),
+                w.project,
+                UpdatePublicationRequest {
+                    audience: Audience::Private,
+                    items: Vec::new(),
+                },
+                None,
+            )
+            .await
+            .unwrap();
     assert_eq!(priv_view.audience, Audience::Private);
     assert!(priv_view.items.is_empty());
     assert!(w.public_tuples().is_empty());
-    let restored = w.s.apps.store().get_app(w.team.id, w.app).await.unwrap().unwrap();
+    let restored =
+        w.s.apps
+            .store()
+            .get_app(w.team.id, w.app)
+            .await
+            .unwrap()
+            .unwrap();
     assert_eq!(restored.settings.access, Access::Platform);
 }
 
@@ -644,9 +659,19 @@ async fn moving_out_of_project_or_trashing_removes_item_and_tuple() {
             .await
             .unwrap()
     );
-    let app_row = w.s.apps.store().get_app(w.team.id, w.app).await.unwrap().unwrap();
+    let app_row =
+        w.s.apps
+            .store()
+            .get_app(w.team.id, w.app)
+            .await
+            .unwrap()
+            .unwrap();
     assert_eq!(app_row.settings.access, Access::Platform);
-    let (after_move, _) = w.s.publications.get(&w.owner_ctx(), w.project).await.unwrap();
+    let (after_move, _) =
+        w.s.publications
+            .get(&w.owner_ctx(), w.project)
+            .await
+            .unwrap();
     assert_eq!(after_move.audience, Audience::Public);
     assert_eq!(after_move.items, vec![app_item(app2)]);
 
@@ -658,9 +683,19 @@ async fn moving_out_of_project_or_trashing_removes_item_and_tuple() {
             .await
             .unwrap()
     );
-    let app2_row = w.s.apps.store().get_app(w.team.id, app2).await.unwrap().unwrap();
+    let app2_row =
+        w.s.apps
+            .store()
+            .get_app(w.team.id, app2)
+            .await
+            .unwrap()
+            .unwrap();
     assert_eq!(app2_row.settings.access, Access::Platform);
-    let (after_trash, _) = w.s.publications.get(&w.owner_ctx(), w.project).await.unwrap();
+    let (after_trash, _) =
+        w.s.publications
+            .get(&w.owner_ctx(), w.project)
+            .await
+            .unwrap();
     assert_eq!(after_trash.audience, Audience::Private);
     assert!(after_trash.items.is_empty());
 
@@ -677,18 +712,17 @@ async fn moving_out_of_project_or_trashing_removes_item_and_tuple() {
     assert!(w.public_tuples().is_empty());
 
     // Journal recorded `project.publication_changed` for publish, move and trash.
-    let entries = w
-        .s
-        .journal
-        .node_entries(
-            &w.owner_ctx(),
-            w.project,
-            i64::MAX,
-            &[EventType::ProjectPublicationChanged],
-            20,
-        )
-        .await
-        .unwrap();
+    let entries =
+        w.s.journal
+            .node_entries(
+                &w.owner_ctx(),
+                w.project,
+                i64::MAX,
+                &[EventType::ProjectPublicationChanged],
+                20,
+            )
+            .await
+            .unwrap();
     assert_eq!(entries.len(), 3);
 }
 
@@ -752,7 +786,11 @@ async fn permissions_approval_agents_and_if_match_are_enforced() {
 
     // Re-enable approval; admin succeeds with matching If-Match, stale If-Match is 412.
     w.approve_public_apps(true).await;
-    let (_, rev) = w.s.publications.get(&w.admin_ctx(), w.project).await.unwrap();
+    let (_, rev) =
+        w.s.publications
+            .get(&w.admin_ctx(), w.project)
+            .await
+            .unwrap();
     let err = api_error(
         w.s.publications
             .update(
@@ -769,20 +807,19 @@ async fn permissions_approval_agents_and_if_match_are_enforced() {
     );
     assert_eq!(err.code, ErrorCode::PreconditionFailed);
 
-    let (pub_view, new_rev) = w
-        .s
-        .publications
-        .update(
-            &w.admin_ctx(),
-            w.project,
-            UpdatePublicationRequest {
-                audience: Audience::SignedIn,
-                items: vec![app_item(w.app)],
-            },
-            Some(rev),
-        )
-        .await
-        .unwrap();
+    let (pub_view, new_rev) =
+        w.s.publications
+            .update(
+                &w.admin_ctx(),
+                w.project,
+                UpdatePublicationRequest {
+                    audience: Audience::SignedIn,
+                    items: vec![app_item(w.app)],
+                },
+                Some(rev),
+            )
+            .await
+            .unwrap();
     assert_eq!(pub_view.audience, Audience::SignedIn);
     assert!(new_rev > rev);
 
@@ -846,7 +883,13 @@ async fn already_public_app_stays_public_when_project_unpublishes() {
         .await
         .unwrap();
     // App keeps its prior `public` setting, while the publication tuple is gone.
-    let row = w.s.apps.store().get_app(w.team.id, w.app).await.unwrap().unwrap();
+    let row =
+        w.s.apps
+            .store()
+            .get_app(w.team.id, w.app)
+            .await
+            .unwrap()
+            .unwrap();
     assert_eq!(row.settings.access, Access::Public);
     assert!(w.public_tuples().is_empty());
 }
@@ -854,18 +897,16 @@ async fn already_public_app_stays_public_when_project_unpublishes() {
 #[tokio::test]
 async fn tenant_isolation_refuses_other_tenant_item_and_isolates_reads() {
     let w = world().await;
-    let owner_b = w
-        .s
-        .identity
-        .upsert_from_login(&login("owner-b"))
-        .await
-        .unwrap();
-    let team_b = w
-        .s
-        .tenants
-        .create_team(&Actor::user(owner_b.id), "Beta".into())
-        .await
-        .unwrap();
+    let owner_b =
+        w.s.identity
+            .upsert_from_login(&login("owner-b"))
+            .await
+            .unwrap();
+    let team_b =
+        w.s.tenants
+            .create_team(&Actor::user(owner_b.id), "Beta".into())
+            .await
+            .unwrap();
     let ctx_b = ctx(team_b.id, owner_b.id);
     w.s.apps
         .set_tenant_approval(
@@ -878,24 +919,23 @@ async fn tenant_isolation_refuses_other_tenant_item_and_isolates_reads() {
         )
         .await
         .unwrap();
-    let proj_b = w
-        .s
-        .nodes
-        .create(
-            &ctx_b,
-            NewNode {
-                parent_id: team_b.root_node_id,
-                name: "B Project".into(),
-                kind: NodeKind::Folder,
-                node_type: None,
-                link: None,
-                on_conflict: OnConflict::Fail,
-            },
-        )
-        .await
-        .unwrap()
-        .value
-        .id;
+    let proj_b =
+        w.s.nodes
+            .create(
+                &ctx_b,
+                NewNode {
+                    parent_id: team_b.root_node_id,
+                    name: "B Project".into(),
+                    kind: NodeKind::Folder,
+                    node_type: None,
+                    link: None,
+                    on_conflict: OnConflict::Fail,
+                },
+            )
+            .await
+            .unwrap()
+            .value
+            .id;
 
     // Tenant B cannot publish tenant A's app (looks like a missing node: 404).
     let err = api_error(
@@ -959,20 +999,19 @@ async fn postgres_publication_lifecycle_and_isolation(pool: sqlx::PgPool) {
     let anon = SubjectRef::anonymous("pg-visitor");
 
     // Publish app -> tuple in authz, access raised to Public, stored in Postgres.
-    let (pub_row, rev) = w
-        .s
-        .publications
-        .update(
-            &w.owner_ctx(),
-            w.project,
-            UpdatePublicationRequest {
-                audience: Audience::Public,
-                items: vec![app_item(w.app)],
-            },
-            None,
-        )
-        .await
-        .unwrap();
+    let (pub_row, rev) =
+        w.s.publications
+            .update(
+                &w.owner_ctx(),
+                w.project,
+                UpdatePublicationRequest {
+                    audience: Audience::Public,
+                    items: vec![app_item(w.app)],
+                },
+                None,
+            )
+            .await
+            .unwrap();
     assert_eq!(pub_row.audience, Audience::Public);
     assert!(
         w.authz
@@ -986,13 +1025,18 @@ async fn postgres_publication_lifecycle_and_isolation(pool: sqlx::PgPool) {
             .await
             .unwrap()
     );
-    let app_row = w.s.apps.store().get_app(w.team.id, w.app).await.unwrap().unwrap();
+    let app_row =
+        w.s.apps
+            .store()
+            .get_app(w.team.id, w.app)
+            .await
+            .unwrap()
+            .unwrap();
     assert_eq!(app_row.settings.access, Access::Public);
 
     // Another tenant cannot read this row even directly from the store.
     assert!(
-        w.s
-            .publications
+        w.s.publications
             .store()
             .get(TenantId::new(), w.project)
             .await
@@ -1037,9 +1081,19 @@ async fn postgres_publication_lifecycle_and_isolation(pool: sqlx::PgPool) {
             .await
             .unwrap()
     );
-    let app_row = w.s.apps.store().get_app(w.team.id, w.app).await.unwrap().unwrap();
+    let app_row =
+        w.s.apps
+            .store()
+            .get_app(w.team.id, w.app)
+            .await
+            .unwrap()
+            .unwrap();
     assert_eq!(app_row.settings.access, Access::Platform);
-    let (after_move, _) = w.s.publications.get(&w.owner_ctx(), w.project).await.unwrap();
+    let (after_move, _) =
+        w.s.publications
+            .get(&w.owner_ctx(), w.project)
+            .await
+            .unwrap();
     assert_eq!(after_move.audience, Audience::Private);
     assert!(after_move.items.is_empty());
 
@@ -1076,7 +1130,10 @@ async fn postgres_publication_lifecycle_and_isolation(pool: sqlx::PgPool) {
             .await
             .unwrap()
     );
-    w.s.nodes.trash(&w.owner_ctx(), w.project, None).await.unwrap();
+    w.s.nodes
+        .trash(&w.owner_ctx(), w.project, None)
+        .await
+        .unwrap();
     assert!(
         !w.authz
             .check(&stranger, "view", &ObjectRef::node(w.app), None)

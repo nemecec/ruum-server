@@ -55,7 +55,17 @@ pub const MAX_ITEMS: usize = 20;
 
 /// `ProjectPublicationAudience` (`publication_audience` enum in migration 0011).
 #[derive(
-    Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize,
+    Clone,
+    Copy,
+    Debug,
+    Default,
+    PartialEq,
+    Eq,
+    PartialOrd,
+    Ord,
+    Hash,
+    Serialize,
+    Deserialize,
     sqlx::Type,
 )]
 #[serde(rename_all = "snake_case")]
@@ -157,7 +167,7 @@ pub struct PublicationRow {
     pub audience: Audience,
     pub items: Vec<PublicationItem>,
     /// Each app's `settings.access` before this publication raised it to `public` (migration
-    /// 0031), so unpublishing, moving out or trashing restores it.
+    /// 0032), so unpublishing, moving out or trashing restores it.
     pub app_previous_access: BTreeMap<NodeId, Access>,
     pub updated_by: Option<UserId>,
     pub updated_at: OffsetDateTime,
@@ -345,10 +355,7 @@ pub fn app_access_plan(
 
     for &app_id in old_public.difference(&new_public) {
         if !other_public_apps.contains(&app_id) {
-            let target = old_prev
-                .get(&app_id)
-                .copied()
-                .unwrap_or(Access::Platform);
+            let target = old_prev.get(&app_id).copied().unwrap_or(Access::Platform);
             if current_access
                 .get(&app_id)
                 .copied()
@@ -459,7 +466,11 @@ impl PublicationService {
     ///
     /// Needs `view` on the project folder. Returns the publication and the project folder's
     /// revision (for `ETag`).
-    pub async fn get(&self, ctx: &Context, project_id: NodeId) -> Result<(ProjectPublication, i64)> {
+    pub async fn get(
+        &self,
+        ctx: &Context,
+        project_id: NodeId,
+    ) -> Result<(ProjectPublication, i64)> {
         if ctx.actor.actor.kind == PrincipalKind::ShareLink {
             return Err(Error::user_required());
         }
@@ -659,7 +670,14 @@ impl PublicationService {
 
         let (row, rev, _change) = d
             .store
-            .save(ctx, project_id, if_revision, req.audience, stored_items, user)
+            .save(
+                ctx,
+                project_id,
+                if_revision,
+                req.audience,
+                stored_items,
+                user,
+            )
             .await?;
         Ok((ProjectPublication::from_row(row), rev))
     }

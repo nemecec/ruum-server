@@ -1,4 +1,4 @@
-//! Postgres publication store (`project_publications`, migrations 0011 and 0031).
+//! Postgres publication store (`project_publications`, migrations 0011 and 0032).
 //!
 //! Every write runs in one transaction with `ruum.tenant_id` set (forced row-level security):
 //! locks the project folder row, checks `If-Match`, re-verifies that every published item is
@@ -115,8 +115,8 @@ async fn apply_app_access_tx(
             continue;
         }
         let next = next_app_settings(cur, target);
-        let stored = serde_json::to_value(next)
-            .map_err(|e| Error::Internal(format!("settings: {e}")))?;
+        let stored =
+            serde_json::to_value(next).map_err(|e| Error::Internal(format!("settings: {e}")))?;
         sqlx::query(
             "update apps set settings = $3, access = $4, updated_at = now() \
              where tenant_id = $1 and node_id = $2",
@@ -310,10 +310,8 @@ impl PublicationStore for PgPublicationStore {
             .map(|i| i.node_id)
             .collect();
         let app_settings = load_app_settings_locked(&mut tx, ctx.tenant, &app_ids).await?;
-        let current_access: HashMap<NodeId, Access> = app_settings
-            .iter()
-            .map(|(&id, s)| (id, s.access))
-            .collect();
+        let current_access: HashMap<NodeId, Access> =
+            app_settings.iter().map(|(&id, s)| (id, s.access)).collect();
 
         let updates = tuple_diff(old_audience, &old_items, audience, &items, &others);
         let (new_prev, access_changes) = app_access_plan(
@@ -458,7 +456,15 @@ pub(crate) async fn cleanup_after_move(
     if to_remove.is_empty() {
         return Ok(());
     }
-    apply_removals_tx(conn, ctx, &mut all, &to_remove, &HashSet::new(), outbox_updates).await
+    apply_removals_tx(
+        conn,
+        ctx,
+        &mut all,
+        &to_remove,
+        &HashSet::new(),
+        outbox_updates,
+    )
+    .await
 }
 
 /// Runs inside `PgNodeStore::trash`'s transaction after `nodes.trashed_at` is set.
@@ -508,7 +514,15 @@ pub(crate) async fn cleanup_after_trash(
     if to_remove.is_empty() {
         return Ok(());
     }
-    apply_removals_tx(conn, ctx, &mut all, &to_remove, &clear_projects, outbox_updates).await
+    apply_removals_tx(
+        conn,
+        ctx,
+        &mut all,
+        &to_remove,
+        &clear_projects,
+        outbox_updates,
+    )
+    .await
 }
 
 async fn apply_removals_tx(
@@ -555,10 +569,8 @@ async fn apply_removals_tx(
             .filter(|r| r.project_node_id != *project_id)
             .cloned()
             .collect();
-        let current_access: HashMap<NodeId, Access> = app_settings
-            .iter()
-            .map(|(&id, s)| (id, s.access))
-            .collect();
+        let current_access: HashMap<NodeId, Access> =
+            app_settings.iter().map(|(&id, s)| (id, s.access)).collect();
         let updates = tuple_diff(old.audience, &old.items, new_audience, &new_items, &others);
         let (new_prev, changes) = app_access_plan(
             old.audience,
