@@ -689,6 +689,9 @@ pub struct AppSecrets {
     /// The opened values of recent apps for the telemetry redaction (card G-2), with the time
     /// they were opened ([`AppService::secret_values_for_redaction`]).
     redaction: std::sync::Mutex<RedactionCache>,
+    /// One cache miss opens values at a time in this process, so a burst of misses never holds
+    /// many opened sets at once (Kimi re-check 2 of the G-2 review fixes, finding 3).
+    redaction_load: tokio::sync::Mutex<()>,
 }
 
 /// How long [`AppService::secret_values_for_redaction`] keeps an app's opened values. A new
@@ -713,6 +716,7 @@ impl AppSecrets {
             store,
             keys,
             redaction: std::sync::Mutex::default(),
+            redaction_load: tokio::sync::Mutex::new(()),
         }
     }
 
@@ -908,13 +912,20 @@ impl AppService {
             return Ok(Arc::default());
         };
         let key = (tenant, app);
-        {
-            let cache = secrets.redaction.lock().unwrap_or_else(|e| e.into_inner());
-            if let Some((at, values)) = cache.get(&key)
-                && at.elapsed() < REDACTION_CACHE_TTL
-            {
-                return Ok(values.clone());
-            }
+        // Expired entries go at every call, hit or miss: the cache holds no value longer than
+        // its time while browser batches arrive.
+        let cached = || {
+            let mut cache = secrets.redaction.lock().unwrap_or_else(|e| e.into_inner());
+            cache.retain(|_, (at, _)| at.elapsed() < REDACTION_CACHE_TTL);
+            cache.get(&key).map(|(_, values)| values.clone())
+        };
+        if let Some(values) = cached() {
+            return Ok(values);
+        }
+        let _load = secrets.redaction_load.lock().await;
+        // Another miss of the same app may have filled it while this one waited.
+        if let Some(values) = cached() {
+            return Ok(values);
         }
         let opened_at = std::time::Instant::now();
         let values = secrets.store.values(tenant, app).await?;
@@ -933,10 +944,11 @@ impl AppService {
         let size = |v: &[SecretValue]| v.iter().map(|s| s.expose().len()).sum::<usize>();
         let new_bytes = size(&opened);
         if new_bytes > REDACTION_CACHE_BYTES {
+            let mut cache = secrets.redaction.lock().unwrap_or_else(|e| e.into_inner());
+            cache.remove(&key);
             return Ok(opened);
         }
         let mut cache = secrets.redaction.lock().unwrap_or_else(|e| e.into_inner());
-        // Expired entries go at every insert (the cache never holds values longer than needed).
         cache.retain(|k, (at, _)| *k != key && at.elapsed() < REDACTION_CACHE_TTL);
         let held: usize = cache.values().map(|(_, v)| size(v)).sum();
         if cache.len() >= REDACTION_CACHE_APPS || held + new_bytes > REDACTION_CACHE_BYTES {

@@ -1103,7 +1103,13 @@ async fn long_secrets_bare_queries_any_cookie_and_touched_ipv6_never_reach_the_s
     // fixes, finding 1); neither the part before nor the part after may be stored.
     let q_secret = "quiet-lantern-orchard-g2?tail=after-q";
     let h_secret = "silent-meadow-harbor-g2#after-hash";
-    for (name, value) in [("Q_KEY", q_secret), ("H_KEY", h_secret)] {
+    // A cut form shorter than eight bytes (Kimi re-check 2 of the review fixes, finding 1).
+    let s_secret = "kq7zw?tail-x9";
+    for (name, value) in [
+        ("Q_KEY", q_secret),
+        ("H_KEY", h_secret),
+        ("S_KEY", s_secret),
+    ] {
         w.state
             .services
             .apps
@@ -1140,6 +1146,12 @@ async fn long_secrets_bare_queries_any_cookie_and_touched_ipv6_never_reach_the_s
                     {
                         "kind": "error",
                         "at": now,
+                        "route": format!("/keys/{s_secret}"),
+                        "message": format!("short key={s_secret} end")
+                    },
+                    {
+                        "kind": "error",
+                        "at": now,
                         "message": format!(
                             "q ?token=bare111 rel foo?token=rel222 frag #frag333 \
                              peer x2001:db8::99 raw {visit_secret} and {session_secret}"
@@ -1160,6 +1172,8 @@ async fn long_secrets_bare_queries_any_cookie_and_touched_ipv6_never_reach_the_s
         "after-q",
         "silent-meadow-harbor",
         "after-hash",
+        "kq7zw",
+        "tail-x9",
         "bare111",
         "rel222",
         "frag333",
