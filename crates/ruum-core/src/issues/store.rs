@@ -145,6 +145,8 @@ pub struct FullReportRow {
     pub revealed: Value,
     pub refused_fields: Vec<String>,
     pub created_at: OffsetDateTime,
+    /// Counts the status changes that move the O-3b hold; every hold call carries it.
+    pub raw_hold_gen: i64,
 }
 
 impl FullReportRow {
@@ -484,6 +486,14 @@ pub trait IssueStore: Send + Sync {
     /// Deletes `reporter_email` where `reporter_email_delete_at <= now`, and clears expired
     /// `raw_copy_hold_until` values (`<= now`).
     async fn sweep_reports(&self, now: OffsetDateTime) -> Result<SweepResult>;
+
+    /// The report of `node` with the app and the status of its issue, read together (one
+    /// snapshot, so the status and `raw_hold_gen` belong together).
+    async fn report_with_issue(
+        &self,
+        tenant: TenantId,
+        node: NodeId,
+    ) -> Result<Option<(Option<NodeId>, IssueStatus, FullReportRow)>>;
 
     /// A page of the reports filed after `since` (all tenants, the report sweep), after the
     /// key `after`, with the app and the status of their issue.

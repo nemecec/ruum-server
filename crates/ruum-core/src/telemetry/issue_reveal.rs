@@ -58,7 +58,8 @@ fn is_gone(e: &Error) -> bool {
 #[async_trait]
 impl RawCopy for RawCopies {
     async fn hold(&self, r: &ReportRawCopy, until: Option<OffsetDateTime>) -> Result<()> {
-        self.hold_raw_copy(r.tenant, r.app, r.visit, until).await
+        self.hold_raw_copy_at(r.tenant, r.app, r.visit, until, r.generation)
+            .await
     }
 
     async fn exists(&self, r: &ReportRawCopy) -> Result<bool> {

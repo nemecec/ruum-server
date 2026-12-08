@@ -315,6 +315,20 @@ impl RawCopies {
         visit: ReportVisit,
         until: Option<OffsetDateTime>,
     ) -> Result<()> {
+        self.hold_raw_copy_at(tenant, app, visit, until, 0).await
+    }
+
+    /// [`Self::hold_raw_copy`] at the report's hold `generation` (card X-2): a call with a
+    /// lower generation than the report's last one changes nothing, so a stale release after a
+    /// reopen never ends the newer hold.
+    pub async fn hold_raw_copy_at(
+        &self,
+        tenant: TenantId,
+        app: NodeId,
+        visit: ReportVisit,
+        until: Option<OffsetDateTime>,
+        generation: i64,
+    ) -> Result<()> {
         let now = crate::now();
         if until.is_some_and(|t| {
             t <= now || visit.filed_at > now || t - visit.filed_at > Duration::days(30)
@@ -324,7 +338,9 @@ impl RawCopies {
                 "A hold must end within 30 days.",
             )));
         }
-        self.days.hold(tenant, app, visit, until, now).await
+        self.days
+            .hold(tenant, app, visit, until, generation, now)
+            .await
     }
 
     /// The caller verifies the reporter's consent and passes locators from its
@@ -489,5 +505,37 @@ mod tests {
         assert_eq!(days.sweep(base.tenant, later).await.unwrap(), 1);
         assert_eq!(days.sweep(base.tenant, later).await.unwrap(), 0);
         assert!(days.lookup(&base, later).await.unwrap().is_some());
+    }
+
+    /// Card X-2: a hold call with a lower generation than the report's last one changes
+    /// nothing. A stale release after a reopen's hold keeps the key past its base retention;
+    /// the release at the current generation ends it.
+    #[tokio::test]
+    async fn a_stale_release_never_ends_a_newer_hold() {
+        let days = MemoryDayKeys::default();
+        let now = crate::now();
+        let slot = Slot {
+            tenant: TenantId::new(),
+            app: NodeId::new(),
+            subject: "pairwise:abcdefghijklmnopqrstuv".into(),
+            visit: Uuid::now_v7(),
+            day: now.date(),
+        };
+        days.acquire(&slot, 1, vec![0; 60], now).await.unwrap();
+        let report = ReportVisit {
+            visit: slot.visit,
+            report: Uuid::now_v7(),
+            filed_at: now,
+        };
+        let (t, a) = (slot.tenant, slot.app);
+        let until = Some(now + Duration::days(10));
+        days.hold(t, a, report, until, 0, now).await.unwrap();
+        days.hold(t, a, report, None, 1, now).await.unwrap(); // the close
+        days.hold(t, a, report, until, 2, now).await.unwrap(); // the reopen
+        days.hold(t, a, report, None, 1, now).await.unwrap(); // the stale close, late
+        let after_base = now + Duration::days(3);
+        assert!(days.lookup(&slot, after_base).await.unwrap().is_some());
+        days.hold(t, a, report, None, 2, now).await.unwrap(); // a close at the current generation
+        assert!(days.lookup(&slot, after_base).await.unwrap().is_none());
     }
 }

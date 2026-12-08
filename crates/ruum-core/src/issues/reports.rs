@@ -164,6 +164,9 @@ pub struct ReportRawCopy {
     pub subject: String,
     pub visit: ReportVisit,
     pub records: Vec<RecordId>,
+    /// The report's hold generation (`issue_reports.raw_hold_gen`): O-3b ignores a hold call
+    /// older than the report's last one.
+    pub generation: i64,
 }
 
 /// The `ReportRawCopy` of a report row, or `None` when the row cannot name its raw copy (no app,
@@ -186,6 +189,7 @@ pub fn report_raw_copy(
             filed_at: report.created_at,
         },
         records,
+        generation: report.raw_hold_gen,
     })
 }
 
@@ -220,8 +224,9 @@ struct MemoryRawCopyInner {
     records: HashMap<VisitKey, BTreeMap<String, Vec<RevealedEntry>>>,
     /// Visits whose raw copy has been deleted/shredded.
     gone: HashSet<VisitKey>,
-    /// Active holds keyed by `(tenant, issue_node_id)`.
-    holds: HashMap<(TenantId, NodeId), OffsetDateTime>,
+    /// Holds keyed by `(tenant, issue_node_id)`: the end (none when released) and the
+    /// generation of the last call.
+    holds: HashMap<(TenantId, NodeId), (Option<OffsetDateTime>, i64)>,
     /// Number of releases (`hold(None)`) for `(tenant, issue_node_id)`.
     releases: HashMap<(TenantId, NodeId), usize>,
     /// Tests: every `hold` call fails while set.
@@ -310,7 +315,10 @@ impl MemoryRawCopy {
 
     /// Active hold deadline for an issue, if held.
     pub fn hold_until(&self, tenant: TenantId, issue: NodeId) -> Option<OffsetDateTime> {
-        self.lock().holds.get(&(tenant, issue)).copied()
+        self.lock()
+            .holds
+            .get(&(tenant, issue))
+            .and_then(|(t, _)| *t)
     }
 
     /// How many times the hold of an issue was released.
@@ -331,14 +339,17 @@ impl RawCopy for MemoryRawCopy {
         if inner.fail_holds {
             return Err(Error::Internal("the raw-copy store is unavailable".into()));
         }
-        match until {
-            Some(t) => {
-                inner.holds.insert(issue, t);
-            }
-            None => {
-                inner.holds.remove(&issue);
-                *inner.releases.entry(issue).or_insert(0) += 1;
-            }
+        // As O-3b: a call older than the report's last one changes nothing.
+        if inner
+            .holds
+            .get(&issue)
+            .is_some_and(|(_, g)| *g > r.generation)
+        {
+            return Ok(());
+        }
+        inner.holds.insert(issue, (until, r.generation));
+        if until.is_none() {
+            *inner.releases.entry(issue).or_insert(0) += 1;
         }
         Ok(())
     }
@@ -543,6 +554,7 @@ impl IssueService {
                 filed_at: now,
             },
             records: req.raw_records.clone(),
+            generation: 0,
         };
         let raw_copy_hold_until = if req.hold_raw_copy {
             let until = capped_hold_until(now, None);
@@ -683,13 +695,11 @@ impl IssueService {
     /// fresh reads. A failure is logged; the report sweep syncs every recent report anyway.
     pub(crate) async fn sync_hold(&self, s: &Services, tenant: TenantId, issue: NodeId) {
         let result = async {
-            let (Some(row), Some(report)) = (
-                self.store().get(tenant, issue).await?,
-                self.store().report_full(tenant, issue).await?,
-            ) else {
+            let Some((app, status, report)) = self.store().report_with_issue(tenant, issue).await?
+            else {
                 return Ok(());
             };
-            self.sync_report_hold(s, row.app_node_id, row.status, &report, crate::now())
+            self.sync_report_hold(s, app, status, &report, crate::now())
                 .await
         }
         .await;

@@ -2279,8 +2279,8 @@ async fn receipt_tokens_are_isolated_across_tenants() {
 }
 
 /// Card X-2 (Kimi reviews): the O-3b hold follows the issue's status. A sync after the status
-/// write that fails, or a stale sync that lands after a newer one, is corrected by the next
-/// report sweep, which syncs every report of the last 30 days.
+/// write that fails is corrected by the next report sweep, which syncs every report of the last
+/// 30 days; a stale call (an older hold generation) changes nothing.
 #[tokio::test]
 async fn the_hold_follows_the_status_and_the_sweep_corrects_it() {
     let w = world().await;
@@ -2328,8 +2328,8 @@ async fn the_hold_follows_the_status_and_the_sweep_corrects_it() {
     assert!(raw.hold_until(t, i).is_none());
     assert_eq!(raw.released_count(t, i), 1);
 
-    // A stale sync (it read the closed state) lands after the reopen's own sync and releases
-    // the hold of the open issue; the next sweep holds again.
+    // A stale release (read in the closed state, at the close's generation) lands after the
+    // reopen's own hold: O-3b ignores the older generation, so the open issue keeps its hold.
     let stale = reports::report_raw_copy(t, Some(app), &report().await).unwrap();
     w.update(&w.m(), i, json!({ "status": "open" }))
         .await
@@ -2338,7 +2338,10 @@ async fn the_hold_follows_the_status_and_the_sweep_corrects_it() {
     reports::RawCopy::hold(raw.as_ref(), &stale, None)
         .await
         .unwrap();
-    assert!(raw.hold_until(t, i).is_none());
+    assert!(
+        raw.hold_until(t, i).is_some(),
+        "the stale release changed nothing"
+    );
     w.s.issues.sweep_reports(&w.s, crate::now()).await.unwrap();
     assert_eq!(
         raw.hold_until(t, i),

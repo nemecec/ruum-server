@@ -19,7 +19,16 @@ alter table issue_reports
     -- The O-3b record locators (`RecordId`: id, time, trace_id, available_fields) of the
     -- attached records, from the gateway's trusted visit-to-record map (card G-4). The raw copy
     -- is found and decrypted only through them.
-    add column if not exists raw_records jsonb not null default '[]'::jsonb;
+    add column if not exists raw_records jsonb not null default '[]'::jsonb,
+    -- Counts the status changes that move the O-3b hold (close, reopen). Every hold call of the
+    -- report carries it, and O-3b ignores a call older than the report's last one, so a stale
+    -- release never ends a newer hold.
+    add column if not exists raw_hold_gen bigint not null default 0;
+
+-- The generation of the report's last hold call (O-3b, migration 0031). The previous release
+-- writes holds without it (generation 0), which every later call may replace.
+alter table telemetry_raw_holds
+    add column if not exists issue_gen bigint not null default 0;
 
 -- Reports of the last 30 days, for the report sweep that makes each O-3b hold follow its issue's
 -- status.

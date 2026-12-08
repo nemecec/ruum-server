@@ -15,12 +15,16 @@ pub(in crate::telemetry) trait DayKeys: Send + Sync {
         now: OffsetDateTime,
     ) -> Result<Option<Vec<u8>>>;
     async fn lookup(&self, slot: &Slot, now: OffsetDateTime) -> Result<Option<Vec<u8>>>;
+    /// `generation` orders the calls of one report (card X-2): a call with a lower generation
+    /// than the report's last one changes nothing, so a stale release never ends a newer hold.
+    /// A release keeps the report's row as an ended hold with its generation.
     async fn hold(
         &self,
         tenant: TenantId,
         app: NodeId,
         visit: ReportVisit,
         until: Option<OffsetDateTime>,
+        generation: i64,
         now: OffsetDateTime,
     ) -> Result<()>;
     async fn shred(&self, tenant: TenantId, app: NodeId, subject: &str) -> Result<u64>;
@@ -31,12 +35,13 @@ pub(in crate::telemetry) trait DayKeys: Send + Sync {
 struct Row {
     wrapped: Vec<u8>,
     expires: OffsetDateTime,
-    holds: BTreeMap<Uuid, (OffsetDateTime, OffsetDateTime)>,
+    /// Per report: (started, until, generation).
+    holds: BTreeMap<Uuid, (OffsetDateTime, OffsetDateTime, i64)>,
 }
 
 impl Row {
     fn live(&self, now: OffsetDateTime) -> bool {
-        self.expires > now || self.holds.values().any(|(_, until)| *until > now)
+        self.expires > now || self.holds.values().any(|(_, until, _)| *until > now)
     }
 }
 
@@ -120,6 +125,7 @@ impl DayKeys for MemoryDayKeys {
         a: NodeId,
         v: ReportVisit,
         until: Option<OffsetDateTime>,
+        generation: i64,
         now: OffsetDateTime,
     ) -> Result<()> {
         let mut tenants = self.tenants.lock().expect("day keys");
@@ -131,16 +137,16 @@ impl DayKeys for MemoryDayKeys {
             .iter_mut()
             .filter(|(s, r)| s.app == a && s.visit == v.visit && r.live(now))
         {
-            if let Some(end) = until {
-                let start = row
-                    .holds
-                    .get(&v.report)
-                    .map_or(v.filed_at, |(start, _)| *start);
-                row.holds
-                    .insert(v.report, (start, end.min(start + Duration::days(30))));
-            } else {
-                row.holds.remove(&v.report);
+            let (start, last) = row
+                .holds
+                .get(&v.report)
+                .map_or((v.filed_at, i64::MIN), |(start, _, g)| (*start, *g));
+            if generation < last {
+                continue;
             }
+            let cap = start + Duration::days(30);
+            let end = until.unwrap_or(now).min(cap);
+            row.holds.insert(v.report, (start, end, generation));
         }
         Ok(())
     }
@@ -283,6 +289,7 @@ impl DayKeys for PgDayKeys {
         a: NodeId,
         v: ReportVisit,
         until: Option<OffsetDateTime>,
+        generation: i64,
         now: OffsetDateTime,
     ) -> Result<()> {
         let mut tx = begin_tenant(&self.0, t).await?;
@@ -300,27 +307,18 @@ impl DayKeys for PgDayKeys {
         .fetch_all(&mut *tx)
         .await?;
         for (subject, day) in slots {
-            if let Some(end) = until {
-                sqlx::query("insert into telemetry_raw_holds as h
-                    (tenant_id,app_node_id,end_user,visit_id,key_day,report_id,started_at,hold_until)
-                    values ($1,$2,$3,$4,$5,$6,$7,$8) on conflict (tenant_id,app_node_id,end_user,visit_id,key_day,report_id)
-                    do update set hold_until=least(excluded.hold_until,h.started_at + interval '720 hours')")
-                    .bind(t).bind(a).bind(&subject).bind(v.visit).bind(day).bind(v.report)
-                    .bind(v.filed_at).bind(end).execute(&mut *tx).await?;
-            } else {
-                sqlx::query(
-                    "delete from telemetry_raw_holds where tenant_id=$1 and app_node_id=$2
-                    and end_user=$3 and visit_id=$4 and key_day=$5 and report_id=$6",
-                )
-                .bind(t)
-                .bind(a)
-                .bind(&subject)
-                .bind(v.visit)
-                .bind(day)
-                .bind(v.report)
-                .execute(&mut *tx)
-                .await?;
-            }
+            // A release is an ended hold (until = now) that keeps its generation, so a stale
+            // call with a lower generation changes nothing (card X-2). The 30-day ceiling holds
+            // for both.
+            let end = until.unwrap_or(now);
+            sqlx::query("insert into telemetry_raw_holds as h
+                (tenant_id,app_node_id,end_user,visit_id,key_day,report_id,started_at,hold_until,issue_gen)
+                values ($1,$2,$3,$4,$5,$6,$7,least($8,$7 + interval '720 hours'),$9)
+                on conflict (tenant_id,app_node_id,end_user,visit_id,key_day,report_id)
+                do update set hold_until=least(excluded.hold_until,h.started_at + interval '720 hours'),
+                issue_gen=excluded.issue_gen where h.issue_gen <= excluded.issue_gen")
+                .bind(t).bind(a).bind(&subject).bind(v.visit).bind(day).bind(v.report)
+                .bind(v.filed_at).bind(end).bind(generation).execute(&mut *tx).await?;
             sqlx::query("update telemetry_end_user_day_keys set hold_until=(
                 select max(hold_until) from telemetry_raw_holds where tenant_id=$1 and app_node_id=$2
                 and end_user=$3 and visit_id=$4 and key_day=$5)
