@@ -3,8 +3,8 @@
 //!   gateway and records one `domain_certificates` usage event charged to the app;
 //! - an `active` custom domain serves the app's live deployment with the same `use` check and
 //!   per-origin `__Host-` session cookies as the default host, and never serves previews;
-//! - removing the custom domain stops the gateway from answering it at once on invalidation (and
-//!   within the cache TTL bound without manual invalidation).
+//! - removing the custom domain stops the gateway from answering it within the cache bound, with
+//!   no manual invalidation (the gateway has no journal feed; review of W-5, change 2).
 
 use axum::body::{Body, to_bytes};
 use axum::extract::State;
@@ -21,16 +21,16 @@ use ruum_core::apps::store::{
 };
 use ruum_core::apps::{AppParts, CreateApp};
 use ruum_core::identity::VerifiedLogin;
-use ruum_core::journal::EventType;
 use ruum_core::nodes::OnConflict;
 use ruum_core::usage::{Charged, MemoryUsageSink, Meter};
 use ruum_gateway::core_api::HttpCore;
-use ruum_gateway::domains::StoreCustomDomainLookup;
+use ruum_gateway::domains::{CustomDomainCache, StoreCustomDomainLookup};
 use ruum_gateway::host::MemoryHostLookup;
 use ruum_gateway::static_files::NoSiteFiles;
 use ruum_gateway::token::UserTokenSigner;
 use ruum_gateway::{Config, Gateway};
 use std::sync::Arc;
+use std::time::Duration;
 use tokio::net::TcpListener;
 use uuid::Uuid;
 
@@ -185,22 +185,25 @@ async fn custom_domain_activates_serves_and_stops_on_removal() {
 
     let upstream = spawn_test_upstream().await;
     let core = HttpCore::new(&format!("http://{internal_addr}")).unwrap();
-    let gw = Arc::new(
-        Gateway::new(
-            Config {
-                apps_domain: "ruumapps.localhost".into(),
-                platform_url: "https://ruum.localhost".into(),
-                ui_origin: "https://ruum.localhost".into(),
-            },
-            Arc::new(MemoryHostLookup::default()),
-            Arc::new(core),
-            UserTokenSigner::generate("https://ruum.localhost"),
-            Arc::new(NoSiteFiles),
-        )
-        .with_custom_domains(Arc::new(StoreCustomDomainLookup::new(
-            services.apps.domains().clone(),
-        ))),
-    );
+    // A short cache bound, so the test can wait past it (production: `HOST_TTL`, 3 s).
+    let cache_ttl = Duration::from_millis(300);
+    let lookup = Arc::new(StoreCustomDomainLookup::new(
+        services.apps.domains().clone(),
+    ));
+    let mut gateway = Gateway::new(
+        Config {
+            apps_domain: "ruumapps.localhost".into(),
+            platform_url: "https://ruum.localhost".into(),
+            ui_origin: "https://ruum.localhost".into(),
+        },
+        Arc::new(MemoryHostLookup::default()),
+        Arc::new(core),
+        UserTokenSigner::generate("https://ruum.localhost"),
+        Arc::new(NoSiteFiles),
+    )
+    .with_custom_domains(lookup.clone());
+    gateway.domains = CustomDomainCache::with_ttl(lookup, cache_ttl);
+    let gw = Arc::new(gateway);
     gw.upstreams.set(live_id, &upstream);
 
     let send_get = |host: &str, path: &str| {
@@ -259,6 +262,7 @@ async fn custom_domain_activates_serves_and_stops_on_removal() {
         )
         .await
         .unwrap();
+    // Skip the wait for the cached refusal of step 1 (a test shortcut, not a production path).
     gw.domains.invalidate_host("plants.example.ee");
     gw.core.invalidate_domain_miss("plants.example.ee");
 
@@ -318,22 +322,21 @@ async fn custom_domain_activates_serves_and_stops_on_removal() {
     assert!(cookie.starts_with("__Host-ruum_auth="), "{cookie}");
     assert!(!cookie.to_ascii_lowercase().contains("domain="), "{cookie}");
 
-    // 4. Remove custom domain -> journal invalidation stops gateway from answering at once.
+    // 4. Remove the custom domain: with no invalidation call, the gateway refuses the host once
+    //    the cache bound has passed (the gateway has no journal feed; the card asks for "within
+    //    the cache bound").
+    let (status, _) = send_get("plants.example.ee", "/").await;
+    assert_ne!(status, StatusCode::NOT_FOUND, "served before the removal");
     services
         .apps
         .remove_app_domain(&ctx, app.node.id, added.id)
         .await
         .unwrap();
-    gw.domains.invalidate_event(
-        EventType::AppDomainRemoved,
-        team.id,
-        Some(app.node.id),
-        &serde_json::json!({ "domain_id": added.id, "host": "plants.example.ee" }),
-    );
+    tokio::time::sleep(cache_ttl + Duration::from_millis(100)).await;
     let (status, _) = send_get("plants.example.ee", "/").await;
     assert_eq!(
         status,
         StatusCode::NOT_FOUND,
-        "removed domain must 404 immediately"
+        "a removed domain must 404 once the cache bound has passed"
     );
 }

@@ -151,7 +151,11 @@ pub(crate) async fn pending_does_not_block_other_tenant_but_active_does(h: &dyn 
     // Activate on first TLS request -> active (only once).
     assert_eq!(
         s.activate_pending("shared.example.ee", now).await.unwrap(),
-        Some((ta, app_a))
+        Some(Activation {
+            tenant_id: ta,
+            app_node_id: app_a,
+            first: true
+        })
     );
     assert_eq!(
         s.activate_pending("shared.example.ee", now).await.unwrap(),
@@ -286,7 +290,10 @@ pub(crate) async fn the_newest_fresh_proof_decides(h: &dyn Harness) {
         DomainState::PendingCertificate
     );
     assert_eq!(
-        s.activate_pending(host, now).await.unwrap(),
+        s.activate_pending(host, now)
+            .await
+            .unwrap()
+            .map(|a| (a.tenant_id, a.app_node_id)),
         Some((ta, app_a))
     );
     let rb_end = s.get(tb, app_b, rb.id).await.unwrap().unwrap();
@@ -325,9 +332,220 @@ pub(crate) async fn the_newest_fresh_proof_decides(h: &dyn Harness) {
     s.remove(&ctx(ta, ua), app_a, rs.id).await.unwrap();
 }
 
+/// Kimi review 2 of W-5, findings 3 and 5, and review of W-5 change 1 (b): an older DNS outcome
+/// never overrides a newer one; an active row whose TXT is missing is still served but is no
+/// sign-in target; a lost CNAME revokes at once; a row activated again is not `first`.
+pub(crate) async fn older_outcomes_lose_and_reactivation_is_not_first(h: &dyn Harness) {
+    let s = h.store();
+    let (t, u) = h.tenant().await;
+    let app = h.app(t, u).await;
+    let now = crate::now();
+    let host = "ordered.example.ee";
+    let InsertOutcome::Inserted(r) = s
+        .insert(&ctx(t, u), new_domain(app, host, now))
+        .await
+        .unwrap()
+    else {
+        panic!("insert");
+    };
+    s.record_check(t, r.id, CheckUpdate::PendingVerified { now })
+        .await
+        .unwrap();
+    assert_eq!(
+        s.activate_pending(host, now).await.unwrap(),
+        Some(Activation {
+            tenant_id: t,
+            app_node_id: app,
+            first: true
+        })
+    );
+    let first_activated = s.get(t, app, r.id).await.unwrap().unwrap().activated_at;
+    assert!(first_activated.is_some());
+    let at = |hours: i64| now + time::Duration::hours(hours);
+    let state = || async { s.get(t, app, r.id).await.unwrap().unwrap() };
+
+    // A newer success, then older outcomes that arrive late: none of them changes the row.
+    s.record_check(t, r.id, CheckUpdate::ActiveVerified { now: at(2) })
+        .await
+        .unwrap();
+    for older in [
+        CheckUpdate::ActiveRevoked {
+            now: at(1),
+            pending_expires_at: at(200),
+        },
+        CheckUpdate::ActiveCnameLost {
+            now: at(1),
+            pending_expires_at: at(200),
+        },
+        CheckUpdate::ActiveTxtMissing {
+            now: at(1),
+            first_seen: at(1),
+        },
+    ] {
+        s.record_check(t, r.id, older.clone()).await.unwrap();
+        let row = state().await;
+        assert_eq!(row.state, DomainState::Active, "{older:?}");
+        assert!(row.txt_missing_since.is_none(), "{older:?}");
+    }
+    assert!(s.is_active_for_app(t, app, host).await.unwrap());
+
+    // A newer TXT miss: still served, but no sign-in target.
+    s.record_check(
+        t,
+        r.id,
+        CheckUpdate::ActiveTxtMissing {
+            now: at(3),
+            first_seen: at(3),
+        },
+    )
+    .await
+    .unwrap();
+    assert!(state().await.txt_missing_since.is_some());
+    assert_eq!(s.lookup_active(host).await.unwrap(), Some((t, app)));
+    assert!(!s.is_active_for_app(t, app, host).await.unwrap());
+    s.record_check(t, r.id, CheckUpdate::ActiveVerified { now: at(4) })
+        .await
+        .unwrap();
+    assert!(s.is_active_for_app(t, app, host).await.unwrap());
+
+    // No answer: no state or proof change.
+    let before = state().await;
+    s.record_check(t, r.id, CheckUpdate::Unreachable { now: at(5) })
+        .await
+        .unwrap();
+    let after = state().await;
+    assert_eq!(after.state, DomainState::Active);
+    assert_eq!(after.last_checked_at, before.last_checked_at);
+    assert!(after.last_attempt_at.is_some());
+
+    // The CNAME is gone: back to pending_dns at once.
+    s.record_check(
+        t,
+        r.id,
+        CheckUpdate::ActiveCnameLost {
+            now: at(6),
+            pending_expires_at: at(6 + 24 * PENDING_EXPIRY_DAYS),
+        },
+    )
+    .await
+    .unwrap();
+    let row = state().await;
+    assert_eq!(row.state, DomainState::PendingDns);
+    assert_eq!(row.error.as_deref(), Some(CNAME_LOST_ERROR));
+    assert_eq!(s.lookup_active(host).await.unwrap(), None);
+    assert!(!s.is_active_for_app(t, app, host).await.unwrap());
+
+    // Verified and activated again: not the first activation (no new certificate charge).
+    s.record_check(t, r.id, CheckUpdate::PendingVerified { now: at(7) })
+        .await
+        .unwrap();
+    assert_eq!(
+        s.activate_pending(host, at(7)).await.unwrap(),
+        Some(Activation {
+            tenant_id: t,
+            app_node_id: app,
+            first: false
+        })
+    );
+    assert_eq!(state().await.activated_at, first_activated);
+    s.remove(&ctx(t, u), app, r.id).await.unwrap();
+}
+
+/// Kimi review 2 of W-5, finding 2: a row whose DNS gives no answer records only an attempt and
+/// goes to the back of the due queue, so such rows cannot hold every batch.
+pub(crate) async fn unanswered_rows_take_turns(h: &dyn Harness) {
+    let s = h.store();
+    let (t, u) = h.tenant().await;
+    let app = h.app(t, u).await;
+    let base = crate::now() + time::Duration::hours(1);
+    let mut ids = Vec::new();
+    for (host, minutes) in [("turn-a.example.ee", 2), ("turn-b.example.ee", 1)] {
+        let InsertOutcome::Inserted(r) = s
+            .insert(&ctx(t, u), new_domain(app, host, crate::now()))
+            .await
+            .unwrap()
+        else {
+            panic!("insert {host}");
+        };
+        s.record_check(
+            t,
+            r.id,
+            CheckUpdate::PendingVerified {
+                now: base - time::Duration::minutes(minutes),
+            },
+        )
+        .await
+        .unwrap();
+        ids.push(r.id);
+    }
+    let order = || async {
+        s.due_for_verification(base, time::Duration::ZERO, time::Duration::days(1000), 1000)
+            .await
+            .unwrap()
+            .into_iter()
+            .filter(|r| ids.contains(&r.id))
+            .map(|r| r.id)
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(order().await, vec![ids[0], ids[1]]);
+    let proof = s
+        .get(t, app, ids[0])
+        .await
+        .unwrap()
+        .unwrap()
+        .last_checked_at;
+    s.record_check(t, ids[0], CheckUpdate::Unreachable { now: base })
+        .await
+        .unwrap();
+    assert_eq!(order().await, vec![ids[1], ids[0]]);
+    let row = s.get(t, app, ids[0]).await.unwrap().unwrap();
+    assert_eq!(row.state, DomainState::PendingCertificate);
+    assert_eq!(row.last_checked_at, proof, "no answer is no proof");
+    for id in ids {
+        s.remove(&ctx(t, u), app, id).await.unwrap();
+    }
+}
+
+/// Kimi review 2 of W-5, finding 4: the store refuses the insert at the per-app limit.
+pub(crate) async fn the_per_app_limit_holds(h: &dyn Harness) {
+    let s = h.store();
+    let (t, u) = h.tenant().await;
+    let app = h.app(t, u).await;
+    let other = h.app(t, u).await;
+    let now = crate::now();
+    for i in 0..MAX_DOMAINS_PER_APP {
+        assert!(matches!(
+            s.insert(
+                &ctx(t, u),
+                new_domain(app, &format!("q{i}.example.ee"), now)
+            )
+            .await
+            .unwrap(),
+            InsertOutcome::Inserted(_)
+        ));
+    }
+    assert_eq!(
+        s.insert(&ctx(t, u), new_domain(app, "one-more.example.ee", now))
+            .await
+            .unwrap(),
+        InsertOutcome::QuotaExceeded
+    );
+    assert!(matches!(
+        s.insert(&ctx(t, u), new_domain(other, "one-more.example.ee", now))
+            .await
+            .unwrap(),
+        InsertOutcome::Inserted(_)
+    ));
+    s.remove_app(t, app).await.unwrap();
+    s.remove_app(t, other).await.unwrap();
+}
+
 pub(crate) async fn run_all(h: &dyn Harness) {
     insert_list_remove_and_journal(h).await;
     the_newest_fresh_proof_decides(h).await;
+    older_outcomes_lose_and_reactivation_is_not_first(h).await;
+    unanswered_rows_take_turns(h).await;
+    the_per_app_limit_holds(h).await;
     pending_does_not_block_other_tenant_but_active_does(h).await;
     pending_expires_after_seven_days_and_remove_app_cleans_up(h).await;
 }
@@ -489,6 +707,140 @@ mod runner {
             .unwrap()
         };
         assert!(active <= 1, "{active} active rows for one host");
+    }
+
+    async fn system_exec(pool: &sqlx::PgPool, sql: &str, t: TenantId, id: NodeId) {
+        let mut tx = pool.begin().await.unwrap();
+        sqlx::query("set local ruum.system = 'on'")
+            .execute(&mut *tx)
+            .await
+            .unwrap();
+        sqlx::query(sqlx::AssertSqlSafe(sql.to_string()))
+            .bind(t)
+            .bind(id)
+            .execute(&mut *tx)
+            .await
+            .unwrap();
+        tx.commit().await.unwrap();
+    }
+
+    /// Kimi review 2 of W-5, finding 1: the active domain of an app in the trash is still
+    /// re-checked (its pending rows are not), so a lost proof revokes it, another space can then
+    /// add the host, and a restore does not bring the host back.
+    #[sqlx::test(migrations = "../../migrations")]
+    async fn postgres_trashed_apps_keep_their_active_domains_checked(pool: sqlx::PgPool) {
+        let store = postgres::PgDomainStore::new(pool.clone());
+        let (ta, ua) = pg_tenant(&pool).await;
+        let (tb, ub) = pg_tenant(&pool).await;
+        let app_a = pg_app(&pool, ta, ua).await;
+        let app_b = pg_app(&pool, tb, ub).await;
+        let now = crate::now();
+        let host = "trashed.example.ee";
+        let InsertOutcome::Inserted(r) = store
+            .insert(&ctx(ta, ua), new_domain(app_a, host, now))
+            .await
+            .unwrap()
+        else {
+            panic!("insert");
+        };
+        let InsertOutcome::Inserted(p) = store
+            .insert(
+                &ctx(ta, ua),
+                new_domain(app_a, "trashed-pending.example.ee", now),
+            )
+            .await
+            .unwrap()
+        else {
+            panic!("insert pending");
+        };
+        store
+            .record_check(ta, r.id, CheckUpdate::PendingVerified { now })
+            .await
+            .unwrap();
+        assert!(store.activate_pending(host, now).await.unwrap().is_some());
+        system_exec(
+            &pool,
+            "update nodes set trashed_at = now(), trash_root = id where tenant_id = $1 and id = $2",
+            ta,
+            app_a,
+        )
+        .await;
+        assert_eq!(store.lookup_active(host).await.unwrap(), None);
+
+        let later = now + time::Duration::hours(25);
+        let due: Vec<Uuid> = store
+            .due_for_verification(later, time::Duration::ZERO, time::Duration::hours(24), 100)
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|d| d.id)
+            .collect();
+        assert!(
+            due.contains(&r.id),
+            "the active row of a trashed app is due"
+        );
+        assert!(
+            !due.contains(&p.id),
+            "pending rows of a trashed app are not"
+        );
+
+        store
+            .record_check(
+                ta,
+                r.id,
+                CheckUpdate::ActiveRevoked {
+                    now: later,
+                    pending_expires_at: later + time::Duration::days(PENDING_EXPIRY_DAYS),
+                },
+            )
+            .await
+            .unwrap();
+        assert!(matches!(
+            store
+                .insert(&ctx(tb, ub), new_domain(app_b, host, now))
+                .await
+                .unwrap(),
+            InsertOutcome::Inserted(_)
+        ));
+        system_exec(
+            &pool,
+            "update nodes set trashed_at = null, trash_root = null where tenant_id = $1 and id = $2",
+            ta,
+            app_a,
+        )
+        .await;
+        assert_eq!(store.lookup_active(host).await.unwrap(), None);
+        assert!(!store.tls_ask_known(host).await.unwrap());
+    }
+
+    /// Kimi review 2 of W-5, finding 4: concurrent adds to one app cannot pass the limit.
+    #[sqlx::test(migrations = "../../migrations")]
+    async fn postgres_concurrent_adds_keep_the_per_app_limit(pool: sqlx::PgPool) {
+        let store = Arc::new(postgres::PgDomainStore::new(pool.clone()));
+        let (t, u) = pg_tenant(&pool).await;
+        let app = pg_app(&pool, t, u).await;
+        let mut tasks = Vec::new();
+        for i in 0..(MAX_DOMAINS_PER_APP + 10) {
+            let s = store.clone();
+            tasks.push(tokio::spawn(async move {
+                s.insert(
+                    &ctx(t, u),
+                    new_domain(app, &format!("c{i}.example.ee"), crate::now()),
+                )
+                .await
+            }));
+        }
+        let mut inserted = 0;
+        for task in tasks {
+            if matches!(task.await.unwrap().unwrap(), InsertOutcome::Inserted(_)) {
+                inserted += 1;
+            }
+        }
+        assert_eq!(inserted, MAX_DOMAINS_PER_APP);
+        assert_eq!(
+            store.list_for_app(t, app).await.unwrap().len(),
+            MAX_DOMAINS_PER_APP
+        );
     }
 
     /// Mutation test target: even with FORCE RLS disabled on `app_domains`, every tenant query

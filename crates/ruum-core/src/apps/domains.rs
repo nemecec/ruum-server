@@ -27,12 +27,25 @@
 //! - `pending_dns` rows are checked for both `TXT _ruum-challenge.<host>` (constant-time hash
 //!   match) and `CNAME <host>` pointing to the configured apps edge name. When both match, the
 //!   row moves to `pending_certificate`.
-//! - `active` rows are re-checked daily (every 24 hours). If the `TXT` record is missing,
-//!   `txt_missing_since` is recorded. If the `TXT` record remains missing for 3 consecutive days
-//!   (72 hours from `txt_missing_since`), the row moves back to `pending_dns` with a fresh 7-day
-//!   pending window and the gateway stops serving it (because `ruum_app_domain_lookup` only
-//!   returns `active` rows). If the `TXT` record reappears before 3 days elapse,
-//!   `txt_missing_since` is cleared and the domain remains `active`.
+//! - `active` rows are re-checked daily (every 24 hours), also while their app is in the trash
+//!   (so a restore never brings back a host whose proof went stale; Kimi review 2 of W-5). The
+//!   re-check looks at both records (review of W-5, change 1):
+//!   - `CNAME <host>` no longer pointing at the edge name: the row moves back to `pending_dns` at
+//!     once (no traffic reaches Ruum without the CNAME, so this costs no availability, and a new
+//!     DNS owner cannot keep a Ruum sign-in target alive by re-publishing the old public TXT);
+//!   - `TXT` missing: `txt_missing_since` is recorded; after 3 days (72 hours from
+//!     `txt_missing_since`) the row moves back to `pending_dns` with a fresh 7-day pending window;
+//!     a `TXT` record seen again before that clears `txt_missing_since`.
+//!
+//!   A row back in `pending_dns` is no longer served (`ruum_app_domain_lookup` returns only
+//!   `active` rows). While `txt_missing_since` is set, the row is still served, but it is no
+//!   sign-in target: `loginStart` with `app_host` refuses it ([`DomainStore::is_active_for_app`]).
+//! - A DNS answer that does not arrive (timeout, `SERVFAIL`, network error) changes no state and
+//!   no proof time: it records only `last_attempt_at`. The due queue orders rows by their last
+//!   check or attempt, oldest first, so rows that never answer take turns with the others and
+//!   cannot hold every batch (Kimi review 2 of W-5).
+//! - Each outcome carries the time its DNS answers arrived; a store applies it only when the row
+//!   has no newer check, so a slow, older answer never overrides a newer one.
 //!
 //! # Edge certificates and activation
 //!
@@ -41,7 +54,10 @@
 //! state (when the app is not trashed and the server switch is on), and `404` for everything else.
 //! On the first HTTPS request reaching the gateway for a `pending_certificate` host (proving Caddy
 //! issued the certificate and completed TLS), the gateway calls the core to move the row to
-//! `active` and record one `Meter::DomainCertificates` usage event charged to the app.
+//! `active` and record one `Meter::DomainCertificates` usage event charged to the app. A row that
+//! was active before (revoked, then verified again) is not charged again: the edge keeps the
+//! certificate it already has (Kimi review 2 of W-5). A domain removed and added again is a new
+//! row and is charged again.
 
 pub mod memory;
 pub mod postgres;
@@ -82,10 +98,14 @@ pub const PENDING_RECHECK_SECONDS: i64 = 30;
 /// to activate it (the verifier re-checks such rows every round, so a proof older than this means
 /// the verifier has not seen the records lately; Kimi review of W-5, finding 1).
 pub const PROOF_FRESH_SECONDS: i64 = 15 * 60;
-/// Maximum number of custom domains allowed per app (`403 quota_exceeded` beyond this).
+/// Maximum number of custom domains allowed per app (`403 quota_exceeded` beyond this). The store
+/// checks it in the same unit as the insert, so concurrent adds cannot pass it.
 pub const MAX_DOMAINS_PER_APP: usize = 20;
 /// Prefix of the DNS TXT verification record name (`_ruum-challenge.<host>`).
 pub const TXT_PREFIX: &str = "_ruum-challenge.";
+/// Longest custom host: `_ruum-challenge.<host>` must still be a DNS name of at most 253
+/// characters (Kimi review 2 of W-5).
+pub const MAX_CUSTOM_HOST_LEN: usize = 253 - TXT_PREFIX.len();
 /// Prefix of the random TXT verification token value.
 pub const TXT_TOKEN_PREFIX: &str = "ruum-verify=";
 /// Number of random bytes in a TXT verification token (192 bits >= 128 bits).
@@ -114,6 +134,9 @@ pub const DOMAIN_IN_USE_ERROR: &str = "this domain is already active";
 /// same host wins (the TXT proof decides; the message names no space).
 pub const PROOF_SUPERSEDED_ERROR: &str =
     "a newer DNS verification of this domain was seen; check the TXT record";
+/// Error recorded when the daily re-check of an active domain no longer sees the CNAME to the edge.
+pub const CNAME_LOST_ERROR: &str =
+    "the CNAME record no longer points to Ruum; recreate it to verify the domain again";
 /// Warning recorded on an active domain while its TXT record is missing during the 3-day grace.
 pub const TXT_MISSING_WARNING: &str =
     "TXT verification record not found; domain will stop serving if missing for 3 days";
@@ -302,6 +325,8 @@ pub struct DomainRow {
     pub last_checked_at: Option<OffsetDateTime>,
     pub txt_missing_since: Option<OffsetDateTime>,
     pub activated_at: Option<OffsetDateTime>,
+    /// When the verifier last asked DNS and got no answer (no proof; only for the due queue).
+    pub last_attempt_at: Option<OffsetDateTime>,
     pub created_by: Actor,
     pub created_at: OffsetDateTime,
 }
@@ -327,9 +352,22 @@ pub enum InsertOutcome {
     ConflictActive,
     /// The same tenant already has a row for this host (pending, active, or failed).
     ConflictTenantHost,
+    /// The app already has [`MAX_DOMAINS_PER_APP`] custom domains.
+    QuotaExceeded,
 }
 
-/// Result of one background DNS verification check on a row.
+/// What [`DomainStore::activate_pending`] activated.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Activation {
+    pub tenant_id: TenantId,
+    pub app_node_id: NodeId,
+    /// `false` when the row was active before (revoked, then verified again): no new certificate
+    /// is charged.
+    pub first: bool,
+}
+
+/// Result of one background DNS verification check on a row. Every `now` is the time the DNS
+/// answers arrived; a store applies an outcome only when the row's `last_checked_at` is not newer.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum CheckUpdate {
     /// Both TXT and CNAME records matched; transition `pending_dns` -> `pending_certificate`.
@@ -354,6 +392,32 @@ pub enum CheckUpdate {
         now: OffsetDateTime,
         pending_expires_at: OffsetDateTime,
     },
+    /// The re-check of an `active` domain saw no CNAME to the edge; move `active` -> `pending_dns`
+    /// at once.
+    ActiveCnameLost {
+        now: OffsetDateTime,
+        pending_expires_at: OffsetDateTime,
+    },
+    /// DNS gave no answer (timeout, `SERVFAIL`, network error): no state or proof changes; only
+    /// `last_attempt_at`, so the row goes to the back of the due queue.
+    Unreachable { now: OffsetDateTime },
+}
+
+impl CheckUpdate {
+    /// The time of the outcome.
+    pub fn at(&self) -> OffsetDateTime {
+        match self {
+            CheckUpdate::PendingVerified { now }
+            | CheckUpdate::PendingStillWaiting { now, .. }
+            | CheckUpdate::CertificateStillVerified { now }
+            | CheckUpdate::CertificateLost { now, .. }
+            | CheckUpdate::ActiveVerified { now }
+            | CheckUpdate::ActiveTxtMissing { now, .. }
+            | CheckUpdate::ActiveRevoked { now, .. }
+            | CheckUpdate::ActiveCnameLost { now, .. }
+            | CheckUpdate::Unreachable { now } => *now,
+        }
+    }
 }
 
 /// Summary of one [`AppService::verify_domains_once`] pass.
@@ -414,6 +478,12 @@ pub fn normalize_host(raw: &str) -> Result<String> {
         return Err(bad(
             "host must be a valid domain name (4 to 253 characters, letters, digits, hyphens, and a TLD)",
         ));
+    }
+    if ascii.len() > MAX_CUSTOM_HOST_LEN {
+        return Err(bad(&format!(
+            "host must have at most {MAX_CUSTOM_HOST_LEN} characters, so that the TXT record \
+             name {TXT_PREFIX}<host> is a valid DNS name"
+        )));
     }
     Ok(ascii)
 }
@@ -527,6 +597,26 @@ fn host_conflict() -> Error {
     )
 }
 
+fn host_in_this_space() -> Error {
+    Error::Api(
+        ApiError::new(
+            ErrorCode::Conflict,
+            "this space already has an entry for this domain",
+        )
+        .with_hint("remove the existing entry of this domain first (removeAppDomain)"),
+    )
+}
+
+fn domain_quota_exceeded() -> Error {
+    Error::Api(
+        ApiError::new(
+            ErrorCode::QuotaExceeded,
+            format!("an app can have at most {MAX_DOMAINS_PER_APP} custom domains"),
+        )
+        .with_hint("remove an unused custom domain first"),
+    )
+}
+
 // ---------------------------------------------------------------------------- store trait
 
 /// Storage border for `app_domains` (memory and Postgres; one conformance suite tests both).
@@ -538,7 +628,9 @@ pub trait DomainStore: Send + Sync {
     /// Reads one custom domain of `app` in `tenant`.
     async fn get(&self, tenant: TenantId, app: NodeId, id: Uuid) -> Result<Option<DomainRow>>;
 
-    /// Inserts a new `pending_dns` custom domain and writes `app.domain_added` in one unit.
+    /// Inserts a new `pending_dns` custom domain and writes `app.domain_added` in one unit. The
+    /// unit also counts the app's rows and refuses the insert at [`MAX_DOMAINS_PER_APP`]
+    /// (serialized per app, so concurrent adds cannot pass the limit).
     async fn insert(&self, ctx: &Context, domain: NewDomain) -> Result<InsertOutcome>;
 
     /// Removes a custom domain of `app` in `tenant` and writes `app.domain_removed` in one unit.
@@ -547,8 +639,9 @@ pub trait DomainStore: Send + Sync {
     /// Deletes all custom domains of `app` (called by the app purge hook).
     async fn remove_app(&self, tenant: TenantId, app: NodeId) -> Result<()>;
 
-    /// Returns `true` if `host` is an `active` custom domain of `(tenant, app)` (and the app is
-    /// not trashed). Used by `loginStart` to validate custom-domain sign-in redirects.
+    /// Returns `true` if `host` is an `active` custom domain of `(tenant, app)`, the app is not
+    /// trashed, and the last answered re-check saw both records (`txt_missing_since` not set).
+    /// Used by `loginStart` to validate custom-domain sign-in redirects.
     async fn is_active_for_app(&self, tenant: TenantId, app: NodeId, host: &str) -> Result<bool>;
 
     /// Cross-tenant 1-bit lookup for `/internal/tls-ask`: `true` iff `host` is in state
@@ -558,20 +651,18 @@ pub trait DomainStore: Send + Sync {
     /// Atomically transitions the `pending_certificate` row for `host` with the newest DNS proof
     /// (not expired, app not trashed, proof checked at or after `now - PROOF_FRESH_SECONDS`) to
     /// `active`, and fails every other pending row of that host in other tenants. Returns
-    /// `Some((tenant_id, app_node_id))` only when this call performed the transition (so the
-    /// certificate meter is recorded once).
-    async fn activate_pending(
-        &self,
-        host: &str,
-        now: OffsetDateTime,
-    ) -> Result<Option<(TenantId, NodeId)>>;
+    /// `Some` only when this call performed the transition (so the certificate meter is recorded
+    /// once), with `first` false for a row that was active before.
+    async fn activate_pending(&self, host: &str, now: OffsetDateTime)
+    -> Result<Option<Activation>>;
 
     /// Expires up to `limit` pending rows (`pending_dns` or `pending_certificate`) whose
     /// `pending_expires_at <= now` to `failed`.
     async fn expire_pending(&self, now: OffsetDateTime, limit: u32) -> Result<u64>;
 
     /// Returns up to `limit` domains due for DNS verification (`pending_dns` and
-    /// `pending_certificate` not yet expired, and `active` domains due for daily re-check).
+    /// `pending_certificate` not yet expired of apps not in the trash, and `active` domains due
+    /// for the daily re-check, also of apps in the trash), oldest last check or attempt first.
     async fn due_for_verification(
         &self,
         now: OffsetDateTime,
@@ -582,7 +673,8 @@ pub trait DomainStore: Send + Sync {
 
     /// Applies the result of a DNS verification check to one row. `PendingVerified` also moves
     /// every other tenant's `pending_certificate` row of the same host back to `pending_dns`
-    /// (the newest proof decides).
+    /// (the newest proof decides). An outcome older than the row's `last_checked_at` changes
+    /// nothing.
     async fn record_check(&self, tenant: TenantId, id: Uuid, update: CheckUpdate) -> Result<()>;
 
     /// Narrow active-only host lookup returning `(tenant_id, app_node_id)` (mirrors
@@ -660,17 +752,6 @@ impl AppService {
             return Err(host_conflict());
         }
 
-        let existing = self.deps.domains.list_for_app(ctx.tenant, app).await?;
-        if existing.len() >= MAX_DOMAINS_PER_APP {
-            return Err(Error::Api(
-                ApiError::new(
-                    ErrorCode::QuotaExceeded,
-                    format!("an app can have at most {MAX_DOMAINS_PER_APP} custom domains"),
-                )
-                .with_hint("remove an unused custom domain first"),
-            ));
-        }
-
         let now = crate::now();
         let (txt_token, txt_token_hash) = generate_txt_token();
         let new = NewDomain {
@@ -687,9 +768,9 @@ impl AppService {
                 &row,
                 &self.deps.config.custom_domains.cname_target,
             )),
-            InsertOutcome::ConflictActive | InsertOutcome::ConflictTenantHost => {
-                Err(host_conflict())
-            }
+            InsertOutcome::ConflictActive => Err(host_conflict()),
+            InsertOutcome::ConflictTenantHost => Err(host_in_this_space()),
+            InsertOutcome::QuotaExceeded => Err(domain_quota_exceeded()),
         }
     }
 
@@ -740,8 +821,11 @@ impl AppService {
             return Ok(None);
         }
         let now = crate::now();
-        let activated = self.deps.domains.activate_pending(host, now).await?;
-        if let Some((tenant, app)) = activated
+        let Some(activated) = self.deps.domains.activate_pending(host, now).await? else {
+            return Ok(None);
+        };
+        let (tenant, app) = (activated.tenant_id, activated.app_node_id);
+        if activated.first
             && let Err(e) = self
                 .deps
                 .usage
@@ -764,7 +848,7 @@ impl AppService {
                 "failed to record domain certificate usage event"
             );
         }
-        Ok(activated)
+        Ok(Some((tenant, app)))
     }
 
     /// Runs [`Self::verify_domains_once`] now and then every [`VERIFY_EVERY`] (a task of its
@@ -834,10 +918,12 @@ impl AppService {
                     let outcome = match &update {
                         Some(CheckUpdate::PendingVerified { .. }) => CheckOutcome::Verified,
                         Some(
-                            CheckUpdate::ActiveRevoked { .. } | CheckUpdate::CertificateLost { .. },
+                            CheckUpdate::ActiveRevoked { .. }
+                            | CheckUpdate::ActiveCnameLost { .. }
+                            | CheckUpdate::CertificateLost { .. },
                         ) => CheckOutcome::Revoked,
+                        Some(CheckUpdate::Unreachable { .. }) | None => CheckOutcome::Skipped,
                         Some(_) => CheckOutcome::Checked,
-                        None => CheckOutcome::Skipped,
                     };
                     if let Some(u) = update {
                         store.record_check(row.tenant_id, row.id, u).await?;
@@ -883,6 +969,14 @@ fn proof_time(round: OffsetDateTime) -> OffsetDateTime {
     round.max(crate::now())
 }
 
+fn cname_points_at(targets: &[String], cname_target: &str) -> bool {
+    targets.iter().any(|t| {
+        t.trim()
+            .trim_end_matches('.')
+            .eq_ignore_ascii_case(cname_target)
+    })
+}
+
 async fn check_one_domain(
     resolver: &dyn resolver::DomainResolver,
     row: &DomainRow,
@@ -893,23 +987,20 @@ async fn check_one_domain(
     match row.state {
         DomainState::PendingCertificate => {
             // Re-check the proof until the first request activates the row; transport errors
-            // skip the round (the activation then waits for a fresh proof).
+            // record only an attempt (the activation then waits for a fresh proof).
             let (Ok(txts), Ok(cnames)) = (
                 resolver.lookup_txt(&txt_name).await,
                 resolver.lookup_cname(&row.host).await,
             ) else {
-                return None;
+                return Some(CheckUpdate::Unreachable {
+                    now: proof_time(now),
+                });
             };
             let now = proof_time(now);
             let txt_ok = txts
                 .iter()
                 .any(|v| txt_token_matches(v, &row.txt_token_hash));
-            let cname_ok = cnames.iter().any(|t| {
-                t.trim()
-                    .trim_end_matches('.')
-                    .eq_ignore_ascii_case(cname_target)
-            });
-            if txt_ok && cname_ok {
+            if txt_ok && cname_points_at(&cnames, cname_target) {
                 Some(CheckUpdate::CertificateStillVerified { now })
             } else {
                 Some(CheckUpdate::CertificateLost {
@@ -932,11 +1023,7 @@ async fn check_one_domain(
                 Err(_) => false,
             };
             let cname_ok = match &cname_res {
-                Ok(targets) => targets.iter().any(|t| {
-                    t.trim()
-                        .trim_end_matches('.')
-                        .eq_ignore_ascii_case(cname_target)
-                }),
+                Ok(targets) => cname_points_at(targets, cname_target),
                 Err(_) => false,
             };
             if txt_ok && cname_ok {
@@ -956,11 +1043,24 @@ async fn check_one_domain(
             }
         }
         DomainState::Active => {
-            // Transient DNS resolver/network errors do not count against the 3-day missing grace;
-            // an NXDOMAIN or empty TXT answer returns Ok(vec![]), which DOES count as missing.
-            let Ok(values) = resolver.lookup_txt(&txt_name).await else {
-                return None;
+            // Both records (review of W-5, change 1). Transient DNS resolver/network errors do not
+            // count against the 3-day missing grace; an NXDOMAIN or empty answer returns
+            // Ok(vec![]), which DOES count as missing.
+            let (Ok(values), Ok(cnames)) = (
+                resolver.lookup_txt(&txt_name).await,
+                resolver.lookup_cname(&row.host).await,
+            ) else {
+                return Some(CheckUpdate::Unreachable {
+                    now: proof_time(now),
+                });
             };
+            let now = proof_time(now);
+            if !cname_points_at(&cnames, cname_target) {
+                return Some(CheckUpdate::ActiveCnameLost {
+                    now,
+                    pending_expires_at: now + time::Duration::days(PENDING_EXPIRY_DAYS),
+                });
+            }
             let txt_ok = values
                 .iter()
                 .any(|v| txt_token_matches(v, &row.txt_token_hash));

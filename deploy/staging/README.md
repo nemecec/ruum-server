@@ -1169,8 +1169,18 @@ certificate issuance need one host on a domain the person owns:
    `pending_dns` to `pending_certificate`. The first HTTPS request to `https://<your-host>/`
    triggers `/internal/tls-ask` (`200`), Caddy issues the certificate, the gateway activates the
    domain (`active`, recording one `domain_certificates` usage event), and the live app answers.
-   Keep the `TXT` record in place: active domains are re-checked daily, and a domain whose `TXT`
-   record is missing for 3 days returns to `pending_dns` and stops serving.
+   Keep both records in place. Active domains are re-checked daily, also while the app is in the
+   trash, and the re-check looks at both records:
+   - the `CNAME` no longer points at the edge name: the domain returns to `pending_dns` at once
+     and stops serving;
+   - the `TXT` record is missing: the domain still serves, but it is no sign-in target (platform
+     sign-in with `app_host` refuses it) until the record is seen again; after 3 days missing it
+     returns to `pending_dns` and stops serving.
+
+   A DNS answer that does not arrive (timeout, `SERVFAIL`) changes nothing; the verifier tries
+   again later. Apex domains (`example.ee` itself) do not work: the apex cannot have a `CNAME`,
+   and a flattened `CNAME` (ALIAS) fails the check. A host can have at most 237 characters, so
+   that `_ruum-challenge.<host>` is a valid DNS name.
 
 ## Costs
 

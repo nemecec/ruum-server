@@ -687,7 +687,8 @@ async fn the_custom_domain_lookup_answers_only_active_domains(pool: PgPool) {
         store
             .activate_pending("active.example.ee", now)
             .await
-            .unwrap(),
+            .unwrap()
+            .map(|a| (a.tenant_id, a.app_node_id)),
         Some((s.tenant, s.garden))
     );
     let _ = pending_dns;

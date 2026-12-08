@@ -67,6 +67,15 @@ impl DomainStore for MemoryDomainStore {
         {
             return Ok(InsertOutcome::ConflictTenantHost);
         }
+        // The per-app limit, under the same lock as the insert.
+        if rows
+            .values()
+            .filter(|r| r.tenant_id == ctx.tenant && r.app_node_id == domain.app_node_id)
+            .count()
+            >= MAX_DOMAINS_PER_APP
+        {
+            return Ok(InsertOutcome::QuotaExceeded);
+        }
         let row = DomainRow {
             tenant_id: ctx.tenant,
             id: domain.id,
@@ -81,6 +90,7 @@ impl DomainStore for MemoryDomainStore {
             last_checked_at: None,
             txt_missing_since: None,
             activated_at: None,
+            last_attempt_at: None,
             created_by: ctx.actor,
             created_at: domain.created_at,
         };
@@ -142,6 +152,7 @@ impl DomainStore for MemoryDomainStore {
                 && r.app_node_id == app
                 && r.host == host
                 && r.state == DomainState::Active
+                && r.txt_missing_since.is_none()
         }))
     }
 
@@ -162,7 +173,7 @@ impl DomainStore for MemoryDomainStore {
         &self,
         host: &str,
         now: OffsetDateTime,
-    ) -> Result<Option<(TenantId, NodeId)>> {
+    ) -> Result<Option<Activation>> {
         let mut rows = self.rows();
         // If another row already holds this host as active, fail any pending_certificate row for it.
         if rows
@@ -186,9 +197,10 @@ impl DomainStore for MemoryDomainStore {
             return Ok(None);
         };
         let row = rows.get_mut(&key).expect("key exists");
+        let first = row.activated_at.is_none();
         row.state = DomainState::Active;
         row.pending_expires_at = None;
-        row.activated_at = Some(now);
+        row.activated_at = row.activated_at.or(Some(now));
         row.last_checked_at = Some(now);
         row.txt_missing_since = None;
         row.error = None;
@@ -207,7 +219,11 @@ impl DomainStore for MemoryDomainStore {
                 other.error = Some(DOMAIN_IN_USE_ERROR.into());
             }
         }
-        Ok(Some(held))
+        Ok(Some(Activation {
+            tenant_id: held.0,
+            app_node_id: held.1,
+            first,
+        }))
     }
 
     async fn expire_pending(&self, now: OffsetDateTime, limit: u32) -> Result<u64> {
@@ -244,30 +260,42 @@ impl DomainStore for MemoryDomainStore {
     ) -> Result<Vec<DomainRow>> {
         let pending_before = now - pending_recheck;
         let active_before = now - active_recheck;
+        // The last check or attempt, whichever is newer (`greatest` in Postgres).
+        let seen = |r: &DomainRow| r.last_checked_at.max(r.last_attempt_at);
         let rows = self.rows();
         let mut due: Vec<DomainRow> = rows
             .values()
             .filter(|r| match r.state {
                 DomainState::PendingDns | DomainState::PendingCertificate => {
                     r.pending_expires_at.is_none_or(|exp| exp > now)
-                        && r.last_checked_at.is_none_or(|t| t <= pending_before)
+                        && seen(r).is_none_or(|t| t <= pending_before)
                 }
-                DomainState::Active => r.last_checked_at.is_none_or(|t| t <= active_before),
+                DomainState::Active => seen(r).is_none_or(|t| t <= active_before),
                 DomainState::Failed => false,
             })
             .cloned()
             .collect();
-        due.sort_by(|a, b| {
-            a.last_checked_at
-                .cmp(&b.last_checked_at)
-                .then(a.id.cmp(&b.id))
-        });
+        due.sort_by(|a, b| seen(a).cmp(&seen(b)).then(a.id.cmp(&b.id)));
         due.truncate(limit as usize);
         Ok(due)
     }
 
     async fn record_check(&self, tenant: TenantId, id: Uuid, update: CheckUpdate) -> Result<()> {
         let mut rows = self.rows();
+        if let CheckUpdate::Unreachable { now } = update {
+            if let Some(row) = rows.get_mut(&(tenant, id)) {
+                row.last_attempt_at = Some(now);
+            }
+            return Ok(());
+        }
+        // An outcome older than the row's last check changes nothing (as in Postgres).
+        if rows
+            .get(&(tenant, id))
+            .and_then(|r| r.last_checked_at)
+            .is_some_and(|t| t > update.at())
+        {
+            return Ok(());
+        }
         let conflict_active = matches!(update, CheckUpdate::PendingVerified { .. })
             && rows.get(&(tenant, id)).is_some_and(|cur| {
                 rows.values().any(|other| {
@@ -378,6 +406,20 @@ impl DomainStore for MemoryDomainStore {
                 row.last_checked_at = Some(now);
                 row.error = Some(TXT_MISSING_REVOKED_ERROR.into());
             }
+            CheckUpdate::ActiveCnameLost {
+                now,
+                pending_expires_at,
+            } => {
+                if row.state != DomainState::Active {
+                    return Ok(());
+                }
+                row.state = DomainState::PendingDns;
+                row.pending_expires_at = Some(pending_expires_at);
+                row.txt_missing_since = None;
+                row.last_checked_at = Some(now);
+                row.error = Some(CNAME_LOST_ERROR.into());
+            }
+            CheckUpdate::Unreachable { .. } => unreachable!("handled above"),
         }
         Ok(())
     }

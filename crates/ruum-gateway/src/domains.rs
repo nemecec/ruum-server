@@ -5,9 +5,11 @@
 //! database role, returning only `(tenant_id, app_node_id)` for a host in state `active` whose
 //! app is not in the trash. Pending and failed rows are never returned.
 //!
-//! [`CustomDomainCache`] keeps answers for at most [`crate::host::HOST_TTL`] (<= 5 s) and
-//! supports immediate invalidation on journal events (`app.domain_removed`, `app.domain_added`,
-//! `node.trashed`, `node.purged`, `app.deployed`, `app.rolled_back`).
+//! [`CustomDomainCache`] keeps answers for at most [`crate::host::HOST_TTL`] (<= 5 s). That TTL is
+//! the bound of a removal in production: the gateway has no journal consumer yet, so nothing calls
+//! [`CustomDomainCache::invalidate_event`] outside tests (review of W-5, change 2). The method maps
+//! journal events (`app.domain_removed`, `app.domain_added`, `node.trashed`, `node.purged`,
+//! `app.deployed`, `app.rolled_back`) to invalidations for a future journal feed.
 
 use crate::host::{HOST_CACHE_MAX, HOST_TTL};
 use async_trait::async_trait;
@@ -133,7 +135,7 @@ impl CustomDomainLookup for MemoryCustomDomainLookup {
     }
 }
 
-/// Short-lived cache in front of [`CustomDomainLookup`] (TTL <= 5 s, journal-fed invalidation).
+/// Short-lived cache in front of [`CustomDomainLookup`] (TTL <= 5 s; no journal feed yet).
 pub struct CustomDomainCache {
     inner: Arc<dyn CustomDomainLookup>,
     ttl: Duration,
@@ -200,8 +202,8 @@ impl CustomDomainCache {
             .clear();
     }
 
-    /// Invalidates cached custom-domain entries in response to a journal event (as `HostCache`
-    /// does for default app hosts).
+    /// Invalidates cached custom-domain entries for a journal event. Not wired to a journal feed
+    /// yet (the gateway has none); in production the TTL bounds every change.
     pub fn invalidate_event(
         &self,
         event: EventType,

@@ -237,6 +237,22 @@ fn host_validation_idna_and_forbidden_domains() {
     for ok in ["notruum.space", "myruumapps.net", "plants.example.ee"] {
         assert!(!cfg.is_forbidden_host(ok), "{ok} should be allowed");
     }
+
+    // Kimi review 2 of W-5, finding 6: `_ruum-challenge.<host>` must fit 253 characters.
+    let long = |last: usize| {
+        format!(
+            "{}.{}.{}.{}.ee",
+            "a".repeat(63),
+            "b".repeat(63),
+            "c".repeat(63),
+            "d".repeat(last)
+        )
+    };
+    assert_eq!(long(42).len(), MAX_CUSTOM_HOST_LEN);
+    assert!(normalize_host(&long(42)).is_ok());
+    let err = normalize_host(&long(43)).unwrap_err().to_api();
+    assert_eq!(err.code, ErrorCode::ValidationFailed);
+    assert_eq!(err.hint.as_deref(), Some("host"));
 }
 
 #[tokio::test]
@@ -617,5 +633,189 @@ async fn verification_seven_day_expiry_and_daily_active_recheck() {
             .await
             .unwrap()
             .is_none()
+    );
+}
+
+fn records_of(d: &AppDomain) -> (DnsRecord, DnsRecord) {
+    let txt = d
+        .dns_records
+        .iter()
+        .find(|r| r.kind == DnsRecordKind::Txt)
+        .unwrap()
+        .clone();
+    let cname = d
+        .dns_records
+        .iter()
+        .find(|r| r.kind == DnsRecordKind::Cname)
+        .unwrap()
+        .clone();
+    (txt, cname)
+}
+
+/// Review of W-5, change 1: the re-check of an active domain looks at the TXT and the CNAME. A
+/// missing TXT keeps the domain served but makes it no sign-in target at once; a CNAME that no
+/// longer points at the edge (a new DNS owner who re-publishes the old public TXT) moves it back
+/// to `pending_dns` at the next re-check. Activating it again charges no new certificate.
+#[tokio::test]
+async fn active_recheck_looks_at_both_records() {
+    let w = setup().await;
+    let owner = w.user_ctx(w.tenant, w.owner);
+    let host = "both.example.ee";
+    let added =
+        w.s.apps
+            .add_app_domain(&owner, w.app, AddAppDomain { host: host.into() })
+            .await
+            .unwrap();
+    let (txt, cname) = records_of(&added);
+    w.resolver.set_txt(&txt.name, vec![txt.value.clone()]);
+    w.resolver.set_cname(&cname.name, vec![cname.value.clone()]);
+    let day = time::Duration::days(1) + time::Duration::minutes(1);
+    let t0 = crate::now();
+    let verify = |at: OffsetDateTime| {
+        let apps = w.s.apps.clone();
+        async move {
+            apps.verify_domains_at(at, time::Duration::ZERO, time::Duration::hours(24))
+                .await
+                .unwrap()
+        }
+    };
+    verify(t0).await;
+    assert!(
+        w.s.apps
+            .activate_custom_domain(host)
+            .await
+            .unwrap()
+            .is_some()
+    );
+    let sign_in_target = || w.s.apps.is_active_custom_domain(w.tenant, w.app, host);
+    assert!(sign_in_target().await.unwrap());
+
+    // TXT missing: still served, no sign-in target.
+    w.resolver.clear_txt(&txt.name);
+    verify(t0 + day).await;
+    let domains = w.s.apps.domains();
+    assert!(domains.lookup_active(host).await.unwrap().is_some());
+    assert!(!sign_in_target().await.unwrap());
+
+    // TXT back: a sign-in target again.
+    w.resolver.set_txt(&txt.name, vec![txt.value.clone()]);
+    verify(t0 + day * 2).await;
+    assert!(sign_in_target().await.unwrap());
+
+    // The CNAME points elsewhere while the TXT is still there: back to pending_dns at once.
+    w.resolver
+        .set_cname(&cname.name, vec!["attacker.example.net".into()]);
+    let stats = verify(t0 + day * 3).await;
+    assert_eq!(stats.revoked, 1);
+    let row = domains
+        .get(w.tenant, w.app, added.id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(row.state, DomainState::PendingDns);
+    assert_eq!(row.error.as_deref(), Some(CNAME_LOST_ERROR));
+    assert!(domains.lookup_active(host).await.unwrap().is_none());
+    assert!(!sign_in_target().await.unwrap());
+
+    // The records are back: verified and activated again, with no second certificate charge.
+    w.resolver.set_cname(&cname.name, vec![cname.value.clone()]);
+    let stats = verify(t0 + day * 3 + time::Duration::minutes(1)).await;
+    assert_eq!(stats.verified, 1);
+    assert!(
+        w.s.apps
+            .activate_custom_domain(host)
+            .await
+            .unwrap()
+            .is_some()
+    );
+    assert_eq!(
+        w.usage
+            .total(w.tenant, w.app, Charged::App, Meter::DomainCertificates),
+        1
+    );
+}
+
+/// Kimi review 2 of W-5, finding 2: more than one batch of rows whose DNS never answers cannot
+/// keep a healthy row from its re-check (no answer records only an attempt).
+#[tokio::test]
+async fn unanswered_rows_cannot_starve_the_queue() {
+    let w = setup().await;
+    let owner = w.user_ctx(w.tenant, w.owner);
+    let domains = w.s.apps.domains().clone();
+    let t0 = crate::now() + time::Duration::hours(1);
+    for i in 0..=VERIFY_BATCH {
+        let host = format!("silent{i}.example.ee");
+        let (txt_token, txt_token_hash) = generate_txt_token();
+        let InsertOutcome::Inserted(r) = domains
+            .insert(
+                &owner,
+                NewDomain {
+                    id: Uuid::now_v7(),
+                    app_node_id: NodeId::new(),
+                    host: host.clone(),
+                    txt_token_hash,
+                    txt_token,
+                    pending_expires_at: t0 + time::Duration::days(PENDING_EXPIRY_DAYS),
+                    created_at: t0,
+                },
+            )
+            .await
+            .unwrap()
+        else {
+            panic!("insert {host}");
+        };
+        domains
+            .record_check(
+                w.tenant,
+                r.id,
+                CheckUpdate::PendingVerified {
+                    now: t0 - time::Duration::minutes(1),
+                },
+            )
+            .await
+            .unwrap();
+        w.resolver.set_error(&host, "timeout");
+    }
+    let healthy =
+        w.s.apps
+            .add_app_domain(
+                &owner,
+                w.app,
+                AddAppDomain {
+                    host: "healthy.example.ee".into(),
+                },
+            )
+            .await
+            .unwrap();
+    let (txt, cname) = records_of(&healthy);
+    w.resolver.set_txt(&txt.name, vec![txt.value.clone()]);
+    w.resolver.set_cname(&cname.name, vec![cname.value.clone()]);
+    domains
+        .record_check(
+            w.tenant,
+            healthy.id,
+            CheckUpdate::PendingVerified { now: t0 },
+        )
+        .await
+        .unwrap();
+
+    let round1 = t0 + time::Duration::minutes(1);
+    let round2 = t0 + time::Duration::minutes(2);
+    for round in [round1, round2] {
+        w.s.apps
+            .verify_domains_at(round, time::Duration::ZERO, time::Duration::hours(24))
+            .await
+            .unwrap();
+    }
+    let row = domains
+        .get(w.tenant, w.app, healthy.id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(row.state, DomainState::PendingCertificate);
+    assert_eq!(
+        row.last_checked_at,
+        Some(round2),
+        "the healthy row got its turn in the second round"
     );
 }
