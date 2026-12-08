@@ -73,6 +73,21 @@ pub fn field_already_included() -> Error {
     )
 }
 
+/// Hint when another decision on the same receipt came in while this one decrypted.
+pub const DECISION_CHANGED_HINT: &str = "decision_changed";
+
+/// `409 conflict`: another decision came in since this one read the receipt; nothing of this
+/// one is stored (an older allow never undoes a newer refusal).
+pub fn decision_changed() -> Error {
+    Error::Api(
+        ApiError::new(
+            ErrorCode::Conflict,
+            "another decision on this receipt came in; read the receipt again",
+        )
+        .with_hint(DECISION_CHANGED_HINT),
+    )
+}
+
 /// `409 conflict`: the issue is not a user report.
 pub fn not_a_report() -> Error {
     Error::Api(
@@ -586,6 +601,7 @@ impl IssueService {
                 refused,
                 revealed_entries,
                 now,
+                expected_decision_gen: report.decision_gen,
             })
             .await?;
 

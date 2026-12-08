@@ -112,7 +112,7 @@ async fn insert(conn: &mut sqlx::PgConnection, row: &IssueRow) -> Result<bool> {
 const FULL_REPORT_COLS: &str = "tenant_id, issue_node_id, visit_id, reporter, reporter_member, \
     reporter_email, reporter_email_delete_at, choices, context, report_title, screenshot_node_id, \
     records, raw_records, raw_copy_hold_until, receipt_token_hash, receipt_expires_at, revealed, \
-    refused_fields, created_at, raw_hold_gen";
+    refused_fields, created_at, raw_hold_gen, decision_gen";
 
 fn full_report_of(r: &sqlx::postgres::PgRow) -> Result<FullReportRow> {
     let hash_bytes: Option<Vec<u8>> = r.try_get("receipt_token_hash")?;
@@ -150,6 +150,7 @@ fn full_report_of(r: &sqlx::postgres::PgRow) -> Result<FullReportRow> {
         refused_fields: r.try_get("refused_fields")?,
         created_at: r.try_get("created_at")?,
         raw_hold_gen: r.try_get("raw_hold_gen")?,
+        decision_gen: r.try_get("decision_gen")?,
     })
 }
 
@@ -524,6 +525,9 @@ impl IssueStore for PgIssueStore {
             .await?
             .ok_or_else(receipt_not_found)?;
         let mut report = full_report_of(&row)?;
+        if report.decision_gen != w.expected_decision_gen {
+            return Err(super::reveal::decision_changed());
+        }
         if !w.allowed.is_empty() && !report.raw_copy_hold_until.is_some_and(|t| t > w.now) {
             return Err(raw_copy_gone());
         }
@@ -564,8 +568,8 @@ impl IssueStore for PgIssueStore {
         }
 
         sqlx::query(
-            "update issue_reports set choices = $3, revealed = $4, refused_fields = $5 \
-             where tenant_id = $1 and issue_node_id = $2",
+            "update issue_reports set choices = $3, revealed = $4, refused_fields = $5, \
+             decision_gen = decision_gen + 1 where tenant_id = $1 and issue_node_id = $2",
         )
         .bind(w.tenant.0)
         .bind(w.issue_node_id.0)
@@ -1286,6 +1290,7 @@ mod tests {
                 refused: Vec::new(),
                 revealed_entries,
                 now,
+                expected_decision_gen: 0,
             })
             .await
             .unwrap();

@@ -23,7 +23,11 @@ alter table issue_reports
     -- Counts the status changes that move the O-3b hold (close, reopen). Every hold call of the
     -- report carries it, and O-3b ignores a call older than the report's last one, so a stale
     -- release never ends a newer hold.
-    add column if not exists raw_hold_gen bigint not null default 0;
+    add column if not exists raw_hold_gen bigint not null default 0,
+    -- Counts the reporter's decisions. A decision applies only when no other decision came in
+    -- since it read the report (decryption runs in between), so an older allow never undoes a
+    -- newer refusal.
+    add column if not exists decision_gen bigint not null default 0;
 
 -- The generation of the report's last hold call (O-3b, migration 0031). The previous release
 -- writes holds without it (generation 0), which every later call may replace.

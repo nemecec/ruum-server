@@ -182,6 +182,7 @@ impl IssueStore for MemoryIssueStore {
                 refused_fields: Vec::new(),
                 created_at: crate::now(),
                 raw_hold_gen: 0,
+                decision_gen: 0,
             },
         );
         Ok(())
@@ -232,6 +233,7 @@ impl IssueStore for MemoryIssueStore {
                 refused_fields: r.refused_fields,
                 created_at: r.created_at,
                 raw_hold_gen: 0,
+                decision_gen: 0,
             },
         );
         Ok(())
@@ -314,9 +316,13 @@ impl IssueStore for MemoryIssueStore {
         let mut inner = self.lock();
         let key = (w.tenant, w.issue_node_id);
         let report = inner.reports.get_mut(&key).ok_or_else(receipt_not_found)?;
+        if report.decision_gen != w.expected_decision_gen {
+            return Err(super::reveal::decision_changed());
+        }
         if !w.allowed.is_empty() && !report.raw_copy_hold_until.is_some_and(|t| t > w.now) {
             return Err(raw_copy_gone());
         }
+        report.decision_gen += 1;
         let choices = match report.choices.as_object_mut() {
             Some(m) => m,
             None => {

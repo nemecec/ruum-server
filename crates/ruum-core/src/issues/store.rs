@@ -147,6 +147,8 @@ pub struct FullReportRow {
     pub created_at: OffsetDateTime,
     /// Counts the status changes that move the O-3b hold; every hold call carries it.
     pub raw_hold_gen: i64,
+    /// Counts the reporter's decisions (`decideIssueReveal`).
+    pub decision_gen: i64,
 }
 
 impl FullReportRow {
@@ -212,6 +214,9 @@ pub struct RevealDecisionWrite {
     pub refused: Vec<String>,
     pub revealed_entries: BTreeMap<String, StoredReveal>,
     pub now: OffsetDateTime,
+    /// `decision_gen` of the report as read before the decryption; the write is refused
+    /// ([`super::reveal::decision_changed`]) when another decision came in since.
+    pub expected_decision_gen: i64,
 }
 
 /// Side effect on `issue_reports` committed atomically with an issue status change.

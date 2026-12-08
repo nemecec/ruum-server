@@ -2368,3 +2368,71 @@ async fn the_hold_follows_the_status_and_the_sweep_corrects_it() {
     let s3 = w.s.issues.sweep_reports(&w.s, later).await.unwrap();
     assert_eq!(s3.holds_synced, 0);
 }
+
+/// Card X-2 (Kimi re-check 8): an allow that decrypted while another decision came in is
+/// refused (`409 conflict`, hint `decision_changed`) and stores nothing, so an older allow
+/// never undoes a newer refusal.
+#[tokio::test]
+async fn an_older_allow_never_undoes_a_newer_refusal() {
+    let w = world().await;
+    let raw = Arc::new(MemoryRawCopy::new());
+    w.s.issues.set_raw_copy(raw.clone());
+    let app = w.app().await;
+    let token = crate::identity::secret::random_secret(reports::RECEIPT_TOKEN_PREFIX);
+    let now = crate::now();
+    let (issue, _, _) = seed_report(
+        &w,
+        app,
+        &token,
+        None,
+        Some(now + reports::MAX_RAW_COPY_HOLD),
+        Some(now + reports::DEFAULT_RECEIPT_LIFETIME),
+        now,
+    )
+    .await;
+    let store = w.s.issues.store().clone();
+    let (t, i) = (w.team.id, issue.node.id);
+    // A read the report (decision generation 0) and is decrypting.
+    let read_by_a = store.report_full(t, i).await.unwrap().unwrap();
+    // B refuses `customer` and completes.
+    w.s.issues
+        .decide_reveal(
+            &w.s,
+            DecideIssueReveal {
+                token: token.clone(),
+                request_id: None,
+                fields: vec![FieldDecision {
+                    field: "customer".into(),
+                    choice: RevealChoice::Refuse,
+                }],
+            },
+        )
+        .await
+        .unwrap();
+    // A's allow arrives with the value it decrypted.
+    let mut entries = std::collections::BTreeMap::new();
+    entries.insert(
+        "customer".to_string(),
+        StoredReveal {
+            values: vec![json!("late-allow@example.test")],
+            pseudonyms: vec![crate::privacy::Pseudonym::parse("p_0123456789ab").unwrap()],
+            allow_agents: false,
+        },
+    );
+    let late = store
+        .apply_reveal_decision(super::store::RevealDecisionWrite {
+            tenant: t,
+            issue_node_id: i,
+            request_id: None,
+            allowed: vec!["customer".into()],
+            refused: vec![],
+            revealed_entries: entries,
+            now: crate::now(),
+            expected_decision_gen: read_by_a.decision_gen,
+        })
+        .await;
+    assert_eq!(api_hint(late).as_deref(), Some("decision_changed"));
+    let after = store.report_full(t, i).await.unwrap().unwrap();
+    assert!(after.refused_fields.contains(&"customer".to_string()));
+    assert!(!after.revealed.to_string().contains("late-allow"));
+}
