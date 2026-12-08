@@ -167,7 +167,7 @@ pub struct PublicationRow {
     pub audience: Audience,
     pub items: Vec<PublicationItem>,
     /// Each app's `settings.access` before this publication raised it to `public` (migration
-    /// 0032), so unpublishing, moving out or trashing restores it.
+    /// 0040), so unpublishing, moving out or trashing restores it.
     pub app_previous_access: BTreeMap<NodeId, Access>,
     pub updated_by: Option<UserId>,
     pub updated_at: OffsetDateTime,
@@ -484,11 +484,9 @@ impl PublicationService {
             return Err(node_rules::node_not_found());
         }
         if project.kind != NodeKind::Folder {
-            return Err(validation_at(
-                "/",
-                "only a folder can have a project publication",
-                "project_not_a_folder",
-            ));
+            // The GET declares no 422 (as `getApp` answers `not_an_app`): a node that is not a
+            // folder has no project publication.
+            return Err(Error::not_found("project folder"));
         }
         let pub_row = d.store.get(ctx.tenant, project_id).await?;
         let publication = match pub_row {
