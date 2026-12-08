@@ -44,6 +44,7 @@ pub mod conformance;
 pub mod denylist;
 pub mod erasure;
 pub mod errors;
+mod issue_reveal;
 pub mod lgtm;
 pub mod memory;
 pub mod otlp;

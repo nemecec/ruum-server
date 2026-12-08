@@ -583,7 +583,7 @@ pub fn cases() -> Vec<Case> {
                 raw.insert(
                     a.id,
                     Some(a.app),
-                    visit_id,
+                    &visit_id,
                     "p_fixture000001",
                     "customer",
                     ruum_core::issues::RevealedEntry {
@@ -596,7 +596,11 @@ pub fn cases() -> Vec<Case> {
                 // Member edits the issue title; the receipt must NOT leak the member's edit.
                 cx.ok(
                     Who::Member,
-                    patch(&cx, &issue_id.to_string(), json!({ "title": "INTERNAL secret title" })),
+                    patch(
+                        &cx,
+                        &issue_id.to_string(),
+                        json!({ "title": "INTERNAL secret title" }),
+                    ),
                     &[200],
                 )
                 .await?;

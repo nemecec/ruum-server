@@ -165,7 +165,9 @@ pub struct IssueService {
     store: Arc<dyn IssueStore>,
     provider: Arc<IssueProvider>,
     events: RwLock<Arc<dyn IssueEvents>>,
-    raw_copy: Arc<RwLock<Arc<dyn RawCopy>>>,
+    /// A test replacement of the raw copies of telemetry ([`Self::set_raw_copy`]); `None`
+    /// uses `Services::telemetry` (card O-3b).
+    raw_copy: RwLock<Option<Arc<dyn RawCopy>>>,
     mailer: RwLock<Option<Arc<dyn Mailer>>>,
     limiter: RwLock<Arc<FilingLimiter>>,
     scan_page: AtomicUsize,
@@ -468,16 +470,12 @@ fn counts_of(row: &IssueRow) -> Option<IssueCounts> {
 }
 
 impl IssueService {
-    pub fn new(
-        store: Arc<dyn IssueStore>,
-        provider: Arc<IssueProvider>,
-        raw_copy: Arc<RwLock<Arc<dyn RawCopy>>>,
-    ) -> Self {
+    pub fn new(store: Arc<dyn IssueStore>, provider: Arc<IssueProvider>) -> Self {
         Self {
             store,
             provider,
             events: RwLock::new(Arc::new(NoIssueEvents)),
-            raw_copy,
+            raw_copy: RwLock::new(None),
             mailer: RwLock::new(None),
             limiter: RwLock::new(Arc::new(FilingLimiter::new(FilingLimits::default()))),
             scan_page: AtomicUsize::new(SCAN_PAGE),
@@ -498,17 +496,19 @@ impl IssueService {
         *self.events.write().unwrap_or_else(|e| e.into_inner()) = events;
     }
 
-    /// Sets the raw-copy backend (card O-3b, or [`super::reports::MemoryRawCopy`] in tests).
+    /// Replaces the raw copies of telemetry (tests: [`super::reports::MemoryRawCopy`]).
     pub fn set_raw_copy(&self, raw_copy: Arc<dyn RawCopy>) {
-        *self.raw_copy.write().unwrap_or_else(|e| e.into_inner()) = raw_copy;
+        *self.raw_copy.write().unwrap_or_else(|e| e.into_inner()) = Some(raw_copy);
     }
 
-    /// Returns the active raw-copy backend.
-    pub(crate) fn raw_copy(&self) -> Arc<dyn RawCopy> {
-        self.raw_copy
+    /// The raw copies: the test replacement, else the ones of `s.telemetry` (card O-3b).
+    pub(crate) fn raw_copy(&self, s: &Services) -> Arc<dyn RawCopy> {
+        let set = self
+            .raw_copy
             .read()
             .unwrap_or_else(|e| e.into_inner())
-            .clone()
+            .clone();
+        set.unwrap_or_else(|| s.telemetry.raw_copies.clone())
     }
 
     /// Sets the in-memory mailer used when the store does not queue to Postgres `mail_outbox`.
@@ -951,11 +951,8 @@ impl IssueService {
                 Err(e) => return Err(e),
             }
         };
-        if let Some((app_id, visit_id)) = release_hold
-            && let Err(e) = self
-                .raw_copy()
-                .release_hold(ctx.tenant, app_id, &visit_id, id)
-                .await
+        if let Some(raw) = release_hold
+            && let Err(e) = self.raw_copy(s).hold(&raw, None).await
         {
             tracing::warn!(
                 tenant = %ctx.tenant,
@@ -997,7 +994,7 @@ impl IssueService {
         IssueContent,
         IssueRow,
         VersionWrite,
-        Option<(Option<NodeId>, String)>,
+        Option<super::reports::ReportRawCopy>,
     )> {
         let (mut content, head) = self.content_of(ctx.tenant, id).await?;
         let now = crate::now();
@@ -1044,7 +1041,15 @@ impl IssueService {
         row.apply(&content, now);
         let status_change = (from != content.status).then_some((from, content.status, "manual"));
         let (report_hold, release_hold) = self
-            .plan_report_hold_change(ctx.tenant, id, row.app_node_id, from, content.status, now)
+            .plan_report_hold_change(
+                s,
+                ctx.tenant,
+                id,
+                row.app_node_id,
+                from,
+                content.status,
+                now,
+            )
             .await?;
         let write = VersionWrite {
             node: id,

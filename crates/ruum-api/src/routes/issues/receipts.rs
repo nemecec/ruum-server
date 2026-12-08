@@ -58,6 +58,10 @@ pub async fn decide_issue_reveal(
     State(state): State<AppState>,
     JsonBody(b): JsonBody<DecideIssueReveal>,
 ) -> ApiResult<([(HeaderName, &'static str); 1], Json<Value>)> {
-    let receipt = state.services.issues.decide_reveal(b).await?;
+    let receipt = state
+        .services
+        .issues
+        .decide_reveal(&state.services, b)
+        .await?;
     Ok((NO_STORE, Json(to_json(&receipt)?)))
 }

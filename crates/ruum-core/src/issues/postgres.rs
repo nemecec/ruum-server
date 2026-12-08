@@ -111,7 +111,7 @@ async fn insert(conn: &mut sqlx::PgConnection, row: &IssueRow) -> Result<bool> {
 
 const FULL_REPORT_COLS: &str = "tenant_id, issue_node_id, visit_id, reporter, reporter_member, \
     reporter_email, reporter_email_delete_at, choices, context, report_title, screenshot_node_id, \
-    records, raw_copy_hold_until, receipt_token_hash, receipt_expires_at, revealed, \
+    records, raw_records, raw_copy_hold_until, receipt_token_hash, receipt_expires_at, revealed, \
     refused_fields, created_at";
 
 fn full_report_of(r: &sqlx::postgres::PgRow) -> Result<FullReportRow> {
@@ -142,6 +142,7 @@ fn full_report_of(r: &sqlx::postgres::PgRow) -> Result<FullReportRow> {
         report_title: r.try_get("report_title")?,
         screenshot_node_id: r.try_get("screenshot_node_id")?,
         records: r.try_get("records")?,
+        raw_records: r.try_get("raw_records")?,
         raw_copy_hold_until: r.try_get("raw_copy_hold_until")?,
         receipt_token_hash,
         receipt_expires_at: r.try_get("receipt_expires_at")?,
@@ -357,9 +358,9 @@ impl IssueStore for PgIssueStore {
             "insert into issue_reports (tenant_id, issue_node_id, visit_id, reporter, \
              reporter_member, reporter_email, reporter_email_delete_at, choices, context, \
              report_title, screenshot_node_id, records, raw_copy_hold_until, receipt_token_hash, \
-             receipt_expires_at, revealed, refused_fields, created_at) \
+             receipt_expires_at, revealed, refused_fields, created_at, raw_records) \
              values ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, \
-             $17, $18)",
+             $17, $18, $19)",
         )
         .bind(tenant.0)
         .bind(node.0)
@@ -379,6 +380,7 @@ impl IssueStore for PgIssueStore {
         .bind(&r.revealed)
         .bind(&r.refused_fields)
         .bind(r.created_at)
+        .bind(&r.raw_records)
         .execute(&mut *tx)
         .await?;
         tx.commit().await?;
@@ -405,12 +407,10 @@ impl IssueStore for PgIssueStore {
         token_hash: &[u8; 32],
         _now: OffsetDateTime,
     ) -> Result<Option<(TenantId, NodeId)>> {
-        let r = sqlx::query(
-            "select tenant_id, issue_node_id from ruum_issue_receipt_lookup($1)",
-        )
-        .bind(&token_hash[..])
-        .fetch_optional(&self.pool)
-        .await?;
+        let r = sqlx::query("select tenant_id, issue_node_id from ruum_issue_receipt_lookup($1)")
+            .bind(&token_hash[..])
+            .fetch_optional(&self.pool)
+            .await?;
         let Some(r) = r else { return Ok(None) };
         let tenant: Uuid = r.try_get("tenant_id")?;
         let issue: Uuid = r.try_get("issue_node_id")?;
@@ -976,12 +976,7 @@ mod tests {
     use crate::privacy::Pseudonym;
     use crate::tenants::mail::MemoryMailer;
 
-    async fn seed_pg_issue(
-        pool: &PgPool,
-        tenant: TenantId,
-        user: UserId,
-        issue_node: NodeId,
-    ) {
+    async fn seed_pg_issue(pool: &PgPool, tenant: TenantId, user: UserId, issue_node: NodeId) {
         let mut tx = pool.begin().await.unwrap();
         sqlx::query("set local ruum.system = 'on'")
             .execute(&mut *tx)
@@ -1085,6 +1080,7 @@ mod tests {
                     report_title: "Order failed".into(),
                     screenshot_node_id: None,
                     records: 1,
+                    raw_records: serde_json::json!([]),
                     raw_copy_hold_until: Some(now + MAX_RAW_COPY_HOLD),
                     receipt_token_hash: Some(token_hash),
                     receipt_expires_at: Some(now + time::Duration::days(90)),
@@ -1102,7 +1098,10 @@ mod tests {
             Some((tenant, issue))
         );
         let unknown_hash = secret::sha256("ruum_rcpt_not_a_real_token_000000000000000000");
-        assert_eq!(store.lookup_receipt(&unknown_hash, now).await.unwrap(), None);
+        assert_eq!(
+            store.lookup_receipt(&unknown_hash, now).await.unwrap(),
+            None
+        );
 
         // No plaintext token anywhere in `issue_reports`.
         let mut tx = pool.begin().await.unwrap();
@@ -1208,7 +1207,10 @@ mod tests {
         tx.commit().await.unwrap();
         assert_eq!(j_row.try_get::<String, _>("kind").unwrap(), "issue_receipt");
         assert_eq!(j_row.try_get::<Uuid, _>("actor").unwrap(), issue.0);
-        assert_eq!(j_row.try_get::<Option<Uuid>, _>("on_behalf_of").unwrap(), None);
+        assert_eq!(
+            j_row.try_get::<Option<Uuid>, _>("on_behalf_of").unwrap(),
+            None
+        );
         let j_data: Value = j_row.try_get("data").unwrap();
         assert!(!j_data.to_string().contains("alice@example.test"));
 

@@ -135,6 +135,9 @@ pub struct FullReportRow {
     pub report_title: String,
     pub screenshot_node_id: Option<Uuid>,
     pub records: i32,
+    /// The O-3b record locators of the attached records (`[RecordId]` as JSON).
+    pub raw_records: Value,
+    /// The shown end of the hold (O-3b keeps the real hold in `telemetry_raw_holds`).
     pub raw_copy_hold_until: Option<OffsetDateTime>,
     /// SHA-256 of the receipt token (never plaintext).
     pub receipt_token_hash: Option<[u8; 32]>,
@@ -174,6 +177,8 @@ pub struct NewFullReport {
     pub report_title: String,
     pub screenshot_node_id: Option<Uuid>,
     pub records: i32,
+    /// The O-3b record locators of the attached records (`[RecordId]` as JSON).
+    pub raw_records: Value,
     pub raw_copy_hold_until: Option<OffsetDateTime>,
     pub receipt_token_hash: Option<[u8; 32]>,
     pub receipt_expires_at: Option<OffsetDateTime>,
