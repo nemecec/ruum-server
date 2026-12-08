@@ -398,6 +398,16 @@ async fn a_restore_in_place_keeps_the_writes_after_its_safety_point() {
     };
     assert!(!exists(earlier).fetch_one(&mut *admin).await.unwrap());
     assert!(exists(kept.clone()).fetch_one(&mut *admin).await.unwrap());
+    // No role but the owner may connect to the kept safety copy (review D-4 re-check 2).
+    let grantees: i64 = sqlx::query_scalar(
+        "select count(*) from pg_catalog.pg_database d, pg_catalog.aclexplode(d.datacl) a \
+         where d.datname = $1 and a.privilege_type = 'CONNECT' and a.grantee <> d.datdba",
+    )
+    .bind(&kept)
+    .fetch_one(&mut *admin)
+    .await
+    .unwrap();
+    assert_eq!(grantees, 0);
     drop(admin);
 
     // The rollback to the safety point: every write is back, and the restored state it replaces

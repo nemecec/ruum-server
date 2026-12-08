@@ -591,6 +591,8 @@ struct MemDbInner {
     dropped_points: std::collections::HashSet<uuid::Uuid>,
     restores: Vec<(backups::RestoreJob, Option<bool>)>,
     restore_preparing: std::collections::HashSet<(TenantId, NodeId)>,
+    /// Restore jobs that a recovery claimed (`database_restores.recovery_claimed_at`).
+    restore_claims: std::collections::HashSet<uuid::Uuid>,
 }
 
 impl MemoryDatabaseStore {
