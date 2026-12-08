@@ -309,6 +309,8 @@ pub(crate) async fn the_newest_fresh_proof_decides(h: &dyn Harness) {
     let rs_now = s.get(ta, app_a, rs.id).await.unwrap().unwrap();
     assert_eq!(rs_now.state, DomainState::PendingDns);
     assert!(!s.tls_ask_known(stale_host).await.unwrap());
+    // Leave no pending row behind for the expiry case of this shared store.
+    s.remove(&ctx(ta, ua), app_a, rs.id).await.unwrap();
 }
 
 pub(crate) async fn run_all(h: &dyn Harness) {
