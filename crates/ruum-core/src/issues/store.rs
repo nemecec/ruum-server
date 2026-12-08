@@ -153,6 +153,10 @@ pub struct FullReportRow {
     pub raw_hold_sync_seq: i64,
     /// Counts the finished hold syncs.
     pub raw_hold_sync_fin: i64,
+    /// Claimed hold syncs that have not finished (abandoned ones count until
+    /// [`super::reports::ABANDONED_SYNC`] after `raw_hold_sync_open_since`).
+    pub raw_hold_sync_open: i32,
+    pub raw_hold_sync_open_since: Option<OffsetDateTime>,
 }
 
 impl FullReportRow {
@@ -508,19 +512,23 @@ pub trait IssueStore: Send + Sync {
     /// `raw_copy_hold_until` values (`<= now`).
     async fn sweep_reports(&self, now: OffsetDateTime) -> Result<SweepResult>;
 
-    /// Claims a hold sync of the report of `node`: counts `raw_hold_sync_seq` up and reads the
-    /// issue's app and status with the report row, in one short transaction (no lock is kept).
-    /// `None` when the issue has no report row.
+    /// Claims a hold sync of the report of `node` at `now`: counts `raw_hold_sync_seq` and
+    /// `raw_hold_sync_open` up (open claims older than [`super::reports::ABANDONED_SYNC`] are
+    /// dropped first) and reads the issue's app and status with the report row, in one short
+    /// transaction (no lock is kept). `None` when the issue has no report row.
     async fn claim_hold_sync(
         &self,
         tenant: TenantId,
         node: NodeId,
+        now: OffsetDateTime,
     ) -> Result<Option<HoldSyncClaim>>;
 
-    /// Ends a claimed sync: counts `raw_hold_sync_fin` up and clears `raw_hold_sync_due` only
-    /// when the generation and the ticket are unchanged and no other sync finished since the
-    /// claim; else sets it, so the report sweep syncs again.
-    async fn finish_hold_sync(&self, claim: &HoldSyncClaim) -> Result<()>;
+    /// Ends a claimed sync: counts `raw_hold_sync_fin` up and `raw_hold_sync_open` down, and
+    /// clears `raw_hold_sync_due` only when the generation and the ticket are unchanged, no
+    /// other sync finished since the claim and no other claim is open; else sets it, so the
+    /// report sweep syncs again. `applied` is false when the O-3b call failed: the claim ends
+    /// and the flag stays set.
+    async fn finish_hold_sync(&self, claim: &HoldSyncClaim, applied: bool) -> Result<()>;
 
     /// Display name (node name) of an app in this tenant, for reveal-request emails.
     async fn app_name(&self, tenant: TenantId, app: NodeId) -> Result<Option<String>>;
