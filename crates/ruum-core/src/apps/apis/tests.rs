@@ -105,6 +105,23 @@ fn generated_keys_have_256_random_bits_and_match_gitleaks_rule() {
     }
 }
 
+/// A user that the identity area knows (the tenants area refuses unknown users).
+async fn known_user(s: &Services, name: &str) -> UserId {
+    let run = Uuid::now_v7().simple().to_string();
+    s.identity
+        .upsert_from_login(&crate::identity::VerifiedLogin {
+            issuer: "https://test.ruum.localhost".into(),
+            subject: format!("{name}-{run}"),
+            email: Some(format!("{name}-{run}@example.test")),
+            email_verified: true,
+            name: Some(name.into()),
+            id_token: None,
+        })
+        .await
+        .unwrap()
+        .id
+}
+
 struct TestWorld {
     s: Services,
     tenant: TenantId,
@@ -118,10 +135,10 @@ struct TestWorld {
 impl TestWorld {
     async fn new(manifest: Value) -> Self {
         let s = Services::in_memory();
-        let owner = UserId::new();
-        let viewer = UserId::new();
-        let editor = UserId::new();
-        let stranger = UserId::new();
+        let owner = known_user(&s, "owner").await;
+        let viewer = known_user(&s, "viewer").await;
+        let editor = known_user(&s, "editor").await;
+        let stranger = known_user(&s, "stranger").await;
         let team = s
             .tenants
             .create_team(&Actor::user(owner), "Acme".into())
