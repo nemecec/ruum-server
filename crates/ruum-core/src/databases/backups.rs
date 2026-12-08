@@ -556,8 +556,19 @@ impl DatabaseService {
     async fn finish_restore(&self, ctx: &Context, job: &RestoreJob, ok: bool) -> Result<()> {
         // An interrupted swap might already have replaced the live database. Put
         // its safety snapshot back before reporting that the failed job is over.
-        let serving =
-            ok || (job.before.is_some() && self.undo_failed_restore(ctx, job).await.is_ok());
+        let serving = if ok {
+            true
+        } else if job.before.is_some() {
+            match self.undo_failed_restore(ctx, job).await {
+                Ok(()) => true,
+                // The database could not be reached yet (review D-4): leave the job
+                // unfinished, so queries stay refused and the sweeper tries again.
+                Err(e) if e.to_api().code == ErrorCode::DatabaseNotReady => return Err(e),
+                Err(_) => false,
+            }
+        } else {
+            false
+        };
         self.deps
             .provider
             .restore_status(ctx.tenant, job.target, serving)
@@ -631,13 +642,31 @@ impl DatabaseService {
             return Ok(0);
         };
         let db = row.database_ref();
-        // The source lock proves no worker still owns an unfinished preparation.
-        store.set_preparing(tenant, node, false).await?;
+        // The source lock proves no worker still owns an unfinished preparation. A process
+        // that stopped inside the drain of the safety snapshot left the database closed:
+        // open it again before the flag goes, so queries stay refused until it serves.
+        if store.restoring(tenant, node).await? {
+            engine
+                .reopen_after_interrupted_restore(&db)
+                .await
+                .map_err(snapshot_error)?;
+            store.set_preparing(tenant, node, false).await?;
+        }
+        let physical = match engine.restore_point_marks(&db).await {
+            Ok(marks) => marks,
+            // The same for the drain of any other snapshot (a grant's, a migration's).
+            Err(_) => {
+                engine
+                    .reopen_after_interrupted_restore(&db)
+                    .await
+                    .map_err(snapshot_error)?;
+                engine
+                    .restore_point_marks(&db)
+                    .await
+                    .map_err(snapshot_error)?
+            }
+        };
         let protected = store.protected_point(tenant, node).await?;
-        let physical = engine
-            .restore_point_marks(&db)
-            .await
-            .map_err(snapshot_error)?;
         let mut orphans: HashMap<_, _> = physical
             .into_iter()
             .filter(|m| m.at < cutoff)

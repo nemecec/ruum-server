@@ -2303,7 +2303,8 @@ pub(crate) async fn create_restore_point(
 /// `resume` of [`restore_in_place`] (or of the drain of a restore point) leaves the database
 /// closed to connections, so [`PostgresEngine::resolve`] cannot read it. Under the lifecycle
 /// lock (no snapshot, restore or binding change of it runs on any replica), allow connections
-/// again, then check that the database is the one of `db`.
+/// again and check that the database is the one of `db`; when that check fails, close it again
+/// (fail closed), still under the lock.
 pub(crate) async fn reopen_after_interrupted_restore(
     engine: &PostgresEngine,
     db: &DatabaseRef,
@@ -2323,16 +2324,23 @@ pub(crate) async fn reopen_after_interrupted_restore(
         .await
         .map_err(|e| internal("read the connection flag", e))?;
         drop(admin);
-        match closed {
-            None => Err(EngineError::NotFound),
-            Some(true) => resume(engine, &db.engine_name).await,
-            Some(false) => Ok(()),
+        let opened = match closed {
+            None => return Err(EngineError::NotFound),
+            Some(true) => {
+                resume(engine, &db.engine_name).await?;
+                true
+            }
+            Some(false) => false,
+        };
+        let checked = engine.resolve(db).await.map(|_| ());
+        if checked.is_err() && opened {
+            set_allow_connections(engine, &db.engine_name, false).await?;
         }
+        checked
     }
     .await;
     app_roles::unlock(lock).await;
-    result?;
-    engine.resolve(db).await.map(|_| ())
+    result
 }
 
 /// Keep the engine mapping until DROP succeeds so an interrupted sweep can retry.
