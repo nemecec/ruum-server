@@ -29,9 +29,9 @@ const COLUMNS: &str = "tenant_id, id, app_node_id, name, prefix, key_hash, api, 
 
 fn key_row(r: &PgRow) -> Result<ApiKeyRow> {
     let hash_vec: Vec<u8> = r.try_get("key_hash")?;
-    let key_hash: [u8; 32] = hash_vec.try_into().map_err(|_| {
-        Error::Internal("app_api_keys.key_hash is not 32 bytes".to_string())
-    })?;
+    let key_hash: [u8; 32] = hash_vec
+        .try_into()
+        .map_err(|_| Error::Internal("app_api_keys.key_hash is not 32 bytes".to_string()))?;
     let revoked_at: Option<OffsetDateTime> = r.try_get("revoked_at")?;
     let revoked_kind: Option<PrincipalKind> = r.try_get("revoked_kind")?;
     let revoked_by_id: Option<Uuid> = r.try_get("revoked_by")?;
@@ -266,13 +266,11 @@ impl ApiKeyStore for PgApiKeyStore {
 
     async fn remove_app(&self, tenant: TenantId, app: NodeId) -> Result<usize> {
         let mut tx = begin_tenant(&self.pool, tenant).await?;
-        let res = sqlx::query(
-            "delete from app_api_keys where tenant_id = $1 and app_node_id = $2",
-        )
-        .bind(tenant)
-        .bind(app)
-        .execute(&mut *tx)
-        .await?;
+        let res = sqlx::query("delete from app_api_keys where tenant_id = $1 and app_node_id = $2")
+            .bind(tenant)
+            .bind(app)
+            .execute(&mut *tx)
+            .await?;
         tx.commit().await?;
         Ok(res.rows_affected() as usize)
     }

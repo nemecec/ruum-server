@@ -6,9 +6,7 @@ use super::*;
 use crate::Services;
 use crate::actor::{PrincipalKind, PrincipalRef};
 use crate::apps::CreateApp;
-use crate::apps::store::{
-    Archive, DeploymentSource, DeploymentState, Environment, NewDeployment,
-};
+use crate::apps::store::{Archive, DeploymentSource, DeploymentState, Environment, NewDeployment};
 use crate::authz::{ObjectRef, Relationship, RelationshipUpdate, Scope, SubjectRef};
 use crate::ids::PrincipalId;
 use crate::nodes::OnConflict;
@@ -69,7 +67,10 @@ fn generated_keys_have_256_random_bits_and_match_gitleaks_rule() {
             "gitleaks rule must match real key"
         );
         assert!(
-            validator.is_valid(&Value::String(format!("Authorization: Bearer {}", g.secret))),
+            validator.is_valid(&Value::String(format!(
+                "Authorization: Bearer {}",
+                g.secret
+            ))),
             "gitleaks rule must match real key in an Authorization header"
         );
 
@@ -315,49 +316,52 @@ async fn create_list_revoke_permissions_and_agent_rules() {
     let w = TestWorld::new(partner_manifest()).await;
 
     // Agent cannot create, even with manage scope on owner's behalf.
-    let err = w
-        .s
-        .apps
-        .create_app_api_key(&w.agent_ctx(Role::Manage), w.app, req("orders", &["orders.read"]))
-        .await
-        .unwrap_err();
+    let err =
+        w.s.apps
+            .create_app_api_key(
+                &w.agent_ctx(Role::Manage),
+                w.app,
+                req("orders", &["orders.read"]),
+            )
+            .await
+            .unwrap_err();
     assert_eq!(err.to_api().code, ErrorCode::UserRequired);
 
     // Share link cannot create, list, or revoke.
-    let err = w
-        .s
-        .apps
-        .create_app_api_key(&w.share_link_ctx(), w.app, req("orders", &["orders.read"]))
-        .await
-        .unwrap_err();
+    let err =
+        w.s.apps
+            .create_app_api_key(&w.share_link_ctx(), w.app, req("orders", &["orders.read"]))
+            .await
+            .unwrap_err();
     assert_eq!(err.to_api().code, ErrorCode::UserRequired);
 
     // Viewer and editor get 403; stranger gets 404.
     for u in [w.viewer, w.editor] {
-        let e = w
-            .s
-            .apps
-            .create_app_api_key(&w.user_ctx(u), w.app, req("orders", &["orders.read"]))
-            .await
-            .unwrap_err();
+        let e =
+            w.s.apps
+                .create_app_api_key(&w.user_ctx(u), w.app, req("orders", &["orders.read"]))
+                .await
+                .unwrap_err();
         assert_eq!(e.http_status(), 403);
     }
-    let e = w
-        .s
-        .apps
-        .create_app_api_key(&w.user_ctx(w.stranger), w.app, req("orders", &["orders.read"]))
-        .await
-        .unwrap_err();
+    let e =
+        w.s.apps
+            .create_app_api_key(
+                &w.user_ctx(w.stranger),
+                w.app,
+                req("orders", &["orders.read"]),
+            )
+            .await
+            .unwrap_err();
     assert_eq!(e.http_status(), 404);
 
     // Owner creates a key.
-    let created = w
-        .s
-        .apps
-        .create_app_api_key(&w.user_ctx(w.owner), w.app, req("orders", &["orders.read"]))
-        .await
-        .unwrap()
-        .value;
+    let created =
+        w.s.apps
+            .create_app_api_key(&w.user_ctx(w.owner), w.app, req("orders", &["orders.read"]))
+            .await
+            .unwrap()
+            .value;
     assert!(created.secret.starts_with(PARTNER_KEY_PREFIX));
     assert_eq!(created.key.api, "orders");
     assert_eq!(created.key.scopes, vec!["orders.read"]);
@@ -365,41 +369,37 @@ async fn create_list_revoke_permissions_and_agent_rules() {
     assert!(created.key.revoked_at.is_none());
 
     // Agent with manage scope CAN list and revoke; agent with edit cannot.
-    let err = w
-        .s
-        .apps
-        .list_app_api_keys(&w.agent_ctx(Role::Edit), w.app, PageRequest::default())
-        .await
-        .unwrap_err();
+    let err =
+        w.s.apps
+            .list_app_api_keys(&w.agent_ctx(Role::Edit), w.app, PageRequest::default())
+            .await
+            .unwrap_err();
     assert_eq!(err.http_status(), 403);
 
-    let listed = w
-        .s
-        .apps
-        .list_app_api_keys(&w.agent_ctx(Role::Manage), w.app, PageRequest::default())
-        .await
-        .unwrap();
+    let listed =
+        w.s.apps
+            .list_app_api_keys(&w.agent_ctx(Role::Manage), w.app, PageRequest::default())
+            .await
+            .unwrap();
     assert_eq!(listed.items.len(), 1);
     assert_eq!(listed.items[0].id, created.key.id);
 
-    let err = w
-        .s
-        .apps
-        .revoke_app_api_key(&w.agent_ctx(Role::Edit), w.app, created.key.id)
-        .await
-        .unwrap_err();
+    let err =
+        w.s.apps
+            .revoke_app_api_key(&w.agent_ctx(Role::Edit), w.app, created.key.id)
+            .await
+            .unwrap_err();
     assert_eq!(err.http_status(), 403);
 
     w.s.apps
         .revoke_app_api_key(&w.agent_ctx(Role::Manage), w.app, created.key.id)
         .await
         .unwrap();
-    let listed = w
-        .s
-        .apps
-        .list_app_api_keys(&w.user_ctx(w.owner), w.app, PageRequest::default())
-        .await
-        .unwrap();
+    let listed =
+        w.s.apps
+            .list_app_api_keys(&w.user_ctx(w.owner), w.app, PageRequest::default())
+            .await
+            .unwrap();
     assert!(listed.items[0].revoked_at.is_some());
 }
 
@@ -451,12 +451,11 @@ async fn create_validates_live_manifest_api_scopes_rate_and_expiry() {
             },
         ),
     ] {
-        let err = w
-            .s
-            .apps
-            .create_app_api_key(&owner, w.app, bad_req)
-            .await
-            .unwrap_err();
+        let err =
+            w.s.apps
+                .create_app_api_key(&owner, w.app, bad_req)
+                .await
+                .unwrap_err();
         assert_eq!(err.http_status(), 422, "{what}: {err:?}");
     }
 }
@@ -465,37 +464,34 @@ async fn create_validates_live_manifest_api_scopes_rate_and_expiry() {
 async fn gateway_partner_key_follows_live_manifest_changes() {
     let w = TestWorld::new(partner_manifest()).await;
     let owner = w.user_ctx(w.owner);
-    let created = w
-        .s
-        .apps
-        .create_app_api_key(
-            &owner,
-            w.app,
-            req("orders", &["orders.read", "orders.write"]),
-        )
-        .await
-        .unwrap()
-        .value;
+    let created =
+        w.s.apps
+            .create_app_api_key(
+                &owner,
+                w.app,
+                req("orders", &["orders.read", "orders.write"]),
+            )
+            .await
+            .unwrap()
+            .value;
 
-    let (row, open, scopes) = w
-        .s
-        .apps
-        .gateway_partner_key(w.tenant, w.app, created.key.id)
-        .await
-        .unwrap()
-        .unwrap();
+    let (row, open, scopes) =
+        w.s.apps
+            .gateway_partner_key(w.tenant, w.app, created.key.id)
+            .await
+            .unwrap()
+            .unwrap();
     assert!(open);
     assert_eq!(row.api, "orders");
     assert_eq!(scopes, vec!["orders.read", "orders.write"]);
 
     // Another app in the same tenant: not open.
-    let (_, open_other, _) = w
-        .s
-        .apps
-        .gateway_partner_key(w.tenant, NodeId::new(), created.key.id)
-        .await
-        .unwrap()
-        .unwrap();
+    let (_, open_other, _) =
+        w.s.apps
+            .gateway_partner_key(w.tenant, NodeId::new(), created.key.id)
+            .await
+            .unwrap()
+            .unwrap();
     assert!(!open_other);
 
     // New live manifest drops `orders.write`: only `orders.read` stays effective.
@@ -513,13 +509,12 @@ async fn gateway_partner_key_follows_live_manifest_changes() {
         }
     }))
     .await;
-    let (_, open, scopes) = w
-        .s
-        .apps
-        .gateway_partner_key(w.tenant, w.app, created.key.id)
-        .await
-        .unwrap()
-        .unwrap();
+    let (_, open, scopes) =
+        w.s.apps
+            .gateway_partner_key(w.tenant, w.app, created.key.id)
+            .await
+            .unwrap()
+            .unwrap();
     assert!(open);
     assert_eq!(scopes, vec!["orders.read"]);
 
@@ -538,12 +533,11 @@ async fn gateway_partner_key_follows_live_manifest_changes() {
         }
     }))
     .await;
-    let (_, open, _) = w
-        .s
-        .apps
-        .gateway_partner_key(w.tenant, w.app, created.key.id)
-        .await
-        .unwrap()
-        .unwrap();
+    let (_, open, _) =
+        w.s.apps
+            .gateway_partner_key(w.tenant, w.app, created.key.id)
+            .await
+            .unwrap()
+            .unwrap();
     assert!(!open);
 }

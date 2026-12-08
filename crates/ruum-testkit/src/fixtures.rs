@@ -1532,7 +1532,7 @@ mod seed {
                         scopes: vec!["orders.read".into()],
                         rate_limit_per_minute: 60,
                         created_at: now,
-                        expires_at: now + time::Duration::days(90),
+                        expires_at: now + std::time::Duration::from_secs(90 * 86_400),
                         created_by: creator,
                     },
                 )
