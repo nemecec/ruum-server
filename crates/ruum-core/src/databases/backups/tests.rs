@@ -344,6 +344,20 @@ async fn queries_refuse_a_restore_and_the_snapshot_cap_is_reported() {
         .unwrap_err();
     assert_eq!(err.http_status(), 409);
     assert!(err.to_api().hint.unwrap().contains(&cap.to_string()));
+    // A restore needs room for its copies too (review D-4 re-check, new defect 1).
+    let any = s
+        .list_restore_points(&c, node, PageRequest::default())
+        .await
+        .unwrap()
+        .items[0]
+        .id;
+    for target in [Target::InPlace, Target::NewNode] {
+        let err = s
+            .restore_database(&c, node, request(any, target), "")
+            .await
+            .unwrap_err();
+        assert_eq!(err.http_status(), 409, "{target:?}");
+    }
 }
 
 /// Review D-4 (Kimi finding 4, review 1 b): a rollback that fails leaves the job unfinished, so
@@ -386,7 +400,11 @@ async fn a_failed_rollback_leaves_the_restore_unfinished() {
         user: w.alice,
     };
     store.record_restore(&c, &job, None).await.unwrap();
-    s.finish_restore(&c, &job, Outcome::FailedMaybeChanged)
+    let mut lock = store
+        .lock_migrations(c.tenant, node, migrations::LOCK_WAIT)
+        .await
+        .unwrap();
+    s.finish_restore(&c, &job, Outcome::FailedMaybeChanged, &mut lock)
         .await
         .unwrap_err();
     assert!(store.restoring(c.tenant, node).await.unwrap());
@@ -401,7 +419,7 @@ async fn a_failed_rollback_leaves_the_restore_unfinished() {
         s.get(&c, node).await.unwrap().status.state,
         ProviderState::Failed
     );
-    s.finish_restore(&c, &job, Outcome::FailedUnchanged)
+    s.finish_restore(&c, &job, Outcome::FailedUnchanged, &mut lock)
         .await
         .unwrap();
     assert!(!store.restoring(c.tenant, node).await.unwrap());

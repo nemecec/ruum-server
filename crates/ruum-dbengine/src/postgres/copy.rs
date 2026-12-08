@@ -2274,8 +2274,7 @@ pub(crate) async fn create_restore_point(
     register_staging(engine, &state.name, &snapshot).await?;
     let made = make_restore_point(engine, &state, &snapshot, last).await;
     if made.is_err() {
-        drop_snapshot(engine, &snapshot).await;
-        unregister_staging(engine, &state.name, &snapshot).await;
+        forget_copy(engine, &state.name, &snapshot).await;
     }
     made
 }
@@ -2458,14 +2457,26 @@ pub(crate) async fn drop_restore_point(
     Ok(())
 }
 
-async fn drop_snapshot(engine: &PostgresEngine, name: &str) {
-    if let Ok(mut admin) = engine.admin().await {
-        let _ = run(
+/// Drops the copy `name` if it exists; true when it is gone.
+async fn drop_snapshot(engine: &PostgresEngine, name: &str) -> bool {
+    match engine.admin().await {
+        Ok(mut admin) => run(
             &mut admin,
             "drop a snapshot",
             format!("drop database if exists {}", ident(name)),
         )
-        .await;
+        .await
+        .is_ok(),
+        Err(_) => false,
+    }
+}
+
+/// Drops the copy `name`, and only when it is gone takes its row out of the registry of `live`:
+/// a copy that could not be dropped stays registered, so the cap counts it and the sweep drops
+/// it later (review D-4 re-check, Kimi finding 5).
+async fn forget_copy(engine: &PostgresEngine, live: &str, name: &str) {
+    if drop_snapshot(engine, name).await {
+        unregister_staging(engine, live, name).await;
     }
 }
 
@@ -2482,7 +2493,10 @@ pub(crate) async fn restore_into_new(
     let _lifecycle = app_roles::lifecycle_lock(engine, &state.name).await?;
     let snapshot = {
         let _gate = engine.enter(&state).await?;
-        find_point(&restore_points(engine, &state.name).await?, at)?
+        let points = restore_points(engine, &state.name).await?;
+        // Room for the copy until it is handed over (review D-4 re-check, new defect 1).
+        crate::check_snapshot_capacity(points.len())?;
+        find_point(&points, at)?
     };
     let name = neutral_name("d_");
     let new_roles = setup::new_roles();
@@ -2490,8 +2504,7 @@ pub(crate) async fn restore_into_new(
     // leaves no copy that the cap and the sweep cannot see (review D-4, Kimi finding 5).
     register_staging(engine, &state.name, &name).await?;
     if let Err(e) = setup::create_closed_database(engine, &name, Some(&snapshot), true).await {
-        drop_snapshot(engine, &name).await;
-        unregister_staging(engine, &state.name, &name).await;
+        forget_copy(engine, &state.name, &name).await;
         return Err(e);
     }
     let made = async {
@@ -2522,7 +2535,7 @@ pub(crate) async fn restore_into_new(
     .await;
     if let Err(e) = made {
         setup::discard(engine, &name, &new_roles).await;
-        unregister_staging(engine, &state.name, &name).await;
+        forget_copy(engine, &state.name, &name).await;
         return Err(e);
     }
     // The registration must go before the copy is handed to the caller: a name left in the
@@ -2572,8 +2585,12 @@ pub(crate) async fn restore_in_place_keeping(
     db: &DatabaseRef,
     at: &RestorePointMark,
     key: &PseudonymKey,
-    safety: Option<&RestorePointMark>,
+    safety: Option<(&RestorePointMark, &dyn crate::Fence)>,
 ) -> Result<(), RestoreFailure> {
+    let (safety, fence) = match safety {
+        Some((mark, fence)) => (Some(mark), Some(fence)),
+        None => (None, None),
+    };
     let unchanged = |error| RestoreFailure {
         error,
         changed: false,
@@ -2592,6 +2609,11 @@ pub(crate) async fn restore_in_place_keeping(
         .map(|m| find_point(&points, m))
         .transpose()
         .map_err(unchanged)?;
+    // Room for the staging copy (review D-4 re-check, new defect 1). The rollback to the safety
+    // point is never refused: it may go one staging copy above the cap for its run.
+    if safety.is_some_and(|s| s != at) {
+        crate::check_snapshot_capacity(points.len()).map_err(unchanged)?;
+    }
     // The app roles of now stay (card D-5), not those of the restore point, and so does the
     // flag of a database in the trash.
     let (apps, apps_suspended) = async {
@@ -2676,11 +2698,21 @@ pub(crate) async fn restore_in_place_keeping(
     let guard = match prepared {
         Ok(guard) => guard,
         Err(e) => {
-            drop_snapshot(engine, &fresh).await;
-            unregister_staging(engine, &state.name, &fresh).await;
+            forget_copy(engine, &state.name, &fresh).await;
             return Err(unchanged(e));
         }
     };
+    // The caller's fence, under the lifecycle lock and right before the swap: a recovery of
+    // this restore waits for this lock, so a worker that lost its platform lock stops here
+    // (review D-4 re-check, Kimi finding 3).
+    if let Some(fence) = fence
+        && !fence.holds().await
+    {
+        let _ = resume(engine, &state.name).await;
+        drop(guard);
+        forget_copy(engine, &state.name, &fresh).await;
+        return Err(unchanged(EngineError::NotReady));
+    }
     let swapped = async {
         let mut admin = engine.admin().await?;
         run(
@@ -2702,8 +2734,7 @@ pub(crate) async fn restore_in_place_keeping(
         // Every name stays registered in the database that serves now, so nothing leaks.
         let _ = resume(engine, &state.name).await;
         drop(guard);
-        drop_snapshot(engine, &fresh).await;
-        unregister_staging(engine, &state.name, &fresh).await;
+        forget_copy(engine, &state.name, &fresh).await;
         return Err(RestoreFailure {
             error: e,
             changed: true,
@@ -2719,8 +2750,7 @@ pub(crate) async fn restore_in_place_keeping(
     if earlier.is_some() {
         keep_old_as_safety(engine, &state.name, &old, &leaving).await;
     } else {
-        drop_snapshot(engine, &old).await;
-        unregister_staging(engine, &state.name, &old).await;
+        forget_copy(engine, &state.name, &old).await;
     }
     opened.map_err(|error| RestoreFailure {
         error,
@@ -2735,38 +2765,17 @@ pub(crate) async fn restore_in_place_keeping(
 }
 
 /// After the swap of [`restore_in_place_keeping`]: `old` (the database as it was right before
-/// the swap) becomes the safety snapshot, and `earlier` (its snapshot before) goes. When `old`
-/// cannot be marked, the safety point names `earlier` again and `old` goes (the behaviour
-/// without `safety`). Best effort: a step left undone keeps every name registered in `live`.
+/// the swap) is the snapshot of the safety point already (the registry of `live` names it); mark
+/// it, then drop `earlier` (its snapshot before). When `old` cannot be marked, nothing is dropped
+/// (review D-4 re-check, Kimi finding 1): `old` holds the only copy of the writes since the
+/// safety point. It stays registered unmarked, which is safe: no reference names it, and every
+/// copy made from a snapshot is made live and gets an empty registry. `earlier` stays registered
+/// as a staging copy until the sweep drops it.
 async fn keep_old_as_safety(engine: &PostgresEngine, live: &str, old: &str, earlier: &str) {
     match mark_snapshot(engine, old).await {
-        Ok(()) => {
-            drop_snapshot(engine, earlier).await;
-            unregister_staging(engine, live, earlier).await;
-        }
+        Ok(()) => forget_copy(engine, live, earlier).await,
         Err(e) => {
-            tracing::warn!(database = %live, error = %e, "the database before the restore is not kept");
-            let reverted = async {
-                let mut conn = engine.dbhost(live).await?;
-                let r = run(
-                    &mut conn,
-                    "name the earlier safety snapshot again",
-                    format!(
-                        "begin; delete from ruum_meta.restore_points where snapshot = {e}; \
-                         update ruum_meta.restore_points set snapshot = {e} where snapshot = {o}; \
-                         commit",
-                        e = lens::literal(earlier),
-                        o = lens::literal(old),
-                    ),
-                )
-                .await;
-                let _ = conn.close().await;
-                r
-            }
-            .await;
-            if reverted.is_ok() {
-                drop_snapshot(engine, old).await;
-            }
+            tracing::warn!(database = %live, error = %e, "the database before the restore is kept unmarked");
         }
     }
 }

@@ -639,8 +639,9 @@ impl DatabaseEngine for PostgresEngine {
         at: &RestorePointMark,
         key: &PseudonymKey,
         safety: &RestorePointMark,
+        fence: &dyn crate::Fence,
     ) -> Result<(), crate::RestoreFailure> {
-        copy::restore_in_place_keeping(self, db, at, key, Some(safety)).await
+        copy::restore_in_place_keeping(self, db, at, key, Some((safety, fence))).await
     }
 
     async fn export(&self, db: &DatabaseRef, format: ExportFormat) -> Result<Export, EngineError> {

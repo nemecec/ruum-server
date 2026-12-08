@@ -534,7 +534,14 @@ impl DatabaseEngine for MemoryEngine {
         at: &RestorePointMark,
         key: &PseudonymKey,
         safety: &RestorePointMark,
+        fence: &dyn crate::Fence,
     ) -> Result<(), crate::RestoreFailure> {
+        if !fence.holds().await {
+            return Err(crate::RestoreFailure {
+                error: EngineError::NotReady,
+                changed: false,
+            });
+        }
         let (at, safety, key) = (at.clone(), safety.clone(), key.clone());
         // The safety point gets the database as it is right before the swap (its snapshot is
         // read first: `at` may be `safety`).
