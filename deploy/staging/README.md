@@ -1153,7 +1153,8 @@ certificate issuance need one host on a domain the person owns:
    sign-in from the last hour) and enable **Custom domains** (`custom_domains`) for the test space.
 2. **Deploy with custom domains enabled.** Render and roll out with
    `--set apps.customDomains.enabled=true` (adds the catch-all `https://` on-demand TLS block to
-   the edge Caddyfile and sets `RUUM_APPS_CUSTOM_DOMAINS=on` on `ruum-server`).
+   the edge Caddyfile, sets `RUUM_APPS_CUSTOM_DOMAINS=on` on `ruum-server` and
+   `RUUM_GATEWAY_CUSTOM_DOMAINS=on` on `ruum-gateway`).
 3. **Add the custom domain and create its two DNS records.** Call `POST /v1/apps/<app_id>/domains`
    with `{"host": "<your-host>"}`. The response returns two records to create in your DNS provider:
    - `CNAME` `<your-host>` -> `edge.apps.staging.ruumapps.net` (or the configured

@@ -32,6 +32,10 @@
 //!   route (never an environment value); without it telemetry batches fail closed.
 //!   `RUUM_GATEWAY_REPORTS_WIDGET_ENABLED` (`on`/`off`, default `off`): server switch for the
 //!   report widget button in `/.ruum/v1/script.js` (stays off until card G-4).
+//! - Custom domains (card W-5): `RUUM_GATEWAY_CUSTOM_DOMAINS` (`on`/`off`, default `off`): the
+//!   gateway resolves hosts outside the apps domain through `ruum_app_domain_lookup`. Off, every
+//!   such host gets the gateway's `404` at once, with no lookup (the chart turns it on with
+//!   `apps.customDomains.enabled`, together with `RUUM_APPS_CUSTOM_DOMAINS` of `ruum-server`).
 
 use ruum_gateway::core_api::HttpCore;
 use ruum_gateway::domains::PgCustomDomainLookup;
@@ -144,18 +148,21 @@ async fn run() -> Result<(), String> {
         report_widget_enabled: switch("RUUM_GATEWAY_REPORTS_WIDGET_ENABLED", false)?,
         ..TelemetryConfig::default()
     };
+    let mut gateway = Gateway::new(
+        config,
+        Arc::new(PgHostLookup::new(pool.clone())),
+        Arc::new(core),
+        tokens,
+        Arc::new(sites),
+    );
+    if switch("RUUM_GATEWAY_CUSTOM_DOMAINS", false)? {
+        gateway = gateway.with_custom_domains(Arc::new(PgCustomDomainLookup::new(pool)));
+    }
     let gw = Arc::new(
-        Gateway::new(
-            config,
-            Arc::new(PgHostLookup::new(pool.clone())),
-            Arc::new(core),
-            tokens,
-            Arc::new(sites),
-        )
-        .with_custom_domains(Arc::new(PgCustomDomainLookup::new(pool)))
-        .with_sandboxes(Arc::new(sandboxes), hold_config()?)
-        .with_proxy(proxy_config()?)
-        .with_telemetry(telemetry_sink, telemetry_config),
+        gateway
+            .with_sandboxes(Arc::new(sandboxes), hold_config()?)
+            .with_proxy(proxy_config()?)
+            .with_telemetry(telemetry_sink, telemetry_config),
     );
     let listener = tokio::net::TcpListener::bind(&bind)
         .await
