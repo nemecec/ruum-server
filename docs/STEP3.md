@@ -736,6 +736,17 @@ do not federate in the first version of federation (typed nodes are read-only pl
   `resolveIssueReceipt`, `decideIssueReveal`; the actor of a decision is `issue_receipt`). Public
   apps rate-limit reports per visitor and app. `reporter_email` is deleted 30 days after the issue
   closes.
+- **Receipts as built (X-2, run 26)**: receipt tokens are stored as hashes; the public receipt
+  paths answer with `Cache-Control: no-store` and are limited to 30 requests a minute per client;
+  a receipt lives 90 days (backlog P-186); the system lookup `ruum_issue_receipt_lookup`
+  returns only `(tenant_id, issue_node_id)`. The raw copy hold follows the issue's status through
+  O-3b's hold (a generation per report) and a sweep every 5 minutes over the reports of the last
+  31 days. A trashed open report issue keeps its hold until it is purged or the 30 days end, and
+  its receipt answers `404` meanwhile (backlog T-186). A reporter decision applies only when no
+  other decision came in since the receipt was read (`409 decision_changed`). The reveal e-mail
+  names the app and labels the reason as untrusted text, never a value or the token; it goes
+  through the mail outbox (English only, like the other platform mails). Revealed values and
+  `reporter_email` are not yet touched by the telemetry erasure (backlog P-187).
 - **Revealed values and agents** (review S2): a reporter's `include` or reveal shows the value to
   people with `edit`; agents that work on the issue see the pseudonym, unless the consent text
   says otherwise.
@@ -795,6 +806,18 @@ change (card V-1). Remix stays in the backlog.
   with API keys (`createAppApiKey`, at least 128 random bits, a gitleaks rule for
   `ruum_appkey_`), or the public (with platform approval). Agents use external APIs of live apps
   only when live use by agents arrives (S1).
+- **Partner keys as built (B-3a, run 26)**: a key is `ruum_appkey_` and 52 base32 characters (256
+  random bits), stored as a SHA-256 hash with an 18-character display prefix; users with `manage`
+  create keys for a live `external` + `http` API that lists `partners` in its audience; scopes a
+  subset of the API's, 1 to 6000 requests a minute (default 60), expiry 1 to 365 days (default
+  90). The gateway checks a key only on live apps that run a server (a static site or a preview
+  answers `403`), only on the app's apps-domain host (never on a custom domain until W-5 adds its
+  own test), refuses a malformed key before any lookup, and answers one `401` for unknown, other
+  tenant, other app, revoked and expired keys. It strips `Authorization` and sends `Ruum-User`
+  with `actor: partner`, `sub: partner:<key-id>`, `api` and `scopes`, no roles. Rate limits are
+  per gateway process. **Revocation is TTL-bound**: the gateway has no journal feed in
+  production, so a revoked key stops within the 3-second answer cache plus one request (backlog
+  T-190). Internal APIs (B-3b) and events (R-6) are still refused in a node22 manifest.
 - **Events**: an app publishes declared topics through the runtime API; subscribers get them at
   least once at a path, with retries, a dead-letter queue and replay (NATS JetStream; card R-6).
   Ruum's own events for nodes in a binding's scope come the same way.
@@ -1370,6 +1393,9 @@ Done when:   a call without a binding is refused at the network and at the gatew
 After:       B-1, G-3
 ```
 
+B-3 is split (run 26): **B-3a** (partner API keys at the edge) is built (migration 0034); **B-3b**
+(API bindings, scopes, the internal gateway headers and the chain) waits for G-3.
+
 ```markdown
 ID:          R-1
 Goal:        The RuntimeDriver trait (workload kinds service and job), the Builder trait, the
@@ -1511,6 +1537,9 @@ Done when:   T-6's report cases pass: an app script cannot read the preview, pos
              Also (run 25b): signed-in browser batches go through `ingest_visit`, so they keep a
              raw copy (backlog T-168), but only after the erasure job marks every app of the
              tenant, not only apps with keys (T-183, Kimi finding on O-3b).
+             Also (run 26): before G-4 calls `file_report`, a reopen with no raw copy keeps the
+             reporter e-mail deletion date, and report rows, revealed values and the reveal
+             mail have redacted `Debug` (T-200, Kimi findings on X-2).
 After:       G-1a, O-3, X-2
 ```
 
@@ -1612,6 +1641,9 @@ Done when:   a refused field cannot be asked again; an allowed field is decrypte
 After:       X-1, O-3
 ```
 
+X-2 is built (run 26, migration 0033). G-4 fills `issue_reports.raw_records` from the visit map
+and the member reporter path (backlog T-188).
+
 ```markdown
 ID:          L-1
 Goal:        Templates: listTemplates, getTemplate, createTemplate, the gallery folder with the
@@ -1651,6 +1683,11 @@ Done when:   only chosen items get the tuples; personal columns are hidden marke
 After:       restricted folders (decision 8), W-1, C-4; the narrower V-1a (items without
              children only, decision 0009-10) does not wait for restricted folders
 ```
+
+V-1a was built in run 26 for app items (`s3/v-1a`) but **not merged**: a fresh Kimi pass at the
+integration found two high findings (backlog T-199). Its draft refuses databases, because their
+branches are child nodes that would inherit the grant; public schemas need their own card
+(T-195).
 
 ```markdown
 ID:          M-2a
@@ -1764,11 +1801,39 @@ Choices of run 25b (O-3b and G-2; provisional, `docs/digests/2026-12-08-run25b.m
   marks only apps where the person already has keys. No production path writes a raw copy
   today, so the integration kept O-3b and made T-183 a condition of G-4.
 
+Choices of run 26 (D-4, X-2, B-3a, V-1a; provisional, `docs/digests/2026-12-09-run26.md`):
+
+- **Migration numbers follow `main`, dense** (0032 D-4, 0033 X-2, 0034 B-3a), not the planner's
+  per-card numbers (0036 to 0040); W-5 and V-1a, not merged, take the next free numbers.
+- **D-4**: restore points are full snapshots on the data cluster, 64 per database
+  (`RUUM_DATABASE_RESTORE_POINT_CAP`), named points at most a quarter, 7-day retention for every
+  reason; an in-place restore keeps the state right before the swap as its safety point; a
+  restored sibling is not a branch (`template.node_id` is not its parent). The numbers wait for
+  the person (backlog P-185).
+- **X-2**: receipts live 90 days (P-186); the previous release cannot decode the actor kind
+  `issue_receipt` and drops `issue_reveal` e-mails during the rollout, accepted for this release
+  (backlog T-184: a compatibility release before the next new kind). No production path files a
+  report yet (G-4), so the two findings of the integration's fresh Kimi pass (a reopen without
+  a raw copy drops the e-mail deletion date; `Debug` of report rows prints e-mail and revealed
+  values) are conditions of G-4 (T-200).
+- **B-3a**: revocation is bounded by the 3-second answer cache, not journal-fed (T-190); partner
+  keys are refused on static sites, previews and any host other than the app's apps-domain host;
+  rate limits per gateway process.
+- **V-1a is not merged** (T-199: a revoked public-apps approval does not close a `signed_in`
+  publication; a cleanup can raise an app from `platform` back to `public`). Its choices stand for
+  when it lands: app items only, databases wait for card V-1b (T-195); public visitors get no app
+  role until a small card decides it (T-194, P-188).
+- **W-5 is not merged** (a DNS error keeps a moved domain active, T-196). Its choice stands for
+  when it lands: certificates from the edge's on-demand TLS, not ACME in the gateway.
+
 Milestones after run 25: M1 and M2 are done. M3's cards are all merged (L-2 and W-2d in run 25):
 the template makes a database, an app with a ready preview and issue templates in one call; the
 publish of an app with migrations waits for W-3a-m, and the M3 benchmark task over MCP is not
 run yet (it also needs a person, P-173). M4 after run 25b: X-1, G-2 and O-3b (the second half
 of O-3) are merged; O-3a, X-2, G-4 and U-4b are open, and the report widget stays off until G-4.
+M4 after run 26: X-2 (receipts and reveal requests) is merged too, so X-1, X-2, G-2 and O-3b are
+done; O-3a (errors into issues), G-4 (the report origin) and U-4b (the report and receipt pages)
+are open. Not in a milestone: D-4 (step 2) and B-3a are merged; W-5 and V-1a are not.
 
 Migrations go through the queue: 0011 is the only migration of the step; a change during step 3
 is made in place by a migration task (it is not released), as in step 2.

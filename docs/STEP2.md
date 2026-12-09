@@ -1013,6 +1013,12 @@ run 25 integration): restore points are the engine's snapshots; `listDatabaseRes
 answers `window: null` (the contract allows it); `restoreDatabase` with `at` answers `422
 validation_failed` with hint `point_in_time_not_available` (a hint, no new code, decision 0006-9)
 until E-4; a 7-day retention sweep drops expired snapshots of every reason (backlog T-152).
+Built in run 26 (migration 0032, Postgres only): restore into a new node (a sibling that keeps
+the source's key) and in place (a safety point first; the state right before the swap stays as
+the safety point, so no app write is lost); interrupted restores are recovered; at most 64
+restore points per database, named points at most a quarter (backlog P-185);
+`docs/ops/runbooks/database.restore.md` has the failure states. SQLite restore points wait for
+E-3.
 
 ```markdown
 ID:          Q-1
