@@ -399,7 +399,7 @@ pub fn parse_key_cursor(c: &Cursor) -> Result<Uuid> {
 ///
 /// Every method takes a `TenantId` (or `Context`) and filters by `tenant_id` inside a tenant
 /// transaction (forced row-level security). Cross-tenant lookup by hash lives exclusively in
-/// migration 0038's `ruum_partner_key_lookup`, executed only by the gateway.
+/// migration 0034's `ruum_partner_key_lookup`, executed only by the gateway.
 #[async_trait]
 pub trait ApiKeyStore: Send + Sync {
     /// Inserts a partner API key and writes `app.api_key_created` in the same transaction.

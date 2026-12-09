@@ -1,9 +1,9 @@
 //! Partner API key lookup, cache and per-key rate limiter at the gateway edge (card B-3a;
-//! `docs/STEP3.md` "System lookups" and "Apps calling apps"; migration 0038; decision 0006-1).
+//! `docs/STEP3.md` "System lookups" and "Apps calling apps"; migration 0034; decision 0006-1).
 //!
 //! The gateway holds no tenant keys and no general system access:
 //! - [`PartnerKeyLookup`] resolves a key's 32-byte SHA-256 hash to `(tenant_id, key_id)` only
-//!   through `ruum_partner_key_lookup` (migration 0038, `SECURITY DEFINER`, executable only by
+//!   through `ruum_partner_key_lookup` (migration 0034, `SECURITY DEFINER`, executable only by
 //!   `ruum_gateway`).
 //! - [`PartnerKeyCache`] keeps lookup answers for at most [`crate::core_api::CHECK_TTL`] (3 s;
 //!   1 s for misses). [`crate::Gateway::invalidate_partner_key`] drops an entry at once, but in
