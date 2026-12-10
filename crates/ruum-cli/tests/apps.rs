@@ -18,7 +18,7 @@ use ruum_core::telemetry::{
 use ruum_core::{NodeId, TenantId, UserId};
 use serde_json::{Value, json};
 use std::time::Duration;
-use wiremock::matchers::{body_partial_json, method, path, query_param};
+use wiremock::matchers::{body_partial_json, method, path, query_param, query_param_is_missing};
 use wiremock::{Mock, MockServer, Request, ResponseTemplate};
 
 const KEY: &str = "ruum_agent_testkey";
@@ -520,7 +520,7 @@ fn packed_directory_unpacks_cleanly_in_ruum_core() {
     std::fs::write(dir.path().join("node_modules/a/index.js"), b"x").unwrap();
     std::fs::write(dir.path().join(".DS_Store"), b"x").unwrap();
 
-    let gz = ruum_cli::app::pack_dir_tar_gz(dir.path()).unwrap();
+    let gz = ruum_cli::app::pack_dir_tar_gz(dir.path()).unwrap().bytes;
     let limits = archive::Limits {
         max_total_bytes: 50 * 1024 * 1024,
         max_entry_bytes: 32 * 1024 * 1024,
@@ -848,6 +848,134 @@ async fn logs_forwards_filters_and_escapes_untrusted_ansi() {
     assert!(out.contains("WARN"), "{out}");
     assert!(out.contains("route=/checkout"), "{out}");
     assert!(out.contains("next cursor cur2"), "{out}");
+}
+
+/// A writer whose bytes stay readable after the command future is dropped (`--follow` never ends).
+#[derive(Clone, Default)]
+struct SharedOut(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
+
+impl std::io::Write for SharedOut {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.0.lock().unwrap().extend_from_slice(buf);
+        Ok(buf.len())
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+/// Runs a `--follow` command for the first poll only (the next poll is 5 s later) and returns
+/// what it printed.
+async fn run_mock_follow(server: &MockServer, dir: &tempfile::TempDir, args: &[&str]) -> String {
+    let creds = dir.path().join("creds.json").display().to_string();
+    let url = server.uri();
+    let mut all = vec!["--credentials", &creds, "--url", &url, "--api-key", KEY];
+    all.extend_from_slice(args);
+    let shared = SharedOut::default();
+    let mut out = shared.clone();
+    let res = tokio::time::timeout(Duration::from_secs(2), ruum_cli::run_args(all, &mut out)).await;
+    if let Ok(r) = res {
+        panic!("--follow must keep polling, it ended with {r:?}");
+    }
+    let bytes = shared.0.lock().unwrap().clone();
+    String::from_utf8(bytes).unwrap()
+}
+
+fn log_rec(at: &str, message: &str) -> Value {
+    json!({
+        "at": at, "level": "error", "origin": "backend", "deployment_id": DEP_ID,
+        "template": null, "message": message, "fields": {}, "trace_id": null, "route": null
+    })
+}
+
+#[tokio::test]
+async fn logs_follow_reads_every_page_of_new_records_oldest_first() {
+    let (server, dir) = mock_env().await;
+    let logs = format!("/v1/apps/{APP_ID}/logs");
+    Mock::given(method("GET"))
+        .and(path(logs.clone()))
+        .and(query_param("since", "2026-12-08T10:00:00Z"))
+        .and(query_param_is_missing("cursor"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "items": [log_rec("2026-12-08T10:00:03Z", "third"), log_rec("2026-12-08T10:00:02Z", "second")],
+            "next_cursor": "page2",
+            "content_trust": "untrusted"
+        })))
+        .expect(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path(logs.clone()))
+        .and(query_param("since", "2026-12-08T10:00:00Z"))
+        .and(query_param("cursor", "page2"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "items": [log_rec("2026-12-08T10:00:01Z", "first")],
+            "next_cursor": null,
+            "content_trust": "untrusted"
+        })))
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    let out = run_mock_follow(
+        &server,
+        &dir,
+        &[
+            "--json",
+            "app",
+            "logs",
+            "/Projects/planner",
+            "--since",
+            "2026-12-08T10:00:00Z",
+            "--limit",
+            "2",
+            "--follow",
+        ],
+    )
+    .await;
+    let messages: Vec<String> = out
+        .lines()
+        .map(|l| {
+            serde_json::from_str::<Value>(l).unwrap()["message"]
+                .as_str()
+                .unwrap()
+                .to_string()
+        })
+        .collect();
+    assert_eq!(messages, ["first", "second", "third"], "{out}");
+}
+
+#[tokio::test]
+async fn logs_follow_caps_the_pages_of_one_poll() {
+    let (server, dir) = mock_env().await;
+    Mock::given(method("GET"))
+        .and(path(format!("/v1/apps/{APP_ID}/logs")))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "items": [log_rec("2026-12-08T10:00:01Z", "same")],
+            "next_cursor": "again",
+            "content_trust": "untrusted"
+        })))
+        .expect(10)
+        .mount(&server)
+        .await;
+    let out = run_mock_follow(
+        &server,
+        &dir,
+        &[
+            "app",
+            "logs",
+            "/Projects/planner",
+            "--since",
+            "1h",
+            "--follow",
+        ],
+    )
+    .await;
+    assert_eq!(
+        out.lines().count(),
+        1,
+        "identical records print once: {out}"
+    );
 }
 
 #[tokio::test]
