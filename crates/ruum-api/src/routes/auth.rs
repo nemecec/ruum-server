@@ -192,6 +192,9 @@ pub struct LoginQuery {
     app_id: Option<String>,
     app_deployment: Option<String>,
     app_state: Option<String>,
+    /// Optional custom domain host of a live app origin (card W-5). Validated against the
+    /// tenant's active `app_domains` rows before redirecting; never allowed for previews.
+    app_host: Option<String>,
 }
 
 impl LoginQuery {
@@ -200,6 +203,7 @@ impl LoginQuery {
             || self.app_id.is_some()
             || self.app_deployment.is_some()
             || self.app_state.is_some()
+            || self.app_host.is_some()
     }
 }
 
@@ -255,6 +259,7 @@ async fn app_login(state: &AppState, headers: &HeaderMap, q: LoginQuery) -> ApiR
             app_id: None,
             app_deployment: None,
             app_state: None,
+            app_host: None,
         };
         return start_platform_login(state, headers, normal).await;
     };
@@ -287,15 +292,35 @@ async fn app_login(state: &AppState, headers: &HeaderMap, q: LoginQuery) -> ApiR
     } else {
         return Err(app_login_refused());
     };
-    let apps_domain = state
-        .services
-        .apps
-        .deps()
-        .config
-        .apps_domain
-        .trim_matches('.')
-        .to_ascii_lowercase();
-    let host = format!("{label}.{}.{apps_domain}", settings.slug);
+    let host = if let Some(raw_custom) = q.app_host.as_deref() {
+        // Custom domains serve live deployments only, never previews (card W-5).
+        if env != AppEnv::Live {
+            return Err(app_login_refused());
+        }
+        let custom = raw_custom.trim().trim_end_matches('.').to_ascii_lowercase();
+        if !ruum_core::apps::domains::is_valid_ascii_host(&custom) {
+            return Err(app_login_refused());
+        }
+        if !state
+            .services
+            .apps
+            .is_active_custom_domain(tenant, node, &custom)
+            .await?
+        {
+            return Err(app_login_refused());
+        }
+        custom
+    } else {
+        let apps_domain = state
+            .services
+            .apps
+            .deps()
+            .config
+            .apps_domain
+            .trim_matches('.')
+            .to_ascii_lowercase();
+        format!("{label}.{}.{apps_domain}", settings.slug)
+    };
     let code = state
         .services
         .identity
@@ -331,6 +356,7 @@ fn serde_urlencoded_query(q: &LoginQuery) -> String {
         ("app_id", &q.app_id),
         ("app_deployment", &q.app_deployment),
         ("app_state", &q.app_state),
+        ("app_host", &q.app_host),
     ] {
         if let Some(v) = v {
             s.append_pair(k, v);

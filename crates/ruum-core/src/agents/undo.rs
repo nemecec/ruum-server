@@ -437,6 +437,8 @@ pub async fn invert(s: &Services, ctx: &Context, e: &JournalEntry) -> Result<Opt
         // `undo_action` gives `None`: partner API key creation is users only, revocation is final
         // (card B-3a).
         AppApiKeyCreated | AppApiKeyRevoked => return Ok(None),
+        // `undo_action` gives `None`: custom domains need DNS proof (card W-5).
+        AppDomainAdded | AppDomainRemoved => return Ok(None),
         // `undo_action` gives `None` (card X-1).
         IssueCreated | IssueStatusChanged => return Ok(None),
         // `undo_action` gives `None`: a reveal request is a user's, a decision the reporter's

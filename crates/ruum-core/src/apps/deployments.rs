@@ -1653,6 +1653,9 @@ impl AppService {
     /// collection never holds up the expiry of previews.
     pub async fn run_sweeper(self: Arc<Self>, every: std::time::Duration) {
         tokio::spawn(self.clone().run_static_gc());
+        // The custom domain verifier (card W-5) asks DNS with timeouts: a task of its own, so a
+        // slow DNS server never holds up the expiry of previews.
+        tokio::spawn(self.clone().run_domain_verifier());
         loop {
             if let Err(e) = self.sweep_previews().await {
                 tracing::warn!(error = %e, "the preview sweeper failed");

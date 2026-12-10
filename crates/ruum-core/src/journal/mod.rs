@@ -97,6 +97,13 @@ pub enum EventType {
     AppApiKeyCreated,
     /// A partner API key was revoked (card B-3a). On the app node; the key ID and API only.
     AppApiKeyRevoked,
+    /// A custom domain was added to an app (card W-5). On the app node; the domain ID and host
+    /// only. It changes no person's or agent's view of any node, so it needs no feed rule of its
+    /// own.
+    AppDomainAdded,
+    /// A custom domain was removed from an app (card W-5). On the app node; the domain ID and
+    /// host only. Feeds the gateway's custom-domain cache invalidation.
+    AppDomainRemoved,
     /// A person confirmed the classes of telemetry fields (card O-2). On the app node, counts
     /// per class only; it changes no person's or agent's view of any node, so it needs no feed
     /// rule of its own.
@@ -172,6 +179,8 @@ impl EventType {
         EventType::AppSecretChanged,
         EventType::AppApiKeyCreated,
         EventType::AppApiKeyRevoked,
+        EventType::AppDomainAdded,
+        EventType::AppDomainRemoved,
         EventType::AppTelemetryFieldsConfirmed,
         EventType::AppApprovalDecided,
         EventType::IssueCreated,
@@ -224,6 +233,8 @@ impl EventType {
             AppSecretChanged => "app.secret_changed",
             AppApiKeyCreated => "app.api_key_created",
             AppApiKeyRevoked => "app.api_key_revoked",
+            AppDomainAdded => "app.domain_added",
+            AppDomainRemoved => "app.domain_removed",
             AppTelemetryFieldsConfirmed => "app.telemetry_fields_confirmed",
             AppApprovalDecided => "app.approval_decided",
             IssueCreated => "issue.created",
@@ -685,6 +696,10 @@ mod tests {
                     // Only a person creates partner API keys (`createAppApiKey` is users only,
                     // card B-3a), and a revoked key is never restored.
                     || matches!(e, EventType::AppApiKeyCreated | EventType::AppApiKeyRevoked)
+                    // Custom domains are not undone by `undoAgent`: adding a custom domain is
+                    // users only (and needs DNS proof), and removing one cannot restore a
+                    // verified domain without re-proving DNS (card W-5).
+                    || matches!(e, EventType::AppDomainAdded | EventType::AppDomainRemoved)
                     // The nodes of a setup have their own `node.created` entries, which an
                     // undo reverts; this entry on the project names counts only (card L-2).
                     || *e == EventType::TemplateInstantiated

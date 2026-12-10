@@ -553,6 +553,9 @@ fn with_gallery(mut state: AppState) -> AppState {
             Arc::new(TemplateService::new(Arc::new(g)))
         })
         .clone();
+    // Fixture tenants have custom domains approved, so the permission and isolation suites test
+    // addAppDomain / removeAppDomain with the server switch enabled (card W-5).
+    state.services.apps.set_custom_domains_enabled(true);
     state
 }
 
