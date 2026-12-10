@@ -106,7 +106,7 @@ describe('issues helpers (card U-4a)', () => {
     const secret = { $ruum: 'hidden' as const, class: 'secret' }
     const personal = { $ruum: 'hidden' as const, class: 'personal' }
     const other = { $ruum: 'hidden' as const }
-    const pseudo = { $ruum: 'pseudonym' as const, id: '8f3a91' }
+    const pseudo = { $ruum: 'pseudonym' as const, id: 'p_8f3a91' }
     const literal = { $ruum: 'literal' as const, value: 'raw' }
 
     expect(isHiddenMarker(secret)).toBe(true)

@@ -34,8 +34,8 @@ describe('issues UI (card U-4a)', () => {
     // Recent occurrences (`listIssueEvents`): stand-in chip and stack frame, untrusted plain text.
     const eventsList = await screen.findByRole('list', { name: 'Last occurrences' })
     expect(within(eventsList).getByText('Firefox 133')).toBeInTheDocument()
-    expect(within(eventsList).getByText('Stand-in 8f3a91')).toBeInTheDocument()
-    expect(within(eventsList).getByText('/plants')).toBeInTheDocument()
+    expect(within(eventsList).getByText('person 8f3a91')).toBeInTheDocument()
+    expect(within(eventsList).getAllByText('/plants')).toHaveLength(2)
   })
 
   it('filters by status, source, kind, and assignee, and clears filters from the empty state', async () => {
@@ -259,7 +259,7 @@ describe('issues UI (card U-4a)', () => {
         fields: {
           steps: { $ruum: 'hidden', class: 'secret' },
           expected: { $ruum: 'hidden', class: 'personal' },
-          actual: { $ruum: 'pseudonym', id: '9a1b2c' },
+          actual: { $ruum: 'pseudonym', id: 'p_9a1b2c' },
           app_version: { $ruum: 'literal', value: 'v2.1' },
         },
         body: 'Initial body',
@@ -271,14 +271,17 @@ describe('issues UI (card U-4a)', () => {
 
     const { user } = renderApp(`${team}/issues/${created.nodeId}`)
     expect(await screen.findByRole('heading', { name: 'Privacy check issue', level: 1 })).toBeInTheDocument()
-    expect(screen.getByText('Hidden (secret)')).toBeInTheDocument()
-    expect(screen.getByText('Hidden (personal)')).toBeInTheDocument()
-    expect(screen.getByText('Stand-in 9a1b2c')).toBeInTheDocument()
+    expect(screen.getByText('hidden: secret')).toBeInTheDocument()
+    expect(screen.getByText('hidden: personal')).toBeInTheDocument()
+    expect(screen.getByText('person 9a1b2c')).toBeInTheDocument()
     expect(screen.getByText('v2.1')).toBeInTheDocument()
     expect(screen.queryByRole('button', { name: /reveal|ask to see/i })).not.toBeInTheDocument()
 
-    // Editing keeps hidden/stand-in markers read-only and sends them back intact.
+    // `updateIssue` replaces all fields: with a hidden or stand-in value among them, the fields
+    // stay read-only and are never sent back, so the marker never overwrites the real value.
     await user.click(screen.getByRole('button', { name: 'Edit' }))
+    expect(screen.getByText('Some details are hidden from you, so you can change only the title and the description here.')).toBeInTheDocument()
+    expect(screen.queryByRole('textbox', { name: 'Steps to reproduce' })).not.toBeInTheDocument()
     const bodyInput = screen.getByLabelText('Description (optional)')
     await user.clear(bodyInput)
     await user.type(bodyInput, 'Updated body')
@@ -286,12 +289,37 @@ describe('issues UI (card U-4a)', () => {
 
     await waitFor(() => expect(screen.getByText('Updated body')).toBeInTheDocument())
     const patch = seen.find((r) => r.method === 'PATCH' && r.path === `/v1/issues/${created.nodeId}`)
-    expect((patch?.body as { fields: Record<string, unknown> }).fields).toMatchObject({
-      steps: { $ruum: 'hidden', class: 'secret' },
-      expected: { $ruum: 'hidden', class: 'personal' },
-      actual: { $ruum: 'pseudonym', id: '9a1b2c' },
-      app_version: 'v2.1',
+    expect(patch?.body).toEqual({ title: 'Privacy check issue', body: 'Updated body' })
+    expect(mockIssue(created.nodeId).content.fields.steps).toEqual({ $ruum: 'hidden', class: 'secret' })
+  })
+
+  it('edits and saves the value of a literal field, never the literal wrapper', async () => {
+    const seen = recordRequests()
+    const created = addMockIssue({
+      parentId: issueIds.folder,
+      content: {
+        title: 'Literal check issue',
+        status: 'open',
+        source: 'person',
+        template_ref: { template_id: 'gallery:issue-bug', version: '1.0.0' },
+        fields: { steps: 'Open it', actual: 'Blank', app_version: { $ruum: 'literal', value: 'v2.1' } },
+        body: '',
+        assignee: null,
+        links: {},
+        muted_until: null,
+      },
     })
+
+    const { user } = renderApp(`${team}/issues/${created.nodeId}`)
+    expect(await screen.findByRole('heading', { name: 'Literal check issue', level: 1 })).toBeInTheDocument()
+    expect(screen.getByText('v2.1')).toBeInTheDocument()
+    await user.click(screen.getByRole('button', { name: 'Edit' }))
+    expect(screen.getByRole('textbox', { name: 'App version' })).toHaveValue('v2.1')
+    await user.click(screen.getByRole('button', { name: 'Save' }))
+
+    await waitFor(() => expect(seen.some((r) => r.method === 'PATCH')).toBe(true))
+    const patch = seen.find((r) => r.method === 'PATCH' && r.path === `/v1/issues/${created.nodeId}`)
+    expect(patch?.body).toMatchObject({ fields: { steps: 'Open it', actual: 'Blank', app_version: 'v2.1' } })
   })
 
   it('opens an issue from Files and renders Estonian copy cleanly', async () => {
@@ -300,9 +328,11 @@ describe('issues UI (card U-4a)', () => {
     expect(await screen.findByRole('heading', { name: 'TypeError: plants is undefined', level: 1 })).toBeInTheDocument()
     first.unmount()
 
-    renderApp(`${app}/issues`, { locale: 'et' })
+    // Signed-in pages follow the person's language preference (src/test/render.tsx).
+    db.preferences = { locale: 'et' }
+    renderApp(`${app}/issues`)
     expect(await screen.findByRole('button', { name: 'Tahvel' })).toBeInTheDocument()
-    expect(screen.getByRole('button', { name: 'Uus teema' })).toBeInTheDocument()
+    expect(await screen.findByRole('button', { name: 'Uus teema' })).toBeInTheDocument()
     const list = await screen.findByRole('list', { name: 'Teemade loend' })
     expect(within(list).getByText('Leidis Ruum')).toBeInTheDocument()
   })

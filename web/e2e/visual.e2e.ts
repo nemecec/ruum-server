@@ -32,6 +32,8 @@ const claude = '0190a000-0000-7000-8000-000000000301'
 // The app of the mock API (src/mocks/apps.ts) and its ready preview.
 const gardenApp = '0190a000-0000-7000-8000-000000000e04'
 const gardenPreview = '0190a000-0000-7000-8000-000000000613'
+// The error issue of the mock API (src/mocks/issues.ts).
+const gardenError = '0190a000-0000-7000-8000-000000000f11'
 
 /** Waits until no region says "Loading..." and the mock API's latency has passed. */
 async function settle(page: Page) {
@@ -121,6 +123,9 @@ const screens: Screen[] = [
   { name: 'app', open: go(`${team}/apps/${gardenApp}`) },
   { name: 'app-preview', open: go(`${team}/apps/${gardenApp}/versions/${gardenPreview}`) },
   { name: 'app-settings', open: go(`${team}/apps/${gardenApp}/settings`) },
+  // Issues (card U-4a).
+  { name: 'issues', open: go(`${team}/apps/${gardenApp}/issues`) },
+  { name: 'issue', open: go(`${team}/issues/${gardenError}`) },
 ]
 
 for (const v of variants) {
@@ -222,7 +227,7 @@ test.describe('reflow 320', () => {
     await page.clock.setFixedTime(NOW)
   })
 
-  for (const s of screens.filter((x) => ['files', 'shared', 'trash', 'members', 'connect', 'account', 'agent', 'activity-log', 'app', 'app-preview'].includes(x.name))) {
+  for (const s of screens.filter((x) => ['files', 'shared', 'trash', 'members', 'connect', 'account', 'agent', 'activity-log', 'app', 'app-preview', 'issues', 'issue'].includes(x.name))) {
     test(s.name, async ({ page, context }) => {
       await context.addCookies([
         { name: 'ruum_mock_session', value: '1', domain: 'localhost', path: '/' },
