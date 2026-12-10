@@ -1232,16 +1232,8 @@ pub async fn ingest(gw: &Gateway, site: &Site, req: Request) -> Response {
         let template = ev.template.as_deref().map(|t| text(t, MAX_TEMPLATE_CHARS));
         let stack = ev.stack.as_deref().map(|s| text(s, MAX_STACK_CHARS));
         let mut fields = clean_fields(ev.fields, &needles);
-        if matches!(
-            ev.kind,
-            BrowserEventKind::Error
-                | BrowserEventKind::UnhandledRejection
-                | BrowserEventKind::ConsoleError
-        ) && let Some(family) = family
-            && (fields.len() < MAX_FIELDS || fields.contains_key("browser.name"))
-        {
-            fields.insert("browser.name".into(), BrowserFieldValue::Str(family.into()));
-        }
+        // The family travels in the request envelope; a page's own value never does.
+        fields.remove("browser.name");
         let trace_id = verified_trace_id(
             gw,
             site,
@@ -1266,6 +1258,7 @@ pub async fn ingest(gw: &Gateway, site: &Site, req: Request) -> Response {
         let count = cleaned.len() as u64;
         let out = BrowserTelemetryRequest {
             app_host: Some(site.name.clone()),
+            browser: family.map(str::to_owned),
             tenant_id: site.resolved.tenant_id,
             app_id: site.resolved.app_id,
             deployment_id: site.resolved.deployment_id,

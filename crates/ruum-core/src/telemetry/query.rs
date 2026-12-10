@@ -1052,6 +1052,14 @@ impl TelemetryService {
             .load(std::sync::atomic::Ordering::Relaxed)
     }
 
+    /// Batches that took an app's admission lock (tests).
+    #[cfg(test)]
+    pub(crate) fn monitoring_admissions(&self) -> usize {
+        self.monitor
+            .admissions
+            .load(std::sync::atomic::Ordering::Relaxed)
+    }
+
     /// The store the reads go to.
     pub fn store(&self) -> &Arc<dyn TelemetryStore> {
         &self.store

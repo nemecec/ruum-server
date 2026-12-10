@@ -468,6 +468,10 @@ pub mod wire {
         /// The resolved host of this app. Older gateways omit it.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         pub app_host: Option<String>,
+        /// The coarse browser family from the User-Agent (`Chrome`, `Firefox`, `Safari`,
+        /// `Edge`); the full User-Agent never leaves the gateway. Older gateways omit it.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub browser: Option<String>,
         /// The gateway-derived visit ID (hash of `__Host-ruum_visit`, never from the body).
         pub visit: String,
         /// The gateway-verified pairwise user subject (from the session or anonymous visit).

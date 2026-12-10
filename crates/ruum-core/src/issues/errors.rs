@@ -39,6 +39,43 @@ pub(crate) fn more_fp(received: OffsetDateTime) -> String {
 
 pub type HourlyCounts = BTreeMap<i64, i64>;
 
+/// Entries of the distinct-user sketch of one error group (KMV: the smallest per-issue keyed
+/// hashes). Up to this many users the count is exact; past it, an estimate (standard error
+/// about 6 %). The sketch is the only trace of the users in the platform database: no
+/// pseudonym is stored, the hashes of one person differ between issues, and the size is fixed
+/// (review of O-3a, finding 1).
+pub const USER_SKETCH: usize = 256;
+
+/// The 63-bit hash of a pseudonym in the sketch of one issue: BLAKE3 keyed by a key derived
+/// from the issue's node ID, so the same person has unrelated hashes in two issues.
+pub(crate) fn user_hash(node: NodeId, pseudonym: &str) -> i64 {
+    let key = blake3::derive_key("ruum.issue.users.v1", node.0.as_bytes());
+    let hash = blake3::keyed_hash(&key, pseudonym.as_bytes());
+    let mut first = [0u8; 8];
+    first.copy_from_slice(&hash.as_bytes()[..8]);
+    i64::try_from(u64::from_be_bytes(first) >> 1).expect("63 bits fit")
+}
+
+/// Adds the users to the sketch of `node` and returns the new distinct-user count.
+pub(crate) fn merge_users(sketch: &mut Vec<i64>, node: NodeId, users: &BTreeSet<String>) -> i32 {
+    sketch.extend(users.iter().map(|u| user_hash(node, u)));
+    sketch.sort_unstable();
+    sketch.dedup();
+    sketch.truncate(USER_SKETCH);
+    estimate_users(sketch)
+}
+
+/// The distinct-user count of a sketch: exact below [`USER_SKETCH`] entries, else the KMV
+/// estimate `(k - 1) / (k-th smallest hash as a fraction of the hash range)`.
+pub(crate) fn estimate_users(sketch: &[i64]) -> i32 {
+    if sketch.len() < USER_SKETCH {
+        return i32::try_from(sketch.len()).unwrap_or(i32::MAX);
+    }
+    let kth = sketch[USER_SKETCH - 1].max(1) as f64;
+    let estimate = (USER_SKETCH as f64 - 1.0) * (i64::MAX as f64) / kth;
+    estimate.min(f64::from(i32::MAX)) as i32
+}
+
 pub(crate) fn merge_hours(hours: &mut HourlyCounts, add: &HourlyCounts, now: OffsetDateTime) {
     let hour = now.unix_timestamp().div_euclid(3600);
     hours.retain(|h, _| (hour - 23..=hour).contains(h));
@@ -222,8 +259,11 @@ impl IssueService {
         })
     }
 
-    /// The caller serializes admission for this app. The hour and publish window use
-    /// receipt time, so an untrusted browser clock cannot spend another hour's budget.
+    /// The caller serializes admission for this app, unless `known` is the group of the
+    /// fingerprint, which the caller read without the lock: a known group needs no admission
+    /// (a regression re-reads the head and retries in [`Self::edit_group`]). The hour and
+    /// publish window use receipt time, so an untrusted browser clock cannot spend another
+    /// hour's budget.
     #[allow(clippy::too_many_arguments)]
     pub(crate) async fn route_error(
         &self,
@@ -234,6 +274,7 @@ impl IssueService {
         published: Option<OffsetDateTime>,
         allow_new: bool,
         parents: &mut Parents,
+        known: Option<IssueRow>,
     ) -> Result<Target> {
         let st = self.store();
         let ctx = app_context(id);
@@ -243,7 +284,11 @@ impl IssueService {
         let window =
             published.is_some_and(|p| received >= p && received < p + time::Duration::minutes(10));
         let deployment_fp = parent_fp('e', &id.deployment.to_string());
-        let row = if let Some(row) = st.error_group(id.tenant, id.app, g.fp).await? {
+        let known = match known {
+            Some(row) => Some(row),
+            None => st.error_group(id.tenant, id.app, g.fp).await?,
+        };
+        let row = if let Some(row) = known {
             row
         } else if !allow_new {
             self.cached_parent(s, id, parents, &more_fp(received), MORE_TITLE)
@@ -378,5 +423,38 @@ impl IssueService {
             }
         }
         Err(super::store::changed())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Review of O-3a, finding 1: the sketch has a fixed size, holds no pseudonym, keys its
+    /// hashes per issue, counts exactly up to its size and estimates past it.
+    #[test]
+    fn the_user_sketch_is_bounded_holds_no_pseudonym_and_is_keyed_per_issue() {
+        // A fixed issue keeps the estimate deterministic (its standard error is about 6 %).
+        let node = NodeId(Uuid::from_u128(0x0193_0000_0000_7000_8000_0000_0000_0001));
+        let users: BTreeSet<String> = (0..20_000).map(|i| format!("p_user{i:06}")).collect();
+        let mut sketch = Vec::new();
+        let small: BTreeSet<String> = users.iter().take(100).cloned().collect();
+        assert_eq!(merge_users(&mut sketch, node, &small), 100);
+        // Merging the same users again counts nobody twice.
+        assert_eq!(merge_users(&mut sketch, node, &small), 100);
+        let estimate = merge_users(&mut sketch, node, &users);
+        assert_eq!(sketch.len(), USER_SKETCH);
+        assert!(
+            (16_000..=24_000).contains(&estimate),
+            "estimate {estimate} of 20000"
+        );
+        let stored = format!("{sketch:?}");
+        assert!(!stored.contains("p_user"));
+        let other = NodeId::new();
+        assert_ne!(
+            user_hash(node, "p_user000001"),
+            user_hash(other, "p_user000001")
+        );
+        assert!(sketch.iter().all(|h| *h >= 0));
     }
 }

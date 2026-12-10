@@ -21,8 +21,24 @@ pub(super) const PUBLISH: &str = "ruum.issue.publish";
 const EVENT: &str = "ruum.issue.event";
 const FRAMES: &str = "ruum.issue.frames";
 const USER: &str = "ruum.issue.user";
+/// Set on a record whose deployment declares source maps that were not read for this batch:
+/// its frames may be minified, so its fingerprint is not used to open a group (review of
+/// O-3a, finding 4).
+pub(super) const UNMAPPED: &str = "ruum.issue.unmapped";
 const VERSION: &str = "ruum.issue.version";
 const KIND: &str = "ruum.issue.type";
+/// The coarse browser family of a browser record: written by the core after classification,
+/// only from the gateway's request envelope and only a value of [`BROWSER_FAMILIES`] (review
+/// of O-3a, finding 5). A page cannot set it (`ruum.*` attributes of records are dropped).
+pub(super) const BROWSER: &str = "ruum.browser.name";
+/// The browser families the gateway derives from the User-Agent.
+pub(super) const BROWSER_FAMILIES: [&str; 4] = ["Chrome", "Firefox", "Safari", "Edge"];
+
+/// The allow-listed family, or `None`.
+pub(super) fn browser_family(name: Option<&str>) -> Option<&'static str> {
+    let name = name?;
+    BROWSER_FAMILIES.into_iter().find(|f| *f == name)
+}
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 struct Frame {
@@ -102,6 +118,20 @@ fn field<'a>(r: &'a StoredLog, key: &str) -> Option<&'a StoredValue> {
 
 fn text<'a>(r: &'a StoredLog, key: &str) -> Option<&'a str> {
     field(r, key).and_then(StoredValue::as_text)
+}
+
+/// The type of an error in one form for every field class: its pseudonym (the same key as
+/// the classifier's), so a readable and a pseudonymized type give the same fingerprint.
+fn canonical(v: &StoredValue, privacy: &HmacPseudonymizer) -> Option<String> {
+    let p = match v {
+        StoredValue::Text(s) => privacy.pseudonym(&SqlValue::Text(s)),
+        StoredValue::Int(i) => privacy.pseudonym(&SqlValue::Int(*i)),
+        StoredValue::Float(f) => privacy.pseudonym(&SqlValue::Float8(*f)),
+        StoredValue::Bool(b) => privacy.pseudonym(&SqlValue::Bool(*b)),
+        StoredValue::Pseudonym(p) => return Some(p.id().to_owned()),
+        StoredValue::Hidden(_) => return None,
+    };
+    Some(p.id().to_owned())
 }
 
 fn standard_exception(s: &str) -> Option<&'static str> {
@@ -249,25 +279,31 @@ fn fingerprint(kind: &str, template: &str, frames: &[Frame]) -> String {
 /// and at most [`DEPLOYMENT_CACHE`] decoded map sets are kept across tenants (each at most
 /// 2 MiB of map text and 64,000 segments).
 const DEPLOYMENT_CACHE: usize = 32;
-/// The most cached deployments of one tenant.
+/// The most cached deployments of one tenant in one environment: previews (frequent during
+/// agent work) never evict the live maps of their tenant.
 const TENANT_CACHE: usize = 4;
 /// The longest wait for the archive slot; then the batch goes on with unmapped frames.
 const ARCHIVE_WAIT: std::time::Duration = std::time::Duration::from_secs(5);
-/// One archive read per tenant per interval (on one replica).
+/// One archive read per tenant and environment per interval (on one replica).
 const ARCHIVE_READ_INTERVAL: std::time::Duration = std::time::Duration::from_secs(10);
 /// How long a failed source map read is remembered before the next batch tries again.
 const FAILED_MAP_RETRY: std::time::Duration = std::time::Duration::from_secs(60);
 struct Deployment {
     maps: Maps,
+    /// The deployment declares source maps, but they were not read (busy slot, read rate or
+    /// a failed read): frames may be minified.
+    maps_missing: bool,
     published: Option<OffsetDateTime>,
     version: Option<Uuid>,
 }
 /// Cached deployments, oldest first; a failed map read has an expiry.
 type DeploymentCache = VecDeque<(SourceIdentity, Arc<Deployment>, Option<std::time::Instant>)>;
-/// Queue length of one counter worker (messages).
+/// Queue length of one tenant's counter worker (messages).
 const COUNTER_QUEUE: usize = 64;
-/// Counter worker shards (by tenant).
-const COUNTER_WORKERS: usize = 8;
+/// Counter transactions that run at once on one replica (all tenants; a fair FIFO queue).
+const FLUSH_SLOTS: usize = 8;
+/// A tenant's counter worker stops after this long without counts.
+const WORKER_IDLE: std::time::Duration = std::time::Duration::from_secs(30);
 /// The most group and user entries one flush merges (and one request message holds).
 const FLUSH_ENTRIES: usize = 1024;
 /// The longest wait for counter queue space before a batch is stored.
@@ -276,16 +312,28 @@ const QUEUE_WAIT: std::time::Duration = std::time::Duration::from_secs(10);
 const ACK_WAIT: std::time::Duration = std::time::Duration::from_secs(30);
 type Rows = HashMap<(TenantId, NodeId), Counts>;
 struct Message(Rows, oneshot::Sender<bool>);
+/// The live counter worker of each tenant (its generation and queue).
+type Workers = std::sync::Mutex<HashMap<TenantId, (u64, mpsc::Sender<Message>)>>;
+
+/// Queue space of one batch, reserved before its errors are routed (see [`Monitor::reserve`]).
+pub(super) struct Reserved(Vec<mpsc::OwnedPermit<Message>>);
 
 pub(super) struct Monitor {
     #[cfg(test)]
     pub(super) flushes: Arc<std::sync::atomic::AtomicUsize>,
+    /// Batches that took an app's admission lock.
+    #[cfg(test)]
+    pub(super) admissions: std::sync::atomic::AtomicUsize,
     archive_slot: Arc<tokio::sync::Semaphore>,
     deployments: Mutex<DeploymentCache>,
-    archive_reads: Mutex<HashMap<TenantId, std::time::Instant>>,
-    /// Counter workers, one per tenant shard, so one tenant's flushes cannot hold every other
-    /// tenant behind them (Kimi review 1, finding 2).
-    senders: Vec<tokio::sync::OnceCell<mpsc::Sender<Message>>>,
+    archive_reads: Mutex<HashMap<(TenantId, Environment), std::time::Instant>>,
+    /// One counter worker and queue per tenant (started on demand, stopped when idle), so a
+    /// tenant that fills its queue waits only for itself; the workers share [`FLUSH_SLOTS`]
+    /// in FIFO order and each holds at most one (Kimi review 1, finding 2; Kimi re-check 4,
+    /// finding 2).
+    workers: Arc<Workers>,
+    generation: std::sync::atomic::AtomicU64,
+    flush_slots: Arc<tokio::sync::Semaphore>,
 }
 
 impl Monitor {
@@ -293,10 +341,14 @@ impl Monitor {
         Self {
             #[cfg(test)]
             flushes: Default::default(),
+            #[cfg(test)]
+            admissions: Default::default(),
             archive_slot: Arc::new(tokio::sync::Semaphore::new(1)),
             deployments: Mutex::new(VecDeque::new()),
             archive_reads: Mutex::new(HashMap::new()),
-            senders: (0..COUNTER_WORKERS).map(|_| Default::default()).collect(),
+            workers: Default::default(),
+            generation: Default::default(),
+            flush_slots: Arc::new(tokio::sync::Semaphore::new(FLUSH_SLOTS)),
         }
     }
 
@@ -325,13 +377,15 @@ impl Monitor {
         else {
             let data = Deployment {
                 maps: Maps::default(),
+                maps_missing: false,
                 published: None,
                 version: None,
             };
             return Ok(self.remember(id, data, None).await);
         };
-        let plain = |maps| Deployment {
+        let plain = |maps, maps_missing| Deployment {
             maps,
+            maps_missing,
             published: d.published_at,
             version: d.version_id.map(|v| v.0),
         };
@@ -340,7 +394,7 @@ impl Monitor {
             .as_ref()
             .is_some_and(|m| m.pointer("/telemetry/source_maps").is_some());
         if !declares_maps {
-            return Ok(self.remember(id, plain(Maps::default()), None).await);
+            return Ok(self.remember(id, plain(Maps::default(), false), None).await);
         }
         // One archive read at a time; a waiter checks the cache again after it gets the slot,
         // so concurrent cold batches of one deployment read its archive once (Kimi review 1,
@@ -356,32 +410,34 @@ impl Monitor {
             return Ok(d);
         }
         let slot = match slot {
-            Some(slot) if self.may_read_archive(id.tenant).await => slot,
+            Some(slot) if self.may_read_archive(id).await => slot,
             _ => {
                 tracing::debug!(tenant = %id.tenant, app = %id.app,
                     "source map read skipped (busy or rate limited)");
-                return Ok(Arc::new(plain(Maps::default())));
+                return Ok(Arc::new(plain(Maps::default(), true)));
             }
         };
         // A map that cannot be read leaves the frames as they are: the errors are still stored
         // and counted (never dropped for a map). The failure is cached for FAILED_MAP_RETRY, so
         // a broken archive or blob store is not read per batch.
-        let (maps, until) = match Maps::load(services, &d, slot).await {
-            Ok(maps) => (maps, None),
+        let (maps, missing, until) = match Maps::load(services, &d, slot).await {
+            Ok(maps) => (maps, false, None),
             Err(e) => {
                 tracing::warn!(tenant = %id.tenant, app = %id.app, error = %e,
                     "source maps of a deployment could not be read");
                 (
                     Maps::default(),
+                    true,
                     Some(std::time::Instant::now() + FAILED_MAP_RETRY),
                 )
             }
         };
-        Ok(self.remember(id, plain(maps), until).await)
+        Ok(self.remember(id, plain(maps, missing), until).await)
     }
 
-    /// Caches a deployment: at most [`TENANT_CACHE`] entries per tenant (its oldest goes
-    /// first), so one tenant's turnover never evicts the others' maps or failure entries.
+    /// Caches a deployment: at most [`TENANT_CACHE`] entries per tenant and environment (its
+    /// oldest goes first), so one tenant's turnover never evicts the others' maps or failure
+    /// entries, and a tenant's previews never evict its live maps.
     async fn remember(
         &self,
         id: &SourceIdentity,
@@ -393,10 +449,12 @@ impl Monitor {
         cache.retain(|(s, _, _)| s != id);
         if cache
             .iter()
-            .filter(|(s, _, _)| s.tenant == id.tenant)
+            .filter(|(s, _, _)| s.tenant == id.tenant && s.environment == id.environment)
             .count()
             >= TENANT_CACHE
-            && let Some(i) = cache.iter().position(|(s, _, _)| s.tenant == id.tenant)
+            && let Some(i) = cache
+                .iter()
+                .position(|(s, _, _)| s.tenant == id.tenant && s.environment == id.environment)
         {
             cache.remove(i);
         }
@@ -407,16 +465,17 @@ impl Monitor {
         data
     }
 
-    async fn may_read_archive(&self, tenant: TenantId) -> bool {
+    async fn may_read_archive(&self, id: &SourceIdentity) -> bool {
+        let key = (id.tenant, id.environment);
         let now = std::time::Instant::now();
         let mut reads = self.archive_reads.lock().await;
         if reads.len() > 1024 {
             reads.retain(|_, at| now.duration_since(*at) < ARCHIVE_READ_INTERVAL);
         }
-        match reads.get(&tenant) {
+        match reads.get(&key) {
             Some(at) if now.duration_since(*at) < ARCHIVE_READ_INTERVAL => false,
             _ => {
-                reads.insert(tenant, now);
+                reads.insert(key, now);
                 true
             }
         }
@@ -446,6 +505,9 @@ impl Monitor {
         let mut created = 0;
         let mut parents = crate::issues::errors::Parents::new();
         let mut more: Option<Target> = None;
+        // Fingerprints of unmapped frames without a group, and their records.
+        let mut unrouted: BTreeSet<String> = BTreeSet::new();
+        let mut skipped = 0usize;
         for r in logs.iter_mut().filter(|r| eligible(r)) {
             // Error.name of a standard JS error often arrives only in the first stack line.
             let exception = text(r, "exception.stacktrace")
@@ -517,8 +579,10 @@ impl Monitor {
                     "Exception"
                 },
             );
+            // One form for both classes of the type (Kimi re-check 4, finding 4): a readable type
+            // hashes as its pseudonym, so confirming the field `normal` keeps its groups.
             let kind = field(r, "exception.type")
-                .and_then(StoredValue::match_text)
+                .and_then(|v| canonical(v, privacy))
                 .unwrap_or_else(|| default.to_owned());
             let display: String = text(r, "exception.type")
                 .unwrap_or(default)
@@ -538,16 +602,11 @@ impl Monitor {
                 .unwrap_or_else(|| display.to_owned());
             let display = display.as_str();
             let fp = fingerprint(&kind, &normalized, &frames);
-            if !targets.contains_key(&fp) {
-                if guards.is_none() {
-                    guards = Some(
-                        services
-                            .issues
-                            .store()
-                            .lock_error_groups(id.tenant, id.app)
-                            .await?,
-                    );
-                }
+            // Maps declared but not read: the frames may be minified, so this fingerprint may
+            // differ from the mapped one. It counts under a group that already has it, and
+            // never opens one (review of O-3a, finding 4).
+            let unmapped = dep.maps_missing && !frames.is_empty();
+            if !targets.contains_key(&fp) && !unrouted.contains(&fp) {
                 let title = if normalized.is_empty() || normalized == "{}" {
                     display.to_owned()
                 } else {
@@ -566,43 +625,79 @@ impl Monitor {
                     browser: is_browser_log(r),
                 };
                 let target = if targets.len() >= MAX_ROUTED_PER_BATCH {
-                    match &more {
-                        Some(t) => Target {
+                    if unmapped {
+                        None
+                    } else if let Some(t) = &more {
+                        Some(Target {
                             node: t.node,
                             created: false,
                             fingerprint: t.fingerprint.clone(),
                             publish: None,
-                        },
-                        None => {
-                            let t = services
-                                .issues
-                                .more_errors(services, id, received, &mut parents)
-                                .await?;
-                            more = Some(Target {
-                                node: t.node,
-                                created: false,
-                                fingerprint: t.fingerprint.clone(),
-                                publish: None,
-                            });
-                            t
-                        }
+                        })
+                    } else {
+                        self.admit(services, id, &mut guards).await?;
+                        let t = services
+                            .issues
+                            .more_errors(services, id, received, &mut parents)
+                            .await?;
+                        more = Some(Target {
+                            node: t.node,
+                            created: false,
+                            fingerprint: t.fingerprint.clone(),
+                            publish: None,
+                        });
+                        Some(t)
                     }
                 } else {
-                    services
-                        .issues
-                        .route_error(
-                            services,
-                            id,
-                            &group,
-                            received,
-                            dep.published,
-                            created < MAX_NEW_GROUPS_PER_BATCH,
-                            &mut parents,
+                    // A known group needs no admission lock (review of O-3a, finding 3): the
+                    // lock is taken only for a fingerprint without a group, and route_error
+                    // looks again under it.
+                    let known = if guards.is_none() || unmapped {
+                        services
+                            .issues
+                            .store()
+                            .error_group(id.tenant, id.app, &fp)
+                            .await?
+                    } else {
+                        None
+                    };
+                    if unmapped && known.is_none() {
+                        None
+                    } else {
+                        if known.is_none() {
+                            self.admit(services, id, &mut guards).await?;
+                        }
+                        Some(
+                            services
+                                .issues
+                                .route_error(
+                                    services,
+                                    id,
+                                    &group,
+                                    received,
+                                    dep.published,
+                                    created < MAX_NEW_GROUPS_PER_BATCH,
+                                    &mut parents,
+                                    known,
+                                )
+                                .await?,
                         )
-                        .await?
+                    }
                 };
-                created += usize::from(target.created);
-                targets.insert(fp.clone(), target);
+                match target {
+                    Some(target) => {
+                        created += usize::from(target.created);
+                        targets.insert(fp.clone(), target);
+                    }
+                    None => {
+                        unrouted.insert(fp.clone());
+                    }
+                }
+            }
+            if unrouted.contains(&fp) {
+                r.attributes.push(StoredAttribute::text(UNMAPPED, "true"));
+                skipped += 1;
+                continue;
             }
             let target = &targets[&fp];
             let user = subject
@@ -636,63 +731,139 @@ impl Monitor {
             };
             add(&mut rows, (id.tenant, target.node), counts);
         }
+        if skipped > 0 {
+            tracing::info!(tenant = %id.tenant, app = %id.app, records = skipped,
+                "errors with unmapped frames were stored without an issue (source maps not read)");
+        }
         Ok(rows)
     }
 
-    async fn sender(&self, services: &crate::Services, tenant: TenantId) -> &mpsc::Sender<Message> {
-        let shard = tenant.0.as_u128() as usize % self.senders.len();
-        self.senders[shard]
-            .get_or_init(|| async {
-                let (tx, rx) = mpsc::channel(COUNTER_QUEUE);
-                tokio::spawn(count_worker(
-                    services.issues.store().clone(),
-                    rx,
-                    #[cfg(test)]
-                    self.flushes.clone(),
-                ));
-                tx
-            })
-            .await
+    /// Takes the app's admission lock for the rest of the batch, once.
+    async fn admit(
+        &self,
+        services: &crate::Services,
+        id: &SourceIdentity,
+        guards: &mut Option<Box<dyn Send>>,
+    ) -> Result<()> {
+        if guards.is_none() {
+            #[cfg(test)]
+            self.admissions
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            *guards = Some(
+                services
+                    .issues
+                    .store()
+                    .lock_error_groups(id.tenant, id.app)
+                    .await?,
+            );
+        }
+        Ok(())
     }
 
-    /// Stores the batch, then hands its counts to the tenant's counter worker.
+    /// The queue of the tenant's counter worker; starts the worker when it has none.
+    fn sender(&self, services: &crate::Services, tenant: TenantId) -> mpsc::Sender<Message> {
+        let mut workers = self.workers.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some((_, tx)) = workers.get(&tenant)
+            && !tx.is_closed()
+        {
+            return tx.clone();
+        }
+        let generation = self
+            .generation
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let (tx, rx) = mpsc::channel(COUNTER_QUEUE);
+        workers.insert(tenant, (generation, tx.clone()));
+        tokio::spawn(count_worker(
+            services.issues.store().clone(),
+            Worker {
+                tenant,
+                generation,
+                workers: self.workers.clone(),
+                slots: self.flush_slots.clone(),
+                #[cfg(test)]
+                flushes: self.flushes.clone(),
+            },
+            rx,
+        ));
+        tx
+    }
+
+    /// Reserves queue space for the counts of a batch before its errors are routed to issues
+    /// and before it is stored, so a busy queue (`503`) leaves no issue write behind (Kimi
+    /// re-check 4, finding 1). The space is an upper bound of the messages [`chunk`] makes: at
+    /// most 2 entries (a group and a user) per eligible record, at least `FLUSH_ENTRIES - 1`
+    /// entries per message but the last. The queue is the tenant's own, so only the tenant's
+    /// own batches can keep it full.
+    pub(super) async fn reserve(
+        &self,
+        services: &crate::Services,
+        source: &SourceIdentity,
+        logs: &[StoredLog],
+    ) -> Result<Option<Reserved>> {
+        let eligible = logs.iter().filter(|r| eligible(r)).count();
+        if eligible == 0 || source.environment != Environment::Live {
+            return Ok(None);
+        }
+        let n = (2 * eligible / (FLUSH_ENTRIES - 24) + 2).min(COUNTER_QUEUE);
+        let reserve = async {
+            for _ in 0..2 {
+                // A worker that stopped as idle closes its queue: take the new one.
+                let sender = self.sender(services, source.tenant);
+                let mut permits = Vec::with_capacity(n);
+                for _ in 0..n {
+                    match sender.clone().reserve_owned().await {
+                        Ok(p) => permits.push(p),
+                        Err(_) => break,
+                    }
+                }
+                if permits.len() == n {
+                    return Ok(Reserved(permits));
+                }
+            }
+            Err(worker_stopped())
+        };
+        tokio::time::timeout(QUEUE_WAIT, reserve)
+            .await
+            .map_err(|_| counts_busy())?
+            .map(Some)
+    }
+
+    /// Stores the batch, then hands its counts to the tenant's counter worker through the
+    /// space of [`Self::reserve`].
     ///
     /// The counts are statistics next to the stored records, not records: once the records are
     /// stored, a count that cannot be written is logged and dropped, never retried through a
     /// failed ingest (a retried batch would count its other groups twice; Kimi re-check 2,
-    /// finding 3). Every wait is bounded: queue space is reserved before storage (busy: `503`,
-    /// nothing stored), and the caller waits at most [`ACK_WAIT`] for the flush.
+    /// finding 3). The caller waits at most [`ACK_WAIT`] for the flush.
     pub(super) async fn write(
         &self,
-        services: &crate::Services,
         store: &dyn TelemetryStore,
         source: &SourceIdentity,
         batch: ClassifiedBatch,
         rows: Rows,
+        reserved: Option<Reserved>,
     ) -> Result<()> {
-        if rows.is_empty() {
+        let Some(Reserved(permits)) = reserved.filter(|_| !rows.is_empty()) else {
+            if !rows.is_empty() {
+                tracing::warn!(tenant = %source.tenant, app = %source.app,
+                    "monitoring counts without queue space were not written");
+            }
             return store.write(source, batch).await;
-        }
+        };
         let mut chunks = chunk(rows);
-        // At most 2 entries per record and 10,000 records per batch give 20 chunks; more are
+        // More messages than reserved (not expected: the reservation is an upper bound) are
         // merged into the last one rather than refused.
-        while chunks.len() > COUNTER_QUEUE {
+        while chunks.len() > permits.len() {
             let extra = chunks.pop().expect("more than one chunk");
             let last = chunks.last_mut().expect("one chunk");
             for (key, counts) in extra {
                 add(last, key, counts);
             }
         }
-        let sender = self.sender(services, source.tenant).await;
-        // Queue space for every chunk before storage; once write succeeds, submitting the
-        // counts has no cancellation point.
-        let permits = tokio::time::timeout(QUEUE_WAIT, sender.reserve_many(chunks.len()))
-            .await
-            .map_err(|_| counts_busy())?
-            .map_err(|_| worker_stopped())?;
         store.write(source, batch).await?;
+        // Submitting the counts has no cancellation point once the batch is stored.
         let mut acks = Vec::with_capacity(chunks.len());
-        for (permit, rows) in permits.zip(chunks) {
+        for (permit, rows) in permits.into_iter().zip(chunks) {
             let (reply, result) = oneshot::channel();
             permit.send(Message(rows, reply));
             acks.push(result);
@@ -773,19 +944,49 @@ fn add(rows: &mut Rows, key: (TenantId, NodeId), count: Counts) {
     }
 }
 
+/// What a tenant's counter worker needs besides its store and queue.
+struct Worker {
+    tenant: TenantId,
+    generation: u64,
+    workers: Arc<Workers>,
+    slots: Arc<tokio::sync::Semaphore>,
+    #[cfg(test)]
+    flushes: Arc<std::sync::atomic::AtomicUsize>,
+}
+
 async fn count_worker(
     store: Arc<dyn crate::issues::store::IssueStore>,
+    w: Worker,
     mut rx: mpsc::Receiver<Message>,
-    #[cfg(test)] flushes: Arc<std::sync::atomic::AtomicUsize>,
 ) {
     let writer = Uuid::now_v7();
     let mut pending: Option<Message> = None;
+    let mut closing = false;
     loop {
         let first = match pending.take() {
             Some(m) => m,
-            None => match rx.recv().await {
+            None if closing => match rx.recv().await {
                 Some(m) => m,
                 None => break,
+            },
+            None => match tokio::time::timeout(WORKER_IDLE, rx.recv()).await {
+                Ok(Some(m)) => m,
+                Ok(None) => break,
+                Err(_) => {
+                    // Idle: leave the map, then close the queue and drain what was reserved
+                    // before (a new batch starts a new worker).
+                    let mut workers = w.workers.lock().unwrap_or_else(|e| e.into_inner());
+                    if workers
+                        .get(&w.tenant)
+                        .is_some_and(|(g, _)| *g == w.generation)
+                    {
+                        workers.remove(&w.tenant);
+                    }
+                    drop(workers);
+                    rx.close();
+                    closing = true;
+                    continue;
+                }
             },
         };
         let mut rows = Rows::new();
@@ -824,11 +1025,17 @@ async fn count_worker(
             let batch_id = Uuid::now_v7();
             for attempt in 1..=3 {
                 #[cfg(test)]
-                flushes.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                match store
-                    .count_errors(tenant, node, writer, batch_id, &counts)
-                    .await
-                {
+                w.flushes.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                // One slot per transaction: tenants take turns (FIFO), each holds one at most.
+                let result = match w.slots.acquire().await {
+                    Ok(_slot) => {
+                        store
+                            .count_errors(tenant, node, writer, batch_id, &counts)
+                            .await
+                    }
+                    Err(_) => Err(worker_stopped()),
+                };
+                match result {
                     Ok(()) => break,
                     Err(_) => {
                         tracing::warn!(%tenant, %node, "monitoring count flush failed");
@@ -844,6 +1051,9 @@ async fn count_worker(
         for (reply, groups) in replies {
             let _ = reply.send(groups.iter().all(|key| !failed.contains(key)));
         }
+    }
+    if let Err(e) = store.retire_counter_writer(w.tenant, writer).await {
+        tracing::debug!(tenant = %w.tenant, error = %e, "counter worker row not deleted");
     }
 }
 
@@ -957,7 +1167,7 @@ impl crate::issues::events::IssueEvents for EventReader {
             json!({
                 "id": text(r, EVENT), "at": r.time.format(&time::format_description::well_known::Rfc3339).ok(),
                 "deployment_id": r.source.deployment, "app_version": text(r, VERSION),
-                "route": view.route, "browser": text(r,"browser.name").or_else(|| text(r,"user_agent.original")),
+                "route": view.route, "browser": browser_family(attr(&r.attributes, BROWSER).and_then(StoredValue::as_text)),
                 "user": text(r, USER).and_then(Pseudonym::parse), "trace_id": view.trace_id,
                 "error": { "type": text(r,KIND).unwrap_or("Exception"), "message": view.message, "frames": frames }
             })

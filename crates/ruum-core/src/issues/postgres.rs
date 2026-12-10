@@ -31,17 +31,12 @@ use uuid::Uuid;
 pub struct PgIssueStore {
     pool: PgPool,
     locks: std::sync::OnceLock<PgPool>,
-    /// In-process admission shards (by app): batches of one app on this replica queue here,
-    /// not on a connection of the small lock pool, so one app cannot hold every lock
-    /// connection while it waits for its own advisory lock (Kimi review 1, finding 1).
-    admission: Vec<std::sync::Arc<tokio::sync::Mutex<()>>>,
-    /// Per-tenant shares of the lock pool: one tenant (by shard) holds at most
-    /// [`TENANT_ADMISSIONS`] of its connections, so its apps cannot take every connection
-    /// from other tenants (Kimi re-check 2, finding 1).
-    tenants: Vec<std::sync::Arc<tokio::sync::Semaphore>>,
+    /// In-process admission (one lock per app, then a share of its tenant) before a
+    /// connection of the small lock pool; see [`super::admission`].
+    admission: super::admission::Admission,
 }
 
-/// Lock-pool connections one tenant shard may hold at once on one replica.
+/// Lock-pool connections one tenant may hold at once on one replica.
 const TENANT_ADMISSIONS: usize = 2;
 
 /// Connections of the advisory lock pool: at most this many apps admit new error groups at
@@ -55,12 +50,7 @@ impl PgIssueStore {
         Self {
             pool,
             locks: Default::default(),
-            admission: (0..64)
-                .map(|_| std::sync::Arc::new(tokio::sync::Mutex::new(())))
-                .collect(),
-            tenants: (0..64)
-                .map(|_| std::sync::Arc::new(tokio::sync::Semaphore::new(TENANT_ADMISSIONS)))
-                .collect(),
+            admission: super::admission::Admission::new(TENANT_ADMISSIONS),
         }
     }
 }
@@ -257,13 +247,7 @@ impl IssueStore for PgIssueStore {
             )
         };
         tokio::time::timeout(ADMISSION_WAIT, async {
-            let shard = app.0.as_u128() as usize % self.admission.len();
-            let local = self.admission[shard].clone().lock_owned().await;
-            let share = self.tenants[tenant.0.as_u128() as usize % self.tenants.len()]
-                .clone()
-                .acquire_owned()
-                .await
-                .map_err(|_| busy())?;
+            let local = self.admission.enter(tenant, app).await;
             // A holder must still be able to acquire a connection for the issue write.
             let pool = self.locks.get_or_init(|| {
                 sqlx::postgres::PgPoolOptions::new()
@@ -277,7 +261,7 @@ impl IssueStore for PgIssueStore {
                 .bind(format!("monitoring/{tenant}/{app}"))
                 .execute(&mut *tx)
                 .await?;
-            Ok::<Box<dyn Send>, Error>(Box::new((local, share, tx)))
+            Ok::<Box<dyn Send>, Error>(Box::new((local, tx)))
         })
         .await
         .map_err(|_| busy())?
@@ -285,9 +269,14 @@ impl IssueStore for PgIssueStore {
 
     async fn monitoring_node(&self, tenant: TenantId, app: NodeId, fp: &str) -> Result<NodeId> {
         let mut tx = begin_tenant(&self.pool, tenant).await?;
+        // The kept ID is replaced when its node is gone: a purge by the previous release
+        // does not delete this row (review of O-3a, Kimi finding 3).
         let id: Uuid = sqlx::query_scalar("insert into issue_monitoring_files
             (tenant_id,app_node_id,fingerprint,node_id) values ($1,$2,$3,$4)
-            on conflict (tenant_id,app_node_id,fingerprint) do update set fingerprint=excluded.fingerprint
+            on conflict (tenant_id,app_node_id,fingerprint) do update set node_id =
+              case when exists (select 1 from nodes n where n.tenant_id = issue_monitoring_files.tenant_id
+                  and n.id = issue_monitoring_files.node_id)
+                then issue_monitoring_files.node_id else excluded.node_id end
             returning node_id").bind(tenant.0).bind(app.0).bind(fp).bind(NodeId::new().0)
             .fetch_one(&mut *tx).await?;
         tx.commit().await?;
@@ -408,35 +397,65 @@ impl IssueStore for PgIssueStore {
         b: &super::errors::Counts,
     ) -> Result<()> {
         let mut tx = begin_tenant(&self.pool, tenant).await?;
-        let fresh = sqlx::query("insert into issue_counter_workers (tenant_id,writer,last_batch)
-             values ($1,$2,$3) on conflict (tenant_id,writer) do update set last_batch=excluded.last_batch
-             where issue_counter_workers.last_batch <> excluded.last_batch")
-            .bind(tenant.0).bind(writer).bind(batch).execute(&mut *tx).await?.rows_affected();
+        let fresh = sqlx::query(
+            "insert into issue_counter_workers (tenant_id,writer,last_batch)
+             values ($1,$2,$3) on conflict (tenant_id,writer) do update
+             set last_batch=excluded.last_batch, updated_at=now()
+             where issue_counter_workers.last_batch <> excluded.last_batch",
+        )
+        .bind(tenant.0)
+        .bind(writer)
+        .bind(batch)
+        .execute(&mut *tx)
+        .await?
+        .rows_affected();
         if fresh == 0 {
             return Ok(());
         }
-        let previous: Option<sqlx::types::Json<super::errors::HourlyCounts>> = sqlx::query_scalar(
-            "select error_hours from issues where tenant_id=$1 and node_id=$2 for update",
+        // Rows of workers that stopped without deleting theirs (a crash); a live worker
+        // touches its row on every flush. Few rows per tenant (one per live worker).
+        sqlx::query(
+            "delete from issue_counter_workers where tenant_id=$1 and writer<>$2
+             and updated_at < now() - interval '1 day'",
+        )
+        .bind(tenant.0)
+        .bind(writer)
+        .execute(&mut *tx)
+        .await?;
+        let previous = sqlx::query(
+            "select error_hours, error_users from issues where tenant_id=$1 and node_id=$2 for update",
         )
         .bind(tenant.0)
         .bind(node.0)
         .fetch_optional(&mut *tx)
         .await?;
-        let Some(mut hours) = previous else {
+        let Some(previous) = previous else {
+            tx.commit().await?;
             return Ok(());
         };
-        super::errors::merge_hours(&mut hours.0, &b.hours, crate::now());
-        let users: Vec<_> = b.users.iter().cloned().collect();
-        sqlx::query("with added as (
-              insert into issue_seen_users (tenant_id,node_id,pseudonym)
-              select i.tenant_id,i.node_id,p from issues i cross join unnest($3::text[]) as p
-              where i.tenant_id=$1 and i.node_id=$2 on conflict do nothing returning 1)
-            update issues set error_hours=$8, occurrences=occurrences+$4, users=users+(select count(*)::int from added),
-              first_version_id=case when first_seen_at is null or first_seen_at > $5 then $7 else first_version_id end,
-              first_seen_at=least(first_seen_at,$5), last_seen_at=greatest(last_seen_at,$6)
+        let mut hours = previous
+            .try_get::<sqlx::types::Json<super::errors::HourlyCounts>, _>("error_hours")?
+            .0;
+        let mut sketch: Vec<i64> = previous.try_get("error_users")?;
+        super::errors::merge_hours(&mut hours, &b.hours, crate::now());
+        let users = super::errors::merge_users(&mut sketch, node, &b.users);
+        sqlx::query("update issues set error_hours=$3, error_users=$4, users=$5, occurrences=occurrences+$6,
+              first_version_id=case when first_seen_at is null or first_seen_at > $7 then $9 else first_version_id end,
+              first_seen_at=least(first_seen_at,$7), last_seen_at=greatest(last_seen_at,$8)
             where tenant_id=$1 and node_id=$2")
-            .bind(tenant.0).bind(node.0).bind(users).bind(b.n).bind(b.first).bind(b.last)
-            .bind(b.version).bind(hours).execute(&mut *tx).await?;
+            .bind(tenant.0).bind(node.0).bind(sqlx::types::Json(hours)).bind(sketch).bind(users)
+            .bind(b.n).bind(b.first).bind(b.last).bind(b.version).execute(&mut *tx).await?;
+        tx.commit().await?;
+        Ok(())
+    }
+
+    async fn retire_counter_writer(&self, tenant: TenantId, writer: Uuid) -> Result<()> {
+        let mut tx = begin_tenant(&self.pool, tenant).await?;
+        sqlx::query("delete from issue_counter_workers where tenant_id=$1 and writer=$2")
+            .bind(tenant.0)
+            .bind(writer)
+            .execute(&mut *tx)
+            .await?;
         tx.commit().await?;
         Ok(())
     }
@@ -1790,5 +1809,174 @@ mod tests {
         // The old row is given up and its payload deleted.
         let (_, given_up, dropped, payload_gone, _) = get(old);
         assert!(given_up && !dropped && payload_gone);
+    }
+
+    /// Runs the statements in one transaction as the system.
+    async fn system_batch(pool: &PgPool, statements: &[(&str, &[Uuid])]) {
+        let mut tx = pool.begin().await.unwrap();
+        sqlx::query("set local ruum.system = 'on'")
+            .execute(&mut *tx)
+            .await
+            .unwrap();
+        for (sql, binds) in statements {
+            let mut q = sqlx::query(sqlx::AssertSqlSafe((*sql).to_owned()));
+            for b in *binds {
+                q = q.bind(*b);
+            }
+            q.execute(&mut *tx).await.unwrap();
+        }
+        tx.commit().await.unwrap();
+    }
+
+    async fn system_exec(pool: &PgPool, sql: &str, binds: &[Uuid]) {
+        system_batch(pool, &[(sql, binds)]).await;
+    }
+
+    fn counts(n: i64, users: &[&str]) -> super::super::errors::Counts {
+        let now = crate::now();
+        super::super::errors::Counts {
+            n,
+            first: now,
+            last: now,
+            version: None,
+            users: users.iter().map(|u| (*u).to_owned()).collect(),
+            hours: [(now.unix_timestamp().div_euclid(3600), n)].into(),
+        }
+    }
+
+    /// Review of O-3a, findings 1 and 6, and the note on retry safety: counts keep a sketch of
+    /// the users with no pseudonym in the row, a retried batch counts once, and the retry rows
+    /// of stopped workers go.
+    #[sqlx::test(migrations = "../../migrations")]
+    async fn pg_error_counts_keep_no_pseudonym_retry_once_and_sweep_worker_rows(pool: PgPool) {
+        let store = PgIssueStore::new(pool.clone());
+        let tenant = TenantId::new();
+        let user = UserId::new();
+        let issue = NodeId::new();
+        seed_pg_issue(&pool, tenant, user, issue).await;
+        let writer = Uuid::now_v7();
+        let stale = Uuid::now_v7();
+        system_exec(
+            &pool,
+            "insert into issue_counter_workers (tenant_id, writer, last_batch, updated_at) \
+             values ($1, $2, $2, now() - interval '2 days')",
+            &[tenant.0, stale],
+        )
+        .await;
+        let batch = Uuid::now_v7();
+        let first = counts(3, &["p_pgseenuser01", "p_pgseenuser02"]);
+        store
+            .count_errors(tenant, issue, writer, batch, &first)
+            .await
+            .unwrap();
+        // An ambiguous commit is retried with the same batch: it counts once.
+        store
+            .count_errors(tenant, issue, writer, batch, &first)
+            .await
+            .unwrap();
+        store
+            .count_errors(
+                tenant,
+                issue,
+                writer,
+                Uuid::now_v7(),
+                &counts(1, &["p_pgseenuser02", "p_pgseenuser03"]),
+            )
+            .await
+            .unwrap();
+        let row = store.get(tenant, issue).await.unwrap().unwrap();
+        assert_eq!(row.occurrences, 4);
+        assert_eq!(row.users, 3);
+        let mut tx = pool.begin().await.unwrap();
+        sqlx::query("set local ruum.system = 'on'")
+            .execute(&mut *tx)
+            .await
+            .unwrap();
+        let (sketch, writers): (String, Vec<Uuid>) = sqlx::query_as(
+            "select (select error_users::text from issues where tenant_id = $1 and node_id = $2), \
+             (select coalesce(array_agg(writer), '{}') from issue_counter_workers where tenant_id = $1)",
+        )
+        .bind(tenant.0)
+        .bind(issue.0)
+        .fetch_one(&mut *tx)
+        .await
+        .unwrap();
+        tx.commit().await.unwrap();
+        assert!(!sketch.contains("p_pgseenuser"));
+        assert_eq!(sketch.matches(',').count(), 2);
+        assert_eq!(writers, vec![writer]);
+        store.retire_counter_writer(tenant, writer).await.unwrap();
+        let mut tx = begin_tenant(&pool, tenant).await.unwrap();
+        let left: i64 = sqlx::query_scalar("select count(*) from issue_counter_workers")
+            .fetch_one(&mut *tx)
+            .await
+            .unwrap();
+        tx.commit().await.unwrap();
+        assert_eq!(left, 0);
+    }
+
+    /// Kimi re-check 4, finding 3: the kept node ID of a fingerprint is replaced when its node
+    /// is gone (a purge by the previous release leaves the row), and kept while it exists.
+    #[sqlx::test(migrations = "../../migrations")]
+    async fn pg_monitoring_node_is_replaced_when_its_node_is_gone(pool: PgPool) {
+        let store = PgIssueStore::new(pool.clone());
+        let tenant = TenantId::new();
+        let user = UserId::new();
+        let issue = NodeId::new();
+        seed_pg_issue(&pool, tenant, user, issue).await;
+        let app = NodeId::new();
+        let ver = Uuid::now_v7();
+        system_batch(
+            &pool,
+            &[
+                (
+                    "insert into nodes (id, tenant_id, parent_id, name, kind, type, owner_id, \
+                     created_kind, created_by, updated_kind, updated_by) \
+                     values ($2, $1, $4, 'app', 'typed', 'webapp', $3, 'user', $3, 'user', $3)",
+                    &[tenant.0, app.0, user.0, issue.0],
+                ),
+                (
+                    "insert into versions (id, tenant_id, node_id, manifest, encoding, size_bytes, \
+                     content_hash, content_type, actor_kind, actor) \
+                     values ($3, $1, $2, '\\x7b7d', 'typed_manifest_v1', 2, \
+                     '\\x0000000000000000000000000000000000000000000000000000000000000000', \
+                     'application/json', 'user', $4)",
+                    &[tenant.0, app.0, ver, user.0],
+                ),
+                (
+                    "insert into typed_nodes (tenant_id, node_id, type, provider, desired_version, \
+                     state, generation) values ($1, $2, 'webapp', 'ruum.webapp', $3, 'ready', 1)",
+                    &[tenant.0, app.0, ver],
+                ),
+                (
+                    "insert into apps (tenant_id, node_id, slug) values ($1, $2, 'pg-monitored')",
+                    &[tenant.0, app.0],
+                ),
+            ],
+        )
+        .await;
+        let fp = "0123456789abcdef0123456789abcdef";
+        let first = store.monitoring_node(tenant, app, fp).await.unwrap();
+        // Not created yet: a later call may take another ID.
+        let id = store.monitoring_node(tenant, app, fp).await.unwrap();
+        assert_ne!(first, id);
+        system_exec(
+            &pool,
+            "insert into nodes (id, tenant_id, parent_id, name, kind, owner_id, \
+             created_kind, created_by, updated_kind, updated_by) \
+             values ($2, $1, $4, 'group', 'folder', $3, 'user', $3, 'user', $3)",
+            &[tenant.0, id.0, user.0, issue.0],
+        )
+        .await;
+        assert_eq!(store.monitoring_node(tenant, app, fp).await.unwrap(), id);
+        // The previous release purges the node and does not know the mapping.
+        system_exec(
+            &pool,
+            "delete from nodes where tenant_id = $1 and id = $2",
+            &[tenant.0, id.0],
+        )
+        .await;
+        let again = store.monitoring_node(tenant, app, fp).await.unwrap();
+        assert_ne!(again, id);
     }
 }
