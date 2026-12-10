@@ -35,7 +35,14 @@ pub struct PgIssueStore {
     /// not on a connection of the small lock pool, so one app cannot hold every lock
     /// connection while it waits for its own advisory lock (Kimi review 1, finding 1).
     admission: Vec<std::sync::Arc<tokio::sync::Mutex<()>>>,
+    /// Per-tenant shares of the lock pool: one tenant (by shard) holds at most
+    /// [`TENANT_ADMISSIONS`] of its connections, so its apps cannot take every connection
+    /// from other tenants (Kimi re-check 2, finding 1).
+    tenants: Vec<std::sync::Arc<tokio::sync::Semaphore>>,
 }
+
+/// Lock-pool connections one tenant shard may hold at once on one replica.
+const TENANT_ADMISSIONS: usize = 2;
 
 /// Connections of the advisory lock pool: at most this many apps admit new error groups at
 /// once on one replica.
@@ -50,6 +57,9 @@ impl PgIssueStore {
             locks: Default::default(),
             admission: (0..64)
                 .map(|_| std::sync::Arc::new(tokio::sync::Mutex::new(())))
+                .collect(),
+            tenants: (0..64)
+                .map(|_| std::sync::Arc::new(tokio::sync::Semaphore::new(TENANT_ADMISSIONS)))
                 .collect(),
         }
     }
@@ -249,6 +259,11 @@ impl IssueStore for PgIssueStore {
         tokio::time::timeout(ADMISSION_WAIT, async {
             let shard = app.0.as_u128() as usize % self.admission.len();
             let local = self.admission[shard].clone().lock_owned().await;
+            let share = self.tenants[tenant.0.as_u128() as usize % self.tenants.len()]
+                .clone()
+                .acquire_owned()
+                .await
+                .map_err(|_| busy())?;
             // A holder must still be able to acquire a connection for the issue write.
             let pool = self.locks.get_or_init(|| {
                 sqlx::postgres::PgPoolOptions::new()
@@ -262,7 +277,7 @@ impl IssueStore for PgIssueStore {
                 .bind(format!("monitoring/{tenant}/{app}"))
                 .execute(&mut *tx)
                 .await?;
-            Ok::<Box<dyn Send>, Error>(Box::new((local, tx)))
+            Ok::<Box<dyn Send>, Error>(Box::new((local, share, tx)))
         })
         .await
         .map_err(|_| busy())?
