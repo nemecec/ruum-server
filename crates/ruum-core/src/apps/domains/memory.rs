@@ -305,7 +305,9 @@ impl DomainStore for MemoryDomainStore {
         if let CheckUpdate::Unreachable { now } = update {
             if let Some(row) = rows.get_mut(&(tenant, id)) {
                 row.last_attempt_at = row.last_attempt_at.max(Some(now));
-                if row.state == DomainState::Active {
+                // The warning only when this attempt is newer than the last answer: a late,
+                // older "no answer" never hides a newer answer's status (as in Postgres).
+                if row.state == DomainState::Active && row.last_checked_at.is_none_or(|c| now > c) {
                     row.error = Some(NO_ANSWER_WARNING.into());
                 }
             }

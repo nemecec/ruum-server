@@ -670,6 +670,22 @@ pub(crate) async fn unanswered_active_rows_lose_sign_in_and_then_the_host(h: &dy
     );
     assert_eq!(state().await.error, None);
     assert!(!due(at(3 * hour + UNANSWERED_RETRY_MINUTES)).await);
+    // A late, older "no answer" changes neither the sign-in proof nor the shown status.
+    s.record_check(
+        t,
+        r.id,
+        CheckUpdate::Unreachable {
+            now: at(3 * hour - 1),
+        },
+    )
+    .await
+    .unwrap();
+    assert!(
+        s.is_active_for_app(t, app, host, at(3 * hour))
+            .await
+            .unwrap()
+    );
+    assert_eq!(state().await.error, None);
 
     // A late "no answer for 3 days" decided before that answer changes nothing.
     let grace = TXT_MISSING_GRACE_DAYS * 24 * hour;

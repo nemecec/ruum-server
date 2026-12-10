@@ -1033,12 +1033,14 @@ fn proof_time(round: OffsetDateTime) -> OffsetDateTime {
     round.max(crate::now())
 }
 
+/// Whether the CNAME answer points at the edge: exactly one target, and it is the edge name. A
+/// name has at most one CNAME, so an answer with more (a hostile authoritative server can send
+/// them) fails closed, also when one of them is the edge (Kimi review of the T-196 fix).
 fn cname_points_at(targets: &[String], cname_target: &str) -> bool {
-    targets.iter().any(|t| {
-        t.trim()
-            .trim_end_matches('.')
-            .eq_ignore_ascii_case(cname_target)
-    })
+    matches!(targets, [only] if only
+        .trim()
+        .trim_end_matches('.')
+        .eq_ignore_ascii_case(cname_target))
 }
 
 /// The outcome of a re-check of an `active` row that got no DNS answer (second review of W-5,

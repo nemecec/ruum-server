@@ -873,6 +873,65 @@ async fn a_dns_error_cannot_keep_a_moved_domain_active() {
     assert!(!sign_in(a2 + grace).await);
 }
 
+/// Kimi review of the T-196 fix: a CNAME answer with more than one target never proves edge
+/// routing, also when one target is the edge: a pending row is not verified, and an active row
+/// is revoked at once, also when the TXT query fails.
+#[tokio::test]
+async fn a_mixed_cname_answer_is_no_proof() {
+    let w = setup().await;
+    let owner = w.user_ctx(w.tenant, w.owner);
+    let host = "mixed.example.ee";
+    let added =
+        w.s.apps
+            .add_app_domain(&owner, w.app, AddAppDomain { host: host.into() })
+            .await
+            .unwrap();
+    let (txt, cname) = records_of(&added);
+    let mixed = vec![cname.value.clone(), "attacker.example.net".into()];
+    w.resolver.set_txt(&txt.name, vec![txt.value.clone()]);
+    w.resolver.set_cname(&cname.name, mixed.clone());
+    let verify = |at: OffsetDateTime| {
+        let apps = w.s.apps.clone();
+        async move {
+            apps.verify_domains_at(at, time::Duration::ZERO, time::Duration::hours(24))
+                .await
+                .unwrap()
+        }
+    };
+    let domains = w.s.apps.domains().clone();
+    let row = || async {
+        domains
+            .get(w.tenant, w.app, added.id)
+            .await
+            .unwrap()
+            .unwrap()
+    };
+    let t0 = crate::now();
+    assert_eq!(verify(t0).await.verified, 0);
+    assert_eq!(row().await.state, DomainState::PendingDns);
+
+    // One edge target: verified and activated.
+    w.resolver.set_cname(&cname.name, vec![cname.value.clone()]);
+    assert_eq!(verify(t0 + time::Duration::minutes(1)).await.verified, 1);
+    assert!(
+        w.s.apps
+            .activate_custom_domain(host)
+            .await
+            .unwrap()
+            .is_some()
+    );
+
+    // The moved zone answers the edge and its own target, and fails the TXT query.
+    w.resolver.set_cname(&cname.name, mixed);
+    w.resolver.set_error(&txt.name, "SERVFAIL");
+    let day = time::Duration::days(1) + time::Duration::minutes(2);
+    assert_eq!(verify(t0 + day).await.revoked, 1);
+    let r = row().await;
+    assert_eq!(r.state, DomainState::PendingDns);
+    assert_eq!(r.error.as_deref(), Some(CNAME_LOST_ERROR));
+    assert!(domains.lookup_active(host).await.unwrap().is_none());
+}
+
 /// Kimi review 2 of W-5, finding 2: more than one batch of rows whose DNS never answers cannot
 /// keep a healthy row from its re-check (no answer records only an attempt).
 #[tokio::test]
