@@ -188,6 +188,9 @@ pub struct MemoryAppStore {
     /// Serializes the audited address changes (card ADDR-1): the change, its audit record and
     /// a possible undo run as one unit, as a Postgres transaction does.
     address_ops: tokio::sync::Mutex<()>,
+    /// Closes the project publications of a tenant whose public-apps approval is withdrawn
+    /// ([`AppStore::set_publication_cleanup`], T-199).
+    publications: Mutex<Option<Arc<dyn crate::publication::PublicationCleanup>>>,
 }
 
 impl MemoryAppStore {
@@ -199,6 +202,7 @@ impl MemoryAppStore {
             row_read_delay: Mutex::new(std::time::Duration::ZERO),
             failing_revokes: Mutex::new(None),
             address_ops: tokio::sync::Mutex::new(()),
+            publications: Mutex::new(None),
         }
     }
 
@@ -438,16 +442,35 @@ impl AppStore for MemoryAppStore {
         candidates: &[String],
         change: ApprovalChange,
     ) -> Result<TenantAppSettings> {
-        let mut st = self.st();
-        ensure(&mut st, tenant, candidates)?;
-        let row = st.tenants.get_mut(&tenant).expect("ensured above");
-        if let Some(p) = change.public_apps {
-            row.public_apps_approved = p;
+        let revoked = change.public_apps == Some(false);
+        let after = {
+            let mut st = self.st();
+            ensure(&mut st, tenant, candidates)?;
+            let row = st.tenants.get_mut(&tenant).expect("ensured above");
+            if let Some(p) = change.public_apps {
+                row.public_apps_approved = p;
+            }
+            if let Some(d) = change.custom_domains {
+                row.custom_domains_approved = d;
+            }
+            row.clone()
+        };
+        // After the flag is off: a save checks the flag under the publication store's write
+        // lock, which the closing takes too (T-199).
+        let hook = self.publications.lock().expect("publication hook").clone();
+        if revoked && let Some(hook) = hook {
+            hook.on_public_apps_revoked(&crate::publication::platform_ctx(tenant))
+                .await?;
         }
-        if let Some(d) = change.custom_domains {
-            row.custom_domains_approved = d;
-        }
-        Ok(row.clone())
+        Ok(after)
+    }
+
+    fn set_publication_cleanup(
+        &self,
+        cleanup: Option<Arc<dyn crate::publication::PublicationCleanup>>,
+        _authz: Arc<dyn crate::authz::Authz>,
+    ) {
+        *self.publications.lock().expect("publication hook") = cleanup;
     }
 
     async fn slug_state(&self, tenant: TenantId, slug: &str, node: NodeId) -> Result<SlugState> {

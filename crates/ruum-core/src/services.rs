@@ -265,6 +265,8 @@ impl Services {
             journal.clone(),
         ));
         nodes.set_publications(pub_store.clone());
+        apps.store()
+            .set_publication_cleanup(Some(pub_store.clone()), authz.clone());
         let publications = Arc::new(crate::publication::PublicationService::new(
             crate::publication::PublicationDeps {
                 nodes: nodes.clone(),

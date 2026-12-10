@@ -563,6 +563,77 @@ pub fn cases() -> Vec<Case> {
             }
         ),
         case!(
+            "revoked_approval_closes_signed_in_publication",
+            ["getProjectPublication", "updateProjectPublication"],
+            "withdrawing the tenant's public-apps approval makes a signed_in publication private: the outsider loses use on the app, the user:* tuple is gone, and the publication stays private when the approval comes back (card V-1a, T-199)",
+            |cx| {
+                let tid = cx.a().id;
+                let projects = cx.a().projects;
+                let app = cx.a().app;
+                let stranger = SubjectRef::user(UserId::new());
+                let approve = |on: bool| {
+                    let apps = cx.state.services.apps.clone();
+                    async move {
+                        apps.set_tenant_approval(
+                            tid,
+                            ruum_core::apps::store::ApprovalChange {
+                                public_apps: Some(on),
+                                custom_domains: None,
+                                by: "test-admin@ruum.test".into(),
+                            },
+                        )
+                        .await
+                        .map_err(|e| Fail::Failed(format!("approval {on}: {e}")))
+                    }
+                };
+                approve(true).await?;
+                cx.ok(
+                    Who::Owner,
+                    put_pub(
+                        tid,
+                        projects,
+                        json!({
+                            "audience": "signed_in",
+                            "items": [{ "node_id": app, "kind": "app" }],
+                        }),
+                    ),
+                    &[200],
+                )
+                .await?;
+                check!(
+                    can_use(&cx, &stranger, app).await?,
+                    "audience signed_in: the outsider must have use before the revocation"
+                );
+
+                approve(false).await?;
+                check!(
+                    !can_use(&cx, &stranger, app).await?,
+                    "a revoked approval must take use on the app from the outsider"
+                );
+                check!(
+                    !has_public_tuple(&cx, app).await?,
+                    "a revoked approval must delete the user:* tuple"
+                );
+                let body = cx.ok(Who::Owner, get_pub(tid, projects), &[200]).await?;
+                check!(
+                    body["audience"] == "private" && body["items"] == json!([]),
+                    "a revoked approval must make the publication private, got {body}"
+                );
+
+                approve(true).await?;
+                let body = cx.ok(Who::Owner, get_pub(tid, projects), &[200]).await?;
+                check!(
+                    body["audience"] == "private",
+                    "the publication must stay private when the approval comes back, got {body}"
+                );
+                check!(
+                    !can_use(&cx, &stranger, app).await?,
+                    "the outsider must not get use back with the approval"
+                );
+                Ok(())
+            }
+        ),
+        case!(
             "cross_tenant_isolation_for_publications",
             [
                 "updateProjectPublication",

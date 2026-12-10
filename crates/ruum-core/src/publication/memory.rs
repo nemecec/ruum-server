@@ -219,6 +219,19 @@ impl PublicationStore for MemoryPublicationStore {
         updated_by: UserId,
     ) -> Result<(PublicationRow, i64, ChangeInfo)> {
         let _w = self.writes.lock().await;
+        // Check the public-apps approval again under the lock: a revocation sets the flag first
+        // and then closes the publications under this lock, so a save that passed the service's
+        // check before the revocation either runs before the closing or is refused here
+        // (T-199, module docs "A revoked approval").
+        if audience != Audience::Private
+            && !self
+                .apps
+                .tenant_settings(ctx.tenant)
+                .await?
+                .is_some_and(|t| t.public_apps_approved)
+        {
+            return Err(super::public_apps_not_allowed());
+        }
         // Check again under the lock that each item is live and inside the project folder: a
         // move or trash that landed after the service's checks has run its cleanup already (it
         // takes the same lock), so the item must not be published now (Kimi review of V-1a, 1).
@@ -391,6 +404,22 @@ impl PublicationCleanup for MemoryPublicationStore {
                 .collect()
         };
         self.remove_items_from_publications(ctx, affected).await
+    }
+
+    async fn on_public_apps_revoked(&self, ctx: &Context) -> Result<()> {
+        let _w = self.writes.lock().await;
+        let affected: Vec<(NodeId, bool, HashSet<NodeId>)> = {
+            let map = self.rows.lock().expect("publication lock");
+            map.values()
+                .filter(|r| {
+                    r.tenant_id == ctx.tenant
+                        && (r.audience != Audience::Private || !r.items.is_empty())
+                })
+                .map(|r| (r.project_node_id, true, HashSet::new()))
+                .collect()
+        };
+        self.remove_items_from_publications(ctx, affected).await?;
+        Ok(())
     }
 
     fn on_purged(&self, tenant: TenantId, purged_ids: &[NodeId]) {
