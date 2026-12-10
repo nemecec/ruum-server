@@ -72,6 +72,7 @@ import {
   fieldDefsForIssue,
   fieldLabel,
   fieldOptionLabel,
+  isLiteralMarker,
   isMuted,
   isPrivacyMarker,
   issueErrorText,
@@ -490,18 +491,27 @@ function EditIssueCard(props: {
   const { issue, fieldDefs, busy } = props
   const [title, setTitle] = useState(issue.content.title)
   const [body, setBody] = useState(issue.content.body)
-  const [fields, setFields] = useState<Record<string, unknown>>({ ...issue.content.fields })
+  // A literal (`{ $ruum: "literal", value }`) is only the API's way to show a value that looks
+  // like a marker: the form edits and saves the value itself, never the wrapper.
+  const [fields, setFields] = useState<Record<string, unknown>>(() =>
+    Object.fromEntries(Object.entries(issue.content.fields).map(([k, v]) => [k, isLiteralMarker(v) ? v.value : v])),
+  )
+  // `updateIssue` replaces all fields. When the API hid a field from the caller (a hidden or
+  // stand-in marker), sending the fields back would overwrite the real value with the marker,
+  // so the fields stay read-only and only the title and description are saved.
+  const fieldsLocked = Object.values(issue.content.fields).some(isPrivacyMarker)
 
   function submit(e: FormEvent) {
     e.preventDefault()
     const cleanTitle = title.trim()
     if (!cleanTitle) return
+    if (fieldsLocked) {
+      props.onSave({ title: cleanTitle, body })
+      return
+    }
     const nextFields: Record<string, unknown> = {}
     for (const [k, v] of Object.entries(fields)) {
-      if (isPrivacyMarker(v)) {
-        // Preserve privacy markers untouched so hidden/pseudonym values are never lost or altered.
-        nextFields[k] = v
-      } else if (typeof v === 'string') {
+      if (typeof v === 'string') {
         if (v.trim()) nextFields[k] = v.trim()
       } else if (v !== null && v !== undefined) {
         nextFields[k] = v
@@ -518,14 +528,15 @@ function EditIssueCard(props: {
     <Card aria-labelledby="edit-issue-heading">
       <h2 id="edit-issue-heading">{t('issues.edit.heading')}</h2>
       <Stack as="form" gap={4} onSubmit={submit}>
+        {fieldsLocked && <Note>{t('issues.edit.fieldsLocked')}</Note>}
         <Field label={t('issues.create.titleField')}>
           <TextInput required maxLength={300} value={title} disabled={busy} onChange={(e) => setTitle(e.target.value)} />
         </Field>
         {fieldDefs.map((f) => {
           const cur = fields[f.key]
           const label = fieldLabel(f.key, f)
-          // Never turn a privacy marker into an editable text box.
-          if (isPrivacyMarker(cur)) {
+          // Never turn a privacy marker into an editable text box; with one, no field is editable.
+          if (fieldsLocked) {
             return (
               <Field key={f.key} label={label}>
                 <IssueFieldValue value={cur} fieldKey={f.key} />
