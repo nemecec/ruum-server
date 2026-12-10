@@ -9,6 +9,7 @@ import { getResponse } from 'msw'
 import { db } from './db'
 import { appHandlers, setMockStepMs } from './apps'
 import { handlers, setMockLatency } from './handlers'
+import { issueHandlers } from './issues'
 import { setPlatformAdmin } from './platform'
 
 export function startMockApi(): void {
@@ -35,7 +36,7 @@ export function startMockApi(): void {
   globalThis.fetch = async (input: RequestInfo | URL, init?: RequestInit) => {
     const request = new Request(input, init)
     if (new URL(request.url).pathname.startsWith('/v1/')) {
-      const response = await getResponse([...appHandlers, ...handlers], request)
+      const response = await getResponse([...appHandlers, ...issueHandlers, ...handlers], request)
       if (response) return response
       console.warn(`[mock API] no handler for ${request.method} ${request.url}`)
       return Response.json({ error: { code: 'not_implemented', message: 'The mock API has no handler for this call.' } }, { status: 501 })

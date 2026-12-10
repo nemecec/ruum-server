@@ -4854,6 +4854,701 @@
       "tone": "neutral",
       "maxLength": 50
     },
+    "issues.assignedDone": {
+      "description": "Issue page: toast shown after assigning the issue to a person or an agent.",
+      "tone": "neutral",
+      "maxLength": 60
+    },
+    "issues.assignedTo": {
+      "description": "Issues list row metadata prefix before the assignee's name.",
+      "tone": "neutral",
+      "maxLength": 30
+    },
+    "issues.assignee.none": {
+      "description": "Issue page and dialogs: value shown when an issue has no assignee.",
+      "tone": "neutral",
+      "maxLength": 30
+    },
+    "issues.board.empty": {
+      "description": "Issues board view: muted empty message inside a status column with no issues.",
+      "tone": "neutral",
+      "maxLength": 40
+    },
+    "issues.board.label": {
+      "description": "Issues board view: accessible label for the grid of status columns.",
+      "tone": "neutral",
+      "maxLength": 35
+    },
+    "issues.board.moveMenu": {
+      "description": "Issues board card: accessible label for the menu button that moves {title} to another status.",
+      "tone": "neutral",
+      "maxLength": 60
+    },
+    "issues.board.moveTo": {
+      "description": "Issues board card menu item: move the issue to {status}.",
+      "tone": "neutral",
+      "maxLength": 40
+    },
+    "issues.counts.heading": {
+      "description": "Issue page: heading of the occurrences and 24-hour trend card.",
+      "tone": "neutral",
+      "maxLength": 30
+    },
+    "issues.counts.hideTable": {
+      "description": "Issue page: toggle button to hide the accessible 24-hour trend table.",
+      "tone": "neutral",
+      "maxLength": 30
+    },
+    "issues.counts.hour": {
+      "description": "Issue page: first column header of the 24-hour occurrences table.",
+      "tone": "neutral",
+      "maxLength": 20
+    },
+    "issues.counts.hourLabel": {
+      "description": "Issue page: row label in the 24-hour occurrences table indicating how many hours ago.",
+      "tone": "neutral",
+      "maxLength": 35
+    },
+    "issues.counts.occurrencesCol": {
+      "description": "Issue page: second column header of the 24-hour occurrences table.",
+      "tone": "neutral",
+      "maxLength": 25
+    },
+    "issues.counts.short": {
+      "description": "Issues list and overview row: compact count of occurrences and distinct affected people.",
+      "tone": "neutral",
+      "maxLength": 65
+    },
+    "issues.counts.showTable": {
+      "description": "Issue page: toggle button to show the 24-hour trend chart as an accessible data table.",
+      "tone": "neutral",
+      "maxLength": 35
+    },
+    "issues.counts.summary": {
+      "description": "Issue page: full occurrences summary line with counts, first seen and last seen times.",
+      "tone": "neutral",
+      "maxLength": 110
+    },
+    "issues.counts.tableCaption": {
+      "description": "Issue page: screen-reader caption for the 24-hour occurrences table.",
+      "tone": "neutral",
+      "maxLength": 80
+    },
+    "issues.create.body": {
+      "description": "New issue dialog and edit form: label for the optional free-text description field.",
+      "tone": "neutral",
+      "maxLength": 40
+    },
+    "issues.create.bodyHint": {
+      "description": "New issue dialog: helper text under the optional description field.",
+      "tone": "neutral",
+      "maxLength": 60
+    },
+    "issues.create.commenterNote": {
+      "description": "New issue dialog: calm notice shown to comment-only filers explaining that editors set status and assignee.",
+      "tone": "calm",
+      "maxLength": 120
+    },
+    "issues.create.done": {
+      "description": "New issue dialog: toast confirmation after creating an issue named {title}.",
+      "tone": "neutral",
+      "maxLength": 60
+    },
+    "issues.create.fieldRequired": {
+      "description": "New issue dialog: validation error under a missing required template field {field}.",
+      "tone": "calm",
+      "maxLength": 50
+    },
+    "issues.create.inFolder": {
+      "description": "New issue dialog: subtitle showing which folder the new issue is saved in.",
+      "tone": "neutral",
+      "maxLength": 50
+    },
+    "issues.create.kind": {
+      "description": "New issue dialog: label for the issue template or kind selector.",
+      "tone": "neutral",
+      "maxLength": 25
+    },
+    "issues.create.linkedApp": {
+      "description": "New issue dialog: subtitle showing which app the new issue links to.",
+      "tone": "neutral",
+      "maxLength": 55
+    },
+    "issues.create.selectNone": {
+      "description": "Issue form: empty placeholder option for an optional select field.",
+      "tone": "neutral",
+      "maxLength": 25
+    },
+    "issues.create.submit": {
+      "description": "New issue dialog: primary submit button to create the issue.",
+      "tone": "neutral",
+      "maxLength": 30
+    },
+    "issues.create.title": {
+      "description": "New issue dialog: dialog title heading.",
+      "tone": "neutral",
+      "maxLength": 30
+    },
+    "issues.create.titleField": {
+      "description": "New issue dialog and edit form: label for the issue title text input.",
+      "tone": "neutral",
+      "maxLength": 25
+    },
+    "issues.create.titleMissing": {
+      "description": "New issue dialog: inline validation error when submitted with an empty title.",
+      "tone": "calm",
+      "maxLength": 50
+    },
+    "issues.create.titlePlaceholder": {
+      "description": "New issue dialog: placeholder text inside the issue title input.",
+      "tone": "neutral",
+      "maxLength": 50
+    },
+    "issues.details.empty": {
+      "description": "Issue page: muted fallback when an issue has neither fields nor description text.",
+      "tone": "neutral",
+      "maxLength": 45
+    },
+    "issues.details.heading": {
+      "description": "Issue page: heading of the card showing template fields and description.",
+      "tone": "neutral",
+      "maxLength": 30
+    },
+    "issues.edit.button": {
+      "description": "Issue page toolbar: button to open inline editing of title, fields and description.",
+      "tone": "neutral",
+      "maxLength": 20
+    },
+    "issues.edit.heading": {
+      "description": "Issue page: heading of the inline edit form card.",
+      "tone": "neutral",
+      "maxLength": 30
+    },
+    "issues.edit.saved": {
+      "description": "Issue page: toast shown after saving edited title, fields or description.",
+      "tone": "neutral",
+      "maxLength": 40
+    },
+    "issues.empty.app.text": {
+      "description": "App Issues tab: empty state body explaining that errors Ruum finds and user reports appear here.",
+      "tone": "playful",
+      "maxLength": 140
+    },
+    "issues.empty.app.title": {
+      "description": "App Issues tab: empty state title when an app has no issues.",
+      "tone": "playful",
+      "maxLength": 35
+    },
+    "issues.empty.clearFilters": {
+      "description": "Issues list: button in the filtered empty state to reset all active filters.",
+      "tone": "neutral",
+      "maxLength": 30
+    },
+    "issues.empty.filtered.title": {
+      "description": "Issues list: empty state title when no issues match the selected filters.",
+      "tone": "neutral",
+      "maxLength": 60
+    },
+    "issues.empty.folder.text": {
+      "description": "Folder or space Issues page: empty state body explaining where newly created issues land.",
+      "tone": "playful",
+      "maxLength": 110
+    },
+    "issues.empty.folder.title": {
+      "description": "Folder or space Issues page: empty state title when no issues exist yet.",
+      "tone": "playful",
+      "maxLength": 35
+    },
+    "issues.environment": {
+      "description": "Issue template field value: app environment selector or display (live or preview).",
+      "tone": "neutral",
+      "maxLength": 30
+    },
+    "issues.error.notReady": {
+      "description": "Issues UI: calm error shown on 409 conflict while the issue provider finishes setup.",
+      "tone": "calm",
+      "maxLength": 95
+    },
+    "issues.error.rateLimited": {
+      "description": "New issue dialog: calm error shown on 429 rate_limited when filing too fast.",
+      "tone": "calm",
+      "maxLength": 110
+    },
+    "issues.error.stale": {
+      "description": "Issue page: calm error shown on 412 precondition_failed when If-Match detects a concurrent edit.",
+      "tone": "calm",
+      "maxLength": 120
+    },
+    "issues.events.empty": {
+      "description": "Issue page: muted empty row when listIssueEvents returns no occurrences yet.",
+      "tone": "neutral",
+      "maxLength": 55
+    },
+    "issues.events.heading": {
+      "description": "Issue page: heading of the recent error occurrences section.",
+      "tone": "neutral",
+      "maxLength": 35
+    },
+    "issues.events.noAccess": {
+      "description": "Issue page: calm note shown when the caller lacks edit access on the issue or its app to read occurrences.",
+      "tone": "calm",
+      "maxLength": 120
+    },
+    "issues.events.stackTrace": {
+      "description": "Issue page occurrence row: disclosure summary for source-mapped stack trace frames.",
+      "tone": "neutral",
+      "maxLength": 50
+    },
+    "issues.events.trace": {
+      "description": "Issue page occurrence row: label before the trace identifier code.",
+      "tone": "neutral",
+      "maxLength": 20
+    },
+    "issues.field.actual": {
+      "description": "Bug issue template field label: what actually happened.",
+      "tone": "neutral",
+      "maxLength": 30
+    },
+    "issues.field.app_version": {
+      "description": "Bug and error issue template field label: app version where the issue occurred.",
+      "tone": "neutral",
+      "maxLength": 35
+    },
+    "issues.field.assignee": {
+      "description": "Issue page and dialog: field label for the person or agent assigned to an issue.",
+      "tone": "neutral",
+      "maxLength": 25
+    },
+    "issues.field.context": {
+      "description": "Question issue template field label: background context or what was already tried.",
+      "tone": "neutral",
+      "maxLength": 25
+    },
+    "issues.field.environment": {
+      "description": "Error issue template field label: whether the error happened in live or preview.",
+      "tone": "neutral",
+      "maxLength": 25
+    },
+    "issues.field.error_type": {
+      "description": "Error issue template field label: error class or type name.",
+      "tone": "neutral",
+      "maxLength": 25
+    },
+    "issues.field.expected": {
+      "description": "Bug issue template field label: what was expected to happen.",
+      "tone": "neutral",
+      "maxLength": 30
+    },
+    "issues.field.linkedVersion": {
+      "description": "Issue page facts: label for the linked app version or deployment.",
+      "tone": "neutral",
+      "maxLength": 30
+    },
+    "issues.field.message_template": {
+      "description": "Error issue template field label: structured error message template.",
+      "tone": "neutral",
+      "maxLength": 25
+    },
+    "issues.field.parentIssue": {
+      "description": "Issue page facts: label for the parent grouping issue of a publish.",
+      "tone": "neutral",
+      "maxLength": 25
+    },
+    "issues.field.problem": {
+      "description": "Feature request template field label: problem the feature solves.",
+      "tone": "neutral",
+      "maxLength": 25
+    },
+    "issues.field.proposal": {
+      "description": "Feature request template field label: proposed solution.",
+      "tone": "neutral",
+      "maxLength": 25
+    },
+    "issues.field.question": {
+      "description": "Question issue template field label: the question being asked.",
+      "tone": "neutral",
+      "maxLength": 25
+    },
+    "issues.field.severity": {
+      "description": "Bug and error issue template field label: severity level.",
+      "tone": "neutral",
+      "maxLength": 25
+    },
+    "issues.field.status": {
+      "description": "Issue page facts: label for the issue status selector or value.",
+      "tone": "neutral",
+      "maxLength": 20
+    },
+    "issues.field.steps": {
+      "description": "Bug issue template field label: step-by-step instructions to reproduce.",
+      "tone": "neutral",
+      "maxLength": 40
+    },
+    "issues.field.updated": {
+      "description": "Issue page facts: label for the last updated timestamp and actor.",
+      "tone": "neutral",
+      "maxLength": 25
+    },
+    "issues.field.where": {
+      "description": "Error issue template field label: source file and line of the top stack frame.",
+      "tone": "neutral",
+      "maxLength": 20
+    },
+    "issues.field.who_needs_it": {
+      "description": "Feature request template field label: who needs the feature.",
+      "tone": "neutral",
+      "maxLength": 35
+    },
+    "issues.filter.assignee": {
+      "description": "Issues list toolbar: label for the assignee filter select.",
+      "tone": "neutral",
+      "maxLength": 25
+    },
+    "issues.filter.assignee.all": {
+      "description": "Issues list toolbar: option in the assignee filter showing issues for any assignee.",
+      "tone": "neutral",
+      "maxLength": 25
+    },
+    "issues.filter.kind": {
+      "description": "Issues list toolbar: label for the issue kind filter select.",
+      "tone": "neutral",
+      "maxLength": 20
+    },
+    "issues.filter.kind.all": {
+      "description": "Issues list toolbar: option in the kind filter showing all issue kinds.",
+      "tone": "neutral",
+      "maxLength": 25
+    },
+    "issues.filter.source": {
+      "description": "Issues list toolbar: label for the issue source filter select.",
+      "tone": "neutral",
+      "maxLength": 20
+    },
+    "issues.filter.source.agent": {
+      "description": "Issues list toolbar: source filter option for issues filed by agents.",
+      "tone": "neutral",
+      "maxLength": 35
+    },
+    "issues.filter.source.all": {
+      "description": "Issues list toolbar: source filter option showing all sources.",
+      "tone": "neutral",
+      "maxLength": 25
+    },
+    "issues.filter.source.monitoring": {
+      "description": "Issues list toolbar: source filter option for monitoring errors found by Ruum.",
+      "tone": "neutral",
+      "maxLength": 30
+    },
+    "issues.filter.source.person": {
+      "description": "Issues list toolbar: source filter option for issues filed by people.",
+      "tone": "neutral",
+      "maxLength": 35
+    },
+    "issues.filter.source.report": {
+      "description": "Issues list toolbar: source filter option for reports sent by app users.",
+      "tone": "neutral",
+      "maxLength": 35
+    },
+    "issues.filter.status": {
+      "description": "Issues list toolbar: label for the status filter select.",
+      "tone": "neutral",
+      "maxLength": 20
+    },
+    "issues.filter.status.all": {
+      "description": "Issues list toolbar: status filter option showing all statuses.",
+      "tone": "neutral",
+      "maxLength": 25
+    },
+    "issues.fix.assignAgent": {
+      "description": "Issue page Fix with an agent menu item: assign the issue to agent {agent}.",
+      "tone": "neutral",
+      "maxLength": 45
+    },
+    "issues.fix.button": {
+      "description": "Issue page toolbar: menu button to hand the issue to an agent.",
+      "tone": "neutral",
+      "maxLength": 30
+    },
+    "issues.fix.copied": {
+      "description": "Issue page: toast after copying the ready prompt message for an agent.",
+      "tone": "neutral",
+      "maxLength": 55
+    },
+    "issues.fix.copyFailed": {
+      "description": "Issue page: error toast when writing the agent prompt to the clipboard fails.",
+      "tone": "calm",
+      "maxLength": 55
+    },
+    "issues.fix.copyMessage": {
+      "description": "Issue page Fix with an agent menu item: copy a ready prompt for the user's agent.",
+      "tone": "neutral",
+      "maxLength": 45
+    },
+    "issues.fix.message": {
+      "description": "Issue page: ready prompt copied to clipboard for an agent when the issue is not linked to an app.",
+      "tone": "neutral",
+      "maxLength": 220
+    },
+    "issues.fix.messageApp": {
+      "description": "Issue page: ready prompt copied to clipboard for an agent when the issue is linked to app {app}.",
+      "tone": "neutral",
+      "maxLength": 320
+    },
+    "issues.folder.open": {
+      "description": "Files row menu on a folder: opens the Issues view scoped to that folder.",
+      "tone": "neutral",
+      "maxLength": 25
+    },
+    "issues.folderTitle": {
+      "description": "Folder Issues page heading: issues inside {folder}.",
+      "tone": "neutral",
+      "maxLength": 50
+    },
+    "issues.kind": {
+      "description": "Issue kind badge and filter labels using an ICU select over bug, feature, question, error, and custom.",
+      "tone": "neutral",
+      "maxLength": 30
+    },
+    "issues.lastSeen": {
+      "description": "Issues list row metadata: when an error issue was last seen.",
+      "tone": "neutral",
+      "maxLength": 40
+    },
+    "issues.linkedVersionLink": {
+      "description": "Issue page facts: link text to open the linked app version or deployment.",
+      "tone": "neutral",
+      "maxLength": 30
+    },
+    "issues.list.label": {
+      "description": "Issues list view: accessible label for the list of issues.",
+      "tone": "neutral",
+      "maxLength": 30
+    },
+    "issues.mute.button": {
+      "description": "Issue page toolbar: menu button to mute notifications for an issue temporarily.",
+      "tone": "neutral",
+      "maxLength": 20
+    },
+    "issues.mute.days": {
+      "description": "Issue page Mute menu option: mute notifications for a chosen number of days (1, 7, or 30).",
+      "tone": "neutral",
+      "maxLength": 35
+    },
+    "issues.mute.unmute": {
+      "description": "Issue page toolbar: button to clear an active mute on an issue.",
+      "tone": "neutral",
+      "maxLength": 25
+    },
+    "issues.mutedDone": {
+      "description": "Issue page: toast confirmation after muting an issue until {date}.",
+      "tone": "neutral",
+      "maxLength": 45
+    },
+    "issues.mutedUntil": {
+      "description": "Issue status badges: quiet badge showing when a temporary mute expires.",
+      "tone": "neutral",
+      "maxLength": 40
+    },
+    "issues.new": {
+      "description": "Issues toolbar and folder bar: button to open the New issue dialog.",
+      "tone": "neutral",
+      "maxLength": 25
+    },
+    "issues.parentIssueLink": {
+      "description": "Issue page facts: link text to open the parent grouping issue.",
+      "tone": "neutral",
+      "maxLength": 35
+    },
+    "issues.privacy.hidden": {
+      "description": "Issue fields: privacy marker chip shown instead of a hidden secret or personal value.",
+      "tone": "calm",
+      "maxLength": 35
+    },
+    "issues.privacy.standin": {
+      "description": "Issue fields, report and occurrences: privacy stand-in chip showing a pseudonym code {id}.",
+      "tone": "calm",
+      "maxLength": 40
+    },
+    "issues.regressedNote": {
+      "description": "Issue page: warning banner when a closed error issue reopened as Back again.",
+      "tone": "calm",
+      "maxLength": 80
+    },
+    "issues.reload": {
+      "description": "Issue page: recovery button shown after a 412 conflict to load the newest version.",
+      "tone": "neutral",
+      "maxLength": 30
+    },
+    "issues.report.browser": {
+      "description": "Issue page report section: label for the reporter's browser.",
+      "tone": "neutral",
+      "maxLength": 25
+    },
+    "issues.report.choice": {
+      "description": "Issue page report section: badge for the privacy choice the reporter made on a field.",
+      "tone": "calm",
+      "maxLength": 35
+    },
+    "issues.report.choicesHeading": {
+      "description": "Issue page report section: subheading above the list of reporter privacy choices.",
+      "tone": "calm",
+      "maxLength": 35
+    },
+    "issues.report.heading": {
+      "description": "Issue page: heading of the card summarizing what an app user sent in a report.",
+      "tone": "calm",
+      "maxLength": 40
+    },
+    "issues.report.rawCopyUntil": {
+      "description": "Issue page report section: note saying until which date original values are held.",
+      "tone": "calm",
+      "maxLength": 75
+    },
+    "issues.report.records": {
+      "description": "Issue page report section: label for the count of attached visit records.",
+      "tone": "neutral",
+      "maxLength": 25
+    },
+    "issues.report.recordsCount": {
+      "description": "Issue page report section: pluralized count of attached visit log records.",
+      "tone": "neutral",
+      "maxLength": 45
+    },
+    "issues.report.reporter": {
+      "description": "Issue page report section: label for the reporter's stand-in pseudonym.",
+      "tone": "neutral",
+      "maxLength": 25
+    },
+    "issues.report.route": {
+      "description": "Issue page report section: label for the app page route where the report started.",
+      "tone": "neutral",
+      "maxLength": 20
+    },
+    "issues.report.screen": {
+      "description": "Issue page report section: label for the reporter's screen dimensions.",
+      "tone": "neutral",
+      "maxLength": 20
+    },
+    "issues.seeAll": {
+      "description": "App Overview tab: link next to the Issues summary heading to open the full Issues tab.",
+      "tone": "neutral",
+      "maxLength": 30
+    },
+    "issues.severity": {
+      "description": "Issue template severity field values using an ICU select over low, medium, high, and critical.",
+      "tone": "neutral",
+      "maxLength": 25
+    },
+    "issues.sort.count": {
+      "description": "Issues list sort option: sort by highest occurrence count first.",
+      "tone": "neutral",
+      "maxLength": 25
+    },
+    "issues.sort.label": {
+      "description": "Issues list toolbar: label for the sort order select.",
+      "tone": "neutral",
+      "maxLength": 20
+    },
+    "issues.sort.last_seen": {
+      "description": "Issues list sort option: sort by most recently seen error first.",
+      "tone": "neutral",
+      "maxLength": 25
+    },
+    "issues.sort.updated": {
+      "description": "Issues list sort option: sort by most recently updated issue first.",
+      "tone": "neutral",
+      "maxLength": 30
+    },
+    "issues.sort.users": {
+      "description": "Issues list sort option: sort by most affected users first.",
+      "tone": "neutral",
+      "maxLength": 25
+    },
+    "issues.source.filedBy": {
+      "description": "Issue metadata: attribution when a person or agent created the issue.",
+      "tone": "neutral",
+      "maxLength": 45
+    },
+    "issues.source.monitoring": {
+      "description": "Issue metadata: attribution when Ruum monitoring opened the issue automatically.",
+      "tone": "neutral",
+      "maxLength": 30
+    },
+    "issues.source.report": {
+      "description": "Issue metadata: attribution when an app user filed a report and the app name is not shown.",
+      "tone": "neutral",
+      "maxLength": 35
+    },
+    "issues.source.reportApp": {
+      "description": "Issue metadata: attribution when an app user filed a report on {app}.",
+      "tone": "neutral",
+      "maxLength": 55
+    },
+    "issues.status": {
+      "description": "Issue status badge and selector labels using an ICU select over open, in_progress, closed, and regressed.",
+      "tone": "neutral",
+      "maxLength": 25
+    },
+    "issues.statusChanged": {
+      "description": "Issue page and board: toast shown after changing {title} to {status}.",
+      "tone": "neutral",
+      "maxLength": 65
+    },
+    "issues.tab": {
+      "description": "App page navigation tab label for Issues when there are no open issues.",
+      "tone": "neutral",
+      "maxLength": 20
+    },
+    "issues.tab.count": {
+      "description": "App page navigation tab label for Issues with the open issue count {n}.",
+      "tone": "neutral",
+      "maxLength": 30
+    },
+    "issues.template.bug": {
+      "description": "New issue dialog: display name of the built-in Bug template.",
+      "tone": "neutral",
+      "maxLength": 25
+    },
+    "issues.template.feature": {
+      "description": "New issue dialog: display name of the built-in Feature request template.",
+      "tone": "neutral",
+      "maxLength": 30
+    },
+    "issues.template.question": {
+      "description": "New issue dialog: display name of the built-in Question template.",
+      "tone": "neutral",
+      "maxLength": 25
+    },
+    "issues.title": {
+      "description": "Issues page heading and breadcrumb label.",
+      "tone": "neutral",
+      "maxLength": 20
+    },
+    "issues.unassignedDone": {
+      "description": "Issue page: toast confirmation after removing an issue's assignee.",
+      "tone": "neutral",
+      "maxLength": 40
+    },
+    "issues.unmutedDone": {
+      "description": "Issue page: toast confirmation after unmuting an issue.",
+      "tone": "neutral",
+      "maxLength": 35
+    },
+    "issues.view.board": {
+      "description": "Issues toolbar view switch: button to view issues as a status board.",
+      "tone": "neutral",
+      "maxLength": 20
+    },
+    "issues.view.label": {
+      "description": "Issues toolbar view switch: accessible group label for List and Board buttons.",
+      "tone": "neutral",
+      "maxLength": 20
+    },
+    "issues.view.list": {
+      "description": "Issues toolbar view switch: button to view issues as a list.",
+      "tone": "neutral",
+      "maxLength": 20
+    },
     "item.check.loading": {
       "description": "Item page reached from a share email: access checks before the item opens. Screen reader status while Ruum checks your access.",
       "tone": "neutral",

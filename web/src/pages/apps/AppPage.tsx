@@ -48,6 +48,10 @@ import { deploymentTitle, useAppData, type AppData } from './useAppData'
 import { SourceFolder, type DeploymentPageState } from './DeploymentPage'
 import { useFolderPaths } from './folderPaths'
 import { UpdateFromFolderDialog } from './UpdateFromFolder'
+import { issuePath, listIssues, loadTargetFolder, type Issue } from '../issues/api'
+import { canFileInFolder, isOpenStatus } from '../issues/helpers'
+import { IssuesView } from '../issues/IssuesView'
+import { IssueStatusBadges } from '../issues/IssueValue'
 
 export function AppPage() {
   const { appId = '', tab = 'overview' } = useParams()
@@ -74,6 +78,13 @@ function AppView({ data, tab, tenantId, reload }: { data: AppData; tab: string; 
   const [deploying, setDeploying] = useState(false)
   // "Use another folder..." (card APP-2): a preview of this app from a folder the person picks.
   const [otherFolder, setOtherFolder] = useState(false)
+  // Open issues for the tab count and Overview summary (card U-4a, screens.md A3, A8).
+  const [issuesTick, setIssuesTick] = useState(0)
+  const appIssues = useApi(
+    () => listIssues({ app_id: id, limit: 100 }).catch(() => ({ items: [] as Issue[], next_cursor: null })),
+    [tenantId, id, issuesTick],
+  )
+  const openIssues = (appIssues.data?.items ?? []).filter((i) => isOpenStatus(i.content.status))
   const perms = app.my_permissions
   // A new preview comes from the source of the newest deployment, or from the app's folder; a
   // source kind that this page does not know (`build`, step 4) is not sent back as another kind.
@@ -113,15 +124,25 @@ function AppView({ data, tab, tenantId, reload }: { data: AppData; tab: string; 
         items={[
           { to: base, label: t('apps.tab.overview'), end: true },
           { to: `${base}/versions`, label: t('apps.tab.versions'), end: true },
+          { to: `${base}/issues`, label: openIssues.length > 0 ? t('issues.tab.count', { n: openIssues.length }) : t('issues.tab'), end: true },
           { to: `${base}/settings`, label: t('apps.tab.settings') },
         ]}
       />
       {tab === 'versions' ? (
         <VersionsTab app={app} deployments={deployments} tenantId={tenantId} onChanged={reload} />
+      ) : tab === 'issues' ? (
+        <AppIssuesTab app={app} tenantId={tenantId} onChanged={() => setIssuesTick((n) => n + 1)} />
       ) : tab === 'settings' ? (
         <AppSettingsTab app={app} onChanged={reload} />
       ) : (
-        <OverviewTab app={app} deployments={deployments} tenantId={tenantId} onChanged={reload} onDeploy={canMakePreview ? () => setDeploying(true) : undefined} />
+        <OverviewTab
+          app={app}
+          deployments={deployments}
+          openIssues={openIssues}
+          tenantId={tenantId}
+          onChanged={reload}
+          onDeploy={canMakePreview ? () => setDeploying(true) : undefined}
+        />
       )}
       {deploying && <MakePreviewDialog app={app} deployments={deployments} onClose={() => setDeploying(false)} />}
       {otherFolder && <UpdateFromFolderDialog app={app} deployments={deployments} onClose={() => setOtherFolder(false)} />}
@@ -134,8 +155,15 @@ function deploymentPath(tenantId: string, d: Deployment): string {
   return tenantPath(tenantId, 'apps', d.app_id, 'versions', d.id)
 }
 
-function OverviewTab(props: { app: App; deployments: Deployment[]; tenantId: string; onChanged: () => void; onDeploy?: () => void }) {
-  const { app, deployments, tenantId } = props
+function OverviewTab(props: {
+  app: App
+  deployments: Deployment[]
+  openIssues: Issue[]
+  tenantId: string
+  onChanged: () => void
+  onDeploy?: () => void
+}) {
+  const { app, deployments, openIssues, tenantId } = props
   const numbers = versionNumbers(deployments)
   const live = app.live_deployment
   const previews = deployments.filter((d) => d.environment === 'preview' && (d.state === 'ready' || isRunning(d)))
@@ -186,6 +214,31 @@ function OverviewTab(props: { app: App; deployments: Deployment[]; tenantId: str
           </Fact>
         )}
       </Facts>
+      {openIssues.length > 0 && (
+        <section aria-labelledby="overview-issues-title">
+          <Stack gap={2}>
+            <Row justify="between">
+              <h2 id="overview-issues-title">{t('issues.title')}</h2>
+              <Link to={tenantPath(tenantId, 'apps', app.node.id, 'issues')}>{t('issues.seeAll')}</Link>
+            </Row>
+            <List>
+              {openIssues.slice(0, 3).map((issue) => (
+                <ListRow key={issue.node.id}>
+                  <Row gap={2}>
+                    <IssueStatusBadges issue={issue} />
+                    <Link to={issuePath(tenantId, issue.node.id)}>{issue.content.title}</Link>
+                  </Row>
+                  {issue.counts && (
+                    <Text as="span" tone="muted" size="sm" numeric>
+                      {t('issues.counts.short', { occurrences: issue.counts.occurrences, users: issue.counts.users })}
+                    </Text>
+                  )}
+                </ListRow>
+              ))}
+            </List>
+          </Stack>
+        </section>
+      )}
       <section aria-labelledby="previews-title">
         <Stack gap={2}>
           <h2 id="previews-title">{t('apps.previews')}</h2>
@@ -193,6 +246,25 @@ function OverviewTab(props: { app: App; deployments: Deployment[]; tenantId: str
         </Stack>
       </section>
     </Stack>
+  )
+}
+
+function AppIssuesTab({ app, tenantId, onChanged }: { app: App; tenantId: string; onChanged: () => void }) {
+  const folder = useApi(() => loadTargetFolder(app.node.parent_id ?? undefined), [tenantId, app.node.parent_id])
+  const target = folder.data ?? null
+  const canFile = canFileInFolder(target?.my_role)
+  const folderName = target ? (target.parent_id ? target.name : t('shell.nav.files')) : undefined
+  return (
+    <IssuesView
+      tenantId={tenantId}
+      appId={app.node.id}
+      appName={app.node.name}
+      canFile={canFile}
+      fileFolderId={target?.id}
+      fileFolderName={folderName}
+      fileFolderRole={target?.my_role}
+      onChanged={onChanged}
+    />
   )
 }
 
