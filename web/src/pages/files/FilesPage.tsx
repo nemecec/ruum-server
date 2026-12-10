@@ -59,7 +59,7 @@ import {
 import { NewAppDialog } from '../apps/AppsPage'
 import { hasDeployableApps } from '../apps/api'
 import { UpdateFromFolderDialog } from '../apps/UpdateFromFolder'
-import { isIssueNode, issuePath, issuesPath } from '../issues/api'
+import { isIssueNode, issuePath } from '../issues/api'
 import { canFileInFolder } from '../issues/helpers'
 import { CreateIssueDialog } from '../issues/CreateIssueDialog'
 import { MoveDialog, NameDialog } from './dialogs'
@@ -505,7 +505,6 @@ export function FilesPage() {
                         onCreateApp={(n) => setAppFrom(n)}
                         canUpdateApp={canUpdateApp}
                         onUpdateApp={(n) => setUpdateFrom(n)}
-                        onOpenIssues={(n) => navigate(issuesPath(tenant.id, { within: n.id }))}
                         onMove={(n) => setMoving([n])}
                         onTrash={(n) => void askTrash([n])}
                       />
@@ -747,7 +746,6 @@ function FileTable(props: {
   onCreateApp: (n: Node) => void
   canUpdateApp: (n: Node) => boolean
   onUpdateApp: (n: Node) => void
-  onOpenIssues: (n: Node) => void
   onMove: (n: Node) => void
   onTrash: (n: Node) => void
 }) {
@@ -757,7 +755,6 @@ function FileTable(props: {
   /** The row menu ("…", and a right click on the row): the actions of the details panel that fit a row. */
   const rowMenu = (n: Node): MenuItem[] => [
     { label: t('files.details'), onSelect: () => props.onSelect(n) },
-    ...(n.kind === 'folder' ? [{ label: t('issues.folder.open'), onSelect: () => props.onOpenIssues(n) }] : []),
     ...(props.canCreateApp(n) ? [{ label: t('files.createApp'), onSelect: () => props.onCreateApp(n) }] : []),
     ...(props.canUpdateApp(n) ? [{ label: t('files.updateApp'), onSelect: () => props.onUpdateApp(n) }] : []),
     ...(props.canEdit
