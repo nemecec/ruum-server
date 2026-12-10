@@ -5294,11 +5294,6 @@
       "tone": "neutral",
       "maxLength": 320
     },
-    "issues.folder.open": {
-      "description": "Files row menu on a folder: opens the Issues view scoped to that folder.",
-      "tone": "neutral",
-      "maxLength": 25
-    },
     "issues.folderTitle": {
       "description": "Folder Issues page heading: issues inside {folder}.",
       "tone": "neutral",
