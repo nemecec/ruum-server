@@ -626,7 +626,9 @@ impl DomainStore for PgDomainStore {
             sqlx::query(
                 "update app_domains \
                  set last_attempt_at = greatest(last_attempt_at, $3), \
-                     error = case when state = 'active' then $4 else error end \
+                     error = case when state = 'active' \
+                         and (last_checked_at is null or last_checked_at < $3) \
+                         then $4 else error end \
                  where tenant_id = $1 and id = $2",
             )
             .bind(tenant)

@@ -1171,8 +1171,9 @@ certificate issuance need one host on a domain the person owns:
    domain (`active`, recording one `domain_certificates` usage event), and the live app answers.
    Keep both records in place. Active domains are re-checked daily, also while the app is in the
    trash, and the re-check looks at both records:
-   - the `CNAME` no longer points at the edge name: the domain returns to `pending_dns` at once
-     and stops serving (also when the `TXT` query gets no answer);
+   - the `CNAME` no longer points at the edge name (or the answer has more than one target): the
+     domain returns to `pending_dns` at once and stops serving (also when the `TXT` query gets no
+     answer);
    - the `TXT` record is missing: the domain still serves, but it is no sign-in target (platform
      sign-in with `app_host` refuses it) until the record is seen again; after 3 days missing it
      returns to `pending_dns` and stops serving.
