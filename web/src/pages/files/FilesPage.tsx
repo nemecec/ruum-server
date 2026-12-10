@@ -59,6 +59,9 @@ import {
 import { NewAppDialog } from '../apps/AppsPage'
 import { hasDeployableApps } from '../apps/api'
 import { UpdateFromFolderDialog } from '../apps/UpdateFromFolder'
+import { isIssueNode, issuePath, issuesPath } from '../issues/api'
+import { canFileInFolder } from '../issues/helpers'
+import { CreateIssueDialog } from '../issues/CreateIssueDialog'
 import { MoveDialog, NameDialog } from './dialogs'
 import { focusPageHeading } from '../../components/dom'
 import { EmailShareCheck } from './EmailShareCheck'
@@ -90,6 +93,8 @@ export function FilesPage() {
   const panel = params.get('panel')
   const [error, setError] = useState<unknown>()
   const [newFolder, setNewFolder] = useState(false)
+  // Filing an issue directly from a folder where the person has `comment` access (card U-4a).
+  const [newIssue, setNewIssue] = useState(false)
   const [checked, setChecked] = useState<Set<string>>(new Set())
   const [moving, setMoving] = useState<Node[] | null>(null)
   const [pending, setPending] = useState<Pending | null>(null)
@@ -445,6 +450,13 @@ export function FilesPage() {
                   <h1>{isRoot ? t('shell.nav.files') : folder.name}</h1>
                   {/* The one action bar of the page (rules R1, R3): nothing below repeats it. */}
                   {canEdit && <UploadMenu onFiles={onUpload} onFolder={onUploadFolder} onNewFolder={() => setNewFolder(true)} />}
+                  {!canEdit && canFileInFolder(folder.my_role) && (
+                    <Actions>
+                      <Button variant="primary" icon="plus" onClick={() => setNewIssue(true)}>
+                        {t('issues.new')}
+                      </Button>
+                    </Actions>
+                  )}
                 </Toolbar>
                 {isRoot && tenant.kind === 'personal' && (
                   <WelcomeCard
@@ -493,6 +505,7 @@ export function FilesPage() {
                         onCreateApp={(n) => setAppFrom(n)}
                         canUpdateApp={canUpdateApp}
                         onUpdateApp={(n) => setUpdateFrom(n)}
+                        onOpenIssues={(n) => navigate(issuesPath(tenant.id, { within: n.id }))}
                         onMove={(n) => setMoving([n])}
                         onTrash={(n) => void askTrash([n])}
                       />
@@ -518,6 +531,15 @@ export function FilesPage() {
                       toast(t('files.newFolder.done', { name }))
                       reload()
                     }}
+                  />
+                )}
+                {newIssue && (
+                  <CreateIssueDialog
+                    parentId={folder.id}
+                    folderName={folderLabel(folder)}
+                    folderRole={folder.my_role}
+                    onClose={() => setNewIssue(false)}
+                    onCreated={(issue) => navigate(issuePath(tenant.id, issue.node.id))}
                   />
                 )}
                 {pending && (
@@ -725,6 +747,7 @@ function FileTable(props: {
   onCreateApp: (n: Node) => void
   canUpdateApp: (n: Node) => boolean
   onUpdateApp: (n: Node) => void
+  onOpenIssues: (n: Node) => void
   onMove: (n: Node) => void
   onTrash: (n: Node) => void
 }) {
@@ -734,6 +757,7 @@ function FileTable(props: {
   /** The row menu ("…", and a right click on the row): the actions of the details panel that fit a row. */
   const rowMenu = (n: Node): MenuItem[] => [
     { label: t('files.details'), onSelect: () => props.onSelect(n) },
+    ...(n.kind === 'folder' ? [{ label: t('issues.folder.open'), onSelect: () => props.onOpenIssues(n) }] : []),
     ...(props.canCreateApp(n) ? [{ label: t('files.createApp'), onSelect: () => props.onCreateApp(n) }] : []),
     ...(props.canUpdateApp(n) ? [{ label: t('files.updateApp'), onSelect: () => props.onUpdateApp(n) }] : []),
     ...(props.canEdit
@@ -826,6 +850,9 @@ function FileTable(props: {
                   ) : isAppNode(n) ? (
                     // A web app opens its own page (card UI-APPS, APP-1).
                     <Link to={tenantPath(props.tenantId, 'apps', n.id)}>{n.name}</Link>
+                  ) : isIssueNode(n) ? (
+                    // An issue opens its own page (card U-4a).
+                    <Link to={issuePath(props.tenantId, n.id)}>{n.name}</Link>
                   ) : (
                     <Button variant="link" onClick={() => props.onSelect(n)}>
                       {n.name}
