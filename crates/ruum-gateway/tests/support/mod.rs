@@ -125,6 +125,10 @@ pub struct Opts {
     pub no_static_links: bool,
     /// Browser script and telemetry settings (card G-2).
     pub telemetry: TelemetryConfig,
+    /// Card W-5: the core's custom-domain switch is on, and the gateway resolves `active` custom
+    /// domains straight from the core's domain store (the SQL function has its own Postgres
+    /// test in `tests/host_lookup_pg.rs`).
+    pub custom_domains: bool,
 }
 
 /// The memory driver, with counters of starts and wakes and a delay before each.
@@ -589,23 +593,30 @@ impl World {
             Some(SecretValue::new(gw_telemetry_token)),
         )
         .map_err(|e| failed("the telemetry sink", e))?;
-        let gw = Arc::new(
-            Gateway::new(
-                Config {
-                    apps_domain: APPS_DOMAIN.into(),
-                    platform_url: format!("http://{platform}"),
-                    ui_origin: ISSUER.into(),
-                },
-                hosts.clone(),
-                Arc::new(core),
-                UserTokenSigner::generate(ISSUER),
-                Arc::new(site_files),
-            )
-            .with_partner_keys(partner_keys.clone())
-            .with_sandboxes(Arc::new(sandboxes), opts.hold)
-            .with_proxy(opts.proxy)
-            .with_telemetry(Arc::new(telemetry_sink), opts.telemetry),
-        );
+        let mut gateway_value = Gateway::new(
+            Config {
+                apps_domain: APPS_DOMAIN.into(),
+                platform_url: format!("http://{platform}"),
+                ui_origin: ISSUER.into(),
+            },
+            hosts.clone(),
+            Arc::new(core),
+            UserTokenSigner::generate(ISSUER),
+            Arc::new(site_files),
+        )
+        .with_partner_keys(partner_keys.clone())
+        .with_sandboxes(Arc::new(sandboxes), opts.hold)
+        .with_proxy(opts.proxy)
+        .with_telemetry(Arc::new(telemetry_sink), opts.telemetry);
+        if opts.custom_domains {
+            state.services.apps.set_custom_domains_enabled(true);
+            gateway_value = gateway_value.with_custom_domains(Arc::new(
+                ruum_gateway::domains::StoreCustomDomainLookup::new(
+                    state.services.apps.domains().clone(),
+                ),
+            ));
+        }
+        let gw = Arc::new(gateway_value);
         let mut tasks = Vec::new();
         tasks.push(tokio::spawn(async move {
             let _ = axum::serve(

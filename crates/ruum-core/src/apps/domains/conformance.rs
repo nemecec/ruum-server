@@ -168,12 +168,12 @@ pub(crate) async fn pending_does_not_block_other_tenant_but_active_does(h: &dyn 
         Some((ta, app_a))
     );
     assert!(
-        s.is_active_for_app(ta, app_a, "shared.example.ee")
+        s.is_active_for_app(ta, app_a, "shared.example.ee", now)
             .await
             .unwrap()
     );
     assert!(
-        !s.is_active_for_app(tb, app_b, "shared.example.ee")
+        !s.is_active_for_app(tb, app_b, "shared.example.ee", now)
             .await
             .unwrap()
     );
@@ -387,7 +387,7 @@ pub(crate) async fn older_outcomes_lose_and_reactivation_is_not_first(h: &dyn Ha
         assert_eq!(row.state, DomainState::Active, "{older:?}");
         assert!(row.txt_missing_since.is_none(), "{older:?}");
     }
-    assert!(s.is_active_for_app(t, app, host).await.unwrap());
+    assert!(s.is_active_for_app(t, app, host, now).await.unwrap());
 
     // A newer TXT miss: still served, but no sign-in target.
     s.record_check(
@@ -402,11 +402,11 @@ pub(crate) async fn older_outcomes_lose_and_reactivation_is_not_first(h: &dyn Ha
     .unwrap();
     assert!(state().await.txt_missing_since.is_some());
     assert_eq!(s.lookup_active(host).await.unwrap(), Some((t, app)));
-    assert!(!s.is_active_for_app(t, app, host).await.unwrap());
+    assert!(!s.is_active_for_app(t, app, host, now).await.unwrap());
     s.record_check(t, r.id, CheckUpdate::ActiveVerified { now: at(4) })
         .await
         .unwrap();
-    assert!(s.is_active_for_app(t, app, host).await.unwrap());
+    assert!(s.is_active_for_app(t, app, host, now).await.unwrap());
 
     // No answer: no state or proof change.
     let before = state().await;
@@ -417,6 +417,8 @@ pub(crate) async fn older_outcomes_lose_and_reactivation_is_not_first(h: &dyn Ha
     assert_eq!(after.state, DomainState::Active);
     assert_eq!(after.last_checked_at, before.last_checked_at);
     assert!(after.last_attempt_at.is_some());
+    // ... but no sign-in target until an answer arrives (second review of W-5, T-196).
+    assert!(!s.is_active_for_app(t, app, host, now).await.unwrap());
 
     // The CNAME is gone: back to pending_dns at once.
     s.record_check(
@@ -433,7 +435,7 @@ pub(crate) async fn older_outcomes_lose_and_reactivation_is_not_first(h: &dyn Ha
     assert_eq!(row.state, DomainState::PendingDns);
     assert_eq!(row.error.as_deref(), Some(CNAME_LOST_ERROR));
     assert_eq!(s.lookup_active(host).await.unwrap(), None);
-    assert!(!s.is_active_for_app(t, app, host).await.unwrap());
+    assert!(!s.is_active_for_app(t, app, host, now).await.unwrap());
 
     // Verified and activated again: not the first activation (no new certificate charge).
     s.record_check(t, r.id, CheckUpdate::PendingVerified { now: at(7) })
@@ -493,7 +495,7 @@ pub(crate) async fn a_newer_loss_wins_over_an_older_advance(h: &dyn Harness) {
     assert_eq!(row.state, DomainState::PendingDns);
     assert!(row.pending_expires_at.is_some());
     assert_eq!(s.lookup_active(host).await.unwrap(), None);
-    assert!(!s.is_active_for_app(t, app, host).await.unwrap());
+    assert!(!s.is_active_for_app(t, app, host, t1).await.unwrap());
 
     // Verified with the proof of t0; a newer "still waiting" at t1 commits afterwards.
     let host2 = "late-wait.example.ee";
@@ -580,6 +582,146 @@ pub(crate) async fn unanswered_rows_take_turns(h: &dyn Harness) {
     }
 }
 
+/// Second review of W-5 (T-196): a re-check that gets no DNS answer never keeps an old proof
+/// valid. The row is no sign-in target while its last attempt has no answer or its last answered
+/// check is older than [`SIGN_IN_PROOF_MAX_HOURS`]; an unanswered row is due again after
+/// [`UNANSWERED_RETRY_MINUTES`]; after [`TXT_MISSING_GRACE_DAYS`] without an answered check it
+/// goes back to `pending_dns`, unless an answer arrived meanwhile.
+pub(crate) async fn unanswered_active_rows_lose_sign_in_and_then_the_host(h: &dyn Harness) {
+    let s = h.store();
+    let (t, u) = h.tenant().await;
+    let app = h.app(t, u).await;
+    // Whole microseconds: Postgres keeps no more, and the test compares stored times.
+    let now = crate::now();
+    let now = now.replace_nanosecond(now.nanosecond() / 1000 * 1000).unwrap();
+    let host = "unanswered.example.ee";
+    let InsertOutcome::Inserted(r) = s
+        .insert(&ctx(t, u), new_domain(app, host, now))
+        .await
+        .unwrap()
+    else {
+        panic!("insert");
+    };
+    s.record_check(t, r.id, CheckUpdate::PendingVerified { now })
+        .await
+        .unwrap();
+    assert!(s.activate_pending(host, now).await.unwrap().is_some());
+    let at = |minutes: i64| now + time::Duration::minutes(minutes);
+    let hour = 60;
+    let state = || async { s.get(t, app, r.id).await.unwrap().unwrap() };
+    let rid = r.id;
+    let due = |when: OffsetDateTime| async move {
+        s.due_for_verification(
+            when,
+            time::Duration::days(1000),
+            time::Duration::hours(ACTIVE_RECHECK_HOURS),
+            1000,
+        )
+        .await
+        .unwrap()
+        .iter()
+        .any(|d| d.id == rid)
+    };
+    assert!(s.is_active_for_app(t, app, host, now).await.unwrap());
+
+    // An answered check is a sign-in proof for SIGN_IN_PROOF_MAX_HOURS, no longer.
+    s.record_check(t, r.id, CheckUpdate::ActiveVerified { now: at(hour) })
+        .await
+        .unwrap();
+    let max = SIGN_IN_PROOF_MAX_HOURS * hour;
+    assert!(
+        s.is_active_for_app(t, app, host, at(hour + max))
+            .await
+            .unwrap()
+    );
+    assert!(
+        !s.is_active_for_app(t, app, host, at(hour + max + 1))
+            .await
+            .unwrap(),
+        "a stale answered check is no sign-in proof (queue backlog)"
+    );
+
+    // No answer: still served, no sign-in target, a warning, and due again within the hour.
+    s.record_check(t, r.id, CheckUpdate::Unreachable { now: at(2 * hour) })
+        .await
+        .unwrap();
+    let row = state().await;
+    assert_eq!(row.state, DomainState::Active);
+    assert_eq!(row.error.as_deref(), Some(NO_ANSWER_WARNING));
+    assert_eq!(s.lookup_active(host).await.unwrap(), Some((t, app)));
+    assert!(
+        !s.is_active_for_app(t, app, host, at(2 * hour))
+            .await
+            .unwrap()
+    );
+    assert!(!due(at(2 * hour + UNANSWERED_RETRY_MINUTES - 1)).await);
+    assert!(due(at(2 * hour + UNANSWERED_RETRY_MINUTES)).await);
+
+    // An answer that sees both records: a sign-in target again, the warning gone.
+    s.record_check(t, r.id, CheckUpdate::ActiveVerified { now: at(3 * hour) })
+        .await
+        .unwrap();
+    assert!(
+        s.is_active_for_app(t, app, host, at(3 * hour))
+            .await
+            .unwrap()
+    );
+    assert_eq!(state().await.error, None);
+    assert!(!due(at(3 * hour + UNANSWERED_RETRY_MINUTES)).await);
+
+    // A late "no answer for 3 days" decided before that answer changes nothing.
+    let grace = TXT_MISSING_GRACE_DAYS * 24 * hour;
+    s.record_check(
+        t,
+        r.id,
+        CheckUpdate::ActiveUnanswered {
+            now: at(3 * hour + grace - 1),
+            answered_before: at(3 * hour - 1),
+            pending_expires_at: at(3 * hour + grace + 7 * 24 * hour),
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(state().await.state, DomainState::Active);
+
+    // 3 days with no answered check: back to pending_dns, not served, no proof time recorded.
+    s.record_check(t, r.id, CheckUpdate::Unreachable { now: at(4 * hour) })
+        .await
+        .unwrap();
+    s.record_check(
+        t,
+        r.id,
+        CheckUpdate::ActiveUnanswered {
+            now: at(3 * hour + grace),
+            answered_before: at(3 * hour),
+            pending_expires_at: at(3 * hour + grace + 7 * 24 * hour),
+        },
+    )
+    .await
+    .unwrap();
+    let row = state().await;
+    assert_eq!(row.state, DomainState::PendingDns);
+    assert_eq!(row.error.as_deref(), Some(NO_ANSWER_REVOKED_ERROR));
+    assert_eq!(
+        row.last_checked_at,
+        Some(at(3 * hour)),
+        "no answer is no proof"
+    );
+    assert_eq!(row.last_attempt_at, Some(at(3 * hour + grace)));
+    assert_eq!(
+        row.pending_expires_at,
+        Some(at(3 * hour + grace + 7 * 24 * hour))
+    );
+    assert!(row.txt_missing_since.is_none());
+    assert_eq!(s.lookup_active(host).await.unwrap(), None);
+    assert!(
+        !s.is_active_for_app(t, app, host, at(3 * hour + grace))
+            .await
+            .unwrap()
+    );
+    s.remove(&ctx(t, u), app, r.id).await.unwrap();
+}
+
 /// Kimi review 2 of W-5, finding 4: the store refuses the insert at the per-app limit.
 pub(crate) async fn the_per_app_limit_holds(h: &dyn Harness) {
     let s = h.store();
@@ -620,6 +762,7 @@ pub(crate) async fn run_all(h: &dyn Harness) {
     older_outcomes_lose_and_reactivation_is_not_first(h).await;
     a_newer_loss_wins_over_an_older_advance(h).await;
     unanswered_rows_take_turns(h).await;
+    unanswered_active_rows_lose_sign_in_and_then_the_host(h).await;
     the_per_app_limit_holds(h).await;
     pending_does_not_block_other_tenant_but_active_does(h).await;
     pending_expires_after_seven_days_and_remove_app_cleans_up(h).await;
