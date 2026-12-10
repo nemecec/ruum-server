@@ -350,8 +350,12 @@ async fn try_sign_in(w: &World, user: &gateway::User, host: &str) -> Option<Stri
 }
 
 /// Moves the app into a new project folder of its tenant and publishes it there with audience
-/// `signed_in`.
-async fn publish_signed_in(w: &World, ctx: &ruum_core::Context, app_id: ruum_core::NodeId) {
+/// `signed_in`. Returns the project folder.
+async fn publish_signed_in(
+    w: &World,
+    ctx: &ruum_core::Context,
+    app_id: ruum_core::NodeId,
+) -> ruum_core::NodeId {
     use ruum_core::publication::{Audience, ItemKind, PublicationItem, UpdatePublicationRequest};
 
     let services = &w.state.services;
@@ -363,7 +367,7 @@ async fn publish_signed_in(w: &World, ctx: &ruum_core::Context, app_id: ruum_cor
             ctx,
             ruum_core::nodes::NewNode {
                 parent_id: root,
-                name: "Project".into(),
+                name: format!("Project {}", Uuid::now_v7().simple()),
                 kind: ruum_core::nodes::NodeKind::Folder,
                 node_type: None,
                 link: None,
@@ -405,6 +409,32 @@ async fn publish_signed_in(w: &World, ctx: &ruum_core::Context, app_id: ruum_cor
         )
         .await
         .unwrap();
+    project
+}
+
+/// Polls the app on `host` with `cookie` until the answer is (`want_page`) or is not the page,
+/// within the gateway's revocation bound.
+async fn until_page(w: &World, host: &str, cookie: &str, want_page: bool, what: &str) {
+    let bound = gateway::cases_access::REVOKE_BOUND;
+    let since = std::time::Instant::now();
+    loop {
+        let r = w
+            .gateway_get(host, "/index.html", Some(cookie))
+            .await
+            .unwrap();
+        let page = r.status == 200 && r.text().contains("T6-PUBLISHED");
+        if page == want_page {
+            if !want_page {
+                assert!(!r.text().contains("T6-PUBLISHED"), "{what}");
+            }
+            return;
+        }
+        assert!(
+            since.elapsed() < bound,
+            "{what}: not reached within {bound:?}"
+        );
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
 }
 
 /// A `signed_in` publication admits signed-in outsiders through `use` alone (the app keeps
@@ -598,6 +628,56 @@ async fn a_revocation_refuses_outsiders_while_the_tuple_deletion_is_pending() {
         .unwrap();
     assert_eq!(r.status, 200);
     assert!(r.text().contains("T6-PUBLISHED"));
+
+    // The approval comes back while the deletion still waits: the closed publication stays
+    // closed, so the stale tuple still admits no outsider (Kimi's re-check, finding 1).
+    w.set_public_approval(&t, true).await.unwrap();
+    tokio::time::sleep(Duration::from_millis(3500)).await;
+    until_page(&w, &host, &session, false, "re-approved, stale tuple").await;
+    if let Some(late_session) = try_sign_in(&w, &late, &host).await {
+        until_page(
+            &w,
+            &host,
+            &late_session,
+            false,
+            "re-approved, a new outsider",
+        )
+        .await;
+    }
+
+    // Published again, the outsider is back; an unpublish whose deletion waits closes it too.
+    let project = publish_signed_in(&w, &ctx, app_id).await;
+    until_page(&w, &host, &session, true, "published again").await;
+    services
+        .publications
+        .update(
+            &ctx,
+            project,
+            ruum_core::publication::UpdatePublicationRequest {
+                audience: ruum_core::publication::Audience::Private,
+                items: vec![],
+            },
+            None,
+        )
+        .await
+        .unwrap();
+    services
+        .authz
+        .write(vec![RelationshipUpdate::Touch(tuples::public_viewer(
+            app_id,
+            SubjectRef::any_user(),
+        ))])
+        .await
+        .unwrap();
+    until_page(&w, &host, &session, false, "unpublished, stale tuple").await;
+    until_page(
+        &w,
+        &host,
+        &member_session,
+        true,
+        "the member after the unpublish",
+    )
+    .await;
 }
 
 // ---------------------------------------------------------------------------------------------
