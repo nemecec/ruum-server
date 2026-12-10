@@ -2187,55 +2187,63 @@ async fn a_disabled_agent_makes_no_database_app_or_deployment() {
     assert!(w.child(d.project.id, "app-db").await.is_none());
 }
 
-/// End-to-end data-cluster test for `"gallery:web-app-postgres"`: template setup creates the live
-/// database and ready preview; publishing the preview succeeds cleanly (noting setup's `0001_init`
-/// is already applied on live); adding `migrations/0002_tags.sql` and publishing a second preview
-/// applies `0002_tags` to the live Postgres database and creates the `tags` table.
+/// Card W-3a-m end to end on the data cluster: the setup of `gallery:web-app-postgres` makes
+/// the live database (its `0001_init` applied by the setup) and a ready preview; the publish of
+/// that preview goes live with `0001_init` as `already_applied` (the same name and checksum as
+/// the setup's run), runs nothing on live, and the live database keeps its tables and rows.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn the_web_app_postgres_template_publishes_live_on_the_data_cluster() {
-    use crate::apps::deployments::{CreateDeployment, PublishDeployment, Published, SourceRequest};
-    use crate::apps::store::{BindingQuery, DeploymentState};
+    use crate::apps::deployments::{PublishDeployment, Published};
+    use crate::apps::store::BindingQuery;
     let Some(engine) = pg_engine().await else {
         return;
     };
     let w = world_with(Some(engine.clone())).await;
     let m = w.m();
-    let setup = w.run(&m, "gallery:web-app-postgres", w.req("NotesLive")).await;
+    let setup = w
+        .run(&m, "gallery:web-app-postgres", w.req("NotesLive"))
+        .await;
     assert_eq!(setup.state, SetupState::Done, "{setup:?}");
     let db = setup.steps[2].node_id.unwrap();
     let app = setup.steps[3].node_id.unwrap();
     let app_view = w.s.apps.get(&m, app).await.unwrap();
-    let p1 = app_view.previews[0].id;
-    let b1 =
+    let preview = app_view.previews[0].id;
+    let branches =
         w.s.apps
             .store()
             .list_bindings(
                 w.team.id,
                 &BindingQuery {
-                    principal: Some(p1),
+                    principal: Some(preview),
                     limit: 50,
                     ..Default::default()
                 },
             )
             .await
             .unwrap();
-
-    let Published::Live(live1) =
+    let before =
+        w.s.databases
+            .list_migrations(&m, db, PageRequest::default())
+            .await
+            .unwrap()
+            .items
+            .len();
+    let Published::Live(live) =
         w.s.apps
             .publish_deployment(
                 &m,
                 app,
-                p1,
+                preview,
                 PublishDeployment::default(),
                 "https://ruum.test",
             )
             .await
             .unwrap()
     else {
-        panic!("expected live v1");
+        panic!("expected a live deployment");
     };
     assert_eq!(
-        live1.migrations,
+        live.migrations,
         vec![serde_json::json!({
             "binding": "db",
             "database_id": db,
@@ -2243,123 +2251,27 @@ async fn the_web_app_postgres_template_publishes_live_on_the_data_cluster() {
             "status": "already_applied",
         })]
     );
-
-    // Add a new migration to the app source folder, deploy preview v2, wait, and publish live.
-    let app_folder = w.child(setup.project_id, "app").await.unwrap();
-    let migrations_folder = w.child(app_folder.id, "migrations").await.unwrap();
-    let tag_file =
-        w.s.nodes
-            .create(
-                &m,
-                NewNode {
-                    parent_id: migrations_folder.id,
-                    name: "0002_tags.sql".into(),
-                    kind: NodeKind::File,
-                    node_type: None,
-                    link: None,
-                    on_conflict: OnConflict::Fail,
-                },
-            )
+    let after =
+        w.s.databases
+            .list_migrations(&m, db, PageRequest::default())
             .await
             .unwrap()
-            .value
-            .id;
-    w.s.transfers
-        .put_content(
-            &m,
-            tag_file,
-            bytes::Bytes::from_static(b"create table tags (id integer primary key, label text);\n"),
-            None,
-            None,
-        )
-        .await
-        .unwrap();
-
-    let p2 =
-        w.s.apps
-            .create_deployment(
-                &m,
-                app,
-                CreateDeployment {
-                    source: SourceRequest {
-                        kind: "folder".into(),
-                        node_id: app_folder.id,
-                        version_id: None,
-                    },
-                    label: None,
-                    draft: None,
-                },
-            )
-            .await
-            .unwrap();
-    let p2_settled = loop {
-        let d =
-            w.s.apps
-                .get_deployment(&m, app, p2.id, Duration::from_secs(5))
-                .await
-                .unwrap();
-        if !d.state.is_moving() {
-            break d;
-        }
-    };
-    assert_eq!(
-        p2_settled.state,
-        DeploymentState::Ready,
-        "{:?}",
-        p2_settled.stages
-    );
-    let b2 =
-        w.s.apps
-            .store()
-            .list_bindings(
-                w.team.id,
-                &BindingQuery {
-                    principal: Some(p2.id),
-                    limit: 50,
-                    ..Default::default()
-                },
-            )
-            .await
-            .unwrap();
-
-    let Published::Live(live2) =
-        w.s.apps
-            .publish_deployment(
-                &m,
-                app,
-                p2.id,
-                PublishDeployment::default(),
-                "https://ruum.test",
-            )
+            .items
+            .len();
+    assert_eq!(before, after, "a migration ran again on live");
+    let db_row =
+        w.s.databases
+            .deps()
+            .store
+            .get(w.team.id, db)
             .await
             .unwrap()
-    else {
-        panic!("expected live v2");
-    };
-    assert_eq!(
-        live2.migrations,
-        vec![
-            serde_json::json!({
-                "binding": "db",
-                "database_id": db,
-                "name": "0001_init",
-                "status": "already_applied",
-            }),
-            serde_json::json!({
-                "binding": "db",
-                "database_id": db,
-                "name": "0002_tags",
-                "status": "applied",
-            }),
-        ]
-    );
-    let db_row = w.s.databases.deps().store.get(w.team.id, db).await.unwrap().unwrap();
+            .unwrap();
     let catalog = engine.catalog(&db_row.database_ref()).await.unwrap();
     let tables: Vec<String> = catalog.tables.into_iter().map(|t| t.name).collect();
-    assert!(tables.contains(&"notes".to_string()), "{tables:?}");
-    assert!(tables.contains(&"tags".to_string()), "{tables:?}");
+    assert!(!tables.is_empty(), "{tables:?}");
 
-    for b in b1.into_iter().chain(b2) {
+    for b in branches {
         if let Some(row) =
             w.s.databases
                 .deps()

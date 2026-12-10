@@ -27,13 +27,11 @@ use std::time::{Duration, Instant};
 /// their operations, with that card (or the open contract question and the card that answers
 /// it). They do not run and never fail a group, also not with `RUUM_REQUIRE_IMPLEMENTED=1`.
 /// A planned operation wins: such a case reports planned first.
-pub const PENDING: &[(&str, &str)] = &[
-    (
-        "preview_expiry_is_visible",
-        "open question for W-2: AppDeployment has no expiry field; where does a client read when \
+pub const PENDING: &[(&str, &str)] = &[(
+    "preview_expiry_is_visible",
+    "open question for W-2: AppDeployment has no expiry field; where does a client read when \
          a preview expires?",
-    ),
-];
+)];
 
 /// The reason of a case in [`PENDING`].
 pub fn pending_reason(case: &str) -> Option<&'static str> {

@@ -145,7 +145,13 @@ pub fn manual_point_cap() -> usize {
 }
 
 /// The migration lock of a restore as the engine's fence ([`ruum_dbengine::Fence`]).
-struct LockFence<'a>(tokio::sync::Mutex<&'a mut migrations::MigrationLock>);
+pub(super) struct LockFence<'a>(tokio::sync::Mutex<&'a mut migrations::MigrationLock>);
+
+impl<'a> LockFence<'a> {
+    pub(super) fn new(lock: &'a mut migrations::MigrationLock) -> Self {
+        Self(tokio::sync::Mutex::new(lock))
+    }
+}
 
 #[async_trait]
 impl ruum_dbengine::Fence for LockFence<'_> {

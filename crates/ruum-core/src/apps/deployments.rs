@@ -28,8 +28,8 @@
 //! checked before the answer (each key a database binding with role `edit`, the files of each
 //! folder; else `422` with the pointer) and run after the stage `bindings` in a stage
 //! `migrations` of their own, on the preview's branch only; the stage is listed only for a
-//! manifest with migrations. A publish of a deployment with migrations is `409 conflict`, hint
-//! `migrations_not_ready`, until card W-3a-m. `test` is always `skipped` in step 3; `build` runs for
+//! manifest with migrations. A publish runs the new migrations on the live databases (card
+//! W-3a-m, [`preview_migrations`]). `test` is always `skipped` in step 3; `build` runs for
 //! a node22 app ([`node22`]) and is `skipped` for a static one.
 //!
 //! A deployment holds a slot from before the source is read until its image stage has stored
@@ -1481,7 +1481,7 @@ impl AppService {
             }
             Err(e) => {
                 // Restore any live databases whose migrations already ran before this release failed.
-                self.rollback_live_migrations(ctx.tenant, migration_rollbacks)
+                self.rollback_live_migrations(ctx, migration_rollbacks)
                     .await;
                 // The hooks may have run for a switch that did not happen (card B-2).
                 self.repair_after_failed_switch(ctx.tenant, app.node_id)

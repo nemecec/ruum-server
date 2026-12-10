@@ -745,7 +745,7 @@ pub(crate) async fn previews_releases_and_versions(h: &dyn Harness) {
         {
             "binding": "main",
             "database_id": Uuid::now_v7(),
-            "name": "0001_init.sql",
+            "name": "0001_init",
             "status": "applied"
         }
     ]);

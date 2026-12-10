@@ -1551,67 +1551,59 @@ async fn postgres_store_keeps_migrations_per_tenant(pool: sqlx::PgPool) {
     );
 }
 
+/// W-3a-m: marking applied rows `rolled_back` after an in-place restore (memory store): only
+/// the rows of this tenant and database change, and the name can be applied again.
 #[tokio::test]
 async fn memory_store_mark_migrations_rolled_back() {
-    let store = MemoryDatabaseStore::default();
-    let approvals = crate::databases::access::approvals::MemoryApprovalStore::default();
-    let (a, b) = (TenantId::new(), TenantId::new());
-    let (na, nb) = (NodeId::new(), NodeId::new());
-    let ca = ctx(a, UserId::new());
-    store
-        .insert(&db_row(a, na, ruum_dbengine::EngineKind::Postgres), &[])
+    let w = world().await;
+    let node = database(&w, "marks", sqlite()).await;
+    let other = database(&w, "other", sqlite()).await;
+    let a = ctx(w.team.id, w.alice);
+    let db = &w.s.databases;
+    let done = ran(db
+        .apply_migration(&a, node, req("0001_t", "create table t (id integer)"), "")
         .await
-        .unwrap();
-    let row = MigrationRow {
-        id: Uuid::now_v7(),
-        tenant_id: a,
-        node_id: na,
-        name: "0001_t".into(),
-        checksum: checksum("create table t (id int)"),
-        up_sql: "create table t (id int)".into(),
-        data_classes: json!({}),
-        status: MigrationStatus::Applied,
-        error: None,
-        restore_point_id: None,
-        actor: ca.actor,
-        at: micros(crate::now()),
-    };
-    let rec = MigrationRecord {
-        row: row.clone(),
-        event: None,
-        take: None,
-    };
-    store.record_migration(&ca, rec, &approvals).await.unwrap();
+        .unwrap());
+    let store = db.deps().store.clone();
+    let id = done.value.id;
     assert_eq!(
         store
-            .mark_migrations_rolled_back(b, na, &[row.id])
+            .mark_migrations_rolled_back(TenantId::new(), node, &[id])
             .await
             .unwrap(),
         0
     );
     assert_eq!(
         store
-            .mark_migrations_rolled_back(a, nb, &[row.id])
+            .mark_migrations_rolled_back(w.team.id, other, &[id])
             .await
             .unwrap(),
         0
     );
     assert_eq!(
         store
-            .mark_migrations_rolled_back(a, na, &[row.id])
+            .mark_migrations_rolled_back(w.team.id, node, &[id])
             .await
             .unwrap(),
         1
     );
+    // A second mark changes nothing (the row is no longer applied).
+    assert_eq!(
+        store
+            .mark_migrations_rolled_back(w.team.id, node, &[id])
+            .await
+            .unwrap(),
+        0
+    );
     assert!(
         store
-            .applied_migration(a, na, "0001_t")
+            .applied_migration(w.team.id, node, "0001_t")
             .await
             .unwrap()
             .is_none()
     );
     let listed = store
-        .list_migrations(a, na, &PageRequest::default())
+        .list_migrations(w.team.id, node, &PageRequest::default())
         .await
         .unwrap();
     assert_eq!(listed.items[0].status, MigrationStatus::RolledBack);

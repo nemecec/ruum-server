@@ -295,6 +295,7 @@ impl TestWorld {
                     },
                     manifest: Some(manifest),
                     stages: json!([]),
+                    migrations: json!([]),
                     published_from: None,
                     new_chunks: Vec::new(),
                     expires_at: None,
