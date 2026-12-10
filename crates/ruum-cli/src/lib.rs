@@ -299,6 +299,14 @@ impl ExitError {
         }
     }
 
+    pub fn usage(message: impl Into<String>) -> Self {
+        Self {
+            code: 2,
+            message: message.into(),
+            is_error: true,
+        }
+    }
+
     pub fn waiting_for_approval(message: impl Into<String>) -> Self {
         Self {
             code: 6,
