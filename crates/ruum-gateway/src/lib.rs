@@ -56,7 +56,9 @@ use axum::http::{HeaderMap, HeaderValue, Method, StatusCode, header};
 use axum::response::Response;
 use host::{AppHost, HostCache, Resolved};
 use proxy::{Frame, Outgoing, Sent};
-use ruum_core::identity::app_sign_in::wire::{DeploymentInfo, DeploymentQuery, UpstreamQuery};
+use ruum_core::identity::app_sign_in::wire::{
+    DeploymentInfo, DeploymentQuery, LiveDeploymentQuery, UpstreamQuery,
+};
 use ruum_core::identity::app_sign_in::{AppBinding, AppEnv};
 use sandbox::{HoldConfig, Route, SandboxHold, Sandboxes};
 use std::sync::Arc;
@@ -84,6 +86,8 @@ pub struct Site {
     pub info: DeploymentInfo,
     pub binding: AppBinding,
     ui_origin: String,
+    /// True when resolved via a verified custom domain (card W-5; live deployments only).
+    pub custom_domain: bool,
 }
 
 impl Site {
@@ -115,6 +119,9 @@ impl Site {
 pub struct Gateway {
     pub config: Config,
     pub hosts: HostCache,
+    /// Verified custom domains (`ruum_app_domain_lookup`, card W-5).
+    pub domains: domains::CustomDomainCache,
+    custom_domains_enabled: bool,
     pub core: core_api::CoreCache,
     pub tokens: UserTokenSigner,
     /// Static files: the core's links, then the objects (decision 0008-4).
@@ -146,6 +153,8 @@ impl Gateway {
         Self {
             config,
             hosts: HostCache::new(hosts),
+            domains: domains::CustomDomainCache::new(Arc::new(domains::NoCustomDomains)),
+            custom_domains_enabled: false,
             core: core_api::CoreCache::new(core),
             tokens,
             sites,
@@ -205,6 +214,14 @@ impl Gateway {
         }
     }
 
+    /// Resolves `active` custom domains through `lookup` (card W-5). Without it every custom
+    /// domain answers `404`.
+    pub fn with_custom_domains(mut self, lookup: Arc<dyn domains::CustomDomainLookup>) -> Self {
+        self.domains = domains::CustomDomainCache::new(lookup);
+        self.custom_domains_enabled = true;
+        self
+    }
+
     /// Asks `sandboxes` where sandbox deployments run, with the hold limits of `hold`. Without
     /// it every sandbox deployment answers the `502` page.
     pub fn with_sandboxes(mut self, sandboxes: Arc<dyn Sandboxes>, hold: HoldConfig) -> Self {
@@ -246,51 +263,137 @@ pub(crate) async fn site_of(
     raw_host: &str,
     method: &Method,
 ) -> Result<Site, Box<Response>> {
-    let Some(app_host) = host::parse(raw_host, &gw.config.apps_domain) else {
+    if let Some(app_host) = host::parse(raw_host, &gw.config.apps_domain) {
+        let resolved = match gw.hosts.lookup(&app_host).await {
+            Ok(Some(r)) => r,
+            Ok(None) => return Err(Box::new(no_app(gw, &app_host, method).await)),
+            Err(e) => {
+                tracing::warn!(target: "ruum::gateway", error = %e, "the host lookup failed");
+                return Err(Box::new(pages::unavailable(no_site(gw))));
+            }
+        };
+        let info = match gw
+            .core
+            .deployment(&DeploymentQuery {
+                tenant_id: resolved.tenant_id,
+                app_id: resolved.app_id,
+                deployment_id: resolved.deployment_id,
+            })
+            .await
+        {
+            Ok(Some(i)) if i.serving => i,
+            Ok(_) => return Err(Box::new(pages::not_found(no_site(gw)))),
+            Err(e) => {
+                tracing::warn!(target: "ruum::gateway", error = %e, "the deployment check failed");
+                return Err(Box::new(pages::unavailable(no_site(gw))));
+            }
+        };
+        // A preview host names a preview, a live host the live deployment.
+        let preview = app_host.short_id.is_some();
+        if preview != (info.environment == AppEnv::Preview) {
+            return Err(Box::new(pages::not_found(no_site(gw))));
+        }
+        let binding = AppBinding::of(
+            resolved.tenant_id,
+            resolved.app_id,
+            info.environment,
+            resolved.deployment_id,
+        );
+        return Ok(Site {
+            name: app_host.name(&gw.config.apps_domain.trim_matches('.').to_ascii_lowercase()),
+            host: app_host,
+            resolved,
+            info,
+            binding,
+            ui_origin: gw.config.ui_origin.clone(),
+            custom_domain: false,
+        });
+    }
+
+    // Custom domain path (card W-5): never under apps_domain, live deployments only.
+    if !gw.custom_domains_enabled {
+        return Err(Box::new(pages::not_found(no_site(gw))));
+    }
+    let Some(normalized) = host::normalize(raw_host) else {
         return Err(Box::new(pages::not_found(no_site(gw))));
     };
-    let resolved = match gw.hosts.lookup(&app_host).await {
-        Ok(Some(r)) => r,
-        Ok(None) => return Err(Box::new(no_app(gw, &app_host, method).await)),
+    let apps_domain = gw.config.apps_domain.trim_matches('.').to_ascii_lowercase();
+    if normalized == apps_domain
+        || normalized.ends_with(&format!(".{apps_domain}"))
+        || !ruum_core::apps::domains::is_valid_ascii_host(&normalized)
+    {
+        return Err(Box::new(pages::not_found(no_site(gw))));
+    }
+    let resolved_domain = match gw.domains.lookup(&normalized).await {
+        Ok(Some(d)) => d,
+        Ok(None) => {
+            // First HTTPS request after Caddy issued a certificate for a `pending_certificate`
+            // host: ask the core to move it to `active`, then re-read through the narrow lookup.
+            match gw.core.activate_domain(&normalized).await {
+                Ok(Some(_)) => {
+                    gw.domains.invalidate_host(&normalized);
+                    match gw.domains.lookup(&normalized).await {
+                        Ok(Some(d)) => d,
+                        Ok(None) => return Err(Box::new(pages::not_found(no_site(gw)))),
+                        Err(e) => {
+                            tracing::warn!(
+                                target: "ruum::gateway",
+                                error = %e,
+                                "the custom domain lookup failed after activation"
+                            );
+                            return Err(Box::new(pages::unavailable(no_site(gw))));
+                        }
+                    }
+                }
+                Ok(None) => return Err(Box::new(pages::not_found(no_site(gw)))),
+                Err(e) => {
+                    tracing::warn!(
+                        target: "ruum::gateway",
+                        error = %e,
+                        "the custom domain activation failed"
+                    );
+                    return Err(Box::new(pages::unavailable(no_site(gw))));
+                }
+            }
+        }
         Err(e) => {
-            tracing::warn!(target: "ruum::gateway", error = %e, "the host lookup failed");
+            tracing::warn!(target: "ruum::gateway", error = %e, "the custom domain lookup failed");
             return Err(Box::new(pages::unavailable(no_site(gw))));
         }
     };
-    let info = match gw
+    let live = match gw
         .core
-        .deployment(&DeploymentQuery {
-            tenant_id: resolved.tenant_id,
-            app_id: resolved.app_id,
-            deployment_id: resolved.deployment_id,
+        .live_deployment(&LiveDeploymentQuery {
+            tenant_id: resolved_domain.tenant_id,
+            app_id: resolved_domain.app_id,
         })
         .await
     {
-        Ok(Some(i)) if i.serving => i,
+        Ok(Some(live)) if live.info.serving && live.info.environment == AppEnv::Live => live,
         Ok(_) => return Err(Box::new(pages::not_found(no_site(gw)))),
         Err(e) => {
-            tracing::warn!(target: "ruum::gateway", error = %e, "the deployment check failed");
+            tracing::warn!(target: "ruum::gateway", error = %e, "the live deployment check failed");
             return Err(Box::new(pages::unavailable(no_site(gw))));
         }
     };
-    // A preview host names a preview, a live host the live deployment.
-    let preview = app_host.short_id.is_some();
-    if preview != (info.environment == AppEnv::Preview) {
-        return Err(Box::new(pages::not_found(no_site(gw))));
-    }
-    let binding = AppBinding::of(
-        resolved.tenant_id,
-        resolved.app_id,
-        info.environment,
-        resolved.deployment_id,
-    );
+    let resolved = Resolved {
+        tenant_id: resolved_domain.tenant_id,
+        app_id: resolved_domain.app_id,
+        deployment_id: live.deployment_id,
+    };
+    let binding = AppBinding::live(resolved.tenant_id, resolved.app_id);
     Ok(Site {
-        name: app_host.name(&gw.config.apps_domain.trim_matches('.').to_ascii_lowercase()),
-        host: app_host,
+        host: AppHost {
+            tenant_slug: live.tenant_slug,
+            app_slug: String::new(),
+            short_id: None,
+        },
+        name: normalized,
         resolved,
-        info,
+        info: live.info,
         binding,
         ui_origin: gw.config.ui_origin.clone(),
+        custom_domain: true,
     })
 }
 

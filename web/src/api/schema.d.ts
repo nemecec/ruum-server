@@ -7840,6 +7840,8 @@ export interface operations {
                 app_deployment?: string;
                 /** @description The app audience: the signed state of the app gateway (opaque to the platform; bound to the code). */
                 app_state?: string;
+                /** @description The app audience on a custom domain (card W-5): the host of an `active` custom domain of the app. The platform redirects to `https://<app_host>/.ruum/v1/auth/callback` instead of the default app host only when the host is an `active` custom domain of that app and the deployment is the live one (never a preview); any other value gets the same `400`. */
+                app_host?: string;
             };
             header?: never;
             path?: never;

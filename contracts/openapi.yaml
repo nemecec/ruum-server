@@ -289,6 +289,12 @@ paths:
             type: string
             maxLength: 2048
             pattern: '^[A-Za-z0-9_.-]+$'
+        - name: app_host
+          in: query
+          description: 'The app audience on a custom domain (card W-5): the host of an `active` custom domain of the app. The platform redirects to `https://<app_host>/.ruum/v1/auth/callback` instead of the default app host only when the host is an `active` custom domain of that app and the deployment is the live one (never a preview); any other value gets the same `400`.'
+          schema:
+            type: string
+            maxLength: 253
       responses:
         '302':
           description: Redirect to the identity provider, or (the app audience, with a platform session) to the app origin's `/.ruum/v1/auth/callback` with a one-time code.
@@ -5323,7 +5329,6 @@ paths:
       tags: [apps]
       operationId: listAppDomains
       x-ruum-area: apps
-      x-ruum-status: planned
       summary: List the custom domains of a web app
       description: The default address and the custom domains with their verification and certificate state. Needs `view`.
       responses:
@@ -5341,7 +5346,6 @@ paths:
       tags: [apps]
       operationId: addAppDomain
       x-ruum-area: apps
-      x-ruum-status: planned
       x-ruum-user-only: true
       summary: Add a custom domain
       description: |
@@ -5388,7 +5392,6 @@ paths:
       tags: [apps]
       operationId: removeAppDomain
       x-ruum-area: apps
-      x-ruum-status: planned
       summary: Remove a custom domain
       description: Needs `manage`. The gateway stops answering the host name at once. Writes `app.domain_removed`.
       parameters:

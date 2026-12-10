@@ -1577,6 +1577,42 @@ mod seed {
         })
         .await;
 
+        // The custom domain of W (card W-5): seeded directly in the domain store with ID
+        // `t.app_domain` and a distinct host from the standard `addAppDomain` request
+        // (`<prefix>-shop.example.test`), so `listAppDomains`, `addAppDomain` and
+        // `removeAppDomain` all operate on real rows.
+        let (s2, c, app, domain_id, host) = (
+            s.clone(),
+            owner_ctx.clone(),
+            t.app,
+            t.app_domain,
+            format!("{}-site.example.test", t.prefix),
+        );
+        step("app domain", async move {
+            let now = ruum_core::now();
+            let (txt_token, txt_token_hash) = ruum_core::apps::domains::generate_txt_token();
+            s2.apps
+                .domains()
+                .insert(
+                    &c,
+                    ruum_core::apps::domains::NewDomain {
+                        id: domain_id,
+                        app_node_id: app,
+                        host,
+                        txt_token_hash,
+                        txt_token,
+                        pending_expires_at: now
+                            + std::time::Duration::from_secs(
+                                ruum_core::apps::domains::PENDING_EXPIRY_DAYS as u64 * 86_400,
+                            ),
+                        created_at: now,
+                    },
+                )
+                .await
+                .map(|_| ())
+        })
+        .await;
+
         // The issue I `<prefix>-bug` (card X-1) and its report row with receipt token (card X-2):
         // a `report` issue of W in `Projects`, filed by the platform with W as actor from the
         // gallery bug template.

@@ -12,8 +12,8 @@
 //! - `RUUM_GATEWAY_INTERNAL_URL` (required): the core's internal listener (`RUUM_INTERNAL_BIND`
 //!   of `ruum-server`), never reachable from the internet.
 //! - `RUUM_GATEWAY_DATABASE_URL` (required): Postgres as the gateway's role, which may only
-//!   execute `ruum_app_host_lookup`, `ruum_app_moved_lookup` (migration 0029) and
-//!   `ruum_partner_key_lookup` (migration 0034).
+//!   execute `ruum_app_host_lookup`, `ruum_app_moved_lookup` (migration 0029),
+//!   `ruum_partner_key_lookup` (migration 0034) and `ruum_app_domain_lookup` (migration 0035).
 //! - `RUUM_GATEWAY_TOKEN_KEY_FILE` (required): the user-token key, a file with the Ed25519 seed as
 //!   base64url (never an environment value). `RUUM_GATEWAY_JWKS_FILE` (optional): where to write
 //!   the public key set at start, for the runtime and the SDK.
@@ -32,8 +32,13 @@
 //!   route (never an environment value); without it telemetry batches fail closed.
 //!   `RUUM_GATEWAY_REPORTS_WIDGET_ENABLED` (`on`/`off`, default `off`): server switch for the
 //!   report widget button in `/.ruum/v1/script.js` (stays off until card G-4).
+//! - Custom domains (card W-5): `RUUM_GATEWAY_CUSTOM_DOMAINS` (`on`/`off`, default `off`): the
+//!   gateway resolves hosts outside the apps domain through `ruum_app_domain_lookup`. Off, every
+//!   such host gets the gateway's `404` at once, with no lookup (the chart turns it on with
+//!   `apps.customDomains.enabled`, together with `RUUM_APPS_CUSTOM_DOMAINS` of `ruum-server`).
 
 use ruum_gateway::core_api::HttpCore;
+use ruum_gateway::domains::PgCustomDomainLookup;
 use ruum_gateway::host::PgHostLookup;
 use ruum_gateway::partner::PgPartnerKeyLookup;
 use ruum_gateway::proxy::ProxyConfig;
@@ -144,18 +149,22 @@ async fn run() -> Result<(), String> {
         report_widget_enabled: switch("RUUM_GATEWAY_REPORTS_WIDGET_ENABLED", false)?,
         ..TelemetryConfig::default()
     };
+    let mut gateway = Gateway::new(
+        config,
+        Arc::new(PgHostLookup::new(pool.clone())),
+        Arc::new(core),
+        tokens,
+        Arc::new(sites),
+    )
+    .with_partner_keys(Arc::new(PgPartnerKeyLookup::new(pool.clone())));
+    if switch("RUUM_GATEWAY_CUSTOM_DOMAINS", false)? {
+        gateway = gateway.with_custom_domains(Arc::new(PgCustomDomainLookup::new(pool)));
+    }
     let gw = Arc::new(
-        Gateway::new(
-            config,
-            Arc::new(PgHostLookup::new(pool.clone())),
-            Arc::new(core),
-            tokens,
-            Arc::new(sites),
-        )
-        .with_partner_keys(Arc::new(PgPartnerKeyLookup::new(pool)))
-        .with_sandboxes(Arc::new(sandboxes), hold_config()?)
-        .with_proxy(proxy_config()?)
-        .with_telemetry(telemetry_sink, telemetry_config),
+        gateway
+            .with_sandboxes(Arc::new(sandboxes), hold_config()?)
+            .with_proxy(proxy_config()?)
+            .with_telemetry(telemetry_sink, telemetry_config),
     );
     let listener = tokio::net::TcpListener::bind(&bind)
         .await

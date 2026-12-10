@@ -4,8 +4,9 @@
 --
 -- The gateway holds no general system access (decision 0006-1): its role may execute
 -- ruum_app_host_lookup(text, text, text), ruum_app_moved_lookup(text, text) (migration 0029,
--- card ADDR-1: the "moved" page of a former app address) and ruum_partner_key_lookup(bytea)
--- (migration 0034, card B-3a: partner API keys) and nothing else. CNPG makes the role (managed roles,
+-- card ADDR-1: the "moved" page of a former app address), ruum_partner_key_lookup(bytea)
+-- (migration 0034, card B-3a: partner API keys) and ruum_app_domain_lookup(text) (migration 0035,
+-- card W-5: active custom domains) and nothing else. CNPG makes the role (managed roles,
 -- charts/platform cnpg.yaml, with LOGIN and no inherit). Migration 0013 grants EXECUTE itself when
 -- the role exists while it runs; this file grants it again for a database where 0013 ran before
 -- the role existed. On a fresh database (no function yet) the grant is skipped here, and 0013
@@ -24,6 +25,9 @@ BEGIN
   END IF;
   IF to_regprocedure('public.ruum_partner_key_lookup(bytea)') IS NOT NULL THEN
     GRANT EXECUTE ON FUNCTION public.ruum_partner_key_lookup(bytea) TO ruum_gateway;
+  END IF;
+  IF to_regprocedure('public.ruum_app_domain_lookup(text)') IS NOT NULL THEN
+    GRANT EXECUTE ON FUNCTION public.ruum_app_domain_lookup(text) TO ruum_gateway;
   END IF;
 END
 $$;
@@ -64,6 +68,7 @@ BEGIN
     AND p.oid <> coalesce(to_regprocedure('public.ruum_app_host_lookup(text, text, text)')::oid, 0)
     AND p.oid <> coalesce(to_regprocedure('public.ruum_app_moved_lookup(text, text)')::oid, 0)
     AND p.oid <> coalesce(to_regprocedure('public.ruum_partner_key_lookup(bytea)')::oid, 0)
+    AND p.oid <> coalesce(to_regprocedure('public.ruum_app_domain_lookup(text)')::oid, 0)
     AND has_function_privilege('ruum_gateway', p.oid, 'EXECUTE');
   IF n > 0 THEN
     RAISE EXCEPTION 'ruum_gateway may execute % other security definer functions', n;

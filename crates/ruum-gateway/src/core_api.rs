@@ -10,7 +10,8 @@
 use async_trait::async_trait;
 use ruum_core::identity::app_sign_in::AppBinding;
 use ruum_core::identity::app_sign_in::wire::{
-    AgentAnswer, AgentRequest, DeploymentInfo, DeploymentQuery, EndSessionRequest, PREFIX,
+    ActivateDomainAnswer, ActivateDomainQuery, AgentAnswer, AgentRequest, DeploymentInfo,
+    DeploymentQuery, EndSessionRequest, LiveDeploymentInfo, LiveDeploymentQuery, PREFIX,
     PartnerKeyInfo, PartnerKeyQuery, RedeemRequest, RedeemResponse, SessionInfo, SessionRequest,
 };
 use ruum_core::{NodeId, TenantId};
@@ -46,6 +47,25 @@ pub trait CoreApi: Send + Sync {
     async fn end_session(&self, r: &EndSessionRequest) -> CoreResult<()>;
     async fn agent(&self, r: &AgentRequest) -> CoreResult<AgentAnswer>;
     async fn partner_key(&self, q: &PartnerKeyQuery) -> CoreResult<Option<PartnerKeyInfo>>;
+
+    /// The live serving deployment and tenant slug of an app resolved from a custom domain
+    /// (card W-5).
+    async fn live_deployment(
+        &self,
+        q: &LiveDeploymentQuery,
+    ) -> CoreResult<Option<LiveDeploymentInfo>> {
+        let _ = q;
+        Ok(None)
+    }
+
+    /// Activates a `pending_certificate` custom domain on its first HTTPS request (card W-5).
+    async fn activate_domain(
+        &self,
+        q: &ActivateDomainQuery,
+    ) -> CoreResult<Option<ActivateDomainAnswer>> {
+        let _ = q;
+        Ok(None)
+    }
 }
 
 /// The core's internal listener over HTTP.
@@ -140,6 +160,22 @@ impl CoreApi for HttpCore {
         let r = self.post("/partner-key", q).await?;
         Self::json_or_none("/partner-key", r, reqwest::StatusCode::NOT_FOUND).await
     }
+
+    async fn live_deployment(
+        &self,
+        q: &LiveDeploymentQuery,
+    ) -> CoreResult<Option<LiveDeploymentInfo>> {
+        let r = self.post("/live-deployment", q).await?;
+        Self::json_or_none("/live-deployment", r, reqwest::StatusCode::NOT_FOUND).await
+    }
+
+    async fn activate_domain(
+        &self,
+        q: &ActivateDomainQuery,
+    ) -> CoreResult<Option<ActivateDomainAnswer>> {
+        let r = self.post("/domain/activate", q).await?;
+        Self::json_or_none("/domain/activate", r, reqwest::StatusCode::NOT_FOUND).await
+    }
 }
 
 /// A key of a credential in the caches: a hash, never the value itself.
@@ -199,6 +235,8 @@ impl<K: std::hash::Hash + Eq + Clone, V: Clone> TtlMap<K, V> {
 pub struct CoreCache {
     inner: std::sync::Arc<dyn CoreApi>,
     deployments: TtlMap<(TenantId, uuid::Uuid), Option<DeploymentInfo>>,
+    live_deployments: TtlMap<(TenantId, NodeId), Option<LiveDeploymentInfo>>,
+    activate_misses: TtlMap<String, ()>,
     sessions: TtlMap<([u8; 32], AppBinding), Option<SessionInfo>>,
     agents: TtlMap<([u8; 32], AppBinding), AgentAnswer>,
     partner_keys: PartnerAnswers,
@@ -290,6 +328,8 @@ impl CoreCache {
         Self {
             inner,
             deployments: TtlMap::new(),
+            live_deployments: TtlMap::new(),
+            activate_misses: TtlMap::new(),
             sessions: TtlMap::new(),
             agents: TtlMap::new(),
             partner_keys: PartnerAnswers::new(),
@@ -309,6 +349,45 @@ impl CoreCache {
         let v = self.inner.deployment(q).await?;
         self.deployments.put(k, v.clone(), CHECK_TTL);
         Ok(v)
+    }
+
+    pub async fn live_deployment(
+        &self,
+        q: &LiveDeploymentQuery,
+    ) -> CoreResult<Option<LiveDeploymentInfo>> {
+        let k = (q.tenant_id, q.app_id);
+        if let Some(v) = self.live_deployments.get(&k) {
+            return Ok(v);
+        }
+        let v = self.inner.live_deployment(q).await?;
+        self.live_deployments.put(k, v.clone(), CHECK_TTL);
+        Ok(v)
+    }
+
+    /// Asks the core to activate a `pending_certificate` host. Misses are cached briefly so
+    /// unknown hosts do not repeatedly hit the core.
+    pub async fn activate_domain(&self, host: &str) -> CoreResult<Option<ActivateDomainAnswer>> {
+        let key = host.to_string();
+        if self.activate_misses.get(&key).is_some() {
+            return Ok(None);
+        }
+        let res = self
+            .inner
+            .activate_domain(&ActivateDomainQuery { host: key.clone() })
+            .await?;
+        if res.is_none() {
+            self.activate_misses.put(key, (), REFUSAL_TTL);
+        }
+        Ok(res)
+    }
+
+    /// Forgets cached live deployment and negative activation answers for an app or host.
+    pub fn invalidate_live_app(&self, tenant: TenantId, app: NodeId) {
+        self.live_deployments.retain(|k| *k != (tenant, app));
+    }
+
+    pub fn invalidate_domain_miss(&self, host: &str) {
+        self.activate_misses.retain(|k| k != host);
     }
 
     pub async fn session(

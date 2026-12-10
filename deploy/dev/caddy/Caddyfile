@@ -2,6 +2,9 @@
 # Certificates come from Caddy's own local CA. See docs/DEVSTACK.md to trust it.
 {
 	local_certs
+	on_demand_tls {
+		ask http://{$RUUM_INTERNAL_UPSTREAM:host.docker.internal:8493}/internal/tls-ask
+	}
 }
 
 ruum.localhost {
@@ -56,4 +59,14 @@ dav.ruum.localhost {
 *.ruumapps.localhost {
 	# The app gateway comes in step 3 (section 9). Until then, this only proves the wildcard certificate.
 	respond "Ruum app gateway: not built yet ({host})" 503
+}
+
+# Custom domains on the laptop (card W-5): Caddy's local CA with the same /internal/tls-ask check
+# as staging, proxying verified hosts to the app gateway.
+https:// {
+	tls {
+		on_demand
+	}
+	header -Server
+	reverse_proxy {$RUUM_GATEWAY_UPSTREAM:host.docker.internal:8494}
 }

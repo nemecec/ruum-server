@@ -280,12 +280,14 @@ async fn main() -> anyhow::Result<()> {
             let router = ruum_api::internal::router(
                 state.clone(),
                 // App hosts of the apps domain get certificates too (card I-6): the same
-                // domain as the server's app addresses (RUUM_APPS_DOMAIN).
+                // domain as the server's app addresses (RUUM_APPS_DOMAIN), plus verified custom
+                // domains when RUUM_APPS_CUSTOM_DOMAINS is on (card W-5).
                 ruum_api::internal::TlsAskConfig::for_content_url(
                     &config.content_url,
                     config.tls_ask_new_hosts_per_hour,
                 )
-                .with_apps_domain(&state.services.apps.deps().config.apps_domain),
+                .with_apps_domain(&state.services.apps.deps().config.apps_domain)
+                .with_custom_domains(state.services.apps.custom_domains_enabled()),
             );
             Some(
                 axum::serve(listener, router.into_make_service())

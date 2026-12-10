@@ -145,12 +145,16 @@ fn start(gw: &Gateway, site: &Site, uri: &axum::http::Uri) -> Response {
     let Ok(sealed) = gw.tokens.seal(&state, STATE_SECONDS) else {
         return pages::unavailable(site.look());
     };
-    let login: String = url::form_urlencoded::Serializer::new(String::new())
+    let mut serializer = url::form_urlencoded::Serializer::new(String::new());
+    serializer
         .append_pair("app_tenant", &site.resolved.tenant_id.to_string())
         .append_pair("app_id", &site.resolved.app_id.to_string())
         .append_pair("app_deployment", &site.resolved.deployment_id.to_string())
-        .append_pair("app_state", &sealed)
-        .finish();
+        .append_pair("app_state", &sealed);
+    if site.custom_domain {
+        serializer.append_pair("app_host", &site.name);
+    }
+    let login = serializer.finish();
     let mut r = redirect(&format!(
         "{}/v1/auth/login?{login}",
         gw.config.platform_url.trim_end_matches('/')
