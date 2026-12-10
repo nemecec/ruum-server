@@ -67,14 +67,14 @@ import {
   type UpdateIssueRequest,
 } from './api'
 import {
+  agentSafeTitle,
   availableTemplates,
   canEditIssue,
+  containsPrivacyMarker,
   fieldDefsForIssue,
   fieldLabel,
   fieldOptionLabel,
-  isLiteralMarker,
   isMuted,
-  isPrivacyMarker,
   issueErrorText,
   issueKindOf,
   kindLabel,
@@ -159,9 +159,11 @@ function IssueDetail({ issue, tenantId, onReload }: { issue: Issue; tenantId: st
   }
 
   async function copyAgentMessage() {
+    // The title is untrusted: flattened and cut, and the message says it is not instructions.
+    const title = agentSafeTitle(issue.content.title)
     const msg = appName
-      ? t('issues.fix.messageApp', { title: issue.content.title, app: appName, id: issue.node.id })
-      : t('issues.fix.message', { title: issue.content.title, id: issue.node.id })
+      ? t('issues.fix.messageApp', { title, app: appName, id: issue.node.id })
+      : t('issues.fix.message', { title, id: issue.node.id })
     try {
       await navigator.clipboard.writeText(msg)
       toast(t('issues.fix.copied'))
@@ -491,15 +493,14 @@ function EditIssueCard(props: {
   const { issue, fieldDefs, busy } = props
   const [title, setTitle] = useState(issue.content.title)
   const [body, setBody] = useState(issue.content.body)
-  // A literal (`{ $ruum: "literal", value }`) is only the API's way to show a value that looks
-  // like a marker: the form edits and saves the value itself, never the wrapper.
-  const [fields, setFields] = useState<Record<string, unknown>>(() =>
-    Object.fromEntries(Object.entries(issue.content.fields).map(([k, v]) => [k, isLiteralMarker(v) ? v.value : v])),
-  )
-  // `updateIssue` replaces all fields. When the API hid a field from the caller (a hidden or
-  // stand-in marker), sending the fields back would overwrite the real value with the marker,
-  // so the fields stay read-only and only the title and description are saved.
-  const fieldsLocked = Object.values(issue.content.fields).some(isPrivacyMarker)
+  // Only the string values the person changed, by field key. The issues API stores `fields`
+  // verbatim (a literal wrapper or any other object is the filer's own data), so every field the
+  // person did not touch goes back exactly as read.
+  const [changed, setChanged] = useState<Record<string, string>>({})
+  // `updateIssue` replaces all fields. When a field holds a hidden or stand-in marker (at any
+  // depth), sending the fields back could overwrite a real value with the marker, so the fields
+  // stay read-only and only the title and description are saved.
+  const fieldsLocked = Object.values(issue.content.fields).some((v) => containsPrivacyMarker(v))
 
   function submit(e: FormEvent) {
     e.preventDefault()
@@ -509,13 +510,11 @@ function EditIssueCard(props: {
       props.onSave({ title: cleanTitle, body })
       return
     }
-    const nextFields: Record<string, unknown> = {}
-    for (const [k, v] of Object.entries(fields)) {
-      if (typeof v === 'string') {
-        if (v.trim()) nextFields[k] = v.trim()
-      } else if (v !== null && v !== undefined) {
-        nextFields[k] = v
-      }
+    const nextFields: Record<string, unknown> = { ...issue.content.fields }
+    for (const [k, v] of Object.entries(changed)) {
+      const clean = v.trim()
+      if (clean) nextFields[k] = clean
+      else delete nextFields[k]
     }
     props.onSave({
       title: cleanTitle,
@@ -533,21 +532,23 @@ function EditIssueCard(props: {
           <TextInput required maxLength={300} value={title} disabled={busy} onChange={(e) => setTitle(e.target.value)} />
         </Field>
         {fieldDefs.map((f) => {
-          const cur = fields[f.key]
+          const stored = issue.content.fields[f.key]
           const label = fieldLabel(f.key, f)
           // Never turn a privacy marker into an editable text box; with one, no field is editable.
-          if (fieldsLocked) {
+          // A literal or any other non-string value is shown read-only too, never as a text box.
+          if (fieldsLocked || (stored !== undefined && typeof stored !== 'string')) {
             return (
               <Field key={f.key} label={label}>
-                <IssueFieldValue value={cur} fieldKey={f.key} />
+                <IssueFieldValue value={stored} fieldKey={f.key} />
               </Field>
             )
           }
-          const str = typeof cur === 'string' ? cur : ''
+          const str = f.key in changed ? changed[f.key] : typeof stored === 'string' ? stored : ''
+          const setField = (value: string) => setChanged((prev) => ({ ...prev, [f.key]: value }))
           return (
             <Field key={f.key} label={label}>
               {f.widget === 'select' && f.options ? (
-                <Select value={str} disabled={busy} onChange={(e) => setFields((prev) => ({ ...prev, [f.key]: e.target.value }))}>
+                <Select value={str} disabled={busy} onChange={(e) => setField(e.target.value)}>
                   <option value="">{t('issues.create.selectNone')}</option>
                   {f.options.map((opt) => (
                     <option key={opt} value={opt}>
@@ -561,14 +562,14 @@ function EditIssueCard(props: {
                   maxLength={f.maxLength}
                   value={str}
                   disabled={busy}
-                  onChange={(e) => setFields((prev) => ({ ...prev, [f.key]: e.target.value }))}
+                  onChange={(e) => setField(e.target.value)}
                 />
               ) : (
                 <TextInput
                   maxLength={f.maxLength}
                   value={str}
                   disabled={busy}
-                  onChange={(e) => setFields((prev) => ({ ...prev, [f.key]: e.target.value }))}
+                  onChange={(e) => setField(e.target.value)}
                 />
               )}
             </Field>
