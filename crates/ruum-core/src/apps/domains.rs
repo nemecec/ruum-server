@@ -72,11 +72,19 @@
 //! # Edge certificates and activation
 //!
 //! Certificates come from the edge's on-demand TLS (Caddy calling `/internal/tls-ask`, never ACME
-//! in the gateway). `tls_ask` answers `200` for custom hosts in `pending_certificate` or `active`
-//! state (when the app is not trashed and the server switch is on), and `404` for everything else.
-//! On the first HTTPS request reaching the gateway for a `pending_certificate` host (proving Caddy
-//! issued the certificate and completed TLS), the gateway calls the core to move the row to
-//! `active` and record one `Meter::DomainCertificates` usage event charged to the app. A row that
+//! in the gateway). `tls_ask` answers `200` for custom hosts in `active` state, or in
+//! `pending_certificate` state with a usable proof (below), when the app is not trashed and the
+//! server switch is on, and `404` for everything else. On the first HTTPS request reaching the
+//! gateway for a `pending_certificate` host (proving Caddy issued the certificate and completed
+//! TLS), the gateway calls the core to move the row to `active` and record one
+//! `Meter::DomainCertificates` usage event charged to the app.
+//!
+//! A `pending_certificate` proof is usable (for `tls_ask` and for activation) only while it is
+//! at most [`PROOF_FRESH_SECONDS`] old and no newer attempt went unanswered (`last_attempt_at`
+//! not newer than `last_checked_at`): the T-196 rule on the pending path, so a former DNS
+//! controller whose re-check now gets no answer cannot claim the host with a proof from minutes
+//! before (Kimi review of W-5 round 2). The next answered re-check that sees both records makes
+//! the proof usable again. A row that
 //! was active before (revoked, then verified again) is not charged again: the edge keeps the
 //! certificate it already has (Kimi review 2 of W-5). A domain removed and added again is a new
 //! row and is charged again.
@@ -702,12 +710,14 @@ pub trait DomainStore: Send + Sync {
         now: OffsetDateTime,
     ) -> Result<bool>;
 
-    /// Cross-tenant 1-bit lookup for `/internal/tls-ask`: `true` iff `host` is in state
-    /// `pending_certificate` or `active`, not expired, and its app is not trashed.
+    /// Cross-tenant 1-bit lookup for `/internal/tls-ask`: `true` iff `host` is `active`, or
+    /// `pending_certificate` with a usable proof (checked at or after `now - PROOF_FRESH_SECONDS`
+    /// and no newer unanswered attempt), not expired, and its app is not trashed.
     async fn tls_ask_known(&self, host: &str) -> Result<bool>;
 
     /// Atomically transitions the `pending_certificate` row for `host` with the newest DNS proof
-    /// (not expired, app not trashed, proof checked at or after `now - PROOF_FRESH_SECONDS`) to
+    /// (not expired, app not trashed, proof checked at or after `now - PROOF_FRESH_SECONDS`, no
+    /// attempt newer than the proof that got no answer) to
     /// `active`, and fails every other pending row of that host in other tenants. Returns
     /// `Some` only when this call performed the transition (so the certificate meter is recorded
     /// once), with `first` false for a row that was active before.
@@ -1069,7 +1079,8 @@ async fn check_one_domain(
     match row.state {
         DomainState::PendingCertificate => {
             // Re-check the proof until the first request activates the row; transport errors
-            // record only an attempt (the activation then waits for a fresh proof).
+            // record only an attempt, and neither `tls_ask` nor activation uses the older proof
+            // until a newer answered check sees both records again.
             let (Ok(txts), Ok(cnames)) = (
                 resolver.lookup_txt(&txt_name).await,
                 resolver.lookup_cname(&row.host).await,
