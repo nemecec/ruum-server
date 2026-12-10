@@ -30,6 +30,13 @@ impl MemoryDomainStore {
     }
 }
 
+/// A `pending_certificate` row's proof can take the host: checked at or after `fresh`, and no
+/// newer attempt went unanswered (the T-196 rule on the pending path; Kimi review of W-5 round 2).
+fn proof_usable(r: &DomainRow, fresh: OffsetDateTime) -> bool {
+    r.last_checked_at
+        .is_some_and(|checked| checked >= fresh && r.last_attempt_at.is_none_or(|a| a <= checked))
+}
+
 #[async_trait]
 impl DomainStore for MemoryDomainStore {
     async fn list_for_app(&self, tenant: TenantId, app: NodeId) -> Result<Vec<DomainRow>> {
@@ -169,6 +176,7 @@ impl DomainStore for MemoryDomainStore {
 
     async fn tls_ask_known(&self, host: &str) -> Result<bool> {
         let now = crate::now();
+        let fresh = now - time::Duration::seconds(PROOF_FRESH_SECONDS);
         let rows = self.rows();
         Ok(rows.values().any(|r| {
             r.host == host
@@ -177,6 +185,9 @@ impl DomainStore for MemoryDomainStore {
                     DomainState::PendingCertificate | DomainState::Active
                 )
                 && r.pending_expires_at.is_none_or(|exp| exp > now)
+                // A pending host gets a certificate only while activation would take it: a
+                // fresh proof and no newer unanswered attempt (Kimi review of W-5 round 2).
+                && (r.state != DomainState::PendingCertificate || proof_usable(r, fresh))
         }))
     }
 
@@ -200,7 +211,7 @@ impl DomainStore for MemoryDomainStore {
                 r.host == host
                     && r.state == DomainState::PendingCertificate
                     && r.pending_expires_at.is_some_and(|exp| exp > now)
-                    && r.last_checked_at.is_some_and(|t| t >= fresh)
+                    && proof_usable(r, fresh)
             })
             .max_by_key(|(_, r)| (r.last_checked_at, r.id))
             .map(|(k, _)| *k);

@@ -329,9 +329,14 @@ impl DomainStore for PgDomainStore {
                  and n.trashed_at is null \
              where d.host = $1 \
                  and d.state in ('pending_certificate', 'active') \
-                 and (d.pending_expires_at is null or d.pending_expires_at > now()))",
+                 and (d.pending_expires_at is null or d.pending_expires_at > now()) \
+                 and (d.state <> 'pending_certificate' \
+                     or (d.last_checked_at >= $2 \
+                         and (d.last_attempt_at is null \
+                             or d.last_attempt_at <= d.last_checked_at))))",
         )
         .bind(host)
+        .bind(crate::now() - time::Duration::seconds(PROOF_FRESH_SECONDS))
         .fetch_one(&mut *tx)
         .await?;
         tx.commit().await?;
@@ -354,6 +359,7 @@ impl DomainStore for PgDomainStore {
              where d.host = $1 and d.state = 'pending_certificate' \
                  and d.pending_expires_at > $2 \
                  and d.last_checked_at >= $3 \
+                 and (d.last_attempt_at is null or d.last_attempt_at <= d.last_checked_at) \
              order by d.last_checked_at desc, d.id desc \
              limit 1 \
              for update of d",
@@ -374,7 +380,8 @@ impl DomainStore for PgDomainStore {
                  activated_at = coalesce(activated_at, $3), \
                  txt_missing_since = null, \
                  error = null \
-             where tenant_id = $1 and id = $2 and state = 'pending_certificate'",
+             where tenant_id = $1 and id = $2 and state = 'pending_certificate' \
+               and (last_attempt_at is null or last_attempt_at <= last_checked_at)",
         )
         .bind(tenant)
         .bind(id)

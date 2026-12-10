@@ -314,7 +314,9 @@ pub(crate) async fn the_newest_fresh_proof_decides(h: &dyn Harness) {
         .await
         .unwrap();
     assert_eq!(s.activate_pending(stale_host, now).await.unwrap(), None);
-    assert!(s.tls_ask_known(stale_host).await.unwrap());
+    // ... and gets no certificate either: `tls_ask` follows the activation rule (Kimi review of
+    // W-5 round 2).
+    assert!(!s.tls_ask_known(stale_host).await.unwrap());
     s.record_check(
         ta,
         rs.id,
@@ -774,9 +776,118 @@ pub(crate) async fn the_per_app_limit_holds(h: &dyn Harness) {
     s.remove_app(t, other).await.unwrap();
 }
 
+/// Kimi review of W-5 round 2: the T-196 rule on the pending path. A `pending_certificate`
+/// proof whose newer re-check got no answer is no proof: `tls_ask` refuses the host and
+/// activation does not take it, so a former DNS controller cannot claim a host it lost minutes
+/// ago. A late "no answer" older than the proof changes nothing, and a newer answered re-check
+/// makes the proof usable again.
+pub(crate) async fn a_newer_unanswered_attempt_blocks_a_pending_proof(h: &dyn Harness) {
+    let s = h.store();
+    let (ta, ua) = h.tenant().await;
+    let (tb, ub) = h.tenant().await;
+    let app_a = h.app(ta, ua).await;
+    let app_b = h.app(tb, ub).await;
+    let now = crate::now();
+    let minute = time::Duration::minutes(1);
+    let (t0, t1, t2) = (now - 4 * minute, now - 3 * minute, now - 2 * minute);
+
+    // B alone: the proof, a late older no-answer, a newer no-answer, a newer answer.
+    let host = "lame.example.ee";
+    let InsertOutcome::Inserted(rb) = s
+        .insert(&ctx(tb, ub), new_domain(app_b, host, now))
+        .await
+        .unwrap()
+    else {
+        panic!("B inserts");
+    };
+    s.record_check(tb, rb.id, CheckUpdate::PendingVerified { now: t0 })
+        .await
+        .unwrap();
+    assert!(s.tls_ask_known(host).await.unwrap());
+    s.record_check(tb, rb.id, CheckUpdate::Unreachable { now: t0 - minute })
+        .await
+        .unwrap();
+    assert!(
+        s.tls_ask_known(host).await.unwrap(),
+        "a no-answer older than the proof changes nothing"
+    );
+    s.record_check(tb, rb.id, CheckUpdate::Unreachable { now: t1 })
+        .await
+        .unwrap();
+    assert_eq!(
+        s.get(tb, app_b, rb.id).await.unwrap().unwrap().state,
+        DomainState::PendingCertificate
+    );
+    assert!(
+        !s.tls_ask_known(host).await.unwrap(),
+        "a newer unanswered attempt: no certificate"
+    );
+    assert_eq!(
+        s.activate_pending(host, now).await.unwrap(),
+        None,
+        "a newer unanswered attempt: no activation"
+    );
+    s.record_check(tb, rb.id, CheckUpdate::CertificateStillVerified { now: t2 })
+        .await
+        .unwrap();
+    assert!(s.tls_ask_known(host).await.unwrap());
+    assert_eq!(
+        s.activate_pending(host, now)
+            .await
+            .unwrap()
+            .map(|a| (a.tenant_id, a.app_node_id)),
+        Some((tb, app_b))
+    );
+    s.remove(&ctx(tb, ub), app_b, rb.id).await.unwrap();
+
+    // The takeover of the review: B verified, then lost the zone to A (B's re-check gets no
+    // answer). B cannot take the host before A verifies; A's newer proof then wins.
+    let host = "handover.example.ee";
+    let InsertOutcome::Inserted(rb) = s
+        .insert(&ctx(tb, ub), new_domain(app_b, host, now))
+        .await
+        .unwrap()
+    else {
+        panic!("B inserts");
+    };
+    let InsertOutcome::Inserted(ra) = s
+        .insert(&ctx(ta, ua), new_domain(app_a, host, now))
+        .await
+        .unwrap()
+    else {
+        panic!("A inserts");
+    };
+    s.record_check(tb, rb.id, CheckUpdate::PendingVerified { now: t0 })
+        .await
+        .unwrap();
+    s.record_check(tb, rb.id, CheckUpdate::Unreachable { now: t1 })
+        .await
+        .unwrap();
+    assert!(!s.tls_ask_known(host).await.unwrap());
+    assert_eq!(s.activate_pending(host, now).await.unwrap(), None);
+    assert!(s.lookup_active(host).await.unwrap().is_none());
+    s.record_check(ta, ra.id, CheckUpdate::PendingVerified { now: t2 })
+        .await
+        .unwrap();
+    assert_eq!(
+        s.activate_pending(host, now)
+            .await
+            .unwrap()
+            .map(|a| (a.tenant_id, a.app_node_id)),
+        Some((ta, app_a))
+    );
+    assert_eq!(
+        s.get(tb, app_b, rb.id).await.unwrap().unwrap().state,
+        DomainState::Failed
+    );
+    s.remove(&ctx(ta, ua), app_a, ra.id).await.unwrap();
+    s.remove(&ctx(tb, ub), app_b, rb.id).await.unwrap();
+}
+
 pub(crate) async fn run_all(h: &dyn Harness) {
     insert_list_remove_and_journal(h).await;
     the_newest_fresh_proof_decides(h).await;
+    a_newer_unanswered_attempt_blocks_a_pending_proof(h).await;
     older_outcomes_lose_and_reactivation_is_not_first(h).await;
     a_newer_loss_wins_over_an_older_advance(h).await;
     unanswered_rows_take_turns(h).await;
