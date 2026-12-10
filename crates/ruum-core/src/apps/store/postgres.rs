@@ -55,6 +55,23 @@ pub struct PgAppStore {
     /// The pool of the site locks (backlog W2S-1), apart from `pool` and `locks` for the same
     /// reason: a publish holds its live switch while it takes the site lock.
     site_locks: std::sync::Arc<std::sync::OnceLock<sqlx::PgPool>>,
+    /// Applies the tuple deletions of publications closed by a revoked approval right after the
+    /// commit ([`AppStore::set_publication_cleanup`], T-199); the outbox worker otherwise.
+    authz: std::sync::Arc<AuthzSlot>,
+}
+
+/// The engine handed over by [`AppStore::set_publication_cleanup`] (set once).
+#[derive(Default)]
+struct AuthzSlot(std::sync::OnceLock<std::sync::Arc<dyn crate::authz::Authz>>);
+
+impl std::fmt::Debug for AuthzSlot {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(if self.0.get().is_some() {
+            "AuthzSlot(set)"
+        } else {
+            "AuthzSlot(unset)"
+        })
+    }
 }
 
 /// At most this many site locks are held at the same time in one process (the deployments
@@ -72,6 +89,15 @@ impl PgAppStore {
             pool,
             locks: std::sync::Arc::default(),
             site_locks: std::sync::Arc::default(),
+            authz: std::sync::Arc::default(),
+        }
+    }
+
+    /// Applies the outbox row of publications closed by a revoked approval, after the commit.
+    async fn apply_closed_publications(&self, tenant: TenantId, outbox_id: Option<i64>) {
+        if let (Some(id), Some(authz)) = (outbox_id, self.authz.0.get()) {
+            crate::authz::outbox::apply_after_commit(&self.pool, authz.as_ref(), tenant, &[id])
+                .await;
         }
     }
 
@@ -756,6 +782,19 @@ async fn approval_in(
         .ok_or_else(|| Error::Internal("tenant_app_settings row is missing".into()))
 }
 
+/// Closes the project publications of `tenant` in the caller's transaction when `change` turns
+/// the public-apps approval off (card V-1a, T-199). Returns the outbox row of the tuple deletions.
+async fn close_publications_in(
+    tx: &mut sqlx::PgConnection,
+    tenant: TenantId,
+    change: &ApprovalChange,
+) -> Result<Option<i64>> {
+    if change.public_apps != Some(false) {
+        return Ok(None);
+    }
+    crate::publication::postgres::close_after_approval_revoked(tx, tenant).await
+}
+
 #[async_trait]
 impl AppStore for PgAppStore {
     async fn tenant_settings(&self, tenant: TenantId) -> Result<Option<TenantAppSettings>> {
@@ -784,7 +823,9 @@ impl AppStore for PgAppStore {
     ) -> Result<TenantAppSettings> {
         let mut tx = begin_tenant(&self.pool, tenant).await?;
         let t = approval_in(&mut tx, tenant, candidates, &change).await?;
+        let closed = close_publications_in(&mut tx, tenant, &change).await?;
         tx.commit().await?;
+        self.apply_closed_publications(tenant, closed).await;
         Ok(t)
     }
 
@@ -806,10 +847,20 @@ impl AppStore for PgAppStore {
             .await?;
         let before = read_tenant(&mut tx, ctx.tenant).await?;
         let t = approval_in(&mut tx, ctx.tenant, candidates, &change).await?;
+        let closed = close_publications_in(&mut tx, ctx.tenant, &change).await?;
         let entry = with_approval_states(entry, before.as_ref(), &t);
         crate::audit::postgres::record_in(&mut tx, ctx, entry).await?;
         tx.commit().await?;
+        self.apply_closed_publications(ctx.tenant, closed).await;
         Ok(t)
+    }
+
+    fn set_publication_cleanup(
+        &self,
+        _cleanup: Option<std::sync::Arc<dyn crate::publication::PublicationCleanup>>,
+        authz: std::sync::Arc<dyn crate::authz::Authz>,
+    ) {
+        let _ = self.authz.0.set(authz);
     }
 
     async fn app_host_known(

@@ -852,6 +852,21 @@ pub trait AppStore: Send + Sync {
         change: ApprovalChange,
     ) -> Result<TenantAppSettings>;
 
+    /// Wires the closing of the tenant's project publications when its public-apps approval is
+    /// withdrawn (card V-1a, T-199; `crate::publication` module docs, "A revoked approval").
+    /// [`AppStore::set_approval`] and [`AppStore::set_approval_audited`] close them whenever a
+    /// change sets `public_apps` to off. The in-memory store calls `cleanup` after the change;
+    /// the Postgres store closes them in the change's own transaction (it gets no `cleanup`)
+    /// and uses `authz` only to
+    /// apply the tuple deletions right after the commit (without it, the outbox worker applies
+    /// them). The default does nothing.
+    fn set_publication_cleanup(
+        &self,
+        _cleanup: Option<std::sync::Arc<dyn crate::publication::PublicationCleanup>>,
+        _authz: std::sync::Arc<dyn crate::authz::Authz>,
+    ) {
+    }
+
     /// [`AppStore::set_approval`] together with its audit entry (the admin console, card
     /// ADMIN-1): `entry` goes to the tenant of `ctx` with the actor of `ctx`, and its `data` gets
     /// `before` and `after` (the approvals, [`with_approval_states`]). The Postgres store reads
