@@ -1249,6 +1249,158 @@ async fn revoking_the_approval_closes_every_open_publication() {
     assert_eq!(p.audience, Audience::Private);
 }
 
+/// One page of the changes feed for `c`, after `after`.
+async fn feed_page(
+    w: &World,
+    c: &Context,
+    after: Option<i64>,
+) -> crate::journal::feed::ChangesPage {
+    let access = crate::journal::feed::ServicesAccess {
+        services: &w.s,
+        ctx: c,
+    };
+    crate::journal::feed::list_changes(
+        &*w.s.journal,
+        &access,
+        c,
+        crate::journal::feed::ChangesQuery {
+            after,
+            limit: Some(200),
+            wait: std::time::Duration::ZERO,
+            node: None,
+        },
+    )
+    .await
+    .unwrap()
+}
+
+fn markers_of(
+    page: &crate::journal::feed::ChangesPage,
+    node: NodeId,
+) -> Vec<crate::journal::Access> {
+    page.resync
+        .iter()
+        .filter(|m| m.node_id == node)
+        .map(|m| m.access)
+        .collect()
+}
+
+/// Kimi's independent review of V-1a round 2, finding 2: a publication changes who sees each
+/// item, so the changes feed gives a `gained` marker for an item that becomes published and a
+/// `lost` marker for one that leaves, to a guest who cannot see the project folder. A member, who
+/// sees the app through the team tree all along, gets no `lost` marker. Unpublishing, a move out
+/// and the revocation of the approval each give `lost`.
+#[tokio::test]
+async fn the_feed_marks_items_that_a_publication_adds_or_takes_away() {
+    let w = world().await;
+    let guest =
+        w.s.identity
+            .upsert_from_login(&login("guest"))
+            .await
+            .unwrap();
+    let (_, token) =
+        w.s.tenants
+            .invite(&w.owner_ctx(), guest.email.clone(), MemberRole::Guest, None)
+            .await
+            .unwrap();
+    w.s.tenants
+        .accept_invitation(&Actor::user(guest.id), &token)
+        .await
+        .unwrap();
+    let g = ctx(w.team.id, guest.id);
+    let m = w.member_ctx();
+    let app2 = w.make_app(w.project, "Board").await;
+    let start_g = feed_page(&w, &g, None).await;
+    assert!(markers_of(&start_g, w.app).is_empty());
+    let start_m = feed_page(&w, &m, None).await;
+    let cursor = |p: &crate::journal::feed::ChangesPage| {
+        crate::journal::decode_cursor(&p.next_cursor).unwrap()
+    };
+    let (mut at_g, mut at_m) = (cursor(&start_g), cursor(&start_m));
+
+    // Publish both apps: the guest gains both; it still cannot see the folder or its entry.
+    w.s.publications
+        .update(
+            &w.owner_ctx(),
+            w.project,
+            publish_req(Audience::SignedIn, vec![app_item(w.app), app_item(app2)]),
+            None,
+        )
+        .await
+        .unwrap();
+    let p = feed_page(&w, &g, Some(at_g)).await;
+    assert_eq!(markers_of(&p, w.app), vec![crate::journal::Access::Gained]);
+    assert_eq!(markers_of(&p, app2), vec![crate::journal::Access::Gained]);
+    assert!(
+        !p.items
+            .iter()
+            .any(|e| e.event == EventType::ProjectPublicationChanged),
+        "the entry follows the project folder, which the guest cannot see"
+    );
+    at_g = cursor(&p);
+    at_m = cursor(&feed_page(&w, &m, Some(at_m)).await);
+
+    // Take the first app out: the guest loses it, keeps the second; the member loses nothing.
+    w.s.publications
+        .update(
+            &w.owner_ctx(),
+            w.project,
+            publish_req(Audience::SignedIn, vec![app_item(app2)]),
+            None,
+        )
+        .await
+        .unwrap();
+    let p = feed_page(&w, &g, Some(at_g)).await;
+    assert_eq!(markers_of(&p, w.app), vec![crate::journal::Access::Lost]);
+    assert!(markers_of(&p, app2).is_empty());
+    at_g = cursor(&p);
+    let pm = feed_page(&w, &m, Some(at_m)).await;
+    assert!(
+        markers_of(&pm, w.app).is_empty(),
+        "the member still sees it"
+    );
+    at_m = cursor(&pm);
+
+    // The revocation closes the publication: the guest loses the second app too.
+    w.approve_public_apps(false).await;
+    let p = feed_page(&w, &g, Some(at_g)).await;
+    assert_eq!(markers_of(&p, app2), vec![crate::journal::Access::Lost]);
+    assert!(markers_of(&p, w.app).is_empty());
+    at_g = cursor(&p);
+    let pm = feed_page(&w, &m, Some(at_m)).await;
+    assert!(markers_of(&pm, app2).is_empty());
+
+    // Published again, then moved out: gained, then lost.
+    w.approve_public_apps(true).await;
+    w.s.publications
+        .update(
+            &w.owner_ctx(),
+            w.project,
+            publish_req(Audience::SignedIn, vec![app_item(w.app)]),
+            None,
+        )
+        .await
+        .unwrap();
+    let p = feed_page(&w, &g, Some(at_g)).await;
+    assert_eq!(markers_of(&p, w.app), vec![crate::journal::Access::Gained]);
+    at_g = cursor(&p);
+    w.s.nodes
+        .move_node(
+            &w.owner_ctx(),
+            w.app,
+            MoveRequest {
+                parent_id: w.other_folder,
+                name: None,
+                on_conflict: OnConflict::Fail,
+                if_revision: None,
+            },
+        )
+        .await
+        .unwrap();
+    let p = feed_page(&w, &g, Some(at_g)).await;
+    assert_eq!(markers_of(&p, w.app), vec![crate::journal::Access::Lost]);
+}
+
 /// A save that passed the service's approval check before a revocation is refused by the store,
 /// which checks the approval again under its write lock (the race of T-199).
 #[tokio::test]
@@ -1811,4 +1963,88 @@ async fn postgres_publication_writers_and_moves_take_locks_in_one_order(pool: sq
         node_result.unwrap_or_else(|e| panic!("{step}: {e:?}"));
         writer_result.unwrap_or_else(|e| panic!("{step}: the publication writer: {e:?}"));
     }
+}
+
+/// The number of backends of this test's database that wait for a lock (a row lock wait shows in
+/// `pg_locks` as a `transactionid` lock with no database, so `pg_stat_activity` is asked).
+async fn lock_waiters(pool: &sqlx::PgPool) -> i64 {
+    sqlx::query_scalar(
+        "select count(*) from pg_stat_activity \
+         where datname = current_database() and wait_event_type = 'Lock'",
+    )
+    .fetch_one(pool)
+    .await
+    .unwrap()
+}
+
+/// Waits until `n` backends of this test's database wait for a lock (at most 10 s).
+async fn until_lock_waiters(pool: &sqlx::PgPool, n: i64) {
+    let since = std::time::Instant::now();
+    while lock_waiters(pool).await < n {
+        assert!(
+            since.elapsed() < std::time::Duration::from_secs(10),
+            "{n} transactions never waited for a lock"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+}
+
+/// Kimi's independent review of V-1a round 2, finding 3: a save and a trash of its project
+/// folder never deadlock. A third transaction holds the app's row, so the save waits on it first
+/// and then the trash starts. Before the fix the save waited at the app row (its share lock comes
+/// before the project folder) while the trash took the project folder and then waited at the app
+/// row too; once the row was free, the save got its share lock and waited for the folder, and
+/// the trash waited for the app: Postgres reported a deadlock. Now the save takes the publication
+/// lock first and the trash waits for it before it locks any node row.
+#[sqlx::test(migrations = "../../migrations")]
+async fn postgres_a_save_and_a_trash_of_its_project_never_deadlock(pool: sqlx::PgPool) {
+    let w = pg_world(pool.clone()).await;
+    let mut holder = crate::journal::postgres::begin_tenant(&pool, w.team.id)
+        .await
+        .unwrap();
+    sqlx::query("select id from nodes where tenant_id = $1 and id = $2 for update")
+        .bind(w.team.id.0)
+        .bind(w.app.0)
+        .fetch_one(&mut *holder)
+        .await
+        .unwrap();
+    let owner = w.owner_ctx();
+    let base = lock_waiters(&pool).await;
+    let save = async {
+        w.s.publications
+            .update(
+                &owner,
+                w.project,
+                publish_req(Audience::SignedIn, vec![app_item(w.app)]),
+                None,
+            )
+            .await
+            .map(|_| ())
+    };
+    let trash = async {
+        until_lock_waiters(&pool, base + 1).await;
+        w.s.nodes.trash(&owner, w.project, None).await.map(|_| ())
+    };
+    let release = async {
+        until_lock_waiters(&pool, base + 2).await;
+        holder.commit().await.unwrap();
+    };
+    let (save_result, trash_result, ()) =
+        tokio::time::timeout(std::time::Duration::from_secs(30), async {
+            tokio::join!(save, trash, release)
+        })
+        .await
+        .expect("the save and the trash finish");
+    save_result.unwrap_or_else(|e| panic!("the save: {e:?}"));
+    trash_result.unwrap_or_else(|e| panic!("the trash: {e:?}"));
+    // The trash came second, so it closed the publication.
+    let row =
+        w.s.publications
+            .store()
+            .get(w.team.id, w.project)
+            .await
+            .unwrap()
+            .expect("the publication row");
+    assert_eq!(row.audience, Audience::Private);
+    assert!(row.items.is_empty());
 }

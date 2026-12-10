@@ -25,7 +25,9 @@
 //! When a change alters what the caller sees of a whole subtree, the page also carries a
 //! [`ResyncMarker`] for the caller: a grant to the caller (directly or through
 //! `tenant_members`) that is added or removed, a member link added, restored, trashed or purged
-//! (on the link target), a move across the edge of what the caller sees, and a restore.
+//! (on the link target), a move across the edge of what the caller sees, a restore, and an item
+//! that a project publication adds (`gained`) or takes away (`lost`; `project.publication_changed`,
+//! card V-1a).
 //!
 //! "Now" is the state at the time of the read, not the state right after the change. This is the
 //! step 1 rule; a client that follows the feed sees each change close to when it happens.
@@ -637,6 +639,47 @@ impl Memo<'_> {
         Ok(created.first().and_then(from_data))
     }
 
+    /// The items that a `project.publication_changed` entry, and the newest entry of that type
+    /// on the same project folder before it, publish to someone outside the tenant: `(before,
+    /// now)`. A `private` publication publishes nothing. The entry names only the new items, so
+    /// the old ones come from the entry before it (Kimi's independent review of V-1a round 2,
+    /// finding 2).
+    async fn published_items(
+        &mut self,
+        entry: &JournalEntry,
+        node: NodeId,
+    ) -> Result<(HashSet<NodeId>, HashSet<NodeId>)> {
+        fn open_items(data: &serde_json::Value) -> HashSet<NodeId> {
+            if data["audience"].as_str().is_none_or(|a| a == "private") {
+                return HashSet::new();
+            }
+            data["items"]
+                .as_array()
+                .map(|items| {
+                    items
+                        .iter()
+                        .filter_map(|i| i["node_id"].as_str()?.parse::<NodeId>().ok())
+                        .collect()
+                })
+                .unwrap_or_default()
+        }
+        let previous = self
+            .journal
+            .node_entries(
+                self.ctx,
+                node,
+                entry.seq,
+                &[EventType::ProjectPublicationChanged],
+                1,
+            )
+            .await?;
+        let before = previous
+            .first()
+            .map(|e| open_items(&e.data))
+            .unwrap_or_default();
+        Ok((before, open_items(&entry.data)))
+    }
+
     /// Whether the entry concerns the folder `f` or a node inside it.
     async fn in_folder(&mut self, entry: &JournalEntry, f: NodeId) -> Result<bool> {
         let mut candidates: Vec<NodeId> = entry.node_id.into_iter().collect();
@@ -726,6 +769,25 @@ impl Memo<'_> {
                     && self.can_view(target).await?
                 {
                     markers.push(marker(target, Access::Gained));
+                }
+            }
+            EventType::ProjectPublicationChanged => {
+                // A publication changes who sees each item, not the project folder that holds
+                // the entry (card V-1a, design 9.9). An item that becomes published gives `gained`
+                // to a caller who sees it now; an item that leaves the publication gives `lost`
+                // to a caller who no longer sees it. A published item was open to everyone signed
+                // in (`signed_in`) or to anyone (`public`), so a `lost` marker tells no one more
+                // than they could see. The entry itself still follows the project folder.
+                let (was, is) = self.published_items(entry, node).await?;
+                let mut changed: Vec<NodeId> = was.symmetric_difference(&is).copied().collect();
+                changed.sort();
+                for item in changed {
+                    let sees = self.can_view(item).await?;
+                    if is.contains(&item) && sees {
+                        markers.push(marker(item, Access::Gained));
+                    } else if was.contains(&item) && !sees {
+                        markers.push(marker(item, Access::Lost));
+                    }
                 }
             }
             EventType::NodeTrashed | EventType::NodePurged => {

@@ -349,14 +349,70 @@ async fn try_sign_in(w: &World, user: &gateway::User, host: &str) -> Option<Stri
         .map(|v| format!("__Host-ruum_app={v}"))
 }
 
+/// Moves the app into a new project folder of its tenant and publishes it there with audience
+/// `signed_in`.
+async fn publish_signed_in(w: &World, ctx: &ruum_core::Context, app_id: ruum_core::NodeId) {
+    use ruum_core::publication::{Audience, ItemKind, PublicationItem, UpdatePublicationRequest};
+
+    let services = &w.state.services;
+    let tid = ctx.tenant;
+    let root = services.tenants.find(tid).await.unwrap().root_node_id;
+    let project = services
+        .nodes
+        .create(
+            ctx,
+            ruum_core::nodes::NewNode {
+                parent_id: root,
+                name: "Project".into(),
+                kind: ruum_core::nodes::NodeKind::Folder,
+                node_type: None,
+                link: None,
+                on_conflict: ruum_core::nodes::OnConflict::Fail,
+            },
+        )
+        .await
+        .unwrap()
+        .value
+        .id;
+    services
+        .nodes
+        .move_node(
+            ctx,
+            app_id,
+            ruum_core::nodes::MoveRequest {
+                parent_id: project,
+                name: None,
+                on_conflict: ruum_core::nodes::OnConflict::Fail,
+                if_revision: None,
+            },
+        )
+        .await
+        .unwrap();
+    services
+        .publications
+        .update(
+            ctx,
+            project,
+            UpdatePublicationRequest {
+                audience: Audience::SignedIn,
+                items: vec![PublicationItem {
+                    node_id: app_id,
+                    kind: ItemKind::App,
+                    public_schema: None,
+                }],
+            },
+            None,
+        )
+        .await
+        .unwrap();
+}
+
 /// A `signed_in` publication admits signed-in outsiders through `use` alone (the app keeps
 /// `access: platform`). When the platform withdraws the tenant's public-apps approval, an
 /// outsider's existing session is refused within the cache bound and a new outsider gets no
 /// access either (Kimi's independent pass of V-1a, finding 1; T-199).
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_revoked_approval_closes_a_signed_in_publication_at_the_gateway() {
-    use ruum_core::publication::{Audience, ItemKind, PublicationItem, UpdatePublicationRequest};
-
     let w = World::new().await.unwrap();
     let t = w.seed_tenant("acme").await.unwrap();
     w.set_public_approval(&t, true).await.unwrap();
@@ -381,56 +437,8 @@ async fn a_revoked_approval_closes_a_signed_in_publication_at_the_gateway() {
     let tid = World::tenant_id(&t).unwrap();
     let ctx = w.owner_ctx(tid).unwrap();
     let services = &w.state.services;
-    let root = services.tenants.find(tid).await.unwrap().root_node_id;
-    let project = services
-        .nodes
-        .create(
-            &ctx,
-            ruum_core::nodes::NewNode {
-                parent_id: root,
-                name: "Project".into(),
-                kind: ruum_core::nodes::NodeKind::Folder,
-                node_type: None,
-                link: None,
-                on_conflict: ruum_core::nodes::OnConflict::Fail,
-            },
-        )
-        .await
-        .unwrap()
-        .value
-        .id;
     let app_id = World::node_id(&a.id).unwrap();
-    services
-        .nodes
-        .move_node(
-            &ctx,
-            app_id,
-            ruum_core::nodes::MoveRequest {
-                parent_id: project,
-                name: None,
-                on_conflict: ruum_core::nodes::OnConflict::Fail,
-                if_revision: None,
-            },
-        )
-        .await
-        .unwrap();
-    services
-        .publications
-        .update(
-            &ctx,
-            project,
-            UpdatePublicationRequest {
-                audience: Audience::SignedIn,
-                items: vec![PublicationItem {
-                    node_id: app_id,
-                    kind: ItemKind::App,
-                    public_schema: None,
-                }],
-            },
-            None,
-        )
-        .await
-        .unwrap();
+    publish_signed_in(&w, &ctx, app_id).await;
 
     // Before the revocation an outsider signs in and uses the app.
     let session = try_sign_in(&w, &early, &host)
@@ -488,6 +496,108 @@ async fn a_revoked_approval_closes_a_signed_in_publication_at_the_gateway() {
                 .unwrap()
         );
     }
+}
+
+/// The tuple deletion of a revocation can be late: it goes through the outbox, which waits while
+/// SpiceDB is down or an older row of the tenant is stuck. The core does not wait for it: with
+/// the approval off, a `user:*` grant that is still in the graph admits only members of the
+/// tenant (Kimi's independent review of V-1a round 2, finding 1). The test puts the tuple back
+/// after the revocation, as a deletion that has not been applied yet.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_revocation_refuses_outsiders_while_the_tuple_deletion_is_pending() {
+    use ruum_core::authz::{RelationshipUpdate, SubjectRef, tuples};
+
+    let w = World::new().await.unwrap();
+    let t = w.seed_tenant("acme").await.unwrap();
+    w.set_public_approval(&t, true).await.unwrap();
+    let a = w.seed_app(&t, "garden", Access::Platform).await.unwrap();
+    let d = w
+        .seed_deployment(
+            &a,
+            Env::Live,
+            &gateway::files(&[("index.html", b"T6-PUBLISHED")]),
+            None,
+        )
+        .await
+        .unwrap();
+    w.set_live(&a, &d).await.unwrap();
+    let host = format!("garden.acme.{APPS_DOMAIN}");
+    let other = w.seed_tenant("globex").await.unwrap();
+    let early = w.seed_user(&other, "ines").await.unwrap();
+    let late = w.seed_user(&other, "olev").await.unwrap();
+    let tid = World::tenant_id(&t).unwrap();
+    let ctx = w.owner_ctx(tid).unwrap();
+    // A member of acme, who sees the app through the team tree.
+    let mari = w.seed_user(&t, "mari").await.unwrap();
+    w.state
+        .services
+        .tenants
+        .set_member_role(
+            &ctx,
+            World::user_id(&mari).unwrap(),
+            ruum_core::tenants::MemberRole::Member,
+        )
+        .await
+        .unwrap();
+
+    let services = &w.state.services;
+    let app_id = World::node_id(&a.id).unwrap();
+    publish_signed_in(&w, &ctx, app_id).await;
+    let session = try_sign_in(&w, &early, &host)
+        .await
+        .expect("an outsider signs in to a signed_in publication");
+    let ok = w
+        .gateway_get(&host, "/index.html", Some(&session))
+        .await
+        .unwrap();
+    assert_eq!(ok.status, 200);
+
+    w.set_public_approval(&t, false).await.unwrap();
+    // The deletion is not applied yet: `user:*` is still in the graph.
+    services
+        .authz
+        .write(vec![RelationshipUpdate::Touch(tuples::public_viewer(
+            app_id,
+            SubjectRef::any_user(),
+        ))])
+        .await
+        .unwrap();
+
+    let bound = gateway::cases_access::REVOKE_BOUND;
+    let since = std::time::Instant::now();
+    loop {
+        let r = w
+            .gateway_get(&host, "/index.html", Some(&session))
+            .await
+            .unwrap();
+        if !r.text().contains("T6-PUBLISHED") {
+            assert_ne!(r.status, 200, "a refusal, not a page");
+            break;
+        }
+        assert!(
+            since.elapsed() < bound,
+            "the outsider's session kept the app past {bound:?} with the stale tuple"
+        );
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+    if let Some(late_session) = try_sign_in(&w, &late, &host).await {
+        let r = w
+            .gateway_get(&host, "/index.html", Some(&late_session))
+            .await
+            .unwrap();
+        assert_ne!(r.status, 200, "a new outsider with the stale tuple");
+        assert!(!r.text().contains("T6-PUBLISHED"));
+    }
+    // A member of the tenant still uses the app.
+    let member_session = try_sign_in(&w, &mari, &host)
+        .await
+        .expect("a member signs in");
+    let r = w
+        .gateway_get(&host, "/index.html", Some(&member_session))
+        .await
+        .unwrap();
+    assert_eq!(r.status, 200);
+    assert!(r.text().contains("T6-PUBLISHED"));
 }
 
 // ---------------------------------------------------------------------------------------------
