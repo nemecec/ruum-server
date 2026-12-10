@@ -157,7 +157,7 @@ impl Maps {
     pub(super) async fn load(
         s: &crate::Services,
         dep: &DeploymentRow,
-        slots: Arc<tokio::sync::Semaphore>,
+        slot: tokio::sync::OwnedSemaphorePermit,
     ) -> Result<Self> {
         let Some(manifest) = &dep.manifest else {
             return Ok(Self::default());
@@ -186,10 +186,6 @@ impl Maps {
                 "invalid private deployment archive".into(),
             ));
         }
-        let slot = slots
-            .acquire_owned()
-            .await
-            .map_err(|_| crate::Error::Internal("source map reader stopped".into()))?;
         let mut data = Vec::new();
         for c in m.chunks {
             let b = s.blobs.get_chunk(dep.tenant_id, c.hash).await?;

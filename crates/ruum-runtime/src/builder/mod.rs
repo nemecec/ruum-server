@@ -240,15 +240,14 @@ fn bounded(mut s: String) -> String {
 pub struct Recipe {
     pub start: String,
     pub build: Option<String>,
+    /// `telemetry.source_maps` of `app.yaml`: the private source maps, kept out of the build
+    /// input and out of the image (card O-3a).
+    pub source_maps: Option<String>,
 }
 
 /// Reads `app.yaml` of the archive: `runtime` must be `node22` and `start` a non-empty
 /// string of at most 500 bytes; `build` is optional (at most 500 bytes).
 pub fn read_manifest(files: &archive::Unpacked) -> Result<Recipe, String> {
-    read_manifest_and_maps(files).map(|(recipe, _)| recipe)
-}
-
-fn read_manifest_and_maps(files: &archive::Unpacked) -> Result<(Recipe, Option<String>), String> {
     let entry = files
         .get("app.yaml")
         .ok_or("the archive has no app.yaml at its root")?;
@@ -278,7 +277,11 @@ fn read_manifest_and_maps(files: &archive::Unpacked) -> Result<(Recipe, Option<S
         .pointer("/telemetry/source_maps")
         .and_then(|m| m.as_str())
         .map(str::to_owned);
-    Ok((Recipe { start, build }, pattern))
+    Ok(Recipe {
+        start,
+        build,
+        source_maps: pattern,
+    })
 }
 
 /// The most bytes of the source's names, with the folders above them, in the source tar
@@ -730,9 +733,9 @@ pub(crate) async fn prepare(
                 failed(format!("the archive is over the limit of {what} ({limit})"))
             }
         })?;
-        let (recipe, maps) = read_manifest_and_maps(&files).map_err(failed)?;
-        if let Some(pattern) = maps {
-            ruum_core::apps::deployments::exclude_source_maps(&mut files, &pattern);
+        let recipe = read_manifest(&files).map_err(failed)?;
+        if let Some(pattern) = &recipe.source_maps {
+            ruum_core::apps::deployments::exclude_source_maps(&mut files, pattern);
         }
         let source = source_tar(&files, bounds).map_err(failed)?;
         Ok::<_, RuntimeError>((recipe, source))
@@ -768,9 +771,18 @@ pub(crate) async fn assemble(
     // Reading the output and making the layer are CPU work over up to the output cap: off
     // the async workers, so the build's timeout still ends the build.
     let cap = a.output_max;
-    let out = blocking(move || output::read_output(output, cap))
+    let mut out = blocking(move || output::read_output(output, cap))
         .await?
         .map_err(|e| failed(format!("the build's output is refused: {e}")))?;
+    // A build can write source maps of its own (a bundler's `dist/app.js.map`, often with
+    // `sourcesContent`): they never enter the image either, so the app cannot serve them.
+    if let Some(pattern) = &recipe.source_maps {
+        let maps = ruum_core::apps::deployments::SourceMaps::new(pattern);
+        out.entries.retain(|e| {
+            !(matches!(e.kind, output::Kind::File(_) | output::Kind::Symlink(_))
+                && maps.matches_bytes(&e.path))
+        });
+    }
     {
         let mut l = log.lock().unwrap_or_else(|p| p.into_inner());
         for (name, why) in out.dropped.iter().take(100) {
@@ -967,9 +979,22 @@ mod tests {
             )),
             Ok(Recipe {
                 start: "node server.js".to_owned(),
-                build: Some("npm run build".to_owned())
+                build: Some("npm run build".to_owned()),
+                source_maps: None,
             })
         );
+        // Card O-3a: the source map glob travels with the recipe, and the output filter drops
+        // maps the build wrote itself.
+        let r = read_manifest(&files(
+            "runtime: node22\nstart: node server.js\ntelemetry:\n  source_maps: \"dist/**/*.map\"\n",
+        ))
+        .unwrap();
+        assert_eq!(r.source_maps.as_deref(), Some("dist/**/*.map"));
+        let maps = ruum_core::apps::deployments::SourceMaps::new("dist/**/*.map");
+        assert!(maps.matches_bytes(b"dist/app.js.map"));
+        assert!(maps.matches_bytes(b"dist/a/b/c.js.map"));
+        assert!(!maps.matches_bytes(b"dist/app.js"));
+        assert!(!maps.matches_bytes(b"server.js"));
         assert!(read_manifest(&files("runtime: node22\n")).is_err());
         assert!(read_manifest(&files("runtime: static\nstart: x\n")).is_err());
         assert!(read_manifest(&files("runtime: node22\nstart: [a]\n")).is_err());
