@@ -133,8 +133,23 @@ jobs:
           cargo test -p ruum-testkit --lib --test contract --test databases_meta --locked
 
   security-suites:
-    name: tenant isolation and permission suites
+    name: tenant isolation and permission suites (${{ matrix.part }})
     runs-on: ubuntu-24.04
+    # Card OPS-5 (backlog T-198): the Postgres permission matrix (about 2700 checks, each in a
+    # fresh world) runs in three parallel shards (RUUM_SUITE_SHARD, which together run every
+    # check once); the part "suites" runs every other suite, on both backends.
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - part: suites
+            shard: ""
+          - part: permissions 1/3
+            shard: 1/3
+          - part: permissions 2/3
+            shard: 2/3
+          - part: permissions 3/3
+            shard: 3/3
     services:
       postgres:
         image: postgres:17
@@ -164,6 +179,7 @@ jobs:
       # Card L-2: --test templates_setup (the cases of tests/common/templates.rs).
       # Card B-3a: --test apps_apis (the partner API key cases of tests/common/apps_apis.rs).
       - name: Tenant isolation and permission matrix (in-memory services)
+        if: matrix.part == 'suites'
         run: cargo test -p ruum-testkit --no-fail-fast --test isolation --test permissions --test databases_d1 --test databases_guests --test databases_agents --test databases_nodes --test databases_statements --test databases_classes_api --test databases_grants_api --test databases_approvals_api --test databases_query_api --test apps_settings --test apps_deployments --test apps_publish --test apps_roles --test apps_bindings --test apps_telemetry --test apps_approvals --test apps_apis --test issues --test apps_meta --test privacy --test gateway --test runtime_api --test names --test batch --test templates_setup --locked -- --nocapture
       # The data cluster (as in the unit job): the privacy suite runs its Postgres cases on the
       # Postgres engine (card Q-2); without it they fail in CI, never skip.
@@ -189,12 +205,26 @@ jobs:
       # Card X-1: --test issues (the issue cases on the Postgres stores).
       # Card L-2: --test templates_setup, as above.
       # Card B-3a: --test apps_apis, as above.
+      # Card OPS-5: the part "suites" runs the permission suite's other tests here; its matrix
+      # runs in the shards below.
       - name: Tenant isolation and permission matrix (Postgres stores)
+        if: matrix.part == 'suites'
         env:
           RUUM_SUITE_BACKEND: postgres
           DATABASE_URL: postgres://ruum_suite:ruum_suite@localhost:5432/ruum
           RUUM_DBHOST_URL: postgres://ruum_dbhost:ci-dbhost@127.0.0.1:5435/postgres
-        run: cargo test -p ruum-testkit --no-fail-fast --test isolation --test permissions --test databases_d1 --test databases_guests --test databases_agents --test databases_nodes --test databases_statements --test databases_classes_api --test databases_grants_api --test databases_approvals_api --test databases_query_api --test apps_settings --test apps_deployments --test apps_publish --test apps_roles --test apps_bindings --test apps_telemetry --test apps_approvals --test apps_apis --test issues --test apps_meta --test privacy --test gateway --test runtime_api --test names --test batch --test templates_setup --locked -- --nocapture
+        run: |
+          cargo test -p ruum-testkit --locked --test permissions -- --skip permission_matrix --nocapture
+          cargo test -p ruum-testkit --no-fail-fast --test isolation --test databases_d1 --test databases_guests --test databases_agents --test databases_nodes --test databases_statements --test databases_classes_api --test databases_grants_api --test databases_approvals_api --test databases_query_api --test apps_settings --test apps_deployments --test apps_publish --test apps_roles --test apps_bindings --test apps_telemetry --test apps_approvals --test apps_apis --test issues --test apps_meta --test privacy --test gateway --test runtime_api --test names --test batch --test templates_setup --locked -- --nocapture
+      # Card OPS-5 (backlog T-198): one shard of the Postgres permission matrix.
+      - name: Permission matrix (Postgres stores), shard ${{ matrix.shard }}
+        if: matrix.part != 'suites'
+        env:
+          RUUM_SUITE_BACKEND: postgres
+          RUUM_SUITE_SHARD: ${{ matrix.shard }}
+          DATABASE_URL: postgres://ruum_suite:ruum_suite@localhost:5432/ruum
+          RUUM_DBHOST_URL: postgres://ruum_dbhost:ci-dbhost@127.0.0.1:5435/postgres
+        run: cargo test -p ruum-testkit --locked --test permissions -- permission_matrix --exact --nocapture
 
   cargo-deny:
     name: cargo-deny

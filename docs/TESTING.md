@@ -11,7 +11,7 @@ This page explains the CI gates and the security test harness. The design rules 
 |---|---|
 | `rust-lint` | `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings` |
 | `rust-test` | the migrations apply to an empty Postgres 17 (twice), unit and conformance tests with `DATABASE_URL` |
-| `security-suites` | the tenant isolation suite and the permission matrix (`crates/ruum-testkit`), on the in-memory services and on Postgres (a service container; the suites connect as a role without superuser, so row-level security applies) |
+| `security-suites` | the tenant isolation suite and the permission matrix (`crates/ruum-testkit`), on the in-memory services and on Postgres (a service container; the suites connect as a role without superuser, so row-level security applies); a matrix of four jobs: `suites` runs every suite except the Postgres permission matrix, which runs in three shards (`RUUM_SUITE_SHARD`, card OPS-5) |
 | `cargo-deny` | advisories, licenses, banned crates and sources (`deny.toml`) |
 | `contracts` | Redocly lint of `contracts/openapi.yaml`, `zed validate` of the SpiceDB schema, and an `oasdiff` breaking-change diff against the base branch |
 | `web` | `npm ci`, the generated client `web/src/api/schema.d.ts` is up to date, lint, build |
@@ -63,6 +63,7 @@ for example `tenant isolation suite [postgres (memory authz)]`.
 | `RUUM_SUITE_AUTHZ` | `memory` (default), `spicedb` | the authz engine of the Postgres backend; `spicedb` uses `RUUM_SPICEDB_PRESHARED_KEY` or `SPICEDB_PRESHARED_KEY` |
 | `RUUM_SUITE_RLS` | `on` (default), `off` | `off` turns `FORCE ROW LEVEL SECURITY` off in the suite databases |
 | `RUUM_SUITE_JOBS` | a number; default 1 (memory), 8 (Postgres) | worlds that run at the same time |
+| `RUUM_SUITE_SHARD` | `<k>/<n>`; default unset (every check) | the permission matrix runs only every n-th check, starting at check k; the shards `1/n` to `n/n` together run every check once (the CI job runs the Postgres matrix in 3 shards, card OPS-5) |
 
 With `postgres`, the suites need `DATABASE_URL` (`eval "$(scripts/dev.sh env)"`) and a role that
 may create databases. Each test makes a fresh template database `ruum_suite_<time>_<random>_tpl`

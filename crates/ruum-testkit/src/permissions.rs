@@ -1060,6 +1060,40 @@ pub fn evaluate(
     }
 }
 
+/// The variable that runs one shard of the permission matrix: `<k>/<n>` (`1 <= k <= n`) runs
+/// the checks whose place in the list of checks (operation x principal, in contract order) is
+/// `k - 1` modulo `n`. Unset or empty: every check. The CI job runs the Postgres matrix in `n`
+/// parallel shards, `1/n` to `n/n`, which together run every check once (backlog T-198).
+pub const SHARD_ENV: &str = "RUUM_SUITE_SHARD";
+
+/// The shard of [`SHARD_ENV`]: `None` for the whole matrix. Panics on a malformed value, so a
+/// typo never skips checks.
+pub fn shard() -> Option<(usize, usize)> {
+    let raw = std::env::var(SHARD_ENV).ok()?;
+    parse_shard(&raw).unwrap_or_else(|| {
+        panic!("{SHARD_ENV}={raw}: use <k>/<n> with 1 <= k <= n, or leave it unset")
+    })
+}
+
+/// `Some(None)` for an empty value, `Some(Some((k, n)))` for `k/n`, `None` when malformed.
+fn parse_shard(raw: &str) -> Option<Option<(usize, usize)>> {
+    let raw = raw.trim();
+    if raw.is_empty() {
+        return Some(None);
+    }
+    let (k, n) = raw.split_once('/')?;
+    let (k, n) = (
+        k.trim().parse::<usize>().ok()?,
+        n.trim().parse::<usize>().ok()?,
+    );
+    (1..=n).contains(&k).then_some(Some((k, n)))
+}
+
+/// Whether the check at `index` of the list of checks belongs to `shard`.
+fn in_shard(index: usize, shard: Option<(usize, usize)>) -> bool {
+    shard.is_none_or(|(k, n)| index % n == k - 1)
+}
+
 /// Runs the whole matrix on the backend of `RUUM_SUITE_BACKEND`.
 pub async fn run() -> Report {
     let backend = fixtures::Backend::start().await;
@@ -1071,7 +1105,12 @@ pub async fn run() -> Report {
 /// Runs the whole matrix on `backend`: every operation as every principal, each in a fresh
 /// world.
 pub async fn run_on(backend: &fixtures::Backend) -> Report {
-    let mut report = Report::new(&format!("permission matrix suite [{}]", backend.name()));
+    let shard = shard();
+    let mut title = format!("permission matrix suite [{}]", backend.name());
+    if let Some((k, n)) = shard {
+        let _ = write!(title, " shard {k}/{n}");
+    }
+    let mut report = Report::new(&title);
     let ops = crate::contract::operations();
     for op in &ops {
         if rule(&op.id).is_none() {
@@ -1082,6 +1121,9 @@ pub async fn run_on(backend: &fixtures::Backend) -> Report {
         .iter()
         .filter(|op| rule(&op.id).is_some())
         .flat_map(|op| Who::ALL.iter().map(move |&who| (op.id.as_str(), who)))
+        .enumerate()
+        .filter(|(i, _)| in_shard(*i, shard))
+        .map(|(_, job)| job)
         .collect();
     let rows: Vec<(&str, Who, Outcome)> = stream::iter(jobs)
         .map(|(op, who)| async move {
@@ -1377,6 +1419,25 @@ pub fn matrix_path() -> std::path::PathBuf {
 mod tests {
     use super::*;
     use axum::http::HeaderMap;
+
+    /// The shards `1/n` to `n/n` run every check exactly once (backlog T-198), and a malformed
+    /// value is refused rather than read as "no shard".
+    #[test]
+    fn the_shards_run_every_check_once() {
+        for n in 1..=5 {
+            for index in 0..100 {
+                let owners = (1..=n).filter(|&k| in_shard(index, Some((k, n)))).count();
+                assert_eq!(owners, 1, "check {index} with {n} shards");
+            }
+        }
+        assert!(in_shard(7, None));
+        assert_eq!(parse_shard(""), Some(None));
+        assert_eq!(parse_shard(" 2/3 "), Some(Some((2, 3))));
+        assert_eq!(parse_shard("3/3"), Some(Some((3, 3))));
+        for bad in ["0/3", "4/3", "1/0", "1", "a/b", "1/2/3", "-1/2"] {
+            assert_eq!(parse_shard(bad), None, "{bad}");
+        }
+    }
 
     fn response(status: u16, body: &str) -> Response {
         Response {
