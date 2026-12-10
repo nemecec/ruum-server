@@ -90,13 +90,17 @@ fn now() -> u64 {
         .unwrap_or_default()
 }
 
-/// An error answer of the API: `{ "error": { "code", "message", "hint" } }`.
+/// An error answer of the API: `{ "error": { "code", "message", "hint", "details", "reference" } }`.
 #[derive(Debug)]
 pub struct ApiError {
     pub status: StatusCode,
     pub code: String,
     pub message: String,
     pub hint: Option<String>,
+    /// Machine-readable details of a refusal (`pointer`, `binding`, `deployment_id`, ...).
+    pub details: Option<Value>,
+    /// The 10-character server error reference (5xx answers).
+    pub reference: Option<String>,
     /// The `Retry-After` header in seconds (for example `503 database_not_ready`).
     pub retry_after: Option<u64>,
 }
@@ -107,8 +111,21 @@ impl std::fmt::Display for ApiError {
         if let Some(h) = &self.hint {
             write!(f, "\nhint: {h}")?;
         }
+        if let Some(d) = &self.details {
+            let show = match d {
+                Value::Object(m) => !m.is_empty(),
+                Value::Null => false,
+                _ => true,
+            };
+            if show {
+                write!(f, "\ndetails: {d}")?;
+            }
+        }
         if let Some(s) = self.retry_after {
             write!(f, "\nretry after: {s} s")?;
+        }
+        if let Some(r) = &self.reference {
+            write!(f, "\nreference: {r}")?;
         }
         Ok(())
     }
@@ -133,6 +150,8 @@ impl ApiError {
                 code: code.to_string(),
                 message: e["message"].as_str().unwrap_or_default().to_string(),
                 hint: e["hint"].as_str().map(str::to_string),
+                details: e.get("details").filter(|d| !d.is_null()).cloned(),
+                reference: e["reference"].as_str().map(str::to_string),
                 retry_after,
             };
         }
@@ -156,6 +175,8 @@ impl ApiError {
                 code,
                 message,
                 hint: Some(hint.into()),
+                details: None,
+                reference: None,
                 retry_after,
             };
         }
@@ -168,6 +189,8 @@ impl ApiError {
                 text.chars().take(300).collect()
             },
             hint: None,
+            details: None,
+            reference: None,
             retry_after,
         }
     }
@@ -370,6 +393,24 @@ impl Client {
         }
     }
 
+    /// Sends a request and reads the HTTP status and JSON answer (`null` for an empty body).
+    pub async fn json_with_status(
+        &mut self,
+        method: Method,
+        path: &str,
+        query: &[(&str, String)],
+        body: Body,
+    ) -> Result<(StatusCode, Value)> {
+        let res = self.send(method, path, query, body, &[]).await?;
+        let status = res.status();
+        let bytes = res.bytes().await?;
+        if bytes.is_empty() {
+            return Ok((status, Value::Null));
+        }
+        let v = serde_json::from_slice(&bytes).context("the API answer is not JSON")?;
+        Ok((status, v))
+    }
+
     /// Sends a request and reads the JSON answer (`null` for an empty body).
     pub async fn json(
         &mut self,
@@ -378,12 +419,8 @@ impl Client {
         query: &[(&str, String)],
         body: Body,
     ) -> Result<Value> {
-        let res = self.send(method, path, query, body, &[]).await?;
-        let bytes = res.bytes().await?;
-        if bytes.is_empty() {
-            return Ok(Value::Null);
-        }
-        serde_json::from_slice(&bytes).context("the API answer is not JSON")
+        let (_, v) = self.json_with_status(method, path, query, body).await?;
+        Ok(v)
     }
 
     pub async fn get(&mut self, path: &str, query: &[(&str, String)]) -> Result<Value> {

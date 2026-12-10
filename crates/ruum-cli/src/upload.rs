@@ -35,6 +35,49 @@ pub async fn upload_file(c: &mut Client, local: &Path, target: Value) -> Result<
         bail!("{}: not a file", local.display());
     }
     let size = meta.len();
+    let (id, min, avg, max) = chunking_params(c, size).await?;
+    let (chunks, content_hash) = cut(local, min, avg, max)?;
+    let (upload_id, missing) =
+        start_upload(c, target, id, size, content_hash, &chunks).await?;
+
+    let mut sent = HashSet::new();
+    let mut file = std::fs::File::open(local)?;
+    for chunk in &chunks {
+        if !missing.contains(&chunk.hash) || sent.contains(&chunk.hash) {
+            continue;
+        }
+        let mut buf = vec![0u8; chunk.size];
+        file.seek(SeekFrom::Start(chunk.offset))?;
+        file.read_exact(&mut buf)?;
+        put_chunk_or_abort(c, &upload_id, &chunk.hash, buf).await?;
+        sent.insert(chunk.hash.clone());
+    }
+    complete_upload(c, &upload_id, size, chunks.len(), sent.len()).await
+}
+
+/// Uploads `bytes` from memory to `target` (an `UploadTarget` of the contract).
+pub async fn upload_bytes(c: &mut Client, bytes: &[u8], target: Value) -> Result<Uploaded> {
+    let size = bytes.len() as u64;
+    let (id, min, avg, max) = chunking_params(c, size).await?;
+    let (chunks, content_hash) = cut_bytes(bytes, min, avg, max)?;
+    let (upload_id, missing) =
+        start_upload(c, target, id, size, content_hash, &chunks).await?;
+
+    let mut sent = HashSet::new();
+    for chunk in &chunks {
+        if !missing.contains(&chunk.hash) || sent.contains(&chunk.hash) {
+            continue;
+        }
+        let start = chunk.offset as usize;
+        let end = start + chunk.size;
+        let buf = bytes[start..end].to_vec();
+        put_chunk_or_abort(c, &upload_id, &chunk.hash, buf).await?;
+        sent.insert(chunk.hash.clone());
+    }
+    complete_upload(c, &upload_id, size, chunks.len(), sent.len()).await
+}
+
+async fn chunking_params(c: &mut Client, size: u64) -> Result<(String, usize, usize, usize)> {
     let params = c
         .get("/v1/uploads/params", &[("size", size.to_string())])
         .await?;
@@ -54,11 +97,19 @@ pub async fn upload_file(c: &mut Client, local: &Path, target: Value) -> Result<
             .and_then(|v| usize::try_from(v).ok())
             .ok_or_else(|| anyhow!("the chunking parameters have no {k}"))
     };
-    let (min, avg, max) = (num("min_size")?, num("avg_size")?, num("max_size")?);
+    Ok((id, num("min_size")?, num("avg_size")?, num("max_size")?))
+}
 
-    let (chunks, content_hash) = cut(local, min, avg, max)?;
+async fn start_upload(
+    c: &mut Client,
+    target: Value,
+    chunking_id: String,
+    size: u64,
+    content_hash: String,
+    chunks: &[Chunk],
+) -> Result<(String, HashSet<String>)> {
     let mut body = target;
-    body["chunking"] = Value::String(id);
+    body["chunking"] = Value::String(chunking_id);
     body["size"] = json!(size);
     body["content_hash"] = Value::String(content_hash);
     body["chunks"] = Value::Array(
@@ -72,46 +123,53 @@ pub async fn upload_file(c: &mut Client, local: &Path, target: Value) -> Result<
         .as_str()
         .ok_or_else(|| anyhow!("the upload has no id"))?
         .to_string();
-
     let missing: HashSet<String> = upload["missing"]
         .as_array()
         .into_iter()
         .flatten()
         .filter_map(|h| h.as_str().map(str::to_string))
         .collect();
-    let mut sent = HashSet::new();
-    let mut file = std::fs::File::open(local)?;
-    for chunk in &chunks {
-        if !missing.contains(&chunk.hash) || sent.contains(&chunk.hash) {
-            continue;
-        }
-        let mut buf = vec![0u8; chunk.size];
-        file.seek(SeekFrom::Start(chunk.offset))?;
-        file.read_exact(&mut buf)?;
-        let r = c
+    Ok((upload_id, missing))
+}
+
+async fn put_chunk_or_abort(
+    c: &mut Client,
+    upload_id: &str,
+    hash: &str,
+    buf: Vec<u8>,
+) -> Result<()> {
+    let r = c
+        .send(
+            Method::PUT,
+            &format!("/v1/uploads/{upload_id}/chunks/{hash}"),
+            &[],
+            Body::Bytes(buf),
+            &[],
+        )
+        .await;
+    if let Err(e) = r {
+        // Leave no open upload behind.
+        let _ = c
             .send(
-                Method::PUT,
-                &format!("/v1/uploads/{upload_id}/chunks/{}", chunk.hash),
+                Method::DELETE,
+                &format!("/v1/uploads/{upload_id}"),
                 &[],
-                Body::Bytes(buf),
+                Body::None,
                 &[],
             )
             .await;
-        if let Err(e) = r {
-            // Leave no open upload behind.
-            let _ = c
-                .send(
-                    Method::DELETE,
-                    &format!("/v1/uploads/{upload_id}"),
-                    &[],
-                    Body::None,
-                    &[],
-                )
-                .await;
-            return Err(e);
-        }
-        sent.insert(chunk.hash.clone());
+        return Err(e);
     }
+    Ok(())
+}
+
+async fn complete_upload(
+    c: &mut Client,
+    upload_id: &str,
+    size: u64,
+    chunks: usize,
+    sent: usize,
+) -> Result<Uploaded> {
     let write = c
         .json(
             Method::POST,
@@ -123,18 +181,34 @@ pub async fn upload_file(c: &mut Client, local: &Path, target: Value) -> Result<
     Ok(Uploaded {
         write,
         size,
-        chunks: chunks.len(),
-        sent: sent.len(),
+        chunks,
+        sent,
     })
 }
 
 /// Cuts the file into chunks and hashes them and the whole content.
 fn cut(local: &Path, min: usize, avg: usize, max: usize) -> Result<(Vec<Chunk>, String)> {
     let file = std::fs::File::open(local).with_context(|| format!("read {}", local.display()))?;
+    cut_reader(file, min, avg, max)
+        .map_err(|e| anyhow!("read {}: {e}", local.display()))
+}
+
+/// Cuts in-memory bytes into chunks and hashes them and the whole content.
+fn cut_bytes(bytes: &[u8], min: usize, avg: usize, max: usize) -> Result<(Vec<Chunk>, String)> {
+    cut_reader(std::io::Cursor::new(bytes), min, avg, max)
+        .map_err(|e| anyhow!("chunk archive bytes: {e}"))
+}
+
+fn cut_reader<R: std::io::Read>(
+    reader: R,
+    min: usize,
+    avg: usize,
+    max: usize,
+) -> Result<(Vec<Chunk>, String)> {
     let mut whole = blake3::Hasher::new();
     let mut chunks = Vec::new();
-    for c in fastcdc::v2020::StreamCDC::new(file, min, avg, max) {
-        let c = c.map_err(|e| anyhow!("read {}: {e}", local.display()))?;
+    for c in fastcdc::v2020::StreamCDC::new(reader, min, avg, max) {
+        let c = c.map_err(|e| anyhow!("{e}"))?;
         whole.update(&c.data);
         chunks.push(Chunk {
             offset: c.offset,
@@ -162,6 +236,9 @@ mod tests {
         assert!(chunks.len() > 2);
         assert_eq!(chunks.iter().map(|c| c.size).sum::<usize>(), data.len());
         assert_eq!(hash, blake3::hash(&data).to_hex().to_string());
+        let (mem_chunks, mem_hash) = cut_bytes(&data, 16 * 1024, 32 * 1024, 64 * 1024).unwrap();
+        assert_eq!(mem_hash, hash);
+        assert_eq!(mem_chunks.len(), chunks.len());
         let first = &chunks[0];
         assert_eq!(
             first.hash,

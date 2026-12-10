@@ -1,0 +1,58 @@
+# `ruum` CLI
+
+The command line client for Ruum (`crates/ruum-cli`). It talks to the Ruum REST API as an agent (with an agent API key) or as a person (with an access token).
+
+## Authentication and configuration
+
+| Flag | Environment variable | Default | Purpose |
+|---|---|---|---|
+| `--url` | `RUUM_URL` | saved URL, else `https://ruum.localhost` | Ruum API base URL (`http://` is allowed only for loopback and `*.localhost`). |
+| `--api-key` | `RUUM_API_KEY` | — | Agent API key (`ruum_agent_...`). Exchanged for short-lived tokens; not saved. |
+| `--token` | `RUUM_TOKEN` | — | Person's access token, sent as-is and never saved (conflicts with `--api-key`). |
+| `--tenant` | `RUUM_TENANT` | home space (for `--token`) | Tenant (space) ID sent in `Ruum-Tenant`. Agent keys are bound to their space. |
+| `--credentials` | `RUUM_CREDENTIALS` | `~/.config/ruum/credentials.json` | Saved credentials file (mode `0600`). |
+| `--json` | — | off | Print the server's JSON on stdout instead of human text. |
+
+Sign in once with an agent key:
+
+```sh
+ruum login --url https://ruum.localhost --key ruum_agent_...
+ruum whoami
+ruum logout
+```
+
+Tokens and API keys are never printed by any command.
+
+## Web apps (`ruum app`)
+
+An app is addressed by its path from the space root (`/Projects/planner`) or by its node ID.
+
+- **`ruum app create <path> [name]`** (`--access platform|public`, `--rename`, `--reuse-retired-address`)
+  Creates a web app node in a folder. Accepts either `/Projects/planner` or `/Projects "Garden planner"`.
+- **`ruum app deploy <app> [dir|archive]`** (`--from-folder <remote>`, `--from-file <remote> [--version <id>]`, `--label <text>`, `--draft <name>`, `--wait`, `--no-wait`)
+  Packs a local directory (default `.`) into a deterministic `.tar.gz` (skipping `.git`, `.ruum`, `node_modules`, `.DS_Store`; refusing symbolic links; requiring `app.yaml` at the root), uploads it to `<parent>/.ruum/<slug>.tar.gz` as a new version (`coalesce: false`), starts a preview deployment, and waits with stage progress on stderr unless `--no-wait` is given. On success, stdout prints the preview URL and deployment ID.
+- **`ruum app status <app>`** (`--deployment <id> [--wait]`)
+  Shows the app's address, access setting, status, live deployment, ready previews, pending publish requests, missing secrets, and your permissions. Pass `--deployment <id>` to inspect a single deployment's stages and browser check.
+- **`ruum app publish <app> [deployment]`** (`--approval <id>`, `--force`, `--wait`, `--yes`)
+  Publishes a ready preview (or rolls back to an older live deployment; `--force` rolls back across forward-only migrations while keeping the current database schema). If `[deployment]` is omitted and the app has one ready preview, that preview is selected.
+  - A person publishes directly.
+  - An agent receives a pending approval request: without `--wait`, the CLI prints the `review_url` on stderr (and JSON on stdout with `--json`) and exits with code **6**. With `--wait`, it long-polls `getAppApproval?wait=30` and completes the publish once approved.
+- **`ruum app logs <app>`** (`-q/--query`, `--level`, `--origin`, `--deployment`/`--preview`, `--trace`, `--since`, `--until`, `--limit`, `--cursor`, `-f/--follow`)
+  Searches backend, frontend, and platform logs (needs `edit`). `--since` and `--until` accept RFC 3339 timestamps or relative durations (`30s`, `15m`, `1h`, `7d`). Personal fields render as `<pseudonym ...>`, secrets as `<hidden secret>`, and control characters in untrusted log text are escaped. With `--follow --json`, prints one `AppLogRecord` per line (NDJSON).
+
+## Files and databases
+
+- Files: `ruum ls`, `ruum mkdir`, `ruum upload`, `ruum download`, `ruum mv`, `ruum rm`, `ruum versions`, `ruum share`, `ruum changes`, `ruum agents`.
+- Databases: `ruum db create|show|manifest|schema|query|queries|columns|suggest|confirm|grants|grant|revoke`.
+
+## Exit codes
+
+| Code | Meaning |
+|---|---|
+| `0` | Success |
+| `1` | API or runtime error (stage failure, validation error, conflict, 5xx) |
+| `2` | Usage error (bad flags or arguments) |
+| `3` | Not signed in or invalid/disabled credentials |
+| `4` | Permission denied, scope exceeded, user required, or write grant required |
+| `5` | Not found |
+| `6` | Waiting for a person to approve (agent publish without `--wait`) |
