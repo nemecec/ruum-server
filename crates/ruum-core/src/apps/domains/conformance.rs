@@ -593,7 +593,9 @@ pub(crate) async fn unanswered_active_rows_lose_sign_in_and_then_the_host(h: &dy
     let app = h.app(t, u).await;
     // Whole microseconds: Postgres keeps no more, and the test compares stored times.
     let now = crate::now();
-    let now = now.replace_nanosecond(now.nanosecond() / 1000 * 1000).unwrap();
+    let now = now
+        .replace_nanosecond(now.nanosecond() / 1000 * 1000)
+        .unwrap();
     let host = "unanswered.example.ee";
     let InsertOutcome::Inserted(r) = s
         .insert(&ctx(t, u), new_domain(app, host, now))
