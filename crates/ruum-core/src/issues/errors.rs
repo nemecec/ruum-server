@@ -246,7 +246,9 @@ impl IssueService {
         received: Option<OffsetDateTime>,
     ) -> Result<()> {
         for _ in 0..3 {
-            if !self.store().is_live(ctx.tenant, node).await? { return Ok(()); }
+            if !self.store().is_live(ctx.tenant, node).await? {
+                return Ok(());
+            }
             let Some((manifest, head)) = self.store().content(ctx.tenant, node).await? else {
                 return Ok(());
             };
@@ -268,6 +270,24 @@ impl IssueService {
                 return Ok(());
             };
             let now = crate::now();
+            // A reopen moves the raw copy hold of a report on the issue like a manual reopen
+            // (card X-2); monitoring issues rarely have one.
+            let report_hold = match change {
+                Some((from, to, _)) => {
+                    self.plan_report_hold_change(
+                        s,
+                        ctx.tenant,
+                        node,
+                        row.app_node_id,
+                        from,
+                        to,
+                        now,
+                    )
+                    .await?
+                }
+                None => None,
+            };
+            let sync_hold = report_hold.is_some();
             row.apply(&c, now);
             let w = VersionWrite {
                 node,
@@ -276,11 +296,16 @@ impl IssueService {
                 expected_head: Some(head),
                 if_revision: None,
                 status_change: change,
+                report_hold,
             };
             match self.store().write_version(ctx, w).await {
                 Err(e) if is_changed(&e) => continue,
                 Ok(written) => {
-                    self.version_ready(s,ctx.tenant,node,written.value,now).await;
+                    if sync_hold {
+                        self.sync_hold(s, ctx.tenant, node).await;
+                    }
+                    self.version_ready(s, ctx.tenant, node, written.value, now)
+                        .await;
                     return Ok(());
                 }
                 Err(e) => return Err(e),

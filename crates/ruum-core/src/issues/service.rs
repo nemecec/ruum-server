@@ -1021,8 +1021,14 @@ impl IssueService {
         })
     }
 
-    pub(super) async fn version_ready(&self, s: &Services, tenant: TenantId, id: NodeId,
-        version: crate::ids::VersionId, now: OffsetDateTime) {
+    pub(super) async fn version_ready(
+        &self,
+        s: &Services,
+        tenant: TenantId,
+        id: NodeId,
+        version: crate::ids::VersionId,
+        now: OffsetDateTime,
+    ) {
         let status = crate::providers::ProviderStatus {
             node_id: id,
             state: crate::providers::ProviderState::Ready,
