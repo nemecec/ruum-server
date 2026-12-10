@@ -325,6 +325,55 @@ impl Memo<'_> {
             .is_some_and(|a| a.contains(&folder)))
     }
 
+    /// The parents of `node` just before `before`, nearest first, as the journal knows them
+    /// ([`Journal::last_parent`]), up to `stop` or a parent the journal no longer knows.
+    async fn chain_before(
+        &mut self,
+        node: NodeId,
+        stop: NodeId,
+        before: i64,
+    ) -> Result<Vec<NodeId>> {
+        let mut cur = node;
+        let mut chain = vec![node];
+        for _ in 0..MAX_GONE_DEPTH {
+            if cur == stop {
+                break;
+            }
+            match self.journal.last_parent(self.ctx, cur, before).await? {
+                Some(p) if !chain.contains(&p) => {
+                    chain.push(p);
+                    cur = p;
+                }
+                _ => break,
+            }
+        }
+        Ok(chain)
+    }
+
+    /// Whether the published `item` of the project folder `project` was inside the subtree
+    /// `root` while it was published, just before the entry at `before`. The item was inside the
+    /// project folder then, so: `root` lies on the item's path below the project folder, or the
+    /// project folder was inside `root`. A path that does not reach the project folder (the
+    /// journal may already know a move that the entry belongs to) answers by the project folder
+    /// alone. A chain the journal no longer knows answers no.
+    async fn was_in_scope(
+        &mut self,
+        item: NodeId,
+        project: NodeId,
+        root: NodeId,
+        before: i64,
+    ) -> Result<bool> {
+        let below = self.chain_before(item, project, before).await?;
+        if below.last() == Some(&project) && below.contains(&root) {
+            return Ok(true);
+        }
+        Ok(self
+            .chain_before(project, root, before)
+            .await?
+            .last()
+            .is_some_and(|n| *n == root))
+    }
+
     /// Whether the grantee in the entry data is the caller: its user, or all members when the
     /// caller is a member. Email grantees are never matched here (the caller's verified emails
     /// bind through the sharing area).
@@ -779,9 +828,9 @@ impl Memo<'_> {
                 // sees it now; an item that stops being open gives `lost` to a caller who no
                 // longer sees it. Every signed-in person could see such an item, so a `lost`
                 // marker tells no one more than they could see; an agent whose scope is a subtree
-                // gets it only when the project folder or the item is inside that subtree (the
-                // item was inside the project folder while it was published). The entry itself
-                // still follows the project folder.
+                // gets it only when the item was inside that subtree while it was published, by the
+                // journal's parent chain (`was_in_scope`; the tree as it is now could reveal an
+                // item that moved in later). The entry itself still follows the project folder.
                 let (was, is) = self.published_items(entry, node).await?;
                 let mut changed: Vec<NodeId> = was.symmetric_difference(&is).copied().collect();
                 changed.sort();
@@ -793,9 +842,7 @@ impl Memo<'_> {
                     } else if was.contains(&item) && !sees {
                         let in_scope = match subtree {
                             None => true,
-                            Some(root) => {
-                                self.inside(node, root).await? || self.inside(item, root).await?
-                            }
+                            Some(root) => self.was_in_scope(item, node, root, entry.seq).await?,
                         };
                         if in_scope {
                             markers.push(marker(item, Access::Lost));
