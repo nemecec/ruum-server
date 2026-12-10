@@ -284,6 +284,7 @@ async fn queries_refuse_a_restore_and_the_snapshot_cap_is_reported() {
         point: safety,
         before: Some(safety),
         user: w.alice,
+        publish: None,
     };
     s.deps.store.record_restore(&c, &job, None).await.unwrap();
     let err = query::query(
@@ -398,6 +399,7 @@ async fn a_failed_rollback_leaves_the_restore_unfinished() {
         point: missing,
         before: Some(missing),
         user: w.alice,
+        publish: None,
     };
     store.record_restore(&c, &job, None).await.unwrap();
     let mut lock = store
@@ -668,6 +670,7 @@ async fn postgres_metadata_keeps_restore_jobs_and_scopes_points(pool: sqlx::PgPo
         point: id,
         before: Some(before),
         user,
+        publish: None,
     };
     store.set_preparing(a, node, true).await.unwrap();
     assert!(store.restoring(a, node).await.unwrap());

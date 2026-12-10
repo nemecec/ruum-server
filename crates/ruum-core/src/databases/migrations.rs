@@ -140,6 +140,7 @@ use super::access::approvals::{
     migration_hash,
 };
 use super::access::grants::{self, GrantKind};
+pub use super::backups::{PublishRestore, PublishRestoreOf};
 use super::classes::{
     ColumnRow, ConfirmItem, ConfirmRequest, DatabaseColumn, UnconfirmedReason, effective_class,
     live_columns, user_schema,
@@ -196,9 +197,6 @@ pub fn without_lens_pending(error: Option<&str>) -> Option<Option<String>> {
 }
 /// The reason of the restore point before a migration (`restore_point_reason` of 0004).
 pub const RESTORE_POINT_REASON: &str = "before_migration";
-/// The reason of the safety point before a failed publish restores a live database (card
-/// W-3a-m, [`DatabaseService::rollback_publish_batch`]).
-pub const SAFETY_POINT_REASON: &str = "before_restore";
 /// The `reason` of the `updating` status while a migration runs.
 pub const REASON_MIGRATION: &str = "migration";
 /// The `reason` of the `updating` status while the lens waits for a rebuild.
@@ -383,7 +381,40 @@ pub enum PublishMigrationStatus {
 pub struct PublishRollback {
     pub node_id: NodeId,
     pub mark: RestorePointMark,
+    /// The `before_migration` restore point of the batch (the row of `mark`).
+    pub restore_point_id: Uuid,
     pub migration_ids: Vec<Uuid>,
+}
+
+/// The publish that runs a [`DatabaseService::run_publish_batch`] (named on the journal of a
+/// rollback restore).
+#[derive(Clone, Copy, Debug)]
+pub struct PublishOf {
+    pub app_id: NodeId,
+    pub deployment_id: Uuid,
+}
+
+/// What the publish checked before the live switch, checked again under the migration lock of
+/// [`DatabaseService::run_publish_batch`] (Kimi W-3a-m, 1).
+#[derive(Clone, Copy, Debug)]
+pub struct PublishAuth<'a> {
+    /// The names that may run new: the pending set of the preflight (for an agent, each one
+    /// listed in its approval).
+    pub allowed_new: &'a HashSet<String>,
+    /// A person's publish: `manage` on the database, checked again before anything runs.
+    pub require_manage: bool,
+}
+
+/// Whether a failed run may have changed the database (Kimi W-3a-m, 2).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum EngineTouch {
+    /// The engine was not called.
+    None,
+    /// The engine rolled `up` back (a statement error, a timeout, a refusal).
+    Clean,
+    /// `up` committed, or its outcome is open (the connection broke, the commit's answer was
+    /// lost, the lens rebuild after a commit failed).
+    Maybe,
 }
 
 /// The outcome of [`DatabaseService::run_publish_batch`] for one database.
@@ -402,6 +433,10 @@ pub struct PublishBatchError {
     pub error: Error,
     /// The batch stopped at `index` because the publish ran past its time budget.
     pub over_budget: bool,
+    /// The migration at `index` was applied with another `up` (`409`, hint `migration_changed`).
+    pub changed: bool,
+    /// Set when the batch had changed the database: how its restore went.
+    pub restore: Option<PublishRestore>,
 }
 
 /// A run of a migration for a caller that is checked already ([`DatabaseService::run_migration`]).
@@ -488,6 +523,23 @@ impl std::fmt::Debug for MigrationLock {
 
 fn validation(message: impl Into<String>, hint: &str) -> Error {
     Error::Api(ApiError::new(ErrorCode::ValidationFailed, message).with_hint(hint.to_string()))
+}
+
+/// Whether the error of a failed `up` means the engine rolled the transaction back for sure:
+/// the server answered with an error, or the engine refused or cancelled the statement. A
+/// broken connection (`NotReady`) or an engine fault (`Internal`, ...) may have come with the
+/// `COMMIT`, and a statement that ended the transaction (`TransactionEnded`) may have committed
+/// what ran before it, so their outcome is open (Kimi W-3a-m, 2).
+fn rolled_back_by_engine(e: &EngineError) -> bool {
+    matches!(
+        e,
+        EngineError::Sql { .. }
+            | EngineError::Timeout
+            | EngineError::StatementNotAllowed(_)
+            | EngineError::PermissionDenied(_)
+            | EngineError::ReadOnly
+            | EngineError::MultipleStatements
+    )
 }
 
 /// `403 user_required` for an agent's dry run on real data (decision 0004-26).
@@ -949,14 +1001,26 @@ impl DatabaseService {
     }
 
     /// Runs a publish deployment's migrations on one live database in order under one migration
-    /// lock.
+    /// lock (card W-3a-m).
+    ///
+    /// Under the lock, before anything runs, the pending set (the names the database has not
+    /// applied) is computed again and checked against the publish's own check: every pending
+    /// name must be in `auth.allowed_new` (the pending set of the preflight; for an agent each
+    /// of them is listed in the approval), else `409 conflict` (hint `approval_stale` for an
+    /// agent, `live_migrations_changed` for a person) and nothing runs; with
+    /// `auth.require_manage` the caller must hold `manage` on the database now (a grant taken
+    /// away since the preflight counts). A name applied with another `up` is refused
+    /// ([`PublishBatchError::changed`]).
     ///
     /// Already-applied migrations (same name and checksum) are skipped with
     /// [`PublishMigrationStatus::AlreadyApplied`]. If any new migration needs to run, one restore
-    /// point is taken before the first new migration runs; if a migration fails, any earlier
-    /// migrations of this batch are restored in place, their rows are marked `rolled_back`, the
-    /// lens is rebuilt, and `Err` identifies the failing migration.
-    #[allow(clippy::too_many_arguments)]
+    /// point is taken before the first new migration runs. When a migration fails after an
+    /// earlier one of the batch committed, or when the failing run itself may have committed
+    /// (its row could not be written, or the engine's answer leaves the outcome open), the
+    /// database is restored to that point ([`Self::restore_after_failed_publish`]) and
+    /// [`PublishBatchError::restore`] tells how that went.
+    // One call per database and publish: the size of the error does not matter.
+    #[allow(clippy::too_many_arguments, clippy::result_large_err)]
     pub async fn run_publish_batch(
         &self,
         ctx: &Context,
@@ -965,6 +1029,8 @@ impl DatabaseService {
         author_confirms: bool,
         engine_text: bool,
         decided: Option<&DecidedElsewhere>,
+        auth: PublishAuth<'_>,
+        publish: PublishOf,
         deadline: Instant,
     ) -> std::result::Result<PublishBatchOutcome, PublishBatchError> {
         if migrations.is_empty() {
@@ -973,25 +1039,24 @@ impl DatabaseService {
                 rollback: None,
             });
         }
+        let fail = |index: usize, error: Error| PublishBatchError {
+            index,
+            error,
+            over_budget: false,
+            changed: false,
+            restore: None,
+        };
         let d = self.deps();
         let engine = d
             .engines
             .get(db.engine)
             .cloned()
-            .ok_or_else(|| PublishBatchError {
-                index: 0,
-                error: engine_not_available(db.engine),
-                over_budget: false,
-            })?;
+            .ok_or_else(|| fail(0, engine_not_available(db.engine)))?;
         let mut lock = d
             .store
             .lock_migrations(db.tenant_id, db.node_id, LOCK_WAIT)
             .await
-            .map_err(|error| PublishBatchError {
-                index: 0,
-                error,
-                over_budget: false,
-            })?;
+            .map_err(|error| fail(0, error))?;
 
         let mut statuses = vec![PublishMigrationStatus::AlreadyApplied; migrations.len()];
         let mut pending_indices = Vec::new();
@@ -999,11 +1064,7 @@ impl DatabaseService {
         for (idx, m) in migrations.iter().enumerate() {
             if !seen.insert(m.name.as_str()) {
                 lock.release().await;
-                return Err(PublishBatchError {
-                    index: idx,
-                    error: name_taken(),
-                    over_budget: false,
-                });
+                return Err(fail(idx, name_taken()));
             }
             match d
                 .store
@@ -1014,20 +1075,15 @@ impl DatabaseService {
                     if done.checksum != checksum(&m.up) {
                         lock.release().await;
                         return Err(PublishBatchError {
-                            index: idx,
-                            error: name_taken(),
-                            over_budget: false,
+                            changed: true,
+                            ..fail(idx, name_taken())
                         });
                     }
                 }
                 Ok(None) => pending_indices.push(idx),
                 Err(error) => {
                     lock.release().await;
-                    return Err(PublishBatchError {
-                        index: idx,
-                        error,
-                        over_budget: false,
-                    });
+                    return Err(fail(idx, error));
                 }
             }
         }
@@ -1040,14 +1096,43 @@ impl DatabaseService {
             });
         }
 
+        // The authorization of the preflight, checked again under the lock (Kimi W-3a-m, 1):
+        // another publish's rollback may have made an applied migration pending since, and a
+        // person's `manage` may be gone.
         let first_idx = pending_indices[0];
+        if let Some(&idx) = pending_indices
+            .iter()
+            .find(|&&i| !auth.allowed_new.contains(migrations[i].name.as_str()))
+        {
+            lock.release().await;
+            let hint = if decided.is_some() {
+                "approval_stale"
+            } else {
+                "live_migrations_changed"
+            };
+            return Err(fail(
+                idx,
+                Error::Api(
+                    ApiError::new(
+                        ErrorCode::Conflict,
+                        "the migrations that would run on the live database changed since the \
+                         publish was checked; nothing ran: publish again",
+                    )
+                    .with_hint(hint),
+                ),
+            ));
+        }
+        if auth.require_manage
+            && let Err(error) =
+                authz::require(&*d.authz, &*d.nodes, ctx, db.node_id, Role::Manage).await
+        {
+            lock.release().await;
+            return Err(fail(first_idx, error));
+        }
+
         if let Err(error) = self.wait_serving(db.tenant_id, db.node_id).await {
             lock.release().await;
-            return Err(PublishBatchError {
-                index: first_idx,
-                error,
-                over_budget: false,
-            });
+            return Err(fail(first_idx, error));
         }
         let marked = self
             .mark_updating(db.tenant_id, db.node_id, REASON_MIGRATION)
@@ -1059,14 +1144,13 @@ impl DatabaseService {
                 tracing::warn!(tenant = %db.tenant_id, node = %db.node_id, error = %e, "the restore point before a migration failed");
                 self.unmark(db.tenant_id, db.node_id, marked).await;
                 lock.release().await;
-                return Err(PublishBatchError {
-                    index: first_idx,
-                    error: Error::api(
+                return Err(fail(
+                    first_idx,
+                    Error::api(
                         ErrorCode::Unavailable,
                         "the database could not record a restore point; nothing ran; try again",
                     ),
-                    over_budget: false,
-                });
+                ));
             }
         };
         let restore_point_id = match d
@@ -1078,11 +1162,7 @@ impl DatabaseService {
             Err(error) => {
                 self.unmark(db.tenant_id, db.node_id, marked).await;
                 lock.release().await;
-                return Err(PublishBatchError {
-                    index: first_idx,
-                    error,
-                    over_budget: false,
-                });
+                return Err(fail(first_idx, error));
             }
         };
 
@@ -1105,6 +1185,7 @@ impl DatabaseService {
             // The time budget of the publish, checked before each migration (as W-2d does for
             // a preview): a run is never cut in the middle, so its outcome is always known.
             let over_budget = Instant::now() >= deadline;
+            let mut touched = EngineTouch::None;
             let ran = if over_budget {
                 Err(Error::api(
                     ErrorCode::StatementTimeout,
@@ -1117,6 +1198,7 @@ impl DatabaseService {
                     Some(restore_point_id),
                     false,
                     &mut batch_lens_pending,
+                    &mut touched,
                 )
                 .await
             };
@@ -1126,14 +1208,30 @@ impl DatabaseService {
                     applied_ids.push(written.value.id);
                 }
                 Err(error) => {
-                    let lens_pending = if !applied_ids.is_empty() {
-                        !self
-                            .restore_batch_locked(ctx, db, &*engine, &mark, &applied_ids, &mut lock)
-                            .await
+                    // Kimi W-3a-m, 2: a run that committed (its row failed) or may have
+                    // committed is undone too, also when it is the first of the batch.
+                    let restore = if !applied_ids.is_empty() || touched == EngineTouch::Maybe {
+                        let r = self
+                            .restore_after_failed_publish(
+                                ctx,
+                                db,
+                                &*engine,
+                                restore_point_id,
+                                &mark,
+                                PublishRestoreOf {
+                                    app_id: publish.app_id,
+                                    deployment_id: publish.deployment_id,
+                                    migration_ids: applied_ids.clone(),
+                                },
+                                &mut lock,
+                            )
+                            .await;
+                        Some(r)
                     } else {
-                        batch_lens_pending
+                        None
                     };
-                    if lens_pending {
+                    if batch_lens_pending && !restore.as_ref().is_some_and(PublishRestore::restored)
+                    {
                         self.mark_updating(db.tenant_id, db.node_id, REASON_LENS_REBUILD)
                             .await;
                     } else {
@@ -1141,9 +1239,9 @@ impl DatabaseService {
                     }
                     lock.release().await;
                     return Err(PublishBatchError {
-                        index: idx,
-                        error,
                         over_budget,
+                        restore,
+                        ..fail(idx, error)
                     });
                 }
             }
@@ -1161,204 +1259,72 @@ impl DatabaseService {
             rollback: Some(PublishRollback {
                 node_id: db.node_id,
                 mark,
+                restore_point_id,
                 migration_ids: applied_ids,
             }),
         })
     }
 
-    /// Undoes a previously committed [`DatabaseService::run_publish_batch`] on one database when a
-    /// later database or step in the same publish failed.
-    pub async fn rollback_publish_batch(&self, ctx: &Context, rb: &PublishRollback) {
+    /// Undoes a committed [`DatabaseService::run_publish_batch`] on one database when a later
+    /// database or step of the same publish failed: under the database's migration lock, the
+    /// restore of [`Self::restore_after_failed_publish`] (journaled, with a safety point, never
+    /// without one). Returns what happened, for the publish's answer.
+    pub async fn rollback_publish_batch(
+        &self,
+        ctx: &Context,
+        rb: &PublishRollback,
+        publish: PublishOf,
+    ) -> PublishRestore {
         let tenant = ctx.tenant;
-        if rb.migration_ids.is_empty() {
-            return;
-        }
         let d = self.deps();
+        let kept = |reason: &'static str| {
+            tracing::error!(%tenant, node = %rb.node_id, reason,
+                "a failed publish could not restore a live database; it keeps the publish's migrations");
+            PublishRestore::Kept { reason }
+        };
         let db = match d.store.get(tenant, rb.node_id).await {
             Ok(Some(row)) => row,
-            Ok(None) => return,
+            Ok(None) => return kept("database_gone"),
             Err(e) => {
-                tracing::error!(
-                    %tenant,
-                    node = %rb.node_id,
+                tracing::warn!(%tenant, node = %rb.node_id,
                     error = %crate::providers::store::error_text(&e),
-                    "could not load database to roll back publish migrations"
-                );
-                return;
+                    "could not load a database to roll back publish migrations");
+                return kept("database_unavailable");
             }
         };
         let Some(engine) = d.engines.get(db.engine).cloned() else {
-            tracing::error!(
-                %tenant,
-                node = %rb.node_id,
-                "database engine unavailable to roll back publish migrations"
-            );
-            return;
+            return kept("engine_unavailable");
         };
         let mut lock = match d.store.lock_migrations(tenant, rb.node_id, LOCK_WAIT).await {
             Ok(l) => l,
             Err(e) => {
-                tracing::error!(
-                    %tenant,
-                    node = %rb.node_id,
+                tracing::warn!(%tenant, node = %rb.node_id,
                     error = %crate::providers::store::error_text(&e),
-                    "could not acquire migration lock to roll back publish migrations"
-                );
-                return;
+                    "could not take the migration lock to roll back publish migrations");
+                return kept("database_busy");
             }
         };
         let marked = self
             .mark_updating(tenant, rb.node_id, REASON_MIGRATION)
             .await;
-        let lens_ok = self
-            .restore_batch_locked(ctx, &db, &*engine, &rb.mark, &rb.migration_ids, &mut lock)
+        let restore = self
+            .restore_after_failed_publish(
+                ctx,
+                &db,
+                &*engine,
+                rb.restore_point_id,
+                &rb.mark,
+                PublishRestoreOf {
+                    app_id: publish.app_id,
+                    deployment_id: publish.deployment_id,
+                    migration_ids: rb.migration_ids.clone(),
+                },
+                &mut lock,
+            )
             .await;
-        if !lens_ok {
-            self.mark_updating(tenant, rb.node_id, REASON_LENS_REBUILD)
-                .await;
-        } else {
-            self.unmark(tenant, rb.node_id, marked).await;
-        }
+        self.unmark(tenant, rb.node_id, marked).await;
         lock.release().await;
-    }
-
-    /// Restores `db` in place to `mark`, marks `migration_ids` `rolled_back`, and rebuilds the
-    /// catalog and lens views. Returns `true` if the lens rebuild succeeded.
-    ///
-    /// The live app keeps writing while a publish runs its migrations, so a write may land
-    /// after `mark`. First a safety restore point (`before_restore`) is recorded, and the
-    /// engine keeps the database as it was right before the swap as that point's snapshot
-    /// (D-4, `restore_in_place_keeping`): such a write is not on live after the restore, but it
-    /// is never lost; a person restores it from the safety point. When the safety point cannot
-    /// be made (the restore point cap, an engine error), the restore runs without it and the
-    /// log says so.
-    async fn restore_batch_locked(
-        &self,
-        ctx: &Context,
-        db: &DatabaseRow,
-        engine: &dyn DatabaseEngine,
-        mark: &RestorePointMark,
-        migration_ids: &[Uuid],
-        lock: &mut MigrationLock,
-    ) -> bool {
-        let d = self.deps();
-        let (tenant, node) = (db.tenant_id, db.node_id);
-        let key = match d.queries.keys.engine_key(tenant, db.key_node_id).await {
-            Ok(k) => k,
-            Err(e) => {
-                tracing::error!(
-                    %tenant,
-                    %node,
-                    error = %crate::providers::store::error_text(&e),
-                    "could not load pseudonym key to restore live database after failed publish"
-                );
-                return false;
-            }
-        };
-        let safety = match engine.create_restore_point(&db.database_ref()).await {
-            Ok(m) => match d
-                .store
-                .insert_restore_point(ctx, node, SAFETY_POINT_REASON, &m)
-                .await
-            {
-                Ok(id) => Some((id, m)),
-                Err(e) => {
-                    tracing::error!(
-                        %tenant,
-                        %node,
-                        error = %crate::providers::store::error_text(&e),
-                        "the safety point of a publish rollback was not recorded; the rollback runs without it"
-                    );
-                    None
-                }
-            },
-            Err(e) => {
-                tracing::error!(
-                    %tenant,
-                    %node,
-                    error = %e,
-                    "the safety point of a publish rollback failed; the rollback runs without it"
-                );
-                None
-            }
-        };
-        let restored = match &safety {
-            Some((_, safety_mark)) => {
-                let fence = crate::databases::backups::LockFence::new(lock);
-                engine
-                    .restore_in_place_keeping(&db.database_ref(), mark, &key, safety_mark, &fence)
-                    .await
-                    .map_err(|f| f.error)
-            }
-            None => {
-                engine
-                    .restore_in_place(&db.database_ref(), mark, &key)
-                    .await
-            }
-        };
-        if let Err(e) = restored {
-            tracing::error!(
-                %tenant,
-                %node,
-                error = %e,
-                "could not restore live database in place after failed publish"
-            );
-            return false;
-        }
-        if let Some((id, _)) = &safety {
-            tracing::info!(
-                %tenant,
-                %node,
-                safety_restore_point_id = %id,
-                "a failed publish restored the live database; writes after its restore point are kept in the safety point"
-            );
-        }
-        if let Err(e) = d
-            .store
-            .mark_migrations_rolled_back(tenant, node, migration_ids)
-            .await
-        {
-            tracing::error!(
-                %tenant,
-                %node,
-                error = %crate::providers::store::error_text(&e),
-                "could not mark rolled_back migrations after restoring database"
-            );
-        }
-        match crate::privacy::postgres::strict_sync(self, tenant, node, db.engine).await {
-            Ok(sync) => {
-                let lens_ok = match engine.sync_lens(&db.database_ref(), &key, &sync).await {
-                    Ok(_) => true,
-                    Err(e) => {
-                        tracing::warn!(
-                            %tenant,
-                            %node,
-                            error = %e,
-                            "the lens was not rebuilt after restoring publish migrations"
-                        );
-                        false
-                    }
-                };
-                if let Err(e) = sync.columns().finish().await {
-                    tracing::warn!(
-                        %tenant,
-                        %node,
-                        error = %crate::providers::store::error_text(&e),
-                        "the column catalog did not finish syncing after restoring publish migrations"
-                    );
-                }
-                lens_ok
-            }
-            Err(e) => {
-                tracing::warn!(
-                    %tenant,
-                    %node,
-                    error = %crate::providers::store::error_text(&e),
-                    "the masking sync was unavailable after restoring publish migrations"
-                );
-                false
-            }
-        }
+        restore
     }
 
     async fn run_locked(
@@ -1367,10 +1333,13 @@ impl DatabaseService {
         engine: &dyn DatabaseEngine,
     ) -> Result<Written<MigrationView>> {
         let mut lens_pending = false;
-        self.run_one_locked(run, engine, None, true, &mut lens_pending)
+        let mut touched = EngineTouch::None;
+        self.run_one_locked(run, engine, None, true, &mut lens_pending, &mut touched)
             .await
     }
 
+    /// One D-2 run under a held migration lock. `engine_touch` tells a caller whose run failed
+    /// whether the engine may have changed the database ([`EngineTouch`]).
     async fn run_one_locked(
         &self,
         run: &MigrationRun<'_>,
@@ -1378,6 +1347,7 @@ impl DatabaseService {
         pre_restore_point: Option<Uuid>,
         manage_status: bool,
         lens_pending_out: &mut bool,
+        engine_touch: &mut EngineTouch,
     ) -> Result<Written<MigrationView>> {
         let d = self.deps();
         let (ctx, db) = (run.ctx, &run.db);
@@ -1451,7 +1421,9 @@ impl DatabaseService {
             self.mark_updating(tenant, node, REASON_MIGRATION).await
         };
         let take = run.approval.as_ref().map(|u| (u.id, u.take.clone(), at));
-        let ran = self.run_engine(run, engine, take, pre_restore_point).await;
+        let ran = self
+            .run_engine(run, engine, take, pre_restore_point, engine_touch)
+            .await;
         let (ran, restore_point_id, before, after) = match ran {
             Ok(v) => v,
             Err(e) => {
@@ -1590,6 +1562,7 @@ impl DatabaseService {
         engine: &dyn DatabaseEngine,
         take: Option<(Uuid, Take, OffsetDateTime)>,
         pre_restore_point: Option<Uuid>,
+        touched: &mut EngineTouch,
     ) -> Result<(Ran, Option<Uuid>, Vec<ColumnRow>, Vec<ColumnRow>)> {
         let d = self.deps();
         let (ctx, db) = (run.ctx, &run.db);
@@ -1633,10 +1606,16 @@ impl DatabaseService {
             lens_pending: false,
             dry_columns: Vec::new(),
         };
-        match engine
+        let applied = engine
             .apply_migration(&db.database_ref(), &key, &request, &sync)
-            .await
-        {
+            .await;
+        *touched = match &applied {
+            Err(EngineError::MigrationFailed(inner)) if rolled_back_by_engine(inner) => {
+                EngineTouch::Clean
+            }
+            _ => EngineTouch::Maybe,
+        };
+        match applied {
             Ok(outcome) => {
                 if run.dry_run {
                     let had: HashSet<&ColumnRef> = before

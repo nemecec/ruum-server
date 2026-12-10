@@ -816,7 +816,11 @@ async fn an_approval_for_another_archive_manifest_or_bindings_is_refused() {
             .await
             .unwrap()
             .unwrap();
-    let now = w.s.apps.requested(&agent, &app_row, &row).await.unwrap();
+    let now =
+        w.s.apps
+            .requested(&agent, &app_row, &row, false)
+            .await
+            .unwrap();
     let store = w.s.apps.store();
     let seeded = |archive: [u8; 32], manifest: [u8; 32], bindings: Value| {
         let now = now.clone();
@@ -1807,7 +1811,11 @@ async fn the_release_grants_only_the_approved_binding_plan() {
             .await
             .unwrap()
             .unwrap();
-    let approved = w.s.apps.requested(&agent, &app_row, &row).await.unwrap();
+    let approved =
+        w.s.apps
+            .requested(&agent, &app_row, &row, false)
+            .await
+            .unwrap();
     let planned =
         w.s.apps
             .check_publish_bindings(&agent, app, dep, row.manifest.as_ref().unwrap())

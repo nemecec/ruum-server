@@ -71,9 +71,58 @@ pub struct RestoreJob {
     point: Uuid,
     before: Option<Uuid>,
     user: UserId,
+    /// Set when a failed publish restores a live database (card W-3a-m,
+    /// [`DatabaseService::restore_after_failed_publish`]): the journal names the publish, and the
+    /// worker's `ok` outcome marks these migration rows `rolled_back` in the same transaction.
+    publish: Option<PublishRestoreOf>,
+}
+
+/// The publish behind a [`RestoreJob`] (card W-3a-m).
+#[derive(Clone, Debug)]
+pub struct PublishRestoreOf {
+    pub app_id: NodeId,
+    pub deployment_id: Uuid,
+    /// The migration rows of the publish that the restore undoes.
+    pub migration_ids: Vec<Uuid>,
+}
+
+#[cfg(test)]
+impl RestoreJob {
+    /// The in-place job of a failed publish's restore of `node` to `point` (store tests).
+    pub(crate) fn publish_test(
+        tenant: TenantId,
+        node: NodeId,
+        point: Uuid,
+        user: UserId,
+        migration_ids: Vec<Uuid>,
+    ) -> Self {
+        Self {
+            id: Uuid::now_v7(),
+            tenant,
+            source: node,
+            target: node,
+            at: crate::now(),
+            point,
+            before: Some(point),
+            user,
+            publish: Some(PublishRestoreOf {
+                app_id: node,
+                deployment_id: Uuid::now_v7(),
+                migration_ids,
+            }),
+        }
+    }
 }
 
 impl RestoreJob {
+    /// The migration rows that an `ok` outcome of this job marks `rolled_back`.
+    pub(super) fn rolled_back_migrations(&self) -> &[Uuid] {
+        self.publish
+            .as_ref()
+            .map(|p| p.migration_ids.as_slice())
+            .unwrap_or_default()
+    }
+
     pub(super) fn references(&self, tenant: TenantId, node: NodeId) -> bool {
         self.tenant == tenant && (self.source == node || self.target == node)
     }
@@ -91,9 +140,20 @@ impl RestoreJob {
                 data["to"] = json!(self.at.format(&Rfc3339).expect("database timestamp"));
                 data["restore_point_id"] = json!(self.point);
                 data["safety_restore_point_id"] = json!(self.before);
+                if let Some(p) = &self.publish {
+                    data["trigger"] = json!("publish_failed");
+                    data["app_id"] = json!(p.app_id);
+                    data["deployment_id"] = json!(p.deployment_id);
+                    data["migration_ids"] = json!(p.migration_ids);
+                }
                 EventType::DatabaseRestoreStarted
             }
-            Some(true) => EventType::DatabaseRestored,
+            Some(true) => {
+                if let Some(p) = &self.publish {
+                    data["migration_ids"] = json!(p.migration_ids);
+                }
+                EventType::DatabaseRestored
+            }
             Some(false) => {
                 data["reason"] = json!("restore_failed");
                 EventType::DatabaseRestoreFailed
@@ -145,13 +205,7 @@ pub fn manual_point_cap() -> usize {
 }
 
 /// The migration lock of a restore as the engine's fence ([`ruum_dbengine::Fence`]).
-pub(super) struct LockFence<'a>(tokio::sync::Mutex<&'a mut migrations::MigrationLock>);
-
-impl<'a> LockFence<'a> {
-    pub(super) fn new(lock: &'a mut migrations::MigrationLock) -> Self {
-        Self(tokio::sync::Mutex::new(lock))
-    }
-}
+struct LockFence<'a>(tokio::sync::Mutex<&'a mut migrations::MigrationLock>);
 
 #[async_trait]
 impl ruum_dbengine::Fence for LockFence<'_> {
@@ -168,6 +222,89 @@ enum Outcome {
     FailedUnchanged,
     /// Failed, and the target may hold restored data (or nobody knows: a recovery).
     FailedMaybeChanged,
+}
+
+/// How [`DatabaseService::run_restore`] left its job.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum RestoreEnd {
+    /// The job recorded this outcome.
+    Settled(Outcome),
+    /// The job stays open (reads refused) until the sweeper settles it.
+    Unsettled,
+}
+
+/// What [`DatabaseService::restore_after_failed_publish`] did to one live database (card
+/// W-3a-m).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum PublishRestore {
+    /// Restored to the publish's restore point; the publish's migration rows are
+    /// `rolled_back`; writes after that point are in the safety point.
+    Restored {
+        restore_id: Uuid,
+        safety_restore_point_id: Uuid,
+    },
+    /// Not restored, nothing changed: the database keeps the publish's migrations, their rows
+    /// stay `applied`. `reason` is a machine-readable word.
+    Kept { reason: &'static str },
+    /// The restore failed and was settled: the database is as it was right before it (with
+    /// the publish's migrations, rows `applied`).
+    Failed {
+        restore_id: Uuid,
+        safety_restore_point_id: Uuid,
+    },
+    /// The restore could not be settled now: reads wait until the sweeper puts the safety
+    /// snapshot back (the database then keeps the publish's migrations, rows `applied`).
+    Recovering {
+        restore_id: Uuid,
+        safety_restore_point_id: Uuid,
+    },
+}
+
+impl PublishRestore {
+    /// The `details` entry of a publish error for database `node` (card W-3a-m): `outcome`
+    /// (`restored`, `kept`, `restore_failed`, `recovering`), the restore and the safety point.
+    pub fn details(&self, node: NodeId) -> serde_json::Value {
+        match self {
+            Self::Restored {
+                restore_id,
+                safety_restore_point_id,
+            } => json!({
+                "database_id": node,
+                "outcome": "restored",
+                "restore_id": restore_id,
+                "safety_restore_point_id": safety_restore_point_id,
+            }),
+            Self::Kept { reason } => json!({
+                "database_id": node,
+                "outcome": "kept",
+                "reason": reason,
+            }),
+            Self::Failed {
+                restore_id,
+                safety_restore_point_id,
+            } => json!({
+                "database_id": node,
+                "outcome": "restore_failed",
+                "restore_id": restore_id,
+                "safety_restore_point_id": safety_restore_point_id,
+            }),
+            Self::Recovering {
+                restore_id,
+                safety_restore_point_id,
+            } => json!({
+                "database_id": node,
+                "outcome": "recovering",
+                "restore_id": restore_id,
+                "safety_restore_point_id": safety_restore_point_id,
+            }),
+        }
+    }
+
+    /// Whether the publish's migrations are gone from the database (and their rows
+    /// `rolled_back`).
+    pub fn restored(&self) -> bool {
+        matches!(self, Self::Restored { .. })
+    }
 }
 
 /// A failed [`DatabaseService::install_snapshot`].
@@ -537,6 +674,7 @@ impl DatabaseService {
             point: p.id,
             before,
             user,
+            publish: None,
         };
         let entry = match d.store.record_restore(ctx, &job, None).await {
             Ok(entry) => entry,
@@ -558,7 +696,8 @@ impl DatabaseService {
         let ctx = ctx.clone();
         tokio::spawn(async move {
             let mut lock = lock;
-            svc.run_restore(&ctx, &job, &row, &*engine, &mark(&p), &key, &mut lock)
+            let _ = svc
+                .run_restore(&ctx, &job, &row, &*engine, &mark(&p), &key, &mut lock)
                 .await;
         });
         Ok(Written {
@@ -574,6 +713,9 @@ impl DatabaseService {
     /// The worker of a restore. It checks before each step that it still holds the lock of the
     /// source: a worker that lost it (its control-database session ended) stops, and the
     /// sweeper, which then holds the lock, settles the job (review D-4, Kimi finding 3).
+    ///
+    /// Returns how the job ended: [`RestoreEnd::Settled`] with the outcome it recorded, or
+    /// [`RestoreEnd::Unsettled`] when the job stays open (reads stay refused) for the sweeper.
     #[allow(clippy::too_many_arguments)]
     async fn run_restore(
         &self,
@@ -584,8 +726,11 @@ impl DatabaseService {
         mark: &RestorePointMark,
         key: &ruum_dbengine::PseudonymKey,
         lock: &mut migrations::MigrationLock,
-    ) {
-        let lost = || tracing::warn!(restore = %job.id, "the restore lost its lock; the sweeper settles it");
+    ) -> RestoreEnd {
+        let lost = || {
+            tracing::warn!(restore = %job.id, "the restore lost its lock; the sweeper settles it");
+            RestoreEnd::Unsettled
+        };
         if !lock.held().await {
             return lost();
         }
@@ -601,8 +746,9 @@ impl DatabaseService {
                         .is_err()
                     {
                         tracing::warn!(restore = %job.id, "the restore sweeper must settle this job");
+                        return RestoreEnd::Unsettled;
                     }
-                    return;
+                    return RestoreEnd::Settled(Outcome::FailedUnchanged);
                 }
             },
             None => None,
@@ -630,6 +776,117 @@ impl DatabaseService {
             .is_err()
         {
             tracing::warn!(restore = %job.id, "the restore sweeper must settle this job");
+            return RestoreEnd::Unsettled;
+        }
+        RestoreEnd::Settled(outcome)
+    }
+
+    /// Restores a live database in place to `point` (the restore point that a publish took
+    /// before its first migration on it) after the publish failed (card W-3a-m), as D-4's
+    /// in-place restore does it, under the publish's migration `lock`:
+    ///
+    /// - room for the safety point and the staging copy is checked first;
+    /// - a `before_restore` safety point is made at the head (D-4's `prepare_in_place`): the
+    ///   live app kept writing during the publish, and the database as it is right before the
+    ///   swap becomes that point's snapshot, so no write is lost;
+    /// - a `database_restores` row and `database.restore_started` (with `trigger:
+    ///   publish_failed`, the app, the deployment, the migration rows and the safety point) are
+    ///   recorded; reads wait for the job;
+    /// - D-4's worker runs here, not in a task: an interrupted swap is undone from the safety
+    ///   point, and a job it cannot settle stays open for the sweeper (which puts the safety
+    ///   snapshot back, so the database keeps the migrations and their rows stay `applied`);
+    /// - an `ok` outcome marks `migration_ids` `rolled_back` in the transaction that records it.
+    ///
+    /// Never restores without the safety point: when the room check, the safety point or the
+    /// job row fails, nothing is restored ([`PublishRestore::Kept`]): the database keeps the
+    /// migrations of the publish and their rows stay `applied`, so the history matches the
+    /// schema; the caller says so in its answer.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) async fn restore_after_failed_publish(
+        &self,
+        ctx: &Context,
+        row: &DatabaseRow,
+        engine: &dyn DatabaseEngine,
+        point: Uuid,
+        point_mark: &RestorePointMark,
+        publish: PublishRestoreOf,
+        lock: &mut migrations::MigrationLock,
+    ) -> PublishRestore {
+        let d = &self.deps;
+        let (tenant, node) = (ctx.tenant, row.node_id);
+        let kept = |why: &'static str| {
+            tracing::error!(%tenant, %node, reason = why,
+                "a failed publish could not restore the live database; it keeps the publish's migrations");
+            PublishRestore::Kept { reason: why }
+        };
+        let user = if ctx.actor.is_user() {
+            UserId(ctx.actor.actor.id.0)
+        } else {
+            match ctx.actor.on_behalf_of {
+                Some(u) => u,
+                None => return kept("no_person"),
+            }
+        };
+        let key = match d.queries.keys.engine_key(tenant, row.key_node_id).await {
+            Ok(k) => k,
+            Err(e) => {
+                tracing::warn!(%tenant, %node, error = %crate::providers::store::error_text(&e),
+                    "the key of a publish rollback could not be read");
+                return kept("key_unavailable");
+            }
+        };
+        // Room for the copies of an in-place restore: the safety point and a staging copy.
+        let cap = ruum_dbengine::restore_point_cap();
+        match engine.restore_point_marks(&row.database_ref()).await {
+            Ok(marks) if marks.len() + 2 <= cap => {}
+            Ok(_) => return kept("restore_point_limit"),
+            Err(e) => {
+                tracing::warn!(%tenant, %node, error = %e, "the restore points could not be counted");
+                return kept("restore_points_unavailable");
+            }
+        }
+        let before = match self.prepare_in_place(ctx, row, engine).await {
+            Ok(id) => id,
+            Err(e) => {
+                tracing::warn!(%tenant, %node, error = %e, "the safety point of a publish rollback failed");
+                return kept("safety_point_failed");
+            }
+        };
+        let job = RestoreJob {
+            id: Uuid::now_v7(),
+            tenant,
+            source: node,
+            target: node,
+            at: point_mark.at,
+            point,
+            before: Some(before),
+            user,
+            publish: Some(publish),
+        };
+        if let Err(e) = d.store.record_restore(ctx, &job, None).await {
+            tracing::warn!(%tenant, %node, error = %e, "the restore of a failed publish was not recorded");
+            if let Err(e) = d.store.set_preparing(tenant, node, false).await {
+                tracing::warn!(%tenant, %node, error = %e, "the preparing flag of a publish rollback stays; the sweeper clears it");
+            }
+            return kept("not_recorded");
+        }
+        let end = self
+            .run_restore(ctx, &job, row, engine, point_mark, &key, lock)
+            .await;
+        let (restore_id, safety_restore_point_id) = (job.id, before);
+        match end {
+            RestoreEnd::Settled(Outcome::Restored) => PublishRestore::Restored {
+                restore_id,
+                safety_restore_point_id,
+            },
+            RestoreEnd::Settled(_) => PublishRestore::Failed {
+                restore_id,
+                safety_restore_point_id,
+            },
+            RestoreEnd::Unsettled => PublishRestore::Recovering {
+                restore_id,
+                safety_restore_point_id,
+            },
         }
     }
 

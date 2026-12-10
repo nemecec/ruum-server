@@ -998,7 +998,9 @@ impl AppService {
             if let Some(m) = dep.manifest.as_ref() {
                 self.check_live_secrets(ctx.tenant, app, m).await?;
             }
-            let approval = self.request_approval(ctx, &row, &dep, public_url).await?;
+            let approval = self
+                .request_approval(ctx, &row, &dep, req.force, public_url)
+                .await?;
             return Ok(Published::ApprovalRequired(json!({ "approval": approval })));
         }
         if !ctx.actor.is_user() {
@@ -1141,6 +1143,31 @@ impl AppService {
         app: NodeId,
         dep: &DeploymentRow,
     ) -> Result<()> {
+        if self.rollback_crosses_migrations(tenant, app, dep).await? {
+            return Err(Error::Api(
+                ApiError::new(
+                    ErrorCode::Conflict,
+                    "rolling back across a release that ran database migrations requires \
+                     force: true",
+                )
+                .with_hint("force_rollback")
+                .with_details(json!({
+                    "deployment_id": dep.id,
+                    "force_required": true,
+                })),
+            ));
+        }
+        Ok(())
+    }
+
+    /// Whether a live deployment released after `dep` applied migrations to a live database
+    /// (a rollback to `dep` then needs `force: true`, and an agent's approval records it).
+    pub(super) async fn rollback_crosses_migrations(
+        &self,
+        tenant: TenantId,
+        app: NodeId,
+        dep: &DeploymentRow,
+    ) -> Result<bool> {
         let mut cursor = None;
         loop {
             let page = self
@@ -1169,18 +1196,7 @@ impl AppService {
                     .flatten()
                     .any(|m| m.get("status").and_then(Value::as_str) == Some("applied"));
                 if applied {
-                    return Err(Error::Api(
-                        ApiError::new(
-                            ErrorCode::Conflict,
-                            "rolling back across a release that ran database migrations requires \
-                             force: true",
-                        )
-                        .with_hint("force_rollback")
-                        .with_details(json!({
-                            "deployment_id": dep.id,
-                            "force_required": true,
-                        })),
-                    ));
+                    return Ok(true);
                 }
             }
             if reached {
@@ -1191,7 +1207,7 @@ impl AppService {
                 None => break,
             }
         }
-        Ok(())
+        Ok(false)
     }
 
     /// Makes `dep` (a ready preview or an older live deployment) live as a new deployment.
@@ -1250,13 +1266,14 @@ impl AppService {
         if !planned_migrations.is_empty() {
             preview_migrations::check_targets(&manifest, &planned)?;
         }
-        self.preflight_live_migrations(
-            ctx,
-            &planned,
-            &planned_migrations,
-            approval.and_then(|a| a.migrations),
-        )
-        .await?;
+        let allowed_migrations = self
+            .preflight_live_migrations(
+                ctx,
+                &planned,
+                &planned_migrations,
+                approval.and_then(|a| a.migrations),
+            )
+            .await?;
         // Held until this function returns: the hooks, the release and the repair.
         let _switch = self.lock_live_switch(ctx.tenant, app.node_id).await?;
         // A switch that ran while this one waited: no hook runs for a release that would fail.
@@ -1402,6 +1419,7 @@ impl AppService {
                     &planned,
                     &planned_migrations,
                     approval.and_then(|a| a.migrations),
+                    &allowed_migrations,
                     &mut migration_rollbacks,
                 )
                 .await?;
@@ -1503,9 +1521,19 @@ impl AppService {
                 Ok(r)
             }
             Err(e) => {
-                // Restore any live databases whose migrations already ran before this release failed.
-                self.rollback_live_migrations(ctx, migration_rollbacks)
+                // Restore the live databases whose migrations ran before this release failed
+                // (the hooks, the release write): the answer tells how (`details.rollback`).
+                let report = self
+                    .rollback_live_migrations(
+                        ctx,
+                        crate::databases::migrations::PublishOf {
+                            app_id: app.node_id,
+                            deployment_id: id,
+                        },
+                        migration_rollbacks,
+                    )
                     .await;
+                let e = preview_migrations::with_rollback(e, report);
                 // The hooks may have run for a switch that did not happen (card B-2).
                 self.repair_after_failed_switch(ctx.tenant, app.node_id)
                     .await;
@@ -1535,9 +1563,10 @@ impl AppService {
         ctx: &Context,
         app: &store::AppRow,
         dep: &DeploymentRow,
+        force: bool,
         public_url: &str,
     ) -> Result<Value> {
-        let r = self.requested(ctx, app, dep).await?;
+        let r = self.requested(ctx, app, dep, force).await?;
         let now = crate::now();
         let (row, _) = self
             .deps

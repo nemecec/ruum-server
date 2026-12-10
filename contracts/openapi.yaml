@@ -11021,6 +11021,9 @@ components:
               type: integer
             unconfirmed_columns:
               type: integer
+            force:
+              type: boolean
+              description: Present (`true`) only when the publish is a rollback across a release that ran database migrations and the agent asked for `force`; the databases keep their newer schema. The use of the approval must send the same `force`.
         requested_by:
           $ref: '#/components/schemas/ActorPair'
         decided_by:

@@ -158,6 +158,20 @@ impl BackupStore for MemoryDatabaseStore {
                 .find(|(j, state)| j.tenant == ctx.tenant && j.id == job.id && state.is_none())
                 .ok_or_else(|| Error::not_found("running restore"))?;
             item.1 = outcome;
+            // A failed publish's restore (card W-3a-m): the rows of the migrations it undid
+            // become `rolled_back` with the outcome, never apart from it.
+            if outcome == Some(true) {
+                let ids = job.rolled_back_migrations();
+                for m in &mut inner.migrations {
+                    if m.tenant_id == ctx.tenant
+                        && m.node_id == job.source
+                        && ids.contains(&m.id)
+                        && m.status == migrations::MigrationStatus::Applied
+                    {
+                        m.status = migrations::MigrationStatus::RolledBack;
+                    }
+                }
+            }
         } else {
             inner.restore_preparing.remove(&(ctx.tenant, job.source));
             inner.restores.push((job.clone(), None));
@@ -435,7 +449,9 @@ impl BackupStore for PgDatabaseStore {
         id: Uuid,
     ) -> Result<Option<RestoreJob>> {
         let mut tx = begin_tenant(&self.pool, tenant).await?;
-        let row = sqlx::query("select target_node_id,restore_to,restore_point_id,before_point_id,actor from database_restores
+        // The person behind the restore: the actor, or the user an agent acted for (a failed
+        // publish of an agent restores too, card W-3a-m).
+        let row = sqlx::query("select target_node_id,restore_to,restore_point_id,before_point_id,coalesce(on_behalf_of,actor) as actor from database_restores
             where tenant_id=$1 and node_id=$2 and id=$3 and finished_at is null")
             .bind(tenant).bind(source).bind(id).fetch_optional(&mut *tx).await?;
         tx.commit().await?;
@@ -449,6 +465,7 @@ impl BackupStore for PgDatabaseStore {
                 point: r.try_get("restore_point_id")?,
                 before: r.try_get("before_point_id")?,
                 user: r.try_get("actor")?,
+                publish: None,
             })
         })
         .transpose()
@@ -496,6 +513,21 @@ async fn pg_record_restore(
         .await?;
         if updated.rows_affected() != 1 {
             return Err(Error::not_found("running restore"));
+        }
+        // A failed publish's restore (card W-3a-m): the rows of the migrations it undid become
+        // `rolled_back` in the transaction of the outcome, so the history never says `applied`
+        // for a schema that the restore removed (and never `rolled_back` for one it kept).
+        let ids = job.rolled_back_migrations();
+        if ok && !ids.is_empty() {
+            sqlx::query(
+                "update database_migrations set status = 'rolled_back' \
+                 where tenant_id = $1 and node_id = $2 and id = any($3) and status = 'applied'",
+            )
+            .bind(ctx.tenant)
+            .bind(job.source)
+            .bind(ids)
+            .execute(&mut *tx)
+            .await?;
         }
     } else {
         if job.source == job.target {
