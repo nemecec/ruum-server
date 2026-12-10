@@ -1063,7 +1063,6 @@
     "issues.fix.copyMessage": "Copy a message for your agent",
     "issues.fix.message": "Please fix the issue \"{title}\" in Ruum (issue {id}). Read it with get_issue and list_issue_events, find the cause, and prepare a fix.",
     "issues.fix.messageApp": "Please fix the issue \"{title}\" in the app {app} in Ruum (issue {id}). Read it with get_issue and list_issue_events, find the cause, make a preview with the fix and check it with get_app_deployment, then ask me to publish.",
-    "issues.folder.open": "Issues",
     "issues.folderTitle": "Issues in {folder}",
     "issues.kind": "{kind, select, bug {Bug} feature {Feature request} question {Question} error {Error} other {Issue}}",
     "issues.lastSeen": "last seen {when}",
