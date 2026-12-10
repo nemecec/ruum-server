@@ -51,6 +51,8 @@
 #   RUUM_RELEASE_AUTHOR          the only allowed author and committer email (neeme@praks.net)
 #   RUUM_RELEASE_LOG_DIR         where the logs of failed runs go (~/.cache/ruum/release)
 #   RUUM_RELEASE_POLL            seconds between two looks at a run (30)
+#   RUUM_RELEASE_VIEW_TRIES      tries of one read of a run's state (gh run view) before it fails (5)
+#   RUUM_RELEASE_VIEW_BACKOFF    seconds before the second try of that read; doubled for each next one (2)
 #   RUUM_RELEASE_APPEAR_TIMEOUT  seconds for a ci run to appear (900)
 #   RUUM_RELEASE_RUN_TIMEOUT     seconds for a run to end (7200)
 #   RUUM_RELEASE_IMAGES_WAIT     seconds after the ci success before images.yml is dispatched (900)
@@ -65,6 +67,8 @@ GH_USER="${RUUM_RELEASE_GH_USER:-nemecec}"
 AUTHOR="${RUUM_RELEASE_AUTHOR:-neeme@praks.net}"
 LOG_DIR="${RUUM_RELEASE_LOG_DIR:-$HOME/.cache/ruum/release}"
 POLL="${RUUM_RELEASE_POLL:-30}"
+VIEW_TRIES="${RUUM_RELEASE_VIEW_TRIES:-5}"
+VIEW_BACKOFF="${RUUM_RELEASE_VIEW_BACKOFF:-2}"
 APPEAR_TIMEOUT="${RUUM_RELEASE_APPEAR_TIMEOUT:-900}"
 RUN_TIMEOUT="${RUUM_RELEASE_RUN_TIMEOUT:-7200}"
 IMAGES_WAIT="${RUUM_RELEASE_IMAGES_WAIT:-900}"
@@ -178,11 +182,23 @@ find_run() {
 }
 
 # run_state ID: "<status> <conclusion> <attempt>" of a run (the conclusion "-" while it runs).
+# One failed or unreadable read (a GitHub API hiccup) does not stop the release: the read is
+# tried up to VIEW_TRIES times, with a backoff of VIEW_BACKOFF, 2*VIEW_BACKOFF, 4*VIEW_BACKOFF ...
+# seconds between the tries (card OPS-4).
 run_state() {
-  local json
-  json="$(gh run view "$1" --repo "$REPO" --json status,conclusion,attempt)" || die "gh run view $1 failed"
-  jq -r '"\(.status) \(if (.conclusion // "") == "" then "-" else .conclusion end) \(.attempt // 1)"' <<<"$json" ||
-    die "unreadable answer of gh run view $1"
+  local json state try=1 pause="$VIEW_BACKOFF"
+  while :; do
+    if json="$(gh run view "$1" --repo "$REPO" --json status,conclusion,attempt)" &&
+      state="$(jq -er '"\(.status) \(if (.conclusion // "") == "" then "-" else .conclusion end) \(.attempt // 1)"' <<<"$json")"; then
+      printf '%s\n' "$state"
+      return 0
+    fi
+    ((try < VIEW_TRIES)) || die "gh run view $1 failed or gave an unreadable answer $VIEW_TRIES times"
+    say "gh run view $1 failed or gave an unreadable answer (try $try of $VIEW_TRIES); again in $pause s"
+    sleep "$pause"
+    try=$((try + 1))
+    pause=$((pause * 2))
+  done
 }
 
 # only_flaky TESTS ROWS: whether (exit 0) the failed tests and rows of a job (one per line) are

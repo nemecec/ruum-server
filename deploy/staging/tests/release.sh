@@ -33,6 +33,7 @@ EOF
 # else K. Keys: list-<workflow>-<branch> (gh run list; list-...-dispatched after a workflow_dispatch),
 # view-<id> (gh run view --json status; view-<id>-rerun after a rerun, with attempt 2 unless the
 # answer has one), jobs-<id>, log-<id>. gh api user prints the file login (default nemecec).
+# view-<id>-fails: how many of the next state reads of run <id> fail (an API hiccup, card OPS-4).
 cat >"$TMP/bin/gh" <<EOF
 #!/usr/bin/env bash
 S="\$FAKE_STATE"
@@ -62,7 +63,12 @@ case "\$1 \$2" in
     case "\$*" in
       *--log-failed*) cat "\$S/log-\$id" 2>/dev/null ;;
       *"--json jobs"*) cat "\$S/jobs-\$id" ;;
-      *) if [[ -f "\$S/rerun-\$id" ]]; then answer "view-\$id-rerun" | jq -c '. + {attempt: (.attempt // 2)}'
+      *) f="\$S/view-\$id-fails"
+         if [[ -s "\$f" ]] && (( \$(cat "\$f") > 0 )); then
+           echo \$((\$(cat "\$f") - 1)) >"\$f"
+           echo "fake gh: HTTP 502: Server Error" >&2; exit 1
+         fi
+         if [[ -f "\$S/rerun-\$id" ]]; then answer "view-\$id-rerun" | jq -c '. + {attempt: (.attempt // 2)}'
          else answer "view-\$id"; fi ;;
     esac ;;
   "run rerun") touch "\$S/rerun-\$3" ;;
@@ -143,7 +149,7 @@ jobs() { printf '{"jobs":[{"name":"%s","conclusion":"failure"},{"name":"cargo-de
 release() {
   RC=0
   OUT="$(cd "$W" && env -u GH_TOKEN PATH="$TMP/bin:$PATH" FAKE_STATE="$S" RUUM_RELEASE_LOG_DIR="$S/logs" \
-    RUUM_RELEASE_POLL=0 RUUM_RELEASE_APPEAR_TIMEOUT=0 RUUM_RELEASE_IMAGES_WAIT=0 \
+    RUUM_RELEASE_POLL=0 RUUM_RELEASE_APPEAR_TIMEOUT=0 RUUM_RELEASE_IMAGES_WAIT=0 RUUM_RELEASE_VIEW_BACKOFF=0 \
     bash deploy/staging/release.sh "$@" 2>&1)" || RC=$?
 }
 has() { [[ "$OUT" == *"$1"* ]] && ok "release: $2" || { bad "release: $2 (no '$1')"; sed 's/^/     /' <<<"$OUT" | tail -15; }; }
@@ -754,6 +760,34 @@ release ops/x
 code 1 "a netpol probe without every answer (exit 2) stops the release"
 has "an infrastructure error, the admin tunnel or the API, not a policy failure" "names the netpol probe's exit 2 as an infrastructure error"
 not_called "rbac-check.sh live" "no rbac check after an incomplete netpol probe"
+
+echo "== release.sh: a failed read of a run's state (card OPS-4)"
+setup viewonce
+echo 1 >"$S/view-201-fails"
+release ops/x "$SHA"
+code 0 "one failed gh run view of main's ci does not stop the release"
+has "gh run view 201 failed or gave an unreadable answer (try 1 of 5); again in 0 s" "says the read is tried again"
+[[ "$(grep -c '^gh run view 201 ' "$S/calls")" == 2 ]] && ok "release: the failed read is tried once more, then the run passes" ||
+  bad "release: reads of run 201: $(grep -c '^gh run view 201 ' "$S/calls")"
+[[ "$(origin_at viewonce main)" == "$SHA" ]] && ok "release: main is released after the retried read" || bad "release: main not released after a retried read"
+setup viewgarbage
+printf 'upstream connect error\n' >"$S/view-101.1"
+release ops/x "$SHA"
+code 0 "one unreadable answer of gh run view is read again"
+has "gh run view 101 failed or gave an unreadable answer (try 1 of 5)" "says the unreadable answer is read again"
+setup viewfour
+echo 4 >"$S/view-101-fails"
+release ops/x "$SHA"
+code 0 "four failed reads in a row still end in the fifth try"
+has "(try 4 of 5)" "the fourth failure is the last retry"
+setup viewfive
+echo 5 >"$S/view-101-fails"
+release ops/x "$SHA"
+code 1 "five failed reads in a row stop the release"
+has "gh run view 101 failed or gave an unreadable answer 5 times" "names the run and the number of tries"
+[[ "$(grep -c '^gh run view 101 ' "$S/calls")" == 5 ]] && ok "release: no more than 5 reads of the run" ||
+  bad "release: reads of run 101: $(grep -c '^gh run view 101 ' "$S/calls")"
+not_called "push origin $SHA:refs/heads/main" "main does not move when the branch's ci cannot be read"
 
 [[ $failed == 0 ]] && echo "release: all passed"
 exit "$failed"
