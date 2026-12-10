@@ -3579,3 +3579,106 @@ async fn the_first_publish_takes_public_access_from_app_yaml_only_when_allowed()
     w.publish_live(&w.o(), app, p.id).await;
     assert_eq!(w.access(app).await.access, Access::Platform);
 }
+
+#[tokio::test]
+async fn monitoring_uses_the_published_private_map_before_hashing_and_storage() {
+    use crate::issues::{IssueFilter, IssueSource, ListIssues};
+    use crate::telemetry::{self as t, Attribute, Batch, LogBody, LogRecord, Severity};
+
+    let mut w = world().await;
+    let gallery = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../gallery");
+    let templates =
+        crate::templates::DirTemplateSource::load(&gallery, &Default::default()).unwrap();
+    w.s.templates = Arc::new(crate::templates::TemplateService::new(Arc::new(templates)));
+    let app = w.app("Mapped").await;
+    let site = w.folder("bundle", &[
+        ("app.yaml", b"runtime: static\nstatic:\n  root: dist\ntelemetry:\n  source_maps: '**/*.map'\n"),
+        ("dist/index.html", INDEX), ("dist/bundle.js", b"save()"),
+        ("dist/bundle.js.map", include_bytes!("../../telemetry/errors/fixture.map")),
+    ]).await;
+    let preview = w.preview(app, site, None).await;
+    let Published::Live(live) = w.publish(&w.m(), app, preview.id).await.unwrap() else {
+        panic!("expected publish");
+    };
+    let id = t::SourceIdentity {
+        tenant: w.team.id,
+        app,
+        deployment: live.id,
+        environment: crate::runtime::Environment::Live,
+    };
+    let logs = [
+        "at a (https://example.test/bundle.js:1:7)",
+        "at save (src/orders.ts:42:3)",
+    ]
+    .into_iter()
+    .map(|stack| LogRecord {
+        time: crate::now(),
+        severity: Severity::Error,
+        body: LogBody::Text("Cannot save order".into()),
+        attributes: vec![Attribute::new("exception.stacktrace", stack)],
+    })
+    .collect();
+    w.s.telemetry
+        .ingest(
+            &w.s,
+            &id,
+            Batch {
+                logs,
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    let groups =
+        w.s.issues
+            .list(
+                &w.s,
+                &w.o(),
+                ListIssues {
+                    filter: IssueFilter {
+                        app: Some(app),
+                        source: Some(IssueSource::Monitoring),
+                        ..Default::default()
+                    },
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+    assert_eq!(groups.items.len(), 1);
+    let issue = &groups.items[0];
+    let counts = issue.counts.as_ref().unwrap();
+    assert_eq!(counts.occurrences, 2);
+    assert_eq!(counts.first_version_id, live.version_id.map(|v| v.0));
+    let events =
+        w.s.issues
+            .events_of(&w.s, &w.o(), issue.node.id, Default::default())
+            .await
+            .unwrap();
+    assert_eq!(events.items.len(), 2);
+    for e in events.items {
+        assert_eq!(e["error"]["frames"][0]["file"], "src/orders.ts");
+        assert_eq!(e["error"]["frames"][0]["line"], 42);
+        assert_eq!(e["app_version"], serde_json::json!(live.version_id));
+        assert!(!e.to_string().contains("private fixture source"));
+    }
+    let stored =
+        w.s.telemetry
+            .store()
+            .read(w.team.id, &t::TelemetryFilter::app(app))
+            .await
+            .unwrap();
+    assert!(stored.logs.iter().all(|l| {
+        t::attr(&l.attributes, "exception.stacktrace")
+            .and_then(t::StoredValue::as_text)
+            .is_some_and(|s| s.contains("src/orders.ts:42:3"))
+    }));
+    let index =
+        w.s.apps
+            .sites()
+            .read_index(w.team.id, live.id)
+            .await
+            .unwrap()
+            .unwrap();
+    assert!(!index.files.contains_key("bundle.js.map"));
+}

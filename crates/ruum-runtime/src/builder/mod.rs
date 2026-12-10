@@ -245,6 +245,10 @@ pub struct Recipe {
 /// Reads `app.yaml` of the archive: `runtime` must be `node22` and `start` a non-empty
 /// string of at most 500 bytes; `build` is optional (at most 500 bytes).
 pub fn read_manifest(files: &archive::Unpacked) -> Result<Recipe, String> {
+    read_manifest_and_maps(files).map(|(recipe, _)| recipe)
+}
+
+fn read_manifest_and_maps(files: &archive::Unpacked) -> Result<(Recipe, Option<String>), String> {
     let entry = files
         .get("app.yaml")
         .ok_or("the archive has no app.yaml at its root")?;
@@ -270,7 +274,11 @@ pub fn read_manifest(files: &archive::Unpacked) -> Result<Recipe, String> {
         .filter(|s| !s.trim().is_empty())
         .ok_or("app.yaml: start is required for node22 (the command that listens on $PORT)")?;
     let build = field("build")?.filter(|s| !s.trim().is_empty());
-    Ok(Recipe { start, build })
+    let pattern = v
+        .pointer("/telemetry/source_maps")
+        .and_then(|m| m.as_str())
+        .map(str::to_owned);
+    Ok((Recipe { start, build }, pattern))
 }
 
 /// The most bytes of the source's names, with the folders above them, in the source tar
@@ -710,7 +718,7 @@ pub(crate) async fn prepare(
         bytes: output_max,
     };
     let (recipe, source) = blocking(move || {
-        let files = archive::unpack(&archive_bytes, &limits).map_err(|r| match r {
+        let mut files = archive::unpack(&archive_bytes, &limits).map_err(|r| match r {
             archive::Refusal::Hostile { entry, reason } => failed(format!(
                 "the archive entry {:?} is refused: {reason}",
                 entry.escape_debug().take(200).collect::<String>()
@@ -722,7 +730,10 @@ pub(crate) async fn prepare(
                 failed(format!("the archive is over the limit of {what} ({limit})"))
             }
         })?;
-        let recipe = read_manifest(&files).map_err(failed)?;
+        let (recipe, maps) = read_manifest_and_maps(&files).map_err(failed)?;
+        if let Some(pattern) = maps {
+            ruum_core::apps::deployments::exclude_source_maps(&mut files, &pattern);
+        }
         let source = source_tar(&files, bounds).map_err(failed)?;
         Ok::<_, RuntimeError>((recipe, source))
     })

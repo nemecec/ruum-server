@@ -132,6 +132,7 @@ async fn ingest_with(
         .services
         .telemetry
         .ingest_with_secrets(
+            &cx.state.services,
             source,
             batch,
             secrets.into_iter().map(SecretValue::new).collect(),
@@ -433,20 +434,29 @@ async fn raw_visit(cx: &Ctx) -> Result<(String, Vec<String>), Fail> {
             Attribute::new("exception.message", personal),
         ],
     });
+    let mut record = log(
+        Severity::Error,
+        "visit error {contact}",
+        &[("contact", personal)],
+        2,
+    );
+    record
+        .attributes
+        .push(Attribute::new("exception.type", "VisitError"));
+    record.attributes.push(Attribute::new(
+        "exception.stacktrace",
+        "at visit (src/visit.js:12:8)",
+    ));
     let batch = Batch {
-        logs: vec![log(
-            Severity::Error,
-            "visit error {contact}",
-            &[("contact", personal)],
-            2,
-        )],
+        logs: vec![record],
         spans: vec![error],
         ..Default::default()
     };
     let store = services.telemetry.store();
-    let pipeline = services
-        .telemetry
-        .pipeline(store.clone(), Arc::new(MemorySecretSource::new()));
+    let pipeline =
+        services
+            .telemetry
+            .pipeline(services, store.clone(), Arc::new(MemorySecretSource::new()));
     let (_, ids) = pipeline
         .ingest_visit(&src, &visit, batch)
         .await
@@ -461,6 +471,7 @@ async fn raw_visit(cx: &Ctx) -> Result<(String, Vec<String>), Fail> {
         "ruum.raw_record".into(),
     ];
     for id in ids {
+        private.push(id.id.to_string());
         let payload = store
             .raw_record(src.tenant, src.app, &id)
             .await
@@ -486,6 +497,197 @@ async fn raw_visit(cx: &Ctx) -> Result<(String, Vec<String>), Fail> {
 
 pub fn cases() -> Vec<Case> {
     vec![
+        case!(
+            "browser_errors_count_on_the_authenticated_app_in_each_tenant",
+            ["listIssues", "listIssueEvents"],
+            "the same fingerprint in two tenants has separate issues and counts despite forged identity attributes",
+            |cx| {
+                use ruum_core::telemetry::{
+                    self as t, BrowserBatchInput, BrowserLogInput, BrowserMeta,
+                };
+                use std::sync::Arc;
+                let key = Uuid::now_v7().simple().to_string();
+                let proof = t::source::BrowserSourceAuthenticator::with_token(SecretValue::new(
+                    key.clone(),
+                ))
+                .authenticate(Some(&t::source::BearerToken::new(key)))
+                .map_err(|_| Fail::Failed("browser proof".into()))?;
+                let mut fps = Vec::new();
+                for (sender, forged, n) in [(cx.a(), &cx.w.b, 2), (&cx.w.b, cx.a(), 3)] {
+                    let source = w_source(sender);
+                    let other = w_source(forged);
+                    let records = (0..n)
+                        .map(|_| {
+                            let mut record = log(
+                                Severity::Error,
+                                "Cannot read {record}",
+                                &[("record", "private")],
+                                0,
+                            );
+                            record.attributes.extend([
+                                Attribute::new(t::ATTR_TENANT, other.tenant.to_string()),
+                                Attribute::new(t::ATTR_APP, other.app.to_string()),
+                                Attribute::new(t::ATTR_DEPLOYMENT, other.deployment.to_string()),
+                                Attribute::new(t::ATTR_SOURCE, "backend"),
+                                Attribute::new(
+                                    "exception.stacktrace",
+                                    "at save (src/browser.ts:4:2)",
+                                ),
+                            ]);
+                            BrowserLogInput {
+                                record,
+                                kind: "error".into(),
+                                route: None,
+                                trace_id: None,
+                            }
+                        })
+                        .collect();
+                    let s = &cx.state.services;
+                    s.telemetry
+                        .ingest_browser(
+                            s,
+                            &proof,
+                            &source,
+                            &BrowserMeta {
+                                app_host: None,
+                                user: "pairwise:abcdefghijklmnopqrstuv".into(),
+                                visit: String::new(),
+                            },
+                            BrowserBatchInput {
+                                logs: records,
+                                ..Default::default()
+                            },
+                            Arc::new(Vec::new()),
+                        )
+                        .await
+                        .map_err(|e| Fail::Failed(format!("browser ingest: {e}")))?;
+                }
+                for (tenant, n) in [(cx.a(), 2), (&cx.w.b, 3)] {
+                    let who = tenant.principal(Who::Owner);
+                    let res = cx
+                        .ok_as(
+                            who,
+                            RequestSpec::get(format!(
+                                "/v1/issues?source=monitoring&app_id={}",
+                                tenant.app
+                            ))
+                            .tenant(tenant.id),
+                            &[200],
+                        )
+                        .await?;
+                    let row = res["items"]
+                        .as_array()
+                        .and_then(|v| {
+                            v.iter().find(|r| {
+                                r.pointer("/content/fields/where")
+                                    == Some(&json!("src/browser.ts:4"))
+                            })
+                        })
+                        .ok_or_else(|| Fail::Failed("the sender has no browser issue".into()))?;
+                    check!(
+                        row["counts"]["occurrences"] == n && row["counts"]["users"] == 1,
+                        "wrong app counts"
+                    );
+                    let fp = row["content"]["links"]["fingerprint"]
+                        .as_str()
+                        .ok_or_else(|| Fail::Failed("no fingerprint".into()))?;
+                    fps.push(fp.to_owned());
+                    let node = row["node"]["id"]
+                        .as_str()
+                        .ok_or_else(|| Fail::Failed("no issue node".into()))?;
+                    let path = format!("/v1/issues/{node}/events");
+                    let events = cx
+                        .ok_as(who, RequestSpec::get(&path).tenant(tenant.id), &[200])
+                        .await?;
+                    check!(
+                        events["items"]
+                            .as_array()
+                            .is_some_and(|v| v.len() == n as usize
+                                && v.iter()
+                                    .all(|e| e["deployment_id"] == json!(tenant.app_deployment))),
+                        "foreign occurrence"
+                    );
+                    let other = if tenant.id == cx.a().id {
+                        &cx.w.b
+                    } else {
+                        cx.a()
+                    };
+                    cx.ok_as(
+                        other.principal(Who::Owner),
+                        RequestSpec::get(&path).tenant(other.id),
+                        &[404],
+                    )
+                    .await?;
+                }
+                check!(
+                    fps.len() == 2 && fps[0] == fps[1],
+                    "the same error changed fingerprint"
+                );
+                Ok(())
+            }
+        ),
+        case!(
+            "issue_events_project_only_classified_occurrences",
+            ["listIssueEvents", "listIssues", "updateAppSettings"],
+            "a live visit error links to a monitoring issue, with a masked user and message and no private copy",
+            |cx| {
+                let (_, private) = raw_visit(&cx).await?;
+                let list = cx
+                    .ok(
+                        Who::Member,
+                        RequestSpec::get(format!(
+                            "/v1/issues?app_id={}&source=monitoring",
+                            cx.a().app
+                        ))
+                        .tenant(cx.a().id),
+                        &[200],
+                    )
+                    .await?;
+                let rows = list["items"]
+                    .as_array()
+                    .ok_or_else(|| Fail::Failed("missing issues".into()))?;
+                let row = rows
+                    .iter()
+                    .find(|r| {
+                        r.pointer("/content/fields/message_template")
+                            == Some(&json!("visit error {}"))
+                    })
+                    .ok_or_else(|| Fail::Failed("missing visit error issue".into()))?;
+                let node = row["node"]["id"]
+                    .as_str()
+                    .ok_or_else(|| Fail::Failed("missing issue ID".into()))?;
+                let path = format!("/v1/issues/{node}/events");
+                let page = cx
+                    .ok(
+                        Who::Member,
+                        RequestSpec::get(&path).tenant(cx.a().id),
+                        &[200],
+                    )
+                    .await?;
+                check!(
+                    page["content_trust"] == "untrusted",
+                    "event text must be untrusted"
+                );
+                let event = &page["items"][0];
+                check!(is_pseudonym(&event["user"]), "missing masked visit user");
+                check!(
+                    event["error"]["frames"][0]["file"] == "src/visit.js",
+                    "missing application frame"
+                );
+                check!(
+                    event["error"]["message"]
+                        .as_str()
+                        .is_some_and(|s| s.contains("<person ")),
+                    "the event message must render the stored field"
+                );
+                let answer = page.to_string();
+                check!(
+                    private.iter().all(|v| !answer.contains(v.as_str())),
+                    "private record data in the response"
+                );
+                Ok(())
+            }
+        ),
         case!(
             "raw_copy_stays_out_of_logs_and_traces",
             ["updateAppSettings", "searchAppLogs", "getAppTrace"],

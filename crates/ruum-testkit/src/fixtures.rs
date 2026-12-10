@@ -1716,7 +1716,7 @@ mod seed {
                 }],
                 ..Default::default()
             };
-            s2.telemetry.ingest(&source, batch).await
+            s2.telemetry.ingest(&s2, &source, batch).await
         })
         .await;
 

@@ -964,7 +964,7 @@ pub async fn run_on(
     // Card O-2: the classes of `telemetry_fields` (the Postgres class source behind the bounded
     // cache of the services, `wiring::install_telemetry`), and the fields the pipeline sees are
     // written back as unconfirmed rows.
-    let ingest: Arc<dyn TelemetryIngest> = services.telemetry.pipeline(store, secrets);
+    let ingest: Arc<dyn TelemetryIngest> = services.telemetry.pipeline(services, store, secrets);
     // No source lookup before cards I-4 and I-6: every request is refused.
     let auth = Arc::new(NetworkSourceAuthenticator::refuse_all());
     let receiver = Receiver::new(
@@ -977,11 +977,11 @@ pub async fn run_on(
         Some(path) => Arc::new(FilePositions::new(path.clone())),
         None => Arc::new(MemoryPositions::new()),
     };
-    // The instance list of the Docker driver comes with cards I-4 and I-6.
+    let log_driver = services.apps.deps().runtime.clone();
     let shipper = Arc::new(
         LogShipper::new(
             services.apps.deps().runtime.clone(),
-            Arc::new(Vec::new),
+            Arc::new(move || log_driver.local_log_sources()),
             ingest,
             positions,
             ShipperConfig::default(),

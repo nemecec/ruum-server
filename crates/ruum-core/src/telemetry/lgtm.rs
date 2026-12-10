@@ -821,7 +821,10 @@ impl LgtmStore {
         for eq in &f.fields {
             // The key as it is in the line: "k":"<JSON-escaped key>". Only narrows the read;
             // the equality itself is checked on the decoded record.
-            if eq.key == raw_copy::RECORD {
+            if matches!(
+                eq.key.as_str(),
+                raw_copy::RECORD | errors::GROUP | errors::PUBLISH
+            ) {
                 q.push_str(&format!(" |= {}", quote(&eq.value)));
             }
             let key_json = serde_json::to_string(&eq.key).expect("a string serialises");

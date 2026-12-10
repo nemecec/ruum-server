@@ -465,6 +465,9 @@ pub mod wire {
         pub app_id: NodeId,
         pub deployment_id: Uuid,
         pub environment: AppEnv,
+        /// The resolved host of this app. Older gateways omit it.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub app_host: Option<String>,
         /// The gateway-derived visit ID (hash of `__Host-ruum_visit`, never from the body).
         pub visit: String,
         /// The gateway-verified pairwise user subject (from the session or anonymous visit).

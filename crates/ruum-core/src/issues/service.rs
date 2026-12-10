@@ -465,7 +465,12 @@ fn counts_of(row: &IssueRow) -> Option<IssueCounts> {
             first_seen_at: first,
             last_seen_at: last,
             first_version_id: row.first_version_id,
-            trend: Vec::new(),
+            trend: {
+                let hour = crate::now().unix_timestamp().div_euclid(3600);
+                (hour - 23..=hour)
+                    .map(|h| row.hours.get(&h).copied().unwrap_or(0))
+                    .collect()
+            },
         }),
         _ => None,
     }
@@ -568,6 +573,7 @@ impl IssueService {
         s: &Services,
         ctx: &Context,
         parent: NodeId,
+        node: NodeId,
         content: &IssueContent,
         owner: UserId,
     ) -> Result<Written<Node>> {
@@ -576,7 +582,7 @@ impl IssueService {
             .nodes
             .create_typed_checked(
                 ctx,
-                NodeId::new(),
+                node,
                 NewTyped {
                     parent_id: parent,
                     name: node_name(&content.title),
@@ -768,7 +774,9 @@ impl IssueService {
             muted_until: None,
         };
         let owner = crate::nodes::rules::owner_of(ctx)?;
-        let written = self.make(s, ctx, req.parent_id, &content, owner).await?;
+        let written = self
+            .make(s, ctx, req.parent_id, NodeId::new(), &content, owner)
+            .await?;
         let issue = self
             .view(written.value, content, role, ctx.actor.is_user())
             .await?;
@@ -820,7 +828,34 @@ impl IssueService {
         };
         let title = check_title(&req.title)?;
         check_body(&req.body)?;
-        let template = resolve_template(s, &ctx, &req.template_id).await?;
+        let template = if req.source == IssueSource::Monitoring
+            && req.template_id == "gallery:issue-error"
+            && s.templates.source().get("issue-error").is_none()
+        {
+            // In-memory services and installations with an empty gallery can still ingest
+            // errors. Validate against the same shipped template and record its actual version.
+            let manifest = crate::templates::manifest::parse(include_bytes!(
+                "../../../../gallery/issue-error/template.yaml"
+            ))
+            .map_err(|_| Error::Internal("invalid bundled monitoring template".into()))?;
+            ResolvedTemplate {
+                reference: IssueTemplateRef {
+                    template_id: req.template_id.clone(),
+                    version: manifest["version"]
+                        .as_str()
+                        .ok_or_else(|| {
+                            Error::Internal("missing monitoring template version".into())
+                        })?
+                        .into(),
+                },
+                schema: manifest
+                    .pointer("/issue/schema")
+                    .cloned()
+                    .ok_or_else(|| Error::Internal("missing monitoring template schema".into()))?,
+            }
+        } else {
+            resolve_template(s, &ctx, &req.template_id).await?
+        };
         check_fields(&template.schema, &req.fields)?;
         let content = IssueContent {
             title,
@@ -839,7 +874,15 @@ impl IssueService {
             },
             muted_until: None,
         };
-        let written = self.make(s, &ctx, req.parent_id, &content, owner).await?;
+        let node = match (content.source, &content.links.fingerprint) {
+            (IssueSource::Monitoring, Some(fp)) => {
+                self.store.monitoring_node(tenant, app, fp).await?
+            }
+            _ => NodeId::new(),
+        };
+        let written = self
+            .make(s, &ctx, req.parent_id, node, &content, owner)
+            .await?;
         let issue = self.view(written.value, content, None, false).await?;
         Ok(Written {
             value: issue,
@@ -968,18 +1011,7 @@ impl IssueService {
         if release_hold {
             self.sync_hold(s, ctx.tenant, id).await;
         }
-        let status = crate::providers::ProviderStatus {
-            node_id: id,
-            state: crate::providers::ProviderState::Ready,
-            generation: (now.unix_timestamp_nanos() / 1_000) as i64,
-            observed_version_id: Some(w.value),
-            reason: None,
-            message: None,
-            detail: None,
-            export: None,
-            at: now,
-        };
-        self.store_status(s, ctx.tenant, status).await;
+        self.version_ready(s, ctx.tenant, id, w.value, now).await;
         let node = s.nodes.get(ctx, id).await?;
         let role = node.my_role;
         let issue = self.view(node, content, role, ctx.actor.is_user()).await?;
@@ -987,6 +1019,22 @@ impl IssueService {
             value: issue,
             change: w.change,
         })
+    }
+
+    pub(super) async fn version_ready(&self, s: &Services, tenant: TenantId, id: NodeId,
+        version: crate::ids::VersionId, now: OffsetDateTime) {
+        let status = crate::providers::ProviderStatus {
+            node_id: id,
+            state: crate::providers::ProviderState::Ready,
+            generation: (now.unix_timestamp_nanos() / 1_000) as i64,
+            observed_version_id: Some(version),
+            reason: None,
+            message: None,
+            detail: None,
+            export: None,
+            at: now,
+        };
+        self.store_status(s, tenant, status).await;
     }
 
     /// The new content, row and version write of an `updateIssue` from the current head.
@@ -1113,6 +1161,7 @@ impl IssueService {
         let Some(fp) = content.links.fingerprint.as_deref() else {
             return Ok(Page::empty());
         };
+        let _permit = s.telemetry.permit(ctx)?;
         self.events().occurrences(ctx.tenant, app, fp, page).await
     }
 }

@@ -402,7 +402,7 @@ pub fn render_message(template: &str, fields: &[StoredAttribute]) -> String {
     out
 }
 
-fn log_view(r: &StoredLog) -> LogView {
+pub(super) fn log_view(r: &StoredLog) -> LogView {
     let mut fields = BTreeMap::new();
     for a in r.fields.iter().chain(
         r.attributes
@@ -837,11 +837,11 @@ impl LogCursor {
     }
 }
 
-fn encode_json<T: Serialize>(v: &T) -> Cursor {
+pub(super) fn encode_json<T: Serialize>(v: &T) -> Cursor {
     Cursor(b64().encode(serde_json::to_vec(v).expect("a cursor serialises")))
 }
 
-fn decode_json<T: for<'de> Deserialize<'de>>(c: &Cursor) -> Result<T> {
+pub(super) fn decode_json<T: for<'de> Deserialize<'de>>(c: &Cursor) -> Result<T> {
     let raw = b64().decode(c.0.as_bytes()).map_err(|_| bad_cursor())?;
     serde_json::from_slice(&raw).map_err(|_| bad_cursor())
 }
@@ -923,6 +923,7 @@ fn not_an_app() -> Error {
 /// The telemetry of the services: the store, the field store and the pipeline that writes into
 /// them, and the read operations of the API.
 pub struct TelemetryService {
+    pub(super) monitor: errors::Monitor,
     pub raw_copies: Arc<raw_copy::RawCopies>,
     apps: Option<Arc<dyn crate::apps::store::AppStore>>,
     store: Arc<dyn TelemetryStore>,
@@ -970,6 +971,7 @@ impl TelemetryService {
     ) -> Self {
         let cache = Arc::new(ClassCache::new(Arc::new(StoreClasses::new(fields.clone()))));
         TelemetryService {
+            monitor: errors::Monitor::new(),
             raw_copies: Arc::new(raw_copy::RawCopies::new(
                 Arc::new(raw_copy::MemoryDayKeys::default()),
                 keys.clone(),
@@ -1043,6 +1045,13 @@ impl TelemetryService {
         self.apps = Some(apps);
     }
 
+    #[cfg(test)]
+    pub(crate) fn monitoring_flushes(&self) -> usize {
+        self.monitor
+            .flushes
+            .load(std::sync::atomic::Ordering::Relaxed)
+    }
+
     /// The store the reads go to.
     pub fn store(&self) -> &Arc<dyn TelemetryStore> {
         &self.store
@@ -1071,6 +1080,7 @@ impl TelemetryService {
     /// the fields it sees (the processor's ingest).
     pub fn pipeline(
         &self,
+        services: &crate::Services,
         store: Arc<dyn TelemetryStore>,
         secrets: Arc<dyn SecretSource>,
     ) -> Arc<dyn TelemetryIngest> {
@@ -1081,6 +1091,7 @@ impl TelemetryService {
             self.keys.clone(),
             self.usage.clone(),
         );
+        inner.services = Some(services.clone());
         inner.visit_keys = self
             .apps
             .clone()
@@ -1090,21 +1101,28 @@ impl TelemetryService {
 
     /// Runs the pipeline on a batch of `identity` and writes it to the store (the processor's
     /// path; the suites use it to put records in).
-    pub async fn ingest(&self, identity: &SourceIdentity, batch: Batch) -> Result<IngestReport> {
-        self.ingest_with_secrets(identity, batch, Vec::new()).await
+    pub async fn ingest(
+        &self,
+        services: &crate::Services,
+        identity: &SourceIdentity,
+        batch: Batch,
+    ) -> Result<IngestReport> {
+        self.ingest_with_secrets(services, identity, batch, Vec::new())
+            .await
     }
 
     /// [`TelemetryService::ingest`] with the secret values of the source (the app's secrets and
     /// the workload token) that the pipeline redacts.
     pub async fn ingest_with_secrets(
         &self,
+        services: &crate::Services,
         identity: &SourceIdentity,
         batch: Batch,
         secrets: Vec<SecretValue>,
     ) -> Result<IngestReport> {
         let source = memory::MemorySecretSource::new();
         source.set(identity.tenant, identity.app, secrets);
-        self.pipeline(self.store.clone(), Arc::new(source))
+        self.pipeline(services, self.store.clone(), Arc::new(source))
             .ingest(identity, batch)
             .await
     }
@@ -1120,6 +1138,7 @@ impl TelemetryService {
     /// person classifies it by name (review of G-2, finding 1).
     pub async fn ingest_browser(
         &self,
+        services: &crate::Services,
         source: &source::BrowserSource,
         identity: &SourceIdentity,
         meta: &BrowserMeta,
@@ -1129,13 +1148,14 @@ impl TelemetryService {
         let source_secrets = memory::MemorySecretSource::new();
         source_secrets.set(identity.tenant, identity.app, secrets.as_ref().clone());
         let secrets = Arc::new(source_secrets);
-        let pipeline = PipelineIngest::new(
+        let mut pipeline = PipelineIngest::new(
             self.store.clone(),
             self.cache.clone(),
             secrets,
             self.keys.clone(),
             self.usage.clone(),
         );
+        pipeline.services = Some(services.clone());
         pipeline.ingest_browser(source, identity, meta, input).await
     }
 
@@ -1215,7 +1235,7 @@ impl TelemetryService {
             .ok_or_else(|| Error::not_found("deployment"))
     }
 
-    fn permit(&self, ctx: &Context) -> Result<ReadPermit> {
+    pub(crate) fn permit(&self, ctx: &Context) -> Result<ReadPermit> {
         self.budget.acquire(ctx.tenant, ctx.actor.actor.id.0)
     }
 
@@ -1765,6 +1785,9 @@ pub fn install_with_pool(
     services.tenants.set_raw_copy_cleanup(t.raw_copies.clone());
     t.set_browser_auth(browser_auth);
     services.apps.set_privacy_suggestions(t.suggestions());
+    services
+        .issues
+        .set_events(Arc::new(errors::EventReader::new(t.store.clone())));
     services.telemetry = Arc::new(t);
 }
 

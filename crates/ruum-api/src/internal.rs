@@ -670,6 +670,7 @@ pub mod gateway {
             },
         };
         let meta = BrowserMeta {
+            app_host: req.app_host,
             visit: req.visit,
             user: req.user,
         };
@@ -762,7 +763,7 @@ pub mod gateway {
         match s
             .services
             .telemetry
-            .ingest_browser(&proof, &identity, &meta, input, secrets)
+            .ingest_browser(&s.services, &proof, &identity, &meta, input, secrets)
             .await
         {
             Ok(report) => {

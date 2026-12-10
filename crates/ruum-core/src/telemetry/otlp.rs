@@ -855,7 +855,13 @@ fn map_logs_held(
             let shared_cost = kv_cost(&shared);
             for rec in sl.log_records {
                 let body_cost = rec.body.as_ref().map_or(0, body_cost);
-                let cost = RECORD_COST + shared_cost + kv_cost(&rec.attributes) + body_cost;
+                let trace_cost = if rec.trace_id.len() == 16 {
+                    RECORD_COST
+                } else {
+                    0
+                };
+                let cost =
+                    RECORD_COST + shared_cost + kv_cost(&rec.attributes) + body_cost + trace_cost;
                 if !budget.take(cost) {
                     budget.check()?;
                     out.drop(DropReason::BatchTooLarge);
@@ -871,13 +877,18 @@ fn map_logs_held(
                     Some(v) => render_json(&v),
                     None => String::new(),
                 };
+                let mut attrs = attributes(&shared, rec.attributes);
+                if rec.trace_id.len() == 16 && rec.trace_id.iter().any(|b| *b != 0) {
+                    attrs.retain(|a| a.key != LOG_TRACE_ID);
+                    attrs.push(Attribute::new(LOG_TRACE_ID, hex::encode(&rec.trace_id)));
+                }
                 out.batch.logs.push(LogRecord {
                     time: time_of(rec.time_unix_nano)
                         .or_else(|| time_of(rec.observed_time_unix_nano))
                         .unwrap_or(now),
                     severity: severity_of(rec.severity_number),
                     body: LogBody::Text(text),
-                    attributes: attributes(&shared, rec.attributes),
+                    attributes: attrs,
                 });
             }
         }
