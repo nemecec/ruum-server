@@ -292,8 +292,10 @@ const CHANGE_KEYS: &[&str] = &[
     "secrets_missing",
     "migrations",
     "planned_columns",
-    // Present (`true`) only for a forced rollback across a release that ran migrations.
+    // Present only for a forced rollback across a release that ran migrations: `true`, and
+    // the runs it crosses (a new release with migrations makes the approval stale).
     "force",
+    "force_across",
 ];
 
 fn same_changes(a: &Value, b: &Value) -> bool {
@@ -675,8 +677,9 @@ impl AppService {
     /// request stores it; the use compares it again ([`check_bound`]).
     ///
     /// `force`: the publish's `force` (a rollback across a release that ran migrations). When
-    /// the rollback crosses such a release, `changes.force` is `true` (the decider sees that the
-    /// database keeps the newer schema); otherwise the key is left out, so a request and its use
+    /// the rollback crosses such a release, `changes.force` is `true` and `changes.force_across`
+    /// lists the crossed runs (the decider sees which newer schema the databases keep);
+    /// otherwise both keys are left out, so a request and its use
     /// must agree on it ([`check_bound`], review W-3a-m 1, Kimi 7).
     pub(crate) async fn requested(
         &self,
@@ -766,11 +769,11 @@ impl AppService {
             };
         // `secrets_missing` waits for card W-4; `unconfirmed_telemetry_fields` stays 0 until the
         // request can read the app's field list in one store call (backlog W3B-1).
-        let crosses = release_kind(dep)? == ReleaseKind::Rollback
-            && force
-            && self
-                .rollback_crosses_migrations(tenant, app.node_id, dep)
-                .await?;
+        let crossed = if release_kind(dep)? == ReleaseKind::Rollback && force {
+            self.rollback_crossed_runs(tenant, app.node_id, dep).await?
+        } else {
+            Vec::new()
+        };
         let mut changes = json!({
             "bindings_added": bindings_added,
             "bindings_removed": bindings_removed,
@@ -782,8 +785,9 @@ impl AppService {
             "unconfirmed_telemetry_fields": 0,
             "unconfirmed_columns": unconfirmed_columns,
         });
-        if crosses {
+        if !crossed.is_empty() {
             changes["force"] = json!(true);
+            changes["force_across"] = Value::Array(crossed);
         }
         Ok(Requested {
             changes,

@@ -1120,7 +1120,11 @@ impl AppService {
         app: NodeId,
         dep: &DeploymentRow,
     ) -> Result<()> {
-        if self.rollback_crosses_migrations(tenant, app, dep).await? {
+        if !self
+            .rollback_crossed_runs(tenant, app, dep)
+            .await?
+            .is_empty()
+        {
             return Err(Error::Api(
                 ApiError::new(
                     ErrorCode::Conflict,
@@ -1137,14 +1141,17 @@ impl AppService {
         Ok(())
     }
 
-    /// Whether a live deployment released after `dep` applied migrations to a live database
-    /// (a rollback to `dep` then needs `force: true`, and an agent's approval records it).
-    pub(super) async fn rollback_crosses_migrations(
+    /// The migration runs that live deployments released after `dep` applied to live
+    /// databases, newest release first (`{deployment_id, database_id, name}`). Not empty: a
+    /// rollback to `dep` needs `force: true`, and an agent's approval records these runs, so it
+    /// covers exactly the barrier the person saw (Kimi W-3a-m re-check, 7).
+    pub(super) async fn rollback_crossed_runs(
         &self,
         tenant: TenantId,
         app: NodeId,
         dep: &DeploymentRow,
-    ) -> Result<bool> {
+    ) -> Result<Vec<Value>> {
+        let mut crossed = Vec::new();
         let mut cursor = None;
         loop {
             let page = self
@@ -1166,14 +1173,18 @@ impl AppService {
                     reached = true;
                     break;
                 }
-                let applied = d
+                for m in d
                     .migrations
                     .as_array()
                     .into_iter()
                     .flatten()
-                    .any(|m| m.get("status").and_then(Value::as_str) == Some("applied"));
-                if applied {
-                    return Ok(true);
+                    .filter(|m| m.get("status").and_then(Value::as_str) == Some("applied"))
+                {
+                    crossed.push(json!({
+                        "deployment_id": d.id,
+                        "database_id": m.get("database_id"),
+                        "name": m.get("name"),
+                    }));
                 }
             }
             if reached {
@@ -1184,7 +1195,7 @@ impl AppService {
                 None => break,
             }
         }
-        Ok(false)
+        Ok(crossed)
     }
 
     /// Makes `dep` (a ready preview or an older live deployment) live as a new deployment.

@@ -1494,8 +1494,7 @@ async fn postgres_store_keeps_migrations_per_tenant(pool: sqlx::PgPool) {
             .unwrap();
     assert_eq!((reason.as_str(), actor), (RESTORE_POINT_REASON, user_a));
     // W-3a-m: the outcome of a failed publish's restore marks the publish's rows `rolled_back`
-    // in the transaction that records it: a failed outcome changes nothing, and a row that is
-    // not applied stays as it is.
+    // in the transaction that records it: a failed outcome changes nothing.
     use crate::databases::backups::BackupStore;
     let job = |ids: Vec<Uuid>| {
         crate::databases::backups::RestoreJob::publish_test(a, na, point, UserId(user_a), ids)
@@ -1513,7 +1512,9 @@ async fn postgres_store_keeps_migrations_per_tenant(pool: sqlx::PgPool) {
             .unwrap()
             .is_some()
     );
-    let ok_job = job(vec![applied.id, failed[0].id]);
+    // A `failed` row in the list (a run with an open outcome) is undone too; one that is not
+    // in the list stays `failed`.
+    let ok_job = job(vec![applied.id, failed[1].id]);
     store.record_restore(&ca, &ok_job, None).await.unwrap();
     store
         .record_worker_outcome(&ca, &ok_job, true)
@@ -1536,6 +1537,7 @@ async fn postgres_store_keeps_migrations_per_tenant(pool: sqlx::PgPool) {
         .collect();
     assert!(statuses.contains(&(applied.id, MigrationStatus::RolledBack)));
     assert!(statuses.contains(&(failed[0].id, MigrationStatus::Failed)));
+    assert!(statuses.contains(&(failed[1].id, MigrationStatus::RolledBack)));
     // The partial unique index allows applying `0001_t` again once it was rolled back.
     let reapplied = mk("0001_t", MigrationStatus::Applied, None);
     store

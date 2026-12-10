@@ -6990,6 +6990,12 @@ export interface components {
                 unconfirmed_columns: number;
                 /** @description Present (`true`) only when the publish is a rollback across a release that ran database migrations and the agent asked for `force`; the databases keep their newer schema. The use of the approval must send the same `force`. */
                 force?: boolean;
+                /** @description With `force`, the migration runs of the releases that the rollback crosses, newest release first; the databases keep them. A release with migrations that comes later makes the approval stale. */
+                force_across?: {
+                    deployment_id: components["schemas"]["Uuid"];
+                    database_id: components["schemas"]["Uuid"];
+                    name: string;
+                }[];
             };
             requested_by: components["schemas"]["ActorPair"];
             decided_by: components["schemas"]["Uuid"] | null;

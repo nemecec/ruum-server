@@ -197,6 +197,11 @@ pub fn without_lens_pending(error: Option<&str>) -> Option<Option<String>> {
 }
 /// The reason of the restore point before a migration (`restore_point_reason` of 0004).
 pub const RESTORE_POINT_REASON: &str = "before_migration";
+/// The start of the stored `error` of a failed run whose outcome is open (the engine's answer
+/// leaves open whether `up` committed, [`EngineTouch::Maybe`]). A publish refuses to run that
+/// name again while its newest row is such a `failed` row (`409`, hint
+/// `migration_outcome_unknown`): a person checks the database first (Kimi W-3a-m re-check, 2).
+pub const OUTCOME_UNKNOWN: &str = "outcome_unknown";
 /// The `reason` of the `updating` status while a migration runs.
 pub const REASON_MIGRATION: &str = "migration";
 /// The `reason` of the `updating` status while the lens waits for a rebuild.
@@ -1122,6 +1127,32 @@ impl DatabaseService {
                 ),
             ));
         }
+        match self
+            .outcome_unknown(db.tenant_id, db.node_id, &pending_indices, migrations)
+            .await
+        {
+            Ok(None) => {}
+            Ok(Some(idx)) => {
+                lock.release().await;
+                return Err(fail(
+                    idx,
+                    Error::Api(
+                        ApiError::new(
+                            ErrorCode::Conflict,
+                            "an earlier run of this migration on the live database ended with an \
+                             unknown outcome (it may have committed); nothing ran: a person \
+                             checks the database (restore it, or apply the migration with \
+                             applyDatabaseMigration) before it is published again",
+                        )
+                        .with_hint("migration_outcome_unknown"),
+                    ),
+                ));
+            }
+            Err(error) => {
+                lock.release().await;
+                return Err(fail(first_idx, error));
+            }
+        }
         if auth.require_manage
             && let Err(error) =
                 authz::require(&*d.authz, &*d.nodes, ctx, db.node_id, Role::Manage).await
@@ -1186,6 +1217,7 @@ impl DatabaseService {
             // a preview): a run is never cut in the middle, so its outcome is always known.
             let over_budget = Instant::now() >= deadline;
             let mut touched = EngineTouch::None;
+            let mut recorded = None;
             let ran = if over_budget {
                 Err(Error::api(
                     ErrorCode::StatementTimeout,
@@ -1199,6 +1231,7 @@ impl DatabaseService {
                     false,
                     &mut batch_lens_pending,
                     &mut touched,
+                    &mut recorded,
                 )
                 .await
             };
@@ -1210,6 +1243,16 @@ impl DatabaseService {
                 Err(error) => {
                     // Kimi W-3a-m, 2: a run that committed (its row failed) or may have
                     // committed is undone too, also when it is the first of the batch.
+                    // The row of a run whose outcome is open (`failed`, marked
+                    // `outcome_unknown`) is undone with the batch: a restore that ends well
+                    // marks it `rolled_back`, else it stays the fence of its name.
+                    let mut undo = applied_ids.clone();
+                    if touched == EngineTouch::Maybe
+                        && let Some(id) = recorded
+                        && !undo.contains(&id)
+                    {
+                        undo.push(id);
+                    }
                     let restore = if !applied_ids.is_empty() || touched == EngineTouch::Maybe {
                         let r = self
                             .restore_after_failed_publish(
@@ -1221,7 +1264,7 @@ impl DatabaseService {
                                 PublishRestoreOf {
                                     app_id: publish.app_id,
                                     deployment_id: publish.deployment_id,
-                                    migration_ids: applied_ids.clone(),
+                                    migration_ids: undo,
                                 },
                                 &mut lock,
                             )
@@ -1263,6 +1306,58 @@ impl DatabaseService {
                 migration_ids: applied_ids,
             }),
         })
+    }
+
+    /// The first of `pending` (indexes into `migrations`) whose newest row on the database is a
+    /// `failed` row with an open outcome ([`OUTCOME_UNKNOWN`]). Reads the rows newest first and
+    /// stops once every pending name was seen.
+    async fn outcome_unknown(
+        &self,
+        tenant: TenantId,
+        node: NodeId,
+        pending: &[usize],
+        migrations: &[PublishMigration],
+    ) -> Result<Option<usize>> {
+        let d = self.deps();
+        let mut unseen: HashSet<&str> = pending
+            .iter()
+            .map(|&i| migrations[i].name.as_str())
+            .collect();
+        let mut cursor = None;
+        while !unseen.is_empty() {
+            let page = d
+                .store
+                .list_migrations(
+                    tenant,
+                    node,
+                    &PageRequest {
+                        cursor,
+                        limit: Some(200),
+                    },
+                )
+                .await?;
+            for row in &page.items {
+                if !unseen.remove(row.name.as_str()) {
+                    continue;
+                }
+                if row.status == MigrationStatus::Failed
+                    && row
+                        .error
+                        .as_deref()
+                        .is_some_and(|e| e.starts_with(OUTCOME_UNKNOWN))
+                {
+                    return Ok(pending
+                        .iter()
+                        .copied()
+                        .find(|&i| migrations[i].name == row.name));
+                }
+            }
+            match page.next_cursor {
+                Some(next) => cursor = Some(next),
+                None => break,
+            }
+        }
+        Ok(None)
     }
 
     /// Undoes a committed [`DatabaseService::run_publish_batch`] on one database when a later
@@ -1334,12 +1429,22 @@ impl DatabaseService {
     ) -> Result<Written<MigrationView>> {
         let mut lens_pending = false;
         let mut touched = EngineTouch::None;
-        self.run_one_locked(run, engine, None, true, &mut lens_pending, &mut touched)
-            .await
+        let mut recorded = None;
+        self.run_one_locked(
+            run,
+            engine,
+            None,
+            true,
+            &mut lens_pending,
+            &mut touched,
+            &mut recorded,
+        )
+        .await
     }
 
     /// One D-2 run under a held migration lock. `engine_touch` tells a caller whose run failed
     /// whether the engine may have changed the database ([`EngineTouch`]).
+    #[allow(clippy::too_many_arguments)]
     async fn run_one_locked(
         &self,
         run: &MigrationRun<'_>,
@@ -1348,6 +1453,7 @@ impl DatabaseService {
         manage_status: bool,
         lens_pending_out: &mut bool,
         engine_touch: &mut EngineTouch,
+        recorded_out: &mut Option<Uuid>,
     ) -> Result<Written<MigrationView>> {
         let d = self.deps();
         let (ctx, db) = (run.ctx, &run.db);
@@ -1483,7 +1589,33 @@ impl DatabaseService {
             event,
             take: None,
         };
-        let recorded = d.store.record_migration(ctx, record, &*d.approvals).await;
+        let mut recorded = d
+            .store
+            .record_migration(ctx, record.clone(), &*d.approvals)
+            .await;
+        // A committed `up` without its row would run again (Kimi W-3a-m, 2): try the row
+        // again, and take a row that a lost acknowledgement wrote already.
+        if ran.status == MigrationStatus::Applied {
+            for _ in 0..2 {
+                if recorded.is_ok() {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(200)).await;
+                if let Ok(Some(done)) = d.store.applied_migration(tenant, node, &run.name).await
+                    && done.checksum == sum
+                {
+                    *recorded_out = Some(done.id);
+                    if manage_status {
+                        self.unmark(tenant, node, marked).await;
+                    }
+                    return replay(&done, sum);
+                }
+                recorded = d
+                    .store
+                    .record_migration(ctx, record.clone(), &*d.approvals)
+                    .await;
+            }
+        }
         let (row, entry) = match recorded {
             Ok(v) => v,
             Err(e) => {
@@ -1504,6 +1636,7 @@ impl DatabaseService {
                 return Err(e);
             }
         };
+        *recorded_out = Some(row.id);
         // The classes before the database serves again (Kimi review D-2, 3): queries wait
         // while it is `updating`, so no reader sees a decided column with its unconfirmed class
         // in between.
@@ -1650,7 +1783,11 @@ impl DatabaseService {
                 let sanitized = query::engine_problem(copy, false).to_api();
                 ran.status = MigrationStatus::Failed;
                 ran.sqlstate = sanitized.sqlstate.clone();
-                ran.error = Some(stored_error(&sanitized));
+                ran.error = Some(if rolled_back_by_engine(&inner) {
+                    stored_error(&sanitized)
+                } else {
+                    format!("{OUTCOME_UNKNOWN}: {}", stored_error(&sanitized))
+                });
                 ran.problem = Some(failed_answer(query::engine_problem(
                     *inner,
                     run.engine_text,
