@@ -4,6 +4,7 @@ import { useApi } from '../../api/useApi'
 import { tenantPath, useTenant } from '../../app/tenant'
 import { Loaded, PageBody, useToast } from '../../ui'
 import { trashNodes } from './api'
+import { isIssueNode, issuePath } from '../issues/api'
 import { EmailShareCheck } from './EmailShareCheck'
 import { NodeDetails } from './NodeDetails'
 import { VersionsPanel } from './VersionsPanel'
@@ -34,6 +35,8 @@ export function ItemPage() {
         {(n) =>
           n.kind === 'folder' ? (
             <Navigate to={tenantPath(n.tenant_id, 'files', n.id)} replace />
+          ) : isIssueNode(n) ? (
+            <Navigate to={issuePath(n.tenant_id, n.id)} replace />
           ) : versions ? (
             <VersionsPanel node={n} onClose={() => setVersions(false)} onRestored={node.reload} />
           ) : (

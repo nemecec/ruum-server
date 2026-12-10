@@ -17,6 +17,8 @@ import { FilesPage } from '../pages/files/FilesPage'
 import { SearchPage } from '../pages/files/SearchPage'
 import { SharedPage } from '../pages/files/SharedPage'
 import { TrashPage } from '../pages/files/TrashPage'
+import { IssuePage } from '../pages/issues/IssuePage'
+import { IssuesPage } from '../pages/issues/IssuesPage'
 import { NotFoundPage } from '../pages/NotFound'
 import { OAuthConsentPage } from '../pages/OAuthConsent'
 import { PlatformPage } from '../pages/platform/PlatformPage'
@@ -75,6 +77,9 @@ export const routes: RouteObject[] = [
               { path: 'apps/:appId', element: <AppPage /> },
               { path: 'apps/:appId/:tab', element: <AppPage /> },
               { path: 'apps/:appId/versions/:deploymentId', element: <DeploymentPage /> },
+              // Issues (card U-4a): space/folder list and board, and one issue page.
+              { path: 'issues', element: <IssuesPage /> },
+              { path: 'issues/:issueId', element: <IssuePage /> },
               { path: 'agents', element: <AgentsPage /> },
               { path: 'agents/connect', element: <ConnectAgentPage /> },
               { path: 'agents/:agentId', element: <AgentPage /> },

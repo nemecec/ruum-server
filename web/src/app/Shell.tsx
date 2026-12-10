@@ -230,7 +230,7 @@ function Header({
   function switchTenant(id: string) {
     // Keep the same section (files, agents, account) when it exists in the other space.
     const section = location.pathname.split('/')[3] ?? 'files'
-    const keep = ['files', 'shared', 'trash', 'agents', 'account', 'search', 'apps'].includes(section) ? section : 'files'
+    const keep = ['files', 'shared', 'trash', 'agents', 'account', 'search', 'apps', 'issues'].includes(section) ? section : 'files'
     navigate(tenantPath(id, keep))
   }
 
