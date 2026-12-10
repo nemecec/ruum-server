@@ -260,11 +260,14 @@ struct Memo<'a> {
     /// at most [`PARENT_MEMO`]), for the scope check of publication markers: one journal read
     /// per node and page, not one per question.
     parents: HashMap<NodeId, Vec<JournalEntry>>,
+    /// Answers of [`Memo::parent_before`] that are older than the kept entries, by node and
+    /// position, so a shared ancestor is read once per page and position.
+    older_parents: HashMap<(NodeId, i64), Option<NodeId>>,
 }
 
 /// How many parent entries of one node [`Memo::parent_before`] keeps; an older question reads
 /// the journal.
-const PARENT_MEMO: u32 = 16;
+const PARENT_MEMO: u32 = 64;
 
 /// The time a node spent in the trash, from the journal: the `node.trashed` entry that took it
 /// out of the tree (its own, or the one of an ancestor), and the entry that ended it (a restore
@@ -349,7 +352,12 @@ impl Memo<'_> {
         if entries.len() < PARENT_MEMO as usize {
             return Ok(None);
         }
-        self.journal.last_parent(self.ctx, node, before).await
+        if let Some(p) = self.older_parents.get(&(node, before)) {
+            return Ok(*p);
+        }
+        let p = self.journal.last_parent(self.ctx, node, before).await?;
+        self.older_parents.insert((node, before), p);
+        Ok(p)
     }
 
     /// The parents of `node` just before `before`, nearest first, as the journal knows them, up
@@ -969,6 +977,7 @@ pub async fn list_changes_filtered(
         manager_since: None,
         gone: HashMap::new(),
         parents: HashMap::new(),
+        older_parents: HashMap::new(),
     };
     if let Some(folder) = query.node
         && !memo.can_view(folder).await?
@@ -1020,6 +1029,7 @@ pub async fn list_changes_filtered(
                 memo.member_since = None;
                 memo.gone.clear();
                 memo.parents.clear();
+                memo.older_parents.clear();
                 continue;
             }
         }
