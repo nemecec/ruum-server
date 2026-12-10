@@ -55,10 +55,31 @@
 //!
 //! # Publish
 //!
-//! At publish (`publishAppDeployment`), new migrations run on the live databases in order under
-//! a per-database migration lock after taking one restore point per database
-//! ([`AppService::run_live_migrations`]); already-applied migrations with matching checksums are
-//! skipped (`already_applied`), and a failure restores any earlier migrations of that publish.
+//! At publish (`publishAppDeployment`, card W-3a-m), new migrations run on the live databases
+//! ([`AppService::run_live_migrations`]): the databases in the order of their binding names
+//! (they are independent), within one database in file name order, under the database's
+//! migration lock, after one `before_migration` restore point per database. Already-applied
+//! migrations with matching checksums are skipped (`already_applied`); a name applied with
+//! another text is refused (`409`, hint `migration_changed`).
+//!
+//! Before the live switch the publish checks the targets, the checksums, [`MAX_NEW_RUNS`], the
+//! statement rules and the right to run the pending ones (`manage` on the live database for a
+//! person, the approval's list for an agent). Under each migration lock the pending set is
+//! computed again: a name the check did not see is refused (`409`, hint `approval_stale` for an
+//! agent, `live_migrations_changed` for a person), and a person's `manage` is checked again.
+//!
+//! A failed migration, or a failure after the migrations (the live hooks, the release write),
+//! restores each live database that the publish changed to its restore point, newest first,
+//! as D-4's in-place restore does it (`database.restore_started` with `trigger:
+//! publish_failed`, a `before_restore` safety point that keeps the writes the live app made
+//! during the publish, `database.restored`, the runs `rolled_back` in the transaction of the
+//! outcome). A database is never restored without its safety point: when that point cannot be
+//! made, the database keeps the publish's migrations (rows `applied`). The error's
+//! `details.rollback` tells per database what happened (`restored`, `kept`, `restore_failed`,
+//! `recovering`) with the restore and the safety point; the live deployment does not change.
+//!
+//! The meter counts the runs of the databases that finished their batch, also when a later
+//! step fails and they are restored; the runs of the failing database are not counted.
 //!
 //! # Limits
 //!
@@ -94,8 +115,8 @@ use crate::blobs::{Manifest as BlobManifest, ManifestFormat};
 use crate::databases::DatabaseRow;
 use crate::databases::access::approvals::planned_columns;
 use crate::databases::migrations::{
-    DecidedElsewhere, MigrationRun, PublishMigration, PublishMigrationStatus, PublishRollback,
-    checksum,
+    DecidedElsewhere, MigrationRun, PublishAuth, PublishMigration, PublishMigrationStatus,
+    PublishOf, PublishRollback, checksum,
 };
 use crate::databases::query::rules;
 use crate::error::{ApiError, Error, ErrorCode, Result};
@@ -463,6 +484,112 @@ async fn check_statement_rules(
     Ok(())
 }
 
+/// At most this many archive rereads of publishes ([`AppService::deployment_migrations`]) run
+/// at the same time in one process, and at most [`ARCHIVE_READS_PER_TENANT`] of one tenant; a
+/// read waits at most [`ARCHIVE_READ_WAIT`] for a slot, then gets `503` (Kimi W-3a-m, 6).
+/// Provisional, to be set from a benchmark with the person.
+pub const ARCHIVE_READS: usize = 4;
+/// See [`ARCHIVE_READS`].
+pub const ARCHIVE_READS_PER_TENANT: usize = 2;
+/// See [`ARCHIVE_READS`].
+pub const ARCHIVE_READ_WAIT: std::time::Duration = std::time::Duration::from_secs(30);
+
+static ARCHIVE_SLOTS: std::sync::LazyLock<Arc<tokio::sync::Semaphore>> =
+    std::sync::LazyLock::new(|| Arc::new(tokio::sync::Semaphore::new(ARCHIVE_READS)));
+static ARCHIVE_TENANTS: std::sync::LazyLock<std::sync::Mutex<HashMap<TenantId, usize>>> =
+    std::sync::LazyLock::new(Default::default);
+
+/// A slot of [`ARCHIVE_READS`], given back on drop.
+struct ArchiveRead {
+    tenant: TenantId,
+    _permit: tokio::sync::OwnedSemaphorePermit,
+}
+
+impl ArchiveRead {
+    async fn take(tenant: TenantId) -> Result<Self> {
+        let busy = || {
+            let mut e = ApiError::new(
+                ErrorCode::Unavailable,
+                "too many deployment archives are being read now; try again",
+            );
+            e.retry_after = Some(5);
+            Error::Api(e)
+        };
+        {
+            let mut t = ARCHIVE_TENANTS
+                .lock()
+                .map_err(|_| Error::Internal("archive read slots poisoned".into()))?;
+            let n = t.entry(tenant).or_insert(0);
+            if *n >= ARCHIVE_READS_PER_TENANT {
+                return Err(busy());
+            }
+            *n += 1;
+        }
+        let release_tenant = || {
+            if let Ok(mut t) = ARCHIVE_TENANTS.lock()
+                && let Some(n) = t.get_mut(&tenant)
+            {
+                *n -= 1;
+                if *n == 0 {
+                    t.remove(&tenant);
+                }
+            }
+        };
+        match tokio::time::timeout(ARCHIVE_READ_WAIT, ARCHIVE_SLOTS.clone().acquire_owned()).await {
+            Ok(Ok(permit)) => Ok(Self {
+                tenant,
+                _permit: permit,
+            }),
+            _ => {
+                release_tenant();
+                Err(busy())
+            }
+        }
+    }
+}
+
+impl Drop for ArchiveRead {
+    fn drop(&mut self) {
+        if let Ok(mut t) = ARCHIVE_TENANTS.lock()
+            && let Some(n) = t.get_mut(&self.tenant)
+        {
+            *n -= 1;
+            if *n == 0 {
+                t.remove(&self.tenant);
+            }
+        }
+    }
+}
+
+/// The pending migration names per live database that a publish's preflight checked.
+pub(super) type LivePending = HashMap<NodeId, std::collections::HashSet<String>>;
+
+/// Adds `details.rollback` (one entry per live database that the failed publish had changed,
+/// [`crate::databases::migrations::PublishRestore::details`]) to the error of a failed publish (card W-3a-m, review 3): a
+/// client sees whether the live databases were restored, and where writes made during the
+/// publish are kept (the safety point), or that a database keeps the publish's migrations.
+pub(super) fn with_rollback(err: Error, report: Vec<Value>) -> Error {
+    if report.is_empty() {
+        return err;
+    }
+    match err {
+        Error::Api(mut a) => {
+            let mut details = a.details.map(|d| *d).unwrap_or_else(|| json!({}));
+            if let Some(obj) = details.as_object_mut() {
+                obj.insert("rollback".into(), Value::Array(report));
+            }
+            a.details = Some(Box::new(details));
+            Error::Api(a)
+        }
+        other => {
+            let rollback = Value::Array(report);
+            tracing::error!(%rollback, error = %other,
+                "a failed publish restored live databases; the answer has no details");
+            other
+        }
+    }
+}
+
 /// Result of applying a publish deployment's migrations on its live databases.
 #[derive(Clone, Debug, Default)]
 pub(super) struct LiveMigrationsRun {
@@ -554,7 +681,7 @@ pub(super) fn run_failed(m: &PlannedMigration, err: &Error) -> StageError {
             e
         }
         other => {
-            tracing::warn!(error = %other, migration = %m.name, "a preview migration did not run");
+            tracing::warn!(error = %other, migration = %m.name, "a migration did not run");
             stage_error(
                 "migrations_failed",
                 ErrorCode::Internal,
@@ -581,14 +708,14 @@ fn changed(m: &PlannedMigration) -> StageError {
 
 /// The stage error when the migrations of one deployment ran longer than their budget
 /// ([`MIGRATIONS_BUDGET`]); the rest did not run.
-fn over_budget(m: &PlannedMigration, budget: std::time::Duration) -> StageError {
+fn over_budget(m: &PlannedMigration, budget: std::time::Duration, of: &str) -> StageError {
     stage_error(
         "migrations_timed_out",
         ErrorCode::StatementTimeout,
         Some("migrations_too_slow".into()),
         format!(
-            "the migrations of this preview ran longer than {} s in all; migration {} and the \
-             ones after it did not run",
+            "the migrations of {of} ran longer than {} s in all; migration {} and the ones \
+             after it did not run",
             budget.as_secs(),
             m.name
         ),
@@ -700,17 +827,25 @@ impl AppService {
                 "the deployment archive exceeds the plan archive limit",
             )));
         }
+        // Bounded per tenant and per process (Kimi W-3a-m, 6): an agent that asks for the
+        // approval of one publish again and again rereads the archive each time.
+        let _slot = ArchiveRead::take(tenant).await?;
         let blob_manifest = BlobManifest::decode(ManifestFormat::ChunksV1, &dep.archive.chunks)?;
-        let chunks: Vec<bytes::Bytes> = crate::blobs::logic::stream_chunks(
+        let mut stream = std::pin::pin!(crate::blobs::logic::stream_chunks(
             self.deps.blobs.clone(),
             tenant,
             blob_manifest.chunks,
             None,
-        )
-        .try_collect()
-        .await?;
+        ));
+        // One buffer of the stored size; more bytes than that fail at once.
         let mut bytes = Vec::with_capacity(size);
-        for c in chunks {
+        while let Some(c) = stream.try_next().await? {
+            if bytes.len() + c.len() > size {
+                return Err(Error::Internal(format!(
+                    "the archive of deployment {} is longer than its stored size",
+                    dep.id
+                )));
+            }
             bytes.extend_from_slice(&c);
         }
         if bytes.len() != size || *blake3::hash(&bytes).as_bytes() != dep.archive.content_hash {
@@ -819,15 +954,19 @@ impl AppService {
     /// site files: verifies target live databases, checks checksums and [`MAX_NEW_RUNS`], enforces
     /// `manage` (for a person) or approval coverage (for an agent) when any migration is new, and
     /// checks statement rules.
+    ///
+    /// Returns the pending names per live database: the batch of each database runs only
+    /// these, checked again under its migration lock ([`PublishAuth`]).
     pub(super) async fn preflight_live_migrations(
         &self,
         ctx: &Context,
         resolved: &[Resolved],
         migrations: &[PlannedMigration],
         approved: Option<&ApprovedMigrations>,
-    ) -> Result<()> {
+    ) -> Result<LivePending> {
+        let mut allowed = LivePending::new();
         if migrations.is_empty() {
-            return Ok(());
+            return Ok(allowed);
         }
         let is_user = ctx.actor.is_user();
         if !is_user && approved.is_none() {
@@ -865,6 +1004,10 @@ impl AppService {
             if pending.is_empty() {
                 continue;
             }
+            allowed
+                .entry(live_db.node_id)
+                .or_default()
+                .extend(pending.iter().map(|m| m.name.clone()));
             if is_user {
                 if authz::require(
                     &*self.deps.authz,
@@ -920,12 +1063,17 @@ impl AppService {
                     .map_err(|e| stage_to_api(e, None))?;
             }
         }
-        Ok(())
+        Ok(allowed)
     }
 
     /// Runs `migrations` on the bound live databases in order, recording [`PublishRollback`]
     /// entries in `rollbacks`. If any migration fails or the budget is exhausted, rolls back any
     /// previously completed databases of this publish before returning `Err`.
+    ///
+    /// The databases run in the order of their binding names (they are independent); within one
+    /// database the migrations run in file name order. `allowed`: the pending names of the
+    /// preflight per database ([`PublishAuth`]). A failure answers with the stage error, its
+    /// `details.rollback` telling per database what the rollback did ([`crate::databases::migrations::PublishRestore`]).
     #[allow(clippy::too_many_arguments)]
     pub(super) async fn run_live_migrations(
         &self,
@@ -935,6 +1083,7 @@ impl AppService {
         resolved: &[Resolved],
         migrations: &[PlannedMigration],
         approved: Option<&ApprovedMigrations>,
+        allowed: &LivePending,
         rollbacks: &mut Vec<PublishRollback>,
     ) -> Result<LiveMigrationsRun> {
         if migrations.is_empty() {
@@ -954,6 +1103,11 @@ impl AppService {
         let deadline = std::time::Instant::now() + budget;
         let mut runs = Vec::with_capacity(migrations.len());
         let mut applied_count = 0usize;
+        let publish = PublishOf {
+            app_id: app,
+            deployment_id: deployment,
+        };
+        let none = std::collections::HashSet::new();
 
         for (live_db, list) in targets {
             let batch: Vec<PublishMigration> = list
@@ -977,6 +1131,10 @@ impl AppService {
                     classes,
                 }
             });
+            let auth = PublishAuth {
+                allowed_new: allowed.get(&live_db.node_id).unwrap_or(&none),
+                require_manage: is_user,
+            };
             let batch_res = db_bindings
                 .databases
                 .run_publish_batch(
@@ -986,6 +1144,8 @@ impl AppService {
                     is_user,
                     is_user,
                     decided.as_ref(),
+                    auth,
+                    publish,
                     deadline,
                 )
                 .await;
@@ -1012,8 +1172,17 @@ impl AppService {
                     }
                 }
                 Err(batch_err) => {
-                    self.rollback_live_migrations(ctx, std::mem::take(rollbacks))
-                        .await;
+                    // The failing database first (its batch restored itself), then the
+                    // databases that finished, newest first.
+                    let mut report: Vec<Value> = batch_err
+                        .restore
+                        .iter()
+                        .map(|r| r.details(live_db.node_id))
+                        .collect();
+                    report.extend(
+                        self.rollback_live_migrations(ctx, publish, std::mem::take(rollbacks))
+                            .await,
+                    );
                     if applied_count > 0 {
                         self.record_migrations_meter(
                             ctx,
@@ -1024,26 +1193,18 @@ impl AppService {
                         .await;
                     }
                     let m = list[batch_err.index];
-                    if batch_err.over_budget {
-                        return Err(stage_to_api(over_budget(m, budget), None));
-                    }
-                    if let Error::Api(a) = &batch_err.error
-                        && a.code == ErrorCode::Conflict
-                        && let Ok(Some(done)) = db_bindings
-                            .databases
-                            .deps()
-                            .store
-                            .applied_migration(ctx.tenant, live_db.node_id, &m.name)
-                            .await
-                        && done.checksum != checksum(&m.up)
-                    {
-                        return Err(stage_to_api(changed(m), None));
-                    }
-                    let retry_after = match &batch_err.error {
-                        Error::Api(a) => a.retry_after,
-                        _ => None,
+                    let err = if batch_err.over_budget {
+                        stage_to_api(over_budget(m, budget, "this publish"), None)
+                    } else if batch_err.changed {
+                        stage_to_api(changed(m), None)
+                    } else {
+                        let retry_after = match &batch_err.error {
+                            Error::Api(a) => a.retry_after,
+                            _ => None,
+                        };
+                        stage_to_api(run_failed(m, &batch_err.error), retry_after)
                     };
-                    return Err(stage_to_api(run_failed(m, &batch_err.error), retry_after));
+                    return Err(with_rollback(err, report));
                 }
             }
         }
@@ -1057,18 +1218,29 @@ impl AppService {
         })
     }
 
-    /// Restores any live databases modified during a publish that later failed (in reverse order).
+    /// Restores the live databases that a publish changed before it failed, newest first (two
+    /// bindings of one database undo in reverse order). Returns one `details.rollback` entry per
+    /// database ([`crate::databases::migrations::PublishRestore::details`], with the publish's `migration_ids`).
     pub(super) async fn rollback_live_migrations(
         &self,
         ctx: &Context,
+        publish: PublishOf,
         rollbacks: Vec<PublishRollback>,
-    ) {
+    ) -> Vec<Value> {
         let Some(db_bindings) = self.db() else {
-            return;
+            return Vec::new();
         };
+        let mut report = Vec::with_capacity(rollbacks.len());
         for rb in rollbacks.into_iter().rev() {
-            db_bindings.databases.rollback_publish_batch(ctx, &rb).await;
+            let r = db_bindings
+                .databases
+                .rollback_publish_batch(ctx, &rb, publish)
+                .await;
+            let mut entry = r.details(rb.node_id);
+            entry["migration_ids"] = json!(rb.migration_ids);
+            report.push(entry);
         }
+        report
     }
 
     /// Resolves each migration binding in `migrations` to its target live database row (non-branch,
@@ -1133,7 +1305,7 @@ impl AppService {
             let store = databases.deps().store.clone();
             for m in list {
                 if started.elapsed() >= budget {
-                    return Err(over_budget(m, budget));
+                    return Err(over_budget(m, budget, "this preview"));
                 }
                 // The branch and the deployer's rights again before each migration: a branch
                 // trashed or a right revoked during the stage stops it (review of W-2d, Kimi 2).

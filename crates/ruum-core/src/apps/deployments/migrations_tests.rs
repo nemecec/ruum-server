@@ -500,6 +500,110 @@ impl World {
         out
     }
 
+    /// The journal of a failed publish's restore of `live` (review W-3a-m 2): the
+    /// `database.restore_started` entry names the trigger, the restore point, the safety point
+    /// of `entry` (a `details.rollback` item) and the migration rows; `database.restored`
+    /// names the rows now `rolled_back`; a `database_restores` job is finished.
+    async fn assert_publish_restore(&self, live: NodeId, entry: &Value, ids: &[Uuid]) {
+        let started = self
+            .s
+            .journal
+            .node_entries(
+                &self.a(),
+                live,
+                i64::MAX,
+                &[EventType::DatabaseRestoreStarted],
+                10,
+            )
+            .await
+            .unwrap();
+        let started = started
+            .iter()
+            .find(|e| e.data["restore_id"] == entry["restore_id"])
+            .unwrap_or_else(|| panic!("no restore_started for {entry}: {started:?}"));
+        assert_eq!(
+            started.data["trigger"], "publish_failed",
+            "{:?}",
+            started.data
+        );
+        assert_eq!(started.data["target"], "in_place");
+        assert_eq!(
+            started.data["safety_restore_point_id"],
+            entry["safety_restore_point_id"]
+        );
+        assert_eq!(started.data["migration_ids"], json!(ids));
+        assert!(started.data["deployment_id"].is_string());
+        let points = self
+            .s
+            .databases
+            .deps()
+            .store
+            .points(self.team.id, live, None, 100, None)
+            .await
+            .unwrap();
+        let safety = points
+            .iter()
+            .find(|p| json!(p.id) == entry["safety_restore_point_id"])
+            .expect("the safety point of the rollback");
+        assert_eq!(safety.reason, "before_restore");
+        let point: Uuid = serde_json::from_value(started.data["restore_point_id"].clone()).unwrap();
+        assert_eq!(
+            points
+                .iter()
+                .find(|p| p.id == point)
+                .map(|p| p.reason.as_str()),
+            Some("before_migration")
+        );
+        let restored = self
+            .s
+            .journal
+            .node_entries(
+                &self.a(),
+                live,
+                i64::MAX,
+                &[EventType::DatabaseRestored],
+                10,
+            )
+            .await
+            .unwrap();
+        let restored = restored
+            .iter()
+            .find(|e| e.data["restore_id"] == entry["restore_id"])
+            .unwrap_or_else(|| panic!("no restored for {entry}: {restored:?}"));
+        assert_eq!(restored.data["migration_ids"], json!(ids));
+    }
+
+    /// Restores `point` of `live` into a new database (D-4) and gives its node once it serves.
+    async fn restored_copy(&self, live: NodeId, point: Uuid) -> NodeId {
+        let copy = self
+            .s
+            .databases
+            .restore_database(
+                &self.a(),
+                live,
+                crate::databases::backups::RestoreRequest {
+                    at: None,
+                    restore_point_id: Some(point),
+                    target: crate::databases::backups::Target::NewNode,
+                    name: Some(format!("copy {}", Uuid::now_v7().simple())),
+                },
+                "https://ruum.test",
+            )
+            .await
+            .unwrap()
+            .value
+            .node
+            .id;
+        for _ in 0..600 {
+            let db = self.s.databases.get(&self.a(), copy).await.unwrap();
+            if db.status.state == ProviderState::Ready {
+                return copy;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        panic!("the restored copy {copy} does not serve");
+    }
+
     fn meter(&self, app: NodeId, actor: Actor) -> i64 {
         self.usage.total(
             self.team.id,
@@ -989,6 +1093,12 @@ async fn a_failed_publish_leaves_live_as_it_was(w: &World, live: NodeId) -> Vec<
     );
     assert_eq!(details["stage"], "migrations", "{details}");
     assert_eq!(details["migration"], "0003_unique_names", "{details}");
+    // The answer says that the live database was restored, and where the writes made during
+    // the publish are kept (review W-3a-m 3).
+    let rollback = details["rollback"].as_array().cloned().unwrap_or_default();
+    assert_eq!(rollback.len(), 1, "{details}");
+    assert_eq!(rollback[0]["database_id"], json!(live), "{details}");
+    assert_eq!(rollback[0]["outcome"], "restored", "{details}");
     // The live deployment and the live database are as they were.
     assert_eq!(
         w.s.apps
@@ -1041,6 +1151,9 @@ async fn a_failed_publish_leaves_live_as_it_was(w: &World, live: NodeId) -> Vec<
         1,
         "{reasons:?}"
     );
+    let beds_id = hist.iter().find(|m| m.name == "0002_beds").unwrap().id;
+    w.assert_publish_restore(live, &rollback[0], &[beds_id])
+        .await;
 
     // The live data fixed, the same preview publishes: 0002 and 0003 run, 0001 does not.
     w.live_sql(live, "delete from plants where id = 2").await;
@@ -1111,6 +1224,403 @@ async fn a_failed_second_migration_at_publish_leaves_live_as_it_was() {
     let w = world().await;
     let live = w.database(w.data, "Shop").await;
     a_failed_publish_leaves_live_as_it_was(&w, live).await;
+}
+
+/// A live hook that writes a row to the live database (a write of the live app while the
+/// publish runs, after the publish's restore point), then fails the release.
+struct WriteThenRefuse {
+    engine: Arc<dyn ruum_dbengine::DatabaseEngine>,
+    role: ruum_dbengine::RoleRef,
+    key: ruum_dbengine::PseudonymKey,
+}
+
+#[async_trait::async_trait]
+impl crate::apps::deployments::LiveReleaseHook for WriteThenRefuse {
+    async fn live_changed(
+        &self,
+        _tenant: TenantId,
+        _app: NodeId,
+        _before: Option<&Value>,
+        _after: &Value,
+        _actor: &Actor,
+    ) -> crate::error::Result<()> {
+        self.engine
+            .execute(
+                &self.role,
+                &self.key,
+                &ruum_dbengine::StatementRequest {
+                    sql: "insert into plants (id, name) values (7, 'late')".into(),
+                    params: vec![],
+                    mode: ruum_dbengine::StatementMode::Write,
+                    timeout: Duration::from_secs(30),
+                    max_rows: 10,
+                    max_bytes: None,
+                },
+            )
+            .await
+            .unwrap();
+        Err(Error::Api(crate::error::ApiError::new(
+            crate::error::ErrorCode::Conflict,
+            "the hook refuses the release",
+        )))
+    }
+}
+
+/// Review W-3a-m 6: a failure *after* the migrations (a live hook) restores the live database
+/// to the publish's restore point: the publish answers with the hook's error and
+/// `details.rollback` (restored, with the safety point), the run is `rolled_back`, the live
+/// deployment does not change, and the journal tells it. The hook wrote a row after the
+/// publish's restore point: it is not on live after the rollback, and a D-4 restore of the
+/// safety point brings it back (with the migration's table). Returns the databases it made.
+async fn a_failure_after_the_migrations_restores_live(w: &World, live: NodeId) -> Vec<NodeId> {
+    let app = w.app(w.data, "Hooked app").await;
+    let y = yaml("db", live, "edit");
+    let d1 = w
+        .run(&w.a(), app, &y, &[("0001_plants.sql", PLANTS)], None)
+        .await;
+    let Published::Live(live1) =
+        w.s.apps
+            .publish_deployment(
+                &w.a(),
+                app,
+                d1.id,
+                PublishDeployment::default(),
+                "https://ruum.test",
+            )
+            .await
+            .unwrap()
+    else {
+        panic!("expected live v1");
+    };
+    let d2 = w
+        .run(
+            &w.a(),
+            app,
+            &y,
+            &[("0001_plants.sql", PLANTS), ("0002_beds.sql", BEDS)],
+            None,
+        )
+        .await;
+    assert_eq!(d2.state, DeploymentState::Ready, "{:?}", d2.stages);
+    let mut made = vec![
+        w.branch_of(d1.id, "db").await,
+        w.branch_of(d2.id, "db").await,
+    ];
+    let row =
+        w.s.databases
+            .deps()
+            .store
+            .get(w.team.id, live)
+            .await
+            .unwrap()
+            .unwrap();
+    w.s.apps.add_live_hook(Arc::new(WriteThenRefuse {
+        engine: w.s.database_engines.get(row.engine).unwrap().clone(),
+        role: ruum_dbengine::RoleRef::new(row.database_ref(), ruum_dbengine::RoleKind::Owner)
+            .unwrap(),
+        key: w
+            .s
+            .tenant_keys
+            .engine_key(w.team.id, row.key_node_id)
+            .await
+            .unwrap(),
+    }));
+    let err =
+        w.s.apps
+            .publish_deployment(
+                &w.a(),
+                app,
+                d2.id,
+                PublishDeployment::default(),
+                "https://ruum.test",
+            )
+            .await
+            .unwrap_err();
+    let (status, _, _, details) = refusal(&err);
+    assert_eq!(status, 409, "{err:?}");
+    let rollback = details["rollback"].as_array().cloned().unwrap_or_default();
+    assert_eq!(rollback.len(), 1, "{details}");
+    assert_eq!(rollback[0]["outcome"], "restored", "{details}");
+    let beds = w
+        .migrations(live)
+        .await
+        .into_iter()
+        .find(|m| m.name == "0002_beds")
+        .unwrap();
+    assert_eq!(beds.status, MigrationStatus::RolledBack);
+    assert_eq!(rollback[0]["migration_ids"], json!([beds.id]), "{details}");
+    assert_eq!(w.tables(live).await, ["plants"]);
+    assert!(w.live_sql(live, "select id from plants").await.is_empty());
+    assert_eq!(
+        w.s.apps
+            .store()
+            .get_app(w.team.id, app)
+            .await
+            .unwrap()
+            .unwrap()
+            .live_deployment_id,
+        Some(live1.id)
+    );
+    w.assert_publish_restore(live, &rollback[0], &[beds.id])
+        .await;
+    // The late write is kept in the safety point.
+    let safety: Uuid =
+        serde_json::from_value(rollback[0]["safety_restore_point_id"].clone()).unwrap();
+    let copy = w.restored_copy(live, safety).await;
+    assert_eq!(w.tables(copy).await, ["beds", "plants"]);
+    assert_eq!(w.live_sql(copy, "select id from plants").await.len(), 1);
+    made.push(copy);
+    made
+}
+
+#[tokio::test]
+async fn a_failure_after_the_migrations_restores_live_on_memory() {
+    let w = world().await;
+    let live = w.database(w.data, "Shop").await;
+    a_failure_after_the_migrations_restores_live(&w, live).await;
+}
+
+/// Review W-3a-m 6: two bindings of one deployment on the same live database, the second
+/// batch failing after one of its migrations ran: the second batch restores itself, then the
+/// first is restored, newest first; both runs are `rolled_back`, the failed one `failed`.
+#[tokio::test]
+async fn two_bindings_of_one_database_are_undone_in_reverse_order() {
+    let w = world().await;
+    let live = w.database(w.data, "Shop").await;
+    let app = w.app(w.data, "Two bindings").await;
+    let one = yaml("db", live, "edit");
+    let d1 = w
+        .run(&w.a(), app, &one, &[("0001_plants.sql", PLANTS)], None)
+        .await;
+    w.s.apps
+        .publish_deployment(
+            &w.a(),
+            app,
+            d1.id,
+            PublishDeployment::default(),
+            "https://ruum.test",
+        )
+        .await
+        .unwrap();
+    let two = format!(
+        "runtime: static\nbindings:\n  a:\n    node: \"node:{live}\"\n    role: edit\n  \
+         b:\n    node: \"node:{live}\"\n    role: edit\nmigrations:\n  a: ma/\n  b: mb/\n"
+    );
+    let d2 = w
+        .deploy_files(
+            &w.a(),
+            app,
+            &[
+                ("app.yaml", two.as_bytes()),
+                ("index.html", INDEX),
+                ("ma/0001_plants.sql", PLANTS.as_bytes()),
+                ("ma/0002_beds.sql", BEDS.as_bytes()),
+                (
+                    "mb/0003_seeds.sql",
+                    b"create table seeds (id integer primary key)\n",
+                ),
+                ("mb/0004_unique_names.sql", UNIQUE_NAMES.as_bytes()),
+            ],
+            None,
+        )
+        .await
+        .unwrap();
+    let d2 = w.settled(&w.a(), app, d2.id).await;
+    assert_eq!(d2.state, DeploymentState::Ready, "{:?}", d2.stages);
+    w.live_sql(
+        live,
+        "insert into plants (id, name) values (1, 'fern'), (2, 'fern')",
+    )
+    .await;
+    let err =
+        w.s.apps
+            .publish_deployment(
+                &w.a(),
+                app,
+                d2.id,
+                PublishDeployment::default(),
+                "https://ruum.test",
+            )
+            .await
+            .unwrap_err();
+    let (status, code, _, details) = refusal(&err);
+    assert_eq!(
+        (status, code.as_str()),
+        (422, "migration_failed"),
+        "{err:?}"
+    );
+    assert_eq!(details["migration"], "0004_unique_names", "{details}");
+    let rollback = details["rollback"].as_array().cloned().unwrap_or_default();
+    assert_eq!(rollback.len(), 2, "{details}");
+    assert!(
+        rollback.iter().all(|r| r["outcome"] == "restored"),
+        "{details}"
+    );
+    let hist = w.migrations(live).await;
+    let id_of = |name: &str| hist.iter().find(|m| m.name == name).unwrap().id;
+    let status_of = |name: &str| hist.iter().find(|m| m.name == name).unwrap().status;
+    assert_eq!(status_of("0001_plants"), MigrationStatus::Applied);
+    assert_eq!(status_of("0002_beds"), MigrationStatus::RolledBack);
+    assert_eq!(status_of("0003_seeds"), MigrationStatus::RolledBack);
+    assert_eq!(status_of("0004_unique_names"), MigrationStatus::Failed);
+    // The batch of `b` first (it restored itself), then the batch of `a`.
+    w.assert_publish_restore(live, &rollback[0], &[id_of("0003_seeds")])
+        .await;
+    w.assert_publish_restore(live, &rollback[1], &[id_of("0002_beds")])
+        .await;
+    assert_eq!(w.tables(live).await, ["plants"]);
+    assert_eq!(w.live_sql(live, "select id from plants").await.len(), 2);
+}
+
+/// Kimi W-3a-m 1: the batch checks the preflight's authorization again under the migration
+/// lock. A pending migration that the publish did not check (here: an empty allowed set, as
+/// when another publish's rollback made an applied one pending) is refused with `409` and
+/// nothing runs (no restore point); for an agent the hint is `approval_stale`. A person's
+/// `manage` is checked again too: without it, `403` and nothing runs.
+#[tokio::test]
+async fn the_batch_checks_the_authorization_again_under_the_lock() {
+    use crate::databases::migrations::{
+        DecidedElsewhere, PublishAuth, PublishMigration, PublishOf,
+    };
+    let w = world().await;
+    let live = w.database(w.data, "Shop").await;
+    let row =
+        w.s.databases
+            .deps()
+            .store
+            .get(w.team.id, live)
+            .await
+            .unwrap()
+            .unwrap();
+    let batch = [PublishMigration {
+        name: "0001_plants".into(),
+        up: PLANTS.into(),
+        data_classes: Default::default(),
+    }];
+    let publish = PublishOf {
+        app_id: live,
+        deployment_id: Uuid::now_v7(),
+    };
+    let deadline = std::time::Instant::now() + Duration::from_secs(60);
+    let none = std::collections::HashSet::new();
+    let decided = DecidedElsewhere {
+        approval_id: Uuid::now_v7(),
+        decided_by: w.alice,
+        classes: vec![],
+    };
+    let e =
+        w.s.databases
+            .run_publish_batch(
+                &w.a(),
+                &row,
+                &batch,
+                false,
+                false,
+                Some(&decided),
+                PublishAuth {
+                    allowed_new: &none,
+                    require_manage: false,
+                },
+                publish,
+                deadline,
+            )
+            .await
+            .unwrap_err();
+    let (status, _, hint, _) = refusal(&e.error);
+    assert_eq!((status, hint.as_deref()), (409, Some("approval_stale")));
+    assert!(e.restore.is_none());
+    let e =
+        w.s.databases
+            .run_publish_batch(
+                &w.a(),
+                &row,
+                &batch,
+                true,
+                true,
+                None,
+                PublishAuth {
+                    allowed_new: &none,
+                    require_manage: true,
+                },
+                publish,
+                deadline,
+            )
+            .await
+            .unwrap_err();
+    assert_eq!(
+        refusal(&e.error).2.as_deref(),
+        Some("live_migrations_changed")
+    );
+
+    // A person without manage on the database: refused now, although the name is allowed.
+    let bob = w.s.identity.upsert_from_login(&login("bob")).await.unwrap();
+    let (_, token) =
+        w.s.tenants
+            .invite_as(
+                &w.a(),
+                bob.email.clone(),
+                crate::tenants::MemberRole::Member,
+                Some(Role::Edit),
+                None,
+            )
+            .await
+            .unwrap();
+    w.s.tenants
+        .accept_invitation(&Actor::user(bob.id), &token)
+        .await
+        .unwrap();
+    let allowed: std::collections::HashSet<String> = ["0001_plants".to_string()].into();
+    let e =
+        w.s.databases
+            .run_publish_batch(
+                &ctx(w.team.id, bob.id),
+                &row,
+                &batch,
+                true,
+                true,
+                None,
+                PublishAuth {
+                    allowed_new: &allowed,
+                    require_manage: true,
+                },
+                publish,
+                deadline,
+            )
+            .await
+            .unwrap_err();
+    assert_eq!(refusal(&e.error).0, 403);
+    assert!(w.tables(live).await.is_empty());
+    assert!(w.migrations(live).await.is_empty());
+    let points =
+        w.s.databases
+            .deps()
+            .store
+            .points(w.team.id, live, None, 10, None)
+            .await
+            .unwrap();
+    assert!(points.is_empty(), "{points:?}");
+
+    // The same batch with the authorization: it runs.
+    let ok =
+        w.s.databases
+            .run_publish_batch(
+                &w.a(),
+                &row,
+                &batch,
+                true,
+                true,
+                None,
+                PublishAuth {
+                    allowed_new: &allowed,
+                    require_manage: true,
+                },
+                publish,
+                deadline,
+            )
+            .await
+            .unwrap();
+    assert!(ok.rollback.is_some());
+    assert_eq!(w.tables(live).await, ["plants"]);
 }
 
 /// Changed migration checksum on publish is refused (`409 conflict`, hint `migration_changed`),
@@ -1432,6 +1942,167 @@ async fn rollback_across_migration_requires_force() {
         panic!("expected forced rollback");
     };
     assert_eq!(rolled_back.state, DeploymentState::Live);
+    assert_eq!(w.tables(live).await, ["plants"]);
+}
+
+/// Review W-3a-m 6: `restoreVersion` has no `force`, so a restore of a version older than a
+/// release that ran migrations is always refused (`409`, hint `force_rollback`).
+#[tokio::test]
+async fn restore_version_across_a_migration_is_refused() {
+    let w = world().await;
+    let live = w.database(w.data, "Shop").await;
+    let app = w.app(w.data, "Shop app").await;
+    let v1_preview = w.run(&w.a(), app, "runtime: static\n", &[], None).await;
+    let Published::Live(v1_live) =
+        w.s.apps
+            .publish_deployment(
+                &w.a(),
+                app,
+                v1_preview.id,
+                PublishDeployment::default(),
+                "https://ruum.test",
+            )
+            .await
+            .unwrap()
+    else {
+        panic!("expected v1 live");
+    };
+    let v2_preview = w
+        .run(
+            &w.a(),
+            app,
+            &yaml("db", live, "edit"),
+            &[("0001_plants.sql", PLANTS)],
+            None,
+        )
+        .await;
+    w.s.apps
+        .publish_deployment(
+            &w.a(),
+            app,
+            v2_preview.id,
+            PublishDeployment::default(),
+            "https://ruum.test",
+        )
+        .await
+        .unwrap();
+    let version = v1_live.version_id.expect("a live deployment has a version");
+    let e =
+        w.s.apps
+            .restore_version(&w.a(), app, version)
+            .await
+            .unwrap_err();
+    let (status, _, hint, details) = refusal(&e);
+    assert_eq!(
+        (status, hint.as_deref()),
+        (409, Some("force_rollback")),
+        "{e:?}"
+    );
+    assert_eq!(details["force_required"], true);
+    assert_eq!(w.tables(live).await, ["plants"]);
+}
+
+/// Review W-3a-m 1, Kimi 7: an agent's approval is bound to `force`. A rollback across a
+/// release that ran migrations is refused without `force`; with it the approval shows
+/// `changes.force: true`, and its use without `force` is refused. An approval asked for a
+/// rollback that crossed no such release is refused when a release with migrations came in
+/// between and the agent now sends `force` (the person approved a different risk).
+#[tokio::test]
+async fn an_agents_rollback_approval_is_bound_to_force() {
+    let w = world().await;
+    let live = w.database(w.data, "Shop").await;
+    let app = w.app(w.data, "Shop app").await;
+    let agent = w.agent(Role::Edit).await;
+    let publish = |c: Context, dep: Uuid, approval_id: Option<Uuid>, force: bool| {
+        let s = w.s.apps.clone();
+        async move {
+            s.publish_deployment(
+                &c,
+                app,
+                dep,
+                PublishDeployment { approval_id, force },
+                "https://ruum.test",
+            )
+            .await
+        }
+    };
+    let live_of = |p: crate::error::Result<Published>| match p.unwrap() {
+        Published::Live(d) => *d,
+        Published::ApprovalRequired(b) => panic!("expected live: {b}"),
+    };
+    let approval_of = |p: crate::error::Result<Published>| match p.unwrap() {
+        Published::ApprovalRequired(b) => b["approval"].clone(),
+        Published::Live(_) => panic!("expected an approval request"),
+    };
+    let v1 = w.run(&w.a(), app, "runtime: static\n", &[], None).await;
+    let v1_live = live_of(publish(w.a(), v1.id, None, false).await);
+    let v2 = w.run(&w.a(), app, "runtime: static\n", &[], None).await;
+    live_of(publish(w.a(), v2.id, None, false).await);
+
+    // Asked while nothing crossed: no `force` in the changes.
+    let early = approval_of(publish(agent.clone(), v1_live.id, None, true).await);
+    assert!(early["changes"].get("force").is_none(), "{early}");
+    let early_id: Uuid = serde_json::from_value(early["id"].clone()).unwrap();
+    w.s.apps
+        .decide_approval(
+            &w.s,
+            &w.a(),
+            app,
+            early_id,
+            serde_json::from_value(json!({ "decision": "approve" })).unwrap(),
+            "https://ruum.test",
+        )
+        .await
+        .unwrap();
+
+    // A release that runs a migration comes in between.
+    let v3 = w
+        .run(
+            &w.a(),
+            app,
+            &yaml("db", live, "edit"),
+            &[("0001_plants.sql", PLANTS)],
+            None,
+        )
+        .await;
+    live_of(publish(w.a(), v3.id, None, false).await);
+    let e = publish(agent.clone(), v1_live.id, Some(early_id), true)
+        .await
+        .unwrap_err();
+    let (status, _, hint, _) = refusal(&e);
+    assert_eq!(
+        (status, hint.as_deref()),
+        (409, Some("approval_stale")),
+        "{e:?}"
+    );
+
+    // Without force: refused before any approval.
+    let e = publish(agent.clone(), v1_live.id, None, false)
+        .await
+        .unwrap_err();
+    assert_eq!(refusal(&e).2.as_deref(), Some("force_rollback"));
+    // With force: the approval shows it.
+    let forced = approval_of(publish(agent.clone(), v1_live.id, None, true).await);
+    assert_eq!(forced["changes"]["force"], true, "{forced}");
+    let forced_id: Uuid = serde_json::from_value(forced["id"].clone()).unwrap();
+    w.s.apps
+        .decide_approval(
+            &w.s,
+            &w.a(),
+            app,
+            forced_id,
+            serde_json::from_value(json!({ "decision": "approve" })).unwrap(),
+            "https://ruum.test",
+        )
+        .await
+        .unwrap();
+    // Its use without force is refused; with force it goes live and the database stays.
+    let e = publish(agent.clone(), v1_live.id, Some(forced_id), false)
+        .await
+        .unwrap_err();
+    assert_eq!(refusal(&e).2.as_deref(), Some("force_rollback"));
+    let rolled = live_of(publish(agent.clone(), v1_live.id, Some(forced_id), true).await);
+    assert_eq!(rolled.state, DeploymentState::Live);
     assert_eq!(w.tables(live).await, ["plants"]);
 }
 
@@ -1805,6 +2476,10 @@ async fn live_publish_migrations_and_rollback_on_the_data_cluster() {
     let agents_db = w.database(w.data, "Agent shop").await;
     made.push(an_approved_agent_publish_runs_the_migrations(&w, agents_db, true).await);
     made.extend([live, agents_db]);
+    // Last: its hook refuses every later release of this world.
+    let hooked = w.database(w.data, "Hooked shop").await;
+    made.extend(a_failure_after_the_migrations_restores_live(&w, hooked).await);
+    made.push(hooked);
     pg_drop(&w, &made).await;
 }
 

@@ -1493,35 +1493,32 @@ async fn postgres_store_keeps_migrations_per_tenant(pool: sqlx::PgPool) {
             .await
             .unwrap();
     assert_eq!((reason.as_str(), actor), (RESTORE_POINT_REASON, user_a));
-    // Rollback marking: tenant isolation, node scoping, non-applied untouched, partial index free.
-    assert_eq!(
+    // W-3a-m: the outcome of a failed publish's restore marks the publish's rows `rolled_back`
+    // in the transaction that records it: a failed outcome changes nothing, and a row that is
+    // not applied stays as it is.
+    use crate::databases::backups::BackupStore;
+    let job = |ids: Vec<Uuid>| {
+        crate::databases::backups::RestoreJob::publish_test(a, na, point, UserId(user_a), ids)
+    };
+    let failed_job = job(vec![applied.id, failed[0].id]);
+    store.record_restore(&ca, &failed_job, None).await.unwrap();
+    store
+        .record_worker_outcome(&ca, &failed_job, false)
+        .await
+        .unwrap();
+    assert!(
         store
-            .mark_migrations_rolled_back(b, na, &[applied.id])
+            .applied_migration(a, na, "0001_t")
             .await
-            .unwrap(),
-        0
+            .unwrap()
+            .is_some()
     );
-    assert_eq!(
-        store
-            .mark_migrations_rolled_back(a, nb, &[applied.id])
-            .await
-            .unwrap(),
-        0
-    );
-    assert_eq!(
-        store
-            .mark_migrations_rolled_back(a, na, &[failed[0].id])
-            .await
-            .unwrap(),
-        0
-    );
-    assert_eq!(
-        store
-            .mark_migrations_rolled_back(a, na, &[applied.id])
-            .await
-            .unwrap(),
-        1
-    );
+    let ok_job = job(vec![applied.id, failed[0].id]);
+    store.record_restore(&ca, &ok_job, None).await.unwrap();
+    store
+        .record_worker_outcome(&ca, &ok_job, true)
+        .await
+        .unwrap();
     assert!(
         store
             .applied_migration(a, na, "0001_t")
@@ -1551,10 +1548,11 @@ async fn postgres_store_keeps_migrations_per_tenant(pool: sqlx::PgPool) {
     );
 }
 
-/// W-3a-m: marking applied rows `rolled_back` after an in-place restore (memory store): only
-/// the rows of this tenant and database change, and the name can be applied again.
+/// W-3a-m: the outcome of a failed publish's restore marks its rows `rolled_back` (memory
+/// store): a failed outcome changes nothing, a job of another database changes nothing, and the
+/// name can be applied again.
 #[tokio::test]
-async fn memory_store_mark_migrations_rolled_back() {
+async fn memory_store_marks_rows_with_a_publish_restore() {
     let w = world().await;
     let node = database(&w, "marks", sqlite()).await;
     let other = database(&w, "other", sqlite()).await;
@@ -1566,47 +1564,46 @@ async fn memory_store_mark_migrations_rolled_back() {
         .unwrap());
     let store = db.deps().store.clone();
     let id = done.value.id;
-    assert_eq!(
-        store
-            .mark_migrations_rolled_back(TenantId::new(), node, &[id])
-            .await
-            .unwrap(),
-        0
-    );
-    assert_eq!(
-        store
-            .mark_migrations_rolled_back(w.team.id, other, &[id])
-            .await
-            .unwrap(),
-        0
-    );
-    assert_eq!(
-        store
-            .mark_migrations_rolled_back(w.team.id, node, &[id])
-            .await
-            .unwrap(),
-        1
-    );
-    // A second mark changes nothing (the row is no longer applied).
-    assert_eq!(
-        store
-            .mark_migrations_rolled_back(w.team.id, node, &[id])
-            .await
-            .unwrap(),
-        0
-    );
-    assert!(
+    let point = done.value.restore_point_id.expect("a restore point");
+    let job = |n: NodeId| {
+        crate::databases::backups::RestoreJob::publish_test(w.team.id, n, point, w.alice, vec![id])
+    };
+    let applied = || async {
         store
             .applied_migration(w.team.id, node, "0001_t")
             .await
             .unwrap()
-            .is_none()
-    );
+            .is_some()
+    };
+    let failed = job(node);
+    store.record_restore(&a, &failed, None).await.unwrap();
+    store
+        .record_restore(&a, &failed, Some(false))
+        .await
+        .unwrap();
+    assert!(applied().await);
+    let elsewhere = job(other);
+    store.record_restore(&a, &elsewhere, None).await.unwrap();
+    store
+        .record_restore(&a, &elsewhere, Some(true))
+        .await
+        .unwrap();
+    assert!(applied().await);
+    let ok = job(node);
+    store.record_restore(&a, &ok, None).await.unwrap();
+    store.record_restore(&a, &ok, Some(true)).await.unwrap();
+    assert!(!applied().await);
     let listed = store
         .list_migrations(w.team.id, node, &PageRequest::default())
         .await
         .unwrap();
     assert_eq!(listed.items[0].status, MigrationStatus::RolledBack);
+    // The name runs again (the store test restores no schema, so with another table).
+    ran(db
+        .apply_migration(&a, node, req("0001_t", "create table t2 (id integer)"), "")
+        .await
+        .unwrap());
+    assert!(applied().await);
 }
 
 /// Review D-2, 1: the Postgres migration lock lives on a pool of its own. With the store's main
@@ -2123,4 +2120,17 @@ async fn a_draft_migration_reads_no_catalog_text_without_manage() {
         assert_eq!(v, vec![vec![Cell::Text("a\\".into())]], "{up}");
     }
     pg_drop(&w, &[node, branch]).await;
+}
+
+/// Kimi W-3a-m, 2: only an engine answer that rolled `up` back for sure counts as clean; a
+/// broken connection, an engine fault or a statement that ended the transaction may have
+/// committed, so a publish restores its database after them.
+#[test]
+fn only_a_sure_rollback_of_up_is_clean() {
+    use ruum_dbengine::EngineError as E;
+    assert!(rolled_back_by_engine(&E::Timeout));
+    assert!(rolled_back_by_engine(&E::StatementNotAllowed("x".into())));
+    assert!(!rolled_back_by_engine(&E::NotReady));
+    assert!(!rolled_back_by_engine(&E::Internal("commit".into())));
+    assert!(!rolled_back_by_engine(&E::TransactionEnded));
 }

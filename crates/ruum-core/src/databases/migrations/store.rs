@@ -271,31 +271,6 @@ pub(crate) fn mem_copy_applied(
     migrations.extend(copies);
 }
 
-/// Marks `ids` (applied migrations of `node`) `rolled_back` in the memory store.
-pub(crate) fn mem_mark_rolled_back(
-    s: &MemoryDatabaseStore,
-    tenant: TenantId,
-    node: NodeId,
-    ids: &[Uuid],
-) -> usize {
-    if ids.is_empty() {
-        return 0;
-    }
-    let mut inner = s.lock();
-    let mut changed = 0;
-    for m in &mut inner.migrations {
-        if m.tenant_id == tenant
-            && m.node_id == node
-            && ids.contains(&m.id)
-            && m.status == MigrationStatus::Applied
-        {
-            m.status = MigrationStatus::RolledBack;
-            changed += 1;
-        }
-    }
-    changed
-}
-
 // ---------------------------------------------------------------------------- postgres
 
 struct PgLock(sqlx::Transaction<'static, sqlx::Postgres>);
@@ -593,30 +568,4 @@ pub(crate) async fn pg_clear_lens_pending(
     .rows_affected();
     tx.commit().await?;
     Ok(n == 1)
-}
-
-/// Marks `ids` (applied migrations of `node`) `rolled_back` in Postgres.
-pub(crate) async fn pg_mark_rolled_back(
-    pool: &sqlx::PgPool,
-    tenant: TenantId,
-    node: NodeId,
-    ids: &[Uuid],
-) -> Result<usize> {
-    if ids.is_empty() {
-        return Ok(0);
-    }
-    let mut tx = crate::journal::postgres::begin_tenant(pool, tenant).await?;
-    let n = sqlx::query(
-        "update database_migrations \
-         set status = 'rolled_back' \
-         where tenant_id = $1 and node_id = $2 and id = any($3) and status = 'applied'",
-    )
-    .bind(tenant.0)
-    .bind(node.0)
-    .bind(ids)
-    .execute(&mut *tx)
-    .await?
-    .rows_affected();
-    tx.commit().await?;
-    Ok(usize::try_from(n).unwrap_or(usize::MAX))
 }

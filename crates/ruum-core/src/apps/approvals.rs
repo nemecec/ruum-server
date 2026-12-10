@@ -292,6 +292,8 @@ const CHANGE_KEYS: &[&str] = &[
     "secrets_missing",
     "migrations",
     "planned_columns",
+    // Present (`true`) only for a forced rollback across a release that ran migrations.
+    "force",
 ];
 
 fn same_changes(a: &Value, b: &Value) -> bool {
@@ -671,11 +673,17 @@ impl AppService {
     /// What an agent's publish request of `dep` computes now (module docs): `changes` against
     /// the live deployment of `app`, the preview's binding targets and the manifest hash. The
     /// request stores it; the use compares it again ([`check_bound`]).
+    ///
+    /// `force`: the publish's `force` (a rollback across a release that ran migrations). When
+    /// the rollback crosses such a release, `changes.force` is `true` (the decider sees that the
+    /// database keeps the newer schema); otherwise the key is left out, so a request and its use
+    /// must agree on it ([`check_bound`], review W-3a-m 1, Kimi 7).
     pub(crate) async fn requested(
         &self,
         ctx: &Context,
         app: &super::store::AppRow,
         dep: &DeploymentRow,
+        force: bool,
     ) -> Result<Requested> {
         let tenant = ctx.tenant;
         let manifest = dep.manifest.clone().unwrap_or(Value::Null);
@@ -758,7 +766,12 @@ impl AppService {
             };
         // `secrets_missing` waits for card W-4; `unconfirmed_telemetry_fields` stays 0 until the
         // request can read the app's field list in one store call (backlog W3B-1).
-        let changes = json!({
+        let crosses = release_kind(dep)? == ReleaseKind::Rollback
+            && force
+            && self
+                .rollback_crosses_migrations(tenant, app.node_id, dep)
+                .await?;
+        let mut changes = json!({
             "bindings_added": bindings_added,
             "bindings_removed": bindings_removed,
             "roles_added": new_roles.iter().filter(|r| !old_roles.contains(r)).collect::<Vec<_>>(),
@@ -769,6 +782,9 @@ impl AppService {
             "unconfirmed_telemetry_fields": 0,
             "unconfirmed_columns": unconfirmed_columns,
         });
+        if crosses {
+            changes["force"] = json!(true);
+        }
         Ok(Requested {
             changes,
             bound_bindings,
@@ -798,7 +814,7 @@ impl AppService {
             self.check_rollback_force(ctx.tenant, app.node_id, dep)
                 .await?;
         }
-        let now = self.requested(ctx, app, dep).await?;
+        let now = self.requested(ctx, app, dep, force).await?;
         check_bound(&a, &dep.archive.content_hash, &now)?;
         let taken = self
             .deps

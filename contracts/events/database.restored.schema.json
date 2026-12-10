@@ -22,6 +22,13 @@
     },
     "target_node_id": {
       "$ref": "common.schema.json#/$defs/uuid"
+    },
+    "migration_ids": {
+      "type": "array",
+      "items": {
+        "$ref": "common.schema.json#/$defs/uuid"
+      },
+      "description": "A restore of a failed publish (`trigger: publish_failed`): the migrations now `rolled_back`."
     }
   }
 }

@@ -2,7 +2,7 @@
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "https://ruum.space/contracts/events/database.restore_started.schema.json",
   "title": "database.restore_started",
-  "description": "A database restore started (`restoreDatabase`). `node_id` of the entry is the source database. Names, IDs and counts only: never a row value, a parameter or an engine message (decision 0004-8). This schema is the `data` of a journal entry with `type` `database.restore_started`.",
+  "description": "A database restore started (`restoreDatabase`), or a failed publish restores a live database it had migrated (`trigger: publish_failed`, card W-3a-m). `node_id` of the entry is the source database. Names, IDs and counts only: never a row value, a parameter or an engine message (decision 0004-8). This schema is the `data` of a journal entry with `type` `database.restore_started`.",
   "type": "object",
   "required": [
     "restore_id",
@@ -49,6 +49,27 @@
           "type": "null"
         }
       ]
+    },
+    "trigger": {
+      "enum": [
+        "publish_failed"
+      ],
+      "description": "Present when a failed `publishAppDeployment` restores the live database to the restore point it took before its migrations."
+    },
+    "app_id": {
+      "$ref": "common.schema.json#/$defs/uuid",
+      "description": "`publish_failed`: the app of the publish."
+    },
+    "deployment_id": {
+      "$ref": "common.schema.json#/$defs/uuid",
+      "description": "`publish_failed`: the release that failed."
+    },
+    "migration_ids": {
+      "type": "array",
+      "items": {
+        "$ref": "common.schema.json#/$defs/uuid"
+      },
+      "description": "`publish_failed`: the migrations of the publish that the restore undoes (`rolled_back` when it ends well)."
     }
   }
 }
