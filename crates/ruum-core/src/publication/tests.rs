@@ -894,6 +894,295 @@ async fn already_public_app_stays_public_when_project_unpublishes() {
     assert!(w.public_tuples().is_empty());
 }
 
+// ------------------------------------------------------------------ T-199 (Kimi, independent pass)
+
+fn publish_req(audience: Audience, items: Vec<PublicationItem>) -> UpdatePublicationRequest {
+    UpdatePublicationRequest { audience, items }
+}
+
+async fn access_of(w: &World, app: NodeId) -> Access {
+    w.s.apps
+        .store()
+        .get_app(w.team.id, app)
+        .await
+        .unwrap()
+        .unwrap()
+        .settings
+        .access
+}
+
+/// The owner makes the app `public` (APP-1), publishes it with audience `public` (so the row
+/// records `public` as its previous access), and then `lowerer` lowers the app to `platform`
+/// while the publication stays.
+async fn publish_public_app_then_lower(w: &World, app: NodeId, lowerer: &Context) {
+    w.s.apps
+        .update_settings(
+            &w.owner_ctx(),
+            app,
+            SettingsInput {
+                access: Some(Access::Public),
+                ..SettingsInput::default()
+            },
+            None,
+        )
+        .await
+        .unwrap();
+    w.s.publications
+        .update(
+            &w.owner_ctx(),
+            w.project,
+            publish_req(Audience::Public, vec![app_item(app)]),
+            None,
+        )
+        .await
+        .unwrap();
+    let row =
+        w.s.publications
+            .store()
+            .get(w.team.id, w.project)
+            .await
+            .unwrap()
+            .unwrap();
+    assert_eq!(row.app_previous_access.get(&app), Some(&Access::Public));
+    w.s.apps
+        .update_settings(
+            lowerer,
+            app,
+            SettingsInput {
+                access: Some(Access::Platform),
+                ..SettingsInput::default()
+            },
+            None,
+        )
+        .await
+        .unwrap();
+    assert_eq!(access_of(w, app).await, Access::Platform);
+}
+
+#[test]
+fn pure_app_access_plan_only_lowers_on_removal() {
+    let app = NodeId::new();
+    let items = vec![app_item(app)];
+    let plan = |prev: Access, current: Access| {
+        app_access_plan(
+            Audience::Public,
+            &items,
+            &BTreeMap::from([(app, prev)]),
+            Audience::Private,
+            &[],
+            &[],
+            &HashMap::from([(app, current)]),
+        )
+        .1
+    };
+    // Previous `public`, lowered to `platform` later: the removal leaves it at `platform`.
+    assert!(plan(Access::Public, Access::Platform).is_empty());
+    // Previous `public`, still `public`: nothing to change.
+    assert!(plan(Access::Public, Access::Public).is_empty());
+    // Previous `platform`, raised by the publication: lowered again.
+    assert_eq!(
+        plan(Access::Platform, Access::Public),
+        vec![(app, Access::Platform)]
+    );
+    // Previous `platform`, already `platform`: nothing.
+    assert!(plan(Access::Platform, Access::Platform).is_empty());
+    // Switching the audience away from `public` follows the same rule.
+    let (_, to_signed_in) = app_access_plan(
+        Audience::Public,
+        &items,
+        &BTreeMap::from([(app, Access::Public)]),
+        Audience::SignedIn,
+        &items,
+        &[],
+        &HashMap::from([(app, Access::Platform)]),
+    );
+    assert!(to_signed_in.is_empty());
+}
+
+#[tokio::test]
+async fn unpublishing_never_raises_a_lowered_app_back_to_public() {
+    let w = world().await;
+    publish_public_app_then_lower(&w, w.app, &w.owner_ctx()).await;
+    w.s.publications
+        .update(
+            &w.owner_ctx(),
+            w.project,
+            publish_req(Audience::Private, Vec::new()),
+            None,
+        )
+        .await
+        .unwrap();
+    assert_eq!(access_of(&w, w.app).await, Access::Platform);
+    assert!(w.public_tuples().is_empty());
+}
+
+#[tokio::test]
+async fn a_member_who_moves_a_lowered_app_out_never_makes_it_public() {
+    let w = world().await;
+    // The member has `manage` on the app (and `edit` on the target folder), not the owner/admin
+    // role.
+    w.authz
+        .write(vec![
+            RelationshipUpdate::Touch(tuples::grant(
+                w.app,
+                Role::Manage,
+                tuples::grant_subject_user(w.member),
+            )),
+            RelationshipUpdate::Touch(tuples::grant(
+                w.other_folder,
+                Role::Edit,
+                tuples::grant_subject_user(w.member),
+            )),
+        ])
+        .await
+        .unwrap();
+    publish_public_app_then_lower(&w, w.app, &w.member_ctx()).await;
+    w.s.nodes
+        .move_node(
+            &w.member_ctx(),
+            w.app,
+            MoveRequest {
+                parent_id: w.other_folder,
+                name: None,
+                on_conflict: OnConflict::Fail,
+                if_revision: None,
+            },
+        )
+        .await
+        .unwrap();
+    let (after, _) =
+        w.s.publications
+            .get(&w.owner_ctx(), w.project)
+            .await
+            .unwrap();
+    assert!(after.items.is_empty());
+    assert_eq!(access_of(&w, w.app).await, Access::Platform);
+    assert!(w.public_tuples().is_empty());
+}
+
+#[tokio::test]
+async fn an_agent_who_trashes_a_lowered_app_never_makes_it_public() {
+    let w = world().await;
+    publish_public_app_then_lower(&w, w.app, &w.owner_ctx()).await;
+    w.s.nodes
+        .trash(&agent_ctx(w.team.id, w.owner), w.app, None)
+        .await
+        .unwrap();
+    assert_eq!(access_of(&w, w.app).await, Access::Platform);
+    assert!(w.public_tuples().is_empty());
+}
+
+#[tokio::test]
+async fn revoking_the_approval_closes_every_open_publication() {
+    let w = world().await;
+    let project2 = w.make_folder(w.team.root_node_id, "Second").await;
+    let app2 = w.make_app(project2, "Board").await;
+    w.s.publications
+        .update(
+            &w.owner_ctx(),
+            w.project,
+            publish_req(Audience::SignedIn, vec![app_item(w.app)]),
+            None,
+        )
+        .await
+        .unwrap();
+    w.s.publications
+        .update(
+            &w.owner_ctx(),
+            project2,
+            publish_req(Audience::Public, vec![app_item(app2)]),
+            None,
+        )
+        .await
+        .unwrap();
+    let outsider = SubjectRef::user(UserId::new());
+    let uses = |node: NodeId| {
+        let authz = w.authz.clone();
+        let outsider = outsider.clone();
+        async move {
+            authz
+                .check(&outsider, "use", &ObjectRef::node(node), None)
+                .await
+                .unwrap()
+        }
+    };
+    assert!(uses(w.app).await, "signed_in gives an outsider use");
+    assert_eq!(access_of(&w, app2).await, Access::Public);
+
+    w.approve_public_apps(false).await;
+
+    assert!(!uses(w.app).await, "a revoked approval takes use away");
+    assert!(w.public_tuples().is_empty());
+    for project in [w.project, project2] {
+        let (p, _) = w.s.publications.get(&w.owner_ctx(), project).await.unwrap();
+        assert_eq!(p.audience, Audience::Private);
+        assert!(p.items.is_empty());
+    }
+    assert_eq!(access_of(&w, w.app).await, Access::Platform);
+    assert_eq!(access_of(&w, app2).await, Access::Platform);
+    let entries =
+        w.s.journal
+            .node_entries(
+                &w.owner_ctx(),
+                w.project,
+                i64::MAX,
+                &[EventType::ProjectPublicationChanged],
+                20,
+            )
+            .await
+            .unwrap();
+    assert_eq!(entries.len(), 2, "publish and close");
+
+    // The approval comes back: the publications stay closed.
+    w.approve_public_apps(true).await;
+    assert!(!uses(w.app).await);
+    let (p, _) =
+        w.s.publications
+            .get(&w.owner_ctx(), w.project)
+            .await
+            .unwrap();
+    assert_eq!(p.audience, Audience::Private);
+}
+
+/// A save that passed the service's approval check before a revocation is refused by the store,
+/// which checks the approval again under its write lock (the race of T-199).
+#[tokio::test]
+async fn the_store_refuses_a_save_after_the_approval_is_revoked() {
+    let w = world().await;
+    w.approve_public_apps(false).await;
+    for audience in [Audience::SignedIn, Audience::Public] {
+        let err = api_error(
+            w.s.publications
+                .store()
+                .save(
+                    &w.owner_ctx(),
+                    w.project,
+                    None,
+                    audience,
+                    vec![app_item(w.app)],
+                    w.owner,
+                )
+                .await
+                .unwrap_err(),
+        );
+        assert_eq!(err.hint.as_deref(), Some("public_apps_not_allowed"));
+    }
+    assert!(w.public_tuples().is_empty());
+    // Audience private needs no approval.
+    w.s.publications
+        .store()
+        .save(
+            &w.owner_ctx(),
+            w.project,
+            None,
+            Audience::Private,
+            Vec::new(),
+            w.owner,
+        )
+        .await
+        .unwrap();
+}
+
 #[tokio::test]
 async fn tenant_isolation_refuses_other_tenant_item_and_isolates_reads() {
     let w = world().await;
@@ -984,6 +1273,13 @@ async fn postgres_publication_lifecycle_and_isolation(pool: sqlx::PgPool) {
         .execute(&pool)
         .await
         .unwrap();
+    let w = pg_world(pool).await;
+    postgres_lifecycle(w).await;
+}
+
+/// The Postgres stores (nodes, typed nodes, journal, identity, apps, publications) over `pool`,
+/// with the in-memory engine.
+async fn pg_world(pool: sqlx::PgPool) -> World {
     let mut s = Services::in_memory();
     let authz = Arc::new(MemoryAuthz::default());
     s.authz = authz.clone();
@@ -1001,8 +1297,10 @@ async fn postgres_publication_lifecycle_and_isolation(pool: sqlx::PgPool) {
     crate::identity::setup::install(&mut s, &id_settings, Some(pool.clone())).unwrap();
     crate::apps::install(&mut s, crate::apps::AppParts::postgres(pool.clone())).unwrap();
     install_postgres(&mut s, pool.clone());
+    world_with(s, authz).await
+}
 
-    let w = world_with(s, authz).await;
+async fn postgres_lifecycle(w: World) {
     let anon = SubjectRef::anonymous("pg-visitor");
 
     // Publish app -> tuple in authz, access raised to Public, stored in Postgres.
@@ -1148,4 +1446,113 @@ async fn postgres_publication_lifecycle_and_isolation(pool: sqlx::PgPool) {
             .unwrap()
     );
     w.s.nodes.purge(&w.owner_ctx(), w.project).await.unwrap();
+}
+
+/// T-199 on Postgres: a revoked approval (the plain change and the audited one of the admin
+/// console) closes the open publications in its own transaction; a later save is refused by the
+/// store; a removal never raises a lowered app back to `public`.
+#[sqlx::test(migrations = "../../migrations")]
+async fn postgres_revoked_approval_closes_publications(pool: sqlx::PgPool) {
+    let w = pg_world(pool).await;
+    let outsider = SubjectRef::user(UserId::new());
+    let uses = |node: NodeId| {
+        let authz = w.authz.clone();
+        let outsider = outsider.clone();
+        async move {
+            authz
+                .check(&outsider, "use", &ObjectRef::node(node), None)
+                .await
+                .unwrap()
+        }
+    };
+    let owner = w.owner_ctx();
+    let publish = |audience: Audience| {
+        w.s.publications.update(
+            &owner,
+            w.project,
+            publish_req(audience, vec![app_item(w.app)]),
+            None,
+        )
+    };
+
+    // The plain change.
+    publish(Audience::SignedIn).await.unwrap();
+    assert!(uses(w.app).await);
+    w.approve_public_apps(false).await;
+    assert!(!uses(w.app).await, "a revoked approval takes use away");
+    let row =
+        w.s.publications
+            .store()
+            .get(w.team.id, w.project)
+            .await
+            .unwrap()
+            .unwrap();
+    assert_eq!(row.audience, Audience::Private);
+    assert!(row.items.is_empty());
+    let err = api_error(
+        w.s.publications
+            .store()
+            .save(
+                &w.owner_ctx(),
+                w.project,
+                None,
+                Audience::SignedIn,
+                vec![app_item(w.app)],
+                w.owner,
+            )
+            .await
+            .unwrap_err(),
+    );
+    assert_eq!(err.hint.as_deref(), Some("public_apps_not_allowed"));
+    assert!(!uses(w.app).await);
+
+    // The audited change of the admin console, with audience public (access raised, then lowered).
+    w.approve_public_apps(true).await;
+    publish(Audience::Public).await.unwrap();
+    assert_eq!(access_of(&w, w.app).await, Access::Public);
+    let admin_ctx = w.admin_ctx();
+    w.s.apps
+        .set_tenant_approval_audited(
+            ApprovalChange {
+                public_apps: Some(false),
+                custom_domains: None,
+                by: "admin@ruum.test".into(),
+            },
+            &admin_ctx,
+            crate::audit::NewAuditEntry::new(crate::admin::APPROVAL_CHANGED)
+                .target("tenant", w.team.id)
+                .data(json!({ "public_apps": false, "reason": "test" })),
+            w.s.audit.as_ref(),
+        )
+        .await
+        .unwrap();
+    assert!(w.public_tuples().is_empty());
+    assert_eq!(access_of(&w, w.app).await, Access::Platform);
+    let row =
+        w.s.publications
+            .store()
+            .get(w.team.id, w.project)
+            .await
+            .unwrap()
+            .unwrap();
+    assert_eq!(row.audience, Audience::Private);
+
+    // A removal (move out) never raises a lowered app back to `public`.
+    w.approve_public_apps(true).await;
+    publish_public_app_then_lower(&w, w.app, &w.owner_ctx()).await;
+    w.s.nodes
+        .move_node(
+            &w.owner_ctx(),
+            w.app,
+            MoveRequest {
+                parent_id: w.other_folder,
+                name: None,
+                on_conflict: OnConflict::Fail,
+                if_revision: None,
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(access_of(&w, w.app).await, Access::Platform);
+    assert!(w.public_tuples().is_empty());
 }

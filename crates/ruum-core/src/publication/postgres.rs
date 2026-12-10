@@ -155,6 +155,18 @@ async fn lock_publications(conn: &mut PgConnection, tenant: TenantId) -> Result<
     Ok(())
 }
 
+/// The tenant's public-apps approval as committed now (read after the publication lock, so a
+/// revocation that held the lock is seen).
+async fn public_apps_approved(conn: &mut PgConnection, tenant: TenantId) -> Result<bool> {
+    Ok(sqlx::query_scalar::<_, bool>(
+        "select public_apps_approved_at is not null from tenant_app_settings where tenant_id = $1",
+    )
+    .bind(tenant.0)
+    .fetch_optional(conn)
+    .await?
+    .unwrap_or(false))
+}
+
 /// True when some publication of the tenant publishes anything (the cheap check of the move and
 /// trash hooks, before they take the publication lock).
 async fn any_published(conn: &mut PgConnection, tenant: TenantId) -> Result<bool> {
@@ -358,6 +370,12 @@ impl PublicationStore for PgPublicationStore {
         }
 
         lock_publications(&mut tx, ctx.tenant).await?;
+        // The approval again, under the publication lock: a revocation changes it and closes the
+        // publications under this lock in one transaction, so this save either committed before
+        // (and the revocation closes it) or reads the revocation here (T-199).
+        if audience != Audience::Private && !public_apps_approved(&mut tx, ctx.tenant).await? {
+            return Err(super::public_apps_not_allowed());
+        }
         let all = load_all_locked(&mut tx, ctx.tenant).await?;
         let old = all.iter().find(|r| r.project_node_id == project).cloned();
         let others: Vec<PublicationRow> = all
@@ -586,6 +604,40 @@ pub(crate) async fn cleanup_after_trash(
         outbox_updates,
     )
     .await
+}
+
+/// Runs inside the app store's approval transaction when the public-apps approval of the tenant
+/// is withdrawn (T-199, module docs of [`super`] "A revoked approval"): every publication that is
+/// not `private` becomes `private` with no items, its tuples go to the outbox, the access it
+/// raised is lowered and `project.publication_changed` is written, all by the platform
+/// ([`super::platform_ctx`]). Returns the outbox row to apply after the commit, if any.
+pub(crate) async fn close_after_approval_revoked(
+    conn: &mut PgConnection,
+    tenant: TenantId,
+) -> Result<Option<i64>> {
+    if !any_published(conn, tenant).await? {
+        return Ok(None);
+    }
+    let ctx = super::platform_ctx(tenant);
+    lock_publications(conn, tenant).await?;
+    let mut all = load_all_locked(conn, tenant).await?;
+    let open: Vec<NodeId> = all
+        .iter()
+        .filter(|r| r.audience != Audience::Private || !r.items.is_empty())
+        .map(|r| r.project_node_id)
+        .collect();
+    if open.is_empty() {
+        return Ok(None);
+    }
+    let to_remove: Vec<(NodeId, HashSet<NodeId>)> =
+        open.iter().map(|p| (*p, HashSet::new())).collect();
+    let clear: HashSet<NodeId> = open.into_iter().collect();
+    let mut updates = Vec::new();
+    apply_removals_tx(conn, &ctx, &mut all, &to_remove, &clear, &mut updates).await?;
+    if updates.is_empty() {
+        return Ok(None);
+    }
+    Ok(Some(outbox::enqueue(conn, tenant, &updates).await?))
 }
 
 async fn apply_removals_tx(

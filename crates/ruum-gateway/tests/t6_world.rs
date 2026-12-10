@@ -322,6 +322,175 @@ async fn a_second_authorization_header_never_passes() {
 }
 
 // ---------------------------------------------------------------------------------------------
+// Public projects (card V-1a, T-199).
+// ---------------------------------------------------------------------------------------------
+
+/// Signs `user` in on `host` and returns the app session cookie, or `None` when the sign-in
+/// does not end with a session (the platform refused, or the callback set none).
+async fn try_sign_in(w: &World, user: &gateway::User, host: &str) -> Option<String> {
+    let start = w
+        .gateway_get(host, "/.ruum/v1/auth/start", None)
+        .await
+        .unwrap();
+    let nonce = cookie_value(&start, "__Host-ruum_auth")?;
+    let login = start.header("location")?.to_string();
+    let back = w.platform_authorize(user, &login).await.ok()?;
+    let back = url::Url::parse(&back).ok()?;
+    if back.path() != "/.ruum/v1/auth/callback" {
+        return None;
+    }
+    let target = format!("{}?{}", back.path(), back.query().unwrap_or(""));
+    let cb = w
+        .gateway_get(host, &target, Some(&format!("__Host-ruum_auth={nonce}")))
+        .await
+        .unwrap();
+    cookie_value(&cb, "__Host-ruum_app")
+        .filter(|v| !v.is_empty())
+        .map(|v| format!("__Host-ruum_app={v}"))
+}
+
+/// A `signed_in` publication admits signed-in outsiders through `use` alone (the app keeps
+/// `access: platform`). When the platform withdraws the tenant's public-apps approval, an
+/// outsider's existing session is refused within the cache bound and a new outsider gets no
+/// access either (Kimi's independent pass of V-1a, finding 1; T-199).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_revoked_approval_closes_a_signed_in_publication_at_the_gateway() {
+    use ruum_core::publication::{Audience, ItemKind, PublicationItem, UpdatePublicationRequest};
+
+    let w = World::new().await.unwrap();
+    let t = w.seed_tenant("acme").await.unwrap();
+    w.set_public_approval(&t, true).await.unwrap();
+    let a = w.seed_app(&t, "garden", Access::Platform).await.unwrap();
+    let d = w
+        .seed_deployment(
+            &a,
+            Env::Live,
+            &gateway::files(&[("index.html", b"T6-PUBLISHED")]),
+            None,
+        )
+        .await
+        .unwrap();
+    w.set_live(&a, &d).await.unwrap();
+    let host = format!("garden.acme.{APPS_DOMAIN}");
+    // Outsiders: people of another tenant, with no right in acme.
+    let other = w.seed_tenant("globex").await.unwrap();
+    let early = w.seed_user(&other, "ines").await.unwrap();
+    let late = w.seed_user(&other, "olev").await.unwrap();
+
+    // The app goes into a project folder, published with audience signed_in.
+    let tid = World::tenant_id(&t).unwrap();
+    let ctx = w.owner_ctx(tid).unwrap();
+    let services = &w.state.services;
+    let root = services.tenants.find(tid).await.unwrap().root_node_id;
+    let project = services
+        .nodes
+        .create(
+            &ctx,
+            ruum_core::nodes::NewNode {
+                parent_id: root,
+                name: "Project".into(),
+                kind: ruum_core::nodes::NodeKind::Folder,
+                node_type: None,
+                link: None,
+                on_conflict: ruum_core::nodes::OnConflict::Fail,
+            },
+        )
+        .await
+        .unwrap()
+        .value
+        .id;
+    let app_id = World::node_id(&a.id).unwrap();
+    services
+        .nodes
+        .move_node(
+            &ctx,
+            app_id,
+            ruum_core::nodes::MoveRequest {
+                parent_id: project,
+                name: None,
+                on_conflict: ruum_core::nodes::OnConflict::Fail,
+                if_revision: None,
+            },
+        )
+        .await
+        .unwrap();
+    services
+        .publications
+        .update(
+            &ctx,
+            project,
+            UpdatePublicationRequest {
+                audience: Audience::SignedIn,
+                items: vec![PublicationItem {
+                    node_id: app_id,
+                    kind: ItemKind::App,
+                    public_schema: None,
+                }],
+            },
+            None,
+        )
+        .await
+        .unwrap();
+
+    // Before the revocation an outsider signs in and uses the app.
+    let session = try_sign_in(&w, &early, &host)
+        .await
+        .expect("an outsider signs in to a signed_in publication");
+    let ok = w
+        .gateway_get(&host, "/index.html", Some(&session))
+        .await
+        .unwrap();
+    assert_eq!(ok.status, 200);
+    assert!(ok.text().contains("T6-PUBLISHED"));
+
+    w.set_public_approval(&t, false).await.unwrap();
+
+    // The existing session is refused within the cache bound.
+    let bound = gateway::cases_access::REVOKE_BOUND;
+    let since = std::time::Instant::now();
+    loop {
+        let r = w
+            .gateway_get(&host, "/index.html", Some(&session))
+            .await
+            .unwrap();
+        if !r.text().contains("T6-PUBLISHED") {
+            assert_ne!(r.status, 200, "a refusal, not a page");
+            break;
+        }
+        assert!(
+            since.elapsed() < bound,
+            "the outsider's session kept the app past {bound:?} after the approval was withdrawn"
+        );
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+    // A new outsider gets no access: no session, or a session that is refused.
+    if let Some(late_session) = try_sign_in(&w, &late, &host).await {
+        let r = w
+            .gateway_get(&host, "/index.html", Some(&late_session))
+            .await
+            .unwrap();
+        assert_ne!(r.status, 200, "a new outsider after the revocation");
+        assert!(!r.text().contains("T6-PUBLISHED"));
+    }
+    // No outsider has `use` any more.
+    for u in [&early, &late] {
+        let uid = World::user_id(u).unwrap();
+        assert!(
+            !services
+                .authz
+                .check(
+                    &ruum_core::authz::SubjectRef::user(uid),
+                    "use",
+                    &ruum_core::authz::ObjectRef::node(app_id),
+                    None,
+                )
+                .await
+                .unwrap()
+        );
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
 // Partner API keys at the gateway edge (card B-3a).
 // ---------------------------------------------------------------------------------------------
 

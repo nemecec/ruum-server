@@ -25,6 +25,29 @@
 //! - **Folders, files, links, issues, repos, nodes outside the project, mismatched kinds**:
 //!   refused with `422 validation_failed`, `error.details.pointer: "/items/<n>"`, hint
 //!   `item_not_publishable`.
+//!
+//! # A revoked approval
+//!
+//! When the platform withdraws a tenant's public-apps approval, every publication of the tenant
+//! that is not `private` becomes `private` with no items, its tuples are deleted and the access it
+//! raised is lowered again (Kimi's independent pass of V-1a, finding 1; T-199). A `signed_in`
+//! publication writes `node:<app>#viewer@user:*` and leaves the app's `access` at `platform`, so
+//! the gateway admits a signed-in outsider through `use` alone; its check of the current approval
+//! covers only `access: public`. Without this step an outsider would keep using the app after the
+//! approval is withdrawn. The approval change and the closing are one step: in Postgres one
+//! transaction that takes the publication lock ([`postgres::close_after_approval_revoked`]); in
+//! memory the app store calls [`PublicationCleanup::on_public_apps_revoked`], which takes the
+//! store's write lock. A save checks the approval again under the same lock, so a save that races
+//! the revocation either commits first (and is closed) or sees the revocation (and is refused with
+//! `403 public_apps_not_allowed`). A closed publication stays closed when the approval comes back:
+//! an owner or admin publishes again.
+//!
+//! # Removals only lower access
+//!
+//! Unpublishing, switching away from `public`, moving out and trashing restore `platform` only
+//! when the app was `platform` before the publication and is still `public` now. They never raise
+//! an app to `public`: a person who lowered the app later keeps that decision, and a member or an
+//! agent who moves or trashes the app never makes it public (finding 2 of the same pass).
 
 pub mod memory;
 pub mod postgres;
@@ -293,7 +316,10 @@ pub fn tuple_diff(
 /// old_items, old_prev)` to `(new_audience, new_items)`, taking into account other publications of
 /// the same tenant.
 ///
-/// Returns `(new_previous_access, app_access_changes)`.
+/// Returns `(new_previous_access, app_access_changes)`. A change to `public` only comes from an
+/// app newly published with audience `public` (the publisher is an owner or admin, checked by
+/// the service); every change of an app that leaves its last public publication is a change to
+/// `platform`.
 pub fn app_access_plan(
     old_audience: Audience,
     old_items: &[PublicationItem],
@@ -353,16 +379,19 @@ pub fn app_access_plan(
         }
     }
 
+    // A removal only ever lowers access (Kimi's independent pass of V-1a, finding 2; T-199): it
+    // restores `platform` when the app was `platform` before the publication and is still
+    // `public` now. It never raises `platform` to `public`: when the recorded previous value is
+    // `public` and a person lowered the app to `platform` later, that later decision stands, and
+    // a cleanup run by a member or an agent (move, trash) never makes an app public, which only
+    // an owner or admin may do (`settings::apply`).
     for &app_id in old_public.difference(&new_public) {
-        if !other_public_apps.contains(&app_id) {
-            let target = old_prev.get(&app_id).copied().unwrap_or(Access::Platform);
-            if current_access
-                .get(&app_id)
-                .copied()
-                .is_some_and(|cur| cur != target)
-            {
-                changes.push((app_id, target));
-            }
+        if other_public_apps.contains(&app_id) {
+            continue;
+        }
+        let previous = old_prev.get(&app_id).copied().unwrap_or(Access::Platform);
+        if previous == Access::Platform && current_access.get(&app_id) == Some(&Access::Public) {
+            changes.push((app_id, Access::Platform));
         }
     }
 
@@ -436,6 +465,26 @@ pub trait PublicationCleanup: Send + Sync {
 
     /// Deletes any `project_publications` rows whose project folder is in `purged_ids`.
     fn on_purged(&self, tenant: TenantId, purged_ids: &[NodeId]);
+
+    /// The platform withdrew the tenant's public-apps approval: every publication of the tenant
+    /// that is not `private` becomes `private` with no items, its tuples are deleted and the
+    /// access it raised is lowered again (module docs, "A revoked approval"). `ctx` is
+    /// [`platform_ctx`] of the tenant. The in-memory app store calls it after it changed the
+    /// approval; the Postgres app store runs [`postgres::close_after_approval_revoked`] in its
+    /// own transaction instead.
+    async fn on_public_apps_revoked(&self, ctx: &Context) -> Result<()>;
+}
+
+/// The context of a write the platform does in `tenant` (the closing of publications on a
+/// revoked approval): the system principal ([`crate::databases::classes::system_actor`]), for
+/// nobody.
+pub fn platform_ctx(tenant: TenantId) -> Context {
+    Context {
+        tenant,
+        actor: crate::databases::classes::system_actor(),
+        scope: None,
+        idempotency_key: None,
+    }
 }
 
 // ------------------------------------------------------------------------------ service
@@ -696,6 +745,10 @@ pub fn install_memory(services: &mut crate::Services, handles: &crate::services:
         handles.journal.clone(),
     ));
     handles.nodes.set_publications(store.clone());
+    services
+        .apps
+        .store()
+        .set_publication_cleanup(Some(store.clone()), services.authz.clone());
     services.publications = Arc::new(PublicationService::new(PublicationDeps {
         nodes: services.nodes.clone(),
         authz: services.authz.clone(),
@@ -712,6 +765,12 @@ pub fn install_postgres(services: &mut crate::Services, pool: sqlx::PgPool) {
         pool,
         services.authz.clone(),
     ));
+    // The Postgres app store closes publications on a revoked approval in its own transaction
+    // (T-199); it only needs the engine to apply the tuple deletions after the commit.
+    services
+        .apps
+        .store()
+        .set_publication_cleanup(None, services.authz.clone());
     services.publications = Arc::new(PublicationService::new(PublicationDeps {
         nodes: services.nodes.clone(),
         authz: services.authz.clone(),
