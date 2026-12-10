@@ -140,7 +140,10 @@ async fn people_and_agents_create_deploy_publish_and_read_app_logs() {
 
     // Create an app with path syntax.
     let out = ok(srv.person(&["app", "create", "/Projects/planner"]).await);
-    assert!(out.contains("created the app planner in /Projects"), "{out}");
+    assert!(
+        out.contains("created the app planner in /Projects"),
+        "{out}"
+    );
     assert!(out.contains("not live yet"), "{out}");
     assert!(out.contains("address: "), "{out}");
 
@@ -241,7 +244,13 @@ async fn people_and_agents_create_deploy_publish_and_read_app_logs() {
 
     // Detailed deployment status shows stages and browser check.
     let detail = ok(srv
-        .agent(&["app", "status", "/Projects/planner", "--deployment", &dep2_id])
+        .agent(&[
+            "app",
+            "status",
+            "/Projects/planner",
+            "--deployment",
+            &dep2_id,
+        ])
         .await);
     assert!(detail.contains("stages:"), "{detail}");
     assert!(detail.contains("unpack"), "{detail}");
@@ -254,7 +263,10 @@ async fn people_and_agents_create_deploy_publish_and_read_app_logs() {
         .unwrap_err();
     assert_eq!(ruum_cli::exit_code(&err), 6, "{}", ruum_cli::report(&err));
     let report = ruum_cli::report(&err);
-    assert!(report.contains("waiting for your user to approve:"), "{report}");
+    assert!(
+        report.contains("waiting for your user to approve:"),
+        "{report}"
+    );
     assert!(report.contains("--approval"), "{report}");
     assert!(!report.contains(&srv.key), "never print the API key");
 
@@ -315,7 +327,10 @@ async fn people_and_agents_create_deploy_publish_and_read_app_logs() {
         .agent(&["app", "publish", "/Projects/planner", &dep2_id, "--wait"])
         .await);
     approver.await.unwrap();
-    assert!(published.contains("published /Projects/planner"), "{published}");
+    assert!(
+        published.contains("published /Projects/planner"),
+        "{published}"
+    );
     assert!(published.contains("state live"), "{published}");
 
     // Status now shows the live deployment.
@@ -330,10 +345,18 @@ async fn people_and_agents_create_deploy_publish_and_read_app_logs() {
     std::fs::write(&app_yaml, b"runtime: static\n").unwrap();
     std::fs::write(&index_html, b"<h1>from folder</h1>").unwrap();
     ok(srv
-        .person(&["upload", &app_yaml.display().to_string(), "/Projects/remote-site"])
+        .person(&[
+            "upload",
+            &app_yaml.display().to_string(),
+            "/Projects/remote-site",
+        ])
         .await);
     ok(srv
-        .person(&["upload", &index_html.display().to_string(), "/Projects/remote-site"])
+        .person(&[
+            "upload",
+            &index_html.display().to_string(),
+            "/Projects/remote-site",
+        ])
         .await);
     let dep3_json = ok(srv
         .person(&[
@@ -352,8 +375,20 @@ async fn people_and_agents_create_deploy_publish_and_read_app_logs() {
     assert_eq!(dep3["state"], "ready");
     let dep3_id = dep3["id"].as_str().unwrap().to_string();
 
+    // A person's publish goes live at once: in a script (no terminal) it needs --yes.
+    let e = srv
+        .person(&["app", "publish", "/Projects/planner"])
+        .await
+        .unwrap_err();
+    assert_eq!(ruum_cli::exit_code(&e), 2);
+    let msg = ruum_cli::report(&e);
+    assert!(msg.contains("needs confirmation"), "{msg}");
+    assert!(msg.contains("--yes"), "{msg}");
+
     // Person publishes with implicit single ready preview (omitting deployment ID).
-    let pub3 = ok(srv.person(&["app", "publish", "/Projects/planner"]).await);
+    let pub3 = ok(srv
+        .person(&["app", "publish", "/Projects/planner", "--yes"])
+        .await);
     assert!(pub3.contains("published /Projects/planner"), "{pub3}");
     assert!(pub3.contains("state live"), "{pub3}");
 
@@ -370,40 +405,38 @@ async fn people_and_agents_create_deploy_publish_and_read_app_logs() {
         srv.state.services.telemetry.store().as_ref(),
         &identity,
         ClassifiedBatch {
-                logs: vec![StoredLog {
-                    source: identity,
-                    time: ruum_core::now(),
-                    severity: Severity::Error,
-                    template: Some("order {order_id} failed for {customer}".into()),
-                    text: None,
-                    fields: vec![
-                        StoredAttribute {
-                            key: "order_id".into(),
-                            value: StoredValue::Int(1832),
-                        },
-                        StoredAttribute {
-                            key: "customer".into(),
-                            value: StoredValue::Pseudonym(
-                                Pseudonym::parse("p_8f3a91aabbcc").unwrap(),
-                            ),
-                        },
-                        StoredAttribute {
-                            key: "secret_hdr".into(),
-                            value: StoredValue::Hidden(HiddenValue::SECRET),
-                        },
-                    ],
-                    attributes: vec![
-                        StoredAttribute::text(ATTR_ORIGIN, "backend"),
-                        StoredAttribute::text("http.route", "/orders"),
-                        StoredAttribute::text(LOG_TRACE_ID, trace_id),
-                    ],
-                }],
-                metrics: Vec::new(),
-                spans: Vec::new(),
-            },
-        )
-        .await
-        .unwrap();
+            logs: vec![StoredLog {
+                source: identity,
+                time: ruum_core::now(),
+                severity: Severity::Error,
+                template: Some("order {order_id} failed for {customer}".into()),
+                text: None,
+                fields: vec![
+                    StoredAttribute {
+                        key: "order_id".into(),
+                        value: StoredValue::Int(1832),
+                    },
+                    StoredAttribute {
+                        key: "customer".into(),
+                        value: StoredValue::Pseudonym(Pseudonym::parse("p_8f3a91aabbcc").unwrap()),
+                    },
+                    StoredAttribute {
+                        key: "secret_hdr".into(),
+                        value: StoredValue::Hidden(HiddenValue::SECRET),
+                    },
+                ],
+                attributes: vec![
+                    StoredAttribute::text(ATTR_ORIGIN, "backend"),
+                    StoredAttribute::text("http.route", "/orders"),
+                    StoredAttribute::text(LOG_TRACE_ID, trace_id),
+                ],
+            }],
+            metrics: Vec::new(),
+            spans: Vec::new(),
+        },
+    )
+    .await
+    .unwrap();
 
     let logs_out = ok(srv
         .agent(&[
@@ -419,15 +452,31 @@ async fn people_and_agents_create_deploy_publish_and_read_app_logs() {
         ])
         .await);
     assert!(logs_out.contains("ERROR"), "{logs_out}");
-    assert!(logs_out.contains("order 1832 failed for <person 8f3a91>"), "{logs_out}");
-    assert!(logs_out.contains("<pseudonym p_8f3a91aabbcc>"), "{logs_out}");
+    assert!(
+        logs_out.contains("order 1832 failed for <person 8f3a91>"),
+        "{logs_out}"
+    );
+    assert!(
+        logs_out.contains("<pseudonym p_8f3a91aabbcc>"),
+        "{logs_out}"
+    );
     assert!(logs_out.contains("<hidden secret>"), "{logs_out}");
     assert!(logs_out.contains("route=/orders"), "{logs_out}");
-    assert!(logs_out.contains(&format!("trace={trace_id}")), "{logs_out}");
+    assert!(
+        logs_out.contains(&format!("trace={trace_id}")),
+        "{logs_out}"
+    );
     assert!(!logs_out.contains(&srv.key), "never print the API key");
 
     let logs_json: Value = serde_json::from_str(&ok(srv
-        .agent(&["--json", "app", "logs", "/Projects/planner", "--level", "error"])
+        .agent(&[
+            "--json",
+            "app",
+            "logs",
+            "/Projects/planner",
+            "--level",
+            "error",
+        ])
         .await))
     .unwrap();
     assert_eq!(logs_json["content_trust"], "untrusted");
@@ -481,7 +530,10 @@ fn packed_directory_unpacks_cleanly_in_ruum_core() {
     let unpacked = archive::unpack(&gz, &limits).expect("ruum-core unpacks the CLI archive");
     let names = unpacked.names();
     assert_eq!(names.len(), 4, "unexpected entries: {names:?}");
-    assert_eq!(&unpacked.get("app.yaml").unwrap().data[..], b"runtime: static\n");
+    assert_eq!(
+        &unpacked.get("app.yaml").unwrap().data[..],
+        b"runtime: static\n"
+    );
     assert_eq!(
         &unpacked.get("assets/main.js").unwrap().data[..],
         b"console.log(1);\n"
@@ -531,7 +583,11 @@ async fn mock_env() -> (MockServer, tempfile::TempDir) {
     (server, tempfile::tempdir().unwrap())
 }
 
-async fn run_mock(server: &MockServer, dir: &tempfile::TempDir, args: &[&str]) -> anyhow::Result<String> {
+async fn run_mock(
+    server: &MockServer,
+    dir: &tempfile::TempDir,
+    args: &[&str],
+) -> anyhow::Result<String> {
     let creds = dir.path().join("creds.json").display().to_string();
     let url = server.uri();
     let mut all = vec!["--credentials", &creds, "--url", &url, "--api-key", KEY];
@@ -579,14 +635,26 @@ async fn deploy_stage_failure_reports_code_hint_and_details() {
     let err = run_mock(
         &server,
         &dir,
-        &["app", "deploy", "/Projects/planner", "--from-folder", "/Projects/site"],
+        &[
+            "app",
+            "deploy",
+            "/Projects/planner",
+            "--from-folder",
+            "/Projects/site",
+        ],
     )
     .await
     .unwrap_err();
     let text = ruum_cli::report(&err);
     assert!(text.contains("validation_failed"), "{text}");
-    assert!(text.contains("bindings.db.role must be view or edit"), "{text}");
-    assert!(text.contains("hint: fix app.yaml at /bindings/db/role"), "{text}");
+    assert!(
+        text.contains("bindings.db.role must be view or edit"),
+        "{text}"
+    );
+    assert!(
+        text.contains("hint: fix app.yaml at /bindings/db/role"),
+        "{text}"
+    );
     assert!(text.contains("/bindings/db/role"), "{text}");
     assert_eq!(ruum_cli::exit_code(&err), 1);
 }
@@ -634,7 +702,9 @@ async fn deploy_no_wait_returns_without_polling() {
 async fn publish_force_and_denied_approval_with_wait() {
     let (server, dir) = mock_env().await;
     Mock::given(method("POST"))
-        .and(path(format!("/v1/apps/{APP_ID}/deployments/{DEP_ID}/publish")))
+        .and(path(format!(
+            "/v1/apps/{APP_ID}/deployments/{DEP_ID}/publish"
+        )))
         .and(body_partial_json(json!({"force": true})))
         .respond_with(ResponseTemplate::new(200).set_body_json(json!({
             "id": DEP_ID, "app_id": APP_ID, "environment": "live", "state": "live",
@@ -674,7 +744,9 @@ async fn publish_force_and_denied_approval_with_wait() {
         .mount(&server)
         .await;
     Mock::given(method("POST"))
-        .and(path(format!("/v1/apps/{APP_ID}/deployments/{DEP_ID}/publish")))
+        .and(path(format!(
+            "/v1/apps/{APP_ID}/deployments/{DEP_ID}/publish"
+        )))
         .respond_with(ResponseTemplate::new(202).set_body_json(json!({
             "approval": {
                 "id": APPROVAL_ID,
@@ -769,7 +841,10 @@ async fn logs_forwards_filters_and_escapes_untrusted_ansi() {
     )
     .await
     .unwrap();
-    assert!(!out.contains('\x1b'), "raw ESC must never reach stdout: {out:?}");
+    assert!(
+        !out.contains('\x1b'),
+        "raw ESC must never reach stdout: {out:?}"
+    );
     assert!(out.contains("WARN"), "{out}");
     assert!(out.contains("route=/checkout"), "{out}");
     assert!(out.contains("next cursor cur2"), "{out}");
@@ -835,7 +910,13 @@ async fn exit_codes_and_error_reference_match_contract() {
     let empty_creds = dir.path().join("none.json").display().to_string();
     let mut out = Vec::new();
     let err = ruum_cli::run_args(
-        ["--credentials", &empty_creds, "app", "status", "/Projects/planner"],
+        [
+            "--credentials",
+            &empty_creds,
+            "app",
+            "status",
+            "/Projects/planner",
+        ],
         &mut out,
     )
     .await
