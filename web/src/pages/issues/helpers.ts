@@ -163,11 +163,13 @@ export function isPrivacyMarker(v: unknown): boolean {
 /**
  * True when a value is or holds a hidden or stand-in marker at any depth (inside arrays and
  * objects too). A literal's wrapped value is the filer's own data, not a marker, so it is not
- * searched.
+ * searched. A value nested deeper than 32 levels counts as holding one (fail closed: the fields
+ * then stay read-only rather than risk sending a marker back).
  */
 export function containsPrivacyMarker(v: unknown, depth = 0): boolean {
   if (isPrivacyMarker(v)) return true
-  if (isLiteralMarker(v) || depth > 32) return false
+  if (isLiteralMarker(v)) return false
+  if (depth > 32) return typeof v === 'object' && v !== null
   if (Array.isArray(v)) return v.some((x) => containsPrivacyMarker(x, depth + 1))
   const r = asRecord(v)
   return r ? Object.values(r).some((x) => containsPrivacyMarker(x, depth + 1)) : false

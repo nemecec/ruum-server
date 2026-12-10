@@ -510,12 +510,14 @@ function EditIssueCard(props: {
       props.onSave({ title: cleanTitle, body })
       return
     }
-    const nextFields: Record<string, unknown> = { ...issue.content.fields }
+    // A Map and Object.fromEntries keep tenant field keys such as `__proto__` as plain own keys.
+    const next = new Map(Object.entries(issue.content.fields))
     for (const [k, v] of Object.entries(changed)) {
       const clean = v.trim()
-      if (clean) nextFields[k] = clean
-      else delete nextFields[k]
+      if (clean) next.set(k, clean)
+      else next.delete(k)
     }
+    const nextFields: Record<string, unknown> = Object.fromEntries(next)
     props.onSave({
       title: cleanTitle,
       body,
@@ -532,7 +534,7 @@ function EditIssueCard(props: {
           <TextInput required maxLength={300} value={title} disabled={busy} onChange={(e) => setTitle(e.target.value)} />
         </Field>
         {fieldDefs.map((f) => {
-          const stored = issue.content.fields[f.key]
+          const stored = Object.hasOwn(issue.content.fields, f.key) ? issue.content.fields[f.key] : undefined
           const label = fieldLabel(f.key, f)
           // Never turn a privacy marker into an editable text box; with one, no field is editable.
           // A literal or any other non-string value is shown read-only too, never as a text box.
@@ -543,7 +545,7 @@ function EditIssueCard(props: {
               </Field>
             )
           }
-          const str = f.key in changed ? changed[f.key] : typeof stored === 'string' ? stored : ''
+          const str = Object.hasOwn(changed, f.key) ? changed[f.key] : typeof stored === 'string' ? stored : ''
           const setField = (value: string) => setChanged((prev) => ({ ...prev, [f.key]: value }))
           return (
             <Field key={f.key} label={label}>
