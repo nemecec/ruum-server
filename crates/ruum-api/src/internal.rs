@@ -539,34 +539,26 @@ pub mod gateway {
     /// user has the permission, which only `user:*` can give. User IDs are UUIDv7, never nil.
     const NOBODY: UserId = UserId(Uuid::nil());
 
-    /// True when `user` may open the app only through a public-project grant that the tenant's
-    /// approval no longer backs (Kimi's independent review of V-1a round 2, finding 1).
+    /// True when `user` may open the app only through a public-project grant that nothing
+    /// backs now (Kimi's independent review of V-1a round 2, finding 1, and its re-check).
     ///
-    /// A `signed_in` publication writes `node:<app>#viewer@user:*`, and only while the tenant's
-    /// public-apps approval holds. A withdrawal closes the publications in Postgres at once, but
-    /// the tuple deletion goes through the outbox (`ruum_core::authz::outbox`): while SpiceDB is
-    /// down or an older row of the tenant is stuck, `user:*` stays in the graph. So when the
-    /// approval is off and even [`NOBODY`] has the permission, the grant is stale. The graph then
-    /// cannot tell a person's own right from the stale grant, so only a member of the tenant (who
-    /// sees the whole team tree) is admitted. Everyone else is refused until the deletion is
-    /// applied. A person with a single grant on the app is refused in that window too: this is
-    /// the safe side. Asked only when the user may open the app, at the request floor that
-    /// [`may_open`] raised.
+    /// A `signed_in` publication writes `node:<app>#viewer@user:*`. Only that publication, while
+    /// the tenant's public-apps approval holds, backs the tuple. A revocation, an unpublish, or a
+    /// move or trash cleanup changes Postgres at once, but the tuple deletion goes through the
+    /// outbox (`ruum_core::authz::outbox`): while SpiceDB is down or an older row of the tenant is
+    /// stuck, `user:*` stays in the graph, also after the approval comes back (a closed
+    /// publication stays closed). So when even [`NOBODY`] has the permission (`user:*` is in the
+    /// graph) and the approval is off or no `signed_in` publication lists the app now, the grant
+    /// is stale. The graph then cannot tell a person's own right from the stale grant, so only a
+    /// member of the tenant (who sees the whole team tree) is admitted. Everyone else is refused
+    /// until the deletion is applied. A person with a single grant on the app is refused in that
+    /// window too: this is the safe side. Asked only when the user may open the app, at the
+    /// request floor that [`may_open`] raised.
     async fn stale_public_grant(
         s: &AppState,
         binding: &AppBinding,
         user: UserId,
     ) -> ruum_core::Result<bool> {
-        let approved = s
-            .services
-            .apps
-            .store()
-            .tenant_settings(binding.tenant_id)
-            .await?
-            .is_some_and(|t| t.public_apps_approved);
-        if approved {
-            return Ok(false);
-        }
         let permission = match binding.environment {
             AppEnv::Live => "use",
             AppEnv::Preview => "open_preview",
@@ -582,6 +574,22 @@ pub mod gateway {
             )
             .await?;
         if !open_to_all {
+            return Ok(false);
+        }
+        let approved = s
+            .services
+            .apps
+            .store()
+            .tenant_settings(binding.tenant_id)
+            .await?
+            .is_some_and(|t| t.public_apps_approved);
+        if approved
+            && s.services
+                .publications
+                .store()
+                .signed_in_lists(binding.tenant_id, binding.app_id)
+                .await?
+        {
             return Ok(false);
         }
         let role = s.services.tenants.role_of(binding.tenant_id, user).await?;

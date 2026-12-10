@@ -1361,6 +1361,27 @@ async fn the_feed_marks_items_that_a_publication_adds_or_takes_away() {
     );
     at_m = cursor(&pm);
 
+    // An audience switch with the same items: `public` writes `anonymous:*`, which no signed-in
+    // guest matches, so the guest loses the item, and gains it back with `signed_in` (Kimi's
+    // re-check, finding 2).
+    for (audience, want) in [
+        (Audience::Public, crate::journal::Access::Lost),
+        (Audience::SignedIn, crate::journal::Access::Gained),
+    ] {
+        w.s.publications
+            .update(
+                &w.owner_ctx(),
+                w.project,
+                publish_req(audience, vec![app_item(app2)]),
+                None,
+            )
+            .await
+            .unwrap();
+        let p = feed_page(&w, &g, Some(at_g)).await;
+        assert_eq!(markers_of(&p, app2), vec![want], "{audience:?}");
+        at_g = cursor(&p);
+    }
+
     // The revocation closes the publication: the guest loses the second app too.
     w.approve_public_apps(false).await;
     let p = feed_page(&w, &g, Some(at_g)).await;
@@ -1368,7 +1389,10 @@ async fn the_feed_marks_items_that_a_publication_adds_or_takes_away() {
     assert!(markers_of(&p, w.app).is_empty());
     at_g = cursor(&p);
     let pm = feed_page(&w, &m, Some(at_m)).await;
-    assert!(markers_of(&pm, app2).is_empty());
+    assert!(
+        !markers_of(&pm, app2).contains(&crate::journal::Access::Lost),
+        "the member still sees it"
+    );
 
     // Published again, then moved out: gained, then lost.
     w.approve_public_apps(true).await;
@@ -1399,6 +1423,17 @@ async fn the_feed_marks_items_that_a_publication_adds_or_takes_away() {
         .unwrap();
     let p = feed_page(&w, &g, Some(at_g)).await;
     assert_eq!(markers_of(&p, w.app), vec![crate::journal::Access::Lost]);
+
+    // An agent of the guest whose scope is another subtree learns no item it never could see:
+    // no marker for the second app, which was never inside its subtree (Kimi's re-check, 5).
+    let mut scoped = agent_ctx(w.team.id, guest.id);
+    scoped.scope = Some(Scope {
+        subtree: Some(w.other_folder),
+        max_role: Role::Manage,
+        expires_at: None,
+    });
+    let p = feed_page(&w, &scoped, None).await;
+    assert!(markers_of(&p, app2).is_empty(), "{:?}", p.resync);
 }
 
 /// A save that passed the service's approval check before a revocation is refused by the store,

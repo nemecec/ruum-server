@@ -640,17 +640,18 @@ impl Memo<'_> {
     }
 
     /// The items that a `project.publication_changed` entry, and the newest entry of that type
-    /// on the same project folder before it, publish to someone outside the tenant: `(before,
-    /// now)`. A `private` publication publishes nothing. The entry names only the new items, so
-    /// the old ones come from the entry before it (Kimi's independent review of V-1a round 2,
-    /// finding 2).
+    /// on the same project folder before it, open to every signed-in person in the graph:
+    /// `(before, now)`. Only `signed_in` does (`viewer@user:*`); `public` writes
+    /// `viewer@anonymous:*`, which no signed-in caller matches, and `private` publishes nothing.
+    /// The entry names only the new items, so the old ones come from the entry before it (Kimi's
+    /// independent review of V-1a round 2, finding 2, and its re-check).
     async fn published_items(
         &mut self,
         entry: &JournalEntry,
         node: NodeId,
     ) -> Result<(HashSet<NodeId>, HashSet<NodeId>)> {
         fn open_items(data: &serde_json::Value) -> HashSet<NodeId> {
-            if data["audience"].as_str().is_none_or(|a| a == "private") {
+            if data["audience"].as_str() != Some("signed_in") {
                 return HashSet::new();
             }
             data["items"]
@@ -773,20 +774,32 @@ impl Memo<'_> {
             }
             EventType::ProjectPublicationChanged => {
                 // A publication changes who sees each item, not the project folder that holds
-                // the entry (card V-1a, design 9.9). An item that becomes published gives `gained`
-                // to a caller who sees it now; an item that leaves the publication gives `lost`
-                // to a caller who no longer sees it. A published item was open to everyone signed
-                // in (`signed_in`) or to anyone (`public`), so a `lost` marker tells no one more
-                // than they could see. The entry itself still follows the project folder.
+                // the entry (card V-1a, design 9.9). An item that becomes open to every signed-in
+                // person (`signed_in`, also by an audience switch) gives `gained` to a caller who
+                // sees it now; an item that stops being open gives `lost` to a caller who no
+                // longer sees it. Every signed-in person could see such an item, so a `lost`
+                // marker tells no one more than they could see; an agent whose scope is a subtree
+                // gets it only when the project folder or the item is inside that subtree (the
+                // item was inside the project folder while it was published). The entry itself
+                // still follows the project folder.
                 let (was, is) = self.published_items(entry, node).await?;
                 let mut changed: Vec<NodeId> = was.symmetric_difference(&is).copied().collect();
                 changed.sort();
+                let subtree = self.ctx.scope.as_ref().and_then(|s| s.subtree);
                 for item in changed {
                     let sees = self.can_view(item).await?;
                     if is.contains(&item) && sees {
                         markers.push(marker(item, Access::Gained));
                     } else if was.contains(&item) && !sees {
-                        markers.push(marker(item, Access::Lost));
+                        let in_scope = match subtree {
+                            None => true,
+                            Some(root) => {
+                                self.inside(node, root).await? || self.inside(item, root).await?
+                            }
+                        };
+                        if in_scope {
+                            markers.push(marker(item, Access::Lost));
+                        }
                     }
                 }
             }

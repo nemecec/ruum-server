@@ -209,6 +209,19 @@ impl PublicationStore for MemoryPublicationStore {
             .cloned())
     }
 
+    async fn signed_in_lists(&self, tenant: TenantId, node: NodeId) -> Result<bool> {
+        Ok(self
+            .rows
+            .lock()
+            .expect("publication lock")
+            .iter()
+            .any(|((t, _), r)| {
+                *t == tenant
+                    && r.audience == Audience::SignedIn
+                    && r.items.iter().any(|i| i.node_id == node)
+            }))
+    }
+
     async fn save(
         &self,
         ctx: &Context,
