@@ -271,6 +271,28 @@ pub(crate) fn mem_copy_applied(
     migrations.extend(copies);
 }
 
+/// Deletes the intent rows `ids` (`failed` rows of `node` with an open outcome) in the memory
+/// store.
+pub(crate) fn mem_drop_intents(
+    s: &MemoryDatabaseStore,
+    tenant: TenantId,
+    node: NodeId,
+    ids: &[Uuid],
+) -> usize {
+    let mut inner = s.lock();
+    let before = inner.migrations.len();
+    inner.migrations.retain(|m| {
+        !(m.tenant_id == tenant
+            && m.node_id == node
+            && ids.contains(&m.id)
+            && m.status == MigrationStatus::Failed
+            && m.error
+                .as_deref()
+                .is_some_and(|e| e.starts_with(super::OUTCOME_UNKNOWN)))
+    });
+    before - inner.migrations.len()
+}
+
 // ---------------------------------------------------------------------------- postgres
 
 struct PgLock(sqlx::Transaction<'static, sqlx::Postgres>);
@@ -568,4 +590,31 @@ pub(crate) async fn pg_clear_lens_pending(
     .rows_affected();
     tx.commit().await?;
     Ok(n == 1)
+}
+
+/// Deletes the intent rows `ids` (`failed` rows of `node` with an open outcome) in Postgres.
+pub(crate) async fn pg_drop_intents(
+    pool: &sqlx::PgPool,
+    tenant: TenantId,
+    node: NodeId,
+    ids: &[Uuid],
+) -> Result<usize> {
+    if ids.is_empty() {
+        return Ok(0);
+    }
+    let mut tx = crate::journal::postgres::begin_tenant(pool, tenant).await?;
+    let n = sqlx::query(
+        "delete from database_migrations \
+         where tenant_id = $1 and node_id = $2 and id = any($3) and status = 'failed' \
+         and starts_with(error, $4)",
+    )
+    .bind(tenant.0)
+    .bind(node.0)
+    .bind(ids)
+    .bind(super::OUTCOME_UNKNOWN)
+    .execute(&mut *tx)
+    .await?
+    .rows_affected();
+    tx.commit().await?;
+    Ok(usize::try_from(n).unwrap_or(usize::MAX))
 }

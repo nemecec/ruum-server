@@ -1373,6 +1373,96 @@ async fn a_failure_after_the_migrations_restores_live(w: &World, live: NodeId) -
     made
 }
 
+/// A live hook that applies another migration to the live database with D-2 (a person's
+/// `applyDatabaseMigration` after the publish's batch), then fails the release.
+struct MigrateThenRefuse {
+    databases: Arc<crate::databases::DatabaseService>,
+    ctx: Context,
+    node: NodeId,
+}
+
+#[async_trait::async_trait]
+impl crate::apps::deployments::LiveReleaseHook for MigrateThenRefuse {
+    async fn live_changed(
+        &self,
+        _tenant: TenantId,
+        _app: NodeId,
+        _before: Option<&Value>,
+        _after: &Value,
+        _actor: &Actor,
+    ) -> crate::error::Result<()> {
+        self.databases
+            .apply_migration(
+                &self.ctx,
+                self.node,
+                crate::databases::migrations::ApplyMigration {
+                    name: "0100_seeds".into(),
+                    up: "create table seeds (id integer primary key)\n".into(),
+                    approval_id: None,
+                    data_classes: None,
+                    dry_run: None,
+                },
+                "https://ruum.test",
+            )
+            .await
+            .unwrap();
+        Err(Error::Api(crate::error::ApiError::new(
+            crate::error::ErrorCode::Conflict,
+            "the hook refuses the release",
+        )))
+    }
+}
+
+/// Kimi W-3a-m re-check 2, 10: a migration applied after the publish's batch (here by a person
+/// with D-2, from a live hook) would be undone by a restore to the batch's point, with its row
+/// left `applied`: the failed publish keeps its batch instead (`kept`, reason
+/// `database_changed_since`); schema and history agree.
+#[tokio::test]
+async fn a_migration_after_the_batch_keeps_the_batch() {
+    let w = world().await;
+    let live = w.database(w.data, "Shop").await;
+    let app = w.app(w.data, "Shop app").await;
+    let d = w
+        .run(
+            &w.a(),
+            app,
+            &yaml("db", live, "edit"),
+            &[("0001_plants.sql", PLANTS)],
+            None,
+        )
+        .await;
+    assert_eq!(d.state, DeploymentState::Ready, "{:?}", d.stages);
+    w.s.apps.add_live_hook(Arc::new(MigrateThenRefuse {
+        databases: w.s.databases.clone(),
+        ctx: w.a(),
+        node: live,
+    }));
+    let err =
+        w.s.apps
+            .publish_deployment(
+                &w.a(),
+                app,
+                d.id,
+                PublishDeployment::default(),
+                "https://ruum.test",
+            )
+            .await
+            .unwrap_err();
+    let (status, _, _, details) = refusal(&err);
+    assert_eq!(status, 409, "{err:?}");
+    let rollback = details["rollback"].as_array().cloned().unwrap_or_default();
+    assert_eq!(rollback.len(), 1, "{details}");
+    assert_eq!(rollback[0]["outcome"], "kept", "{details}");
+    assert_eq!(rollback[0]["reason"], "database_changed_since", "{details}");
+    assert_eq!(w.tables(live).await, ["plants", "seeds"]);
+    let hist = w.migrations(live).await;
+    assert!(
+        hist.iter().all(|m| m.status == MigrationStatus::Applied),
+        "{hist:?}"
+    );
+    assert_eq!(hist.len(), 2, "{hist:?}");
+}
+
 #[tokio::test]
 async fn a_failure_after_the_migrations_restores_live_on_memory() {
     let w = world().await;
@@ -1657,7 +1747,8 @@ async fn the_batch_checks_the_authorization_again_under_the_lock() {
         Some("migration_outcome_unknown")
     );
     assert!(w.tables(live).await.is_empty());
-    // A newer row of the name (a person's later run that failed cleanly) lifts the fence.
+    // A newer row of the name (a person's later run that failed cleanly) does not lift the
+    // fence (Kimi W-3a-m re-check 2, 9); only the fence row itself going does.
     w.s.databases
         .deps()
         .store
@@ -1667,12 +1758,43 @@ async fn the_batch_checks_the_authorization_again_under_the_lock() {
                 id: Uuid::now_v7(),
                 error: Some("SQLSTATE 42P01: x".into()),
                 at: crate::now(),
-                ..fence
+                ..fence.clone()
             }),
             &*w.s.databases.deps().approvals,
         )
         .await
         .unwrap();
+    let e =
+        w.s.databases
+            .run_publish_batch(
+                &w.a(),
+                &row,
+                &batch,
+                true,
+                true,
+                None,
+                PublishAuth {
+                    allowed_new: &allowed,
+                    require_manage: true,
+                },
+                publish,
+                deadline,
+            )
+            .await
+            .unwrap_err();
+    assert_eq!(
+        refusal(&e.error).2.as_deref(),
+        Some("migration_outcome_unknown")
+    );
+    assert_eq!(
+        w.s.databases
+            .deps()
+            .store
+            .drop_migration_intents(w.team.id, live, &[fence.id])
+            .await
+            .unwrap(),
+        1
+    );
 
     // The same batch with the authorization: it runs.
     let ok =
