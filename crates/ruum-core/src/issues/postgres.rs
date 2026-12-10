@@ -261,7 +261,9 @@ impl IssueStore for PgIssueStore {
                 .bind(format!("monitoring/{tenant}/{app}"))
                 .execute(&mut *tx)
                 .await?;
-            Ok::<Box<dyn Send>, Error>(Box::new((local, tx)))
+            // Tuple fields drop in order: the transaction (advisory lock) before the local
+            // admission, so the next local batch does not wait on a lock still held.
+            Ok::<Box<dyn Send>, Error>(Box::new((tx, local)))
         })
         .await
         .map_err(|_| busy())?
