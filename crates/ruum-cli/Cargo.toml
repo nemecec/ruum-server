@@ -23,10 +23,12 @@ anyhow.workspace = true
 blake3.workspace = true
 clap.workspace = true
 fastcdc.workspace = true
+flate2.workspace = true
 hex.workspace = true
 reqwest.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+time.workspace = true
 tokio.workspace = true
 uuid.workspace = true
 
