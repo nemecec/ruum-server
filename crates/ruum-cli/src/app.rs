@@ -37,6 +37,8 @@ const MAX_WAIT_ROUNDS: usize = 120;
 const LOG_FOLLOW_POLL: Duration = Duration::from_secs(5);
 /// Maximum remembered log keys for `--follow` deduplication.
 const LOG_SEEN_CAP: usize = 4096;
+/// Maximum pages read in one `--follow` poll before older new records are skipped (with a note).
+const LOG_FOLLOW_MAX_PAGES: usize = 10;
 
 #[derive(Clone, Copy, Debug, ValueEnum)]
 pub enum AccessArg {
@@ -195,14 +197,14 @@ pub enum AppCommand {
         /// Start time: RFC 3339 timestamp or duration (for example 15m, 1h, 7d).
         #[arg(long)]
         since: Option<String>,
-        /// End time: RFC 3339 timestamp or duration.
-        #[arg(long)]
+        /// End time: RFC 3339 timestamp or duration (not with --follow).
+        #[arg(long, conflicts_with = "follow")]
         until: Option<String>,
         /// Maximum records per page.
         #[arg(long, default_value_t = 100)]
         limit: u32,
-        /// Continue from the `next cursor` of an earlier call.
-        #[arg(long)]
+        /// Continue from the `next cursor` of an earlier call (not with --follow).
+        #[arg(long, conflicts_with = "follow")]
         cursor: Option<String>,
         /// Keep polling for new log records (with --json, prints NDJSON).
         #[arg(short = 'f', long)]
@@ -447,7 +449,15 @@ impl Ctx<'_> {
             let meta =
                 std::fs::metadata(local).with_context(|| format!("read {}", local.display()))?;
             let (archive_bytes, content_type) = if meta.is_dir() {
-                (pack_dir_tar_gz(local)?, "application/gzip")
+                let packed = pack_dir_tar_gz(local)?;
+                let mut err = std::io::stderr().lock();
+                for rel in &packed.skipped_secrets {
+                    let _ = writeln!(
+                        err,
+                        "skipped {rel}: secrets go in the app's secrets, not in the archive"
+                    );
+                }
+                (packed.bytes, "application/gzip")
             } else if meta.is_file() {
                 let bytes =
                     std::fs::read(local).with_context(|| format!("read {}", local.display()))?;
@@ -719,7 +729,7 @@ impl Ctx<'_> {
                     writeln!(
                         self.out,
                         "  {} {}: {}",
-                        s(d, "route"),
+                        sanitize_log_text(d["route"].as_str().unwrap_or_default()),
                         s(d, "kind"),
                         sanitize_log_text(d["message"].as_str().unwrap_or_default())
                     )?;
@@ -1242,9 +1252,31 @@ impl Ctx<'_> {
         let mut seen: HashSet<String> = HashSet::new();
         let mut seen_order: VecDeque<String> = VecDeque::new();
         loop {
-            let q = build_log_query(&args, since.as_deref(), until.as_deref(), None);
-            let page = self.c.get(&path, &q).await?;
-            let mut items = page["items"].as_array().cloned().unwrap_or_default();
+            // One poll reads every page of the records since the last poll (the cursor is bound
+            // to the same filter, so every page holds only new records), up to a cap. Without a
+            // start time the first poll reads one page, like `tail`.
+            let mut items: Vec<Value> = Vec::new();
+            let mut cursor: Option<String> = None;
+            let mut pages = 0usize;
+            loop {
+                let q =
+                    build_log_query(&args, since.as_deref(), until.as_deref(), cursor.as_deref());
+                let page = self.c.get(&path, &q).await?;
+                pages += 1;
+                items.extend(page["items"].as_array().cloned().unwrap_or_default());
+                cursor = page["next_cursor"].as_str().map(str::to_string);
+                if cursor.is_none() || since.is_none() {
+                    break;
+                }
+                if pages >= LOG_FOLLOW_MAX_PAGES {
+                    let _ = writeln!(
+                        std::io::stderr().lock(),
+                        "skipped older records: more than {} new records since the last poll; narrow with --level, --origin or --query",
+                        items.len()
+                    );
+                    break;
+                }
+            }
             // The API returns newest first; print oldest first while following.
             items.reverse();
             for rec in &items {
@@ -1417,7 +1449,7 @@ fn print_stage_warnings(dep: &Value) {
                 .unwrap_or_else(|| s(&st["error"], "code"));
             let hint = st["error"]["hint"]
                 .as_str()
-                .map(|h| format!(" (hint: {h})"))
+                .map(|h| format!(" (hint: {})", sanitize_log_text(h)))
                 .unwrap_or_default();
             let _ = writeln!(err, "warning ({name}): {msg}{hint}");
         }
@@ -1595,15 +1627,35 @@ fn content_type_for_archive(path: &Path, bytes: &[u8]) -> &'static str {
 
 const SKIP_DIRS: &[&str] = &[".git", ".ruum", "node_modules"];
 const SKIP_FILES: &[&str] = &[".DS_Store"];
+/// `.env.*` files that hold examples, not secrets: these are packed.
+const ENV_EXAMPLE_FILES: &[&str] = &[".env.example", ".env.sample", ".env.template"];
+
+/// True for a local secrets file (`.env`, `.env.local`, ...) at any depth. The archive is a file
+/// with versions kept for ever and readable with `view` on the parent folder, so secrets never go
+/// into it: they belong in the app's secrets.
+fn is_local_secrets_file(name: &str) -> bool {
+    (name == ".env" || name.starts_with(".env.")) && !ENV_EXAMPLE_FILES.contains(&name)
+}
+
+/// A packed local folder: the archive bytes and the local secrets files left out of it (the
+/// caller names each one, so nothing is skipped silently).
+#[derive(Debug)]
+pub struct PackedDir {
+    pub bytes: Vec<u8>,
+    /// Paths relative to the folder, sorted.
+    pub skipped_secrets: Vec<String>,
+}
 
 /// Packs a local directory into a deterministic POSIX ustar `.tar.gz` archive (mtime 0, uid/gid
-/// 0, mode 0644, sorted paths). Refuses symbolic links and requires `app.yaml` at the root.
-pub fn pack_dir_tar_gz(dir: &Path) -> Result<Vec<u8>> {
+/// 0, mode 0644, sorted paths). Refuses symbolic links, requires `app.yaml` at the root and
+/// leaves out local secrets files (`.env`, `.env.*` except examples), reporting them.
+pub fn pack_dir_tar_gz(dir: &Path) -> Result<PackedDir> {
     let meta = std::fs::metadata(dir).with_context(|| format!("read {}", dir.display()))?;
     if !meta.is_dir() {
         bail!("{}: not a directory", dir.display());
     }
     let mut files: Vec<(String, PathBuf)> = Vec::new();
+    let mut skipped_secrets: Vec<String> = Vec::new();
     let mut stack: Vec<(PathBuf, String, usize)> = vec![(dir.to_path_buf(), String::new(), 0)];
     while let Some((cur, prefix, depth)) = stack.pop() {
         let entries = std::fs::read_dir(&cur).with_context(|| format!("read {}", cur.display()))?;
@@ -1621,6 +1673,10 @@ pub fn pack_dir_tar_gz(dir: &Path) -> Result<Vec<u8>> {
             let ft = entry
                 .file_type()
                 .with_context(|| format!("stat {}", entry.path().display()))?;
+            if !ft.is_dir() && is_local_secrets_file(name) {
+                skipped_secrets.push(rel);
+                continue;
+            }
             if ft.is_symlink() {
                 if SKIP_DIRS.contains(&name) || SKIP_FILES.contains(&name) {
                     continue;
@@ -1657,6 +1713,7 @@ pub fn pack_dir_tar_gz(dir: &Path) -> Result<Vec<u8>> {
         );
     }
     files.sort_by(|a, b| a.0.cmp(&b.0));
+    skipped_secrets.sort();
 
     let mut gz = GzBuilder::new()
         .mtime(0)
@@ -1666,7 +1723,11 @@ pub fn pack_dir_tar_gz(dir: &Path) -> Result<Vec<u8>> {
         write_tar_entry(&mut gz, rel, &data)?;
     }
     gz.write_all(&[0u8; 1024])?;
-    gz.finish().context("finish gzip archive")
+    let bytes = gz.finish().context("finish gzip archive")?;
+    Ok(PackedDir {
+        bytes,
+        skipped_secrets,
+    })
 }
 
 fn write_tar_entry<W: std::io::Write>(w: &mut W, path: &str, data: &[u8]) -> Result<()> {
@@ -1842,6 +1903,12 @@ mod tests {
             "--follow",
         ])
         .unwrap();
+        for extra in ["--cursor", "--until"] {
+            assert!(
+                Cli::try_parse_from(["ruum", "app", "logs", "/p", "--follow", extra, "x"]).is_err(),
+                "{extra} conflicts with --follow"
+            );
+        }
     }
 
     #[test]
@@ -1949,9 +2016,24 @@ mod tests {
         std::fs::create_dir_all(dir.path().join("node_modules/pkg")).unwrap();
         std::fs::write(dir.path().join("node_modules/pkg/index.js"), b"1").unwrap();
 
+        std::fs::write(dir.path().join(".env"), b"KEY=live\n").unwrap();
+        std::fs::write(dir.path().join(".env.example"), b"KEY=\n").unwrap();
+        std::fs::create_dir_all(dir.path().join("api")).unwrap();
+        std::fs::write(dir.path().join("api/.env.production"), b"KEY=live\n").unwrap();
+        std::fs::write(dir.path().join("api/.envrc"), b"x").unwrap();
+
         let a = pack_dir_tar_gz(dir.path()).unwrap();
         let b = pack_dir_tar_gz(dir.path()).unwrap();
-        assert_eq!(a, b, "archive bytes must be deterministic");
-        assert!(a.starts_with(&[0x1f, 0x8b]), "gzip header");
+        assert_eq!(a.bytes, b.bytes, "archive bytes must be deterministic");
+        assert!(a.bytes.starts_with(&[0x1f, 0x8b]), "gzip header");
+        assert_eq!(a.skipped_secrets, vec![".env", "api/.env.production"]);
+
+        let mut raw = Vec::new();
+        std::io::Read::read_to_end(&mut flate2::read::GzDecoder::new(&a.bytes[..]), &mut raw)
+            .unwrap();
+        let has = |name: &str| raw.windows(name.len()).any(|w| w == name.as_bytes());
+        assert!(!has("KEY=live"), "no secrets file content in the archive");
+        assert!(has(".env.example"), "example env files are packed");
+        assert!(has("api/.envrc"), "only .env and .env.* are secrets files");
     }
 }
