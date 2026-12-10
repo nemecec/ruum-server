@@ -37,8 +37,7 @@ pub async fn upload_file(c: &mut Client, local: &Path, target: Value) -> Result<
     let size = meta.len();
     let (id, min, avg, max) = chunking_params(c, size).await?;
     let (chunks, content_hash) = cut(local, min, avg, max)?;
-    let (upload_id, missing) =
-        start_upload(c, target, id, size, content_hash, &chunks).await?;
+    let (upload_id, missing) = start_upload(c, target, id, size, content_hash, &chunks).await?;
 
     let mut sent = HashSet::new();
     let mut file = std::fs::File::open(local)?;
@@ -60,8 +59,7 @@ pub async fn upload_bytes(c: &mut Client, bytes: &[u8], target: Value) -> Result
     let size = bytes.len() as u64;
     let (id, min, avg, max) = chunking_params(c, size).await?;
     let (chunks, content_hash) = cut_bytes(bytes, min, avg, max)?;
-    let (upload_id, missing) =
-        start_upload(c, target, id, size, content_hash, &chunks).await?;
+    let (upload_id, missing) = start_upload(c, target, id, size, content_hash, &chunks).await?;
 
     let mut sent = HashSet::new();
     for chunk in &chunks {
@@ -189,8 +187,7 @@ async fn complete_upload(
 /// Cuts the file into chunks and hashes them and the whole content.
 fn cut(local: &Path, min: usize, avg: usize, max: usize) -> Result<(Vec<Chunk>, String)> {
     let file = std::fs::File::open(local).with_context(|| format!("read {}", local.display()))?;
-    cut_reader(file, min, avg, max)
-        .map_err(|e| anyhow!("read {}: {e}", local.display()))
+    cut_reader(file, min, avg, max).map_err(|e| anyhow!("read {}: {e}", local.display()))
 }
 
 /// Cuts in-memory bytes into chunks and hashes them and the whole content.

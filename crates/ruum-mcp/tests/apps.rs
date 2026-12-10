@@ -241,7 +241,11 @@ impl World {
                 json!({"body": {"parent_id": parent, "name": name, "kind": "file"}}),
             )
             .await;
-        assert_eq!(created["isError"], json!(false), "create_node {name}: {created}");
+        assert_eq!(
+            created["isError"],
+            json!(false),
+            "create_node {name}: {created}"
+        );
         let id = created["structuredContent"]["node"]["id"]
             .as_str()
             .expect("file id")
@@ -252,7 +256,11 @@ impl World {
                 json!({"node_id": id, "content": content, "encoding": "utf8"}),
             )
             .await;
-        assert_eq!(written["isError"], json!(false), "write_file {name}: {written}");
+        assert_eq!(
+            written["isError"],
+            json!(false),
+            "write_file {name}: {written}"
+        );
         id
     }
 }
@@ -361,8 +369,7 @@ async fn an_app_tool_is_listed_exactly_when_its_operation_is_built() {
         assert!(
             !op.user_only,
             "{} maps to user-only operation {}",
-            tool.name,
-            tool.operation
+            tool.name, tool.operation
         );
         assert_eq!(
             tool.planned, op.planned,
@@ -596,7 +603,10 @@ async fn m1_agent_deploys_static_site_from_folder_and_requests_publish() {
         .await;
     assert_eq!(live["isError"], json!(false), "{live}");
     assert_eq!(live["structuredContent"]["state"], "live", "{live}");
-    assert!(live["structuredContent"]["version_id"].is_string(), "{live}");
+    assert!(
+        live["structuredContent"]["version_id"].is_string(),
+        "{live}"
+    );
     let live_id = live["structuredContent"]["id"]
         .as_str()
         .expect("live deployment id");
