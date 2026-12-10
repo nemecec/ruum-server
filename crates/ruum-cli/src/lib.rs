@@ -10,10 +10,12 @@
 //!
 //! Owned by the MCP server + CLI area.
 
+pub mod app;
 pub mod client;
 mod db;
 mod upload;
 
+pub use app::AppCommand;
 pub use db::DbCommand;
 
 use anyhow::{Context as _, Result, anyhow, bail};
@@ -27,8 +29,23 @@ use std::path::PathBuf;
 /// The default API origin (the laptop stack).
 pub const DEFAULT_URL: &str = "https://ruum.localhost";
 
+const EXIT_CODES_HELP: &str = "\
+Exit codes:
+  0  Success
+  1  API or runtime error
+  2  Usage error
+  3  Not signed in or invalid credentials
+  4  Permission denied, scope exceeded, or user required
+  5  Not found
+  6  Waiting for a person to approve";
+
 #[derive(Parser, Debug)]
-#[command(name = "ruum", version, about = "The Ruum command line client")]
+#[command(
+    name = "ruum",
+    version,
+    about = "The Ruum command line client",
+    after_help = EXIT_CODES_HELP
+)]
 pub struct Cli {
     /// The base URL of the Ruum API. Default: the URL of `ruum login`, else https://ruum.localhost.
     /// A URL other than the saved one needs --api-key. http:// only for loopback and *.localhost.
@@ -168,6 +185,9 @@ pub enum Command {
     /// Databases: create, show, query, data classes and agent grants.
     #[command(subcommand)]
     Db(DbCommand),
+    /// Web apps: create, deploy previews, check status, publish and read logs.
+    #[command(subcommand)]
+    App(AppCommand),
 }
 
 /// Runs the command line `args` (without the program name), writing to `out`.
@@ -249,15 +269,86 @@ pub async fn run(cli: Cli, out: &mut dyn Write) -> Result<()> {
         } => ctx.changes(cursor, limit, follow).await,
         Command::Agents => ctx.agents().await,
         Command::Db(cmd) => ctx.db(cmd).await,
+        Command::App(cmd) => ctx.app(cmd).await,
     }
 }
 
+/// An error carrying a specific CLI exit code (3 not signed in, 5 not found, 6 waiting for a
+/// person).
+#[derive(Debug)]
+pub struct ExitError {
+    pub code: u8,
+    pub message: String,
+    pub is_error: bool,
+}
+
+impl ExitError {
+    pub fn not_signed_in(message: impl Into<String>) -> Self {
+        Self {
+            code: 3,
+            message: message.into(),
+            is_error: true,
+        }
+    }
+
+    pub fn not_found(message: impl Into<String>) -> Self {
+        Self {
+            code: 5,
+            message: message.into(),
+            is_error: true,
+        }
+    }
+
+    pub fn waiting_for_approval(message: impl Into<String>) -> Self {
+        Self {
+            code: 6,
+            message: message.into(),
+            is_error: false,
+        }
+    }
+}
+
+impl std::fmt::Display for ExitError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.message)
+    }
+}
+
+impl std::error::Error for ExitError {}
+
 /// Prints an error of `run` for people: the Ruum code, message and hint.
 pub fn report(e: &anyhow::Error) -> String {
+    if let Some(exit) = e.downcast_ref::<ExitError>() {
+        return if exit.is_error {
+            format!("error: {}", exit.message)
+        } else {
+            exit.message.clone()
+        };
+    }
     if let Some(api) = e.downcast_ref::<ApiError>() {
         return format!("error: {api}");
     }
     format!("error: {e:#}")
+}
+
+/// The exit code for an error returned by `run`:
+/// 1 API/runtime, 2 usage, 3 auth, 4 permission/scope/user_required, 5 not found, 6 approval wait.
+pub fn exit_code(e: &anyhow::Error) -> u8 {
+    if let Some(exit) = e.downcast_ref::<ExitError>() {
+        return exit.code;
+    }
+    if e.downcast_ref::<clap::Error>().is_some() {
+        return 2;
+    }
+    if let Some(api) = e.downcast_ref::<ApiError>() {
+        return match api.code.as_str() {
+            "unauthenticated" | "agent_disabled" | "invalid_grant" | "invalid_token" => 3,
+            "permission_denied" | "scope_exceeded" | "user_required" | "write_grant_required" => 4,
+            "not_found" => 5,
+            _ => 1,
+        };
+    }
+    1
 }
 
 fn client_for(cli: &Cli, creds_path: PathBuf) -> Result<Client> {
@@ -282,7 +373,10 @@ fn client_without_tenant(cli: &Cli, creds_path: PathBuf) -> Result<Client> {
         return Client::new(&url, key, None);
     }
     let Some(creds) = Credentials::load(&creds_path)? else {
-        bail!("not signed in\nhint: run `ruum login --key ruum_agent_...`, or set RUUM_API_KEY");
+        return Err(ExitError::not_signed_in(
+            "not signed in\nhint: run `ruum login --key ruum_agent_...`, or set RUUM_API_KEY",
+        )
+        .into());
     };
     // The saved key belongs to the saved URL: it is never sent to another host, and the saved
     // URL is never changed here (only `ruum login` writes it).
@@ -403,7 +497,7 @@ impl Ctx<'_> {
             .await
             .map_err(|e| {
                 if is_not_found(&e) {
-                    anyhow!("{path}: no such file or folder")
+                    ExitError::not_found(format!("{path}: no such file or folder")).into()
                 } else {
                     e
                 }

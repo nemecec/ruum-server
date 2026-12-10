@@ -9,8 +9,11 @@ async fn main() -> std::process::ExitCode {
     match ruum_cli::run(cli, &mut out).await {
         Ok(()) => std::process::ExitCode::SUCCESS,
         Err(e) => {
-            eprintln!("{}", ruum_cli::report(&e));
-            std::process::ExitCode::FAILURE
+            let msg = ruum_cli::report(&e);
+            if !msg.is_empty() {
+                eprintln!("{msg}");
+            }
+            std::process::ExitCode::from(ruum_cli::exit_code(&e))
         }
     }
 }
