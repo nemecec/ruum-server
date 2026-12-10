@@ -43,6 +43,7 @@
 
 use ruum_api::{ApiConfig, AppState};
 use ruum_core::Services;
+use ruum_core::apps::store::postgres::PgAppStore;
 use ruum_core::audit::postgres::PgAuditLog;
 use ruum_core::authz::Authz;
 use ruum_core::authz::memory::MemoryAuthz;
@@ -115,6 +116,9 @@ struct Pg {
     name: String,
     /// The pool of the shared database, made at the first [`Backend::app_state`].
     run_pool: tokio::sync::OnceCell<PgPool>,
+    /// The stores with pools of their own over the shared database, shared by every world of
+    /// the run ([`RunStores`]).
+    run_stores: std::sync::OnceLock<RunStores>,
     worlds: AtomicUsize,
     blobs: Arc<dyn BlobStore>,
     /// The shared SpiceDB engine; `None`: a new in-memory engine per world.
@@ -122,6 +126,31 @@ struct Pg {
     rls: bool,
     /// The database engines of the run.
     engines: Engines,
+}
+
+/// The stores that open pools of their own next to the pool they get: the lock pools of the
+/// migration locks ([`PgDatabaseStore`]) and of the live switches and site locks
+/// ([`PgAppStore`]). The worlds over the shared database of a run get clones of one set, so
+/// they share those lock pools, as the requests of one server process do (backlog T-198).
+///
+/// A set per world made new lock pools for each world, and their idle connections stayed open
+/// for the pools' idle timeout (60 s) after the world: with 8 worlds at a time the permission
+/// suite kept up to 170 connections open (measured on the build server), above the 100 of the
+/// CI service. Connects then failed with "too many clients", the seeds waited on the pool, and
+/// a live switch whose lock connection failed answered `500`.
+#[derive(Clone)]
+struct RunStores {
+    databases: PgDatabaseStore,
+    apps: Arc<PgAppStore>,
+}
+
+impl RunStores {
+    fn new(pool: &PgPool) -> RunStores {
+        RunStores {
+            databases: PgDatabaseStore::new(pool.clone()),
+            apps: Arc::new(PgAppStore::new(pool.clone())),
+        }
+    }
 }
 
 /// The backend of one suite run.
@@ -229,7 +258,8 @@ impl Backend {
                         pg.pool(&db, RUN_POOL_SIZE).await
                     })
                     .await;
-                AppState::new(pg.services(pool), ApiConfig::default())
+                let stores = pg.run_stores.get_or_init(|| RunStores::new(pool)).clone();
+                AppState::new(pg.services(pool, stores), ApiConfig::default())
             }
         })
     }
@@ -246,7 +276,12 @@ impl Backend {
                 let n = pg.worlds.fetch_add(1, Ordering::Relaxed);
                 let database = pg.copy(&format!("w{n}")).await;
                 let pool = pg.pool(&database, WORLD_POOL_SIZE).await;
-                let state = with_gallery(AppState::new(pg.services(&pool), ApiConfig::default()));
+                // A database of its own: stores of its own, closed with the world's pool.
+                let stores = RunStores::new(&pool);
+                let state = with_gallery(AppState::new(
+                    pg.services(&pool, stores),
+                    ApiConfig::default(),
+                ));
                 let db = WorldDb {
                     server: pg.server.clone(),
                     database,
@@ -374,6 +409,7 @@ impl Pg {
             server,
             name,
             run_pool: tokio::sync::OnceCell::new(),
+            run_stores: std::sync::OnceLock::new(),
             worlds: AtomicUsize::new(0),
             blobs: Arc::new(MemoryBlobStore::default()),
             spicedb,
@@ -399,8 +435,8 @@ impl Pg {
     }
 
     /// The Postgres services of one world over `pool`, as `ruum-server` wires them, without
-    /// the maintenance job and the outbox worker.
-    fn services(&self, pool: &PgPool) -> Services {
+    /// the maintenance job and the outbox worker. `stores` are over `pool` too.
+    fn services(&self, pool: &PgPool, stores: RunStores) -> Services {
         let mut s = Services::in_memory();
         s.authz = match &self.spicedb {
             Some(engine) => engine.clone(),
@@ -446,7 +482,7 @@ impl Pg {
                 Arc::new(PgTenantKeyStore::new(pool.clone())),
                 databases::throwaway_kek(),
             )),
-            store: Arc::new(PgDatabaseStore::new(pool.clone())),
+            store: Arc::new(stores.databases),
             typed: Arc::new(PgTypedNodeStore::new(pool.clone())),
             columns: Arc::new(databases::classes::postgres::PgColumnStore::new(
                 pool.clone(),
@@ -456,8 +492,9 @@ impl Pg {
             queries: Arc::new(databases::query::PgQueryLog::new(pool.clone())),
         };
         databases::install(&mut s, parts).expect("install the database area");
-        ruum_core::apps::install(&mut s, ruum_core::apps::AppParts::postgres(pool.clone()))
-            .expect("install the apps area");
+        let mut apps = ruum_core::apps::AppParts::postgres(pool.clone());
+        apps.store = stores.apps;
+        ruum_core::apps::install(&mut s, apps).expect("install the apps area");
         // Issues over the world's database (card X-1), after the apps area.
         ruum_core::issues::install(
             &mut s,
