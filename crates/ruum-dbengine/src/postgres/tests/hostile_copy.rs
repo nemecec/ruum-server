@@ -875,6 +875,17 @@ async fn a_masked_copy_keeps_no_statistics_of_the_source() {
                          coalesce((select string_agg(coalesce(most_common_vals::text, ''), ' ') \
                            from pg_stats_ext where schemaname = 'public'), '')";
     let mut source = session(&engine, f.db(), RoleKind::Owner).await;
+    // No autovacuum on these tables (backlog T-201): a `TEMPLATE` copy keeps the storage
+    // parameters, so autovacuum never analyzes the copy's tables either. Otherwise an
+    // autoanalyze of the copy after the masking `UPDATE`s can fill the statistics with masked
+    // rows before the check, and the check passes without the copy's own `ANALYZE`.
+    psql(
+        &mut source,
+        "ALTER TABLE people SET (autovacuum_enabled = false); \
+         ALTER TABLE emptied SET (autovacuum_enabled = false)",
+    )
+    .await
+    .unwrap();
     psql(
         &mut source,
         "INSERT INTO people SELECT g, 'user' || g || '@example.com', g % 10, \
@@ -931,10 +942,38 @@ async fn a_masked_copy_keeps_no_statistics_of_the_source() {
         .expect("the masked copy goes through");
     let mut owner = session(&engine, &copy.database, RoleKind::Owner).await;
     let after = psql(&mut owner, STATS).await.unwrap();
+    // Who analyzed the copy's `people` (backlog T-201): the copy itself, never autovacuum, so
+    // the statistics of the masked rows below come from the copy's own `ANALYZE`.
+    let analyzed = psql(
+        &mut owner,
+        "select analyze_count::text || '|' || autoanalyze_count::text || '|' || \
+                array_to_string((select reloptions from pg_class where oid = 'people'::regclass), ',') \
+           from pg_stat_user_tables where schemaname = 'public' and relname = 'people'",
+    )
+    .await
+    .unwrap();
     close(owner).await;
     assert!(
         !after.contains("tok_") && !after.contains("example.com"),
         "no statistic of the copy holds a value of the source: {after}"
+    );
+    let parts: Vec<&str> = analyzed.split('|').collect();
+    assert_eq!(
+        parts.get(2).copied(),
+        Some("autovacuum_enabled=false"),
+        "the copy keeps the source's storage parameters, so autovacuum stays off: {analyzed}"
+    );
+    assert_eq!(
+        parts.get(1).copied(),
+        Some("0"),
+        "autovacuum did not analyze the copy: {analyzed}"
+    );
+    assert!(
+        parts
+            .first()
+            .and_then(|n| n.parse::<i64>().ok())
+            .is_some_and(|n| n > 0),
+        "the copy analyzed its masked table itself: {analyzed}"
     );
     assert!(
         after.contains("p_"),
