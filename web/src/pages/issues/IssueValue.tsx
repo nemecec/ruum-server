@@ -16,6 +16,7 @@ import {
   isLiteralMarker,
   isMuted,
   isPseudonymMarker,
+  shortPseudonym,
   statusLabel,
   statusTone,
 } from './helpers'
@@ -26,7 +27,7 @@ export function IssueFieldValue({ value, fieldKey, unwrapped }: { value: unknown
     return <Chip kind="hidden">{t('issues.privacy.hidden', { cls: hiddenClassKey(value) })}</Chip>
   }
   if (!unwrapped && isPseudonymMarker(value)) {
-    return <Chip kind="standin">{t('issues.privacy.standin', { id: value.id })}</Chip>
+    return <PseudonymChip pseudonym={value} />
   }
   if (!unwrapped && isLiteralMarker(value)) {
     return <IssueFieldValue value={value.value} fieldKey={fieldKey} unwrapped />
@@ -49,7 +50,11 @@ export function IssueFieldValue({ value, fieldKey, unwrapped }: { value: unknown
 
 /** Renders a pseudonym object (`{ $ruum: "pseudonym", id }`) as a stand-in chip. */
 export function PseudonymChip({ pseudonym }: { pseudonym: { $ruum: 'pseudonym'; id: string } }) {
-  return <Chip kind="standin">{t('issues.privacy.standin', { id: pseudonym.id })}</Chip>
+  return (
+    <Chip kind="standin" title={t('issues.privacy.standinTitle', { id: pseudonym.id })}>
+      {t('issues.privacy.standin', { id: shortPseudonym(pseudonym.id) })}
+    </Chip>
+  )
 }
 
 /** Renders the status badge and, when actively muted, the muted-until badge (4.35). */

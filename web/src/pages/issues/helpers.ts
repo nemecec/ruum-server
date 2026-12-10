@@ -125,6 +125,11 @@ export function isPrivacyMarker(v: unknown): boolean {
   return isHiddenMarker(v) || isPseudonymMarker(v)
 }
 
+/** The short form of a pseudonym for its chip (`p_8f3a91c2d4` -> `8f3a91`, copy.md "Chips"). */
+export function shortPseudonym(id: string): string {
+  return id.replace(/^p_/, '').slice(0, 6)
+}
+
 /** Maps a hidden marker's `class` to the ICU select key (`secret`, `personal`, `other`). */
 export function hiddenClassKey(marker: HiddenMarker): 'secret' | 'personal' | 'other' {
   if (marker.class === 'secret') return 'secret'
@@ -154,7 +159,7 @@ export type IssueTemplateDef = {
   fields: TemplateFieldDef[]
 }
 
-/** The built-in gallery issue templates (mirrors `gallery/issue-*/template.yaml`). */
+/** The built-in gallery issue templates (mirrors the `template.yaml` of each `gallery/issue-` folder). */
 export const GALLERY_ISSUE_TEMPLATES: readonly IssueTemplateDef[] = [
   {
     id: 'gallery:issue-bug',

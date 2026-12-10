@@ -1076,8 +1076,8 @@
     "issues.mutedUntil": "Muted until {date}",
     "issues.new": "New issue",
     "issues.parentIssueLink": "Open group issue",
-    "issues.privacy.hidden": "{cls, select, secret {Hidden (secret)} personal {Hidden (personal)} other {Hidden}}",
-    "issues.privacy.standin": "Stand-in {id}",
+    "issues.privacy.hidden": "{cls, select, secret {hidden: secret} personal {hidden: personal} other {hidden}}",
+    "issues.privacy.standin": "person {id}",
     "issues.regressedNote": "This error came back after it was closed.",
     "issues.reload": "Reload issue",
     "issues.report.browser": "Browser",
@@ -1536,6 +1536,8 @@
     "versions.size": "· {size}",
     "versions.title": "Versions of {name}",
     "versions.unnamed": "Removed the version name.",
-    "versions.when.recent": "{when} ({time})"
+    "versions.when.recent": "{when} ({time})",
+    "issues.privacy.standinTitle": "A stand-in for a personal value: {id}. The same value always gets the same stand-in.",
+    "issues.edit.fieldsLocked": "Some details are hidden from you, so you can change only the title and the description here."
   }
 }

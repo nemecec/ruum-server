@@ -5365,9 +5365,9 @@
       "maxLength": 35
     },
     "issues.privacy.standin": {
-      "description": "Issue fields, report and occurrences: privacy stand-in chip showing a pseudonym code {id}.",
+      "description": "Issue fields, report and occurrences: chip of a stand-in for a personal value, with the short code {id} (copy.md Chips: person 8f3a91).",
       "tone": "calm",
-      "maxLength": 40
+      "maxLength": 20
     },
     "issues.regressedNote": {
       "description": "Issue page: warning banner when a closed error issue reopened as Back again.",
@@ -7663,6 +7663,16 @@
       "description": "Versions panel of a file: the list of versions, naming, restoring. A relative time with the clock time: {when} ({time}).",
       "tone": "neutral",
       "maxLength": 40
+    },
+    "issues.privacy.standinTitle": {
+      "description": "Issue pages: tooltip of the stand-in chip, with the full stand-in code {id} (copy.md Chip tooltips).",
+      "tone": "calm",
+      "maxLength": 120
+    },
+    "issues.edit.fieldsLocked": {
+      "description": "Issue page, edit form: note when some fields hold hidden values or stand-ins, so only the title and the description can change.",
+      "tone": "calm",
+      "maxLength": 140
     }
   }
 }
