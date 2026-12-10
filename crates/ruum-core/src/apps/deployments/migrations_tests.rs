@@ -16,6 +16,7 @@ use crate::databases::migrations::{MigrationRow, MigrationStatus};
 use crate::error::Error;
 use crate::identity::VerifiedLogin;
 use crate::ids::{NodeId, TenantId};
+use crate::journal::{EventType, Journal};
 use crate::nodes::{NewNode, NodeKind, OnConflict};
 use crate::paging::PageRequest;
 use crate::providers::{DataCopy, ProviderState};
@@ -764,15 +765,515 @@ async fn migrations_need_a_database_binding_with_role_edit() {
         .unwrap();
 }
 
-/// Publish stays refused for a deployment with migrations (`409`, hint `migrations_not_ready`),
-/// for a person and for an agent (no approval is asked); a preview without migrations
-/// publishes.
+/// A publish with two migrations applies both on live in order, records `migrations` on the live
+/// deployment and `migrations_applied: 2` on `app.deployed`; a second publish with the same files
+/// skips both (`already_applied`, `migrations_applied: 0`).
 #[tokio::test]
-async fn a_publish_of_a_deployment_with_migrations_is_refused() {
+async fn publishing_runs_new_migrations_on_live_and_skips_applied() {
     let w = world().await;
     let live = w.database(w.data, "Shop").await;
     let app = w.app(w.data, "Shop app").await;
+    let y = yaml("db", live, "edit");
+    let d1 = w
+        .run(
+            &w.a(),
+            app,
+            &y,
+            &[("0001_plants.sql", PLANTS), ("0002_beds.sql", BEDS)],
+            None,
+        )
+        .await;
+    assert_eq!(d1.state, DeploymentState::Ready, "{:?}", d1.stages);
+
+    let published =
+        w.s.apps
+            .publish_deployment(
+                &w.a(),
+                app,
+                d1.id,
+                PublishDeployment::default(),
+                "https://ruum.test",
+            )
+            .await
+            .unwrap();
+    let Published::Live(live1) = published else {
+        panic!("expected live deployment");
+    };
+    assert_eq!(stage(&live1, "migrations")["state"], "done");
+    assert_eq!(
+        live1.migrations,
+        vec![
+            json!({ "binding": "db", "database_id": live, "name": "0001_plants", "status": "applied" }),
+            json!({ "binding": "db", "database_id": live, "name": "0002_beds", "status": "applied" }),
+        ]
+    );
+    assert_eq!(w.tables(live).await, ["beds", "plants"]);
+    let rows = w.migrations(live).await;
+    assert_eq!(rows.len(), 2);
+    assert_eq!(rows[0].status, MigrationStatus::Applied);
+    assert_eq!(rows[1].status, MigrationStatus::Applied);
+    assert!(rows[0].restore_point_id.is_some());
+    assert_eq!(rows[0].restore_point_id, rows[1].restore_point_id);
+    let events =
+        w.s.journal
+            .node_entries(&w.a(), app, i64::MAX, &[EventType::AppDeployed], 10)
+            .await
+            .unwrap();
+    assert_eq!(events[0].data["migrations_applied"], 2);
+
+    // A second preview with the same migrations: publishing skips both (`already_applied`).
+    let d2 = w
+        .run(
+            &w.a(),
+            app,
+            &y,
+            &[("0001_plants.sql", PLANTS), ("0002_beds.sql", BEDS)],
+            None,
+        )
+        .await;
+    assert_eq!(d2.state, DeploymentState::Ready);
+    let Published::Live(live2) =
+        w.s.apps
+            .publish_deployment(
+                &w.a(),
+                app,
+                d2.id,
+                PublishDeployment::default(),
+                "https://ruum.test",
+            )
+            .await
+            .unwrap()
+    else {
+        panic!("expected live deployment");
+    };
+    assert_eq!(
+        live2.migrations,
+        vec![
+            json!({ "binding": "db", "database_id": live, "name": "0001_plants", "status": "already_applied" }),
+            json!({ "binding": "db", "database_id": live, "name": "0002_beds", "status": "already_applied" }),
+        ]
+    );
+    let events2 =
+        w.s.journal
+            .node_entries(&w.a(), app, i64::MAX, &[EventType::AppDeployed], 10)
+            .await
+            .unwrap();
+    assert_eq!(events2[0].data["migrations_applied"], 0);
+}
+
+/// If migration 1 applies and migration 2 fails at publish, the live database is restored to its
+/// state before the publish (migration 1 rolled back cleanly, columns restored), the app stays on
+/// its previous live deployment, and fixing migration 2 allows a later publish to succeed.
+#[tokio::test]
+async fn failed_second_migration_at_publish_restores_live_database() {
+    let w = world().await;
+    let live = w.database(w.data, "Shop").await;
+    let app = w.app(w.data, "Shop app").await;
+    let y = yaml("db", live, "edit");
+    let v1_preview = w
+        .run(&w.a(), app, &y, &[("0001_plants.sql", PLANTS)], None)
+        .await;
+    let Published::Live(v1_live) =
+        w.s.apps
+            .publish_deployment(
+                &w.a(),
+                app,
+                v1_preview.id,
+                PublishDeployment::default(),
+                "https://ruum.test",
+            )
+            .await
+            .unwrap()
+    else {
+        panic!("expected live v1");
+    };
+    assert_eq!(w.tables(live).await, ["plants"]);
+
+    let bad = "alter table beds add column color text;\ninsert into nonexistent (id) values (1)\n";
+    let bad_src = w
+        .source(&[
+            ("app.yaml", y.as_bytes()),
+            ("index.html", INDEX),
+            ("migrations/0001_plants.sql", PLANTS.as_bytes()),
+            ("migrations/0002_beds.sql", BEDS.as_bytes()),
+            ("migrations/0003_bad.sql", bad.as_bytes()),
+        ])
+        .await;
+    let bad_dep =
+        w.s.apps
+            .create_deployment(
+                &w.a(),
+                app,
+                CreateDeployment {
+                    source: SourceRequest {
+                        kind: "folder".into(),
+                        node_id: bad_src,
+                        version_id: None,
+                    },
+                    label: None,
+                    draft: None,
+                },
+            )
+            .await
+            .unwrap();
+    let bad_settled = w.settled(&w.a(), app, bad_dep.id).await;
+    assert_eq!(bad_settled.state, DeploymentState::Failed);
+    let bad_row =
+        w.s.apps
+            .store()
+            .get_deployment(w.team.id, app, bad_dep.id)
+            .await
+            .unwrap()
+            .unwrap();
+    let ready_bad =
+        w.s.apps
+            .store()
+            .insert_deployment(
+                &w.a(),
+                crate::apps::store::NewDeployment {
+                    image_digest: bad_row.image_digest,
+                    id: Uuid::now_v7(),
+                    app_node_id: bad_row.app_node_id,
+                    environment: bad_row.environment,
+                    state: DeploymentState::Ready,
+                    short_id: crate::apps::slugs::short_id(),
+                    label: bad_row.label,
+                    draft: bad_row.draft,
+                    source: bad_row.source,
+                    archive: bad_row.archive,
+                    manifest: bad_row.manifest,
+                    stages: bad_row.stages,
+                    migrations: json!([]),
+                    published_from: None,
+                    new_chunks: Vec::new(),
+                    expires_at: bad_row.expires_at,
+                },
+            )
+            .await
+            .unwrap();
+
+    let err =
+        w.s.apps
+            .publish_deployment(
+                &w.a(),
+                app,
+                ready_bad.id,
+                PublishDeployment::default(),
+                "https://ruum.test",
+            )
+            .await
+            .unwrap_err();
+    let (status, code, _, details) = refusal(&err);
+    assert_eq!((status, code.as_str()), (422, "migration_failed"), "{err:?}");
+    assert_eq!(details["stage"], "migrations");
+
+    assert_eq!(
+        w.s.apps
+            .store()
+            .get_app(w.team.id, app)
+            .await
+            .unwrap()
+            .unwrap()
+            .live_deployment_id,
+        Some(v1_live.id)
+    );
+    assert_eq!(w.tables(live).await, ["plants"]);
+    let hist = w.migrations(live).await;
+    assert!(
+        hist.iter()
+            .any(|m| m.name == "0002_beds" && m.status == MigrationStatus::RolledBack),
+        "{hist:?}"
+    );
+    assert!(
+        hist.iter()
+            .any(|m| m.name == "0003_bad" && m.status == MigrationStatus::Failed),
+        "{hist:?}"
+    );
+
+    let v3 = w
+        .run(
+            &w.a(),
+            app,
+            &y,
+            &[
+                ("0001_plants.sql", PLANTS),
+                ("0002_beds.sql", BEDS),
+                (
+                    "0003_beds_color.sql",
+                    "alter table beds add column color text\n",
+                ),
+            ],
+            None,
+        )
+        .await;
+    assert_eq!(v3.state, DeploymentState::Ready);
+    let Published::Live(live3) =
+        w.s.apps
+            .publish_deployment(
+                &w.a(),
+                app,
+                v3.id,
+                PublishDeployment::default(),
+                "https://ruum.test",
+            )
+            .await
+            .unwrap()
+    else {
+        panic!("expected live v3");
+    };
+    assert_eq!(
+        live3.migrations,
+        vec![
+            json!({ "binding": "db", "database_id": live, "name": "0001_plants", "status": "already_applied" }),
+            json!({ "binding": "db", "database_id": live, "name": "0002_beds", "status": "applied" }),
+            json!({ "binding": "db", "database_id": live, "name": "0003_beds_color", "status": "applied" }),
+        ]
+    );
+    assert_eq!(w.tables(live).await, ["beds", "plants"]);
+}
+
+/// Changed migration checksum on publish is refused (`409 conflict`, hint `migration_changed`),
+/// and a person with only `edit` (not `manage`) on the live database cannot publish new live
+/// migrations (`403 permission_denied`).
+#[tokio::test]
+async fn publish_checks_migration_checksum_and_live_manage_role() {
+    let w = world().await;
+    let live = w.database(w.data, "Shop").await;
+    let app = w.app(w.data, "Shop app").await;
+    let y = yaml("db", live, "edit");
+    let d1 = w
+        .run(&w.a(), app, &y, &[("0001_plants.sql", PLANTS)], None)
+        .await;
+    w.s.apps
+        .publish_deployment(
+            &w.a(),
+            app,
+            d1.id,
+            PublishDeployment::default(),
+            "https://ruum.test",
+        )
+        .await
+        .unwrap();
+
+    let changed_dep = w
+        .run(
+            &w.a(),
+            app,
+            &y,
+            &[(
+                "0001_plants.sql",
+                "create table plants (id integer primary key, title text)\n",
+            )],
+            None,
+        )
+        .await;
+    let err =
+        w.s.apps
+            .publish_deployment(
+                &w.a(),
+                app,
+                changed_dep.id,
+                PublishDeployment::default(),
+                "https://ruum.test",
+            )
+            .await
+            .unwrap_err();
+    let (status, code, hint, _) = refusal(&err);
+    assert_eq!(
+        (status, code.as_str(), hint.as_deref()),
+        (409, "conflict", Some("migration_changed"))
+    );
+
+    let bob = w.s.identity.upsert_from_login(&login("bob")).await.unwrap();
+    let (_, token) =
+        w.s.tenants
+            .invite_as(
+                &w.a(),
+                bob.email.clone(),
+                crate::tenants::MemberRole::Member,
+                Some(Role::Edit),
+                None,
+            )
+            .await
+            .unwrap();
+    w.s.tenants
+        .accept_invitation(&Actor::user(bob.id), &token)
+        .await
+        .unwrap();
+    let bob_ctx = ctx(w.team.id, bob.id);
+    let d_new = w
+        .run(
+            &bob_ctx,
+            app,
+            &y,
+            &[("0001_plants.sql", PLANTS), ("0002_beds.sql", BEDS)],
+            None,
+        )
+        .await;
+    assert_eq!(d_new.state, DeploymentState::Ready);
+    let e =
+        w.s.apps
+            .publish_deployment(
+                &bob_ctx,
+                app,
+                d_new.id,
+                PublishDeployment::default(),
+                "https://ruum.test",
+            )
+            .await
+            .unwrap_err();
+    assert_eq!(refusal(&e).0, 403);
+    assert_eq!(w.tables(live).await, ["plants"]);
+
+    // All-already-applied deployment publishes fine with `edit`.
+    let d_same = w
+        .run(&bob_ctx, app, &y, &[("0001_plants.sql", PLANTS)], None)
+        .await;
+    w.s.apps
+        .publish_deployment(
+            &bob_ctx,
+            app,
+            d_same.id,
+            PublishDeployment::default(),
+            "https://ruum.test",
+        )
+        .await
+        .unwrap();
+}
+
+/// An agent's publish of a deployment with new migrations asks for W-3b app approval listing
+/// `changes.migrations`, `changes.planned_columns`, and `changes.unconfirmed_columns`, and when
+/// approved with `classes`, runs the live migrations recording `approval_id` on
+/// `database.migration_applied` and confirming the columns as the decider.
+#[tokio::test]
+async fn agent_publish_with_migrations_uses_approval_and_confirms_decider_classes() {
+    let w = world().await;
+    let live = w.database(w.data, "Shop").await;
+    let app = w.app(w.data, "Shop app").await;
+    let y = yaml("db", live, "edit");
+    let agent = w.agent(Role::Edit).await;
     let d = w
+        .run(&agent, app, &y, &[("0001_plants.sql", PLANTS)], None)
+        .await;
+    assert_eq!(d.state, DeploymentState::Ready, "{:?}", d.stages);
+
+    let Published::ApprovalRequired(body) =
+        w.s.apps
+            .publish_deployment(
+                &agent,
+                app,
+                d.id,
+                PublishDeployment::default(),
+                "https://ruum.test",
+            )
+            .await
+            .unwrap()
+    else {
+        panic!("expected approval_required");
+    };
+    let ap = &body["approval"];
+    let ap_id: Uuid = serde_json::from_value(ap["id"].clone()).unwrap();
+    assert_eq!(
+        ap["changes"]["migrations"],
+        json!([{
+            "binding": "db",
+            "database_id": live,
+            "name": "0001_plants",
+            "status": "pending",
+        }])
+    );
+    assert!(
+        ap["changes"]["unconfirmed_columns"].as_u64().unwrap_or(0) >= 2,
+        "{}",
+        ap["changes"]
+    );
+
+    let decide_req: crate::apps::approvals::DecideAppApproval = serde_json::from_value(json!({
+        "decision": "approve",
+        "classes": [
+            {
+                "database_id": live,
+                "schema": "public",
+                "table": "plants",
+                "column": "name",
+                "class": "secret",
+            }
+        ]
+    }))
+    .unwrap();
+    w.s.apps
+        .decide_approval(&w.s, &w.a(), app, ap_id, decide_req, "https://ruum.test")
+        .await
+        .unwrap();
+
+    let Published::Live(live_dep) =
+        w.s.apps
+            .publish_deployment(
+                &agent,
+                app,
+                d.id,
+                PublishDeployment {
+                    approval_id: Some(ap_id),
+                    force: false,
+                },
+                "https://ruum.test",
+            )
+            .await
+            .unwrap()
+    else {
+        panic!("expected live deployment after approval");
+    };
+    assert_eq!(
+        live_dep.migrations,
+        vec![json!({
+            "binding": "db",
+            "database_id": live,
+            "name": "0001_plants",
+            "status": "applied",
+        })]
+    );
+    assert_eq!(w.tables(live).await, ["plants"]);
+    let db_events =
+        w.s.journal
+            .node_entries(
+                &w.a(),
+                live,
+                i64::MAX,
+                &[EventType::DatabaseMigrationApplied],
+                10,
+            )
+            .await
+            .unwrap();
+    assert_eq!(db_events[0].data["approval_id"], json!(ap_id));
+    let name_col = w.column(live, "plants", "name").await;
+    let conf = name_col.confirmed.expect("decider confirmed column class");
+    assert_eq!(conf.class, DataClass::Secret);
+    assert_eq!(conf.by.actor, PrincipalRef::user(w.alice));
+}
+
+/// Rolling back to an earlier live deployment across a release that ran migrations requires
+/// `force: true`, and keeps the live database intact.
+#[tokio::test]
+async fn rollback_across_migration_requires_force() {
+    let w = world().await;
+    let live = w.database(w.data, "Shop").await;
+    let app = w.app(w.data, "Shop app").await;
+    let v1_preview = w.run(&w.a(), app, "runtime: static\n", &[], None).await;
+    let Published::Live(v1_live) =
+        w.s.apps
+            .publish_deployment(
+                &w.a(),
+                app,
+                v1_preview.id,
+                PublishDeployment::default(),
+                "https://ruum.test",
+            )
+            .await
+            .unwrap()
+    else {
+        panic!("expected v1 live");
+    };
+    let v2_preview = w
         .run(
             &w.a(),
             app,
@@ -781,43 +1282,51 @@ async fn a_publish_of_a_deployment_with_migrations_is_refused() {
             None,
         )
         .await;
-    assert_eq!(d.state, DeploymentState::Ready, "{:?}", d.stages);
-    let agent = w.agent(Role::Edit).await;
-    for c in [w.a(), agent] {
-        let e =
-            w.s.apps
-                .publish_deployment(
-                    &c,
-                    app,
-                    d.id,
-                    PublishDeployment::default(),
-                    "https://ruum.test",
-                )
-                .await
-                .unwrap_err();
-        let (status, code, hint, _) = refusal(&e);
-        assert_eq!(
-            (status, code.as_str(), hint.as_deref()),
-            (409, "conflict", Some("migrations_not_ready")),
-            "{e:?}"
-        );
-    }
-    assert!(w.tables(live).await.is_empty());
-    // Positive control: a static preview without migrations goes live.
-    let plain = w.run(&w.a(), app, "runtime: static\n", &[], None).await;
-    assert_eq!(plain.state, DeploymentState::Ready);
-    let published =
+    w.s.apps
+        .publish_deployment(
+            &w.a(),
+            app,
+            v2_preview.id,
+            PublishDeployment::default(),
+            "https://ruum.test",
+        )
+        .await
+        .unwrap();
+
+    let err =
         w.s.apps
             .publish_deployment(
                 &w.a(),
                 app,
-                plain.id,
+                v1_live.id,
                 PublishDeployment::default(),
                 "https://ruum.test",
             )
             .await
-            .unwrap();
-    assert!(matches!(published, Published::Live(_)));
+            .unwrap_err();
+    let (status, code, _, details) = refusal(&err);
+    assert_eq!((status, code.as_str()), (409, "conflict"), "{err:?}");
+    assert_eq!(details["force_required"], true);
+
+    let Published::Live(rolled_back) =
+        w.s.apps
+            .publish_deployment(
+                &w.a(),
+                app,
+                v1_live.id,
+                PublishDeployment {
+                    approval_id: None,
+                    force: true,
+                },
+                "https://ruum.test",
+            )
+            .await
+            .unwrap()
+    else {
+        panic!("expected forced rollback");
+    };
+    assert_eq!(rolled_back.state, DeploymentState::Live);
+    assert_eq!(w.tables(live).await, ["plants"]);
 }
 
 /// An agent's preview runs the migrations as the agent (its user's right intersected with its
@@ -1173,6 +1682,185 @@ async fn the_gallery_postgres_app_reaches_a_ready_preview() {
     pg_drop(&w, &[branch, live]).await;
 }
 
+/// Real `PostgresEngine` data-cluster test for publishing migrations live: applies migrations,
+/// fails on a subsequent publish's second migration and restores the live DB in place (`rolled_back`
+/// + column drop + lens rebuild), and then fixes and republishes cleanly.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn live_publish_migrations_and_rollback_on_the_data_cluster() {
+    let Some(engine) = pg_engine().await else {
+        return;
+    };
+    let w = world_on(pg_services(engine), false).await;
+    let live = w.database(w.data, "Shop").await;
+    let app = w.app(w.data, "Shop app").await;
+    let y = yaml("db", live, "edit");
+    let d1 = w
+        .run(&w.a(), app, &y, &[("0001_plants.sql", PLANTS)], None)
+        .await;
+    assert_eq!(d1.state, DeploymentState::Ready, "{:?}", d1.stages);
+    let b1 = w.branch_of(d1.id, "db").await;
+    let Published::Live(live1) =
+        w.s.apps
+            .publish_deployment(
+                &w.a(),
+                app,
+                d1.id,
+                PublishDeployment::default(),
+                "https://ruum.test",
+            )
+            .await
+            .unwrap()
+    else {
+        panic!("expected live v1");
+    };
+    assert_eq!(w.tables(live).await, ["plants"]);
+    assert_eq!(
+        live1.migrations,
+        vec![json!({ "binding": "db", "database_id": live, "name": "0001_plants", "status": "applied" })]
+    );
+
+    let bad = "insert into missing_table (id) values (1)\n";
+    let bad_src = w
+        .source(&[
+            ("app.yaml", y.as_bytes()),
+            ("index.html", INDEX),
+            ("migrations/0001_plants.sql", PLANTS.as_bytes()),
+            ("migrations/0002_beds.sql", BEDS.as_bytes()),
+            ("migrations/0003_bad.sql", bad.as_bytes()),
+        ])
+        .await;
+    let bad_dep =
+        w.s.apps
+            .create_deployment(
+                &w.a(),
+                app,
+                CreateDeployment {
+                    source: SourceRequest {
+                        kind: "folder".into(),
+                        node_id: bad_src,
+                        version_id: None,
+                    },
+                    label: None,
+                    draft: None,
+                },
+            )
+            .await
+            .unwrap();
+    let bad_settled = w.settled(&w.a(), app, bad_dep.id).await;
+    assert_eq!(bad_settled.state, DeploymentState::Failed);
+    let b2 = w.branch_of(bad_dep.id, "db").await;
+    let bad_row =
+        w.s.apps
+            .store()
+            .get_deployment(w.team.id, app, bad_dep.id)
+            .await
+            .unwrap()
+            .unwrap();
+    let ready_bad =
+        w.s.apps
+            .store()
+            .insert_deployment(
+                &w.a(),
+                crate::apps::store::NewDeployment {
+                    image_digest: bad_row.image_digest,
+                    id: Uuid::now_v7(),
+                    app_node_id: bad_row.app_node_id,
+                    environment: bad_row.environment,
+                    state: DeploymentState::Ready,
+                    short_id: crate::apps::slugs::short_id(),
+                    label: bad_row.label,
+                    draft: bad_row.draft,
+                    source: bad_row.source,
+                    archive: bad_row.archive,
+                    manifest: bad_row.manifest,
+                    stages: bad_row.stages,
+                    migrations: json!([]),
+                    published_from: None,
+                    new_chunks: Vec::new(),
+                    expires_at: bad_row.expires_at,
+                },
+            )
+            .await
+            .unwrap();
+    let err =
+        w.s.apps
+            .publish_deployment(
+                &w.a(),
+                app,
+                ready_bad.id,
+                PublishDeployment::default(),
+                "https://ruum.test",
+            )
+            .await
+            .unwrap_err();
+    let (status, code, _, details) = refusal(&err);
+    assert_eq!((status, code.as_str()), (422, "migration_failed"), "{err:?}");
+    assert_eq!(details["sqlstate"], "42P01");
+    assert_eq!(details["stage"], "migrations");
+    assert_eq!(w.tables(live).await, ["plants"]);
+    let live_hist = w.migrations(live).await;
+    assert!(
+        live_hist
+            .iter()
+            .any(|m| m.name == "0002_beds" && m.status == MigrationStatus::RolledBack),
+        "{live_hist:?}"
+    );
+    let cols =
+        w.s.databases
+            .deps()
+            .columns
+            .list(w.team.id, live)
+            .await
+            .unwrap();
+    assert!(
+        !cols.iter().any(|c| c.is_live() && c.column.table == "beds"),
+        "rolled-back columns dropped from catalog: {cols:?}"
+    );
+
+    let d3 = w
+        .run(
+            &w.a(),
+            app,
+            &y,
+            &[
+                ("0001_plants.sql", PLANTS),
+                ("0002_beds.sql", BEDS),
+                (
+                    "0003_beds_color.sql",
+                    "alter table beds add column color text\n",
+                ),
+            ],
+            None,
+        )
+        .await;
+    assert_eq!(d3.state, DeploymentState::Ready, "{:?}", d3.stages);
+    let b3 = w.branch_of(d3.id, "db").await;
+    let Published::Live(live3) =
+        w.s.apps
+            .publish_deployment(
+                &w.a(),
+                app,
+                d3.id,
+                PublishDeployment::default(),
+                "https://ruum.test",
+            )
+            .await
+            .unwrap()
+    else {
+        panic!("expected live v3");
+    };
+    assert_eq!(
+        live3.migrations,
+        vec![
+            json!({ "binding": "db", "database_id": live, "name": "0001_plants", "status": "already_applied" }),
+            json!({ "binding": "db", "database_id": live, "name": "0002_beds", "status": "applied" }),
+            json!({ "binding": "db", "database_id": live, "name": "0003_beds_color", "status": "applied" }),
+        ]
+    );
+    assert_eq!(w.tables(live).await, ["beds", "plants"]);
+    pg_drop(&w, &[b1, b2, b3, live]).await;
+}
+
 // ------------------------------------------------------------------ limits (review of W-2d)
 
 /// The migrations of one deployment have a time budget, checked before each migration: past
@@ -1426,6 +2114,7 @@ async fn a_replay_of_d2_does_not_count_as_a_run() {
         engine_text: false,
         dry_run: false,
         approval: None,
+        decided: None,
     };
     let first = w.s.databases.run_migration(run()).await.unwrap();
     assert!(super::preview_migrations::ran_the_engine(&first));

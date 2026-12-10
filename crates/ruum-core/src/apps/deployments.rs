@@ -490,8 +490,7 @@ pub(crate) fn fail_closed(m: &Value, node22_on: bool, secrets_on: bool) -> Resul
         Some(Value::Null) | None => false,
         Some(_) => true,
     };
-    // `migrations` run on a preview's branch (card W-2d, [`preview_migrations`]); a publish
-    // refuses them ([`preview_migrations::refuse_at_publish`]).
+    // `migrations` run on a preview's branch (card W-2d) and on live at publish (card W-3a-m).
     if non_empty("secrets") {
         if !secrets_on {
             return Err(not_ready("app secrets", "secrets_not_ready", "/secrets"));
@@ -838,6 +837,7 @@ impl AppService {
                 archive: archive.clone(),
                 manifest: Some(manifest.clone()),
                 stages: stages.clone(),
+                migrations: json!([]),
                 published_from: None,
                 expires_at: Some(now + time::Duration::days(i64::from(plan.preview_days))),
                 new_chunks: new_chunks.clone(),
@@ -897,17 +897,14 @@ impl AppService {
             .get_deployment(ctx.tenant, app, deployment)
             .await?
             .ok_or_else(|| Error::not_found("deployment"))?;
-        // Card W-2d: migrations run on previews only until card W-3a-m; also no approval is
-        // asked for such a deployment.
-        if let Some(m) = dep.manifest.as_ref() {
-            preview_migrations::refuse_at_publish(m)?;
-        }
         // An agent's publish with an approval (card W-3b, [`super::approvals`]); a person's
         // publish ignores `approval_id` and runs with the person's own checks.
         if ctx.actor.is_agent()
             && let Some(id) = req.approval_id
         {
-            let released = self.publish_approved(ctx, &row, &dep, id).await?;
+            let released = self
+                .publish_approved(ctx, &row, &dep, id, req.force)
+                .await?;
             let urls = self.urls(ctx.tenant, &node).await?;
             return Ok(Published::Live(Box::new(deployment_view(
                 &released.deployment,
@@ -970,6 +967,9 @@ impl AppService {
         // principal (an app, a group) is refused, so a new kind never goes live by default
         // (review W-2s, 4).
         if ctx.actor.is_agent() {
+            if dep.environment != Environment::Preview && !req.force {
+                self.check_rollback_force(ctx.tenant, app, &dep).await?;
+            }
             // Card W-4: the secrets that must be set come before the approval (the order of
             // checks of an agent's publish, docs/STEP3.md).
             if let Some(m) = dep.manifest.as_ref() {
@@ -989,7 +989,7 @@ impl AppService {
             ReleaseKind::Publish => None,
         };
         let released = self
-            .go_live(ctx, &row, &dep, kind, restored_from, None)
+            .go_live(ctx, &row, &dep, kind, restored_from, None, req.force)
             .await?;
         Ok(Published::Live(Box::new(deployment_view(
             &released.deployment,
@@ -1045,7 +1045,15 @@ impl AppService {
             .await?
             .ok_or_else(|| Error::not_found("version"))?;
         let released = self
-            .go_live(ctx, &row, &dep, ReleaseKind::Rollback, Some(version), None)
+            .go_live(
+                ctx,
+                &row,
+                &dep,
+                ReleaseKind::Rollback,
+                Some(version),
+                None,
+                false,
+            )
             .await?;
         Ok(Written {
             value: released.version,
@@ -1102,9 +1110,71 @@ impl AppService {
         })
     }
 
+    /// Refuses a rollback without `force: true` when any live deployment released after `dep`
+    /// applied migrations to the live database.
+    pub(super) async fn check_rollback_force(
+        &self,
+        tenant: TenantId,
+        app: NodeId,
+        dep: &DeploymentRow,
+    ) -> Result<()> {
+        let mut cursor = None;
+        loop {
+            let page = self
+                .deps
+                .store
+                .list_deployments(
+                    tenant,
+                    app,
+                    Some(Environment::Live),
+                    crate::paging::PageRequest {
+                        cursor,
+                        limit: Some(100),
+                    },
+                )
+                .await?;
+            let mut reached = false;
+            for d in &page.items {
+                if d.id == dep.id || (d.created_at, d.id) <= (dep.created_at, dep.id) {
+                    reached = true;
+                    break;
+                }
+                let applied = d
+                    .migrations
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .any(|m| m.get("status").and_then(Value::as_str) == Some("applied"));
+                if applied {
+                    return Err(Error::Api(
+                        ApiError::new(
+                            ErrorCode::Conflict,
+                            "rolling back across a release that ran database migrations requires \
+                             force: true",
+                        )
+                        .with_hint("force_rollback")
+                        .with_details(json!({
+                            "deployment_id": dep.id,
+                            "force_required": true,
+                        })),
+                    ));
+                }
+            }
+            if reached {
+                break;
+            }
+            match page.next_cursor {
+                Some(next) => cursor = Some(next),
+                None => break,
+            }
+        }
+        Ok(())
+    }
+
     /// Makes `dep` (a ready preview or an older live deployment) live as a new deployment.
     /// `approval` is the approval an agent's publish took (card W-3b): its bindings are compared
     /// with this release's plan under the live switch, and its ID is recorded on the release.
+    #[allow(clippy::too_many_arguments)]
     pub(super) async fn go_live(
         &self,
         ctx: &Context,
@@ -1113,6 +1183,7 @@ impl AppService {
         kind: ReleaseKind,
         restored_from: Option<VersionId>,
         approval: Option<super::approvals::ApprovedRelease<'_>>,
+        force: bool,
     ) -> Result<store::Released> {
         let manifest = dep
             .manifest
@@ -1120,8 +1191,16 @@ impl AppService {
             .ok_or_else(|| Error::Internal(format!("deployment {} has no manifest", dep.id)))?;
         // The rules of today, also for an old deployment.
         fail_closed(&manifest, self.node22().is_some(), self.secrets().is_some())?;
-        // Card W-2d: no migrations on the live database until card W-3a-m.
-        preview_migrations::refuse_at_publish(&manifest)?;
+        if kind == ReleaseKind::Rollback && !force {
+            self.check_rollback_force(ctx.tenant, app.node_id, dep)
+                .await?;
+        }
+        let planned_migrations = if kind == ReleaseKind::Publish {
+            self.deployment_migrations(ctx.tenant, dep, &manifest)
+                .await?
+        } else {
+            Vec::new()
+        };
         // Card W-4: every entered secret has a value, and the generated ones get their live
         // values (made when missing) before anything switches. The options of the new manifest
         // (generator, `rotate`, `overlap`) apply under the live switch, and a release that fails
@@ -1145,6 +1224,16 @@ impl AppService {
             .check_publish_bindings(ctx, app.node_id, dep.id, &manifest)
             .await?;
         super::bindings::refuse_not_ready(&planned)?;
+        if !planned_migrations.is_empty() {
+            preview_migrations::check_targets(&manifest, &planned)?;
+        }
+        self.preflight_live_migrations(
+            ctx,
+            &planned,
+            &planned_migrations,
+            approval.and_then(|a| a.migrations),
+        )
+        .await?;
         // Held until this function returns: the hooks, the release and the repair.
         let _switch = self.lock_live_switch(ctx.tenant, app.node_id).await?;
         // A switch that ran while this one waited: no hook runs for a release that would fail.
@@ -1193,6 +1282,7 @@ impl AppService {
                     .await?,
             )
         };
+        let mut migration_rollbacks = Vec::new();
         let checked = async {
             // Card W-4: the generated secrets follow the options of the new manifest (no value
             // changes), under the switch that rotations take too. A failure stops the release;
@@ -1281,6 +1371,17 @@ impl AppService {
                 }
                 .map_err(refused)?;
             }
+            let live_migs = self
+                .run_live_migrations(
+                    ctx,
+                    app.node_id,
+                    id,
+                    &planned,
+                    &planned_migrations,
+                    approval.and_then(|a| a.migrations),
+                    &mut migration_rollbacks,
+                )
+                .await?;
             for hook in self.live_hooks() {
                 hook.live_changed(
                     ctx.tenant,
@@ -1309,7 +1410,13 @@ impl AppService {
                 source: dep.source.clone(),
                 archive: dep.archive.clone(),
                 manifest: Some(manifest.clone()),
-                stages: stages::release(now, !planned.is_empty(), server),
+                stages: stages::release(
+                    now,
+                    !planned.is_empty(),
+                    server,
+                    !planned_migrations.is_empty(),
+                ),
+                migrations: json!(live_migs.runs),
                 published_from: Some(dep.id),
                 new_chunks: Vec::new(),
                 expires_at: None,
@@ -1325,6 +1432,7 @@ impl AppService {
                         restored_from,
                         rollback_of: (kind == ReleaseKind::Rollback).then_some(dep.id),
                         approval_id: approval.map(|a| a.id),
+                        migrations_applied: live_migs.applied_count,
                     },
                 )
                 .await
@@ -1372,6 +1480,9 @@ impl AppService {
                 Ok(r)
             }
             Err(e) => {
+                // Restore any live databases whose migrations already ran before this release failed.
+                self.rollback_live_migrations(ctx.tenant, migration_rollbacks)
+                    .await;
                 // The hooks may have run for a switch that did not happen (card B-2).
                 self.repair_after_failed_switch(ctx.tenant, app.node_id)
                     .await;

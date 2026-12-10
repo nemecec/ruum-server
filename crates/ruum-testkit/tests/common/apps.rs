@@ -29,10 +29,6 @@ use std::time::{Duration, Instant};
 /// A planned operation wins: such a case reports planned first.
 pub const PENDING: &[(&str, &str)] = &[
     (
-        "rollback_across_a_migration_needs_force",
-        "needs migrations at publish: D-2 (and database bindings: B-1d, D-3a)",
-    ),
-    (
         "preview_expiry_is_visible",
         "open question for W-2: AppDeployment has no expiry field; where does a client read when \
          a preview expires?",

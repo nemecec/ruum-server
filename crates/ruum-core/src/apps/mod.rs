@@ -1725,7 +1725,7 @@ fn deployment_view(r: &DeploymentRow, urls: &Urls, edit: bool) -> AppDeployment 
         url,
         manifest: r.manifest.clone(),
         bindings: Vec::new(),
-        migrations: Vec::new(),
+        migrations: r.migrations.as_array().cloned().unwrap_or_default(),
         stages,
         check: if edit { r.check_result.clone() } else { None },
         created_by: r.created_by,

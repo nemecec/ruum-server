@@ -1321,6 +1321,7 @@ mod tests {
                     },
                     manifest: Some(manifest),
                     stages: json!([]),
+                    migrations: json!([]),
                     published_from: None,
                     expires_at: None,
                     new_chunks: Vec::new(),

@@ -136,7 +136,8 @@ pub(super) mod store;
 mod tests;
 
 use super::access::approvals::{
-    ApprovalSubject, DatabaseApproval, Take, approval_not_found, check_take, migration_hash,
+    ApprovalSubject, DatabaseApproval, DecidedClass, Take, approval_not_found, check_take,
+    migration_hash,
 };
 use super::access::grants::{self, GrantKind};
 use super::classes::{
@@ -156,7 +157,9 @@ use crate::journal::{ChangeInfo, EventType, Written};
 use crate::paging::{Cursor, Page, PageRequest};
 use crate::providers::{DataCopy, ProviderState, ProviderStatus};
 use async_trait::async_trait;
-use ruum_dbengine::{ColumnRef, DataClass, DatabaseEngine, EngineError, MigrationRequest};
+use ruum_dbengine::{
+    ColumnRef, DataClass, DatabaseEngine, EngineError, MigrationRequest, RestorePointMark,
+};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::collections::{HashMap, HashSet};
@@ -347,6 +350,55 @@ pub struct ApprovalUse {
     pub take: Take,
 }
 
+/// A decision made elsewhere (card W-3b: `decideAppApproval` covers the migrations of an
+/// agent's publish). Recorded on `database.migration_applied` and confirmed on new or reset
+/// live columns as `decided_by`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DecidedElsewhere {
+    pub approval_id: Uuid,
+    pub decided_by: UserId,
+    pub classes: Vec<DecidedClass>,
+}
+
+/// One planned migration to execute in [`DatabaseService::run_publish_batch`].
+#[derive(Clone, Debug)]
+pub struct PublishMigration {
+    pub name: String,
+    pub up: String,
+    pub data_classes: HashMap<String, DataClass>,
+}
+
+/// Whether a migration in [`DatabaseService::run_publish_batch`] ran now or was already applied.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PublishMigrationStatus {
+    Applied,
+    AlreadyApplied,
+}
+
+/// How to restore one database to its state before [`DatabaseService::run_publish_batch`].
+#[derive(Clone, Debug)]
+pub struct PublishRollback {
+    pub node_id: NodeId,
+    pub mark: RestorePointMark,
+    pub migration_ids: Vec<Uuid>,
+}
+
+/// The outcome of [`DatabaseService::run_publish_batch`] for one database.
+#[derive(Clone, Debug)]
+pub struct PublishBatchOutcome {
+    /// One status per input migration, in input order.
+    pub applied: Vec<PublishMigrationStatus>,
+    /// Present when at least one new migration ran on the database.
+    pub rollback: Option<PublishRollback>,
+}
+
+/// A failure during [`DatabaseService::run_publish_batch`], naming the failing migration's index.
+#[derive(Debug)]
+pub struct PublishBatchError {
+    pub index: usize,
+    pub error: Error,
+}
+
 /// A run of a migration for a caller that is checked already ([`DatabaseService::run_migration`]).
 #[derive(Clone, Debug)]
 pub struct MigrationRun<'a> {
@@ -364,6 +416,8 @@ pub struct MigrationRun<'a> {
     pub engine_text: bool,
     pub dry_run: bool,
     pub approval: Option<ApprovalUse>,
+    /// A decision made outside D-2 (`decideAppApproval`), instead of `approval`.
+    pub decided: Option<DecidedElsewhere>,
 }
 
 /// What [`super::DatabaseStore::record_migration`] writes in one transaction.
@@ -865,6 +919,7 @@ impl DatabaseService {
             engine_text: manage_person,
             dry_run,
             approval,
+            decided: None,
         };
         self.run_migration(run).await.map(Applied::Ran)
     }
@@ -888,10 +943,354 @@ impl DatabaseService {
         result
     }
 
+    /// Runs a publish deployment's migrations on one live database in order under one migration
+    /// lock.
+    ///
+    /// Already-applied migrations (same name and checksum) are skipped with
+    /// [`PublishMigrationStatus::AlreadyApplied`]. If any new migration needs to run, one restore
+    /// point is taken before the first new migration runs; if a migration fails, any earlier
+    /// migrations of this batch are restored in place, their rows are marked `rolled_back`, the
+    /// lens is rebuilt, and `Err` identifies the failing migration.
+    pub async fn run_publish_batch(
+        &self,
+        ctx: &Context,
+        db: &DatabaseRow,
+        migrations: &[PublishMigration],
+        author_confirms: bool,
+        engine_text: bool,
+        decided: Option<&DecidedElsewhere>,
+    ) -> std::result::Result<PublishBatchOutcome, PublishBatchError> {
+        if migrations.is_empty() {
+            return Ok(PublishBatchOutcome {
+                applied: Vec::new(),
+                rollback: None,
+            });
+        }
+        let d = self.deps();
+        let engine = d
+            .engines
+            .get(db.engine)
+            .cloned()
+            .ok_or_else(|| PublishBatchError {
+                index: 0,
+                error: engine_not_available(db.engine),
+            })?;
+        let lock = d
+            .store
+            .lock_migrations(db.tenant_id, db.node_id, LOCK_WAIT)
+            .await
+            .map_err(|error| PublishBatchError { index: 0, error })?;
+
+        let mut statuses = vec![PublishMigrationStatus::AlreadyApplied; migrations.len()];
+        let mut pending_indices = Vec::new();
+        let mut seen = HashSet::with_capacity(migrations.len());
+        for (idx, m) in migrations.iter().enumerate() {
+            if !seen.insert(m.name.as_str()) {
+                lock.release().await;
+                return Err(PublishBatchError {
+                    index: idx,
+                    error: name_taken(),
+                });
+            }
+            match d
+                .store
+                .applied_migration(db.tenant_id, db.node_id, &m.name)
+                .await
+            {
+                Ok(Some(done)) => {
+                    if done.checksum != checksum(&m.up) {
+                        lock.release().await;
+                        return Err(PublishBatchError {
+                            index: idx,
+                            error: name_taken(),
+                        });
+                    }
+                }
+                Ok(None) => pending_indices.push(idx),
+                Err(error) => {
+                    lock.release().await;
+                    return Err(PublishBatchError { index: idx, error });
+                }
+            }
+        }
+
+        if pending_indices.is_empty() {
+            lock.release().await;
+            return Ok(PublishBatchOutcome {
+                applied: statuses,
+                rollback: None,
+            });
+        }
+
+        let first_idx = pending_indices[0];
+        if let Err(error) = self.wait_serving(db.tenant_id, db.node_id).await {
+            lock.release().await;
+            return Err(PublishBatchError {
+                index: first_idx,
+                error,
+            });
+        }
+        let marked = self
+            .mark_updating(db.tenant_id, db.node_id, REASON_MIGRATION)
+            .await;
+
+        let mark = match engine.create_restore_point(&db.database_ref()).await {
+            Ok(m) => m,
+            Err(e) => {
+                tracing::warn!(tenant = %db.tenant_id, node = %db.node_id, error = %e, "the restore point before a migration failed");
+                self.unmark(db.tenant_id, db.node_id, marked).await;
+                lock.release().await;
+                return Err(PublishBatchError {
+                    index: first_idx,
+                    error: Error::api(
+                        ErrorCode::Unavailable,
+                        "the database could not record a restore point; nothing ran; try again",
+                    ),
+                });
+            }
+        };
+        let restore_point_id = match d
+            .store
+            .insert_restore_point(ctx, db.node_id, RESTORE_POINT_REASON, &mark)
+            .await
+        {
+            Ok(id) => id,
+            Err(error) => {
+                self.unmark(db.tenant_id, db.node_id, marked).await;
+                lock.release().await;
+                return Err(PublishBatchError {
+                    index: first_idx,
+                    error,
+                });
+            }
+        };
+
+        let mut applied_ids = Vec::with_capacity(pending_indices.len());
+        let mut batch_lens_pending = false;
+        for &idx in &pending_indices {
+            let m = &migrations[idx];
+            let run = MigrationRun {
+                ctx,
+                db: db.clone(),
+                name: m.name.clone(),
+                up: m.up.clone(),
+                data_classes: m.data_classes.clone(),
+                author_confirms,
+                engine_text,
+                dry_run: false,
+                approval: None,
+                decided: decided.cloned(),
+            };
+            match self
+                .run_one_locked(
+                    &run,
+                    &*engine,
+                    Some(restore_point_id),
+                    false,
+                    &mut batch_lens_pending,
+                )
+                .await
+            {
+                Ok(written) => {
+                    statuses[idx] = PublishMigrationStatus::Applied;
+                    applied_ids.push(written.value.id);
+                }
+                Err(error) => {
+                    let lens_pending = if !applied_ids.is_empty() {
+                        !self
+                            .restore_batch_locked(db, &*engine, &mark, &applied_ids)
+                            .await
+                    } else {
+                        batch_lens_pending
+                    };
+                    if lens_pending {
+                        self.mark_updating(db.tenant_id, db.node_id, REASON_LENS_REBUILD)
+                            .await;
+                    } else {
+                        self.unmark(db.tenant_id, db.node_id, marked).await;
+                    }
+                    lock.release().await;
+                    return Err(PublishBatchError { index: idx, error });
+                }
+            }
+        }
+
+        if batch_lens_pending {
+            self.mark_updating(db.tenant_id, db.node_id, REASON_LENS_REBUILD)
+                .await;
+        } else {
+            self.unmark(db.tenant_id, db.node_id, marked).await;
+        }
+        lock.release().await;
+        Ok(PublishBatchOutcome {
+            applied: statuses,
+            rollback: Some(PublishRollback {
+                node_id: db.node_id,
+                mark,
+                migration_ids: applied_ids,
+            }),
+        })
+    }
+
+    /// Undoes a previously committed [`DatabaseService::run_publish_batch`] on one database when a
+    /// later database or step in the same publish failed.
+    pub async fn rollback_publish_batch(&self, tenant: TenantId, rb: &PublishRollback) {
+        if rb.migration_ids.is_empty() {
+            return;
+        }
+        let d = self.deps();
+        let db = match d.store.get(tenant, rb.node_id).await {
+            Ok(Some(row)) => row,
+            Ok(None) => return,
+            Err(e) => {
+                tracing::error!(
+                    %tenant,
+                    node = %rb.node_id,
+                    error = %crate::providers::store::error_text(&e),
+                    "could not load database to roll back publish migrations"
+                );
+                return;
+            }
+        };
+        let Some(engine) = d.engines.get(db.engine).cloned() else {
+            tracing::error!(
+                %tenant,
+                node = %rb.node_id,
+                "database engine unavailable to roll back publish migrations"
+            );
+            return;
+        };
+        let lock = match d
+            .store
+            .lock_migrations(tenant, rb.node_id, LOCK_WAIT)
+            .await
+        {
+            Ok(l) => l,
+            Err(e) => {
+                tracing::error!(
+                    %tenant,
+                    node = %rb.node_id,
+                    error = %crate::providers::store::error_text(&e),
+                    "could not acquire migration lock to roll back publish migrations"
+                );
+                return;
+            }
+        };
+        let marked = self
+            .mark_updating(tenant, rb.node_id, REASON_MIGRATION)
+            .await;
+        let lens_ok = self
+            .restore_batch_locked(&db, &*engine, &rb.mark, &rb.migration_ids)
+            .await;
+        if !lens_ok {
+            self.mark_updating(tenant, rb.node_id, REASON_LENS_REBUILD)
+                .await;
+        } else {
+            self.unmark(tenant, rb.node_id, marked).await;
+        }
+        lock.release().await;
+    }
+
+    /// Restores `db` in place to `mark`, marks `migration_ids` `rolled_back`, and rebuilds the
+    /// catalog and lens views. Returns `true` if the lens rebuild succeeded.
+    async fn restore_batch_locked(
+        &self,
+        db: &DatabaseRow,
+        engine: &dyn DatabaseEngine,
+        mark: &RestorePointMark,
+        migration_ids: &[Uuid],
+    ) -> bool {
+        let d = self.deps();
+        let (tenant, node) = (db.tenant_id, db.node_id);
+        let key = match d.queries.keys.engine_key(tenant, db.key_node_id).await {
+            Ok(k) => k,
+            Err(e) => {
+                tracing::error!(
+                    %tenant,
+                    %node,
+                    error = %crate::providers::store::error_text(&e),
+                    "could not load pseudonym key to restore live database after failed publish"
+                );
+                return false;
+            }
+        };
+        if let Err(e) = engine
+            .restore_in_place(&db.database_ref(), mark, &key)
+            .await
+        {
+            tracing::error!(
+                %tenant,
+                %node,
+                error = %e,
+                "could not restore live database in place after failed publish"
+            );
+            return false;
+        }
+        if let Err(e) = d
+            .store
+            .mark_migrations_rolled_back(tenant, node, migration_ids)
+            .await
+        {
+            tracing::error!(
+                %tenant,
+                %node,
+                error = %crate::providers::store::error_text(&e),
+                "could not mark rolled_back migrations after restoring database"
+            );
+        }
+        match crate::privacy::postgres::strict_sync(self, tenant, node, db.engine).await {
+            Ok(sync) => {
+                let lens_ok = match engine.sync_lens(&db.database_ref(), &key, &sync).await {
+                    Ok(()) => true,
+                    Err(e) => {
+                        tracing::warn!(
+                            %tenant,
+                            %node,
+                            error = %e,
+                            "the lens was not rebuilt after restoring publish migrations"
+                        );
+                        false
+                    }
+                };
+                if let Err(e) = sync.columns().finish().await {
+                    tracing::warn!(
+                        %tenant,
+                        %node,
+                        error = %crate::providers::store::error_text(&e),
+                        "the column catalog did not finish syncing after restoring publish migrations"
+                    );
+                }
+                lens_ok
+            }
+            Err(e) => {
+                tracing::warn!(
+                    %tenant,
+                    %node,
+                    error = %crate::providers::store::error_text(&e),
+                    "the masking sync was unavailable after restoring publish migrations"
+                );
+                false
+            }
+        }
+    }
+
     async fn run_locked(
         &self,
         run: &MigrationRun<'_>,
         engine: &dyn DatabaseEngine,
+    ) -> Result<Written<MigrationView>> {
+        let mut lens_pending = false;
+        self.run_one_locked(run, engine, None, true, &mut lens_pending)
+            .await
+    }
+
+    async fn run_one_locked(
+        &self,
+        run: &MigrationRun<'_>,
+        engine: &dyn DatabaseEngine,
+        pre_restore_point: Option<Uuid>,
+        manage_status: bool,
+        lens_pending_out: &mut bool,
     ) -> Result<Written<MigrationView>> {
         let d = self.deps();
         let (ctx, db) = (run.ctx, &run.db);
@@ -903,10 +1302,16 @@ impl DatabaseService {
         {
             return replay(&done, sum);
         }
-        // The approval: checked now, taken with the migration row.
+        if run.approval.is_some() && run.decided.is_some() {
+            return Err(Error::Internal(
+                "a migration run cannot take both an approval and an external decision".into(),
+            ));
+        }
+        // The approval: checked now, taken with the migration row (or decided elsewhere).
         let at = micros(crate::now());
         let mut decided: Vec<(ColumnRef, DataClass)> = Vec::new();
         let mut decider = None;
+        let mut external_approval_id = None;
         if let Some(u) = &run.approval {
             let a = d
                 .approvals
@@ -931,19 +1336,41 @@ impl DatabaseService {
                 })
                 .collect();
             decider = a.decided_by;
+        } else if let Some(ext) = &run.decided {
+            decided = ext
+                .classes
+                .iter()
+                .map(|c| {
+                    (
+                        ColumnRef {
+                            schema: c.schema.clone(),
+                            table: c.table.clone(),
+                            column: c.column.clone(),
+                        },
+                        c.class,
+                    )
+                })
+                .collect();
+            decider = Some(ext.decided_by);
+            external_approval_id = Some(ext.approval_id);
         }
-        self.wait_serving(tenant, node).await?;
-        let marked = if run.dry_run {
+        let marked = if !manage_status || run.dry_run {
+            if manage_status {
+                self.wait_serving(tenant, node).await?;
+            }
             None
         } else {
+            self.wait_serving(tenant, node).await?;
             self.mark_updating(tenant, node, REASON_MIGRATION).await
         };
         let take = run.approval.as_ref().map(|u| (u.id, u.take.clone(), at));
-        let ran = self.run_engine(run, engine, take).await;
+        let ran = self.run_engine(run, engine, take, pre_restore_point).await;
         let (ran, restore_point_id, before, after) = match ran {
             Ok(v) => v,
             Err(e) => {
-                self.unmark(tenant, node, marked).await;
+                if manage_status {
+                    self.unmark(tenant, node, marked).await;
+                }
                 return Err(e);
             }
         };
@@ -956,7 +1383,7 @@ impl DatabaseService {
                     "name": run.name,
                     "checksum": hex(&sum),
                     "restore_point_id": restore_point_id,
-                    "approval_id": run.approval.as_ref().map(|u| u.id),
+                    "approval_id": run.approval.as_ref().map(|u| u.id).or(external_approval_id),
                     "new_columns": new_cols.len(),
                     "reset_columns": reset_cols.len(),
                 }),
@@ -1012,7 +1439,9 @@ impl DatabaseService {
                         "a migration was applied, but its row could not be written"
                     );
                 }
-                self.unmark(tenant, node, marked).await;
+                if manage_status {
+                    self.unmark(tenant, node, marked).await;
+                }
                 return Err(e);
             }
         };
@@ -1024,8 +1453,11 @@ impl DatabaseService {
             self.migration_classes(run, &mine, decided, decider).await;
         }
         if ran.lens_pending {
-            self.mark_updating(tenant, node, REASON_LENS_REBUILD).await;
-        } else {
+            *lens_pending_out = true;
+            if manage_status {
+                self.mark_updating(tenant, node, REASON_LENS_REBUILD).await;
+            }
+        } else if manage_status {
             self.unmark(tenant, node, marked).await;
         }
         if let Some(p) = ran.problem {
@@ -1070,12 +1502,15 @@ impl DatabaseService {
         run: &MigrationRun<'_>,
         engine: &dyn DatabaseEngine,
         take: Option<(Uuid, Take, OffsetDateTime)>,
+        pre_restore_point: Option<Uuid>,
     ) -> Result<(Ran, Option<Uuid>, Vec<ColumnRow>, Vec<ColumnRow>)> {
         let d = self.deps();
         let (ctx, db) = (run.ctx, &run.db);
         let (tenant, node) = (db.tenant_id, db.node_id);
         let restore_point_id = if run.dry_run {
             None
+        } else if let Some(id) = pre_restore_point {
+            Some(id)
         } else {
             let mark = engine
                 .create_restore_point(&db.database_ref())
@@ -1238,7 +1673,7 @@ impl DatabaseService {
         }
         let decided: Vec<(ColumnRef, DataClass)> = decided
             .into_iter()
-            .filter(|(c, _)| live.contains(c))
+            .filter(|(c, _)| live.contains(c) && (run.decided.is_none() || mine.contains(c)))
             .collect();
         if let Some(user) = decider
             && !decided.is_empty()

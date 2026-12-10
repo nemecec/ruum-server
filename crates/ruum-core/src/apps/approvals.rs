@@ -79,6 +79,7 @@
 #[cfg(test)]
 mod tests;
 
+use super::deployments::preview_migrations::has_migrations;
 use super::store::{
     ApprovalDecision, ApprovalQuery, ApprovalRow, DeploymentRow, DeploymentState, Environment,
     ReleaseKind,
@@ -617,11 +618,13 @@ async fn use_pause(id: Uuid) {
 }
 
 /// The approval a release uses ([`AppService::go_live`]): its ID, recorded on the release, and
-/// the bindings it is bound to, compared with the plan the release grants under the live switch.
+/// the bindings it is bound to, compared with the plan the release grants under the live switch,
+/// plus any approved migrations and decider classes (card W-3b / W-3a-m).
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct ApprovedRelease<'a> {
     pub id: Uuid,
     pub bound_bindings: &'a Value,
+    pub migrations: Option<&'a ApprovedMigrations>,
 }
 
 // ---------------------------------------------------------------------------- the service
@@ -752,19 +755,25 @@ impl AppService {
             })
             .collect();
         let bound_bindings = bound_of(&new_side, &old_side);
-        // `secrets_missing` waits for card W-4, `migrations` and `planned_columns` for W-3a-m;
-        // `unconfirmed_telemetry_fields` stays 0 until the request can read the app's field
-        // list in one store call (backlog W3B-1).
+        let (migrations_json, planned_columns_json, unconfirmed_columns) =
+            if release_kind(dep)? == ReleaseKind::Publish && has_migrations(&manifest) {
+                self.plan_approval_migrations(ctx, dep, &manifest, &planned)
+                    .await?
+            } else {
+                (Vec::new(), Vec::new(), 0)
+            };
+        // `secrets_missing` waits for card W-4; `unconfirmed_telemetry_fields` stays 0 until the
+        // request can read the app's field list in one store call (backlog W3B-1).
         let changes = json!({
             "bindings_added": bindings_added,
             "bindings_removed": bindings_removed,
             "roles_added": new_roles.iter().filter(|r| !old_roles.contains(r)).collect::<Vec<_>>(),
             "roles_removed": old_roles.iter().filter(|r| !new_roles.contains(r)).collect::<Vec<_>>(),
             "secrets_missing": [],
-            "migrations": [],
-            "planned_columns": [],
+            "migrations": migrations_json,
+            "planned_columns": planned_columns_json,
             "unconfirmed_telemetry_fields": 0,
-            "unconfirmed_columns": 0,
+            "unconfirmed_columns": unconfirmed_columns,
         });
         Ok(Requested {
             changes,
@@ -781,6 +790,7 @@ impl AppService {
         app: &super::store::AppRow,
         dep: &DeploymentRow,
         id: Uuid,
+        force: bool,
     ) -> Result<super::store::Released> {
         let kind = release_kind(dep)?;
         let a = self
@@ -790,6 +800,10 @@ impl AppService {
             .await?
             .ok_or_else(unusable)?;
         check_use(&a, &ctx.actor, dep.id, crate::now())?;
+        if kind == ReleaseKind::Rollback && !force {
+            self.check_rollback_force(ctx.tenant, app.node_id, dep)
+                .await?;
+        }
         let now = self.requested(ctx, app, dep).await?;
         check_bound(&a, &dep.archive.content_hash, &now)?;
         let taken = self
@@ -801,6 +815,11 @@ impl AppService {
         self.notify_changed();
         #[cfg(test)]
         use_pause(id).await;
+        let approved_migs = if kind == ReleaseKind::Publish {
+            Some(self.approved_migrations(ctx, app.node_id, taken.id).await?)
+        } else {
+            None
+        };
         let restored_from = match kind {
             ReleaseKind::Rollback => dep.version_id,
             ReleaseKind::Publish => None,
@@ -814,7 +833,9 @@ impl AppService {
             Some(ApprovedRelease {
                 id: taken.id,
                 bound_bindings: &taken.bound_bindings,
+                migrations: approved_migs.as_ref(),
             }),
+            force,
         )
         .await
     }

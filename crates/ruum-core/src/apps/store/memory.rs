@@ -337,6 +337,7 @@ fn insert_row(
         archive: d.archive.clone(),
         manifest: d.manifest.clone(),
         stages: d.stages.clone(),
+        migrations: d.migrations.clone(),
         check_result: None,
         published_from: d.published_from,
         approval_id: None,

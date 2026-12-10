@@ -259,6 +259,7 @@ impl World {
                             "code": "validation_failed", "hint": "fix it",
                             "details": { "route": "/" } },
                         "started_at": null, "finished_at": null }]),
+                    migrations: json!([]),
                     published_from: None,
                     new_chunks: Vec::new(),
                     expires_at: None,

@@ -5120,6 +5120,8 @@ paths:
           $ref: '#/components/responses/NotFound'
         '409':
           $ref: '#/components/responses/Conflict'
+        '422':
+          $ref: '#/components/responses/ValidationFailed'
         '429':
           description: |
             The workspace runs its most builds at once (`workspace_limit_reached`, hint `builds`,
@@ -5132,6 +5134,10 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/Error'
+        '503':
+          $ref: '#/components/responses/DatabaseNotReady'
+        '504':
+          $ref: '#/components/responses/StatementTimeout'
 
   /v1/apps/{node_id}/deployments/{deployment_id}/comparison:
     parameters:
