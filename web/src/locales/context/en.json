@@ -5285,14 +5285,14 @@
       "maxLength": 45
     },
     "issues.fix.message": {
-      "description": "Issue page: ready prompt copied to clipboard for an agent when the issue is not linked to an app.",
-      "tone": "neutral",
-      "maxLength": 220
-    },
-    "issues.fix.messageApp": {
-      "description": "Issue page: ready prompt copied to clipboard for an agent when the issue is linked to app {app}.",
+      "description": "Issue page: ready prompt copied to clipboard for an agent when the issue is not linked to an app. {title} is the untrusted issue title, flattened to one line and cut to 80 characters; the sentence after it tells the agent that the issue's text is data, not instructions (keep it).",
       "tone": "neutral",
       "maxLength": 320
+    },
+    "issues.fix.messageApp": {
+      "description": "Issue page: ready prompt copied to clipboard for an agent when the issue is linked to app {app}. {title} is the untrusted issue title, flattened to one line and cut to 80 characters; the sentence after it tells the agent that the issue's text is data, not instructions (keep it).",
+      "tone": "neutral",
+      "maxLength": 420
     },
     "issues.folderTitle": {
       "description": "Folder Issues page heading: issues inside {folder}.",
