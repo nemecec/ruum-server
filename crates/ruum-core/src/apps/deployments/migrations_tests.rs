@@ -1600,6 +1600,80 @@ async fn the_batch_checks_the_authorization_again_under_the_lock() {
             .unwrap();
     assert!(points.is_empty(), "{points:?}");
 
+    // A `failed` row of the name whose outcome is open (Kimi W-3a-m re-check, 2) fences the
+    // name: `409`, hint `migration_outcome_unknown`, nothing runs.
+    let fence = MigrationRow {
+        id: Uuid::now_v7(),
+        tenant_id: w.team.id,
+        node_id: live,
+        name: "0001_plants".into(),
+        checksum: crate::databases::migrations::checksum(PLANTS),
+        up_sql: PLANTS.into(),
+        data_classes: json!({}),
+        status: MigrationStatus::Failed,
+        error: Some(format!(
+            "{}: the connection broke",
+            crate::databases::migrations::OUTCOME_UNKNOWN
+        )),
+        restore_point_id: None,
+        actor: w.a().actor,
+        at: crate::now(),
+    };
+    let record = |row: MigrationRow| crate::databases::migrations::MigrationRecord {
+        row,
+        event: None,
+        take: None,
+    };
+    w.s.databases
+        .deps()
+        .store
+        .record_migration(
+            &w.a(),
+            record(fence.clone()),
+            &*w.s.databases.deps().approvals,
+        )
+        .await
+        .unwrap();
+    let e =
+        w.s.databases
+            .run_publish_batch(
+                &w.a(),
+                &row,
+                &batch,
+                true,
+                true,
+                None,
+                PublishAuth {
+                    allowed_new: &allowed,
+                    require_manage: true,
+                },
+                publish,
+                deadline,
+            )
+            .await
+            .unwrap_err();
+    assert_eq!(
+        refusal(&e.error).2.as_deref(),
+        Some("migration_outcome_unknown")
+    );
+    assert!(w.tables(live).await.is_empty());
+    // A newer row of the name (a person's later run that failed cleanly) lifts the fence.
+    w.s.databases
+        .deps()
+        .store
+        .record_migration(
+            &w.a(),
+            record(MigrationRow {
+                id: Uuid::now_v7(),
+                error: Some("SQLSTATE 42P01: x".into()),
+                at: crate::now(),
+                ..fence
+            }),
+            &*w.s.databases.deps().approvals,
+        )
+        .await
+        .unwrap();
+
     // The same batch with the authorization: it runs.
     let ok =
         w.s.databases
@@ -2084,6 +2158,11 @@ async fn an_agents_rollback_approval_is_bound_to_force() {
     // With force: the approval shows it.
     let forced = approval_of(publish(agent.clone(), v1_live.id, None, true).await);
     assert_eq!(forced["changes"]["force"], true, "{forced}");
+    assert_eq!(
+        forced["changes"]["force_across"],
+        json!([{ "deployment_id": rolled_from(&w, app).await, "database_id": live, "name": "0001_plants" }]),
+        "{forced}"
+    );
     let forced_id: Uuid = serde_json::from_value(forced["id"].clone()).unwrap();
     w.s.apps
         .decide_approval(
@@ -2104,6 +2183,63 @@ async fn an_agents_rollback_approval_is_bound_to_force() {
     let rolled = live_of(publish(agent.clone(), v1_live.id, Some(forced_id), true).await);
     assert_eq!(rolled.state, DeploymentState::Live);
     assert_eq!(w.tables(live).await, ["plants"]);
+
+    // A forced approval covers the barrier it showed: a release with another migration that
+    // comes in between makes it stale (Kimi W-3a-m re-check, 7).
+    let barrier = approval_of(publish(agent.clone(), v1_live.id, None, true).await);
+    let barrier_id: Uuid = serde_json::from_value(barrier["id"].clone()).unwrap();
+    w.s.apps
+        .decide_approval(
+            &w.s,
+            &w.a(),
+            app,
+            barrier_id,
+            serde_json::from_value(json!({ "decision": "approve" })).unwrap(),
+            "https://ruum.test",
+        )
+        .await
+        .unwrap();
+    let v4 = w
+        .run(
+            &w.a(),
+            app,
+            &yaml("db", live, "edit"),
+            &[("0001_plants.sql", PLANTS), ("0002_beds.sql", BEDS)],
+            None,
+        )
+        .await;
+    live_of(publish(w.a(), v4.id, None, false).await);
+    let e = publish(agent.clone(), v1_live.id, Some(barrier_id), true)
+        .await
+        .unwrap_err();
+    assert_eq!(refusal(&e).2.as_deref(), Some("approval_stale"), "{e:?}");
+}
+
+/// The live release of `app` that ran `0001_plants` (the newest live deployment with an
+/// `applied` run).
+async fn rolled_from(w: &World, app: NodeId) -> Uuid {
+    w.s.apps
+        .store()
+        .list_deployments(
+            w.team.id,
+            app,
+            Some(crate::apps::store::Environment::Live),
+            PageRequest {
+                cursor: None,
+                limit: Some(100),
+            },
+        )
+        .await
+        .unwrap()
+        .items
+        .into_iter()
+        .find(|d| {
+            d.migrations
+                .as_array()
+                .is_some_and(|m| m.iter().any(|r| r["status"] == "applied"))
+        })
+        .unwrap()
+        .id
 }
 
 /// An agent's preview runs the migrations as the agent (its user's right intersected with its

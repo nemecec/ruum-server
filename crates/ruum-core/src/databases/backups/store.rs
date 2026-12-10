@@ -166,7 +166,11 @@ impl BackupStore for MemoryDatabaseStore {
                     if m.tenant_id == ctx.tenant
                         && m.node_id == job.source
                         && ids.contains(&m.id)
-                        && m.status == migrations::MigrationStatus::Applied
+                        && matches!(
+                            m.status,
+                            migrations::MigrationStatus::Applied
+                                | migrations::MigrationStatus::Failed
+                        )
                     {
                         m.status = migrations::MigrationStatus::RolledBack;
                     }
@@ -516,12 +520,14 @@ async fn pg_record_restore(
         }
         // A failed publish's restore (card W-3a-m): the rows of the migrations it undid become
         // `rolled_back` in the transaction of the outcome, so the history never says `applied`
-        // for a schema that the restore removed (and never `rolled_back` for one it kept).
+        // for a schema that the restore removed (and never `rolled_back` for one it kept). A
+        // `failed` row in the list is a run with an open outcome, undone by the restore too.
         let ids = job.rolled_back_migrations();
         if ok && !ids.is_empty() {
             sqlx::query(
                 "update database_migrations set status = 'rolled_back' \
-                 where tenant_id = $1 and node_id = $2 and id = any($3) and status = 'applied'",
+                 where tenant_id = $1 and node_id = $2 and id = any($3) \
+                 and status in ('applied', 'failed')",
             )
             .bind(ctx.tenant)
             .bind(job.source)

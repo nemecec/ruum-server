@@ -1179,9 +1179,22 @@ impl AppService {
                         .iter()
                         .map(|r| r.details(live_db.node_id))
                         .collect();
+                    // A database whose later batch was not restored keeps its earlier batches
+                    // too (Kimi W-3a-m re-check, 8).
+                    let blocked: std::collections::HashSet<NodeId> = batch_err
+                        .restore
+                        .iter()
+                        .filter(|r| !r.restored())
+                        .map(|_| live_db.node_id)
+                        .collect();
                     report.extend(
-                        self.rollback_live_migrations(ctx, publish, std::mem::take(rollbacks))
-                            .await,
+                        self.rollback_live_migrations_after(
+                            ctx,
+                            publish,
+                            std::mem::take(rollbacks),
+                            blocked,
+                        )
+                        .await,
                     );
                     if applied_count > 0 {
                         self.record_migrations_meter(
@@ -1227,15 +1240,43 @@ impl AppService {
         publish: PublishOf,
         rollbacks: Vec<PublishRollback>,
     ) -> Vec<Value> {
+        self.rollback_live_migrations_after(ctx, publish, rollbacks, Default::default())
+            .await
+    }
+
+    /// [`Self::rollback_live_migrations`] when the databases in `blocked` had a later batch of
+    /// this publish that was not restored: an earlier restore point of such a database would
+    /// also remove the later batch's schema while its rows stay `applied` (and race its open
+    /// restore job), so its earlier batches are kept (`kept`, reason
+    /// `later_restore_not_done`). A restore that does not end `restored` blocks the earlier
+    /// batches of its database the same way (Kimi W-3a-m re-check, 8).
+    async fn rollback_live_migrations_after(
+        &self,
+        ctx: &Context,
+        publish: PublishOf,
+        rollbacks: Vec<PublishRollback>,
+        mut blocked: std::collections::HashSet<NodeId>,
+    ) -> Vec<Value> {
         let Some(db_bindings) = self.db() else {
             return Vec::new();
         };
         let mut report = Vec::with_capacity(rollbacks.len());
         for rb in rollbacks.into_iter().rev() {
-            let r = db_bindings
-                .databases
-                .rollback_publish_batch(ctx, &rb, publish)
-                .await;
+            let r = if blocked.contains(&rb.node_id) {
+                tracing::error!(tenant = %ctx.tenant, node = %rb.node_id,
+                    "a later batch of the failed publish was not restored; the database keeps the earlier one");
+                crate::databases::migrations::PublishRestore::Kept {
+                    reason: "later_restore_not_done",
+                }
+            } else {
+                db_bindings
+                    .databases
+                    .rollback_publish_batch(ctx, &rb, publish)
+                    .await
+            };
+            if !r.restored() {
+                blocked.insert(rb.node_id);
+            }
             let mut entry = r.details(rb.node_id);
             entry["migration_ids"] = json!(rb.migration_ids);
             report.push(entry);
