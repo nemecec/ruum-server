@@ -31,13 +31,26 @@ use uuid::Uuid;
 pub struct PgIssueStore {
     pool: PgPool,
     locks: std::sync::OnceLock<PgPool>,
+    /// In-process admission shards (by app): batches of one app on this replica queue here,
+    /// not on a connection of the small lock pool, so one app cannot hold every lock
+    /// connection while it waits for its own advisory lock (Kimi review 1, finding 1).
+    admission: Vec<std::sync::Arc<tokio::sync::Mutex<()>>>,
 }
+
+/// Connections of the advisory lock pool: at most this many apps admit new error groups at
+/// once on one replica.
+const ADMISSION_CONNECTIONS: u32 = 8;
+/// The longest wait for an app's admission lock; the ingest then fails and is retried.
+const ADMISSION_WAIT: std::time::Duration = std::time::Duration::from_secs(10);
 
 impl PgIssueStore {
     pub fn new(pool: PgPool) -> Self {
         Self {
             pool,
             locks: Default::default(),
+            admission: (0..64)
+                .map(|_| std::sync::Arc::new(tokio::sync::Mutex::new(())))
+                .collect(),
         }
     }
 }
@@ -227,20 +240,32 @@ impl IssueStore for PgIssueStore {
     }
 
     async fn lock_error_groups(&self, tenant: TenantId, app: NodeId) -> Result<Box<dyn Send>> {
-        // A holder must still be able to acquire a connection for the issue write.
-        let pool = self.locks.get_or_init(|| {
-            sqlx::postgres::PgPoolOptions::new()
-                .max_connections(4)
-                .min_connections(0)
-                .idle_timeout(std::time::Duration::from_secs(60))
-                .connect_lazy_with((*self.pool.connect_options()).clone())
-        });
-        let mut tx = pool.begin().await?;
-        sqlx::query("select pg_advisory_xact_lock(hashtextextended($1, 0))")
-            .bind(format!("monitoring/{tenant}/{app}"))
-            .execute(&mut *tx)
-            .await?;
-        Ok(Box::new(tx))
+        let busy = || {
+            Error::api(
+                crate::ErrorCode::Unavailable,
+                "error monitoring is busy; try again",
+            )
+        };
+        tokio::time::timeout(ADMISSION_WAIT, async {
+            let shard = app.0.as_u128() as usize % self.admission.len();
+            let local = self.admission[shard].clone().lock_owned().await;
+            // A holder must still be able to acquire a connection for the issue write.
+            let pool = self.locks.get_or_init(|| {
+                sqlx::postgres::PgPoolOptions::new()
+                    .max_connections(ADMISSION_CONNECTIONS)
+                    .min_connections(0)
+                    .idle_timeout(std::time::Duration::from_secs(60))
+                    .connect_lazy_with((*self.pool.connect_options()).clone())
+            });
+            let mut tx = pool.begin().await?;
+            sqlx::query("select pg_advisory_xact_lock(hashtextextended($1, 0))")
+                .bind(format!("monitoring/{tenant}/{app}"))
+                .execute(&mut *tx)
+                .await?;
+            Ok::<Box<dyn Send>, Error>(Box::new((local, tx)))
+        })
+        .await
+        .map_err(|_| busy())?
     }
 
     async fn monitoring_node(&self, tenant: TenantId, app: NodeId, fp: &str) -> Result<NodeId> {

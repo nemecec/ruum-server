@@ -545,8 +545,25 @@ pub(crate) fn privacy_file(
 
 /// Remove private source maps before a node22 build can copy the archive into its image.
 pub fn exclude_source_maps(unpacked: &mut archive::Unpacked, pattern: &str) {
-    let glob = Glob::new(pattern);
-    unpacked.entries.retain(|entry| !glob.matches(&entry.name));
+    let maps = SourceMaps::new(pattern);
+    unpacked
+        .entries
+        .retain(|entry| !maps.0.matches(&entry.name));
+}
+
+/// The `telemetry.source_maps` glob of a manifest, for the node22 builder's output (card O-3a).
+pub struct SourceMaps(Glob);
+
+impl SourceMaps {
+    pub fn new(pattern: &str) -> Self {
+        Self(Glob::new(pattern))
+    }
+
+    /// Whether an output path (relative, `/`-separated bytes) is a source map. A name that is
+    /// not UTF-8 is matched on its lossy form, so it cannot slip past by an invalid byte.
+    pub fn matches_bytes(&self, path: &[u8]) -> bool {
+        self.0.matches(&String::from_utf8_lossy(path))
+    }
 }
 
 /// The site files of a static manifest: the files under `static.root` (paths relative to it),

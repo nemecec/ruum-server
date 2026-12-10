@@ -5,7 +5,7 @@
 //! browser, user, time, trace and substituted field values are never hash inputs.
 
 use super::*;
-use crate::issues::errors::{Counts, Group, Target};
+use crate::issues::errors::{Counts, Group, MAX_NEW_GROUPS_PER_BATCH, Target};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::collections::{BTreeSet, VecDeque};
@@ -247,11 +247,20 @@ fn fingerprint(kind: &str, template: &str, frames: &[Frame]) -> String {
 /// and at most [`DEPLOYMENT_CACHE`] decoded map sets are kept across tenants (each at most
 /// 2 MiB of map text and 64,000 segments).
 const DEPLOYMENT_CACHE: usize = 16;
+/// How long a failed source map read is remembered before the next batch tries again.
+const FAILED_MAP_RETRY: std::time::Duration = std::time::Duration::from_secs(60);
 struct Deployment {
     maps: Maps,
     published: Option<OffsetDateTime>,
     version: Option<Uuid>,
 }
+/// Cached deployments, oldest first; a failed map read has an expiry.
+type DeploymentCache = VecDeque<(SourceIdentity, Arc<Deployment>, Option<std::time::Instant>)>;
+/// Counter worker shards (by tenant).
+const COUNTER_WORKERS: usize = 8;
+/// The most group and user entries one flush merges; a request whose entries would pass it
+/// waits for the next flush (a single larger request is flushed alone).
+const FLUSH_ENTRIES: usize = 4096;
 type Rows = HashMap<(TenantId, NodeId), Counts>;
 struct Message(Rows, oneshot::Sender<bool>);
 
@@ -259,8 +268,10 @@ pub(super) struct Monitor {
     #[cfg(test)]
     pub(super) flushes: Arc<std::sync::atomic::AtomicUsize>,
     archive_slot: Arc<tokio::sync::Semaphore>,
-    deployments: Mutex<VecDeque<(SourceIdentity, Arc<Deployment>)>>,
-    sender: tokio::sync::OnceCell<mpsc::Sender<Message>>,
+    deployments: Mutex<DeploymentCache>,
+    /// Counter workers, one per tenant shard, so one tenant's flushes cannot hold every other
+    /// tenant behind them (Kimi review 1, finding 2).
+    senders: Vec<tokio::sync::OnceCell<mpsc::Sender<Message>>>,
 }
 
 impl Monitor {
@@ -270,8 +281,15 @@ impl Monitor {
             flushes: Default::default(),
             archive_slot: Arc::new(tokio::sync::Semaphore::new(1)),
             deployments: Mutex::new(VecDeque::new()),
-            sender: Default::default(),
+            senders: (0..COUNTER_WORKERS).map(|_| Default::default()).collect(),
         }
+    }
+
+    fn cached(cache: &DeploymentCache, id: &SourceIdentity) -> Option<Arc<Deployment>> {
+        cache
+            .iter()
+            .find(|(s, _, until)| s == id && until.is_none_or(|u| std::time::Instant::now() < u))
+            .map(|(_, d, _)| d.clone())
     }
 
     async fn deployment(
@@ -280,51 +298,63 @@ impl Monitor {
         id: &SourceIdentity,
     ) -> Result<Arc<Deployment>> {
         // The cache lock is never held across a store or archive read, so one slow archive
-        // does not stall the error path of other apps. Loads are serialized by `archive_slot`.
-        if let Some((_, d)) = self.deployments.lock().await.iter().find(|(s, _)| s == id) {
-            return Ok(d.clone());
+        // does not stall the error path of apps whose maps are cached.
+        if let Some(d) = Self::cached(&*self.deployments.lock().await, id) {
+            return Ok(d);
+        }
+        // One archive read at a time; a waiter checks the cache again after it gets the slot,
+        // so concurrent cold batches of one deployment read its archive once (Kimi review 1,
+        // finding 3).
+        let slot = self
+            .archive_slot
+            .clone()
+            .acquire_owned()
+            .await
+            .map_err(|_| crate::Error::Internal("source map reader stopped".into()))?;
+        if let Some(d) = Self::cached(&*self.deployments.lock().await, id) {
+            return Ok(d);
         }
         let d = services
             .apps
             .store()
             .get_deployment(id.tenant, id.app, id.deployment)
             .await?;
-        let data = match d {
+        let (data, until) = match d {
             Some(d) => {
                 // A map that cannot be read leaves the frames as they are: the errors are still
-                // stored and counted (never dropped for a map), and the next batch tries again.
-                let maps = match Maps::load(services, &d, self.archive_slot.clone()).await {
-                    Ok(maps) => Some(maps),
+                // stored and counted (never dropped for a map). The failure is cached for
+                // FAILED_MAP_RETRY, so a broken archive or blob store is not read per batch.
+                let (maps, until) = match Maps::load(services, &d, slot).await {
+                    Ok(maps) => (maps, None),
                     Err(e) => {
                         tracing::warn!(tenant = %id.tenant, app = %id.app, error = %e,
                             "source maps of a deployment could not be read");
-                        None
+                        (
+                            Maps::default(),
+                            Some(std::time::Instant::now() + FAILED_MAP_RETRY),
+                        )
                     }
                 };
-                let failed = maps.is_none();
                 let data = Deployment {
-                    maps: maps.unwrap_or_default(),
+                    maps,
                     published: d.published_at,
                     version: d.version_id.map(|v| v.0),
                 };
-                if failed {
-                    // Not cached: a failed read is tried again with the next batch.
-                    return Ok(Arc::new(data));
-                }
-                data
+                (data, until)
             }
-            None => Deployment {
-                maps: Maps::default(),
-                published: None,
-                version: None,
-            },
+            None => (
+                Deployment {
+                    maps: Maps::default(),
+                    published: None,
+                    version: None,
+                },
+                None,
+            ),
         };
         let data = Arc::new(data);
         let mut cache = self.deployments.lock().await;
-        if let Some((_, d)) = cache.iter().find(|(s, _)| s == id) {
-            return Ok(d.clone());
-        }
-        cache.push_back((*id, data.clone()));
+        cache.retain(|(s, _, _)| s != id);
+        cache.push_back((*id, data.clone(), until));
         if cache.len() > DEPLOYMENT_CACHE {
             cache.pop_front();
         }
@@ -352,6 +382,7 @@ impl Monitor {
         let mut targets: HashMap<String, Target> = HashMap::new();
         let received = crate::now();
         let mut guards = None;
+        let mut created = 0;
         for r in logs.iter_mut().filter(|r| eligible(r)) {
             // Error.name of a standard JS error often arrives only in the first stack line.
             let exception = text(r, "exception.stacktrace")
@@ -473,8 +504,16 @@ impl Monitor {
                 };
                 let target = services
                     .issues
-                    .route_error(services, id, &group, received, dep.published)
+                    .route_error(
+                        services,
+                        id,
+                        &group,
+                        received,
+                        dep.published,
+                        created < MAX_NEW_GROUPS_PER_BATCH,
+                    )
                     .await?;
+                created += usize::from(target.created);
                 targets.insert(fp.clone(), target);
             }
             let target = &targets[&fp];
@@ -512,8 +551,9 @@ impl Monitor {
         Ok(rows)
     }
 
-    async fn sender(&self, services: &crate::Services) -> &mpsc::Sender<Message> {
-        self.sender
+    async fn sender(&self, services: &crate::Services, tenant: TenantId) -> &mpsc::Sender<Message> {
+        let shard = tenant.0.as_u128() as usize % self.senders.len();
+        self.senders[shard]
             .get_or_init(|| async {
                 let (tx, rx) = mpsc::channel(16);
                 tokio::spawn(count_worker(
@@ -541,7 +581,7 @@ impl Monitor {
         // Reserve queue capacity before storage. Once write succeeds, submitting the
         // corresponding counts has no cancellation point.
         let permit = self
-            .sender(services)
+            .sender(services, source.tenant)
             .await
             .reserve()
             .await
@@ -576,20 +616,33 @@ async fn count_worker(
     #[cfg(test)] flushes: Arc<std::sync::atomic::AtomicUsize>,
 ) {
     let writer = Uuid::now_v7();
-    while let Some(first) = rx.recv().await {
+    let mut pending: Option<Message> = None;
+    loop {
+        let first = match pending.take() {
+            Some(m) => m,
+            None => match rx.recv().await {
+                Some(m) => m,
+                None => break,
+            },
+        };
         let mut rows = Rows::new();
         let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(1);
         let mut message = first;
         let mut replies = Vec::new();
         let mut size = 0;
         loop {
+            let entries: usize = message.0.values().map(|b| 1 + b.users.len()).sum();
+            if !replies.is_empty() && size + entries > FLUSH_ENTRIES {
+                pending = Some(message);
+                break;
+            }
             let Message(batch, reply) = message;
             replies.push((reply, batch.keys().copied().collect::<Vec<_>>()));
+            size += entries;
             for (key, b) in batch {
-                size += 1 + b.users.len();
                 add(&mut rows, key, b);
             }
-            if size >= 4096 || tokio::time::Instant::now() >= deadline {
+            if size >= FLUSH_ENTRIES || tokio::time::Instant::now() >= deadline {
                 break;
             }
             match tokio::time::timeout_at(deadline, rx.recv()).await {

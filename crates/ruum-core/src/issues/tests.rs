@@ -2501,6 +2501,45 @@ mod monitoring {
             .unwrap();
     }
 
+    /// Kimi review 1, finding 1: one batch files at most MAX_NEW_GROUPS_PER_BATCH new groups
+    /// under the app's admission lock; the other new fingerprints of the batch count under the
+    /// app's hourly "more new errors" parent, and known groups keep their own issue.
+    #[tokio::test]
+    async fn one_batch_files_a_bounded_number_of_new_groups() {
+        let w = world().await;
+        let id = source(&w).await;
+        let n = super::super::errors::MAX_NEW_GROUPS_PER_BATCH + 8;
+        let logs = (0..n)
+            .map(|i| {
+                let mut r = exception("o-1");
+                r.attributes[0] = Attribute::new("exception.type", format!("Kind{i}Error"));
+                r
+            })
+            .collect();
+        w.s.telemetry
+            .ingest(
+                &w.s,
+                &id,
+                Batch {
+                    logs,
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        let rows = groups(&w, id.app).await;
+        let more: Vec<_> = rows
+            .iter()
+            .filter(|r| r.content.title == "More new errors this hour")
+            .collect();
+        assert_eq!(more.len(), 1);
+        assert_eq!(more[0].counts.as_ref().unwrap().occurrences, 8);
+        assert_eq!(
+            rows.len(),
+            super::super::errors::MAX_NEW_GROUPS_PER_BATCH + 1
+        );
+    }
+
     #[tokio::test]
     async fn counts_do_not_version_and_a_closed_issue_regresses() {
         let w = world().await;
@@ -2723,6 +2762,7 @@ mod monitoring {
                     },
                     at,
                     Some(at - time::Duration::minutes(1)),
+                    true,
                 )
                 .await
                 .unwrap();

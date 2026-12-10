@@ -14,6 +14,11 @@ use uuid::Uuid;
 
 pub const BROWSER_CAP: usize = 20;
 pub const PUBLISH_THRESHOLD: i64 = 5;
+/// The most new error groups one ingest batch may file. The app's admission lock is held while
+/// they are filed (one node, version and journal write each), so a batch of thousands of
+/// distinct fatal errors cannot hold it for long; the rest of the batch counts under the
+/// app's hourly "more new errors" parent (Kimi review 1, finding 1).
+pub const MAX_NEW_GROUPS_PER_BATCH: usize = 32;
 
 pub type HourlyCounts = BTreeMap<i64, i64>;
 
@@ -59,6 +64,9 @@ pub(crate) struct Group<'a> {
 
 pub(crate) struct Target {
     pub node: NodeId,
+    /// Whether this call filed a new group (it counts against
+    /// [`MAX_NEW_GROUPS_PER_BATCH`]).
+    pub created: bool,
     pub fingerprint: String,
     pub publish: Option<String>,
 }
@@ -166,15 +174,22 @@ impl IssueService {
         g: &Group<'_>,
         received: OffsetDateTime,
         published: Option<OffsetDateTime>,
+        allow_new: bool,
     ) -> Result<Target> {
         let st = self.store();
         let ctx = app_context(id);
         let mut publish = None;
+        let mut created = false;
+        let hour = received.unix_timestamp().div_euclid(3600);
         let window =
             published.is_some_and(|p| received >= p && received < p + time::Duration::minutes(10));
         let deployment_fp = parent_fp('e', &id.deployment.to_string());
         let row = if let Some(row) = st.error_group(id.tenant, id.app, g.fp).await? {
             row
+        } else if !allow_new {
+            let fp = parent_fp('f', &format!("more/{hour}"));
+            self.parent(s, id, &fp, "More new errors this hour", None)
+                .await?
         } else if g.browser
             && !st
                 .browser_slot(
@@ -218,6 +233,7 @@ impl IssueService {
             } else {
                 None
             };
+            created = true;
             self.file_group(s, id, g, window.then_some(id.deployment), parent)
                 .await?
         };
@@ -230,6 +246,7 @@ impl IssueService {
         }
         Ok(Target {
             node: row.node_id,
+            created,
             fingerprint: row.fingerprint.ok_or_else(super::store::not_ready)?,
             publish,
         })
