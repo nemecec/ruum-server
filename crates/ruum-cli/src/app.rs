@@ -34,7 +34,7 @@ const MAX_ARCHIVE_PATH_BYTES: usize = 1024;
 /// Maximum number of `?wait=30` rounds while waiting for a deployment or approval.
 const MAX_WAIT_ROUNDS: usize = 120;
 /// Delay between `--follow` log polls.
-const LOG_FOLLOW_POLL: Duration = Duration::from_secs(2);
+const LOG_FOLLOW_POLL: Duration = Duration::from_secs(5);
 /// Maximum remembered log keys for `--follow` deduplication.
 const LOG_SEEN_CAP: usize = 4096;
 
@@ -168,7 +168,8 @@ pub enum AppCommand {
         /// Wait for a person's approval (for agents) and for the release to go live.
         #[arg(long)]
         wait: bool,
-        /// Do not prompt for confirmation (for scripts).
+        /// Publish without asking (a person's publish asks on a terminal and needs --yes in
+        /// scripts; an agent's publish never asks, it makes a publish request).
         #[arg(short = 'y', long)]
         yes: bool,
     },
@@ -226,8 +227,14 @@ impl Ctx<'_> {
                 rename,
                 reuse_retired_address,
             } => {
-                self.app_create(&path, name.as_deref(), access, rename, reuse_retired_address)
-                    .await
+                self.app_create(
+                    &path,
+                    name.as_deref(),
+                    access,
+                    rename,
+                    reuse_retired_address,
+                )
+                .await
             }
             AppCommand::Deploy {
                 app,
@@ -263,7 +270,7 @@ impl Ctx<'_> {
                 approval,
                 force,
                 wait,
-                yes: _,
+                yes,
             } => {
                 self.app_publish(
                     &app,
@@ -271,6 +278,7 @@ impl Ctx<'_> {
                     approval.as_deref(),
                     force,
                     wait,
+                    yes,
                 )
                 .await
             }
@@ -436,21 +444,29 @@ impl Ctx<'_> {
             src
         } else {
             let local = local_source.unwrap_or_else(|| Path::new("."));
-            let meta = std::fs::metadata(local)
-                .with_context(|| format!("read {}", local.display()))?;
+            let meta =
+                std::fs::metadata(local).with_context(|| format!("read {}", local.display()))?;
             let (archive_bytes, content_type) = if meta.is_dir() {
                 (pack_dir_tar_gz(local)?, "application/gzip")
             } else if meta.is_file() {
-                let bytes = std::fs::read(local)
-                    .with_context(|| format!("read {}", local.display()))?;
+                let bytes =
+                    std::fs::read(local).with_context(|| format!("read {}", local.display()))?;
                 let ct = content_type_for_archive(local, &bytes);
                 (bytes, ct)
             } else {
                 bail!("{}: not a file or folder", local.display());
             };
-            let app = self.c.get(&format!("/v1/apps/{}", app_target.id), &[]).await?;
+            let app = self
+                .c
+                .get(&format!("/v1/apps/{}", app_target.id), &[])
+                .await?;
             let (archive_id, archive_version) = self
-                .upload_app_archive(&app, app_target.parent_path.as_deref(), &archive_bytes, content_type)
+                .upload_app_archive(
+                    &app,
+                    app_target.parent_path.as_deref(),
+                    &archive_bytes,
+                    content_type,
+                )
                 .await?;
             json!({
                 "kind": "file",
@@ -527,7 +543,10 @@ impl Ctx<'_> {
             .find_or_create_dot_ruum(&parent_id, parent_path)
             .await?;
         let existing = match parent_path {
-            Some(pp) => self.try_resolve(&format!("{pp}/.ruum/{archive_name}")).await?,
+            Some(pp) => {
+                self.try_resolve(&format!("{pp}/.ruum/{archive_name}"))
+                    .await?
+            }
             None => self.find_child(&dot_ruum_id, &archive_name).await?,
         };
         let target = match existing {
@@ -608,7 +627,12 @@ impl Ctx<'_> {
 
         for round in 0..MAX_WAIT_ROUNDS {
             if !self.json {
-                emit_progress(&mut last_line, &mut printed, is_tty, &stage_progress_line(&dep));
+                emit_progress(
+                    &mut last_line,
+                    &mut printed,
+                    is_tty,
+                    &stage_progress_line(&dep),
+                );
             }
             if !is_moving_deployment(&dep) {
                 break;
@@ -633,7 +657,12 @@ impl Ctx<'_> {
             }
         }
         if !self.json && printed {
-            emit_progress(&mut last_line, &mut printed, is_tty, &stage_progress_line(&dep));
+            emit_progress(
+                &mut last_line,
+                &mut printed,
+                is_tty,
+                &stage_progress_line(&dep),
+            );
             if is_tty {
                 let mut err = std::io::stderr().lock();
                 let _ = writeln!(err);
@@ -663,10 +692,7 @@ impl Ctx<'_> {
         }
         print_stage_warnings(dep);
         if let Some(check) = dep["check"].as_object() {
-            let passed = check
-                .get("passed")
-                .and_then(Value::as_bool)
-                .unwrap_or(true);
+            let passed = check.get("passed").and_then(Value::as_bool).unwrap_or(true);
             if !passed {
                 let console = check
                     .get("console_errors")
@@ -822,10 +848,7 @@ impl Ctx<'_> {
                 )
                 .await
             {
-                let pending = approvals["items"]
-                    .as_array()
-                    .cloned()
-                    .unwrap_or_default();
+                let pending = approvals["items"].as_array().cloned().unwrap_or_default();
                 if !pending.is_empty() {
                     writeln!(self.out, "pending publish requests:")?;
                     for a in &pending {
@@ -944,12 +967,18 @@ impl Ctx<'_> {
         approval: Option<&str>,
         force: bool,
         wait: bool,
+        yes: bool,
     ) -> Result<()> {
         let app_target = self.resolve_app(target).await?;
         let dep_id = match deployment {
             Some(d) => d.to_string(),
             None => self.pick_single_ready_preview(&app_target).await?,
         };
+        // A person's publish goes live at once: ask on a terminal, refuse in scripts without
+        // --yes (docs/ux/agent-experience.md section 6, docs/ux/apps/agent-experience.md 9.7).
+        if self.c.is_person() && !yes {
+            self.confirm_publish(&app_target, &dep_id, force)?;
+        }
         let mut body = json!({});
         if let Some(a) = approval {
             body["approval_id"] = Value::String(a.to_string());
@@ -1082,6 +1111,36 @@ impl Ctx<'_> {
         Ok(())
     }
 
+    fn confirm_publish(&mut self, app_target: &AppTarget, dep_id: &str, force: bool) -> Result<()> {
+        let what = if force {
+            format!("roll back {} to deployment {dep_id}", app_target.display)
+        } else {
+            format!("publish deployment {dep_id} of {}", app_target.display)
+        };
+        let interactive =
+            !self.json && std::io::stdin().is_terminal() && std::io::stderr().is_terminal();
+        if !interactive {
+            return Err(ExitError::usage(format!(
+                "{what}: needs confirmation\nhint: pass --yes to publish without asking"
+            ))
+            .into());
+        }
+        {
+            let mut err = std::io::stderr().lock();
+            write!(err, "{what}? [y/N] ")?;
+            err.flush()?;
+        }
+        let mut line = String::new();
+        std::io::stdin()
+            .read_line(&mut line)
+            .context("read the answer from stdin")?;
+        if matches!(line.trim(), "y" | "Y" | "yes" | "Yes") {
+            Ok(())
+        } else {
+            bail!("publish cancelled")
+        }
+    }
+
     async fn pick_single_ready_preview(&mut self, app_target: &AppTarget) -> Result<String> {
         let app = self
             .c
@@ -1156,7 +1215,12 @@ impl Ctx<'_> {
         let path = format!("/v1/apps/{}/logs", app_target.id);
 
         if !args.follow {
-            let q = build_log_query(&args, since.as_deref(), until.as_deref(), args.cursor.as_deref());
+            let q = build_log_query(
+                &args,
+                since.as_deref(),
+                until.as_deref(),
+                args.cursor.as_deref(),
+            );
             let page = self.c.get(&path, &q).await?;
             if self.json {
                 return self.print_json(&page);
@@ -1445,9 +1509,7 @@ pub fn parse_time_arg(input: &str, now: OffsetDateTime) -> Result<String> {
                 && let Some(secs) = n.checked_mul(m)
             {
                 let dt = now - time::Duration::seconds(secs);
-                return dt
-                    .format(&Rfc3339)
-                    .context("format the computed timestamp");
+                return dt.format(&Rfc3339).context("format the computed timestamp");
             }
         }
     }
@@ -1458,10 +1520,7 @@ pub fn parse_time_arg(input: &str, now: OffsetDateTime) -> Result<String> {
 /// rendering markers (`$ruum` pseudonyms / hidden values) cleanly.
 pub fn format_log_record(rec: &Value) -> String {
     let at = rec["at"].as_str().unwrap_or("-");
-    let level = rec["level"]
-        .as_str()
-        .unwrap_or("info")
-        .to_ascii_uppercase();
+    let level = rec["level"].as_str().unwrap_or("info").to_ascii_uppercase();
     let origin = rec["origin"].as_str().unwrap_or("-");
     let message = sanitize_log_text(rec["message"].as_str().unwrap_or_default());
     let mut line = format!("{at}  {level:<5}  {origin:<8}  {message}");
@@ -1547,16 +1606,12 @@ pub fn pack_dir_tar_gz(dir: &Path) -> Result<Vec<u8>> {
     let mut files: Vec<(String, PathBuf)> = Vec::new();
     let mut stack: Vec<(PathBuf, String, usize)> = vec![(dir.to_path_buf(), String::new(), 0)];
     while let Some((cur, prefix, depth)) = stack.pop() {
-        let entries =
-            std::fs::read_dir(&cur).with_context(|| format!("read {}", cur.display()))?;
+        let entries = std::fs::read_dir(&cur).with_context(|| format!("read {}", cur.display()))?;
         for entry in entries {
             let entry = entry.with_context(|| format!("read entry in {}", cur.display()))?;
             let os_name = entry.file_name();
             let Some(name) = os_name.to_str() else {
-                bail!(
-                    "{}: file name is not valid UTF-8",
-                    entry.path().display()
-                );
+                bail!("{}: file name is not valid UTF-8", entry.path().display());
             };
             let rel = if prefix.is_empty() {
                 name.to_string()
@@ -1579,9 +1634,7 @@ pub fn pack_dir_tar_gz(dir: &Path) -> Result<Vec<u8>> {
                     continue;
                 }
                 if depth + 1 > MAX_PACK_DEPTH {
-                    bail!(
-                        "{rel}: folder nesting exceeds {MAX_PACK_DEPTH} levels"
-                    );
+                    bail!("{rel}: folder nesting exceeds {MAX_PACK_DEPTH} levels");
                 }
                 stack.push((entry.path(), rel, depth + 1));
             } else if ft.is_file() {
@@ -1589,9 +1642,7 @@ pub fn pack_dir_tar_gz(dir: &Path) -> Result<Vec<u8>> {
                     continue;
                 }
                 if rel.len() > MAX_ARCHIVE_PATH_BYTES {
-                    bail!(
-                        "{rel}: path is longer than {MAX_ARCHIVE_PATH_BYTES} bytes"
-                    );
+                    bail!("{rel}: path is longer than {MAX_ARCHIVE_PATH_BYTES} bytes");
                 }
                 files.push((rel, entry.path()));
             } else {
@@ -1800,22 +1851,10 @@ mod tests {
             parse_time_arg("2026-12-08T10:00:00Z", now).unwrap(),
             "2026-12-08T10:00:00Z"
         );
-        assert_eq!(
-            parse_time_arg("30s", now).unwrap(),
-            "2026-12-08T14:59:30Z"
-        );
-        assert_eq!(
-            parse_time_arg("15m", now).unwrap(),
-            "2026-12-08T14:45:00Z"
-        );
-        assert_eq!(
-            parse_time_arg("1h", now).unwrap(),
-            "2026-12-08T14:00:00Z"
-        );
-        assert_eq!(
-            parse_time_arg("7d", now).unwrap(),
-            "2026-12-01T15:00:00Z"
-        );
+        assert_eq!(parse_time_arg("30s", now).unwrap(), "2026-12-08T14:59:30Z");
+        assert_eq!(parse_time_arg("15m", now).unwrap(), "2026-12-08T14:45:00Z");
+        assert_eq!(parse_time_arg("1h", now).unwrap(), "2026-12-08T14:00:00Z");
+        assert_eq!(parse_time_arg("7d", now).unwrap(), "2026-12-01T15:00:00Z");
         assert!(parse_time_arg("0h", now).is_err());
         assert!(parse_time_arg("yesterday", now).is_err());
         assert!(parse_time_arg("ä", now).is_err());
@@ -1847,7 +1886,10 @@ mod tests {
         assert!(line.contains("<hidden secret>"), "{line}");
         assert!(line.contains("order_id=1832"), "{line}");
         assert!(line.contains("route=/orders"), "{line}");
-        assert!(line.contains("trace=0123456789abcdef0123456789abcdef"), "{line}");
+        assert!(
+            line.contains("trace=0123456789abcdef0123456789abcdef"),
+            "{line}"
+        );
     }
 
     #[test]

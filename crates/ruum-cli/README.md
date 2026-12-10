@@ -35,10 +35,10 @@ An app is addressed by its path from the space root (`/Projects/planner`) or by 
   Shows the app's address, access setting, status, live deployment, ready previews, pending publish requests, missing secrets, and your permissions. Pass `--deployment <id>` to inspect a single deployment's stages and browser check.
 - **`ruum app publish <app> [deployment]`** (`--approval <id>`, `--force`, `--wait`, `--yes`)
   Publishes a ready preview (or rolls back to an older live deployment; `--force` rolls back across forward-only migrations while keeping the current database schema). If `[deployment]` is omitted and the app has one ready preview, that preview is selected.
-  - A person publishes directly.
+  - A person's publish goes live at once. On a terminal the CLI asks first (`[y/N]`); in scripts (no terminal, or with `--json`) it needs `--yes`, else it fails with exit code **2**.
   - An agent receives a pending approval request: without `--wait`, the CLI prints the `review_url` on stderr (and JSON on stdout with `--json`) and exits with code **6**. With `--wait`, it long-polls `getAppApproval?wait=30` and completes the publish once approved.
 - **`ruum app logs <app>`** (`-q/--query`, `--level`, `--origin`, `--deployment`/`--preview`, `--trace`, `--since`, `--until`, `--limit`, `--cursor`, `-f/--follow`)
-  Searches backend, frontend, and platform logs (needs `edit`). `--since` and `--until` accept RFC 3339 timestamps or relative durations (`30s`, `15m`, `1h`, `7d`). Personal fields render as `<pseudonym ...>`, secrets as `<hidden secret>`, and control characters in untrusted log text are escaped. With `--follow --json`, prints one `AppLogRecord` per line (NDJSON).
+  Searches backend, frontend, and platform logs (needs `edit`). `--since` and `--until` accept RFC 3339 timestamps or relative durations (`30s`, `15m`, `1h`, `7d`). Personal fields render as `<pseudonym ...>`, secrets as `<hidden secret>`, and control characters in untrusted log text are escaped. `--follow` polls every 5 seconds. With `--follow --json`, prints one `AppLogRecord` per line (NDJSON).
 
 ## Files and databases
 
