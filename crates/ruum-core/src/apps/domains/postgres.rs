@@ -292,18 +292,28 @@ impl DomainStore for PgDomainStore {
         Ok(())
     }
 
-    async fn is_active_for_app(&self, tenant: TenantId, app: NodeId, host: &str) -> Result<bool> {
+    async fn is_active_for_app(
+        &self,
+        tenant: TenantId,
+        app: NodeId,
+        host: &str,
+        now: OffsetDateTime,
+    ) -> Result<bool> {
         let mut tx = begin_tenant(&self.pool, tenant).await?;
+        // The last attempt got an answer, and that answer is fresh enough (T-196).
         let active: bool = sqlx::query_scalar(
             "select exists (select 1 from app_domains d \
              join nodes n on n.tenant_id = d.tenant_id and n.id = d.app_node_id \
                  and n.trashed_at is null \
              where d.tenant_id = $1 and d.app_node_id = $2 and d.host = $3 \
-                 and d.state = 'active' and d.txt_missing_since is null)",
+                 and d.state = 'active' and d.txt_missing_since is null \
+                 and d.last_checked_at >= $4 \
+                 and (d.last_attempt_at is null or d.last_attempt_at <= d.last_checked_at))",
         )
         .bind(tenant)
         .bind(app)
         .bind(host)
+        .bind(now - time::Duration::hours(SIGN_IN_PROOF_MAX_HOURS))
         .fetch_one(&mut *tx)
         .await?;
         tx.commit().await?;
@@ -456,6 +466,8 @@ impl DomainStore for PgDomainStore {
     ) -> Result<Vec<DomainRow>> {
         let pending_before = now - pending_recheck;
         let active_before = now - active_recheck;
+        let retry_before =
+            now - active_recheck.min(time::Duration::minutes(UNANSWERED_RETRY_MINUTES));
         let mut tx = begin_system(&self.pool).await?;
         let rows = sqlx::query(
             "select d.tenant_id, d.id, d.app_node_id, d.host, d.state::text as state, \
@@ -471,7 +483,9 @@ impl DomainStore for PgDomainStore {
                          or greatest(d.last_checked_at, d.last_attempt_at) <= $2)) \
                 or (d.state = 'active' \
                     and (greatest(d.last_checked_at, d.last_attempt_at) is null \
-                         or greatest(d.last_checked_at, d.last_attempt_at) <= $3)) \
+                         or greatest(d.last_checked_at, d.last_attempt_at) <= $3 \
+                         or (d.last_attempt_at > coalesce(d.last_checked_at, '-infinity') \
+                             and d.last_attempt_at <= $5))) \
              order by greatest(d.last_checked_at, d.last_attempt_at) nulls first, d.id \
              limit $4",
         )
@@ -479,6 +493,7 @@ impl DomainStore for PgDomainStore {
         .bind(pending_before)
         .bind(active_before)
         .bind(i64::from(limit))
+        .bind(retry_before)
         .fetch_all(&mut *tx)
         .await?;
         tx.commit().await?;
@@ -606,13 +621,18 @@ impl DomainStore for PgDomainStore {
 
         let mut tx = begin_tenant(&self.pool, tenant).await?;
         if let CheckUpdate::Unreachable { now } = update {
-            // No answer, no proof: only the due queue moves on (no host lock needed).
+            // No answer, no proof: only the due queue moves on (no host lock needed). An
+            // `active` row shows why sign-in on it waits (T-196).
             sqlx::query(
-                "update app_domains set last_attempt_at = $3 where tenant_id = $1 and id = $2",
+                "update app_domains \
+                 set last_attempt_at = greatest(last_attempt_at, $3), \
+                     error = case when state = 'active' then $4 else error end \
+                 where tenant_id = $1 and id = $2",
             )
             .bind(tenant)
             .bind(id)
             .bind(now)
+            .bind(NO_ANSWER_WARNING)
             .execute(&mut *tx)
             .await?;
             tx.commit().await?;
@@ -722,6 +742,32 @@ impl DomainStore for PgDomainStore {
                     pending_expires_at,
                     CNAME_LOST_ERROR,
                 )
+                .await?;
+            }
+            CheckUpdate::ActiveUnanswered {
+                now,
+                answered_before,
+                pending_expires_at,
+            } => {
+                // No answered check for the grace period (T-196): back to `pending_dns`, unless
+                // an answer arrived meanwhile. `now` is an attempt, not a proof time.
+                sqlx::query(
+                    "update app_domains \
+                     set state = 'pending_dns'::app_domain_state, \
+                         pending_expires_at = $4, \
+                         txt_missing_since = null, \
+                         last_attempt_at = greatest(last_attempt_at, $3), \
+                         error = $5 \
+                     where tenant_id = $1 and id = $2 and state = 'active' \
+                       and (last_checked_at is null or last_checked_at <= $6)",
+                )
+                .bind(tenant)
+                .bind(id)
+                .bind(now)
+                .bind(pending_expires_at)
+                .bind(NO_ANSWER_REVOKED_ERROR)
+                .bind(answered_before)
+                .execute(&mut *tx)
                 .await?;
             }
             CheckUpdate::Unreachable { .. } => unreachable!("handled above"),

@@ -37,13 +37,32 @@
 //!     `txt_missing_since`) the row moves back to `pending_dns` with a fresh 7-day pending window;
 //!     a `TXT` record seen again before that clears `txt_missing_since`.
 //!
+//!   - the CNAME and the TXT query are independent: a CNAME answer that does not point at the
+//!     edge revokes the row also when the TXT query got no answer.
+//!
 //!   A row back in `pending_dns` is no longer served (`ruum_app_domain_lookup` returns only
 //!   `active` rows). While `txt_missing_since` is set, the row is still served, but it is no
 //!   sign-in target: `loginStart` with `app_host` refuses it ([`DomainStore::is_active_for_app`]).
-//! - A DNS answer that does not arrive (timeout, `SERVFAIL`, network error) changes no state and
-//!   no proof time: it records only `last_attempt_at`. The due queue orders rows by their last
-//!   check or attempt, oldest first, so rows that never answer take turns with the others and
-//!   cannot hold every batch (Kimi review 2 of W-5).
+//! - A DNS answer that does not arrive (timeout, `SERVFAIL`, a lame delegation, network error)
+//!   is no proof (second review of W-5, T-196). A new DNS owner can make the queries fail on
+//!   purpose (for example a lame `NS` delegation of `_ruum-challenge.<host>`) without knowing the
+//!   token, so a missing answer must never keep an old proof alive:
+//!   - it changes no proof time: it records only `last_attempt_at` (and, on an `active` row, the
+//!     warning [`NO_ANSWER_WARNING`]);
+//!   - an `active` row is a sign-in target only while its last attempt got an answer
+//!     (`last_attempt_at` not newer than `last_checked_at`) and that answered check is at most
+//!     [`SIGN_IN_PROOF_MAX_HOURS`] (2 x the daily re-check) old, so a queue backlog cannot keep an
+//!     old proof valid either. Serving stays: without the CNAME no traffic reaches Ruum;
+//!   - an `active` row whose last attempt got no answer is due again after
+//!     [`UNANSWERED_RETRY_MINUTES`], not after a day, so one lost answer stops sign-in for about
+//!     an hour, not for a day;
+//!   - an `active` row with no answered re-check for [`TXT_MISSING_GRACE_DAYS`] (3 days) goes
+//!     back to `pending_dns` with a fresh 7-day window, as a TXT record missing for 3 days does
+//!     ([`NO_ANSWER_REVOKED_ERROR`]). The first answered check that sees both records ends the
+//!     grace (it moves `last_checked_at`).
+//!
+//!   The due queue orders rows by their last check or attempt, oldest first, so rows that never
+//!   answer take turns with the others and cannot hold every batch (Kimi review 2 of W-5).
 //! - Each outcome carries the time its DNS answers arrived; a store applies it only when the row
 //!   has no newer check, so a slow, older answer never overrides a newer one. Activation keeps
 //!   the proof time in `last_checked_at`, and a newer "records missing" outcome moves the row
@@ -94,7 +113,13 @@ pub const PENDING_EXPIRY_DAYS: i64 = 7;
 /// How often an `active` custom domain's TXT record is re-checked (daily).
 pub const ACTIVE_RECHECK_HOURS: i64 = 24;
 /// How long an `active` domain may be missing its TXT record before returning to `pending_dns`.
+/// The same grace applies to an `active` domain whose re-checks get no DNS answer at all.
 pub const TXT_MISSING_GRACE_DAYS: i64 = 3;
+/// The oldest answered re-check that still makes an `active` domain a sign-in target (2 x
+/// [`ACTIVE_RECHECK_HOURS`]; second review of W-5, T-196).
+pub const SIGN_IN_PROOF_MAX_HOURS: i64 = 2 * ACTIVE_RECHECK_HOURS;
+/// How soon an `active` domain whose last re-check got no DNS answer is checked again.
+pub const UNANSWERED_RETRY_MINUTES: i64 = 60;
 /// Minimum interval between DNS checks for a `pending_dns` row in the background sweeper.
 pub const PENDING_RECHECK_SECONDS: i64 = 30;
 /// How fresh the DNS proof of a `pending_certificate` row must be for the gateway's first request
@@ -146,6 +171,15 @@ pub const TXT_MISSING_WARNING: &str =
 /// Error recorded when an active domain returns to `pending_dns` after 3 days without TXT.
 pub const TXT_MISSING_REVOKED_ERROR: &str =
     "TXT verification record was missing for 3 days; recreate the TXT record to verify again";
+/// Warning recorded on an active domain while its last re-check got no DNS answer (no sign-in
+/// on the domain until an answer arrives).
+pub const NO_ANSWER_WARNING: &str = "the DNS records could not be checked (no DNS answer); \
+    sign-in on this domain waits for an answer, and the domain stops serving after 3 days \
+    without one";
+/// Error recorded when an active domain returns to `pending_dns` after 3 days without any DNS
+/// answer.
+pub const NO_ANSWER_REVOKED_ERROR: &str = "the DNS records could not be checked for 3 days (no \
+    DNS answer); check the CNAME and TXT records and the DNS servers of the domain";
 
 // ---------------------------------------------------------------------------- config
 
@@ -403,8 +437,18 @@ pub enum CheckUpdate {
         now: OffsetDateTime,
         pending_expires_at: OffsetDateTime,
     },
+    /// The re-checks of an `active` domain got no DNS answer for [`TXT_MISSING_GRACE_DAYS`]; move
+    /// `active` -> `pending_dns`. A store applies it only while the row's last answered check
+    /// (`last_checked_at`) is at or before `answered_before`, so an answer that arrived meanwhile
+    /// wins. It records `now` as an attempt, not as a proof time.
+    ActiveUnanswered {
+        now: OffsetDateTime,
+        answered_before: OffsetDateTime,
+        pending_expires_at: OffsetDateTime,
+    },
     /// DNS gave no answer (timeout, `SERVFAIL`, network error): no state or proof changes; only
-    /// `last_attempt_at`, so the row goes to the back of the due queue.
+    /// `last_attempt_at` (and on an `active` row the warning [`NO_ANSWER_WARNING`]), so the row
+    /// goes to the back of the due queue and an `active` row is no sign-in target meanwhile.
     Unreachable { now: OffsetDateTime },
 }
 
@@ -420,6 +464,7 @@ impl CheckUpdate {
             | CheckUpdate::ActiveTxtMissing { now, .. }
             | CheckUpdate::ActiveRevoked { now, .. }
             | CheckUpdate::ActiveCnameLost { now, .. }
+            | CheckUpdate::ActiveUnanswered { now, .. }
             | CheckUpdate::Unreachable { now } => *now,
         }
     }
@@ -645,9 +690,17 @@ pub trait DomainStore: Send + Sync {
     async fn remove_app(&self, tenant: TenantId, app: NodeId) -> Result<()>;
 
     /// Returns `true` if `host` is an `active` custom domain of `(tenant, app)`, the app is not
-    /// trashed, and the last answered re-check saw both records (`txt_missing_since` not set).
-    /// Used by `loginStart` to validate custom-domain sign-in redirects.
-    async fn is_active_for_app(&self, tenant: TenantId, app: NodeId, host: &str) -> Result<bool>;
+    /// trashed, the last re-check got an answer (`last_attempt_at` not newer than
+    /// `last_checked_at`), that answered check is at most [`SIGN_IN_PROOF_MAX_HOURS`] older than
+    /// `now`, and it saw both records (`txt_missing_since` not set). Used by `loginStart` to
+    /// validate custom-domain sign-in redirects.
+    async fn is_active_for_app(
+        &self,
+        tenant: TenantId,
+        app: NodeId,
+        host: &str,
+        now: OffsetDateTime,
+    ) -> Result<bool>;
 
     /// Cross-tenant 1-bit lookup for `/internal/tls-ask`: `true` iff `host` is in state
     /// `pending_certificate` or `active`, not expired, and its app is not trashed.
@@ -668,6 +721,8 @@ pub trait DomainStore: Send + Sync {
     /// Returns up to `limit` domains due for DNS verification (`pending_dns` and
     /// `pending_certificate` not yet expired of apps not in the trash, and `active` domains due
     /// for the daily re-check, also of apps in the trash), oldest last check or attempt first.
+    /// An `active` domain whose last attempt got no answer is due again after
+    /// [`UNANSWERED_RETRY_MINUTES`] (or after `active_recheck`, when that is shorter).
     async fn due_for_verification(
         &self,
         now: OffsetDateTime,
@@ -815,7 +870,10 @@ impl AppService {
         if !self.custom_domains_enabled() {
             return Ok(false);
         }
-        self.deps.domains.is_active_for_app(tenant, app, host).await
+        self.deps
+            .domains
+            .is_active_for_app(tenant, app, host, crate::now())
+            .await
     }
 
     /// Moves a `pending_certificate` custom domain to `active` when the first HTTPS request
@@ -925,6 +983,7 @@ impl AppService {
                         Some(
                             CheckUpdate::ActiveRevoked { .. }
                             | CheckUpdate::ActiveCnameLost { .. }
+                            | CheckUpdate::ActiveUnanswered { .. }
                             | CheckUpdate::CertificateLost { .. },
                         ) => CheckOutcome::Revoked,
                         Some(CheckUpdate::Unreachable { .. }) | None => CheckOutcome::Skipped,
@@ -980,6 +1039,22 @@ fn cname_points_at(targets: &[String], cname_target: &str) -> bool {
             .trim_end_matches('.')
             .eq_ignore_ascii_case(cname_target)
     })
+}
+
+/// The outcome of a re-check of an `active` row that got no DNS answer (second review of W-5,
+/// T-196): an attempt only, or back to `pending_dns` when the last answered check is
+/// [`TXT_MISSING_GRACE_DAYS`] old (or the row never had one).
+fn no_answer(row: &DomainRow, now: OffsetDateTime) -> CheckUpdate {
+    let answered_before = now - time::Duration::days(TXT_MISSING_GRACE_DAYS);
+    if row.last_checked_at.is_none_or(|t| t <= answered_before) {
+        CheckUpdate::ActiveUnanswered {
+            now,
+            answered_before,
+            pending_expires_at: now + time::Duration::days(PENDING_EXPIRY_DAYS),
+        }
+    } else {
+        CheckUpdate::Unreachable { now }
+    }
 }
 
 async fn check_one_domain(
@@ -1048,23 +1123,25 @@ async fn check_one_domain(
             }
         }
         DomainState::Active => {
-            // Both records (review of W-5, change 1). Transient DNS resolver/network errors do not
-            // count against the 3-day missing grace; an NXDOMAIN or empty answer returns
-            // Ok(vec![]), which DOES count as missing.
-            let (Ok(values), Ok(cnames)) = (
-                resolver.lookup_txt(&txt_name).await,
-                resolver.lookup_cname(&row.host).await,
-            ) else {
-                return Some(CheckUpdate::Unreachable {
-                    now: proof_time(now),
-                });
-            };
+            // Both records (review of W-5, change 1). An NXDOMAIN or empty answer is `Ok(vec![])`
+            // and counts as missing. The two queries are independent: a CNAME answer away from
+            // the edge revokes at once, whatever the TXT query gave (second review of W-5).
+            let txt_res = resolver.lookup_txt(&txt_name).await;
+            let cname_res = resolver.lookup_cname(&row.host).await;
             let now = proof_time(now);
-            if !cname_points_at(&cnames, cname_target) {
+            if let Ok(cnames) = &cname_res
+                && !cname_points_at(cnames, cname_target)
+            {
                 return Some(CheckUpdate::ActiveCnameLost {
                     now,
                     pending_expires_at: now + time::Duration::days(PENDING_EXPIRY_DAYS),
                 });
+            }
+            let Ok(values) = txt_res else {
+                return Some(no_answer(row, now));
+            };
+            if cname_res.is_err() {
+                return Some(no_answer(row, now));
             }
             let txt_ok = values
                 .iter()

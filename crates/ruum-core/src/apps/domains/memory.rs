@@ -145,7 +145,14 @@ impl DomainStore for MemoryDomainStore {
         Ok(())
     }
 
-    async fn is_active_for_app(&self, tenant: TenantId, app: NodeId, host: &str) -> Result<bool> {
+    async fn is_active_for_app(
+        &self,
+        tenant: TenantId,
+        app: NodeId,
+        host: &str,
+        now: OffsetDateTime,
+    ) -> Result<bool> {
+        let oldest_proof = now - time::Duration::hours(SIGN_IN_PROOF_MAX_HOURS);
         let rows = self.rows();
         Ok(rows.values().any(|r| {
             r.tenant_id == tenant
@@ -153,6 +160,10 @@ impl DomainStore for MemoryDomainStore {
                 && r.host == host
                 && r.state == DomainState::Active
                 && r.txt_missing_since.is_none()
+                // The last attempt got an answer, and that answer is fresh enough (T-196).
+                && r.last_checked_at.is_some_and(|checked| {
+                    checked >= oldest_proof && r.last_attempt_at.is_none_or(|a| a <= checked)
+                })
         }))
     }
 
@@ -259,6 +270,13 @@ impl DomainStore for MemoryDomainStore {
     ) -> Result<Vec<DomainRow>> {
         let pending_before = now - pending_recheck;
         let active_before = now - active_recheck;
+        let retry_before =
+            now - active_recheck.min(time::Duration::minutes(UNANSWERED_RETRY_MINUTES));
+        // The last attempt got no answer: newer than the last check (or no check at all).
+        let unanswered = |r: &DomainRow| {
+            r.last_attempt_at
+                .is_some_and(|a| r.last_checked_at.is_none_or(|c| a > c))
+        };
         // The last check or attempt, whichever is newer (`greatest` in Postgres).
         let seen = |r: &DomainRow| r.last_checked_at.max(r.last_attempt_at);
         let rows = self.rows();
@@ -269,7 +287,10 @@ impl DomainStore for MemoryDomainStore {
                     r.pending_expires_at.is_none_or(|exp| exp > now)
                         && seen(r).is_none_or(|t| t <= pending_before)
                 }
-                DomainState::Active => seen(r).is_none_or(|t| t <= active_before),
+                DomainState::Active => {
+                    seen(r).is_none_or(|t| t <= active_before)
+                        || (unanswered(r) && seen(r).is_some_and(|t| t <= retry_before))
+                }
                 DomainState::Failed => false,
             })
             .cloned()
@@ -283,7 +304,30 @@ impl DomainStore for MemoryDomainStore {
         let mut rows = self.rows();
         if let CheckUpdate::Unreachable { now } = update {
             if let Some(row) = rows.get_mut(&(tenant, id)) {
-                row.last_attempt_at = Some(now);
+                row.last_attempt_at = row.last_attempt_at.max(Some(now));
+                if row.state == DomainState::Active {
+                    row.error = Some(NO_ANSWER_WARNING.into());
+                }
+            }
+            return Ok(());
+        }
+        if let CheckUpdate::ActiveUnanswered {
+            now,
+            answered_before,
+            pending_expires_at,
+        } = update
+        {
+            // No answered check for the grace period (T-196): back to `pending_dns`, unless an
+            // answer arrived meanwhile (as in Postgres).
+            if let Some(row) = rows.get_mut(&(tenant, id))
+                && row.state == DomainState::Active
+                && row.last_checked_at.is_none_or(|t| t <= answered_before)
+            {
+                row.state = DomainState::PendingDns;
+                row.pending_expires_at = Some(pending_expires_at);
+                row.txt_missing_since = None;
+                row.last_attempt_at = row.last_attempt_at.max(Some(now));
+                row.error = Some(NO_ANSWER_REVOKED_ERROR.into());
             }
             return Ok(());
         }
@@ -418,7 +462,9 @@ impl DomainStore for MemoryDomainStore {
                 row.last_checked_at = Some(now);
                 row.error = Some(CNAME_LOST_ERROR.into());
             }
-            CheckUpdate::Unreachable { .. } => unreachable!("handled above"),
+            CheckUpdate::Unreachable { .. } | CheckUpdate::ActiveUnanswered { .. } => {
+                unreachable!("handled above")
+            }
         }
         Ok(())
     }

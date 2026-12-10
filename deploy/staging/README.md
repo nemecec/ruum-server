@@ -1172,13 +1172,17 @@ certificate issuance need one host on a domain the person owns:
    Keep both records in place. Active domains are re-checked daily, also while the app is in the
    trash, and the re-check looks at both records:
    - the `CNAME` no longer points at the edge name: the domain returns to `pending_dns` at once
-     and stops serving;
+     and stops serving (also when the `TXT` query gets no answer);
    - the `TXT` record is missing: the domain still serves, but it is no sign-in target (platform
      sign-in with `app_host` refuses it) until the record is seen again; after 3 days missing it
      returns to `pending_dns` and stops serving.
 
-   A DNS answer that does not arrive (timeout, `SERVFAIL`) changes nothing; the verifier tries
-   again later. Apex domains (`example.ee` itself) do not work: the apex cannot have a `CNAME`,
+   A DNS answer that does not arrive (timeout, `SERVFAIL`, a lame delegation) is no proof. The
+   domain still serves, but it is no sign-in target until an answer arrives, and the domain
+   shows a warning. The verifier tries again after an hour. After 3 days without any answered
+   check, the domain returns to `pending_dns` and stops serving, as with a missing `TXT` record.
+   An answered check older than 48 hours is no sign-in proof either. So keep the DNS servers of
+   the domain reachable from Ruum. Apex domains (`example.ee` itself) do not work: the apex cannot have a `CNAME`,
    and a flattened `CNAME` (ALIAS) fails the check. A host can have at most 237 characters, so
    that `_ruum-challenge.<host>` is a valid DNS name.
 

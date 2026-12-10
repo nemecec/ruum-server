@@ -744,6 +744,124 @@ async fn a_partner_key_stops_working_when_the_live_manifest_drops_partners() {
     assert_eq!(echo.hits(), 1);
 }
 
+/// B-3a's guard on W-5's path (T-196): a partner key is refused (`403`) on an `active` custom
+/// domain of its own app, and never reaches the app there; the same key works on the app's
+/// apps-domain host.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_partner_key_is_refused_on_a_custom_domain() {
+    use ruum_core::actor::{Actor, Context};
+    use ruum_core::apps::apis::CreateAppApiKey;
+    use ruum_core::apps::domains::{
+        CheckUpdate, InsertOutcome, NewDomain, PENDING_EXPIRY_DAYS, generate_txt_token,
+    };
+
+    let w = World::with(Opts {
+        custom_domains: true,
+        ..Opts::default()
+    })
+    .await
+    .unwrap();
+    let (t, a, u, host) = app_scene(&w).await;
+    let live = w
+        .seed_deployment(
+            &a,
+            Env::Live,
+            &gateway::files(&[("index.html", b"hi")]),
+            None,
+        )
+        .await
+        .unwrap();
+    w.set_live(&a, &live).await.unwrap();
+    let echo = gateway::Echo::start().await;
+    w.set_upstream(&live, &echo.url).await.unwrap();
+    let (_, key) = w
+        .create_partner_key_with(
+            &a,
+            CreateAppApiKey {
+                name: "ERP sync".into(),
+                api: "orders".into(),
+                scopes: vec!["orders.read".into()],
+                rate_limit_per_minute: 60,
+                expires_in_days: 30,
+            },
+        )
+        .await
+        .unwrap();
+
+    // An active custom domain of the app, seeded in the core's domain store (the DNS proof and
+    // the activation have their own tests in ruum-core and tests/custom_domains.rs).
+    let custom = "shop.example.test";
+    let tenant = World::tenant_id(&t).unwrap();
+    let app = World::node_id(&a.id).unwrap();
+    let domains = w.state.services.apps.domains().clone();
+    let now = ruum_core::now();
+    let (txt_token, txt_token_hash) = generate_txt_token();
+    let ctx = Context {
+        tenant,
+        actor: Actor::user(World::user_id(&u).unwrap()),
+        scope: None,
+        idempotency_key: None,
+    };
+    let InsertOutcome::Inserted(row) = domains
+        .insert(
+            &ctx,
+            NewDomain {
+                id: Uuid::now_v7(),
+                app_node_id: app,
+                host: custom.into(),
+                txt_token_hash,
+                txt_token,
+                pending_expires_at: now + time::Duration::days(PENDING_EXPIRY_DAYS),
+                created_at: now,
+            },
+        )
+        .await
+        .unwrap()
+    else {
+        panic!("the custom domain insert");
+    };
+    domains
+        .record_check(tenant, row.id, CheckUpdate::PendingVerified { now })
+        .await
+        .unwrap();
+    assert!(
+        domains
+            .activate_pending(custom, now)
+            .await
+            .unwrap()
+            .is_some()
+    );
+
+    let send = |to: &str, auth: Option<&str>| {
+        let mut req = Req::get(to, "/api/orders");
+        if let Some(secret) = auth {
+            req = req.header("Authorization", &format!("Bearer {secret}"));
+        }
+        let addr = w.gateway;
+        async move {
+            gateway::http::send(addr, &req, Duration::from_secs(20))
+                .await
+                .unwrap()
+        }
+    };
+    // The custom host serves the app (so the refusal below is the partner key guard).
+    let served = send(custom, None).await;
+    assert_ne!(served.status, 404, "the custom domain is served");
+    let hits = echo.hits();
+
+    let refused = send(custom, Some(key.expose())).await;
+    assert_eq!(refused.status, 403, "a partner key on a custom domain");
+    assert_eq!(
+        echo.hits(),
+        hits,
+        "the refused request never reaches the app"
+    );
+
+    let ok = send(&host, Some(key.expose())).await;
+    assert_eq!(ok.status, 200, "the same key on the apps-domain host");
+    assert_eq!(echo.hits(), hits + 1);
+}
+
 /// A static live site has no code that could enforce the key's `api` and `scopes`: a partner key
 /// is refused there (`403`) and never gets a file (Kimi review of B-3a, finding 1).
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

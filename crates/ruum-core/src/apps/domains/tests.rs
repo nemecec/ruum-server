@@ -735,6 +735,144 @@ async fn active_recheck_looks_at_both_records() {
     );
 }
 
+/// Second review of W-5 (T-196): a new DNS owner who makes Ruum's queries fail (a lame `NS`
+/// delegation of `_ruum-challenge.<host>`, no token needed) cannot keep a moved domain active or
+/// a sign-in target. A CNAME away from the edge revokes even when the TXT query fails; with no
+/// answer at all the row loses sign-in at once and the host after 3 days without an answered
+/// check; an answer that sees both records in between ends the grace.
+#[tokio::test]
+async fn a_dns_error_cannot_keep_a_moved_domain_active() {
+    let w = setup().await;
+    let owner = w.user_ctx(w.tenant, w.owner);
+    let host = "moved.example.ee";
+    let added =
+        w.s.apps
+            .add_app_domain(&owner, w.app, AddAppDomain { host: host.into() })
+            .await
+            .unwrap();
+    let (txt, cname) = records_of(&added);
+    let records_ok = || {
+        w.resolver.set_txt(&txt.name, vec![txt.value.clone()]);
+        w.resolver.set_cname(&cname.name, vec![cname.value.clone()]);
+    };
+    records_ok();
+    let domains = w.s.apps.domains().clone();
+    let verify = |at: OffsetDateTime| {
+        let apps = w.s.apps.clone();
+        async move {
+            apps.verify_domains_at(
+                at,
+                time::Duration::seconds(PENDING_RECHECK_SECONDS),
+                time::Duration::hours(ACTIVE_RECHECK_HOURS),
+            )
+            .await
+            .unwrap()
+        }
+    };
+    let row = || async {
+        domains
+            .get(w.tenant, w.app, added.id)
+            .await
+            .unwrap()
+            .unwrap()
+    };
+    let sign_in = |at: OffsetDateTime| {
+        let domains = domains.clone();
+        async move {
+            domains
+                .is_active_for_app(w.tenant, w.app, host, at)
+                .await
+                .unwrap()
+        }
+    };
+    let activate = |at: OffsetDateTime| {
+        let apps = w.s.apps.clone();
+        async move {
+            assert_eq!(
+                apps.verify_domains_at(at, time::Duration::ZERO, time::Duration::ZERO)
+                    .await
+                    .unwrap()
+                    .verified,
+                1
+            );
+            assert!(apps.activate_custom_domain(host).await.unwrap().is_some());
+        }
+    };
+    let day = time::Duration::days(1) + time::Duration::minutes(1);
+    let t0 = crate::now();
+    activate(t0).await;
+    assert!(sign_in(t0).await);
+
+    // (c) The TXT query fails (lame delegation) and the CNAME points elsewhere: revoked at once.
+    w.resolver.set_error(&txt.name, "SERVFAIL");
+    w.resolver
+        .set_cname(&cname.name, vec!["attacker.example.net".into()]);
+    assert_eq!(verify(t0 + day).await.revoked, 1);
+    assert_eq!(row().await.state, DomainState::PendingDns);
+    assert_eq!(row().await.error.as_deref(), Some(CNAME_LOST_ERROR));
+    assert!(domains.lookup_active(host).await.unwrap().is_none());
+
+    // (a) and (b): both queries fail. The row stays served but is no sign-in target; it is
+    // retried within the hour; after 3 days without an answered check it is pending again.
+    records_ok();
+    let t1 = t0 + day + time::Duration::minutes(1);
+    activate(t1).await;
+    let proof = row().await.last_checked_at.unwrap();
+    w.resolver.set_error(&txt.name, "SERVFAIL");
+    w.resolver.set_error(&cname.name, "timeout");
+    let a1 = t1 + day;
+    let stats = verify(a1).await;
+    assert_eq!((stats.checked, stats.revoked), (0, 0));
+    let r = row().await;
+    assert_eq!(r.state, DomainState::Active);
+    assert_eq!(r.last_checked_at, Some(proof), "no answer is no proof");
+    assert_eq!(r.error.as_deref(), Some(NO_ANSWER_WARNING));
+    assert!(domains.lookup_active(host).await.unwrap().is_some());
+    assert!(!sign_in(a1).await);
+    assert!(
+        !w.s.apps
+            .is_active_custom_domain(w.tenant, w.app, host)
+            .await
+            .unwrap()
+    );
+    let retry = time::Duration::minutes(UNANSWERED_RETRY_MINUTES);
+    verify(a1 + retry - time::Duration::minutes(1)).await;
+    assert_eq!(
+        row().await.last_attempt_at,
+        Some(a1),
+        "not due before the retry"
+    );
+    verify(a1 + retry).await;
+    assert_eq!(row().await.last_attempt_at, Some(a1 + retry));
+
+    // An answer that sees both records ends the grace and restores sign-in.
+    records_ok();
+    let a2 = a1 + retry * 2;
+    let stats = verify(a2).await;
+    assert_eq!(stats.checked, 1);
+    assert_eq!(row().await.last_checked_at, Some(a2));
+    assert!(sign_in(a2).await);
+
+    // Silent again: 3 days from the last answer (a2), not from the activation, end the host.
+    w.resolver.set_error(&txt.name, "SERVFAIL");
+    w.resolver.set_error(&cname.name, "SERVFAIL");
+    let grace = time::Duration::days(TXT_MISSING_GRACE_DAYS);
+    let mut at = a2 + day;
+    while at < a2 + grace {
+        assert_eq!(verify(at).await.revoked, 0);
+        assert_eq!(row().await.state, DomainState::Active);
+        at += retry * 12;
+    }
+    let stats = verify(a2 + grace).await;
+    assert_eq!(stats.revoked, 1);
+    let r = row().await;
+    assert_eq!(r.state, DomainState::PendingDns);
+    assert_eq!(r.error.as_deref(), Some(NO_ANSWER_REVOKED_ERROR));
+    assert_eq!(r.last_checked_at, Some(a2));
+    assert!(domains.lookup_active(host).await.unwrap().is_none());
+    assert!(!sign_in(a2 + grace).await);
+}
+
 /// Kimi review 2 of W-5, finding 2: more than one batch of rows whose DNS never answers cannot
 /// keep a healthy row from its re-check (no answer records only an attempt).
 #[tokio::test]

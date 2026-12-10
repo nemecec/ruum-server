@@ -183,7 +183,8 @@ impl Gateway {
         self.core.invalidate_partner_key(tenant, key_id);
     }
 
-    /// Handles a journal event for cache invalidation (host, deployments, and partner API keys).
+    /// Handles a journal event for cache invalidation (host, deployments, partner API keys and
+    /// custom domains, card W-5).
     pub fn on_journal_event(
         &self,
         tenant: ruum_core::TenantId,
@@ -202,6 +203,11 @@ impl Gateway {
                     self.invalidate_partner_key(tenant, id);
                 }
             }
+            EventType::AppDomainRemoved => {
+                if let Some(host) = data.get("host").and_then(|v| v.as_str()) {
+                    self.domains.invalidate_host(host);
+                }
+            }
             EventType::AppDeployed
             | EventType::AppRolledBack
             | EventType::AppSettingsChanged
@@ -209,6 +215,7 @@ impl Gateway {
             | EventType::NodePurged => {
                 self.hosts.invalidate_app(tenant, app);
                 self.core.invalidate_app_partner_keys(tenant, app);
+                self.domains.invalidate_app(tenant, app);
             }
             _ => {}
         }
