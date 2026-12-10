@@ -239,13 +239,13 @@ impl Client {
         })
     }
 
-    /// A client for `url` with a person's access token (`--token`). Nothing is sent yet, and
-    /// nothing is saved.
     /// True when the client acts as a person (`--token`), not as an agent.
     pub fn is_person(&self) -> bool {
         self.user_token.is_some()
     }
 
+    /// A client for `url` with a person's access token (`--token`). Nothing is sent yet, and
+    /// nothing is saved.
     pub fn with_user_token(url: &str, token: &str) -> Result<Self> {
         let url = check_url(url)?;
         let token = token.trim();
