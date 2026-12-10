@@ -390,6 +390,10 @@ pub struct PublishRollback {
     /// The `before_migration` restore point of the batch (the row of `mark`).
     pub restore_point_id: Uuid,
     pub migration_ids: Vec<Uuid>,
+    /// The `applied` rows of the database when the batch ended, read under its lock (`None`
+    /// when they could not be read): a rollback restores only while no other row is applied
+    /// (Kimi W-3a-m re-checks 2 and 3, 10).
+    pub applied_after: Option<HashSet<Uuid>>,
 }
 
 /// The publish that runs a [`DatabaseService::run_publish_batch`] (named on the journal of a
@@ -1319,6 +1323,7 @@ impl DatabaseService {
         } else {
             self.unmark(db.tenant_id, db.node_id, marked).await;
         }
+        let applied_after = self.applied_rows(db.tenant_id, db.node_id).await.ok();
         lock.release().await;
         Ok(PublishBatchOutcome {
             applied: statuses,
@@ -1327,6 +1332,7 @@ impl DatabaseService {
                 mark,
                 restore_point_id,
                 migration_ids: applied_ids,
+                applied_after,
             }),
         })
     }
@@ -1405,9 +1411,10 @@ impl DatabaseService {
         Ok(None)
     }
 
-    /// The newest `applied` migration row of a database.
-    async fn newest_applied(&self, tenant: TenantId, node: NodeId) -> Result<Option<Uuid>> {
+    /// The `applied` migration rows of a database.
+    async fn applied_rows(&self, tenant: TenantId, node: NodeId) -> Result<HashSet<Uuid>> {
         let d = self.deps();
+        let mut out = HashSet::new();
         let mut cursor = None;
         loop {
             let page = d
@@ -1421,16 +1428,15 @@ impl DatabaseService {
                     },
                 )
                 .await?;
-            if let Some(m) = page
-                .items
-                .iter()
-                .find(|m| m.status == MigrationStatus::Applied)
-            {
-                return Ok(Some(m.id));
-            }
+            out.extend(
+                page.items
+                    .iter()
+                    .filter(|m| m.status == MigrationStatus::Applied)
+                    .map(|m| m.id),
+            );
             match page.next_cursor {
                 Some(next) => cursor = Some(next),
-                None => return Ok(None),
+                None => return Ok(out),
             }
         }
     }
@@ -1475,12 +1481,15 @@ impl DatabaseService {
             }
         };
         // Kimi W-3a-m re-check 2, 10: the batch released its lock when it finished. A
-        // migration applied since (another publish, applyDatabaseMigration: the newest applied
-        // row is not this batch's) or a restore that runs now would be undone too, with its rows
-        // left as they are: keep the batch then.
-        let changed = match self.newest_applied(tenant, rb.node_id).await {
-            Ok(id) => !id.is_some_and(|id| rb.migration_ids.contains(&id)),
-            Err(_) => true,
+        // migration applied since (another publish, applyDatabaseMigration: an applied row that
+        // was not there when the batch ended; no clock is compared) or a restore that runs now
+        // would be undone too, with its rows left as they are: keep the batch then.
+        let changed = match (
+            &rb.applied_after,
+            self.applied_rows(tenant, rb.node_id).await,
+        ) {
+            (Some(after), Ok(now)) => !now.is_subset(after),
+            _ => true,
         };
         if changed {
             lock.release().await;
@@ -1648,6 +1657,11 @@ impl DatabaseService {
         let (ran, restore_point_id, before, after) = match ran {
             Ok(v) => v,
             Err(e) => {
+                // Nothing ran, or the engine rolled back for sure: the intent goes (Kimi W-3a-m
+                // re-check 3, 11). An open outcome keeps it.
+                if trace.touched != EngineTouch::Maybe {
+                    self.resolve_intent(tenant, node, trace).await;
+                }
                 if manage_status {
                     self.unmark(tenant, node, marked).await;
                 }
@@ -1735,10 +1749,15 @@ impl DatabaseService {
         let (row, entry) = match recorded {
             Ok(v) => v,
             Err(e) => {
-                if ran.status == MigrationStatus::Applied {
+                if trace.touched == EngineTouch::Maybe {
                     // The last write may have committed although it answered with an error: the
-                    // caller undoes this row with its restore (Kimi W-3a-m re-check 2).
+                    // caller undoes this row with its restore (Kimi W-3a-m re-checks 2 and 3).
                     trace.recorded = Some(record.row.id);
+                } else {
+                    // A sure rollback: nothing changed, the intent goes (re-check 3, 11).
+                    self.resolve_intent(tenant, node, trace).await;
+                }
+                if ran.status == MigrationStatus::Applied {
                     // The schema changed, but its row is missing: say so loudly. The approval
                     // is spent already, so an agent cannot run `up` again with it; a person
                     // looks at it (backlog D2-5).
