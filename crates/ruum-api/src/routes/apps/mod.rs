@@ -4,10 +4,10 @@
 //! `contracts/openapi.yaml`.
 //!
 //! Card W-1 builds `createApp`, `getApp`, `updateAppSettings`, `listAppDeployments` and
-//! `getAppDeployment` (in [`apps`]). Every other handler of the tag exists as a `501` stub in
-//! the submodule of its card, so later cards change only their own file: `deployments` (W-2,
-//! W-3a), `secrets` (W-4), `domains` (W-5), `approvals` (W-3b), `roles` (B-2), `apis` (B-3) and
-//! `telemetry` (the O cards). The project publication (V-1) is stubbed here.
+//! `getAppDeployment` (in [`apps`]). The other handlers of the tag live in the submodule of their
+//! card: `deployments` (W-2, W-3a), `secrets` (W-4), `domains` (W-5), `approvals` (W-3b), `roles`
+//! (B-2), `apis` (B-3) and `telemetry` (the O cards). The project publication (V-1) is still a
+//! `501` stub here.
 
 pub mod apis;
 pub mod approvals;
@@ -51,7 +51,6 @@ macro_rules! stub {
         }
     };
 }
-pub(crate) use stub;
 
 stub!(get_project_publication, "getProjectPublication");
 stub!(update_project_publication, "updateProjectPublication");

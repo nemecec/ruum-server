@@ -221,8 +221,9 @@ pub mod gateway {
         ActivateDomainAnswer, ActivateDomainQuery, AgentAnswer, AgentRequest, BrowserEventKind,
         BrowserFieldValue, BrowserTelemetryRequest, BrowserTelemetryResponse, DeploymentInfo,
         DeploymentQuery, EndSessionRequest, LiveDeploymentInfo, LiveDeploymentQuery, PREFIX,
-        PartnerKeyInfo, PartnerKeyQuery, RedeemRequest, RedeemResponse, STATIC_MISSING_HEADER, SessionInfo, SessionRequest,
-        StaticFileLink, StaticFileQuery, UpstreamAnswer, UpstreamQuery,
+        PartnerKeyInfo, PartnerKeyQuery, RedeemRequest, RedeemResponse, STATIC_MISSING_HEADER,
+        SessionInfo, SessionRequest, StaticFileLink, StaticFileQuery, UpstreamAnswer,
+        UpstreamQuery,
     };
     use ruum_core::identity::app_sign_in::{AppBinding, AppEnv, pairwise};
     use ruum_core::runtime::Environment as RuntimeEnvironment;
