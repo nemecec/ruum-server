@@ -147,7 +147,7 @@ async fn apply_app_access_tx(
 /// `project_publications` takes it before it reads the rows: `load_all_locked` locks only rows
 /// that exist, so without it two first publications of the same app (nested projects) would not
 /// see each other and could record `public` as the app's previous access (Kimi review of V-1a, 2).
-async fn lock_publications(conn: &mut PgConnection, tenant: TenantId) -> Result<()> {
+pub(crate) async fn lock_publications(conn: &mut PgConnection, tenant: TenantId) -> Result<()> {
     sqlx::query("select pg_advisory_xact_lock(hashtextextended('ruum.project_publications:' || $1::text, 0))")
         .bind(tenant.0)
         .execute(conn)
@@ -470,7 +470,8 @@ impl PublicationStore for PgPublicationStore {
     }
 }
 
-/// Runs inside `PgNodeStore::move_node`'s transaction after `nodes.parent_id` is updated.
+/// Runs inside `PgNodeStore::move_node`'s transaction after `nodes.parent_id` is updated and
+/// before the move's journal entry (module docs of [`super`], "Lock order").
 ///
 /// Any published item inside the moved subtree (`moved_root` and its live descendants) whose
 /// project folder is no longer one of its ancestors is removed from that publication, its public
@@ -550,7 +551,8 @@ pub(crate) async fn cleanup_after_move(
     .await
 }
 
-/// Runs inside `PgNodeStore::trash`'s transaction after `nodes.trashed_at` is set.
+/// Runs inside `PgNodeStore::trash`'s transaction after `nodes.trashed_at` is set and before
+/// the trash's journal entry (module docs of [`super`], "Lock order").
 ///
 /// Any published item in `trashed_ids` is removed from its publication (and any publication whose
 /// project folder is in `trashed_ids` is set to `private` with no items), its public viewer tuple
@@ -615,11 +617,12 @@ pub(crate) async fn close_after_approval_revoked(
     conn: &mut PgConnection,
     tenant: TenantId,
 ) -> Result<Option<i64>> {
-    if !any_published(conn, tenant).await? {
-        return Ok(None);
-    }
-    let ctx = super::platform_ctx(tenant);
+    // The lock first, with no unlocked check before it: a save that holds the lock now and read
+    // the approval before this transaction commits must be seen here once it commits (Kimi
+    // re-check of T-199, finding 2). Taken before any journal entry of this transaction (module
+    // docs of [`super`], "Lock order").
     lock_publications(conn, tenant).await?;
+    let ctx = super::platform_ctx(tenant);
     let mut all = load_all_locked(conn, tenant).await?;
     let open: Vec<NodeId> = all
         .iter()

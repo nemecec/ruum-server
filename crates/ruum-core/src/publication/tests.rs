@@ -997,6 +997,19 @@ fn pure_app_access_plan_only_lowers_on_removal() {
         &HashMap::from([(app, Access::Platform)]),
     );
     assert!(to_signed_in.is_empty());
+    // An app that stays in the publication (a cleanup removed another item) is never raised
+    // again, also when a person lowered it to `platform` (Kimi re-check of T-199, finding 1).
+    let other = NodeId::new();
+    let (_, retained) = app_access_plan(
+        Audience::Public,
+        &[app_item(app), app_item(other)],
+        &BTreeMap::from([(app, Access::Platform), (other, Access::Platform)]),
+        Audience::Public,
+        &items,
+        &[],
+        &HashMap::from([(app, Access::Platform), (other, Access::Public)]),
+    );
+    assert_eq!(retained, vec![(other, Access::Platform)]);
 }
 
 #[tokio::test]
@@ -1070,6 +1083,98 @@ async fn an_agent_who_trashes_a_lowered_app_never_makes_it_public() {
         .unwrap();
     assert_eq!(access_of(&w, w.app).await, Access::Platform);
     assert!(w.public_tuples().is_empty());
+}
+
+/// Publishes `w.app` and a second app with audience `public` (both raised from `platform`),
+/// then a person lowers the second app to `platform` while it stays published. Returns it.
+async fn publish_two_and_lower_the_second(w: &World) -> NodeId {
+    let second = w.make_app(w.project, "Second").await;
+    w.s.publications
+        .update(
+            &w.owner_ctx(),
+            w.project,
+            publish_req(Audience::Public, vec![app_item(w.app), app_item(second)]),
+            None,
+        )
+        .await
+        .unwrap();
+    assert_eq!(access_of(w, second).await, Access::Public);
+    w.s.apps
+        .update_settings(
+            &w.owner_ctx(),
+            second,
+            SettingsInput {
+                access: Some(Access::Platform),
+                ..SettingsInput::default()
+            },
+            None,
+        )
+        .await
+        .unwrap();
+    second
+}
+
+async fn grant_member_move_rights(w: &World) {
+    w.authz
+        .write(vec![
+            RelationshipUpdate::Touch(tuples::grant(
+                w.app,
+                Role::Manage,
+                tuples::grant_subject_user(w.member),
+            )),
+            RelationshipUpdate::Touch(tuples::grant(
+                w.other_folder,
+                Role::Edit,
+                tuples::grant_subject_user(w.member),
+            )),
+        ])
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+async fn a_member_who_moves_one_app_out_never_raises_a_lowered_app_that_stays() {
+    let w = world().await;
+    let second = publish_two_and_lower_the_second(&w).await;
+    grant_member_move_rights(&w).await;
+    w.s.nodes
+        .move_node(
+            &w.member_ctx(),
+            w.app,
+            MoveRequest {
+                parent_id: w.other_folder,
+                name: None,
+                on_conflict: OnConflict::Fail,
+                if_revision: None,
+            },
+        )
+        .await
+        .unwrap();
+    let (after, _) =
+        w.s.publications
+            .get(&w.owner_ctx(), w.project)
+            .await
+            .unwrap();
+    assert_eq!(after.items, vec![app_item(second)]);
+    assert_eq!(access_of(&w, second).await, Access::Platform);
+    assert_eq!(access_of(&w, w.app).await, Access::Platform);
+}
+
+#[tokio::test]
+async fn an_agent_who_trashes_one_app_never_raises_a_lowered_app_that_stays() {
+    let w = world().await;
+    let second = publish_two_and_lower_the_second(&w).await;
+    w.s.nodes
+        .trash(&agent_ctx(w.team.id, w.owner), w.app, None)
+        .await
+        .unwrap();
+    let (after, _) =
+        w.s.publications
+            .get(&w.owner_ctx(), w.project)
+            .await
+            .unwrap();
+    assert_eq!(after.items, vec![app_item(second)]);
+    assert_eq!(access_of(&w, second).await, Access::Platform);
 }
 
 #[tokio::test]
@@ -1555,4 +1660,155 @@ async fn postgres_revoked_approval_closes_publications(pool: sqlx::PgPool) {
         .unwrap();
     assert_eq!(access_of(&w, w.app).await, Access::Platform);
     assert!(w.public_tuples().is_empty());
+}
+
+/// T-199 on Postgres: a move by a member that removes one app never raises a lowered app that
+/// stays in the publication (Kimi re-check, finding 1).
+#[sqlx::test(migrations = "../../migrations")]
+async fn postgres_cleanup_never_raises_a_lowered_app_that_stays(pool: sqlx::PgPool) {
+    let w = pg_world(pool).await;
+    let second = publish_two_and_lower_the_second(&w).await;
+    grant_member_move_rights(&w).await;
+    w.s.nodes
+        .move_node(
+            &w.member_ctx(),
+            w.app,
+            MoveRequest {
+                parent_id: w.other_folder,
+                name: None,
+                on_conflict: OnConflict::Fail,
+                if_revision: None,
+            },
+        )
+        .await
+        .unwrap();
+    let row =
+        w.s.publications
+            .store()
+            .get(w.team.id, w.project)
+            .await
+            .unwrap()
+            .unwrap();
+    assert_eq!(row.items, vec![app_item(second)]);
+    assert_eq!(access_of(&w, second).await, Access::Platform);
+}
+
+/// T-199 on Postgres, the race of the Kimi re-check (finding 2): the revocation transaction has
+/// changed the approval and closed what it saw, but has not committed; a first `signed_in` save
+/// starts then. The save must wait for the publication lock and then read the revocation, never
+/// commit a publication that the revocation did not see.
+#[sqlx::test(migrations = "../../migrations")]
+async fn postgres_a_save_racing_a_revocation_is_refused(pool: sqlx::PgPool) {
+    let w = pg_world(pool.clone()).await;
+    let mut revoke = crate::journal::postgres::begin_tenant(&pool, w.team.id)
+        .await
+        .unwrap();
+    sqlx::query(
+        "update tenant_app_settings set public_apps_approved_at = null, \
+         public_apps_approved_by = null where tenant_id = $1",
+    )
+    .bind(w.team.id.0)
+    .execute(&mut *revoke)
+    .await
+    .unwrap();
+    assert_eq!(
+        postgres::close_after_approval_revoked(&mut revoke, w.team.id)
+            .await
+            .unwrap(),
+        None,
+        "nothing is published yet"
+    );
+    let owner = w.owner_ctx();
+    let save = w.s.publications.update(
+        &owner,
+        w.project,
+        publish_req(Audience::SignedIn, vec![app_item(w.app)]),
+        None,
+    );
+    let commit = async move {
+        tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+        revoke.commit().await.unwrap();
+    };
+    let (saved, ()) = tokio::join!(save, commit);
+    let err = api_error(saved.unwrap_err());
+    assert_eq!(err.hint.as_deref(), Some("public_apps_not_allowed"));
+    assert!(w.public_tuples().is_empty());
+    let outsider = SubjectRef::user(UserId::new());
+    assert!(
+        !w.authz
+            .check(&outsider, "use", &ObjectRef::node(w.app), None)
+            .await
+            .unwrap()
+    );
+}
+
+/// T-199 on Postgres, the lock order of the Kimi re-check (finding 3): a transaction that holds
+/// the publication lock and then writes a journal entry (as a save or a revocation does) never
+/// deadlocks with a move or a trash, which take the publication lock before their own journal
+/// entry. Before the fix the move held the journal counter while it waited for the lock.
+#[sqlx::test(migrations = "../../migrations")]
+async fn postgres_publication_writers_and_moves_take_locks_in_one_order(pool: sqlx::PgPool) {
+    let w = pg_world(pool.clone()).await;
+    // Something is published, so the move and trash cleanups take the publication lock.
+    w.s.publications
+        .update(
+            &w.owner_ctx(),
+            w.project,
+            publish_req(Audience::SignedIn, vec![app_item(w.app)]),
+            None,
+        )
+        .await
+        .unwrap();
+    // Unrelated nodes, so no node row lock serializes the two transactions.
+    let file = w.make_folder(w.other_folder, "Notes").await;
+    let elsewhere = w.make_folder(w.team.root_node_id, "Elsewhere").await;
+    let trash_me = w.make_folder(w.other_folder, "Old").await;
+    let (tenant, project, app) = (w.team.id, w.project, w.app);
+    for step in ["move", "trash"] {
+        let mut writer = crate::journal::postgres::begin_tenant(&pool, w.team.id)
+            .await
+            .unwrap();
+        postgres::lock_publications(&mut writer, w.team.id)
+            .await
+            .unwrap();
+        let owner = w.owner_ctx();
+        let node_write = async {
+            if step == "move" {
+                w.s.nodes
+                    .move_node(
+                        &owner,
+                        file,
+                        MoveRequest {
+                            parent_id: elsewhere,
+                            name: None,
+                            on_conflict: OnConflict::Fail,
+                            if_revision: None,
+                        },
+                    )
+                    .await
+                    .map(|_| ())
+            } else {
+                w.s.nodes.trash(&owner, trash_me, None).await.map(|_| ())
+            }
+        };
+        let writer_side = async move {
+            tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+            let r = crate::journal::postgres::append(
+                &mut writer,
+                &platform_ctx(tenant),
+                crate::journal::NewEntry {
+                    node_id: Some(project),
+                    revision: None,
+                    event: EventType::ProjectPublicationChanged,
+                    data: publication_changed_data(Audience::SignedIn, &[app_item(app)]),
+                },
+            )
+            .await;
+            r.map(|_| ())?;
+            writer.commit().await.map_err(Error::from)
+        };
+        let (node_result, writer_result) = tokio::join!(node_write, writer_side);
+        node_result.unwrap_or_else(|e| panic!("{step}: {e:?}"));
+        writer_result.unwrap_or_else(|e| panic!("{step}: the publication writer: {e:?}"));
+    }
 }
