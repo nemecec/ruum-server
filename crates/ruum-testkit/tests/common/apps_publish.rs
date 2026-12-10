@@ -410,11 +410,12 @@ pub fn cases() -> Vec<Case> {
                 "createAppDeployment",
                 "getAppDeployment",
                 "publishAppDeployment",
+                "listDatabaseMigrations",
                 "getApp"
             ],
             "after a release whose migration ran, publishing an older deployment without force \
-             is refused (409 conflict, force_required: true) and with force: true goes live, \
-             keeping the database as it is",
+             is refused and with force: true goes live, keeping the database as it is \
+             (publishAppDeployment)",
             |cx| {
                 let db = super::api::new_database(
                     &cx,
@@ -424,7 +425,8 @@ pub fn cases() -> Vec<Case> {
                     super::api::Engine::Postgres,
                 )
                 .await?;
-                let v1 = live_app(&cx, cx.a().projects, "rollback mig app", STATIC_MANIFEST).await?;
+                let v1 =
+                    live_app(&cx, cx.a().projects, "rollback mig app", STATIC_MANIFEST).await?;
                 let manifest = format!(
                     "runtime: static\nbindings:\n  db:\n    node: \"node:{db}\"\n    role: edit\n\
                      migrations:\n  db: migrations/\n"
@@ -446,8 +448,7 @@ pub fn cases() -> Vec<Case> {
                     b"create table plants (id integer primary key, name text);\n",
                 )
                 .await?;
-                let p2 =
-                    preview(&cx, Who::Member, &v1.id, from_folder(&s2.folder, None)).await?;
+                let p2 = preview(&cx, Who::Member, &v1.id, from_folder(&s2.folder, None)).await?;
                 let p2_id = str_at(&p2, "/id")?;
                 let live2 = go_live(&cx, Who::Member, &v1.id, &p2_id).await?;
                 check!(
@@ -464,7 +465,7 @@ pub fn cases() -> Vec<Case> {
                     )
                     .await?;
                 check!(
-                    err["error"]["details"]["force_required"] == true,
+                    err["details"]["force_required"] == true && err["hint"] == "force_rollback",
                     "expected force_required: {err}"
                 );
                 // With force: true, the rollback goes live.
@@ -478,6 +479,21 @@ pub fn cases() -> Vec<Case> {
                 let forced_id = str_at(&forced, "/id")?;
                 wait_state(&cx, Who::Member, &v1.id, &forced_id, &["live"]).await?;
                 wait_live_is(&cx, &v1.id, &forced_id).await?;
+                // The database stays as it is: the migration is still applied.
+                let migs = cx
+                    .ok(
+                        Who::Member,
+                        RequestSpec::get(format!("/v1/databases/{db}/migrations"))
+                            .tenant(cx.a().id),
+                        &[200],
+                    )
+                    .await?;
+                check!(
+                    migs["items"].as_array().is_some_and(|a| a
+                        .iter()
+                        .any(|r| r["name"] == "0001_plants" && r["status"] == "applied")),
+                    "the rollback changed the database: {migs}"
+                );
                 Ok(())
             }
         ),
@@ -507,7 +523,8 @@ pub fn cases() -> Vec<Case> {
                     super::api::Engine::Postgres,
                 )
                 .await?;
-                let app = app_id(&new_app(&cx, Who::Member, cx.a().projects, "pub mig app").await?)?;
+                let app =
+                    app_id(&new_app(&cx, Who::Member, cx.a().projects, "pub mig app").await?)?;
                 let manifest = format!(
                     "runtime: static\nbindings:\n  db:\n    node: \"node:{db}\"\n    role: edit\n\
                      migrations:\n  db: migrations/\n"
@@ -532,13 +549,14 @@ pub fn cases() -> Vec<Case> {
                 let migs = cx
                     .ok(
                         Who::Member,
-                        RequestSpec::get(format!("/v1/databases/{db}/migrations")).tenant(cx.a().id),
+                        RequestSpec::get(format!("/v1/databases/{db}/migrations"))
+                            .tenant(cx.a().id),
                         &[200],
                     )
                     .await?;
-                let mig_list = migs["items"].as_array().ok_or_else(|| {
-                    Fail::Failed(format!("expected migrations items: {migs}"))
-                })?;
+                let mig_list = migs["items"]
+                    .as_array()
+                    .ok_or_else(|| Fail::Failed(format!("expected migrations items: {migs}")))?;
                 check!(
                     mig_list
                         .iter()

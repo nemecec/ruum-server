@@ -65,16 +65,10 @@
 //! [`AppService::approved_migrations`] with the taken approval: it returns, per database, the
 //! migrations the request listed, the classes the decider confirmed and who decided. The publish
 //! then runs each migration through `DatabaseService::run_migration` as covered by this decision
-//! (the decider held `manage` on every listed database when deciding). Today the list is always
-//! empty: since card W-2d a preview runs its migrations on its database branch, and a publish
-//! of a deployment with migrations is refused (`409`, hint `migrations_not_ready`) until W-3a-m.
-//!
-//! Open for W-3a-m (backlog W3B-5, a D-2 hook): `MigrationRun` takes an approval only as an A-2
-//! row of `database_approvals` (`ApprovalUse`), and confirms classes only as the run's own actor
-//! (`author_confirms`). Running the listed migrations as covered by this decision, with the
-//! decider's classes confirmed as the decider's, needs a field of `MigrationRun` for "decided
-//! elsewhere by this user, with these classes" (or the A-2 rows made and approved with the app
-//! decision). This card does not edit `databases/`.
+//! (the decider held `manage` on every listed database when deciding). Card W-3a-m does this
+//! with the `MigrationRun` field `decided` (backlog W3B-5, option "decided elsewhere"): each run
+//! records the approval ID on `database.migration_applied` and confirms the decider's classes
+//! of the columns that run made as the decider's.
 
 #[cfg(test)]
 mod tests;

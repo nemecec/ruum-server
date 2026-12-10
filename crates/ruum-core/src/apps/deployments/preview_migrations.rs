@@ -100,10 +100,10 @@ use crate::databases::migrations::{
 use crate::databases::query::rules;
 use crate::error::{ApiError, Error, ErrorCode, Result};
 use crate::ids::{NodeId, TenantId};
-use crate::providers::{DataCopy, EngineKind};
+use crate::providers::DataCopy;
 use crate::usage::{Charged, Meter, UsageEvent};
 use futures::TryStreamExt;
-use ruum_dbengine::DataClass;
+use ruum_dbengine::{DataClass, EngineKind};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
@@ -742,7 +742,9 @@ impl AppService {
         manifest: &Value,
         resolved: &[Resolved],
     ) -> Result<(Vec<Value>, Vec<Value>, usize)> {
-        let planned_migs = self.deployment_migrations(ctx.tenant, dep, manifest).await?;
+        let planned_migs = self
+            .deployment_migrations(ctx.tenant, dep, manifest)
+            .await?;
         if planned_migs.is_empty() {
             return Ok((Vec::new(), Vec::new(), 0));
         }
@@ -947,18 +949,13 @@ impl AppService {
             return Err(stage_to_api(target_failed(&migrations[0].binding), None));
         };
         let budget = budget_of(app);
-        let started = std::time::Instant::now();
+        // Checked before each migration, never in the middle of one (a cut run would leave its
+        // outcome, and so the rollback of its database, unknown).
+        let deadline = std::time::Instant::now() + budget;
         let mut runs = Vec::with_capacity(migrations.len());
         let mut applied_count = 0usize;
 
         for (live_db, list) in targets {
-            let elapsed = started.elapsed();
-            if elapsed >= budget {
-                self.rollback_live_migrations(ctx.tenant, std::mem::take(rollbacks))
-                    .await;
-                return Err(stage_to_api(over_budget(list[0], budget), None));
-            }
-            let remaining = budget - elapsed;
             let batch: Vec<PublishMigration> = list
                 .iter()
                 .map(|m| PublishMigration {
@@ -980,35 +977,21 @@ impl AppService {
                     classes,
                 }
             });
-            let batch_res = tokio::time::timeout(
-                remaining,
-                db_bindings.databases.run_publish_batch(
+            let batch_res = db_bindings
+                .databases
+                .run_publish_batch(
                     ctx,
                     &live_db,
                     &batch,
                     is_user,
                     is_user,
                     decided.as_ref(),
-                ),
-            )
-            .await;
+                    deadline,
+                )
+                .await;
 
             match batch_res {
-                Err(_) => {
-                    self.rollback_live_migrations(ctx.tenant, std::mem::take(rollbacks))
-                        .await;
-                    if applied_count > 0 {
-                        self.record_migrations_meter(
-                            ctx,
-                            app,
-                            Some(deployment),
-                            applied_count as i64,
-                        )
-                        .await;
-                    }
-                    return Err(stage_to_api(over_budget(list[0], budget), None));
-                }
-                Ok(Ok(outcome)) => {
+                Ok(outcome) => {
                     if let Some(rb) = outcome.rollback {
                         rollbacks.push(rb);
                     }
@@ -1028,8 +1011,8 @@ impl AppService {
                         }));
                     }
                 }
-                Ok(Err(batch_err)) => {
-                    self.rollback_live_migrations(ctx.tenant, std::mem::take(rollbacks))
+                Err(batch_err) => {
+                    self.rollback_live_migrations(ctx, std::mem::take(rollbacks))
                         .await;
                     if applied_count > 0 {
                         self.record_migrations_meter(
@@ -1041,6 +1024,9 @@ impl AppService {
                         .await;
                     }
                     let m = list[batch_err.index];
+                    if batch_err.over_budget {
+                        return Err(stage_to_api(over_budget(m, budget), None));
+                    }
                     if let Error::Api(a) = &batch_err.error
                         && a.code == ErrorCode::Conflict
                         && let Ok(Some(done)) = db_bindings
@@ -1074,17 +1060,14 @@ impl AppService {
     /// Restores any live databases modified during a publish that later failed (in reverse order).
     pub(super) async fn rollback_live_migrations(
         &self,
-        tenant: TenantId,
+        ctx: &Context,
         rollbacks: Vec<PublishRollback>,
     ) {
         let Some(db_bindings) = self.db() else {
             return;
         };
         for rb in rollbacks.into_iter().rev() {
-            db_bindings
-                .databases
-                .rollback_publish_batch(tenant, &rb)
-                .await;
+            db_bindings.databases.rollback_publish_batch(ctx, &rb).await;
         }
     }
 

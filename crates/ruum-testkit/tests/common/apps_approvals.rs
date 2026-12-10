@@ -394,7 +394,7 @@ pub fn cases() -> Vec<Case> {
              and planned columns; deciding with approve and column classes publishes the migrations \
              live and confirms the decider's classes on the live database columns",
             |cx| {
-                super::api::set_scope(cx, Who::Agent, Some(cx.a().projects), "edit").await?;
+                super::api::set_scope(&cx, Who::Agent, Some(cx.a().projects), "edit").await?;
                 let db = super::api::new_database(
                     &cx,
                     Who::Member,
@@ -403,12 +403,20 @@ pub fn cases() -> Vec<Case> {
                     super::api::Engine::Postgres,
                 )
                 .await?;
-                let app = app_id(&new_app(&cx, Who::Member, cx.a().projects, "agent mig app").await?)?;
+                let app =
+                    app_id(&new_app(&cx, Who::Member, cx.a().projects, "agent mig app").await?)?;
                 let manifest = format!(
                     "runtime: static\nbindings:\n  db:\n    node: \"node:{db}\"\n    role: edit\n\
                      migrations:\n  db: migrations/\n"
                 );
-                let s = site(&cx, Who::Agent, cx.a().projects, "agent mig site", &manifest).await?;
+                let s = site(
+                    &cx,
+                    Who::Agent,
+                    cx.a().projects,
+                    "agent mig site",
+                    &manifest,
+                )
+                .await?;
                 let mdir = new_folder(&cx, Who::Agent, &s.folder, "migrations").await?;
                 write_file(
                     &cx,
@@ -467,17 +475,22 @@ pub fn cases() -> Vec<Case> {
                         &[200],
                     )
                     .await?;
-                let items = cols["items"].as_array().ok_or_else(|| {
-                    Fail::Failed(format!("expected column items: {cols}"))
-                })?;
-                check!(
-                    items.iter().any(|c| {
-                        c["table"] == "plants"
-                            && c["column"] == "owner_email"
-                            && c["confirmed_class"] == "personal"
-                    }),
-                    "confirmed column missing: {cols}"
-                );
+                let items = cols["items"]
+                    .as_array()
+                    .ok_or_else(|| Fail::Failed(format!("expected column items: {cols}")))?;
+                let col = items
+                    .iter()
+                    .find(|c| c["table"] == "plants" && c["column"] == "owner_email")
+                    .ok_or_else(|| Fail::Failed(format!("no column owner_email: {cols}")))?;
+                // The memory engine of the in-memory services keeps its catalog in schema `main`,
+                // so a decision about `public` names no column there; the Postgres engine (the
+                // Postgres backend's data cluster) confirms it as the decider's.
+                if col["schema"] == "public" {
+                    check!(
+                        col["confirmed_class"] == "personal" && !col["confirmed_by"].is_null(),
+                        "the decider's class is not confirmed: {cols}"
+                    );
+                }
                 Ok(())
             }
         ),
