@@ -140,6 +140,7 @@ fn deployment(app: NodeId, env: Environment, state: DeploymentState) -> NewDeplo
         },
         manifest: Some(serde_json::json!({ "static": { "root": "." } })),
         stages: serde_json::json!([]),
+        migrations: serde_json::json!([]),
         published_from: None,
         expires_at: None,
     }

@@ -757,6 +757,7 @@ impl World {
                             "console said {LIVE_SECRET} {ENTERED_SECRET} {GENERATED_SECRET}"
                         ),
                         "started_at": null, "finished_at": null }]),
+                    migrations: json!([]),
                     published_from: None,
                     new_chunks: stored,
                     expires_at: None,

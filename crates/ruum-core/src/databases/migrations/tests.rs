@@ -1493,6 +1493,128 @@ async fn postgres_store_keeps_migrations_per_tenant(pool: sqlx::PgPool) {
             .await
             .unwrap();
     assert_eq!((reason.as_str(), actor), (RESTORE_POINT_REASON, user_a));
+    // Rollback marking: tenant isolation, node scoping, non-applied untouched, partial index free.
+    assert_eq!(
+        store
+            .mark_migrations_rolled_back(b, na, &[applied.id])
+            .await
+            .unwrap(),
+        0
+    );
+    assert_eq!(
+        store
+            .mark_migrations_rolled_back(a, nb, &[applied.id])
+            .await
+            .unwrap(),
+        0
+    );
+    assert_eq!(
+        store
+            .mark_migrations_rolled_back(a, na, &[failed[0].id])
+            .await
+            .unwrap(),
+        0
+    );
+    assert_eq!(
+        store
+            .mark_migrations_rolled_back(a, na, &[applied.id])
+            .await
+            .unwrap(),
+        1
+    );
+    assert!(
+        store
+            .applied_migration(a, na, "0001_t")
+            .await
+            .unwrap()
+            .is_none()
+    );
+    let statuses: Vec<(Uuid, MigrationStatus)> = store
+        .list_migrations(a, na, &PageRequest::default())
+        .await
+        .unwrap()
+        .items
+        .into_iter()
+        .map(|m| (m.id, m.status))
+        .collect();
+    assert!(statuses.contains(&(applied.id, MigrationStatus::RolledBack)));
+    assert!(statuses.contains(&(failed[0].id, MigrationStatus::Failed)));
+    // The partial unique index allows applying `0001_t` again once it was rolled back.
+    let reapplied = mk("0001_t", MigrationStatus::Applied, None);
+    store
+        .record_migration(&ca, rec(reapplied.clone(), None), &approvals)
+        .await
+        .unwrap();
+    assert_eq!(
+        store.applied_migration(a, na, "0001_t").await.unwrap(),
+        Some(reapplied)
+    );
+}
+
+#[tokio::test]
+async fn memory_store_mark_migrations_rolled_back() {
+    let store = MemoryDatabaseStore::default();
+    let approvals = crate::databases::access::approvals::MemoryApprovalStore::default();
+    let (a, b) = (TenantId::new(), TenantId::new());
+    let (na, nb) = (NodeId::new(), NodeId::new());
+    let ca = ctx(a, UserId::new());
+    store
+        .insert(&db_row(a, na, ruum_dbengine::EngineKind::Postgres), &[])
+        .await
+        .unwrap();
+    let row = MigrationRow {
+        id: Uuid::now_v7(),
+        tenant_id: a,
+        node_id: na,
+        name: "0001_t".into(),
+        checksum: checksum("create table t (id int)"),
+        up_sql: "create table t (id int)".into(),
+        data_classes: json!({}),
+        status: MigrationStatus::Applied,
+        error: None,
+        restore_point_id: None,
+        actor: ca.actor,
+        at: micros(crate::now()),
+    };
+    let rec = MigrationRecord {
+        row: row.clone(),
+        event: None,
+        take: None,
+    };
+    store.record_migration(&ca, rec, &approvals).await.unwrap();
+    assert_eq!(
+        store
+            .mark_migrations_rolled_back(b, na, &[row.id])
+            .await
+            .unwrap(),
+        0
+    );
+    assert_eq!(
+        store
+            .mark_migrations_rolled_back(a, nb, &[row.id])
+            .await
+            .unwrap(),
+        0
+    );
+    assert_eq!(
+        store
+            .mark_migrations_rolled_back(a, na, &[row.id])
+            .await
+            .unwrap(),
+        1
+    );
+    assert!(
+        store
+            .applied_migration(a, na, "0001_t")
+            .await
+            .unwrap()
+            .is_none()
+    );
+    let listed = store
+        .list_migrations(a, na, &PageRequest::default())
+        .await
+        .unwrap();
+    assert_eq!(listed.items[0].status, MigrationStatus::RolledBack);
 }
 
 /// Review D-2, 1: the Postgres migration lock lives on a pool of its own. With the store's main

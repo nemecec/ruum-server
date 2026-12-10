@@ -63,6 +63,7 @@ pub(crate) fn deployment(app: NodeId, env: Environment, state: DeploymentState) 
         },
         manifest: Some(serde_json::json!({ "runtime": "static" })),
         stages: serde_json::json!([]),
+        migrations: serde_json::json!([]),
         published_from: None,
         new_chunks: Vec::new(),
         expires_at: None,
@@ -740,12 +741,21 @@ pub(crate) async fn previews_releases_and_versions(h: &dyn Harness) {
     // The first release: the live deployment must still be none.
     let mut r1 = deployment(n, Environment::Live, DeploymentState::Live);
     r1.published_from = Some(p2.id);
+    r1.migrations = serde_json::json!([
+        {
+            "binding": "main",
+            "database_id": Uuid::now_v7(),
+            "name": "0001_init.sql",
+            "status": "applied"
+        }
+    ]);
     let wrong = Release {
         kind: ReleaseKind::Publish,
         expected_live: Some(p3.id),
         restored_from: None,
         rollback_of: None,
         approval_id: None,
+        migrations_applied: 1,
     };
     let e = s.release(&c, r1.clone(), wrong).await.unwrap_err();
     assert_eq!(e.http_status(), 409);
@@ -756,10 +766,12 @@ pub(crate) async fn previews_releases_and_versions(h: &dyn Harness) {
         restored_from: None,
         rollback_of: None,
         approval_id: None,
+        migrations_applied: 1,
     };
     let v1 = s.release(&c, r1.clone(), publish.clone()).await.unwrap();
     assert_eq!(v1.deployment.version_id, Some(v1.version.id));
     assert_eq!(v1.deployment.state, DeploymentState::Live);
+    assert_eq!(v1.deployment.migrations, r1.migrations);
     assert_eq!(v1.version.node_id, n);
     assert_eq!(v1.version.actor, Actor::user(ua));
     let row = s.get_app(a, n).await.unwrap().unwrap();
@@ -782,6 +794,7 @@ pub(crate) async fn previews_releases_and_versions(h: &dyn Harness) {
                 restored_from: Some(v1.version.id),
                 rollback_of: Some(r1.id),
                 approval_id: None,
+                migrations_applied: 0,
             },
         )
         .await
@@ -891,6 +904,7 @@ pub(crate) async fn deployments_stay_in_their_tenant(h: &dyn Harness) {
         restored_from: None,
         rollback_of: None,
         approval_id: None,
+        migrations_applied: 0,
     };
     assert!(s.release(&cb, r.clone(), publish.clone()).await.is_err());
     assert!(
@@ -1433,6 +1447,7 @@ pub(crate) async fn app_hosts_are_known_only_for_real_apps(h: &dyn Harness) {
         restored_from: None,
         rollback_of: None,
         approval_id: None,
+        migrations_applied: 0,
     };
     let live = s
         .release(
@@ -1633,6 +1648,7 @@ pub(crate) async fn image_digests_are_set_once_by_their_tenant(h: &dyn Harness) 
             restored_from: None,
             rollback_of: None,
             approval_id: None,
+            migrations_applied: 0,
         },
     )
     .await
@@ -3801,6 +3817,7 @@ pub(crate) mod tests {
             restored_from: None,
             rollback_of: None,
             approval_id: None,
+            migrations_applied: 0,
         };
         s.release(
             &c,
@@ -4333,6 +4350,7 @@ pub(crate) mod tests {
                     restored_from: None,
                     rollback_of: None,
                     approval_id: None,
+                    migrations_applied: 0,
                 },
             )
             .await

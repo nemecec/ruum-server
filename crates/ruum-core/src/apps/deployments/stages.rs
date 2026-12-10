@@ -85,7 +85,7 @@ pub fn initial(now: OffsetDateTime, bindings: bool, server: bool, migrations: bo
 /// The stages of a release (a publish or a rollback): every stage ran before the switch (the
 /// bindings of the live principal are checked before it and granted with it, card B-1).
 /// A node22 release (`server`) reuses the image its preview built: `build` is `done`.
-pub fn release(now: OffsetDateTime, bindings: bool, server: bool) -> Value {
+pub fn release(now: OffsetDateTime, bindings: bool, server: bool, migrations: bool) -> Value {
     Value::Array(vec![
         stage("unpack", "done", Some(now)),
         stage("validate", "done", Some(now)),
@@ -99,6 +99,11 @@ pub fn release(now: OffsetDateTime, bindings: bool, server: bool) -> Value {
             stage("bindings", "done", Some(now))
         } else {
             stage("bindings", "skipped", None)
+        },
+        if migrations {
+            stage("migrations", "done", Some(now))
+        } else {
+            stage("migrations", "skipped", None)
         },
         stage("image", "done", Some(now)),
         stage("start", "done", Some(now)),

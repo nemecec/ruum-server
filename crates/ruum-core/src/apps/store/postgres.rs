@@ -126,7 +126,7 @@ fn app_row(r: &PgRow) -> Result<AppRow> {
 const DEPLOYMENT_COLUMNS: &str = "tenant_id, id, app_node_id, environment::text as environment, \
     state::text as state, short_id, version_id, label, draft, source_kind, source_node_id, \
     source_version_id, source_files, archive_hash, archive_size, archive_chunks, manifest, stages, \
-    check_result, published_from, approval_id, created_kind, created_by, created_obo, created_at, \
+    migrations, check_result, published_from, approval_id, created_kind, created_by, created_obo, created_at, \
     published_at, expires_at, image_digest";
 
 fn deployment_row(r: &PgRow) -> Result<DeploymentRow> {
@@ -164,6 +164,7 @@ fn deployment_row(r: &PgRow) -> Result<DeploymentRow> {
         },
         manifest: r.try_get("manifest")?,
         stages: r.try_get("stages")?,
+        migrations: r.try_get("migrations")?,
         check_result: r.try_get("check_result")?,
         published_from: r.try_get("published_from")?,
         approval_id: r.try_get("approval_id")?,
@@ -226,11 +227,11 @@ async fn insert_row(
     let row = sqlx::query(sqlx::AssertSqlSafe(format!(
         "insert into app_deployments (tenant_id, id, app_node_id, environment, state, \
          short_id, version_id, label, draft, source_kind, source_node_id, source_version_id, \
-         source_files, archive_hash, archive_size, archive_chunks, manifest, stages, \
+         source_files, archive_hash, archive_size, archive_chunks, manifest, stages, migrations, \
          published_from, created_kind, created_by, created_obo, created_at, published_at, \
          expires_at, image_digest) values ($1, $2, $3, $4::text::app_environment, \
          $5::text::app_deployment_state, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, \
-         $17, $18, $19, $20, $21, $22, $23, $24, $25, $26) returning {DEPLOYMENT_COLUMNS}"
+         $17, $18, $19, $20, $21, $22, $23, $24, $25, $26, $27) returning {DEPLOYMENT_COLUMNS}"
     )))
     .bind(ctx.tenant)
     .bind(d.id)
@@ -250,6 +251,7 @@ async fn insert_row(
     .bind(&d.archive.chunks)
     .bind(&d.manifest)
     .bind(&d.stages)
+    .bind(&d.migrations)
     .bind(d.published_from)
     .bind(ctx.actor.actor.kind)
     .bind(ctx.actor.actor.id.0)

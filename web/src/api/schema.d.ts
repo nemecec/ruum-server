@@ -12425,6 +12425,7 @@ export interface operations {
             403: components["responses"]["PermissionDenied"];
             404: components["responses"]["NotFound"];
             409: components["responses"]["Conflict"];
+            422: components["responses"]["ValidationFailed"];
             /**
              * @description The workspace runs its most builds at once (`workspace_limit_reached`, hint `builds`,
              *     card LIM-1); try again after `Retry-After`.
@@ -12438,6 +12439,8 @@ export interface operations {
                     "application/json": components["schemas"]["Error"];
                 };
             };
+            503: components["responses"]["DatabaseNotReady"];
+            504: components["responses"]["StatementTimeout"];
         };
     };
     compareAppDeployment: {

@@ -252,6 +252,8 @@ pub struct DeploymentRow {
     pub manifest: Option<Value>,
     /// `AppDeployment.stages` (a JSON array).
     pub stages: Value,
+    /// `AppDeployment.migrations` (a JSON array of `AppMigrationRun`, card W-3a-m).
+    pub migrations: Value,
     /// `AppDeployment.check`.
     pub check_result: Option<Value>,
     pub published_from: Option<Uuid>,
@@ -282,6 +284,8 @@ pub struct NewDeployment {
     pub archive: Archive,
     pub manifest: Option<Value>,
     pub stages: Value,
+    /// `AppDeployment.migrations` (a JSON array of `AppMigrationRun`, card W-3a-m).
+    pub migrations: Value,
     pub published_from: Option<Uuid>,
     pub expires_at: Option<OffsetDateTime>,
     /// The image of a server runtime (see [`DeploymentRow::image_digest`]): set by a release
@@ -349,6 +353,8 @@ pub struct Release {
     pub rollback_of: Option<Uuid>,
     /// The approval an agent's publish used (W-3b).
     pub approval_id: Option<Uuid>,
+    /// How many new migrations ran on live databases during this release (W-3a-m).
+    pub migrations_applied: usize,
 }
 
 /// What [`AppStore::release`] wrote.
@@ -700,7 +706,7 @@ pub fn release_entries(
             "version_id": version.id,
             "previous_deployment_id": previous.map(|(p, _)| p),
             "kind": r.kind.as_str(),
-            "migrations_applied": 0,
+            "migrations_applied": r.migrations_applied,
             "approval_id": r.approval_id,
         }),
     ));

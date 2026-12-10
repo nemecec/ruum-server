@@ -55,9 +55,10 @@
 //!
 //! # Publish
 //!
-//! A publish (or a rollback, or an agent's request for one) of a deployment with migrations is
-//! refused with `409 conflict`, hint `migrations_not_ready` ([`refuse_at_publish`]), until card
-//! W-3a-m runs migrations on the live database.
+//! At publish (`publishAppDeployment`), new migrations run on the live databases in order under
+//! a per-database migration lock after taking one restore point per database
+//! ([`AppService::run_live_migrations`]); already-applied migrations with matching checksums are
+//! skipped (`already_applied`), and a failure restores any earlier migrations of that publish.
 //!
 //! # Limits
 //!
@@ -81,20 +82,27 @@
 //! migration lock) counts one `migrations` run, charged to the deployer.
 
 use super::super::AppService;
-use super::super::archive::Unpacked;
+use super::super::approvals::ApprovedMigrations;
+use super::super::archive::{self, Limits, Unpacked};
 use super::super::bindings::{Resolved, ResolvedKind};
-use super::super::store::{BindingKind, BindingRow};
+use super::super::store::{BindingKind, BindingRow, DeploymentRow};
+use super::normal_archive_path;
 use super::stages::StageError;
-use super::{normal_archive_path, not_ready};
 use crate::actor::Context;
 use crate::authz::{self, Role};
+use crate::blobs::{Manifest as BlobManifest, ManifestFormat};
 use crate::databases::DatabaseRow;
-use crate::databases::migrations::{MigrationRun, checksum};
+use crate::databases::access::approvals::planned_columns;
+use crate::databases::migrations::{
+    DecidedElsewhere, MigrationRun, PublishMigration, PublishMigrationStatus, PublishRollback,
+    checksum,
+};
 use crate::databases::query::rules;
 use crate::error::{ApiError, Error, ErrorCode, Result};
-use crate::ids::NodeId;
-use crate::providers::DataCopy;
+use crate::ids::{NodeId, TenantId};
+use crate::providers::{DataCopy, EngineKind};
 use crate::usage::{Charged, Meter, UsageEvent};
+use futures::TryStreamExt;
 use ruum_dbengine::DataClass;
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, HashMap};
@@ -407,17 +415,61 @@ pub(crate) fn check_targets(manifest: &Value, resolved: &[Resolved]) -> Result<(
     Ok(())
 }
 
-/// `409 conflict`, hint `migrations_not_ready`: a deployment with migrations does not go live
-/// until card W-3a-m.
-pub(crate) fn refuse_at_publish(manifest: &Value) -> Result<()> {
-    if has_migrations(manifest) {
-        return Err(not_ready(
-            "migrations on the live database (a publish of a deployment with migrations)",
-            "migrations_not_ready",
-            "/migrations",
-        ));
+/// Converts a migration [`StageError`] into an [`Error::Api`] for synchronous live publishes,
+/// preserving `code`, `hint`, `sqlstate`, `retry_after`, and `"stage"`/`"reason"` in `details`.
+pub(super) fn stage_to_api(e: StageError, retry_after: Option<u64>) -> Error {
+    let mut details = e.details;
+    if let Some(obj) = details.as_object_mut() {
+        obj.insert("stage".into(), json!(e.stage));
+        obj.insert("reason".into(), json!(e.reason));
+    }
+    let sqlstate = details
+        .get("sqlstate")
+        .and_then(Value::as_str)
+        .map(str::to_string);
+    let mut api = ApiError::new(e.code, e.message);
+    api.hint = e.hint;
+    api.sqlstate = sqlstate;
+    api.details = Some(Box::new(details));
+    api.retry_after = retry_after;
+    Error::Api(api)
+}
+
+/// Validates a planned migration's SQL statements (and catalog-text rule when `!allow_catalog_text`).
+async fn check_statement_rules(
+    m: &PlannedMigration,
+    engine: EngineKind,
+    allow_catalog_text: bool,
+    context: &str,
+) -> std::result::Result<(), StageError> {
+    let up = Arc::clone(&m.up);
+    let checked = tokio::task::spawn_blocking(move || {
+        rules::check_migration(engine, &up)?;
+        if !allow_catalog_text
+            && let Some(refusal) = rules::migration_catalog_text_refusal(engine, &up)
+        {
+            return Err(refusal);
+        }
+        Ok(())
+    })
+    .await
+    .map_err(|e| {
+        tracing::warn!(error = %e, "the statement check of a {context} stopped");
+        target_failed(&m.binding)
+    })?;
+    if let Err((n, r)) = checked {
+        return Err(refused(m, n, r));
     }
     Ok(())
+}
+
+/// Result of applying a publish deployment's migrations on its live databases.
+#[derive(Clone, Debug, Default)]
+pub(super) struct LiveMigrationsRun {
+    /// `AppMigrationRun` entries for `DeploymentRow.migrations`.
+    pub runs: Vec<Value>,
+    /// Number of migrations newly executed on live databases (for `app.deployed`).
+    pub applied_count: usize,
 }
 
 /// A failed stage `migrations` with the details of the migration (or the binding).
@@ -593,27 +645,487 @@ impl AppService {
             .run_preview_migrations(ctx, planned, granted, budget_of(app), &mut ran)
             .await;
         if ran > 0 {
-            match Charged::deployer(ctx.actor) {
-                Ok(charged) => {
-                    let event = UsageEvent {
-                        tenant: ctx.tenant,
-                        app,
-                        deployment: Some(deployment),
-                        charged,
-                        meter: Meter::Migrations,
-                        quantity: ran,
-                        at: crate::now(),
-                    };
-                    if let Err(e) = self.deps.usage.record(event).await {
-                        tracing::warn!(tenant = %ctx.tenant, error = %e,
-                            "could not record the migrations meter");
-                    }
-                }
-                Err(e) => tracing::warn!(tenant = %ctx.tenant, error = %e,
-                    "the migrations of a preview have no deployer to charge"),
-            }
+            self.record_migrations_meter(ctx, app, Some(deployment), ran)
+                .await;
         }
         result
+    }
+
+    async fn record_migrations_meter(
+        &self,
+        ctx: &Context,
+        app: NodeId,
+        deployment: Option<Uuid>,
+        ran: i64,
+    ) {
+        match Charged::deployer(ctx.actor) {
+            Ok(charged) => {
+                let event = UsageEvent {
+                    tenant: ctx.tenant,
+                    app,
+                    deployment,
+                    charged,
+                    meter: Meter::Migrations,
+                    quantity: ran,
+                    at: crate::now(),
+                };
+                if let Err(e) = self.deps.usage.record(event).await {
+                    tracing::warn!(tenant = %ctx.tenant, error = %e,
+                        "could not record the migrations meter");
+                }
+            }
+            Err(e) => tracing::warn!(tenant = %ctx.tenant, error = %e,
+                "the migrations of a deployment have no deployer to charge"),
+        }
+    }
+
+    /// Reads the archive of `dep` from the blob store, unpacks it on the blocking pool, and
+    /// parses its `migrations` folders. Returns `Vec::new()` without touching the blob store
+    /// when `manifest` names no `migrations`.
+    pub(super) async fn deployment_migrations(
+        &self,
+        tenant: TenantId,
+        dep: &DeploymentRow,
+        manifest: &Value,
+    ) -> Result<Vec<PlannedMigration>> {
+        if !has_migrations(manifest) {
+            return Ok(Vec::new());
+        }
+        let limits = Limits::of(&self.plan_limits(tenant).await?);
+        let size = usize::try_from(dep.archive.size.max(0))
+            .map_err(|_| Error::Internal("deployment archive size overflow".into()))?;
+        if size as u64 > limits.max_total_bytes {
+            return Err(Error::Api(ApiError::new(
+                ErrorCode::PayloadTooLarge,
+                "the deployment archive exceeds the plan archive limit",
+            )));
+        }
+        let blob_manifest = BlobManifest::decode(ManifestFormat::ChunksV1, &dep.archive.chunks)?;
+        let chunks: Vec<bytes::Bytes> = crate::blobs::logic::stream_chunks(
+            self.deps.blobs.clone(),
+            tenant,
+            blob_manifest.chunks,
+            None,
+        )
+        .try_collect()
+        .await?;
+        let mut bytes = Vec::with_capacity(size);
+        for c in chunks {
+            bytes.extend_from_slice(&c);
+        }
+        if bytes.len() != size || *blake3::hash(&bytes).as_bytes() != dep.archive.content_hash {
+            return Err(Error::Internal(format!(
+                "the archive of deployment {} did not match its stored checksum",
+                dep.id
+            )));
+        }
+        let manifest = manifest.clone();
+        tokio::task::spawn_blocking(move || {
+            let unpacked = archive::unpack(&bytes, &limits).map_err(|r| r.into_error())?;
+            planned(&unpacked, &manifest)
+        })
+        .await
+        .map_err(|e| Error::Internal(format!("deployment archive unpack task failed: {e}")))?
+    }
+
+    /// Plans `changes.migrations`, `changes.planned_columns`, and `changes.unconfirmed_columns`
+    /// for an agent's publish approval request (card W-3b).
+    ///
+    /// Already-applied migrations with matching checksums are excluded from `changes.migrations`
+    /// (they will not run). A changed checksum is refused immediately (`409 conflict`, hint
+    /// `migration_changed`). Pending migrations have their SQL statement rules (including the
+    /// agent catalog-text check) validated here before the approval is stored.
+    pub(crate) async fn plan_approval_migrations(
+        &self,
+        ctx: &Context,
+        dep: &DeploymentRow,
+        manifest: &Value,
+        resolved: &[Resolved],
+    ) -> Result<(Vec<Value>, Vec<Value>, usize)> {
+        let planned_migs = self.deployment_migrations(ctx.tenant, dep, manifest).await?;
+        if planned_migs.is_empty() {
+            return Ok((Vec::new(), Vec::new(), 0));
+        }
+        let targets = self
+            .live_migration_targets(ctx, &planned_migs, resolved)
+            .await
+            .map_err(|e| stage_to_api(e, None))?;
+        let Some(db_bindings) = self.db() else {
+            return Err(stage_to_api(target_failed(&planned_migs[0].binding), None));
+        };
+        let store = db_bindings.databases.deps().store.clone();
+        let mut new_runs = 0usize;
+        let mut migrations_json = Vec::new();
+        let mut planned_cols: Vec<Value> = Vec::new();
+        let mut col_positions: HashMap<(Uuid, String, String, String), usize> = HashMap::new();
+
+        for (live_db, list) in targets {
+            for m in list {
+                let applied = store
+                    .applied_migration(ctx.tenant, live_db.node_id, &m.name)
+                    .await?;
+                if let Some(done) = applied {
+                    if done.checksum != checksum(&m.up) {
+                        return Err(stage_to_api(changed(m), None));
+                    }
+                    continue;
+                }
+                new_runs += 1;
+                if new_runs > MAX_NEW_RUNS {
+                    return Err(stage_to_api(too_many(m), None));
+                }
+                check_statement_rules(m, live_db.engine, false, "approval migration")
+                    .await
+                    .map_err(|e| stage_to_api(e, None))?;
+                migrations_json.push(json!({
+                    "binding": m.binding,
+                    "database_id": live_db.node_id,
+                    "name": m.name,
+                    "status": "pending",
+                }));
+                let cols = planned_columns(live_db.engine, &m.up, &m.classes)?;
+                for col in cols {
+                    let key = (
+                        live_db.node_id.0,
+                        col.schema.clone(),
+                        col.table.clone(),
+                        col.column.clone(),
+                    );
+                    let item = json!({
+                        "database_id": live_db.node_id,
+                        "schema": col.schema,
+                        "table": col.table,
+                        "column": col.column,
+                        "change": col.change,
+                        "type": col.data_type,
+                        "suggested_class": col.suggested_class,
+                    });
+                    if let Some(&pos) = col_positions.get(&key) {
+                        planned_cols[pos] = item;
+                    } else {
+                        col_positions.insert(key, planned_cols.len());
+                        planned_cols.push(item);
+                    }
+                }
+            }
+        }
+        let unconfirmed = planned_cols.len();
+        Ok((migrations_json, planned_cols, unconfirmed))
+    }
+
+    /// Pre-flight check of live migrations before taking the app switch lock or copying static
+    /// site files: verifies target live databases, checks checksums and [`MAX_NEW_RUNS`], enforces
+    /// `manage` (for a person) or approval coverage (for an agent) when any migration is new, and
+    /// checks statement rules.
+    pub(super) async fn preflight_live_migrations(
+        &self,
+        ctx: &Context,
+        resolved: &[Resolved],
+        migrations: &[PlannedMigration],
+        approved: Option<&ApprovedMigrations>,
+    ) -> Result<()> {
+        if migrations.is_empty() {
+            return Ok(());
+        }
+        let is_user = ctx.actor.is_user();
+        if !is_user && approved.is_none() {
+            return Err(Error::user_required());
+        }
+        let targets = self
+            .live_migration_targets(ctx, migrations, resolved)
+            .await
+            .map_err(|e| stage_to_api(e, None))?;
+        let Some(db_bindings) = self.db() else {
+            return Err(stage_to_api(target_failed(&migrations[0].binding), None));
+        };
+        let store = db_bindings.databases.deps().store.clone();
+        let mut new_runs = 0usize;
+        for (live_db, list) in targets {
+            let mut pending = Vec::new();
+            for m in &list {
+                match store
+                    .applied_migration(ctx.tenant, live_db.node_id, &m.name)
+                    .await?
+                {
+                    Some(done) if done.checksum != checksum(&m.up) => {
+                        return Err(stage_to_api(changed(m), None));
+                    }
+                    Some(_) => {}
+                    None => {
+                        new_runs += 1;
+                        if new_runs > MAX_NEW_RUNS {
+                            return Err(stage_to_api(too_many(m), None));
+                        }
+                        pending.push(*m);
+                    }
+                }
+            }
+            if pending.is_empty() {
+                continue;
+            }
+            if is_user {
+                if authz::require(
+                    &*self.deps.authz,
+                    &*self.deps.nodes,
+                    ctx,
+                    live_db.node_id,
+                    Role::Manage,
+                )
+                .await
+                .is_err()
+                {
+                    return Err(stage_to_api(
+                        stage_error(
+                            "binding_not_allowed",
+                            ErrorCode::PermissionDenied,
+                            Some("binding_not_allowed".into()),
+                            format!(
+                                "the deployer needs manage on the live database of binding {}",
+                                pending[0].binding
+                            ),
+                            &pending[0].binding,
+                            None,
+                        ),
+                        None,
+                    ));
+                }
+            } else {
+                let covered = approved.and_then(|am| {
+                    am.databases
+                        .iter()
+                        .find(|d| d.database_id == live_db.node_id)
+                });
+                let all_listed = pending.iter().all(|m| {
+                    covered.is_some_and(|adb| {
+                        adb.migrations
+                            .iter()
+                            .any(|am| am.binding == m.binding && am.name == m.name)
+                    })
+                });
+                if !all_listed {
+                    return Err(Error::Api(
+                        ApiError::new(
+                            ErrorCode::Conflict,
+                            "the approval does not cover every migration that would run on live",
+                        )
+                        .with_hint("approval_stale"),
+                    ));
+                }
+            }
+            for m in pending {
+                check_statement_rules(m, live_db.engine, is_user, "live migration")
+                    .await
+                    .map_err(|e| stage_to_api(e, None))?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Runs `migrations` on the bound live databases in order, recording [`PublishRollback`]
+    /// entries in `rollbacks`. If any migration fails or the budget is exhausted, rolls back any
+    /// previously completed databases of this publish before returning `Err`.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) async fn run_live_migrations(
+        &self,
+        ctx: &Context,
+        app: NodeId,
+        deployment: Uuid,
+        resolved: &[Resolved],
+        migrations: &[PlannedMigration],
+        approved: Option<&ApprovedMigrations>,
+        rollbacks: &mut Vec<PublishRollback>,
+    ) -> Result<LiveMigrationsRun> {
+        if migrations.is_empty() {
+            return Ok(LiveMigrationsRun::default());
+        }
+        let is_user = ctx.actor.is_user();
+        let targets = self
+            .live_migration_targets(ctx, migrations, resolved)
+            .await
+            .map_err(|e| stage_to_api(e, None))?;
+        let Some(db_bindings) = self.db() else {
+            return Err(stage_to_api(target_failed(&migrations[0].binding), None));
+        };
+        let budget = budget_of(app);
+        let started = std::time::Instant::now();
+        let mut runs = Vec::with_capacity(migrations.len());
+        let mut applied_count = 0usize;
+
+        for (live_db, list) in targets {
+            let elapsed = started.elapsed();
+            if elapsed >= budget {
+                self.rollback_live_migrations(ctx.tenant, std::mem::take(rollbacks))
+                    .await;
+                return Err(stage_to_api(over_budget(list[0], budget), None));
+            }
+            let remaining = budget - elapsed;
+            let batch: Vec<PublishMigration> = list
+                .iter()
+                .map(|m| PublishMigration {
+                    name: m.name.clone(),
+                    up: m.up.to_string(),
+                    data_classes: (*m.classes).clone(),
+                })
+                .collect();
+            let decided = approved.map(|am| {
+                let classes = am
+                    .databases
+                    .iter()
+                    .find(|d| d.database_id == live_db.node_id)
+                    .map(|d| d.classes.clone())
+                    .unwrap_or_default();
+                DecidedElsewhere {
+                    approval_id: am.approval_id,
+                    decided_by: am.decided_by,
+                    classes,
+                }
+            });
+            let batch_res = tokio::time::timeout(
+                remaining,
+                db_bindings.databases.run_publish_batch(
+                    ctx,
+                    &live_db,
+                    &batch,
+                    is_user,
+                    is_user,
+                    decided.as_ref(),
+                ),
+            )
+            .await;
+
+            match batch_res {
+                Err(_) => {
+                    self.rollback_live_migrations(ctx.tenant, std::mem::take(rollbacks))
+                        .await;
+                    if applied_count > 0 {
+                        self.record_migrations_meter(
+                            ctx,
+                            app,
+                            Some(deployment),
+                            applied_count as i64,
+                        )
+                        .await;
+                    }
+                    return Err(stage_to_api(over_budget(list[0], budget), None));
+                }
+                Ok(Ok(outcome)) => {
+                    if let Some(rb) = outcome.rollback {
+                        rollbacks.push(rb);
+                    }
+                    for (m, status) in list.iter().zip(outcome.applied.iter()) {
+                        let status_str = match status {
+                            PublishMigrationStatus::Applied => {
+                                applied_count += 1;
+                                "applied"
+                            }
+                            PublishMigrationStatus::AlreadyApplied => "already_applied",
+                        };
+                        runs.push(json!({
+                            "binding": m.binding,
+                            "database_id": live_db.node_id,
+                            "name": m.name,
+                            "status": status_str,
+                        }));
+                    }
+                }
+                Ok(Err(batch_err)) => {
+                    self.rollback_live_migrations(ctx.tenant, std::mem::take(rollbacks))
+                        .await;
+                    if applied_count > 0 {
+                        self.record_migrations_meter(
+                            ctx,
+                            app,
+                            Some(deployment),
+                            applied_count as i64,
+                        )
+                        .await;
+                    }
+                    let m = list[batch_err.index];
+                    if let Error::Api(a) = &batch_err.error
+                        && a.code == ErrorCode::Conflict
+                        && let Ok(Some(done)) = db_bindings
+                            .databases
+                            .deps()
+                            .store
+                            .applied_migration(ctx.tenant, live_db.node_id, &m.name)
+                            .await
+                        && done.checksum != checksum(&m.up)
+                    {
+                        return Err(stage_to_api(changed(m), None));
+                    }
+                    let retry_after = match &batch_err.error {
+                        Error::Api(a) => a.retry_after,
+                        _ => None,
+                    };
+                    return Err(stage_to_api(run_failed(m, &batch_err.error), retry_after));
+                }
+            }
+        }
+        if applied_count > 0 {
+            self.record_migrations_meter(ctx, app, Some(deployment), applied_count as i64)
+                .await;
+        }
+        Ok(LiveMigrationsRun {
+            runs,
+            applied_count,
+        })
+    }
+
+    /// Restores any live databases modified during a publish that later failed (in reverse order).
+    pub(super) async fn rollback_live_migrations(
+        &self,
+        tenant: TenantId,
+        rollbacks: Vec<PublishRollback>,
+    ) {
+        let Some(db_bindings) = self.db() else {
+            return;
+        };
+        for rb in rollbacks.into_iter().rev() {
+            db_bindings
+                .databases
+                .rollback_publish_batch(tenant, &rb)
+                .await;
+        }
+    }
+
+    /// Resolves each migration binding in `migrations` to its target live database row (non-branch,
+    /// not in trash).
+    async fn live_migration_targets<'a>(
+        &self,
+        ctx: &Context,
+        migrations: &'a [PlannedMigration],
+        resolved: &[Resolved],
+    ) -> std::result::Result<Vec<(DatabaseRow, Vec<&'a PlannedMigration>)>, StageError> {
+        let Some(db_bindings) = self.db() else {
+            return Err(target_failed(&migrations[0].binding));
+        };
+        let mut by_binding: BTreeMap<&str, Vec<&'a PlannedMigration>> = BTreeMap::new();
+        for m in migrations {
+            by_binding.entry(m.binding.as_str()).or_default().push(m);
+        }
+        let mut out = Vec::with_capacity(by_binding.len());
+        for (binding, list) in by_binding {
+            let Some(target) = resolved.iter().find(|r| {
+                r.name == binding && r.kind == ResolvedKind::Database && allows_migrations(r.role)
+            }) else {
+                return Err(target_failed(binding));
+            };
+            let live_db = match db_bindings.row(ctx.tenant, target.target).await {
+                Ok(Some(b)) if b.branch_of.is_none() => b,
+                Ok(_) => return Err(target_failed(binding)),
+                Err(e) => {
+                    tracing::warn!(tenant = %ctx.tenant, error = %e,
+                        "the live database of a migration could not be read");
+                    return Err(target_failed(binding));
+                }
+            };
+            match self.deps.nodes.get(ctx, live_db.node_id).await {
+                Ok(n) if n.trashed_at.is_none() => {}
+                _ => return Err(target_failed(binding)),
+            }
+            out.push((live_db, list));
+        }
+        Ok(out)
     }
 
     async fn run_preview_migrations(
@@ -656,23 +1168,7 @@ impl AppService {
                     return Err(changed(m));
                 }
                 // The statement rules of `applyDatabaseMigration` (step 4 of D-2).
-                let engine = branch.engine;
-                let up = Arc::clone(&m.up);
-                let checked = tokio::task::spawn_blocking(move || {
-                    rules::check_migration(engine, &up)?;
-                    if !manage_person && let Some(refusal) = rules::migration_catalog_text_refusal(engine, &up) {
-                        return Err(refusal);
-                    }
-                    Ok(())
-                })
-                .await
-                .map_err(|e| {
-                    tracing::warn!(error = %e, "the statement check of a preview migration stopped");
-                    target_failed(binding)
-                })?;
-                if let Err((n, r)) = checked {
-                    return Err(refused(m, n, r));
-                }
+                check_statement_rules(m, branch.engine, manage_person, "preview migration").await?;
                 let run = MigrationRun {
                     ctx,
                     db: branch.clone(),
@@ -683,6 +1179,7 @@ impl AppService {
                     engine_text: false,
                     dry_run: false,
                     approval: None,
+                    decided: None,
                 };
                 match databases.run_migration(run).await {
                     // Only a run of the engine counts: D-2 answers a name that another run

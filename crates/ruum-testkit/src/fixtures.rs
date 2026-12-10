@@ -1504,6 +1504,7 @@ mod seed {
                         },
                         manifest: Some(manifest),
                         stages: serde_json::json!([]),
+                        migrations: serde_json::json!([]),
                         published_from: None,
                         new_chunks: Vec::new(),
                         expires_at: None,
@@ -2019,6 +2020,7 @@ mod seed {
                         archive: archive.clone(),
                         manifest: Some(manifest.clone()),
                         stages: serde_json::json!([]),
+                        migrations: serde_json::json!([]),
                         published_from: None,
                         new_chunks: Vec::new(),
                         expires_at: Some(

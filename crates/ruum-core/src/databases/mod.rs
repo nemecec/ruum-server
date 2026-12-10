@@ -498,6 +498,15 @@ pub trait DatabaseStore: backups::BackupStore + Send + Sync {
         name: &str,
     ) -> Result<Option<migrations::MigrationRow>>;
 
+    /// Marks `ids` (applied migrations of `node`) `rolled_back` after an in-place restore of a
+    /// failed publish. Returns how many rows changed.
+    async fn mark_migrations_rolled_back(
+        &self,
+        tenant: TenantId,
+        node: NodeId,
+        ids: &[uuid::Uuid],
+    ) -> Result<usize>;
+
     /// The migrations of a database, newest first (by time, then ID).
     async fn list_migrations(
         &self,
@@ -957,6 +966,17 @@ impl DatabaseStore for MemoryDatabaseStore {
         name: &str,
     ) -> Result<Option<migrations::MigrationRow>> {
         Ok(migrations::store::mem_applied(self, tenant, node, name))
+    }
+
+    async fn mark_migrations_rolled_back(
+        &self,
+        tenant: TenantId,
+        node: NodeId,
+        ids: &[uuid::Uuid],
+    ) -> Result<usize> {
+        Ok(migrations::store::mem_mark_rolled_back(
+            self, tenant, node, ids,
+        ))
     }
 
     async fn list_migrations(
@@ -1607,6 +1627,15 @@ impl DatabaseStore for PgDatabaseStore {
         name: &str,
     ) -> Result<Option<migrations::MigrationRow>> {
         migrations::store::pg_applied(&self.pool, tenant, node, name).await
+    }
+
+    async fn mark_migrations_rolled_back(
+        &self,
+        tenant: TenantId,
+        node: NodeId,
+        ids: &[uuid::Uuid],
+    ) -> Result<usize> {
+        migrations::store::pg_mark_rolled_back(&self.pool, tenant, node, ids).await
     }
 
     async fn list_migrations(

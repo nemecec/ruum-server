@@ -3,7 +3,8 @@
 
 use super::apps::*;
 use super::{Case, Ctx, Fail};
-use crate::{case, check, fail};
+use crate::{case, check};
+use ruum_testkit::client::RequestSpec;
 use ruum_testkit::fixtures::Who;
 use serde_json::{Value, json};
 
@@ -401,6 +402,8 @@ pub fn cases() -> Vec<Case> {
         case!(
             "rollback_across_a_migration_needs_force",
             [
+                "createDatabase",
+                "getDatabase",
                 "createApp",
                 "createNode",
                 "putContent",
@@ -410,11 +413,147 @@ pub fn cases() -> Vec<Case> {
                 "getApp"
             ],
             "after a release whose migration ran, publishing an older deployment without force \
-             is refused and with force: true goes live, keeping the database as it is \
-             (publishAppDeployment); needs database bindings and migrations at publish",
+             is refused (409 conflict, force_required: true) and with force: true goes live, \
+             keeping the database as it is",
             |cx| {
-                let _ = &cx;
-                fail!("written when D-2 lands: the manifest of a release with a migration")
+                let db = super::api::new_database(
+                    &cx,
+                    Who::Member,
+                    cx.a().projects,
+                    "rollback mig db",
+                    super::api::Engine::Postgres,
+                )
+                .await?;
+                let v1 = live_app(&cx, cx.a().projects, "rollback mig app", STATIC_MANIFEST).await?;
+                let manifest = format!(
+                    "runtime: static\nbindings:\n  db:\n    node: \"node:{db}\"\n    role: edit\n\
+                     migrations:\n  db: migrations/\n"
+                );
+                let s2 = site(
+                    &cx,
+                    Who::Member,
+                    cx.a().projects,
+                    "rollback mig v2",
+                    &manifest,
+                )
+                .await?;
+                let mdir = new_folder(&cx, Who::Member, &s2.folder, "migrations").await?;
+                write_file(
+                    &cx,
+                    Who::Member,
+                    &mdir,
+                    "0001_plants.sql",
+                    b"create table plants (id integer primary key, name text);\n",
+                )
+                .await?;
+                let p2 =
+                    preview(&cx, Who::Member, &v1.id, from_folder(&s2.folder, None)).await?;
+                let p2_id = str_at(&p2, "/id")?;
+                let live2 = go_live(&cx, Who::Member, &v1.id, &p2_id).await?;
+                check!(
+                    live2["migrations"][0]["status"] == "applied",
+                    "live2 migrations: {live2}"
+                );
+                // Rolling back to v1 without force is 409 conflict with force_required: true.
+                let err = cx
+                    .refused(
+                        Who::Member,
+                        publish(&cx, &v1.id, v1.deployment(), json!({})),
+                        409,
+                        &["conflict"],
+                    )
+                    .await?;
+                check!(
+                    err["error"]["details"]["force_required"] == true,
+                    "expected force_required: {err}"
+                );
+                // With force: true, the rollback goes live.
+                let forced = cx
+                    .ok(
+                        Who::Member,
+                        publish(&cx, &v1.id, v1.deployment(), json!({ "force": true })),
+                        &[200],
+                    )
+                    .await?;
+                let forced_id = str_at(&forced, "/id")?;
+                wait_state(&cx, Who::Member, &v1.id, &forced_id, &["live"]).await?;
+                wait_live_is(&cx, &v1.id, &forced_id).await?;
+                Ok(())
+            }
+        ),
+        case!(
+            "publish_runs_migrations_and_skips_applied",
+            [
+                "createDatabase",
+                "getDatabase",
+                "createApp",
+                "createNode",
+                "putContent",
+                "createAppDeployment",
+                "getAppDeployment",
+                "publishAppDeployment",
+                "listDatabaseMigrations",
+                "getApp"
+            ],
+            "publishing a deployment with migrations applies them on the live database and lists \
+             them on the live deployment; publishing another preview with the same migrations skips \
+             them (already_applied)",
+            |cx| {
+                let db = super::api::new_database(
+                    &cx,
+                    Who::Member,
+                    cx.a().projects,
+                    "pub mig db",
+                    super::api::Engine::Postgres,
+                )
+                .await?;
+                let app = app_id(&new_app(&cx, Who::Member, cx.a().projects, "pub mig app").await?)?;
+                let manifest = format!(
+                    "runtime: static\nbindings:\n  db:\n    node: \"node:{db}\"\n    role: edit\n\
+                     migrations:\n  db: migrations/\n"
+                );
+                let s1 = site(&cx, Who::Member, cx.a().projects, "pub mig s1", &manifest).await?;
+                let m1 = new_folder(&cx, Who::Member, &s1.folder, "migrations").await?;
+                write_file(
+                    &cx,
+                    Who::Member,
+                    &m1,
+                    "0001_plants.sql",
+                    b"create table plants (id integer primary key, name text);\n",
+                )
+                .await?;
+                let p1 = preview(&cx, Who::Member, &app, from_folder(&s1.folder, None)).await?;
+                let live1 = go_live(&cx, Who::Member, &app, &str_at(&p1, "/id")?).await?;
+                check!(
+                    live1["migrations"].as_array().map(|a| a.len()) == Some(1)
+                        && live1["migrations"][0]["status"] == "applied",
+                    "live1 migrations: {live1}"
+                );
+                let migs = cx
+                    .ok(
+                        Who::Member,
+                        RequestSpec::get(format!("/v1/databases/{db}/migrations")).tenant(cx.a().id),
+                        &[200],
+                    )
+                    .await?;
+                let mig_list = migs["items"].as_array().ok_or_else(|| {
+                    Fail::Failed(format!("expected migrations items: {migs}"))
+                })?;
+                check!(
+                    mig_list
+                        .iter()
+                        .any(|r| r["name"] == "0001_plants" && r["status"] == "applied"),
+                    "live DB migrations: {migs}"
+                );
+
+                // Republishing with identical migration skips it (`already_applied`).
+                let p2 = preview(&cx, Who::Member, &app, from_folder(&s1.folder, None)).await?;
+                let live2 = go_live(&cx, Who::Member, &app, &str_at(&p2, "/id")?).await?;
+                check!(
+                    live2["migrations"][0]["status"] == "already_applied",
+                    "live2 migrations: {live2}"
+                );
+                Ok(())
             }
         ),
     ]

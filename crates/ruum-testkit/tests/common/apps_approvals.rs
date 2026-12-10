@@ -375,5 +375,111 @@ pub fn cases() -> Vec<Case> {
                 Ok(())
             }
         ),
+        case!(
+            "agent_publish_with_migrations_confirms_decider_classes",
+            [
+                "updateAgent",
+                "createDatabase",
+                "getDatabase",
+                "createApp",
+                "createNode",
+                "putContent",
+                "createAppDeployment",
+                "getAppDeployment",
+                "publishAppDeployment",
+                "decideAppApproval",
+                "listDatabaseColumns"
+            ],
+            "an agent's publish with migrations asks for an approval listing pending migrations \
+             and planned columns; deciding with approve and column classes publishes the migrations \
+             live and confirms the decider's classes on the live database columns",
+            |cx| {
+                super::api::set_scope(cx, Who::Agent, Some(cx.a().projects), "edit").await?;
+                let db = super::api::new_database(
+                    &cx,
+                    Who::Member,
+                    cx.a().projects,
+                    "agent mig db",
+                    super::api::Engine::Postgres,
+                )
+                .await?;
+                let app = app_id(&new_app(&cx, Who::Member, cx.a().projects, "agent mig app").await?)?;
+                let manifest = format!(
+                    "runtime: static\nbindings:\n  db:\n    node: \"node:{db}\"\n    role: edit\n\
+                     migrations:\n  db: migrations/\n"
+                );
+                let s = site(&cx, Who::Agent, cx.a().projects, "agent mig site", &manifest).await?;
+                let mdir = new_folder(&cx, Who::Agent, &s.folder, "migrations").await?;
+                write_file(
+                    &cx,
+                    Who::Agent,
+                    &mdir,
+                    "0001_plants.sql",
+                    b"create table plants (id integer primary key, owner_email text);\n",
+                )
+                .await?;
+                let p = preview(&cx, Who::Agent, &app, from_folder(&s.folder, None)).await?;
+                let dep = str_at(&p, "/id")?;
+                let ask = cx
+                    .ok(Who::Agent, publish(&cx, &app, &dep, json!({})), &[202])
+                    .await?;
+                let approval_id = str_at(&ask, "/approval/id")?;
+                check!(
+                    ask["approval"]["changes"]["migrations"][0]["name"] == "0001_plants"
+                        && ask["approval"]["changes"]["migrations"][0]["status"] == "pending",
+                    "approval migrations: {ask}"
+                );
+                cx.ok(
+                    Who::Member,
+                    decide(
+                        &cx,
+                        &app,
+                        &approval_id,
+                        json!({
+                            "decision": "approve",
+                            "classes": [{
+                                "database_id": db,
+                                "schema": "public",
+                                "table": "plants",
+                                "column": "owner_email",
+                                "class": "personal"
+                            }]
+                        }),
+                    ),
+                    &[200],
+                )
+                .await?;
+                let live = cx
+                    .ok(
+                        Who::Agent,
+                        publish(&cx, &app, &dep, json!({ "approval_id": approval_id })),
+                        &[200],
+                    )
+                    .await?;
+                check!(
+                    live["migrations"][0]["status"] == "applied",
+                    "live migrations: {live}"
+                );
+                let cols = cx
+                    .ok(
+                        Who::Member,
+                        RequestSpec::get(format!("/v1/databases/{db}/columns")).tenant(cx.a().id),
+                        &[200],
+                    )
+                    .await?;
+                let items = cols["items"].as_array().ok_or_else(|| {
+                    Fail::Failed(format!("expected column items: {cols}"))
+                })?;
+                check!(
+                    items.iter().any(|c| {
+                        c["table"] == "plants"
+                            && c["column"] == "owner_email"
+                            && c["confirmed_class"] == "personal"
+                    }),
+                    "confirmed column missing: {cols}"
+                );
+                Ok(())
+            }
+        ),
     ]
 }

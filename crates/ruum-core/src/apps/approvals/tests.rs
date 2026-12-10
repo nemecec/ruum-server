@@ -1817,6 +1817,7 @@ async fn the_release_grants_only_the_approved_binding_plan() {
         ApprovedRelease {
             id: Uuid::nil(),
             bound_bindings: bound,
+            migrations: None,
         }
     }
     // The approved plan passes.

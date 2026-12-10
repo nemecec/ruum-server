@@ -1531,6 +1531,7 @@ mod tests {
                         },
                         manifest: Some(serde_json::json!({ "runtime": runtime, "start": "x" })),
                         stages: serde_json::json!([]),
+                        migrations: serde_json::json!([]),
                         published_from: None,
                         expires_at: None,
                     },

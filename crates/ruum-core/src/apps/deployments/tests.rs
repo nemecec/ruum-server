@@ -615,6 +615,7 @@ async fn drafts_supersede_and_the_sweeper_ends_expired_previews() {
         archive: d.archive.clone(),
         manifest: d.manifest.clone(),
         stages: d.stages.clone(),
+        migrations: d.migrations.clone(),
         published_from: None,
         new_chunks: Vec::new(),
         expires_at: d.expires_at,
