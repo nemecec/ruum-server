@@ -831,7 +831,7 @@ pub fn log_record(line: LogLine) -> LogRecord {
         LogStream::Stderr => (Severity::Error, "stderr"),
     };
     let (severity, body) =
-        sdk_exception(&line.text).unwrap_or_else(|| (severity, LogBody::Text(line.text)));
+        sdk_exception(&line.text).unwrap_or((severity, LogBody::Text(line.text)));
     LogRecord {
         time: line.at,
         severity,
@@ -841,3 +841,67 @@ pub fn log_record(line: LogLine) -> LogRecord {
 }
 
 use std::sync::Mutex;
+
+#[cfg(test)]
+mod o3a_tests {
+    use super::*;
+
+    fn line(text: &str, stream: LogStream) -> LogLine {
+        LogLine {
+            seq: 1,
+            at: crate::now(),
+            instance: InstanceId::new(),
+            identity: crate::runtime::WorkloadIdentity {
+                tenant: TenantId::new(),
+                app: NodeId::new(),
+                deployment: Uuid::now_v7(),
+                environment: Environment::Live,
+            },
+            stream,
+            text: text.into(),
+        }
+    }
+
+    /// Card O-3a: an @ruum/log error line with exception fields becomes a templated error
+    /// record; any other JSON line keeps the free text path.
+    #[test]
+    fn sdk_error_lines_become_templated_error_records() {
+        let r = log_record(line(
+            r#"{"severity_number":17,"template":"save failed for {order}","fields":{"order":"o-1","exception.type":"TypeError","nested":{"x":1}}}"#,
+            LogStream::Stdout,
+        ));
+        assert_eq!(r.severity, Severity::Error);
+        let LogBody::Template { template, fields } = &r.body else {
+            panic!("expected a template body");
+        };
+        assert_eq!(template, "save failed for {order}");
+        assert!(fields.iter().any(|a| a.key == "exception.type"));
+        assert!(!fields.iter().any(|a| a.key == "nested"));
+
+        // An info line, or an error line without exception fields, stays text.
+        for text in [
+            r#"{"severity_number":9,"template":"ok","fields":{"exception.type":"X"}}"#,
+            r#"{"severity_number":17,"template":"plain","fields":{"order":"o-1"}}"#,
+            "not json",
+        ] {
+            let r = log_record(line(text, LogStream::Stdout));
+            assert_eq!(r.severity, Severity::Info, "{text}");
+            assert!(matches!(r.body, LogBody::Text(_)), "{text}");
+        }
+    }
+
+    #[test]
+    fn a_failed_exit_is_a_fatal_crash_record() {
+        let r = crash_record(crate::runtime::ExitStatus {
+            reason: crate::runtime::ExitReason::OutOfMemory,
+            code: None,
+        });
+        assert_eq!(r.severity, Severity::Fatal);
+        assert!(
+            r.attributes
+                .iter()
+                .any(|a| a.key == "exception.type"
+                    && a.value == AttrValue::Str("OutOfMemory".into()))
+        );
+    }
+}

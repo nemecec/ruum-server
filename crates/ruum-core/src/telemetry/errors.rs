@@ -244,7 +244,9 @@ fn fingerprint(kind: &str, template: &str, frames: &[Frame]) -> String {
 }
 
 /// Metadata cached only for immutable deployment IDs. Loading an archive is serialized
-/// and at most four decoded maps are kept across tenants.
+/// and at most [`DEPLOYMENT_CACHE`] decoded map sets are kept across tenants (each at most
+/// 2 MiB of map text and 64,000 segments).
+const DEPLOYMENT_CACHE: usize = 16;
 struct Deployment {
     maps: Maps,
     published: Option<OffsetDateTime>,
@@ -277,8 +279,9 @@ impl Monitor {
         services: &crate::Services,
         id: &SourceIdentity,
     ) -> Result<Arc<Deployment>> {
-        let mut cache = self.deployments.lock().await;
-        if let Some((_, d)) = cache.iter().find(|(source, _)| source == id) {
+        // The cache lock is never held across a store or archive read, so one slow archive
+        // does not stall the error path of other apps. Loads are serialized by `archive_slot`.
+        if let Some((_, d)) = self.deployments.lock().await.iter().find(|(s, _)| s == id) {
             return Ok(d.clone());
         }
         let d = services
@@ -287,11 +290,29 @@ impl Monitor {
             .get_deployment(id.tenant, id.app, id.deployment)
             .await?;
         let data = match d {
-            Some(d) => Deployment {
-                maps: Maps::load(services, &d, self.archive_slot.clone()).await?,
-                published: d.published_at,
-                version: d.version_id.map(|v| v.0),
-            },
+            Some(d) => {
+                // A map that cannot be read leaves the frames as they are: the errors are still
+                // stored and counted (never dropped for a map), and the next batch tries again.
+                let maps = match Maps::load(services, &d, self.archive_slot.clone()).await {
+                    Ok(maps) => Some(maps),
+                    Err(e) => {
+                        tracing::warn!(tenant = %id.tenant, app = %id.app, error = %e,
+                            "source maps of a deployment could not be read");
+                        None
+                    }
+                };
+                let failed = maps.is_none();
+                let data = Deployment {
+                    maps: maps.unwrap_or_default(),
+                    published: d.published_at,
+                    version: d.version_id.map(|v| v.0),
+                };
+                if failed {
+                    // Not cached: a failed read is tried again with the next batch.
+                    return Ok(Arc::new(data));
+                }
+                data
+            }
             None => Deployment {
                 maps: Maps::default(),
                 published: None,
@@ -299,8 +320,12 @@ impl Monitor {
             },
         };
         let data = Arc::new(data);
+        let mut cache = self.deployments.lock().await;
+        if let Some((_, d)) = cache.iter().find(|(s, _)| s == id) {
+            return Ok(d.clone());
+        }
         cache.push_back((*id, data.clone()));
-        if cache.len() > 4 {
+        if cache.len() > DEPLOYMENT_CACHE {
             cache.pop_front();
         }
         Ok(data)

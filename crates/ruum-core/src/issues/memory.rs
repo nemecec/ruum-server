@@ -123,7 +123,7 @@ impl IssueStore for MemoryIssueStore {
             .lock()
             .files
             .entry((tenant, app, fp.into()))
-            .or_insert_with(NodeId::new))
+            .or_default())
     }
 
     async fn monitoring_folder(&self, tenant: TenantId, app: NodeId) -> Result<Option<NodeId>> {
@@ -182,7 +182,9 @@ impl IssueStore for MemoryIssueStore {
                     && r.source == super::IssueSource::Monitoring
                     && r.deployment_id == Some(deployment)
                     && r.parent_issue_id.is_none()
-                    && self.issue_node(tenant,r.node_id).is_some_and(|n| n.trashed_at.is_none())
+                    && self
+                        .issue_node(tenant, r.node_id)
+                        .is_some_and(|n| n.trashed_at.is_none())
                     && !r.fingerprint.as_deref().is_some_and(|f| f.starts_with('e'))
             })
             .take(limit as usize)

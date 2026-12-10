@@ -977,11 +977,11 @@ pub async fn run_on(
         Some(path) => Arc::new(FilePositions::new(path.clone())),
         None => Arc::new(MemoryPositions::new()),
     };
-    let log_driver = services.apps.deps().runtime.clone();
+    // The instance list of the Docker driver comes with cards I-4 and I-6.
     let shipper = Arc::new(
         LogShipper::new(
             services.apps.deps().runtime.clone(),
-            Arc::new(move || log_driver.local_log_sources()),
+            Arc::new(Vec::new),
             ingest,
             positions,
             ShipperConfig::default(),
