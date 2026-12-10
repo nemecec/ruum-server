@@ -498,6 +498,16 @@ pub trait DatabaseStore: backups::BackupStore + Send + Sync {
         name: &str,
     ) -> Result<Option<migrations::MigrationRow>>;
 
+    /// Deletes the intent rows `ids` of publish runs whose outcome became known (card W-3a-m):
+    /// `failed` rows of `node` with the error [`migrations::OUTCOME_UNKNOWN`]. Returns how many
+    /// went.
+    async fn drop_migration_intents(
+        &self,
+        tenant: TenantId,
+        node: NodeId,
+        ids: &[uuid::Uuid],
+    ) -> Result<usize>;
+
     /// The migrations of a database, newest first (by time, then ID).
     async fn list_migrations(
         &self,
@@ -957,6 +967,15 @@ impl DatabaseStore for MemoryDatabaseStore {
         name: &str,
     ) -> Result<Option<migrations::MigrationRow>> {
         Ok(migrations::store::mem_applied(self, tenant, node, name))
+    }
+
+    async fn drop_migration_intents(
+        &self,
+        tenant: TenantId,
+        node: NodeId,
+        ids: &[uuid::Uuid],
+    ) -> Result<usize> {
+        Ok(migrations::store::mem_drop_intents(self, tenant, node, ids))
     }
 
     async fn list_migrations(
@@ -1607,6 +1626,15 @@ impl DatabaseStore for PgDatabaseStore {
         name: &str,
     ) -> Result<Option<migrations::MigrationRow>> {
         migrations::store::pg_applied(&self.pool, tenant, node, name).await
+    }
+
+    async fn drop_migration_intents(
+        &self,
+        tenant: TenantId,
+        node: NodeId,
+        ids: &[uuid::Uuid],
+    ) -> Result<usize> {
+        migrations::store::pg_drop_intents(&self.pool, tenant, node, ids).await
     }
 
     async fn list_migrations(

@@ -1548,6 +1548,38 @@ async fn postgres_store_keeps_migrations_per_tenant(pool: sqlx::PgPool) {
         store.applied_migration(a, na, "0001_t").await.unwrap(),
         Some(reapplied)
     );
+    // W-3a-m: a publish run's intent row goes once its outcome is known; only `failed` rows
+    // with the open-outcome error go, of this tenant and database.
+    let intent = mk(
+        "0003_v",
+        MigrationStatus::Failed,
+        Some(&format!("{OUTCOME_UNKNOWN}: the run started")),
+    );
+    store
+        .record_migration(&ca, rec(intent.clone(), None), &approvals)
+        .await
+        .unwrap();
+    assert_eq!(
+        store
+            .drop_migration_intents(b, na, &[intent.id])
+            .await
+            .unwrap(),
+        0
+    );
+    assert_eq!(
+        store
+            .drop_migration_intents(a, na, &[failed[0].id])
+            .await
+            .unwrap(),
+        0
+    );
+    assert_eq!(
+        store
+            .drop_migration_intents(a, na, &[intent.id])
+            .await
+            .unwrap(),
+        1
+    );
 }
 
 /// W-3a-m: the outcome of a failed publish's restore marks its rows `rolled_back` (memory
