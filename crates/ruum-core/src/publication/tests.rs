@@ -1434,6 +1434,36 @@ async fn the_feed_marks_items_that_a_publication_adds_or_takes_away() {
     });
     let p = feed_page(&w, &scoped, None).await;
     assert!(markers_of(&p, app2).is_empty(), "{:?}", p.resync);
+    // The first app moved into its subtree only at the end, by a move that also closed its
+    // publication: the earlier removals (outside the subtree) give no marker, and the move-out
+    // cleanup gives none either, because just before it the app was outside the subtree
+    // (Kimi's second re-check).
+    assert!(markers_of(&p, w.app).is_empty(), "{:?}", p.resync);
+
+    // A genuine removal inside the subtree still gives `lost` to the scoped agent.
+    let inner = w.make_folder(w.other_folder, "Inner").await;
+    let app3 = w.make_app(inner, "Map").await;
+    w.s.publications
+        .update(
+            &w.owner_ctx(),
+            inner,
+            publish_req(Audience::SignedIn, vec![app_item(app3)]),
+            None,
+        )
+        .await
+        .unwrap();
+    let at_s = cursor(&feed_page(&w, &scoped, None).await);
+    w.s.publications
+        .update(
+            &w.owner_ctx(),
+            inner,
+            publish_req(Audience::Private, vec![]),
+            None,
+        )
+        .await
+        .unwrap();
+    let p = feed_page(&w, &scoped, Some(at_s)).await;
+    assert_eq!(markers_of(&p, app3), vec![crate::journal::Access::Lost]);
 }
 
 /// A save that passed the service's approval check before a revocation is refused by the store,
