@@ -5,7 +5,9 @@
 //! browser, user, time, trace and substituted field values are never hash inputs.
 
 use super::*;
-use crate::issues::errors::{Counts, Group, MAX_NEW_GROUPS_PER_BATCH, Target};
+use crate::issues::errors::{
+    Counts, Group, MAX_NEW_GROUPS_PER_BATCH, MAX_ROUTED_PER_BATCH, Target,
+};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::collections::{BTreeSet, VecDeque};
@@ -246,7 +248,13 @@ fn fingerprint(kind: &str, template: &str, frames: &[Frame]) -> String {
 /// Metadata cached only for immutable deployment IDs. Loading an archive is serialized
 /// and at most [`DEPLOYMENT_CACHE`] decoded map sets are kept across tenants (each at most
 /// 2 MiB of map text and 64,000 segments).
-const DEPLOYMENT_CACHE: usize = 16;
+const DEPLOYMENT_CACHE: usize = 32;
+/// The most cached deployments of one tenant.
+const TENANT_CACHE: usize = 4;
+/// The longest wait for the archive slot; then the batch goes on with unmapped frames.
+const ARCHIVE_WAIT: std::time::Duration = std::time::Duration::from_secs(5);
+/// One archive read per tenant per interval (on one replica).
+const ARCHIVE_READ_INTERVAL: std::time::Duration = std::time::Duration::from_secs(10);
 /// How long a failed source map read is remembered before the next batch tries again.
 const FAILED_MAP_RETRY: std::time::Duration = std::time::Duration::from_secs(60);
 struct Deployment {
@@ -256,11 +264,16 @@ struct Deployment {
 }
 /// Cached deployments, oldest first; a failed map read has an expiry.
 type DeploymentCache = VecDeque<(SourceIdentity, Arc<Deployment>, Option<std::time::Instant>)>;
+/// Queue length of one counter worker (messages).
+const COUNTER_QUEUE: usize = 64;
 /// Counter worker shards (by tenant).
 const COUNTER_WORKERS: usize = 8;
-/// The most group and user entries one flush merges; a request whose entries would pass it
-/// waits for the next flush (a single larger request is flushed alone).
-const FLUSH_ENTRIES: usize = 4096;
+/// The most group and user entries one flush merges (and one request message holds).
+const FLUSH_ENTRIES: usize = 1024;
+/// The longest wait for counter queue space before a batch is stored.
+const QUEUE_WAIT: std::time::Duration = std::time::Duration::from_secs(10);
+/// The longest wait of an ingest for its counts to be flushed.
+const ACK_WAIT: std::time::Duration = std::time::Duration::from_secs(30);
 type Rows = HashMap<(TenantId, NodeId), Counts>;
 struct Message(Rows, oneshot::Sender<bool>);
 
@@ -269,6 +282,7 @@ pub(super) struct Monitor {
     pub(super) flushes: Arc<std::sync::atomic::AtomicUsize>,
     archive_slot: Arc<tokio::sync::Semaphore>,
     deployments: Mutex<DeploymentCache>,
+    archive_reads: Mutex<HashMap<TenantId, std::time::Instant>>,
     /// Counter workers, one per tenant shard, so one tenant's flushes cannot hold every other
     /// tenant behind them (Kimi review 1, finding 2).
     senders: Vec<tokio::sync::OnceCell<mpsc::Sender<Message>>>,
@@ -281,6 +295,7 @@ impl Monitor {
             flushes: Default::default(),
             archive_slot: Arc::new(tokio::sync::Semaphore::new(1)),
             deployments: Mutex::new(VecDeque::new()),
+            archive_reads: Mutex::new(HashMap::new()),
             senders: (0..COUNTER_WORKERS).map(|_| Default::default()).collect(),
         }
     }
@@ -302,63 +317,109 @@ impl Monitor {
         if let Some(d) = Self::cached(&*self.deployments.lock().await, id) {
             return Ok(d);
         }
-        // One archive read at a time; a waiter checks the cache again after it gets the slot,
-        // so concurrent cold batches of one deployment read its archive once (Kimi review 1,
-        // finding 3).
-        let slot = self
-            .archive_slot
-            .clone()
-            .acquire_owned()
-            .await
-            .map_err(|_| crate::Error::Internal("source map reader stopped".into()))?;
-        if let Some(d) = Self::cached(&*self.deployments.lock().await, id) {
-            return Ok(d);
-        }
-        let d = services
+        let Some(d) = services
             .apps
             .store()
             .get_deployment(id.tenant, id.app, id.deployment)
-            .await?;
-        let (data, until) = match d {
-            Some(d) => {
-                // A map that cannot be read leaves the frames as they are: the errors are still
-                // stored and counted (never dropped for a map). The failure is cached for
-                // FAILED_MAP_RETRY, so a broken archive or blob store is not read per batch.
-                let (maps, until) = match Maps::load(services, &d, slot).await {
-                    Ok(maps) => (maps, None),
-                    Err(e) => {
-                        tracing::warn!(tenant = %id.tenant, app = %id.app, error = %e,
-                            "source maps of a deployment could not be read");
-                        (
-                            Maps::default(),
-                            Some(std::time::Instant::now() + FAILED_MAP_RETRY),
-                        )
-                    }
-                };
-                let data = Deployment {
-                    maps,
-                    published: d.published_at,
-                    version: d.version_id.map(|v| v.0),
-                };
-                (data, until)
-            }
-            None => (
-                Deployment {
-                    maps: Maps::default(),
-                    published: None,
-                    version: None,
-                },
-                None,
-            ),
+            .await?
+        else {
+            let data = Deployment {
+                maps: Maps::default(),
+                published: None,
+                version: None,
+            };
+            return Ok(self.remember(id, data, None).await);
         };
+        let plain = |maps| Deployment {
+            maps,
+            published: d.published_at,
+            version: d.version_id.map(|v| v.0),
+        };
+        let declares_maps = d
+            .manifest
+            .as_ref()
+            .is_some_and(|m| m.pointer("/telemetry/source_maps").is_some());
+        if !declares_maps {
+            return Ok(self.remember(id, plain(Maps::default()), None).await);
+        }
+        // One archive read at a time; a waiter checks the cache again after it gets the slot,
+        // so concurrent cold batches of one deployment read its archive once (Kimi review 1,
+        // finding 3). The wait is bounded and each tenant reads at most one archive per
+        // ARCHIVE_READ_INTERVAL, so a tenant cycling deployments cannot keep the slot from
+        // others (Kimi re-check 2, finding 4); a skipped read leaves the frames unmapped and
+        // is not cached.
+        let slot = tokio::time::timeout(ARCHIVE_WAIT, self.archive_slot.clone().acquire_owned())
+            .await
+            .ok()
+            .and_then(Result::ok);
+        if let Some(d) = Self::cached(&*self.deployments.lock().await, id) {
+            return Ok(d);
+        }
+        let slot = match slot {
+            Some(slot) if self.may_read_archive(id.tenant).await => slot,
+            _ => {
+                tracing::debug!(tenant = %id.tenant, app = %id.app,
+                    "source map read skipped (busy or rate limited)");
+                return Ok(Arc::new(plain(Maps::default())));
+            }
+        };
+        // A map that cannot be read leaves the frames as they are: the errors are still stored
+        // and counted (never dropped for a map). The failure is cached for FAILED_MAP_RETRY, so
+        // a broken archive or blob store is not read per batch.
+        let (maps, until) = match Maps::load(services, &d, slot).await {
+            Ok(maps) => (maps, None),
+            Err(e) => {
+                tracing::warn!(tenant = %id.tenant, app = %id.app, error = %e,
+                    "source maps of a deployment could not be read");
+                (
+                    Maps::default(),
+                    Some(std::time::Instant::now() + FAILED_MAP_RETRY),
+                )
+            }
+        };
+        Ok(self.remember(id, plain(maps), until).await)
+    }
+
+    /// Caches a deployment: at most [`TENANT_CACHE`] entries per tenant (its oldest goes
+    /// first), so one tenant's turnover never evicts the others' maps or failure entries.
+    async fn remember(
+        &self,
+        id: &SourceIdentity,
+        data: Deployment,
+        until: Option<std::time::Instant>,
+    ) -> Arc<Deployment> {
         let data = Arc::new(data);
         let mut cache = self.deployments.lock().await;
         cache.retain(|(s, _, _)| s != id);
+        if cache
+            .iter()
+            .filter(|(s, _, _)| s.tenant == id.tenant)
+            .count()
+            >= TENANT_CACHE
+            && let Some(i) = cache.iter().position(|(s, _, _)| s.tenant == id.tenant)
+        {
+            cache.remove(i);
+        }
         cache.push_back((*id, data.clone(), until));
         if cache.len() > DEPLOYMENT_CACHE {
             cache.pop_front();
         }
-        Ok(data)
+        data
+    }
+
+    async fn may_read_archive(&self, tenant: TenantId) -> bool {
+        let now = std::time::Instant::now();
+        let mut reads = self.archive_reads.lock().await;
+        if reads.len() > 1024 {
+            reads.retain(|_, at| now.duration_since(*at) < ARCHIVE_READ_INTERVAL);
+        }
+        match reads.get(&tenant) {
+            Some(at) if now.duration_since(*at) < ARCHIVE_READ_INTERVAL => false,
+            _ => {
+                reads.insert(tenant, now);
+                true
+            }
+        }
     }
 
     pub(super) async fn prepare(
@@ -383,6 +444,8 @@ impl Monitor {
         let received = crate::now();
         let mut guards = None;
         let mut created = 0;
+        let mut parents = crate::issues::errors::Parents::new();
+        let mut more: Option<Target> = None;
         for r in logs.iter_mut().filter(|r| eligible(r)) {
             // Error.name of a standard JS error often arrives only in the first stack line.
             let exception = text(r, "exception.stacktrace")
@@ -502,17 +565,42 @@ impl Monitor {
                     location: frames.first().map(|f| format!("{}:{}", f.file, f.line)),
                     browser: is_browser_log(r),
                 };
-                let target = services
-                    .issues
-                    .route_error(
-                        services,
-                        id,
-                        &group,
-                        received,
-                        dep.published,
-                        created < MAX_NEW_GROUPS_PER_BATCH,
-                    )
-                    .await?;
+                let target = if targets.len() >= MAX_ROUTED_PER_BATCH {
+                    match &more {
+                        Some(t) => Target {
+                            node: t.node,
+                            created: false,
+                            fingerprint: t.fingerprint.clone(),
+                            publish: None,
+                        },
+                        None => {
+                            let t = services
+                                .issues
+                                .more_errors(services, id, received, &mut parents)
+                                .await?;
+                            more = Some(Target {
+                                node: t.node,
+                                created: false,
+                                fingerprint: t.fingerprint.clone(),
+                                publish: None,
+                            });
+                            t
+                        }
+                    }
+                } else {
+                    services
+                        .issues
+                        .route_error(
+                            services,
+                            id,
+                            &group,
+                            received,
+                            dep.published,
+                            created < MAX_NEW_GROUPS_PER_BATCH,
+                            &mut parents,
+                        )
+                        .await?
+                };
                 created += usize::from(target.created);
                 targets.insert(fp.clone(), target);
             }
@@ -555,7 +643,7 @@ impl Monitor {
         let shard = tenant.0.as_u128() as usize % self.senders.len();
         self.senders[shard]
             .get_or_init(|| async {
-                let (tx, rx) = mpsc::channel(16);
+                let (tx, rx) = mpsc::channel(COUNTER_QUEUE);
                 tokio::spawn(count_worker(
                     services.issues.store().clone(),
                     rx,
@@ -567,6 +655,13 @@ impl Monitor {
             .await
     }
 
+    /// Stores the batch, then hands its counts to the tenant's counter worker.
+    ///
+    /// The counts are statistics next to the stored records, not records: once the records are
+    /// stored, a count that cannot be written is logged and dropped, never retried through a
+    /// failed ingest (a retried batch would count its other groups twice; Kimi re-check 2,
+    /// finding 3). Every wait is bounded: queue space is reserved before storage (busy: `503`,
+    /// nothing stored), and the caller waits at most [`ACK_WAIT`] for the flush.
     pub(super) async fn write(
         &self,
         services: &crate::Services,
@@ -578,23 +673,91 @@ impl Monitor {
         if rows.is_empty() {
             return store.write(source, batch).await;
         }
-        // Reserve queue capacity before storage. Once write succeeds, submitting the
-        // corresponding counts has no cancellation point.
-        let permit = self
-            .sender(services, source.tenant)
+        let mut chunks = chunk(rows);
+        // At most 2 entries per record and 10,000 records per batch give 20 chunks; more are
+        // merged into the last one rather than refused.
+        while chunks.len() > COUNTER_QUEUE {
+            let extra = chunks.pop().expect("more than one chunk");
+            let last = chunks.last_mut().expect("one chunk");
+            for (key, counts) in extra {
+                add(last, key, counts);
+            }
+        }
+        let sender = self.sender(services, source.tenant).await;
+        // Queue space for every chunk before storage; once write succeeds, submitting the
+        // counts has no cancellation point.
+        let permits = tokio::time::timeout(QUEUE_WAIT, sender.reserve_many(chunks.len()))
             .await
-            .reserve()
-            .await
+            .map_err(|_| counts_busy())?
             .map_err(|_| worker_stopped())?;
-        let (reply, result) = oneshot::channel();
         store.write(source, batch).await?;
-        permit.send(Message(rows, reply));
-        if result.await.map_err(|_| worker_stopped())? {
-            Ok(())
-        } else {
-            Err(worker_stopped())
+        let mut acks = Vec::with_capacity(chunks.len());
+        for (permit, rows) in permits.zip(chunks) {
+            let (reply, result) = oneshot::channel();
+            permit.send(Message(rows, reply));
+            acks.push(result);
+        }
+        match tokio::time::timeout(ACK_WAIT, futures::future::join_all(acks)).await {
+            Ok(results) if results.iter().all(|r| matches!(r, Ok(true))) => {}
+            Ok(_) => tracing::warn!(tenant = %source.tenant, app = %source.app,
+                "monitoring counts of a stored batch were not written"),
+            Err(_) => tracing::warn!(tenant = %source.tenant, app = %source.app,
+                "monitoring counts of a stored batch are still queued"),
+        }
+        Ok(())
+    }
+}
+
+/// Splits counts into messages of at most [`FLUSH_ENTRIES`] group and user entries, so one
+/// request never makes one flush larger than that (Kimi re-check 2, finding 2). A single group
+/// with more users is split by users.
+fn chunk(rows: Rows) -> Vec<Rows> {
+    let mut out = vec![Rows::new()];
+    let mut size = 0;
+    for (key, mut counts) in rows {
+        loop {
+            let room = FLUSH_ENTRIES.saturating_sub(size);
+            if room < 2 {
+                out.push(Rows::new());
+                size = 0;
+                continue;
+            }
+            if counts.users.len() < room {
+                size += 1 + counts.users.len();
+                add(out.last_mut().expect("one chunk"), key, counts);
+                break;
+            }
+            // The first part takes the occurrences and times; the rest carries users only.
+            let rest: BTreeSet<String> = counts.users.split_off(
+                &counts
+                    .users
+                    .iter()
+                    .nth(room - 1)
+                    .cloned()
+                    .expect("more users than room"),
+            );
+            size += 1 + counts.users.len();
+            let users_only = Counts {
+                n: 0,
+                first: counts.first,
+                last: counts.last,
+                version: counts.version,
+                users: rest,
+                hours: Default::default(),
+            };
+            add(out.last_mut().expect("one chunk"), key, counts);
+            counts = users_only;
         }
     }
+    out.retain(|r| !r.is_empty());
+    out
+}
+
+fn counts_busy() -> crate::Error {
+    crate::Error::api(
+        crate::ErrorCode::Unavailable,
+        "error monitoring is busy; try again",
+    )
 }
 
 fn worker_stopped() -> crate::Error {
@@ -819,5 +982,39 @@ mod tests {
         assert_ne!(fingerprint("Error", "Cannot save {}", &frames), first);
         assert!(parse_frame("at callback (node:internal/task:3:2)", None).is_none());
         assert!(parse_frame("at read (/app/node_modules/vendor/lib.js:12:3)", None).is_none());
+    }
+
+    /// Kimi re-check 2, finding 2: a request's counts are split so no message passes
+    /// FLUSH_ENTRIES, and the split keeps every occurrence and every user.
+    #[test]
+    fn counts_are_split_into_bounded_messages() {
+        let tenant = TenantId::new();
+        let now = crate::now();
+        let mut rows = Rows::new();
+        for g in 0..1500 {
+            let users = if g == 0 { 3000 } else { 1 };
+            rows.insert(
+                (tenant, NodeId::new()),
+                Counts {
+                    n: 2,
+                    first: now,
+                    last: now,
+                    version: None,
+                    users: (0..users).map(|u| format!("p_{g}_{u}")).collect(),
+                    hours: BTreeMap::from([(now.unix_timestamp().div_euclid(3600), 2)]),
+                },
+            );
+        }
+        let chunks = chunk(rows);
+        let entries = |r: &Rows| r.values().map(|c| 1 + c.users.len()).sum::<usize>();
+        assert!(chunks.iter().all(|c| entries(c) <= FLUSH_ENTRIES));
+        let n: i64 = chunks.iter().flat_map(|c| c.values()).map(|c| c.n).sum();
+        assert_eq!(n, 3000);
+        let users: usize = chunks
+            .iter()
+            .flat_map(|c| c.values())
+            .map(|c| c.users.len())
+            .sum();
+        assert_eq!(users, 3000 + 1499);
     }
 }

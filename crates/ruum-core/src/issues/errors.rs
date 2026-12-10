@@ -19,6 +19,23 @@ pub const PUBLISH_THRESHOLD: i64 = 5;
 /// distinct fatal errors cannot hold it for long; the rest of the batch counts under the
 /// app's hourly "more new errors" parent (Kimi review 1, finding 1).
 pub const MAX_NEW_GROUPS_PER_BATCH: usize = 32;
+/// The most distinct fingerprints one ingest batch routes one by one (one group lookup each,
+/// under the app's admission lock). Every further fingerprint of the batch counts under the
+/// app's hourly "more new errors" parent without a lookup, also when it has a group of its
+/// own (Kimi re-check 2, finding 1).
+pub const MAX_ROUTED_PER_BATCH: usize = 256;
+
+/// Overflow parents already looked up in this batch (by fingerprint).
+pub(crate) type Parents = std::collections::HashMap<String, IssueRow>;
+
+const MORE_TITLE: &str = "More new errors this hour";
+
+pub(crate) fn more_fp(received: OffsetDateTime) -> String {
+    parent_fp(
+        'f',
+        &format!("more/{}", received.unix_timestamp().div_euclid(3600)),
+    )
+}
 
 pub type HourlyCounts = BTreeMap<i64, i64>;
 
@@ -165,8 +182,49 @@ impl IssueService {
         .await
     }
 
+    async fn cached_parent(
+        &self,
+        s: &crate::Services,
+        id: &SourceIdentity,
+        parents: &mut Parents,
+        fp: &str,
+        title: &str,
+    ) -> Result<IssueRow> {
+        if let Some(row) = parents.get(fp) {
+            return Ok(row.clone());
+        }
+        let row = self.parent(s, id, fp, title, None).await?;
+        parents.insert(fp.to_owned(), row.clone());
+        Ok(row)
+    }
+
+    /// The app's hourly "more new errors" parent as a target, for the fingerprints of a batch
+    /// past [`MAX_ROUTED_PER_BATCH`]. The caller holds the app's admission lock.
+    pub(crate) async fn more_errors(
+        &self,
+        s: &crate::Services,
+        id: &SourceIdentity,
+        received: OffsetDateTime,
+        parents: &mut Parents,
+    ) -> Result<Target> {
+        let row = self
+            .cached_parent(s, id, parents, &more_fp(received), MORE_TITLE)
+            .await?;
+        if row.status == IssueStatus::Closed {
+            self.edit_group(s, &app_context(id), row.node_id, None, Some(received))
+                .await?;
+        }
+        Ok(Target {
+            node: row.node_id,
+            created: false,
+            fingerprint: row.fingerprint.ok_or_else(super::store::not_ready)?,
+            publish: None,
+        })
+    }
+
     /// The caller serializes admission for this app. The hour and publish window use
     /// receipt time, so an untrusted browser clock cannot spend another hour's budget.
+    #[allow(clippy::too_many_arguments)]
     pub(crate) async fn route_error(
         &self,
         s: &crate::Services,
@@ -175,6 +233,7 @@ impl IssueService {
         received: OffsetDateTime,
         published: Option<OffsetDateTime>,
         allow_new: bool,
+        parents: &mut Parents,
     ) -> Result<Target> {
         let st = self.store();
         let ctx = app_context(id);
@@ -187,21 +246,11 @@ impl IssueService {
         let row = if let Some(row) = st.error_group(id.tenant, id.app, g.fp).await? {
             row
         } else if !allow_new {
-            let fp = parent_fp('f', &format!("more/{hour}"));
-            self.parent(s, id, &fp, "More new errors this hour", None)
+            self.cached_parent(s, id, parents, &more_fp(received), MORE_TITLE)
                 .await?
-        } else if g.browser
-            && !st
-                .browser_slot(
-                    id.tenant,
-                    id.app,
-                    received.unix_timestamp().div_euclid(3600),
-                    g.fp,
-                )
-                .await?
-        {
-            let fp = parent_fp('f', &received.unix_timestamp().div_euclid(3600).to_string());
-            self.parent(s, id, &fp, "Additional browser errors this hour", None)
+        } else if g.browser && !st.browser_slot(id.tenant, id.app, hour, g.fp).await? {
+            let fp = parent_fp('f', &hour.to_string());
+            self.cached_parent(s, id, parents, &fp, "Additional browser errors this hour")
                 .await?
         } else {
             let parent = if window {

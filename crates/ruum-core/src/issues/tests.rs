@@ -2763,6 +2763,7 @@ mod monitoring {
                     at,
                     Some(at - time::Duration::minutes(1)),
                     true,
+                    &mut Default::default(),
                 )
                 .await
                 .unwrap();
