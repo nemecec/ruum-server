@@ -147,11 +147,38 @@ async fn apply_app_access_tx(
 /// `project_publications` takes it before it reads the rows: `load_all_locked` locks only rows
 /// that exist, so without it two first publications of the same app (nested projects) would not
 /// see each other and could record `public` as the app's previous access (Kimi review of V-1a, 2).
+///
+/// A save and a revocation take it in exclusive mode. A move or a trash takes it in shared mode
+/// ([`lock_publications_shared`]) before its first node lock, so moves and trashes never wait for
+/// each other, but a save never runs at the same time as a move or a trash of its tenant.
 pub(crate) async fn lock_publications(conn: &mut PgConnection, tenant: TenantId) -> Result<()> {
     sqlx::query("select pg_advisory_xact_lock(hashtextextended('ruum.project_publications:' || $1::text, 0))")
         .bind(tenant.0)
         .execute(conn)
         .await?;
+    Ok(())
+}
+
+/// The tenant's publication lock in shared mode. `PgNodeStore::move_node` and `trash` take it
+/// first in their transactions, before they lock any node row (Kimi's independent review of V-1a
+/// round 2, finding 3). A save takes the lock in exclusive mode before its node locks. So a save
+/// and a move or trash never hold node rows while they wait for each other: before, a save that
+/// held share locks on an item's path and waited for the project folder deadlocked with a trash
+/// of that folder, which held the folder and waited for the item rows.
+///
+/// The move and trash cleanups ([`cleanup_after_move`], [`cleanup_after_trash`]) run under this
+/// shared lock. They never insert a publication row (only a save does), so the row locks of
+/// `load_all_locked` serialize two cleanups that run at the same time.
+pub(crate) async fn lock_publications_shared(
+    conn: &mut PgConnection,
+    tenant: TenantId,
+) -> Result<()> {
+    sqlx::query(
+        "select pg_advisory_xact_lock_shared(hashtextextended('ruum.project_publications:' || $1::text, 0))",
+    )
+    .bind(tenant.0)
+    .execute(conn)
+    .await?;
     Ok(())
 }
 
@@ -168,7 +195,8 @@ async fn public_apps_approved(conn: &mut PgConnection, tenant: TenantId) -> Resu
 }
 
 /// True when some publication of the tenant publishes anything (the cheap check of the move and
-/// trash hooks, before they take the publication lock).
+/// trash hooks; they run under the shared publication lock, so no save commits a first
+/// publication between this check and the end of their transaction).
 async fn any_published(conn: &mut PgConnection, tenant: TenantId) -> Result<bool> {
     Ok(sqlx::query_scalar(
         "select exists (select 1 from project_publications where tenant_id = $1 \
@@ -183,8 +211,10 @@ async fn any_published(conn: &mut PgConnection, tenant: TenantId) -> Result<bool
 /// move or trash of the item or of a folder on that path waits for this transaction, or this
 /// transaction waits for it and then sees the new tree (Kimi review of V-1a, 1). A move or trash
 /// updates the row of the node it moves or trashes, which these share locks block. Rows are
-/// locked in id order. Called before the project folder is locked, so a move of a folder on the
-/// path into the project folder cannot deadlock with the publication.
+/// locked in id order. Called after the exclusive publication lock and before the project folder
+/// is locked. A move or a trash takes the shared publication lock before its first node lock, so
+/// it never holds a node row that this transaction waits for (Kimi's independent review of V-1a
+/// round 2, finding 3).
 async fn lock_item_paths(
     conn: &mut PgConnection,
     tenant: TenantId,
@@ -339,7 +369,13 @@ impl PublicationStore for PgPublicationStore {
     ) -> Result<(PublicationRow, i64, ChangeInfo)> {
         let mut tx = begin_tenant(&self.pool, ctx.tenant).await?;
 
-        // Lock the paths from the items up to the project folder first (see `lock_item_paths`).
+        // The publication lock first, before any node lock: a move or a trash takes it in shared
+        // mode before its own node locks, so the two never wait for each other's node rows
+        // (`lock_publications_shared`). It also comes before the journal counter (module docs of
+        // [`super`], "Lock order").
+        lock_publications(&mut tx, ctx.tenant).await?;
+
+        // Lock the paths from the items up to the project folder (see `lock_item_paths`).
         lock_item_paths(&mut tx, ctx.tenant, project, &items).await?;
 
         // Lock the project folder and check `If-Match` atomically.
@@ -369,7 +405,6 @@ impl PublicationStore for PgPublicationStore {
             verify_item_in_tx(&mut tx, ctx.tenant, project, item.node_id, idx).await?;
         }
 
-        lock_publications(&mut tx, ctx.tenant).await?;
         // The approval again, under the publication lock: a revocation changes it and closes the
         // publications under this lock in one transaction, so this save either committed before
         // (and the revocation closes it) or reads the revocation here (T-199).
@@ -471,7 +506,8 @@ impl PublicationStore for PgPublicationStore {
 }
 
 /// Runs inside `PgNodeStore::move_node`'s transaction after `nodes.parent_id` is updated and
-/// before the move's journal entry (module docs of [`super`], "Lock order").
+/// before the move's journal entry (module docs of [`super`], "Lock order"). The transaction
+/// holds the shared publication lock ([`lock_publications_shared`]) from its start.
 ///
 /// Any published item inside the moved subtree (`moved_root` and its live descendants) whose
 /// project folder is no longer one of its ancestors is removed from that publication, its public
@@ -483,10 +519,11 @@ pub(crate) async fn cleanup_after_move(
     moved_root: NodeId,
     outbox_updates: &mut Vec<RelationshipUpdate>,
 ) -> Result<()> {
+    // The caller holds the shared publication lock (`lock_publications_shared`), taken before
+    // its node locks; the exclusive mode here would deadlock two moves that both hold it shared.
     if !any_published(conn, ctx.tenant).await? {
         return Ok(());
     }
-    lock_publications(conn, ctx.tenant).await?;
     let mut all = load_all_locked(conn, ctx.tenant).await?;
     // Live subtree of the moved node.
     let moved_ids: Vec<Uuid> = sqlx::query_scalar(
@@ -552,7 +589,8 @@ pub(crate) async fn cleanup_after_move(
 }
 
 /// Runs inside `PgNodeStore::trash`'s transaction after `nodes.trashed_at` is set and before
-/// the trash's journal entry (module docs of [`super`], "Lock order").
+/// the trash's journal entry (module docs of [`super`], "Lock order"). The transaction holds the
+/// shared publication lock ([`lock_publications_shared`]) from its start.
 ///
 /// Any published item in `trashed_ids` is removed from its publication (and any publication whose
 /// project folder is in `trashed_ids` is set to `private` with no items), its public viewer tuple
@@ -567,10 +605,10 @@ pub(crate) async fn cleanup_after_trash(
     if trashed_ids.is_empty() {
         return Ok(());
     }
+    // The caller holds the shared publication lock (see `cleanup_after_move`).
     if !any_published(conn, ctx.tenant).await? {
         return Ok(());
     }
-    lock_publications(conn, ctx.tenant).await?;
     let mut all = load_all_locked(conn, ctx.tenant).await?;
     let trashed_set: HashSet<NodeId> = trashed_ids.iter().copied().collect();
     let mut clear_projects = HashSet::new();

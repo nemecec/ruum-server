@@ -42,6 +42,12 @@
 //! `403 public_apps_not_allowed`). A closed publication stays closed when the approval comes back:
 //! an owner or admin publishes again.
 //!
+//! The tuple deletions go through the outbox and can be late (SpiceDB down, a stuck row of the
+//! tenant). The gateway's session check does not wait for them: with the approval off, when
+//! `user:*` still gives every signed-in user `use` on the app, only a member of the tenant is
+//! admitted (`ruum_api::internal::gateway`, `stale_public_grant`; Kimi's independent review of V-1a
+//! round 2, finding 1).
+//!
 //! # Removals only lower access
 //!
 //! Unpublishing, switching away from `public`, moving out and trashing restore `platform` only
@@ -59,6 +65,23 @@
 //! until the commit: a save, a revocation, and the move and trash cleanups (which run before the
 //! node store writes `node.moved` / `node.trashed`). So no transaction holds the counter while it
 //! waits for the publication lock (Kimi re-check of T-199, finding 3).
+//!
+//! The lock also comes before every node lock of a save, a move and a trash (Kimi's independent
+//! review of V-1a round 2, finding 3). A save takes it exclusive, then the share locks on the item
+//! paths, then the project folder. A move or a trash takes it shared as the first statement of its
+//! transaction, then its node rows. Before, a save that held the share lock on an app and waited
+//! for the project folder deadlocked with a trash of that folder, which held the folder and waited
+//! for the app's row. Now one of them waits for the other before it locks any node row. Moves and
+//! trashes do not wait for each other (shared mode); their cleanups serialize on the row locks of
+//! `project_publications`, which they only update (only a save inserts a row).
+//!
+//! The full order per transaction:
+//! - save: publication lock (exclusive), item path rows (share), project folder, `apps` rows,
+//!   journal counter;
+//! - revocation: `tenant_app_settings` row, publication lock (exclusive), `project_publications`
+//!   rows, `apps` rows, journal counter;
+//! - move and trash: publication lock (shared), node rows, `project_publications` rows, `apps`
+//!   rows, journal counter.
 
 pub mod memory;
 pub mod postgres;

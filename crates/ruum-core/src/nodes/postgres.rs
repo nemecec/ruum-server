@@ -1149,6 +1149,9 @@ impl NodeStore for PgNodeStore {
             target = Some(t);
         }
         let mut t = self.begin(ctx).await?;
+        // The shared publication lock before any node lock (`crate::publication::postgres::
+        // lock_publications_shared`): a publication save takes it exclusive before its node locks.
+        crate::publication::postgres::lock_publications_shared(&mut t.tx, ctx.tenant).await?;
         let row = load(&mut t.tx, ctx.tenant, id, true).await?;
         if row.node.trashed_at.is_some() {
             return Err(rules::node_not_found());
@@ -1561,6 +1564,8 @@ impl NodeStore for PgNodeStore {
         }
         let windows = self.windows(ctx).await?;
         let mut t = self.begin(ctx).await?;
+        // The shared publication lock before any node lock (see `move_node`).
+        crate::publication::postgres::lock_publications_shared(&mut t.tx, ctx.tenant).await?;
         let row = load(&mut t.tx, ctx.tenant, id, true).await?;
         if row.node.trashed_at.is_some() {
             drop(t);
