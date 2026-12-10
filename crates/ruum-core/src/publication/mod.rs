@@ -47,7 +47,18 @@
 //! Unpublishing, switching away from `public`, moving out and trashing restore `platform` only
 //! when the app was `platform` before the publication and is still `public` now. They never raise
 //! an app to `public`: a person who lowered the app later keeps that decision, and a member or an
-//! agent who moves or trashes the app never makes it public (finding 2 of the same pass).
+//! agent who moves or trashes the app never makes it public (finding 2 of the same pass). Only an
+//! app that becomes public in a publication now is raised; an app that stays in a publication
+//! (also when a cleanup removes another item next to it) keeps the access a person gave it since.
+//! An owner or admin who wants a lowered app public again sets its access (`updateAppSettings`).
+//!
+//! # Lock order (Postgres)
+//!
+//! Every writer of `project_publications` takes the tenant's publication lock before its first
+//! journal entry, because `journal::postgres::append` locks the tenant's `journal_counters` row
+//! until the commit: a save, a revocation, and the move and trash cleanups (which run before the
+//! node store writes `node.moved` / `node.trashed`). So no transaction holds the counter while it
+//! waits for the publication lock (Kimi re-check of T-199, finding 3).
 
 pub mod memory;
 pub mod postgres;
@@ -317,9 +328,9 @@ pub fn tuple_diff(
 /// the same tenant.
 ///
 /// Returns `(new_previous_access, app_access_changes)`. A change to `public` only comes from an
-/// app newly published with audience `public` (the publisher is an owner or admin, checked by
-/// the service); every change of an app that leaves its last public publication is a change to
-/// `platform`.
+/// app that was not public in this publication before and is now (the publisher is an owner or
+/// admin, checked by the service); an app that stays is never raised again, and every change of
+/// an app that leaves its last public publication is a change to `platform`.
 pub fn app_access_plan(
     old_audience: Audience,
     old_items: &[PublicationItem],
@@ -374,7 +385,14 @@ pub fn app_access_plan(
             .or_else(|| current_access.get(&app_id).copied())
             .unwrap_or(Access::Platform);
         new_prev.insert(app_id, prev);
-        if current_access.get(&app_id).copied() != Some(Access::Public) {
+        // Only an app that becomes public in this publication now is raised (its publisher is
+        // an owner or admin, checked by the service). An app that stays in the publication is
+        // never raised again: a person may have lowered it to `platform` since, and a cleanup
+        // that removes another item (a move or trash by a member or an agent) keeps it in
+        // `new_public` (Kimi re-check of T-199, finding 1).
+        if !old_public.contains(&app_id)
+            && current_access.get(&app_id).copied() != Some(Access::Public)
+        {
             changes.push((app_id, Access::Public));
         }
     }

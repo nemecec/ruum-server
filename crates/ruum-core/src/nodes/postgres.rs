@@ -1218,6 +1218,12 @@ impl NodeStore for PgNodeStore {
                 }
             }
         }
+        // Before the move's journal entry: the publication lock comes before the tenant's
+        // journal counter in every transaction (`crate::publication` module docs, "Lock order").
+        if old_parent != req.parent_id {
+            crate::publication::postgres::cleanup_after_move(&mut t.tx, ctx, id, &mut t.updates)
+                .await?;
+        }
         let data = rules::moved_data(old_parent, req.parent_id, &row.node.name, &name);
         let change = Self::journal(
             &mut t,
@@ -1239,10 +1245,6 @@ impl NodeStore for PgNodeStore {
             &data,
         );
         Self::enqueue(&mut t, ds).await?;
-        if old_parent != req.parent_id {
-            crate::publication::postgres::cleanup_after_move(&mut t.tx, ctx, id, &mut t.updates)
-                .await?;
-        }
         self.commit(ctx, t).await?;
         let node = self.row(ctx, id).await?.node;
         Ok(Written {
@@ -1612,6 +1614,16 @@ impl NodeStore for PgNodeStore {
                     )));
             }
         }
+        // Before the trash's journal entry: the publication lock comes before the tenant's
+        // journal counter in every transaction (`crate::publication` module docs, "Lock order").
+        let trashed_ids: Vec<NodeId> = rows.iter().map(|r| NodeId(r.0)).collect();
+        crate::publication::postgres::cleanup_after_trash(
+            &mut t.tx,
+            ctx,
+            &trashed_ids,
+            &mut t.updates,
+        )
+        .await?;
         let node = load(&mut t.tx, ctx.tenant, id, false).await?.node;
         let data = rules::trashed_data(node.parent_id, &node.name, rows.len(), purge_after);
         let change = Self::journal(
@@ -1639,14 +1651,6 @@ impl NodeStore for PgNodeStore {
             &data,
         );
         Self::enqueue(&mut t, ds).await?;
-        let trashed_ids: Vec<NodeId> = rows.iter().map(|r| NodeId(r.0)).collect();
-        crate::publication::postgres::cleanup_after_trash(
-            &mut t.tx,
-            ctx,
-            &trashed_ids,
-            &mut t.updates,
-        )
-        .await?;
         self.commit(ctx, t).await?;
         Ok(Written {
             value: self.out(ctx, node).await?,
