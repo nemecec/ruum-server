@@ -1123,27 +1123,12 @@ impl PipelineIngest {
             None => Vec::new(),
         };
         if !out.is_empty() {
-            let counts = match &self.services {
-                Some(s) => {
-                    s.telemetry
-                        .monitor
-                        .prepare(
-                            s,
-                            identity,
-                            &mut out.logs,
-                            &matcher,
-                            &pseudonymizer,
-                            errors::Visitor::Workload(subject),
-                        )
-                        .await?
-                }
-                None => Default::default(),
-            };
             let bytes = out.byte_size();
             report.bytes = bytes as u64;
             // Meter first: when metering fails, nothing is stored (no stored telemetry without
-            // usage). A store failure after this charges bytes that were not stored; that is
-            // the safe side for budgets and hard caps (design 21.5).
+            // usage) and no error reaches an issue. A store failure after this charges bytes
+            // that were not stored; that is the safe side for budgets and hard caps (design
+            // 21.5). The monitoring attributes added below are not charged.
             self.usage
                 .record(UsageEvent {
                     tenant: identity.tenant,
@@ -1156,9 +1141,21 @@ impl PipelineIngest {
                 })
                 .await?;
             if let Some(s) = &self.services {
-                s.telemetry
-                    .monitor
-                    .write(s, self.store.as_ref(), &target, out, counts)
+                let monitor = &s.telemetry.monitor;
+                // Queue space first, so a busy queue leaves no issue write behind.
+                let reserved = monitor.reserve(s, identity, &out.logs).await?;
+                let counts = monitor
+                    .prepare(
+                        s,
+                        identity,
+                        &mut out.logs,
+                        &matcher,
+                        &pseudonymizer,
+                        errors::Visitor::Workload(subject),
+                    )
+                    .await?;
+                monitor
+                    .write(self.store.as_ref(), &target, out, counts, reserved)
                     .await?;
             } else {
                 self.store.write(&target, out).await?;
@@ -1175,6 +1172,10 @@ impl PipelineIngest {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct BrowserMeta {
     pub app_host: Option<String>,
+    /// The coarse browser family the gateway derived from the User-Agent (`Chrome`,
+    /// `Firefox`, `Safari`, `Edge`), from the request envelope, never from the body. Other
+    /// values are ignored. Older gateways omit it.
+    pub browser: Option<String>,
     /// Derived from `__Host-ruum_visit` (never the raw cookie value, never from the body).
     pub visit: String,
     /// The pairwise subject of the visitor (`pairwise:...` or `anonymous:...`), from the session.
@@ -1375,6 +1376,11 @@ impl PipelineIngest {
                         .attributes
                         .push(StoredAttribute::text(ATTR_USER, meta.user.clone()));
                 }
+                if let Some(family) = errors::browser_family(meta.browser.as_deref()) {
+                    stored
+                        .attributes
+                        .push(StoredAttribute::text(errors::BROWSER, family));
+                }
                 out.logs.push(stored);
             }
         }
@@ -1407,22 +1413,6 @@ impl PipelineIngest {
         }
 
         if !out.is_empty() {
-            let counts = match &self.services {
-                Some(s) => {
-                    s.telemetry
-                        .monitor
-                        .prepare(
-                            s,
-                            identity,
-                            &mut out.logs,
-                            &matcher,
-                            &pseudonymizer,
-                            errors::Visitor::Browser(meta),
-                        )
-                        .await?
-                }
-                None => Default::default(),
-            };
             let bytes = out.byte_size();
             report.bytes = bytes as u64;
             // Charged to the app, never a visitor (decision 0006-18, card G-2).
@@ -1438,9 +1428,20 @@ impl PipelineIngest {
                 })
                 .await?;
             if let Some(s) = &self.services {
-                s.telemetry
-                    .monitor
-                    .write(s, self.store.as_ref(), &target, out, counts)
+                let monitor = &s.telemetry.monitor;
+                let reserved = monitor.reserve(s, identity, &out.logs).await?;
+                let counts = monitor
+                    .prepare(
+                        s,
+                        identity,
+                        &mut out.logs,
+                        &matcher,
+                        &pseudonymizer,
+                        errors::Visitor::Browser(meta),
+                    )
+                    .await?;
+                monitor
+                    .write(self.store.as_ref(), &target, out, counts, reserved)
                     .await?;
             } else {
                 self.store.write(&target, out).await?;

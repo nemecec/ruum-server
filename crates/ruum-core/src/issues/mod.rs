@@ -31,6 +31,7 @@
 //! [`events`] (the `IssueEvents` trait that O-3a implements), [`limits`], and the hook points of
 //! later cards: [`reports`] and [`reveal`] (X-2) and [`errors`] (O-3a).
 
+pub(crate) mod admission;
 pub mod errors;
 pub mod events;
 pub mod limits;

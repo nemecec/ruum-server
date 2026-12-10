@@ -3682,3 +3682,108 @@ async fn monitoring_uses_the_published_private_map_before_hashing_and_storage() 
             .unwrap();
     assert!(!index.files.contains_key("bundle.js.map"));
 }
+
+/// Review of O-3a, finding 4: when a deployment declares source maps that were not read for a
+/// batch (here: the tenant's archive read of this interval went to another app), its errors
+/// with frames are stored with `ruum.issue.unmapped` and open no issue; an error without frames
+/// still opens one.
+#[tokio::test]
+async fn unread_source_maps_open_no_second_issue() {
+    use crate::issues::{IssueFilter, IssueSource, ListIssues};
+    use crate::telemetry::{self as t, Attribute, Batch, LogBody, LogRecord, Severity};
+
+    let mut w = world().await;
+    let gallery = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../gallery");
+    let templates =
+        crate::templates::DirTemplateSource::load(&gallery, &Default::default()).unwrap();
+    w.s.templates = Arc::new(crate::templates::TemplateService::new(Arc::new(templates)));
+    let mut ids = Vec::new();
+    for name in ["Mapped", "Second"] {
+        let app = w.app(name).await;
+        let site = w.folder(&format!("bundle-{name}"), &[
+            ("app.yaml", b"runtime: static\nstatic:\n  root: dist\ntelemetry:\n  source_maps: '**/*.map'\n"),
+            ("dist/index.html", INDEX), ("dist/bundle.js", b"save()"),
+            ("dist/bundle.js.map", include_bytes!("../../telemetry/errors/fixture.map")),
+        ]).await;
+        let preview = w.preview(app, site, None).await;
+        let Published::Live(live) = w.publish(&w.m(), app, preview.id).await.unwrap() else {
+            panic!("expected publish");
+        };
+        ids.push(t::SourceIdentity {
+            tenant: w.team.id,
+            app,
+            deployment: live.id,
+            environment: crate::runtime::Environment::Live,
+        });
+    }
+    let error = |stack: Option<&str>| LogRecord {
+        time: crate::now(),
+        severity: Severity::Error,
+        body: LogBody::Text("Cannot save order".into()),
+        attributes: match stack {
+            Some(s) => vec![Attribute::new("exception.stacktrace", s)],
+            None => vec![Attribute::new("exception.type", "SaveError")],
+        },
+    };
+    let minified = "at a (https://example.test/bundle.js:1:7)";
+    for id in &ids {
+        w.s.telemetry
+            .ingest(
+                &w.s,
+                id,
+                Batch {
+                    logs: vec![error(Some(minified)), error(None)],
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+    }
+    let groups = |app| {
+        let s = &w.s;
+        let o = w.o();
+        async move {
+            s.issues
+                .list(
+                    s,
+                    &o,
+                    ListIssues {
+                        filter: IssueFilter {
+                            app: Some(app),
+                            source: Some(IssueSource::Monitoring),
+                            ..Default::default()
+                        },
+                        ..Default::default()
+                    },
+                )
+                .await
+                .unwrap()
+                .items
+        }
+    };
+    // The first app read its maps: the mapped error and the frameless one.
+    let first = groups(ids[0].app).await;
+    assert_eq!(first.len(), 2);
+    assert!(
+        first
+            .iter()
+            .any(|i| i.content.fields.get("where") == Some(&serde_json::json!("src/orders.ts:42")))
+    );
+    // The second app's maps were not read: only the frameless error has an issue.
+    let second = groups(ids[1].app).await;
+    assert_eq!(second.len(), 1);
+    assert!(second[0].content.fields.get("where").is_none());
+    let stored =
+        w.s.telemetry
+            .store()
+            .read(w.team.id, &t::TelemetryFilter::app(ids[1].app))
+            .await
+            .unwrap();
+    let unmapped: Vec<_> = stored
+        .logs
+        .iter()
+        .filter(|l| t::attr(&l.attributes, "ruum.issue.unmapped").is_some())
+        .collect();
+    assert_eq!(unmapped.len(), 1);
+    assert!(t::attr(&unmapped[0].attributes, "ruum.issue.fingerprint").is_none());
+}

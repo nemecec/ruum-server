@@ -681,7 +681,12 @@ build and deploy events ──────────────────�
   a platform job shreds that user's pairwise end-user keys in every app of each tenant. It runs
   per tenant as the system, so no operation reads two tenants. A manager can start it for one end
   user of an app through an ops runbook in step 3 (an additive operation later). Pseudonyms stay
-  until `telemetry_days` ends; the privacy notice says so. Built by O-3b: database triggers on
+  until `telemetry_days` ends; the privacy notice says so. Error issues (card O-3a) keep no
+  pseudonym in the platform database: the user count of an issue is a fixed-size sketch
+  (`issues.error_users`, at most 256 63-bit hashes keyed per issue), so a person's hashes differ
+  between issues and cannot be looked up; the count is exact up to 256 users and an estimate
+  past that. The privacy notice says: "error counts keep an approximate number of affected
+  users, not who they are". Built by O-3b: database triggers on
   member removal and account deletion queue `telemetry_erasure_jobs`; the worker in
   `ruum-server` runs each shred in one tenant; the manager's entry is `ruum-server
   telemetry-shred` with the runbook `docs/ops/runbooks/telemetry.delete_end_user.md` (policy action

@@ -425,9 +425,11 @@ pub trait IssueStore: Send + Sync {
     /// has a row; returns whether it inserted.
     async fn insert_row(&self, row: &IssueRow) -> Result<bool>;
 
-    /// Serialize group admission across writers. The guard releases on cancellation.
+    /// Serialize group admission across writers. The guard releases on cancellation. Only a
+    /// batch with a fingerprint that has no group calls it.
     async fn lock_error_groups(&self, tenant: TenantId, app: NodeId) -> Result<Box<dyn Send>>;
-    /// Retry the same node when its creation commits before the provider creates its row.
+    /// Retry the same node when its creation commits before the provider creates its row. A
+    /// kept ID whose node is gone (purged, also by the previous release) is replaced.
     async fn monitoring_node(&self, tenant: TenantId, app: NodeId, fp: &str) -> Result<NodeId>;
     /// The project's Issues folder when present, or the folder containing the app.
     async fn monitoring_folder(&self, tenant: TenantId, app: NodeId) -> Result<Option<NodeId>>;
@@ -460,6 +462,8 @@ pub trait IssueStore: Send + Sync {
         batch_id: Uuid,
         batch: &super::errors::Counts,
     ) -> Result<()>;
+    /// Deletes the retry row of a counter worker that stops.
+    async fn retire_counter_writer(&self, tenant: TenantId, writer: Uuid) -> Result<()>;
 
     /// The row of an issue.
     async fn get(&self, tenant: TenantId, node: NodeId) -> Result<Option<IssueRow>>;

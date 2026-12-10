@@ -1190,3 +1190,49 @@ async fn long_secrets_bare_queries_any_cookie_and_touched_ipv6_never_reach_the_s
     }
     assert!(dump.contains(DROPPED_TOO_LONG), "{dump}");
 }
+
+/// Review of O-3a, finding 5: the gateway sends only the coarse browser family, in the request
+/// envelope; the core stores it as `ruum.browser.name`. A page's own `browser.name` field and
+/// the full User-Agent never reach the store.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_browser_family_comes_from_the_gateway_only() {
+    let w = World::new().await.unwrap();
+    let (t, a, u, host) = app_scene(&w).await;
+    let (cookies, _, _) = sign_in_cookies(&w, &u, &host).await;
+    let tid = World::tenant_id(&t).unwrap();
+    let aid = World::node_id(&a.id).unwrap();
+    let agent = "Mozilla/5.0 (X11; Linux x86_64; rv:140.0) Gecko/20100101 Firefox/140.0 uniq-g2b";
+    let now = ruum_core::now()
+        .format(&time::format_description::well_known::Rfc3339)
+        .unwrap();
+    let resp = send_req(
+        &w,
+        Req::post(&host, "/.ruum/v1/telemetry")
+            .header("Cookie", &cookies)
+            .header("User-Agent", agent)
+            .json(&json!({
+                "events": [{
+                    "kind": "error",
+                    "at": now,
+                    "message": "Cannot save order",
+                    "stack": format!("Error: Cannot save order\n    at save (https://{host}/app.js:3:7)"),
+                    "fields": { "browser.name": "ForgedBrowser" }
+                }]
+            })),
+    )
+    .await;
+    assert_eq!(resp.status, 202, "{}", resp.short_body());
+    let dump = String::from_utf8(w.telemetry_store.dump()).unwrap();
+    assert!(!dump.contains("ForgedBrowser"));
+    assert!(!dump.contains("uniq-g2b"));
+    let stored = w
+        .telemetry_store
+        .read(tid, &TelemetryFilter::app(aid))
+        .await
+        .unwrap();
+    assert_eq!(stored.logs.len(), 1);
+    assert_eq!(
+        attr(&stored.logs[0].attributes, "ruum.browser.name"),
+        Some(&StoredValue::Text("Firefox".into()))
+    );
+}

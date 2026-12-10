@@ -671,6 +671,7 @@ pub mod gateway {
         };
         let meta = BrowserMeta {
             app_host: req.app_host,
+            browser: req.browser,
             visit: req.visit,
             user: req.user,
         };

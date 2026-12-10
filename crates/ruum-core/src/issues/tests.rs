@@ -2674,6 +2674,7 @@ mod monitoring {
                 .unwrap();
         let meta = t::BrowserMeta {
             app_host: None,
+            browser: None,
             user: "pairwise:abcdefghijklmnopqrstuv".into(),
             visit: String::new(),
         };
@@ -2764,6 +2765,7 @@ mod monitoring {
                     Some(at - time::Duration::minutes(1)),
                     true,
                     &mut Default::default(),
+                    None,
                 )
                 .await
                 .unwrap();
@@ -2784,5 +2786,113 @@ mod monitoring {
                 .count(),
             7
         );
+    }
+
+    /// Review of O-3a, finding 3: a batch whose fingerprints all have groups never takes the
+    /// app's admission lock; only a new fingerprint does.
+    #[tokio::test]
+    async fn known_fingerprints_take_no_admission_lock() {
+        let w = world().await;
+        let id = source(&w).await;
+        send(&w, &id, &["first"]).await;
+        assert_eq!(w.s.telemetry.monitoring_admissions(), 1);
+        send(&w, &id, &["second", "third"]).await;
+        assert_eq!(w.s.telemetry.monitoring_admissions(), 1);
+        let rows = groups(&w, id.app).await;
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].counts.as_ref().unwrap().occurrences, 3);
+        let mut other = exception("fourth");
+        other.attributes[0] = Attribute::new("exception.type", "OtherError");
+        w.s.telemetry
+            .ingest(
+                &w.s,
+                &id,
+                Batch {
+                    logs: vec![other],
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(w.s.telemetry.monitoring_admissions(), 2);
+        assert_eq!(groups(&w, id.app).await.len(), 2);
+    }
+
+    /// Review of O-3a, finding 5: the browser of an issue event is the gateway's family from
+    /// the request envelope, only from the allow-list; a page's own `browser.name` or
+    /// `ruum.browser.name` never shows.
+    #[tokio::test]
+    async fn the_event_browser_is_the_gateway_family_only() {
+        let w = world().await;
+        let key = Uuid::now_v7().simple().to_string();
+        let proof =
+            t::source::BrowserSourceAuthenticator::with_token(SecretValue::new(key.clone()))
+                .authenticate(Some(&t::source::BearerToken::new(key)))
+                .unwrap();
+        let mut seen = Vec::new();
+        for family in [Some("Firefox"), Some("Netscape"), None] {
+            let id = source(&w).await;
+            let meta = t::BrowserMeta {
+                app_host: None,
+                browser: family.map(str::to_owned),
+                user: "pairwise:abcdefghijklmnopqrstuv".into(),
+                visit: String::new(),
+            };
+            let mut record = exception("value");
+            record.attributes.extend([
+                Attribute::new("browser.name", "Forged"),
+                Attribute::new("ruum.browser.name", "Edge"),
+                Attribute::new("user_agent.original", "Mozilla/5.0 (forged) Full/1.0"),
+            ]);
+            let input = t::BrowserBatchInput {
+                logs: vec![t::BrowserLogInput {
+                    record,
+                    kind: "error".into(),
+                    route: None,
+                    trace_id: None,
+                }],
+                ..Default::default()
+            };
+            w.s.telemetry
+                .ingest_browser(&w.s, &proof, &id, &meta, input, Arc::new(vec![]))
+                .await
+                .unwrap();
+            let issue = groups(&w, id.app).await.pop().unwrap();
+            let events =
+                w.s.issues
+                    .events_of(&w.s, &w.o(), issue.node.id, PageRequest::default())
+                    .await
+                    .unwrap();
+            assert_eq!(events.items.len(), 1);
+            assert!(!events.items[0].to_string().contains("Forged"));
+            seen.push(events.items[0]["browser"].clone());
+        }
+        assert_eq!(seen, vec![json!("Firefox"), json!(null), json!(null)]);
+    }
+
+    /// Kimi re-check 4, finding 4: the same error type gives the same group before and after
+    /// a person confirms `exception.type` as `normal`.
+    #[tokio::test]
+    async fn confirming_the_type_field_keeps_the_group() {
+        let w = world().await;
+        let id = source(&w).await;
+        send(&w, &id, &["before"]).await;
+        w.s.telemetry
+            .confirm_fields(
+                &w.s,
+                &w.o(),
+                id.app,
+                vec![crate::telemetry::query::ConfirmItem {
+                    field: "exception.type".into(),
+                    kind: "log_field".into(),
+                    class: "normal".into(),
+                }],
+            )
+            .await
+            .unwrap();
+        send(&w, &id, &["after"]).await;
+        let rows = groups(&w, id.app).await;
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].counts.as_ref().unwrap().occurrences, 2);
     }
 }

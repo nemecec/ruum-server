@@ -33,7 +33,8 @@ struct Inner {
     reports: BTreeMap<(TenantId, NodeId), FullReportRow>,
     reveal_requests: BTreeMap<(TenantId, NodeId), Vec<RevealRequestRow>>,
     files: BTreeMap<(TenantId, NodeId, String), NodeId>,
-    users: BTreeMap<(TenantId, NodeId), std::collections::BTreeSet<String>>,
+    /// The distinct-user sketch of each error group (`issues.error_users`).
+    users: BTreeMap<(TenantId, NodeId), Vec<i64>>,
     batches: BTreeMap<(TenantId, uuid::Uuid), uuid::Uuid>,
     budgets: BTreeMap<(TenantId, NodeId), (i64, Vec<String>)>,
 }
@@ -43,7 +44,7 @@ pub struct MemoryIssueStore {
     nodes: Arc<MemoryNodeStore>,
     typed: Arc<MemoryTypedNodeStore>,
     journal: Arc<MemoryJournal>,
-    admission: Vec<Arc<tokio::sync::Mutex<()>>>,
+    admission: super::admission::Admission,
     inner: Mutex<Inner>,
 }
 
@@ -57,9 +58,7 @@ impl MemoryIssueStore {
             nodes,
             typed,
             journal,
-            admission: (0..64)
-                .map(|_| Arc::new(tokio::sync::Mutex::new(())))
-                .collect(),
+            admission: super::admission::Admission::new(2),
             inner: Mutex::new(Inner::default()),
         }
     }
@@ -113,17 +112,19 @@ impl IssueStore for MemoryIssueStore {
         Ok(true)
     }
 
-    async fn lock_error_groups(&self, _tenant: TenantId, app: NodeId) -> Result<Box<dyn Send>> {
-        let shard = app.0.as_u128() as usize % self.admission.len();
-        Ok(Box::new(self.admission[shard].clone().lock_owned().await))
+    async fn lock_error_groups(&self, tenant: TenantId, app: NodeId) -> Result<Box<dyn Send>> {
+        Ok(Box::new(self.admission.enter(tenant, app).await))
     }
 
     async fn monitoring_node(&self, tenant: TenantId, app: NodeId, fp: &str) -> Result<NodeId> {
-        Ok(*self
-            .lock()
-            .files
-            .entry((tenant, app, fp.into()))
-            .or_default())
+        let key = (tenant, app, fp.to_owned());
+        let kept = self.lock().files.get(&key).copied();
+        // Not created yet, or gone: a purge by the previous release keeps the entry.
+        let id = kept
+            .filter(|id| self.nodes.peek(*id).is_some_and(|n| n.tenant_id == tenant))
+            .unwrap_or_else(NodeId::new);
+        self.lock().files.insert(key, id);
+        Ok(id)
     }
 
     async fn monitoring_folder(&self, tenant: TenantId, app: NodeId) -> Result<Option<NodeId>> {
@@ -236,18 +237,22 @@ impl IssueStore for MemoryIssueStore {
         if !st.rows.contains_key(&key) {
             return Ok(());
         }
-        let users = st.users.entry(key).or_default();
-        users.extend(b.users.iter().cloned());
-        let n = users.len();
+        let sketch = st.users.entry(key).or_default();
+        let n = super::errors::merge_users(sketch, node, &b.users);
         let r = st.rows.get_mut(&key).expect("row checked under lock");
         if r.first_seen_at.is_none_or(|t| b.first < t) {
             r.first_version_id = b.version;
         }
         r.first_seen_at = Some(r.first_seen_at.map_or(b.first, |t| t.min(b.first)));
         r.last_seen_at = Some(r.last_seen_at.map_or(b.last, |t| t.max(b.last)));
-        r.users = i32::try_from(n).unwrap_or(i32::MAX);
+        r.users = n;
         r.occurrences += b.n;
         super::errors::merge_hours(&mut r.hours, &b.hours, crate::now());
+        Ok(())
+    }
+
+    async fn retire_counter_writer(&self, tenant: TenantId, writer: uuid::Uuid) -> Result<()> {
+        self.lock().batches.remove(&(tenant, writer));
         Ok(())
     }
 

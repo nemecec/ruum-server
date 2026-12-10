@@ -550,6 +550,7 @@ pub fn cases() -> Vec<Case> {
                             &source,
                             &BrowserMeta {
                                 app_host: None,
+                                browser: None,
                                 user: "pairwise:abcdefghijklmnopqrstuv".into(),
                                 visit: String::new(),
                             },
