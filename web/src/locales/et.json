@@ -1088,8 +1088,8 @@
       "issues.mutedUntil": "machine:feeb7cc7",
       "issues.new": "machine:3484d10f",
       "issues.parentIssueLink": "machine:3239a88c",
-      "issues.privacy.hidden": "machine:f138eb74",
-      "issues.privacy.standin": "machine:6061a485",
+      "issues.privacy.hidden": "machine:a60c7f4c",
+      "issues.privacy.standin": "machine:f1c3cb4c",
       "issues.regressedNote": "machine:c595008e",
       "issues.reload": "machine:ca0b323a",
       "issues.report.browser": "machine:d31de1a5",
@@ -1548,7 +1548,9 @@
       "versions.size": "agent-reviewed:258b4ec2",
       "versions.title": "agent-reviewed:498bb3f4",
       "versions.unnamed": "agent-reviewed:030f6a48",
-      "versions.when.recent": "agent-reviewed:86d2d50b"
+      "versions.when.recent": "agent-reviewed:86d2d50b",
+      "issues.privacy.standinTitle": "machine:f895d07c",
+      "issues.edit.fieldsLocked": "machine:ba6a0eaf"
     }
   },
   "messages": {
@@ -2623,8 +2625,8 @@
     "issues.mutedUntil": "Vaigistatud kuni {date}",
     "issues.new": "Uus teema",
     "issues.parentIssueLink": "Ava rühmateema",
-    "issues.privacy.hidden": "{cls, select, secret {Peidetud (salajane)} personal {Peidetud (isikuandmed)} other {Peidetud}}",
-    "issues.privacy.standin": "Asendusväärtus {id}",
+    "issues.privacy.hidden": "{cls, select, secret {peidetud: salajane} personal {peidetud: isikuandmed} other {peidetud}}",
+    "issues.privacy.standin": "isik {id}",
     "issues.regressedNote": "See viga tuli pärast sulgemist tagasi.",
     "issues.reload": "Laadi teema uuesti",
     "issues.report.browser": "Brauser",
@@ -3083,6 +3085,8 @@
     "versions.size": "· {size}",
     "versions.title": "Faili {name} versioonid",
     "versions.unnamed": "Versiooni nimi eemaldati.",
-    "versions.when.recent": "{when} ({time})"
+    "versions.when.recent": "{when} ({time})",
+    "issues.privacy.standinTitle": "Isikuandme asendusväärtus: {id}. Sama väärtus saab alati sama asendusväärtuse.",
+    "issues.edit.fieldsLocked": "Osa üksikasjadest on sinu eest peidetud, seega saad siin muuta ainult pealkirja ja kirjeldust."
   }
 }

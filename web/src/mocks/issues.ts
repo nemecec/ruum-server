@@ -288,7 +288,7 @@ function seed(): Map<string, StoredIssue> {
         deployment_id: appIds.live2,
         route: '/plants',
         browser: 'Firefox 133',
-        user: { $ruum: 'pseudonym', id: '8f3a91' },
+        user: { $ruum: 'pseudonym', id: 'p_8f3a91' },
         trace_id: '4bf92f3577b34da6a3ce929d0e0e4736',
         error: {
           type: 'TypeError',
@@ -305,7 +305,7 @@ function seed(): Map<string, StoredIssue> {
         deployment_id: appIds.live2,
         route: '/plants',
         browser: 'Safari 18',
-        user: { $ruum: 'pseudonym', id: '2c71d0' },
+        user: { $ruum: 'pseudonym', id: 'p_2c71d0' },
         trace_id: '7a11c3d90012ab44890123456789abcd',
         error: {
           type: 'TypeError',
@@ -344,7 +344,7 @@ function seed(): Map<string, StoredIssue> {
       trend: [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 1, 2, 0],
     },
     report: {
-      reporter: { pseudonym: { $ruum: 'pseudonym', id: '2c71d0' }, email_given: true, member: false },
+      reporter: { pseudonym: { $ruum: 'pseudonym', id: 'p_2c71d0' }, email_given: true, member: false },
       route: '/plants/notes',
       browser: 'Firefox 133',
       screen: '1280x800',
@@ -636,6 +636,7 @@ export const issueHandlers: HttpHandler[] = [
       stored.content.title = t
       node.name = t.slice(0, 120)
     }
+    const statusBefore = stored.content.status
     if (body.status !== undefined) stored.content.status = body.status
     if (body.body !== undefined) stored.content.body = body.body
     if (body.fields !== undefined) stored.content.fields = body.fields
@@ -656,7 +657,12 @@ export const issueHandlers: HttpHandler[] = [
     node.revision += 1
     node.updated_at = now()
     node.updated_by = byUser()
-    return { issue: toView(stored, node), change: record('issue.status_changed', node.id, tenant, { status: stored.content.status }) }
+    // `version.created` always; `issue.status_changed` when the status changed (contracts/openapi.yaml).
+    const change =
+      statusBefore !== stored.content.status
+        ? record('issue.status_changed', node.id, tenant, { from: statusBefore, to: stored.content.status })
+        : record('version.created', node.id, tenant, {})
+    return { issue: toView(stored, node), change }
   }),
 
   // ------------------------------------------------------------------ listIssueEvents
