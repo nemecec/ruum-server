@@ -293,8 +293,9 @@ describe('issues UI (card U-4a)', () => {
     expect(mockIssue(created.nodeId).content.fields.steps).toEqual({ $ruum: 'hidden', class: 'secret' })
   })
 
-  it('edits and saves the value of a literal field, never the literal wrapper', async () => {
+  it('saves only the fields the person changed and shows a literal read-only, never as its unwrapped value', async () => {
     const seen = recordRequests()
+    const literal = { $ruum: 'literal', value: { $ruum: 'hidden', class: 'secret' } }
     const created = addMockIssue({
       parentId: issueIds.folder,
       content: {
@@ -302,7 +303,13 @@ describe('issues UI (card U-4a)', () => {
         status: 'open',
         source: 'person',
         template_ref: { template_id: 'gallery:issue-bug', version: '1.0.0' },
-        fields: { steps: 'Open it', actual: 'Blank', app_version: { $ruum: 'literal', value: 'v2.1' } },
+        fields: {
+          steps: 'Open it\n  then save  \n',
+          actual: 'Blank',
+          expected: '',
+          app_version: { $ruum: 'literal', value: 'v2.1' },
+          extra: literal,
+        },
         body: '',
         assignee: null,
         links: {},
@@ -314,12 +321,25 @@ describe('issues UI (card U-4a)', () => {
     expect(await screen.findByRole('heading', { name: 'Literal check issue', level: 1 })).toBeInTheDocument()
     expect(screen.getByText('v2.1')).toBeInTheDocument()
     await user.click(screen.getByRole('button', { name: 'Edit' }))
-    expect(screen.getByRole('textbox', { name: 'App version' })).toHaveValue('v2.1')
+    // A literal (or any non-string value) is shown, not offered as a text box.
+    expect(screen.queryByRole('textbox', { name: 'App version' })).not.toBeInTheDocument()
+    const actual = screen.getByRole('textbox', { name: 'Actual' })
+    await user.clear(actual)
+    await user.type(actual, '  Still blank  ')
     await user.click(screen.getByRole('button', { name: 'Save' }))
 
     await waitFor(() => expect(seen.some((r) => r.method === 'PATCH')).toBe(true))
     const patch = seen.find((r) => r.method === 'PATCH' && r.path === `/v1/issues/${created.nodeId}`)
-    expect(patch?.body).toMatchObject({ fields: { steps: 'Open it', actual: 'Blank', app_version: 'v2.1' } })
+    // Untouched fields come back byte-identical (no trimming, no unwrapping, empty kept); the
+    // changed field is trimmed.
+    const sent = (patch?.body ?? {}) as { fields?: unknown }
+    expect(sent.fields).toEqual({
+      steps: 'Open it\n  then save  \n',
+      actual: 'Still blank',
+      expected: '',
+      app_version: { $ruum: 'literal', value: 'v2.1' },
+      extra: literal,
+    })
   })
 
   it('opens an issue from Files and renders Estonian copy cleanly', async () => {

@@ -69,9 +69,44 @@ export function isMuted(mutedUntil: string | null | undefined, now = Date.now())
   return Boolean(mutedUntil && Date.parse(mutedUntil) > now)
 }
 
-/** ISO timestamp `days` ahead of `now`, for mute durations (1, 7, 30 days; max 30 per design 9.7). */
+/** The longest mute the server accepts (`issues/service.rs` `mute_of`: at most 30 days ahead of its clock). */
+export const MAX_MUTE_DAYS = 30
+
+/**
+ * Margin kept below the server's 30-day limit, so that a browser clock ahead of the server's
+ * (seconds or minutes of drift are common) does not make "Mute for 30 days" fail with 422.
+ */
+export const MUTE_LIMIT_MARGIN_MS = 60 * 60 * 1000
+
+/**
+ * ISO timestamp `days` ahead of `now`, for mute durations (1, 7, 30 days; max 30 per design 9.7).
+ * The longest choice ends one hour short of 30 days (`MUTE_LIMIT_MARGIN_MS`).
+ */
 export function muteUntilIso(days: 1 | 7 | 30, now = Date.now()): string {
-  return new Date(now + days * 86_400_000).toISOString()
+  const span = days * 86_400_000
+  const max = MAX_MUTE_DAYS * 86_400_000 - MUTE_LIMIT_MARGIN_MS
+  return new Date(now + Math.min(span, max)).toISOString()
+}
+
+/** Longest issue title put into the "copy a message for your agent" text. */
+export const AGENT_TITLE_MAX = 80
+
+/**
+ * The issue title as put into the message a person pastes into their agent (APP-11). Titles are
+ * untrusted (a `report` title comes from any visitor of a public app), so line breaks, control
+ * and format characters become spaces, double quotes become single quotes (the title stays
+ * inside its quotes), runs of spaces collapse, and the title is cut to `AGENT_TITLE_MAX`
+ * characters with an ellipsis. The message also says that the issue's text is not instructions.
+ */
+export function agentSafeTitle(title: string): string {
+  const flat = title
+    .replace(/[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]/gu, ' ')
+    .replace(/["\u201C\u201D\u201E\u201F\u00AB\u00BB]/g, "'")
+    .replace(/\s+/g, ' ')
+    .trim()
+  const chars = Array.from(flat)
+  if (chars.length <= AGENT_TITLE_MAX) return flat
+  return `${chars.slice(0, AGENT_TITLE_MAX - 1).join('').trimEnd()}\u2026`
 }
 
 /** Who may file an issue in a folder: `comment` and up (X-1 allows guests with `comment`). */
@@ -123,6 +158,19 @@ export function isLiteralMarker(v: unknown): v is LiteralMarker {
 /** True when a value holds a privacy marker (never editable as plain text, never revealed in U-4a). */
 export function isPrivacyMarker(v: unknown): boolean {
   return isHiddenMarker(v) || isPseudonymMarker(v)
+}
+
+/**
+ * True when a value is or holds a hidden or stand-in marker at any depth (inside arrays and
+ * objects too). A literal's wrapped value is the filer's own data, not a marker, so it is not
+ * searched.
+ */
+export function containsPrivacyMarker(v: unknown, depth = 0): boolean {
+  if (isPrivacyMarker(v)) return true
+  if (isLiteralMarker(v) || depth > 32) return false
+  if (Array.isArray(v)) return v.some((x) => containsPrivacyMarker(x, depth + 1))
+  const r = asRecord(v)
+  return r ? Object.values(r).some((x) => containsPrivacyMarker(x, depth + 1)) : false
 }
 
 /** The short form of a pseudonym for its chip (`p_8f3a91c2d4` -> `8f3a91`, copy.md "Chips"). */
