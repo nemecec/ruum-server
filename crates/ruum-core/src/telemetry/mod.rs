@@ -726,8 +726,7 @@ pub fn counts_for_rollback(r: &StoredLog) -> bool {
         && attr(&r.attributes, ATTR_ROLLBACK_SIGNAL) != Some(&StoredValue::Bool(false))
 }
 
-/// The attribute of a log record that holds its trace ID (the OTLP log record's own trace ID
-/// is not kept by the mapping yet; the Node SDK writes this attribute).
+/// The OTLP log's trace ID or the Node SDK's correlation attribute.
 pub const LOG_TRACE_ID: &str = "trace_id";
 
 /// Whether `s` is an OTel trace ID in the form of the contract (`^[0-9a-f]{32}$`).
@@ -1015,6 +1014,7 @@ pub(crate) fn hmac_sha256(key: &[u8], msg: &[u8]) -> [u8; 32] {
 /// [`TelemetryIngest`] for any store: reads the classes, the tenant key and the secrets, runs
 /// [`classify::process`], writes the result and meters the bytes.
 pub struct PipelineIngest {
+    services: Option<crate::Services>,
     store: Arc<dyn TelemetryStore>,
     classes: Arc<dyn FieldClassSource>,
     secrets: Arc<dyn SecretSource>,
@@ -1036,6 +1036,7 @@ impl PipelineIngest {
         usage: Arc<dyn UsageSink>,
     ) -> Self {
         PipelineIngest {
+            services: None,
             store,
             classes,
             secrets,
@@ -1101,6 +1102,7 @@ impl PipelineIngest {
         let pseudonymizer = HmacPseudonymizer::new(source_telemetry_key(&tenant_key, identity));
         let secret_values = self.secrets.secrets(identity).await?;
         let matcher = secrets::SecretMatcher::new(secret_values.iter().map(|s| s.expose()));
+        let subject = visit.as_ref().map(|(_, v, _)| v.subject());
         let visit = visit.filter(|(_, _, days)| *days > 0);
         let mut captured = raw_copy::CapturedBatch::default();
         let (mut out, mut report) = classify::classify_batch(
@@ -1121,6 +1123,22 @@ impl PipelineIngest {
             None => Vec::new(),
         };
         if !out.is_empty() {
+            let counts = match &self.services {
+                Some(s) => {
+                    s.telemetry
+                        .monitor
+                        .prepare(
+                            s,
+                            identity,
+                            &mut out.logs,
+                            &matcher,
+                            &pseudonymizer,
+                            errors::Visitor::Workload(subject),
+                        )
+                        .await?
+                }
+                None => Default::default(),
+            };
             let bytes = out.byte_size();
             report.bytes = bytes as u64;
             // Meter first: when metering fails, nothing is stored (no stored telemetry without
@@ -1137,7 +1155,14 @@ impl PipelineIngest {
                     at: crate::now(),
                 })
                 .await?;
-            self.store.write(&target, out).await?;
+            if let Some(s) = &self.services {
+                s.telemetry
+                    .monitor
+                    .write(s, self.store.as_ref(), &target, out, counts)
+                    .await?;
+            } else {
+                self.store.write(&target, out).await?;
+            }
         }
         Ok((report, records))
     }
@@ -1149,6 +1174,7 @@ impl PipelineIngest {
 /// body.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct BrowserMeta {
+    pub app_host: Option<String>,
     /// Derived from `__Host-ruum_visit` (never the raw cookie value, never from the body).
     pub visit: String,
     /// The pairwise subject of the visitor (`pairwise:...` or `anonymous:...`), from the session.
@@ -1381,6 +1407,22 @@ impl PipelineIngest {
         }
 
         if !out.is_empty() {
+            let counts = match &self.services {
+                Some(s) => {
+                    s.telemetry
+                        .monitor
+                        .prepare(
+                            s,
+                            identity,
+                            &mut out.logs,
+                            &matcher,
+                            &pseudonymizer,
+                            errors::Visitor::Browser(meta),
+                        )
+                        .await?
+                }
+                None => Default::default(),
+            };
             let bytes = out.byte_size();
             report.bytes = bytes as u64;
             // Charged to the app, never a visitor (decision 0006-18, card G-2).
@@ -1395,7 +1437,14 @@ impl PipelineIngest {
                     at: crate::now(),
                 })
                 .await?;
-            self.store.write(&target, out).await?;
+            if let Some(s) = &self.services {
+                s.telemetry
+                    .monitor
+                    .write(s, self.store.as_ref(), &target, out, counts)
+                    .await?;
+            } else {
+                self.store.write(&target, out).await?;
+            }
         }
         Ok(report)
     }

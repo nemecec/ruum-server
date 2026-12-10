@@ -30,17 +30,21 @@ use uuid::Uuid;
 /// See the module docs.
 pub struct PgIssueStore {
     pool: PgPool,
+    locks: std::sync::OnceLock<PgPool>,
 }
 
 impl PgIssueStore {
     pub fn new(pool: PgPool) -> Self {
-        Self { pool }
+        Self {
+            pool,
+            locks: Default::default(),
+        }
     }
 }
 
 const COLS: &str = "i.tenant_id, i.node_id, i.status, i.source, i.template_id, \
     i.template_version, i.app_node_id, i.fingerprint, i.parent_issue_id, i.deployment_id, \
-    i.assignee_kind, i.assignee_id, i.occurrences, i.users, i.first_seen_at, i.last_seen_at, \
+    i.assignee_kind, i.assignee_id, i.occurrences, i.error_hours, i.users, i.first_seen_at, i.last_seen_at, \
     i.first_version_id, i.muted_until, i.closed_at, i.updated_at";
 
 fn row_of(r: &sqlx::postgres::PgRow) -> Result<IssueRow> {
@@ -70,6 +74,9 @@ fn row_of(r: &sqlx::postgres::PgRow) -> Result<IssueRow> {
         deployment_id: r.try_get("deployment_id")?,
         assignee,
         occurrences: r.try_get("occurrences")?,
+        hours: r
+            .try_get::<sqlx::types::Json<super::errors::HourlyCounts>, _>("error_hours")?
+            .0,
         users: r.try_get("users")?,
         first_seen_at: r.try_get("first_seen_at")?,
         last_seen_at: r.try_get("last_seen_at")?,
@@ -217,6 +224,181 @@ impl IssueStore for PgIssueStore {
         let inserted = insert(&mut tx, row).await?;
         tx.commit().await?;
         Ok(inserted)
+    }
+
+    async fn lock_error_groups(&self, tenant: TenantId, app: NodeId) -> Result<Box<dyn Send>> {
+        // A holder must still be able to acquire a connection for the issue write.
+        let pool = self.locks.get_or_init(|| {
+            sqlx::postgres::PgPoolOptions::new()
+                .max_connections(4)
+                .min_connections(0)
+                .idle_timeout(std::time::Duration::from_secs(60))
+                .connect_lazy_with((*self.pool.connect_options()).clone())
+        });
+        let mut tx = pool.begin().await?;
+        sqlx::query("select pg_advisory_xact_lock(hashtextextended($1, 0))")
+            .bind(format!("monitoring/{tenant}/{app}"))
+            .execute(&mut *tx)
+            .await?;
+        Ok(Box::new(tx))
+    }
+
+    async fn monitoring_node(&self, tenant: TenantId, app: NodeId, fp: &str) -> Result<NodeId> {
+        let mut tx = begin_tenant(&self.pool, tenant).await?;
+        let id: Uuid = sqlx::query_scalar("insert into issue_monitoring_files
+            (tenant_id,app_node_id,fingerprint,node_id) values ($1,$2,$3,$4)
+            on conflict (tenant_id,app_node_id,fingerprint) do update set fingerprint=excluded.fingerprint
+            returning node_id").bind(tenant.0).bind(app.0).bind(fp).bind(NodeId::new().0)
+            .fetch_one(&mut *tx).await?;
+        tx.commit().await?;
+        Ok(NodeId(id))
+    }
+
+    async fn monitoring_folder(&self, tenant: TenantId, app: NodeId) -> Result<Option<NodeId>> {
+        let mut tx = begin_tenant(&self.pool, tenant).await?;
+        let id: Option<Uuid> = sqlx::query_scalar(
+            "select coalesce((select f.id from nodes f where f.tenant_id = a.tenant_id
+                 and f.parent_id = a.parent_id and f.kind = 'folder' and lower(f.name) = 'issues'
+                 and f.trashed_at is null limit 1), a.parent_id)
+             from nodes a where a.tenant_id = $1 and a.id = $2 and a.type = $3 and a.trashed_at is null"
+        ).bind(tenant.0).bind(app.0).bind(crate::apps::NODE_TYPE).fetch_optional(&mut *tx).await?;
+        tx.commit().await?;
+        Ok(id.map(NodeId))
+    }
+
+    async fn error_group(
+        &self,
+        tenant: TenantId,
+        app: NodeId,
+        fp: &str,
+    ) -> Result<Option<IssueRow>> {
+        let mut tx = begin_tenant(&self.pool, tenant).await?;
+        let row = sqlx::query(sqlx::AssertSqlSafe(format!(
+            "select {COLS} from issues i where i.tenant_id = $1
+             and i.app_node_id = $2 and i.source = 'monitoring' and i.fingerprint = $3"
+        )))
+        .bind(tenant.0)
+        .bind(app.0)
+        .bind(fp)
+        .fetch_optional(&mut *tx)
+        .await?;
+        tx.commit().await?;
+        row.as_ref().map(row_of).transpose()
+    }
+
+    async fn publish_children(
+        &self,
+        tenant: TenantId,
+        app: NodeId,
+        deployment: Uuid,
+        limit: i64,
+    ) -> Result<Vec<IssueRow>> {
+        let mut tx = begin_tenant(&self.pool, tenant).await?;
+        let rows = sqlx::query(sqlx::AssertSqlSafe(format!(
+            "select {COLS} from issues i where i.tenant_id = $1
+             and i.app_node_id = $2 and i.source = 'monitoring' and i.deployment_id = $3
+             and i.parent_issue_id is null and i.fingerprint not like 'e%'
+             and exists (select 1 from nodes n where n.tenant_id=i.tenant_id and n.id=i.node_id and n.trashed_at is null)
+             limit $4"
+        )))
+        .bind(tenant.0)
+        .bind(app.0)
+        .bind(deployment)
+        .bind(limit)
+        .fetch_all(&mut *tx)
+        .await?;
+        tx.commit().await?;
+        rows.iter().map(row_of).collect()
+    }
+
+    async fn browser_slot(
+        &self,
+        tenant: TenantId,
+        app: NodeId,
+        hour: i64,
+        fp: &str,
+    ) -> Result<bool> {
+        let mut tx = begin_tenant(&self.pool, tenant).await?;
+        let row = sqlx::query(
+            "select hour, fingerprints from issue_browser_budget
+            where tenant_id=$1 and app_node_id=$2",
+        )
+        .bind(tenant.0)
+        .bind(app.0)
+        .fetch_optional(&mut *tx)
+        .await?;
+        let mut slots: Vec<String> = Vec::new();
+        if let Some(row) = row {
+            let previous: i64 = row.try_get("hour")?;
+            if previous > hour {
+                return Ok(false);
+            }
+            if previous == hour {
+                slots = row.try_get("fingerprints")?;
+                if slots.iter().any(|f| f == fp) {
+                    return Ok(true);
+                }
+                if slots.len() >= super::errors::BROWSER_CAP {
+                    return Ok(false);
+                }
+            }
+        }
+        slots.push(fp.to_owned());
+        sqlx::query(
+            "insert into issue_browser_budget (tenant_id,app_node_id,hour,fingerprints)
+            values ($1,$2,$3,$4) on conflict (tenant_id,app_node_id) do update
+            set hour=excluded.hour, fingerprints=excluded.fingerprints",
+        )
+        .bind(tenant.0)
+        .bind(app.0)
+        .bind(hour)
+        .bind(slots)
+        .execute(&mut *tx)
+        .await?;
+        tx.commit().await?;
+        Ok(true)
+    }
+
+    async fn count_errors(
+        &self,
+        tenant: TenantId,
+        node: NodeId,
+        writer: uuid::Uuid,
+        batch: uuid::Uuid,
+        b: &super::errors::Counts,
+    ) -> Result<()> {
+        let mut tx = begin_tenant(&self.pool, tenant).await?;
+        let fresh = sqlx::query("insert into issue_counter_workers (tenant_id,writer,last_batch)
+             values ($1,$2,$3) on conflict (tenant_id,writer) do update set last_batch=excluded.last_batch
+             where issue_counter_workers.last_batch <> excluded.last_batch")
+            .bind(tenant.0).bind(writer).bind(batch).execute(&mut *tx).await?.rows_affected();
+        if fresh == 0 {
+            return Ok(());
+        }
+        let previous: Option<sqlx::types::Json<super::errors::HourlyCounts>> = sqlx::query_scalar(
+            "select error_hours from issues where tenant_id=$1 and node_id=$2 for update",
+        )
+        .bind(tenant.0)
+        .bind(node.0)
+        .fetch_optional(&mut *tx)
+        .await?;
+        let Some(mut hours) = previous else {
+            return Ok(());
+        };
+        super::errors::merge_hours(&mut hours.0, &b.hours, crate::now());
+        let users: Vec<_> = b.users.iter().cloned().collect();
+        sqlx::query("with added as (
+              insert into issue_seen_users (tenant_id,node_id,pseudonym)
+              select i.tenant_id,i.node_id,p from issues i cross join unnest($3::text[]) as p
+              where i.tenant_id=$1 and i.node_id=$2 on conflict do nothing returning 1)
+            update issues set error_hours=$8, occurrences=occurrences+$4, users=users+(select count(*)::int from added),
+              first_version_id=case when first_seen_at is null or first_seen_at > $5 then $7 else first_version_id end,
+              first_seen_at=least(first_seen_at,$5), last_seen_at=greatest(last_seen_at,$6)
+            where tenant_id=$1 and node_id=$2")
+            .bind(tenant.0).bind(node.0).bind(users).bind(b.n).bind(b.first).bind(b.last)
+            .bind(b.version).bind(hours).execute(&mut *tx).await?;
+        tx.commit().await?;
+        Ok(())
     }
 
     async fn get(&self, tenant: TenantId, node: NodeId) -> Result<Option<IssueRow>> {
@@ -1038,6 +1220,11 @@ impl IssueStore for PgIssueStore {
 
     async fn remove(&self, tenant: TenantId, node: NodeId) -> Result<()> {
         let mut tx = begin_tenant(&self.pool, tenant).await?;
+        sqlx::query("delete from issue_monitoring_files where tenant_id=$1 and node_id=$2")
+            .bind(tenant.0)
+            .bind(node.0)
+            .execute(&mut *tx)
+            .await?;
         for sql in [
             "delete from issue_reveal_requests where tenant_id = $1 and issue_node_id = $2",
             "delete from issue_reports where tenant_id = $1 and issue_node_id = $2",

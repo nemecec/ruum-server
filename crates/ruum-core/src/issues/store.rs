@@ -36,6 +36,7 @@ pub struct IssueRow {
     pub deployment_id: Option<Uuid>,
     pub assignee: Option<Assignee>,
     pub occurrences: i64,
+    pub hours: super::errors::HourlyCounts,
     pub users: i32,
     pub first_seen_at: Option<OffsetDateTime>,
     pub last_seen_at: Option<OffsetDateTime>,
@@ -62,6 +63,7 @@ impl IssueRow {
             deployment_id: None,
             assignee: None,
             occurrences: 0,
+            hours: Default::default(),
             users: 0,
             first_seen_at: None,
             last_seen_at: None,
@@ -422,6 +424,42 @@ pub trait IssueStore: Send + Sync {
     /// Inserts a row without a journal entry (the `copied` hook). Nothing happens when the node
     /// has a row; returns whether it inserted.
     async fn insert_row(&self, row: &IssueRow) -> Result<bool>;
+
+    /// Serialize group admission across writers. The guard releases on cancellation.
+    async fn lock_error_groups(&self, tenant: TenantId, app: NodeId) -> Result<Box<dyn Send>>;
+    /// Retry the same node when its creation commits before the provider creates its row.
+    async fn monitoring_node(&self, tenant: TenantId, app: NodeId, fp: &str) -> Result<NodeId>;
+    /// The project's Issues folder when present, or the folder containing the app.
+    async fn monitoring_folder(&self, tenant: TenantId, app: NodeId) -> Result<Option<NodeId>>;
+    async fn error_group(
+        &self,
+        tenant: TenantId,
+        app: NodeId,
+        fp: &str,
+    ) -> Result<Option<IssueRow>>;
+    async fn publish_children(
+        &self,
+        tenant: TenantId,
+        app: NodeId,
+        deployment: Uuid,
+        limit: i64,
+    ) -> Result<Vec<IssueRow>>;
+    /// Called under the app lock only for previously unknown browser fingerprints.
+    async fn browser_slot(
+        &self,
+        tenant: TenantId,
+        app: NodeId,
+        hour: i64,
+        fp: &str,
+    ) -> Result<bool>;
+    async fn count_errors(
+        &self,
+        tenant: TenantId,
+        node: NodeId,
+        writer: Uuid,
+        batch_id: Uuid,
+        batch: &super::errors::Counts,
+    ) -> Result<()>;
 
     /// The row of an issue.
     async fn get(&self, tenant: TenantId, node: NodeId) -> Result<Option<IssueRow>>;

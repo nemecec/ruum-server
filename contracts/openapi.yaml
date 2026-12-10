@@ -11893,6 +11893,11 @@ components:
           oneOf:
             - $ref: '#/components/schemas/Uuid'
             - type: 'null'
+        app_version:
+          description: The app node version of the deployment, when known.
+          oneOf:
+            - $ref: '#/components/schemas/Uuid'
+            - type: 'null'
         route:
           x-ruum-content-trust: untrusted
           type: [string, 'null']

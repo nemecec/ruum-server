@@ -7403,6 +7403,8 @@ export interface components {
             id: components["schemas"]["Uuid"];
             at: components["schemas"]["Timestamp"];
             deployment_id: components["schemas"]["Uuid"] | null;
+            /** @description The app node version of the deployment, when known. */
+            app_version?: components["schemas"]["Uuid"] | null;
             route: string | null;
             browser: string | null;
             user: components["schemas"]["Pseudonym"] | null;

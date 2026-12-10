@@ -32,6 +32,10 @@ struct Inner {
     rows: BTreeMap<(TenantId, NodeId), IssueRow>,
     reports: BTreeMap<(TenantId, NodeId), FullReportRow>,
     reveal_requests: BTreeMap<(TenantId, NodeId), Vec<RevealRequestRow>>,
+    files: BTreeMap<(TenantId, NodeId, String), NodeId>,
+    users: BTreeMap<(TenantId, NodeId), std::collections::BTreeSet<String>>,
+    batches: BTreeMap<(TenantId, uuid::Uuid), uuid::Uuid>,
+    budgets: BTreeMap<(TenantId, NodeId), (i64, Vec<String>)>,
 }
 
 /// See the module docs.
@@ -39,6 +43,7 @@ pub struct MemoryIssueStore {
     nodes: Arc<MemoryNodeStore>,
     typed: Arc<MemoryTypedNodeStore>,
     journal: Arc<MemoryJournal>,
+    admission: Vec<Arc<tokio::sync::Mutex<()>>>,
     inner: Mutex<Inner>,
 }
 
@@ -52,6 +57,9 @@ impl MemoryIssueStore {
             nodes,
             typed,
             journal,
+            admission: (0..64)
+                .map(|_| Arc::new(tokio::sync::Mutex::new(())))
+                .collect(),
             inner: Mutex::new(Inner::default()),
         }
     }
@@ -103,6 +111,142 @@ impl IssueStore for MemoryIssueStore {
         }
         inner.rows.insert(key, row.clone());
         Ok(true)
+    }
+
+    async fn lock_error_groups(&self, _tenant: TenantId, app: NodeId) -> Result<Box<dyn Send>> {
+        let shard = app.0.as_u128() as usize % self.admission.len();
+        Ok(Box::new(self.admission[shard].clone().lock_owned().await))
+    }
+
+    async fn monitoring_node(&self, tenant: TenantId, app: NodeId, fp: &str) -> Result<NodeId> {
+        Ok(*self
+            .lock()
+            .files
+            .entry((tenant, app, fp.into()))
+            .or_insert_with(NodeId::new))
+    }
+
+    async fn monitoring_folder(&self, tenant: TenantId, app: NodeId) -> Result<Option<NodeId>> {
+        let parent = self
+            .nodes
+            .peek(app)
+            .filter(|n| {
+                n.tenant_id == tenant
+                    && n.trashed_at.is_none()
+                    && n.node_type.as_deref() == Some(crate::apps::NODE_TYPE)
+            })
+            .and_then(|n| n.parent_id);
+        Ok(parent.map(|p| {
+            self.nodes
+                .peek_child(p, "Issues")
+                .filter(|n| {
+                    n.tenant_id == tenant && n.kind == NodeKind::Folder && n.trashed_at.is_none()
+                })
+                .map_or(p, |n| n.id)
+        }))
+    }
+
+    async fn error_group(
+        &self,
+        tenant: TenantId,
+        app: NodeId,
+        fp: &str,
+    ) -> Result<Option<IssueRow>> {
+        Ok(self
+            .lock()
+            .rows
+            .values()
+            .find(|r| {
+                r.tenant_id == tenant
+                    && r.app_node_id == Some(app)
+                    && r.source == super::IssueSource::Monitoring
+                    && r.fingerprint.as_deref() == Some(fp)
+            })
+            .cloned())
+    }
+
+    async fn publish_children(
+        &self,
+        tenant: TenantId,
+        app: NodeId,
+        deployment: uuid::Uuid,
+        limit: i64,
+    ) -> Result<Vec<IssueRow>> {
+        Ok(self
+            .lock()
+            .rows
+            .values()
+            .filter(|r| {
+                r.tenant_id == tenant
+                    && r.app_node_id == Some(app)
+                    && r.source == super::IssueSource::Monitoring
+                    && r.deployment_id == Some(deployment)
+                    && r.parent_issue_id.is_none()
+                    && self.issue_node(tenant,r.node_id).is_some_and(|n| n.trashed_at.is_none())
+                    && !r.fingerprint.as_deref().is_some_and(|f| f.starts_with('e'))
+            })
+            .take(limit as usize)
+            .cloned()
+            .collect())
+    }
+
+    async fn browser_slot(
+        &self,
+        tenant: TenantId,
+        app: NodeId,
+        hour: i64,
+        fp: &str,
+    ) -> Result<bool> {
+        let mut st = self.lock();
+        let budget = st
+            .budgets
+            .entry((tenant, app))
+            .or_insert_with(|| (hour, Vec::new()));
+        if budget.0 < hour {
+            *budget = (hour, Vec::new());
+        }
+        if budget.0 != hour {
+            return Ok(false);
+        }
+        if budget.1.iter().any(|f| f == fp) {
+            return Ok(true);
+        }
+        if budget.1.len() >= super::errors::BROWSER_CAP {
+            return Ok(false);
+        }
+        budget.1.push(fp.to_owned());
+        Ok(true)
+    }
+
+    async fn count_errors(
+        &self,
+        tenant: TenantId,
+        node: NodeId,
+        writer: uuid::Uuid,
+        batch: uuid::Uuid,
+        b: &super::errors::Counts,
+    ) -> Result<()> {
+        let mut st = self.lock();
+        let key = (tenant, node);
+        if st.batches.insert((tenant, writer), batch) == Some(batch) {
+            return Ok(());
+        }
+        if !st.rows.contains_key(&key) {
+            return Ok(());
+        }
+        let users = st.users.entry(key).or_default();
+        users.extend(b.users.iter().cloned());
+        let n = users.len();
+        let r = st.rows.get_mut(&key).expect("row checked under lock");
+        if r.first_seen_at.is_none_or(|t| b.first < t) {
+            r.first_version_id = b.version;
+        }
+        r.first_seen_at = Some(r.first_seen_at.map_or(b.first, |t| t.min(b.first)));
+        r.last_seen_at = Some(r.last_seen_at.map_or(b.last, |t| t.max(b.last)));
+        r.users = i32::try_from(n).unwrap_or(i32::MAX);
+        r.occurrences += b.n;
+        super::errors::merge_hours(&mut r.hours, &b.hours, crate::now());
+        Ok(())
     }
 
     async fn get(&self, tenant: TenantId, node: NodeId) -> Result<Option<IssueRow>> {
@@ -579,6 +723,7 @@ impl IssueStore for MemoryIssueStore {
             row.app_node_id = old.app_node_id;
             row.occurrences = old.occurrences;
             row.users = old.users;
+            row.hours.clone_from(&old.hours);
             row.first_seen_at = old.first_seen_at;
             row.last_seen_at = old.last_seen_at;
             row.first_version_id = old.first_version_id;
@@ -616,12 +761,18 @@ impl IssueStore for MemoryIssueStore {
         let mut inner = self.lock();
         inner.reveal_requests.remove(&(tenant, node));
         inner.reports.remove(&(tenant, node));
+        inner
+            .files
+            .retain(|(t, _, _), id| *t != tenant || *id != node);
+        inner.users.remove(&(tenant, node));
         inner.rows.remove(&(tenant, node));
         Ok(())
     }
 
     async fn app_purged(&self, tenant: TenantId, app: NodeId) -> Result<()> {
         let mut inner = self.lock();
+        inner.budgets.remove(&(tenant, app));
+        inner.files.retain(|(t, a, _), _| (*t, *a) != (tenant, app));
         for ((t, _), r) in inner.rows.iter_mut() {
             if *t == tenant && r.app_node_id == Some(app) {
                 r.app_node_id = None;

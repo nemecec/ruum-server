@@ -953,6 +953,12 @@ pub trait RuntimeDriver: Send + Sync {
     /// A short name for reports (`memory`, `docker`, `docker-runsc`).
     fn name(&self) -> &str;
 
+    /// Log buffers owned by this process, including retained terminal instances.
+    /// The shipper checks the driver identity again when it reads a buffer.
+    fn local_log_sources(&self) -> Vec<(TenantId, InstanceId)> {
+        Vec::new()
+    }
+
     /// Checks the spec ([`WorkloadSpec::validate`]) and starts an instance. A service runs until
     /// it is stopped or scales to zero; a job runs until it ends or times out. Returns the first
     /// status (state `starting` or `running`).

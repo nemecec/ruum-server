@@ -543,6 +543,12 @@ pub(crate) fn privacy_file(
         })
 }
 
+/// Remove private source maps before a node22 build can copy the archive into its image.
+pub fn exclude_source_maps(unpacked: &mut archive::Unpacked, pattern: &str) {
+    let glob = Glob::new(pattern);
+    unpacked.entries.retain(|entry| !glob.matches(&entry.name));
+}
+
 /// The site files of a static manifest: the files under `static.root` (paths relative to it),
 /// without `app.yaml` of the archive root, the telemetry privacy file and the files of
 /// `telemetry.source_maps`, which the contract keeps private and never serves (review W-2s,

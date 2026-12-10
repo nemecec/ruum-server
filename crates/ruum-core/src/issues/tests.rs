@@ -2436,3 +2436,312 @@ async fn an_older_allow_never_undoes_a_newer_refusal() {
     assert!(after.refused_fields.contains(&"customer".to_string()));
     assert!(!after.revealed.to_string().contains("late-allow"));
 }
+
+mod monitoring {
+    use super::*;
+    use crate::runtime::{Environment, SecretValue};
+    use crate::telemetry::{
+        self as t, Attribute, Batch, LogBody, LogRecord, Severity, SourceIdentity,
+    };
+
+    async fn source(w: &World) -> SourceIdentity {
+        SourceIdentity {
+            tenant: w.team.id,
+            app: w.app().await,
+            deployment: Uuid::now_v7(),
+            environment: Environment::Live,
+        }
+    }
+
+    fn exception(value: &str) -> LogRecord {
+        LogRecord {
+            time: crate::now(),
+            severity: Severity::Error,
+            body: LogBody::Template {
+                template: "Cannot save {order}".into(),
+                fields: vec![Attribute::new("order", value)],
+            },
+            attributes: vec![
+                Attribute::new("exception.type", "SaveError"),
+                Attribute::new("exception.stacktrace", "at save (src/order.ts:42:5)"),
+            ],
+        }
+    }
+
+    async fn groups(w: &World, app: NodeId) -> Vec<Issue> {
+        w.s.issues
+            .list(
+                &w.s,
+                &w.o(),
+                ListIssues {
+                    filter: IssueFilter {
+                        app: Some(app),
+                        source: Some(IssueSource::Monitoring),
+                        ..Default::default()
+                    },
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap()
+            .items
+    }
+
+    async fn send(w: &World, id: &SourceIdentity, values: &[&str]) {
+        w.s.telemetry
+            .ingest(
+                &w.s,
+                id,
+                Batch {
+                    logs: values.iter().map(|v| exception(v)).collect(),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn counts_do_not_version_and_a_closed_issue_regresses() {
+        let w = world().await;
+        let id = source(&w).await;
+        send(
+            &w,
+            &SourceIdentity {
+                environment: Environment::Preview,
+                ..id
+            },
+            &["first"],
+        )
+        .await;
+        assert!(groups(&w, id.app).await.is_empty());
+        send(&w, &id, &["first", "second"]).await;
+        let before = groups(&w, id.app).await.pop().unwrap();
+        let fp = before.content.links.fingerprint.as_deref().unwrap();
+        assert_eq!(fp.len(), 32);
+        assert!(
+            fp.bytes()
+                .all(|c| c.is_ascii_hexdigit() && !c.is_ascii_uppercase())
+        );
+        send(&w, &id, &["third"]).await;
+        let rows = groups(&w, id.app).await;
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].node.head_version, before.node.head_version);
+        assert_eq!(rows[0].counts.as_ref().unwrap().occurrences, 3);
+        assert_eq!(rows[0].node.parent_id, Some(w.folder));
+        let closed = w
+            .update(
+                &w.m(),
+                before.node.id,
+                json!({"status":"closed","muted":true}),
+            )
+            .await
+            .unwrap();
+        send(&w, &id, &["fourth"]).await;
+        let after = w.s.issues.get(&w.s, &w.o(), before.node.id).await.unwrap();
+        assert_eq!(after.content.status, IssueStatus::Regressed);
+        assert_eq!(after.content.muted_until, closed.content.muted_until);
+        let counts = after.counts.unwrap();
+        assert_eq!(counts.occurrences, 4);
+        assert!(counts.first_seen_at <= counts.last_seen_at);
+        assert_eq!(counts.trend.len(), 24);
+        assert_eq!(counts.trend.iter().sum::<i64>(), 4);
+        let entries = w.s.journal.read(&w.o(), None, 1000).await.unwrap();
+        let change = entries
+            .items
+            .iter()
+            .find(|e| {
+                e.node_id == Some(before.node.id)
+                    && e.event == crate::journal::EventType::IssueStatusChanged
+                    && e.data["reason"] == "regressed"
+            })
+            .unwrap();
+        assert_eq!(change.actor.actor.kind, PrincipalKind::App);
+        assert_eq!(change.actor.actor.id.0, id.app.0);
+        assert!(change.actor.on_behalf_of.is_none());
+        let page =
+            w.s.issues
+                .events_of(
+                    &w.s,
+                    &w.o(),
+                    before.node.id,
+                    PageRequest {
+                        limit: Some(2),
+                        cursor: None,
+                    },
+                )
+                .await
+                .unwrap();
+        assert_eq!(page.items.len(), 2);
+        assert_eq!(page.items[0]["error"]["frames"][0]["file"], "src/order.ts");
+        assert!(!page.items.iter().any(|e| e.to_string().contains("fourth")));
+        let next =
+            w.s.issues
+                .events_of(
+                    &w.s,
+                    &w.o(),
+                    before.node.id,
+                    PageRequest {
+                        limit: Some(2),
+                        cursor: page.next_cursor,
+                    },
+                )
+                .await
+                .unwrap();
+        assert_eq!(next.items.len(), 2);
+        assert_ne!(page.items[0]["id"], next.items[0]["id"]);
+        assert!(next.next_cursor.is_none());
+    }
+
+    /// Reproducible load for comparing flush transactions with occurrences. Each request
+    /// waits for its counts. The worker emits its transaction and occurrence totals at debug.
+    #[tokio::test]
+    #[ignore = "timing run for the monitoring write-rate check"]
+    async fn monitoring_count_load() {
+        let w = world().await;
+        let id = source(&w).await;
+        let started = std::time::Instant::now();
+        let requests = (0..32).map(|_| {
+            let batch = Batch {
+                logs: (0..256).map(|_| exception("same")).collect(),
+                ..Default::default()
+            };
+            w.s.telemetry.ingest(&w.s, &id, batch)
+        });
+        for report in futures::future::join_all(requests).await {
+            assert_eq!(report.unwrap().stored_logs, 256);
+        }
+        let rows = groups(&w, id.app).await;
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].counts.as_ref().unwrap().occurrences, 8192);
+        let flushes = w.s.telemetry.monitoring_flushes();
+        assert!((1..=32).contains(&flushes));
+        eprintln!(
+            "32 requests, 8192 occurrences, {flushes} counter transactions, elapsed {:?}",
+            started.elapsed()
+        );
+    }
+
+    #[tokio::test]
+    async fn forged_browser_fingerprints_are_capped_in_the_sender_app_and_hour() {
+        let w = world().await;
+        let id = source(&w).await;
+        let other = source(&w).await;
+        let other_tenant = TenantId::new();
+        let key = Uuid::now_v7().simple().to_string();
+        let proof =
+            t::source::BrowserSourceAuthenticator::with_token(SecretValue::new(key.clone()))
+                .authenticate(Some(&t::source::BearerToken::new(key)))
+                .unwrap();
+        let meta = t::BrowserMeta {
+            app_host: None,
+            user: "pairwise:abcdefghijklmnopqrstuv".into(),
+            visit: String::new(),
+        };
+        let batch = |start, end| t::BrowserBatchInput {
+            logs: (start..end)
+                .map(|i| {
+                    let mut record = exception("value");
+                    record.attributes = vec![
+                        Attribute::new(
+                            "exception.stacktrace",
+                            format!("at save (src/order.ts:{i}:2)"),
+                        ),
+                        Attribute::new(t::ATTR_TENANT, other_tenant.to_string()),
+                        Attribute::new(t::ATTR_APP, other.app.to_string()),
+                        Attribute::new(t::ATTR_SOURCE, "backend"),
+                        Attribute::new(t::ATTR_ROLLBACK_SIGNAL, true),
+                    ];
+                    t::BrowserLogInput {
+                        record,
+                        kind: "error".into(),
+                        route: Some("/orders".into()),
+                        trace_id: None,
+                    }
+                })
+                .collect(),
+            ..Default::default()
+        };
+        w.s.telemetry
+            .ingest_browser(&w.s, &proof, &id, &meta, batch(1, 25), Arc::new(vec![]))
+            .await
+            .unwrap();
+        let rows = groups(&w, id.app).await;
+        assert_eq!(rows.len(), 21);
+        let overflow = rows
+            .iter()
+            .find(|r| r.content.title == "Additional browser errors this hour")
+            .unwrap();
+        assert_eq!(overflow.counts.as_ref().unwrap().occurrences, 4);
+        assert_eq!(overflow.counts.as_ref().unwrap().users, 1);
+        let events =
+            w.s.issues
+                .events_of(&w.s, &w.o(), overflow.node.id, PageRequest::default())
+                .await
+                .unwrap();
+        assert_eq!(events.items.len(), 4);
+        assert_eq!(events.items[0]["user"]["$ruum"], "pseudonym");
+        let store = w.s.telemetry.store();
+        let filter = t::TelemetryFilter::app(id.app);
+        let read = store.read(id.tenant, &filter).await.unwrap();
+        assert_eq!(read.logs.len(), 24);
+        assert!(read.logs.iter().all(|l| !t::counts_for_rollback(l)));
+        assert!(
+            store
+                .read(other_tenant, &filter)
+                .await
+                .unwrap()
+                .logs
+                .is_empty()
+        );
+        assert!(groups(&w, other.app).await.is_empty());
+        w.s.telemetry
+            .ingest_browser(&w.s, &proof, &other, &meta, batch(1, 2), Arc::new(vec![]))
+            .await
+            .unwrap();
+        assert_eq!(groups(&w, other.app).await.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn sixth_new_error_in_publish_window_groups_all_six_children() {
+        let w = world().await;
+        let id = source(&w).await;
+        let at = crate::now();
+        for n in 0..7 {
+            let fp = format!("{n:032x}");
+            w.s.issues
+                .route_error(
+                    &w.s,
+                    &id,
+                    &super::errors::Group {
+                        fp: &fp,
+                        title: "Runtime error",
+                        kind: "Exception",
+                        template: "",
+                        location: None,
+                        browser: false,
+                    },
+                    at,
+                    Some(at - time::Duration::minutes(1)),
+                )
+                .await
+                .unwrap();
+            if n == 4 {
+                assert_eq!(groups(&w, id.app).await.len(), 5);
+            }
+        }
+        let rows = groups(&w, id.app).await;
+        assert_eq!(rows.len(), 8);
+        let parent = rows
+            .iter()
+            .find(|r| r.content.links.parent_issue_id.is_none())
+            .unwrap();
+        assert_eq!(parent.content.links.deployment_id, Some(id.deployment));
+        assert_eq!(
+            rows.iter()
+                .filter(|r| r.content.links.parent_issue_id == Some(parent.node.id.0))
+                .count(),
+            7
+        );
+    }
+}

@@ -587,6 +587,15 @@ impl Inner {
 
 #[async_trait]
 impl RuntimeDriver for MemoryDriver {
+    fn local_log_sources(&self) -> Vec<(TenantId, InstanceId)> {
+        self.inner
+            .lock()
+            .instances
+            .iter()
+            .map(|(id, i)| (i.spec.identity.tenant, *id))
+            .collect()
+    }
+
     fn name(&self) -> &str {
         "memory"
     }

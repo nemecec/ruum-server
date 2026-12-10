@@ -3184,6 +3184,16 @@ fn push_lines(
 
 #[async_trait]
 impl RuntimeDriver for KubeDriver {
+    fn local_log_sources(&self) -> Vec<(TenantId, InstanceId)> {
+        self.inner
+            .locals
+            .lock()
+            .expect("locals lock")
+            .values()
+            .map(|i| (i.identity.tenant, i.id))
+            .collect()
+    }
+
     fn name(&self) -> &str {
         "kubernetes"
     }

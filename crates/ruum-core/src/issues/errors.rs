@@ -1,6 +1,291 @@
-//! The hook point of card O-3a: "open or count an error issue". The first occurrence of a
-//! fingerprint opens a `monitoring` issue
-//! ([`super::IssueService::file_platform_issue`] with the app as actor), and every later
-//! occurrence counts into its row (`issues.occurrences`, `users`, `first_seen_at`,
-//! `last_seen_at`; provider state, no version). O-3a writes this module; X-1 leaves it empty
-//! so the two cards do not edit one file.
+//! Group live errors under the authenticated app. All admissions for the same app
+//! share its monitoring lock across replicas. Counts are provider state.
+
+use super::store::{IssueRow, VersionWrite, is_changed};
+use super::{IssueContent, IssueService, IssueSource, IssueStatus, PlatformIssue};
+use crate::actor::{Actor, Context, PrincipalKind, PrincipalRef};
+use crate::error::{Error, Result};
+use crate::ids::{NodeId, PrincipalId};
+use crate::telemetry::SourceIdentity;
+use serde_json::{Map, Value};
+use std::collections::{BTreeMap, BTreeSet};
+use time::OffsetDateTime;
+use uuid::Uuid;
+
+pub const BROWSER_CAP: usize = 20;
+pub const PUBLISH_THRESHOLD: i64 = 5;
+
+pub type HourlyCounts = BTreeMap<i64, i64>;
+
+pub(crate) fn merge_hours(hours: &mut HourlyCounts, add: &HourlyCounts, now: OffsetDateTime) {
+    let hour = now.unix_timestamp().div_euclid(3600);
+    hours.retain(|h, _| (hour - 23..=hour).contains(h));
+    for (h, n) in add.range(hour - 23..=hour) {
+        *hours.entry(*h).or_default() += n;
+    }
+}
+
+#[derive(Clone)]
+pub struct Counts {
+    pub n: i64,
+    pub first: OffsetDateTime,
+    pub last: OffsetDateTime,
+    pub version: Option<Uuid>,
+    pub users: BTreeSet<String>,
+    pub hours: HourlyCounts,
+}
+
+impl Counts {
+    pub(crate) fn merge(&mut self, other: Self) {
+        self.n += other.n;
+        if other.first < self.first {
+            self.first = other.first;
+            self.version = other.version;
+        }
+        self.last = self.last.max(other.last);
+        self.users.extend(other.users);
+        merge_hours(&mut self.hours, &other.hours, crate::now());
+    }
+}
+
+pub(crate) struct Group<'a> {
+    pub fp: &'a str,
+    pub title: &'a str,
+    pub kind: &'a str,
+    pub template: &'a str,
+    pub location: Option<String>,
+    pub browser: bool,
+}
+
+pub(crate) struct Target {
+    pub node: NodeId,
+    pub fingerprint: String,
+    pub publish: Option<String>,
+}
+
+fn app_context(id: &SourceIdentity) -> Context {
+    Context {
+        tenant: id.tenant,
+        actor: Actor {
+            actor: PrincipalRef {
+                kind: PrincipalKind::App,
+                id: PrincipalId(id.app.0),
+            },
+            on_behalf_of: None,
+        },
+        scope: None,
+        idempotency_key: None,
+    }
+}
+
+pub(crate) fn parent_fp(prefix: char, key: &str) -> String {
+    let digest = blake3::hash(key.as_bytes()).to_hex();
+    format!("{prefix}{}", &digest.as_str()[..31])
+}
+
+impl IssueService {
+    async fn file_group(
+        &self,
+        s: &crate::Services,
+        id: &SourceIdentity,
+        group: &Group<'_>,
+        deployment: Option<Uuid>,
+        parent: Option<NodeId>,
+    ) -> Result<IssueRow> {
+        let folder = self
+            .store()
+            .monitoring_folder(id.tenant, id.app)
+            .await?
+            .ok_or_else(|| Error::not_found("app"))?;
+        let mut fields = Map::new();
+        fields.insert("error_type".into(), Value::from(group.kind));
+        fields.insert("message_template".into(), Value::from(group.template));
+        fields.insert("environment".into(), Value::from("live"));
+        fields.insert("app_version".into(), Value::from(id.deployment.to_string()));
+        if let Some(location) = &group.location {
+            fields.insert("where".into(), Value::from(location.clone()));
+        }
+        let issue = self
+            .file_platform_issue(
+                s,
+                id.tenant,
+                id.app,
+                PlatformIssue {
+                    parent_id: folder,
+                    source: IssueSource::Monitoring,
+                    template_id: "gallery:issue-error".into(),
+                    title: group.title.into(),
+                    fields,
+                    body: String::new(),
+                    fingerprint: Some(group.fp.into()),
+                    parent_issue_id: parent.map(|n| n.0),
+                    deployment_id: deployment,
+                },
+            )
+            .await?;
+        self.store()
+            .get(id.tenant, issue.value.node.id)
+            .await?
+            .ok_or_else(super::store::not_ready)
+    }
+
+    async fn parent(
+        &self,
+        s: &crate::Services,
+        id: &SourceIdentity,
+        fp: &str,
+        title: &str,
+        deployment: Option<Uuid>,
+    ) -> Result<IssueRow> {
+        if let Some(row) = self.store().error_group(id.tenant, id.app, fp).await? {
+            return Ok(row);
+        }
+        self.file_group(
+            s,
+            id,
+            &Group {
+                fp,
+                title,
+                kind: "ErrorGroup",
+                template: "",
+                location: None,
+                browser: false,
+            },
+            deployment,
+            None,
+        )
+        .await
+    }
+
+    /// The caller serializes admission for this app. The hour and publish window use
+    /// receipt time, so an untrusted browser clock cannot spend another hour's budget.
+    pub(crate) async fn route_error(
+        &self,
+        s: &crate::Services,
+        id: &SourceIdentity,
+        g: &Group<'_>,
+        received: OffsetDateTime,
+        published: Option<OffsetDateTime>,
+    ) -> Result<Target> {
+        let st = self.store();
+        let ctx = app_context(id);
+        let mut publish = None;
+        let window =
+            published.is_some_and(|p| received >= p && received < p + time::Duration::minutes(10));
+        let deployment_fp = parent_fp('e', &id.deployment.to_string());
+        let row = if let Some(row) = st.error_group(id.tenant, id.app, g.fp).await? {
+            row
+        } else if g.browser
+            && !st
+                .browser_slot(
+                    id.tenant,
+                    id.app,
+                    received.unix_timestamp().div_euclid(3600),
+                    g.fp,
+                )
+                .await?
+        {
+            let fp = parent_fp('f', &received.unix_timestamp().div_euclid(3600).to_string());
+            self.parent(s, id, &fp, "Additional browser errors this hour", None)
+                .await?
+        } else {
+            let parent = if window {
+                let children = st
+                    .publish_children(id.tenant, id.app, id.deployment, PUBLISH_THRESHOLD)
+                    .await?;
+                let existing = st.error_group(id.tenant, id.app, &deployment_fp).await?;
+                let parent = match existing {
+                    Some(p) => Some(p),
+                    None if children.len() as i64 >= PUBLISH_THRESHOLD => Some(
+                        self.parent(
+                            s,
+                            id,
+                            &deployment_fp,
+                            "New errors after publish",
+                            Some(id.deployment),
+                        )
+                        .await?,
+                    ),
+                    None => None,
+                };
+                if let Some(p) = &parent {
+                    for child in children {
+                        self.edit_group(s, &ctx, child.node_id, Some(p.node_id), None)
+                            .await?;
+                    }
+                }
+                parent.map(|p| p.node_id)
+            } else {
+                None
+            };
+            self.file_group(s, id, g, window.then_some(id.deployment), parent)
+                .await?
+        };
+        if row.status == IssueStatus::Closed {
+            self.edit_group(s, &ctx, row.node_id, None, Some(received))
+                .await?;
+        }
+        if row.deployment_id == Some(id.deployment) {
+            publish = Some(deployment_fp);
+        }
+        Ok(Target {
+            node: row.node_id,
+            fingerprint: row.fingerprint.ok_or_else(super::store::not_ready)?,
+            publish,
+        })
+    }
+
+    /// Re-read the manifest on a concurrent user edit. A delayed batch predating closure
+    /// cannot regress the issue. Linking children preserves mute, status and user content.
+    async fn edit_group(
+        &self,
+        s: &crate::Services,
+        ctx: &Context,
+        node: NodeId,
+        parent: Option<NodeId>,
+        received: Option<OffsetDateTime>,
+    ) -> Result<()> {
+        for _ in 0..3 {
+            if !self.store().is_live(ctx.tenant, node).await? { return Ok(()); }
+            let Some((manifest, head)) = self.store().content(ctx.tenant, node).await? else {
+                return Ok(());
+            };
+            let mut c =
+                IssueContent::from_manifest(&manifest).ok_or_else(super::store::not_ready)?;
+            let Some(mut row) = self.store().get(ctx.tenant, node).await? else {
+                return Ok(());
+            };
+            let change = if let Some(parent) = parent {
+                if c.links.parent_issue_id == Some(parent.0) {
+                    return Ok(());
+                }
+                c.links.parent_issue_id = Some(parent.0);
+                None
+            } else if c.status == IssueStatus::Closed && received >= row.closed_at {
+                c.status = IssueStatus::Regressed;
+                Some((IssueStatus::Closed, IssueStatus::Regressed, "regressed"))
+            } else {
+                return Ok(());
+            };
+            let now = crate::now();
+            row.apply(&c, now);
+            let w = VersionWrite {
+                node,
+                manifest: c.to_manifest()?,
+                row,
+                expected_head: Some(head),
+                if_revision: None,
+                status_change: change,
+            };
+            match self.store().write_version(ctx, w).await {
+                Err(e) if is_changed(&e) => continue,
+                Ok(written) => {
+                    self.version_ready(s,ctx.tenant,node,written.value,now).await;
+                    return Ok(());
+                }
+                Err(e) => return Err(e),
+            }
+        }
+        Err(super::store::changed())
+    }
+}

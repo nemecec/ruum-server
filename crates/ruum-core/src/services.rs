@@ -252,6 +252,9 @@ impl Services {
         .expect("the issue provider registers");
         // Reveal-request emails go through the area's mailer in memory (sent at once).
         issues.set_mailer(area.deps.mailer.clone());
+        issues.set_events(Arc::new(crate::telemetry::errors::EventReader::new(
+            telemetry.store().clone(),
+        )));
         let handles = MemoryHandles {
             authz: authz.clone(),
             journal: journal.clone(),

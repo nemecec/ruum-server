@@ -1049,6 +1049,22 @@ fn clean_fields(
     out
 }
 
+/// Keep only a coarse family. The original user agent and its version stay at the gateway.
+fn browser_family(headers: &HeaderMap) -> Option<&'static str> {
+    let ua = headers.get(header::USER_AGENT)?.to_str().ok()?;
+    [
+        ("Edg/", "Edge"),
+        ("Firefox/", "Firefox"),
+        ("FxiOS/", "Firefox"),
+        ("Chrome/", "Chrome"),
+        ("CriOS/", "Chrome"),
+        ("Safari/", "Safari"),
+    ]
+    .into_iter()
+    .find(|(marker, _)| ua.contains(*marker))
+    .map(|(_, family)| family)
+}
+
 /// `POST /.ruum/v1/telemetry`: authenticates the visitor, enforces size and rate limits,
 /// cleans every event, adds the gateway-verified identity, and sends the batch to the core.
 pub async fn ingest(gw: &Gateway, site: &Site, req: Request) -> Response {
@@ -1105,6 +1121,7 @@ pub async fn ingest(gw: &Gateway, site: &Site, req: Request) -> Response {
     }
 
     // 3. Visit and pairwise user come strictly from gateway cookies/session, never the body.
+    let family = browser_family(req.headers());
     let (visit_cookie, new_visit) = session::visit_of(req.headers());
     let visit = session::visit_id(&visit_cookie);
     // An anonymous visitor has no key of its own: its cookie proves nothing (see
@@ -1214,7 +1231,17 @@ pub async fn ingest(gw: &Gateway, site: &Site, req: Request) -> Response {
         let message = ev.message.as_deref().map(|m| text(m, MAX_MESSAGE_CHARS));
         let template = ev.template.as_deref().map(|t| text(t, MAX_TEMPLATE_CHARS));
         let stack = ev.stack.as_deref().map(|s| text(s, MAX_STACK_CHARS));
-        let fields = clean_fields(ev.fields, &needles);
+        let mut fields = clean_fields(ev.fields, &needles);
+        if matches!(
+            ev.kind,
+            BrowserEventKind::Error
+                | BrowserEventKind::UnhandledRejection
+                | BrowserEventKind::ConsoleError
+        ) && let Some(family) = family
+            && (fields.len() < MAX_FIELDS || fields.contains_key("browser.name"))
+        {
+            fields.insert("browser.name".into(), BrowserFieldValue::Str(family.into()));
+        }
         let trace_id = verified_trace_id(
             gw,
             site,
@@ -1238,6 +1265,7 @@ pub async fn ingest(gw: &Gateway, site: &Site, req: Request) -> Response {
     if !cleaned.is_empty() {
         let count = cleaned.len() as u64;
         let out = BrowserTelemetryRequest {
+            app_host: Some(site.name.clone()),
             tenant_id: site.resolved.tenant_id,
             app_id: site.resolved.app_id,
             deployment_id: site.resolved.deployment_id,

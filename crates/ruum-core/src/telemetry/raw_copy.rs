@@ -48,6 +48,10 @@ pub struct Visit {
 }
 
 impl Visit {
+    pub(super) fn subject(&self) -> &str {
+        &self.subject
+    }
+
     pub fn new(source: SourceIdentity, subject: &str, id: Uuid) -> Result<Self> {
         check_subject(subject)?;
         Ok(Self {

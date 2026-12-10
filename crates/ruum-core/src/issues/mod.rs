@@ -376,6 +376,11 @@ pub fn install(services: &mut crate::Services, parts: IssueParts) -> Result<()> 
         &services.apps,
         parts.store,
     )?;
+    services
+        .issues
+        .set_events(Arc::new(crate::telemetry::errors::EventReader::new(
+            services.telemetry.store().clone(),
+        )));
     Ok(())
 }
 

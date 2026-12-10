@@ -624,6 +624,11 @@ impl LogShipper {
                 }
                 report.instances += 1;
                 let limit = self.cfg.lines_per_instance.min(left).max(1);
+                // A failed terminal instance cannot emit another line. Its crash marker
+                // uses the same durable high-water mark as the log stream.
+                if after == Some(u64::MAX) {
+                    continue;
+                }
                 let lines = match self.driver.logs(**tenant, *instance, after, limit).await {
                     Ok(lines) => lines,
                     Err(RuntimeError::NotFound { .. }) => {
@@ -642,6 +647,29 @@ impl LogShipper {
                     .take(limit)
                     .collect();
                 let Some(last) = lines.last().map(|l| l.seq) else {
+                    if let Ok(status) = self.driver.status(**tenant, *instance).await
+                        && status.id == *instance
+                        && status.identity.tenant == **tenant
+                        && let crate::runtime::InstanceState::Exited(exit) = status.state
+                        && !exit.success()
+                    {
+                        let source = SourceIdentity::from(&status.identity);
+                        let batch = Batch {
+                            logs: vec![crash_record(exit)],
+                            ..Batch::default()
+                        };
+                        match self.ingest.ingest(&source, batch).await {
+                            Ok(r) => {
+                                st.map.insert(*instance, u64::MAX);
+                                remaining -= 1;
+                                left -= 1;
+                                report.lines += 1;
+                                report.stored += r.stored_logs;
+                                shipped = true;
+                            }
+                            Err(_) => report.failed_batches += 1,
+                        }
+                    }
                     continue;
                 };
                 left = left.saturating_sub(lines.len());
@@ -728,8 +756,72 @@ impl LogShipper {
     }
 }
 
+/// The signal comes from a driver status, independently of the program's stderr.
+fn crash_record(exit: crate::runtime::ExitStatus) -> LogRecord {
+    use crate::runtime::ExitReason;
+    let kind = match exit.reason {
+        ExitReason::OutOfMemory => "OutOfMemory",
+        ExitReason::TimedOut => "ProcessTimeout",
+        ExitReason::Killed => "ProcessKilled",
+        ExitReason::Completed => "ProcessExit",
+    };
+    LogRecord {
+        time: crate::now(),
+        severity: Severity::Fatal,
+        body: LogBody::Text("Process exited".into()),
+        attributes: vec![Attribute::new("exception.type", kind)],
+    }
+}
+
 /// The OTel attribute of the output stream of a line.
 pub const ATTR_IOSTREAM: &str = "log.iostream";
+
+/// The error shape written by @ruum/log to stdout. Only scalar fields enter the
+/// classifier. Structured bodies on every other line keep the shipper's text path.
+fn sdk_exception(line: &str) -> Option<(Severity, LogBody)> {
+    if !line.starts_with('{') || line.len() > Limits::default().max_value_bytes {
+        return None;
+    }
+    let record: serde_json::Value = serde_json::from_str(line).ok()?;
+    let level = match record.get("severity_number")?.as_u64()? {
+        17..=20 => Severity::Error,
+        21..=24 => Severity::Fatal,
+        _ => return None,
+    };
+    let template = record.get("template")?.as_str()?;
+    let values = record.get("fields")?.as_object()?;
+    if level != Severity::Fatal
+        && ![
+            "exception.type",
+            "exception.message",
+            "exception.stacktrace",
+        ]
+        .iter()
+        .any(|k| values.contains_key(*k))
+    {
+        return None;
+    }
+    let mut fields = Vec::new();
+    for (key, value) in values {
+        let v = match value {
+            serde_json::Value::String(s) => AttrValue::Str(s.clone()),
+            serde_json::Value::Number(n) => match n.as_i64() {
+                Some(i) => AttrValue::Int(i),
+                None => AttrValue::Float(n.as_f64()?),
+            },
+            serde_json::Value::Bool(b) => AttrValue::Bool(*b),
+            _ => continue,
+        };
+        fields.push(Attribute::new(key.as_str(), v));
+    }
+    Some((
+        level,
+        LogBody::Template {
+            template: template.to_owned(),
+            fields,
+        },
+    ))
+}
 
 /// A driver log line as a log record: free text (`personal`, scrubbed), `info` for stdout and
 /// `error` for stderr, and the stream as an attribute.
@@ -738,10 +830,12 @@ pub fn log_record(line: LogLine) -> LogRecord {
         LogStream::Stdout => (Severity::Info, "stdout"),
         LogStream::Stderr => (Severity::Error, "stderr"),
     };
+    let (severity, body) =
+        sdk_exception(&line.text).unwrap_or_else(|| (severity, LogBody::Text(line.text)));
     LogRecord {
         time: line.at,
         severity,
-        body: LogBody::Text(line.text),
+        body,
         attributes: vec![Attribute::new(ATTR_IOSTREAM, stream)],
     }
 }
