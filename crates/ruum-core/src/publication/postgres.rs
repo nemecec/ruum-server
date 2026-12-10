@@ -358,6 +358,21 @@ impl PublicationStore for PgPublicationStore {
         row.as_ref().map(decode_row).transpose()
     }
 
+    async fn signed_in_lists(&self, tenant: TenantId, node: NodeId) -> Result<bool> {
+        let mut tx = begin_tenant(&self.pool, tenant).await?;
+        let listed: bool = sqlx::query_scalar(
+            "select exists (select 1 from project_publications \
+             where tenant_id = $1 and audience = 'signed_in' \
+             and items @> jsonb_build_array(jsonb_build_object('node_id', $2::text)))",
+        )
+        .bind(tenant.0)
+        .bind(node.0)
+        .fetch_one(&mut *tx)
+        .await?;
+        tx.commit().await?;
+        Ok(listed)
+    }
+
     async fn save(
         &self,
         ctx: &Context,

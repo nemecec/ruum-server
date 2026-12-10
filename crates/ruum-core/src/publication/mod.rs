@@ -43,10 +43,12 @@
 //! an owner or admin publishes again.
 //!
 //! The tuple deletions go through the outbox and can be late (SpiceDB down, a stuck row of the
-//! tenant). The gateway's session check does not wait for them: with the approval off, when
-//! `user:*` still gives every signed-in user `use` on the app, only a member of the tenant is
-//! admitted (`ruum_api::internal::gateway`, `stale_public_grant`; Kimi's independent review of V-1a
-//! round 2, finding 1).
+//! tenant). The gateway's session check does not wait for them: when `user:*` gives every
+//! signed-in user `use` on the app, but the approval is off or no `signed_in` publication lists
+//! the app now ([`PublicationStore::signed_in_lists`]), only a member of the tenant is admitted
+//! (`ruum_api::internal::gateway`, `stale_public_grant`; Kimi's independent review of V-1a round 2,
+//! finding 1, and its re-check). This covers a revocation, a re-approval while the deletion still
+//! waits, an unpublish, and the move and trash cleanups.
 //!
 //! # Removals only lower access
 //!
@@ -459,6 +461,12 @@ pub fn next_app_settings(current: &AppSettings, target: Access) -> AppSettings {
 pub trait PublicationStore: Send + Sync {
     /// Reads the stored publication row for `project`, if any.
     async fn get(&self, tenant: TenantId, project: NodeId) -> Result<Option<PublicationRow>>;
+
+    /// Whether a `signed_in` publication of the tenant lists `node` as committed now: the only
+    /// state that backs `node:<node>#viewer@user:*`. The gateway's session check asks it when
+    /// `user:*` is in the graph, because a deletion of the tuple can still wait in the outbox
+    /// (Kimi's re-check of the V-1a round 2 fixes, finding 1).
+    async fn signed_in_lists(&self, tenant: TenantId, node: NodeId) -> Result<bool>;
 
     /// Atomically updates `project_publications`, bumps the project folder's revision (checking
     /// `if_revision`), updates affected apps' live `access`, writes the relationship tuple diff
