@@ -166,6 +166,7 @@ const typeNames: [RegExp, MessageKey][] = [
 /** A plain name of a file type ("Text file", "Picture"), never a MIME type. */
 export function fileTypeLabel(node: { kind: string; type?: string | null; name: string }): string {
   if (node.kind === 'folder') return t('fileType.folder')
+  if (node.kind === 'typed' && node.type === 'issue') return t('issues.kind', { kind: 'custom' })
   const type = node.type ?? ''
   for (const [re, key] of typeNames) if (re.test(type)) return t(key)
   const ext = /\.([a-z0-9]{1,8})$/i.exec(node.name)?.[1]
