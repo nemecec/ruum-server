@@ -256,7 +256,15 @@ struct Memo<'a> {
     member_since: Option<Option<OffsetDateTime>>,
     manager_since: Option<Option<OffsetDateTime>>,
     gone: HashMap<NodeId, Option<Gone>>,
+    /// The newest entries that name a parent of a node ([`super::PARENT_EVENTS`], newest first,
+    /// at most [`PARENT_MEMO`]), for the scope check of publication markers: one journal read
+    /// per node and page, not one per question.
+    parents: HashMap<NodeId, Vec<JournalEntry>>,
 }
+
+/// How many parent entries of one node [`Memo::parent_before`] keeps; an older question reads
+/// the journal.
+const PARENT_MEMO: u32 = 16;
 
 /// The time a node spent in the trash, from the journal: the `node.trashed` entry that took it
 /// out of the tree (its own, or the one of an ancestor), and the entry that ended it (a restore
@@ -325,8 +333,27 @@ impl Memo<'_> {
             .is_some_and(|a| a.contains(&folder)))
     }
 
-    /// The parents of `node` just before `before`, nearest first, as the journal knows them
-    /// ([`Journal::last_parent`]), up to `stop` or a parent the journal no longer knows.
+    /// The parent of `node` just before `before`, as the journal knows it.
+    async fn parent_before(&mut self, node: NodeId, before: i64) -> Result<Option<NodeId>> {
+        if !self.parents.contains_key(&node) {
+            let entries = self
+                .journal
+                .node_entries(self.ctx, node, i64::MAX, super::PARENT_EVENTS, PARENT_MEMO)
+                .await?;
+            self.parents.insert(node, entries);
+        }
+        let entries = &self.parents[&node];
+        if let Some(e) = entries.iter().find(|e| e.seq < before) {
+            return Ok(super::parent_after(e));
+        }
+        if entries.len() < PARENT_MEMO as usize {
+            return Ok(None);
+        }
+        self.journal.last_parent(self.ctx, node, before).await
+    }
+
+    /// The parents of `node` just before `before`, nearest first, as the journal knows them, up
+    /// to `stop` or a parent the journal no longer knows.
     async fn chain_before(
         &mut self,
         node: NodeId,
@@ -339,7 +366,7 @@ impl Memo<'_> {
             if cur == stop {
                 break;
             }
-            match self.journal.last_parent(self.ctx, cur, before).await? {
+            match self.parent_before(cur, before).await? {
                 Some(p) if !chain.contains(&p) => {
                     chain.push(p);
                     cur = p;
@@ -351,18 +378,21 @@ impl Memo<'_> {
     }
 
     /// Whether the published `item` of the project folder `project` was inside the subtree
-    /// `root` while it was published, just before the entry at `before`. The item was inside the
-    /// project folder then, so: `root` lies on the item's path below the project folder, or the
-    /// project folder was inside `root`. A path that does not reach the project folder (the
-    /// journal may already know a move that the entry belongs to) answers by the project folder
-    /// alone. A chain the journal no longer knows answers no.
+    /// `root` when the publication entry before (at `published_seq`) published it. The item was
+    /// inside the project folder then, so: `root` lies on the item's path below the project
+    /// folder, or the project folder was inside `root`. The place at that entry, not just before
+    /// the removal: the move that removes the item may already be in the journal (the in-memory
+    /// store writes `node.moved` before the cleanup entry). A path that does not reach the
+    /// project folder answers by the project folder alone; a chain the journal no longer knows
+    /// answers no.
     async fn was_in_scope(
         &mut self,
         item: NodeId,
         project: NodeId,
         root: NodeId,
-        before: i64,
+        published_seq: i64,
     ) -> Result<bool> {
+        let before = published_seq + 1;
         let below = self.chain_before(item, project, before).await?;
         if below.last() == Some(&project) && below.contains(&root) {
             return Ok(true);
@@ -689,8 +719,8 @@ impl Memo<'_> {
     }
 
     /// The items that a `project.publication_changed` entry, and the newest entry of that type
-    /// on the same project folder before it, open to every signed-in person in the graph:
-    /// `(before, now)`. Only `signed_in` does (`viewer@user:*`); `public` writes
+    /// on the same project folder before it, open to every signed-in person in the graph,
+    /// and the seq of the entry before: `(before, now, before_seq)`. Only `signed_in` does (`viewer@user:*`); `public` writes
     /// `viewer@anonymous:*`, which no signed-in caller matches, and `private` publishes nothing.
     /// The entry names only the new items, so the old ones come from the entry before it (Kimi's
     /// independent review of V-1a round 2, finding 2, and its re-check).
@@ -698,7 +728,7 @@ impl Memo<'_> {
         &mut self,
         entry: &JournalEntry,
         node: NodeId,
-    ) -> Result<(HashSet<NodeId>, HashSet<NodeId>)> {
+    ) -> Result<(HashSet<NodeId>, HashSet<NodeId>, i64)> {
         fn open_items(data: &serde_json::Value) -> HashSet<NodeId> {
             if data["audience"].as_str() != Some("signed_in") {
                 return HashSet::new();
@@ -727,7 +757,8 @@ impl Memo<'_> {
             .first()
             .map(|e| open_items(&e.data))
             .unwrap_or_default();
-        Ok((before, open_items(&entry.data)))
+        let published_seq = previous.first().map_or(entry.seq, |e| e.seq);
+        Ok((before, open_items(&entry.data), published_seq))
     }
 
     /// Whether the entry concerns the folder `f` or a node inside it.
@@ -831,7 +862,7 @@ impl Memo<'_> {
                 // gets it only when the item was inside that subtree while it was published, by the
                 // journal's parent chain (`was_in_scope`; the tree as it is now could reveal an
                 // item that moved in later). The entry itself still follows the project folder.
-                let (was, is) = self.published_items(entry, node).await?;
+                let (was, is, published_seq) = self.published_items(entry, node).await?;
                 let mut changed: Vec<NodeId> = was.symmetric_difference(&is).copied().collect();
                 changed.sort();
                 let subtree = self.ctx.scope.as_ref().and_then(|s| s.subtree);
@@ -842,7 +873,9 @@ impl Memo<'_> {
                     } else if was.contains(&item) && !sees {
                         let in_scope = match subtree {
                             None => true,
-                            Some(root) => self.was_in_scope(item, node, root, entry.seq).await?,
+                            Some(root) => {
+                                self.was_in_scope(item, node, root, published_seq).await?
+                            }
                         };
                         if in_scope {
                             markers.push(marker(item, Access::Lost));
@@ -935,6 +968,7 @@ pub async fn list_changes_filtered(
         member_since: None,
         manager_since: None,
         gone: HashMap::new(),
+        parents: HashMap::new(),
     };
     if let Some(folder) = query.node
         && !memo.can_view(folder).await?
@@ -985,6 +1019,7 @@ pub async fn list_changes_filtered(
                 memo.member = None;
                 memo.member_since = None;
                 memo.gone.clear();
+                memo.parents.clear();
                 continue;
             }
         }

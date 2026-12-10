@@ -1464,6 +1464,43 @@ async fn the_feed_marks_items_that_a_publication_adds_or_takes_away() {
         .unwrap();
     let p = feed_page(&w, &scoped, Some(at_s)).await;
     assert_eq!(markers_of(&p, app3), vec![crate::journal::Access::Lost]);
+
+    // The agent's subtree root lies inside the project folder and moves out of it: the agent
+    // could see the app before and loses it (Kimi's third re-check).
+    let p2 = w.make_folder(w.team.root_node_id, "Second project").await;
+    let r2 = w.make_folder(p2, "Corner").await;
+    let app4 = w.make_app(r2, "Notes app").await;
+    w.s.publications
+        .update(
+            &w.owner_ctx(),
+            p2,
+            publish_req(Audience::SignedIn, vec![app_item(app4)]),
+            None,
+        )
+        .await
+        .unwrap();
+    let mut corner = agent_ctx(w.team.id, guest.id);
+    corner.scope = Some(Scope {
+        subtree: Some(r2),
+        max_role: Role::Manage,
+        expires_at: None,
+    });
+    let at_c = cursor(&feed_page(&w, &corner, None).await);
+    w.s.nodes
+        .move_node(
+            &w.owner_ctx(),
+            r2,
+            MoveRequest {
+                parent_id: w.other_folder,
+                name: None,
+                on_conflict: OnConflict::Fail,
+                if_revision: None,
+            },
+        )
+        .await
+        .unwrap();
+    let p = feed_page(&w, &corner, Some(at_c)).await;
+    assert_eq!(markers_of(&p, app4), vec![crate::journal::Access::Lost]);
 }
 
 /// A save that passed the service's approval check before a revocation is refused by the store,
