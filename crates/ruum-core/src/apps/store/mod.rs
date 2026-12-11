@@ -994,6 +994,16 @@ pub trait AppStore: Send + Sync {
     /// The number of app rows of the tenant (apps in the trash count; purged ones do not).
     async fn count_apps(&self, tenant: TenantId) -> Result<u32>;
 
+    /// A page of the node IDs of every app of `tenant` (trashed apps included: their rows stay
+    /// until the purge), in ID order after `after` (card G-4, backlog T-183: the erasure job
+    /// marks every app of the tenant, not only apps where the person has raw-copy keys).
+    async fn list_app_ids(
+        &self,
+        tenant: TenantId,
+        after: Option<NodeId>,
+        limit: u32,
+    ) -> Result<Vec<NodeId>>;
+
     /// Stores new settings and writes `app.settings_changed` (with `data`) in the same unit,
     /// only when the stored settings are still `expected` (a compare-and-swap under a row lock).
     /// `Ok(None)` when they changed since the caller read them: nothing is written, and the

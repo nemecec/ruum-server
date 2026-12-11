@@ -1037,11 +1037,10 @@ impl TelemetryService {
                 keys
             }
         };
-        self.raw_copies = Arc::new(raw_copy::RawCopies::new(
-            days,
-            self.keys.clone(),
-            self.store.clone(),
-        ));
+        self.raw_copies = Arc::new(
+            raw_copy::RawCopies::new(days, self.keys.clone(), self.store.clone())
+                .with_apps(apps.clone()),
+        );
         self.apps = Some(apps);
     }
 
