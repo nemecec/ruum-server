@@ -1768,6 +1768,104 @@ impl World {
             .map(|_| ())
             .map_err(|e| failed("the deployment", e))
     }
+
+    /// Seeds a live deployment with a custom `manifest`, makes it live on the gateway, and syncs
+    /// its active roles (used by PUBROLE-1 gateway tests).
+    #[allow(dead_code)]
+    pub async fn seed_live_manifest(
+        &self,
+        app: &App,
+        manifest: serde_json::Value,
+    ) -> WorldResult<Deployment> {
+        let tid = Self::tenant_id(&app.tenant)?;
+        let node = Self::node_id(&app.id)?;
+        let id = Uuid::now_v7();
+        let short_id = ruum_core::apps::slugs::short_id();
+        let (owner, tenant_slug, slug) = {
+            let s = self.seeds.lock().expect("seeds");
+            let (tenant_slug, owner) = s
+                .tenants
+                .get(&tid)
+                .cloned()
+                .ok_or_else(|| WorldError::Failed("an unknown tenant".into()))?;
+            let slug = s
+                .app_slugs
+                .get(&node)
+                .cloned()
+                .unwrap_or_else(|| app.slug.clone());
+            (owner, tenant_slug, slug)
+        };
+        let ctx = Context {
+            tenant: tid,
+            actor: Actor::user(owner),
+            scope: None,
+            idempotency_key: None,
+        };
+        let archive = format!("{id} archive");
+        self.state
+            .services
+            .apps
+            .store()
+            .insert_deployment(
+                &ctx,
+                NewDeployment {
+                    image_digest: None,
+                    id,
+                    app_node_id: node,
+                    environment: Environment::Live,
+                    state: DeploymentState::Live,
+                    short_id: short_id.clone(),
+                    label: None,
+                    draft: None,
+                    new_chunks: Vec::new(),
+                    source: DeploymentSource {
+                        kind: "folder".into(),
+                        node_id: None,
+                        version_id: None,
+                        files: Some(Vec::new()),
+                    },
+                    archive: Archive {
+                        content_hash: *blake3::hash(archive.as_bytes()).as_bytes(),
+                        size: archive.len() as i64,
+                        chunks: Vec::new(),
+                    },
+                    manifest: Some(manifest),
+                    stages: serde_json::json!([]),
+                    migrations: serde_json::json!([]),
+                    published_from: None,
+                    expires_at: None,
+                },
+            )
+            .await
+            .map_err(|e| failed("the deployment", e))?;
+        self.hosts.set(
+            AppHost {
+                tenant_slug: tenant_slug.clone(),
+                app_slug: slug,
+                short_id: None,
+            },
+            Resolved {
+                tenant_id: tid,
+                app_id: node,
+                deployment_id: id,
+            },
+        );
+        self.gw.hosts.invalidate_app(tid, node);
+        self.gw.hosts.invalidate_tenant_slug(&tenant_slug);
+        self.gw.core.invalidate_live_app(tid, node);
+        self.state
+            .services
+            .apps
+            .sync_active_roles(tid, node)
+            .await
+            .map_err(|e| failed("the active app roles", e))?;
+        Ok(Deployment {
+            id: id.to_string(),
+            short_id,
+            env: Env::Live,
+            app_id: app.id.clone(),
+        })
+    }
 }
 
 pub fn make() -> MakeGatewayWorld {

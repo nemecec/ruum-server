@@ -6681,6 +6681,14 @@ export interface components {
         AppSettings: {
             access?: components["schemas"]["AppAccess"];
             /**
+             * @description The app role that visitors who are not members (anonymous visitors and signed-in
+             *     outsiders) get when the app is open to everyone (`access: public`, decision 0010).
+             *     `null` (the default) gives no role (empty `roles`, fail closed); the app's `default`
+             *     role is never given to the public. Must name a role declared in the live manifest when
+             *     set.
+             */
+            public_role?: components["schemas"]["AppRoleName"] | null;
+            /**
              * @description The browser script's mode in live deployments (design 9.6). `privacy` (the default):
              *     errors and Web Vitals only, end users as pairwise pseudonyms, no IP addresses, URLs
              *     without query strings, no bodies, cookies or form values. `full`: also breadcrumbs,
@@ -6775,6 +6783,12 @@ export interface components {
         /** @description The settings to change; a missing property keeps its value. */
         UpdateAppSettingsRequest: {
             access?: components["schemas"]["AppAccess"];
+            /**
+             * @description Set the role that non-member visitors get when the app is public (must name an active
+             *     role of the live release), or `null` to give no role. People with `configure`
+             *     (`manage`) only; agents get `403 user_required`.
+             */
+            public_role?: components["schemas"]["AppRoleName"] | null;
             /** @enum {string} */
             telemetry_mode?: "privacy" | "full";
             raw_copy_days?: number;

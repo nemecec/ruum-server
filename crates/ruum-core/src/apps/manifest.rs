@@ -9,6 +9,7 @@
 //!   only on a plan that allows it (design 4.3: free and personal scale to zero).
 //! - A name is in `env` or in `secrets`, never in both.
 //! - At most one role has `default: true`, at most one has `grants_roles: true`.
+//! - `public_role`, if present, names a role of the manifest.
 //! - `preview_scopes` of an API is a subset of its `scopes`; `granted_by` names a role of the
 //!   manifest.
 //! - The runtime `python3.13` waits for its card (R-4): it fails validation in this step.
@@ -175,6 +176,15 @@ fn provider_rules(m: &Value, plan: &AppPlanLimits, problems: &mut Vec<Problem>) 
                 format!("at most one role has {flag}: true"),
             ));
         }
+    }
+    if let Some(role) = m.get("public_role").and_then(Value::as_str)
+        && !roles.contains_key(role)
+    {
+        problems.push(problem(
+            "/public_role",
+            "role_unknown",
+            format!("{role} is not a role of this app"),
+        ));
     }
     for (name, api) in obj("apis") {
         let scopes: BTreeSet<&str> = api
@@ -412,5 +422,46 @@ mod tests {
         assert_eq!(p, ["/bindings/photos/role"]);
         // An unresolved target is never a database.
         assert_eq!(check_binding_roles(&m, |_| None).len(), 2);
+    }
+
+    #[test]
+    fn public_role_must_name_a_declared_role() {
+        // Declared role: valid.
+        let ok = json!({
+            "runtime": "static",
+            "roles": {
+                "member": { "description": "Member", "default": true },
+                "visitor": { "description": "Public visitor" },
+            },
+            "public_role": "visitor",
+        });
+        let r = validate(&ok, &team());
+        assert!(r.valid, "{:?}", r.problems);
+
+        // Unknown role: refused with pointer `/public_role` and code `role_unknown`.
+        let unknown = json!({
+            "runtime": "static",
+            "roles": { "member": { "description": "Member", "default": true } },
+            "public_role": "stranger",
+        });
+        let r = validate(&unknown, &team());
+        assert!(!r.valid);
+        assert_eq!(r.problems.len(), 1);
+        assert_eq!(r.problems[0].pointer, "/public_role");
+        assert_eq!(r.problems[0].code, "role_unknown");
+
+        // No `roles` declared at all: also refused.
+        let no_roles = json!({ "runtime": "static", "public_role": "visitor" });
+        assert_eq!(pointers(no_roles), ["/public_role"]);
+
+        // Bad syntax (uppercase / empty): refused by schema at `/public_role`.
+        assert_eq!(
+            pointers(json!({ "runtime": "static", "public_role": "Visitor" })),
+            ["/public_role"]
+        );
+        assert_eq!(
+            pointers(json!({ "runtime": "static", "public_role": "" })),
+            ["/public_role"]
+        );
     }
 }

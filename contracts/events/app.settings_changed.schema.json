@@ -2,7 +2,7 @@
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "https://ruum.space/contracts/events/app.settings_changed.schema.json",
   "title": "app.settings_changed",
-  "description": "Settings of a web app changed (`updateAppSettings`). `node_id` of the entry is the app node. Names and the new values of `access` and `telemetry_mode` only. This schema is the `data` of a journal entry with `type` `app.settings_changed`. Step 3, planned (decision 0004-21, docs/STEP3.md).",
+  "description": "Settings of a web app changed (`updateAppSettings`). `node_id` of the entry is the app node. Names and the new values of `access`, `public_role` and `telemetry_mode` only. This schema is the `data` of a journal entry with `type` `app.settings_changed`. Step 3 (decision 0004-21, decision 0010, docs/STEP3.md).",
   "type": "object",
   "required": [
     "changed",
@@ -16,6 +16,7 @@
       "items": {
         "enum": [
           "access",
+          "public_role",
           "telemetry_mode",
           "raw_copy_days",
           "report_widget",
@@ -30,6 +31,13 @@
         "public",
         null
       ]
+    },
+    "public_role": {
+      "type": [
+        "string",
+        "null"
+      ],
+      "pattern": "^[a-z][a-z0-9_]{0,31}$"
     },
     "telemetry_mode": {
       "enum": [

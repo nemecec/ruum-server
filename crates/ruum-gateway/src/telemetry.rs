@@ -1132,7 +1132,7 @@ pub async fn ingest(gw: &Gateway, site: &Site, req: Request) -> Response {
             Some(session.as_str()),
             Some(credential_key(session)),
         ),
-        Visitor::Anonymous => (session::anonymous_subject(&visit_cookie), None, None),
+        Visitor::Anonymous { .. } => (session::anonymous_subject(&visit_cookie), None, None),
         Visitor::Agent { sub, .. } => (sub.clone(), None, Some(credential_key(sub))),
         Visitor::Partner { .. } => return pages::forbidden(site.look()),
     };

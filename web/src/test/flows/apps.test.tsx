@@ -734,3 +734,108 @@ describe('former app addresses (card ADDR-1)', () => {
     expect(within(card).queryByText(/went wrong/i)).not.toBeInTheDocument()
   })
 })
+
+describe('public role of a public app (card PUBROLE-1)', () => {
+  function approve(on: boolean) {
+    const m = db.tenants.find((x) => x.tenant.id === ids.team)!
+    m.tenant.app_approval = { public_apps: on, custom_domains: false } as Schemas['AppTenantApproval']
+  }
+
+  it('names the public role in Access settings, lets a manager change and clear it, and names it in Open to everyone', async () => {
+    approve(true)
+    const seen = recordRequests()
+    const { user } = renderApp(`${app}/settings`)
+    expect(await screen.findByText('Visitors without an account get no role.')).toBeInTheDocument()
+
+    // Select a declared role and open to everyone -> confirmation dialog names that role.
+    const select = await screen.findByLabelText('Role for visitors without an account')
+    await user.selectOptions(select, 'member')
+    expect(screen.getByText('Visitors without an account get the role member.')).toBeInTheDocument()
+
+    await user.click(screen.getByRole('radio', { name: 'Anyone on the internet' }))
+    await user.click(screen.getByRole('button', { name: 'Save' }))
+    const d = await dialog('Open Garden planner to everyone on the internet?')
+    expect(
+      within(d).getByText('Anyone with the address can use it, without signing in. Visitors without an account get the role member.'),
+    ).toBeInTheDocument()
+    await user.click(within(d).getByRole('button', { name: 'Open to everyone' }))
+    expect(await screen.findByText('Saved.')).toBeInTheDocument()
+    expect(seen.find((r) => r.method === 'PATCH')?.body).toEqual({ access: 'public', public_role: 'member' })
+
+    // Clear the public role back to No role -> sends `{ public_role: null }`.
+    await user.selectOptions(await screen.findByLabelText('Role for visitors without an account'), '')
+    await user.click(screen.getByRole('button', { name: 'Save' }))
+    await waitFor(() => expect(seen.filter((r) => r.method === 'PATCH').at(-1)?.body).toEqual({ public_role: null }))
+    expect(await screen.findByText('Visitors without an account get no role.')).toBeInTheDocument()
+  })
+
+  it('says "get no role" in the Open to everyone dialog when no public role is set', async () => {
+    approve(true)
+    const { user } = renderApp(`${app}/settings`)
+    await user.click(await screen.findByRole('radio', { name: 'Anyone on the internet' }))
+    await user.click(screen.getByRole('button', { name: 'Save' }))
+    const d = await dialog('Open Garden planner to everyone on the internet?')
+    expect(
+      within(d).getByText('Anyone with the address can use it, without signing in. Visitors without an account get no role.'),
+    ).toBeInTheDocument()
+  })
+
+  it('names app.yaml public_role in the manifest note and applies it on one-click Open to everyone', async () => {
+    approve(true)
+    const s = appState(appIds.app)
+    const live = s.deployments.find((d) => d.id === s.liveId)!
+    live.manifest = {
+      runtime: 'static',
+      access: 'public',
+      public_role: 'member',
+      roles: { member: { description: 'Can log hours.', default: true } },
+    }
+    const seen = recordRequests()
+    const { user } = renderApp(app)
+    const noteText = await screen.findByText(/^app\.yaml asks for anyone on the internet/)
+    const note = noteText.closest('.ui-note') as HTMLElement
+    expect(await within(note).findByText('Visitors without an account get the role member.')).toBeInTheDocument()
+    await user.click(within(note).getByRole('button', { name: 'Open to everyone' }))
+    expect(await screen.findByText('Garden planner is open to everyone on the internet.')).toBeInTheDocument()
+    expect(seen.find((r) => r.method === 'PATCH')?.body).toEqual({ access: 'public', public_role: 'member' })
+  })
+
+  it('names public_role at first publish for a person, and keeps both untouched for an agent preview', async () => {
+    approve(true)
+    const s = appState(appIds.app)
+    s.deployments = s.deployments.filter((d) => d.environment === 'preview')
+    s.liveId = null
+    s.deployments[0].manifest = {
+      runtime: 'static',
+      access: 'public',
+      public_role: 'member',
+      roles: { member: { description: 'Can log hours.', default: true } },
+    }
+    // Agent preview: neither access nor public_role takes effect.
+    s.deployments[0].created_by = { actor: { kind: 'agent', id: ids.ada, display_name: 'Claude' }, on_behalf_of: ids.ada }
+    const first = renderApp(app)
+    await first.user.click(await screen.findByRole('button', { name: 'Publish Sortable plant list' }))
+    const d1 = await dialog(/^Publish .*\?$/)
+    expect(await within(d1).findByText(/^An agent made this preview or wrote its app\.yaml/)).toBeInTheDocument()
+    await first.user.click(within(d1).getByRole('button', { name: 'Publish' }))
+    expect(await screen.findByText('Garden planner is live! Version 1.')).toBeInTheDocument()
+    expect(s.settings.access).toBe('platform')
+    expect(s.settings.public_role).toBeNull()
+    first.unmount()
+
+    // Person preview: first publish dialog names `member`, and both apply.
+    s.deployments = s.deployments.filter((d) => d.environment === 'preview')
+    s.liveId = null
+    s.deployments[0].created_by = byUser()
+    const second = renderApp(app)
+    await second.user.click(await screen.findByRole('button', { name: 'Publish Sortable plant list' }))
+    const d2 = await dialog(/^Publish .*\?$/)
+    expect(await within(d2).findByText('Visitors without an account get the role member.')).toBeInTheDocument()
+    await second.user.click(within(d2).getByRole('button', { name: 'Publish' }))
+    expect(await screen.findByText('Garden planner is live! Version 1.')).toBeInTheDocument()
+    await waitFor(() => {
+      expect(s.settings.access).toBe('public')
+      expect(s.settings.public_role).toBe('member')
+    })
+  })
+})

@@ -234,6 +234,12 @@ pub mod wire {
         /// `Tenant.app_approval.public_apps`: a public app passes anonymous visitors only while
         /// this approval is current (backlog S-33).
         pub public_approved: bool,
+        /// The active `public_role` of the app when this is a live deployment of an `access:
+        /// public` app with `public_approved` true and the role is declared in the deployment's
+        /// manifest (decision 0010, card PUBROLE-1). Absent in the answer of an older core:
+        /// `None` (fail closed).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub public_role: Option<String>,
         /// The deployment serves: the live deployment of the app, or a ready preview that has not
         /// expired.
         pub serving: bool,

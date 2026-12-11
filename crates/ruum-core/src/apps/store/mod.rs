@@ -760,6 +760,7 @@ pub fn settings_changed_data(changed: &[&str], settings: &AppSettings) -> Value 
     serde_json::json!({
         "changed": changed,
         "access": settings.access.as_str(),
+        "public_role": settings.public_role,
         "telemetry_mode": settings.telemetry_mode.as_str(),
     })
 }
