@@ -314,11 +314,24 @@ pub struct IssueReport {
     pub revealed: Vec<RevealedField>,
 }
 
-/// One revealed `personal` field of a report (`IssueReport.revealed[*]`).
-#[derive(Clone, Debug, PartialEq, Serialize)]
+/// One revealed `personal` field of a report (`IssueReport.revealed[*]`). `Debug` never prints
+/// the values (backlog T-200).
+#[derive(Clone, PartialEq, Serialize)]
 pub struct RevealedField {
     pub field: String,
     pub values: Vec<Value>,
+}
+
+impl std::fmt::Debug for RevealedField {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("RevealedField")
+            .field("field", &self.field)
+            .field(
+                "values",
+                &format_args!("{}", reports::redacted_values(self.values.len())),
+            )
+            .finish()
+    }
 }
 
 /// `IssueReport.reporter`.
