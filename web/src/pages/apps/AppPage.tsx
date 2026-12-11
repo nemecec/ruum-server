@@ -38,12 +38,18 @@ import {
 } from '../../ui'
 import { t, tr } from '../../i18n'
 import { useApi } from '../../api/useApi'
-import { canDeployAgain, databaseOfBranch, deployAgain, deployFolder, getTenant, manifestByPerson, publish, type App, type Deployment } from './api'
+import { canDeployAgain, databaseOfBranch, deployAgain, deployFolder, getTenant, listAppApprovals, listSecrets, manifestByPerson, publish, type App, type AppApproval, type Deployment } from './api'
+import { AppAccessTab } from './AppAccessTab'
+import { AppApiKeysTab } from './AppApiKeysTab'
+import { AppApprovalDialog, AppApprovalsInbox } from './AppApprovalDialog'
+import { AppDomainsTab } from './AppDomainsTab'
 import { AppErrorNote, appErrorText } from './AppError'
+import { AppLogsTab } from './AppLogsTab'
 import { AppSettingsTab, ManifestAccessOfSpace } from './AppSettings'
 import { ChangeSummary } from './ChangeSummary'
 import { deploymentChanges } from './changes'
 import { appBadge, deploymentBadge, isRunning, versionNumbers } from './status'
+import { TrafficTiles } from './TrafficTiles'
 import { deploymentTitle, useAppData, type AppData } from './useAppData'
 import { SourceFolder, type DeploymentPageState } from './DeploymentPage'
 import { useFolderPaths } from './folderPaths'
@@ -54,7 +60,7 @@ import { IssuesView } from '../issues/IssuesView'
 import { IssueStatusBadges } from '../issues/IssueValue'
 
 export function AppPage() {
-  const { appId = '', tab = 'overview' } = useParams()
+  const { appId = '', tab = 'overview', approvalId } = useParams()
   const { tenant } = useTenant()
   const state = useAppData(appId)
   return (
@@ -63,21 +69,23 @@ export function AppPage() {
         <>
           {/* A failed reload keeps the page and any open dialog; the note offers a new try. */}
           {Boolean(state.staleError) && <ErrorNote error={state.staleError} onRetry={state.reload} />}
-          <AppView data={data} tab={tab} tenantId={tenant.id} reload={state.reload} />
+          <AppView data={data} tab={tab} approvalId={approvalId} tenantId={tenant.id} reload={state.reload} />
         </>
       )}
     </Loaded>
   )
 }
 
-function AppView({ data, tab, tenantId, reload }: { data: AppData; tab: string; tenantId: string; reload: () => void }) {
+function AppView({ data, tab, approvalId, tenantId, reload }: { data: AppData; tab: string; approvalId?: string; tenantId: string; reload: () => void }) {
   const { app, deployments } = data
+  const navigate = useNavigate()
   const id = app.node.id
   const badge = appBadge(app)
   const base = tenantPath(tenantId, 'apps', id)
   const [deploying, setDeploying] = useState(false)
   // "Use another folder..." (card APP-2): a preview of this app from a folder the person picks.
   const [otherFolder, setOtherFolder] = useState(false)
+  const [reviewingApproval, setReviewingApproval] = useState<string | null>(null)
   // Open issues for the tab count and Overview summary (card U-4a, screens.md A3, A8).
   const [issuesTick, setIssuesTick] = useState(0)
   const appIssues = useApi(
@@ -86,6 +94,14 @@ function AppView({ data, tab, tenantId, reload }: { data: AppData; tab: string; 
   )
   const openIssues = (appIssues.data?.items ?? []).filter((i) => isOpenStatus(i.content.status))
   const perms = app.my_permissions
+  // Pending publish requests of agents (card W-3b, P-126, P-132): listAppApprovals needs edit (`deploy`).
+  const [approvalsTick, setApprovalsTick] = useState(0)
+  const appApprovals = useApi(
+    () => (perms?.deploy ? listAppApprovals(id, { status: 'pending', limit: 20 }).catch(() => ({ items: [] as AppApproval[], next_cursor: null })) : Promise.resolve({ items: [] as AppApproval[], next_cursor: null })),
+    [tenantId, id, perms?.deploy, approvalsTick],
+  )
+  const pendingApprovals = appApprovals.data?.items ?? []
+  const activeApprovalId = approvalId ?? reviewingApproval
   // A new preview comes from the source of the newest deployment, or from the app's folder; a
   // source kind that this page does not know (`build`, step 4) is not sent back as another kind.
   const canMakePreview = Boolean(perms?.deploy) && (deployments.length === 0 || canDeployAgain(deployments[0]))
@@ -124,14 +140,26 @@ function AppView({ data, tab, tenantId, reload }: { data: AppData; tab: string; 
         items={[
           { to: base, label: t('apps.tab.overview'), end: true },
           { to: `${base}/versions`, label: t('apps.tab.versions'), end: true },
+          ...(perms?.read_telemetry ? [{ to: `${base}/logs`, label: t('apps.tab.logs'), end: true }] : []),
           { to: `${base}/issues`, label: openIssues.length > 0 ? t('issues.tab.count', { n: openIssues.length }) : t('issues.tab'), end: true },
+          { to: `${base}/access`, label: t('apps.tab.access'), end: true },
+          { to: `${base}/domains`, label: t('apps.tab.domains'), end: true },
+          ...(perms?.configure ? [{ to: `${base}/api-keys`, label: t('apps.tab.apiKeys'), end: true }] : []),
           { to: `${base}/settings`, label: t('apps.tab.settings') },
         ]}
       />
       {tab === 'versions' ? (
         <VersionsTab app={app} deployments={deployments} tenantId={tenantId} onChanged={reload} />
+      ) : tab === 'logs' ? (
+        <AppLogsTab app={app} deployments={deployments} />
       ) : tab === 'issues' ? (
         <AppIssuesTab app={app} tenantId={tenantId} onChanged={() => setIssuesTick((n) => n + 1)} />
+      ) : tab === 'access' ? (
+        <AppAccessTab app={app} deployments={deployments} tenantId={tenantId} />
+      ) : tab === 'domains' ? (
+        <AppDomainsTab app={app} />
+      ) : tab === 'api-keys' ? (
+        <AppApiKeysTab app={app} />
       ) : tab === 'settings' ? (
         <AppSettingsTab app={app} onChanged={reload} />
       ) : (
@@ -139,9 +167,26 @@ function AppView({ data, tab, tenantId, reload }: { data: AppData; tab: string; 
           app={app}
           deployments={deployments}
           openIssues={openIssues}
+          pendingApprovals={pendingApprovals}
           tenantId={tenantId}
           onChanged={reload}
+          onReviewApproval={(aid) => setReviewingApproval(aid)}
           onDeploy={canMakePreview ? () => setDeploying(true) : undefined}
+        />
+      )}
+      {activeApprovalId && (
+        <AppApprovalDialog
+          key={activeApprovalId}
+          app={app}
+          approvalId={activeApprovalId}
+          onClose={() => {
+            setReviewingApproval(null)
+            if (approvalId) navigate(base, { replace: true })
+          }}
+          onDecided={() => {
+            setApprovalsTick((n) => n + 1)
+            reload()
+          }}
         />
       )}
       {deploying && <MakePreviewDialog app={app} deployments={deployments} onClose={() => setDeploying(false)} />}
@@ -159,11 +204,13 @@ function OverviewTab(props: {
   app: App
   deployments: Deployment[]
   openIssues: Issue[]
+  pendingApprovals: AppApproval[]
   tenantId: string
   onChanged: () => void
+  onReviewApproval: (approvalId: string) => void
   onDeploy?: () => void
 }) {
-  const { app, deployments, openIssues, tenantId } = props
+  const { app, deployments, openIssues, pendingApprovals, tenantId } = props
   const numbers = versionNumbers(deployments)
   const live = app.live_deployment
   const previews = deployments.filter((d) => d.environment === 'preview' && (d.state === 'ready' || isRunning(d)))
@@ -172,6 +219,7 @@ function OverviewTab(props: {
   const source = from?.source.kind === 'folder' ? from.source.node_id : undefined
   return (
     <Stack gap={4}>
+      <AppApprovalsInbox app={app} approvals={pendingApprovals} onReview={props.onReviewApproval} />
       {!live && (
         <Note>
           {t('apps.notLive', { name: app.node.name })}
@@ -214,6 +262,7 @@ function OverviewTab(props: {
           </Fact>
         )}
       </Facts>
+      <TrafficTiles app={app} />
       {openIssues.length > 0 && (
         <section aria-labelledby="overview-issues-title">
           <Stack gap={2}>
@@ -407,6 +456,28 @@ export function PublishDialog(props: {
     [tenant.id, branchKey],
   )
   const changes = branchIds.length && !parents.data ? null : deploymentChanges(d, live, parents.data ?? new Map())
+  // Check whether any entered secrets declared by this deployment still have no value (P-132).
+  const declaredSecretNames = (() => {
+    const raw = (d.manifest as { secrets?: unknown } | null)?.secrets
+    if (Array.isArray(raw)) return raw.filter((x): x is string => typeof x === 'string')
+    if (raw && typeof raw === 'object') {
+      return Object.entries(raw as Record<string, unknown>)
+        .filter(([, v]) => !(v && typeof v === 'object' && 'generate' in (v as object)))
+        .map(([k]) => k)
+    }
+    return [] as string[]
+  })()
+  const needsSecretCheck = Boolean(app.my_permissions?.deploy) && declaredSecretNames.length > 0
+  const secretsState = useApi(
+    () => (needsSecretCheck ? listSecrets(app.node.id).catch(() => null) : Promise.resolve(null)),
+    [app.node.id, needsSecretCheck],
+  )
+  const missingSecrets = secretsState.data
+    ? declaredSecretNames.filter((n) => {
+        const s = secretsState.data!.items.find((x) => x.name === n)
+        return !s || (s.kind === 'entered' && !s.set)
+      })
+    : []
   const title = back ? t('apps.back.title', { name }) : t('apps.publish.title', { name })
   // Card APP-2: a version from another folder than the live one says so, with both folders.
   const newFolder = d.source.kind === 'folder' ? d.source.node_id : null
@@ -467,7 +538,18 @@ export function PublishDialog(props: {
     }
     props.onClose()
     props.onDone(res)
-    toast(back ? t('apps.back.done', { name }) : t('apps.publish.done', { app: app.node.name, n: next }))
+    toast(
+      back ? t('apps.back.done', { name }) : t('apps.publish.done', { app: app.node.name, n: next }),
+      back && live
+        ? {
+            undo: async () => {
+              await publish(app.node.id, live.id, false)
+              props.onDone(null)
+              return t('apps.back.undone', { n: liveNumber ?? 1 })
+            },
+          }
+        : undefined,
+    )
   }
 
   return (
@@ -475,6 +557,9 @@ export function PublishDialog(props: {
     <Dialog title={title} open onClose={() => !busy && props.onClose()} describedBy={messageId}>
       <Stack gap={4}>
         <ChangeSummary d={d} changes={changes} />
+        {missingSecrets.length > 0 && (
+          <Note tone="warning">{t('apps.approvals.secretsMissing', { names: missingSecrets.join(', ') })}</Note>
+        )}
         {folderChanged && (
           <Note tone="warning">
             {tr('apps.publish.otherFolder', {

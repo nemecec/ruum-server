@@ -66,9 +66,10 @@ const TENANT_PATHS = [
   /^\/v1\/apps(\/|$)/,
   // The former app addresses of the space (card ADDR-1).
   /^\/v1\/app-addresses$/,
-  // Issues and templates (step 3, cards X-1, L-1, U-4a).
+  // Issues and templates (step 3, cards X-1, L-1, L-2, U-4a, U-4c).
   /^\/v1\/issues(\/|$)/,
   /^\/v1\/templates(\/|$)/,
+  /^\/v1\/template-setups(\/|$)/,
 ]
 
 /** True when the operation at this path takes the `Ruum-Tenant` header. */

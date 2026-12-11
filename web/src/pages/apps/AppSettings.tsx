@@ -402,7 +402,14 @@ function RolesCard({ app }: { app: App }) {
                                       setError(undefined)
                                       try {
                                         await removeRoleGrant(app.node.id, g.id)
-                                        toast(t('apps.roles.removed', { role: r.name, who: granteeName(g, tenant.name) }))
+                                        const whoText = granteeName(g, tenant.name)
+                                        toast(t('apps.roles.removed', { role: r.name, who: whoText }), {
+                                          undo: async () => {
+                                            await addRoleGrant(app.node.id, r.name, g.grantee)
+                                            roles.reload()
+                                            return t('apps.roles.given', { role: r.name, who: whoText })
+                                          },
+                                        })
                                         roles.reload()
                                       } catch (err) {
                                         setError(err)

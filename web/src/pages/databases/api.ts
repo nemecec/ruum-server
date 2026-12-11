@@ -9,6 +9,9 @@ export type Grant = Schemas['DatabaseAccessGrant']
 export type GrantKind = Schemas['DatabaseAccessGrantKind']
 export type DataClass = Schemas['DataClass']
 export type Agent = Schemas['Agent']
+export type RestorePoint = Schemas['RestorePoint']
+export type RestorePointPage = Schemas['RestorePointPage']
+export type RestoreDatabaseRequest = Schemas['RestoreDatabaseRequest']
 
 const header = (tenant: string) => ({ 'Ruum-Tenant': tenant })
 
@@ -89,4 +92,33 @@ export async function listAllAgents(tenant: string): Promise<Agent[]> {
     cursor = page.next_cursor
   }
   return all
+}
+
+/** Restore points and the point-in-time window (`listDatabaseRestorePoints`, needs view). */
+export function listRestorePoints(tenant: string, nodeId: string, cursor?: string) {
+  return unwrap(
+    client.GET('/v1/databases/{node_id}/restore-points', {
+      params: { path: { node_id: nodeId }, header: header(tenant), query: { ...(cursor ? { cursor } : {}) } },
+    }),
+  )
+}
+
+/** Records a named restore point (`createDatabaseRestorePoint`, needs edit). */
+export function createRestorePoint(tenant: string, nodeId: string, label: string) {
+  return unwrap(
+    client.POST('/v1/databases/{node_id}/restore-points', {
+      params: { path: { node_id: nodeId }, header: header(tenant) },
+      body: { label },
+    }),
+  )
+}
+
+/** Restores a database from a restore point (`restoreDatabase`, needs manage, users only). */
+export function restoreDatabase(tenant: string, nodeId: string, body: RestoreDatabaseRequest) {
+  return unwrap(
+    client.POST('/v1/databases/{node_id}/restore', {
+      params: { path: { node_id: nodeId }, header: header(tenant) },
+      body,
+    }),
+  )
 }
