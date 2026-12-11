@@ -27,8 +27,9 @@ use time::OffsetDateTime;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::net::TcpStream;
 
-/// One email.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+/// One email. `Debug` prints the subject only: the addresses and the parts may hold an e-mail
+/// address or a link with a token (backlog T-200).
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Mail {
     pub to: String,
     pub subject: String,
@@ -40,6 +41,18 @@ pub struct Mail {
     /// `Reply-To`: the sharer's email, only when it is verified.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reply_to: Option<String>,
+}
+
+impl std::fmt::Debug for Mail {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Mail")
+            .field("to", &format_args!("[redacted]"))
+            .field("subject", &self.subject)
+            .field("body", &format_args!("[{} bytes]", self.body.len()))
+            .field("html", &self.html.as_ref().map(|h| h.len()))
+            .field("reply_to", &self.reply_to.as_ref().map(|_| "[redacted]"))
+            .finish()
+    }
 }
 
 #[async_trait]
@@ -506,13 +519,24 @@ pub fn invitation_mail(m: &InvitationMail<'_>) -> Mail {
 /// What a reveal-request email says (design 9.7, card X-2).
 ///
 /// Names the app, the requested field names, and the requester's reason as untrusted text. Never
-/// carries field values or the receipt token.
-#[derive(Clone, Debug)]
+/// carries field values or the receipt token. `Debug` never prints the address (backlog T-200).
+#[derive(Clone)]
 pub struct RevealRequestMail<'a> {
     pub to: &'a str,
     pub app_name: &'a str,
     pub fields: &'a [String],
     pub reason: &'a str,
+}
+
+impl std::fmt::Debug for RevealRequestMail<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("RevealRequestMail")
+            .field("to", &format_args!("[redacted]"))
+            .field("app_name", &self.app_name)
+            .field("fields", &self.fields)
+            .field("reason", &self.reason)
+            .finish()
+    }
 }
 
 /// The reveal-request email to a reporter who left an email address (card X-2): names the app and

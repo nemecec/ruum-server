@@ -103,8 +103,8 @@ impl IssueRow {
 }
 
 /// One row of `issue_reports`, as `getIssue` shows it to a caller with `edit` (X-2 and G-4
-/// write these rows; X-1 only reads them).
-#[derive(Clone, Debug, PartialEq)]
+/// write these rows; X-1 only reads them). `Debug` never prints revealed values (T-200).
+#[derive(Clone, PartialEq)]
 pub struct ReportRow {
     pub reporter: String,
     pub reporter_member: bool,
@@ -121,8 +121,9 @@ pub struct ReportRow {
 }
 
 /// Full row of `issue_reports`, used internally by receipt lookup, reveal requests, holds, and
-/// `reporter_email` deletion (card X-2).
-#[derive(Clone, Debug, PartialEq)]
+/// `reporter_email` deletion (card X-2). `Debug` never prints the e-mail address, the revealed
+/// values or the receipt hash (backlog T-200).
+#[derive(Clone, PartialEq)]
 pub struct FullReportRow {
     pub tenant_id: TenantId,
     pub issue_node_id: NodeId,
@@ -153,6 +154,86 @@ pub struct FullReportRow {
     pub decision_gen: i64,
 }
 
+impl std::fmt::Debug for ReportRow {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ReportRow")
+            .field("reporter", &self.reporter)
+            .field("reporter_member", &self.reporter_member)
+            .field("email_given", &self.email_given)
+            .field("choices", &self.choices)
+            .field("context", &self.context)
+            .field("screenshot_node_id", &self.screenshot_node_id)
+            .field("records", &self.records)
+            .field("raw_copy_hold_until", &self.raw_copy_hold_until)
+            .field("revealed", &format_args!("{}", super::reports::REDACTED))
+            .finish()
+    }
+}
+
+impl std::fmt::Debug for FullReportRow {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        use super::reports::{REDACTED, redacted_email};
+        f.debug_struct("FullReportRow")
+            .field("tenant_id", &self.tenant_id)
+            .field("issue_node_id", &self.issue_node_id)
+            .field("visit_id", &self.visit_id)
+            .field("reporter", &self.reporter)
+            .field("reporter_member", &self.reporter_member)
+            .field(
+                "reporter_email",
+                &format_args!("{}", redacted_email(&self.reporter_email)),
+            )
+            .field("reporter_email_delete_at", &self.reporter_email_delete_at)
+            .field("choices", &self.choices)
+            .field("context", &self.context)
+            .field("report_title", &self.report_title)
+            .field("screenshot_node_id", &self.screenshot_node_id)
+            .field("records", &self.records)
+            .field("raw_copy_hold_until", &self.raw_copy_hold_until)
+            .field(
+                "receipt_token_hash",
+                &self.receipt_token_hash.map(|_| REDACTED),
+            )
+            .field("receipt_expires_at", &self.receipt_expires_at)
+            .field("revealed", &format_args!("{REDACTED}"))
+            .field("refused_fields", &self.refused_fields)
+            .field("created_at", &self.created_at)
+            .field("raw_hold_gen", &self.raw_hold_gen)
+            .field("decision_gen", &self.decision_gen)
+            .finish()
+    }
+}
+
+impl std::fmt::Debug for NewFullReport {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        use super::reports::{REDACTED, redacted_email};
+        f.debug_struct("NewFullReport")
+            .field("visit_id", &self.visit_id)
+            .field("reporter", &self.reporter)
+            .field("reporter_member", &self.reporter_member)
+            .field(
+                "reporter_email",
+                &format_args!("{}", redacted_email(&self.reporter_email)),
+            )
+            .field("reporter_email_delete_at", &self.reporter_email_delete_at)
+            .field("choices", &self.choices)
+            .field("context", &self.context)
+            .field("report_title", &self.report_title)
+            .field("screenshot_node_id", &self.screenshot_node_id)
+            .field("records", &self.records)
+            .field("raw_copy_hold_until", &self.raw_copy_hold_until)
+            .field(
+                "receipt_token_hash",
+                &self.receipt_token_hash.map(|_| REDACTED),
+            )
+            .field("receipt_expires_at", &self.receipt_expires_at)
+            .field("revealed", &format_args!("{REDACTED}"))
+            .field("refused_fields", &self.refused_fields)
+            .field("created_at", &self.created_at)
+            .finish()
+    }
+}
+
 impl FullReportRow {
     /// Projects this full row to the [`ReportRow`] view used by `getIssue`.
     pub fn as_view(&self) -> ReportRow {
@@ -170,8 +251,9 @@ impl FullReportRow {
     }
 }
 
-/// Full report row to insert (card X-2 `file_report`, fixtures, and tests).
-#[derive(Clone, Debug)]
+/// Full report row to insert (card X-2 `file_report`, fixtures, and tests). `Debug` as
+/// [`FullReportRow`] (backlog T-200).
+#[derive(Clone)]
 pub struct NewFullReport {
     pub visit_id: String,
     pub reporter: String,
@@ -206,7 +288,8 @@ pub struct RevealRequestRow {
     pub decided_at: Option<OffsetDateTime>,
 }
 
-/// Atomic decision update applied by [`IssueStore::apply_reveal_decision`].
+/// Atomic decision update applied by [`IssueStore::apply_reveal_decision`]. Its `Debug` prints
+/// the entries through [`StoredReveal`]'s, which never prints a value (backlog T-200).
 #[derive(Clone, Debug)]
 pub struct RevealDecisionWrite {
     pub tenant: TenantId,
@@ -226,8 +309,9 @@ pub struct RevealDecisionWrite {
 pub enum ReportHoldChange {
     /// Issue closed: release raw-copy hold and schedule `reporter_email` deletion in 30 days.
     Close { delete_email_at: OffsetDateTime },
-    /// Issue reopened within 30 days of report creation: clear `reporter_email_delete_at` and
-    /// restore the raw-copy hold (if the raw copy still exists).
+    /// Issue reopened within 30 days of report creation: restore the raw-copy hold and clear
+    /// `reporter_email_delete_at` when the raw copy still exists; with no raw copy
+    /// (`hold_until` none) the deletion date stays (backlog T-200).
     Reopen { hold_until: Option<OffsetDateTime> },
 }
 
@@ -543,9 +627,16 @@ pub trait IssueStore: Send + Sync {
     ) -> Result<Option<(Option<NodeId>, IssueStatus, FullReportRow)>>;
 
     /// Clears the shown hold end of the report of `node` while its hold generation is still
-    /// `generation` (the open issue's raw copy is gone).
-    async fn clear_shown_hold(&self, tenant: TenantId, node: NodeId, generation: i64)
-    -> Result<()>;
+    /// `generation` (the open issue's raw copy is gone). A reopened report (generation above 0)
+    /// with a reporter e-mail and no deletion date gets `email_delete_at` (backlog T-200: the
+    /// reopen cleared the date for a hold that never came).
+    async fn clear_shown_hold(
+        &self,
+        tenant: TenantId,
+        node: NodeId,
+        generation: i64,
+        email_delete_at: OffsetDateTime,
+    ) -> Result<()>;
 
     /// A page of the reports filed after `since` (all tenants, the report sweep), after the
     /// key `after`, with the app and the status of their issue.

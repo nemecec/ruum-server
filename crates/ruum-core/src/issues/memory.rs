@@ -598,11 +598,19 @@ impl IssueStore for MemoryIssueStore {
         tenant: TenantId,
         node: NodeId,
         generation: i64,
+        email_delete_at: OffsetDateTime,
     ) -> Result<()> {
         if let Some(r) = self.lock().reports.get_mut(&(tenant, node))
             && r.raw_hold_gen == generation
         {
             r.raw_copy_hold_until = None;
+            // As PostgreSQL: a reopened report whose raw copy is gone gets a date again (T-200).
+            if r.reporter_email.is_some()
+                && r.raw_hold_gen > 0
+                && r.reporter_email_delete_at.is_none()
+            {
+                r.reporter_email_delete_at = Some(email_delete_at);
+            }
         }
         Ok(())
     }
@@ -748,7 +756,10 @@ impl IssueStore for MemoryIssueStore {
                     }
                 }
                 ReportHoldChange::Reopen { hold_until } => {
-                    r.reporter_email_delete_at = None;
+                    // No hold can be restored: the deletion date stays (T-200).
+                    if hold_until.is_some() {
+                        r.reporter_email_delete_at = None;
+                    }
                     r.raw_hold_gen += 1;
                     r.raw_copy_hold_until = hold_until;
                 }

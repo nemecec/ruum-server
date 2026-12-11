@@ -87,8 +87,8 @@ impl FieldChoice {
 }
 
 /// One decrypted value of a `personal` field together with its keyed pseudonym, returned by
-/// [`RawCopy::reveal_into_issue`].
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+/// [`RawCopy::reveal_into_issue`]. `Debug` never prints the value (backlog T-200).
+#[derive(Clone, PartialEq, Serialize, Deserialize)]
 pub struct RevealedEntry {
     /// The decrypted raw value (shown to people with `edit` on this issue only).
     pub value: Value,
@@ -97,14 +97,50 @@ pub struct RevealedEntry {
     pub pseudonym: Pseudonym,
 }
 
-/// The stored form of a revealed field inside `issue_reports.revealed` (JSONB).
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+/// The stored form of a revealed field inside `issue_reports.revealed` (JSONB). `Debug` never
+/// prints the values (backlog T-200).
+#[derive(Clone, PartialEq, Serialize, Deserialize)]
 pub struct StoredReveal {
     pub values: Vec<Value>,
     pub pseudonyms: Vec<Pseudonym>,
     /// False in step 3 unless the consent text explicitly grants agents raw access (design 9.7).
     #[serde(default)]
     pub allow_agents: bool,
+}
+
+/// What `Debug` prints instead of a personal value or an e-mail address (backlog T-200).
+pub(crate) const REDACTED: &str = "[redacted]";
+
+/// The `Debug` text of `n` redacted values.
+pub(crate) fn redacted_values(n: usize) -> String {
+    format!("[{n} redacted]")
+}
+
+/// The `Debug` text of an optional e-mail address: whether there is one, never the address.
+pub(crate) fn redacted_email(email: &Option<String>) -> &'static str {
+    if email.is_some() { REDACTED } else { "None" }
+}
+
+impl std::fmt::Debug for RevealedEntry {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("RevealedEntry")
+            .field("value", &format_args!("{REDACTED}"))
+            .field("pseudonym", &self.pseudonym)
+            .finish()
+    }
+}
+
+impl std::fmt::Debug for StoredReveal {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("StoredReveal")
+            .field(
+                "values",
+                &format_args!("{}", redacted_values(self.values.len())),
+            )
+            .field("pseudonyms", &self.pseudonyms)
+            .field("allow_agents", &self.allow_agents)
+            .finish()
+    }
 }
 
 impl StoredReveal {
@@ -626,7 +662,9 @@ impl IssueService {
     ///   `reporter_email` deletion for `now + 30 days`.
     /// - Reopening (`from == Closed`, `to != Closed`): if `now < report.created_at + 30 days` (so
     ///   the 30-day hold window can still apply) and the raw copy still exists, clears
-    ///   `reporter_email_delete_at` and shows the hold until `report.created_at + 30 days`. Once
+    ///   `reporter_email_delete_at` and shows the hold until `report.created_at + 30 days`; when
+    ///   the raw copy is gone the deletion date stays (backlog T-200), and when the copy turns
+    ///   out gone only after the commit, the hold sync gives the e-mail a date again. Once
     ///   30 days have passed since the report, reopening neither holds again nor stops the email
     ///   deletion (the 30-day cap and data minimisation).
     ///
@@ -695,7 +733,12 @@ impl IssueService {
         // never revives a key) shows no hold; reveal requests already answer `raw_copy_gone`.
         if until.is_some() && !rc.exists(&raw).await? {
             self.store()
-                .clear_shown_hold(report.tenant_id, report.issue_node_id, report.raw_hold_gen)
+                .clear_shown_hold(
+                    report.tenant_id,
+                    report.issue_node_id,
+                    report.raw_hold_gen,
+                    now + REPORTER_EMAIL_RETENTION,
+                )
                 .await?;
         }
         Ok(())
