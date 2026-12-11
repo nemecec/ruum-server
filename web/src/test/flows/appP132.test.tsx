@@ -1,0 +1,207 @@
+// Flow tests for the P-132 rest (card U-4c):
+// - Approvals inbox + P-126 review_url (including force rollback across migrations and column classes)
+// - Traffic tiles on App Overview
+// - App Logs tab (filters, Look up a person pseudonym lookup, record details, trace dialog)
+// - App Access tab (live bindings, preview change notice, Give access app.yaml helper)
+import { screen, waitFor, within } from '@testing-library/react'
+import { describe, expect, it } from 'vitest'
+import { addMockAppApproval, appIds, appState } from '../../mocks/apps'
+import { byUser, ids } from '../../mocks/db'
+import { dialog, renderApp, team } from '../render'
+import { recordRequests } from '../requests'
+
+const app = `${team}/apps/${appIds.app}`
+
+describe('app approvals inbox and P-126 review_url (card U-4c)', () => {
+  it('shows pending requests in Waiting for you and opens the approval via review_url with force warning', async () => {
+    const approval = addMockAppApproval(appIds.app, {
+      changes: {
+        bindings_added: [],
+        bindings_removed: [],
+        roles_added: ['editor'],
+        roles_removed: [],
+        secrets_missing: ['STRIPE_KEY'],
+        migrations: [{ binding: 'garden', database_id: ids.teamRoot, name: '0004_orders', status: 'pending' }],
+        planned_columns: [
+          { database_id: ids.teamRoot, schema: 'public', table: 'orders', column: 'customer_email', change: 'added', type: 'text', suggested_class: 'personal' },
+        ],
+        unconfirmed_telemetry_fields: 0,
+        unconfirmed_columns: 1,
+        force: true,
+        force_across: [{ deployment_id: appIds.live2, database_id: ids.teamRoot, name: '0003_add_plants' }],
+      },
+    })
+
+    const seen = recordRequests()
+    const first = renderApp(app)
+
+    const inbox = await screen.findByRole('region', { name: 'Waiting for you' })
+    expect(within(inbox).getByText(/asks to go back to an older version of Garden planner/)).toBeInTheDocument()
+    first.unmount()
+
+    // Direct navigation to review_url (`/t/:tenantId/apps/:appId/approvals/:approvalId`).
+    const direct = renderApp(`${app}/approvals/${approval.id}`)
+    const d = await dialog('Publish request from Claude Code')
+    expect(within(d).getByText('Goes back across table changes')).toBeInTheDocument()
+    expect(within(d).getByText('0003_add_plants')).toBeInTheDocument()
+    expect(within(d).getByText('Missing secret values: STRIPE_KEY. Enter them in Settings before publishing.')).toBeInTheDocument()
+    expect(within(d).getByText('New app role: editor')).toBeInTheDocument()
+    expect(within(d).getByText('orders.customer_email (text)')).toBeInTheDocument()
+
+    // Approve sends decision and confirmed classes.
+    await direct.user.click(within(d).getByRole('button', { name: 'Approve' }))
+    expect(await screen.findByText('Approved. Claude Code can publish it in the next 15 minutes.')).toBeInTheDocument()
+    const decision = seen.find((r) => r.method === 'POST' && r.path.endsWith(`/approvals/${approval.id}/decision`))
+    expect(decision?.body).toMatchObject({
+      decision: 'approve',
+      classes: [{ database_id: ids.teamRoot, schema: 'public', table: 'orders', column: 'customer_email', class: 'personal' }],
+    })
+    direct.unmount()
+  })
+
+  it('hides Approve and Deny when the signed-in person cannot decide', async () => {
+    const approval = addMockAppApproval(appIds.app, {
+      requested_by: {
+        actor: { kind: 'agent', id: ids.agentClaude, display_name: 'Claude Code' },
+        on_behalf_of: ids.charles,
+        on_behalf_of_display_name: 'Charles Babbage',
+      },
+    })
+    appState(appIds.app).perms = { use: true, deploy: true, publish: false, read_telemetry: true, configure: false, share: false }
+
+    renderApp(`${app}/approvals/${approval.id}`)
+    const d = await dialog('Publish request from Claude Code')
+    expect(within(d).getByText('Only Charles Babbage or people who can manage Garden planner can decide this.')).toBeInTheDocument()
+    expect(within(d).queryByRole('button', { name: 'Approve' })).not.toBeInTheDocument()
+    expect(within(d).queryByRole('button', { name: 'Deny' })).not.toBeInTheDocument()
+  })
+})
+
+describe('app traffic tiles (P-132, card U-4c)', () => {
+  it('shows last 24 hours visits, errors and speed on Overview for editors', async () => {
+    renderApp(app)
+    expect(await screen.findByRole('heading', { name: 'Last 24 hours', level: 2 })).toBeInTheDocument()
+    expect(await screen.findByText('1,240')).toBeInTheDocument()
+    expect(screen.getByText('0.4%')).toBeInTheDocument()
+    expect(screen.getByText('300 ms')).toBeInTheDocument()
+  })
+
+  it('hides traffic tiles and makes no metrics request for a viewer', async () => {
+    appState(appIds.app).perms = { use: true, deploy: false, publish: false, read_telemetry: false, configure: false, share: false }
+    const seen = recordRequests()
+    renderApp(app)
+    expect(await screen.findByRole('heading', { name: 'Garden planner', level: 1 })).toBeInTheDocument()
+    expect(screen.queryByRole('heading', { name: 'Last 24 hours' })).not.toBeInTheDocument()
+    expect(seen.some((r) => r.path.includes('/metrics'))).toBe(false)
+  })
+})
+
+describe('app Logs tab (P-132, card U-4c)', () => {
+  it('filters logs, looks up a person by stand-in without keeping the typed value, and opens a trace', async () => {
+    const s = appState(appIds.app)
+    const traceId = '4bf92f3577b34da6a3ce929d0e0e4736'
+    s.logs.set(appIds.live2, [
+      {
+        at: new Date(Date.now() - 60_000).toISOString(),
+        level: 'error',
+        origin: 'backend',
+        deployment_id: appIds.live2,
+        template: 'order {order_id} failed for {email}',
+        message: 'order 1832 failed for p_123456',
+        fields: {
+          order_id: 1832,
+          email: { $ruum: 'pseudonym', id: 'p_123456' },
+          card: { $ruum: 'hidden', class: 'secret' },
+        },
+        trace_id: traceId,
+        route: '/checkout',
+      },
+    ])
+    s.traces.set(traceId, {
+      trace_id: traceId,
+      spans: [
+        {
+          span_id: 'sp1',
+          parent_span_id: null,
+          app_id: appIds.app,
+          app_name: 'Garden planner',
+          name: 'POST /checkout',
+          start: '2026-11-06T09:50:00.000Z',
+          end: '2026-11-06T09:50:00.120Z',
+          status: 'error',
+          attributes: { order_id: 1832 },
+          opaque: false,
+        },
+        {
+          span_id: 'sp2',
+          parent_span_id: 'sp1',
+          app_id: ids.teamRoot,
+          app_name: 'Billing',
+          name: 'hidden',
+          start: '2026-11-06T09:50:00.020Z',
+          end: '2026-11-06T09:50:00.090Z',
+          status: 'ok',
+          attributes: {},
+          opaque: true,
+        },
+      ],
+    })
+
+    const { user } = renderApp(`${app}/logs`)
+    expect(await screen.findByText('order 1832 failed for p_123456')).toBeInTheDocument()
+
+    // Inspect record details, hidden/stand-in chips, and open trace.
+    await user.click(screen.getByRole('button', { name: 'Details' }))
+    expect(await screen.findByRole('heading', { name: 'Log record details' })).toBeInTheDocument()
+    expect(screen.getByText('p_123456')).toBeInTheDocument()
+    expect(screen.getByText('hidden: secret')).toBeInTheDocument()
+
+    await user.click(screen.getByRole('button', { name: 'Open trace' }))
+    const traceDialog = await dialog('Request trace')
+    expect(await within(traceDialog).findByText('POST /checkout')).toBeInTheDocument()
+    expect(within(traceDialog).getByText('Another app (Billing)')).toBeInTheDocument()
+    await user.click(within(traceDialog).getAllByRole('button', { name: 'Close' }).at(-1)!)
+
+    // Look up a person: clears value and filters by returned stand-in.
+    await user.click(screen.getByRole('button', { name: 'Look up a person' }))
+    const lookup = await dialog('Look up a person')
+    await user.type(within(lookup).getByLabelText('Value'), 'kati@example.com')
+    await user.click(within(lookup).getByRole('button', { name: 'Find records' }))
+    await waitFor(() => expect(screen.queryByRole('dialog')).not.toBeInTheDocument())
+    expect(document.body.innerHTML).not.toContain('kati@example.com')
+    expect(await screen.findByText(/^Showing records for p_/)).toBeInTheDocument()
+  })
+
+  it('hides Logs tab and refuses direct access without calling API when viewer lacks read_telemetry', async () => {
+    appState(appIds.app).perms = { use: true, deploy: false, publish: false, read_telemetry: false, configure: false, share: false }
+    const seen = recordRequests()
+    renderApp(`${app}/logs`)
+    expect(await screen.findByText('People who can edit Garden planner can view its logs.')).toBeInTheDocument()
+    expect(seen.some((r) => r.path.includes('/logs'))).toBe(false)
+  })
+})
+
+describe('app Access tab (P-132, card U-4c)', () => {
+  it('lists live bindings, opens Give access snippet helper, and hides Give access for viewers', async () => {
+    const s = appState(appIds.app)
+    const live = s.deployments.find((d) => d.id === appIds.live2)!
+    live.bindings = [
+      { name: 'db', kind: 'node', target_node_id: ids.teamRoot, target_name: 'tracker', role: 'edit', api: null, scopes: [], granted_by: byUser() },
+      { name: 'invoices', kind: 'api', target_node_id: ids.teamSpecs, target_name: 'Billing', role: null, api: 'orders', scopes: ['orders.read'], granted_by: byUser() },
+    ]
+    const { user, unmount } = renderApp(`${app}/access`)
+    expect(await screen.findByRole('link', { name: 'tracker' })).toBeInTheDocument()
+    expect(screen.getByText('Billing')).toBeInTheDocument()
+    expect(screen.getByText(/Scopes: orders\.read/)).toBeInTheDocument()
+
+    await user.click(screen.getByRole('button', { name: 'Give access' }))
+    const d = await dialog('Give Garden planner access')
+    expect((within(d).getByLabelText('Lines for app.yaml') as HTMLTextAreaElement).value).toContain('bindings:')
+    unmount()
+
+    s.perms = { use: true, deploy: false, publish: false, read_telemetry: false, configure: false, share: false }
+    renderApp(`${app}/access`)
+    expect(await screen.findByRole('link', { name: 'tracker' })).toBeInTheDocument()
+    expect(screen.queryByRole('button', { name: 'Give access' })).not.toBeInTheDocument()
+  })
+})

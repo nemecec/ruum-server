@@ -35,8 +35,9 @@ describe('database page', () => {
     const tabs = screen.getByRole('navigation', { name: 'Database sections' })
     expect(within(tabs).getByRole('link', { name: 'Overview' })).toHaveAttribute('aria-current', 'page')
     expect(await within(tabs).findByRole('link', { name: 'Agent access (3)' })).toBeInTheDocument()
+    expect(within(tabs).getByRole('link', { name: 'Backups' })).toBeInTheDocument()
     // The tabs of later cards are absent, not dead links.
-    expect(within(tabs).queryByRole('link', { name: /Query|Columns|Backups/ })).toBeNull()
+    expect(within(tabs).queryByRole('link', { name: /Query|Columns/ })).toBeNull()
   })
 
   it('sends a folder to Files and a file to its page; an unknown ID shows the not-found state', async () => {

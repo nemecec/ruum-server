@@ -13,7 +13,7 @@ export function isDatabaseNode(node: { kind: string; type?: string | null }): bo
 }
 
 /** The page of a database node. */
-export function databasePath(tenantId: string, nodeId: string, tab?: 'access'): string {
+export function databasePath(tenantId: string, nodeId: string, tab?: 'access' | 'backups'): string {
   return tab ? tenantPath(tenantId, 'databases', nodeId, tab) : tenantPath(tenantId, 'databases', nodeId)
 }
 

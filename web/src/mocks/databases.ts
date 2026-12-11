@@ -24,6 +24,8 @@ export const dbIds = {
   endedGrant: '0190a000-0000-7000-8000-000000000622',
   migration1: '0190a000-0000-7000-8000-000000000631',
   migration2: '0190a000-0000-7000-8000-000000000632',
+  restorePoint1: '0190a000-0000-7000-8000-000000000651',
+  restorePoint2: '0190a000-0000-7000-8000-000000000652',
 }
 
 const claude: Schemas['PrincipalRef'] = { kind: 'agent', id: ids.agentClaude, display_name: 'Claude Desktop' }
@@ -245,7 +247,25 @@ function seed(now: number) {
       at: iso(now - 2 * 24 * 60 * MIN),
     },
   ]
-  return { databases, approvals, grants, migrations }
+  const restorePoints: Schemas['RestorePoint'][] = [
+    {
+      id: dbIds.restorePoint1,
+      node_id: dbIds.garden,
+      label: null,
+      reason: 'before_write_grant',
+      at: iso(now - 2 * MIN),
+      by: byClaude,
+    },
+    {
+      id: dbIds.restorePoint2,
+      node_id: dbIds.garden,
+      label: 'Before plant import',
+      reason: 'manual',
+      at: iso(now - 3 * 60 * MIN),
+      by: byAda,
+    },
+  ]
+  return { databases, approvals, grants, migrations, restorePoints }
 }
 
 export type DatabaseState = ReturnType<typeof seed>
@@ -309,6 +329,88 @@ export function databaseHandlers() {
         query,
       )
     }),
+    // Restore points and restore (card D-4, U-4c): snapshots only (`window: null`).
+    route('get', '/v1/databases/{node_id}/restore-points', ({ params, tenant, query }) => {
+      findDatabase(params.node_id, tenant)
+      const items = [...databaseState().restorePoints]
+        .filter((rp) => rp.node_id === params.node_id)
+        .sort((a, b) => b.at.localeCompare(a.at))
+      return { ...page(items, query), window: null }
+    }),
+    route(
+      'post',
+      '/v1/databases/{node_id}/restore-points',
+      ({ params, tenant, body }) => {
+        const d = findDatabase(params.node_id, tenant)
+        if (!d.my_permissions?.query_write) throw new Fail(403, 'permission_denied', 'Creating a restore point needs edit.')
+        if (d.manifest.engine === 'sqlite') {
+          throw new Fail(422, 'validation_failed', 'Restore points are not supported for SQLite databases yet.', 'restore_points_not_supported')
+        }
+        const now = Date.now()
+        const rp: Schemas['RestorePoint'] = {
+          id: crypto.randomUUID(),
+          node_id: d.node.id,
+          label: body.label,
+          reason: 'manual',
+          at: iso(now),
+          by: byAda,
+        }
+        databaseState().restorePoints.unshift(rp)
+        db.seq += 1
+        return { restore_point: rp, change: { seq: db.seq, actor: ada, on_behalf_of: null, at: iso(now) } }
+      },
+      { status: 201 },
+    ),
+    route(
+      'post',
+      '/v1/databases/{node_id}/restore',
+      ({ params, tenant, body }) => {
+        const d = findDatabase(params.node_id, tenant)
+        if (!d.my_permissions?.change_schema) throw new Fail(403, 'permission_denied', 'Restoring a database needs manage.')
+        if (body.at) {
+          throw new Fail(422, 'validation_failed', 'Point-in-time restore is not available yet.', 'point_in_time_not_available')
+        }
+        const rp = databaseState().restorePoints.find((x) => x.id === body.restore_point_id && x.node_id === d.node.id)
+        if (!rp) throw new Fail(404, 'not_found', 'Restore point not found.')
+        const now = Date.now()
+        db.seq += 1
+        if (body.target === 'in_place') {
+          const safety: Schemas['RestorePoint'] = {
+            id: crypto.randomUUID(),
+            node_id: d.node.id,
+            label: null,
+            reason: 'before_restore',
+            at: iso(now),
+            by: byAda,
+          }
+          databaseState().restorePoints.unshift(safety)
+          d.status = { ...d.status, state: 'updating', at: iso(now) }
+          return { database: d, change: { seq: db.seq, actor: ada, on_behalf_of: null, at: iso(now) } }
+        }
+        const newId = crypto.randomUUID()
+        const name = body.name?.trim() || `${d.node.name} (restored)`
+        const newNode: Node = {
+          ...structuredClone(d.node),
+          id: newId,
+          name,
+          created_at: iso(now),
+          updated_at: iso(now),
+          created_by: byAda,
+          updated_by: byAda,
+        }
+        const restored: Database = {
+          ...structuredClone(d),
+          node: newNode,
+          status: { state: 'ready', reason: null, message: null, observed_version_id: d.manifest_version_id, at: iso(now) },
+          branch_of: null,
+          branch_data: null,
+        }
+        databaseState().databases.push(restored)
+        db.nodes.push(structuredClone(newNode))
+        return { database: restored, change: { seq: db.seq, actor: ada, on_behalf_of: null, at: iso(now) } }
+      },
+      { status: 202 },
+    ),
     route('get', '/v1/databases/{node_id}/access-grants', ({ params, tenant, query }) => {
       findDatabase(params.node_id, tenant)
       const now = Date.now()

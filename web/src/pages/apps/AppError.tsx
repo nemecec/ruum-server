@@ -17,6 +17,8 @@ export function appErrorText(e: unknown, space: string, deploy = false, folder?:
   switch (e.hint) {
     case 'public_apps_not_allowed':
       return t('apps.error.publicNotApproved', { space })
+    case 'custom_domains_not_allowed':
+      return t('apps.domains.notApproved', { space })
     case 'tenant_admin_required':
       return t('apps.error.publicNotOwner', { space })
     case 'slug_retired':

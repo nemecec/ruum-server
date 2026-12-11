@@ -13,10 +13,24 @@ export type App = Schemas['App']
 export type Deployment = Schemas['AppDeployment']
 export type Stage = Schemas['AppDeploymentStage']
 export type LogRecord = Schemas['AppLogRecord']
+export type LogLevel = Schemas['LogLevel']
 export type AppRole = Schemas['AppRole']
 export type RoleGrant = Schemas['AppRoleGrant']
 export type AppSettings = Schemas['AppSettings']
 export type AppSecret = Schemas['AppSecret']
+export type AppDomain = Schemas['AppDomain']
+export type AppDomainList = Schemas['AppDomainList']
+export type AppApiKey = Schemas['AppApiKey']
+export type AppApiKeyCreated = Schemas['AppApiKeyCreated']
+export type CreateAppApiKeyRequest = Schemas['CreateAppApiKeyRequest']
+export type AppApproval = Schemas['AppApproval']
+export type DecideAppApprovalRequest = Schemas['DecideAppApprovalRequest']
+export type AppMetrics = Schemas['AppMetrics']
+export type AppTrace = Schemas['AppTrace']
+export type TelemetryField = Schemas['TelemetryField']
+export type TelemetryFieldClass = Schemas['TelemetryFieldClass']
+export type Pseudonym = Schemas['Pseudonym']
+export type AppBinding = Schemas['AppBinding']
 
 /** The node type of a web app (`createApp`). */
 export const APP_TYPE = 'webapp'
@@ -363,4 +377,168 @@ export function deleteSecret(appId: string, name: string) {
 /** A new value for a generated secret (`rotateAppSecret`, manage). */
 export function rotateSecret(appId: string, name: string) {
   return unwrap(client.POST('/v1/apps/{node_id}/secrets/{secret_name}/rotate', { params: { path: { node_id: appId, secret_name: name } } }))
+}
+
+/** Custom domains of an app (`listAppDomains`, needs view). */
+export function listAppDomains(appId: string) {
+  return unwrap(client.GET('/v1/apps/{node_id}/domains', { params: { path: { node_id: appId } } }))
+}
+
+/** Adds a custom domain to an app (`addAppDomain`, needs manage + space approval + team admin). */
+export function addAppDomain(appId: string, host: string) {
+  return unwrap(client.POST('/v1/apps/{node_id}/domains', { params: { path: { node_id: appId } }, body: { host } }))
+}
+
+/** Removes a custom domain (`removeAppDomain`, needs manage). */
+export function removeAppDomain(appId: string, domainId: string) {
+  return unwrap(
+    client.DELETE('/v1/apps/{node_id}/domains/{domain_id}', {
+      params: { path: { node_id: appId, domain_id: domainId } },
+    }),
+  )
+}
+
+/** One page of partner API keys (`listAppApiKeys`, needs manage). */
+export function listAppApiKeys(appId: string, cursor?: string) {
+  return unwrap(
+    client.GET('/v1/apps/{node_id}/api-keys', {
+      params: { path: { node_id: appId }, query: { ...(cursor ? { cursor } : {}) } },
+    }),
+  )
+}
+
+/** Creates a partner API key (`createAppApiKey`, needs manage; secret returned once). */
+export function createAppApiKey(appId: string, body: CreateAppApiKeyRequest) {
+  return unwrap(client.POST('/v1/apps/{node_id}/api-keys', { params: { path: { node_id: appId } }, body }))
+}
+
+/** Revokes a partner API key (`revokeAppApiKey`, needs manage). */
+export function revokeAppApiKey(appId: string, apiKeyId: string) {
+  return unwrap(
+    client.DELETE('/v1/apps/{node_id}/api-keys/{api_key_id}', {
+      params: { path: { node_id: appId, api_key_id: apiKeyId } },
+    }),
+  )
+}
+
+/** One page of agent publish approval requests (`listAppApprovals`, needs edit). */
+export function listAppApprovals(appId: string, opts: { status?: Schemas['ApprovalStatus']; cursor?: string; limit?: number } = {}) {
+  return unwrap(
+    client.GET('/v1/apps/{node_id}/approvals', {
+      params: {
+        path: { node_id: appId },
+        query: {
+          ...(opts.status ? { status: opts.status } : {}),
+          ...(opts.cursor ? { cursor: opts.cursor } : {}),
+          ...(opts.limit ? { limit: opts.limit } : {}),
+        },
+      },
+    }),
+  )
+}
+
+/** One publish approval request (`getAppApproval`, needs edit). */
+export function getAppApproval(appId: string, approvalId: string) {
+  return unwrap(
+    client.GET('/v1/apps/{node_id}/approvals/{approval_id}', {
+      params: { path: { node_id: appId, approval_id: approvalId } },
+    }),
+  )
+}
+
+/** Approves or denies an agent's publish request (`decideAppApproval`, users only). */
+export function decideAppApproval(appId: string, approvalId: string, body: DecideAppApprovalRequest) {
+  return unwrap(
+    client.POST('/v1/apps/{node_id}/approvals/{approval_id}/decision', {
+      params: { path: { node_id: appId, approval_id: approvalId } },
+      body,
+    }),
+  )
+}
+
+/** Searches app logs with filters (`searchAppLogs`, needs edit). */
+export function searchAppLogs(
+  appId: string,
+  opts: {
+    q?: string
+    level?: LogLevel
+    origin?: 'backend' | 'frontend' | 'platform'
+    deployment_id?: string
+    trace_id?: string
+    since?: string
+    until?: string
+    cursor?: string
+    limit?: number
+  } = {},
+) {
+  return unwrap(
+    client.GET('/v1/apps/{node_id}/logs', {
+      params: {
+        path: { node_id: appId },
+        query: {
+          ...(opts.q ? { q: opts.q } : {}),
+          ...(opts.level ? { level: opts.level } : {}),
+          ...(opts.origin ? { origin: opts.origin } : {}),
+          ...(opts.deployment_id ? { deployment_id: opts.deployment_id } : {}),
+          ...(opts.trace_id ? { trace_id: opts.trace_id } : {}),
+          ...(opts.since ? { since: opts.since } : {}),
+          ...(opts.until ? { until: opts.until } : {}),
+          ...(opts.cursor ? { cursor: opts.cursor } : {}),
+          ...(opts.limit ? { limit: opts.limit } : {}),
+        },
+      },
+    }),
+  )
+}
+
+/** Metric series of an app (`getAppMetrics`, needs edit). */
+export function getAppMetrics(appId: string, opts: { since?: string; until?: string; step_seconds?: number; deployment_id?: string } = {}) {
+  return unwrap(
+    client.GET('/v1/apps/{node_id}/metrics', {
+      params: {
+        path: { node_id: appId },
+        query: {
+          ...(opts.since ? { since: opts.since } : {}),
+          ...(opts.until ? { until: opts.until } : {}),
+          ...(opts.step_seconds ? { step_seconds: opts.step_seconds } : {}),
+          ...(opts.deployment_id ? { deployment_id: opts.deployment_id } : {}),
+        },
+      },
+    }),
+  )
+}
+
+/** One trace across the app and any called apps (`getAppTrace`, needs edit). */
+export function getAppTrace(appId: string, traceId: string) {
+  return unwrap(
+    client.GET('/v1/apps/{node_id}/traces/{trace_id}', {
+      params: { path: { node_id: appId, trace_id: traceId } },
+    }),
+  )
+}
+
+/** Telemetry fields and their privacy classes (`listAppTelemetryFields`, needs edit). */
+export function listTelemetryFields(appId: string, opts: { unconfirmed?: boolean; cursor?: string; limit?: number } = {}) {
+  return unwrap(
+    client.GET('/v1/apps/{node_id}/telemetry-fields', {
+      params: {
+        path: { node_id: appId },
+        query: {
+          ...(opts.unconfirmed !== undefined ? { unconfirmed: opts.unconfirmed } : {}),
+          ...(opts.cursor ? { cursor: opts.cursor } : {}),
+          ...(opts.limit ? { limit: opts.limit } : {}),
+        },
+      },
+    }),
+  )
+}
+
+/** Computes the telemetry pseudonym for a known value (`computeAppPseudonym`, users only, needs edit). */
+export function computeAppPseudonym(appId: string, field: string, value: string) {
+  return unwrap(
+    client.POST('/v1/apps/{node_id}/pseudonyms', {
+      params: { path: { node_id: appId } },
+      body: { field, value },
+    }),
+  )
 }

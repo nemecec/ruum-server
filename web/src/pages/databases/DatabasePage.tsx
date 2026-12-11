@@ -13,6 +13,7 @@ import { NotFoundPage } from '../NotFound'
 import { loadAncestors } from '../files/api'
 import { AgentAccess } from './AgentAccess'
 import { getDatabase, getNode, listAllAgents, listApprovals, type Database } from './api'
+import { BackupsTab } from './BackupsTab'
 import { GiveAccessDialog } from './GiveAccessDialog'
 import { databasePath, decidable, readGivePrefill, statusWord, useNow, type AgentContext } from './helpers'
 import { Overview } from './Overview'
@@ -34,7 +35,7 @@ const statusTone: Record<Database['status']['state'], BadgeTone> = {
  * `review_url` of the server), `?give=<kind>&agent=<id>&minutes=<n>` the give-access prompt,
  * prefilled. Neither decides or gives anything without the person's click.
  */
-export function DatabasePage({ tab }: { tab: 'overview' | 'access' }) {
+export function DatabasePage({ tab }: { tab: 'overview' | 'access' | 'backups' }) {
   const { nodeId = '' } = useParams()
   const { tenant } = useTenant()
   const database = useApi(() => getDatabase(tenant.id, nodeId), [tenant.id, nodeId])
@@ -51,7 +52,7 @@ export function DatabasePage({ tab }: { tab: 'overview' | 'access' }) {
   )
 }
 
-function DatabaseView({ db, tab, tenantId, reloadDatabase }: { db: Database; tab: 'overview' | 'access'; tenantId: string; reloadDatabase: () => void }) {
+function DatabaseView({ db, tab, tenantId, reloadDatabase }: { db: Database; tab: 'overview' | 'access' | 'backups'; tenantId: string; reloadDatabase: () => void }) {
   const nodeId = db.node.id
   const { me } = useSession()
   const meId = me.user.id
@@ -107,12 +108,15 @@ function DatabaseView({ db, tab, tenantId, reloadDatabase }: { db: Database; tab
             to: databasePath(tenantId, nodeId, 'access'),
             label: waiting.length ? t('database.tab.accessCount', { n: waiting.length }) : t('database.tab.access'),
           },
+          { to: databasePath(tenantId, nodeId, 'backups'), label: t('database.tab.backups') },
         ]}
       />
       <StatusLine db={db} />
       {db.branch_of && <BranchBanner db={db} tenantId={tenantId} />}
       {tab === 'overview' ? (
         <Overview db={db} tenantId={tenantId} waiting={waiting} onReview={(id) => setSearch({ request: id })} version={version} />
+      ) : tab === 'backups' ? (
+        <BackupsTab db={db} tenantId={tenantId} version={version} onChanged={reloadAll} />
       ) : (
         <AgentAccess
           db={db}

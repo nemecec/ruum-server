@@ -1,0 +1,338 @@
+// "New project from template" screen (cards L-2, U-4c; docs/ux/apps/screens.md A1):
+// lets the person browse gallery and space project templates, pick a destination folder,
+// name the project, optionally fill in role placeholders, and start template setup.
+
+import { useState, type FormEvent } from 'react'
+import { Link, useNavigate, useSearchParams } from 'react-router'
+import type { Schemas } from '../../api/client'
+import { useApi } from '../../api/useApi'
+import { tenantPath, useTenant } from '../../app/tenant'
+import { t } from '../../i18n'
+import {
+  Actions,
+  Badge,
+  Breadcrumbs,
+  Button,
+  Card,
+  Columns,
+  Crumb,
+  CurrentCrumb,
+  Dialog,
+  EmptyState,
+  ErrorNote,
+  Field,
+  Loaded,
+  Note,
+  PageBody,
+  Row,
+  Stack,
+  Text,
+  TextInput,
+  Toolbar,
+} from '../../ui'
+import { loadFolder, type Node } from '../files/api'
+import { FolderPicker } from '../files/dialogs'
+import { getTemplate, instantiateTemplate, listProjectTemplates, templateSetupPath, type Template } from './api'
+import type { TemplateSetupPageState } from './TemplateSetupPage'
+
+type PlaceholderSpec = { name: string; description?: string }
+
+function readPlaceholders(manifest: Record<string, unknown>): PlaceholderSpec[] {
+  const raw = manifest.placeholders
+  if (!Array.isArray(raw)) return []
+  const out: PlaceholderSpec[] = []
+  for (const item of raw) {
+    if (typeof item === 'string' && item.trim()) {
+      out.push({ name: item.trim() })
+    } else if (item && typeof item === 'object') {
+      const obj = item as { name?: unknown; description?: unknown }
+      if (typeof obj.name === 'string' && obj.name.trim()) {
+        out.push({
+          name: obj.name.trim(),
+          description: typeof obj.description === 'string' && obj.description.trim() ? obj.description.trim() : undefined,
+        })
+      }
+    }
+  }
+  return out
+}
+
+function templateSummary(tpl: Template): string | null {
+  const s = tpl.manifest.summary
+  return typeof s === 'string' && s.trim() ? s.trim() : null
+}
+
+export function TemplatesPage() {
+  const { tenant, role } = useTenant()
+  const [params] = useSearchParams()
+  const parentParam = params.get('parent') || undefined
+
+  const templates = useApi(() => listProjectTemplates({ limit: 100 }), [tenant.id])
+  const initialFolder = useApi(() => loadFolder(parentParam), [tenant.id, parentParam])
+  const [pickedFolder, setPickedFolder] = useState<Node | null>(null)
+  const [pickingFolder, setPickingFolder] = useState(false)
+  const [chosen, setChosen] = useState<Template | null>(null)
+
+  const guestBlocked = role === 'guest' && !tenant.policy.guests_create_resources
+  const targetFolder = pickedFolder ?? initialFolder.data?.folder ?? null
+  const folderName = targetFolder ? (targetFolder.parent_id ? targetFolder.name : t('shell.nav.files')) : t('shell.nav.files')
+  const canCreateInFolder =
+    !guestBlocked && Boolean(targetFolder && (targetFolder.my_role === 'edit' || targetFolder.my_role === 'manage'))
+
+  return (
+    <PageBody>
+      <Stack gap={4}>
+        <Breadcrumbs>
+          <Crumb>
+            <Link to={tenantPath(tenant.id, 'files')}>{t('shell.nav.files')}</Link>
+          </Crumb>
+          <CurrentCrumb>{t('templates.title')}</CurrentCrumb>
+        </Breadcrumbs>
+
+        <Toolbar>
+          <h1>{chosen ? chosen.name : t('templates.title')}</h1>
+          {chosen && (
+            <Actions>
+              <Button onClick={() => setChosen(null)}>{t('templates.back')}</Button>
+            </Actions>
+          )}
+        </Toolbar>
+
+        {guestBlocked && <Note tone="warning">{t('templates.guestBlocked')}</Note>}
+
+        <Row gap={2}>
+          <Text as="span" tone="muted">
+            {t('templates.inFolder', { folder: folderName })}
+          </Text>
+          {!guestBlocked && (
+            <Button size="sm" variant="quiet" onClick={() => setPickingFolder(true)}>
+              {t('templates.changeFolder')}
+            </Button>
+          )}
+        </Row>
+
+        {!guestBlocked && targetFolder && !canCreateInFolder && (
+          <Note tone="warning">{t('templates.folderReadOnly', { folder: folderName })}</Note>
+        )}
+
+        {chosen ? (
+          <ConfigureTemplateForm
+            template={chosen}
+            folder={targetFolder}
+            folderName={folderName}
+            disabled={!canCreateInFolder}
+            onBack={() => setChosen(null)}
+          />
+        ) : (
+          <Loaded state={templates} skeleton={3}>
+            {({ items }) => {
+              const gallery = items.filter((x) => x.source === 'gallery')
+              const space = items.filter((x) => x.source === 'tenant')
+              if (items.length === 0) {
+                return <EmptyState title={t('templates.empty.title')} text={t('templates.empty.text')} />
+              }
+              return (
+                <Stack gap={5}>
+                  {gallery.length > 0 && (
+                    <TemplateGroup
+                      id="templates-gallery"
+                      heading={t('templates.group.gallery')}
+                      items={gallery}
+                      disabled={guestBlocked}
+                      onChoose={setChosen}
+                    />
+                  )}
+                  {space.length > 0 && (
+                    <TemplateGroup
+                      id="templates-space"
+                      heading={t('templates.group.space', { space: tenant.name })}
+                      items={space}
+                      disabled={guestBlocked}
+                      onChoose={setChosen}
+                    />
+                  )}
+                </Stack>
+              )
+            }}
+          </Loaded>
+        )}
+
+        {pickingFolder && (
+          <Dialog title={t('templates.pickFolderTitle')} open size="md" onClose={() => setPickingFolder(false)}>
+            <FolderPicker
+              tenantId={tenant.id}
+              startId={targetFolder?.id}
+              onPick={(folder) => {
+                setPickedFolder(folder)
+                setPickingFolder(false)
+              }}
+              pickLabel={(name) => t('templates.useFolder', { name })}
+            />
+          </Dialog>
+        )}
+      </Stack>
+    </PageBody>
+  )
+}
+
+function TemplateGroup({
+  id,
+  heading,
+  items,
+  disabled,
+  onChoose,
+}: {
+  id: string
+  heading: string
+  items: Template[]
+  disabled: boolean
+  onChoose: (tpl: Template) => void
+}) {
+  return (
+    <section aria-labelledby={id}>
+      <Stack gap={3}>
+        <h2 id={id}>{heading}</h2>
+        <Columns>
+          {items.map((tpl) => {
+            const summary = templateSummary(tpl)
+            return (
+              <Card key={tpl.id} aria-label={tpl.name}>
+                <Stack gap={3}>
+                  <Row justify="between">
+                    <h3>{tpl.name}</h3>
+                    <Badge>{tpl.version}</Badge>
+                  </Row>
+                  <Text tone="muted" size="sm">
+                    {tpl.description}
+                  </Text>
+                  {summary && (
+                    <Text size="sm">
+                      {t('templates.youGet', { items: summary })}
+                    </Text>
+                  )}
+                  <Actions align="start">
+                    <Button variant="primary" disabled={disabled} onClick={() => onChoose(tpl)}>
+                      {t('templates.choose')}
+                    </Button>
+                  </Actions>
+                </Stack>
+              </Card>
+            )
+          })}
+        </Columns>
+      </Stack>
+    </section>
+  )
+}
+
+function ConfigureTemplateForm({
+  template,
+  folder,
+  folderName,
+  disabled,
+  onBack,
+}: {
+  template: Template
+  folder: Node | null
+  folderName: string
+  disabled: boolean
+  onBack: () => void
+}) {
+  const { tenant } = useTenant()
+  const navigate = useNavigate()
+  const detail = useApi(() => getTemplate(template.id).catch(() => template), [template.id])
+  const full = detail.data ?? template
+  const placeholders = readPlaceholders(full.manifest)
+
+  const [name, setName] = useState('')
+  const [emails, setEmails] = useState<Record<string, string>>({})
+  const [busy, setBusy] = useState(false)
+  const [error, setError] = useState<unknown>()
+
+  async function submit(e: FormEvent) {
+    e.preventDefault()
+    const trimmed = name.trim()
+    if (!trimmed || !folder || disabled) return
+    setBusy(true)
+    setError(undefined)
+    try {
+      const mapped: Record<string, Schemas['Grantee'][]> = {}
+      for (const p of placeholders) {
+        const raw = (emails[p.name] ?? '').trim()
+        if (!raw) continue
+        const list = raw
+          .split(',')
+          .map((s) => s.trim())
+          .filter(Boolean)
+        if (list.length > 0) {
+          mapped[p.name] = list.map((email) => ({ type: 'email', email }))
+        }
+      }
+      const setup = await instantiateTemplate(full.id, {
+        parent_id: folder.id,
+        name: trimmed,
+        version: full.version,
+        ...(Object.keys(mapped).length > 0 ? { placeholders: mapped } : {}),
+      })
+      navigate(templateSetupPath(tenant.id, setup.id), {
+        state: {
+          setup,
+          templateName: full.name,
+          projectName: trimmed,
+        } satisfies TemplateSetupPageState,
+      })
+    } catch (err) {
+      setError(err)
+      setBusy(false)
+    }
+  }
+
+  return (
+    <Card aria-labelledby="template-configure-title">
+      <Stack as="form" gap={4} onSubmit={submit}>
+        <h2 id="template-configure-title">{t('templates.configureTitle')}</h2>
+        <Text tone="muted" size="sm">
+          {full.description}
+        </Text>
+        <Field label={t('templates.projectName')}>
+          <TextInput
+            required
+            maxLength={255}
+            value={name}
+            disabled={busy || disabled}
+            onChange={(e) => setName(e.target.value)}
+            placeholder={t('templates.projectNamePlaceholder')}
+          />
+        </Field>
+
+        {placeholders.map((p) => (
+          <Field
+            key={p.name}
+            label={t('templates.placeholderLabel', { role: p.name })}
+            hint={p.description ? `${p.description} — ${t('templates.placeholderHint')}` : t('templates.placeholderHint')}
+          >
+            <TextInput
+              type="email"
+              value={emails[p.name] ?? ''}
+              disabled={busy || disabled}
+              onChange={(e) => setEmails((prev) => ({ ...prev, [p.name]: e.target.value }))}
+              placeholder={t('templates.placeholderInput')}
+            />
+          </Field>
+        ))}
+
+        <Note>{t('templates.accessNote', { folder: folderName })}</Note>
+        <ErrorNote error={error} context={{ name: name.trim(), space: tenant.name }} />
+
+        <Actions>
+          <Button onClick={onBack} disabled={busy}>
+            {t('common.cancel')}
+          </Button>
+          <Button type="submit" variant="primary" busy={busy} disabled={busy || disabled || !name.trim() || !folder}>
+            {t('templates.createButton')}
+          </Button>
+        </Actions>
+      </Stack>
+    </Card>
+  )
+}
