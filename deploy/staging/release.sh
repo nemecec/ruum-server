@@ -44,7 +44,8 @@
 # to the provenance attestation (actions/attest-build-provenance), the failed jobs run again up
 # to RUUM_RELEASE_SIGSTORE_RERUNS times, each after RUUM_RELEASE_SIGSTORE_WAIT seconds. A rerun
 # runs the whole job again, attestation included: nothing is published without it, and deploy.sh
-# still verifies it. The script runs again safely after a failure: the steps that are done find
+# still verifies it. The two counts add up: one run gets at most RUUM_RELEASE_SIGSTORE_RERUNS + 1
+# reruns (the outage, then another rerunnable failure). The script runs again safely after a failure: the steps that are done find
 # their state (a pushed branch, a green run) and go on.
 #
 # It never prints a secret: the GitHub token goes into GH_TOKEN only for gh and for deploy.sh (no
@@ -109,14 +110,22 @@ ALONE_TESTS_RE='^(security::)?one_tenant_cannot_hold_every_connection$'
 # 4. Backlog T-220 (card OPS-6): a `#[sqlx::test]` that could not get a connection while its test
 #    database and pool were set up (the runner under load). Any test name, but only when every
 #    panic of the test (its "---- NAME stdout ----" block) is one of these, at its place:
-#    sqlx's own setup (sqlx-core src/testing), or the first query of the conformance fixtures
-#    (crates/ruum-core/src/identity/tests.rs, which every area's postgres_impl tests use). A
-#    PoolTimedOut anywhere else (a test or the code under test that holds its connections) is real.
+#    sqlx's own setup (sqlx-core src/testing), or the conformance fixtures of
+#    crates/ruum-core/src/identity/tests.rs (which every area's postgres_impl tests use) with
+#    one of their own two messages: the test pool (`test_pool`) or the fixtures' first query
+#    (`user`, its message FIXTURE_FIRST_QUERY there). A PoolTimedOut anywhere else, also an
+#    unwrap in a test body of that file (a test or the code under test that holds its
+#    connections), is real. The run 27 log had the first query's old message (a plain unwrap
+#    at identity/tests.rs:319): that message is not accepted any more, and the fixture
+#    t220-run27.txt has the new one (review-ops6 3).
+#    At most POOL_SETUP_MAX such tests in one job: run 27 had 2, the CI of 2026-12-11 3 (w-3c).
+#    More is a stall of the whole pool (a leak in the code under test, or the runner), not a
+#    flake, and gets no rerun (review-ops6 2).
 POOL_SETUP_AT_RE='/sqlx-core-[0-9][0-9.]*/src/testing/mod\.rs:[0-9]+:[0-9]+$'
 POOL_SETUP_RE='^(failed to connect test pool|failed to connect to setup test database): PoolTimedOut$'
 POOL_FIXTURE_AT_RE='^crates/ruum-core/src/identity/tests\.rs:[0-9]+:[0-9]+$'
-# shellcheck disable=SC2016 # backquotes of the panic message, no expansion
-POOL_FIXTURE_RE='^(called `Result::unwrap\(\)` on an `Err` value: Database\(PoolTimedOut\)|failed to connect test pool: PoolTimedOut)$'
+POOL_FIXTURE_RE='^(conformance fixture user: first query: Database\(PoolTimedOut\)|failed to connect test pool: PoolTimedOut)$'
+POOL_SETUP_MAX=3
 # The outage of the Sigstore transparency log (card OPS-6): the only error line of a failed job of
 # images.yml, from actions/attest-build-provenance. Its own rerun count (see the header).
 SIGSTORE_RE='^##\[error\]InternalError: error creating tlog entry - \(500\) unexpected result from transparency log[[:space:]]*$'
@@ -273,16 +282,20 @@ sigstore_only() {
 # only_flaky TESTS ROWS LINES: whether (exit 0) the failed tests and rows of a job (one per line)
 # are known flaky checks only (see FLAKY_RE above); prints what they are. LINES: the job's log.
 only_flaky() {
-  local tests="$1" rows="$2" t r docker=0 kube=0 what="" pool
+  local tests="$1" rows="$2" t r docker=0 kube=0 what="" pool npool=0
   [[ -n "$tests" ]] || return 1
   pool="$(pool_setup_tests "$3")" || return 1
   while IFS= read -r t; do
     if [[ "$t" =~ $FLAKY_TESTS_RE ]]; then docker=1
     elif [[ "$t" =~ $KUBE_TESTS_RE ]]; then kube=1
     elif [[ "$t" =~ $ALONE_TESTS_RE ]]; then what+=" $t (T-76);"
-    elif [[ -n "$pool" ]] && grep -qxF -- "$t" <<<"$pool"; then what+=" $t (T-220);"
+    elif [[ -n "$pool" ]] && grep -qxF -- "$t" <<<"$pool"; then what+=" $t (T-220);"; npool=$((npool + 1))
     else return 1; fi
   done <<<"$tests"
+  if [[ $npool -gt $POOL_SETUP_MAX ]]; then
+    say "$npool tests failed with PoolTimedOut at the test pool setup, more than $POOL_SETUP_MAX: a stall of the whole pool, not the flake T-220"
+    return 1
+  fi
   if [[ -n "$rows" ]]; then
     while IFS= read -r r; do
       if [[ $docker -ge 1 && "$r" =~ $FLAKY_RE && "$r" != *"$NOT_FLAKY_RE"* ]]; then docker=2

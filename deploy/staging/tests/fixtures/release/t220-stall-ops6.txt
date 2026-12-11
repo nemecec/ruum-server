@@ -1,0 +1,219 @@
+unit tests and migrations	Unit and conformance tests	2026-12-11T10:39:29.0592470Z test sharing::conformance::postgres_add_grant_limits_conform ... FAILED
+unit tests and migrations	Unit and conformance tests	2026-12-11T10:39:32.9736262Z test sharing::conformance::postgres_email_grants_conform ... FAILED
+unit tests and migrations	Unit and conformance tests	2026-12-11T10:39:47.0398759Z test sharing::conformance::postgres_mail_outbox_worker ... FAILED
+unit tests and migrations	Unit and conformance tests	2026-12-11T10:39:47.7857950Z test sharing::conformance::postgres_share_emails_conform ... FAILED
+unit tests and migrations	Unit and conformance tests	2026-12-11T10:39:59.0611221Z test sharing::conformance::postgres_share_mail_limits_conform ... FAILED
+unit tests and migrations	Unit and conformance tests	2026-12-11T10:40:02.9752826Z test sharing::conformance::postgres_sharing_conforms ... FAILED
+unit tests and migrations	Unit and conformance tests	2026-12-11T10:40:17.8705387Z test telemetry::classes::tests::postgres_confirming_existing_fields_works_at_the_bound ... FAILED
+unit tests and migrations	Unit and conformance tests	2026-12-11T10:40:18.2107718Z test telemetry::classes::tests::postgres_seen_rows_wait_for_the_app_lock ... FAILED
+unit tests and migrations	Unit and conformance tests	2026-12-11T10:40:29.0631676Z test telemetry::classes::tests::postgres_store_filters_by_tenant_without_rls ... FAILED
+unit tests and migrations	Unit and conformance tests	2026-12-11T10:40:32.9769681Z test telemetry::classes::tests::postgres_suggestions_go_up_and_only_a_person_relaxes ... FAILED
+unit tests and migrations	Unit and conformance tests	2026-12-11T10:40:50.1263057Z test telemetry::tests::raw::postgres_raw_copy_privacy ... FAILED
+unit tests and migrations	Unit and conformance tests	2026-12-11T10:40:58.4619243Z test templates::setup::tests::postgres_setup_store ... FAILED
+unit tests and migrations	Unit and conformance tests	2026-12-11T10:41:09.3732009Z test templates::tests::the_template_sql_applies_on_postgres ... FAILED
+unit tests and migrations	Unit and conformance tests	2026-12-11T10:41:09.7305419Z test tenants::tests::email_grants::a_revoked_invitation_sends_no_mail_and_mints_no_token ... FAILED
+unit tests and migrations	Unit and conformance tests	2026-12-11T10:41:20.1288057Z test tenants::tests::email_grants::a_web_session_binds_email_grants_and_makes_a_guest ... FAILED
+unit tests and migrations	Unit and conformance tests	2026-12-11T10:41:28.4640175Z test tenants::tests::email_grants::tokens_of_ended_invitations_are_cleaned ... FAILED
+unit tests and migrations	Unit and conformance tests	2026-12-11T10:41:39.3750490Z test tenants::tests::email_grants::unverified_emails_and_closed_tenants_bind_nothing ... FAILED
+unit tests and migrations	Unit and conformance tests	2026-12-11T10:41:39.7901975Z test tenants::tests::personal_space_names::old_generated_names_are_renamed_once_and_custom_names_stay ... FAILED
+unit tests and migrations	Unit and conformance tests	2026-12-11T10:41:50.1314043Z test tenants::tests::postgres_impl::a_team_tenant_has_its_owner_and_root ... FAILED
+unit tests and migrations	Unit and conformance tests	2026-12-11T10:41:58.4661422Z test tenants::tests::postgres_impl::accepting_an_invitation_sets_the_content_role ... FAILED
+unit tests and migrations	Unit and conformance tests	2026-12-11T10:42:09.3766586Z test tenants::tests::postgres_impl::content_roles_keep_the_invariant ... FAILED
+unit tests and migrations	Unit and conformance tests	2026-12-11T10:42:09.7921106Z test tenants::tests::postgres_impl::guests_follow_the_policy ... FAILED
+unit tests and migrations	Unit and conformance tests	2026-12-11T10:42:20.1335505Z test tenants::tests::postgres_impl::invitations_bind_by_token ... FAILED
+unit tests and migrations	Unit and conformance tests	2026-12-11T10:42:28.4679238Z test tenants::tests::postgres_impl::member_since_dates_the_membership ... FAILED
+unit tests and migrations	Unit and conformance tests	2026-12-11T10:42:39.3787266Z test tenants::tests::postgres_impl::members_and_roles_follow_the_rules ... FAILED
+unit tests and migrations	Unit and conformance tests	2026-12-11T10:42:39.7941609Z test tenants::tests::postgres_impl::owners_of_shows_owners_with_verified_emails_only ... FAILED
+unit tests and migrations	Unit and conformance tests	2026-12-11T10:42:50.1355770Z test tenants::tests::postgres_impl::previewing_an_invitation_shows_what_it_is_for ... FAILED
+unit tests and migrations	Unit and conformance tests	2026-12-11T10:42:58.4703492Z test tenants::tests::postgres_impl::principal_names_follow_the_tenant ... FAILED
+unit tests and migrations	Unit and conformance tests	2026-12-11T10:43:09.3806840Z test tenants::tests::postgres_impl::removing_a_member_cleans_up ... FAILED
+unit tests and migrations	Unit and conformance tests	2026-12-11T10:43:09.7957362Z test tenants::tests::postgres_impl::usage_and_limits ... FAILED
+unit tests and migrations	Unit and conformance tests	2026-12-11T10:43:09.7957731Z failures:
+unit tests and migrations	Unit and conformance tests	2026-12-11T10:43:09.7957832Z 
+unit tests and migrations	Unit and conformance tests	2026-12-11T10:43:09.7958004Z ---- sharing::conformance::postgres_add_grant_limits_conform stdout ----
+unit tests and migrations	Unit and conformance tests	2026-12-11T10:43:09.7958247Z 
+unit tests and migrations	Unit and conformance tests	2026-12-11T10:43:09.7958719Z thread 'sharing::conformance::postgres_add_grant_limits_conform' (20291) panicked at /home/runner/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/sqlx-core-0.9.0/src/testing/mod.rs:227:14:
+unit tests and migrations	Unit and conformance tests	2026-12-11T10:43:09.7959606Z failed to connect to setup test database: PoolTimedOut
+unit tests and migrations	Unit and conformance tests	2026-12-11T10:43:09.7959792Z 
+unit tests and migrations	Unit and conformance tests	2026-12-11T10:43:09.7959939Z ---- sharing::conformance::postgres_email_grants_conform stdout ----
+unit tests and migrations	Unit and conformance tests	2026-12-11T10:43:09.7960155Z 
+unit tests and migrations	Unit and conformance tests	2026-12-11T10:43:09.7960620Z thread 'sharing::conformance::postgres_email_grants_conform' (20376) panicked at /home/runner/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/sqlx-core-0.9.0/src/testing/mod.rs:227:14:
+unit tests and migrations	Unit and conformance tests	2026-12-11T10:43:09.7961827Z failed to connect to setup test database: PoolTimedOut
+unit tests and migrations	Unit and conformance tests	2026-12-11T10:43:09.7962005Z 
+unit tests and migrations	Unit and conformance tests	2026-12-11T10:43:09.7962157Z ---- sharing::conformance::postgres_mail_outbox_worker stdout ----
+unit tests and migrations	Unit and conformance tests	2026-12-11T10:43:09.7962364Z 
+unit tests and migrations	Unit and conformance tests	2026-12-11T10:43:09.7962782Z thread 'sharing::conformance::postgres_mail_outbox_worker' (20424) panicked at /home/runner/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/sqlx-core-0.9.0/src/testing/mod.rs:227:14:
+unit tests and migrations	Unit and conformance tests	2026-12-11T10:43:09.7963435Z failed to connect to setup test database: PoolTimedOut
+unit tests and migrations	Unit and conformance tests	2026-12-11T10:43:09.7963605Z 
+unit tests and migrations	Unit and conformance tests	2026-12-11T10:43:09.7963754Z ---- sharing::conformance::postgres_share_emails_conform stdout ----
+unit tests and migrations	Unit and conformance tests	2026-12-11T10:43:09.7963961Z 
+unit tests and migrations	Unit and conformance tests	2026-12-11T10:43:09.7964553Z thread 'sharing::conformance::postgres_share_emails_conform' (20445) panicked at /home/runner/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/sqlx-core-0.9.0/src/testing/mod.rs:227:14:
+unit tests and migrations	Unit and conformance tests	2026-12-11T10:43:09.7965184Z failed to connect to setup test database: PoolTimedOut
+unit tests and migrations	Unit and conformance tests	2026-12-11T10:43:09.7965358Z 
+unit tests and migrations	Unit and conformance tests	2026-12-11T10:43:09.7965520Z ---- sharing::conformance::postgres_share_mail_limits_conform stdout ----
+unit tests and migrations	Unit and conformance tests	2026-12-11T10:43:09.7965746Z 
+unit tests and migrations	Unit and conformance tests	2026-12-11T10:43:09.7966188Z thread 'sharing::conformance::postgres_share_mail_limits_conform' (20492) panicked at /home/runner/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/sqlx-core-0.9.0/src/testing/mod.rs:227:14:
+unit tests and migrations	Unit and conformance tests	2026-12-11T10:43:09.7966800Z failed to connect to setup test database: PoolTimedOut
+unit tests and migrations	Unit and conformance tests	2026-12-11T10:43:09.7966962Z 
+unit tests and migrations	Unit and conformance tests	2026-12-11T10:43:09.7967101Z ---- sharing::conformance::postgres_sharing_conforms stdout ----
+unit tests and migrations	Unit and conformance tests	2026-12-11T10:43:09.7967301Z 
+unit tests and migrations	Unit and conformance tests	2026-12-11T10:43:09.7967709Z thread 'sharing::conformance::postgres_sharing_conforms' (20517) panicked at /home/runner/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/sqlx-core-0.9.0/src/testing/mod.rs:227:14:
+unit tests and migrations	Unit and conformance tests	2026-12-11T10:43:09.7968306Z failed to connect to setup test database: PoolTimedOut
+unit tests and migrations	Unit and conformance tests	2026-12-11T10:43:09.7968483Z 
+unit tests and migrations	Unit and conformance tests	2026-12-11T10:43:09.7968695Z ---- telemetry::classes::tests::postgres_confirming_existing_fields_works_at_the_bound stdout ----
+unit tests and migrations	Unit and conformance tests	2026-12-11T10:43:09.7968982Z 
+unit tests and migrations	Unit and conformance tests	2026-12-11T10:43:09.7969517Z thread 'telemetry::classes::tests::postgres_confirming_existing_fields_works_at_the_bound' (20596) panicked at /home/runner/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/sqlx-core-0.9.0/src/testing/mod.rs:227:14:
+unit tests and migrations	Unit and conformance tests	2026-12-11T10:43:09.7970195Z failed to connect to setup test database: PoolTimedOut
+unit tests and migrations	Unit and conformance tests	2026-12-11T10:43:09.7970369Z 
+unit tests and migrations	Unit and conformance tests	2026-12-11T10:43:09.7970547Z ---- telemetry::classes::tests::postgres_seen_rows_wait_for_the_app_lock stdout ----
+unit tests and migrations	Unit and conformance tests	2026-12-11T10:43:09.7970788Z 
+unit tests and migrations	Unit and conformance tests	2026-12-11T10:43:09.7971425Z thread 'telemetry::classes::tests::postgres_seen_rows_wait_for_the_app_lock' (20597) panicked at /home/runner/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/sqlx-core-0.9.0/src/testing/mod.rs:227:14:
+unit tests and migrations	Unit and conformance tests	2026-12-11T10:43:09.7972057Z failed to connect to setup test database: PoolTimedOut
+unit tests and migrations	Unit and conformance tests	2026-12-11T10:43:09.7972234Z 
+unit tests and migrations	Unit and conformance tests	2026-12-11T10:43:09.7972417Z ---- telemetry::classes::tests::postgres_store_filters_by_tenant_without_rls stdout ----
+unit tests and migrations	Unit and conformance tests	2026-12-11T10:43:09.7972672Z 
+unit tests and migrations	Unit and conformance tests	2026-12-11T10:43:09.7973143Z thread 'telemetry::classes::tests::postgres_store_filters_by_tenant_without_rls' (20641) panicked at /home/runner/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/sqlx-core-0.9.0/src/testing/mod.rs:227:14:
+unit tests and migrations	Unit and conformance tests	2026-12-11T10:43:09.7973770Z failed to connect to setup test database: PoolTimedOut
+unit tests and migrations	Unit and conformance tests	2026-12-11T10:43:09.7973945Z 
+unit tests and migrations	Unit and conformance tests	2026-12-11T10:43:09.7974156Z ---- telemetry::classes::tests::postgres_suggestions_go_up_and_only_a_person_relaxes stdout ----
+unit tests and migrations	Unit and conformance tests	2026-12-11T10:43:09.7974426Z 
+unit tests and migrations	Unit and conformance tests	2026-12-11T10:43:09.7974945Z thread 'telemetry::classes::tests::postgres_suggestions_go_up_and_only_a_person_relaxes' (20665) panicked at /home/runner/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/sqlx-core-0.9.0/src/testing/mod.rs:227:14:
+unit tests and migrations	Unit and conformance tests	2026-12-11T10:43:09.7975596Z failed to connect to setup test database: PoolTimedOut
+unit tests and migrations	Unit and conformance tests	2026-12-11T10:43:09.7975764Z 
+unit tests and migrations	Unit and conformance tests	2026-12-11T10:43:09.7975902Z ---- telemetry::tests::raw::postgres_raw_copy_privacy stdout ----
+unit tests and migrations	Unit and conformance tests	2026-12-11T10:43:09.7976222Z 
+unit tests and migrations	Unit and conformance tests	2026-12-11T10:43:09.7976638Z thread 'telemetry::tests::raw::postgres_raw_copy_privacy' (20808) panicked at /home/runner/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/sqlx-core-0.9.0/src/testing/mod.rs:227:14:
+unit tests and migrations	Unit and conformance tests	2026-12-11T10:43:09.7977208Z failed to connect to setup test database: PoolTimedOut
+unit tests and migrations	Unit and conformance tests	2026-12-11T10:43:09.7977377Z 
+unit tests and migrations	Unit and conformance tests	2026-12-11T10:43:09.7977509Z ---- templates::setup::tests::postgres_setup_store stdout ----
+unit tests and migrations	Unit and conformance tests	2026-12-11T10:43:09.7977696Z 
+unit tests and migrations	Unit and conformance tests	2026-12-11T10:43:09.7978101Z thread 'templates::setup::tests::postgres_setup_store' (20898) panicked at /home/runner/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/sqlx-core-0.9.0/src/testing/mod.rs:227:14:
+unit tests and migrations	Unit and conformance tests	2026-12-11T10:43:09.7978668Z failed to connect to setup test database: PoolTimedOut
+unit tests and migrations	Unit and conformance tests	2026-12-11T10:43:09.7978837Z 
+unit tests and migrations	Unit and conformance tests	2026-12-11T10:43:09.7979090Z ---- templates::tests::the_template_sql_applies_on_postgres stdout ----
+unit tests and migrations	Unit and conformance tests	2026-12-11T10:43:09.7979302Z 
+unit tests and migrations	Unit and conformance tests	2026-12-11T10:43:09.7979730Z thread 'templates::tests::the_template_sql_applies_on_postgres' (21098) panicked at /home/runner/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/sqlx-core-0.9.0/src/testing/mod.rs:227:14:
+unit tests and migrations	Unit and conformance tests	2026-12-11T10:43:09.7980320Z failed to connect to setup test database: PoolTimedOut
+unit tests and migrations	Unit and conformance tests	2026-12-11T10:43:09.7980488Z 
+unit tests and migrations	Unit and conformance tests	2026-12-11T10:43:09.7980695Z ---- tenants::tests::email_grants::a_revoked_invitation_sends_no_mail_and_mints_no_token stdout ----
+unit tests and migrations	Unit and conformance tests	2026-12-11T10:43:09.7981075Z 
+unit tests and migrations	Unit and conformance tests	2026-12-11T10:43:09.7981566Z thread 'tenants::tests::email_grants::a_revoked_invitation_sends_no_mail_and_mints_no_token' (21130) panicked at /home/runner/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/sqlx-core-0.9.0/src/testing/mod.rs:227:14:
+unit tests and migrations	Unit and conformance tests	2026-12-11T10:43:09.7982231Z failed to connect to setup test database: PoolTimedOut
+unit tests and migrations	Unit and conformance tests	2026-12-11T10:43:09.7982399Z 
+unit tests and migrations	Unit and conformance tests	2026-12-11T10:43:09.7982601Z ---- tenants::tests::email_grants::a_web_session_binds_email_grants_and_makes_a_guest stdout ----
+unit tests and migrations	Unit and conformance tests	2026-12-11T10:43:09.7982867Z 
+unit tests and migrations	Unit and conformance tests	2026-12-11T10:43:09.7983371Z thread 'tenants::tests::email_grants::a_web_session_binds_email_grants_and_makes_a_guest' (21176) panicked at /home/runner/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/sqlx-core-0.9.0/src/testing/mod.rs:227:14:
+unit tests and migrations	Unit and conformance tests	2026-12-11T10:43:09.7984013Z failed to connect to setup test database: PoolTimedOut
+unit tests and migrations	Unit and conformance tests	2026-12-11T10:43:09.7984186Z 
+unit tests and migrations	Unit and conformance tests	2026-12-11T10:43:09.7984356Z ---- tenants::tests::email_grants::tokens_of_ended_invitations_are_cleaned stdout ----
+unit tests and migrations	Unit and conformance tests	2026-12-11T10:43:09.7984614Z 
+unit tests and migrations	Unit and conformance tests	2026-12-11T10:43:09.7985091Z thread 'tenants::tests::email_grants::tokens_of_ended_invitations_are_cleaned' (21200) panicked at /home/runner/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/sqlx-core-0.9.0/src/testing/mod.rs:227:14:
+unit tests and migrations	Unit and conformance tests	2026-12-11T10:43:09.7985716Z failed to connect to setup test database: PoolTimedOut
+unit tests and migrations	Unit and conformance tests	2026-12-11T10:43:09.7985890Z 
+unit tests and migrations	Unit and conformance tests	2026-12-11T10:43:09.7986096Z ---- tenants::tests::email_grants::unverified_emails_and_closed_tenants_bind_nothing stdout ----
+unit tests and migrations	Unit and conformance tests	2026-12-11T10:43:09.7986370Z 
+unit tests and migrations	Unit and conformance tests	2026-12-11T10:43:09.7986864Z thread 'tenants::tests::email_grants::unverified_emails_and_closed_tenants_bind_nothing' (21268) panicked at /home/runner/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/sqlx-core-0.9.0/src/testing/mod.rs:227:14:
+unit tests and migrations	Unit and conformance tests	2026-12-11T10:43:09.7987518Z failed to connect to setup test database: PoolTimedOut
+unit tests and migrations	Unit and conformance tests	2026-12-11T10:43:09.7987693Z 
+unit tests and migrations	Unit and conformance tests	2026-12-11T10:43:09.7987935Z ---- tenants::tests::personal_space_names::old_generated_names_are_renamed_once_and_custom_names_stay stdout ----
+unit tests and migrations	Unit and conformance tests	2026-12-11T10:43:09.7988249Z 
+unit tests and migrations	Unit and conformance tests	2026-12-11T10:43:09.7988775Z thread 'tenants::tests::personal_space_names::old_generated_names_are_renamed_once_and_custom_names_stay' (21281) panicked at /home/runner/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/sqlx-core-0.9.0/src/testing/mod.rs:227:14:
+unit tests and migrations	Unit and conformance tests	2026-12-11T10:43:09.7989487Z failed to connect to setup test database: PoolTimedOut
+unit tests and migrations	Unit and conformance tests	2026-12-11T10:43:09.7989658Z 
+unit tests and migrations	Unit and conformance tests	2026-12-11T10:43:09.7989832Z ---- tenants::tests::postgres_impl::a_team_tenant_has_its_owner_and_root stdout ----
+unit tests and migrations	Unit and conformance tests	2026-12-11T10:43:09.7990068Z 
+unit tests and migrations	Unit and conformance tests	2026-12-11T10:43:09.7990517Z thread 'tenants::tests::postgres_impl::a_team_tenant_has_its_owner_and_root' (21327) panicked at /home/runner/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/sqlx-core-0.9.0/src/testing/mod.rs:227:14:
+unit tests and migrations	Unit and conformance tests	2026-12-11T10:43:09.7991371Z failed to connect to setup test database: PoolTimedOut
+unit tests and migrations	Unit and conformance tests	2026-12-11T10:43:09.7991546Z 
+unit tests and migrations	Unit and conformance tests	2026-12-11T10:43:09.7991748Z ---- tenants::tests::postgres_impl::accepting_an_invitation_sets_the_content_role stdout ----
+unit tests and migrations	Unit and conformance tests	2026-12-11T10:43:09.7992009Z 
+unit tests and migrations	Unit and conformance tests	2026-12-11T10:43:09.7992494Z thread 'tenants::tests::postgres_impl::accepting_an_invitation_sets_the_content_role' (21352) panicked at /home/runner/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/sqlx-core-0.9.0/src/testing/mod.rs:227:14:
+unit tests and migrations	Unit and conformance tests	2026-12-11T10:43:09.7993139Z failed to connect to setup test database: PoolTimedOut
+unit tests and migrations	Unit and conformance tests	2026-12-11T10:43:09.7993311Z 
+unit tests and migrations	Unit and conformance tests	2026-12-11T10:43:09.7993573Z ---- tenants::tests::postgres_impl::content_roles_keep_the_invariant stdout ----
+unit tests and migrations	Unit and conformance tests	2026-12-11T10:43:09.7993807Z 
+unit tests and migrations	Unit and conformance tests	2026-12-11T10:43:09.7994258Z thread 'tenants::tests::postgres_impl::content_roles_keep_the_invariant' (21420) panicked at /home/runner/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/sqlx-core-0.9.0/src/testing/mod.rs:227:14:
+unit tests and migrations	Unit and conformance tests	2026-12-11T10:43:09.7994872Z failed to connect to setup test database: PoolTimedOut
+unit tests and migrations	Unit and conformance tests	2026-12-11T10:43:09.7995072Z 
+unit tests and migrations	Unit and conformance tests	2026-12-11T10:43:09.7995222Z ---- tenants::tests::postgres_impl::guests_follow_the_policy stdout ----
+unit tests and migrations	Unit and conformance tests	2026-12-11T10:43:09.7995443Z 
+unit tests and migrations	Unit and conformance tests	2026-12-11T10:43:09.7995874Z thread 'tenants::tests::postgres_impl::guests_follow_the_policy' (21421) panicked at /home/runner/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/sqlx-core-0.9.0/src/testing/mod.rs:227:14:
+unit tests and migrations	Unit and conformance tests	2026-12-11T10:43:09.7996468Z failed to connect to setup test database: PoolTimedOut
+unit tests and migrations	Unit and conformance tests	2026-12-11T10:43:09.7996637Z 
+unit tests and migrations	Unit and conformance tests	2026-12-11T10:43:09.7996784Z ---- tenants::tests::postgres_impl::invitations_bind_by_token stdout ----
+unit tests and migrations	Unit and conformance tests	2026-12-11T10:43:09.7997003Z 
+unit tests and migrations	Unit and conformance tests	2026-12-11T10:43:09.7997433Z thread 'tenants::tests::postgres_impl::invitations_bind_by_token' (21468) panicked at /home/runner/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/sqlx-core-0.9.0/src/testing/mod.rs:227:14:
+unit tests and migrations	Unit and conformance tests	2026-12-11T10:43:09.7998031Z failed to connect to setup test database: PoolTimedOut
+unit tests and migrations	Unit and conformance tests	2026-12-11T10:43:09.7998198Z 
+unit tests and migrations	Unit and conformance tests	2026-12-11T10:43:09.7998362Z ---- tenants::tests::postgres_impl::member_since_dates_the_membership stdout ----
+unit tests and migrations	Unit and conformance tests	2026-12-11T10:43:09.7998596Z 
+unit tests and migrations	Unit and conformance tests	2026-12-11T10:43:09.7999042Z thread 'tenants::tests::postgres_impl::member_since_dates_the_membership' (21493) panicked at /home/runner/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/sqlx-core-0.9.0/src/testing/mod.rs:227:14:
+unit tests and migrations	Unit and conformance tests	2026-12-11T10:43:09.7999665Z failed to connect to setup test database: PoolTimedOut
+unit tests and migrations	Unit and conformance tests	2026-12-11T10:43:09.7999845Z 
+unit tests and migrations	Unit and conformance tests	2026-12-11T10:43:09.8000011Z ---- tenants::tests::postgres_impl::members_and_roles_follow_the_rules stdout ----
+unit tests and migrations	Unit and conformance tests	2026-12-11T10:43:09.8000250Z 
+unit tests and migrations	Unit and conformance tests	2026-12-11T10:43:09.8000713Z thread 'tenants::tests::postgres_impl::members_and_roles_follow_the_rules' (21563) panicked at /home/runner/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/sqlx-core-0.9.0/src/testing/mod.rs:227:14:
+unit tests and migrations	Unit and conformance tests	2026-12-11T10:43:09.8001614Z failed to connect to setup test database: PoolTimedOut
+unit tests and migrations	Unit and conformance tests	2026-12-11T10:43:09.8001793Z 
+unit tests and migrations	Unit and conformance tests	2026-12-11T10:43:09.8001991Z ---- tenants::tests::postgres_impl::owners_of_shows_owners_with_verified_emails_only stdout ----
+unit tests and migrations	Unit and conformance tests	2026-12-11T10:43:09.8002264Z 
+unit tests and migrations	Unit and conformance tests	2026-12-11T10:43:09.8002765Z thread 'tenants::tests::postgres_impl::owners_of_shows_owners_with_verified_emails_only' (21564) panicked at /home/runner/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/sqlx-core-0.9.0/src/testing/mod.rs:227:14:
+unit tests and migrations	Unit and conformance tests	2026-12-11T10:43:09.8003438Z failed to connect to setup test database: PoolTimedOut
+unit tests and migrations	Unit and conformance tests	2026-12-11T10:43:09.8003613Z 
+unit tests and migrations	Unit and conformance tests	2026-12-11T10:43:09.8003815Z ---- tenants::tests::postgres_impl::previewing_an_invitation_shows_what_it_is_for stdout ----
+unit tests and migrations	Unit and conformance tests	2026-12-11T10:43:09.8004097Z 
+unit tests and migrations	Unit and conformance tests	2026-12-11T10:43:09.8004606Z thread 'tenants::tests::postgres_impl::previewing_an_invitation_shows_what_it_is_for' (21611) panicked at /home/runner/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/sqlx-core-0.9.0/src/testing/mod.rs:227:14:
+unit tests and migrations	Unit and conformance tests	2026-12-11T10:43:09.8005408Z failed to connect to setup test database: PoolTimedOut
+unit tests and migrations	Unit and conformance tests	2026-12-11T10:43:09.8005589Z 
+unit tests and migrations	Unit and conformance tests	2026-12-11T10:43:09.8005761Z ---- tenants::tests::postgres_impl::principal_names_follow_the_tenant stdout ----
+unit tests and migrations	Unit and conformance tests	2026-12-11T10:43:09.8005999Z 
+unit tests and migrations	Unit and conformance tests	2026-12-11T10:43:09.8006459Z thread 'tenants::tests::postgres_impl::principal_names_follow_the_tenant' (21637) panicked at /home/runner/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/sqlx-core-0.9.0/src/testing/mod.rs:227:14:
+unit tests and migrations	Unit and conformance tests	2026-12-11T10:43:09.8007079Z failed to connect to setup test database: PoolTimedOut
+unit tests and migrations	Unit and conformance tests	2026-12-11T10:43:09.8007251Z 
+unit tests and migrations	Unit and conformance tests	2026-12-11T10:43:09.8007402Z ---- tenants::tests::postgres_impl::removing_a_member_cleans_up stdout ----
+unit tests and migrations	Unit and conformance tests	2026-12-11T10:43:09.8007624Z 
+unit tests and migrations	Unit and conformance tests	2026-12-11T10:43:09.8008162Z thread 'tenants::tests::postgres_impl::removing_a_member_cleans_up' (21685) panicked at /home/runner/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/sqlx-core-0.9.0/src/testing/mod.rs:227:14:
+unit tests and migrations	Unit and conformance tests	2026-12-11T10:43:09.8008763Z failed to connect to setup test database: PoolTimedOut
+unit tests and migrations	Unit and conformance tests	2026-12-11T10:43:09.8008941Z 
+unit tests and migrations	Unit and conformance tests	2026-12-11T10:43:09.8009078Z ---- tenants::tests::postgres_impl::usage_and_limits stdout ----
+unit tests and migrations	Unit and conformance tests	2026-12-11T10:43:09.8009275Z 
+unit tests and migrations	Unit and conformance tests	2026-12-11T10:43:09.8009680Z thread 'tenants::tests::postgres_impl::usage_and_limits' (21707) panicked at /home/runner/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/sqlx-core-0.9.0/src/testing/mod.rs:227:14:
+unit tests and migrations	Unit and conformance tests	2026-12-11T10:43:09.8010253Z failed to connect to setup test database: PoolTimedOut
+unit tests and migrations	Unit and conformance tests	2026-12-11T10:43:09.8010414Z 
+unit tests and migrations	Unit and conformance tests	2026-12-11T10:43:09.8010416Z 
+unit tests and migrations	Unit and conformance tests	2026-12-11T10:43:09.8010486Z failures:
+unit tests and migrations	Unit and conformance tests	2026-12-11T10:43:09.8010695Z     sharing::conformance::postgres_add_grant_limits_conform
+unit tests and migrations	Unit and conformance tests	2026-12-11T10:43:09.8011150Z     sharing::conformance::postgres_email_grants_conform
+unit tests and migrations	Unit and conformance tests	2026-12-11T10:43:09.8011424Z     sharing::conformance::postgres_mail_outbox_worker
+unit tests and migrations	Unit and conformance tests	2026-12-11T10:43:09.8011695Z     sharing::conformance::postgres_share_emails_conform
+unit tests and migrations	Unit and conformance tests	2026-12-11T10:43:09.8011975Z     sharing::conformance::postgres_share_mail_limits_conform
+unit tests and migrations	Unit and conformance tests	2026-12-11T10:43:09.8012272Z     sharing::conformance::postgres_sharing_conforms
+unit tests and migrations	Unit and conformance tests	2026-12-11T10:43:09.8012604Z     telemetry::classes::tests::postgres_confirming_existing_fields_works_at_the_bound
+unit tests and migrations	Unit and conformance tests	2026-12-11T10:43:09.8012994Z     telemetry::classes::tests::postgres_seen_rows_wait_for_the_app_lock
+unit tests and migrations	Unit and conformance tests	2026-12-11T10:43:09.8013400Z     telemetry::classes::tests::postgres_store_filters_by_tenant_without_rls
+unit tests and migrations	Unit and conformance tests	2026-12-11T10:43:09.8013822Z     telemetry::classes::tests::postgres_suggestions_go_up_and_only_a_person_relaxes
+unit tests and migrations	Unit and conformance tests	2026-12-11T10:43:09.8014166Z     telemetry::tests::raw::postgres_raw_copy_privacy
+unit tests and migrations	Unit and conformance tests	2026-12-11T10:43:09.8014430Z     templates::setup::tests::postgres_setup_store
+unit tests and migrations	Unit and conformance tests	2026-12-11T10:43:09.8014711Z     templates::tests::the_template_sql_applies_on_postgres
+unit tests and migrations	Unit and conformance tests	2026-12-11T10:43:09.8015068Z     tenants::tests::email_grants::a_revoked_invitation_sends_no_mail_and_mints_no_token
+unit tests and migrations	Unit and conformance tests	2026-12-11T10:43:09.8015487Z     tenants::tests::email_grants::a_web_session_binds_email_grants_and_makes_a_guest
+unit tests and migrations	Unit and conformance tests	2026-12-11T10:43:09.8015869Z     tenants::tests::email_grants::tokens_of_ended_invitations_are_cleaned
+unit tests and migrations	Unit and conformance tests	2026-12-11T10:43:09.8016261Z     tenants::tests::email_grants::unverified_emails_and_closed_tenants_bind_nothing
+unit tests and migrations	Unit and conformance tests	2026-12-11T10:43:09.8016704Z     tenants::tests::personal_space_names::old_generated_names_are_renamed_once_and_custom_names_stay
+unit tests and migrations	Unit and conformance tests	2026-12-11T10:43:09.8017117Z     tenants::tests::postgres_impl::a_team_tenant_has_its_owner_and_root
+unit tests and migrations	Unit and conformance tests	2026-12-11T10:43:09.8017486Z     tenants::tests::postgres_impl::accepting_an_invitation_sets_the_content_role
+unit tests and migrations	Unit and conformance tests	2026-12-11T10:43:09.8017846Z     tenants::tests::postgres_impl::content_roles_keep_the_invariant
+unit tests and migrations	Unit and conformance tests	2026-12-11T10:43:09.8018156Z     tenants::tests::postgres_impl::guests_follow_the_policy
+unit tests and migrations	Unit and conformance tests	2026-12-11T10:43:09.8018460Z     tenants::tests::postgres_impl::invitations_bind_by_token
+unit tests and migrations	Unit and conformance tests	2026-12-11T10:43:09.8018783Z     tenants::tests::postgres_impl::member_since_dates_the_membership
+unit tests and migrations	Unit and conformance tests	2026-12-11T10:43:09.8019114Z     tenants::tests::postgres_impl::members_and_roles_follow_the_rules
+unit tests and migrations	Unit and conformance tests	2026-12-11T10:43:09.8019474Z     tenants::tests::postgres_impl::owners_of_shows_owners_with_verified_emails_only
+unit tests and migrations	Unit and conformance tests	2026-12-11T10:43:09.8020021Z     tenants::tests::postgres_impl::previewing_an_invitation_shows_what_it_is_for
+unit tests and migrations	Unit and conformance tests	2026-12-11T10:43:09.8020384Z     tenants::tests::postgres_impl::principal_names_follow_the_tenant
+unit tests and migrations	Unit and conformance tests	2026-12-11T10:43:09.8020703Z     tenants::tests::postgres_impl::removing_a_member_cleans_up
+unit tests and migrations	Unit and conformance tests	2026-12-11T10:43:09.8021080Z     tenants::tests::postgres_impl::usage_and_limits
+unit tests and migrations	Unit and conformance tests	2026-12-11T10:43:09.8021247Z 
+unit tests and migrations	Unit and conformance tests	2026-12-11T10:43:09.8021467Z test result: FAILED. 1196 passed; 30 failed; 6 ignored; 0 measured; 0 filtered out; finished in 449.08s
+unit tests and migrations	Unit and conformance tests	2026-12-11T10:43:09.8021750Z 
+unit tests and migrations	Unit and conformance tests	2026-12-11T10:43:09.8252499Z error: test failed, to rerun pass `-p ruum-core --lib`
+unit tests and migrations	Unit and conformance tests	2026-12-11T10:43:09.9096205Z ##[error]Process completed with exit code 101.

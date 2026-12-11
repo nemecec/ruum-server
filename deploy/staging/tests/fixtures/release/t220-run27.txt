@@ -32,8 +32,8 @@ unit tests and migrations	Unit and conformance tests	2026-12-11T07:36:54.5469988
 unit tests and migrations	Unit and conformance tests	2026-12-11T07:36:54.5470424Z 
 unit tests and migrations	Unit and conformance tests	2026-12-11T07:36:54.5471184Z ---- tenants::tests::postgres_impl::content_roles_keep_the_invariant stdout ----
 unit tests and migrations	Unit and conformance tests	2026-12-11T07:36:54.5471535Z 
-unit tests and migrations	Unit and conformance tests	2026-12-11T07:36:54.5472027Z thread 'tenants::tests::postgres_impl::content_roles_keep_the_invariant' (20113) panicked at crates/ruum-core/src/identity/tests.rs:319:56:
-unit tests and migrations	Unit and conformance tests	2026-12-11T07:36:54.5472829Z called `Result::unwrap()` on an `Err` value: Database(PoolTimedOut)
+unit tests and migrations	Unit and conformance tests	2026-12-11T07:36:54.5472027Z thread 'tenants::tests::postgres_impl::content_roles_keep_the_invariant' (20113) panicked at crates/ruum-core/src/identity/tests.rs:357:10:
+unit tests and migrations	Unit and conformance tests	2026-12-11T07:36:54.5472829Z conformance fixture user: first query: Database(PoolTimedOut)
 unit tests and migrations	Unit and conformance tests	2026-12-11T07:36:54.5473194Z 
 unit tests and migrations	Unit and conformance tests	2026-12-11T07:36:54.5473198Z 
 unit tests and migrations	Unit and conformance tests	2026-12-11T07:36:54.5473391Z failures:
