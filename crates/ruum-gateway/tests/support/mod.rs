@@ -55,6 +55,10 @@ use ruum_gateway::sandbox::{HoldConfig, HttpSandboxes};
 use ruum_gateway::telemetry::{HttpTelemetrySink, TelemetryConfig};
 use std::sync::atomic::{AtomicUsize, Ordering};
 
+/// The host of the platform origin of the cases (the report origin, card G-4).
+const PLATFORM_HOST: &str = "ruum.localhost";
+/// The life of a report handoff code in the world's gateway (60 s in production).
+const REPORT_CODE_TTL: std::time::Duration = std::time::Duration::from_secs(2);
 pub const APPS_DOMAIN: &str = "ruumapps.net";
 pub const ISSUER: &str = "https://ruum.localhost";
 
@@ -129,6 +133,8 @@ pub struct Opts {
     /// domains straight from the core's domain store (the SQL function has its own Postgres
     /// test in `tests/host_lookup_pg.rs`).
     pub custom_domains: bool,
+    /// Card G-4: the limits of the report origin (the defaults when `None`).
+    pub report_limits: Option<ruum_gateway::reports::ReportLimits>,
 }
 
 /// The memory driver, with counters of starts and wakes and a delay before each.
@@ -588,6 +594,11 @@ impl World {
             .map_err(|e| failed("the core client", e))?;
         let sandboxes = HttpSandboxes::new(&format!("http://{internal}"))
             .map_err(|e| failed("the sandbox client", e))?;
+        let report_core = ruum_gateway::reports::HttpReportCore::new(
+            &format!("http://{internal}"),
+            Some(SecretValue::new(gw_telemetry_token.clone())),
+        )
+        .map_err(|e| failed("the report client", e))?;
         let telemetry_sink = HttpTelemetrySink::new(
             &format!("http://{internal}"),
             Some(SecretValue::new(gw_telemetry_token)),
@@ -607,7 +618,18 @@ impl World {
         .with_partner_keys(partner_keys.clone())
         .with_sandboxes(Arc::new(sandboxes), opts.hold)
         .with_proxy(opts.proxy)
-        .with_telemetry(Arc::new(telemetry_sink), opts.telemetry);
+        .with_telemetry(Arc::new(telemetry_sink), opts.telemetry)
+        // The report origin (card G-4) on the platform host of the cases, with a short code
+        // life so a case can see an expired code.
+        .with_reports(
+            ruum_gateway::reports::ReportConfig {
+                platform_host: PLATFORM_HOST.into(),
+                platform_origin: format!("https://{PLATFORM_HOST}"),
+                limits: opts.report_limits.unwrap_or_default(),
+            },
+            Arc::new(report_core),
+        )
+        .with_report_code_ttl(REPORT_CODE_TTL);
         if opts.custom_domains {
             state.services.apps.set_custom_domains_enabled(true);
             gateway_value = gateway_value.with_custom_domains(Arc::new(
@@ -1099,7 +1121,8 @@ impl GatewayWorld for World {
             issuer: ISSUER.into(),
             user_token_jwks: self.gw.tokens.jwks(),
             ui_origin: ISSUER.into(),
-            platform_host: "ruum.localhost".into(),
+            platform_host: PLATFORM_HOST.into(),
+            report_code_ttl: REPORT_CODE_TTL,
         })
     }
 
@@ -1626,6 +1649,66 @@ impl GatewayWorld for World {
             .await
             .map_err(|e| failed("GET /v1/me", e.without_url()))?;
         Ok(r.status().as_u16())
+    }
+
+    async fn app_reports(&self, app: &App) -> WorldResult<Vec<serde_json::Value>> {
+        let tid = Self::tenant_id(&app.tenant)?;
+        let aid = Self::node_id(&app.id)?;
+        let store = self.state.services.issues.store();
+        let since = ruum_core::now() - time::Duration::days(1);
+        let mut out = Vec::new();
+        let mut after = None;
+        loop {
+            let page = store
+                .recent_reports(since, after, 200)
+                .await
+                .map_err(|e| failed("the reports", e))?;
+            let full = page.len() == 200;
+            for (app_id, _, r) in &page {
+                if r.tenant_id != tid || *app_id != Some(aid) {
+                    continue;
+                }
+                let reference = store
+                    .content(tid, r.issue_node_id)
+                    .await
+                    .map_err(|e| failed("the issue content", e))?
+                    .and_then(|(m, _)| m.pointer("/links/error_reference").cloned());
+                out.push(serde_json::json!({
+                    "issue_id": r.issue_node_id.0,
+                    "visit_id": r.visit_id,
+                    "reporter": r.reporter,
+                    "reporter_member": r.reporter_member,
+                    "records": r.records,
+                    "raw_records": r.raw_records.as_array().map_or(0, Vec::len),
+                    "choices": r.choices,
+                    "context": r.context,
+                    "revealed": r.revealed,
+                    "error_reference": reference,
+                }));
+            }
+            match page.last() {
+                Some((_, _, r)) if full => after = Some((r.tenant_id, r.issue_node_id)),
+                _ => break,
+            }
+        }
+        Ok(out)
+    }
+
+    async fn resolve_receipt(&self, token: &str) -> WorldResult<Option<serde_json::Value>> {
+        let store = self.state.services.issues.store();
+        let hash = ruum_core::identity::secret::sha256(token);
+        let Some((tenant, issue)) = store
+            .lookup_receipt(&hash, ruum_core::now())
+            .await
+            .map_err(|e| failed("the receipt", e))?
+        else {
+            return Ok(None);
+        };
+        Ok(store
+            .report_full(tenant, issue)
+            .await
+            .map_err(|e| failed("the report", e))?
+            .map(|r| serde_json::json!({ "title": r.report_title })))
     }
 
     async fn telemetry_logs(&self, app: &App) -> WorldResult<Vec<serde_json::Value>> {
