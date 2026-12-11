@@ -3,6 +3,6 @@
 # hosts, open_preview on previews); without a session it never reaches the app.
 DESCRIPTION="a WebSocket upgrade skips the access check"
 FILE="crates/ruum-gateway/src/lib.rs"
-PERL='s/let \(visitor, strip_authorization\) = match check::check\(&gw, &site, req\.headers\(\)\)\.await \{/let (visitor, strip_authorization) = match (if proxy::is_websocket_upgrade(req.method(), req.headers()) { check::Outcome::Pass { visitor: check::Visitor::Anonymous, strip_authorization: false } } else { check::check(&gw, &site, req.headers()).await }) {/'
+PERL='s/let \(visitor, strip_authorization\) = match check::check\(&gw, &site, req\.headers\(\)\)\.await \{/let (visitor, strip_authorization) = match (if proxy::is_websocket_upgrade(req.method(), req.headers()) { check::Outcome::Pass { visitor: check::Visitor::Anonymous { roles: Vec::new() }, strip_authorization: false } } else { check::check(&gw, &site, req.headers()).await }) {/'
 TESTS="-p ruum-gateway --test t6_world"
 PLACEHOLDER=0
