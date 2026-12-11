@@ -226,7 +226,7 @@ pub struct PublicationRow {
     pub audience: Audience,
     pub items: Vec<PublicationItem>,
     /// Each app's `settings.access` before this publication raised it to `public` (migration
-    /// 0035), so unpublishing, moving out or trashing restores it.
+    /// 0039), so unpublishing, moving out or trashing restores it.
     pub app_previous_access: BTreeMap<NodeId, Access>,
     pub updated_by: Option<UserId>,
     pub updated_at: OffsetDateTime,
