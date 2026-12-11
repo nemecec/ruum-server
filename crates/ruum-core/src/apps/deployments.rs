@@ -107,7 +107,7 @@ mod migrations_tests;
 pub mod node22;
 pub mod preview_migrations;
 mod source;
-pub(super) mod stages;
+mod stages;
 #[cfg(test)]
 mod tests;
 pub mod yaml;
@@ -1235,6 +1235,27 @@ impl AppService {
         approval: Option<super::approvals::ApprovedRelease<'_>>,
         force: bool,
     ) -> Result<store::Released> {
+        self.go_live_as(ctx, app, dep, kind, restored_from, approval, force, None)
+            .await
+    }
+
+    /// [`Self::go_live`], also for the automatic rollback (card W-3c, `auto` set): then `ctx`
+    /// is the app's own context ([`super::rollback::app_actor_context`]), the bindings keep only
+    /// what the live principal holds now ([`Self::check_auto_rollback_bindings`]), the release
+    /// refuses to run when a person turned the automatic rollback off meanwhile, and
+    /// `app.rolled_back` gets the reason and the error rates.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) async fn go_live_as(
+        &self,
+        ctx: &Context,
+        app: &store::AppRow,
+        dep: &DeploymentRow,
+        kind: ReleaseKind,
+        restored_from: Option<VersionId>,
+        approval: Option<super::approvals::ApprovedRelease<'_>>,
+        force: bool,
+        auto: Option<store::RollbackDetails>,
+    ) -> Result<store::Released> {
         let manifest = dep
             .manifest
             .clone()
@@ -1270,9 +1291,13 @@ impl AppService {
         };
         // The bindings with the publisher's right for the live principal (card B-1), on the
         // targets the deployment recorded.
-        let planned = self
-            .check_publish_bindings(ctx, app.node_id, dep.id, &manifest)
-            .await?;
+        let planned = if auto.is_some() {
+            self.check_auto_rollback_bindings(ctx, app.node_id, &manifest)
+                .await?
+        } else {
+            self.check_publish_bindings(ctx, app.node_id, dep.id, &manifest)
+                .await?
+        };
         super::bindings::refuse_not_ready(&planned)?;
         if !planned_migrations.is_empty() {
             preview_migrations::check_targets(&manifest, &planned)?;
@@ -1296,6 +1321,13 @@ impl AppService {
             .ok_or_else(|| Error::not_found("app"))?;
         if current.live_deployment_id != app.live_deployment_id {
             return Err(store::live_changed());
+        }
+        // A person turned the automatic rollback off while it was decided (card W-3c).
+        if auto.is_some() && !current.settings.auto_rollback.enabled {
+            return Err(Error::Api(
+                ApiError::new(ErrorCode::Conflict, "the automatic rollback is off")
+                    .with_hint("auto_rollback_disabled"),
+            ));
         }
         // An approved agent publish grants exactly the plan the person approved (card W-3b).
         if let Some(a) = approval {
@@ -1485,7 +1517,7 @@ impl AppService {
                         rollback_of: (kind == ReleaseKind::Rollback).then_some(dep.id),
                         approval_id: approval.map(|a| a.id),
                         migrations_applied: live_migs.applied_count,
-                        rollback: None,
+                        rollback: auto,
                     },
                 )
                 .await

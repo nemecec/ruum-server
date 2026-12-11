@@ -104,9 +104,11 @@ async fn setup_scene(sandbox_app: bool) -> Scene {
                 tokens: None,
             });
     }
-    services.telemetry.set_browser_auth(Arc::new(
-        BrowserSourceAuthenticator::with_token(SecretValue::new(TELEMETRY_TOKEN)),
-    ));
+    services
+        .telemetry
+        .set_browser_auth(Arc::new(BrowserSourceAuthenticator::with_token(
+            SecretValue::new(TELEMETRY_TOKEN),
+        )));
 
     let owner = services
         .identity
@@ -191,8 +193,11 @@ async fn setup_scene(sandbox_app: bool) -> Scene {
         migrations: serde_json::json!([]),
         published_from: None,
         expires_at: None,
-        image_digest: sandbox_app
-            .then(|| ruum_core::runtime::OciDigest::of(label.as_bytes()).as_str().to_owned()),
+        image_digest: sandbox_app.then(|| {
+            ruum_core::runtime::OciDigest::of(label.as_bytes())
+                .as_str()
+                .to_owned()
+        }),
         new_chunks: Vec::new(),
     };
 
@@ -206,7 +211,10 @@ async fn setup_scene(sandbox_app: bool) -> Scene {
             .write_site(
                 team.id,
                 v1_id,
-                &[("index.html".into(), bytes::Bytes::from_static(b"<h1>v1</h1>"))],
+                &[(
+                    "index.html".into(),
+                    bytes::Bytes::from_static(b"<h1>v1</h1>"),
+                )],
                 None,
             )
             .await
@@ -364,7 +372,7 @@ async fn scripted_5xx_burst_through_gateway_triggers_auto_rollback_and_issue() {
     let round = evaluate_once(&sc.services, &AutoRollbackConfig::default())
         .await
         .unwrap();
-    assert_eq!(round.rolled_back, 1);
+    assert_eq!(round.rolled_back, 1, "{round:?}");
 
     let live = sc
         .services
@@ -396,7 +404,7 @@ async fn scripted_5xx_burst_through_gateway_triggers_auto_rollback_and_issue() {
         .unwrap()
         .items
         .into_iter()
-        .filter(|e| e.node_id == Some(sc.app_id) && e.event_type == EventType::AppRolledBack)
+        .filter(|e| e.node_id == Some(sc.app_id) && e.event == EventType::AppRolledBack)
         .collect();
     assert_eq!(entries.len(), 1);
     assert_eq!(entries[0].actor.actor.kind, PrincipalKind::App);
@@ -466,10 +474,39 @@ async fn gateway_502_counts_while_over_limit_503_never_triggers_rollback() {
     assert_eq!(totals.gateway_5xx, 25);
     assert_eq!(totals.upstream_5xx, 0);
 
+    // The 502s fire the rollback. The scene's images are not in a registry, so the start of
+    // v1 before the switch (the check of a person's rollback too) refuses it: the rollback is
+    // blocked and reported, never half done.
     let round = evaluate_once(&sc.services, &AutoRollbackConfig::default())
         .await
         .unwrap();
-    assert_eq!(round.rolled_back, 1);
+    assert_eq!(round.rollback_blocked, 1, "{round:?}");
+    let watch = sc
+        .services
+        .apps
+        .store()
+        .get_rollback_watch(sc.tenant, sc.v2_id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(watch.state, RollbackWatchState::RollbackBlocked);
+    assert!(
+        watch
+            .reason
+            .as_deref()
+            .is_some_and(|r| r.contains("did not start")),
+        "{:?}",
+        watch.reason
+    );
+    let app = sc
+        .services
+        .apps
+        .store()
+        .get_app(sc.tenant, sc.app_id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(app.live_deployment_id, Some(sc.v2_id));
 }
 
 #[tokio::test]

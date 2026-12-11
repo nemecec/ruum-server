@@ -612,9 +612,16 @@ pub async fn send(
     if let Some(b) = body {
         request = request.body(limited(b, cfg.max_body, over.clone()));
     }
+    // A failed or slow answer to a request with a body may be the visitor's doing (a slow or
+    // broken upload): it never counts toward the automatic rollback (card W-3c).
+    let failed = || {
+        if !had_body {
+            gw.metrics.record_gateway_5xx(site);
+        }
+    };
     let up = match tokio::time::timeout(cfg.first_byte, request.send()).await {
         Err(_) => {
-            gw.metrics.record_gateway_5xx(site);
+            failed();
             return Sent::Answer(pages::timeout(site.look()));
         }
         Ok(Err(_)) if over.load(Ordering::SeqCst) => {
@@ -625,12 +632,12 @@ pub async fn send(
             return Sent::NoConnection((!had_body).then_some(out));
         }
         Ok(Err(e)) if e.is_timeout() => {
-            gw.metrics.record_gateway_5xx(site);
+            failed();
             return Sent::Answer(pages::timeout(site.look()));
         }
         Ok(Err(e)) => {
             tracing::warn!(target: "ruum::gateway", error = %e.without_url(), "the upstream did not answer");
-            gw.metrics.record_gateway_5xx(site);
+            failed();
             return Sent::Answer(pages::page(
                 StatusCode::BAD_GATEWAY,
                 "The app did not answer.",

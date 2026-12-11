@@ -3196,8 +3196,12 @@ pub(crate) async fn gateway_metrics_and_rollback_watches_stay_in_their_tenant(h:
     let ca = ctx(a, ua);
     let app_a = h.app_node(a, ua).await;
     let app_b = h.app_node(b, ub).await;
-    s.insert_app(a, app(app_a, &unique("rb-a"))).await.unwrap();
-    s.insert_app(b, app(app_b, &unique("rb-b"))).await.unwrap();
+    s.insert_app(&ca, app(app_a, &unique("rb-a")))
+        .await
+        .unwrap();
+    s.insert_app(&ctx(b, ub), app(app_b, &unique("rb-b")))
+        .await
+        .unwrap();
 
     // A preview deployment must never accept gateway metrics.
     let prev = deployment(app_a, Environment::Preview, DeploymentState::Ready);
@@ -3380,7 +3384,10 @@ pub(crate) async fn gateway_metrics_and_rollback_watches_stay_in_their_tenant(h:
         .await
         .unwrap();
     let w = s.get_rollback_watch(a, d2_id).await.unwrap().unwrap();
-    assert_eq!((w.crash_count, w.unhealthy_count, w.last_crashed_instance), (1, 2, Some(inst)));
+    assert_eq!(
+        (w.crash_count, w.unhealthy_count, w.last_crashed_instance),
+        (1, 2, Some(inst))
+    );
 
     // Automatic rollback marks d2 `rolled_back`, resolves the watch `rolled_back`, and creates
     // no new watch for the rollback release.
@@ -3415,9 +3422,15 @@ pub(crate) async fn gateway_metrics_and_rollback_watches_stay_in_their_tenant(h:
 
     // Link issue node ID to the resolved watch.
     let issue_id = NodeId::new();
-    s.set_rollback_watch_issue(a, d2_id, issue_id).await.unwrap();
+    s.set_rollback_watch_issue(a, d2_id, issue_id)
+        .await
+        .unwrap();
     assert_eq!(
-        s.get_rollback_watch(a, d2_id).await.unwrap().unwrap().issue_node_id,
+        s.get_rollback_watch(a, d2_id)
+            .await
+            .unwrap()
+            .unwrap()
+            .issue_node_id,
         Some(issue_id)
     );
 

@@ -1,10 +1,13 @@
 //! Unit and service tests for automatic rollback on server-side signals (card W-3c).
 
 use super::*;
-use crate::apps::deployments::{CreateDeployment, PublishDeployment, Published, SourceRequest};
+use crate::apps::deployments::{
+    CreateDeployment, PublishDeployment, Published, SourceRequest, node22,
+};
 use crate::apps::settings::{RollbackInput, SettingsInput};
 use crate::apps::store::{
-    Archive, DeploymentSource, GatewayMetricDelta, ROLLBACK_WATCH_WINDOW,
+    Archive, DeploymentSource, DeploymentState, GatewayMetricDelta, NewDeployment,
+    ROLLBACK_WATCH_WINDOW, Release,
 };
 use crate::apps::{AppDeployment, AppParts, CreateApp};
 use crate::identity::VerifiedLogin;
@@ -21,6 +24,7 @@ use crate::telemetry::{
 };
 use crate::tenants::Tenant;
 use crate::{Services, UserId};
+use serde_json::json;
 use std::sync::Arc;
 
 struct World {
@@ -320,7 +324,7 @@ impl World {
             .unwrap()
             .items
             .into_iter()
-            .filter(|e| e.node_id == Some(app) && e.event_type == EventType::AppRolledBack)
+            .filter(|e| e.node_id == Some(app) && e.event == EventType::AppRolledBack)
             .collect()
     }
 }
@@ -509,23 +513,21 @@ async fn burst_of_5xx_rolls_back_writes_app_actor_event_and_opens_issue() {
     // Live switched to a new release restoring v1; v2 is marked `rolled_back`.
     let new_live_id = w.live_id(app).await.unwrap();
     assert_ne!(new_live_id, v2.id);
-    let new_live = w
-        .s
-        .apps
-        .store()
-        .get_deployment(w.team.id, app, new_live_id)
-        .await
-        .unwrap()
-        .unwrap();
+    let new_live =
+        w.s.apps
+            .store()
+            .get_deployment(w.team.id, app, new_live_id)
+            .await
+            .unwrap()
+            .unwrap();
     assert_eq!(new_live.published_from, Some(v1.id));
-    let replaced = w
-        .s
-        .apps
-        .store()
-        .get_deployment(w.team.id, app, v2.id)
-        .await
-        .unwrap()
-        .unwrap();
+    let replaced =
+        w.s.apps
+            .store()
+            .get_deployment(w.team.id, app, v2.id)
+            .await
+            .unwrap()
+            .unwrap();
     assert_eq!(replaced.state, DeploymentState::RolledBack);
 
     // Journal has `app.rolled_back` with actor `{kind: app, id: app}`, `on_behalf_of: null`,
@@ -542,14 +544,13 @@ async fn burst_of_5xx_rolls_back_writes_app_actor_event_and_opens_issue() {
     assert_eq!(entries[0].data["error_rate_after"], json!(0.4));
 
     // Issue was opened with actor "the app" and linked on the watch row.
-    let watch = w
-        .s
-        .apps
-        .store()
-        .get_rollback_watch(w.team.id, v2.id)
-        .await
-        .unwrap()
-        .unwrap();
+    let watch =
+        w.s.apps
+            .store()
+            .get_rollback_watch(w.team.id, v2.id)
+            .await
+            .unwrap()
+            .unwrap();
     assert_eq!(watch.state, RollbackWatchState::RolledBack);
     assert_eq!(watch.rolled_back_to_id, Some(new_live_id));
     let issue_id = watch.issue_node_id.expect("rollback issue opened");
@@ -635,7 +636,7 @@ async fn visitor_4xx_flood_and_browser_events_never_trigger_rollback() {
                 environment: RuntimeEnv::Live,
             },
             &BrowserMeta {
-                app_host: "public-site.rollback-club.ruumapps.localhost".into(),
+                app_host: Some("public-site.rollback-club.ruumapps.localhost".into()),
                 browser: Some("Chrome".into()),
                 visit: "visit-1".into(),
                 user: "anon:attacker".into(),
@@ -699,14 +700,13 @@ async fn disabled_setting_and_window_expiry_are_honored() {
         .await
         .unwrap();
 
-    let watch = w
-        .s
-        .apps
-        .store()
-        .get_rollback_watch(w.team.id, v2.id)
-        .await
-        .unwrap()
-        .unwrap();
+    let watch =
+        w.s.apps
+            .store()
+            .get_rollback_watch(w.team.id, v2.id)
+            .await
+            .unwrap()
+            .unwrap();
     let outcome = evaluate_watch(&w.s, &watch, &AutoRollbackConfig::default(), crate::now())
         .await
         .unwrap();
@@ -780,14 +780,13 @@ async fn sandbox_crash_loop_rolls_back_and_opens_issue() {
     // Rolled back to v1 with `failed_check` and actor "the app".
     let new_live = w.live_id(app).await.unwrap();
     assert_ne!(new_live, v2.id);
-    let replaced = w
-        .s
-        .apps
-        .store()
-        .get_deployment(w.team.id, app, v2.id)
-        .await
-        .unwrap()
-        .unwrap();
+    let replaced =
+        w.s.apps
+            .store()
+            .get_deployment(w.team.id, app, v2.id)
+            .await
+            .unwrap()
+            .unwrap();
     assert_eq!(replaced.state, DeploymentState::RolledBack);
 
     let entries = w.rolled_back_entries(app).await;
@@ -796,14 +795,13 @@ async fn sandbox_crash_loop_rolls_back_and_opens_issue() {
     assert_eq!(entries[0].actor.actor.kind, PrincipalKind::App);
     assert_eq!(entries[0].actor.actor.id, PrincipalId(app.0));
 
-    let watch = w
-        .s
-        .apps
-        .store()
-        .get_rollback_watch(w.team.id, v2.id)
-        .await
-        .unwrap()
-        .unwrap();
+    let watch =
+        w.s.apps
+            .store()
+            .get_rollback_watch(w.team.id, v2.id)
+            .await
+            .unwrap()
+            .unwrap();
     let issue_id = watch.issue_node_id.expect("crash issue opened");
     let issue = w.s.issues.get(&w.s, &w.o(), issue_id).await.unwrap();
     assert!(issue.content.title.contains("crashed"));
@@ -968,14 +966,13 @@ async fn deployment_with_migrations_does_not_auto_roll_back_and_opens_issue() {
     assert!(w.rolled_back_entries(app).await.is_empty());
 
     // Watch is resolved as `migration_blocked` and an issue was opened with actor "the app".
-    let watch = w
-        .s
-        .apps
-        .store()
-        .get_rollback_watch(w.team.id, v2.id)
-        .await
-        .unwrap()
-        .unwrap();
+    let watch =
+        w.s.apps
+            .store()
+            .get_rollback_watch(w.team.id, v2.id)
+            .await
+            .unwrap()
+            .unwrap();
     assert_eq!(watch.state, RollbackWatchState::MigrationBlocked);
     let issue_id = watch.issue_node_id.expect("migration-blocked issue opened");
     let issue = w.s.issues.get(&w.s, &w.o(), issue_id).await.unwrap();
