@@ -7789,6 +7789,11 @@
       "tone": "neutral",
       "maxLength": 40
     },
+    "apps.access.nameInvalid": {
+      "description": "App page, Access tab, Give access dialog: error under the binding name or API name field when the name does not fit the app.yaml rule (a lower-case letter first, then lower-case letters, digits or underscores, at most 32 characters).",
+      "tone": "calm",
+      "maxLength": 110
+    },
     "apps.access.nodesHeading": {
       "description": "App Access tab: section heading for database, file and folder bindings.",
       "tone": "neutral",
@@ -7808,6 +7813,11 @@
       "description": "App Access tab, Give access dialog: fieldset legend for choosing read vs edit access.",
       "tone": "neutral",
       "maxLength": 30
+    },
+    "apps.access.scopesInvalid": {
+      "description": "App page, Access tab, Give access dialog: error under the field of API scopes (the calls the app may make) when a scope does not fit the app.yaml rule.",
+      "tone": "calm",
+      "maxLength": 150
     },
     "apps.access.scopesLine": {
       "description": "App Access tab: scopes list for an API binding. {scopes} is a comma-separated list.",
@@ -8784,10 +8794,15 @@
       "tone": "neutral",
       "maxLength": 35
     },
+    "templates.placeholderBadEmail": {
+      "description": "New project from template: error under a role placeholder field when one of the comma-separated values is not an email address. {email} is the value as typed.",
+      "tone": "calm",
+      "maxLength": 70
+    },
     "templates.placeholderHint": {
-      "description": "New project from template: hint under optional role placeholder inputs.",
+      "description": "New project from template: hint under optional role placeholder inputs. Several people are separated with commas.",
       "tone": "neutral",
-      "maxLength": 40
+      "maxLength": 60
     },
     "templates.placeholderInput": {
       "description": "New project from template: email placeholder in a role placeholder field.",
@@ -8798,6 +8813,11 @@
       "description": "New project from template: label for a role placeholder field ({role} comes from the template).",
       "tone": "neutral",
       "maxLength": 50
+    },
+    "templates.placeholderTooMany": {
+      "description": "New project from template: error under a role placeholder field when more than {max} (50) people are typed.",
+      "tone": "calm",
+      "maxLength": 45
     },
     "templates.projectName": {
       "description": "New project from template: label for the new project folder name.",
@@ -8913,6 +8933,11 @@
       "description": "New project from template: summary line on a template card listing {items}.",
       "tone": "playful",
       "maxLength": 40
+    },
+    "templates.youGetPart": {
+      "description": "New project from template: one part of the \"You get\" line on a template card, a count of one kind of thing the template makes ({kind}: app, database or folder; {n}: the count). The parts are joined into a list (\"1 app and 1 database\").",
+      "tone": "neutral",
+      "maxLength": 20
     }
   }
 }

@@ -46,7 +46,15 @@ describe('app approvals inbox and P-126 review_url (card U-4c)', () => {
     expect(within(d).getByText('0003_add_plants')).toBeInTheDocument()
     expect(within(d).getByText('Missing secret values: STRIPE_KEY. Enter them in Settings before publishing.')).toBeInTheDocument()
     expect(within(d).getByText('New app role: editor')).toBeInTheDocument()
-    expect(within(d).getByText('orders.customer_email (text)')).toBeInTheDocument()
+    // The class review row of design-system 4.22: legend, suggestion, and a warning when lowered.
+    const col = within(d).getByRole('group', { name: 'orders.customer_email' })
+    expect(within(col).getByText('text · New column')).toBeInTheDocument()
+    expect(within(col).getByText('Suggested by Claude Code: Personal.')).toBeInTheDocument()
+    expect(within(col).queryByText(/Agents will see/)).not.toBeInTheDocument()
+    await direct.user.click(within(col).getByRole('radio', { name: 'Normal' }))
+    expect(within(col).getByText('Agents will see the real values of customer_email.')).toBeInTheDocument()
+    await direct.user.click(within(col).getByRole('radio', { name: 'Personal' }))
+    expect(within(col).queryByText(/Agents will see/)).not.toBeInTheDocument()
 
     // Approve sends decision and confirmed classes.
     await direct.user.click(within(d).getByRole('button', { name: 'Approve' }))
@@ -57,6 +65,37 @@ describe('app approvals inbox and P-126 review_url (card U-4c)', () => {
       classes: [{ database_id: ids.teamRoot, schema: 'public', table: 'orders', column: 'customer_email', class: 'personal' }],
     })
     direct.unmount()
+  })
+
+  it('confirms unconfirmed log fields with the suggestion, its reason and the lowering warning', async () => {
+    const s = appState(appIds.app)
+    s.telemetryFields.push({
+      field: 'api_token',
+      kind: 'log_field',
+      class: 'personal',
+      confirmed: false,
+      suggested_class: 'secret',
+      suggestion_reason: 'a credential',
+      first_seen_at: null,
+    })
+    const approval = addMockAppApproval(appIds.app)
+    approval.changes.unconfirmed_telemetry_fields = 1
+    const seen = recordRequests()
+    const { user } = renderApp(`${app}/approvals/${approval.id}`)
+    const d = await dialog('Publish request from Claude Code')
+    const row = await within(d).findByRole('group', { name: 'api_token' })
+    expect(within(row).getByText('Suggested by Claude Code: Secret. a credential')).toBeInTheDocument()
+    expect(within(row).getByRole('radio', { name: 'Secret' })).toBeChecked()
+    await user.click(within(row).getByRole('radio', { name: 'Personal' }))
+    expect(within(row).getByText('Agents will see stand-ins for api_token instead of hiding it.')).toBeInTheDocument()
+    await user.click(within(row).getByRole('radio', { name: 'Normal' }))
+    expect(within(row).getByText('Agents will see the real values of api_token.')).toBeInTheDocument()
+    await user.click(within(row).getByRole('radio', { name: 'Secret' }))
+
+    await user.click(within(d).getByRole('button', { name: 'Approve' }))
+    await waitFor(() => expect(seen.some((r) => r.method === 'POST' && r.path.endsWith('/decision'))).toBe(true))
+    const decision = seen.find((r) => r.method === 'POST' && r.path.endsWith('/decision'))
+    expect(decision?.body).toMatchObject({ decision: 'approve', telemetry_fields: [{ field: 'api_token', kind: 'log_field', class: 'secret' }] })
   })
 
   it('hides Approve and Deny when the signed-in person cannot decide', async () => {
@@ -198,6 +237,33 @@ describe('app Access tab (P-132, card U-4c)', () => {
     await user.click(screen.getByRole('button', { name: 'Give access' }))
     const d = await dialog('Give Garden planner access')
     expect((within(d).getByLabelText('Lines for app.yaml') as HTMLTextAreaElement).value).toContain('bindings:')
+
+    // A path with `#` or `: ` stays one quoted YAML string.
+    const path = within(d).getByLabelText('Path in this space')
+    await user.clear(path)
+    await user.type(path, '/Projects/Garden #2: notes')
+    expect((within(d).getByLabelText('Lines for app.yaml') as HTMLTextAreaElement).value).toBe(
+      'bindings:\n  db:\n    node: "/Projects/Garden #2: notes"\n    role: view',
+    )
+
+    // A name that app.yaml refuses shows a field error and no lines to copy.
+    const name = within(d).getByLabelText('Name in app.yaml')
+    await user.clear(name)
+    await user.type(name, 'My DB')
+    expect(within(d).getByText('Start with a lower-case letter, then use up to 31 lower-case letters, digits or underscores.')).toBeInTheDocument()
+    expect(within(d).queryByLabelText('Lines for app.yaml')).not.toBeInTheDocument()
+
+    // API scopes are checked one by one and written quoted.
+    await user.clear(name)
+    await user.type(name, 'billing')
+    await user.click(within(d).getByRole('radio', { name: "Another app's API" }))
+    const scopes = within(d).getByLabelText('Calls it may make')
+    await user.clear(scopes)
+    await user.type(scopes, 'orders.read, Orders write')
+    expect(within(d).getByText(/Separate scopes with commas/)).toBeInTheDocument()
+    await user.clear(scopes)
+    await user.type(scopes, 'orders.read, orders.write')
+    expect((within(d).getByLabelText('Lines for app.yaml') as HTMLTextAreaElement).value).toContain('scopes: ["orders.read", "orders.write"]')
     unmount()
 
     s.perms = { use: true, deploy: false, publish: false, read_telemetry: false, configure: false, share: false }

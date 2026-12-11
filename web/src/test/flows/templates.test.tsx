@@ -38,6 +38,39 @@ describe('new project from template (L-2, card U-4c)', () => {
     expect(screen.getByRole('link', { name: 'Open app page' })).toBeInTheDocument()
   })
 
+  it('shows what a template makes, refuses a bad address, and sends two people for a placeholder', async () => {
+    const seen = recordRequests()
+    const { user, router } = renderApp(`${team}/templates`)
+
+    const card = await screen.findByRole('region', { name: 'Internal tool' })
+    expect(within(card).getByText('You get: 1 app and 1 database.')).toBeInTheDocument()
+    await user.click(within(card).getByRole('button', { name: 'Choose' }))
+    await user.type(await screen.findByLabelText('Project name'), 'Orders')
+
+    const people = screen.getByLabelText('Who is the approver? (optional)')
+    expect(screen.getByText('Can approve requests — Separate addresses with commas. You can do this later.')).toBeInTheDocument()
+    await user.type(people, 'ada@example.com, not-an-address')
+    expect(screen.getByText('not-an-address is not an email address.')).toBeInTheDocument()
+    expect(screen.getByRole('button', { name: 'Create project' })).toBeDisabled()
+
+    await user.clear(people)
+    await user.type(people, 'ada@example.com, grace@example.org')
+    expect(screen.queryByText(/is not an email address/)).not.toBeInTheDocument()
+    await user.click(screen.getByRole('button', { name: 'Create project' }))
+
+    await waitFor(() => expect(router.state.location.pathname).toMatch(/\/templates\/setups\//))
+    const post = seen.find((r) => r.method === 'POST' && r.path.includes('/instantiate'))
+    expect(post?.body).toMatchObject({
+      name: 'Orders',
+      placeholders: {
+        approver: [
+          { type: 'email', email: 'ada@example.com' },
+          { type: 'email', email: 'grace@example.org' },
+        ],
+      },
+    })
+  })
+
   it('shows the failure state and failed step message when a setup step fails', async () => {
     failNextTemplateSetup(1, 'Database quota exceeded for this space.')
     const { user } = renderApp(`${team}/templates`)

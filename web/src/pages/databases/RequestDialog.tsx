@@ -11,10 +11,8 @@ import {
   Dialog,
   ErrorNote,
   Field,
-  Fieldset,
   Loaded,
   Note,
-  Radio,
   Row,
   Stack,
   Text,
@@ -22,14 +20,12 @@ import {
   useToast,
 } from '../../ui'
 import { decideApproval, getApproval, type Approval, type DataClass, type Database } from './api'
-import { agentName, canDecide, durationText, hasHidden, REASON_MAX, revealHidden, shownName, sqlName, timeLeft, useNow, type AgentContext } from './helpers'
+import { agentName, canDecide, durationText, hasHidden, REASON_MAX, revealHidden, shownName, timeLeft, useNow, type AgentContext } from './helpers'
+import { ColumnChoice } from './ClassChoice'
+import { columnKey } from './classes'
 import { RequestAgent, RequestSentence } from './RequestCard'
 
-const CLASSES: DataClass[] = ['normal', 'personal', 'secret']
-
 type Column = Approval['planned_columns'][number]
-/** An unambiguous key of a column: names may hold dots and quotes, so the parts are never joined with a dot. */
-const columnKey = (c: Column) => JSON.stringify([c.schema, c.table, c.column])
 
 /**
  * The request dialog (S5, design-system 4.24): what an agent asks, exactly as the server sent it.
@@ -317,47 +313,6 @@ function Params({ a }: { a: Approval }) {
         ),
       )}
     </Row>
-  )
-}
-
-/** "customers.email", or `"a.b".c` when a name needs quotes; the schema shows when it is not `public`. */
-function columnLabel(c: Column): string {
-  const parts = c.schema === 'public' ? [c.table, c.column] : [c.schema, c.table, c.column]
-  return parts.map(sqlName).join('.')
-}
-
-/** One planned column: its class as a radio group, the suggestion and the warning when lowered. */
-function ColumnChoice(props: { c: Column; agent: string; value: DataClass; disabled: boolean; onChange: (v: DataClass) => void }) {
-  const { c, value } = props
-  const name = `class-${columnKey(c)}`
-  return (
-    <Fieldset legend={columnLabel(c)}>
-      <Text size="sm" tone="muted">
-        {c.type ? `${shownName(c.type)} · ` : ''}
-        {t('database.column.change', { change: c.change })}
-      </Text>
-      <Row gap={4}>
-        {CLASSES.map((k) => (
-          <Radio
-            key={k}
-            name={name}
-            label={t('database.class', { cls: k })}
-            checked={value === k}
-            disabled={props.disabled}
-            onChange={() => props.onChange(k)}
-          />
-        ))}
-      </Row>
-      <Text size="sm" tone="muted">
-        {c.suggested_class
-          ? t('database.column.suggested', { agent: props.agent, cls: c.suggested_class })
-          : t('database.column.noSuggestion')}
-      </Text>
-      {value === 'normal' && <Note tone="warning">{t('database.column.warnNormal', { column: sqlName(c.column) })}</Note>}
-      {value === 'personal' && c.suggested_class === 'secret' && (
-        <Note tone="warning">{t('database.column.warnPersonal', { column: sqlName(c.column) })}</Note>
-      )}
-    </Fieldset>
   )
 }
 

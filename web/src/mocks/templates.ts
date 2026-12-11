@@ -30,70 +30,77 @@ type TemplateState = {
   nextFailure: { stepIndex: number; message: string } | null
 }
 
+/** A project template as the API returns it: `manifest` is its `template.yaml` (template.schema.json). */
+function projectTemplate(
+  id: string,
+  source: 'gallery' | 'tenant',
+  manifest: Record<string, unknown> & { name: string; version: string; description: string },
+  tenant?: string,
+): Template & { tenant?: string } {
+  return {
+    id,
+    kind: 'project',
+    source,
+    name: manifest.name,
+    description: manifest.description,
+    version: manifest.version,
+    node_id: source === 'tenant' ? id : null,
+    manifest: { manifest_version: 1, kind: 'project', ...manifest },
+    ...(tenant ? { tenant } : {}),
+  }
+}
+
+/** The `template.yaml` of each mock project template; a unit test validates them against the schema. */
+export const projectTemplateManifests = () => templateState().templates.map((tpl) => tpl.manifest)
+
 function seed(): TemplateState {
   const templates: (Template & { tenant?: string })[] = [
-    {
-      id: templateIds.webappPostgres,
-      kind: 'project',
-      source: 'gallery',
+    projectTemplate(templateIds.webappPostgres, 'gallery', {
       name: 'Web app with a database and sign-in',
       description: 'For apps where people sign in and keep data.',
       version: '1.0.0',
-      node_id: null,
-      manifest: {
-        summary: 'an app, a Postgres database with sample data, 4 issue kinds',
-        databases: [{ name: 'app-db' }],
-        apps: [{ name: 'web-app' }],
-        issue_templates: ['bug', 'feature', 'question', 'report'],
-        placeholders: [],
-      },
-    },
-    {
-      id: templateIds.staticSite,
-      kind: 'project',
-      source: 'gallery',
+      setup: [
+        { folder: { path: 'Issues', type: 'issues' } },
+        { database: { name: 'app-db', manifest: 'db/manifest.yaml', migrations: 'db/migrations/', sample_data: 'db/sample.sql' } },
+        { app: { name: 'web-app', archive: 'app.tar.gz' } },
+      ],
+    }),
+    projectTemplate(templateIds.staticSite, 'gallery', {
       name: 'Static site',
       description: 'Pages, a blog or a portfolio. No server needed.',
       version: '1.0.0',
-      node_id: null,
-      manifest: {
-        summary: 'an app, 3 issue kinds',
-        apps: [{ name: 'site' }],
-        issue_templates: ['bug', 'feature', 'question'],
-        placeholders: [],
-      },
-    },
-    {
-      id: templateIds.internalTool,
-      kind: 'project',
-      source: 'gallery',
+      setup: [
+        { folder: { path: 'Issues', type: 'issues' } },
+        { app: { name: 'site', archive: 'site.tar.gz' } },
+      ],
+    }),
+    projectTemplate(templateIds.internalTool, 'gallery', {
       name: 'Internal tool',
       description: 'Lists and forms for your team.',
       version: '1.2.0',
-      node_id: null,
-      manifest: {
-        summary: 'an app, a database, an approver role',
-        databases: [{ name: 'tracker' }],
-        apps: [{ name: 'tracker-app' }],
-        issue_templates: ['bug', 'feature'],
-        placeholders: [{ name: 'approver', description: 'Can approve requests' }],
+      setup: [
+        { database: { name: 'tracker', manifest: 'db/manifest.yaml' } },
+        { app: { name: 'tracker-app', archive: 'app.tar.gz' } },
+      ],
+      placeholders: {
+        approver: { description: 'Can approve requests', app_role: 'approver', on: 'tracker-app' },
       },
-    },
-    {
-      id: templateIds.teamKit,
-      kind: 'project',
-      source: 'tenant',
-      tenant: ids.team,
-      name: 'Client project kit',
-      description: 'Shared starter folder and tracker for client engagements.',
-      version: '2.0.0',
-      node_id: templateIds.teamKit,
-      manifest: {
-        summary: 'folders, an app, a client role',
-        apps: [{ name: 'client-portal' }],
-        placeholders: [{ name: 'client', description: 'Client contact' }],
+    }),
+    projectTemplate(
+      templateIds.teamKit,
+      'tenant',
+      {
+        name: 'Client project kit',
+        description: 'Shared starter folder and tracker for client engagements.',
+        version: '2',
+        setup: [
+          { folder: { path: 'Shared with client', from: 'shared/' } },
+          { app: { name: 'client-portal', archive: 'portal.tar.gz', preview: false } },
+        ],
+        placeholders: { client: { description: 'Client contact', role: 'comment' } },
       },
-    },
+      ids.team,
+    ),
   ]
   return { templates, setups: new Map(), nextFailure: null }
 }
@@ -114,31 +121,29 @@ export function failNextTemplateSetup(stepIndex: number, message: string): void 
   templateState().nextFailure = { stepIndex, message }
 }
 
+/** The placeholder names of a manifest: `placeholders` is an object keyed by the name (template.schema.json). */
 function manifestPlaceholders(manifest: Record<string, unknown>): string[] {
   const raw = manifest.placeholders
-  if (!Array.isArray(raw)) return []
-  return raw
-    .map((p) => (typeof p === 'string' ? p : p && typeof p === 'object' && typeof (p as { name?: unknown }).name === 'string' ? (p as { name: string }).name : ''))
-    .filter(Boolean)
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return []
+  return Object.keys(raw)
 }
 
+type SetupItem = { folder?: { path: string }; database?: { name: string }; app?: { name: string; preview?: boolean } }
+
+/** The steps of a setup, in the order of the manifest's `setup`, then the grants. */
 function buildSteps(template: Template, projectId: string, projectName: string): Step[] {
-  const m = template.manifest
+  const setup = Array.isArray(template.manifest.setup) ? (template.manifest.setup as SetupItem[]) : []
   const steps: Step[] = [{ name: projectName, kind: 'folder', state: 'done', node_id: projectId, message: null }]
-  const dbs = Array.isArray(m.databases) ? (m.databases as { name?: string }[]) : []
-  for (const d of dbs) {
-    steps.push({ name: d.name ?? 'database', kind: 'database', state: 'pending', node_id: null, message: null })
+  const pending = (name: string, kind: Step['kind']): Step => ({ name, kind, state: 'pending', node_id: null, message: null })
+  for (const item of setup) {
+    if (item.folder) steps.push(pending(item.folder.path, 'folder'))
+    if (item.database) steps.push(pending(item.database.name, 'database'))
+    if (item.app) {
+      steps.push(pending(item.app.name, 'app'))
+      if (item.app.preview !== false) steps.push(pending(item.app.name, 'preview'))
+    }
   }
-  const apps = Array.isArray(m.apps) ? (m.apps as { name?: string }[]) : []
-  for (const a of apps) {
-    steps.push({ name: a.name ?? projectName, kind: 'app', state: 'pending', node_id: null, message: null })
-    steps.push({ name: projectName, kind: 'preview', state: 'pending', node_id: null, message: null })
-  }
-  const issues = Array.isArray(m.issue_templates) ? m.issue_templates : []
-  if (issues.length > 0) {
-    steps.push({ name: 'issue templates', kind: 'issue_template', state: 'pending', node_id: null, message: null })
-  }
-  steps.push({ name: 'access', kind: 'grants', state: 'pending', node_id: null, message: null })
+  steps.push(pending('access', 'grants'))
   return steps
 }
 
