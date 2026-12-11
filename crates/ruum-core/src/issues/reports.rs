@@ -463,6 +463,9 @@ pub struct FileReport {
     pub raw_records: Vec<RecordId>,
     /// Whether the app keeps encrypted raw copies and this report should place a hold.
     pub hold_raw_copy: bool,
+    /// The reference of a failed answer of Ruum's API (card ERR-1) that the reporter's page saw
+    /// (card G-4): `links.error_reference` of the issue.
+    pub error_reference: Option<String>,
 }
 
 /// Output of [`IssueService::file_report`].
@@ -563,6 +566,7 @@ impl IssueService {
                     fingerprint: req.fingerprint,
                     parent_issue_id: None,
                     deployment_id: req.deployment_id,
+                    error_reference: req.error_reference.clone(),
                 },
             )
             .await?;

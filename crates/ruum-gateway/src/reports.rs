@@ -1,2 +1,1102 @@
-//! The report origin and the report handoff (`/.ruum/v1/reports/handoff`, `/.ruum-report/v1/`):
-//! card G-4. Until then the handoff answers the gateway's `404` and never reaches the app.
+//! The report origin and the report handoff (card G-4; `contracts/apps/gateway.openapi.yaml`
+//! "The report origin", `handOffAppReport`, `createReportSession`, `previewAppReport`,
+//! `createAppReport`; design 9.7; decision 0006-15 and 0006-19).
+//!
+//! The consent step of a report runs where app code cannot script it: the report page of the
+//! platform origin (`https://ruum.space/report`; the web UI, card U-4b) with the paths under
+//! `/.ruum-report/v1/` that Caddy routes to this gateway.
+//!
+//! - `GET /.ruum/v1/reports/handoff?state=` on the **app origin**: only a top-level navigation
+//!   (`Sec-Fetch-Mode: navigate`, so a script of the app cannot collect a code). The gateway
+//!   checks the visitor as for any request of the app (an app session, or a visitor of a public
+//!   app), makes a one-time code bound to the app, the deployment, the session or visit and
+//!   `state`, and redirects to `<platform origin>/report/callback?code=...&state=...`.
+//! - `POST /.ruum-report/v1/session` on the **platform origin**: redeems the code once, within
+//!   [`CODE_TTL`], only with the state cookie [`STATE_COOKIE`] that the report page set before
+//!   the handoff. The code is spent on any try. Sets [`REPORT_COOKIE`] (host-only, `HttpOnly`,
+//!   `SameSite=Strict`, [`SESSION_TTL`]) and answers the CSRF token that only the page holds.
+//! - `GET /.ruum-report/v1/preview` and `POST /.ruum-report/v1/reports`: only with the report
+//!   session cookie **and** the header [`CSRF_HEADER`]. The core reads the records of the visit
+//!   by what the gateway knows (its cookies, its visit-to-trace map and the raw-copy locators of
+//!   the visit), never by a client value. A filed report ends the session.
+//!
+//! On an app origin every path under `/.ruum-report/` answers the gateway's `404` and never
+//! reaches the app. On the platform origin every other path answers `404`.
+//!
+//! Limits (decision 0006-19, design 9.7 "Public apps limit reports per visitor and per app"):
+//! handoffs and reports per visitor and per app in fixed windows ([`ReportLimits`]); an
+//! anonymous visitor of a public app counts in the app's bucket too. The codes, the sessions and
+//! the windows live in this gateway process (one gateway on staging; several replicas need the
+//! session in a shared store: backlog row of this card).
+
+use crate::check::{self, Visitor};
+use crate::core_api::{CoreError, CoreResult, credential_key};
+use crate::proxy::{self, Frame, gateway_cookie};
+use crate::session::{self, VisitSite};
+use crate::{Gateway, Site, pages};
+use async_trait::async_trait;
+use axum::body::Body;
+use axum::extract::Request;
+use axum::http::{HeaderMap, HeaderValue, Method, StatusCode, header};
+use axum::response::Response;
+use ruum_core::identity::app_sign_in::AppEnv;
+use ruum_core::identity::app_sign_in::wire::{
+    AppReportFiled, AppReportWire, PREFIX, ReportAppInfo, ReportAppQuery, ReportPreviewWire,
+    ReportVisitWire,
+};
+use ruum_core::identity::secret::constant_time_eq;
+use ruum_core::runtime::SecretValue;
+use ruum_core::{NodeId, TenantId};
+use serde_json::{Value, json};
+use std::collections::{BTreeMap, HashMap};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+use uuid::Uuid;
+
+/// The handoff path on the app origin.
+pub const HANDOFF_PATH: &str = "/.ruum/v1/reports/handoff";
+/// The prefix of the report origin's paths.
+pub const REPORT_PREFIX: &str = "/.ruum-report/";
+/// The report session cookie on the platform origin.
+pub const REPORT_COOKIE: &str = "__Host-ruum_report";
+/// The cookie that the report page sets with its random `state` before the handoff.
+pub const STATE_COOKIE: &str = "__Host-ruum_report_state";
+/// The header with the CSRF token of the report session.
+pub const CSRF_HEADER: &str = "Ruum-Report-Csrf";
+/// How long a handoff code may be redeemed.
+pub const CODE_TTL: Duration = Duration::from_secs(60);
+/// How long a report session lives.
+pub const SESSION_TTL: Duration = Duration::from_secs(15 * 60);
+/// The largest screenshot (`413` above it).
+pub const MAX_SCREENSHOT: usize = 5 * 1024 * 1024;
+/// The largest report body (the screenshot and the text parts).
+pub const MAX_REPORT_BODY: usize = MAX_SCREENSHOT + 256 * 1024;
+/// The largest `createReportSession` body.
+const MAX_SESSION_BODY: usize = 4 * 1024;
+/// The most codes and sessions the gateway keeps at once (each).
+pub const MAX_PENDING: usize = 20_000;
+/// The most parts of a report body.
+const MAX_PARTS: usize = 12;
+
+// ---------------------------------------------------------------------------- the core
+
+/// The core's side of reports (`POST /internal/gateway/v1/reports/...` with the gateway's
+/// credential).
+#[async_trait]
+pub trait ReportCore: Send + Sync {
+    /// The app's name, `None` when it does not serve.
+    async fn app(&self, q: &ReportAppQuery) -> CoreResult<Option<ReportAppInfo>>;
+    /// `previewAppReport`; `Err(status)` when the core refuses the visit (`403`, `404`).
+    async fn preview(&self, v: &ReportVisitWire) -> CoreResult<Result<ReportPreviewWire, u16>>;
+    /// `createAppReport`; `Err((status, error JSON))` when the core refuses it.
+    async fn file(&self, r: &AppReportWire) -> CoreResult<Result<AppReportFiled, (u16, Value)>>;
+}
+
+/// No core for reports: every call fails closed (`503`).
+pub struct NoReportCore;
+
+#[async_trait]
+impl ReportCore for NoReportCore {
+    async fn app(&self, _: &ReportAppQuery) -> CoreResult<Option<ReportAppInfo>> {
+        Err(CoreError("reports are not configured".into()))
+    }
+    async fn preview(&self, _: &ReportVisitWire) -> CoreResult<Result<ReportPreviewWire, u16>> {
+        Err(CoreError("reports are not configured".into()))
+    }
+    async fn file(&self, _: &AppReportWire) -> CoreResult<Result<AppReportFiled, (u16, Value)>> {
+        Err(CoreError("reports are not configured".into()))
+    }
+}
+
+/// [`ReportCore`] over HTTP with the gateway's bearer credential (the one of browser telemetry,
+/// `RUUM_GATEWAY_TELEMETRY_TOKEN_FILE`).
+pub struct HttpReportCore {
+    base: String,
+    token: Option<SecretValue>,
+    client: reqwest::Client,
+}
+
+impl HttpReportCore {
+    /// A client of the core's internal listener at `base`. Never through a proxy of the
+    /// environment, never following redirects (the bodies carry session secrets).
+    pub fn new(base: &str, token: Option<SecretValue>) -> CoreResult<Self> {
+        let client = reqwest::Client::builder()
+            .timeout(Duration::from_secs(10))
+            .redirect(reqwest::redirect::Policy::none())
+            .no_proxy()
+            .build()
+            .map_err(|e| CoreError(e.to_string()))?;
+        Ok(Self {
+            base: base.trim_end_matches('/').to_string(),
+            token,
+            client,
+        })
+    }
+
+    async fn post<B: serde::Serialize + Sync>(
+        &self,
+        path: &str,
+        body: &B,
+    ) -> CoreResult<reqwest::Response> {
+        let Some(token) = &self.token else {
+            return Err(CoreError("no gateway credential for reports".into()));
+        };
+        self.client
+            .post(format!("{}{PREFIX}{path}", self.base))
+            .bearer_auth(token.expose())
+            .json(body)
+            .send()
+            .await
+            .map_err(|e| CoreError(format!("{path}: {}", e.without_url())))
+    }
+}
+
+#[async_trait]
+impl ReportCore for HttpReportCore {
+    async fn app(&self, q: &ReportAppQuery) -> CoreResult<Option<ReportAppInfo>> {
+        let r = self.post("/reports/app", q).await?;
+        match r.status() {
+            s if s.is_success() => r
+                .json()
+                .await
+                .map(Some)
+                .map_err(|e| CoreError(format!("/reports/app: {}", e.without_url()))),
+            reqwest::StatusCode::NOT_FOUND => Ok(None),
+            s => Err(CoreError(format!("/reports/app: status {s}"))),
+        }
+    }
+
+    async fn preview(&self, v: &ReportVisitWire) -> CoreResult<Result<ReportPreviewWire, u16>> {
+        let r = self.post("/reports/preview", v).await?;
+        match r.status() {
+            s if s.is_success() => r
+                .json()
+                .await
+                .map(Ok)
+                .map_err(|e| CoreError(format!("/reports/preview: {}", e.without_url()))),
+            s @ (reqwest::StatusCode::FORBIDDEN | reqwest::StatusCode::NOT_FOUND) => {
+                Ok(Err(s.as_u16()))
+            }
+            s => Err(CoreError(format!("/reports/preview: status {s}"))),
+        }
+    }
+
+    async fn file(&self, rep: &AppReportWire) -> CoreResult<Result<AppReportFiled, (u16, Value)>> {
+        let r = self.post("/reports/file", rep).await?;
+        match r.status() {
+            s if s.is_success() => r
+                .json()
+                .await
+                .map(Ok)
+                .map_err(|e| CoreError(format!("/reports/file: {}", e.without_url()))),
+            s @ (reqwest::StatusCode::FORBIDDEN
+            | reqwest::StatusCode::NOT_FOUND
+            | reqwest::StatusCode::UNPROCESSABLE_ENTITY) => {
+                let body = r.json::<Value>().await.unwrap_or(Value::Null);
+                Ok(Err((s.as_u16(), body)))
+            }
+            s => Err(CoreError(format!("/reports/file: status {s}"))),
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------- settings
+
+/// Limits of reports, per fixed window. Not measured yet: first guesses (backlog row of this
+/// card, to choose with the person from load tests).
+#[derive(Clone, Copy, Debug)]
+pub struct ReportLimits {
+    pub window: Duration,
+    /// Handoffs per visitor (a code costs a little memory; a report page opens one).
+    pub handoffs_per_visitor: u32,
+    /// Handoffs per app from anonymous visitors of a public app.
+    pub handoffs_per_app: u32,
+    /// Reports per visitor.
+    pub reports_per_visitor: u32,
+    /// Reports per app from anonymous visitors of a public app.
+    pub reports_per_app: u32,
+    /// Previews per report session.
+    pub previews_per_session: u32,
+}
+
+impl Default for ReportLimits {
+    fn default() -> Self {
+        ReportLimits {
+            window: Duration::from_secs(3600),
+            handoffs_per_visitor: 30,
+            handoffs_per_app: 600,
+            reports_per_visitor: 10,
+            reports_per_app: 100,
+            previews_per_session: 60,
+        }
+    }
+}
+
+/// Where the report origin is.
+#[derive(Clone, Debug)]
+pub struct ReportConfig {
+    /// The host of the platform origin (lower case, no port), for example `ruum.space`.
+    pub platform_host: String,
+    /// The platform origin of the report page and its callback, for example
+    /// `https://ruum.space`.
+    pub platform_origin: String,
+    pub limits: ReportLimits,
+}
+
+impl ReportConfig {
+    /// The report origin of the platform origin `url` (`https://ruum.space`): its host.
+    pub fn of_platform_url(url: &str) -> Option<Self> {
+        let parsed = url::Url::parse(url).ok()?;
+        let host = parsed.host_str()?.to_ascii_lowercase();
+        Some(ReportConfig {
+            platform_host: host,
+            platform_origin: parsed.origin().ascii_serialization(),
+            limits: ReportLimits::default(),
+        })
+    }
+}
+
+// ---------------------------------------------------------------------------- state
+
+/// The visit that a handoff names: only values the gateway itself knows.
+#[derive(Clone)]
+struct Visit {
+    tenant: TenantId,
+    app: NodeId,
+    deployment: Uuid,
+    environment: AppEnv,
+    /// The app session secret of a signed-in visitor.
+    session: Option<String>,
+    /// The visit cookie's value.
+    visit: String,
+}
+
+impl Visit {
+    /// The key of the visitor in the limits: the session, or the visit.
+    fn visitor_key(&self) -> [u8; 32] {
+        credential_key(self.session.as_deref().unwrap_or(&self.visit))
+    }
+}
+
+struct Grant {
+    visit: Visit,
+    state: String,
+    at: Instant,
+}
+
+struct ReportSession {
+    visit: Visit,
+    csrf: String,
+    at: Instant,
+    previews: u32,
+}
+
+/// Fixed-window counters, bounded.
+#[derive(Default)]
+struct Windows {
+    counts: HashMap<(u8, [u8; 32]), (Instant, u32)>,
+}
+
+impl Windows {
+    /// Counts one under `key` and answers whether it is within `max` in `window`.
+    fn admit(&mut self, kind: u8, key: [u8; 32], max: u32, window: Duration) -> bool {
+        let now = Instant::now();
+        if self.counts.len() >= MAX_PENDING {
+            self.counts
+                .retain(|_, (start, _)| now.duration_since(*start) < window);
+        }
+        if self.counts.len() >= MAX_PENDING {
+            return false;
+        }
+        let e = self.counts.entry((kind, key)).or_insert((now, 0));
+        if now.duration_since(e.0) >= window {
+            *e = (now, 0);
+        }
+        if e.1 >= max {
+            return false;
+        }
+        e.1 += 1;
+        true
+    }
+}
+
+const HANDOFF_VISITOR: u8 = 1;
+const HANDOFF_APP: u8 = 2;
+const REPORT_VISITOR: u8 = 3;
+const REPORT_APP: u8 = 4;
+
+/// The reports part of a gateway.
+pub struct ReportState {
+    config: Option<ReportConfig>,
+    core: Arc<dyn ReportCore>,
+    codes: Mutex<HashMap<[u8; 32], Grant>>,
+    sessions: Mutex<HashMap<[u8; 32], ReportSession>>,
+    windows: Mutex<Windows>,
+    code_ttl: Duration,
+}
+
+impl ReportState {
+    /// No report origin: the handoff and every report path answer `404`.
+    pub fn disabled() -> Self {
+        ReportState {
+            config: None,
+            core: Arc::new(NoReportCore),
+            codes: Mutex::default(),
+            sessions: Mutex::default(),
+            windows: Mutex::default(),
+            code_ttl: CODE_TTL,
+        }
+    }
+
+    pub fn new(config: ReportConfig, core: Arc<dyn ReportCore>) -> Self {
+        ReportState {
+            config: Some(config),
+            core,
+            ..Self::disabled()
+        }
+    }
+
+    /// Tests: a shorter life of the handoff codes.
+    pub fn with_code_ttl(mut self, ttl: Duration) -> Self {
+        self.code_ttl = ttl;
+        self
+    }
+
+    /// The host of the report origin, when reports are configured.
+    pub fn platform_host(&self) -> Option<&str> {
+        self.config.as_ref().map(|c| c.platform_host.as_str())
+    }
+
+    fn admit(&self, kind: u8, key: [u8; 32], max: u32) -> bool {
+        let window = self
+            .config
+            .as_ref()
+            .map_or(Duration::from_secs(3600), |c| c.limits.window);
+        self.windows
+            .lock()
+            .expect("report windows")
+            .admit(kind, key, max, window)
+    }
+
+    fn limits(&self) -> ReportLimits {
+        self.config.as_ref().map(|c| c.limits).unwrap_or_default()
+    }
+}
+
+fn app_key(tenant: TenantId, app: NodeId) -> [u8; 32] {
+    credential_key(&format!("report-app\0{tenant}\0{app}"))
+}
+
+/// Whether `state` has the form of the contract (`^[A-Za-z0-9_-]{32,64}$`).
+fn valid_state(state: &str) -> bool {
+    (32..=64).contains(&state.len())
+        && state
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+}
+
+fn no_store(r: &mut Response) {
+    r.headers_mut()
+        .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    r.headers_mut().insert(
+        header::REFERRER_POLICY,
+        HeaderValue::from_static("no-referrer"),
+    );
+}
+
+// ---------------------------------------------------------------------------- the handoff
+
+/// `GET /.ruum/v1/reports/handoff?state=` on the app origin (see the module docs).
+pub async fn handoff(
+    gw: &Gateway,
+    site: &Site,
+    method: &Method,
+    uri: &axum::http::Uri,
+    headers: &HeaderMap,
+) -> Response {
+    let Some(config) = &gw.reports.config else {
+        return pages::not_found(site.look());
+    };
+    if method != Method::GET {
+        return pages::not_found(site.look());
+    }
+    // A top-level navigation only: a script of the app cannot collect a code.
+    let navigate = headers
+        .get_all("sec-fetch-mode")
+        .iter()
+        .map(|v| v.to_str().unwrap_or(""))
+        .collect::<Vec<_>>();
+    if navigate != ["navigate"] {
+        return pages::bad_request(site.look());
+    }
+    let state = url::form_urlencoded::parse(uri.query().unwrap_or("").as_bytes())
+        .filter(|(k, _)| k == "state")
+        .map(|(_, v)| v.into_owned())
+        .collect::<Vec<_>>();
+    let [state] = state.as_slice() else {
+        return pages::bad_request(site.look());
+    };
+    if !valid_state(state) {
+        return pages::bad_request(site.look());
+    }
+    let visitor = match check::check(gw, site, headers).await {
+        check::Outcome::Pass { visitor, .. } => visitor,
+        check::Outcome::SignIn => {
+            let target = uri
+                .path_and_query()
+                .map(|p| p.as_str().to_string())
+                .unwrap_or_else(|| HANDOFF_PATH.into());
+            let mut r = Response::new(Body::empty());
+            *r.status_mut() = StatusCode::FOUND;
+            if let Ok(v) = HeaderValue::from_str(&session::sign_in_location(&target)) {
+                r.headers_mut().insert(header::LOCATION, v);
+            }
+            no_store(&mut r);
+            proxy::security_headers(r.headers_mut(), site.frame(), &gw.config.ui_origin);
+            return r;
+        }
+        check::Outcome::Unauthorized => return pages::unauthorized(site.look()),
+        check::Outcome::Forbidden => return pages::forbidden(site.look()),
+        check::Outcome::RateLimited { retry_after } => {
+            return pages::rate_limited(site.look(), retry_after);
+        }
+        check::Outcome::Unavailable => return pages::unavailable(site.look()),
+        check::Outcome::BadRequest => return pages::bad_request(site.look()),
+    };
+    let (visit_cookie, new_visit) = session::visit_of(headers);
+    let session = match visitor {
+        Visitor::User { session, .. } => Some(session),
+        Visitor::Anonymous => None,
+        // Agents and partners file no reports of the people who use the app.
+        Visitor::Agent { .. } | Visitor::Partner { .. } => {
+            return pages::forbidden(site.look());
+        }
+    };
+    let visit = Visit {
+        tenant: site.resolved.tenant_id,
+        app: site.resolved.app_id,
+        deployment: site.resolved.deployment_id,
+        environment: site.info.environment,
+        session,
+        visit: visit_cookie.clone(),
+    };
+    let limits = config.limits;
+    let anonymous = visit.session.is_none();
+    if !gw.reports.admit(
+        HANDOFF_VISITOR,
+        visit.visitor_key(),
+        limits.handoffs_per_visitor,
+    ) || (anonymous
+        && !gw.reports.admit(
+            HANDOFF_APP,
+            app_key(visit.tenant, visit.app),
+            limits.handoffs_per_app,
+        ))
+    {
+        return pages::rate_limited(site.look(), limits.window.as_secs());
+    }
+    let code = session::random_value();
+    {
+        let mut codes = gw.reports.codes.lock().expect("report codes");
+        let ttl = gw.reports.code_ttl;
+        if codes.len() >= MAX_PENDING {
+            codes.retain(|_, g| g.at.elapsed() < ttl);
+        }
+        if codes.len() >= MAX_PENDING {
+            return pages::rate_limited(site.look(), ttl.as_secs());
+        }
+        codes.insert(
+            credential_key(&code),
+            Grant {
+                visit,
+                state: state.clone(),
+                at: Instant::now(),
+            },
+        );
+    }
+    let q: String = url::form_urlencoded::Serializer::new(String::new())
+        .append_pair("code", &code)
+        .append_pair("state", state)
+        .finish();
+    let location = format!(
+        "{}/report/callback?{q}",
+        config.platform_origin.trim_end_matches('/')
+    );
+    let mut r = Response::new(Body::empty());
+    *r.status_mut() = StatusCode::FOUND;
+    if let Ok(v) = HeaderValue::from_str(&location) {
+        r.headers_mut().insert(header::LOCATION, v);
+    }
+    no_store(&mut r);
+    proxy::security_headers(r.headers_mut(), site.frame(), &gw.config.ui_origin);
+    if new_visit && let Ok(v) = HeaderValue::from_str(&session::visit_cookie(&visit_cookie)) {
+        r.headers_mut().append(header::SET_COOKIE, v);
+    }
+    r
+}
+
+// ---------------------------------------------------------------------------- the report origin
+
+/// A JSON answer of the report origin: never cached, never framed, no CORS headers (so no other
+/// origin can read it).
+fn json_answer(status: StatusCode, body: &Value) -> Response {
+    let mut r = Response::new(Body::from(body.to_string()));
+    *r.status_mut() = status;
+    r.headers_mut().insert(
+        header::CONTENT_TYPE,
+        HeaderValue::from_static("application/json"),
+    );
+    no_store(&mut r);
+    proxy::security_headers(r.headers_mut(), Frame::Live, "");
+    r
+}
+
+fn error(status: StatusCode, code: &str, message: &str) -> Response {
+    json_answer(
+        status,
+        &json!({ "error": { "code": code, "message": message } }),
+    )
+}
+
+fn unauthenticated() -> Response {
+    error(
+        StatusCode::UNAUTHORIZED,
+        "unauthenticated",
+        "There is no report session.",
+    )
+}
+
+fn csrf_refused() -> Response {
+    error(
+        StatusCode::FORBIDDEN,
+        "permission_denied",
+        "The CSRF token is missing or wrong.",
+    )
+}
+
+fn core_failed(e: CoreError) -> Response {
+    tracing::warn!(target: "ruum::gateway", error = %e, "a report call to the core failed");
+    error(
+        StatusCode::SERVICE_UNAVAILABLE,
+        "unavailable",
+        "Reports are not available now.",
+    )
+}
+
+fn set_cookie(r: &mut Response, name: &str, value: &str, max_age: u64) {
+    let c = format!("{name}={value}; Path=/; Secure; HttpOnly; SameSite=Strict; Max-Age={max_age}");
+    if let Ok(v) = HeaderValue::from_str(&c) {
+        r.headers_mut().append(header::SET_COOKIE, v);
+    }
+}
+
+/// A request to the platform origin: only the paths under `/.ruum-report/v1/` are the gateway's.
+pub async fn platform(gw: &Gateway, req: Request) -> Response {
+    let Some(config) = &gw.reports.config else {
+        return error(StatusCode::NOT_FOUND, "not_found", "Not found.");
+    };
+    // A browser sends `Origin` with these requests; another origin is refused (no CORS).
+    if let Some(origin) = req.headers().get(header::ORIGIN)
+        && origin.as_bytes() != config.platform_origin.as_bytes()
+    {
+        return error(
+            StatusCode::FORBIDDEN,
+            "permission_denied",
+            "Another origin cannot use the report origin.",
+        );
+    }
+    let path = req.uri().path().to_string();
+    match (req.method().clone(), path.as_str()) {
+        (Method::POST, "/.ruum-report/v1/session") => create_session(gw, req).await,
+        (Method::GET, "/.ruum-report/v1/preview") => preview(gw, req.headers()).await,
+        (Method::POST, "/.ruum-report/v1/reports") => create_report(gw, req).await,
+        _ => error(StatusCode::NOT_FOUND, "not_found", "Not found."),
+    }
+}
+
+async fn create_session(gw: &Gateway, req: Request) -> Response {
+    let headers = req.headers().clone();
+    let bad = || {
+        error(
+            StatusCode::BAD_REQUEST,
+            "validation_failed",
+            "The code is bad, used or expired, or the state does not match.",
+        )
+    };
+    let Ok(bytes) = axum::body::to_bytes(req.into_body(), MAX_SESSION_BODY).await else {
+        return bad();
+    };
+    #[derive(serde::Deserialize)]
+    struct Redeem {
+        code: String,
+        state: String,
+    }
+    let Ok(body) = serde_json::from_slice::<Redeem>(&bytes) else {
+        return bad();
+    };
+    // The code is spent by any try (one attempt per code).
+    let grant = gw
+        .reports
+        .codes
+        .lock()
+        .expect("report codes")
+        .remove(&credential_key(&body.code));
+    let Some(grant) = grant else {
+        return bad();
+    };
+    let cookie_ok = gateway_cookie(&headers, STATE_COOKIE)
+        .is_some_and(|c| constant_time_eq(c.as_bytes(), body.state.as_bytes()));
+    if grant.at.elapsed() >= gw.reports.code_ttl
+        || !constant_time_eq(grant.state.as_bytes(), body.state.as_bytes())
+        || !cookie_ok
+    {
+        return bad();
+    }
+    let app = match gw
+        .reports
+        .core
+        .app(&ReportAppQuery {
+            tenant_id: grant.visit.tenant,
+            app_id: grant.visit.app,
+            deployment_id: grant.visit.deployment,
+        })
+        .await
+    {
+        Ok(Some(a)) => a,
+        Ok(None) => return bad(),
+        Err(e) => return core_failed(e),
+    };
+    let id = session::random_value();
+    let csrf = session::random_value();
+    {
+        let mut sessions = gw.reports.sessions.lock().expect("report sessions");
+        if sessions.len() >= MAX_PENDING {
+            sessions.retain(|_, s| s.at.elapsed() < SESSION_TTL);
+        }
+        if sessions.len() >= MAX_PENDING {
+            return error(
+                StatusCode::TOO_MANY_REQUESTS,
+                "rate_limited",
+                "Too many report sessions.",
+            );
+        }
+        sessions.insert(
+            credential_key(&id),
+            ReportSession {
+                visit: grant.visit,
+                csrf: csrf.clone(),
+                at: Instant::now(),
+                previews: 0,
+            },
+        );
+    }
+    let expires =
+        time::OffsetDateTime::now_utc() + time::Duration::seconds(SESSION_TTL.as_secs() as i64);
+    let mut r = json_answer(
+        StatusCode::CREATED,
+        &json!({
+            "csrf_token": csrf,
+            "app_name": app.app_name,
+            "expires_at": expires
+                .format(&time::format_description::well_known::Rfc3339)
+                .unwrap_or_default(),
+        }),
+    );
+    set_cookie(&mut r, REPORT_COOKIE, &id, SESSION_TTL.as_secs());
+    set_cookie(&mut r, STATE_COOKIE, "", 0);
+    r
+}
+
+/// The report session of a request with its CSRF header: `Err` is the answer (`401` without a
+/// live session, `403` with a missing or wrong token).
+fn session_of(gw: &Gateway, headers: &HeaderMap) -> Result<([u8; 32], Visit), Box<Response>> {
+    let Some(id) = gateway_cookie(headers, REPORT_COOKIE) else {
+        return Err(Box::new(unauthenticated()));
+    };
+    let key = credential_key(&id);
+    let mut sessions = gw.reports.sessions.lock().expect("report sessions");
+    let Some(s) = sessions.get(&key) else {
+        return Err(Box::new(unauthenticated()));
+    };
+    if s.at.elapsed() >= SESSION_TTL {
+        sessions.remove(&key);
+        return Err(Box::new(unauthenticated()));
+    }
+    let mut csrf = headers.get_all(CSRF_HEADER).iter();
+    let ok = match (csrf.next(), csrf.next()) {
+        (Some(v), None) => constant_time_eq(v.as_bytes(), s.csrf.as_bytes()),
+        _ => false,
+    };
+    if !ok {
+        return Err(Box::new(csrf_refused()));
+    }
+    Ok((key, s.visit.clone()))
+}
+
+/// What the core gets about the visit: the gateway's cookies and visit map only.
+fn visit_wire(gw: &Gateway, v: &Visit) -> ReportVisitWire {
+    let site = VisitSite {
+        tenant: v.tenant,
+        app: v.app,
+        deployment: v.deployment,
+    };
+    let session_hash = v.session.as_deref().map(credential_key);
+    let traces = gw
+        .visits
+        .traces(&v.visit)
+        .into_iter()
+        .filter(|t| t.site == site && (session_hash.is_none() || t.session == session_hash))
+        .map(|t| t.trace_id)
+        .collect();
+    // Raw copies exist only for a signed-in visitor, and only of this session and site.
+    let records = match session_hash {
+        Some(h) => gw
+            .visits
+            .records(&v.visit)
+            .into_iter()
+            .filter(|r| r.site == site && r.session == Some(h))
+            .map(|r| r.record)
+            .collect(),
+        None => Vec::new(),
+    };
+    ReportVisitWire {
+        tenant_id: v.tenant,
+        app_id: v.app,
+        deployment_id: v.deployment,
+        environment: v.environment,
+        session: v.session.clone(),
+        anonymous: v
+            .session
+            .is_none()
+            .then(|| session::anonymous_subject(&v.visit)),
+        visit: session::visit_id(&v.visit),
+        visit_id: session::visit_uuid(&v.visit),
+        traces,
+        records,
+    }
+}
+
+async fn preview(gw: &Gateway, headers: &HeaderMap) -> Response {
+    let (key, visit) = match session_of(gw, headers) {
+        Ok(s) => s,
+        Err(r) => return *r,
+    };
+    {
+        let mut sessions = gw.reports.sessions.lock().expect("report sessions");
+        let Some(s) = sessions.get_mut(&key) else {
+            return unauthenticated();
+        };
+        if s.previews >= gw.reports.limits().previews_per_session {
+            return error(
+                StatusCode::TOO_MANY_REQUESTS,
+                "rate_limited",
+                "Too many requests.",
+            );
+        }
+        s.previews += 1;
+    }
+    match gw.reports.core.preview(&visit_wire(gw, &visit)).await {
+        Ok(Ok(p)) => json_answer(
+            StatusCode::OK,
+            &serde_json::to_value(&p).unwrap_or(Value::Null),
+        ),
+        Ok(Err(_)) => unauthenticated(),
+        Err(e) => core_failed(e),
+    }
+}
+
+/// One part of a `multipart/form-data` body.
+struct Part {
+    name: String,
+    data: Vec<u8>,
+}
+
+fn find(hay: &[u8], needle: &[u8], from: usize) -> Option<usize> {
+    if needle.is_empty() || from > hay.len() {
+        return None;
+    }
+    hay[from..]
+        .windows(needle.len())
+        .position(|w| w == needle)
+        .map(|i| i + from)
+}
+
+/// The boundary of a `multipart/form-data` content type.
+fn boundary(headers: &HeaderMap) -> Option<String> {
+    let ct = headers.get(header::CONTENT_TYPE)?.to_str().ok()?;
+    let (kind, params) = ct.split_once(';')?;
+    if !kind.trim().eq_ignore_ascii_case("multipart/form-data") {
+        return None;
+    }
+    params.split(';').find_map(|p| {
+        let (k, v) = p.trim().split_once('=')?;
+        if !k.trim().eq_ignore_ascii_case("boundary") {
+            return None;
+        }
+        let v = v.trim().trim_matches('"');
+        (!v.is_empty() && v.len() <= 70).then(|| v.to_string())
+    })
+}
+
+/// The parts of a `multipart/form-data` body (RFC 7578): at most [`MAX_PARTS`], each named once.
+/// `None` for a body that is not well formed.
+fn parts(body: &[u8], boundary: &str) -> Option<Vec<Part>> {
+    let delim = format!("--{boundary}");
+    let mut at = find(body, delim.as_bytes(), 0)?;
+    let mut out: Vec<Part> = Vec::new();
+    loop {
+        at += delim.len();
+        if body.get(at..at + 2) == Some(b"--") {
+            return Some(out);
+        }
+        if body.get(at..at + 2) != Some(b"\r\n") {
+            return None;
+        }
+        at += 2;
+        let head_end = find(body, b"\r\n\r\n", at)?;
+        let head = std::str::from_utf8(&body[at..head_end]).ok()?;
+        let name = head.split("\r\n").find_map(|line| {
+            let (k, v) = line.split_once(':')?;
+            if !k.trim().eq_ignore_ascii_case("content-disposition") {
+                return None;
+            }
+            v.split(';').find_map(|p| {
+                let (k, v) = p.trim().split_once('=')?;
+                (k.trim() == "name").then(|| v.trim().trim_matches('"').to_string())
+            })
+        })?;
+        let data_start = head_end + 4;
+        let next = find(body, format!("\r\n{delim}").as_bytes(), data_start)?;
+        if out.len() >= MAX_PARTS || out.iter().any(|p| p.name == name) {
+            return None;
+        }
+        out.push(Part {
+            name,
+            data: body[data_start..next].to_vec(),
+        });
+        at = next + 2;
+    }
+}
+
+fn text_part(parts: &[Part], name: &str) -> Result<Option<String>, ()> {
+    match parts.iter().find(|p| p.name == name) {
+        Some(p) => String::from_utf8(p.data.clone()).map(Some).map_err(|_| ()),
+        None => Ok(None),
+    }
+}
+
+fn invalid(message: &str) -> Response {
+    error(
+        StatusCode::UNPROCESSABLE_ENTITY,
+        "validation_failed",
+        message,
+    )
+}
+
+async fn create_report(gw: &Gateway, req: Request) -> Response {
+    let headers = req.headers().clone();
+    let (key, visit) = match session_of(gw, &headers) {
+        Ok(s) => s,
+        Err(r) => return *r,
+    };
+    if let Some(len) = headers
+        .get(header::CONTENT_LENGTH)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.trim().parse::<usize>().ok())
+        && len > MAX_REPORT_BODY
+    {
+        return error(
+            StatusCode::PAYLOAD_TOO_LARGE,
+            "payload_too_large",
+            "The screenshot is larger than 5 MiB.",
+        );
+    }
+    let Some(b) = boundary(&headers) else {
+        return invalid("The report is multipart/form-data.");
+    };
+    let Ok(bytes) = axum::body::to_bytes(req.into_body(), MAX_REPORT_BODY).await else {
+        return error(
+            StatusCode::PAYLOAD_TOO_LARGE,
+            "payload_too_large",
+            "The screenshot is larger than 5 MiB.",
+        );
+    };
+    let Some(parts) = parts(&bytes, &b) else {
+        return invalid("The report is not well formed.");
+    };
+    if parts
+        .iter()
+        .find(|p| p.name == "screenshot")
+        .is_some_and(|p| p.data.len() > MAX_SCREENSHOT)
+    {
+        return error(
+            StatusCode::PAYLOAD_TOO_LARGE,
+            "payload_too_large",
+            "The screenshot is larger than 5 MiB.",
+        );
+    }
+    let text = |name: &str| text_part(&parts, name);
+    let (Ok(description), Ok(context), Ok(choices), Ok(attach), Ok(email), Ok(reference)) = (
+        text("description"),
+        text("context"),
+        text("choices"),
+        text("attach_logs"),
+        text("email"),
+        text("error_reference"),
+    ) else {
+        return invalid("A text part is not UTF-8.");
+    };
+    let Some(description) = description else {
+        return invalid("The description is required.");
+    };
+    let context = match context.as_deref().map(serde_json::from_str::<Value>) {
+        None => Value::Null,
+        Some(Ok(v)) => v,
+        Some(Err(_)) => return invalid("The context is JSON."),
+    };
+    let choices = match choices
+        .as_deref()
+        .map(serde_json::from_str::<BTreeMap<String, String>>)
+    {
+        None => BTreeMap::new(),
+        Some(Ok(v)) => v,
+        Some(Err(_)) => return invalid("The choices are a JSON object of strings."),
+    };
+    let attach_logs = match attach.as_deref() {
+        None | Some("true") => true,
+        Some("false") => false,
+        Some(_) => return invalid("attach_logs is true or false."),
+    };
+    // Limits: per visitor, and per app for anonymous visitors of a public app.
+    let limits = gw.reports.limits();
+    if !gw.reports.admit(
+        REPORT_VISITOR,
+        visit.visitor_key(),
+        limits.reports_per_visitor,
+    ) || (visit.session.is_none()
+        && !gw.reports.admit(
+            REPORT_APP,
+            app_key(visit.tenant, visit.app),
+            limits.reports_per_app,
+        ))
+    {
+        let mut r = error(
+            StatusCode::TOO_MANY_REQUESTS,
+            "rate_limited",
+            "Too many reports.",
+        );
+        if let Ok(v) = HeaderValue::from_str(&limits.window.as_secs().to_string()) {
+            r.headers_mut().insert(header::RETRY_AFTER, v);
+        }
+        return r;
+    }
+    let report = AppReportWire {
+        visit: visit_wire(gw, &visit),
+        description,
+        context,
+        choices,
+        attach_logs,
+        email: email.filter(|e| !e.trim().is_empty()),
+        error_reference: reference.filter(|r| !r.trim().is_empty()),
+    };
+    match gw.reports.core.file(&report).await {
+        Ok(Ok(filed)) => {
+            // The report session ends with the report.
+            gw.reports
+                .sessions
+                .lock()
+                .expect("report sessions")
+                .remove(&key);
+            let mut body = json!({ "receipt_token": filed.receipt_token });
+            if let Some(id) = filed.issue_id {
+                body["issue_id"] = json!(id);
+            }
+            let mut r = json_answer(StatusCode::CREATED, &body);
+            set_cookie(&mut r, REPORT_COOKIE, "", 0);
+            r
+        }
+        Ok(Err((422, body))) => {
+            let message = body
+                .pointer("/error/message")
+                .and_then(Value::as_str)
+                .unwrap_or("The report is not valid.");
+            invalid(message)
+        }
+        Ok(Err(_)) => unauthenticated(),
+        Err(e) => core_failed(e),
+    }
+}
+
+/// The paths under `/.ruum-report/` on an app origin: the gateway's `404`, never the app.
+pub fn app_origin_refusal(site: &Site) -> Response {
+    pages::not_found(site.look())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn states_follow_the_contract() {
+        assert!(valid_state(&"a".repeat(32)));
+        assert!(valid_state(&"A-_9".repeat(16)));
+        assert!(!valid_state(&"a".repeat(31)));
+        assert!(!valid_state(&"a".repeat(65)));
+        assert!(!valid_state(&format!("{}=", "a".repeat(32))));
+    }
+
+    #[test]
+    fn multipart_bodies_parse_strictly() {
+        let body = b"--b\r\nContent-Disposition: form-data; name=\"description\"\r\n\r\nIt broke\r\n--b\r\nContent-Disposition: form-data; name=\"choices\"\r\n\r\n{\"*\":\"remove\"}\r\n--b--\r\n";
+        let p = parts(body, "b").expect("parts");
+        assert_eq!(p.len(), 2);
+        assert_eq!(p[0].name, "description");
+        assert_eq!(p[0].data, b"It broke");
+        assert_eq!(
+            text_part(&p, "choices").unwrap().unwrap(),
+            "{\"*\":\"remove\"}"
+        );
+        // A part named twice, a body without the end, or another boundary: refused.
+        let twice = b"--b\r\nContent-Disposition: form-data; name=\"a\"\r\n\r\n1\r\n--b\r\nContent-Disposition: form-data; name=\"a\"\r\n\r\n2\r\n--b--";
+        assert!(parts(twice, "b").is_none());
+        assert!(
+            parts(
+                b"--b\r\nContent-Disposition: form-data; name=\"a\"\r\n\r\n1",
+                "b"
+            )
+            .is_none()
+        );
+        assert!(parts(body, "c").is_none());
+        let mut h = HeaderMap::new();
+        h.insert(
+            header::CONTENT_TYPE,
+            HeaderValue::from_static("multipart/form-data; boundary=\"xyz\""),
+        );
+        assert_eq!(boundary(&h).as_deref(), Some("xyz"));
+        h.insert(header::CONTENT_TYPE, HeaderValue::from_static("text/plain"));
+        assert!(boundary(&h).is_none());
+    }
+
+    #[test]
+    fn windows_count_per_key_and_reset() {
+        let mut w = Windows::default();
+        let k = [1u8; 32];
+        let window = Duration::from_millis(50);
+        assert!(w.admit(1, k, 2, window));
+        assert!(w.admit(1, k, 2, window));
+        assert!(!w.admit(1, k, 2, window));
+        // Another kind or key has its own count.
+        assert!(w.admit(2, k, 2, window));
+        assert!(w.admit(1, [2u8; 32], 2, window));
+        std::thread::sleep(Duration::from_millis(60));
+        assert!(w.admit(1, k, 2, window));
+    }
+
+    #[test]
+    fn the_report_origin_comes_from_the_platform_url() {
+        let c = ReportConfig::of_platform_url("https://Ruum.Space/").unwrap();
+        assert_eq!(c.platform_host, "ruum.space");
+        assert_eq!(c.platform_origin, "https://ruum.space");
+        assert!(ReportConfig::of_platform_url("not a url").is_none());
+    }
+}

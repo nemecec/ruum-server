@@ -1166,6 +1166,39 @@ impl TelemetryService {
         pipeline.ingest_browser(source, identity, meta, input).await
     }
 
+    /// [`Self::ingest_browser`] with the raw copy of a signed-in visitor (card G-4, T-168):
+    /// `visit` carries the pairwise subject the core took from its own session store and the
+    /// gateway's visit. Returns the locators of the records that got a raw copy.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn ingest_browser_visit(
+        &self,
+        services: &crate::Services,
+        source: &source::BrowserSource,
+        identity: &SourceIdentity,
+        meta: &BrowserMeta,
+        input: BrowserBatchInput,
+        secrets: Arc<Vec<SecretValue>>,
+        visit: Option<&raw_copy::Visit>,
+    ) -> Result<(IngestReport, Vec<raw_copy::RecordId>)> {
+        let source_secrets = memory::MemorySecretSource::new();
+        source_secrets.set(identity.tenant, identity.app, secrets.as_ref().clone());
+        let mut pipeline = PipelineIngest::new(
+            self.store.clone(),
+            self.cache.clone(),
+            Arc::new(source_secrets),
+            self.keys.clone(),
+            self.usage.clone(),
+        );
+        pipeline.services = Some(services.clone());
+        pipeline.visit_keys = self
+            .apps
+            .clone()
+            .map(|apps| (self.raw_copies.clone(), apps));
+        pipeline
+            .ingest_browser_visit(source, identity, meta, input, visit)
+            .await
+    }
+
     /// A slot for one browser batch in this process, or `None` when
     /// [`MAX_BROWSER_INGESTS_IN_FLIGHT`] batches are already in work (the internal route then
     /// answers `503`). Each batch reads and opens the app's secrets and builds a matcher, so
