@@ -590,9 +590,8 @@ export const appHandlers: HttpHandler[] = [
     if (body.public_role !== undefined && body.public_role !== null) {
       const live = s.deployments.find((d) => d.id === s.liveId)
       const manifestRoles = (live?.manifest as { roles?: Record<string, unknown> } | null | undefined)?.roles
-      const declared =
-        s.roles.some((r) => r.name === body.public_role && r.active) ||
-        Boolean(manifestRoles && typeof manifestRoles === 'object' && Object.hasOwn(manifestRoles, body.public_role))
+      // As the server: only a role that the live manifest declares.
+      const declared = Boolean(manifestRoles && typeof manifestRoles === 'object' && Object.hasOwn(manifestRoles, body.public_role))
       if (!declared) {
         throw new Fail(422, 'validation_failed', `${body.public_role} is not a role of the live release of this app`, '/public_role')
       }
