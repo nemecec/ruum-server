@@ -40,7 +40,8 @@ const t0 = '2026-11-05T14:00:00Z'
 const t1 = '2026-11-06T09:00:00Z'
 const t2 = '2026-11-06T09:58:00Z'
 
-const GALLERY_TEMPLATES: Template[] = [
+/** The gallery's issue templates; mocks/templates.ts answers listTemplates for every kind. */
+export const GALLERY_TEMPLATES: Template[] = [
   {
     id: 'gallery:issue-bug',
     kind: 'issue',
@@ -494,14 +495,6 @@ export const issueHandlers: HttpHandler[] = [
   // Seeds the issues after appHandlers seeded Garden site and Garden planner.
   http.all('/v1/*', () => {
     store()
-  }),
-
-  // ------------------------------------------------------------------ templates (issue kind)
-  route('get', '/v1/templates', ({ query }) => {
-    const kind = query.get('kind')
-    const source = query.get('source')
-    const items = GALLERY_TEMPLATES.filter((t) => (!kind || t.kind === kind) && (!source || t.source === source))
-    return page(items, query)
   }),
 
   // ------------------------------------------------------------------ listIssues

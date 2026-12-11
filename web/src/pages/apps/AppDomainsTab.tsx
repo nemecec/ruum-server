@@ -16,7 +16,6 @@ import {
   Code,
   ConfirmButton,
   CopyField,
-  ErrorNote,
   Field,
   Grow,
   List,
@@ -161,7 +160,6 @@ export function AppDomainsTab({ app }: { app: App }) {
               </List>
             )}
           </Loaded>
-          {Boolean(domains.staleError) && <ErrorNote error={domains.staleError} onRetry={domains.reload} />}
         </Stack>
       </Card>
     </Stack>

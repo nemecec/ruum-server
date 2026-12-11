@@ -271,7 +271,6 @@ function LogsViewer({ app, deployments }: { app: App; deployments: Deployment[] 
       </Loaded>
 
       <LoadMore state={logs} />
-      {Boolean(logs.staleError) && <ErrorNote error={logs.staleError} onRetry={logs.reload} />}
 
       {selected && (
         <LogRecordPanel
