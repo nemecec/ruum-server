@@ -269,6 +269,36 @@ pub(crate) fn postgres(pool: sqlx::PgPool) -> Area {
     }
 }
 
+/// How long a conformance test waits for a connection of its test pool (backlog T-220, card
+/// OPS-6). sqlx's own default is 30 seconds; the CI unit job saw the Postgres service stall
+/// for about that long under load (`PoolTimedOut` at the test pool setup). A test that holds its
+/// connections still fails, after this time.
+pub(crate) const TEST_POOL_ACQUIRE_TIMEOUT: std::time::Duration =
+    std::time::Duration::from_secs(120);
+
+/// The pool of one `#[sqlx::test]` conformance test: sqlx's options for the test database (at
+/// most 5 connections, borrowed from sqlx's shared pool) with [`TEST_POOL_ACQUIRE_TIMEOUT`].
+pub(crate) async fn test_pool(
+    opts: sqlx::postgres::PgPoolOptions,
+    connect: sqlx::postgres::PgConnectOptions,
+) -> sqlx::PgPool {
+    opts.acquire_timeout(TEST_POOL_ACQUIRE_TIMEOUT)
+        .connect_with(connect)
+        .await
+        .expect("failed to connect test pool")
+}
+
+/// Closes the pool of a test as `#[sqlx::test]` does with the pools it makes: so that sqlx can
+/// drop the test database afterwards, and the borrowed connections go back to sqlx's pool.
+pub(crate) async fn close_test_pool(pool: sqlx::PgPool) {
+    if tokio::time::timeout(std::time::Duration::from_secs(10), pool.close())
+        .await
+        .is_err()
+    {
+        eprintln!("a conformance test held onto its pool after it ended");
+    }
+}
+
 /// One test per implementation for each `async fn(Area)` named.
 #[macro_export]
 #[doc(hidden)]
@@ -285,8 +315,13 @@ macro_rules! conformance {
         mod postgres_impl {
             $(
                 #[sqlx::test(migrations = "../../migrations")]
-                async fn $name(pool: sqlx::PgPool) {
-                    super::$name($crate::identity::tests::postgres(pool)).await
+                async fn $name(
+                    opts: sqlx::postgres::PgPoolOptions,
+                    connect: sqlx::postgres::PgConnectOptions,
+                ) {
+                    let pool = $crate::identity::tests::test_pool(opts, connect).await;
+                    super::$name($crate::identity::tests::postgres(pool.clone())).await;
+                    $crate::identity::tests::close_test_pool(pool).await;
                 }
             )*
         }
