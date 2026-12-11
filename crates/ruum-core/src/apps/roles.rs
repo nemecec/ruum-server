@@ -1060,6 +1060,54 @@ impl AppService {
         Ok(approved.then(|| role.to_string()))
     }
 
+    /// Whether a guest has their own `view` on `app`, not only the `node:<app>#viewer@user:*` of a
+    /// `signed_in` publication (card PUBROLE-1, Kimi's review finding 1). Without `user:*` in the
+    /// graph, `view` answers it. With `user:*`, the graph cannot tell the two apart, so this asks
+    /// what the wildcard never gives: `comment` or more on the app, a grant on the app node to the
+    /// guest or to a group the guest is in, or `view` on the parent folder (`user:*` is written
+    /// only on the items of a project, never on a folder). Access only through a member link
+    /// (`collection`) is not found here: such a guest gets no default role (fail closed).
+    async fn guest_has_own_view(&self, app: NodeId, subject: &SubjectRef) -> Result<bool> {
+        let authz = &self.deps().authz;
+        let node = ObjectRef::node(app);
+        if !authz.check(subject, "view", &node, None).await? {
+            return Ok(false);
+        }
+        let open_to_all = authz
+            .check(&SubjectRef::user(UserId(Uuid::nil())), "view", &node, None)
+            .await?;
+        if !open_to_all || authz.check(subject, "comment", &node, None).await? {
+            return Ok(true);
+        }
+        for r in authz.read(&node).await? {
+            match r.relation.as_str() {
+                "viewer" | "commenter" | "editor" | "manager" => {
+                    if r.subject == *subject {
+                        return Ok(true);
+                    }
+                    if r.subject.object.object_type == "group"
+                        && r.subject.relation.as_deref() == Some("member")
+                        && authz
+                            .check(subject, "member", &r.subject.object, None)
+                            .await?
+                    {
+                        return Ok(true);
+                    }
+                }
+                "parent"
+                    if r.subject.object.object_type == "node"
+                        && authz
+                            .check(subject, "view", &r.subject.object, None)
+                            .await? =>
+                {
+                    return Ok(true);
+                }
+                _ => {}
+            }
+        }
+        Ok(false)
+    }
+
     /// The roles of a visitor of `app` for the user token (the plan's seam 3; decision 0010):
     /// - For members and guests with their own access to the app: the active roles that `user`
     ///   holds (`has`), or the `default` role when the person has their own `view` on the app node
@@ -1108,26 +1156,7 @@ impl AppService {
                     .check(&subject, "view", &ObjectRef::node(app), None)
                     .await?
             }
-            Some(MemberRole::Guest) => {
-                // When `user:*` is in the graph (a `signed_in` publication), `view` alone cannot
-                // tell a shared guest from an unshared guest: fail closed on the default role.
-                let open_to_all = d
-                    .authz
-                    .check(
-                        &SubjectRef::user(UserId(Uuid::nil())),
-                        "view",
-                        &ObjectRef::node(app),
-                        None,
-                    )
-                    .await?;
-                if open_to_all {
-                    false
-                } else {
-                    d.authz
-                        .check(&subject, "view", &ObjectRef::node(app), None)
-                        .await?
-                }
-            }
+            Some(MemberRole::Guest) => self.guest_has_own_view(app, &subject).await?,
             None => false,
         };
         if has_own_view {
