@@ -11744,6 +11744,10 @@ components:
               type: array
               items:
                 $ref: '#/components/schemas/Uuid'
+            error_reference:
+              type: string
+              pattern: '^[0-9A-HJKMNP-TV-Z]{10}$'
+              description: The reference of a failed answer of Ruum's API (design 9.7, card ERR-1) that a report named, so the issue links to the log line. Set by the platform only (card G-4).
         muted_until:
           oneOf:
             - $ref: '#/components/schemas/Timestamp'

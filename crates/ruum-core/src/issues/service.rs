@@ -147,6 +147,9 @@ pub struct PlatformIssue {
     pub fingerprint: Option<String>,
     pub parent_issue_id: Option<Uuid>,
     pub deployment_id: Option<Uuid>,
+    /// The reference of a failed answer of Ruum's API (card ERR-1) that a report names (card
+    /// G-4): the issue links to the log line.
+    pub error_reference: Option<String>,
 }
 
 /// `Option<Option<T>>` for JSON: absent is `None`, `null` is `Some(None)`.
@@ -828,16 +831,27 @@ impl IssueService {
         };
         let title = check_title(&req.title)?;
         check_body(&req.body)?;
-        let template = if req.source == IssueSource::Monitoring
-            && req.template_id == "gallery:issue-error"
-            && s.templates.source().get("issue-error").is_none()
+        let bundled: Option<&[u8]> = match (req.source, req.template_id.as_str()) {
+            (IssueSource::Monitoring, "gallery:issue-error") => Some(include_bytes!(
+                "../../../../gallery/issue-error/template.yaml"
+            )),
+            // Reports from the report origin (card G-4) use the bug template the same way.
+            (IssueSource::Report, "gallery:issue-bug") => Some(include_bytes!(
+                "../../../../gallery/issue-bug/template.yaml"
+            )),
+            _ => None,
+        };
+        let template = if let Some(bytes) = bundled
+            && s.templates
+                .source()
+                .get(req.template_id.trim_start_matches("gallery:"))
+                .is_none()
         {
             // In-memory services and installations with an empty gallery can still ingest
-            // errors. Validate against the same shipped template and record its actual version.
-            let manifest = crate::templates::manifest::parse(include_bytes!(
-                "../../../../gallery/issue-error/template.yaml"
-            ))
-            .map_err(|_| Error::Internal("invalid bundled monitoring template".into()))?;
+            // errors and reports. Validate against the same shipped template and record its
+            // actual version.
+            let manifest = crate::templates::manifest::parse(bytes)
+                .map_err(|_| Error::Internal("invalid bundled monitoring template".into()))?;
             ResolvedTemplate {
                 reference: IssueTemplateRef {
                     template_id: req.template_id.clone(),
@@ -871,6 +885,7 @@ impl IssueService {
                 parent_issue_id: req.parent_issue_id,
                 deployment_id: req.deployment_id,
                 session_ids: Vec::new(),
+                error_reference: req.error_reference,
             },
             muted_until: None,
         };

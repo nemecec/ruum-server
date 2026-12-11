@@ -31,7 +31,12 @@
 //!   holding the bearer credential the gateway sends to the core's internal browser-telemetry
 //!   route (never an environment value); without it telemetry batches fail closed.
 //!   `RUUM_GATEWAY_REPORTS_WIDGET_ENABLED` (`on`/`off`, default `off`): server switch for the
-//!   report widget button in `/.ruum/v1/script.js` (stays off until card G-4).
+//!   report widget button in `/.ruum/v1/script.js` (card G-4 serves the handoff; the switch
+//!   stays off until card U-4b builds the report page).
+//! - The report origin (card G-4): `RUUM_GATEWAY_REPORT_ORIGIN` (default the platform URL): the
+//!   platform origin whose `/.ruum-report/v1/` paths Caddy routes to the gateway and whose
+//!   `/report/callback` gets the handoff code. The report calls to the core use the credential of
+//!   `RUUM_GATEWAY_TELEMETRY_TOKEN_FILE`; without it they fail closed (`503`).
 //! - Custom domains (card W-5): `RUUM_GATEWAY_CUSTOM_DOMAINS` (`on`/`off`, default `off`): the
 //!   gateway resolves hosts outside the apps domain through `ruum_app_domain_lookup`. Off, every
 //!   such host gets the gateway's `404` at once, with no lookup (the chart turns it on with
@@ -42,6 +47,7 @@ use ruum_gateway::domains::PgCustomDomainLookup;
 use ruum_gateway::host::PgHostLookup;
 use ruum_gateway::partner::PgPartnerKeyLookup;
 use ruum_gateway::proxy::ProxyConfig;
+use ruum_gateway::reports::{HttpReportCore, ReportConfig};
 use ruum_gateway::sandbox::{HoldConfig, HttpSandboxes};
 use ruum_gateway::static_files::HttpSiteFiles;
 use ruum_gateway::telemetry::{HttpTelemetrySink, NoTelemetrySink, TelemetryConfig, TelemetrySink};
@@ -145,6 +151,20 @@ async fn run() -> Result<(), String> {
         ),
         None => Arc::new(NoTelemetrySink),
     };
+    let report_token = match var("RUUM_GATEWAY_TELEMETRY_TOKEN_FILE") {
+        Some(path) => {
+            let raw = std::fs::read_to_string(&path)
+                .map_err(|e| format!("cannot read {path}: {}", e.kind()))?;
+            let t = raw.trim();
+            (!t.is_empty()).then(|| ruum_core::runtime::SecretValue::new(t.to_owned()))
+        }
+        None => None,
+    };
+    let report_origin =
+        var("RUUM_GATEWAY_REPORT_ORIGIN").unwrap_or_else(|| config.platform_url.clone());
+    let report_config = ReportConfig::of_platform_url(&report_origin)
+        .ok_or_else(|| format!("RUUM_GATEWAY_REPORT_ORIGIN is not a URL: {report_origin}"))?;
+    let report_core = HttpReportCore::new(&internal, report_token).map_err(|e| e.to_string())?;
     let telemetry_config = TelemetryConfig {
         report_widget_enabled: switch("RUUM_GATEWAY_REPORTS_WIDGET_ENABLED", false)?,
         ..TelemetryConfig::default()
@@ -164,7 +184,8 @@ async fn run() -> Result<(), String> {
         gateway
             .with_sandboxes(Arc::new(sandboxes), hold_config()?)
             .with_proxy(proxy_config()?)
-            .with_telemetry(telemetry_sink, telemetry_config),
+            .with_telemetry(telemetry_sink, telemetry_config)
+            .with_reports(report_config, Arc::new(report_core)),
     );
     let listener = tokio::net::TcpListener::bind(&bind)
         .await

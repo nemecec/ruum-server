@@ -32,8 +32,8 @@
 //! 0008-4).
 //!
 //! The module tree of `docs/STEP3.md` "Shared files": `host`, `session`, `check`, `token`,
-//! `static_files`, `proxy`, `sandbox` (G-1b), `telemetry` (G-2), `reports` (G-4), `domains`
-//! (W-5).
+//! `static_files`, `proxy`, `sandbox` (G-1b), `telemetry` (G-2), `reports` (G-4: the report
+//! handoff on app origins and the report origin on the platform's host), `domains` (W-5).
 
 pub mod check;
 pub mod core_api;
@@ -138,6 +138,8 @@ pub struct Gateway {
     pub proxy: proxy::ProxyConfig,
     /// The browser script and frontend telemetry (card G-2).
     pub telemetry: telemetry::TelemetryState,
+    /// The report handoff and the report origin (card G-4).
+    pub reports: reports::ReportState,
     upstream_http: reqwest::Client,
 }
 
@@ -164,6 +166,7 @@ impl Gateway {
             partner_rates: partner::PartnerRateLimiter::default(),
             sandboxes: SandboxHold::new(Arc::new(sandbox::NoSandboxes), HoldConfig::default()),
             telemetry: telemetry::TelemetryState::disabled(),
+            reports: reports::ReportState::disabled(),
             upstream_http: proxy::client(&proxy),
             proxy,
         }
@@ -251,6 +254,25 @@ impl Gateway {
         config: telemetry::TelemetryConfig,
     ) -> Self {
         self.telemetry = telemetry::TelemetryState::new(sink, config);
+        self
+    }
+}
+
+impl Gateway {
+    /// Serves the report handoff on app origins and the report origin's paths on
+    /// `config.platform_host` (card G-4). Without it both answer `404`.
+    pub fn with_reports(
+        mut self,
+        config: reports::ReportConfig,
+        core: Arc<dyn reports::ReportCore>,
+    ) -> Self {
+        self.reports = reports::ReportState::new(config, core);
+        self
+    }
+
+    /// Tests: a shorter life of the report handoff codes (card G-4).
+    pub fn with_report_code_ttl(mut self, ttl: std::time::Duration) -> Self {
+        self.reports = self.reports.with_code_ttl(ttl);
         self
     }
 }
@@ -443,11 +465,25 @@ pub async fn handle(State(gw): State<Arc<Gateway>>, req: Request) -> Response {
         (None, Some(a)) => a,
         (None, None) => String::new(),
     };
+    // The report origin (card G-4): the platform's host, which Caddy routes here only for the
+    // paths under `/.ruum-report/`.
+    if let Some(platform) = gw.reports.platform_host()
+        && host::normalize(&raw_host).as_deref() == Some(platform)
+    {
+        return reports::platform(&gw, req).await;
+    }
     let site = match site_of(&gw, &raw_host, req.method()).await {
         Ok(s) => s,
         Err(r) => return *r,
     };
     let path = req.uri().path().to_string();
+    if path == reports::HANDOFF_PATH {
+        return reports::handoff(&gw, &site, req.method(), req.uri(), req.headers()).await;
+    }
+    // The report origin's paths never reach an app (card G-4).
+    if path == "/.ruum-report" || path.starts_with(reports::REPORT_PREFIX) {
+        return reports::app_origin_refusal(&site);
+    }
     if path == telemetry::SCRIPT_PATH {
         return telemetry::serve_script(&gw, &site, req.method());
     }

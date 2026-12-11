@@ -88,7 +88,7 @@ pub(super) fn check_subject(subject: &str) -> Result<()> {
 
 /// A locator for the gateway's private visit-to-record map. Logs use an exact
 /// timestamp in Loki. Spans also use a direct trace lookup in Tempo.
-#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RecordId {
     pub id: Uuid,
     #[serde(with = "time::serde::rfc3339")]

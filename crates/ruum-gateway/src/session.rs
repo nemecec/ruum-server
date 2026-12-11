@@ -121,8 +121,8 @@ pub async fn gateway_path(
         ("GET", "/.ruum/v1/auth/start") => start(gw, site, uri),
         ("GET", "/.ruum/v1/auth/callback") => callback(gw, site, uri, headers).await,
         ("POST", "/.ruum/v1/auth/logout") => logout(gw, site, headers).await,
-        // The report handoff (G-4) is not built yet; like every other path here, it never reaches
-        // the app.
+        // The report handoff (G-4) is routed before this (`reports::handoff`); every other path
+        // here never reaches the app.
         _ => pages::not_found(site.look()),
     }
 }
@@ -270,6 +270,16 @@ pub fn visit_id(visit: &str) -> String {
     format!("v_{}", URL_SAFE_NO_PAD.encode(&h.as_bytes()[..16]))
 }
 
+/// The visit as a UUID (card G-4): the core keeps a signed-in visitor's raw copies under it
+/// and a report names it (`issue_reports.visit_id`). A one-way hash of the cookie in its own
+/// domain, so it shows neither the cookie nor [`visit_id`].
+pub fn visit_uuid(visit: &str) -> uuid::Uuid {
+    let h = blake3::hash(format!("ruum-visit-raw-copy\0{visit}").as_bytes());
+    let mut b = [0u8; 16];
+    b.copy_from_slice(&h.as_bytes()[..16]);
+    uuid::Builder::from_random_bytes(b).into_uuid()
+}
+
 /// The most visits [`Visits`] keeps.
 pub const VISITS_MAX: usize = 100_000;
 /// The most trace IDs it keeps per visit.
@@ -310,10 +320,40 @@ pub struct VisitTrace {
     pub site: VisitSite,
 }
 
+/// The most raw-copy locators it keeps per visit (card G-4).
+pub const RECORDS_PER_VISIT: usize = 256;
+
+/// A record of a visit that got a raw copy in the core (card G-4): the core's locator, where
+/// and in which session it was recorded.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct VisitRecord {
+    pub record: ruum_core::telemetry::raw_copy::RecordId,
+    /// The hash of the app session secret, never the secret.
+    pub session: Option<[u8; 32]>,
+    pub site: VisitSite,
+}
+
 #[derive(Default)]
 struct VisitMap {
     order: VecDeque<[u8; 32]>,
     traces: HashMap<[u8; 32], VecDeque<VisitTrace>>,
+    records: HashMap<[u8; 32], VecDeque<VisitRecord>>,
+}
+
+impl VisitMap {
+    /// Makes room for `key` (the oldest visit goes first) and notes it.
+    fn admit(&mut self, key: [u8; 32]) {
+        if self.traces.contains_key(&key) || self.records.contains_key(&key) {
+            return;
+        }
+        if self.order.len() >= VISITS_MAX
+            && let Some(old) = self.order.pop_front()
+        {
+            self.traces.remove(&old);
+            self.records.remove(&old);
+        }
+        self.order.push_back(key);
+    }
 }
 
 /// The server-side map of the trace IDs that the gateway started per visit (and session).
@@ -328,14 +368,7 @@ impl Visits {
     pub fn record(&self, visit: &str, session: Option<&str>, site: VisitSite, trace_id: String) {
         let key = credential_key(visit);
         let mut m = self.inner.lock().expect("visits lock");
-        if !m.traces.contains_key(&key) {
-            if m.order.len() >= VISITS_MAX
-                && let Some(old) = m.order.pop_front()
-            {
-                m.traces.remove(&old);
-            }
-            m.order.push_back(key);
-        }
+        m.admit(key);
         let list = m.traces.entry(key).or_default();
         if list.len() >= TRACES_PER_VISIT {
             list.pop_front();
@@ -351,6 +384,44 @@ impl Visits {
     pub fn traces(&self, visit: &str) -> Vec<VisitTrace> {
         let m = self.inner.lock().expect("visits lock");
         m.traces
+            .get(&credential_key(visit))
+            .map(|l| l.iter().cloned().collect())
+            .unwrap_or_default()
+    }
+
+    /// Notes the records of a visit that got a raw copy (card G-4), with the session and the
+    /// site they were recorded in. Bounded: the oldest records go first.
+    pub fn record_raw(
+        &self,
+        visit: &str,
+        session: Option<&str>,
+        site: VisitSite,
+        records: Vec<ruum_core::telemetry::raw_copy::RecordId>,
+    ) {
+        if records.is_empty() {
+            return;
+        }
+        let key = credential_key(visit);
+        let session = session.map(credential_key);
+        let mut m = self.inner.lock().expect("visits lock");
+        m.admit(key);
+        let list = m.records.entry(key).or_default();
+        for record in records {
+            if list.len() >= RECORDS_PER_VISIT {
+                list.pop_front();
+            }
+            list.push_back(VisitRecord {
+                record,
+                session,
+                site,
+            });
+        }
+    }
+
+    /// The raw-copy records of a visit, oldest first.
+    pub fn records(&self, visit: &str) -> Vec<VisitRecord> {
+        let m = self.inner.lock().expect("visits lock");
+        m.records
             .get(&credential_key(visit))
             .map(|l| l.iter().cloned().collect())
             .unwrap_or_default()

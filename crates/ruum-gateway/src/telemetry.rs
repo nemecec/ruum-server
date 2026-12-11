@@ -1254,9 +1254,14 @@ pub async fn ingest(gw: &Gateway, site: &Site, req: Request) -> Response {
         });
     }
 
+    // A signed-in visitor's batch names the visit, so the core keeps the raw copy of its
+    // `personal` values (card G-4, backlog T-168); the locators come back for the visit map.
+    let raw_visit =
+        matches!(visitor, Visitor::User { .. }).then(|| session::visit_uuid(&visit_cookie));
     if !cleaned.is_empty() {
         let count = cleaned.len() as u64;
         let out = BrowserTelemetryRequest {
+            visit_id: raw_visit,
             app_host: Some(site.name.clone()),
             browser: family.map(str::to_owned),
             tenant_id: site.resolved.tenant_id,
@@ -1270,15 +1275,23 @@ pub async fn ingest(gw: &Gateway, site: &Site, req: Request) -> Response {
         if serde_json::to_vec(&out).map_or(true, |b| b.len() > MAX_FORWARD_BYTES) {
             return pages::too_large(site.look());
         }
-        if let Err(e) = gw.telemetry.sink.send(&out).await {
-            tracing::warn!(
-                target: "ruum::gateway",
-                tenant = %site.resolved.tenant_id,
-                app = %site.resolved.app_id,
-                error = %e,
-                "browser telemetry forward failed"
-            );
-            return pages::unavailable(site.look());
+        match gw.telemetry.sink.send(&out).await {
+            Ok(answer) => gw.visits.record_raw(
+                &visit_cookie,
+                session_secret,
+                session::VisitSite::of(site),
+                answer.records,
+            ),
+            Err(e) => {
+                tracing::warn!(
+                    target: "ruum::gateway",
+                    tenant = %site.resolved.tenant_id,
+                    app = %site.resolved.app_id,
+                    error = %e,
+                    "browser telemetry forward failed"
+                );
+                return pages::unavailable(site.look());
+            }
         }
         gw.telemetry
             .stats

@@ -473,6 +473,10 @@ components:
           type: string
           format: email
           description: Only when the reporter types one for a reply.
+        error_reference:
+          type: string
+          pattern: '^[0-9A-HJKMNP-TV-Z]{10}$'
+          description: The reference of a failed answer of Ruum's API that the page showed (design 9.7, card ERR-1); the issue links to the log line (`IssueContent.links.error_reference`).
     AppReportReceipt:
       type: object
       required: [issue_id, receipt_token]

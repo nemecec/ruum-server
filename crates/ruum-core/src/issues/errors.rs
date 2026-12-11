@@ -182,6 +182,7 @@ impl IssueService {
                     fingerprint: Some(group.fp.into()),
                     parent_issue_id: parent.map(|n| n.0),
                     deployment_id: deployment,
+                    error_reference: None,
                 },
             )
             .await?;
