@@ -7337,6 +7337,8 @@ export interface components {
                 /** @description The publish that grouped many new fingerprints under one parent issue. */
                 deployment_id?: components["schemas"]["Uuid"];
                 session_ids?: components["schemas"]["Uuid"][];
+                /** @description The reference of a failed answer of Ruum's API (design 9.7, card ERR-1) that a report named, so the issue links to the log line. Set by the platform only (card G-4). */
+                error_reference?: string;
             };
             muted_until: components["schemas"]["Timestamp"] | null;
         };
