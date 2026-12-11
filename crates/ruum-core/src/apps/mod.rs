@@ -1399,6 +1399,7 @@ impl AppService {
     ///   `public_role` is applied.
     /// - Otherwise (`access` not `public` in `app.yaml`, or app already `public`), a declared
     ///   `public_role` is applied only when the person-authorship and `manage` checks above pass.
+    ///
     /// The change is an ordinary settings change of the publisher (`app.settings_changed`, with
     /// the report widget off when the app becomes public, decision 0006-19).
     pub(crate) async fn apply_manifest_access(
