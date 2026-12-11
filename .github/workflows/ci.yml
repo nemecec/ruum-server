@@ -75,6 +75,16 @@ jobs:
         run: |
           psql "postgres://ruum:ruum@localhost:5432/ruum" -c "create role ruum_test login password 'ruum_test' createdb"
           psql "postgres://ruum:ruum@localhost:5432/ruum" -c "grant create on database ruum to ruum_test"
+      # Card OPS-6 (backlog T-220): the service holds throwaway test databases only, so it skips the
+      # disk flushes. Every `#[sqlx::test]` makes and migrates a database of its own; twice in run
+      # 27 no new connection got through for about 30 s (PoolTimedOut at the test pool setup), most
+      # likely while the runner's disk flushed that load. The three settings need no restart.
+      - name: Postgres settings for the tests (card OPS-6)
+        run: |
+          psql "postgres://ruum:ruum@localhost:5432/ruum" -c "alter system set fsync = off" \
+            -c "alter system set synchronous_commit = off" -c "alter system set full_page_writes = off" \
+            -c "select pg_reload_conf()"
+          psql "postgres://ruum:ruum@localhost:5432/ruum" -Atc "select name || '=' || setting from pg_settings where name in ('fsync', 'synchronous_commit', 'full_page_writes')"
       # The gateway's database role (card G-1a, migration 0013; review-g1a 1): the tests run part
       # of the host lookup test as this role, so the test role is a member of it. The role may
       # only execute ruum_app_host_lookup; the test checks that it reads no tenant table.
