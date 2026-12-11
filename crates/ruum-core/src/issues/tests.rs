@@ -1945,6 +1945,243 @@ async fn hold_ends_at_close_or_30_days_and_reporter_email_sweeps_after_30_days()
     assert!(old_after.reporter_email_delete_at.is_some());
 }
 
+async fn full_report(w: &World, issue: NodeId) -> super::store::FullReportRow {
+    w.s.issues
+        .store()
+        .report_full(w.team.id, issue)
+        .await
+        .unwrap()
+        .unwrap()
+}
+
+/// Backlog T-200 (Kimi finding 1 on X-2): a reopen when the raw copy is gone keeps the reporter
+/// e-mail's deletion date, so the sweep still deletes the address while the issue stays open.
+#[tokio::test]
+async fn a_reopen_without_a_raw_copy_keeps_the_email_deletion_date() {
+    let w = world().await;
+    let raw = Arc::new(MemoryRawCopy::new());
+    w.s.issues.set_raw_copy(raw.clone());
+    let app = w.app().await;
+    let token = crate::identity::secret::random_secret(reports::RECEIPT_TOKEN_PREFIX);
+    let now = crate::now();
+    let (issue, visit_id, reporter) = seed_report(
+        &w,
+        app,
+        &token,
+        Some("t200@example.test"),
+        Some(now + reports::MAX_RAW_COPY_HOLD),
+        Some(now + reports::DEFAULT_RECEIPT_LIFETIME),
+        now,
+    )
+    .await;
+    w.update(&w.m(), issue.node.id, json!({ "status": "closed" }))
+        .await
+        .unwrap();
+    let delete_at = full_report(&w, issue.node.id)
+        .await
+        .reporter_email_delete_at
+        .expect("close sets the date");
+    // The base retention passed after the close: the raw copy is gone.
+    raw.expire_raw_copy(w.team.id, &visit_id, &reporter);
+    w.update(&w.m(), issue.node.id, json!({ "status": "open" }))
+        .await
+        .unwrap();
+    let reopened = full_report(&w, issue.node.id).await;
+    assert_eq!(reopened.reporter_email_delete_at, Some(delete_at));
+    assert!(reopened.raw_copy_hold_until.is_none());
+    let swept =
+        w.s.issues
+            .sweep_reports(&w.s, delete_at + time::Duration::minutes(1))
+            .await
+            .unwrap();
+    assert_eq!(swept.emails_deleted, 1);
+    assert!(
+        full_report(&w, issue.node.id)
+            .await
+            .reporter_email
+            .is_none()
+    );
+}
+
+/// The raw copy of [`a_reopen_whose_raw_copy_goes_after_the_commit_gets_a_date_again`]: there
+/// at the reopen's check, gone at the hold sync after the commit.
+struct GoesAfterCheck {
+    inner: MemoryRawCopy,
+    checks: std::sync::atomic::AtomicUsize,
+}
+
+#[async_trait::async_trait]
+impl reports::RawCopy for GoesAfterCheck {
+    async fn hold(
+        &self,
+        r: &reports::ReportRawCopy,
+        until: Option<OffsetDateTime>,
+    ) -> crate::Result<()> {
+        self.inner.hold(r, until).await
+    }
+    async fn exists(&self, _r: &reports::ReportRawCopy) -> crate::Result<bool> {
+        Ok(self
+            .checks
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst)
+            == 0)
+    }
+    async fn reveal(
+        &self,
+        r: &reports::ReportRawCopy,
+        fields: &[String],
+    ) -> crate::Result<std::collections::BTreeMap<String, Vec<reports::RevealedEntry>>> {
+        self.inner.reveal(r, fields).await
+    }
+}
+
+/// Backlog T-200: the expiry race. The reopen's check finds the raw copy, so the reopen clears
+/// the e-mail's deletion date; the hold sync after the commit finds it gone and gives the e-mail
+/// a date again (30 days from then), so the address never stays for ever.
+#[tokio::test]
+async fn a_reopen_whose_raw_copy_goes_after_the_commit_gets_a_date_again() {
+    let w = world().await;
+    let app = w.app().await;
+    let token = crate::identity::secret::random_secret(reports::RECEIPT_TOKEN_PREFIX);
+    let now = crate::now();
+    let (issue, _, _) = seed_report(
+        &w,
+        app,
+        &token,
+        Some("t200-race@example.test"),
+        Some(now + reports::MAX_RAW_COPY_HOLD),
+        Some(now + reports::DEFAULT_RECEIPT_LIFETIME),
+        now,
+    )
+    .await;
+    w.update(&w.m(), issue.node.id, json!({ "status": "closed" }))
+        .await
+        .unwrap();
+    w.s.issues.set_raw_copy(Arc::new(GoesAfterCheck {
+        inner: MemoryRawCopy::new(),
+        checks: Default::default(),
+    }));
+    let before = crate::now();
+    w.update(&w.m(), issue.node.id, json!({ "status": "open" }))
+        .await
+        .unwrap();
+    let row =
+        w.s.issues
+            .store()
+            .report_full(w.team.id, issue.node.id)
+            .await
+            .unwrap()
+            .unwrap();
+    assert!(
+        row.raw_copy_hold_until.is_none(),
+        "the gone hold is not shown"
+    );
+    let date = row
+        .reporter_email_delete_at
+        .expect("the race must not lose the deletion date");
+    assert!(date >= before + reports::REPORTER_EMAIL_RETENTION);
+    assert!(date <= crate::now() + reports::REPORTER_EMAIL_RETENTION);
+}
+
+/// Backlog T-200 (Kimi finding 2 on X-2): `Debug` of report rows, revealed values, decisions and
+/// the reveal mail never prints an e-mail address or a revealed value (`tracing`'s `?value`,
+/// assertion messages).
+#[test]
+fn debug_of_report_types_never_prints_an_address_or_a_value() {
+    use crate::privacy::Pseudonym;
+    use reports::{RevealedEntry, StoredReveal};
+    let email = "t200-debug@example.test";
+    let value = "Alice T200 Secretvalue";
+    let entry = RevealedEntry {
+        value: json!(value),
+        pseudonym: Pseudonym::parse("p_123456789abc").unwrap(),
+    };
+    let stored = StoredReveal::from_entries(vec![entry.clone()], false);
+    let revealed = json!({ "customer": serde_json::to_value(&stored).unwrap() });
+    let now = crate::now();
+    let new_row = super::store::NewFullReport {
+        visit_id: "0123456789abcdef0123456789abcdef".into(),
+        reporter: "p_abcdef012345".into(),
+        reporter_member: false,
+        reporter_email: Some(email.into()),
+        reporter_email_delete_at: None,
+        choices: json!({ "customer": "include" }),
+        context: json!({}),
+        report_title: "t".into(),
+        screenshot_node_id: None,
+        records: 1,
+        raw_records: json!([]),
+        raw_copy_hold_until: None,
+        receipt_token_hash: Some([7; 32]),
+        receipt_expires_at: None,
+        revealed: revealed.clone(),
+        refused_fields: Vec::new(),
+        created_at: now,
+    };
+    let full = super::store::FullReportRow {
+        tenant_id: TenantId::new(),
+        issue_node_id: NodeId::new(),
+        visit_id: new_row.visit_id.clone(),
+        reporter: new_row.reporter.clone(),
+        reporter_member: false,
+        reporter_email: Some(email.into()),
+        reporter_email_delete_at: None,
+        choices: json!({}),
+        context: json!({}),
+        report_title: "t".into(),
+        screenshot_node_id: None,
+        records: 1,
+        raw_records: json!([]),
+        raw_copy_hold_until: None,
+        receipt_token_hash: Some([7; 32]),
+        receipt_expires_at: None,
+        revealed: revealed.clone(),
+        refused_fields: Vec::new(),
+        created_at: now,
+        raw_hold_gen: 0,
+        decision_gen: 0,
+    };
+    let decision = super::store::RevealDecisionWrite {
+        tenant: full.tenant_id,
+        issue_node_id: full.issue_node_id,
+        request_id: None,
+        allowed: vec!["customer".into()],
+        refused: Vec::new(),
+        revealed_entries: [("customer".to_string(), stored.clone())].into(),
+        now,
+        expected_decision_gen: 0,
+    };
+    let fields = vec!["customer".to_string()];
+    let mail = crate::tenants::mail::RevealRequestMail {
+        to: email,
+        app_name: "Shop",
+        fields: &fields,
+        reason: "why",
+    };
+    let rendered = crate::tenants::mail::reveal_request_mail(&mail);
+    let field = RevealedField {
+        field: "customer".into(),
+        values: vec![json!(value)],
+    };
+    let texts = [
+        format!("{entry:?}"),
+        format!("{stored:?}"),
+        format!("{new_row:?}"),
+        format!("{full:?}"),
+        format!("{:?}", full.as_view()),
+        format!("{decision:?}"),
+        format!("{mail:?}"),
+        format!("{rendered:?}"),
+        format!("{field:?}"),
+        format!("{full:#?}"),
+    ];
+    for t in &texts {
+        assert!(!t.contains(email), "an address in {t}");
+        assert!(!t.contains("Secretvalue"), "a value in {t}");
+    }
+    // The rows still say what they hold.
+    assert!(texts[3].contains("[redacted]") && texts[3].contains("p_abcdef012345"));
+}
+
 /// Card X-2: `createIssueRevealRequest` is users only and emails the reporter (naming the app
 /// and the reason as untrusted text, with no values and no token) when they left an email.
 #[tokio::test]

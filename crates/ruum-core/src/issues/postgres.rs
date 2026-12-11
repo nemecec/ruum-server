@@ -27,6 +27,46 @@ use std::collections::BTreeMap;
 use time::OffsetDateTime;
 use uuid::Uuid;
 
+/// The `issue_reports` side of a close or reopen ([`ReportHoldChange`]), in the transaction of
+/// the status write. A reopen whose raw copy is gone (`hold_until` none) keeps the reporter
+/// e-mail's deletion date (backlog T-200, Kimi finding 1 on X-2); a reopen with a hold clears it.
+pub(super) async fn apply_report_hold(
+    tx: &mut sqlx::PgConnection,
+    tenant: TenantId,
+    node: NodeId,
+    hold: &ReportHoldChange,
+) -> Result<()> {
+    match hold {
+        ReportHoldChange::Close { delete_email_at } => {
+            sqlx::query(
+                "update issue_reports set raw_copy_hold_until = null, \
+                 raw_hold_gen = raw_hold_gen + 1, reporter_email_delete_at = case when reporter_email is not null \
+                 then $3 else null end \
+                 where tenant_id = $1 and issue_node_id = $2",
+            )
+            .bind(tenant.0)
+            .bind(node.0)
+            .bind(*delete_email_at)
+            .execute(&mut *tx)
+            .await?;
+        }
+        ReportHoldChange::Reopen { hold_until } => {
+            sqlx::query(
+                "update issue_reports set raw_copy_hold_until = $3, \
+                 reporter_email_delete_at = case when $3::timestamptz is null \
+                 then reporter_email_delete_at else null end, raw_hold_gen = raw_hold_gen + 1 \
+                 where tenant_id = $1 and issue_node_id = $2",
+            )
+            .bind(tenant.0)
+            .bind(node.0)
+            .bind(*hold_until)
+            .execute(&mut *tx)
+            .await?;
+        }
+    }
+    Ok(())
+}
+
 /// See the module docs.
 pub struct PgIssueStore {
     pool: PgPool,
@@ -974,15 +1014,21 @@ impl IssueStore for PgIssueStore {
         tenant: TenantId,
         node: NodeId,
         generation: i64,
+        email_delete_at: OffsetDateTime,
     ) -> Result<()> {
         let mut tx = begin_tenant(&self.pool, tenant).await?;
+        // A reopened report (generation above 0) whose raw copy turned out gone after the
+        // reopen cleared the e-mail's deletion date gets a date again (T-200).
         sqlx::query(
-            "update issue_reports set raw_copy_hold_until = null \
+            "update issue_reports set raw_copy_hold_until = null, \
+             reporter_email_delete_at = case when reporter_email is not null and raw_hold_gen > 0 \
+             then coalesce(reporter_email_delete_at, $4) else reporter_email_delete_at end \
              where tenant_id = $1 and issue_node_id = $2 and raw_hold_gen = $3",
         )
         .bind(tenant.0)
         .bind(node.0)
         .bind(generation)
+        .bind(email_delete_at)
         .execute(&mut *tx)
         .await?;
         tx.commit().await?;
@@ -1144,33 +1190,7 @@ impl IssueStore for PgIssueStore {
         // `issue_reports` and then append, so every path takes the two in one order (Kimi
         // re-check 3 of X-2).
         if let Some(hold) = &w.report_hold {
-            match hold {
-                ReportHoldChange::Close { delete_email_at } => {
-                    sqlx::query(
-                        "update issue_reports set raw_copy_hold_until = null, \
-                         raw_hold_gen = raw_hold_gen + 1, reporter_email_delete_at = case when reporter_email is not null \
-                         then $3 else null end \
-                         where tenant_id = $1 and issue_node_id = $2",
-                    )
-                    .bind(ctx.tenant.0)
-                    .bind(w.node.0)
-                    .bind(*delete_email_at)
-                    .execute(&mut *tx)
-                    .await?;
-                }
-                ReportHoldChange::Reopen { hold_until } => {
-                    sqlx::query(
-                        "update issue_reports set raw_copy_hold_until = $3, \
-                         reporter_email_delete_at = null, raw_hold_gen = raw_hold_gen + 1 \
-                         where tenant_id = $1 and issue_node_id = $2",
-                    )
-                    .bind(ctx.tenant.0)
-                    .bind(w.node.0)
-                    .bind(*hold_until)
-                    .execute(&mut *tx)
-                    .await?;
-                }
-            }
+            apply_report_hold(&mut tx, ctx.tenant, w.node, hold).await?;
         }
         let (bytes, hash) = crate::nodes::typed_manifest_bytes(&w.manifest);
         let version = VersionId::new();
@@ -1629,6 +1649,96 @@ mod tests {
     /// `(tenant_id, issue_node_id)`, a SECURITY DEFINER body with a fixed search path that turns
     /// the system flag on for itself only, no EXECUTE for PUBLIC. Kills the mutations
     /// `issues-receipt-lookup-extra-column` and `issues-receipt-lookup-without-system-flag`.
+    /// Backlog T-200 on PostgreSQL: a reopen without a hold keeps the reporter e-mail's
+    /// deletion date, a reopen with a hold clears it, and clearing the shown hold of a reopened
+    /// report whose raw copy is gone gives the e-mail a date again (never the hold's).
+    #[sqlx::test(migrations = "../../migrations")]
+    async fn pg_a_reopen_without_a_hold_keeps_the_email_deletion_date(pool: PgPool) {
+        let store = PgIssueStore::new(pool.clone());
+        let tenant = TenantId::new();
+        let user = UserId::new();
+        let issue = NodeId::new();
+        seed_pg_issue(&pool, tenant, user, issue).await;
+        let now = crate::now();
+        store
+            .insert_full_report(
+                tenant,
+                issue,
+                NewFullReport {
+                    visit_id: "0123456789abcdef0123456789abcdef".into(),
+                    reporter: "p_pgreporter02".into(),
+                    reporter_member: false,
+                    reporter_email: Some("pg-t200@example.test".into()),
+                    reporter_email_delete_at: None,
+                    choices: json!({}),
+                    context: json!({}),
+                    report_title: "T-200".into(),
+                    screenshot_node_id: None,
+                    records: 0,
+                    raw_records: json!([]),
+                    raw_copy_hold_until: Some(now + MAX_RAW_COPY_HOLD),
+                    receipt_token_hash: Some([2; 32]),
+                    receipt_expires_at: None,
+                    revealed: json!({}),
+                    refused_fields: Vec::new(),
+                    created_at: now,
+                },
+            )
+            .await
+            .unwrap();
+        let change = |hold: ReportHoldChange| {
+            let pool = pool.clone();
+            async move {
+                let mut tx = begin_tenant(&pool, tenant).await.unwrap();
+                apply_report_hold(&mut tx, tenant, issue, &hold)
+                    .await
+                    .unwrap();
+                tx.commit().await.unwrap();
+            }
+        };
+        let delete_at = now + REPORTER_EMAIL_RETENTION;
+        change(ReportHoldChange::Close {
+            delete_email_at: delete_at,
+        })
+        .await;
+        change(ReportHoldChange::Reopen { hold_until: None }).await;
+        let row = store.report_full(tenant, issue).await.unwrap().unwrap();
+        assert!(row.reporter_email_delete_at.is_some(), "the date stays");
+        assert!(row.raw_copy_hold_until.is_none());
+        let kept = row.reporter_email_delete_at.unwrap();
+        assert!((kept - delete_at).abs() < time::Duration::seconds(1));
+        // Close and reopen with a hold: the date goes (X-2's rule).
+        change(ReportHoldChange::Close {
+            delete_email_at: delete_at,
+        })
+        .await;
+        change(ReportHoldChange::Reopen {
+            hold_until: Some(now + MAX_RAW_COPY_HOLD),
+        })
+        .await;
+        let row = store.report_full(tenant, issue).await.unwrap().unwrap();
+        assert!(row.reporter_email_delete_at.is_none());
+        // The race: the sync after the commit finds the copy gone.
+        let again = now + time::Duration::days(2) + REPORTER_EMAIL_RETENTION;
+        store
+            .clear_shown_hold(tenant, issue, row.raw_hold_gen - 1, again)
+            .await
+            .unwrap();
+        let stale = store.report_full(tenant, issue).await.unwrap().unwrap();
+        assert!(
+            stale.reporter_email_delete_at.is_none() && stale.raw_copy_hold_until.is_some(),
+            "a stale generation changes nothing"
+        );
+        store
+            .clear_shown_hold(tenant, issue, row.raw_hold_gen, again)
+            .await
+            .unwrap();
+        let row = store.report_full(tenant, issue).await.unwrap().unwrap();
+        assert!(row.raw_copy_hold_until.is_none());
+        let date = row.reporter_email_delete_at.expect("a date again");
+        assert!((date - again).abs() < time::Duration::seconds(1));
+    }
+
     #[sqlx::test(migrations = "../../migrations")]
     async fn pg_receipt_lookup_returns_only_ids_and_sets_the_flag(pool: PgPool) {
         let store = PgIssueStore::new(pool.clone());
