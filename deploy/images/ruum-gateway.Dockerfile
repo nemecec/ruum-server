@@ -12,6 +12,7 @@ COPY crates crates
 COPY contracts contracts
 COPY migrations migrations
 COPY third_party third_party
+COPY gallery gallery
 ENV CARGO_INCREMENTAL=0 CARGO_TERM_COLOR=always
 RUN --mount=type=cache,target=/usr/local/cargo/registry \
     --mount=type=cache,target=/src/target \

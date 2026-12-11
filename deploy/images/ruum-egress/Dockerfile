@@ -11,6 +11,7 @@ WORKDIR /src
 COPY Cargo.toml Cargo.lock ./
 COPY crates crates
 COPY third_party third_party
+COPY gallery gallery
 ENV CARGO_INCREMENTAL=0 CARGO_TERM_COLOR=always
 # A release build without dev-dependencies: the test-only `test-hooks` feature is not in it.
 RUN --mount=type=cache,target=/usr/local/cargo/registry \

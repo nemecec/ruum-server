@@ -15,6 +15,7 @@ WORKDIR /src
 COPY Cargo.toml Cargo.lock ./
 COPY crates crates
 COPY third_party third_party
+COPY gallery gallery
 RUN cargo build --release --locked -p ruum-supervisor && strip target/release/ruum-supervisor
 
 FROM scratch
