@@ -1,4 +1,4 @@
-//! Custom domains in the app gateway (card W-5; `docs/STEP3.md` "System lookups"; migration 0035).
+//! Custom domains in the app gateway (card W-5; `docs/STEP3.md` "System lookups"; migration 0038).
 //!
 //! [`CustomDomainLookup`] is the narrow system lookup "custom domain to app": on Postgres
 //! ([`PgCustomDomainLookup`]) it calls `ruum_app_domain_lookup(p_host text)` as the gateway's

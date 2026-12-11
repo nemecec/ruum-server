@@ -776,7 +776,7 @@ async fn the_partner_key_lookup_returns_only_tenant_and_key_id(pool: PgPool) {
     tx.rollback().await.unwrap();
 }
 
-/// Card W-5 (migration 0035): `ruum_app_domain_lookup` answers only `(tenant_id, app_node_id)`
+/// Card W-5 (migration 0038): `ruum_app_domain_lookup` answers only `(tenant_id, app_node_id)`
 /// for a custom host in state `active` whose app is not in the trash, never for `pending_dns`,
 /// `pending_certificate` or `failed`, and the gateway's role may execute it and still read no
 /// table (including `app_domains`).

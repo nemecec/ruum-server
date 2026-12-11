@@ -5,7 +5,7 @@
 -- The gateway holds no general system access (decision 0006-1): its role may execute
 -- ruum_app_host_lookup(text, text, text), ruum_app_moved_lookup(text, text) (migration 0029,
 -- card ADDR-1: the "moved" page of a former app address), ruum_partner_key_lookup(bytea)
--- (migration 0034, card B-3a: partner API keys) and ruum_app_domain_lookup(text) (migration 0035,
+-- (migration 0034, card B-3a: partner API keys) and ruum_app_domain_lookup(text) (migration 0038,
 -- card W-5: active custom domains) and nothing else. CNPG makes the role (managed roles,
 -- charts/platform cnpg.yaml, with LOGIN and no inherit). Migration 0013 grants EXECUTE itself when
 -- the role exists while it runs; this file grants it again for a database where 0013 ran before

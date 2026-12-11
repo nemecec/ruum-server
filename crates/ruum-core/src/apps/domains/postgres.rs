@@ -1,4 +1,4 @@
-//! The Postgres [`DomainStore`]: table `app_domains` (migrations 0011 and 0035).
+//! The Postgres [`DomainStore`]: table `app_domains` (migrations 0011 and 0038).
 //!
 //! Every tenant query filters by `tenant_id` and runs in a tenant transaction (forced row-level
 //! security). Only the narrow cross-tenant checks (`tls_ask_known`, `activate_pending`,
