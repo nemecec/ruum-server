@@ -51,6 +51,7 @@ pub mod check;
 pub mod deployments;
 pub mod domains;
 pub mod limits;
+pub mod rollback;
 pub mod roles;
 pub mod runtime_api;
 pub mod runtime_tokens;

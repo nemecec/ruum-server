@@ -107,7 +107,7 @@ mod migrations_tests;
 pub mod node22;
 pub mod preview_migrations;
 mod source;
-mod stages;
+pub(super) mod stages;
 #[cfg(test)]
 mod tests;
 pub mod yaml;
@@ -1485,6 +1485,7 @@ impl AppService {
                         rollback_of: (kind == ReleaseKind::Rollback).then_some(dep.id),
                         approval_id: approval.map(|a| a.id),
                         migrations_applied: live_migs.applied_count,
+                        rollback: None,
                     },
                 )
                 .await

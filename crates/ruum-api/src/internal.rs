@@ -215,15 +215,17 @@ pub mod gateway {
     use axum::response::{IntoResponse, Response};
     use axum::routing::post;
     use ruum_core::apps::settings::{Access, WidgetPosition};
-    use ruum_core::apps::store::{DeploymentState, Environment};
+    use ruum_core::apps::store::{
+        DeploymentState, Environment, GatewayMetricDelta, floor_minute,
+    };
     use ruum_core::authz::{ObjectRef, Role, SubjectRef};
     use ruum_core::identity::app_sign_in::wire::{
         ActivateDomainAnswer, ActivateDomainQuery, AgentAnswer, AgentRequest, BrowserEventKind,
         BrowserFieldValue, BrowserTelemetryRequest, BrowserTelemetryResponse, DeploymentInfo,
-        DeploymentQuery, EndSessionRequest, LiveDeploymentInfo, LiveDeploymentQuery, PREFIX,
-        PartnerKeyInfo, PartnerKeyQuery, RedeemRequest, RedeemResponse, STATIC_MISSING_HEADER,
-        SessionInfo, SessionRequest, StaticFileLink, StaticFileQuery, UpstreamAnswer,
-        UpstreamQuery,
+        DeploymentQuery, EndSessionRequest, GatewayMetricsReport, LiveDeploymentInfo,
+        LiveDeploymentQuery, PREFIX, PartnerKeyInfo, PartnerKeyQuery, RedeemRequest,
+        RedeemResponse, STATIC_MISSING_HEADER, SessionInfo, SessionRequest, StaticFileLink,
+        StaticFileQuery, UpstreamAnswer, UpstreamQuery,
     };
     use ruum_core::identity::app_sign_in::{AppBinding, AppEnv, pairwise};
     use ruum_core::runtime::Environment as RuntimeEnvironment;
@@ -243,6 +245,12 @@ pub mod gateway {
     pub const MAX_WEB_VITAL: f64 = 3_600_000.0;
     /// The most browser events in one batch (`TelemetryBatch.events.maxItems`).
     pub const MAX_BROWSER_EVENTS: usize = 50;
+    /// The largest internal gateway metrics batch accepted from `ruum-gateway` (card W-3c).
+    pub const MAX_INTERNAL_METRICS_BYTES: usize = 128 * 1024;
+    /// The most deployment samples in one gateway metrics flush.
+    pub const MAX_METRICS_SAMPLES: usize = 500;
+    /// Sanity cap on requests in a single flush sample for one deployment.
+    const MAX_REQUESTS_PER_SAMPLE: u64 = 1_000_000;
 
     /// The routes under [`PREFIX`].
     pub fn router(app: AppState) -> Router {
@@ -258,6 +266,7 @@ pub mod gateway {
             .route(&format!("{PREFIX}/upstream"), post(upstream))
             .route(&format!("{PREFIX}/static/file"), post(static_file))
             .route(&format!("{PREFIX}/telemetry"), post(telemetry))
+            .route(&format!("{PREFIX}/metrics"), post(metrics))
             // Each request gets its own authz freshness floor, as on the public router (decision
             // 0002-4). Without it the floor helpers do nothing here, and a check falls back to
             // this process's own last token: a revoke made on another replica could still pass.
@@ -916,6 +925,68 @@ pub mod gateway {
         }
     }
 
+    /// `POST /internal/gateway/v1/metrics` (card W-3c): records per-deployment server-side HTTP
+    /// counters flushed from `ruum-gateway`. Grouped by tenant so every store transaction stays
+    /// strictly single-tenant; unknown, non-live or invalid samples are ignored.
+    async fn metrics(State(s): State<AppState>, headers: HeaderMap, body: Body) -> Response {
+        if let Some(len) = headers
+            .get(header::CONTENT_LENGTH)
+            .and_then(|v| v.to_str().ok())
+            .and_then(|s| s.trim().parse::<usize>().ok())
+            && len > MAX_INTERNAL_METRICS_BYTES
+        {
+            return StatusCode::PAYLOAD_TOO_LARGE.into_response();
+        }
+        let Ok(bytes) = axum::body::to_bytes(body, MAX_INTERNAL_METRICS_BYTES).await else {
+            return StatusCode::PAYLOAD_TOO_LARGE.into_response();
+        };
+        let Ok(req) = serde_json::from_slice::<GatewayMetricsReport>(&bytes) else {
+            return StatusCode::BAD_REQUEST.into_response();
+        };
+        if req.samples.len() > MAX_METRICS_SAMPLES {
+            return StatusCode::BAD_REQUEST.into_response();
+        }
+        let bucket = floor_minute(ruum_core::now());
+        let mut by_tenant: std::collections::BTreeMap<TenantId, Vec<GatewayMetricDelta>> =
+            std::collections::BTreeMap::new();
+        for sample in req.samples {
+            if sample.requests == 0 || sample.requests > MAX_REQUESTS_PER_SAMPLE {
+                continue;
+            }
+            if sample
+                .upstream_5xx
+                .checked_add(sample.gateway_5xx)
+                .is_none_or(|e| e > sample.requests)
+            {
+                continue;
+            }
+            by_tenant
+                .entry(sample.tenant_id)
+                .or_default()
+                .push(GatewayMetricDelta {
+                    tenant_id: sample.tenant_id,
+                    app_node_id: sample.app_id,
+                    deployment_id: sample.deployment_id,
+                    bucket_at: bucket,
+                    requests: sample.requests,
+                    upstream_5xx: sample.upstream_5xx,
+                    gateway_5xx: sample.gateway_5xx,
+                });
+        }
+        for (tenant, deltas) in by_tenant {
+            if let Err(e) = s
+                .services
+                .apps
+                .store()
+                .record_gateway_metrics(tenant, &deltas)
+                .await
+            {
+                return failed("gateway metrics", e);
+            }
+        }
+        StatusCode::NO_CONTENT.into_response()
+    }
+
     async fn partner_key_info(
         s: &AppState,
         q: &PartnerKeyQuery,
@@ -1492,6 +1563,7 @@ mod tests {
                     rollback_of: None,
                     approval_id: None,
                     migrations_applied: 0,
+                    rollback: None,
                 },
             )
             .await

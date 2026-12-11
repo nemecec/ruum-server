@@ -39,6 +39,7 @@ pub mod check;
 pub mod core_api;
 pub mod domains;
 pub mod host;
+pub mod metrics;
 pub mod pages;
 pub mod partner;
 pub mod proxy;
@@ -138,6 +139,8 @@ pub struct Gateway {
     pub proxy: proxy::ProxyConfig,
     /// The browser script and frontend telemetry (card G-2).
     pub telemetry: telemetry::TelemetryState,
+    /// Per-deployment server-side HTTP counters flushed to the core (card W-3c).
+    pub metrics: metrics::DeploymentMetrics,
     upstream_http: reqwest::Client,
 }
 
@@ -164,6 +167,7 @@ impl Gateway {
             partner_rates: partner::PartnerRateLimiter::default(),
             sandboxes: SandboxHold::new(Arc::new(sandbox::NoSandboxes), HoldConfig::default()),
             telemetry: telemetry::TelemetryState::disabled(),
+            metrics: metrics::DeploymentMetrics::new(),
             upstream_http: proxy::client(&proxy),
             proxy,
         }
@@ -252,6 +256,54 @@ impl Gateway {
         self.telemetry = telemetry::TelemetryState::new(sink, config);
         self
     }
+
+    /// Drains accumulated per-deployment server-side HTTP counts and sends them to the core's
+    /// internal `/metrics` endpoint (card W-3c). On a transient failure, unsent samples are
+    /// merged back into memory.
+    pub async fn flush_metrics(&self) -> core_api::CoreResult<usize> {
+        let samples = self.metrics.drain();
+        if samples.is_empty() {
+            return Ok(0);
+        }
+        let mut sent = 0usize;
+        let mut iter = samples.into_iter();
+        loop {
+            let chunk: Vec<_> = iter.by_ref().take(metrics::MAX_FLUSH_BATCH).collect();
+            if chunk.is_empty() {
+                break;
+            }
+            let report = ruum_core::identity::app_sign_in::wire::GatewayMetricsReport {
+                samples: chunk,
+            };
+            match self.core.inner().report_metrics(&report).await {
+                Ok(()) => sent += report.samples.len(),
+                Err(e) => {
+                    let mut remaining = report.samples;
+                    remaining.extend(iter);
+                    self.metrics.restore(remaining);
+                    return Err(e);
+                }
+            }
+        }
+        Ok(sent)
+    }
+}
+
+/// Periodically flushes per-deployment server-side HTTP counts from `gw` to the core (card W-3c).
+pub fn spawn_metrics_flusher(
+    gw: Arc<Gateway>,
+    every: std::time::Duration,
+) -> tokio::task::JoinHandle<()> {
+    tokio::spawn(async move {
+        let mut tick = tokio::time::interval(every);
+        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        loop {
+            tick.tick().await;
+            if let Err(e) = gw.flush_metrics().await {
+                tracing::warn!(target: "ruum::gateway", error = %e, "could not flush deployment metrics to core");
+            }
+        }
+    })
 }
 
 /// The router of a gateway: every request goes to [`handle`].
@@ -503,7 +555,9 @@ pub async fn handle(State(gw): State<Arc<Gateway>>, req: Request) -> Response {
         None if site.info.sandbox => forward_sandbox(&gw, &site, &from, req).await,
         None => {
             let (parts, _) = req.into_parts();
-            static_files::serve(&gw, &site, &parts.method, &path, &parts.headers).await
+            let resp = static_files::serve(&gw, &site, &parts.method, &path, &parts.headers).await;
+            gw.metrics.record_static(&site, resp.status());
+            resp
         }
     };
     if new_visit && let Ok(v) = HeaderValue::from_str(&session::visit_cookie(&visit)) {
@@ -573,7 +627,10 @@ async fn forward_fixed(
     };
     match proxy::send(gw, site, from, out, upstream).await {
         Sent::Answer(r) => r,
-        Sent::NoConnection(_) => pages::not_running(site.look()),
+        Sent::NoConnection(_) => {
+            gw.metrics.record_gateway_5xx(site);
+            pages::not_running(site.look())
+        }
     }
 }
 
@@ -607,8 +664,14 @@ async fn forward_sandbox(
         let url = match gw.sandboxes.route_until(&q, deadline).await {
             Route::Ready(u) => u,
             Route::Busy | Route::Starting => return pages::starting(site.look()),
-            Route::NotRunning => return pages::not_running(site.look()),
-            Route::Crashed => return pages::crashed(site.look()),
+            Route::NotRunning => {
+                gw.metrics.record_gateway_5xx(site);
+                return pages::not_running(site.look());
+            }
+            Route::Crashed => {
+                gw.metrics.record_gateway_5xx(site);
+                return pages::crashed(site.look());
+            }
             Route::OverLimit => return pages::over_limit(site.look()),
             Route::Unavailable => return pages::unavailable(site.look()),
         };
@@ -618,11 +681,15 @@ async fn forward_sandbox(
                 gw.sandboxes.forget(&q);
                 match back {
                     Some(o) => out = o,
-                    None => return pages::not_running(site.look()),
+                    None => {
+                        gw.metrics.record_gateway_5xx(site);
+                        return pages::not_running(site.look());
+                    }
                 }
             }
         }
     }
+    gw.metrics.record_gateway_5xx(site);
     pages::not_running(site.look())
 }
 

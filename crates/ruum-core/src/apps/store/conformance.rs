@@ -756,6 +756,7 @@ pub(crate) async fn previews_releases_and_versions(h: &dyn Harness) {
         rollback_of: None,
         approval_id: None,
         migrations_applied: 1,
+        rollback: None,
     };
     let e = s.release(&c, r1.clone(), wrong).await.unwrap_err();
     assert_eq!(e.http_status(), 409);
@@ -767,6 +768,7 @@ pub(crate) async fn previews_releases_and_versions(h: &dyn Harness) {
         rollback_of: None,
         approval_id: None,
         migrations_applied: 1,
+        rollback: None,
     };
     let v1 = s.release(&c, r1.clone(), publish.clone()).await.unwrap();
     assert_eq!(v1.deployment.version_id, Some(v1.version.id));
@@ -795,6 +797,7 @@ pub(crate) async fn previews_releases_and_versions(h: &dyn Harness) {
                 rollback_of: Some(r1.id),
                 approval_id: None,
                 migrations_applied: 0,
+                rollback: None,
             },
         )
         .await
@@ -905,6 +908,7 @@ pub(crate) async fn deployments_stay_in_their_tenant(h: &dyn Harness) {
         rollback_of: None,
         approval_id: None,
         migrations_applied: 0,
+        rollback: None,
     };
     assert!(s.release(&cb, r.clone(), publish.clone()).await.is_err());
     assert!(
@@ -1448,6 +1452,7 @@ pub(crate) async fn app_hosts_are_known_only_for_real_apps(h: &dyn Harness) {
         rollback_of: None,
         approval_id: None,
         migrations_applied: 0,
+        rollback: None,
     };
     let live = s
         .release(
@@ -1649,6 +1654,7 @@ pub(crate) async fn image_digests_are_set_once_by_their_tenant(h: &dyn Harness) 
             rollback_of: None,
             approval_id: None,
             migrations_applied: 0,
+            rollback: None,
         },
     )
     .await
@@ -3180,6 +3186,261 @@ pub(crate) async fn moved_pages_change_one_address_at_a_time(h: &dyn Harness) {
     );
 }
 
+/// Card W-3c: `app_gateway_metrics` and `app_rollback_watches` stay in their tenant, ignore
+/// previews/unknown/invalid deltas, create watches only for forward publishes with a previous
+/// live version, and mark replaced deployments `rolled_back` on automatic rollback.
+pub(crate) async fn gateway_metrics_and_rollback_watches_stay_in_their_tenant(h: &dyn Harness) {
+    let s = h.store();
+    let (a, ua) = h.tenant().await;
+    let (b, ub) = h.tenant().await;
+    let ca = ctx(a, ua);
+    let app_a = h.app_node(a, ua).await;
+    let app_b = h.app_node(b, ub).await;
+    s.insert_app(a, app(app_a, &unique("rb-a"))).await.unwrap();
+    s.insert_app(b, app(app_b, &unique("rb-b"))).await.unwrap();
+
+    // A preview deployment must never accept gateway metrics.
+    let prev = deployment(app_a, Environment::Preview, DeploymentState::Ready);
+    let prev_id = prev.id;
+    s.insert_deployment(&ca, prev).await.unwrap();
+
+    // First publish: no previous live version -> no rollback watch.
+    let d1 = deployment(app_a, Environment::Live, DeploymentState::Live);
+    let d1_id = d1.id;
+    let v1 = s
+        .release(
+            &ca,
+            d1,
+            Release {
+                kind: ReleaseKind::Publish,
+                expected_live: None,
+                restored_from: None,
+                rollback_of: None,
+                approval_id: None,
+                migrations_applied: 0,
+                rollback: None,
+            },
+        )
+        .await
+        .unwrap();
+    assert!(s.get_rollback_watch(a, d1_id).await.unwrap().is_none());
+
+    // Second publish: creates a `watching` row referencing d1.
+    let d2 = deployment(app_a, Environment::Live, DeploymentState::Live);
+    let d2_id = d2.id;
+    s.release(
+        &ca,
+        d2,
+        Release {
+            kind: ReleaseKind::Publish,
+            expected_live: Some(d1_id),
+            restored_from: None,
+            rollback_of: None,
+            approval_id: None,
+            migrations_applied: 2,
+            rollback: None,
+        },
+    )
+    .await
+    .unwrap();
+    let w = s.get_rollback_watch(a, d2_id).await.unwrap().unwrap();
+    assert_eq!(w.tenant_id, a);
+    assert_eq!(w.app_node_id, app_a);
+    assert_eq!(w.previous_deployment_id, d1_id);
+    assert_eq!(w.migrations_applied, 2);
+    assert_eq!(w.state, RollbackWatchState::Watching);
+    // Tenant B cannot see or mutate tenant A's watch.
+    assert!(s.get_rollback_watch(b, d2_id).await.unwrap().is_none());
+    assert!(
+        !s.resolve_rollback_watch(
+            b,
+            d2_id,
+            RollbackWatchState::Passed,
+            crate::now(),
+            None,
+            None,
+            None,
+        )
+        .await
+        .unwrap()
+    );
+
+    // Gateway metrics: records live deployments, ignores previews, unknown IDs, wrong tenant and
+    // invalid counts (`errors > requests`).
+    let now = crate::now();
+    let recorded = s
+        .record_gateway_metrics(
+            a,
+            &[
+                GatewayMetricDelta {
+                    tenant_id: a,
+                    app_node_id: app_a,
+                    deployment_id: d1_id,
+                    bucket_at: now - time::Duration::minutes(10),
+                    requests: 50,
+                    upstream_5xx: 1,
+                    gateway_5xx: 0,
+                },
+                GatewayMetricDelta {
+                    tenant_id: a,
+                    app_node_id: app_a,
+                    deployment_id: d2_id,
+                    bucket_at: now,
+                    requests: 20,
+                    upstream_5xx: 4,
+                    gateway_5xx: 2,
+                },
+                // Preview: ignored.
+                GatewayMetricDelta {
+                    tenant_id: a,
+                    app_node_id: app_a,
+                    deployment_id: prev_id,
+                    bucket_at: now,
+                    requests: 10,
+                    upstream_5xx: 10,
+                    gateway_5xx: 0,
+                },
+                // Invalid (errors > requests): ignored.
+                GatewayMetricDelta {
+                    tenant_id: a,
+                    app_node_id: app_a,
+                    deployment_id: d2_id,
+                    bucket_at: now,
+                    requests: 5,
+                    upstream_5xx: 4,
+                    gateway_5xx: 2,
+                },
+                // Cross-tenant: ignored.
+                GatewayMetricDelta {
+                    tenant_id: b,
+                    app_node_id: app_b,
+                    deployment_id: d2_id,
+                    bucket_at: now,
+                    requests: 10,
+                    upstream_5xx: 10,
+                    gateway_5xx: 0,
+                },
+            ],
+        )
+        .await
+        .unwrap();
+    assert_eq!(recorded, 2);
+
+    let after = s
+        .gateway_metric_totals(
+            a,
+            app_a,
+            Some(d2_id),
+            None,
+            floor_minute(now - time::Duration::minutes(1)),
+            floor_minute(now),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        after,
+        GatewayMetricTotals {
+            requests: 20,
+            errors_5xx: 6,
+            gateway_5xx: 2,
+            upstream_5xx: 4,
+        }
+    );
+    let baseline = s
+        .gateway_metric_totals(
+            a,
+            app_a,
+            None,
+            Some(d2_id),
+            floor_minute(now - time::Duration::hours(1)),
+            floor_minute(now),
+        )
+        .await
+        .unwrap();
+    assert_eq!(baseline.requests, 50);
+    assert_eq!(baseline.errors_5xx, 1);
+
+    // Tenant B sees zero for tenant A's app.
+    let cross = s
+        .gateway_metric_totals(
+            b,
+            app_a,
+            None,
+            None,
+            floor_minute(now - time::Duration::hours(1)),
+            floor_minute(now),
+        )
+        .await
+        .unwrap();
+    assert_eq!(cross, GatewayMetricTotals::default());
+
+    // Update runtime signals on the watch.
+    let inst = Uuid::now_v7();
+    s.update_rollback_watch_signals(a, d2_id, 1, 2, Some(inst))
+        .await
+        .unwrap();
+    let w = s.get_rollback_watch(a, d2_id).await.unwrap().unwrap();
+    assert_eq!((w.crash_count, w.unhealthy_count, w.last_crashed_instance), (1, 2, Some(inst)));
+
+    // Automatic rollback marks d2 `rolled_back`, resolves the watch `rolled_back`, and creates
+    // no new watch for the rollback release.
+    let d3 = deployment(app_a, Environment::Live, DeploymentState::Live);
+    let d3_id = d3.id;
+    s.release(
+        &ca,
+        d3,
+        Release {
+            kind: ReleaseKind::Rollback,
+            expected_live: Some(d2_id),
+            restored_from: Some(v1.version.id),
+            rollback_of: Some(d1_id),
+            approval_id: None,
+            migrations_applied: 0,
+            rollback: Some(RollbackDetails {
+                reason: RollbackReason::ErrorRate,
+                error_rate_before: Some(0.02),
+                error_rate_after: Some(0.30),
+            }),
+        },
+    )
+    .await
+    .unwrap();
+    let d2_row = s.get_deployment(a, app_a, d2_id).await.unwrap().unwrap();
+    assert_eq!(d2_row.state, DeploymentState::RolledBack);
+    let w = s.get_rollback_watch(a, d2_id).await.unwrap().unwrap();
+    assert_eq!(w.state, RollbackWatchState::RolledBack);
+    assert_eq!(w.rolled_back_to_id, Some(d3_id));
+    assert_eq!(w.reason.as_deref(), Some("error_rate"));
+    assert!(s.get_rollback_watch(a, d3_id).await.unwrap().is_none());
+
+    // Link issue node ID to the resolved watch.
+    let issue_id = NodeId::new();
+    s.set_rollback_watch_issue(a, d2_id, issue_id).await.unwrap();
+    assert_eq!(
+        s.get_rollback_watch(a, d2_id).await.unwrap().unwrap().issue_node_id,
+        Some(issue_id)
+    );
+
+    // Pruning old buckets drops only the older bucket.
+    let pruned = s
+        .prune_gateway_metrics(floor_minute(now - time::Duration::minutes(5)))
+        .await
+        .unwrap();
+    assert!(pruned >= 1);
+    let after_prune = s
+        .gateway_metric_totals(
+            a,
+            app_a,
+            Some(d2_id),
+            None,
+            floor_minute(now - time::Duration::hours(1)),
+            floor_minute(now),
+        )
+        .await
+        .unwrap();
+    assert_eq!(after_prune.requests, 20);
+}
+
 pub(crate) async fn run_all(h: &dyn Harness) {
     tenant_slugs_span_tenants(h).await;
     apps_stay_in_their_tenant(h).await;
@@ -3203,6 +3464,7 @@ pub(crate) async fn run_all(h: &dyn Harness) {
     former_addresses_stay_in_their_tenant(h).await;
     former_addresses_page_by_slug(h).await;
     moved_pages_change_one_address_at_a_time(h).await;
+    gateway_metrics_and_rollback_watches_stay_in_their_tenant(h).await;
 }
 
 #[cfg(test)]
@@ -3818,6 +4080,7 @@ pub(crate) mod tests {
             rollback_of: None,
             approval_id: None,
             migrations_applied: 0,
+            rollback: None,
         };
         s.release(
             &c,
@@ -4351,6 +4614,7 @@ pub(crate) mod tests {
                     rollback_of: None,
                     approval_id: None,
                     migrations_applied: 0,
+                    rollback: None,
                 },
             )
             .await
