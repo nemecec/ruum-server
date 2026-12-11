@@ -87,11 +87,15 @@ describe('database Backups tab (D-4, card U-4c)', () => {
     expect(screen.queryByRole('button', { name: /^Restore from / })).not.toBeInTheDocument()
   })
 
-  it('says restore points are unavailable for SQLite databases', async () => {
+  it('says restore points are unavailable for SQLite databases, without asking the server', async () => {
+    const seen = recordRequests()
     const s = databaseState()
     s.databases[0].manifest.engine = 'sqlite'
     renderApp(backups)
     expect(await screen.findByText("Restore points aren't available for SQLite databases yet.")).toBeInTheDocument()
+    // The server answers 409 for an engine without restore points: the tab never asks, so no error shows.
+    expect(seen.some((r) => r.path.includes('/restore-points'))).toBe(false)
+    expect(screen.queryByRole('alert')).not.toBeInTheDocument()
     expect(screen.queryByRole('button', { name: 'Name this moment' })).not.toBeInTheDocument()
     expect(screen.queryByRole('button', { name: /^Restore from / })).not.toBeInTheDocument()
   })

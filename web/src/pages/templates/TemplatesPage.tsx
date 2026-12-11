@@ -7,7 +7,7 @@ import { Link, useNavigate, useSearchParams } from 'react-router'
 import type { Schemas } from '../../api/client'
 import { useApi } from '../../api/useApi'
 import { tenantPath, useTenant } from '../../app/tenant'
-import { t } from '../../i18n'
+import { currentIntl, t } from '../../i18n'
 import {
   Actions,
   Badge,
@@ -37,29 +37,58 @@ import type { TemplateSetupPageState } from './TemplateSetupPage'
 
 type PlaceholderSpec = { name: string; description?: string }
 
+/** The most people per placeholder (`maxItems` of `InstantiateTemplateRequest.placeholders`). */
+const MAX_PEOPLE = 50
+const PLACEHOLDER_NAME = /^[a-z][a-z0-9_]{0,31}$/
+/** A loose address check before the request; the server checks it again. */
+const EMAIL = /^[^@\s,]+@[^@\s,]+\.[^@\s,]+$/
+
+/**
+ * The role placeholders of a `template.yaml`: an object keyed by the placeholder name
+ * (template.schema.json, `placeholders`). The description is the template author's text: shown
+ * as plain text only.
+ */
 function readPlaceholders(manifest: Record<string, unknown>): PlaceholderSpec[] {
   const raw = manifest.placeholders
-  if (!Array.isArray(raw)) return []
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return []
   const out: PlaceholderSpec[] = []
-  for (const item of raw) {
-    if (typeof item === 'string' && item.trim()) {
-      out.push({ name: item.trim() })
-    } else if (item && typeof item === 'object') {
-      const obj = item as { name?: unknown; description?: unknown }
-      if (typeof obj.name === 'string' && obj.name.trim()) {
-        out.push({
-          name: obj.name.trim(),
-          description: typeof obj.description === 'string' && obj.description.trim() ? obj.description.trim() : undefined,
-        })
-      }
-    }
+  for (const [name, spec] of Object.entries(raw as Record<string, unknown>)) {
+    if (!PLACEHOLDER_NAME.test(name)) continue
+    const description = spec && typeof spec === 'object' ? (spec as { description?: unknown }).description : undefined
+    out.push({ name, description: typeof description === 'string' && description.trim() ? description.trim() : undefined })
   }
   return out
 }
 
+type SetupKind = 'app' | 'database' | 'folder'
+
+/** "1 app, 1 database and 1 folder": what the setup of a project template makes (its `setup` steps). */
 function templateSummary(tpl: Template): string | null {
-  const s = tpl.manifest.summary
-  return typeof s === 'string' && s.trim() ? s.trim() : null
+  const setup = tpl.manifest.setup
+  if (!Array.isArray(setup)) return null
+  const counts: Record<SetupKind, number> = { app: 0, database: 0, folder: 0 }
+  for (const step of setup) {
+    if (!step || typeof step !== 'object') continue
+    for (const kind of Object.keys(counts) as SetupKind[]) {
+      if (kind in step) counts[kind] += 1
+    }
+  }
+  const parts = (Object.keys(counts) as SetupKind[])
+    .filter((kind) => counts[kind] > 0)
+    .map((kind) => t('templates.youGetPart', { kind, n: counts[kind] }))
+  return parts.length > 0 ? currentIntl().formatList(parts, { type: 'conjunction' }) : null
+}
+
+/** The addresses typed for one placeholder (comma separated), or the problem with them. */
+function parsePeople(raw: string): { emails: string[] } | { problem: string } {
+  const emails = raw
+    .split(',')
+    .map((s) => s.trim())
+    .filter(Boolean)
+  const bad = emails.find((e) => !EMAIL.test(e))
+  if (bad) return { problem: t('templates.placeholderBadEmail', { email: bad }) }
+  if (emails.length > MAX_PEOPLE) return { problem: t('templates.placeholderTooMany', { max: MAX_PEOPLE }) }
+  return { emails: [...new Set(emails)] }
 }
 
 export function TemplatesPage() {
@@ -248,24 +277,25 @@ function ConfigureTemplateForm({
   const [emails, setEmails] = useState<Record<string, string>>({})
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState<unknown>()
+  const problems: Record<string, string | undefined> = {}
+  for (const p of placeholders) {
+    const parsed = parsePeople(emails[p.name] ?? '')
+    if ('problem' in parsed) problems[p.name] = parsed.problem
+  }
+  const hasProblem = Object.values(problems).some(Boolean)
 
   async function submit(e: FormEvent) {
     e.preventDefault()
     const trimmed = name.trim()
-    if (!trimmed || !folder || disabled) return
+    if (!trimmed || !folder || disabled || hasProblem) return
     setBusy(true)
     setError(undefined)
     try {
       const mapped: Record<string, Schemas['Grantee'][]> = {}
       for (const p of placeholders) {
-        const raw = (emails[p.name] ?? '').trim()
-        if (!raw) continue
-        const list = raw
-          .split(',')
-          .map((s) => s.trim())
-          .filter(Boolean)
-        if (list.length > 0) {
-          mapped[p.name] = list.map((email) => ({ type: 'email', email }))
+        const parsed = parsePeople(emails[p.name] ?? '')
+        if ('emails' in parsed && parsed.emails.length > 0) {
+          mapped[p.name] = parsed.emails.map((email) => ({ type: 'email', email }))
         }
       }
       const setup = await instantiateTemplate(full.id, {
@@ -310,11 +340,15 @@ function ConfigureTemplateForm({
             key={p.name}
             label={t('templates.placeholderLabel', { role: p.name })}
             hint={p.description ? `${p.description} — ${t('templates.placeholderHint')}` : t('templates.placeholderHint')}
+            error={problems[p.name]}
           >
             <TextInput
               type="email"
+              multiple
+              autoComplete="off"
               value={emails[p.name] ?? ''}
               disabled={busy || disabled}
+              aria-invalid={problems[p.name] ? true : undefined}
               onChange={(e) => setEmails((prev) => ({ ...prev, [p.name]: e.target.value }))}
               placeholder={t('templates.placeholderInput')}
             />
@@ -328,7 +362,7 @@ function ConfigureTemplateForm({
           <Button onClick={onBack} disabled={busy}>
             {t('common.cancel')}
           </Button>
-          <Button type="submit" variant="primary" busy={busy} disabled={busy || disabled || !name.trim() || !folder}>
+          <Button type="submit" variant="primary" busy={busy} disabled={busy || disabled || hasProblem || !name.trim() || !folder}>
             {t('templates.createButton')}
           </Button>
         </Actions>

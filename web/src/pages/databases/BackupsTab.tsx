@@ -39,6 +39,8 @@ import {
 import { createRestorePoint, listRestorePoints, restoreDatabase, type Database, type RestorePoint } from './api'
 import { databasePath } from './helpers'
 
+const NO_POINTS = { items: [] as RestorePoint[], next_cursor: null, window: null }
+
 function restorePointTitle(rp: RestorePoint): string {
   if (rp.label) return rp.label
   return t('database.backups.reason', { reason: rp.reason })
@@ -55,11 +57,16 @@ export function BackupsTab({
   version: number
   onChanged: () => void
 }) {
-  const points = usePagedApi((cursor) => listRestorePoints(tenantId, db.node.id, cursor), [tenantId, db.node.id, version])
+  // SQLite has no restore points: the server answers the list with 409 `conflict`
+  // (`restore_points_not_supported`), so the tab does not ask and shows only the note.
+  const isSqlite = db.manifest.engine === 'sqlite'
+  const points = usePagedApi(
+    (cursor) => (isSqlite ? Promise.resolve(NO_POINTS) : listRestorePoints(tenantId, db.node.id, cursor)),
+    [tenantId, db.node.id, version, isSqlite],
+  )
   const [creating, setCreating] = useState(false)
   const [restoring, setRestoring] = useState<RestorePoint | null>(null)
 
-  const isSqlite = db.manifest.engine === 'sqlite'
   const canCreate = Boolean(db.my_permissions?.query_write) && !isSqlite
   const canRestore = Boolean(db.my_permissions?.change_schema) && !isSqlite
   const pitrWindow = points.firstPage?.window ?? null
@@ -87,42 +94,46 @@ export function BackupsTab({
             points.firstPage && <Note>{t('database.backups.noPitr')}</Note>
           )}
 
-          <Loaded state={points} skeleton={3}>
-            {({ items }) => (
-              <List aria-label={t('database.backups.listLabel')}>
-                {items.length === 0 && <ListEmpty>{t('database.backups.empty')}</ListEmpty>}
-                {items.map((rp) => (
-                  <ListRow key={rp.id}>
-                    <Grow>
-                      <Row gap={2}>
-                        <Text as="span" weight="strong">
-                          {restorePointTitle(rp)}
-                        </Text>
-                        <Badge>{t('database.backups.reasonBadge', { reason: rp.reason })}</Badge>
-                      </Row>
-                      <Text as="span" tone="muted" size="sm" block>
-                        <span title={formatDate(rp.at)}>{formatShortDate(rp.at)}</span>
-                        {' · '}
-                        {formatWhen(rp.at)}
-                        {' · '}
-                        <Actor pair={rp.by} />
-                      </Text>
-                    </Grow>
-                    {canRestore && (
-                      <Button
-                        size="sm"
-                        aria-label={t('database.backups.restore.named', { when: formatShortDate(rp.at) })}
-                        onClick={() => setRestoring(rp)}
-                      >
-                        {t('database.backups.restore')}
-                      </Button>
-                    )}
-                  </ListRow>
-                ))}
-              </List>
-            )}
-          </Loaded>
-          <LoadMore state={points} />
+          {!isSqlite && (
+            <>
+              <Loaded state={points} skeleton={3}>
+                {({ items }) => (
+                  <List aria-label={t('database.backups.listLabel')}>
+                    {items.length === 0 && <ListEmpty>{t('database.backups.empty')}</ListEmpty>}
+                    {items.map((rp) => (
+                      <ListRow key={rp.id}>
+                        <Grow>
+                          <Row gap={2}>
+                            <Text as="span" weight="strong">
+                              {restorePointTitle(rp)}
+                            </Text>
+                            <Badge>{t('database.backups.reasonBadge', { reason: rp.reason })}</Badge>
+                          </Row>
+                          <Text as="span" tone="muted" size="sm" block>
+                            <span title={formatDate(rp.at)}>{formatShortDate(rp.at)}</span>
+                            {' · '}
+                            {formatWhen(rp.at)}
+                            {' · '}
+                            <Actor pair={rp.by} />
+                          </Text>
+                        </Grow>
+                        {canRestore && (
+                          <Button
+                            size="sm"
+                            aria-label={t('database.backups.restore.named', { when: formatShortDate(rp.at) })}
+                            onClick={() => setRestoring(rp)}
+                          >
+                            {t('database.backups.restore')}
+                          </Button>
+                        )}
+                      </ListRow>
+                    ))}
+                  </List>
+                )}
+              </Loaded>
+              <LoadMore state={points} />
+            </>
+          )}
 
           <Text tone="muted" size="sm">
             {t('database.backups.retention')}

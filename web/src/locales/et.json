@@ -1570,10 +1570,12 @@
       "apps.access.kind.database": "machine:c7274e74",
       "apps.access.kind.file": "machine:5945562b",
       "apps.access.kindLegend": "machine:ed812287",
+      "apps.access.nameInvalid": "machine:0af4dfb5",
       "apps.access.nodesHeading": "machine:5d44fe49",
       "apps.access.previewChanges": "machine:6c26ac9b",
       "apps.access.previewNote": "machine:0e8973a9",
       "apps.access.roleLegend": "machine:ec5ba0ab",
+      "apps.access.scopesInvalid": "machine:df0fc61c",
       "apps.access.scopesLine": "machine:43373c4c",
       "apps.access.seePreview": "machine:72b93b78",
       "apps.access.targetPath": "machine:12bef4a5",
@@ -1769,9 +1771,11 @@
       "templates.inFolder": "machine:8ac89f1b",
       "templates.newProject": "machine:9dc6b725",
       "templates.pickFolderTitle": "machine:5c71b8cd",
-      "templates.placeholderHint": "machine:65ad401c",
+      "templates.placeholderBadEmail": "machine:1d9f13c6",
+      "templates.placeholderHint": "machine:79daaf77",
       "templates.placeholderInput": "machine:7b17fb0b",
       "templates.placeholderLabel": "machine:fbc565cd",
+      "templates.placeholderTooMany": "machine:74dcbbe5",
       "templates.projectName": "machine:25498193",
       "templates.projectNamePlaceholder": "machine:aaabde7c",
       "templates.setup.choosePeople": "machine:4929aabe",
@@ -1794,7 +1798,8 @@
       "templates.setup.tryAgain": "machine:d8b8392e",
       "templates.title": "machine:9dc6b725",
       "templates.useFolder": "machine:a622e464",
-      "templates.youGet": "machine:be64a74f"
+      "templates.youGet": "machine:be64a74f",
+      "templates.youGetPart": "machine:4c61cf88"
     }
   },
   "messages": {
@@ -3344,10 +3349,12 @@
     "apps.access.kind.database": "Andmebaas",
     "apps.access.kind.file": "Fail või kaust (ainult lugemiseks)",
     "apps.access.kindLegend": "Millele ligi pääseda",
+    "apps.access.nameInvalid": "Alusta väiketähega, seejärel kasuta kuni 31 väiketähte, numbrit või allkriipsu.",
     "apps.access.nodesHeading": "Andmebaasid, failid ja kaustad",
     "apps.access.previewChanges": "Eelvaade {name} muudab seda.",
     "apps.access.previewNote": "Eelvaated kasutavad iga andmebaasi maskeeritud koopiat.",
     "apps.access.roleLegend": "Ligipääs",
+    "apps.access.scopesInvalid": "Eralda õigused komadega. Iga õigus algab väiketähega ja sisaldab ainult väiketähti, numbreid, punkte ja allkriipse.",
     "apps.access.scopesLine": "Õigused: {scopes}",
     "apps.access.seePreview": "Vaata eelvaadet",
     "apps.access.targetPath": "Asukoht selles ruumis",
@@ -3543,9 +3550,11 @@
     "templates.inFolder": "Kaustas {folder}",
     "templates.newProject": "Uus projekt mallist",
     "templates.pickFolderTitle": "Vali kaust",
-    "templates.placeholderHint": "Saad seda teha hiljem.",
+    "templates.placeholderBadEmail": "{email} ei ole e-posti aadress.",
+    "templates.placeholderHint": "Eralda aadressid komadega. Saad seda teha ka hiljem.",
     "templates.placeholderInput": "nimi@naide.ee",
     "templates.placeholderLabel": "Kes on {role}? (valikuline)",
+    "templates.placeholderTooMany": "Siia saad lisada kuni {max} inimest.",
     "templates.projectName": "Projekti nimi",
     "templates.projectNamePlaceholder": "Projektijälgija",
     "templates.setup.choosePeople": "Vali inimesed",
@@ -3568,6 +3577,7 @@
     "templates.setup.tryAgain": "Proovi uuesti",
     "templates.title": "Uus projekt mallist",
     "templates.useFolder": "Kasuta kausta {name}",
-    "templates.youGet": "Saad: {items}."
+    "templates.youGet": "Saad: {items}.",
+    "templates.youGetPart": "{kind, select, app {{n, plural, one {# rakendus} other {# rakendust}}} database {{n, plural, one {# andmebaas} other {# andmebaasi}}} other {{n, plural, one {# kaust} other {# kausta}}}}"
   }
 }

@@ -312,6 +312,11 @@ function checkAgentScope(agent: Schemas['Agent'], kind: Schemas['DatabaseAccessG
 }
 
 /** The handlers; `src/mocks/handlers.ts` spreads them into its list. */
+/** The answer of the server for an engine that cannot make restore points (`backups.rs` `unsupported`). */
+function noRestorePoints() {
+  return new Fail(409, 'conflict', 'this database engine cannot make restore points', 'restore_points_not_supported')
+}
+
 export function databaseHandlers() {
   return [
     route('get', '/v1/databases/{node_id}', ({ params, tenant }) => findDatabase(params.node_id, tenant)),
@@ -329,9 +334,11 @@ export function databaseHandlers() {
         query,
       )
     }),
-    // Restore points and restore (card D-4, U-4c): snapshots only (`window: null`).
+    // Restore points and restore (card D-4, U-4c): snapshots only (`window: null`). An engine
+    // without restore points (SQLite) answers 409 `conflict`, as the server (`backups.rs`).
     route('get', '/v1/databases/{node_id}/restore-points', ({ params, tenant, query }) => {
-      findDatabase(params.node_id, tenant)
+      const d = findDatabase(params.node_id, tenant)
+      if (d.manifest.engine === 'sqlite') throw noRestorePoints()
       const items = [...databaseState().restorePoints]
         .filter((rp) => rp.node_id === params.node_id)
         .sort((a, b) => b.at.localeCompare(a.at))
@@ -343,9 +350,7 @@ export function databaseHandlers() {
       ({ params, tenant, body }) => {
         const d = findDatabase(params.node_id, tenant)
         if (!d.my_permissions?.query_write) throw new Fail(403, 'permission_denied', 'Creating a restore point needs edit.')
-        if (d.manifest.engine === 'sqlite') {
-          throw new Fail(422, 'validation_failed', 'Restore points are not supported for SQLite databases yet.', 'restore_points_not_supported')
-        }
+        if (d.manifest.engine === 'sqlite') throw noRestorePoints()
         const now = Date.now()
         const rp: Schemas['RestorePoint'] = {
           id: crypto.randomUUID(),

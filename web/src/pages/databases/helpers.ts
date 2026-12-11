@@ -1,7 +1,6 @@
 // Small rules of the database pages: who may decide a request, the words of a request, durations,
-// the prefill of the give-access link, and one hook for countdowns.
+// the prefill of the give-access link; the countdown helpers come from components/countdown.ts.
 
-import { useEffect, useState } from 'react'
 import type { Schemas } from '../../api/client'
 import { tenantPath } from '../../app/tenant'
 import { t, type MessageKey } from '../../i18n'
@@ -33,21 +32,8 @@ export function durationText(minutes: number): string {
   return t('database.forDuration', { minutes })
 }
 
-/** The time between now and `iso` as "23 h 57 min" (never below 0 min). */
-export function timeLeft(iso: string, now: number): string {
-  const total = Math.max(0, Math.floor((new Date(iso).getTime() - now) / 60000))
-  return t('database.duration', { hours: Math.floor(total / 60), minutes: total % 60 })
-}
-
-/** The time now, renewed every `ms`, for countdowns ("58 min left"). */
-export function useNow(ms = 30_000): number {
-  const [now, setNow] = useState(() => Date.now())
-  useEffect(() => {
-    const id = setInterval(() => setNow(Date.now()), ms)
-    return () => clearInterval(id)
-  }, [ms])
-  return now
-}
+// The countdown helpers live in components/countdown.ts (the app pages use them too).
+export { timeLeft, useNow } from '../../components/countdown'
 
 /** The prefill of `?give=<kind>&agent=<id>&minutes=<n>`. Values outside the allowed range are dropped. */
 export type GivePrefill = {

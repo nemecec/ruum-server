@@ -1551,10 +1551,12 @@
     "apps.access.kind.database": "A database",
     "apps.access.kind.file": "A file or folder (read only)",
     "apps.access.kindLegend": "What to reach",
+    "apps.access.nameInvalid": "Start with a lower-case letter, then use up to 31 lower-case letters, digits or underscores.",
     "apps.access.nodesHeading": "Databases, files and folders",
     "apps.access.previewChanges": "The preview {name} changes this.",
     "apps.access.previewNote": "Previews use a masked copy of each database.",
     "apps.access.roleLegend": "Access",
+    "apps.access.scopesInvalid": "Separate scopes with commas. Each starts with a lower-case letter and has only lower-case letters, digits, dots and underscores.",
     "apps.access.scopesLine": "Scopes: {scopes}",
     "apps.access.seePreview": "See the preview",
     "apps.access.targetPath": "Path in this space",
@@ -1750,9 +1752,11 @@
     "templates.inFolder": "In {folder}",
     "templates.newProject": "New project from template",
     "templates.pickFolderTitle": "Choose a folder",
-    "templates.placeholderHint": "You can do this later.",
+    "templates.placeholderBadEmail": "{email} is not an email address.",
+    "templates.placeholderHint": "Separate addresses with commas. You can do this later.",
     "templates.placeholderInput": "name@example.com",
     "templates.placeholderLabel": "Who is the {role}? (optional)",
+    "templates.placeholderTooMany": "Add at most {max} people here.",
     "templates.projectName": "Project name",
     "templates.projectNamePlaceholder": "Project tracker",
     "templates.setup.choosePeople": "Choose people",
@@ -1775,6 +1779,7 @@
     "templates.setup.tryAgain": "Try again",
     "templates.title": "New project from template",
     "templates.useFolder": "Use {name}",
-    "templates.youGet": "You get: {items}."
+    "templates.youGet": "You get: {items}.",
+    "templates.youGetPart": "{kind, select, app {{n, plural, one {# app} other {# apps}}} database {{n, plural, one {# database} other {# databases}}} other {{n, plural, one {# folder} other {# folders}}}}"
   }
 }

@@ -21,13 +21,11 @@ import {
   Dialog,
   ErrorNote,
   Field,
-  Fieldset,
   Grow,
   List,
   ListRow,
   Loaded,
   Note,
-  Radio,
   Row,
   Stack,
   Text,
@@ -35,8 +33,10 @@ import {
   useToast,
   type BadgeTone,
 } from '../../ui'
+import { timeLeft, useNow } from '../../components/countdown'
 import type { DataClass } from '../databases/api'
-import { timeLeft, useNow } from '../databases/helpers'
+import { ClassChoice, ColumnChoice } from '../databases/ClassChoice'
+import { shownName } from '../databases/helpers'
 import {
   decideAppApproval,
   getAppApproval,
@@ -47,8 +47,6 @@ import {
   type TelemetryField,
 } from './api'
 import { AppErrorNote } from './AppError'
-
-const CLASSES: DataClass[] = ['normal', 'personal', 'secret']
 
 const statusTone: Record<AppApproval['status'], BadgeTone> = {
   pending: 'warning',
@@ -362,22 +360,16 @@ function ApprovalBody({
           </Text>
           {a.changes.planned_columns.map((c) => {
             const key = colKey(c)
-            const current = colClasses[key] ?? c.suggested_class ?? 'personal'
             return (
-              <Fieldset key={key} legend={c.type ? `${c.table}.${c.column} (${c.type})` : `${c.table}.${c.column}`}>
-                <Row gap={3}>
-                  {CLASSES.map((cls) => (
-                    <Radio
-                      key={cls}
-                      name={`col-${key}`}
-                      checked={current === cls}
-                      disabled={busy}
-                      onChange={() => setColClasses((prev) => ({ ...prev, [key]: cls }))}
-                      label={t('apps.approvals.classLabel', { cls })}
-                    />
-                  ))}
-                </Row>
-              </Fieldset>
+              <ColumnChoice
+                key={key}
+                c={c}
+                scope={c.database_id}
+                agent={shownName(agentName)}
+                value={colClasses[key] ?? c.suggested_class ?? 'personal'}
+                disabled={busy}
+                onChange={(cls) => setColClasses((prev) => ({ ...prev, [key]: cls }))}
+              />
             )
           })}
         </Stack>
@@ -388,22 +380,20 @@ function ApprovalBody({
           <h3>{t('apps.approvals.telemetryTitle')}</h3>
           {tfItems.map((f) => {
             const key = tfKey(f)
-            const current = tfClasses[key] ?? f.suggested_class ?? f.class ?? 'personal'
+            const field = shownName(f.field)
             return (
-              <Fieldset key={key} legend={f.field}>
-                <Row gap={3}>
-                  {CLASSES.map((cls) => (
-                    <Radio
-                      key={cls}
-                      name={`tf-${key}`}
-                      checked={current === cls}
-                      disabled={busy}
-                      onChange={() => setTfClasses((prev) => ({ ...prev, [key]: cls }))}
-                      label={t('apps.approvals.classLabel', { cls })}
-                    />
-                  ))}
-                </Row>
-              </Fieldset>
+              <ClassChoice
+                key={key}
+                legend={field}
+                name={`tf-${key}`}
+                subject={field}
+                agent={shownName(agentName)}
+                suggested={f.suggested_class}
+                reason={f.suggestion_reason}
+                value={tfClasses[key] ?? f.suggested_class ?? f.class ?? 'personal'}
+                disabled={busy}
+                onChange={(cls) => setTfClasses((prev) => ({ ...prev, [key]: cls }))}
+              />
             )
           })}
         </Stack>

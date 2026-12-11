@@ -1,0 +1,85 @@
+// The classification review row (design-system 4.22): one column or field, its privacy class as a
+// radio group, the suggestion under it and a warning when the person chooses a class lower than
+// the suggestion (or than Personal when there is none). Used by the database request dialog (S5)
+// and the publish approval of an app (apps/screens.md A6, design 8.5). Names and reasons come
+// from an agent's archive: they render as text only, with hidden characters shown.
+
+import { t } from '../../i18n'
+import { Fieldset, Note, Radio, Row, Text } from '../../ui'
+import type { DataClass } from './api'
+import { columnKey, columnLabel, DATA_CLASSES, type PlannedColumn } from './classes'
+import { shownName, sqlName } from './helpers'
+
+/**
+ * One row of the review list. `subject` names the column or field in the warning; `reason` is the
+ * suggester's own words (untrusted), shown as plain text after the suggestion line.
+ */
+export function ClassChoice(props: {
+  legend: string
+  name: string
+  detail?: string
+  subject: string
+  agent: string
+  suggested: DataClass | null
+  reason?: string | null
+  value: DataClass
+  disabled: boolean
+  onChange: (v: DataClass) => void
+}) {
+  const { value, suggested } = props
+  return (
+    <Fieldset legend={props.legend}>
+      {props.detail && (
+        <Text size="sm" tone="muted">
+          {props.detail}
+        </Text>
+      )}
+      <Row gap={4}>
+        {DATA_CLASSES.map((k) => (
+          <Radio
+            key={k}
+            name={props.name}
+            label={t('database.class', { cls: k })}
+            checked={value === k}
+            disabled={props.disabled}
+            onChange={() => props.onChange(k)}
+          />
+        ))}
+      </Row>
+      <Text size="sm" tone="muted">
+        {suggested ? t('database.column.suggested', { agent: props.agent, cls: suggested }) : t('database.column.noSuggestion')}
+        {suggested && props.reason ? ` ${shownName(props.reason)}` : ''}
+      </Text>
+      {value === 'normal' && <Note tone="warning">{t('database.column.warnNormal', { column: props.subject })}</Note>}
+      {value === 'personal' && suggested === 'secret' && (
+        <Note tone="warning">{t('database.column.warnPersonal', { column: props.subject })}</Note>
+      )}
+    </Fieldset>
+  )
+}
+
+/** One planned column of a migration: its name, type and change, then the class choice. */
+export function ColumnChoice(props: {
+  c: PlannedColumn
+  agent: string
+  value: DataClass
+  disabled: boolean
+  onChange: (v: DataClass) => void
+  /** Makes the radio group name unique when columns of several databases show together. */
+  scope?: string
+}) {
+  const { c } = props
+  return (
+    <ClassChoice
+      legend={columnLabel(c)}
+      name={props.scope ? `class-${props.scope}-${columnKey(c)}` : `class-${columnKey(c)}`}
+      detail={`${c.type ? `${shownName(c.type)} · ` : ''}${t('database.column.change', { change: c.change })}`}
+      subject={sqlName(c.column)}
+      agent={props.agent}
+      suggested={c.suggested_class}
+      value={props.value}
+      disabled={props.disabled}
+      onChange={props.onChange}
+    />
+  )
+}
