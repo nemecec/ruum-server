@@ -1031,23 +1031,60 @@ impl AppService {
             .ok_or_else(grant_not_found)
     }
 
-    /// The roles of a visitor of `app` for the user token (the plan's seam 3): the active roles
-    /// that `user` holds (`has`), or the default role when the user has `view` on the app node
-    /// and no explicit active role. Empty for anonymous visitors and partners (`None`), and for
-    /// an app without a live deployment.
+    /// The active `public_role` of `app` when the app is open to everyone (`access: public`,
+    /// tenant public-apps approval on, and `public_role` declared in `live`). `None` otherwise
+    /// (fail closed, decision 0010).
+    async fn active_public_role_in(
+        &self,
+        tenant: TenantId,
+        app: NodeId,
+        live: &[ManifestRole],
+    ) -> Result<Option<String>> {
+        let store = &self.deps().store;
+        let Some(row) = store.get_app(tenant, app).await? else {
+            return Ok(None);
+        };
+        if row.settings.access != super::settings::Access::Public {
+            return Ok(None);
+        }
+        let Some(role) = row.settings.public_role.as_deref() else {
+            return Ok(None);
+        };
+        if !live.iter().any(|r| r.name == role) {
+            return Ok(None);
+        }
+        let approved = store
+            .tenant_settings(tenant)
+            .await?
+            .is_some_and(|t| t.public_apps_approved);
+        Ok(approved.then(|| role.to_string()))
+    }
+
+    /// The roles of a visitor of `app` for the user token (the plan's seam 3; decision 0010):
+    /// - For members and guests with their own access to the app: the active roles that `user`
+    ///   holds (`has`), or the `default` role when the person has their own `view` on the app node
+    ///   and no explicit active role.
+    /// - For visitors who are not members (anonymous `None`, signed-in outsiders, or guests
+    ///   without their own access): the app's explicit active `public_role` when the app is
+    ///   `access: public` with platform approval, or empty (never the `default` role).
+    /// - Empty for an app without a live deployment.
     pub async fn effective_roles(
         &self,
         tenant: TenantId,
         app: NodeId,
         user: Option<UserId>,
     ) -> Result<Vec<String>> {
-        let Some(user) = user else {
-            return Ok(Vec::new());
-        };
         let live = self.live_roles(tenant, app).await?;
         if live.is_empty() {
             return Ok(Vec::new());
         }
+        let Some(user) = user else {
+            return Ok(self
+                .active_public_role_in(tenant, app, &live)
+                .await?
+                .into_iter()
+                .collect());
+        };
         let d = self.deps();
         let subject = SubjectRef::user(user);
         let objects: Vec<ObjectRef> = live.iter().map(|r| role_object(app, &r.name)).collect();
@@ -1058,13 +1095,49 @@ impl AppService {
             .filter(|(_, h)| *h)
             .map(|(r, _)| r.name.clone())
             .collect();
-        if roles.is_empty()
-            && let Some(default) = live.iter().find(|r| r.default)
-            && d.authz
-                .check(&subject, "view", &ObjectRef::node(app), None)
-                .await?
-        {
-            roles.push(default.name.clone());
+        if !roles.is_empty() {
+            return Ok(roles);
+        }
+        // A person of the tenant (member or guest) with their own `view` on the app node gets the
+        // default role. Signed-in outsiders (`role_of == None`) never get the default role, even
+        // when `node:<app>#viewer@user:*` (a `signed_in` publication) is in the graph.
+        let tenant_role = d.tenants.role_of(tenant, user).await?;
+        let has_own_view = match tenant_role {
+            Some(MemberRole::Owner | MemberRole::Admin | MemberRole::Member) => {
+                d.authz
+                    .check(&subject, "view", &ObjectRef::node(app), None)
+                    .await?
+            }
+            Some(MemberRole::Guest) => {
+                // When `user:*` is in the graph (a `signed_in` publication), `view` alone cannot
+                // tell a shared guest from an unshared guest: fail closed on the default role.
+                let open_to_all = d
+                    .authz
+                    .check(
+                        &SubjectRef::user(UserId(Uuid::nil())),
+                        "view",
+                        &ObjectRef::node(app),
+                        None,
+                    )
+                    .await?;
+                if open_to_all {
+                    false
+                } else {
+                    d.authz
+                        .check(&subject, "view", &ObjectRef::node(app), None)
+                        .await?
+                }
+            }
+            None => false,
+        };
+        if has_own_view {
+            if let Some(default) = live.iter().find(|r| r.default) {
+                roles.push(default.name.clone());
+            }
+            return Ok(roles);
+        }
+        if let Some(public_role) = self.active_public_role_in(tenant, app, &live).await? {
+            roles.push(public_role);
         }
         Ok(roles)
     }

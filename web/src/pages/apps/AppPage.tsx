@@ -40,7 +40,7 @@ import { t, tr } from '../../i18n'
 import { useApi } from '../../api/useApi'
 import { canDeployAgain, databaseOfBranch, deployAgain, deployFolder, getTenant, manifestByPerson, publish, type App, type Deployment } from './api'
 import { AppErrorNote, appErrorText } from './AppError'
-import { AppSettingsTab, ManifestAccessOfSpace } from './AppSettings'
+import { AppSettingsTab, ManifestAccessOfSpace, manifestPublicRole } from './AppSettings'
 import { ChangeSummary } from './ChangeSummary'
 import { deploymentChanges } from './changes'
 import { appBadge, deploymentBadge, isRunning, versionNumbers } from './status'
@@ -436,6 +436,7 @@ export function PublishDialog(props: {
   const opensPublic =
     asksPublic && accessKnown && approval === true && !notAdmin && !agentPart && Boolean(app.my_permissions?.configure)
   const staysShared = asksPublic && accessKnown && !opensPublic
+  const pubRole = manifestPublicRole(d.manifest as Record<string, unknown> | null | undefined)
   const message = back
     ? force
       ? t('apps.back.migration')
@@ -484,6 +485,9 @@ export function PublishDialog(props: {
           </Note>
         )}
         <Text id={messageId}>{message}</Text>
+        {opensPublic && (
+          <Text>{pubRole ? t('apps.settings.publicRole.role', { role: pubRole }) : t('apps.settings.publicRole.none')}</Text>
+        )}
         {staysShared && (
           <Note tone="warning">
             <Stack gap={2}>

@@ -234,7 +234,7 @@ impl<K: std::hash::Hash + Eq + Clone, V: Clone> TtlMap<K, V> {
 /// [`CoreApi`] with the short caches of the access check (see the module docs).
 pub struct CoreCache {
     inner: std::sync::Arc<dyn CoreApi>,
-    deployments: TtlMap<(TenantId, uuid::Uuid), Option<DeploymentInfo>>,
+    deployments: TtlMap<(TenantId, NodeId, uuid::Uuid), Option<DeploymentInfo>>,
     live_deployments: TtlMap<(TenantId, NodeId), Option<LiveDeploymentInfo>>,
     activate_misses: TtlMap<String, ()>,
     sessions: TtlMap<([u8; 32], AppBinding), Option<SessionInfo>>,
@@ -342,7 +342,7 @@ impl CoreCache {
     }
 
     pub async fn deployment(&self, q: &DeploymentQuery) -> CoreResult<Option<DeploymentInfo>> {
-        let k = (q.tenant_id, q.deployment_id);
+        let k = (q.tenant_id, q.app_id, q.deployment_id);
         if let Some(v) = self.deployments.get(&k) {
             return Ok(v);
         }
@@ -381,8 +381,9 @@ impl CoreCache {
         Ok(res)
     }
 
-    /// Forgets cached live deployment and negative activation answers for an app or host.
+    /// Forgets cached deployment and live deployment answers for an app.
     pub fn invalidate_live_app(&self, tenant: TenantId, app: NodeId) {
+        self.deployments.retain(|k| (k.0, k.1) != (tenant, app));
         self.live_deployments.retain(|k| *k != (tenant, app));
     }
 
@@ -495,6 +496,7 @@ mod tests {
                 environment: AppEnv::Live,
                 access: "platform".into(),
                 public_approved: false,
+                public_role: None,
                 serving: true,
                 sandbox: false,
                 telemetry_mode: "privacy".into(),

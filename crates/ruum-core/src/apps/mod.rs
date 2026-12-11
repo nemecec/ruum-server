@@ -1100,6 +1100,16 @@ impl AppService {
                 public_apps_approved: tenant_row.as_ref().is_some_and(|t| t.public_apps_approved),
             },
         )?;
+        // A new app has no live release yet, so no declared role can be chosen as `public_role`.
+        if let Some(ref role) = settings.public_role {
+            return Err(Error::Api(
+                ApiError::new(
+                    ErrorCode::ValidationFailed,
+                    format!("{role} is not a role of the live release of this app"),
+                )
+                .with_hint("/settings/public_role"),
+            ));
+        }
         let name = crate::nodes::validate_name(&req.name)?;
         self.check_plan(ctx.tenant).await?;
         // The slug is chosen before the node exists, so a refusal leaves nothing behind. The
@@ -1204,7 +1214,7 @@ impl AppService {
                             store::NewApp {
                                 node_id: node,
                                 slug,
-                                settings,
+                                settings: settings.clone(),
                             },
                         )
                         .await?;
@@ -1334,6 +1344,21 @@ impl AppService {
                     ..who
                 },
             )?;
+            // `public_role`, when set to a role name, must name a role declared in the live
+            // manifest (decision 0010); setting it to `null` clears it even without a live
+            // release. Checked inside the CAS loop so a concurrent release is respected.
+            if let Some(Some(ref role)) = input.public_role {
+                let live = self.live_roles(ctx.tenant, id).await?;
+                if !live.iter().any(|r| r.name == *role) {
+                    return Err(Error::Api(
+                        ApiError::new(
+                            ErrorCode::ValidationFailed,
+                            format!("{role} is not a role of the live release of this app"),
+                        )
+                        .with_hint("/public_role"),
+                    ));
+                }
+            }
             let data = store::settings_changed_data(&input.names(), &next);
             if let Some((_, c)) = d
                 .store
@@ -1358,24 +1383,24 @@ impl AppService {
         Ok(Written { value: app, change })
     }
 
-    /// The `access` of app.yaml at the first publish of an app (card APP-1; `access` in
-    /// `contracts/manifests/app.schema.json`: only the first deployment's value is used, as the
-    /// initial `AppSettings.access`). Called after the release of the app's first live
-    /// deployment, under its live switch. True when the app became public.
+    /// The `access` and `public_role` of app.yaml at the first publish of an app (cards APP-1
+    /// and PUBROLE-1; `contracts/manifests/app.schema.json`: only the first deployment's values
+    /// are used as initial `AppSettings`). Called after the release of the app's first live
+    /// deployment, under its live switch. True when the settings changed.
     ///
-    /// The manifest never makes an app public by itself: the person who publishes must be one
-    /// who could make it public through `updateAppSettings` at that moment. So nothing changes
-    /// unless the manifest says `public`, the publisher is a person (never an agent, also not
-    /// an agent's publish that a person approved: an agent never takes part in `access`),
-    /// a person acting for themselves made the deployment (`dep.created_by`) and wrote the
-    /// app.yaml it carries ([`Self::manifest_by_person`]: an agent's archive never decides
-    /// `access`, also when a person deploys or publishes it, since the CLI, the API and MCP give
-    /// no warning; review of APP-1 and Kimi re-check), the publisher has `manage` on the app, and [`settings::apply`] allows the change (the platform
-    /// admin's approval for the tenant, decision 22, and an owner or admin of the tenant).
-    /// Otherwise the app stays `platform` and the web UI offers the switch ("app.yaml asks for
-    /// public access"). The change is an ordinary settings change of the publisher
-    /// (`app.settings_changed`, with the report widget off as for any app that becomes
-    /// public, decision 0006-19).
+    /// The manifest never opens an app or widens its public role by itself:
+    /// - The publisher must be a person acting for themselves (`ctx.actor.is_user()`), never an
+    ///   agent (also not an approved agent publish).
+    /// - A person acting for themselves must have made the deployment (`dep.created_by.is_user()`)
+    ///   and written its `app.yaml` ([`Self::manifest_by_person`]).
+    /// - The publisher must hold `manage` (`configure`) on the app.
+    /// - When `app.yaml` asks for `access: public`, [`settings::apply`] must allow it (platform
+    ///   admin approval and owner/admin of the tenant); if refused, neither `access` nor
+    ///   `public_role` is applied.
+    /// - Otherwise (`access` not `public` in `app.yaml`, or app already `public`), a declared
+    ///   `public_role` is applied only when the person-authorship and `manage` checks above pass.
+    /// The change is an ordinary settings change of the publisher (`app.settings_changed`, with
+    /// the report widget off when the app becomes public, decision 0006-19).
     pub(crate) async fn apply_manifest_access(
         &self,
         ctx: &Context,
@@ -1383,7 +1408,17 @@ impl AppService {
         manifest: &Value,
         dep: &store::DeploymentRow,
     ) -> Result<bool> {
-        if manifest.get("access").and_then(Value::as_str) != Some(settings::Access::Public.as_str())
+        let asks_public = manifest.get("access").and_then(Value::as_str)
+            == Some(settings::Access::Public.as_str());
+        let manifest_public_role = manifest
+            .get("public_role")
+            .and_then(Value::as_str)
+            .filter(|r| {
+                roles::valid_role_name(r)
+                    && roles::manifest_roles(manifest).iter().any(|m| m.name == *r)
+            })
+            .map(str::to_string);
+        if (!asks_public && manifest_public_role.is_none())
             || !ctx.actor.is_user()
             || !dep.created_by.is_user()
             || !self.manifest_by_person(ctx, &dep.source).await
@@ -1398,17 +1433,24 @@ impl AppService {
             return Ok(false);
         }
         let role = self.tenant_role(ctx).await?;
-        let input = SettingsInput {
-            access: Some(settings::Access::Public),
-            ..SettingsInput::default()
-        };
         for _ in 0..UPDATE_TRIES {
             let Some(row) = d.store.get_app(ctx.tenant, app).await? else {
                 return Ok(false);
             };
-            if row.settings.access == settings::Access::Public {
+            let want_access = asks_public && row.settings.access != settings::Access::Public;
+            let want_role = if row.settings.public_role.is_none() {
+                manifest_public_role.clone()
+            } else {
+                None
+            };
+            if !want_access && want_role.is_none() {
                 return Ok(false);
             }
+            let input = SettingsInput {
+                access: want_access.then_some(settings::Access::Public),
+                public_role: want_role.map(Some),
+                ..SettingsInput::default()
+            };
             let approved = d
                 .store
                 .tenant_settings(ctx.tenant)
@@ -1423,7 +1465,7 @@ impl AppService {
                     public_apps_approved: approved,
                 },
             ) else {
-                // Not approved, or not an owner or admin: the app stays `platform`.
+                // Not approved, or not an owner or admin: neither access nor public_role applies.
                 return Ok(false);
             };
             let data = store::settings_changed_data(&input.names(), &next);
@@ -1613,7 +1655,7 @@ impl AppService {
             )
         });
         Ok(App {
-            settings: row.as_ref().map(|r| r.settings).unwrap_or_default(),
+            settings: row.as_ref().map(|r| r.settings.clone()).unwrap_or_default(),
             slug: urls.app_slug.clone(),
             url: urls.live(),
             status,

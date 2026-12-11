@@ -1482,3 +1482,155 @@ async fn the_loser_of_a_publish_race_leaves_no_role_active() {
         "the loser's manifest declared admin, the live one does not"
     );
 }
+
+// ------------------------------------------------------------------ public role (PUBROLE-1)
+
+/// Decision 0010 (card PUBROLE-1): on an `access: public` app with platform approval, visitors
+/// who are not members (anonymous visitors, signed-in outsiders, unshared guests) get the
+/// explicit `public_role` if active, or empty `roles` (never the `default` role). Members keep
+/// their normal roles. Removing the role from the live manifest or revoking public approval
+/// drops it (fail closed).
+#[tokio::test]
+async fn effective_roles_public_role_for_anonymous_outsider_and_member() {
+    use crate::apps::settings::{Access, SettingsInput};
+    use crate::apps::store::ApprovalChange;
+
+    const WITH_VISITOR: &str = r#"{ "runtime": "static", "roles": {
+        "member": { "description": "Can use the planner", "default": true },
+        "approver": { "description": "Can approve orders" },
+        "visitor": { "description": "Can browse the public view" } } }"#;
+
+    let w = world().await;
+    w.release(WITH_VISITOR).await;
+    let m = w.c(w.member);
+    let o = w.c(w.owner);
+    w.grant(&m, "approver", w.viewer).await.unwrap();
+
+    // Approve public apps and open the app to everyone, with default `public_role: None`.
+    w.s.apps
+        .store()
+        .set_approval(
+            w.team.id,
+            ApprovalChange {
+                public_apps: Some(true),
+                custom_domains: None,
+                by: "admin".into(),
+            },
+        )
+        .await
+        .unwrap();
+    w.s.apps
+        .update_settings(
+            &o,
+            w.app,
+            SettingsInput {
+                access: Some(Access::Public),
+                ..Default::default()
+            },
+            None,
+        )
+        .await
+        .unwrap();
+
+    let outsider = UserId::new();
+
+    // No `public_role` set: anonymous, outsider, and unshared guest get `[]` (never `default`).
+    assert!(w.roles_of(None).await.is_empty());
+    assert!(w.roles_of(Some(outsider)).await.is_empty());
+    assert!(w.roles_of(Some(w.guest)).await.is_empty());
+    // Members keep their normal roles (default or explicit).
+    assert_eq!(w.roles_of(Some(w.owner)).await, ["member"]);
+    assert_eq!(w.roles_of(Some(w.viewer)).await, ["approver"]);
+
+    // Set `public_role: "visitor"`.
+    w.s.apps
+        .update_settings(
+            &m,
+            w.app,
+            SettingsInput {
+                public_role: Some(Some("visitor".into())),
+                ..Default::default()
+            },
+            None,
+        )
+        .await
+        .unwrap();
+
+    // Anonymous, outsider, and unshared guest get exactly `["visitor"]`.
+    assert_eq!(w.roles_of(None).await, ["visitor"]);
+    assert_eq!(w.roles_of(Some(outsider)).await, ["visitor"]);
+    assert_eq!(w.roles_of(Some(w.guest)).await, ["visitor"]);
+    // Members still keep their normal roles (NOT `visitor`).
+    assert_eq!(w.roles_of(Some(w.owner)).await, ["member"]);
+    assert_eq!(w.roles_of(Some(w.viewer)).await, ["approver"]);
+
+    // A new release drops `visitor` from the manifest -> fail closed (`[]`), rollback restores it.
+    w.release(ROLES).await;
+    assert!(w.roles_of(None).await.is_empty());
+    assert!(w.roles_of(Some(outsider)).await.is_empty());
+    assert_eq!(w.roles_of(Some(w.owner)).await, ["member"]);
+
+    w.release(WITH_VISITOR).await;
+    assert_eq!(w.roles_of(None).await, ["visitor"]);
+    assert_eq!(w.roles_of(Some(outsider)).await, ["visitor"]);
+
+    // Revoking public-apps approval stops giving `public_role` (fail closed).
+    w.s.apps
+        .store()
+        .set_approval(
+            w.team.id,
+            ApprovalChange {
+                public_apps: Some(false),
+                custom_domains: None,
+                by: "admin".into(),
+            },
+        )
+        .await
+        .unwrap();
+    assert!(w.roles_of(None).await.is_empty());
+    assert!(w.roles_of(Some(outsider)).await.is_empty());
+    assert_eq!(w.roles_of(Some(w.owner)).await, ["member"]);
+
+    // Re-approve, then switch `access` back to `platform`: `public_role` does not apply.
+    w.s.apps
+        .store()
+        .set_approval(
+            w.team.id,
+            ApprovalChange {
+                public_apps: Some(true),
+                custom_domains: None,
+                by: "admin".into(),
+            },
+        )
+        .await
+        .unwrap();
+    w.s.apps
+        .update_settings(
+            &o,
+            w.app,
+            SettingsInput {
+                access: Some(Access::Platform),
+                ..Default::default()
+            },
+            None,
+        )
+        .await
+        .unwrap();
+    assert!(w.roles_of(None).await.is_empty());
+    assert!(w.roles_of(Some(outsider)).await.is_empty());
+
+    // Even with a `signed_in` `viewer@user:*` tuple in the graph, an outsider never gets `default`.
+    w.authz
+        .write(vec![RelationshipUpdate::Touch(Relationship {
+            object: ObjectRef::node(w.app),
+            relation: "viewer".into(),
+            subject: SubjectRef::any_user(),
+        })])
+        .await
+        .unwrap();
+    assert!(
+        w.roles_of(Some(outsider)).await.is_empty(),
+        "an outsider on a signed_in publication must not get the default role"
+    );
+    assert_eq!(w.roles_of(Some(w.owner)).await, ["member"]);
+}

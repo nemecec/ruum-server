@@ -214,6 +214,7 @@ impl Gateway {
             | EventType::NodeTrashed
             | EventType::NodePurged => {
                 self.hosts.invalidate_app(tenant, app);
+                self.core.invalidate_live_app(tenant, app);
                 self.core.invalidate_app_partner_keys(tenant, app);
                 self.domains.invalidate_app(tenant, app);
             }
@@ -515,12 +516,12 @@ pub async fn handle(State(gw): State<Arc<Gateway>>, req: Request) -> Response {
 /// The subject of the user token of a visitor.
 pub(crate) fn subject_of(visitor: &check::Visitor, visit: &str) -> TokenSubject {
     match visitor {
-        check::Visitor::Anonymous => TokenSubject {
+        check::Visitor::Anonymous { roles } => TokenSubject {
             sub: session::anonymous_subject(visit),
             actor: "anonymous",
             name: None,
             on_behalf_of: None,
-            roles: Vec::new(),
+            roles: roles.clone(),
             api: None,
             scopes: None,
         },
@@ -639,7 +640,7 @@ pub(crate) fn same_visitor(then: &check::Visitor, now: &check::Visitor) -> bool 
         v
     };
     match (then, now) {
-        (Anonymous, Anonymous) => true,
+        (Anonymous { roles: a }, Anonymous { roles: b }) => sorted(a) == sorted(b),
         (User { info: a, .. }, User { info: b, .. }) => {
             a.sub == b.sub && sorted(&a.roles) == sorted(&b.roles)
         }
@@ -725,15 +726,21 @@ mod tests {
     #[test]
     fn a_recheck_must_find_the_visitor_of_the_handshake() {
         // The same visitor (roles in another order).
-        assert!(same_visitor(&Visitor::Anonymous, &Visitor::Anonymous));
+        let anon = |roles: &[&str]| Visitor::Anonymous {
+            roles: roles.iter().map(|r| r.to_string()).collect(),
+        };
+        assert!(same_visitor(&anon(&[]), &anon(&[])));
+        assert!(same_visitor(&anon(&["visitor"]), &anon(&["visitor"])));
+        assert!(!same_visitor(&anon(&["visitor"]), &anon(&[])));
+        assert!(!same_visitor(&anon(&["visitor"]), &anon(&["reader"])));
         assert!(same_visitor(
             &user("p1", &["member", "approver"]),
             &user("p1", &["approver", "member"])
         ));
         assert!(same_visitor(&agent("a1", "p1"), &agent("a1", "p1")));
         // A signed-out person who now passes as anonymous on a public app.
-        assert!(!same_visitor(&user("p1", &[]), &Visitor::Anonymous));
-        assert!(!same_visitor(&Visitor::Anonymous, &user("p1", &[])));
+        assert!(!same_visitor(&user("p1", &[]), &anon(&[])));
+        assert!(!same_visitor(&anon(&[]), &user("p1", &[])));
         // A removed or added role, another person, another agent or another principal.
         assert!(!same_visitor(&user("p1", &["member"]), &user("p1", &[])));
         assert!(!same_visitor(&user("p1", &[]), &user("p1", &["member"])));

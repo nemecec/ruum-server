@@ -1093,7 +1093,23 @@ pub fn case(op: &str, w: &World) -> Option<IsolationCase> {
         | "getAppTrace"
         | "listAppTelemetryFields"
         | "getProjectPublication" => addressed_case(NotFound, None),
-        "updateAppSettings" | "setAppSecret" | "rotateAppSecret" | "deleteAppSecret" => {
+        "updateAppSettings" => {
+            let mut p = addressed(op, w, NotFound, Some(("getApp", o)));
+            // Card PUBROLE-1: another tenant's owner cannot set public_role on A's app.
+            p.push(
+                Probe::new(
+                    "B's owner sets public_role on A's app",
+                    o,
+                    RequestSpec::new(Method::PATCH, format!("/v1/apps/{}/settings", a.app))
+                        .tenant(b.id)
+                        .json(json!({ "public_role": "member" })),
+                    NotFound,
+                )
+                .unchanged(o, std_req("getApp", a)),
+            );
+            plain("app of tenant A (including public_role)", p)
+        }
+        "setAppSecret" | "rotateAppSecret" | "deleteAppSecret" => {
             addressed_case(NotFound, Some(("getApp", o)))
         }
         // Card ADDR-1: former app addresses belong to their tenant.

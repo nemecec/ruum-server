@@ -1599,6 +1599,11 @@
       "tone": "calm",
       "maxLength": 60
     },
+    "apps.roles.publicRole": {
+      "description": "App page, Settings tab, app roles. Badge on the app role currently chosen as the public role for visitors without an account.",
+      "tone": "neutral",
+      "maxLength": 40
+    },
     "apps.roles.remove": {
       "description": "Apps page and app pages (web apps of a space: previews, versions, settings). Button: take the role away.",
       "tone": "neutral",
@@ -1799,10 +1804,55 @@
       "tone": "calm",
       "maxLength": 100
     },
+    "apps.settings.public.textNoRole": {
+      "description": "App page, Settings tab. Confirm dialog text when opening an app to everyone on the internet with no public role set.",
+      "tone": "calm",
+      "maxLength": 160
+    },
+    "apps.settings.public.textWithRole": {
+      "description": "App page, Settings tab. Confirm dialog text when opening an app to everyone on the internet with a public role set. {role} is the app role name.",
+      "tone": "calm",
+      "maxLength": 160
+    },
     "apps.settings.public.title": {
       "description": "Apps page and app pages (web apps of a space: previews, versions, settings). Confirm dialog title.",
       "tone": "calm",
       "maxLength": 60
+    },
+    "apps.settings.publicRole": {
+      "description": "App page, Settings tab, Access card. Label of the select field that picks the public role for visitors without an account.",
+      "tone": "neutral",
+      "maxLength": 50
+    },
+    "apps.settings.publicRole.help": {
+      "description": "App page, Settings tab, Access card. Hint under the public role select.",
+      "tone": "neutral",
+      "maxLength": 140
+    },
+    "apps.settings.publicRole.inactive": {
+      "description": "App page, Settings tab, Access card. Summary note when the saved public role is no longer declared by the live version. {role} is the app role name.",
+      "tone": "calm",
+      "maxLength": 120
+    },
+    "apps.settings.publicRole.inactiveOption": {
+      "description": "App page, Settings tab, Access card. Disabled select option showing a saved public role that is no longer in the live version. {role} is the app role name.",
+      "tone": "neutral",
+      "maxLength": 60
+    },
+    "apps.settings.publicRole.noRole": {
+      "description": "App page, Settings tab, Access card. Select option for giving visitors without an account no role.",
+      "tone": "neutral",
+      "maxLength": 24
+    },
+    "apps.settings.publicRole.none": {
+      "description": "App page, Access settings, manifest access note, and first publish dialog. Plain-word statement when no public role is set.",
+      "tone": "calm",
+      "maxLength": 100
+    },
+    "apps.settings.publicRole.role": {
+      "description": "App page, Access settings, manifest access note, and first publish dialog. Plain-word statement naming the public role. {role} is the app role name.",
+      "tone": "calm",
+      "maxLength": 100
     },
     "apps.settings.readOnly": {
       "description": "Apps page and app pages (web apps of a space: previews, versions, settings). Settings for a person who may not change them.",

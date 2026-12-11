@@ -1369,5 +1369,114 @@ pub fn cases() -> Vec<Case> {
                 Ok(())
             }
         ),
+        case!(
+            "public_role_setting_validates_live_roles_and_requires_person_configure",
+            [
+                "createApp",
+                "createNode",
+                "putContent",
+                "createAppDeployment",
+                "getAppDeployment",
+                "publishAppDeployment",
+                "updateAppSettings",
+                "getApp"
+            ],
+            "card PUBROLE-1 (decision 0010): createApp refuses a non-null public_role (422); \
+             updateAppSettings with an unknown role is 422; member_edit and member_view get 403 \
+             permission_denied; agent_out (manage in its scope) gets 403 user_required for both \
+             setting and clearing public_role; a person with manage sets a declared role and \
+             clears it back to null (200)",
+            |cx| {
+                // createApp with a non-null public_role is refused (no live release yet).
+                cx.refused(
+                    Who::Owner,
+                    create_app_with(
+                        &cx,
+                        cx.a().projects,
+                        "bad pubrole",
+                        json!({ "public_role": "member" }),
+                    ),
+                    422,
+                    &["validation_failed"],
+                )
+                .await?;
+
+                // Live app in Projects (member_edit / member_view can see it, cannot manage it).
+                let in_projects = live_app(&cx, cx.a().projects, "pubrole proj", ROLES_MANIFEST).await?;
+                let a = cx.ok(Who::Member, get_app(&cx, &in_projects.id), &[200]).await?;
+                check!(
+                    a["settings"]["public_role"].is_null(),
+                    "default public_role must be null: {}",
+                    a["settings"]
+                );
+
+                // Unknown role name -> 422 validation_failed.
+                cx.refused(
+                    Who::Member,
+                    update_settings(&cx, &in_projects.id, json!({ "public_role": "stranger" })),
+                    422,
+                    &["validation_failed"],
+                )
+                .await?;
+
+                // Non-managers (edit / view) cannot change public_role (configure needs manage).
+                for who in [Who::MemberEdit, Who::MemberView] {
+                    cx.refused(
+                        who,
+                        update_settings(&cx, &in_projects.id, json!({ "public_role": "member" })),
+                        403,
+                        &["permission_denied"],
+                    )
+                    .await?;
+                }
+
+                // A person with manage sets a declared role and clears it back to null.
+                let set = cx
+                    .ok(
+                        Who::Member,
+                        update_settings(&cx, &in_projects.id, json!({ "public_role": "approver" })),
+                        &[200],
+                    )
+                    .await?;
+                check!(
+                    set["app"]["settings"]["public_role"] == "approver",
+                    "set public_role: {set}"
+                );
+                let cleared = cx
+                    .ok(
+                        Who::Member,
+                        update_settings(&cx, &in_projects.id, json!({ "public_role": null })),
+                        &[200],
+                    )
+                    .await?;
+                check!(
+                    cleared["app"]["settings"]["public_role"].is_null(),
+                    "cleared public_role: {cleared}"
+                );
+
+                // Live app in Private (inside agent_out's manage scope): an agent never changes
+                // public_role (403 user_required).
+                let in_private = live_app(&cx, cx.a().private, "pubrole priv", ROLES_MANIFEST).await?;
+                for body in [
+                    json!({ "public_role": "member" }),
+                    json!({ "public_role": null }),
+                ] {
+                    cx.refused(
+                        Who::AgentOut,
+                        update_settings(&cx, &in_private.id, body),
+                        403,
+                        &["user_required"],
+                    )
+                    .await?;
+                }
+                let stayed = cx.ok(Who::Member, get_app(&cx, &in_private.id), &[200]).await?;
+                check!(
+                    stayed["settings"]["public_role"].is_null(),
+                    "agent changed public_role: {}",
+                    stayed["settings"]
+                );
+                Ok(())
+            }
+        ),
     ]
 }

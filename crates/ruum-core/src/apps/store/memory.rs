@@ -783,7 +783,7 @@ impl AppStore for MemoryAppStore {
             return Ok(None);
         }
         let before = row.clone();
-        row.settings = *settings;
+        row.settings = settings.clone();
         row.updated_at = crate::now();
         let row = row.clone();
         let change = match &self.journal {
