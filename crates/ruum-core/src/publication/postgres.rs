@@ -116,7 +116,7 @@ async fn apply_app_access_tx(
         }
         let next = next_app_settings(cur, target);
         let stored =
-            serde_json::to_value(next).map_err(|e| Error::Internal(format!("settings: {e}")))?;
+            serde_json::to_value(&next).map_err(|e| Error::Internal(format!("settings: {e}")))?;
         sqlx::query(
             "update apps set settings = $3, access = $4, updated_at = now() \
              where tenant_id = $1 and node_id = $2",

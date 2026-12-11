@@ -1508,8 +1508,7 @@ async fn effective_roles_public_role_for_anonymous_outsider_and_member() {
 
     // Approve public apps and open the app to everyone, with default `public_role: None`.
     w.s.apps
-        .store()
-        .set_approval(
+        .set_tenant_approval(
             w.team.id,
             ApprovalChange {
                 public_apps: Some(true),
@@ -1576,8 +1575,7 @@ async fn effective_roles_public_role_for_anonymous_outsider_and_member() {
 
     // Revoking public-apps approval stops giving `public_role` (fail closed).
     w.s.apps
-        .store()
-        .set_approval(
+        .set_tenant_approval(
             w.team.id,
             ApprovalChange {
                 public_apps: Some(false),
@@ -1593,8 +1591,7 @@ async fn effective_roles_public_role_for_anonymous_outsider_and_member() {
 
     // Re-approve, then switch `access` back to `platform`: `public_role` does not apply.
     w.s.apps
-        .store()
-        .set_approval(
+        .set_tenant_approval(
             w.team.id,
             ApprovalChange {
                 public_apps: Some(true),

@@ -327,6 +327,35 @@ async fn a_second_authorization_header_never_passes() {
 
 /// Signs `user` in on `host` and returns the app session cookie, or `None` when the sign-in
 /// does not end with a session (the platform refused, or the callback set none).
+/// The actor and the `roles` claim of the user token that the gateway sends upstream for one
+/// request of `host` (card PUBROLE-1).
+async fn roles_for(
+    w: &World,
+    h: &str,
+    app_uuid: &str,
+    cookie: Option<&str>,
+) -> (String, Vec<String>) {
+    let r = w.gateway_get(h, "/", cookie).await.unwrap();
+    assert_eq!(r.status, 200, "request to {h} failed: {}", r.status);
+    let echoed = gateway::echoed("public_role check", &r).unwrap();
+    let hdrs = gateway::echoed_header(&echoed, "ruum-user");
+    assert_eq!(hdrs.len(), 1);
+    use ruum_testkit::gateway::token::{Expect, verify_user_token};
+    let claims = verify_user_token(
+        &hdrs[0],
+        &w.gw.tokens.jwks(),
+        &Expect::live(ISSUER, app_uuid),
+    )
+    .expect("Ruum-User token must verify");
+    let roles: Vec<String> = claims["roles"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|v| v.as_str().unwrap().to_string())
+        .collect();
+    (claims["actor"].as_str().unwrap().to_string(), roles)
+}
+
 async fn try_sign_in(w: &World, user: &gateway::User, host: &str) -> Option<String> {
     let start = w
         .gateway_get(host, "/.ruum/v1/auth/start", None)
@@ -1280,7 +1309,6 @@ async fn public_role_claims_for_anonymous_outsider_and_member_visitors() {
     use ruum_core::apps::settings::SettingsInput;
     use ruum_core::journal::EventType;
     use ruum_testkit::gateway::Relation;
-    use ruum_testkit::gateway::token::{Expect, verify_user_token};
 
     let w = World::new().await.unwrap();
     let t = w.seed_tenant("acme").await.unwrap();
@@ -1354,39 +1382,18 @@ async fn public_role_claims_for_anonymous_outsider_and_member_visitors() {
         .await
         .expect("outsider signs in on public app");
 
-    let roles_for = |h: &str, app_uuid: &str, cookie: Option<&str>| {
-        let w = &w;
-        async move {
-            let r = w.gateway_get(h, "/", cookie).await.unwrap();
-            assert_eq!(r.status, 200, "request to {h} failed: {}", r.status);
-            let echoed = gateway::echoed("public_role check", &r).unwrap();
-            let hdrs = gateway::echoed_header(&echoed, "ruum-user");
-            assert_eq!(hdrs.len(), 1);
-            let claims =
-                verify_user_token(&hdrs[0], &w.gw.tokens.jwks(), &Expect::live(ISSUER, app_uuid))
-                    .expect("Ruum-User token must verify");
-            let roles: Vec<String> = claims["roles"]
-                .as_array()
-                .unwrap()
-                .iter()
-                .map(|v| v.as_str().unwrap().to_string())
-                .collect();
-            (claims["actor"].as_str().unwrap().to_string(), roles)
-        }
-    };
-
     // 1. Default (`public_role: None`): anonymous and outsider get `[]`, members keep normal roles.
-    let (actor, roles) = roles_for(&host, &a.id, None).await;
+    let (actor, roles) = roles_for(&w, &host, &a.id, None).await;
     assert_eq!(actor, "anonymous");
     assert!(roles.is_empty(), "anonymous with no public_role: {roles:?}");
 
-    let (actor, roles) = roles_for(&host, &a.id, Some(&outsider_cookie)).await;
+    let (actor, roles) = roles_for(&w, &host, &a.id, Some(&outsider_cookie)).await;
     assert_eq!(actor, "user");
     assert!(roles.is_empty(), "outsider with no public_role: {roles:?}");
 
-    let (_, roles) = roles_for(&host, &a.id, Some(&mari_cookie)).await;
+    let (_, roles) = roles_for(&w, &host, &a.id, Some(&mari_cookie)).await;
     assert_eq!(roles, ["member"]);
-    let (_, roles) = roles_for(&host, &a.id, Some(&kati_cookie)).await;
+    let (_, roles) = roles_for(&w, &host, &a.id, Some(&kati_cookie)).await;
     assert_eq!(roles, ["approver"]);
 
     // 2. Set `public_role: "visitor"` and notify the gateway.
@@ -1411,22 +1418,22 @@ async fn public_role_claims_for_anonymous_outsider_and_member_visitors() {
         &serde_json::json!({}),
     );
 
-    let (actor, roles) = roles_for(&host, &a.id, None).await;
+    let (actor, roles) = roles_for(&w, &host, &a.id, None).await;
     assert_eq!(actor, "anonymous");
     assert_eq!(roles, ["visitor"]);
 
-    let (actor, roles) = roles_for(&host, &a.id, Some(&outsider_cookie)).await;
+    let (actor, roles) = roles_for(&w, &host, &a.id, Some(&outsider_cookie)).await;
     assert_eq!(actor, "user");
     assert_eq!(roles, ["visitor"]);
 
     // Members still keep their normal roles (never replaced by `visitor`).
-    let (_, roles) = roles_for(&host, &a.id, Some(&mari_cookie)).await;
+    let (_, roles) = roles_for(&w, &host, &a.id, Some(&mari_cookie)).await;
     assert_eq!(roles, ["member"]);
-    let (_, roles) = roles_for(&host, &a.id, Some(&kati_cookie)).await;
+    let (_, roles) = roles_for(&w, &host, &a.id, Some(&kati_cookie)).await;
     assert_eq!(roles, ["approver"]);
 
     // Tenant B's public app is completely unaffected by tenant A's `public_role`.
-    let (_, roles_b) = roles_for(&host_b, &b.id, None).await;
+    let (_, roles_b) = roles_for(&w, &host_b, &b.id, None).await;
     assert!(
         roles_b.is_empty(),
         "tenant A's public_role must never leak to tenant B's app: {roles_b:?}"
@@ -1454,10 +1461,10 @@ async fn public_role_claims_for_anonymous_outsider_and_member_visitors() {
         &serde_json::json!({}),
     );
 
-    let (_, roles) = roles_for(&host, &a.id, None).await;
+    let (_, roles) = roles_for(&w, &host, &a.id, None).await;
     assert!(roles.is_empty());
-    let (_, roles) = roles_for(&host, &a.id, Some(&outsider_cookie)).await;
+    let (_, roles) = roles_for(&w, &host, &a.id, Some(&outsider_cookie)).await;
     assert!(roles.is_empty());
-    let (_, roles) = roles_for(&host, &a.id, Some(&mari_cookie)).await;
+    let (_, roles) = roles_for(&w, &host, &a.id, Some(&mari_cookie)).await;
     assert_eq!(roles, ["member"]);
 }
