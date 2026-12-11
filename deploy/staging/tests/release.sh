@@ -866,6 +866,64 @@ printf '%stest tenants::tests::postgres_impl::a ... FAILED\n%s---- tenants::test
 release ops/x
 code 1 "a setup panic whose message line is missing is no flake"
 not_called "gh run rerun" "no rerun without the panic message"
+# review-ops6 3: only the fixtures' own two messages count at identity/tests.rs, never an unwrap
+# in a test body of that file (a leaked connection in the identity store under test).
+setup t220body
+view completed failure >"$S/view-101"
+jobs "unit tests and migrations" >"$S/jobs-101"
+t220log identity::tests::postgres_impl::sessions_start_find_and_end crates/ruum-core/src/identity/tests.rs:463:52 'called `Result::unwrap()` on an `Err` value: Database(PoolTimedOut)' >"$S/log-101"
+release ops/x
+code 1 "an unwrap PoolTimedOut in an identity test body is no flake"
+not_called "gh run rerun" "no rerun of a PoolTimedOut in an identity test body"
+setup t220oldmsg
+view completed failure >"$S/view-101"
+jobs "unit tests and migrations" >"$S/jobs-101"
+t220log tenants::tests::postgres_impl::a crates/ruum-core/src/identity/tests.rs:319:56 'called `Result::unwrap()` on an `Err` value: Database(PoolTimedOut)' >"$S/log-101"
+release ops/x
+code 1 "the fixtures' old plain unwrap message is not accepted any more"
+not_called "gh run rerun" "no rerun of the old unwrap message"
+setup t220fixturepool
+view completed failure >"$S/view-101"
+view completed success >"$S/view-101-rerun"
+jobs "unit tests and migrations" >"$S/jobs-101"
+t220log tenants::tests::postgres_impl::a crates/ruum-core/src/identity/tests.rs:288:10 'failed to connect test pool: PoolTimedOut' >"$S/log-101"
+release ops/x
+code 0 "the fixtures' test pool PoolTimedOut is run again once"
+# review-ops6 2: at most POOL_SETUP_MAX (3) T-220 tests in a job; more is a stall, not a flake.
+# t220tests N: a unit job log with N failed tests, each with sqlx's setup PoolTimedOut.
+t220tests() {
+  local i
+  for ((i = 1; i <= $1; i++)); do printf '%stest tenants::tests::postgres_impl::t%s ... FAILED\n' "$U" "$i"; done
+  printf '%sfailures:\n' "$U"
+  for ((i = 1; i <= $1; i++)); do
+    printf '%s---- tenants::tests::postgres_impl::t%s stdout ----\n%sthread '"'"'t%s'"'"' (1) panicked at %s:\n%sfailed to connect to setup test database: PoolTimedOut\n' \
+      "$U" "$i" "$U" "$i" "$SQLX_AT" "$U"
+  done
+  printf '%sfailures:\n%stest result: FAILED. 1 passed; %s failed\n' "$U" "$U" "$1"
+}
+setup t220three
+view completed failure >"$S/view-101"
+view completed success >"$S/view-101-rerun"
+jobs "unit tests and migrations" >"$S/jobs-101"
+t220tests 3 >"$S/log-101"
+release ops/x
+code 0 "three T-220 tests in a job are run again once"
+setup t220four
+view completed failure >"$S/view-101"
+jobs "unit tests and migrations" >"$S/jobs-101"
+t220tests 4 >"$S/log-101"
+release ops/x
+code 1 "four T-220 tests in a job are a stall, not a flake"
+not_called "gh run rerun" "no rerun of four T-220 tests"
+has "4 tests failed with PoolTimedOut at the test pool setup, more than 3" "says why four T-220 tests get no rerun"
+setup t220stall
+view completed failure >"$S/view-101"
+jobs "unit tests and migrations" >"$S/jobs-101"
+cp "$FIX/t220-stall-ops6.txt" "$S/log-101"
+release ops/x
+code 1 "the CI log of 30 setup PoolTimedOut failures (OPS-6's first CI run) is no flake"
+not_called "gh run rerun" "no rerun of the 30-test stall"
+has "30 tests failed with PoolTimedOut at the test pool setup" "says why the 30-test stall gets no rerun"
 
 # images.yml: the transparency log's 500 at actions/attest-build-provenance (run 27, twice).
 setup sigstore

@@ -351,8 +351,17 @@ pub(crate) fn login(email: &str) -> VerifiedLogin {
 /// A new user with a unique email.
 pub(crate) async fn user(a: &Area, name: &str) -> User {
     let email = format!("{name}-{}@example.test", Uuid::now_v7().simple());
-    a.identity.upsert_from_login(&login(&email)).await.unwrap()
+    a.identity
+        .upsert_from_login(&login(&email))
+        .await
+        .expect(FIXTURE_FIRST_QUERY)
 }
+
+/// The panic message of the fixtures' first query ([`user`]). deploy/staging/release.sh
+/// counts a test as the CI flake T-220 (card OPS-6) only when it failed with this message and
+/// `PoolTimedOut`, or at the test pool setup: so a `PoolTimedOut` in a test body or in the code
+/// under test (a leaked connection) is never rerun. Keep the two in step.
+pub(crate) const FIXTURE_FIRST_QUERY: &str = "conformance fixture user: first query";
 
 /// The context of `user` in `tenant`.
 pub(crate) fn ctx(tenant: TenantId, user: UserId) -> Context {
