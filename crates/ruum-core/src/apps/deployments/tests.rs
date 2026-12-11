@@ -4007,3 +4007,120 @@ roles:
         .unwrap();
     assert_eq!(w.access(app).await.public_role, None);
 }
+
+/// Card PUBROLE-1, review required change 1: an `app.yaml` with `public_role` and no
+/// `access: public`. A person with `manage` (a team member, not an owner) publishes a person's
+/// `app.yaml` first: `public_role` is stored, `access` stays `platform`, and nobody outside gets
+/// the role until a person opens the app. The same file written by an agent stores nothing.
+/// And an app that is already `access: public` takes the role of a person's `app.yaml` at the
+/// first publish (the case the publish dialog names, Kimi's re-review finding 4).
+#[tokio::test]
+async fn public_role_alone_in_app_yaml_is_stored_but_opens_nothing() {
+    use crate::apps::settings::{Access, SettingsInput};
+    const ROLE_ONLY_MANIFEST: &[u8] = br#"runtime: static
+public_role: visitor
+roles:
+  member:
+    description: Regular member
+    default: true
+  visitor:
+    description: Public visitor
+"#;
+    let w = world().await;
+    w.approve_public_apps(true).await;
+    let site = w
+        .folder(
+            "role-only-site",
+            &[("app.yaml", ROLE_ONLY_MANIFEST), ("index.html", INDEX)],
+        )
+        .await;
+
+    // A person's app.yaml, published first by a member with `manage`: the role is stored only.
+    let app = w.app("Role Only Person").await;
+    let p = w.preview(app, site, None).await;
+    w.publish_live(&w.m(), app, p.id).await;
+    let s = w.access(app).await;
+    assert_eq!(s.access, Access::Platform);
+    assert_eq!(s.public_role.as_deref(), Some("visitor"));
+    assert!(
+        w.s.apps
+            .effective_roles(w.team.id, app, None)
+            .await
+            .unwrap()
+            .is_empty(),
+        "a stored public role gives nothing while the app is not open to everyone"
+    );
+    // An owner opens the app: now anonymous visitors get the stored role.
+    w.s.apps
+        .update_settings(
+            &w.o(),
+            app,
+            SettingsInput {
+                access: Some(Access::Public),
+                ..Default::default()
+            },
+            None,
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        w.s.apps
+            .effective_roles(w.team.id, app, None)
+            .await
+            .unwrap(),
+        ["visitor"]
+    );
+
+    // The same app.yaml written by an agent, deployed and published by the owner: nothing.
+    let agent = w.owners_agent().await;
+    let agent_folder = w.folder("agent-role-only", &[("index.html", INDEX)]).await;
+    let yaml = w.file(agent_folder, "app.yaml", MANIFEST).await;
+    w.s.transfers
+        .put_content(
+            &agent,
+            yaml,
+            bytes::Bytes::from_static(ROLE_ONLY_MANIFEST),
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+    let app = w.app("Role Only Agent Yaml").await;
+    let d = w.deploy(&w.o(), app, agent_folder, None).await.unwrap();
+    let p = w.settled(app, d.id).await;
+    assert_eq!(p.state, DeploymentState::Ready, "{:?}", p.stages);
+    w.publish_live(&w.o(), app, p.id).await;
+    let s = w.access(app).await;
+    assert_eq!(s.access, Access::Platform);
+    assert_eq!(
+        s.public_role, None,
+        "an agent's app.yaml never sets public_role"
+    );
+
+    // An app already open to everyone before its first publish takes a person's role.
+    let app = w.app("Role Only Already Public").await;
+    w.s.apps
+        .update_settings(
+            &w.o(),
+            app,
+            SettingsInput {
+                access: Some(Access::Public),
+                ..Default::default()
+            },
+            None,
+        )
+        .await
+        .unwrap();
+    let p = w.preview(app, site, None).await;
+    w.publish_live(&w.m(), app, p.id).await;
+    let s = w.access(app).await;
+    assert_eq!(s.access, Access::Public);
+    assert_eq!(s.public_role.as_deref(), Some("visitor"));
+    assert_eq!(
+        w.s.apps
+            .effective_roles(w.team.id, app, None)
+            .await
+            .unwrap(),
+        ["visitor"]
+    );
+}

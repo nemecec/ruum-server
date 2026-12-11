@@ -1150,11 +1150,15 @@ webhook.
 
 A person can make a project public so that others can use the app, read its source and inspect its
 data, without writing anything through Ruum. The audience is `public` (anyone, no sign-in) or
-"anyone signed in to Ruum", with the role `view`: the app can be used (with its explicit
-`public_role`, or no role when none is set — never the app's `default` role, which is for people
-who have their own access to the app; decision 0010), the
-repo can be read (code, history, diffs), and the database answers read-only queries through the
-HTTP query API. Public apps need platform admin approval (decision 22).
+"anyone signed in to Ruum", with the role `view`: the app can be used, the repo can be read
+(code, history, diffs), and the database answers read-only queries through the HTTP query API. Public apps need platform admin approval (decision 22).
+
+App roles of the visitors (decision 0010): members keep their normal roles. With the audience
+`public` the app is `access: public`, and every visitor who is not a member (anonymous visitors
+and signed-in outsiders) gets the app's explicit `public_role` while it is active in the live
+manifest, or no role when none is set. With "anyone signed in to Ruum" the app stays
+`access: platform`, so signed-in outsiders get no app role. The app's `default` role is only for
+people with their own access to the app; it is never given to the public.
 
 **Secrets stay hidden by construction.** App secrets are never in the code or the archive; the
 manifest lists only their names and how each one is made, and the values are **write-only** in

@@ -381,10 +381,17 @@ impl CoreCache {
         Ok(res)
     }
 
-    /// Forgets cached deployment and live deployment answers for an app.
+    /// Forgets cached deployment, live deployment, session and agent answers for an app: they
+    /// carry the app's `access`, approval and roles, the `public_role` included (card
+    /// PUBROLE-1; Kimi's re-review finding 3). Only the journal hook calls it; the gateway has
+    /// no journal feed in production yet (backlog T-190), so there [`CHECK_TTL`] bounds a change.
     pub fn invalidate_live_app(&self, tenant: TenantId, app: NodeId) {
         self.deployments.retain(|k| (k.0, k.1) != (tenant, app));
         self.live_deployments.retain(|k| *k != (tenant, app));
+        self.sessions
+            .retain(|(_, b)| (b.tenant_id, b.app_id) != (tenant, app));
+        self.agents
+            .retain(|(_, b)| (b.tenant_id, b.app_id) != (tenant, app));
     }
 
     pub fn invalidate_domain_miss(&self, host: &str) {
@@ -543,6 +550,26 @@ mod tests {
         c.session(&b, "s1").await.unwrap();
         assert_eq!(core.sessions.load(Ordering::SeqCst), 4);
         assert!(CHECK_TTL <= Duration::from_secs(5));
+    }
+
+    /// A change of an app's settings (its `public_role` among them) drops the cached sessions
+    /// of that app, so a signed-in visitor's roles are asked again; other apps keep theirs
+    /// (Kimi's re-review of PUBROLE-1, finding 3).
+    #[tokio::test]
+    async fn an_app_invalidation_forgets_the_sessions_of_that_app_only() {
+        let core = std::sync::Arc::new(Counting::default());
+        core.allowed.store(true, Ordering::SeqCst);
+        let c = CoreCache::new(core.clone());
+        let b = AppBinding::live(TenantId::new(), NodeId::new());
+        let other = AppBinding::live(b.tenant_id, NodeId::new());
+        c.session(&b, "s1").await.unwrap();
+        c.session(&other, "s1").await.unwrap();
+        assert_eq!(core.sessions.load(Ordering::SeqCst), 2);
+        c.invalidate_live_app(b.tenant_id, b.app_id);
+        c.session(&b, "s1").await.unwrap();
+        assert_eq!(core.sessions.load(Ordering::SeqCst), 3);
+        c.session(&other, "s1").await.unwrap();
+        assert_eq!(core.sessions.load(Ordering::SeqCst), 3);
     }
 
     fn info(revoked: bool) -> PartnerKeyInfo {

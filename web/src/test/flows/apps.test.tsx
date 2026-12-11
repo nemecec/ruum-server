@@ -872,4 +872,40 @@ describe('public role of a public app (card PUBROLE-1)', () => {
       expect(s.settings.public_role).toBe('member')
     })
   })
+
+  it('says an already public app opens to everyone at its first publish and names the role (Kimi re-review, finding 4)', async () => {
+    approve(true)
+    const s = appState(appIds.app)
+    s.settings = { ...s.settings, access: 'public', public_role: null }
+    s.deployments = s.deployments.filter((d) => d.environment === 'preview')
+    s.liveId = null
+    s.deployments[0].manifest = {
+      runtime: 'static',
+      public_role: 'member',
+      roles: { member: { description: 'Can log hours.', default: true } },
+    }
+    // An agent's preview: the app still opens to everyone, but app.yaml's role does not apply.
+    s.deployments[0].created_by = { actor: { kind: 'agent', id: ids.ada, display_name: 'Claude' }, on_behalf_of: ids.ada }
+    const first = renderApp(app)
+    await first.user.click(await screen.findByRole('button', { name: 'Publish Sortable plant list' }))
+    const d1 = await dialog(/^Publish .*\?$/)
+    expect(await within(d1).findByText(/Garden planner is open to everyone, so anyone with the address/)).toBeInTheDocument()
+    expect(within(d1).getByText('Visitors without an account get no role.')).toBeInTheDocument()
+    await first.user.click(within(d1).getByRole('button', { name: 'Cancel' }))
+    first.unmount()
+
+    // A person's preview: the dialog names app.yaml's role, and the publish stores it.
+    s.deployments[0].created_by = byUser()
+    const second = renderApp(app)
+    await second.user.click(await screen.findByRole('button', { name: 'Publish Sortable plant list' }))
+    const d2 = await dialog(/^Publish .*\?$/)
+    expect(await within(d2).findByText('Visitors without an account get the role member.')).toBeInTheDocument()
+    expect(within(d2).getByText(/Garden planner is open to everyone, so anyone with the address/)).toBeInTheDocument()
+    await second.user.click(within(d2).getByRole('button', { name: 'Publish' }))
+    expect(await screen.findByText('Garden planner is live! Version 1.')).toBeInTheDocument()
+    await waitFor(() => {
+      expect(s.settings.access).toBe('public')
+      expect(s.settings.public_role).toBe('member')
+    })
+  })
 })
