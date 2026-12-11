@@ -1,4 +1,4 @@
-//! Postgres publication store (`project_publications`, migrations 0011 and 0035).
+//! Postgres publication store (`project_publications`, migrations 0011 and 0039).
 //!
 //! Every write runs in one transaction with `ruum.tenant_id` set (forced row-level security):
 //! locks the project folder row, checks `If-Match`, re-verifies that every published item is
