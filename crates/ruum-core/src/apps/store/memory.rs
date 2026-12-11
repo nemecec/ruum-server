@@ -763,6 +763,24 @@ impl AppStore for MemoryAppStore {
         Ok(self.st().apps.keys().filter(|(t, _)| *t == tenant).count() as u32)
     }
 
+    async fn list_app_ids(
+        &self,
+        tenant: TenantId,
+        after: Option<NodeId>,
+        limit: u32,
+    ) -> Result<Vec<NodeId>> {
+        let mut ids: Vec<NodeId> = self
+            .st()
+            .apps
+            .keys()
+            .filter(|(t, n)| *t == tenant && after.is_none_or(|a| *n > a))
+            .map(|(_, n)| *n)
+            .collect();
+        ids.sort();
+        ids.truncate(limit as usize);
+        Ok(ids)
+    }
+
     async fn update_settings(
         &self,
         ctx: &Context,

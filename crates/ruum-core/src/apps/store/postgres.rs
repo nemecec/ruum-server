@@ -1263,6 +1263,26 @@ impl AppStore for PgAppStore {
         Ok(n.max(0) as u32)
     }
 
+    async fn list_app_ids(
+        &self,
+        tenant: TenantId,
+        after: Option<NodeId>,
+        limit: u32,
+    ) -> Result<Vec<NodeId>> {
+        let mut tx = begin_tenant(&self.pool, tenant).await?;
+        let ids: Vec<Uuid> = sqlx::query_scalar(
+            "select node_id from apps where tenant_id = $1 \
+             and ($2::uuid is null or node_id > $2) order by node_id limit $3",
+        )
+        .bind(tenant)
+        .bind(after)
+        .bind(i64::from(limit))
+        .fetch_all(&mut *tx)
+        .await?;
+        tx.commit().await?;
+        Ok(ids.into_iter().map(NodeId).collect())
+    }
+
     async fn update_settings(
         &self,
         ctx: &Context,
