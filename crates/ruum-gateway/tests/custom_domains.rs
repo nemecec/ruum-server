@@ -153,6 +153,7 @@ async fn custom_domain_activates_serves_and_stops_on_removal() {
                 },
                 manifest: Some(serde_json::json!({ "runtime": "static" })),
                 stages: serde_json::json!([]),
+                migrations: serde_json::json!([]),
                 published_from: None,
                 expires_at: None,
                 image_digest: None,
@@ -164,6 +165,7 @@ async fn custom_domain_activates_serves_and_stops_on_removal() {
                 restored_from: None,
                 rollback_of: None,
                 approval_id: None,
+                migrations_applied: 0,
             },
         )
         .await
