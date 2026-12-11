@@ -873,7 +873,7 @@ impl AppStore for MemoryAppStore {
         let release = d.is_release().then(|| release_version(ctx, &d, None, now));
         let row = insert_row(&mut st, ctx, &d, release.as_ref().map(|(v, _)| v.id), now)?;
         if let Some((v, _)) = release {
-            switch_live(&mut st, tenant, &row, now);
+            switch_live(&mut st, tenant, &row, DeploymentState::Superseded, now);
             st.versions
                 .entry((tenant, d.app_node_id))
                 .or_default()

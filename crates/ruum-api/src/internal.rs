@@ -215,9 +215,7 @@ pub mod gateway {
     use axum::response::{IntoResponse, Response};
     use axum::routing::post;
     use ruum_core::apps::settings::{Access, WidgetPosition};
-    use ruum_core::apps::store::{
-        DeploymentState, Environment, GatewayMetricDelta, floor_minute,
-    };
+    use ruum_core::apps::store::{DeploymentState, Environment, GatewayMetricDelta, floor_minute};
     use ruum_core::authz::{ObjectRef, Role, SubjectRef};
     use ruum_core::identity::app_sign_in::wire::{
         ActivateDomainAnswer, ActivateDomainQuery, AgentAnswer, AgentRequest, BrowserEventKind,

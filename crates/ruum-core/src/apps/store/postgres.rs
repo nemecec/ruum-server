@@ -1370,7 +1370,16 @@ impl AppStore for PgAppStore {
         }
         let row = insert_row(&mut tx, ctx, &d, release.as_ref().map(|(v, _)| v.id), now).await?;
         if release.is_some() {
-            switch_live(&mut tx, tenant, d.app_node_id, d.id, previous, now).await?;
+            switch_live(
+                &mut tx,
+                tenant,
+                d.app_node_id,
+                d.id,
+                previous,
+                DeploymentState::Superseded,
+                now,
+            )
+            .await?;
         }
         tx.commit().await?;
         Ok(row)
@@ -2157,7 +2166,16 @@ impl AppStore for PgAppStore {
         } else {
             DeploymentState::Superseded
         };
-        switch_live(&mut tx, tenant, d.app_node_id, d.id, live, replaced_state, now).await?;
+        switch_live(
+            &mut tx,
+            tenant,
+            d.app_node_id,
+            d.id,
+            live,
+            replaced_state,
+            now,
+        )
+        .await?;
         // Update post-publish rollback watches atomically with the live switch (card W-3c).
         if let Some(rb) = auto_rb
             && let Some(old) = live

@@ -24,30 +24,28 @@
 //!   migrations (W-3a-m), automatic rollback **never** undoes a migration and **never** switches
 //!   back automatically: it marks the watch `migration_blocked` and opens an issue with actor
 //!   `the app` explaining what happened.
-//! - Otherwise, under the app's live-switch lock, it publishes the previous live deployment with
+//! - Otherwise it publishes the previous live deployment the way a person's rollback does
+//!   ([`super::AppService::go_live_as`], under the app's live switch) with
 //!   actor `the app` (`{kind: app, id: <app node>}`, `on_behalf_of: null`), marks the replaced
 //!   deployment `rolled_back`, writes `app.rolled_back` (`error_rate` or `failed_check`), stops
 //!   the broken sandbox instance, and opens an issue with actor `the app`.
 
-use super::deployments::{fail_closed, node22, stages};
 use super::store::{
-    self, AppRow, DeploymentRow, DeploymentState, Environment, GatewayMetricTotals, NewDeployment,
-    Release, ReleaseKind, RollbackDetails, RollbackReason, RollbackWatch, RollbackWatchState,
-    floor_minute,
+    self, DeploymentRow, Environment, GatewayMetricTotals, ReleaseKind, RollbackDetails,
+    RollbackReason, RollbackWatch, RollbackWatchState, floor_minute,
 };
-use super::AppService;
 use crate::actor::{Actor, Context, PrincipalKind, PrincipalRef};
 use crate::error::{Error, Result};
-use crate::ids::{NodeId, PrincipalId, TenantId};
 use crate::identity::app_sign_in::AppEnv;
 use crate::identity::app_sign_in::wire::UpstreamQuery;
+use crate::ids::{NodeId, PrincipalId, TenantId};
 use crate::issues::{IssueSource, PlatformIssue};
 use crate::runtime::{
     Environment as RuntimeEnv, ExitReason, ExitStatus, Health, InstanceId, InstanceState,
     WorkloadIdentity,
 };
 use crate::services::Services;
-use serde_json::{Map, Value, json};
+use serde_json::{Map, Value};
 use std::time::Duration;
 use time::OffsetDateTime;
 use uuid::Uuid;
@@ -220,7 +218,8 @@ pub fn evaluate_error_rate(
     }
     let after_rate = after.error_rate();
     let before_rate = before.error_rate();
-    if after_rate > cfg.min_error_rate && after_rate >= before_rate * factor {
+    // "At least `factor` times": a rounding error of the product never decides (0.05 * 3).
+    if after_rate > cfg.min_error_rate && after_rate + 1e-12 >= before_rate * factor {
         Some(RollbackTrigger::ErrorRate {
             before_requests: before.requests,
             before_errors: before.errors_5xx,
@@ -407,69 +406,33 @@ pub async fn evaluate_watch(
     let (tenant, app) = (watch.tenant_id, watch.app_node_id);
 
     let Some(app_row) = store.get_app(tenant, app).await? else {
-        let _ = store
-            .resolve_rollback_watch(
-                tenant,
-                watch.deployment_id,
-                RollbackWatchState::Superseded,
-                now,
-                None,
-                None,
-                None,
-            )
-            .await?;
-        return Ok(WatchOutcome::Superseded);
+        return resolve(&**store, watch, RollbackWatchState::Superseded, now).await;
     };
     if app_row.live_deployment_id != Some(watch.deployment_id)
         || app_in_trash(services, tenant, app).await?
     {
-        let _ = store
-            .resolve_rollback_watch(
-                tenant,
-                watch.deployment_id,
-                RollbackWatchState::Superseded,
-                now,
-                None,
-                None,
-                None,
-            )
-            .await?;
-        return Ok(WatchOutcome::Superseded);
+        return resolve(&**store, watch, RollbackWatchState::Superseded, now).await;
     }
     if !app_row.settings.auto_rollback.enabled {
         if now >= watch.watch_until {
-            let _ = store
-                .resolve_rollback_watch(
-                    tenant,
-                    watch.deployment_id,
-                    RollbackWatchState::Passed,
-                    now,
-                    None,
-                    None,
-                    None,
-                )
-                .await?;
-            return Ok(WatchOutcome::Passed);
+            return resolve(&**store, watch, RollbackWatchState::Passed, now).await;
         }
         return Ok(WatchOutcome::Disabled);
     }
-    let Some(live_dep) = store.get_deployment(tenant, app, watch.deployment_id).await? else {
-        let _ = store
-            .resolve_rollback_watch(
-                tenant,
-                watch.deployment_id,
-                RollbackWatchState::Superseded,
-                now,
-                None,
-                None,
-                None,
-            )
-            .await?;
-        return Ok(WatchOutcome::Superseded);
+    let Some(live_dep) = store
+        .get_deployment(tenant, app, watch.deployment_id)
+        .await?
+    else {
+        return resolve(&**store, watch, RollbackWatchState::Superseded, now).await;
     };
 
     // Check server-side signals only: runtime crashes/health, then gateway 5xx error rate.
-    let mut trigger = check_runtime_signals(services, watch, &live_dep, cfg).await?;
+    // The runtime is read only inside the window; the 5xx counts stop at its end.
+    let mut trigger = if now < watch.watch_until {
+        check_runtime_signals(services, watch, &live_dep, cfg).await?
+    } else {
+        None
+    };
     if trigger.is_none() {
         let before_from = floor_minute(watch.published_at - BASELINE_WINDOW);
         let before_to = floor_minute(watch.published_at);
@@ -505,82 +468,30 @@ pub async fn evaluate_watch(
 
     let Some(trigger) = trigger else {
         if now >= watch.watch_until {
-            let _ = store
-                .resolve_rollback_watch(
-                    tenant,
-                    watch.deployment_id,
-                    RollbackWatchState::Passed,
-                    now,
-                    None,
-                    None,
-                    None,
-                )
-                .await?;
-            return Ok(WatchOutcome::Passed);
+            return resolve(&**store, watch, RollbackWatchState::Passed, now).await;
         }
         return Ok(WatchOutcome::StillWatching);
     };
 
-    // Threshold crossed: serialize under the app's live-switch lock and re-verify everything
-    // so concurrent replicas, manual publishes, setting changes or trashing never race.
-    let _switch = services.apps.lock_live_switch(tenant, app).await?;
-    let Some(fresh_watch) = store.get_rollback_watch(tenant, watch.deployment_id).await? else {
+    // Threshold crossed. The watch is read again: a release since the first read resolved it.
+    // The rollback itself runs as a person's rollback does ([`AppService::go_live_as`]): under
+    // the app's live switch it refuses when the live deployment changed or the setting was
+    // turned off meanwhile, and the store marks this watch `rolled_back` in the transaction of
+    // the switch, so two server replicas never roll back twice.
+    let Some(fresh_watch) = store
+        .get_rollback_watch(tenant, watch.deployment_id)
+        .await?
+    else {
         return Ok(WatchOutcome::Superseded);
     };
     if fresh_watch.state != RollbackWatchState::Watching {
         return Ok(WatchOutcome::Superseded);
     }
-    let Some(app_row) = store.get_app(tenant, app).await? else {
-        let _ = store
-            .resolve_rollback_watch(
-                tenant,
-                watch.deployment_id,
-                RollbackWatchState::Superseded,
-                now,
-                None,
-                None,
-                None,
-            )
-            .await?;
-        return Ok(WatchOutcome::Superseded);
-    };
-    if app_row.live_deployment_id != Some(watch.deployment_id)
-        || app_in_trash(services, tenant, app).await?
-    {
-        let _ = store
-            .resolve_rollback_watch(
-                tenant,
-                watch.deployment_id,
-                RollbackWatchState::Superseded,
-                now,
-                None,
-                None,
-                None,
-            )
-            .await?;
-        return Ok(WatchOutcome::Superseded);
-    }
-    if !app_row.settings.auto_rollback.enabled {
-        return Ok(WatchOutcome::Disabled);
-    }
-    let (Some(live_dep), Some(prev_dep)) = (
-        store.get_deployment(tenant, app, watch.deployment_id).await?,
-        store
-            .get_deployment(tenant, app, watch.previous_deployment_id)
-            .await?,
-    ) else {
-        let _ = store
-            .resolve_rollback_watch(
-                tenant,
-                watch.deployment_id,
-                RollbackWatchState::Superseded,
-                now,
-                None,
-                None,
-                None,
-            )
-            .await?;
-        return Ok(WatchOutcome::Superseded);
+    let Some(prev_dep) = store
+        .get_deployment(tenant, app, watch.previous_deployment_id)
+        .await?
+    else {
+        return resolve(&**store, watch, RollbackWatchState::Superseded, now).await;
     };
 
     // W-3a-m rule: never undo a database migration automatically; if the new version (or any
@@ -601,7 +512,7 @@ pub async fn evaluate_watch(
             &trigger,
         )
         .await?;
-        let _ = store
+        store
             .resolve_rollback_watch(
                 tenant,
                 watch.deployment_id,
@@ -618,12 +529,25 @@ pub async fn evaluate_watch(
         });
     }
 
-    // Perform the automatic rollback as actor "the app" (already holding `_switch`).
-    match services
+    let (error_rate_before, error_rate_after) = trigger.error_rates();
+    let released = services
         .apps
-        .auto_rollback_under_switch(&app_row, &live_dep, &prev_dep, &trigger)
-        .await
-    {
+        .go_live_as(
+            &app_actor_context(tenant, app),
+            &app_row,
+            &prev_dep,
+            ReleaseKind::Rollback,
+            prev_dep.version_id,
+            None,
+            false,
+            Some(RollbackDetails {
+                reason: trigger.reason(),
+                error_rate_before,
+                error_rate_after,
+            }),
+        )
+        .await;
+    let e = match released {
         Ok(released) => {
             // Stop the broken deployment's sandbox instance promptly (best-effort).
             stop_broken_instance(services, &fresh_watch).await;
@@ -664,61 +588,110 @@ pub async fn evaluate_watch(
                     "could not link rollback issue to watch row"
                 );
             }
-            Ok(WatchOutcome::RolledBack {
+            return Ok(WatchOutcome::RolledBack {
                 to_deployment_id: released.deployment.id,
                 issue_node_id,
                 trigger,
-            })
+            });
         }
-        Err(Error::Api(api_err))
-            if api_err.retry_after.is_none()
-                && !matches!(
-                    api_err.code,
+        Err(e) => e,
+    };
+
+    // The rollback did not run. A release or a setting change since the first read explains
+    // it: nothing to report.
+    match store.get_app(tenant, app).await? {
+        Some(a) if a.live_deployment_id == Some(watch.deployment_id) => {
+            if !a.settings.auto_rollback.enabled {
+                return Ok(WatchOutcome::Disabled);
+            }
+        }
+        _ => return resolve(&**store, watch, RollbackWatchState::Superseded, now).await,
+    }
+    // A passing failure (a busy switch, the build slots of the workspace, an outage) is tried
+    // again on the next round, for at most one more watch window.
+    if is_transient(&e) && now < watch.watch_until + store::ROLLBACK_WATCH_WINDOW {
+        return Err(e);
+    }
+    let reason = match &e {
+        Error::Api(a) => format!("{}: {}", a.code.as_str(), a.message),
+        _ => "the rollback failed on the server".to_string(),
+    };
+    let issue_node_id = match open_rollback_issue(
+        services,
+        &fresh_watch,
+        IssueKind::RollbackBlocked { reason: &reason },
+        &trigger,
+    )
+    .await
+    {
+        Ok(id) => id,
+        Err(e) => {
+            tracing::warn!(
+                target: "ruum::apps",
+                tenant = %tenant,
+                app = %app,
+                error = %e,
+                "could not open issue for blocked automatic rollback"
+            );
+            None
+        }
+    };
+    store
+        .resolve_rollback_watch(
+            tenant,
+            watch.deployment_id,
+            RollbackWatchState::RollbackBlocked,
+            now,
+            Some(&reason),
+            issue_node_id,
+            None,
+        )
+        .await?;
+    Ok(WatchOutcome::RollbackBlocked {
+        issue_node_id,
+        trigger,
+        reason,
+    })
+}
+
+/// Whether a failed rollback may pass on its own: retried instead of reported.
+fn is_transient(e: &Error) -> bool {
+    match e {
+        Error::Api(a) => {
+            a.retry_after.is_some()
+                || matches!(
+                    a.code,
                     crate::error::ErrorCode::Unavailable
                         | crate::error::ErrorCode::RateLimited
                         | crate::error::ErrorCode::Internal
-                ) =>
-        {
-            let reason = format!("{}: {}", api_err.code.as_str(), api_err.message);
-            let issue_node_id = match open_rollback_issue(
-                services,
-                &fresh_watch,
-                IssueKind::RollbackBlocked { reason: &reason },
-                &trigger,
-            )
-            .await
-            {
-                Ok(id) => id,
-                Err(e) => {
-                    tracing::warn!(
-                        target: "ruum::apps",
-                        tenant = %tenant,
-                        app = %app,
-                        error = %e,
-                        "could not open issue for blocked automatic rollback"
-                    );
-                    None
-                }
-            };
-            let _ = store
-                .resolve_rollback_watch(
-                    tenant,
-                    watch.deployment_id,
-                    RollbackWatchState::RollbackBlocked,
-                    now,
-                    Some(&reason),
-                    issue_node_id,
-                    None,
                 )
-                .await?;
-            Ok(WatchOutcome::RollbackBlocked {
-                issue_node_id,
-                trigger,
-                reason,
-            })
         }
-        Err(e) => Err(e),
+        _ => true,
     }
+}
+
+/// Moves `watch` to `state` (when it still watches) and answers the matching outcome.
+async fn resolve(
+    store: &dyn store::AppStore,
+    watch: &RollbackWatch,
+    state: RollbackWatchState,
+    now: OffsetDateTime,
+) -> Result<WatchOutcome> {
+    store
+        .resolve_rollback_watch(
+            watch.tenant_id,
+            watch.deployment_id,
+            state,
+            now,
+            None,
+            None,
+            None,
+        )
+        .await?;
+    Ok(match state {
+        RollbackWatchState::Passed => WatchOutcome::Passed,
+        _ => WatchOutcome::Superseded,
+    })
 }
 
 async fn stop_broken_instance(services: &Services, watch: &RollbackWatch) {
@@ -760,7 +733,12 @@ async fn open_rollback_issue(
 ) -> Result<Option<NodeId>> {
     let (tenant, app) = (watch.tenant_id, watch.app_node_id);
     let fp = rollback_fingerprint(watch.deployment_id);
-    if let Some(existing) = services.issues.store().error_group(tenant, app, &fp).await? {
+    if let Some(existing) = services
+        .issues
+        .store()
+        .error_group(tenant, app, &fp)
+        .await?
+    {
         return Ok(Some(existing.node_id));
     }
     let Some(folder) = services
@@ -872,10 +850,7 @@ async fn open_rollback_issue(
 }
 
 /// Evaluates all currently active rollback watches once and prunes expired gateway metric buckets.
-pub async fn evaluate_once(
-    services: &Services,
-    cfg: &AutoRollbackConfig,
-) -> Result<RollbackRound> {
+pub async fn evaluate_once(services: &Services, cfg: &AutoRollbackConfig) -> Result<RollbackRound> {
     let now = crate::now();
     let watches = services
         .apps
@@ -960,195 +935,6 @@ pub async fn run_watcher(services: Services, every: Duration) {
         tick.tick().await;
         if let Err(e) = evaluate_once(&services, &cfg).await {
             tracing::warn!(target: "ruum::apps", error = %e, "the automatic rollback watcher failed");
-        }
-    }
-}
-
-impl AppService {
-    /// Executes an automatic rollback to `prev_dep` while the caller already holds
-    /// [`Self::lock_live_switch`] for `(app.tenant_id, app.node_id)`.
-    pub(super) async fn auto_rollback_under_switch(
-        &self,
-        app: &AppRow,
-        live_dep: &DeploymentRow,
-        prev_dep: &DeploymentRow,
-        trigger: &RollbackTrigger,
-    ) -> Result<store::Released> {
-        let ctx = app_actor_context(app.tenant_id, app.node_id);
-        let manifest = prev_dep.manifest.clone().ok_or_else(|| {
-            Error::Internal(format!("deployment {} has no manifest", prev_dep.id))
-        })?;
-        fail_closed(&manifest, self.node22().is_some(), self.secrets().is_some())?;
-        self.prepare_secrets(&ctx, app.node_id, &manifest, Environment::Live)
-            .await?;
-        let server = node22::is_server(&manifest);
-        let image_digest = if server {
-            Some(prev_dep.image_digest.clone().ok_or_else(|| {
-                Error::Api(
-                    crate::error::ApiError::new(
-                        crate::error::ErrorCode::Conflict,
-                        "the previous deployment has no image",
-                    )
-                    .with_hint("deploy a new preview"),
-                )
-            })?)
-        } else {
-            None
-        };
-        let planned = self
-            .check_auto_rollback_bindings(&ctx, app.node_id, &manifest)
-            .await?;
-        let before = live_dep.manifest.clone();
-        let id = Uuid::now_v7();
-        let index = if server {
-            None
-        } else {
-            let _sites = self
-                .lock_sites(ctx.tenant, false, super::static_gc::SITE_LOCK_WAIT)
-                .await?;
-            let free = self.static_free_bytes(ctx.tenant).await?;
-            Some(
-                self.deps
-                    .sites
-                    .copy_site_within(ctx.tenant, prev_dep.id, id, Some(free))
-                    .await?,
-            )
-        };
-        let (error_rate_before, error_rate_after) = trigger.error_rates();
-        let checked = async {
-            self.prepare_secrets(&ctx, app.node_id, &manifest, Environment::Live)
-                .await?;
-            self.follow_live_secrets(&ctx, app.node_id, &manifest, false)
-                .await?;
-            if let Some(index) = &index {
-                let image = index.image()?;
-                stages::start_static(
-                    &*self.deps.runtime,
-                    ctx.tenant,
-                    app.node_id,
-                    id,
-                    RuntimeEnv::Live,
-                    image,
-                )
-                .await
-                .map_err(|e| {
-                    Error::Internal(format!("the runtime refused the image: {}", e.message))
-                })?;
-                let check = stages::check_site(index, &manifest);
-                if !check.passed {
-                    return Err(Error::Api(
-                        crate::error::ApiError::new(
-                            crate::error::ErrorCode::Conflict,
-                            "the previous site does not pass its check",
-                        )
-                        .with_hint("deploy a new preview"),
-                    ));
-                }
-            }
-            for hook in self.live_hooks() {
-                hook.live_changed(
-                    ctx.tenant,
-                    app.node_id,
-                    before.as_ref(),
-                    &manifest,
-                    &ctx.actor,
-                )
-                .await?;
-            }
-            self.revoke_unplanned_live(&ctx, app.node_id, &planned)
-                .await?;
-            let now = crate::now();
-            let d = NewDeployment {
-                image_digest: image_digest.clone(),
-                id,
-                app_node_id: app.node_id,
-                environment: Environment::Live,
-                state: DeploymentState::Live,
-                short_id: super::slugs::short_id(),
-                label: prev_dep.label.clone(),
-                draft: None,
-                source: prev_dep.source.clone(),
-                archive: prev_dep.archive.clone(),
-                manifest: Some(manifest.clone()),
-                stages: stages::release(now, !planned.is_empty(), server, false),
-                migrations: json!([]),
-                published_from: Some(prev_dep.id),
-                new_chunks: Vec::new(),
-                expires_at: None,
-            };
-            self.deps
-                .store
-                .release(
-                    &ctx,
-                    d,
-                    Release {
-                        kind: ReleaseKind::Rollback,
-                        expected_live: Some(live_dep.id),
-                        restored_from: prev_dep.version_id,
-                        rollback_of: Some(prev_dep.id),
-                        approval_id: None,
-                        migrations_applied: 0,
-                        rollback: Some(RollbackDetails {
-                            reason: trigger.reason(),
-                            error_rate_before,
-                            error_rate_after,
-                        }),
-                    },
-                )
-                .await
-        }
-        .await;
-        match checked {
-            Ok(r) => {
-                if let Err(e) = self
-                    .sync_live_bindings(&ctx, app.node_id, r.deployment.id, &planned)
-                    .await
-                {
-                    tracing::error!(
-                        tenant = %ctx.tenant,
-                        app = %app.node_id,
-                        error = %e,
-                        "the live bindings of an automatic rollback could not be written"
-                    );
-                }
-                if let Err(e) = self
-                    .follow_live_secrets(&ctx, app.node_id, &manifest, true)
-                    .await
-                {
-                    tracing::warn!(
-                        tenant = %ctx.tenant,
-                        app = %app.node_id,
-                        error = %e,
-                        "the secret schedules of an automatic rollback could not be ended"
-                    );
-                }
-                self.notify_changed();
-                Ok(r)
-            }
-            Err(e) => {
-                self.repair_after_failed_switch(ctx.tenant, app.node_id)
-                    .await;
-                if let Some(live) = before.as_ref()
-                    && let Err(r) = self.follow_live_secrets(&ctx, app.node_id, live, true).await
-                {
-                    tracing::error!(
-                        tenant = %ctx.tenant,
-                        app = %app.node_id,
-                        error = %r,
-                        "the secret options of the live release could not be put back"
-                    );
-                }
-                if index.is_some()
-                    && let Err(d) = self.deps.sites.delete_index(ctx.tenant, id).await
-                {
-                    tracing::warn!(
-                        tenant = %ctx.tenant,
-                        error = %d,
-                        "could not delete an unused site index after failed automatic rollback"
-                    );
-                }
-                Err(e)
-            }
         }
     }
 }

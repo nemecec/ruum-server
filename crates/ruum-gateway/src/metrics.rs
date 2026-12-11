@@ -107,14 +107,16 @@ impl DeploymentMetrics {
         let map = self.counts.lock().unwrap_or_else(|e| e.into_inner());
         map.iter()
             .filter(|(_, c)| c.requests > 0)
-            .map(|((tenant_id, app_id, deployment_id), c)| GatewayMetricSample {
-                tenant_id: *tenant_id,
-                app_id: *app_id,
-                deployment_id: *deployment_id,
-                requests: c.requests,
-                upstream_5xx: c.upstream_5xx,
-                gateway_5xx: c.gateway_5xx,
-            })
+            .map(
+                |((tenant_id, app_id, deployment_id), c)| GatewayMetricSample {
+                    tenant_id: *tenant_id,
+                    app_id: *app_id,
+                    deployment_id: *deployment_id,
+                    requests: c.requests,
+                    upstream_5xx: c.upstream_5xx,
+                    gateway_5xx: c.gateway_5xx,
+                },
+            )
             .collect()
     }
 
@@ -123,14 +125,16 @@ impl DeploymentMetrics {
         let mut map = self.counts.lock().unwrap_or_else(|e| e.into_inner());
         map.drain()
             .filter(|(_, c)| c.requests > 0)
-            .map(|((tenant_id, app_id, deployment_id), c)| GatewayMetricSample {
-                tenant_id,
-                app_id,
-                deployment_id,
-                requests: c.requests,
-                upstream_5xx: c.upstream_5xx,
-                gateway_5xx: c.gateway_5xx,
-            })
+            .map(
+                |((tenant_id, app_id, deployment_id), c)| GatewayMetricSample {
+                    tenant_id,
+                    app_id,
+                    deployment_id,
+                    requests: c.requests,
+                    upstream_5xx: c.upstream_5xx,
+                    gateway_5xx: c.gateway_5xx,
+                },
+            )
             .collect()
     }
 

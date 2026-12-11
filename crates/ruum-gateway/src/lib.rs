@@ -273,9 +273,8 @@ impl Gateway {
             if chunk.is_empty() {
                 break;
             }
-            let report = ruum_core::identity::app_sign_in::wire::GatewayMetricsReport {
-                samples: chunk,
-            };
+            let report =
+                ruum_core::identity::app_sign_in::wire::GatewayMetricsReport { samples: chunk };
             match self.core.inner().report_metrics(&report).await {
                 Ok(()) => sent += report.samples.len(),
                 Err(e) => {
