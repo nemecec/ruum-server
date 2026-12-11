@@ -31,7 +31,8 @@ import {
 } from '../../ui'
 import type { App, AppBinding, Deployment } from './api'
 import { deploymentChanges } from './changes'
-import { deploymentTitle, versionNumbers } from './useAppData'
+import { versionNumbers } from './status'
+import { deploymentTitle } from './useAppData'
 
 function previewChangingAccess(app: App, deployments: Deployment[]): Deployment | null {
   const live = app.live_deployment

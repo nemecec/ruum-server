@@ -84,7 +84,7 @@ export function BackupsTab({
           ) : pitrWindow ? (
             <Text tone="muted">{t('database.backups.since', { time: formatShortDate(pitrWindow.earliest) })}</Text>
           ) : (
-            <Note>{t('database.backups.noPitr')}</Note>
+            points.firstPage && <Note>{t('database.backups.noPitr')}</Note>
           )}
 
           <Loaded state={points} skeleton={3}>
@@ -123,7 +123,6 @@ export function BackupsTab({
             )}
           </Loaded>
           <LoadMore state={points} />
-          {Boolean(points.staleError) && <ErrorNote error={points.staleError} onRetry={points.reload} />}
 
           <Text tone="muted" size="sm">
             {t('database.backups.retention')}

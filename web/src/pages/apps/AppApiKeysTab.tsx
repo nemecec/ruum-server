@@ -3,7 +3,7 @@
 // manifest (showing the secret once in SecretBox and clearing it on dialog close), and revokes
 // active keys with confirmation. The secret is never logged or stored outside the open dialog.
 
-import { useEffect, useState, type FormEvent } from 'react'
+import { useState, type FormEvent } from 'react'
 import { usePagedApi } from '../../api/usePagedApi'
 import { useTenant } from '../../app/tenant'
 import { formatDate, formatDay, formatNumber, formatWhen } from '../../components/format'
@@ -17,7 +17,6 @@ import {
   Code,
   ConfirmButton,
   Dialog,
-  ErrorNote,
   Field,
   Fieldset,
   List,
@@ -114,7 +113,6 @@ function ApiKeysManager({ app }: { app: App }) {
             )}
           </Loaded>
           <LoadMore state={keys} />
-          {Boolean(keys.staleError) && <ErrorNote error={keys.staleError} onRetry={keys.reload} />}
         </Stack>
       </Card>
       {creating && (
@@ -202,14 +200,9 @@ function CreateApiKeyDialog({
   const [expiresDays, setExpiresDays] = useState('90')
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState<unknown>()
-  // One-time secret: cleared on close and unmount; never logged or persisted.
+  // The one-time secret lives only in this dialog's state: the dialog unmounts when it closes, so
+  // the secret goes with it. It is never logged or written to storage.
   const [secret, setSecret] = useState<string | null>(null)
-
-  useEffect(() => {
-    return () => {
-      setSecret(null)
-    }
-  }, [])
 
   function handleClose() {
     if (busy) return
