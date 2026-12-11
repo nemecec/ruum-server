@@ -338,6 +338,137 @@ impl ReleaseKind {
     }
 }
 
+/// Why a rollback happened (`app.rolled_back.reason` in `app.rolled_back.schema.json`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum RollbackReason {
+    #[default]
+    Manual,
+    ErrorRate,
+    FailedCheck,
+}
+
+impl RollbackReason {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            RollbackReason::Manual => "manual",
+            RollbackReason::ErrorRate => "error_rate",
+            RollbackReason::FailedCheck => "failed_check",
+        }
+    }
+
+    /// True when the platform performed the rollback automatically (the replaced deployment's
+    /// state becomes `rolled_back` instead of `superseded`, `openapi.yaml`).
+    pub fn is_automatic(self) -> bool {
+        !matches!(self, RollbackReason::Manual)
+    }
+}
+
+/// Details of an automatic rollback carried into [`Release`] (card W-3c).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct RollbackDetails {
+    pub reason: RollbackReason,
+    pub error_rate_before: Option<f64>,
+    pub error_rate_after: Option<f64>,
+}
+
+/// How long after a publish the automatic rollback watches a new live deployment (15 minutes,
+/// `docs/STEP3.md`, `contracts/openapi.yaml`).
+pub const ROLLBACK_WATCH_WINDOW: time::Duration = time::Duration::minutes(15);
+
+/// The state of a post-publish automatic rollback watch (`app_rollback_watches.state`, card W-3c).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RollbackWatchState {
+    Watching,
+    RolledBack,
+    MigrationBlocked,
+    RollbackBlocked,
+    Passed,
+    Superseded,
+}
+
+impl RollbackWatchState {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            RollbackWatchState::Watching => "watching",
+            RollbackWatchState::RolledBack => "rolled_back",
+            RollbackWatchState::MigrationBlocked => "migration_blocked",
+            RollbackWatchState::RollbackBlocked => "rollback_blocked",
+            RollbackWatchState::Passed => "passed",
+            RollbackWatchState::Superseded => "superseded",
+        }
+    }
+
+    pub fn parse(s: &str) -> Option<Self> {
+        Some(match s {
+            "watching" => RollbackWatchState::Watching,
+            "rolled_back" => RollbackWatchState::RolledBack,
+            "migration_blocked" => RollbackWatchState::MigrationBlocked,
+            "rollback_blocked" => RollbackWatchState::RollbackBlocked,
+            "passed" => RollbackWatchState::Passed,
+            "superseded" => RollbackWatchState::Superseded,
+            _ => return None,
+        })
+    }
+}
+
+/// One row of `app_rollback_watches` (card W-3c).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RollbackWatch {
+    pub tenant_id: TenantId,
+    pub app_node_id: NodeId,
+    pub deployment_id: Uuid,
+    pub previous_deployment_id: Uuid,
+    pub published_at: OffsetDateTime,
+    pub watch_until: OffsetDateTime,
+    pub migrations_applied: i32,
+    pub state: RollbackWatchState,
+    pub crash_count: i32,
+    pub unhealthy_count: i32,
+    pub last_crashed_instance: Option<Uuid>,
+    pub resolved_at: Option<OffsetDateTime>,
+    pub reason: Option<String>,
+    pub issue_node_id: Option<NodeId>,
+    pub rolled_back_to_id: Option<Uuid>,
+}
+
+/// One minute-bucketed increment into `app_gateway_metrics` (card W-3c).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct GatewayMetricDelta {
+    pub tenant_id: TenantId,
+    pub app_node_id: NodeId,
+    pub deployment_id: Uuid,
+    pub bucket_at: OffsetDateTime,
+    pub requests: u64,
+    pub upstream_5xx: u64,
+    pub gateway_5xx: u64,
+}
+
+/// Summed server-side HTTP counts over a time window (card W-3c).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct GatewayMetricTotals {
+    pub requests: u64,
+    pub errors_5xx: u64,
+    pub gateway_5xx: u64,
+    pub upstream_5xx: u64,
+}
+
+impl GatewayMetricTotals {
+    /// Server-side 5xx error ratio in `0.0..=1.0`, or `0.0` with zero requests.
+    pub fn error_rate(self) -> f64 {
+        if self.requests == 0 {
+            0.0
+        } else {
+            (self.errors_5xx as f64 / self.requests as f64).clamp(0.0, 1.0)
+        }
+    }
+}
+
+/// Truncates `t` to the start of its UTC minute, for `app_gateway_metrics.bucket_at`.
+pub fn floor_minute(t: OffsetDateTime) -> OffsetDateTime {
+    let secs = t.unix_timestamp().div_euclid(60) * 60;
+    OffsetDateTime::from_unix_timestamp(secs).unwrap_or(t)
+}
+
 /// How [`AppStore::release`] writes a release.
 #[derive(Clone, Debug)]
 pub struct Release {
@@ -355,6 +486,8 @@ pub struct Release {
     pub approval_id: Option<Uuid>,
     /// How many new migrations ran on live databases during this release (W-3a-m).
     pub migrations_applied: usize,
+    /// Automatic rollback metadata (card W-3c); `None` for manual publishes and manual rollbacks.
+    pub rollback: Option<RollbackDetails>,
 }
 
 /// What [`AppStore::release`] wrote.
@@ -667,7 +800,7 @@ pub fn release_version(
 }
 
 /// The journal entries of a release, in order: `version.created` (or `version.restored`),
-/// `app.deployed`, and for a rollback `app.rolled_back` (reason `manual`).
+/// `app.deployed`, and for a rollback `app.rolled_back` (`manual`, `error_rate` or `failed_check`).
 pub fn release_entries(
     d: &NewDeployment,
     version: &Version,
@@ -713,14 +846,19 @@ pub fn release_entries(
     if r.kind == ReleaseKind::Rollback
         && let Some((from, _)) = previous
     {
+        let rb = r.rollback.unwrap_or(RollbackDetails {
+            reason: RollbackReason::Manual,
+            error_rate_before: None,
+            error_rate_after: None,
+        });
         out.push((
             EventType::AppRolledBack,
             serde_json::json!({
                 "from_deployment_id": from,
                 "to_deployment_id": d.id,
-                "reason": "manual",
-                "error_rate_before": null,
-                "error_rate_after": null,
+                "reason": rb.reason.as_str(),
+                "error_rate_before": rb.error_rate_before,
+                "error_rate_after": rb.error_rate_after,
             }),
         ));
     }
@@ -1490,6 +1628,76 @@ pub trait AppStore: Send + Sync {
         app: NodeId,
         limit: u32,
     ) -> Result<usize>;
+
+    // --------------------------------------------------------- automatic rollback (W-3c)
+
+    /// Records minute-bucketed server-side HTTP counts from `ruum-gateway` for live deployments
+    /// of `tenant` (`app_gateway_metrics`). Deltas for unknown, non-live or wrong-tenant
+    /// deployments or invalid counts (`upstream_5xx + gateway_5xx > requests`) are ignored.
+    /// Returns how many deltas were recorded.
+    async fn record_gateway_metrics(
+        &self,
+        tenant: TenantId,
+        deltas: &[GatewayMetricDelta],
+    ) -> Result<usize>;
+
+    /// Sums server-side HTTP counts of `(tenant, app)` over minute buckets in `[from, to]`
+    /// (inclusive). Optionally restricts to `deployment` or excludes `exclude_deployment`.
+    async fn gateway_metric_totals(
+        &self,
+        tenant: TenantId,
+        app: NodeId,
+        deployment: Option<Uuid>,
+        exclude_deployment: Option<Uuid>,
+        from: OffsetDateTime,
+        to: OffsetDateTime,
+    ) -> Result<GatewayMetricTotals>;
+
+    /// Deletes rows of `app_gateway_metrics` older than `before` across tenants (platform job).
+    async fn prune_gateway_metrics(&self, before: OffsetDateTime) -> Result<usize>;
+
+    /// Active (`watching`) rollback watches across tenants, oldest publish first, at most
+    /// `limit` (platform job).
+    async fn list_active_rollback_watches(&self, limit: u32) -> Result<Vec<RollbackWatch>>;
+
+    /// One rollback watch of `deployment` in `tenant`.
+    async fn get_rollback_watch(
+        &self,
+        tenant: TenantId,
+        deployment: Uuid,
+    ) -> Result<Option<RollbackWatch>>;
+
+    /// Updates crash and unhealthy-check observations on an active (`watching`) rollback watch.
+    async fn update_rollback_watch_signals(
+        &self,
+        tenant: TenantId,
+        deployment: Uuid,
+        crash_count: i32,
+        unhealthy_count: i32,
+        last_crashed_instance: Option<Uuid>,
+    ) -> Result<()>;
+
+    /// Transitions an active (`watching`) rollback watch to a terminal state. Returns `true`
+    /// iff the row was still `watching` and updated.
+    #[allow(clippy::too_many_arguments)]
+    async fn resolve_rollback_watch(
+        &self,
+        tenant: TenantId,
+        deployment: Uuid,
+        state: RollbackWatchState,
+        now: OffsetDateTime,
+        reason: Option<&str>,
+        issue_node_id: Option<NodeId>,
+        rolled_back_to_id: Option<Uuid>,
+    ) -> Result<bool>;
+
+    /// Records the issue node opened for a resolved rollback watch (`app_rollback_watches.issue_node_id`).
+    async fn set_rollback_watch_issue(
+        &self,
+        tenant: TenantId,
+        deployment: Uuid,
+        issue_node_id: NodeId,
+    ) -> Result<()>;
 }
 
 /// `409 conflict` when the site lock of a tenant stays taken (a site is written, or the

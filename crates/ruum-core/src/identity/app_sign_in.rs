@@ -550,6 +550,31 @@ pub mod wire {
         /// `audience`, and at least one of the key's scopes is still declared on that API.
         pub api_open: bool,
     }
+
+    /// One live deployment's server-side HTTP counts since the last flush (card W-3c).
+    ///
+    /// Only live deployments are reported; browser telemetry (`/.ruum/v1/telemetry`), 4xx client
+    /// responses and gateway capacity/hold `503`s never count as errors.
+    #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+    pub struct GatewayMetricSample {
+        pub tenant_id: TenantId,
+        pub app_id: NodeId,
+        pub deployment_id: Uuid,
+        /// Total HTTP requests routed to this live deployment.
+        pub requests: u64,
+        /// Upstream `5xx` (`500..=599`) returned by the app's own handler.
+        pub upstream_5xx: u64,
+        /// Gateway `5xx` (`502`/`504`) because the upstream crashed, failed to connect/answer,
+        /// or timed out.
+        pub gateway_5xx: u64,
+    }
+
+    /// `POST /metrics`: batch of server-side HTTP counters flushed from `ruum-gateway` to the
+    /// core (card W-3c).
+    #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+    pub struct GatewayMetricsReport {
+        pub samples: Vec<GatewayMetricSample>,
+    }
 }
 
 #[cfg(test)]

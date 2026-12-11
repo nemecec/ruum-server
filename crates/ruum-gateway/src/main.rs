@@ -169,6 +169,7 @@ async fn run() -> Result<(), String> {
     let listener = tokio::net::TcpListener::bind(&bind)
         .await
         .map_err(|e| format!("cannot listen on {bind}: {e}"))?;
+    ruum_gateway::spawn_metrics_flusher(gw.clone(), Duration::from_secs(5));
     tracing::info!(addr = %bind, "the app gateway listens");
     ruum_gateway::serve(listener, gw)
         .await

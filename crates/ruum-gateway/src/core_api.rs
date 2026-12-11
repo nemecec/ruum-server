@@ -11,8 +11,9 @@ use async_trait::async_trait;
 use ruum_core::identity::app_sign_in::AppBinding;
 use ruum_core::identity::app_sign_in::wire::{
     ActivateDomainAnswer, ActivateDomainQuery, AgentAnswer, AgentRequest, DeploymentInfo,
-    DeploymentQuery, EndSessionRequest, LiveDeploymentInfo, LiveDeploymentQuery, PREFIX,
-    PartnerKeyInfo, PartnerKeyQuery, RedeemRequest, RedeemResponse, SessionInfo, SessionRequest,
+    DeploymentQuery, EndSessionRequest, GatewayMetricsReport, LiveDeploymentInfo,
+    LiveDeploymentQuery, PREFIX, PartnerKeyInfo, PartnerKeyQuery, RedeemRequest, RedeemResponse,
+    SessionInfo, SessionRequest,
 };
 use ruum_core::{NodeId, TenantId};
 use std::collections::HashMap;
@@ -65,6 +66,12 @@ pub trait CoreApi: Send + Sync {
     ) -> CoreResult<Option<ActivateDomainAnswer>> {
         let _ = q;
         Ok(None)
+    }
+
+    /// Flushes per-deployment server-side HTTP counters from the gateway to the core (card W-3c).
+    async fn report_metrics(&self, report: &GatewayMetricsReport) -> CoreResult<()> {
+        let _ = report;
+        Ok(())
     }
 }
 
@@ -175,6 +182,15 @@ impl CoreApi for HttpCore {
     ) -> CoreResult<Option<ActivateDomainAnswer>> {
         let r = self.post("/domain/activate", q).await?;
         Self::json_or_none("/domain/activate", r, reqwest::StatusCode::NOT_FOUND).await
+    }
+
+    async fn report_metrics(&self, report: &GatewayMetricsReport) -> CoreResult<()> {
+        let r = self.post("/metrics", report).await?;
+        if r.status().is_success() {
+            Ok(())
+        } else {
+            Err(CoreError(format!("/metrics: status {}", r.status())))
+        }
     }
 }
 

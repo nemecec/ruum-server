@@ -995,6 +995,170 @@ impl AppService {
             .await
     }
 
+    /// Resolves the live bindings of `prev_manifest` for an automatic rollback (card W-3c)
+    /// without privilege escalation (decision 0006-3):
+    ///
+    /// - Bindings that are already active on the live principal stay active (checked that the
+    ///   target node is live and, for a database, still ready).
+    /// - Bindings that the broken release dropped (`RevokeReason::Dropped`) are restored only
+    ///   when their original user grantor still holds the required role on the live target node.
+    /// - Any other binding (missing history, non-user grantor, trashed/missing target, lost
+    ///   permission) fails closed with `binding_not_allowed`.
+    pub(super) async fn check_auto_rollback_bindings(
+        &self,
+        app_ctx: &Context,
+        app: NodeId,
+        prev_manifest: &Value,
+    ) -> Result<Vec<Resolved>> {
+        let Some(map) = prev_manifest.get("bindings").and_then(Value::as_object) else {
+            return Ok(Vec::new());
+        };
+        if map.is_empty() {
+            return Ok(Vec::new());
+        }
+        if map.len() > 30 {
+            return Err(binding_invalid(
+                "",
+                "/bindings".into(),
+                "too_many_bindings",
+                "an app has at most 30 bindings",
+            ));
+        }
+        let active = self.active_live_rows(app_ctx.tenant, app).await?;
+        let history = self
+            .deps()
+            .store
+            .list_bindings(
+                app_ctx.tenant,
+                &BindingQuery {
+                    app: Some(app),
+                    principal: Some(app.0),
+                    active_only: false,
+                    limit: ROWS_PER_QUERY,
+                    ..Default::default()
+                },
+            )
+            .await?;
+        let mut names: Vec<&String> = map.keys().collect();
+        names.sort();
+        let mut out = Vec::with_capacity(names.len());
+        for name in names {
+            let b = &map[name.as_str()];
+            if b.get("api").and_then(Value::as_str).is_some() {
+                return Err(binding_not_allowed(name));
+            }
+            let role = match b.get("role").and_then(Value::as_str) {
+                Some("view") => Role::View,
+                Some("edit") => Role::Edit,
+                _ => {
+                    return Err(binding_invalid(
+                        name,
+                        format!("/bindings/{}/role", token(name)),
+                        "role_unknown",
+                        "a binding's role is view or edit",
+                    ));
+                }
+            };
+            let obo = b
+                .get("on_behalf_of_user")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            if let Some(a) = active.iter().find(|a| {
+                a.kind == BindingKind::Node
+                    && a.name == *name
+                    && a.role == Some(role)
+                    && a.on_behalf_of_user == obo
+            }) {
+                let node = match self.deps().nodes.get(app_ctx, a.target_node_id).await {
+                    Ok(n) if n.trashed_at.is_none() => n,
+                    Ok(_) => return Err(binding_not_allowed(name)),
+                    Err(Error::Api(e))
+                        if matches!(
+                            e.code,
+                            ErrorCode::NotFound | ErrorCode::PermissionDenied
+                        ) =>
+                    {
+                        return Err(binding_not_allowed(name));
+                    }
+                    Err(e) => return Err(e),
+                };
+                let node_type = typed_type(&node);
+                let one = json!({ "bindings": { name: b } });
+                let problems = super::manifest::check_binding_roles(&one, |_| node_type.clone());
+                if let Some(p) = problems.first() {
+                    return Err(binding_invalid(
+                        name,
+                        p.pointer.clone(),
+                        &p.code,
+                        &p.message,
+                    ));
+                }
+                let kind = if node_type.as_deref() == Some("database") {
+                    ResolvedKind::Database
+                } else {
+                    ResolvedKind::Node
+                };
+                let pending = match (kind, self.db()) {
+                    (ResolvedKind::Database, Some(db)) => {
+                        db.check_target(app_ctx.tenant, name, node.id).await?;
+                        false
+                    }
+                    (ResolvedKind::Database, None) => true,
+                    _ => false,
+                };
+                out.push(Resolved {
+                    name: name.to_string(),
+                    kind,
+                    target: node.id,
+                    role: Some(role),
+                    api: None,
+                    scopes: Vec::new(),
+                    on_behalf_of_user: obo,
+                    pending,
+                });
+                continue;
+            }
+            // Dropped by the broken deployment: restore only if the original user grantor still
+            // holds the required role on the live target node.
+            let Some(prev_row) = history
+                .iter()
+                .rev()
+                .find(|h| {
+                    h.kind == BindingKind::Node
+                        && h.name == *name
+                        && h.role == Some(role)
+                        && h.on_behalf_of_user == obo
+                        && h.revoke_reason == Some(RevokeReason::Dropped)
+                })
+            else {
+                return Err(binding_not_allowed(name));
+            };
+            if !prev_row.granted_by.is_user() {
+                return Err(binding_not_allowed(name));
+            }
+            let grantor_ctx = Context {
+                tenant: app_ctx.tenant,
+                actor: prev_row.granted_by,
+                scope: None,
+                idempotency_key: None,
+            };
+            out.push(
+                self.check_one(
+                    &grantor_ctx,
+                    &grantor_ctx,
+                    app,
+                    name,
+                    b,
+                    Environment::Live,
+                    Some(prev_row.target_node_id),
+                )
+                .await?,
+            );
+        }
+        refuse_not_ready(&out)?;
+        Ok(out)
+    }
+
     /// The live principal's active rows (at most 30 bindings per manifest; more only after a
     /// failure, which the next sync ends).
     async fn active_live_rows(&self, tenant: TenantId, app: NodeId) -> Result<Vec<BindingRow>> {

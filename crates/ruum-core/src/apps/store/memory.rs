@@ -32,6 +32,10 @@ struct Inner {
     build_slots: HashMap<(TenantId, Uuid), (Uuid, std::time::Instant)>,
     /// A workspace's own limits (`tenants.max_sandboxes`, `tenants.max_builds`).
     limits: HashMap<TenantId, (Option<u32>, Option<u32>)>,
+    /// Per-minute server-side HTTP counters reported by `ruum-gateway` (card W-3c).
+    gateway_metrics: HashMap<(TenantId, NodeId, Uuid, OffsetDateTime), GatewayMetricTotals>,
+    /// Post-publish automatic rollback watches (card W-3c).
+    rollback_watches: HashMap<(TenantId, Uuid), RollbackWatch>,
 }
 
 impl Inner {
@@ -354,7 +358,13 @@ fn insert_row(
 }
 
 /// Makes `row` the live deployment of its app (the old one `superseded`) and fixes the slug.
-fn switch_live(st: &mut Inner, tenant: TenantId, row: &DeploymentRow, now: OffsetDateTime) {
+fn switch_live(
+    st: &mut Inner,
+    tenant: TenantId,
+    row: &DeploymentRow,
+    replaced_state: DeploymentState,
+    now: OffsetDateTime,
+) {
     let Some(app) = st.apps.get_mut(&(tenant, row.app_node_id)) else {
         return;
     };
@@ -364,7 +374,7 @@ fn switch_live(st: &mut Inner, tenant: TenantId, row: &DeploymentRow, now: Offse
     if let Some(old) = old
         && let Some(prev) = st.deployments.get_mut(&(tenant, old))
     {
-        prev.state = DeploymentState::Superseded;
+        prev.state = replaced_state;
     }
 }
 
@@ -839,6 +849,10 @@ impl AppStore for MemoryAppStore {
         } = &mut *st;
         sandbox_slots.retain(|(t, d, _), _| *t != tenant || deployments.contains_key(&(*t, *d)));
         build_slots.retain(|(t, d), _| *t != tenant || deployments.contains_key(&(*t, *d)));
+        st.gateway_metrics
+            .retain(|(t, a, _, _), _| !(*t == tenant && *a == node));
+        st.rollback_watches
+            .retain(|(t, _), w| !(*t == tenant && w.app_node_id == node));
         st.apps.remove(&(tenant, node));
         if let Some(hook) = &*self.raw_retention.lock().expect("raw retention") {
             hook(tenant, node, None);
@@ -1429,7 +1443,56 @@ impl AppStore for MemoryAppStore {
         let entries = release_entries(&d, &version, previous, &r);
         // The journal first: a failed append leaves nothing behind (as the Postgres rollback).
         let change = self.journal(ctx, d.app_node_id, entries, now)?;
-        switch_live(&mut st, tenant, &row, now);
+        let auto_rb = r.rollback.filter(|rb| rb.reason.is_automatic());
+        let replaced_state = if auto_rb.is_some() {
+            DeploymentState::RolledBack
+        } else {
+            DeploymentState::Superseded
+        };
+        switch_live(&mut st, tenant, &row, replaced_state, now);
+        // Update post-publish rollback watches atomically with the live switch (card W-3c).
+        for ((t, _), w) in st.rollback_watches.iter_mut() {
+            if *t == tenant
+                && w.app_node_id == d.app_node_id
+                && w.state == RollbackWatchState::Watching
+            {
+                if let Some(rb) = auto_rb
+                    && Some(w.deployment_id) == live
+                {
+                    w.state = RollbackWatchState::RolledBack;
+                    w.resolved_at = Some(now);
+                    w.reason = Some(rb.reason.as_str().to_owned());
+                    w.rolled_back_to_id = Some(row.id);
+                } else {
+                    w.state = RollbackWatchState::Superseded;
+                    w.resolved_at = Some(now);
+                }
+            }
+        }
+        if r.kind == ReleaseKind::Publish
+            && let Some(prev_id) = live
+        {
+            st.rollback_watches.insert(
+                (tenant, row.id),
+                RollbackWatch {
+                    tenant_id: tenant,
+                    app_node_id: d.app_node_id,
+                    deployment_id: row.id,
+                    previous_deployment_id: prev_id,
+                    published_at: now,
+                    watch_until: now + ROLLBACK_WATCH_WINDOW,
+                    migrations_applied: i32::try_from(r.migrations_applied).unwrap_or(i32::MAX),
+                    state: RollbackWatchState::Watching,
+                    crash_count: 0,
+                    unhealthy_count: 0,
+                    last_crashed_instance: None,
+                    resolved_at: None,
+                    reason: None,
+                    issue_node_id: None,
+                    rolled_back_to_id: None,
+                },
+            );
+        }
         st.versions
             .entry((tenant, d.app_node_id))
             .or_default()
@@ -2049,6 +2112,164 @@ impl AppStore for MemoryAppStore {
             st.bindings.remove(&(tenant, b.id));
         }
         Ok(gone.len())
+    }
+
+    async fn record_gateway_metrics(
+        &self,
+        tenant: TenantId,
+        deltas: &[GatewayMetricDelta],
+    ) -> Result<usize> {
+        let mut st = self.st();
+        let mut recorded = 0usize;
+        for delta in deltas {
+            if delta.tenant_id != tenant || delta.requests == 0 {
+                continue;
+            }
+            let Some(errors) = delta.upstream_5xx.checked_add(delta.gateway_5xx) else {
+                continue;
+            };
+            if errors > delta.requests {
+                continue;
+            }
+            let valid = st
+                .deployments
+                .get(&(tenant, delta.deployment_id))
+                .is_some_and(|d| {
+                    d.app_node_id == delta.app_node_id && d.environment == Environment::Live
+                });
+            if !valid {
+                continue;
+            }
+            let bucket = floor_minute(delta.bucket_at);
+            let entry = st
+                .gateway_metrics
+                .entry((tenant, delta.app_node_id, delta.deployment_id, bucket))
+                .or_default();
+            entry.requests = entry.requests.saturating_add(delta.requests);
+            entry.errors_5xx = entry.errors_5xx.saturating_add(errors);
+            entry.gateway_5xx = entry.gateway_5xx.saturating_add(delta.gateway_5xx);
+            entry.upstream_5xx = entry.upstream_5xx.saturating_add(delta.upstream_5xx);
+            recorded += 1;
+        }
+        Ok(recorded)
+    }
+
+    async fn gateway_metric_totals(
+        &self,
+        tenant: TenantId,
+        app: NodeId,
+        deployment: Option<Uuid>,
+        exclude_deployment: Option<Uuid>,
+        from: OffsetDateTime,
+        to: OffsetDateTime,
+    ) -> Result<GatewayMetricTotals> {
+        let st = self.st();
+        let mut out = GatewayMetricTotals::default();
+        for ((t, a, d, bucket), v) in &st.gateway_metrics {
+            if *t != tenant || *a != app || *bucket < from || *bucket > to {
+                continue;
+            }
+            if deployment.is_some_and(|want| *d != want) {
+                continue;
+            }
+            if exclude_deployment.is_some_and(|ex| *d == ex) {
+                continue;
+            }
+            out.requests = out.requests.saturating_add(v.requests);
+            out.errors_5xx = out.errors_5xx.saturating_add(v.errors_5xx);
+            out.gateway_5xx = out.gateway_5xx.saturating_add(v.gateway_5xx);
+            out.upstream_5xx = out.upstream_5xx.saturating_add(v.upstream_5xx);
+        }
+        Ok(out)
+    }
+
+    async fn prune_gateway_metrics(&self, before: OffsetDateTime) -> Result<usize> {
+        let mut st = self.st();
+        let len = st.gateway_metrics.len();
+        st.gateway_metrics.retain(|(_, _, _, b), _| *b >= before);
+        Ok(len - st.gateway_metrics.len())
+    }
+
+    async fn list_active_rollback_watches(&self, limit: u32) -> Result<Vec<RollbackWatch>> {
+        let st = self.st();
+        let mut active: Vec<RollbackWatch> = st
+            .rollback_watches
+            .values()
+            .filter(|w| w.state == RollbackWatchState::Watching)
+            .cloned()
+            .collect();
+        active.sort_by_key(|w| (w.published_at, w.deployment_id));
+        active.truncate(limit as usize);
+        Ok(active)
+    }
+
+    async fn get_rollback_watch(
+        &self,
+        tenant: TenantId,
+        deployment: Uuid,
+    ) -> Result<Option<RollbackWatch>> {
+        Ok(self
+            .st()
+            .rollback_watches
+            .get(&(tenant, deployment))
+            .cloned())
+    }
+
+    async fn update_rollback_watch_signals(
+        &self,
+        tenant: TenantId,
+        deployment: Uuid,
+        crash_count: i32,
+        unhealthy_count: i32,
+        last_crashed_instance: Option<Uuid>,
+    ) -> Result<()> {
+        let mut st = self.st();
+        if let Some(w) = st.rollback_watches.get_mut(&(tenant, deployment))
+            && w.state == RollbackWatchState::Watching
+        {
+            w.crash_count = crash_count.max(0);
+            w.unhealthy_count = unhealthy_count.max(0);
+            w.last_crashed_instance = last_crashed_instance;
+        }
+        Ok(())
+    }
+
+    async fn resolve_rollback_watch(
+        &self,
+        tenant: TenantId,
+        deployment: Uuid,
+        state: RollbackWatchState,
+        now: OffsetDateTime,
+        reason: Option<&str>,
+        issue_node_id: Option<NodeId>,
+        rolled_back_to_id: Option<Uuid>,
+    ) -> Result<bool> {
+        let mut st = self.st();
+        let Some(w) = st.rollback_watches.get_mut(&(tenant, deployment)) else {
+            return Ok(false);
+        };
+        if w.state != RollbackWatchState::Watching {
+            return Ok(false);
+        }
+        w.state = state;
+        w.resolved_at = Some(now);
+        w.reason = reason.map(str::to_owned);
+        w.issue_node_id = issue_node_id;
+        w.rolled_back_to_id = rolled_back_to_id;
+        Ok(true)
+    }
+
+    async fn set_rollback_watch_issue(
+        &self,
+        tenant: TenantId,
+        deployment: Uuid,
+        issue_node_id: NodeId,
+    ) -> Result<()> {
+        let mut st = self.st();
+        if let Some(w) = st.rollback_watches.get_mut(&(tenant, deployment)) {
+            w.issue_node_id = Some(issue_node_id);
+        }
+        Ok(())
     }
 }
 

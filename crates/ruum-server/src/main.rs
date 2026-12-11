@@ -172,6 +172,11 @@ async fn main() -> anyhow::Result<()> {
         services.clone(),
         ruum_core::issues::reports::SWEEP_EVERY,
     ));
+    // Automatic rollback after a publish on server-side signals (card W-3c).
+    tokio::spawn(ruum_core::apps::rollback::run_watcher(
+        services.clone(),
+        ruum_core::apps::rollback::WATCH_EVERY,
+    ));
     let state = AppState::new(
         services.clone(),
         ApiConfig {

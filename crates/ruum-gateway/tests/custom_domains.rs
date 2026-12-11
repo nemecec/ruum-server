@@ -166,6 +166,7 @@ async fn custom_domain_activates_serves_and_stops_on_removal() {
                 rollback_of: None,
                 approval_id: None,
                 migrations_applied: 0,
+                rollback: None,
             },
         )
         .await
