@@ -85,6 +85,7 @@ impl GatewayWorld for Stub {
             user_token_jwks: TestSigner::new().jwks(),
             ui_origin: ISS.into(),
             platform_host: "ruum.localhost".into(),
+            report_code_ttl: std::time::Duration::from_secs(60),
         })
     }
     async fn seed_tenant(&self, _: &str) -> WorldResult<Tenant> {
@@ -626,6 +627,7 @@ impl GatewayWorld for Toy {
             user_token_jwks: self.signer.jwks(),
             ui_origin: ISS.into(),
             platform_host: "ruum.localhost".into(),
+            report_code_ttl: std::time::Duration::from_secs(60),
         })
     }
 

@@ -77,6 +77,143 @@ fn plan(card: &str, steps: &str) -> super::CaseResult {
     )))
 }
 
+/// A random value for a report `state` (43 base64url-like characters).
+fn report_state() -> String {
+    uuid::Uuid::now_v7().simple().to_string() + &uuid::Uuid::now_v7().simple().to_string()[21..]
+}
+
+/// The value of query parameter `name` of an absolute or relative URL.
+fn query_value(url: &str, name: &str) -> Option<String> {
+    let (_, q) = url.split_once('?')?;
+    q.split('&').find_map(|pair| {
+        let (k, v) = pair.split_once('=')?;
+        (k == name).then(|| v.to_string())
+    })
+}
+
+/// The handoff on `host` with `jar` and `state` (a top-level navigation): the code of the
+/// redirect to the report page of the platform origin.
+async fn handoff_code(
+    cx: &Ctx,
+    jar: &mut super::Jar,
+    host: &str,
+    state: &str,
+) -> Result<String, Fail> {
+    let req = Req::get(host, &format!("/.ruum/v1/reports/handoff?state={state}"))
+        .header("Sec-Fetch-Mode", "navigate");
+    let label = req.label();
+    let resp = cx.send_jar(jar, req).await?;
+    gw_check!(
+        resp.status == 302,
+        "{label}: expected 302, got {} {}",
+        resp.status,
+        resp.short_body()
+    );
+    let location = resp.header("location").unwrap_or("").to_string();
+    gw_check!(
+        location.starts_with(&format!("https://{}/report/callback?", cx.gw.platform_host)),
+        "{label}: the handoff must go to the report page of the platform origin, got {location:?}"
+    );
+    gw_check!(
+        query_value(&location, "state").as_deref() == Some(state),
+        "{label}: the redirect must carry the state"
+    );
+    let code = query_value(&location, "code")
+        .ok_or_else(|| Fail::Failed(format!("{label}: no code in {location:?}")))?;
+    cx.secret(&code);
+    Ok(code)
+}
+
+/// `createReportSession` with `code`, `state` and the state cookie `cookie_state`.
+async fn redeem(
+    cx: &Ctx,
+    code: &str,
+    state: &str,
+    cookie_state: &str,
+) -> Result<super::Resp, Fail> {
+    let req = Req::post(&cx.gw.platform_host, "/.ruum-report/v1/session")
+        .header(
+            "Cookie",
+            &format!("__Host-ruum_report_state={cookie_state}"),
+        )
+        .json(&json!({ "code": code, "state": state }));
+    cx.send(req).await
+}
+
+/// A report session for the visitor of `jar` on `host`: the report cookie and the CSRF token.
+async fn report_session(
+    cx: &Ctx,
+    jar: &mut super::Jar,
+    host: &str,
+) -> Result<(String, String), Fail> {
+    let state = report_state();
+    let code = handoff_code(cx, jar, host, &state).await?;
+    let resp = redeem(cx, &code, &state, &state).await?;
+    gw_check!(
+        resp.status == 201,
+        "createReportSession: expected 201, got {} {}",
+        resp.status,
+        resp.short_body()
+    );
+    let cookie = resp
+        .set_cookies()
+        .iter()
+        .filter_map(|c| super::http::SetCookie::parse(c))
+        .find(|c| c.name == "__Host-ruum_report" && !c.value.is_empty())
+        .ok_or_else(|| Fail::Failed("createReportSession set no __Host-ruum_report".into()))?;
+    gw_check!(
+        cookie.has("httponly") && cookie.has("secure"),
+        "the report session cookie must be HttpOnly and Secure"
+    );
+    let body = resp.json().unwrap_or_default();
+    let csrf = body["csrf_token"].as_str().unwrap_or("").to_string();
+    gw_check!(
+        !csrf.is_empty(),
+        "createReportSession answered no csrf_token"
+    );
+    gw_check!(
+        body["app_name"].is_string(),
+        "createReportSession answered no app_name"
+    );
+    cx.secret(&csrf);
+    Ok((format!("__Host-ruum_report={}", cookie.value), csrf))
+}
+
+/// A `multipart/form-data` body of text parts.
+fn form(parts: &[(&str, &str)]) -> (String, String) {
+    let b = "t6report";
+    let mut body = String::new();
+    for (name, value) in parts {
+        body.push_str(&format!(
+            "--{b}\r\nContent-Disposition: form-data; name=\"{name}\"\r\n\r\n{value}\r\n"
+        ));
+    }
+    body.push_str(&format!("--{b}--\r\n"));
+    (format!("multipart/form-data; boundary={b}"), body)
+}
+
+/// `createAppReport` with the report session `(cookie, csrf)` and the text parts.
+async fn file_report(
+    cx: &Ctx,
+    session: &(String, String),
+    parts: &[(&str, &str)],
+) -> Result<super::Resp, Fail> {
+    let (content_type, body) = form(parts);
+    let req = Req::post(&cx.gw.platform_host, "/.ruum-report/v1/reports")
+        .header("Cookie", &session.0)
+        .header("Ruum-Report-Csrf", &session.1)
+        .header("Content-Type", &content_type)
+        .body(body);
+    cx.send(req).await
+}
+
+/// One browser error event with the field `order`.
+fn browser_event(order: &str) -> serde_json::Value {
+    // A time far in the past: the gateway takes its own time for it (G-2).
+    json!({ "kind": "error", "at": "2026-01-01T00:00:00Z",
+        "template": "Cannot save {order}", "fields": { "order": order } })
+}
+
 pub fn cases() -> Vec<GatewayCase> {
     vec![
         // ---- G-1b -------------------------------------------------------------------------
@@ -600,11 +737,12 @@ pub fn cases() -> Vec<GatewayCase> {
                     expect_refusal(&label, &resp, allowed)?;
                 }
                 // A refusal status alone does not prove that nothing was filed.
-                plan(
-                    "G-4",
-                    "after the refusals, read the reports (issues) of the app through a world \
-                     step and expect none; a status check alone never passes this case",
-                )
+                let reports = cx.world.app_reports(&s.app).await?;
+                gw_check!(
+                    reports.is_empty(),
+                    "choices from the app origin filed a report: {reports:?}"
+                );
+                Ok(())
             }
         ),
         case!(
@@ -613,13 +751,72 @@ pub fn cases() -> Vec<GatewayCase> {
              visit-to-trace map), never a visit or trace that the client names",
             "gateway.openapi.yaml /.ruum-report/v1/reports and \"Visits\"; decision 0006-15",
             ["createReportSession", "createAppReport"],
-            |_cx| {
-                plan(
-                    "G-4",
-                    "two visitors make traffic; visitor 1 gets a report session (handoff, \
-                     createReportSession) and files a report whose context and trace_id name \
-                     visitor 2's visit; the issue (world step) holds only visitor 1's records",
+            |cx| {
+                let mut s = scene(&cx, true).await?;
+                let other = cx.world.seed_user(&s.tenant, "toomas").await?;
+                cx.world.grant(&other, &s.app, &Relation::View).await?;
+                let (mut other_jar, _) = cx.sign_in(&other, &s.host).await?;
+                // Both visitors browse (traces in the gateway's visit map) and send telemetry:
+                // visitor 1 one error, visitor 2 three.
+                for (jar, events) in [
+                    (&mut s.jar, vec![browser_event("t6-mine-1")]),
+                    (
+                        &mut other_jar,
+                        vec![
+                            browser_event("t6-theirs-1"),
+                            browser_event("t6-theirs-2"),
+                            browser_event("t6-theirs-3"),
+                        ],
+                    ),
+                ] {
+                    let r = cx.send_jar(jar, Req::get(&s.host, "/")).await?;
+                    gw_check!(r.status == 200, "GET /: {}", r.status);
+                    let req = Req::post(&s.host, "/.ruum/v1/telemetry")
+                        .json(&json!({ "events": events }));
+                    let label = req.label();
+                    let r = cx.send_jar(jar, req).await?;
+                    gw_check!(r.status == 202, "{label}: expected 202, got {}", r.status);
+                }
+                let theirs = other_jar
+                    .value(&s.host, "__Host-ruum_visit")
+                    .unwrap_or_default();
+                let session = report_session(&cx, &mut s.jar, &s.host).await?;
+                // The body names visitor 2's visit and a trace: the gateway never reads them.
+                let context = json!({ "route": "/", "visit": theirs,
+                    "trace_id": SENT_TRACE_ID })
+                .to_string();
+                let r = file_report(
+                    &cx,
+                    &session,
+                    &[
+                        ("description", "The save button does nothing"),
+                        ("context", &context),
+                        ("choices", "{\"*\":\"include\"}"),
+                    ],
                 )
+                .await?;
+                gw_check!(
+                    r.status == 201,
+                    "createAppReport: expected 201, got {} {}",
+                    r.status,
+                    r.short_body()
+                );
+                let reports = cx.world.app_reports(&s.app).await?;
+                gw_check!(reports.len() == 1, "expected one report, got {reports:?}");
+                gw_check!(
+                    reports[0]["records"] == 1,
+                    "the report must hold only visitor 1's record: {}",
+                    reports[0]
+                );
+                let raw = reports[0].to_string();
+                gw_check!(
+                    !raw.contains("t6-theirs") && !raw.contains(&theirs) || theirs.is_empty(),
+                    "visitor 2's values or visit leaked into the report: {raw}"
+                );
+                // The session ends with the report.
+                let again = file_report(&cx, &session, &[("description", "again")]).await?;
+                expect_refusal("createAppReport after the report", &again, &[401])?;
+                Ok(())
             }
         ),
         case!(
@@ -635,12 +832,35 @@ pub fn cases() -> Vec<GatewayCase> {
                 let label = req.label();
                 let resp = cx.send(req).await?;
                 expect_refusal(&label, &resp, &[400])?;
-                plan(
-                    "G-4",
-                    "a real handoff (navigate with state), redeem the code with the state \
-                     cookie (201), redeem it again (400), a second code after 60 s (400), a \
-                     code with another state (400)",
-                )
+                let mut s = scene(&cx, true).await?;
+                // A real handoff, redeemed once.
+                let state = report_state();
+                let code = handoff_code(&cx, &mut s.jar, &s.host, &state).await?;
+                let r = redeem(&cx, &code, &state, &state).await?;
+                gw_check!(r.status == 201, "redeem: expected 201, got {}", r.status);
+                let r = redeem(&cx, &code, &state, &state).await?;
+                expect_refusal("the same code again", &r, &[400])?;
+                // Without the state cookie, or with another state: refused.
+                let state = report_state();
+                let code = handoff_code(&cx, &mut s.jar, &s.host, &state).await?;
+                let other = report_state();
+                let r = redeem(&cx, &code, &other, &other).await?;
+                expect_refusal("a code with another state", &r, &[400])?;
+                let code = handoff_code(&cx, &mut s.jar, &s.host, &state).await?;
+                let r = redeem(&cx, &code, &state, &other).await?;
+                expect_refusal("a state cookie that does not match", &r, &[400])?;
+                // An expired code (the world's code life; 60 s in production).
+                let ttl = cx.gw.report_code_ttl;
+                gw_check!(
+                    ttl <= Duration::from_secs(5),
+                    "the world must give the gateway a short report code life for this case \
+                     (GatewayHandle::report_code_ttl, now {ttl:?})"
+                );
+                let code = handoff_code(&cx, &mut s.jar, &s.host, &state).await?;
+                tokio::time::sleep(ttl + Duration::from_millis(200)).await;
+                let r = redeem(&cx, &code, &state, &state).await?;
+                expect_refusal("an expired code", &r, &[400])?;
+                Ok(())
             }
         ),
         // ---- X-2: receipts -----------------------------------------------------------------
@@ -651,13 +871,65 @@ pub fn cases() -> Vec<GatewayCase> {
             "gateway.openapi.yaml AppReportReceipt; STEP3 \"System lookups\" (receipt token to \
              report); STEP3 card T-6 \"Done when\" (receipts)",
             ["createAppReport"],
-            |_cx| {
-                plan(
-                    "X-2",
-                    "file a report on a public app as an anonymous visitor; the receipt token \
-                     is in the answer once, has at least 22 base64url characters, resolves its \
-                     own report (resolveIssueReceipt) and not another one",
-                )
+            |cx| {
+                let w = &cx.world;
+                let t = w.seed_tenant("plaza").await?;
+                w.set_public_approval(&t, true).await?;
+                let a = w.seed_app(&t, "board", Access::Public).await?;
+                let d = w
+                    .seed_deployment(
+                        &a,
+                        Env::Live,
+                        &files(&[("index.html", &page("board"))]),
+                        None,
+                    )
+                    .await?;
+                w.set_live(&a, &d).await?;
+                let host = cx.live_host(&a);
+                let mut tokens = Vec::new();
+                for title in ["t6 first report", "t6 second report"] {
+                    // A new anonymous visitor each time.
+                    let mut jar = super::Jar::default();
+                    let session = report_session(&cx, &mut jar, &host).await?;
+                    let r = file_report(&cx, &session, &[("description", title)]).await?;
+                    gw_check!(
+                        r.status == 201,
+                        "createAppReport: expected 201, got {} {}",
+                        r.status,
+                        r.short_body()
+                    );
+                    let body = r.json().unwrap_or_default();
+                    gw_check!(
+                        body.get("issue_id").is_none(),
+                        "a reporter who is not a member sees no issue id: {body}"
+                    );
+                    let token = body["receipt_token"].as_str().unwrap_or("").to_string();
+                    cx.secret(&token);
+                    let random = token.rsplit('_').next().unwrap_or("");
+                    gw_check!(
+                        random.len() >= 22
+                            && random
+                                .bytes()
+                                .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_'),
+                        "the receipt token must carry at least 22 base64url characters"
+                    );
+                    tokens.push((token, title));
+                }
+                gw_check!(tokens[0].0 != tokens[1].0, "two reports got the same token");
+                for (token, title) in &tokens {
+                    let got = w.resolve_receipt(token).await?;
+                    gw_check!(
+                        got.as_ref().and_then(|v| v["title"].as_str()) == Some(*title),
+                        "a receipt token must resolve its own report, got {got:?}"
+                    );
+                }
+                gw_check!(
+                    w.resolve_receipt("ruum_rcpt_t6notatokent6notatokent6")
+                        .await?
+                        .is_none(),
+                    "a made-up token resolved a report"
+                );
+                Ok(())
             }
         ),
         // ---- B-3: partner keys -------------------------------------------------------------
