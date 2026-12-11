@@ -1681,14 +1681,13 @@ async fn default_holders(w: &World) -> Vec<Holder> {
     }
 }
 
-/// Kimi's re-review of PUBROLE-1, finding 1: on a `signed_in` publication (`user:*` on the app),
-/// a guest whose only own access is a member link that targets the app's parent folder gets no
-/// default role and is no holder of it; `view` on the parent alone does not count, because it
-/// follows the member link. A grant on an ancestor folder (two levels up) is the guest's own
-/// access: then the guest gets the default role.
+/// Kimi's re-reviews of PUBROLE-1, finding 1: a guest whose own access is a member link (to the
+/// app's parent folder) gets the same role with or without a `signed_in` publication (`user:*`
+/// on the app): the default role, as every person with their own `view`. A guest whose only
+/// `view` is the wildcard gets none (`effective_roles_public_role_for_anonymous_outsider_and_member`).
+/// The holders of the default role agree.
 #[tokio::test]
-async fn a_member_link_to_the_parent_folder_gives_a_guest_no_default_role_on_a_signed_in_publication()
- {
+async fn a_member_link_gives_a_guest_the_same_role_with_or_without_a_signed_in_publication() {
     let w = world().await;
     w.release(ROLES).await;
     let parent = w
@@ -1725,13 +1724,34 @@ async fn a_member_link_to_the_parent_folder_gives_a_guest_no_default_role_on_a_s
             subject,
         })
     };
+    let guest = SubjectRef::user(w.guest);
+    // No access yet: no role, also with `user:*` on the app.
+    assert!(w.roles_of(Some(w.guest)).await.is_empty());
+    w.authz
+        .write(vec![touch(
+            ObjectRef::node(w.app),
+            "viewer",
+            SubjectRef::any_user(),
+        )])
+        .await
+        .unwrap();
+    assert!(
+        w.authz
+            .check(&guest, "view", &ObjectRef::node(w.app), None)
+            .await
+            .unwrap()
+    );
+    assert!(
+        w.roles_of(Some(w.guest)).await.is_empty(),
+        "the wildcard alone is not the guest's own access"
+    );
+    assert!(!default_holders(&w).await.contains(&Holder::User(w.guest)));
+
+    // The guest's own grant on a folder elsewhere, and a member link from that folder to the
+    // app's parent folder (the graph form: `parent#collection@shared`).
     w.authz
         .write(vec![
-            // The `signed_in` publication of the app.
-            touch(ObjectRef::node(w.app), "viewer", SubjectRef::any_user()),
-            // The guest's own grant on a folder elsewhere, and a member link from the app's
-            // parent folder to it (the graph form of a member link).
-            touch(ObjectRef::node(shared), "viewer", SubjectRef::user(w.guest)),
+            touch(ObjectRef::node(shared), "viewer", guest.clone()),
             touch(
                 parent.clone(),
                 "collection",
@@ -1740,24 +1760,20 @@ async fn a_member_link_to_the_parent_folder_gives_a_guest_no_default_role_on_a_s
         ])
         .await
         .unwrap();
-    let guest = SubjectRef::user(w.guest);
-    assert!(
-        w.authz.check(&guest, "view", &parent, None).await.unwrap(),
-        "the member link gives the guest view on the parent folder"
+    assert_eq!(
+        w.roles_of(Some(w.guest)).await,
+        ["member"],
+        "a member link is the guest's own access on a signed_in publication"
     );
-    assert!(
-        w.roles_of(Some(w.guest)).await.is_empty(),
-        "a member link to the parent folder is not the guest's own access"
-    );
-    assert!(!default_holders(&w).await.contains(&Holder::User(w.guest)));
+    assert!(default_holders(&w).await.contains(&Holder::User(w.guest)));
 
-    // A grant to the guest on the team root (two levels above the app) is their own access.
+    // Without the publication the answer is the same.
     w.authz
-        .write(vec![touch(
-            ObjectRef::node(w.team.root_node_id),
-            "viewer",
-            SubjectRef::user(w.guest),
-        )])
+        .write(vec![RelationshipUpdate::Delete(Relationship {
+            object: ObjectRef::node(w.app),
+            relation: "viewer".into(),
+            subject: SubjectRef::any_user(),
+        })])
         .await
         .unwrap();
     assert_eq!(w.roles_of(Some(w.guest)).await, ["member"]);

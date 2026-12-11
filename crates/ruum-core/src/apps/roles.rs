@@ -82,9 +82,9 @@ use std::sync::Arc;
 use time::OffsetDateTime;
 use uuid::Uuid;
 
-/// The most folder levels that `AppService::guest_has_own_view` walks up (the authz engines
-/// stop a check at about 50 levels, so a deeper tree gives no `view` through `parent` either).
-const MAX_TREE_DEPTH: usize = 64;
+/// The most nodes that `AppService::guest_has_own_view` reads (its parents and the folders of
+/// member links to them); a larger graph answers "no own view" (fail closed).
+const MAX_OWN_VIEW_NODES: usize = 256;
 
 // ---------------------------------------------------------------------------- manifest roles
 
@@ -1067,13 +1067,14 @@ impl AppService {
     /// Whether a guest has their own `view` on `app`, not only the `node:<app>#viewer@user:*` of a
     /// `signed_in` publication (card PUBROLE-1, Kimi's review finding 1). Without `user:*` in the
     /// graph, `view` answers it. With `user:*`, the graph cannot tell the two apart, so this asks
-    /// what the wildcard never gives: `comment` or more on the app, or a grant (`viewer` or
-    /// higher) to the guest, or to a group or tenant set that holds the guest, on the app node
-    /// or on one of its ancestor folders. Member links (`collection`) are not followed at any
-    /// level (Kimi's re-review of PUBROLE-1, finding 1: `view` on the parent folder also follows
-    /// a member link that targets the folder or one of its ancestors). Such a guest gets no
-    /// default role (fail closed). Guests are never team members, so the team root gives them
-    /// nothing; share links are their own principals and never a guest's grant.
+    /// for `view` without the wildcards: `comment` or more on the app, or a grant (`viewer` or
+    /// higher) to the guest, or to a subject set that holds the guest, on a node from which `view`
+    /// reaches the app through `parent` and `collection` (member links). A member link is a share
+    /// made by a person with `share` (design 2.3), so it is the guest's own access here as it is
+    /// without `user:*` (Kimi's re-reviews: the same guest gets the same role with or without a
+    /// publication). Wildcards (`user:*`, `anonymous:*`) and share links never match a guest.
+    /// Guests are never team members, so the team root gives them nothing. A graph larger than
+    /// `MAX_OWN_VIEW_NODES` nodes answers `false` (fail closed: no default role).
     async fn guest_has_own_view(&self, app: NodeId, subject: &SubjectRef) -> Result<bool> {
         let authz = &self.deps().authz;
         let node = ObjectRef::node(app);
@@ -1088,13 +1089,10 @@ impl AppService {
         if !open_to_all || authz.check(subject, "comment", &node, None).await? {
             return Ok(true);
         }
-        // Walk up the tree through `parent` only (never `collection`). The depth bound stops a
-        // cycle that the tree rules forbid anyway.
-        let mut at = Some(node);
-        for _ in 0..MAX_TREE_DEPTH {
-            let Some(current) = at.take() else {
-                break;
-            };
+        // Walk the nodes whose `view` flows to the app: parents and member-link folders.
+        let mut seen = BTreeSet::from([node.object_id.clone()]);
+        let mut queue = std::collections::VecDeque::from([node]);
+        while let Some(current) = queue.pop_front() {
             for r in authz.read(&current).await? {
                 match r.relation.as_str() {
                     "viewer" | "commenter" | "editor" | "manager" => {
@@ -1102,16 +1100,21 @@ impl AppService {
                             return Ok(true);
                         }
                         // A subject set (`group#member`, `tenant#member`, ...) that holds the
-                        // guest. A wildcard (`user:*`, `anonymous:*`) has no relation and never
-                        // equals the guest.
+                        // guest. A wildcard has no relation and never equals the guest.
                         if let Some(rel) = r.subject.relation.as_deref()
                             && authz.check(subject, rel, &r.subject.object, None).await?
                         {
                             return Ok(true);
                         }
                     }
-                    "parent" if r.subject.object.object_type == "node" => {
-                        at = Some(r.subject.object.clone());
+                    "parent" | "collection"
+                        if r.subject.object.object_type == "node"
+                            && seen.insert(r.subject.object.object_id.clone()) =>
+                    {
+                        if seen.len() > MAX_OWN_VIEW_NODES {
+                            return Ok(false);
+                        }
+                        queue.push_back(r.subject.object.clone());
                     }
                     _ => {}
                 }
