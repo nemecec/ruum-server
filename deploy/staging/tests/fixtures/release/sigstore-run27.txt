@@ -1,0 +1,90 @@
+publish ruum-egress	Provenance attestation (deploy.sh verifies it)	﻿2026-12-11T08:40:59.4751978Z ##[group]Run actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8
+publish ruum-egress	Provenance attestation (deploy.sh verifies it)	2026-12-11T08:40:59.4752312Z with:
+publish ruum-egress	Provenance attestation (deploy.sh verifies it)	2026-12-11T08:40:59.4752501Z   subject-name: ghcr.io/nemecec/ruum-egress
+publish ruum-egress	Provenance attestation (deploy.sh verifies it)	2026-12-11T08:40:59.4752842Z   subject-digest: sha256:fa4014b815ed5c2d52eaec168357c4bbc3f592acb20f4936c3f99d5542efe155
+publish ruum-egress	Provenance attestation (deploy.sh verifies it)	2026-12-11T08:40:59.4753182Z   push-to-registry: true
+publish ruum-egress	Provenance attestation (deploy.sh verifies it)	2026-12-11T08:40:59.4753378Z   create-storage-record: true
+publish ruum-egress	Provenance attestation (deploy.sh verifies it)	2026-12-11T08:40:59.4753567Z   show-summary: true
+publish ruum-egress	Provenance attestation (deploy.sh verifies it)	2026-12-11T08:40:59.4755522Z   github-token: ***
+publish ruum-egress	Provenance attestation (deploy.sh verifies it)	2026-12-11T08:40:59.4755690Z env:
+publish ruum-egress	Provenance attestation (deploy.sh verifies it)	2026-12-11T08:40:59.4755857Z   SHA: 830d46e1164f986c06501324652678c21ad67ee8
+publish ruum-egress	Provenance attestation (deploy.sh verifies it)	2026-12-11T08:40:59.4756081Z   IMAGE: ghcr.io/nemecec/ruum-egress
+publish ruum-egress	Provenance attestation (deploy.sh verifies it)	2026-12-11T08:40:59.4756427Z ##[endgroup]
+publish ruum-egress	Provenance attestation (deploy.sh verifies it)	2026-12-11T08:40:59.4758904Z ##[start-action display=Attest;id=__actions_attest-build-provenance.attest]
+publish ruum-egress	Provenance attestation (deploy.sh verifies it)	2026-12-11T08:40:59.4793398Z ##[group]Run actions/attest@508db95dd578ae2727ebd6217d5ba78e4fbda05d
+publish ruum-egress	Provenance attestation (deploy.sh verifies it)	2026-12-11T08:40:59.4793684Z with:
+publish ruum-egress	Provenance attestation (deploy.sh verifies it)	2026-12-11T08:40:59.4793867Z   subject-name: ghcr.io/nemecec/ruum-egress
+publish ruum-egress	Provenance attestation (deploy.sh verifies it)	2026-12-11T08:40:59.4794266Z   subject-digest: sha256:fa4014b815ed5c2d52eaec168357c4bbc3f592acb20f4936c3f99d5542efe155
+publish ruum-egress	Provenance attestation (deploy.sh verifies it)	2026-12-11T08:40:59.4794771Z   push-to-registry: true
+publish ruum-egress	Provenance attestation (deploy.sh verifies it)	2026-12-11T08:40:59.4794976Z   create-storage-record: true
+publish ruum-egress	Provenance attestation (deploy.sh verifies it)	2026-12-11T08:40:59.4795168Z   show-summary: true
+publish ruum-egress	Provenance attestation (deploy.sh verifies it)	2026-12-11T08:40:59.4797020Z   github-token: ***
+publish ruum-egress	Provenance attestation (deploy.sh verifies it)	2026-12-11T08:40:59.4797185Z env:
+publish ruum-egress	Provenance attestation (deploy.sh verifies it)	2026-12-11T08:40:59.4797358Z   SHA: 830d46e1164f986c06501324652678c21ad67ee8
+publish ruum-egress	Provenance attestation (deploy.sh verifies it)	2026-12-11T08:40:59.4797600Z   IMAGE: ghcr.io/nemecec/ruum-egress
+publish ruum-egress	Provenance attestation (deploy.sh verifies it)	2026-12-11T08:40:59.4797833Z   NODE_OPTIONS: --max-http-header-size=32768
+publish ruum-egress	Provenance attestation (deploy.sh verifies it)	2026-12-11T08:40:59.4798049Z ##[endgroup]
+publish ruum-egress	Provenance attestation (deploy.sh verifies it)	2026-12-11T08:40:59.5995120Z Attestation type: Build Provenance
+publish ruum-egress	Provenance attestation (deploy.sh verifies it)	2026-12-11T08:41:08.9610520Z ##[error]InternalError: error creating tlog entry - (500) unexpected result from transparency log
+publish ruum-egress	Provenance attestation (deploy.sh verifies it)	2026-12-11T08:41:08.9611388Z ^[[38;5;244mError: (500) unexpected result from transparency log^[[39m
+publish ruum-egress	Provenance attestation (deploy.sh verifies it)	2026-12-11T08:41:08.9667045Z ##[end-action id=__actions_attest-build-provenance.attest;outcome=failure;conclusion=failure;duration_ms=9490]
+publish ruum-deploy-controller	Provenance attestation (deploy.sh verifies it)	﻿2026-12-11T08:39:33.0743431Z ##[group]Run actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8
+publish ruum-deploy-controller	Provenance attestation (deploy.sh verifies it)	2026-12-11T08:39:33.0743789Z with:
+publish ruum-deploy-controller	Provenance attestation (deploy.sh verifies it)	2026-12-11T08:39:33.0744012Z   subject-name: ghcr.io/nemecec/ruum-deploy-controller
+publish ruum-deploy-controller	Provenance attestation (deploy.sh verifies it)	2026-12-11T08:39:33.0744402Z   subject-digest: sha256:d71875dc3bf7b4732c386bcb3e6c69f5bd1cfa99feb5ce17c1c813d547cd91c4
+publish ruum-deploy-controller	Provenance attestation (deploy.sh verifies it)	2026-12-11T08:39:33.0744754Z   push-to-registry: true
+publish ruum-deploy-controller	Provenance attestation (deploy.sh verifies it)	2026-12-11T08:39:33.0744969Z   create-storage-record: true
+publish ruum-deploy-controller	Provenance attestation (deploy.sh verifies it)	2026-12-11T08:39:33.0745168Z   show-summary: true
+publish ruum-deploy-controller	Provenance attestation (deploy.sh verifies it)	2026-12-11T08:39:33.0747086Z   github-token: ***
+publish ruum-deploy-controller	Provenance attestation (deploy.sh verifies it)	2026-12-11T08:39:33.0747262Z env:
+publish ruum-deploy-controller	Provenance attestation (deploy.sh verifies it)	2026-12-11T08:39:33.0747439Z   SHA: 830d46e1164f986c06501324652678c21ad67ee8
+publish ruum-deploy-controller	Provenance attestation (deploy.sh verifies it)	2026-12-11T08:39:33.0747700Z   IMAGE: ghcr.io/nemecec/ruum-deploy-controller
+publish ruum-deploy-controller	Provenance attestation (deploy.sh verifies it)	2026-12-11T08:39:33.0747937Z ##[endgroup]
+publish ruum-deploy-controller	Provenance attestation (deploy.sh verifies it)	2026-12-11T08:39:33.0750733Z ##[start-action display=Attest;id=__actions_attest-build-provenance.attest]
+publish ruum-deploy-controller	Provenance attestation (deploy.sh verifies it)	2026-12-11T08:39:33.0794757Z ##[group]Run actions/attest@508db95dd578ae2727ebd6217d5ba78e4fbda05d
+publish ruum-deploy-controller	Provenance attestation (deploy.sh verifies it)	2026-12-11T08:39:33.0795043Z with:
+publish ruum-deploy-controller	Provenance attestation (deploy.sh verifies it)	2026-12-11T08:39:33.0795306Z   subject-name: ghcr.io/nemecec/ruum-deploy-controller
+publish ruum-deploy-controller	Provenance attestation (deploy.sh verifies it)	2026-12-11T08:39:33.0795702Z   subject-digest: sha256:d71875dc3bf7b4732c386bcb3e6c69f5bd1cfa99feb5ce17c1c813d547cd91c4
+publish ruum-deploy-controller	Provenance attestation (deploy.sh verifies it)	2026-12-11T08:39:33.0796066Z   push-to-registry: true
+publish ruum-deploy-controller	Provenance attestation (deploy.sh verifies it)	2026-12-11T08:39:33.0796270Z   create-storage-record: true
+publish ruum-deploy-controller	Provenance attestation (deploy.sh verifies it)	2026-12-11T08:39:33.0796470Z   show-summary: true
+publish ruum-deploy-controller	Provenance attestation (deploy.sh verifies it)	2026-12-11T08:39:33.0798465Z   github-token: ***
+publish ruum-deploy-controller	Provenance attestation (deploy.sh verifies it)	2026-12-11T08:39:33.0798653Z env:
+publish ruum-deploy-controller	Provenance attestation (deploy.sh verifies it)	2026-12-11T08:39:33.0798848Z   SHA: 830d46e1164f986c06501324652678c21ad67ee8
+publish ruum-deploy-controller	Provenance attestation (deploy.sh verifies it)	2026-12-11T08:39:33.0799116Z   IMAGE: ghcr.io/nemecec/ruum-deploy-controller
+publish ruum-deploy-controller	Provenance attestation (deploy.sh verifies it)	2026-12-11T08:39:33.0799373Z   NODE_OPTIONS: --max-http-header-size=32768
+publish ruum-deploy-controller	Provenance attestation (deploy.sh verifies it)	2026-12-11T08:39:33.0799607Z ##[endgroup]
+publish ruum-deploy-controller	Provenance attestation (deploy.sh verifies it)	2026-12-11T08:39:33.2220980Z Attestation type: Build Provenance
+publish ruum-deploy-controller	Provenance attestation (deploy.sh verifies it)	2026-12-11T08:39:42.7175095Z ##[error]InternalError: error creating tlog entry - (500) unexpected result from transparency log
+publish ruum-deploy-controller	Provenance attestation (deploy.sh verifies it)	2026-12-11T08:39:42.7176075Z ^[[38;5;244mError: (500) unexpected result from transparency log^[[39m
+publish ruum-deploy-controller	Provenance attestation (deploy.sh verifies it)	2026-12-11T08:39:42.7252987Z ##[end-action id=__actions_attest-build-provenance.attest;outcome=failure;conclusion=failure;duration_ms=9650]
+publish ruum-edge	Provenance attestation (deploy.sh verifies it)	﻿2026-12-11T08:43:16.6301906Z ##[group]Run actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8
+publish ruum-edge	Provenance attestation (deploy.sh verifies it)	2026-12-11T08:43:16.6302287Z with:
+publish ruum-edge	Provenance attestation (deploy.sh verifies it)	2026-12-11T08:43:16.6302513Z   subject-name: ghcr.io/nemecec/ruum-edge
+publish ruum-edge	Provenance attestation (deploy.sh verifies it)	2026-12-11T08:43:16.6302964Z   subject-digest: sha256:a95627934af9eecb47b89c831ac4056ea2540fe3ee04285ef25237032fcd4319
+publish ruum-edge	Provenance attestation (deploy.sh verifies it)	2026-12-11T08:43:16.6303418Z   push-to-registry: true
+publish ruum-edge	Provenance attestation (deploy.sh verifies it)	2026-12-11T08:43:16.6303669Z   create-storage-record: true
+publish ruum-edge	Provenance attestation (deploy.sh verifies it)	2026-12-11T08:43:16.6303910Z   show-summary: true
+publish ruum-edge	Provenance attestation (deploy.sh verifies it)	2026-12-11T08:43:16.6306002Z   github-token: ***
+publish ruum-edge	Provenance attestation (deploy.sh verifies it)	2026-12-11T08:43:16.6306164Z env:
+publish ruum-edge	Provenance attestation (deploy.sh verifies it)	2026-12-11T08:43:16.6306331Z   SHA: 830d46e1164f986c06501324652678c21ad67ee8
+publish ruum-edge	Provenance attestation (deploy.sh verifies it)	2026-12-11T08:43:16.6306553Z   IMAGE: ghcr.io/nemecec/ruum-edge
+publish ruum-edge	Provenance attestation (deploy.sh verifies it)	2026-12-11T08:43:16.6306754Z ##[endgroup]
+publish ruum-edge	Provenance attestation (deploy.sh verifies it)	2026-12-11T08:43:16.6309471Z ##[start-action display=Attest;id=__actions_attest-build-provenance.attest]
+publish ruum-edge	Provenance attestation (deploy.sh verifies it)	2026-12-11T08:43:16.6393054Z ##[group]Run actions/attest@508db95dd578ae2727ebd6217d5ba78e4fbda05d
+publish ruum-edge	Provenance attestation (deploy.sh verifies it)	2026-12-11T08:43:16.6393320Z with:
+publish ruum-edge	Provenance attestation (deploy.sh verifies it)	2026-12-11T08:43:16.6393488Z   subject-name: ghcr.io/nemecec/ruum-edge
+publish ruum-edge	Provenance attestation (deploy.sh verifies it)	2026-12-11T08:43:16.6393857Z   subject-digest: sha256:a95627934af9eecb47b89c831ac4056ea2540fe3ee04285ef25237032fcd4319
+publish ruum-edge	Provenance attestation (deploy.sh verifies it)	2026-12-11T08:43:16.6394178Z   push-to-registry: true
+publish ruum-edge	Provenance attestation (deploy.sh verifies it)	2026-12-11T08:43:16.6394368Z   create-storage-record: true
+publish ruum-edge	Provenance attestation (deploy.sh verifies it)	2026-12-11T08:43:16.6394554Z   show-summary: true
+publish ruum-edge	Provenance attestation (deploy.sh verifies it)	2026-12-11T08:43:16.6396433Z   github-token: ***
+publish ruum-edge	Provenance attestation (deploy.sh verifies it)	2026-12-11T08:43:16.6396587Z env:
+publish ruum-edge	Provenance attestation (deploy.sh verifies it)	2026-12-11T08:43:16.6396748Z   SHA: 830d46e1164f986c06501324652678c21ad67ee8
+publish ruum-edge	Provenance attestation (deploy.sh verifies it)	2026-12-11T08:43:16.6396973Z   IMAGE: ghcr.io/nemecec/ruum-edge
+publish ruum-edge	Provenance attestation (deploy.sh verifies it)	2026-12-11T08:43:16.6397367Z   NODE_OPTIONS: --max-http-header-size=32768
+publish ruum-edge	Provenance attestation (deploy.sh verifies it)	2026-12-11T08:43:16.6397581Z ##[endgroup]
+publish ruum-edge	Provenance attestation (deploy.sh verifies it)	2026-12-11T08:43:16.7629030Z Attestation type: Build Provenance
+publish ruum-edge	Provenance attestation (deploy.sh verifies it)	2026-12-11T08:43:25.1712543Z ##[error]InternalError: error creating tlog entry - (500) unexpected result from transparency log
+publish ruum-edge	Provenance attestation (deploy.sh verifies it)	2026-12-11T08:43:25.1713350Z ^[[38;5;244mError: (500) unexpected result from transparency log^[[39m
+publish ruum-edge	Provenance attestation (deploy.sh verifies it)	2026-12-11T08:43:25.1773793Z ##[end-action id=__actions_attest-build-provenance.attest;outcome=failure;conclusion=failure;duration_ms=8546]

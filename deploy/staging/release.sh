@@ -36,9 +36,16 @@
 # failed for an infrastructure reason (runner DNS, artifact upload, ...) or in a known flaky check
 # (the Docker sandbox memory check, backlog T-75, T-78, T-109; the timing test
 # one_tenant_cannot_hold_every_connection, T-76; the Kubernetes conformance case
-# other_tenant_cannot_act whose log never had its "boot" line, T-106, T-128; card OPS-3); the log
-# of every failed run is saved first (RUUM_RELEASE_LOG_DIR). Never more than one rerun per run. The script runs again safely after a failure: the steps that
-# are done find their state (a pushed branch, a green run) and go on.
+# other_tenant_cannot_act whose log never had its "boot" line, T-106, T-128; card OPS-3; a
+# `#[sqlx::test]` whose only panics are PoolTimedOut at its test pool setup, T-220, card OPS-6); the
+# log of every failed run is saved first (RUUM_RELEASE_LOG_DIR). Never more than one such rerun
+# per run. One outside outage has its own count (card OPS-6): when every failed job failed only
+# because the Sigstore transparency log answered "(500) unexpected result from transparency log"
+# to the provenance attestation (actions/attest-build-provenance), the failed jobs run again up
+# to RUUM_RELEASE_SIGSTORE_RERUNS times, each after RUUM_RELEASE_SIGSTORE_WAIT seconds. A rerun
+# runs the whole job again, attestation included: nothing is published without it, and deploy.sh
+# still verifies it. The script runs again safely after a failure: the steps that are done find
+# their state (a pushed branch, a green run) and go on.
 #
 # It never prints a secret: the GitHub token goes into GH_TOKEN only for gh and for deploy.sh (no
 # other step gets it), into git only through the credential helper of a push, and it never runs
@@ -56,6 +63,8 @@
 #   RUUM_RELEASE_APPEAR_TIMEOUT  seconds for a ci run to appear (900)
 #   RUUM_RELEASE_RUN_TIMEOUT     seconds for a run to end (7200)
 #   RUUM_RELEASE_IMAGES_WAIT     seconds after the ci success before images.yml is dispatched (900)
+#   RUUM_RELEASE_SIGSTORE_RERUNS reruns of a run whose jobs failed only on the transparency log (3)
+#   RUUM_RELEASE_SIGSTORE_WAIT   seconds before each such rerun (300)
 #   RUUM_RELEASE_GITLEAKS_IMAGE  the gitleaks image (zricethezav/gitleaks:v8.18.4)
 set -euo pipefail
 # Never trace: a trace would print the token (bash -x, SHELLOPTS).
@@ -72,6 +81,8 @@ VIEW_BACKOFF="${RUUM_RELEASE_VIEW_BACKOFF:-2}"
 APPEAR_TIMEOUT="${RUUM_RELEASE_APPEAR_TIMEOUT:-900}"
 RUN_TIMEOUT="${RUUM_RELEASE_RUN_TIMEOUT:-7200}"
 IMAGES_WAIT="${RUUM_RELEASE_IMAGES_WAIT:-900}"
+SIGSTORE_RERUNS="${RUUM_RELEASE_SIGSTORE_RERUNS:-3}"
+SIGSTORE_WAIT="${RUUM_RELEASE_SIGSTORE_WAIT:-300}"
 GITLEAKS_IMAGE="${RUUM_RELEASE_GITLEAKS_IMAGE:-zricethezav/gitleaks:v8.18.4}"
 
 # Failures of a CI job that a rerun may fix: the infrastructure of the runner or of GitHub.
@@ -95,6 +106,20 @@ KUBE_FLAKY_RE='^FAIL  other_tenant_cannot_act \(the log never had the line "boot
 # 3. Backlog T-76 (card OPS-3): the timing test of the runtime API's connection share. It has no
 #    report row.
 ALONE_TESTS_RE='^(security::)?one_tenant_cannot_hold_every_connection$'
+# 4. Backlog T-220 (card OPS-6): a `#[sqlx::test]` that could not get a connection while its test
+#    database and pool were set up (the runner under load). Any test name, but only when every
+#    panic of the test (its "---- NAME stdout ----" block) is one of these, at its place:
+#    sqlx's own setup (sqlx-core src/testing), or the first query of the conformance fixtures
+#    (crates/ruum-core/src/identity/tests.rs, which every area's postgres_impl tests use). A
+#    PoolTimedOut anywhere else (a test or the code under test that holds its connections) is real.
+POOL_SETUP_AT_RE='/sqlx-core-[0-9][0-9.]*/src/testing/mod\.rs:[0-9]+:[0-9]+$'
+POOL_SETUP_RE='^(failed to connect test pool|failed to connect to setup test database): PoolTimedOut$'
+POOL_FIXTURE_AT_RE='^crates/ruum-core/src/identity/tests\.rs:[0-9]+:[0-9]+$'
+# shellcheck disable=SC2016 # backquotes of the panic message, no expansion
+POOL_FIXTURE_RE='^(called `Result::unwrap\(\)` on an `Err` value: Database\(PoolTimedOut\)|failed to connect test pool: PoolTimedOut)$'
+# The outage of the Sigstore transparency log (card OPS-6): the only error line of a failed job of
+# images.yml, from actions/attest-build-provenance. Its own rerun count (see the header).
+SIGSTORE_RE='^##\[error\]InternalError: error creating tlog entry - \(500\) unexpected result from transparency log[[:space:]]*$'
 # Network errors of the platform step that a repeat may fix.
 NET_RE='connection reset|connection refused|i/o timeout|TLS handshake timeout|Unable to connect to the server|no route to host|unexpected EOF|Connection timed out|Could not resolve|ssh: connect to host|broken pipe|http2: client connection lost'
 
@@ -118,6 +143,8 @@ git check-ref-format --branch "$branch" >/dev/null 2>&1 || die "not a branch nam
 [[ "$GH_USER" =~ ^[A-Za-z0-9][A-Za-z0-9-]{0,38}$ ]] || die "not a GitHub user name: $GH_USER"
 [[ "$REPO" =~ ^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$ ]] || die "not a GitHub repository: $REPO"
 command -v jq >/dev/null || die "jq is required"
+[[ "$SIGSTORE_RERUNS" =~ ^[0-9]+$ && "$SIGSTORE_WAIT" =~ ^[0-9]+$ ]] ||
+  die "RUUM_RELEASE_SIGSTORE_RERUNS and RUUM_RELEASE_SIGSTORE_WAIT must be whole numbers"
 command -v gh >/dev/null || die "gh is required"
 
 ROOT="$(git -C "$HERE" rev-parse --show-toplevel)" || die "not in a git checkout"
@@ -201,15 +228,59 @@ run_state() {
   done
 }
 
-# only_flaky TESTS ROWS: whether (exit 0) the failed tests and rows of a job (one per line) are
-# known flaky checks only (see FLAKY_RE above); prints what they are.
+# log_text LINES: the text of the log lines of a job: without gh's job and step columns (the
+# first two tab-separated fields), the runner's time stamp and a carriage return.
+log_text() {
+  cut -f3- <<<"$1" | tr -d '\r' | sed -E 's/^[^ ]*[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9:.]+Z ?//'
+}
+
+# pool_setup_tests LINES: the tests (one per line) of a job's log whose failure block
+# ("---- NAME stdout ----" up to the next block or "failures:") has at least one panic and only
+# panics with PoolTimedOut at the test pool setup (T-220, see POOL_SETUP_RE above). A panic
+# without its message line counts as another panic.
+pool_setup_tests() {
+  local panics name at msg verdicts=""
+  panics="$(log_text "$1" | awk '
+    function flush() { if (want) { print cur "\t" at "\t"; want = 0 } }
+    /^---- .* stdout ----$/ { flush(); cur = substr($0, 6, length($0) - 17); next }
+    $0 == "failures:" { flush(); cur = ""; next }
+    cur != "" && want { print cur "\t" at "\t" $0; want = 0; next }
+    cur != "" && /^thread .* panicked at .*:$/ {
+      at = $0; sub(/^.* panicked at /, "", at); sub(/:$/, "", at); want = 1; next }
+    END { flush() }')" || return 1
+  [[ -n "$panics" ]] || return 0
+  while IFS=$'\t' read -r name at msg; do
+    if [[ ( "$at" =~ $POOL_SETUP_AT_RE && "$msg" =~ $POOL_SETUP_RE ) ||
+      ( "$at" =~ $POOL_FIXTURE_AT_RE && "$msg" =~ $POOL_FIXTURE_RE ) ]]; then
+      verdicts+="good"$'\t'"$name"$'\n'
+    else
+      verdicts+="bad"$'\t'"$name"$'\n'
+    fi
+  done <<<"$panics"
+  awk -F'\t' '$1 == "bad" { bad[$2] = 1 } $1 == "good" { good[$2] = 1 }
+    END { for (n in good) if (!(n in bad)) print n }' <<<"$verdicts"
+}
+
+# sigstore_only LINES: whether (exit 0) the job's log has error lines (##[error]) and every one is
+# the transparency log's 500 of the provenance attestation (SIGSTORE_RE).
+sigstore_only() {
+  local errors rc=0
+  errors="$(log_text "$1" | grep -F '##[error]')" || return 1
+  grep -Evq -- "$SIGSTORE_RE" <<<"$errors" || rc=$?
+  [[ $rc == 1 ]]
+}
+
+# only_flaky TESTS ROWS LINES: whether (exit 0) the failed tests and rows of a job (one per line)
+# are known flaky checks only (see FLAKY_RE above); prints what they are. LINES: the job's log.
 only_flaky() {
-  local tests="$1" rows="$2" t r docker=0 kube=0 what=""
+  local tests="$1" rows="$2" t r docker=0 kube=0 what="" pool
   [[ -n "$tests" ]] || return 1
+  pool="$(pool_setup_tests "$3")" || return 1
   while IFS= read -r t; do
     if [[ "$t" =~ $FLAKY_TESTS_RE ]]; then docker=1
     elif [[ "$t" =~ $KUBE_TESTS_RE ]]; then kube=1
     elif [[ "$t" =~ $ALONE_TESTS_RE ]]; then what+=" $t (T-76);"
+    elif [[ -n "$pool" ]] && grep -qxF -- "$t" <<<"$pool"; then what+=" $t (T-220);"
     else return 1; fi
   done <<<"$tests"
   if [[ -n "$rows" ]]; then
@@ -228,9 +299,12 @@ only_flaky() {
 }
 
 # rerunnable ID WHAT: saves the failed log of run ID and says (exit 0) whether every failed job
-# failed for a reason a rerun may fix.
+# failed for a reason a rerun may fix. Sets RERUN_KIND: "sigstore" when every failed job failed
+# only on the transparency log (its own rerun count), else "once".
+RERUN_KIND=once
 rerunnable() {
-  local id="$1" what="$2" json jobs log job lines tests rows flaky reason=0
+  local id="$1" what="$2" json jobs log job lines tests rows flaky reason=0 all=0 sigstore=0
+  RERUN_KIND=once
   mkdir -p "$LOG_DIR" || die "cannot make $LOG_DIR"
   log="$LOG_DIR/${what//[^A-Za-z0-9._-]/-}-$id-$(now).log"
   new_log "$log"
@@ -245,6 +319,7 @@ rerunnable() {
     die "unreadable answer of gh run view $id --json jobs"
   [[ -n "$jobs" ]] || { say "run $id failed without a failed job"; return 1; }
   while IFS= read -r job; do
+    all=$((all + 1))
     # gh prefixes every line of --log-failed with the job's name and a tab.
     # Colour codes removed first (CI sets CARGO_TERM_COLOR=always).
     lines="$(sed $'s/\x1b\\[[0-9;]*[A-Za-z]//g' "$log" | awk -F'\t' -v j="$job" '$1 == j')" || die "cannot read $log"
@@ -260,22 +335,27 @@ rerunnable() {
     if [[ -z "$lines" ]]; then
       say "failed job \"$job\": no lines in the log"
       reason=1
+    elif [[ -z "$tests" && -z "$rows" ]] && sigstore_only "$lines"; then
+      say "failed job \"$job\": the Sigstore transparency log answered 500 to the provenance attestation, an outside outage (rerun allowed)"
+      sigstore=$((sigstore + 1))
     elif [[ -z "$tests" && -z "$rows" ]] && grep -Eq -- "$INFRA_RE" <<<"$lines"; then
       say "failed job \"$job\": an infrastructure error and no failed test (rerun allowed)"
-    elif flaky="$(only_flaky "$tests" "$rows")"; then
+    elif flaky="$(only_flaky "$tests" "$rows" "$lines")"; then
       say "failed job \"$job\": only a known flaky check, $flaky (rerun allowed)"
     else
       say "failed job \"$job\": no known infrastructure error or flaky check"
       reason=1
     fi
   done <<<"$jobs"
+  [[ $sigstore != "$all" ]] || RERUN_KIND=sigstore
   return "$reason"
 }
 
 # wait_run ID WHAT [skipped]: waits until run ID ends; a failure is run again once when rerunnable
-# says so. With "skipped", a run that ends as skipped returns 2 (the caller looks for another run).
+# says so, or up to SIGSTORE_RERUNS times when it is the transparency log's outage. With
+# "skipped", a run that ends as skipped returns 2 (the caller looks for another run).
 wait_run() {
-  local id="$1" what="$2" deadline status conclusion attempt want=1 reruns=0
+  local id="$1" what="$2" deadline status conclusion attempt want=1 reruns=0 sigstore_reruns=0
   deadline=$(($(now) + RUN_TIMEOUT))
   say "$what: run $id (https://github.com/$REPO/actions/runs/$id)"
   while :; do
@@ -288,14 +368,26 @@ wait_run() {
         skipped) [[ "${3:-}" != skipped ]] || { say "$what: run $id was skipped"; return 2; } ;;
       esac
       say "$what: run $id ended with $conclusion"
-      if [[ $reruns == 0 ]] && rerunnable "$id" "$what"; then
-        reruns=1
-        want=$((attempt + 1))
-        gh run rerun "$id" --repo "$REPO" --failed >/dev/null || die "gh run rerun $id failed"
-        say "$what: run $id runs its failed jobs again (once, attempt $want)"
-        deadline=$(($(now) + RUN_TIMEOUT))
-        sleep "$POLL"
-        continue
+      if [[ $reruns == 0 || $sigstore_reruns -lt $SIGSTORE_RERUNS ]] && rerunnable "$id" "$what"; then
+        if [[ $RERUN_KIND == sigstore && $sigstore_reruns -lt $SIGSTORE_RERUNS ]]; then
+          sigstore_reruns=$((sigstore_reruns + 1))
+          want=$((attempt + 1))
+          say "$what: run $id runs its failed jobs again in $SIGSTORE_WAIT s (transparency log outage: rerun $sigstore_reruns of $SIGSTORE_RERUNS, attempt $want)"
+          sleep "$SIGSTORE_WAIT"
+          gh run rerun "$id" --repo "$REPO" --failed >/dev/null || die "gh run rerun $id failed"
+          deadline=$(($(now) + RUN_TIMEOUT))
+          sleep "$POLL"
+          continue
+        elif [[ $RERUN_KIND != sigstore && $reruns == 0 ]]; then
+          reruns=1
+          want=$((attempt + 1))
+          gh run rerun "$id" --repo "$REPO" --failed >/dev/null || die "gh run rerun $id failed"
+          say "$what: run $id runs its failed jobs again (once, attempt $want)"
+          deadline=$(($(now) + RUN_TIMEOUT))
+          sleep "$POLL"
+          continue
+        fi
+        say "$what: run $id has no rerun left for this failure"
       fi
       die "$what: run $id ended with $conclusion; see https://github.com/$REPO/actions/runs/$id"
     fi

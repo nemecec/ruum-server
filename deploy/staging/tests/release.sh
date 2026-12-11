@@ -150,7 +150,7 @@ release() {
   RC=0
   OUT="$(cd "$W" && env -u GH_TOKEN PATH="$TMP/bin:$PATH" FAKE_STATE="$S" RUUM_RELEASE_LOG_DIR="$S/logs" \
     RUUM_RELEASE_POLL=0 RUUM_RELEASE_APPEAR_TIMEOUT=0 RUUM_RELEASE_IMAGES_WAIT=0 RUUM_RELEASE_VIEW_BACKOFF=0 \
-    bash deploy/staging/release.sh "$@" 2>&1)" || RC=$?
+    RUUM_RELEASE_SIGSTORE_WAIT=0 bash deploy/staging/release.sh "$@" 2>&1)" || RC=$?
 }
 has() { [[ "$OUT" == *"$1"* ]] && ok "release: $2" || { bad "release: $2 (no '$1')"; sed 's/^/     /' <<<"$OUT" | tail -15; }; }
 called() { grep -qF -- "$1" "$S/calls" && ok "release: $2" || bad "release: $2 (no call '$1')"; }
@@ -788,6 +788,144 @@ has "gh run view 101 failed or gave an unreadable answer 5 times" "names the run
 [[ "$(grep -c '^gh run view 101 ' "$S/calls")" == 5 ]] && ok "release: no more than 5 reads of the run" ||
   bad "release: reads of run 101: $(grep -c '^gh run view 101 ' "$S/calls")"
 not_called "push origin $SHA:refs/heads/main" "main does not move when the branch's ci cannot be read"
+
+echo "== release.sh: PoolTimedOut at test pool setup (T-220) and the Sigstore outage (card OPS-6)"
+FIX="$HERE/fixtures/release"
+U=$'unit tests and migrations\tUnit and conformance tests\t2026-12-11T07:36:54.5Z '
+# t220log TEST PANIC_AT MESSAGE: a unit job log with one failed test and its failure block.
+t220log() {
+  printf '%stest %s ... FAILED\n%sfailures:\n%s\n%s---- %s stdout ----\n%s\n%sthread '"'"'%s'"'"' (20124) panicked at %s:\n%s%s\n%s\n%sfailures:\n%s    %s\n%stest result: FAILED. 1 passed; 1 failed\n%s##[error]Process completed with exit code 101.\n' \
+    "$U" "$1" "$U" "$U" "$U" "$1" "$U" "$U" "$1" "$2" "$U" "$3" "$U" "$U" "$U" "$1" "$U" "$U"
+}
+SQLX_AT=/home/runner/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/sqlx-core-0.9.0/src/testing/mod.rs:199:14
+setup t220
+view completed failure >"$S/view-101"
+view completed success >"$S/view-101-rerun"
+jobs "unit tests and migrations" >"$S/jobs-101"
+cp "$FIX/t220-run27.txt" "$S/log-101"
+release ops/x
+code 0 "the run 27 log (PoolTimedOut at sqlx's setup and at the fixtures' first query) is run again once"
+[[ "$(grep -c 'run rerun' "$S/calls")" == 1 ]] && ok "release: one rerun for T-220" || bad "release: reruns: $(grep -c 'run rerun' "$S/calls")"
+has "tenants::tests::postgres_impl::guests_follow_the_policy (T-220)" "names the first T-220 test"
+has "tenants::tests::postgres_impl::content_roles_keep_the_invariant (T-220)" "names the second T-220 test"
+setup t220pool
+view completed failure >"$S/view-101"
+view completed success >"$S/view-101-rerun"
+jobs "unit tests and migrations" >"$S/jobs-101"
+t220log apps::sandboxes::tests::postgres_impl::a "$SQLX_AT" 'failed to connect test pool: PoolTimedOut' >"$S/log-101"
+release ops/x
+code 0 "'failed to connect test pool: PoolTimedOut' at sqlx's setup is run again once"
+setup t220twice
+view completed failure >"$S/view-101"
+view completed failure >"$S/view-101-rerun"
+jobs "unit tests and migrations" >"$S/jobs-101"
+cp "$FIX/t220-run27.txt" "$S/log-101"
+release ops/x
+code 1 "T-220 failing again after its rerun stops the release"
+[[ "$(grep -c 'run rerun' "$S/calls")" == 1 ]] && ok "release: never a second rerun for T-220" || bad "release: reruns: $(grep -c 'run rerun' "$S/calls")"
+setup t220elsewhere
+view completed failure >"$S/view-101"
+jobs "unit tests and migrations" >"$S/jobs-101"
+t220log apps::store::tests::postgres_impl::a crates/ruum-core/src/apps/store/conformance.rs:4210:10 'called `Result::unwrap()` on an `Err` value: Database(PoolTimedOut)' >"$S/log-101"
+release ops/x
+code 1 "a PoolTimedOut in a test's own code (not the setup) is no flake"
+not_called "gh run rerun" "no rerun of a PoolTimedOut outside the setup"
+setup t220othermsg
+view completed failure >"$S/view-101"
+jobs "unit tests and migrations" >"$S/jobs-101"
+t220log tenants::tests::postgres_impl::a crates/ruum-core/src/identity/tests.rs:319:56 'assertion failed: u.email_verified' >"$S/log-101"
+release ops/x
+code 1 "another panic at the fixtures is no flake"
+not_called "gh run rerun" "no rerun of a real assertion at the fixtures"
+setup t220plus
+view completed failure >"$S/view-101"
+jobs "unit tests and migrations" >"$S/jobs-101"
+{ cat "$FIX/t220-run27.txt"; t220log nodes::tests::rename_keeps_tenant src/nodes/tests.rs:10:5 'assertion failed: ok'; } >"$S/log-101"
+release ops/x
+code 1 "T-220 next to a real failed test is not run again"
+not_called "gh run rerun" "no rerun when a real test failed with T-220"
+setup t220twopanics
+view completed failure >"$S/view-101"
+jobs "unit tests and migrations" >"$S/jobs-101"
+printf '%stest tenants::tests::postgres_impl::a ... FAILED\n%s---- tenants::tests::postgres_impl::a stdout ----\n%sthread '"'"'tenants::tests::postgres_impl::a'"'"' (1) panicked at %s:\n%sfailed to connect test pool: PoolTimedOut\n%sthread '"'"'tokio-runtime-worker'"'"' (2) panicked at crates/ruum-core/src/tenants/postgres.rs:5:5:\n%sindex out of bounds\n%sfailures:\n' \
+  "$U" "$U" "$U" "$SQLX_AT" "$U" "$U" "$U" "$U" >"$S/log-101"
+release ops/x
+code 1 "a T-220 panic and another panic in the same test block is no flake"
+not_called "gh run rerun" "no rerun when the block has another panic"
+setup t220noblock
+view completed failure >"$S/view-101"
+jobs "unit tests and migrations" >"$S/jobs-101"
+printf '%stest tenants::tests::postgres_impl::a ... FAILED\n%sfailures:\n%s    tenants::tests::postgres_impl::a\n' "$U" "$U" "$U" >"$S/log-101"
+release ops/x
+code 1 "a failed test without its failure block is no evidence for a T-220 rerun"
+not_called "gh run rerun" "no rerun without the block"
+setup t220nomsg
+view completed failure >"$S/view-101"
+jobs "unit tests and migrations" >"$S/jobs-101"
+printf '%stest tenants::tests::postgres_impl::a ... FAILED\n%s---- tenants::tests::postgres_impl::a stdout ----\n%sthread '"'"'x'"'"' (1) panicked at %s:\n' "$U" "$U" "$U" "$SQLX_AT" >"$S/log-101"
+release ops/x
+code 1 "a setup panic whose message line is missing is no flake"
+not_called "gh run rerun" "no rerun without the panic message"
+
+# images.yml: the transparency log's 500 at actions/attest-build-provenance (run 27, twice).
+setup sigstore
+view completed failure >"$S/view-301"
+printf '{"jobs":[{"name":"publish ruum-egress","conclusion":"failure"},{"name":"publish ruum-deploy-controller","conclusion":"failure"},{"name":"publish ruum-edge","conclusion":"failure"},{"name":"publish ruum-gateway","conclusion":"success"}]}\n' >"$S/jobs-301"
+cp "$FIX/sigstore-run27.txt" "$S/log-301"
+printf '{"status":"completed","conclusion":"failure","attempt":2}\n' >"$S/view-301-rerun.1"
+printf '{"status":"completed","conclusion":"success","attempt":3}\n' >"$S/view-301-rerun.2"
+release ops/x
+code 0 "the run 27 images log (only the transparency log's 500) is run again and the release goes on"
+[[ "$(grep -c 'gh run rerun 301 --repo nemecec/ruum-server --failed' "$S/calls")" == 2 ]] && ok "release: two reruns of the failed image jobs" || bad "release: reruns: $(grep -c 'run rerun' "$S/calls")"
+has 'failed job "publish ruum-edge": the Sigstore transparency log answered 500' "names the outage per job"
+has "transparency log outage: rerun 2 of 3" "counts the Sigstore reruns"
+order "gh run rerun 301" "secrets-push.sh platform" "the platform step waits for the attested images"
+setup sigstorefour
+view completed failure >"$S/view-301"
+printf '{"jobs":[{"name":"publish ruum-edge","conclusion":"failure"}]}\n' >"$S/jobs-301"
+cp "$FIX/sigstore-run27.txt" "$S/log-301"
+for n in 1 2 3; do printf '{"status":"completed","conclusion":"failure","attempt":%s}\n' $((n + 1)) >"$S/view-301-rerun.$n"; done
+printf '{"status":"completed","conclusion":"failure","attempt":4}\n' >"$S/view-301-rerun"
+release ops/x
+code 1 "a fourth failure on the transparency log stops the release: no images without their attestation"
+[[ "$(grep -c 'run rerun' "$S/calls")" == 3 ]] && ok "release: never more than 3 Sigstore reruns" || bad "release: reruns: $(grep -c 'run rerun' "$S/calls")"
+not_called "secrets-push.sh" "no platform step without attested images"
+has "ended with failure; see https://github.com/nemecec/ruum-server/actions/runs/301" "names the run"
+setup sigstoremixed
+view completed failure >"$S/view-301"
+printf '{"jobs":[{"name":"publish ruum-edge","conclusion":"failure"},{"name":"publish ruum-server","conclusion":"failure"}]}\n' >"$S/jobs-301"
+{ cat "$FIX/sigstore-run27.txt"
+  printf 'publish ruum-server\tPush\t2026-12-11T08:42:42.9106339Z ##[error]buildx failed with: failed to build: failed to solve: process "/bin/sh -c cargo build --release --locked -p ruum-server" did not complete successfully: exit code: 101\n'; } >"$S/log-301"
+release ops/x
+code 1 "the transparency log's 500 next to a failed build (run 27's first images run) is not run again"
+not_called "gh run rerun" "no rerun when an image did not build"
+has 'failed job "publish ruum-server": no known infrastructure error or flaky check' "names the job that did not build"
+setup sigstoreother
+view completed failure >"$S/view-301"
+printf '{"jobs":[{"name":"publish ruum-edge","conclusion":"failure"}]}\n' >"$S/jobs-301"
+{ cat "$FIX/sigstore-run27.txt"; printf 'publish ruum-edge\tScan\t2026-12-11T08:44:00.0000000Z ##[error]vulnerability found\n'; } >"$S/log-301"
+release ops/x
+code 1 "a job with the transparency log's 500 and another error is not run again"
+not_called "gh run rerun" "no rerun when the job has another error"
+setup sigstorenear
+view completed failure >"$S/view-301"
+printf '{"jobs":[{"name":"publish ruum-edge","conclusion":"failure"}]}\n' >"$S/jobs-301"
+printf 'publish ruum-edge\tProvenance attestation\t2026-12-11T08:43:25.1Z ##[error]InternalError: error creating tlog entry - (400) bad request to transparency log\n' >"$S/log-301"
+release ops/x
+code 1 "another answer of the transparency log (400) is not the outage"
+not_called "gh run rerun" "no rerun of a refused attestation"
+setup sigstoreonce
+view completed failure >"$S/view-101"
+printf '{"jobs":[{"name":"publish ruum-edge","conclusion":"failure"},{"name":"unit tests and migrations","conclusion":"failure"}]}\n' >"$S/jobs-101"
+{ cat "$FIX/sigstore-run27.txt"; cat "$FIX/t220-run27.txt"; } >"$S/log-101"
+view completed failure >"$S/view-101-rerun"
+release ops/x
+code 1 "the outage next to another rerunnable failure gets the one shared rerun only"
+[[ "$(grep -c 'run rerun' "$S/calls")" == 1 ]] && ok "release: one rerun when the outage is not alone" || bad "release: reruns: $(grep -c 'run rerun' "$S/calls")"
+setup sigstorebad
+RC=0; OUT="$(cd "$W" && env -u GH_TOKEN PATH="$TMP/bin:$PATH" FAKE_STATE="$S" RUUM_RELEASE_SIGSTORE_RERUNS=x bash deploy/staging/release.sh ops/x 2>&1)" || RC=$?
+code 1 "refuses a Sigstore rerun count that is no number"
+not_called "push" "nothing is pushed with a bad setting"
 
 [[ $failed == 0 ]] && echo "release: all passed"
 exit "$failed"

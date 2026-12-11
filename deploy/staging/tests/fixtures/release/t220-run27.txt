@@ -1,0 +1,46 @@
+unit tests and migrations	Unit and conformance tests	2026-12-11T07:36:52.2225835Z test tenants::tests::postgres_impl::guests_follow_the_policy ... FAILED
+unit tests and migrations	Unit and conformance tests	2026-12-11T07:36:52.3797749Z test tenants::tests::postgres_impl::content_roles_keep_the_invariant ... FAILED
+unit tests and migrations	Unit and conformance tests	2026-12-11T07:36:53.2665419Z test tenants::tests::postgres_impl::invitations_bind_by_token ... ok
+unit tests and migrations	Unit and conformance tests	2026-12-11T07:36:53.3826248Z test tenants::tests::postgres_impl::member_since_dates_the_membership ... ok
+unit tests and migrations	Unit and conformance tests	2026-12-11T07:36:53.4225324Z test tenants::tests::postgres_impl::members_and_roles_follow_the_rules ... ok
+unit tests and migrations	Unit and conformance tests	2026-12-11T07:36:53.5382640Z test tenants::tests::postgres_impl::owners_of_shows_owners_with_verified_emails_only ... ok
+unit tests and migrations	Unit and conformance tests	2026-12-11T07:36:54.2477160Z test tenants::tests::postgres_impl::previewing_an_invitation_shows_what_it_is_for ... ok
+unit tests and migrations	Unit and conformance tests	2026-12-11T07:36:54.2481554Z test usage::tests::an_event_names_no_visitor ... ok
+unit tests and migrations	Unit and conformance tests	2026-12-11T07:36:54.2482487Z test usage::tests::counts_per_tenant_app_payer_and_meter ... ok
+unit tests and migrations	Unit and conformance tests	2026-12-11T07:36:54.2485125Z test usage::tests::refuses_negative_quantities_and_non_deployers ... ok
+unit tests and migrations	Unit and conformance tests	2026-12-11T07:36:54.2485831Z test versions::plugins::tests::binary_is_the_fallback ... ok
+unit tests and migrations	Unit and conformance tests	2026-12-11T07:36:54.2486699Z test versions::plugins::tests::image_counts_changed_pixels_and_sizes ... ok
+unit tests and migrations	Unit and conformance tests	2026-12-11T07:36:54.2487435Z test versions::plugins::tests::json_ignores_key_order_and_reports_paths ... ok
+unit tests and migrations	Unit and conformance tests	2026-12-11T07:36:54.2488393Z test versions::plugins::tests::plugins_match_by_type_extension_and_content ... ok
+unit tests and migrations	Unit and conformance tests	2026-12-11T07:36:54.2489158Z test versions::plugins::tests::text_ignores_line_endings ... ok
+unit tests and migrations	Unit and conformance tests	2026-12-11T07:36:54.2494474Z test versions::plugins::tests::text_reports_line_changes_with_word_detail ... ok
+unit tests and migrations	Unit and conformance tests	2026-12-11T07:36:54.2495211Z test versions::plugins::tests::xml_ignores_attribute_order_and_whitespace ... ok
+unit tests and migrations	Unit and conformance tests	2026-12-11T07:36:54.2501527Z test versions::policy::tests::named_versions_and_restores_never_coalesce ... ok
+unit tests and migrations	Unit and conformance tests	2026-12-11T07:36:54.2502313Z test versions::policy::tests::retention_drops_old_and_extra_versions_but_keeps_named_and_head ... ok
+unit tests and migrations	Unit and conformance tests	2026-12-11T07:36:54.2502999Z test versions::policy::tests::saves_of_the_same_actor_inside_the_window_coalesce ... ok
+unit tests and migrations	Unit and conformance tests	2026-12-11T07:36:54.2507374Z test versions::policy::tests::thinning_keeps_a_day_then_hourly_then_daily ... ok
+unit tests and migrations	Unit and conformance tests	2026-12-11T07:36:54.4674857Z test tenants::tests::postgres_impl::principal_names_follow_the_tenant ... ok
+unit tests and migrations	Unit and conformance tests	2026-12-11T07:36:54.5068115Z test tenants::tests::postgres_impl::removing_a_member_cleans_up ... ok
+unit tests and migrations	Unit and conformance tests	2026-12-11T07:36:54.5465917Z test tenants::tests::postgres_impl::usage_and_limits ... ok
+unit tests and migrations	Unit and conformance tests	2026-12-11T07:36:54.5466668Z 
+unit tests and migrations	Unit and conformance tests	2026-12-11T07:36:54.5467040Z failures:
+unit tests and migrations	Unit and conformance tests	2026-12-11T07:36:54.5467433Z 
+unit tests and migrations	Unit and conformance tests	2026-12-11T07:36:54.5467834Z ---- tenants::tests::postgres_impl::guests_follow_the_policy stdout ----
+unit tests and migrations	Unit and conformance tests	2026-12-11T07:36:54.5468211Z 
+unit tests and migrations	Unit and conformance tests	2026-12-11T07:36:54.5468997Z thread 'tenants::tests::postgres_impl::guests_follow_the_policy' (20124) panicked at /home/runner/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/sqlx-core-0.9.0/src/testing/mod.rs:227:14:
+unit tests and migrations	Unit and conformance tests	2026-12-11T07:36:54.5469988Z failed to connect to setup test database: PoolTimedOut
+unit tests and migrations	Unit and conformance tests	2026-12-11T07:36:54.5470424Z 
+unit tests and migrations	Unit and conformance tests	2026-12-11T07:36:54.5471184Z ---- tenants::tests::postgres_impl::content_roles_keep_the_invariant stdout ----
+unit tests and migrations	Unit and conformance tests	2026-12-11T07:36:54.5471535Z 
+unit tests and migrations	Unit and conformance tests	2026-12-11T07:36:54.5472027Z thread 'tenants::tests::postgres_impl::content_roles_keep_the_invariant' (20113) panicked at crates/ruum-core/src/identity/tests.rs:319:56:
+unit tests and migrations	Unit and conformance tests	2026-12-11T07:36:54.5472829Z called `Result::unwrap()` on an `Err` value: Database(PoolTimedOut)
+unit tests and migrations	Unit and conformance tests	2026-12-11T07:36:54.5473194Z 
+unit tests and migrations	Unit and conformance tests	2026-12-11T07:36:54.5473198Z 
+unit tests and migrations	Unit and conformance tests	2026-12-11T07:36:54.5473391Z failures:
+unit tests and migrations	Unit and conformance tests	2026-12-11T07:36:54.5473881Z     tenants::tests::postgres_impl::content_roles_keep_the_invariant
+unit tests and migrations	Unit and conformance tests	2026-12-11T07:36:54.5474441Z     tenants::tests::postgres_impl::guests_follow_the_policy
+unit tests and migrations	Unit and conformance tests	2026-12-11T07:36:54.5474893Z 
+unit tests and migrations	Unit and conformance tests	2026-12-11T07:36:54.5475386Z test result: FAILED. 1224 passed; 2 failed; 6 ignored; 0 measured; 0 filtered out; finished in 206.51s
+unit tests and migrations	Unit and conformance tests	2026-12-11T07:36:54.5476096Z 
+unit tests and migrations	Unit and conformance tests	2026-12-11T07:36:54.5693292Z ^[[1m^[[91merror^[[0m: test failed, to rerun pass `-p ruum-core --lib`
+unit tests and migrations	Unit and conformance tests	2026-12-11T07:36:54.5939190Z ##[error]Process completed with exit code 101.
