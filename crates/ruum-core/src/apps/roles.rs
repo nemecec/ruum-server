@@ -1277,7 +1277,14 @@ impl AppService {
             {
                 continue;
             }
-            if d.authz.check(&subject, "view", &node, None).await? {
+            // As [`Self::effective_roles`]: a guest needs their own `view`, not only the `user:*`
+            // of a `signed_in` publication (Kimi's re-check of PUBROLE-1).
+            let own_view = if m.role == MemberRole::Guest {
+                self.guest_has_own_view(app, &subject).await?
+            } else {
+                d.authz.check(&subject, "view", &node, None).await?
+            };
+            if own_view {
                 items.push(Holder::User(m.user_id));
             }
         }
