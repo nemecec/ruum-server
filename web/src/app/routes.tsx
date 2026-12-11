@@ -24,6 +24,8 @@ import { OAuthConsentPage } from '../pages/OAuthConsent'
 import { PlatformPage } from '../pages/platform/PlatformPage'
 import { ShareLinkPage } from '../pages/share/ShareLinkPage'
 import { SignInPage } from '../pages/SignIn'
+import { TemplatesPage } from '../pages/templates/TemplatesPage'
+import { TemplateSetupPage } from '../pages/templates/TemplateSetupPage'
 import { RequireSession } from './session'
 import { AccountRedirect, HomeRedirect, SectionRedirect, TenantLayout } from './Shell'
 
@@ -69,14 +71,19 @@ export const routes: RouteObject[] = [
               { path: 'item/:nodeId', element: <ItemRoute /> },
               { path: 'databases/:nodeId', element: <DatabasePage tab="overview" /> },
               { path: 'databases/:nodeId/access', element: <DatabasePage tab="access" /> },
+              { path: 'databases/:nodeId/backups', element: <DatabasePage tab="backups" /> },
               { path: 'shared', element: <SharedPage /> },
               { path: 'trash', element: <TrashPage /> },
               { path: 'search', element: <SearchPage /> },
-              // Web apps (card UI-APPS): the list, an app with its tabs, one preview or version.
+              // Web apps (card UI-APPS, U-4c): the list, an app with its tabs, approvals (`review_url`), one preview or version.
               { path: 'apps', element: <AppsPage /> },
               { path: 'apps/:appId', element: <AppPage /> },
-              { path: 'apps/:appId/:tab', element: <AppPage /> },
+              { path: 'apps/:appId/approvals/:approvalId', element: <AppPage /> },
               { path: 'apps/:appId/versions/:deploymentId', element: <DeploymentPage /> },
+              { path: 'apps/:appId/:tab', element: <AppPage /> },
+              // Project templates and setup progress (cards L-2, U-4c).
+              { path: 'templates', element: <TemplatesPage /> },
+              { path: 'templates/setups/:setupId', element: <TemplateSetupPage /> },
               // Issues (card U-4a): space/folder list and board, and one issue page.
               { path: 'issues', element: <IssuesPage /> },
               { path: 'issues/:issueId', element: <IssuePage /> },

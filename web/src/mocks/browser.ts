@@ -11,6 +11,7 @@ import { appHandlers, setMockStepMs } from './apps'
 import { handlers, setMockLatency } from './handlers'
 import { issueHandlers } from './issues'
 import { setPlatformAdmin } from './platform'
+import { templateHandlers } from './templates'
 
 export function startMockApi(): void {
   // The sign-in redirects are full page loads, which `fetch` does not see. The dev server answers
@@ -36,7 +37,7 @@ export function startMockApi(): void {
   globalThis.fetch = async (input: RequestInfo | URL, init?: RequestInit) => {
     const request = new Request(input, init)
     if (new URL(request.url).pathname.startsWith('/v1/')) {
-      const response = await getResponse([...appHandlers, ...issueHandlers, ...handlers], request)
+      const response = await getResponse([...appHandlers, ...issueHandlers, ...templateHandlers, ...handlers], request)
       if (response) return response
       console.warn(`[mock API] no handler for ${request.method} ${request.url}`)
       return Response.json({ error: { code: 'not_implemented', message: 'The mock API has no handler for this call.' } }, { status: 501 })

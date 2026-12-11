@@ -30,6 +30,20 @@ type AppState = {
   perms: Schemas['AppPermissions']
   /** The stored secrets (card W-4): state only; a value the page sends is never kept. */
   secrets: Map<string, Schemas['AppSecret']>
+  /** Custom domains (card W-5). */
+  domains: Schemas['AppDomain'][]
+  /** Whether the server's custom-domains switch is on (card W-5). */
+  customDomainsEnabled: boolean
+  /** Partner API keys (card B-3a); secrets are returned once and never kept here. */
+  apiKeys: Schemas['AppApiKey'][]
+  /** Agent publish approval requests (card W-3b / U-4c). */
+  approvals: Schemas['AppApproval'][]
+  /** Metric series for the last 24 hours (card O-2 / U-4c). */
+  metrics: Schemas['AppMetrics']['series']
+  /** Traces by trace_id (card O-2 / U-4c). */
+  traces: Map<string, Schemas['AppTrace']>
+  /** Telemetry fields and classes (card O-1b / U-4c). */
+  telemetryFields: Schemas['TelemetryField'][]
 }
 
 const ALL_PERMS: Schemas['AppPermissions'] = { use: true, deploy: true, publish: true, read_telemetry: true, configure: true, share: true }
@@ -221,6 +235,41 @@ function seed(): Map<string, AppState> {
     logs: new Map(),
     perms: { ...ALL_PERMS },
     secrets: new Map(),
+    domains: [],
+    customDomainsEnabled: true,
+    apiKeys: [],
+    approvals: [],
+    metrics: [
+      {
+        name: 'requests',
+        unit: 'count',
+        points: [
+          ['2026-11-06T08:00:00Z', 420],
+          ['2026-11-06T09:00:00Z', 820],
+        ],
+      },
+      {
+        name: 'errors',
+        unit: 'ratio',
+        points: [
+          ['2026-11-06T08:00:00Z', 0.002],
+          ['2026-11-06T09:00:00Z', 0.006],
+        ],
+      },
+      {
+        name: 'latency_p95',
+        unit: 'ms',
+        points: [
+          ['2026-11-06T08:00:00Z', 280],
+          ['2026-11-06T09:00:00Z', 320],
+        ],
+      },
+    ],
+    traces: new Map(),
+    telemetryFields: [
+      { field: 'email', kind: 'log_field', class: 'personal', confirmed: true, suggested_class: 'personal', suggestion_reason: 'looks like an email', first_seen_at: t1 },
+      { field: 'order_id', kind: 'log_field', class: 'normal', confirmed: true, suggested_class: 'normal', suggestion_reason: null, first_seen_at: t1 },
+    ],
   }
   const preview = deployment(app, { id: appIds.preview, environment: 'preview', state: 'ready', label: 'Sortable plant list', created_at: t2, stages: doneStages(t2) })
   const live2 = deployment(app, { id: appIds.live2, environment: 'live', state: 'live', version_id: appIds.version2, label: 'Plant list', created_at: t1, published_at: t1, stages: doneStages(t1) })
@@ -326,6 +375,48 @@ export function appState(id: string): AppState {
   const s = apps().get(id)
   if (!s) throw new Error(`no mock app ${id}`)
   return s
+}
+
+/** Test setup: adds an agent publish approval request to `appId` and returns it. */
+export function addMockAppApproval(
+  appId: string,
+  partial: Partial<Schemas['AppApproval']> = {},
+): Schemas['AppApproval'] {
+  const s = appState(appId)
+  const id = partial.id ?? newId()
+  const at = now()
+  const expires = new Date(Date.parse(at) + 24 * 3600_000 - 3 * 60_000).toISOString()
+  const approval: Schemas['AppApproval'] = {
+    id,
+    app_id: appId,
+    deployment_id: appIds.preview,
+    status: 'pending',
+    changes: {
+      bindings_added: [],
+      bindings_removed: [],
+      roles_added: [],
+      roles_removed: [],
+      secrets_missing: [],
+      migrations: [],
+      planned_columns: [],
+      unconfirmed_telemetry_fields: 0,
+      unconfirmed_columns: 0,
+    },
+    requested_by: {
+      actor: { kind: 'agent', id: ids.agentClaude, display_name: 'Claude Code' },
+      on_behalf_of: ids.ada,
+      on_behalf_of_display_name: 'Ada Lovelace',
+    },
+    decided_by: null,
+    decided_at: null,
+    comment: null,
+    review_url: `https://ruum.localhost/t/${s.tenant}/apps/${appId}/approvals/${id}`,
+    expires_at: expires,
+    created_at: at,
+    ...partial,
+  }
+  s.approvals.unshift(approval)
+  return approval
 }
 
 function blankSecret(name: string, kind: Schemas['AppSecret']['kind']): Schemas['AppSecret'] {
@@ -536,6 +627,13 @@ export const appHandlers: HttpHandler[] = [
         logs: new Map(),
         perms: { ...ALL_PERMS },
         secrets: new Map(),
+        domains: [],
+        customDomainsEnabled: true,
+        apiKeys: [],
+        approvals: [],
+        metrics: [],
+        traces: new Map(),
+        telemetryFields: [],
       }
       apps().set(node.id, s)
       return { app: view(node, s), change: record('node.created', node.id, tenant, { name }) }
@@ -714,10 +812,211 @@ export const appHandlers: HttpHandler[] = [
     const { s } = findApp(params.node_id, tenant)
     if (!s.perms.read_telemetry) throw new Fail(403, 'permission_denied', 'Reading logs needs edit on the app.')
     const dep = query.get('deployment_id')
+    const level = query.get('level')
+    const origin = query.get('origin')
+    const trace = query.get('trace_id')
+    const since = query.get('since')
+    const until = query.get('until')
+    const q = (query.get('q') ?? '').trim().toLowerCase()
     const all = dep ? (s.logs.get(dep) ?? []) : [...s.logs.values()].flat()
+    const filtered = all.filter((r) => {
+      if (level && r.level !== level) return false
+      if (origin && r.origin !== origin) return false
+      if (trace && r.trace_id !== trace) return false
+      if (since && r.at < since) return false
+      if (until && r.at > until) return false
+      if (q) {
+        const hay = `${r.message} ${r.template ?? ''} ${r.route ?? ''} ${JSON.stringify(r.fields)}`.toLowerCase()
+        if (!hay.includes(q)) return false
+      }
+      return true
+    })
     // Newest first (the contract); records with the same time newest written first.
-    const items = [...all].reverse().sort((a, b) => b.at.localeCompare(a.at))
+    const items = [...filtered].reverse().sort((a, b) => b.at.localeCompare(a.at))
     return { ...page(items, query), content_trust: 'untrusted' as const }
+  }),
+  // Metrics, traces, telemetry fields and pseudonym lookup (cards O-1b, O-2, U-4c).
+  route('get', '/v1/apps/{node_id}/metrics', ({ params, query, tenant }) => {
+    const { s } = findApp(params.node_id, tenant)
+    if (!s.perms.read_telemetry) throw new Fail(403, 'permission_denied', 'Reading metrics needs edit on the app.')
+    const until = query.get('until') ?? now()
+    const since = query.get('since') ?? new Date(Date.parse(until) - 24 * 3600_000).toISOString()
+    const step = Number(query.get('step_seconds') ?? 3600) || 3600
+    return { since, until, step_seconds: step, series: s.metrics }
+  }),
+  route('get', '/v1/apps/{node_id}/traces/{trace_id}', ({ params, tenant }) => {
+    const { s } = findApp(params.node_id, tenant)
+    if (!s.perms.read_telemetry) throw new Fail(403, 'permission_denied', 'Reading traces needs edit on the app.')
+    const trace = s.traces.get(params.trace_id)
+    if (!trace) throw new Fail(404, 'not_found', 'Trace not found.')
+    return trace
+  }),
+  route('get', '/v1/apps/{node_id}/telemetry-fields', ({ params, query, tenant }) => {
+    const { s } = findApp(params.node_id, tenant)
+    if (!s.perms.read_telemetry) throw new Fail(403, 'permission_denied', 'Reading telemetry fields needs edit on the app.')
+    const unconfirmed = query.get('unconfirmed') === 'true'
+    const items = s.telemetryFields.filter((f) => !unconfirmed || !f.confirmed)
+    return page(items, query)
+  }),
+  route('post', '/v1/apps/{node_id}/pseudonyms', ({ params, body, tenant }) => {
+    const { s } = findApp(params.node_id, tenant)
+    if (!s.perms.read_telemetry) throw new Fail(403, 'permission_denied', 'Computing a pseudonym needs edit on the app.')
+    // Deterministic short hex stand-in for tests; never stores `body.value`.
+    let hash = 2166136261
+    for (let i = 0; i < body.value.length; i++) {
+      hash ^= body.value.charCodeAt(i)
+      hash = Math.imul(hash, 16777619)
+    }
+    const hex = (hash >>> 0).toString(16).padStart(8, '0')
+    return { $ruum: 'pseudonym' as const, id: `p_${hex.slice(0, 6)}` }
+  }),
+  // Custom domains (card W-5, U-4c).
+  route('get', '/v1/apps/{node_id}/domains', ({ params, tenant }) => {
+    const { s } = findApp(params.node_id, tenant)
+    return { default_url: address(s), items: s.domains }
+  }),
+  route(
+    'post',
+    '/v1/apps/{node_id}/domains',
+    ({ params, body, tenant }) => {
+      const { s } = findApp(params.node_id, tenant)
+      if (!s.perms.configure) throw new Fail(403, 'permission_denied', 'Adding a domain needs manage on the app.')
+      const m = membership(tenant)
+      if (m.tenant.kind === 'team' && m.role !== 'owner' && m.role !== 'admin') {
+        throw new Fail(403, 'permission_denied', 'Only owners and admins of a team space can add custom domains.', 'tenant_admin_required')
+      }
+      if (!s.customDomainsEnabled || !m.tenant.app_approval?.custom_domains) {
+        throw new Fail(403, 'permission_denied', 'Custom domains are not enabled for this space.', 'custom_domains_not_allowed')
+      }
+      if (body.host.endsWith('.ruumapps.net') || body.host.endsWith('.ruum.space')) {
+        throw new Fail(409, 'conflict', 'Cannot add a host under a Ruum domain.', 'choose a different domain name')
+      }
+      if (s.domains.some((d) => d.host === body.host)) {
+        throw new Fail(409, 'conflict', 'This domain is already added to this app.', 'remove the existing entry of this domain first (removeAppDomain)')
+      }
+      const id = newId()
+      const domain: Schemas['AppDomain'] = {
+        id,
+        host: body.host,
+        state: 'pending_dns',
+        dns_records: [
+          { type: 'CNAME', name: body.host, value: 'edge.ruumapps.net' },
+          { type: 'TXT', name: `_ruum-verify.${body.host}`, value: `ruum-verify=${id.replace(/-/g, '').slice(0, 16)}` },
+        ],
+        error: null,
+        created_at: now(),
+      }
+      s.domains.unshift(domain)
+      record('app.domain_added', params.node_id, tenant)
+      return domain
+    },
+    { status: 201 },
+  ),
+  route('delete', '/v1/apps/{node_id}/domains/{domain_id}', ({ params, tenant }) => {
+    const { s } = findApp(params.node_id, tenant)
+    if (!s.perms.configure) throw new Fail(403, 'permission_denied', 'Removing a domain needs manage on the app.')
+    const i = s.domains.findIndex((d) => d.id === params.domain_id)
+    if (i < 0) throw new Fail(404, 'not_found', 'Domain not found.')
+    s.domains.splice(i, 1)
+    record('app.domain_removed', params.node_id, tenant)
+  }),
+  // Partner API keys (card B-3a, U-4c).
+  route('get', '/v1/apps/{node_id}/api-keys', ({ params, query, tenant }) => {
+    const { s } = findApp(params.node_id, tenant)
+    if (!s.perms.configure) throw new Fail(403, 'permission_denied', 'Listing API keys needs manage on the app.')
+    return page(s.apiKeys, query)
+  }),
+  route(
+    'post',
+    '/v1/apps/{node_id}/api-keys',
+    ({ params, body, tenant }) => {
+      const { s } = findApp(params.node_id, tenant)
+      if (!s.perms.configure) throw new Fail(403, 'permission_denied', 'Creating an API key needs manage on the app.')
+      const live = s.deployments.find((d) => d.id === s.liveId)
+      const apis = (live?.manifest as { apis?: Record<string, { visibility?: string; audience?: string[]; scopes?: Record<string, unknown> }> } | undefined)?.apis
+      const spec = apis?.[body.api]
+      if (!spec || spec.visibility !== 'external') {
+        throw new Fail(422, 'validation_failed', 'partner API keys work only for external APIs declared in the live manifest', '/api')
+      }
+      const audience = spec.audience ?? ['users']
+      if (!audience.includes('partners')) {
+        throw new Fail(422, 'validation_failed', 'this API does not allow partner keys', '/api')
+      }
+      const at = now()
+      const days = body.expires_in_days ?? 90
+      const rate = body.rate_limit_per_minute ?? 60
+      const randomPart = crypto.randomUUID().replace(/-/g, '') + 'abcdef0123456789abcd'
+      const secret = `ruum_appkey_${randomPart}`
+      const key: Schemas['AppApiKey'] = {
+        id: newId(),
+        name: body.name,
+        prefix: secret.slice(0, 18),
+        api: body.api,
+        scopes: [...body.scopes],
+        rate_limit_per_minute: rate,
+        expires_at: new Date(Date.parse(at) + days * 86400_000).toISOString(),
+        last_used_at: null,
+        created_by: byUser(),
+        created_at: at,
+        revoked_at: null,
+      }
+      // Secret is never stored in s.apiKeys; it is returned once in the 201 response.
+      s.apiKeys.unshift(key)
+      record('app.api_key_created', params.node_id, tenant)
+      return { key, secret }
+    },
+    { status: 201 },
+  ),
+  route('delete', '/v1/apps/{node_id}/api-keys/{api_key_id}', ({ params, tenant }) => {
+    const { s } = findApp(params.node_id, tenant)
+    if (!s.perms.configure) throw new Fail(403, 'permission_denied', 'Revoking an API key needs manage on the app.')
+    const key = s.apiKeys.find((k) => k.id === params.api_key_id)
+    if (!key) throw new Fail(404, 'not_found', 'API key not found.')
+    if (!key.revoked_at) key.revoked_at = now()
+    record('app.api_key_revoked', params.node_id, tenant)
+  }),
+  // Agent publish approvals (cards W-3b, P-126, U-4c).
+  route('get', '/v1/apps/{node_id}/approvals', ({ params, query, tenant }) => {
+    const { s } = findApp(params.node_id, tenant)
+    if (!s.perms.deploy) throw new Fail(403, 'permission_denied', 'Reading publish approvals needs edit on the app.')
+    const status = query.get('status')
+    const items = s.approvals.filter((a) => !status || a.status === status)
+    return page(items, query)
+  }),
+  route('get', '/v1/apps/{node_id}/approvals/{approval_id}', ({ params, tenant }) => {
+    const { s } = findApp(params.node_id, tenant)
+    if (!s.perms.deploy) throw new Fail(403, 'permission_denied', 'Reading a publish approval needs edit on the app.')
+    const a = s.approvals.find((x) => x.id === params.approval_id)
+    if (!a) throw new Fail(404, 'not_found', 'Approval not found.')
+    return a
+  }),
+  route('post', '/v1/apps/{node_id}/approvals/{approval_id}/decision', ({ params, body, tenant }) => {
+    const { s } = findApp(params.node_id, tenant)
+    const a = s.approvals.find((x) => x.id === params.approval_id)
+    if (!a) throw new Fail(404, 'not_found', 'Approval not found.')
+    const own = a.requested_by.on_behalf_of === ids.ada
+    if (!own && !s.perms.configure) throw new Fail(403, 'permission_denied', 'Only the agent user or an app manager may decide.')
+    if (!s.perms.publish) throw new Fail(403, 'permission_denied', 'Deciding a publish request needs publish permission.')
+    if (a.status !== 'pending') throw new Fail(409, 'conflict', `The approval is ${a.status}, not pending.`)
+    const at = now()
+    a.status = body.decision === 'approve' ? 'approved' : 'denied'
+    a.decided_by = ids.ada
+    a.decided_at = at
+    a.comment = body.comment ?? null
+    if (body.decision === 'approve') {
+      a.expires_at = new Date(Date.parse(at) + 15 * 60_000).toISOString()
+      if (body.telemetry_fields) {
+        for (const tf of body.telemetry_fields) {
+          const existing = s.telemetryFields.find((f) => f.field === tf.field && f.kind === tf.kind)
+          if (existing) {
+            existing.class = tf.class
+            existing.confirmed = true
+          }
+        }
+      }
+    }
+    record('app.approval_decided', params.node_id, tenant)
+    return a
   }),
   route('get', '/v1/apps/{node_id}/roles', ({ params, tenant }) => {
     const { s } = findApp(params.node_id, tenant)

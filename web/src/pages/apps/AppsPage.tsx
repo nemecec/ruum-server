@@ -13,6 +13,7 @@ import {
   Actions,
   Badge,
   Button,
+  ButtonLink,
   ConfirmDialog,
   Dialog,
   EmptyState,
@@ -45,6 +46,7 @@ import { createApp, deployFolder, listApps, listTrashedApps, purgeTrashed, resto
 import { RuumApiError } from '../../api/client'
 import { errorCopy, errorText } from '../../api/errors'
 import { AppErrorNote, appErrorText } from './AppError'
+import { templatesPath } from '../templates/api'
 
 export function AppsPage() {
   const { tenant } = useTenant()
@@ -95,6 +97,7 @@ export function AppsPage() {
       <Toolbar>
         <h1>{t('apps.title')}</h1>
         <Actions>
+          <ButtonLink to={templatesPath(tenant.id)}>{t('templates.newProject')}</ButtonLink>
           <Button variant="primary" icon="plus" onClick={() => setCreating(true)}>
             {t('apps.new')}
           </Button>

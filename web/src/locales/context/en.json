@@ -7723,6 +7723,1196 @@
       "description": "Issue page, edit form: note when some fields hold hidden values or stand-ins, so only the title and the description can change.",
       "tone": "calm",
       "maxLength": 140
+    },
+    "apps.access.apisHeading": {
+      "description": "App Access tab: section heading for bindings to APIs of other apps.",
+      "tone": "neutral",
+      "maxLength": 40
+    },
+    "apps.access.bindingName": {
+      "description": "App Access tab, Give access dialog: label for the binding key name in app.yaml.",
+      "tone": "neutral",
+      "maxLength": 40
+    },
+    "apps.access.dialogIntro": {
+      "description": "App Access tab, Give access dialog: explains that bindings are declared in app.yaml and applied via preview/publish.",
+      "tone": "calm",
+      "maxLength": 160
+    },
+    "apps.access.dialogTitle": {
+      "description": "App Access tab, Give access dialog: modal title with the app name {app}.",
+      "tone": "calm",
+      "maxLength": 60
+    },
+    "apps.access.empty": {
+      "description": "App Access tab: empty state when the live app has no bindings. {app} is the app name.",
+      "tone": "playful",
+      "maxLength": 140
+    },
+    "apps.access.give": {
+      "description": "App Access tab: primary button to open the Give access dialog.",
+      "tone": "neutral",
+      "maxLength": 30
+    },
+    "apps.access.givenBy": {
+      "description": "App Access tab: label prefix before the actor who granted a binding.",
+      "tone": "neutral",
+      "maxLength": 30
+    },
+    "apps.access.hiddenTarget": {
+      "description": "App Access tab: placeholder text when the user cannot view the bound target item.",
+      "tone": "neutral",
+      "maxLength": 40
+    },
+    "apps.access.intro": {
+      "description": "App Access tab: intro paragraph clarifying the app has this access, not its end users. {app} is the app name.",
+      "tone": "calm",
+      "maxLength": 140
+    },
+    "apps.access.kind.api": {
+      "description": "App Access tab, Give access dialog: radio option for binding to another app's API.",
+      "tone": "neutral",
+      "maxLength": 40
+    },
+    "apps.access.kind.database": {
+      "description": "App Access tab, Give access dialog: radio option for binding to a database.",
+      "tone": "neutral",
+      "maxLength": 40
+    },
+    "apps.access.kind.file": {
+      "description": "App Access tab, Give access dialog: radio option for read-only binding to a file or folder.",
+      "tone": "neutral",
+      "maxLength": 50
+    },
+    "apps.access.kindLegend": {
+      "description": "App Access tab, Give access dialog: fieldset legend for choosing binding kind.",
+      "tone": "neutral",
+      "maxLength": 40
+    },
+    "apps.access.nodesHeading": {
+      "description": "App Access tab: section heading for database, file and folder bindings.",
+      "tone": "neutral",
+      "maxLength": 50
+    },
+    "apps.access.previewChanges": {
+      "description": "App Access tab: note when a ready preview {name} changes the app's bindings.",
+      "tone": "neutral",
+      "maxLength": 80
+    },
+    "apps.access.previewNote": {
+      "description": "App Access tab: footer note explaining that previews use masked copies of databases.",
+      "tone": "calm",
+      "maxLength": 100
+    },
+    "apps.access.roleLegend": {
+      "description": "App Access tab, Give access dialog: fieldset legend for choosing read vs edit access.",
+      "tone": "neutral",
+      "maxLength": 30
+    },
+    "apps.access.scopesLine": {
+      "description": "App Access tab: scopes list for an API binding. {scopes} is a comma-separated list.",
+      "tone": "neutral",
+      "maxLength": 80
+    },
+    "apps.access.seePreview": {
+      "description": "App Access tab: link text to inspect the preview that changes bindings.",
+      "tone": "neutral",
+      "maxLength": 30
+    },
+    "apps.access.targetPath": {
+      "description": "App Access tab, Give access dialog: label for the path to the target node.",
+      "tone": "neutral",
+      "maxLength": 40
+    },
+    "apps.access.yamlLabel": {
+      "description": "App Access tab, Give access dialog: label for the copyable app.yaml snippet.",
+      "tone": "neutral",
+      "maxLength": 40
+    },
+    "apps.apiKeys.apiLabel": {
+      "description": "App API keys tab: label for selecting the API name.",
+      "tone": "neutral",
+      "maxLength": 20
+    },
+    "apps.apiKeys.createButton": {
+      "description": "App API keys tab, create dialog: submit button label.",
+      "tone": "calm",
+      "maxLength": 30
+    },
+    "apps.apiKeys.createdNote": {
+      "description": "App API keys tab, create dialog: confirmation note shown with the one-time key secret.",
+      "tone": "calm",
+      "maxLength": 100
+    },
+    "apps.apiKeys.empty": {
+      "description": "App API keys tab: empty state when the app has no partner API keys.",
+      "tone": "playful",
+      "maxLength": 100
+    },
+    "apps.apiKeys.expires": {
+      "description": "App API keys tab: expiry date fact on a key row. {date} is a formatted date.",
+      "tone": "neutral",
+      "maxLength": 40
+    },
+    "apps.apiKeys.expiresLabel": {
+      "description": "App API keys tab, create dialog: label for key lifetime in days.",
+      "tone": "neutral",
+      "maxLength": 30
+    },
+    "apps.apiKeys.intro": {
+      "description": "App API keys tab: brief intro explaining partner API keys.",
+      "tone": "neutral",
+      "maxLength": 120
+    },
+    "apps.apiKeys.lastUsed": {
+      "description": "App API keys tab: last-used timestamp fact on a key row. {when} is relative time.",
+      "tone": "neutral",
+      "maxLength": 40
+    },
+    "apps.apiKeys.meta": {
+      "description": "App API keys tab: summary line for a key showing {api}, {scopes}, and {rate} requests/min.",
+      "tone": "neutral",
+      "maxLength": 120
+    },
+    "apps.apiKeys.nameLabel": {
+      "description": "App API keys tab, create dialog: label for the partner/consumer name.",
+      "tone": "neutral",
+      "maxLength": 40
+    },
+    "apps.apiKeys.namePlaceholder": {
+      "description": "App API keys tab, create dialog: example placeholder for the partner key name.",
+      "tone": "neutral",
+      "maxLength": 50
+    },
+    "apps.apiKeys.neverUsed": {
+      "description": "App API keys tab: text shown when an API key has never been used.",
+      "tone": "neutral",
+      "maxLength": 30
+    },
+    "apps.apiKeys.new": {
+      "description": "App API keys tab: button and dialog title to create a new partner API key.",
+      "tone": "neutral",
+      "maxLength": 30
+    },
+    "apps.apiKeys.noExternalApis": {
+      "description": "App API keys tab, create dialog: note when live app.yaml declares no external partner APIs.",
+      "tone": "calm",
+      "maxLength": 180
+    },
+    "apps.apiKeys.noPermission": {
+      "description": "App API keys tab: note shown when the user cannot manage {app}.",
+      "tone": "calm",
+      "maxLength": 100
+    },
+    "apps.apiKeys.rateLabel": {
+      "description": "App API keys tab, create dialog: label for the rate limit per minute.",
+      "tone": "neutral",
+      "maxLength": 40
+    },
+    "apps.apiKeys.revoke": {
+      "description": "App API keys tab: button on a key row to revoke (turn off) the key.",
+      "tone": "calm",
+      "maxLength": 20
+    },
+    "apps.apiKeys.revoke.confirm": {
+      "description": "App API keys tab: confirm button in the revoke API key dialog.",
+      "tone": "calm",
+      "maxLength": 30
+    },
+    "apps.apiKeys.revoke.named": {
+      "description": "App API keys tab: accessible label for revoking the key named {name}.",
+      "tone": "calm",
+      "maxLength": 60
+    },
+    "apps.apiKeys.revoke.text": {
+      "description": "App API keys tab: confirmation dialog body warning that programs using the key stop working at once.",
+      "tone": "calm",
+      "maxLength": 100
+    },
+    "apps.apiKeys.revoke.title": {
+      "description": "App API keys tab: confirmation dialog title for revoking key {name}.",
+      "tone": "calm",
+      "maxLength": 70
+    },
+    "apps.apiKeys.revoked": {
+      "description": "App API keys tab: toast message after turning off key {name}.",
+      "tone": "calm",
+      "maxLength": 70
+    },
+    "apps.apiKeys.scopesLabel": {
+      "description": "App API keys tab, create dialog: legend/label for selecting API scopes.",
+      "tone": "neutral",
+      "maxLength": 40
+    },
+    "apps.apiKeys.secretLabel": {
+      "description": "App API keys tab, create dialog: label for the SecretBox displaying the new key.",
+      "tone": "calm",
+      "maxLength": 30
+    },
+    "apps.apiKeys.secretNote": {
+      "description": "App API keys tab, create dialog: security note stating the key is shown only once.",
+      "tone": "calm",
+      "maxLength": 80
+    },
+    "apps.apiKeys.status.active": {
+      "description": "App API keys tab: status badge for an active API key.",
+      "tone": "neutral",
+      "maxLength": 20
+    },
+    "apps.apiKeys.status.expired": {
+      "description": "App API keys tab: status badge for an expired API key.",
+      "tone": "neutral",
+      "maxLength": 20
+    },
+    "apps.apiKeys.status.revoked": {
+      "description": "App API keys tab: status badge for a revoked API key.",
+      "tone": "neutral",
+      "maxLength": 25
+    },
+    "apps.apiKeys.title": {
+      "description": "App API keys tab: section heading and list accessible name.",
+      "tone": "neutral",
+      "maxLength": 30
+    },
+    "apps.approvals.approve": {
+      "description": "App publish approval dialog: primary button to approve an agent's publish request.",
+      "tone": "calm",
+      "maxLength": 25
+    },
+    "apps.approvals.approvedToast": {
+      "description": "App publish approval dialog: toast shown after approving {agent}'s publish request.",
+      "tone": "calm",
+      "maxLength": 90
+    },
+    "apps.approvals.askedWhen": {
+      "description": "App approvals inbox and dialog: timestamp showing when the request was asked ({when}).",
+      "tone": "neutral",
+      "maxLength": 40
+    },
+    "apps.approvals.asksPublish": {
+      "description": "App approvals inbox: sentence part after actor name stating it asks to publish {app}.",
+      "tone": "calm",
+      "maxLength": 60
+    },
+    "apps.approvals.asksRollback": {
+      "description": "App approvals inbox: sentence part after actor name stating it asks to roll back {app}.",
+      "tone": "calm",
+      "maxLength": 80
+    },
+    "apps.approvals.cannotDecide": {
+      "description": "App publish approval dialog: note when the signed-in user cannot decide. {person} is the agent's owner, {app} is the app name.",
+      "tone": "calm",
+      "maxLength": 110
+    },
+    "apps.approvals.classLabel": {
+      "description": "App publish approval dialog: privacy class radio option label for {cls}.",
+      "tone": "neutral",
+      "maxLength": 30
+    },
+    "apps.approvals.classesHelp": {
+      "description": "App publish approval dialog: helper explaining Normal, Personal and Secret privacy classes.",
+      "tone": "calm",
+      "maxLength": 140
+    },
+    "apps.approvals.columnsTitle": {
+      "description": "App publish approval dialog: heading above planned database columns to classify.",
+      "tone": "calm",
+      "maxLength": 50
+    },
+    "apps.approvals.commentLabel": {
+      "description": "App publish approval dialog: label for optional comment sent back to {agent}.",
+      "tone": "calm",
+      "maxLength": 50
+    },
+    "apps.approvals.decidedAt": {
+      "description": "App publish approval dialog: note when the request was already decided ({status} at {time}).",
+      "tone": "calm",
+      "maxLength": 60
+    },
+    "apps.approvals.deniedToast": {
+      "description": "App publish approval dialog: toast shown after denying {agent}'s request.",
+      "tone": "calm",
+      "maxLength": 60
+    },
+    "apps.approvals.deny": {
+      "description": "App publish approval dialog: secondary button to deny an agent's publish request.",
+      "tone": "calm",
+      "maxLength": 20
+    },
+    "apps.approvals.dialogTitle": {
+      "description": "App publish approval dialog: modal title naming {agent}.",
+      "tone": "calm",
+      "maxLength": 60
+    },
+    "apps.approvals.endsIn": {
+      "description": "App approvals inbox and dialog: countdown until expiry ({left}).",
+      "tone": "neutral",
+      "maxLength": 40
+    },
+    "apps.approvals.forceBody": {
+      "description": "App publish approval dialog: warning body explaining force rollback across database migrations.",
+      "tone": "calm",
+      "maxLength": 180
+    },
+    "apps.approvals.forceList": {
+      "description": "App publish approval dialog: accessible label for the list of migrations kept in the database.",
+      "tone": "calm",
+      "maxLength": 50
+    },
+    "apps.approvals.forceTitle": {
+      "description": "App publish approval dialog: warning heading for a force rollback across table changes.",
+      "tone": "calm",
+      "maxLength": 60
+    },
+    "apps.approvals.loadingTitle": {
+      "description": "App publish approval dialog: fallback modal title while the request is loading.",
+      "tone": "neutral",
+      "maxLength": 40
+    },
+    "apps.approvals.notFound": {
+      "description": "App publish approval dialog: note when the approval ID does not exist or is forbidden.",
+      "tone": "calm",
+      "maxLength": 110
+    },
+    "apps.approvals.notPending": {
+      "description": "App publish approval dialog: note explaining a non-pending request status ({status}).",
+      "tone": "calm",
+      "maxLength": 80
+    },
+    "apps.approvals.review": {
+      "description": "App approvals inbox: button on a pending approval row to open the review dialog.",
+      "tone": "calm",
+      "maxLength": 20
+    },
+    "apps.approvals.secretsMissing": {
+      "description": "App publish dialog and approval dialog: warning listing secret names ({names}) without values.",
+      "tone": "calm",
+      "maxLength": 120
+    },
+    "apps.approvals.status": {
+      "description": "App publish approval dialog: badge text for the approval status ({status}).",
+      "tone": "neutral",
+      "maxLength": 25
+    },
+    "apps.approvals.telemetryTitle": {
+      "description": "App publish approval dialog: heading above unconfirmed telemetry log fields.",
+      "tone": "calm",
+      "maxLength": 50
+    },
+    "apps.approvals.waiting": {
+      "description": "App Overview tab: heading of the approvals inbox card.",
+      "tone": "calm",
+      "maxLength": 30
+    },
+    "apps.back.undone": {
+      "description": "App Versions tab: toast message after clicking Undo on a Go back toast. {n} is version number.",
+      "tone": "neutral",
+      "maxLength": 50
+    },
+    "apps.domains.add": {
+      "description": "App Domains tab: submit button and form accessible name to add a custom domain.",
+      "tone": "neutral",
+      "maxLength": 30
+    },
+    "apps.domains.added": {
+      "description": "App Domains tab: toast after adding custom domain {host}.",
+      "tone": "calm",
+      "maxLength": 100
+    },
+    "apps.domains.addedWhen": {
+      "description": "App Domains tab: timestamp line on a domain row. {when} is relative time.",
+      "tone": "neutral",
+      "maxLength": 40
+    },
+    "apps.domains.defaultTitle": {
+      "description": "App Domains tab: card heading for the default Ruum app address.",
+      "tone": "neutral",
+      "maxLength": 30
+    },
+    "apps.domains.dnsIntro": {
+      "description": "App Domains tab: heading above the CNAME and TXT records to configure at DNS provider.",
+      "tone": "calm",
+      "maxLength": 80
+    },
+    "apps.domains.dnsList": {
+      "description": "App Domains tab: accessible label for the DNS records list of {host}.",
+      "tone": "neutral",
+      "maxLength": 50
+    },
+    "apps.domains.dnsName": {
+      "description": "App Domains tab: CopyField label for the DNS record name ({type} is CNAME or TXT).",
+      "tone": "neutral",
+      "maxLength": 30
+    },
+    "apps.domains.dnsValue": {
+      "description": "App Domains tab: CopyField label for the DNS record value ({type} is CNAME or TXT).",
+      "tone": "neutral",
+      "maxLength": 30
+    },
+    "apps.domains.empty": {
+      "description": "App Domains tab: empty list text when no custom domains are configured.",
+      "tone": "playful",
+      "maxLength": 60
+    },
+    "apps.domains.hostHint": {
+      "description": "App Domains tab: field hint explaining valid domain format.",
+      "tone": "neutral",
+      "maxLength": 90
+    },
+    "apps.domains.hostLabel": {
+      "description": "App Domains tab: field label for entering a custom domain host name.",
+      "tone": "neutral",
+      "maxLength": 30
+    },
+    "apps.domains.hostPlaceholder": {
+      "description": "App Domains tab: example host name placeholder in the domain input.",
+      "tone": "neutral",
+      "maxLength": 40
+    },
+    "apps.domains.invalidHost": {
+      "description": "App Domains tab: client-side validation error when host format is invalid.",
+      "tone": "calm",
+      "maxLength": 80
+    },
+    "apps.domains.notOwner": {
+      "description": "App Domains tab: note when a team member without admin/owner role views custom domains. {space} is the space name.",
+      "tone": "calm",
+      "maxLength": 100
+    },
+    "apps.domains.readOnly": {
+      "description": "App Domains tab: note when the user lacks manage permission on {app}.",
+      "tone": "calm",
+      "maxLength": 100
+    },
+    "apps.domains.refresh": {
+      "description": "App Domains tab: button to re-check domain verification and certificate state.",
+      "tone": "neutral",
+      "maxLength": 30
+    },
+    "apps.domains.remove": {
+      "description": "App Domains tab: button and confirm label to remove a custom domain.",
+      "tone": "calm",
+      "maxLength": 30
+    },
+    "apps.domains.remove.named": {
+      "description": "App Domains tab: accessible name of the remove button for {host}.",
+      "tone": "calm",
+      "maxLength": 60
+    },
+    "apps.domains.remove.text": {
+      "description": "App Domains tab: confirm dialog body explaining that {host} stops working immediately.",
+      "tone": "calm",
+      "maxLength": 80
+    },
+    "apps.domains.remove.title": {
+      "description": "App Domains tab: confirm dialog title for removing {host}.",
+      "tone": "calm",
+      "maxLength": 50
+    },
+    "apps.domains.removed": {
+      "description": "App Domains tab: toast message after removing custom domain {host}.",
+      "tone": "calm",
+      "maxLength": 50
+    },
+    "apps.domains.state": {
+      "description": "App Domains tab: status badge for custom domain {state}.",
+      "tone": "neutral",
+      "maxLength": 35
+    },
+    "apps.logs.clear": {
+      "description": "App Logs tab: button to clear the active person lookup or trace filter.",
+      "tone": "neutral",
+      "maxLength": 20
+    },
+    "apps.logs.clearFilters": {
+      "description": "App Logs tab: button to clear all active log filters.",
+      "tone": "neutral",
+      "maxLength": 30
+    },
+    "apps.logs.details": {
+      "description": "App Logs tab: button on a log row to open record details.",
+      "tone": "neutral",
+      "maxLength": 20
+    },
+    "apps.logs.empty": {
+      "description": "App Logs tab: empty state when no log records exist in the chosen time window.",
+      "tone": "playful",
+      "maxLength": 60
+    },
+    "apps.logs.emptyFiltered": {
+      "description": "App Logs tab: empty state when active filters match no records.",
+      "tone": "neutral",
+      "maxLength": 60
+    },
+    "apps.logs.emptyPerson": {
+      "description": "App Logs tab: empty state when person lookup {standIn} matches no records.",
+      "tone": "neutral",
+      "maxLength": 80
+    },
+    "apps.logs.fields": {
+      "description": "App Logs tab: heading and accessible name for structured fields of a log record.",
+      "tone": "neutral",
+      "maxLength": 30
+    },
+    "apps.logs.filter.allDeployments": {
+      "description": "App Logs tab: select option to include logs from all versions and previews.",
+      "tone": "neutral",
+      "maxLength": 40
+    },
+    "apps.logs.filter.deployment": {
+      "description": "App Logs tab: label for the deployment/version filter select.",
+      "tone": "neutral",
+      "maxLength": 35
+    },
+    "apps.logs.filter.level": {
+      "description": "App Logs tab: label for the log level filter select.",
+      "tone": "neutral",
+      "maxLength": 25
+    },
+    "apps.logs.filter.origin": {
+      "description": "App Logs tab: label for the log source/origin filter select.",
+      "tone": "neutral",
+      "maxLength": 25
+    },
+    "apps.logs.filter.time": {
+      "description": "App Logs tab: label for the time range filter select.",
+      "tone": "neutral",
+      "maxLength": 20
+    },
+    "apps.logs.hiddenField": {
+      "description": "App Logs tab: chip text for a redacted telemetry field of privacy class {cls}.",
+      "tone": "calm",
+      "maxLength": 35
+    },
+    "apps.logs.hideDetails": {
+      "description": "App Logs tab: button on the selected log row to close its details panel.",
+      "tone": "neutral",
+      "maxLength": 20
+    },
+    "apps.logs.level.all": {
+      "description": "App Logs tab: select option for all log levels.",
+      "tone": "neutral",
+      "maxLength": 25
+    },
+    "apps.logs.level.badge": {
+      "description": "App Logs tab: badge text for log level {level}.",
+      "tone": "neutral",
+      "maxLength": 20
+    },
+    "apps.logs.level.debug": {
+      "description": "App Logs tab: select option for Debug level.",
+      "tone": "neutral",
+      "maxLength": 20
+    },
+    "apps.logs.level.error": {
+      "description": "App Logs tab: select option for Error level.",
+      "tone": "neutral",
+      "maxLength": 20
+    },
+    "apps.logs.level.info": {
+      "description": "App Logs tab: select option for Info level.",
+      "tone": "neutral",
+      "maxLength": 20
+    },
+    "apps.logs.level.warn": {
+      "description": "App Logs tab: select option for Warn level.",
+      "tone": "neutral",
+      "maxLength": 20
+    },
+    "apps.logs.listLabel": {
+      "description": "App Logs tab: accessible name of the log records list.",
+      "tone": "neutral",
+      "maxLength": 30
+    },
+    "apps.logs.lookup.button": {
+      "description": "App Logs tab: button to open the Look up a person pseudonym dialog.",
+      "tone": "neutral",
+      "maxLength": 30
+    },
+    "apps.logs.lookup.field": {
+      "description": "App Logs tab, person lookup dialog: label for selecting the personal field.",
+      "tone": "neutral",
+      "maxLength": 25
+    },
+    "apps.logs.lookup.help": {
+      "description": "App Logs tab, person lookup dialog: explanation that Ruum computes a stand-in and never stores the input.",
+      "tone": "calm",
+      "maxLength": 140
+    },
+    "apps.logs.lookup.rateLimited": {
+      "description": "App Logs tab, person lookup dialog: error when the hourly lookup rate limit is hit.",
+      "tone": "calm",
+      "maxLength": 80
+    },
+    "apps.logs.lookup.showing": {
+      "description": "App Logs tab: filter banner showing records for computed stand-in {standIn}.",
+      "tone": "neutral",
+      "maxLength": 60
+    },
+    "apps.logs.lookup.submit": {
+      "description": "App Logs tab, person lookup dialog: submit button label.",
+      "tone": "neutral",
+      "maxLength": 30
+    },
+    "apps.logs.lookup.title": {
+      "description": "App Logs tab, person lookup dialog: modal title.",
+      "tone": "calm",
+      "maxLength": 35
+    },
+    "apps.logs.lookup.value": {
+      "description": "App Logs tab, person lookup dialog: input label for the known personal value.",
+      "tone": "neutral",
+      "maxLength": 25
+    },
+    "apps.logs.noPermission": {
+      "description": "App Logs tab: note shown when the user lacks read_telemetry permission on {app}.",
+      "tone": "calm",
+      "maxLength": 80
+    },
+    "apps.logs.opaqueSpan": {
+      "description": "App Logs tab, trace dialog: label for an opaque span belonging to another app {app}.",
+      "tone": "neutral",
+      "maxLength": 50
+    },
+    "apps.logs.openTrace": {
+      "description": "App Logs tab: button to open the request trace dialog.",
+      "tone": "neutral",
+      "maxLength": 25
+    },
+    "apps.logs.origin.all": {
+      "description": "App Logs tab: select option for all log origins.",
+      "tone": "neutral",
+      "maxLength": 30
+    },
+    "apps.logs.origin.backend": {
+      "description": "App Logs tab: select option for server/backend logs.",
+      "tone": "neutral",
+      "maxLength": 20
+    },
+    "apps.logs.origin.badge": {
+      "description": "App Logs tab: badge text for log origin {origin}.",
+      "tone": "neutral",
+      "maxLength": 25
+    },
+    "apps.logs.origin.frontend": {
+      "description": "App Logs tab: select option for browser/frontend logs.",
+      "tone": "neutral",
+      "maxLength": 20
+    },
+    "apps.logs.origin.platform": {
+      "description": "App Logs tab: select option for platform/Ruum logs.",
+      "tone": "neutral",
+      "maxLength": 20
+    },
+    "apps.logs.range.1h": {
+      "description": "App Logs tab: time range option for the last hour.",
+      "tone": "neutral",
+      "maxLength": 25
+    },
+    "apps.logs.range.24h": {
+      "description": "App Logs tab: time range option for the last 24 hours.",
+      "tone": "neutral",
+      "maxLength": 25
+    },
+    "apps.logs.range.7d": {
+      "description": "App Logs tab: time range option for the last 7 days.",
+      "tone": "neutral",
+      "maxLength": 25
+    },
+    "apps.logs.record.route": {
+      "description": "App Logs tab, record panel: fact label for the HTTP route.",
+      "tone": "neutral",
+      "maxLength": 20
+    },
+    "apps.logs.record.template": {
+      "description": "App Logs tab, record panel: fact label for the structured log message template.",
+      "tone": "neutral",
+      "maxLength": 25
+    },
+    "apps.logs.record.time": {
+      "description": "App Logs tab, record panel: fact label for the record timestamp.",
+      "tone": "neutral",
+      "maxLength": 20
+    },
+    "apps.logs.recordTitle": {
+      "description": "App Logs tab, record panel: heading for the selected log record details.",
+      "tone": "neutral",
+      "maxLength": 40
+    },
+    "apps.logs.refresh": {
+      "description": "App Logs tab: button to reload the latest log records.",
+      "tone": "neutral",
+      "maxLength": 20
+    },
+    "apps.logs.search": {
+      "description": "App Logs tab: label for the log search field.",
+      "tone": "neutral",
+      "maxLength": 25
+    },
+    "apps.logs.searchButton": {
+      "description": "App Logs tab: submit button for log search.",
+      "tone": "neutral",
+      "maxLength": 20
+    },
+    "apps.logs.searchPlaceholder": {
+      "description": "App Logs tab: placeholder inside the log search input.",
+      "tone": "neutral",
+      "maxLength": 40
+    },
+    "apps.logs.spanStatus": {
+      "description": "App Logs tab, trace dialog: badge label for span status {status}.",
+      "tone": "neutral",
+      "maxLength": 20
+    },
+    "apps.logs.traceEmpty": {
+      "description": "App Logs tab, trace dialog: empty state when a trace has no spans.",
+      "tone": "neutral",
+      "maxLength": 60
+    },
+    "apps.logs.traceFiltering": {
+      "description": "App Logs tab: banner when logs are filtered to trace {traceId}.",
+      "tone": "neutral",
+      "maxLength": 80
+    },
+    "apps.logs.traceSpans": {
+      "description": "App Logs tab, trace dialog: accessible name for the list of trace spans.",
+      "tone": "neutral",
+      "maxLength": 30
+    },
+    "apps.logs.traceTitle": {
+      "description": "App Logs tab, trace dialog: modal title.",
+      "tone": "neutral",
+      "maxLength": 30
+    },
+    "apps.logs.untrustedNote": {
+      "description": "App Logs tab, record panel: warning that log text is untrusted user data.",
+      "tone": "calm",
+      "maxLength": 90
+    },
+    "apps.logs.wholeRequest": {
+      "description": "App Logs tab, record panel: button to filter logs to the same trace ID.",
+      "tone": "neutral",
+      "maxLength": 35
+    },
+    "apps.tab.access": {
+      "description": "App page: tab label for the app's bindings (Access tab).",
+      "tone": "neutral",
+      "maxLength": 20
+    },
+    "apps.tab.apiKeys": {
+      "description": "App page: tab label for partner API keys.",
+      "tone": "neutral",
+      "maxLength": 25
+    },
+    "apps.tab.domains": {
+      "description": "App page: tab label for custom domains.",
+      "tone": "neutral",
+      "maxLength": 25
+    },
+    "apps.tab.logs": {
+      "description": "App page: tab label for app logs.",
+      "tone": "neutral",
+      "maxLength": 20
+    },
+    "apps.traffic.empty": {
+      "description": "App Overview tab: text shown when there are no visits in the last 24 hours.",
+      "tone": "neutral",
+      "maxLength": 50
+    },
+    "apps.traffic.errors": {
+      "description": "App Overview tab, traffic tiles: label for the error rate tile.",
+      "tone": "neutral",
+      "maxLength": 25
+    },
+    "apps.traffic.errorsHigh": {
+      "description": "App Overview tab, traffic tiles: warning badge when error rate is above 1%.",
+      "tone": "calm",
+      "maxLength": 20
+    },
+    "apps.traffic.heading": {
+      "description": "App Overview tab: section heading above the 24-hour traffic tiles.",
+      "tone": "neutral",
+      "maxLength": 30
+    },
+    "apps.traffic.ms": {
+      "description": "App Overview tab and trace dialog: duration or latency in milliseconds ({ms}).",
+      "tone": "neutral",
+      "maxLength": 25
+    },
+    "apps.traffic.noSpeed": {
+      "description": "App Overview tab, traffic tiles: placeholder when latency data is unavailable.",
+      "tone": "neutral",
+      "maxLength": 10
+    },
+    "apps.traffic.speed": {
+      "description": "App Overview tab, traffic tiles: label for the latency/speed tile.",
+      "tone": "neutral",
+      "maxLength": 25
+    },
+    "apps.traffic.visits": {
+      "description": "App Overview tab, traffic tiles: label for the visits/requests tile.",
+      "tone": "neutral",
+      "maxLength": 25
+    },
+    "database.backups.confirmInPlace": {
+      "description": "Database Backups tab, restore dialog: checkbox confirming in-place replacement of {db}.",
+      "tone": "calm",
+      "maxLength": 80
+    },
+    "database.backups.confirmNewButton": {
+      "description": "Database Backups tab, restore dialog: submit button when restoring into a new database.",
+      "tone": "calm",
+      "maxLength": 40
+    },
+    "database.backups.confirmReplaceButton": {
+      "description": "Database Backups tab, restore dialog: danger submit button when replacing a database in place.",
+      "tone": "calm",
+      "maxLength": 35
+    },
+    "database.backups.createButton": {
+      "description": "Database Backups tab, Name this moment dialog: submit button label.",
+      "tone": "calm",
+      "maxLength": 35
+    },
+    "database.backups.createdToast": {
+      "description": "Database Backups tab: toast after saving named restore point {label}.",
+      "tone": "neutral",
+      "maxLength": 60
+    },
+    "database.backups.empty": {
+      "description": "Database Backups tab: empty state when no restore points exist.",
+      "tone": "neutral",
+      "maxLength": 40
+    },
+    "database.backups.labelField": {
+      "description": "Database Backups tab, Name this moment dialog: input label for the restore point name.",
+      "tone": "neutral",
+      "maxLength": 25
+    },
+    "database.backups.labelPlaceholder": {
+      "description": "Database Backups tab, Name this moment dialog: example placeholder for restore point name.",
+      "tone": "neutral",
+      "maxLength": 35
+    },
+    "database.backups.listLabel": {
+      "description": "Database Backups tab: accessible name of the restore points list.",
+      "tone": "neutral",
+      "maxLength": 30
+    },
+    "database.backups.nameMoment": {
+      "description": "Database Backups tab: button and dialog title to create a named restore point.",
+      "tone": "neutral",
+      "maxLength": 30
+    },
+    "database.backups.nameMomentHelp": {
+      "description": "Database Backups tab, Name this moment dialog: helper explaining what a restore point saves for {db}.",
+      "tone": "calm",
+      "maxLength": 100
+    },
+    "database.backups.newNameHint": {
+      "description": "Database Backups tab, restore dialog: hint for optional new database name.",
+      "tone": "neutral",
+      "maxLength": 60
+    },
+    "database.backups.newNameLabel": {
+      "description": "Database Backups tab, restore dialog: field label for optional new database name.",
+      "tone": "neutral",
+      "maxLength": 45
+    },
+    "database.backups.newNamePlaceholder": {
+      "description": "Database Backups tab, restore dialog: placeholder name for the restored copy of {db}.",
+      "tone": "neutral",
+      "maxLength": 45
+    },
+    "database.backups.noPitr": {
+      "description": "Database Backups tab: note explaining point-in-time restore is not available yet and snapshot restore points can be used.",
+      "tone": "calm",
+      "maxLength": 160
+    },
+    "database.backups.reason": {
+      "description": "Database Backups tab: human title for a restore point without a custom label, by {reason}.",
+      "tone": "neutral",
+      "maxLength": 45
+    },
+    "database.backups.reasonBadge": {
+      "description": "Database Backups tab: short badge text for restore point {reason}.",
+      "tone": "neutral",
+      "maxLength": 25
+    },
+    "database.backups.restore": {
+      "description": "Database Backups tab: button on a restore point row to open the restore dialog.",
+      "tone": "calm",
+      "maxLength": 25
+    },
+    "database.backups.restore.named": {
+      "description": "Database Backups tab: accessible label for restoring from timestamp {when}.",
+      "tone": "calm",
+      "maxLength": 50
+    },
+    "database.backups.restoreSummary": {
+      "description": "Database Backups tab, restore dialog: summary naming the chosen restore point {point} and time {when}.",
+      "tone": "calm",
+      "maxLength": 80
+    },
+    "database.backups.restoreTitle": {
+      "description": "Database Backups tab, restore dialog: modal title naming {db}.",
+      "tone": "calm",
+      "maxLength": 50
+    },
+    "database.backups.restoredInPlaceToast": {
+      "description": "Database Backups tab: toast shown after starting an in-place restore of {db}.",
+      "tone": "calm",
+      "maxLength": 80
+    },
+    "database.backups.restoredNewToast": {
+      "description": "Database Backups tab: toast shown after starting a restore into new database {name}.",
+      "tone": "calm",
+      "maxLength": 70
+    },
+    "database.backups.retention": {
+      "description": "Database Backups tab: footer note stating restore point retention is 7 days.",
+      "tone": "neutral",
+      "maxLength": 50
+    },
+    "database.backups.sqliteUnsupported": {
+      "description": "Database Backups tab: note explaining restore points are not yet supported for SQLite.",
+      "tone": "calm",
+      "maxLength": 90
+    },
+    "database.backups.targetInPlace": {
+      "description": "Database Backups tab, restore dialog: radio label for replacing {db} in place.",
+      "tone": "calm",
+      "maxLength": 50
+    },
+    "database.backups.targetInPlaceWarn": {
+      "description": "Database Backups tab, restore dialog: warning note explaining in-place restore behavior for {db}.",
+      "tone": "calm",
+      "maxLength": 170
+    },
+    "database.backups.targetLegend": {
+      "description": "Database Backups tab, restore dialog: fieldset legend for choosing new database vs in place.",
+      "tone": "calm",
+      "maxLength": 35
+    },
+    "database.backups.targetNew": {
+      "description": "Database Backups tab, restore dialog: radio label for restoring into a new database.",
+      "tone": "calm",
+      "maxLength": 45
+    },
+    "database.backups.targetNewHelp": {
+      "description": "Database Backups tab, restore dialog: helper explaining restoring into a new database leaves {db} unchanged.",
+      "tone": "calm",
+      "maxLength": 100
+    },
+    "database.tab.backups": {
+      "description": "Database page: tab label for Backups.",
+      "tone": "neutral",
+      "maxLength": 20
+    },
+    "templates.accessNote": {
+      "description": "New project from template: note explaining folder visibility vs app access in {folder}.",
+      "tone": "calm",
+      "maxLength": 140
+    },
+    "templates.back": {
+      "description": "New project from template: button to go back to the template list.",
+      "tone": "neutral",
+      "maxLength": 20
+    },
+    "templates.changeFolder": {
+      "description": "New project from template: button to pick a different destination folder.",
+      "tone": "neutral",
+      "maxLength": 20
+    },
+    "templates.choose": {
+      "description": "New project from template: button on a template card to select it.",
+      "tone": "neutral",
+      "maxLength": 20
+    },
+    "templates.configureTitle": {
+      "description": "New project from template: card heading on step 2 (project name and role placeholders).",
+      "tone": "neutral",
+      "maxLength": 35
+    },
+    "templates.createButton": {
+      "description": "New project from template: primary submit button to start template setup.",
+      "tone": "neutral",
+      "maxLength": 30
+    },
+    "templates.empty.text": {
+      "description": "New project from template: empty state description when no templates exist.",
+      "tone": "neutral",
+      "maxLength": 70
+    },
+    "templates.empty.title": {
+      "description": "New project from template: empty state title.",
+      "tone": "neutral",
+      "maxLength": 30
+    },
+    "templates.folderReadOnly": {
+      "description": "New project from template: warning when user lacks edit rights in {folder}.",
+      "tone": "calm",
+      "maxLength": 90
+    },
+    "templates.group.gallery": {
+      "description": "New project from template: group heading for built-in Ruum gallery templates.",
+      "tone": "neutral",
+      "maxLength": 30
+    },
+    "templates.group.space": {
+      "description": "New project from template: group heading for templates belonging to {space}.",
+      "tone": "neutral",
+      "maxLength": 45
+    },
+    "templates.guestBlocked": {
+      "description": "New project from template: note when guests cannot create projects in this space.",
+      "tone": "calm",
+      "maxLength": 120
+    },
+    "templates.inFolder": {
+      "description": "New project from template: line showing the chosen destination folder {folder}.",
+      "tone": "neutral",
+      "maxLength": 40
+    },
+    "templates.newProject": {
+      "description": "Apps page toolbar: link button to open New project from template.",
+      "tone": "neutral",
+      "maxLength": 40
+    },
+    "templates.pickFolderTitle": {
+      "description": "New project from template: folder picker dialog title.",
+      "tone": "neutral",
+      "maxLength": 35
+    },
+    "templates.placeholderHint": {
+      "description": "New project from template: hint under optional role placeholder inputs.",
+      "tone": "neutral",
+      "maxLength": 40
+    },
+    "templates.placeholderInput": {
+      "description": "New project from template: email placeholder in a role placeholder field.",
+      "tone": "neutral",
+      "maxLength": 35
+    },
+    "templates.placeholderLabel": {
+      "description": "New project from template: label for a role placeholder field ({role} comes from the template).",
+      "tone": "neutral",
+      "maxLength": 50
+    },
+    "templates.projectName": {
+      "description": "New project from template: label for the new project folder name.",
+      "tone": "neutral",
+      "maxLength": 30
+    },
+    "templates.projectNamePlaceholder": {
+      "description": "New project from template: example placeholder for project name.",
+      "tone": "neutral",
+      "maxLength": 35
+    },
+    "templates.setup.choosePeople": {
+      "description": "Template setup progress page: link button to assign open roles in app settings.",
+      "tone": "neutral",
+      "maxLength": 30
+    },
+    "templates.setup.defaultProject": {
+      "description": "Template setup progress page: fallback project name when opened directly by URL.",
+      "tone": "neutral",
+      "maxLength": 30
+    },
+    "templates.setup.doneNote": {
+      "description": "Template setup progress page: success note when all setup steps completed.",
+      "tone": "playful",
+      "maxLength": 60
+    },
+    "templates.setup.doneTitle": {
+      "description": "Template setup progress page: heading when project {name} is ready.",
+      "tone": "playful",
+      "maxLength": 55
+    },
+    "templates.setup.failedNote": {
+      "description": "Template setup progress page: failure note explaining partial items remain in {name}.",
+      "tone": "calm",
+      "maxLength": 90
+    },
+    "templates.setup.failedTitle": {
+      "description": "Template setup progress page: heading when setup of {name} failed.",
+      "tone": "calm",
+      "maxLength": 55
+    },
+    "templates.setup.goToProject": {
+      "description": "Template setup progress page: link button to open the new project folder.",
+      "tone": "neutral",
+      "maxLength": 30
+    },
+    "templates.setup.leaveNote": {
+      "description": "Template setup progress page: note telling the user setup continues in the background.",
+      "tone": "neutral",
+      "maxLength": 70
+    },
+    "templates.setup.openApp": {
+      "description": "Template setup progress page: link button to open the created app page.",
+      "tone": "neutral",
+      "maxLength": 30
+    },
+    "templates.setup.openPlaceholder": {
+      "description": "Template setup progress page: warning row for an unassigned role placeholder {role}.",
+      "tone": "calm",
+      "maxLength": 50
+    },
+    "templates.setup.openPlaceholdersLabel": {
+      "description": "Template setup progress page: accessible label for the list of unassigned role placeholders.",
+      "tone": "neutral",
+      "maxLength": 30
+    },
+    "templates.setup.runningTitle": {
+      "description": "Template setup progress page: heading while {name} is being set up.",
+      "tone": "neutral",
+      "maxLength": 45
+    },
+    "templates.setup.state": {
+      "description": "Template setup progress page: status badge text for setup state {state}.",
+      "tone": "neutral",
+      "maxLength": 25
+    },
+    "templates.setup.step": {
+      "description": "Template setup progress page: human label for one setup step of {kind} and {name}.",
+      "tone": "neutral",
+      "maxLength": 60
+    },
+    "templates.setup.stepState": {
+      "description": "Template setup progress page: screen-reader state text for a step ({state}).",
+      "tone": "neutral",
+      "maxLength": 25
+    },
+    "templates.setup.stepsLabel": {
+      "description": "Template setup progress page: heading and accessible name of the setup stepper.",
+      "tone": "neutral",
+      "maxLength": 30
+    },
+    "templates.setup.subtitle": {
+      "description": "Template setup progress page: subtitle naming {template} and {version}.",
+      "tone": "neutral",
+      "maxLength": 60
+    },
+    "templates.setup.tryAgain": {
+      "description": "Template setup progress page: button to go back to templates after failure.",
+      "tone": "neutral",
+      "maxLength": 25
+    },
+    "templates.title": {
+      "description": "New project from template: page heading and breadcrumb label.",
+      "tone": "neutral",
+      "maxLength": 40
+    },
+    "templates.useFolder": {
+      "description": "New project from template: confirm button in the folder picker naming {name}.",
+      "tone": "neutral",
+      "maxLength": 35
+    },
+    "templates.youGet": {
+      "description": "New project from template: summary line on a template card listing {items}.",
+      "tone": "playful",
+      "maxLength": 40
     }
   }
 }
