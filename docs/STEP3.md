@@ -615,6 +615,27 @@ label supersedes the older one. A rollback across a migration needs `force` and 
 database as it is (forward-only migrations; the approval page and the CLI say "this rollback keeps
 the database schema of version N").
 
+**Migrations at publish as built (W-3a-m, run 27)**: the publish reads the deployment's
+migrations from its archive and checks them before the live switch lock (targets, changed
+checksums, `manage` on the live database for a person, the approval's list for an agent, the D-2
+statement rules), then runs them inside the switch: per live database one batch under its
+migration lock, a `before_migration` restore point before the first new migration, each migration
+in its own transaction. A migration that ran on live never runs again; a changed one is `409`
+(`migration_changed`). If a migration or a later step (live hooks, the release write) fails, the
+earlier migrations of the publish are undone by D-4's in-place restore job of the publish's restore
+point (a safety point first, the `database.restore_started` event with `trigger: publish_failed`),
+their rows are marked `rolled_back` in the transaction of the restore's outcome, and the publish
+answers the stage error (`422 migration_failed`, `409`, `504 migrations_too_slow`, `503`) with
+`details.rollback` per database (`restored`, `kept`, `restore_failed`, `recovering`). The live
+deployment does not change. Without room for the safety point the migrations are **kept** (rows
+`applied`), never restored without it (backlog P-193). A run whose outcome is unknown fences its
+name (`migration_outcome_unknown`) until a restore marks it `rolled_back` (T-205). An agent's
+approval lists the migrations, the planned and unconfirmed columns, and for a forced rollback across
+a migration `changes.force` and `changes.force_across`; the decider's column classes are confirmed
+as the decider (W3B-5, a `MigrationRun` field decided elsewhere). `restoreVersion` across a
+migration is always refused (use `publishAppDeployment` with `force`). Migration 0037
+(`app_deployments.migrations`).
+
 The **source** of a deployment is a file (an archive) or a **folder** (the platform packs the
 head versions of its files, review RC-1). An agent with only MCP tools deploys with `write_file`
 and then `createAppDeployment` with `source.kind: folder`. `AppDeployment.source` names the file
@@ -752,6 +773,29 @@ do not federate in the first version of federation (typed nodes are read-only pl
   names the app and labels the reason as untrusted text, never a value or the token; it goes
   through the mail outbox (English only, like the other platform mails). Revealed values and
   `reporter_email` are not yet touched by the telemetry erasure (backlog P-187).
+- **Errors into issues as built (O-3a, run 27)**: a fingerprint (v1) is a BLAKE3 hash over the
+  error type (hashed as its pseudonym, so confirming the type field keeps the group), a
+  normalised message template and the first three in-app frames after source mapping. A group
+  becomes a `monitoring` issue from the gallery's error template, actor the app, in the `Issues`
+  folder next to the app (else the app's folder). Counts and the user count are provider state,
+  not versions; the user count is a fixed-size sketch (`issues.error_users`, see "Erasure"),
+  exact up to 256 users. A closed issue whose error comes back after `closed_at` becomes
+  `regressed`; muted issues keep counting. Browser errors: at most 20 new fingerprints per app
+  per UTC hour, more count under the hourly parent "Additional browser errors this hour". After a
+  publish, the 6th new fingerprint in 10 minutes opens the parent "New errors after publish"
+  (`links.deployment_id`). One batch files at most 32 new groups and routes at most 256 distinct
+  fingerprints; the rest count under the hourly "More new errors this hour" parent. Previews map
+  frames but file no issue. Source maps (v3 only, no `sourcesContent`, no fetches, at most 2 MiB
+  and 64,000 segments per deployment) are read from the private archive; node22 drops maps from
+  the build input and output. A record whose declared maps were not read counts only under an
+  existing group, else it is stored with `ruum.issue.unmapped` and no issue. Admission: a lock
+  per (tenant, app) and a share of 2 of the 8 lock-pool connections per tenant, only for a
+  fingerprint without a group, at most 10 s, then `503` (backlog T-202). Counting is best effort:
+  a worker per tenant coalesces counts for up to 1 s, one transaction per group per flush; a
+  stored batch never fails for its counts. The ingest meters first, then reserves queue space,
+  then routes, then stores. `listIssueEvents` reads the classified store only (masked like
+  `searchAppLogs`); the browser family comes only from the gateway's envelope field (Chrome,
+  Firefox, Safari, Edge). Migrations 0035 and 0036 (the index `CONCURRENTLY`).
 - **Revealed values and agents** (review S2): a reporter's `include` or reveal shows the value to
   people with `edit`; agents that work on the issue see the pseudonym, unless the consent text
   says otherwise.
@@ -783,7 +827,7 @@ do not federate in the first version of federation (typed nodes are read-only pl
 
 ## Public projects (design 9.9)
 
-**V-1a first** (decision 0009-10, 2026-12-06; card V-1a, planned for run 27): before restricted
+**V-1a first** (decision 0009-10, 2026-12-06; card V-1a, built in run 27): before restricted
 folders, only items **without children** can be published: an app node, and a database node
 through its public schema. A folder, issues, a repo, a file or any node that has or can have
 children is refused (`422 validation_failed`, hint `item_not_publishable`). The grant stays per
@@ -795,6 +839,20 @@ marker for the public (no pseudonyms: outsiders could link records); public quer
 timeout, a row cap, a rate limit per visitor and caching. Issues are published without report
 attachments. The extension of `queryDatabase` for anonymous callers is a later additive contract
 change (card V-1). Remix stays in the backlog.
+
+**V-1a as built (run 27)**: app items only. A `database` item is refused with `422
+item_not_publishable`, because a database's branches are child nodes that inherit `parent->view`;
+public schemas and public queries are card V-1b (backlog T-195). A published app is raised to
+`access: public` (audience `public`) and lowered back only when its recorded previous access was
+lower; a cleanup (unpublish, move out, trash) only ever lowers access, never raises it. A revoked
+public-apps approval closes every open publication of the tenant in the same transaction (system
+actor) and stays closed after a re-approval; the gateway admits a `signed_in` session through a
+stale `user:*` tuple only while a `signed_in` publication lists the app and the approval is on
+(otherwise only members). Public visitors get no app role (empty `roles`, fail closed) until card
+PUBROLE-1 adds the app's explicit public role (the person's decision of 2026-12-11). The feed
+gives `gained` and `lost` markers for publication changes. `project.publication_changed` was
+written in the release that adds it, without the read-only release of design 12.7 (backlog P-190).
+Migration 0039 (`project_publications` app access record).
 
 ## Apps calling apps (design 9.10)
 
@@ -1359,6 +1417,17 @@ Done when:   a host under a Ruum domain or an active host of another tenant is r
 After:       W-1, G-1a, C-4
 ```
 
+W-5 is built (run 27, migration 0038), behind `apps.customDomains.enabled` (off on staging until
+the person creates the DNS records; `deploy/staging/README.md` "Custom domains"). As built: the TXT
+proof and the CNAME to the edge are re-checked; the newest fresh proof decides a host (at most 15
+minutes old, and no newer unanswered attempt) for `tls_ask` and activation; an active domain is a
+sign-in target (`app_host`) only while its last answered re-check saw both records and is at most
+48 hours old, and goes back to `pending_dns` after 3 days without an answered re-check or at once
+when the CNAME moves; at most 20 domains per app; the gateway lookup through
+`ruum_app_domain_lookup` (`RUUM_GATEWAY_CUSTOM_DOMAINS`); a partner key is refused on a custom
+domain. Numbers: backlog P-191; residual DNS risks: T-208; a revoked approval does not stop active
+domains (P-189).
+
 ```markdown
 ID:          B-1
 Goal:        Bindings: resolution of paths and IDs at deploy time, the deployer check, the tuples
@@ -1598,6 +1667,9 @@ Done when:   one fingerprint makes one issue and counts; a closed error issue re
 After:       O-1b, X-1
 ```
 
+O-3 is built: O-3b in run 25b, **O-3a** (errors into issues) in run 27 (migrations 0035 and 0036;
+"Issues and reports" has the as-built rules).
+
 ```markdown
 ID:          O-4
 Goal:        The post-deploy browser check (design 9.6 level 1) as the stage check of a
@@ -1689,10 +1761,9 @@ After:       restricted folders (decision 8), W-1, C-4; the narrower V-1a (items
              children only, decision 0009-10) does not wait for restricted folders
 ```
 
-V-1a was built in run 26 for app items (`s3/v-1a`) but **not merged**: a fresh Kimi pass at the
-integration found two high findings (backlog T-199). Its draft refuses databases, because their
-branches are child nodes that would inherit the grant; public schemas need their own card
-(T-195).
+V-1a is built (run 27, migration 0039) for app items; the two findings of run 26 (T-199) are
+closed. Databases wait for card V-1b (T-195); the rest of V-1 (folders, issues, repos) waits for
+restricted folders.
 
 ```markdown
 ID:          M-2a
@@ -1704,6 +1775,11 @@ Done when:   the M1 benchmark task passes over MCP with source.kind folder; ruum
              keeps one archive file with versions per app.
 After:       W-2, W-3a
 ```
+
+M-2a is built (run 27): `ruum app create|deploy|status|publish|logs` (`crates/ruum-cli/README.md`).
+`deploy` packs a folder into one `.ruum/<slug>.tar.gz` with versions and skips `.env` and `.env.*`
+(it says so on stderr); a person's `publish` asks on a terminal and needs `--yes` in scripts; an
+agent's publish waits for the approval (exit code 6); `logs --follow` polls every 5 s.
 
 ```markdown
 ID:          M-2b
@@ -1733,6 +1809,11 @@ May change:  web/.
 Done when:   the UX review panel accepts the screens; axe and visual snapshots pass.
 After:       U-3 and the operations each screen needs
 ```
+
+U-4 is split (run 25 planner): **U-4a** (issues: list, board, issue page, create dialog, the app's
+Issues tab) is built in run 27; its 140 Estonian messages are `machine` until the copywriter
+reviews them (backlog P-192). U-4b (report and receipt pages) and U-4c (the screens of W-5, B-3a,
+D-4, L-2, the publication checklist and the app approval view with `force`, T-207) are open.
 
 ```markdown
 ID:          T-5
@@ -1839,6 +1920,35 @@ of O-3) are merged; O-3a, X-2, G-4 and U-4b are open, and the report widget stay
 M4 after run 26: X-2 (receipts and reveal requests) is merged too, so X-1, X-2, G-2 and O-3b are
 done; O-3a (errors into issues), G-4 (the report origin) and U-4b (the report and receipt pages)
 are open. Not in a milestone: D-4 (step 2) and B-3a are merged; W-5 and V-1a are not.
+
+Choices of run 27 (OPS-5, O-3a, W-3a-m, W-5, V-1a, M-2a, U-4a; provisional,
+`docs/digests/2026-12-10-run27.md`):
+
+- **Migration numbers follow `main`, dense**: 0035 and 0036 O-3a, 0037 W-3a-m, 0038 W-5, 0039 V-1a
+  (each card had 0035 on its branch).
+- **OPS-5**: the CI tenant isolation job is one job of four parts (`suites` and three shards of
+  the Postgres permission matrix, `RUUM_SUITE_SHARD`); the test kit shares one database and app
+  store per run (T-198).
+- **O-3a**: no pseudonym in the platform database (the user sketch); counts are best effort; an
+  admission timeout answers `503` (T-202); the numbers wait for a staging measurement (O-70).
+- **W-3a-m**: the publish rollback is D-4's in-place restore job; without a safety point the
+  migrations are kept (P-193); a forced rollback is bound into the agent's approval.
+- **W-5**: merged behind its switch; certificates from the edge's on-demand TLS; a `tls_ask` or an
+  activation of a `pending_certificate` host needs a proof at most 15 minutes old with no newer
+  unanswered attempt; an active domain without an answered re-check for 3 days goes back to
+  `pending_dns` (taken without asking the person, P-191).
+- **V-1a**: merged without the design 12.7 read-only release (P-190, as W3B-9); app items only;
+  public visitors get no role until PUBROLE-1.
+- **M-2a**: `.env` files never go into the archive; a person's publish needs `--yes` in scripts.
+- **U-4a**: no "Issues" entry in a folder's row menu and no "Issue" in the Files "New" menu yet
+  (P-156 pins those menus; T-216); new Estonian texts stay `machine` (P-192).
+
+Milestones after run 27: M1 and M2 are done. **M3**: W-3a-m is merged, so the template's app
+publishes with its migrations; the M3 benchmark task over MCP is not run yet (it needs M-2b and a
+person, P-173). **M4**: X-1, X-2, G-2, O-3b, **O-3a** (errors into issues) and **U-4a** (the
+issues UI) are merged; G-4 (the report origin, with T-168, T-183, T-200) and U-4b (the report and
+receipt pages) are open, and the report widget stays off until G-4. Not in a milestone: W-5 and
+V-1a are merged; M-2a (the CLI, M1's last card) is merged.
 
 Migrations go through the queue: 0011 is the only migration of the step; a change during step 3
 is made in place by a migration task (it is not released), as in step 2.

@@ -1174,14 +1174,16 @@ credential.
 (decision 8), so a public grant on the project folder would expose agent sessions (transcripts can
 hold personal data or pasted secrets), the agents' memory, issues with reporters' attachments and
 logs. "Make public" therefore offers a checklist (the app, the repo, the database, optionally the
-issues) and keeps sessions, agent memory, logs and report data private. **The full public project
-waits for restricted folders** (decision 8), so the private parts are protected by the tree, not
-by care.
+issues) and keeps sessions, agent memory, logs and report data private. **Until restricted folders
+exist, only items that cannot have children can be public** (an app, a database through its public
+schema); folders, issues and repos wait for restricted folders (decision 8), so a grant on an item
+can never reach a later child.
 
 **V-1a comes first** (decision 0009-10, 2026-12-06): before restricted folders, only items **without
 children** can be made public: an app node, and a database node through its public schema. Never a
 folder, never issues (and no repo before step 4). The public grant stays per item, never on the
-project folder, so no node added later can inherit it.
+project folder, so no node added later can inherit it. Card V-1a (run 27) built it for app nodes; a database node has
+branches as child nodes, so public schemas are a card of their own (V-1b).
 
 **Databases are not public by default.** The owner chooses tables or views for a **public schema**;
 the public sees nothing else. `personal` columns are fully hidden for the public (the hidden-value
@@ -2076,8 +2078,9 @@ Version and diff plugins (sections 5.3 and 5.4) grow along the way: the plugin r
 JSON/XML and image diff in step 1; syntax-tree diff for code with the repos in step 4; the Kadakas
 drawing diff in step 6; DOCX/XLSX redlines and three-way merge with the sync client in step 8.
 
-**After restricted folders:** public projects (section 9.9); the narrower V-1a (items without
-children only) comes before them (decision 0009-10).
+**After restricted folders:** the rest of public projects (section 9.9: folders, issues, repos); the
+narrower V-1a (items without children only) comes before them (decision 0009-10; built for apps in
+run 27).
 
 **App sharing and billing (decisions 43 and 44, provisional):** forking an app from one tenant
 into another with upstream updates (section 9.13) starts in step 3 with the TajuRuum work

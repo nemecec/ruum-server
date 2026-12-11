@@ -163,6 +163,10 @@ each tenant, per tenant (review R13). Read filters are escaped by the server.
 `getProjectPublication` and `updateProjectPublication` are in the contract (planned); card V-1
 builds them after restricted folders and C-4. Published issues never carry report attachments.
 
+Note (run 27): decision 0009-10 (2026-12-06) put the narrower V-1a first: items without children
+(app nodes) are published before restricted folders; card V-1a built both operations for them, and
+databases wait for card V-1b. The rest of V-1 still waits for restricted folders.
+
 ### 15. The report consent runs where app code cannot reach it (review R1)
 
 The report page is on the platform origin (`/report`, a top-level window), with a report session
