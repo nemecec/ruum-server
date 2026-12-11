@@ -39,8 +39,8 @@ use uuid::Uuid;
 /// Who passed the check.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Visitor {
-    /// A visitor of a public app without a session.
-    Anonymous,
+    /// A visitor of a public app without a session, with the app's active `public_role` (if any).
+    Anonymous { roles: Vec<String> },
     /// A signed-in person (the app session).
     User {
         info: SessionInfo,
@@ -261,6 +261,15 @@ async fn check_inner(gw: &Gateway, site: &Site, headers: &HeaderMap, count_rate:
     let public_open = site.info.environment == AppEnv::Live
         && site.info.access == "public"
         && site.info.public_approved;
+    let public_roles = || -> Vec<String> {
+        if public_open
+            && let Some(role) = &site.info.public_role
+        {
+            vec![role.clone()]
+        } else {
+            Vec::new()
+        }
+    };
     let session = match gateway_cookie(headers, APP_COOKIE) {
         Some(secret) => match gw.core.session(&site.binding, &secret).await {
             Ok(info) => info.map(|i| (i, secret)),
@@ -272,8 +281,17 @@ async fn check_inner(gw: &Gateway, site: &Site, headers: &HeaderMap, count_rate:
         None => None,
     };
     match session {
-        Some((info, session)) => {
-            if public_open || info.allowed {
+        Some((mut info, session)) => {
+            if info.allowed {
+                Outcome::Pass {
+                    visitor: Visitor::User { info, session },
+                    strip_authorization: false,
+                }
+            } else if public_open {
+                // Signed-in outsider (not a member / no own `use` right on the app): admitted
+                // only because the app is open to everyone; gets the explicit `public_role`
+                // (or none), never the app's `default` role (decision 0010).
+                info.roles = public_roles();
                 Outcome::Pass {
                     visitor: Visitor::User { info, session },
                     strip_authorization: false,
@@ -283,7 +301,9 @@ async fn check_inner(gw: &Gateway, site: &Site, headers: &HeaderMap, count_rate:
             }
         }
         None if public_open => Outcome::Pass {
-            visitor: Visitor::Anonymous,
+            visitor: Visitor::Anonymous {
+                roles: public_roles(),
+            },
             strip_authorization: false,
         },
         None => Outcome::SignIn,

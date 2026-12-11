@@ -209,6 +209,7 @@ impl WebAppProvider {
         };
         let mut settings = src.settings;
         settings.access = super::settings::Access::Platform;
+        settings.public_role = None;
         // Full telemetry and the raw copy are a person's choice for an app and its end users
         // (design 9.6, review R9). An agent cannot make an app with them through `createApp`,
         // so a copy that a person did not make starts with the defaults (review W-1, 2).
@@ -229,7 +230,7 @@ impl WebAppProvider {
                     NewApp {
                         node_id: target,
                         slug,
-                        settings,
+                        settings: settings.clone(),
                     },
                 )
                 .await?

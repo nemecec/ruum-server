@@ -951,7 +951,7 @@ impl AppStore for PgAppStore {
 
     async fn insert_app(&self, ctx: &Context, app: NewApp) -> Result<Option<AppRow>> {
         let mut tx = begin_tenant(&self.pool, ctx.tenant).await?;
-        let settings = serde_json::to_value(app.settings)
+        let settings = serde_json::to_value(&app.settings)
             .map_err(|e| Error::Internal(format!("settings: {e}")))?;
         let now = crate::now();
         let inserted = sqlx::query(sqlx::AssertSqlSafe(format!(
@@ -1026,7 +1026,7 @@ impl AppStore for PgAppStore {
         if used.is_none() {
             return Ok(None);
         }
-        let settings = serde_json::to_value(app.settings)
+        let settings = serde_json::to_value(&app.settings)
             .map_err(|e| Error::Internal(format!("settings: {e}")))?;
         let now = crate::now();
         let inserted = sqlx::query(sqlx::AssertSqlSafe(format!(

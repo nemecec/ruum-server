@@ -309,6 +309,24 @@ pub mod gateway {
                 dep.state == DeploymentState::Ready && dep.expires_at.is_none_or(|t| t > now),
             ),
         };
+        let public_role = if environment == AppEnv::Live
+            && row.settings.access == Access::Public
+            && public_approved
+        {
+            row.settings.public_role.as_ref().and_then(|role| {
+                let declared = dep
+                    .manifest
+                    .as_ref()
+                    .map(ruum_core::apps::roles::manifest_roles)
+                    .unwrap_or_default();
+                declared
+                    .iter()
+                    .any(|r| r.name == *role)
+                    .then(|| role.clone())
+            })
+        } else {
+            None
+        };
         Ok(Some(DeploymentInfo {
             environment,
             access: match row.settings.access {
@@ -316,6 +334,7 @@ pub mod gateway {
                 Access::Public => "public".into(),
             },
             public_approved,
+            public_role,
             serving,
             sandbox: ruum_core::apps::sandboxes::is_sandbox(dep.manifest.as_ref()),
             telemetry_mode: match environment {

@@ -63,7 +63,7 @@
     },
     "roles": {
       "type": "array",
-      "description": "The app roles of the visitor (design 9.3): explicit grants of active roles, or the default role for a visitor with `view` and no explicit role. Empty for anonymous visitors and partners.",
+      "description": "The app roles of the visitor (design 9.3, decision 0010): for members and people with their own access to the app, explicit grants of active roles, or the default role for a visitor with `view` and no explicit role. When the app is open to everyone (`access: public` with platform approval), visitors who are not members (anonymous visitors and signed-in outsiders) get the app's explicit `public_role` if active, or an empty list (never the `default` role). Always empty for partners.",
       "items": {
         "type": "string",
         "pattern": "^[a-z][a-z0-9_]{0,31}$"

@@ -63,12 +63,28 @@ export function AppSettingsTab({ app, onChanged }: { app: App; onChanged: () => 
   return (
     <Stack gap={5}>
       <ManifestAccessNote app={app} publicApproved={approval?.public_apps} onChanged={onChanged} />
-      <AccessCard app={app} publicApproved={approval?.public_apps} onChanged={onChanged} />
+      <AccessCard
+        key={`${app.node.id}:${app.settings.access ?? 'platform'}:${app.settings.public_role ?? ''}`}
+        app={app}
+        publicApproved={approval?.public_apps}
+        onChanged={onChanged}
+      />
       <RolesCard app={app} />
       <SecretsCard app={app} />
       <AddressCard app={app} domainsApproved={approval?.custom_domains} />
     </Stack>
   )
+}
+
+/**
+ * The `public_role` declared in `manifest` when it is a string naming one of the manifest's
+ * `roles`, or `null` (decision 0010, card PUBROLE-1).
+ */
+export function manifestPublicRole(manifest: Record<string, unknown> | null | undefined): string | null {
+  if (!manifest || typeof manifest.public_role !== 'string') return null
+  const roles = manifest.roles
+  if (!roles || typeof roles !== 'object' || Array.isArray(roles)) return null
+  return Object.hasOwn(roles, manifest.public_role) ? manifest.public_role : null
 }
 
 /**
@@ -131,12 +147,16 @@ export function ManifestAccessNote({ app, publicApproved, onChanged }: { app: Ap
   const notAdmin = !isAdmin
   // The switch only once the space's approval is known to be on (the server checks it again).
   const canSwitch = Boolean(app.my_permissions?.configure) && publicApproved === true && !notAdmin
+  const manifestRole = manifestPublicRole(app.live_deployment?.manifest as Record<string, unknown> | null | undefined)
+  const wantedRole = app.settings.public_role ?? manifestRole
 
   async function open() {
     setBusy(true)
     setError(undefined)
     try {
-      await updateSettings(app.node.id, { access: 'public' })
+      const body: Schemas['UpdateAppSettingsRequest'] =
+        app.settings.public_role == null && manifestRole != null ? { access: 'public', public_role: manifestRole } : { access: 'public' }
+      await updateSettings(app.node.id, body)
       toast(t('apps.manifestAccess.done', { app: app.node.name }))
       onChanged()
     } catch (e) {
@@ -169,7 +189,10 @@ export function ManifestAccessNote({ app, publicApproved, onChanged }: { app: Ap
         ) : notAdmin ? (
           <Text>{t('apps.error.publicNotOwner', { space: tenant.name })}</Text>
         ) : canSwitch ? (
-          <Text>{t('apps.settings.public.text')}</Text>
+          <>
+            <Text>{t('apps.settings.public.text')}</Text>
+            <Text>{wantedRole ? t('apps.settings.publicRole.role', { role: wantedRole }) : t('apps.settings.publicRole.none')}</Text>
+          </>
         ) : null}
         <AppErrorNote error={error} space={tenant.name} />
       </Stack>
@@ -195,21 +218,31 @@ export function ManifestAccessOfSpace({ app, onChanged }: { app: App; onChanged:
 function AccessCard({ app, publicApproved, onChanged }: { app: App; publicApproved: boolean | undefined; onChanged: () => void }) {
   const { tenant, isAdmin } = useTenant()
   const { toast } = useToast()
-  const [access, setAccess] = useState(app.settings.access ?? 'platform')
+  const current = app.settings.access ?? 'platform'
+  const currentRole = app.settings.public_role ?? null
+  const [access, setAccess] = useState(current)
+  const [publicRole, setPublicRole] = useState<string | null>(currentRole)
   const [error, setError] = useState<unknown>()
   const [busy, setBusy] = useState(false)
   const [confirm, setConfirm] = useState(false)
+  const rolesState = useApi(() => listRoles(app.node.id), [app.node.id, app.live_deployment?.id])
   const canChange = Boolean(app.my_permissions?.configure)
   const notApproved = publicApproved === false
   const notAdmin = tenant.kind === 'team' && !isAdmin
   const publicBlocked = notApproved || notAdmin
-  const current = app.settings.access ?? 'platform'
+  const activeRoles = (rolesState.data?.items ?? []).filter((r) => r.active)
+  const roleInactive = Boolean(publicRole && rolesState.data && !activeRoles.some((r) => r.name === publicRole))
+  const effectivePublicRole = publicRole && !roleInactive ? publicRole : null
+  const dirty = access !== current || publicRole !== currentRole
 
   async function save() {
     setBusy(true)
     setError(undefined)
     try {
-      await updateSettings(app.node.id, { access })
+      const body: Schemas['UpdateAppSettingsRequest'] = {}
+      if (access !== current) body.access = access
+      if (publicRole !== currentRole) body.public_role = publicRole
+      await updateSettings(app.node.id, body)
       toast(t('apps.settings.saved'))
       onChanged()
     } catch (e) {
@@ -246,6 +279,35 @@ function AccessCard({ app, publicApproved, onChanged }: { app: App; publicApprov
             label={t('apps.settings.access.public')}
           />
         </Fieldset>
+        {canChange && (
+          <Field label={t('apps.settings.publicRole')} hint={t('apps.settings.publicRole.help')}>
+            <Select
+              value={publicRole ?? ''}
+              disabled={busy || (!app.live_deployment && currentRole === null)}
+              onChange={(e) => setPublicRole(e.target.value || null)}
+              width="auto"
+            >
+              <option value="">{t('apps.settings.publicRole.noRole')}</option>
+              {roleInactive && publicRole && (
+                <option value={publicRole} disabled>
+                  {t('apps.settings.publicRole.inactiveOption', { role: publicRole })}
+                </option>
+              )}
+              {activeRoles.map((r) => (
+                <option key={r.name} value={r.name}>
+                  {r.name}
+                </option>
+              ))}
+            </Select>
+          </Field>
+        )}
+        <Text size="sm" tone={roleInactive ? 'warning' : 'muted'}>
+          {roleInactive && publicRole
+            ? t('apps.settings.publicRole.inactive', { role: publicRole })
+            : effectivePublicRole
+              ? t('apps.settings.publicRole.role', { role: effectivePublicRole })
+              : t('apps.settings.publicRole.none')}
+        </Text>
         {notApproved ? (
           <Note id="public-why">{t('apps.error.publicNotApproved', { space: tenant.name })}</Note>
         ) : notAdmin ? (
@@ -255,7 +317,7 @@ function AccessCard({ app, publicApproved, onChanged }: { app: App; publicApprov
         <AppErrorNote error={error} space={tenant.name} />
         {canChange && (
           <Actions align="start">
-            <Button type="submit" variant="primary" busy={busy} disabled={busy || access === current}>
+            <Button type="submit" variant="primary" busy={busy} disabled={busy || !dirty}>
               {t('common.save')}
             </Button>
           </Actions>
@@ -264,7 +326,11 @@ function AccessCard({ app, publicApproved, onChanged }: { app: App; publicApprov
       {confirm && (
         <ConfirmDialog
           title={t('apps.settings.public.title', { app: app.node.name })}
-          message={t('apps.settings.public.text')}
+          message={
+            effectivePublicRole
+              ? t('apps.settings.public.textWithRole', { role: effectivePublicRole })
+              : t('apps.settings.public.textNoRole')
+          }
           confirmLabel={t('apps.settings.public.confirm')}
           onClose={() => setConfirm(false)}
           onConfirm={async () => {
@@ -372,6 +438,7 @@ function RolesCard({ app }: { app: App }) {
                         <Row gap={2}>
                           <Code>{r.name}</Code>
                           {r.default && <Badge>{t('apps.roles.default')}</Badge>}
+                          {r.active && app.settings.public_role === r.name && <Badge>{t('apps.roles.publicRole')}</Badge>}
                           {r.grants_roles && <Badge tone="warning">{t('apps.roles.grantsRoles')}</Badge>}
                           {!r.active && <Badge tone="warning">{t('apps.roles.inactive')}</Badge>}
                         </Row>

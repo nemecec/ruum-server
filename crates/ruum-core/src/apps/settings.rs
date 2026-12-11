@@ -7,10 +7,15 @@
 //!   (`Tenant.app_approval.public_apps`, decision 22): else `403 permission_denied`, hint
 //!   `public_apps_not_allowed`. It also needs an owner or admin of the tenant (in a team tenant
 //!   only they make an app public): else `403 permission_denied`, hint `tenant_admin_required`.
-//! - An agent never changes `access` (`403 user_required`), never raises `telemetry_mode` to
-//!   `full` and never raises `raw_copy_days` (full telemetry and the raw copy are a person's
-//!   choice, design 9.6, review R9). An agent may lower both, and may change the report widget
+//! - An agent never changes `access` or `public_role` (`403 user_required`), never raises
+//!   `telemetry_mode` to `full` and never raises `raw_copy_days` (full telemetry, the raw copy,
+//!   public access and the public role are a person's choice, design 9.6, review R9, decision
+//!   0010). An agent may lower telemetry and raw-copy retention, and may change the report widget
 //!   and the automatic rollback.
+//! - `public_role` (decision 0010) is the app role that visitors who are not members get when
+//!   the app is open to everyone (`access: public`). Default `None` (no role, fail closed).
+//!   Setting it is a `configure` (`manage`) action for people; [`AppService::update_settings`]
+//!   checks that it names a role of the app's live manifest.
 //! - The report widget is off for a public app until a person turns it on (decision 0006-19):
 //!   when an app becomes public, `report_widget.enabled` turns false unless the same request
 //!   sets it.
@@ -113,10 +118,33 @@ pub const MAX_RAW_COPY_DAYS: u32 = 30;
 /// The range of `auto_rollback.error_rate_factor`.
 pub const ERROR_RATE_FACTOR: (f64, f64) = (1.5, 20.0);
 
+/// `Option<Option<T>>` for JSON: absent is `None`, `null` is `Some(None)`.
+mod double_option {
+    use serde::{Deserialize, Deserializer, Serialize, Serializer};
+
+    pub fn serialize<S: Serializer, T: Serialize>(
+        v: &Option<Option<T>>,
+        s: S,
+    ) -> std::result::Result<S::Ok, S::Error> {
+        match v {
+            Some(inner) => inner.serialize(s),
+            None => s.serialize_none(),
+        }
+    }
+
+    pub fn deserialize<'de, D: Deserializer<'de>, T: Deserialize<'de>>(
+        d: D,
+    ) -> std::result::Result<Option<Option<T>>, D::Error> {
+        Option::<T>::deserialize(d).map(Some)
+    }
+}
+
 /// The stored settings of an app, every field set (the defaults of the contract filled in).
-#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct AppSettings {
     pub access: Access,
+    #[serde(default)]
+    pub public_role: Option<String>,
     pub telemetry_mode: TelemetryMode,
     pub raw_copy_days: u32,
     pub report_widget: ReportWidget,
@@ -136,6 +164,9 @@ impl AppSettings {
     fn merge(&mut self, i: &SettingsInput) {
         if let Some(a) = i.access {
             self.access = a;
+        }
+        if let Some(ref r) = i.public_role {
+            self.public_role = r.clone();
         }
         if let Some(t) = i.telemetry_mode {
             self.telemetry_mode = t;
@@ -168,6 +199,12 @@ impl AppSettings {
 pub struct SettingsInput {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub access: Option<Access>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        with = "double_option"
+    )]
+    pub public_role: Option<Option<String>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub telemetry_mode: Option<TelemetryMode>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -200,6 +237,9 @@ impl SettingsInput {
         let mut v = Vec::new();
         if self.access.is_some() {
             v.push("access");
+        }
+        if self.public_role.is_some() {
+            v.push("public_role");
         }
         if self.telemetry_mode.is_some() {
             v.push("telemetry_mode");
@@ -270,6 +310,14 @@ fn person_only(what: &str) -> Error {
 
 /// The checks of the values alone (ranges), before any rule of who.
 pub fn check_values(input: &SettingsInput) -> Result<()> {
+    if let Some(Some(ref role)) = input.public_role
+        && !super::roles::valid_role_name(role)
+    {
+        return Err(invalid(
+            "public_role is not a valid app role name",
+            "/public_role",
+        ));
+    }
     if let Some(d) = input.raw_copy_days
         && !(0..=MAX_RAW_COPY_DAYS as i64).contains(&d)
     {
@@ -293,13 +341,16 @@ pub fn check_values(input: &SettingsInput) -> Result<()> {
 /// has checked `manage` on the app (or `edit` on the parent for a new app).
 pub fn apply(current: &AppSettings, input: &SettingsInput, who: Changer) -> Result<AppSettings> {
     check_values(input)?;
-    let mut next = *current;
+    let mut next = current.clone();
     next.merge(input);
     if who.is_agent {
-        // An agent never sets access (also not the value it has), so it can never make an app
-        // public, nor take part in the decision.
+        // An agent never sets access or public_role (also not the values they have), so it can
+        // never make an app public, widen what visitors get, nor take part in the decision.
         if input.access.is_some() {
             return Err(person_only("change who may use an app"));
+        }
+        if input.public_role.is_some() {
+            return Err(person_only("change the public role of an app"));
         }
         if next.telemetry_mode > current.telemetry_mode {
             return Err(person_only("turn on full telemetry"));
@@ -366,9 +417,10 @@ mod tests {
     fn defaults_follow_the_contract() {
         let s = AppSettings::default();
         assert_eq!(
-            serde_json::to_value(s).unwrap(),
+            serde_json::to_value(&s).unwrap(),
             json!({
                 "access": "platform",
+                "public_role": null,
                 "telemetry_mode": "privacy",
                 "raw_copy_days": 0,
                 "report_widget": { "enabled": true, "position": "bottom_right" },
@@ -376,7 +428,7 @@ mod tests {
             })
         );
         assert_eq!(AppSettings::from_stored(&json!({})), s);
-        let stored = serde_json::to_value(s).unwrap();
+        let stored = serde_json::to_value(&s).unwrap();
         assert_eq!(AppSettings::from_stored(&stored), s);
     }
 
@@ -420,7 +472,7 @@ mod tests {
         // Keeping an app public (another field) needs no new decision.
         let already = AppSettings {
             access: Access::Public,
-            ..cur
+            ..cur.clone()
         };
         let w = input(json!({ "report_widget": { "enabled": false } }));
         assert!(apply(&already, &w, person(MemberRole::Member, false)).is_ok());
@@ -435,6 +487,8 @@ mod tests {
         for v in [
             json!({ "access": "public" }),
             json!({ "access": "platform" }),
+            json!({ "public_role": "viewer" }),
+            json!({ "public_role": null }),
             json!({ "telemetry_mode": "full" }),
             json!({ "raw_copy_days": 1 }),
         ] {
@@ -448,7 +502,7 @@ mod tests {
         let high = AppSettings {
             telemetry_mode: TelemetryMode::Full,
             raw_copy_days: 7,
-            ..cur
+            ..cur.clone()
         };
         let s = apply(
             &high,
@@ -513,5 +567,39 @@ mod tests {
             ["access", "raw_copy_days"]
         );
         assert!(input(json!({})).is_empty());
+    }
+
+    #[test]
+    fn public_role_can_be_set_and_cleared_by_people_only() {
+        let cur = AppSettings::default();
+        // A member with `configure` (manage) sets and clears `public_role`.
+        let set = input(json!({ "public_role": "visitor" }));
+        assert_eq!(set.names(), ["public_role"]);
+        let s = apply(&cur, &set, person(MemberRole::Member, false)).unwrap();
+        assert_eq!(s.public_role.as_deref(), Some("visitor"));
+        // Round-trip through stored JSON preserves `public_role`; absent key defaults to None.
+        let stored = serde_json::to_value(&s).unwrap();
+        assert_eq!(AppSettings::from_stored(&stored), s);
+        assert_eq!(AppSettings::from_stored(&json!({})).public_role, None);
+        // Changing another field leaves `public_role` untouched.
+        let s2 = apply(
+            &s,
+            &input(json!({ "telemetry_mode": "full" })),
+            person(MemberRole::Member, false),
+        )
+        .unwrap();
+        assert_eq!(s2.public_role.as_deref(), Some("visitor"));
+        // Explicit `null` clears `public_role`.
+        let clear = input(json!({ "public_role": null }));
+        assert_eq!(clear.names(), ["public_role"]);
+        let cleared = apply(&s2, &clear, person(MemberRole::Member, false)).unwrap();
+        assert_eq!(cleared.public_role, None);
+        // Invalid syntax is 422 at `/public_role`.
+        for bad in [json!({ "public_role": "UPPER" }), json!({ "public_role": "" })] {
+            assert_eq!(
+                hint(apply(&cur, &input(bad), person(MemberRole::Owner, true))),
+                (ErrorCode::ValidationFailed, Some("/public_role".into()))
+            );
+        }
     }
 }

@@ -136,6 +136,11 @@
       "type": "string",
       "enum": ["platform", "public"]
     },
+    "public_role": {
+      "description": "Optional app role that visitors who are not members (anonymous visitors and signed-in outsiders) get when the app is open to everyone (`access: public`, decision 0010). Must name a role declared in `roles`. Default: none (empty `roles`, fail closed); the app's `default` role is never given to the public. Like `access`, only the first deployment's value is used as the initial `AppSettings.public_role` when a person with `manage` publishes a deployment that a person made from a person-written app.yaml (and when `access: public` is also asked, only when the person may open the app); an agent's app.yaml never widens anything by itself. Afterwards `updateAppSettings` decides.",
+      "type": "string",
+      "pattern": "^[a-z][a-z0-9_]{0,31}$"
+    },
     "roles": {
       "description": "App-defined roles (design 9.3). Stored and granted by the platform (`app_role:<app-node-id>/<role>`). Every role includes the right to use the app. At most one role has `default: true` (the role of everybody with `view` and no explicit role) and at most one has `grants_roles: true`. When a version removes a role, its grants stay inactive; a rollback makes them active again.",
       "type": "object",

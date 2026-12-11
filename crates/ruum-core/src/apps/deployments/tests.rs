@@ -3788,3 +3788,223 @@ async fn unread_source_maps_open_no_second_issue() {
     assert_eq!(unmapped.len(), 1);
     assert!(t::attr(&unmapped[0].attributes, "ruum.issue.fingerprint").is_none());
 }
+
+/// Card PUBROLE-1 (decision 0010): `public_role` in `app.yaml` follows APP-1's person-approved
+/// path. An agent's `app.yaml` (or an agent's preview or approved agent publish) never opens an
+/// app and never sets or widens `public_role`, even when the app is already `access: public`.
+/// Later publishes never overwrite `public_role`.
+#[tokio::test]
+async fn public_role_from_app_yaml_follows_app1_and_agent_yaml_never_widens_it() {
+    use crate::apps::settings::{Access, SettingsInput};
+    const PUB_ROLE_MANIFEST: &[u8] = br#"runtime: static
+access: public
+public_role: visitor
+roles:
+  member:
+    description: Regular member
+    default: true
+  visitor:
+    description: Public visitor
+  admin:
+    description: App admin
+"#;
+    const ROLE_ONLY_MANIFEST: &[u8] = br#"runtime: static
+public_role: visitor
+roles:
+  member:
+    description: Regular member
+    default: true
+  visitor:
+    description: Public visitor
+"#;
+    const V2_ADMIN_MANIFEST: &[u8] = br#"runtime: static
+access: public
+public_role: admin
+roles:
+  member:
+    description: Regular member
+    default: true
+  visitor:
+    description: Public visitor
+  admin:
+    description: App admin
+"#;
+
+    let w = world().await;
+    let site = w
+        .folder(
+            "pubrole-site",
+            &[("app.yaml", PUB_ROLE_MANIFEST), ("index.html", INDEX)],
+        )
+        .await;
+
+    // Without approval: neither `access` nor `public_role` applies.
+    let app = w.app("PubRole Not Approved").await;
+    let p = w.preview(app, site, None).await;
+    w.publish_live(&w.o(), app, p.id).await;
+    let s = w.access(app).await;
+    assert_eq!(s.access, Access::Platform);
+    assert_eq!(s.public_role, None);
+
+    w.approve_public_apps(true).await;
+
+    // A team member (not owner/admin): neither `access` nor `public_role` applies when `access: public` is refused.
+    let app = w.app("PubRole Member").await;
+    let p = w.preview(app, site, None).await;
+    w.publish_live(&w.m(), app, p.id).await;
+    let s = w.access(app).await;
+    assert_eq!(s.access, Access::Platform);
+    assert_eq!(s.public_role, None);
+
+    // An agent's publish (even with the owner's approval): neither `access` nor `public_role` applies.
+    let agent = w.owners_agent().await;
+    let app = w.app("PubRole Agent Publish").await;
+    let d = w.deploy(&agent, app, site, None).await.unwrap();
+    let p = w.settled(app, d.id).await;
+    assert_eq!(p.state, DeploymentState::Ready, "{:?}", p.stages);
+    let Published::ApprovalRequired(v) = w.publish(&agent, app, p.id).await.unwrap() else {
+        panic!("agent publish waits for approval");
+    };
+    let approval: Uuid = v["approval"]["id"].as_str().unwrap().parse().unwrap();
+    w.s.apps
+        .decide_approval(
+            &w.s,
+            &w.o(),
+            app,
+            approval,
+            serde_json::from_value(json!({ "decision": "approve" })).unwrap(),
+            "https://ruum.test",
+        )
+        .await
+        .unwrap();
+    let Published::Live(_) =
+        w.s.apps
+            .publish_deployment(
+                &agent,
+                app,
+                p.id,
+                PublishDeployment {
+                    approval_id: Some(approval),
+                    force: false,
+                },
+                "https://ruum.test",
+            )
+            .await
+            .unwrap()
+    else {
+        panic!("approved agent publish goes live");
+    };
+    let s = w.access(app).await;
+    assert_eq!(s.access, Access::Platform);
+    assert_eq!(s.public_role, None);
+
+    // Agent-written `app.yaml` on an app ALREADY `access: public`, deployed and published by the
+    // owner: `public_role` MUST stay `None` (agent `app.yaml` never widens what visitors get).
+    let agent_folder = w.folder("agent-pubrole", &[("index.html", INDEX)]).await;
+    let yaml = w.file(agent_folder, "app.yaml", MANIFEST).await;
+    w.s.transfers
+        .put_content(
+            &agent,
+            yaml,
+            bytes::Bytes::from_static(ROLE_ONLY_MANIFEST),
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+    let already_public = w.app("Already Public Agent Yaml").await;
+    w.s.apps
+        .update_settings(
+            &w.o(),
+            already_public,
+            SettingsInput {
+                access: Some(Access::Public),
+                ..Default::default()
+            },
+            None,
+        )
+        .await
+        .unwrap();
+    let d = w
+        .deploy(&w.o(), already_public, agent_folder, None)
+        .await
+        .unwrap();
+    let p = w.settled(already_public, d.id).await;
+    assert_eq!(p.state, DeploymentState::Ready, "{:?}", p.stages);
+    w.publish_live(&w.o(), already_public, p.id).await;
+    let s = w.access(already_public).await;
+    assert_eq!(s.access, Access::Public);
+    assert_eq!(
+        s.public_role, None,
+        "agent-written app.yaml must never set public_role"
+    );
+
+    // Owner with approval, person preview, person app.yaml: first publish sets BOTH `access` and
+    // `public_role` atomically; a second publish with `public_role: admin` does NOT change it.
+    let app = w.app("PubRole Owner").await;
+    let p = w.preview(app, site, None).await;
+    w.publish_live(&w.o(), app, p.id).await;
+    let s = w.access(app).await;
+    assert_eq!(s.access, Access::Public);
+    assert_eq!(s.public_role.as_deref(), Some("visitor"));
+    assert!(!s.report_widget.enabled);
+
+    let v2_site = w
+        .folder(
+            "pubrole-v2",
+            &[("app.yaml", V2_ADMIN_MANIFEST), ("index.html", INDEX)],
+        )
+        .await;
+    let p2 = w.preview(app, v2_site, None).await;
+    w.publish_live(&w.o(), app, p2.id).await;
+    assert_eq!(
+        w.access(app).await.public_role.as_deref(),
+        Some("visitor"),
+        "later publishes must not overwrite settings.public_role"
+    );
+
+    // Owner changes `public_role` via `update_settings` to another declared role, refuses an
+    // unknown role, and clears it back to `None`.
+    let bad = w
+        .s
+        .apps
+        .update_settings(
+            &w.o(),
+            app,
+            SettingsInput {
+                public_role: Some(Some("ghost".into())),
+                ..Default::default()
+            },
+            None,
+        )
+        .await;
+    assert_eq!(bad.unwrap_err().http_status(), 422);
+
+    w.s.apps
+        .update_settings(
+            &w.o(),
+            app,
+            SettingsInput {
+                public_role: Some(Some("admin".into())),
+                ..Default::default()
+            },
+            None,
+        )
+        .await
+        .unwrap();
+    assert_eq!(w.access(app).await.public_role.as_deref(), Some("admin"));
+
+    w.s.apps
+        .update_settings(
+            &w.o(),
+            app,
+            SettingsInput {
+                public_role: Some(None),
+                ..Default::default()
+            },
+            None,
+        )
+        .await
+        .unwrap();
+    assert_eq!(w.access(app).await.public_role, None);
+}
