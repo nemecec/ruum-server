@@ -743,6 +743,11 @@ describe('public role of a public app (card PUBROLE-1)', () => {
 
   it('names the public role in Access settings, lets a manager change and clear it, and names it in Open to everyone', async () => {
     approve(true)
+    const s = appState(appIds.app)
+    s.deployments.find((d) => d.id === s.liveId)!.manifest = {
+      runtime: 'static',
+      roles: { member: { description: 'Can log hours.', default: true }, approver: { description: 'Can approve hours.' } },
+    }
     const seen = recordRequests()
     const { user } = renderApp(`${app}/settings`)
     expect(await screen.findByText('Visitors without an account get no role.')).toBeInTheDocument()
@@ -798,6 +803,35 @@ describe('public role of a public app (card PUBROLE-1)', () => {
     await user.click(within(note).getByRole('button', { name: 'Open to everyone' }))
     expect(await screen.findByText('Garden planner is open to everyone on the internet.')).toBeInTheDocument()
     expect(seen.find((r) => r.method === 'PATCH')?.body).toEqual({ access: 'public', public_role: 'member' })
+  })
+
+  it('does not name a stored public role that the live version no longer declares (Kimi review, findings 2 and 3)', async () => {
+    approve(true)
+    const s = appState(appIds.app)
+    s.settings = { ...s.settings, public_role: 'approver' }
+    s.deployments.find((d) => d.id === s.liveId)!.manifest = {
+      runtime: 'static',
+      access: 'public',
+      public_role: 'member',
+      roles: { member: { description: 'Can log hours.', default: true } },
+    }
+    const seen = recordRequests()
+    const { user } = renderApp(`${app}/settings`)
+    // The app.yaml note: the stored role wins over app.yaml's, and it is not active: no role.
+    const noteText = await screen.findByText(/^app\.yaml asks for anyone on the internet/)
+    const note = noteText.closest('.ui-note') as HTMLElement
+    expect(await within(note).findByText('Visitors without an account get no role.')).toBeInTheDocument()
+    // The Access card warns, and its Open to everyone dialog says no role.
+    expect(screen.getByText('Visitors without an account get no role (approver is not in the live version).')).toBeInTheDocument()
+    await user.click(screen.getByRole('radio', { name: 'Anyone on the internet' }))
+    await user.click(screen.getByRole('button', { name: 'Save' }))
+    const d = await dialog('Open Garden planner to everyone on the internet?')
+    expect(
+      within(d).getByText('Anyone with the address can use it, without signing in. Visitors without an account get no role.'),
+    ).toBeInTheDocument()
+    await user.click(within(d).getByRole('button', { name: 'Open to everyone' }))
+    expect(await screen.findByText('Saved.')).toBeInTheDocument()
+    expect(seen.find((r) => r.method === 'PATCH')?.body).toEqual({ access: 'public' })
   })
 
   it('names public_role at first publish for a person, and keeps both untouched for an agent preview', async () => {

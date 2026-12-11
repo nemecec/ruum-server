@@ -1630,4 +1630,24 @@ async fn effective_roles_public_role_for_anonymous_outsider_and_member() {
         "an outsider on a signed_in publication must not get the default role"
     );
     assert_eq!(w.roles_of(Some(w.owner)).await, ["member"]);
+
+    // Kimi's review finding 1: with `user:*` in the graph, a guest without a share of their own
+    // gets no default role, and a guest with a direct share on the app keeps it.
+    assert!(
+        w.roles_of(Some(w.guest)).await.is_empty(),
+        "an unshared guest on a signed_in publication must not get the default role"
+    );
+    w.authz
+        .write(vec![RelationshipUpdate::Touch(Relationship {
+            object: ObjectRef::node(w.app),
+            relation: "viewer".into(),
+            subject: SubjectRef::user(w.guest),
+        })])
+        .await
+        .unwrap();
+    assert_eq!(
+        w.roles_of(Some(w.guest)).await,
+        ["member"],
+        "a guest with their own share keeps the default role on a signed_in publication"
+    );
 }
