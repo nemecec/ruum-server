@@ -1402,8 +1402,11 @@ pub fn cases() -> Vec<Case> {
                 .await?;
 
                 // Live app in Projects (member_edit / member_view can see it, cannot manage it).
-                let in_projects = live_app(&cx, cx.a().projects, "pubrole proj", ROLES_MANIFEST).await?;
-                let a = cx.ok(Who::Member, get_app(&cx, &in_projects.id), &[200]).await?;
+                let in_projects =
+                    live_app(&cx, cx.a().projects, "pubrole proj", ROLES_MANIFEST).await?;
+                let a = cx
+                    .ok(Who::Member, get_app(&cx, &in_projects.id), &[200])
+                    .await?;
                 check!(
                     a["settings"]["public_role"].is_null(),
                     "default public_role must be null: {}",
@@ -1456,7 +1459,8 @@ pub fn cases() -> Vec<Case> {
 
                 // Live app in Private (inside agent_out's manage scope): an agent never changes
                 // public_role (403 user_required).
-                let in_private = live_app(&cx, cx.a().private, "pubrole priv", ROLES_MANIFEST).await?;
+                let in_private =
+                    live_app(&cx, cx.a().private, "pubrole priv", ROLES_MANIFEST).await?;
                 for body in [
                     json!({ "public_role": "member" }),
                     json!({ "public_role": null }),
@@ -1469,7 +1473,9 @@ pub fn cases() -> Vec<Case> {
                     )
                     .await?;
                 }
-                let stayed = cx.ok(Who::Member, get_app(&cx, &in_private.id), &[200]).await?;
+                let stayed = cx
+                    .ok(Who::Member, get_app(&cx, &in_private.id), &[200])
+                    .await?;
                 check!(
                     stayed["settings"]["public_role"].is_null(),
                     "agent changed public_role: {}",
