@@ -2,7 +2,6 @@
 // docs/ux/apps/screens.md A3): visits, error rate and speed (p95/p50 latency).
 // Shown only when the app is live and the person has `read_telemetry`.
 
-import { useMemo } from 'react'
 import { useApi } from '../../api/useApi'
 import { currentIntl, t } from '../../i18n'
 import { formatNumber } from '../../components/format'
@@ -18,31 +17,50 @@ function numericValues(series: Series | undefined): number[] {
 
 function summarize(metrics: AppMetrics) {
   const byName = new Map(metrics.series.map((s) => [s.name, s]))
-  const reqVals = numericValues(byName.get('requests'))
-  const errVals = numericValues(byName.get('errors'))
+  const requests = byName.get('requests')
+  const errors = byName.get('errors')
+  const reqVals = numericValues(requests)
+  const errVals = numericValues(errors)
   const latVals = numericValues(byName.get('latency_p95') ?? byName.get('latency_p50'))
   const visits = reqVals.reduce((sum, n) => sum + n, 0)
-  const errorRatio = errVals.length ? errVals.reduce((sum, n) => sum + n, 0) / errVals.length : 0
   const speedMs = latVals.length ? Math.round(latVals.reduce((sum, n) => sum + n, 0) / latVals.length) : null
-  return { visits, errorRatio, speedMs, hasData: reqVals.length > 0 || errVals.length > 0 || latVals.length > 0 }
+  return { visits, errorRatio: errorRatio(errors, requests, visits), speedMs, hasData: reqVals.length > 0 || errVals.length > 0 || latVals.length > 0 }
+}
+
+/**
+ * The share of failed requests over the window. `errors` comes as a count or as a ratio per step
+ * (its `unit`): a count is divided by all requests, a ratio is weighted by the requests of its step.
+ */
+function errorRatio(errors: Series | undefined, requests: Series | undefined, visits: number): number {
+  if (!errors) return 0
+  if (errors.unit === 'count') return visits > 0 ? numericValues(errors).reduce((sum, n) => sum + n, 0) / visits : 0
+  const perStep = new Map((requests?.points ?? []).map(([at, v]) => [at, typeof v === 'number' ? v : 0]))
+  let weighted = 0
+  let weight = 0
+  for (const [at, v] of errors.points) {
+    if (typeof v !== 'number' || !Number.isFinite(v)) continue
+    const w = perStep.get(at) ?? 0
+    weighted += v * w
+    weight += w
+  }
+  if (weight > 0) return weighted / weight
+  const vals = numericValues(errors)
+  return vals.length ? vals.reduce((sum, n) => sum + n, 0) / vals.length : 0
 }
 
 export function TrafficTiles({ app }: { app: App }) {
   const liveId = app.live_deployment?.id
   const canRead = Boolean(app.my_permissions?.read_telemetry)
-  // Stable 24-hour window per app/live deployment so useApi does not re-fetch on every render.
-  const window = useMemo(() => {
+  // The last 24 hours, counted from each load (the app or its live version changed).
+  const metrics = useApi(() => {
+    if (!liveId || !canRead) return Promise.resolve(null)
     const end = Date.now()
-    return {
+    return getAppMetrics(app.node.id, {
       since: new Date(end - 24 * 3600_000).toISOString(),
       until: new Date(end).toISOString(),
-    }
-  }, [app.node.id, liveId])
-
-  const metrics = useApi(
-    () => (liveId && canRead ? getAppMetrics(app.node.id, { since: window.since, until: window.until, step_seconds: 3600 }) : Promise.resolve(null)),
-    [app.node.id, liveId, canRead, window.since, window.until],
-  )
+      step_seconds: 3600,
+    })
+  }, [app.node.id, liveId, canRead])
 
   if (!liveId || !canRead) return null
 

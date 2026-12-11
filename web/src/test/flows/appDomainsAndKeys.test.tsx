@@ -143,7 +143,7 @@ describe('app API keys tab (B-3a, card U-4c)', () => {
     const seen = recordRequests()
     renderApp(`${app}/api-keys`)
     expect(await screen.findByText('Only people who can manage Garden planner can view and create API keys.')).toBeInTheDocument()
-    const tabs = screen.getByRole('navigation', { name: 'App sections' })
+    const tabs = screen.getByRole('navigation', { name: 'App pages' })
     expect(within(tabs).queryByRole('link', { name: 'API keys' })).not.toBeInTheDocument()
     expect(seen.some((r) => r.path.includes('/api-keys'))).toBe(false)
   })

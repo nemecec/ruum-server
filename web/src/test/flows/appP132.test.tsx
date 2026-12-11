@@ -82,7 +82,8 @@ describe('app traffic tiles (P-132, card U-4c)', () => {
     renderApp(app)
     expect(await screen.findByRole('heading', { name: 'Last 24 hours', level: 2 })).toBeInTheDocument()
     expect(await screen.findByText('1,240')).toBeInTheDocument()
-    expect(screen.getByText('0.4%')).toBeInTheDocument()
+    // The error ratio per hour, weighted by that hour's requests: (0.002 * 420 + 0.006 * 820) / 1240.
+    expect(screen.getByText('0.5%')).toBeInTheDocument()
     expect(screen.getByText('300 ms')).toBeInTheDocument()
   })
 

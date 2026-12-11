@@ -4,6 +4,7 @@
 import type { HttpHandler } from 'msw'
 import type { Schemas } from '../api/client'
 import { byUser, db, ids } from './db'
+import { GALLERY_TEMPLATES } from './issues'
 import { Fail, findNode, membership, newId, now, page, placeName, record, route } from './handlers'
 
 type Template = Schemas['Template']
@@ -176,7 +177,9 @@ export const templateHandlers: HttpHandler[] = [
   route('get', '/v1/templates', ({ query, tenant }) => {
     const kind = query.get('kind')
     const source = query.get('source')
-    const items = templateState().templates.filter((tpl) => {
+    // The issue templates of the gallery (card U-4a) and the project templates (card U-4c).
+    const all: (Template & { tenant?: string })[] = [...GALLERY_TEMPLATES, ...templateState().templates]
+    const items = all.filter((tpl) => {
       if (tpl.source === 'tenant' && tpl.tenant !== tenant) return false
       if (kind && tpl.kind !== kind) return false
       if (source && tpl.source !== source) return false
