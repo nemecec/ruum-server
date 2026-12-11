@@ -72,29 +72,6 @@ pub const CARDS: &[&str] = &[
 /// named removes the line when its code makes the case pass. Without a world a case reports
 /// planned first.
 pub const PENDING: &[(&str, &str)] = &[
-    // The report origin: G-4.
-    (
-        "the_handoff_needs_a_top_level_navigation",
-        "G-4: the report origin",
-    ),
-    (
-        "an_app_script_cannot_read_the_report_preview",
-        "G-4: the report origin",
-    ),
-    (
-        "report_choices_are_refused_from_the_app_origin",
-        "G-4: the report origin",
-    ),
-    (
-        "a_report_names_only_its_own_visit",
-        "G-4: the report origin",
-    ),
-    (
-        "a_handoff_code_works_once_within_60_seconds",
-        "G-4: the report origin",
-    ),
-    // Receipts of reports: X-2.
-    ("a_receipt_token_is_shown_once", "X-2: receipts"),
     // Custom domains: W-5.
     (
         "a_custom_domain_serves_only_when_verified",
@@ -280,6 +257,9 @@ pub struct GatewayHandle {
     /// The host of the platform origin (the report origin: paths under `/.ruum-report/v1/`,
     /// which Caddy routes to the gateway).
     pub platform_host: String,
+    /// How long a report handoff code lives in this gateway (60 s in production; a world for
+    /// the cases sets a few seconds, so a case can see an expired code, card G-4).
+    pub report_code_ttl: Duration,
 }
 
 /// The seeded world of the gateway cases. Card G-1a implements it in `crates/ruum-gateway/tests/`
@@ -372,6 +352,24 @@ pub trait GatewayWorld: Send + Sync {
         let _ = app;
         Err(WorldError::Failed(
             "this world stores no browser telemetry (card G-2)".into(),
+        ))
+    }
+    /// The reports filed on `app` (card G-4), oldest first. Each JSON object carries
+    /// `issue_id`, `visit_id`, `reporter`, `reporter_member`, `records` (the count of attached
+    /// records), `raw_records` (the count of raw-copy locators), `choices`, `context`,
+    /// `revealed` and `error_reference`.
+    async fn app_reports(&self, app: &App) -> WorldResult<Vec<Value>> {
+        let _ = app;
+        Err(WorldError::Failed(
+            "this world files no reports (card G-4)".into(),
+        ))
+    }
+    /// What a receipt token resolves to (`resolveIssueReceipt`, card X-2): `{"title": ...}` of
+    /// its own report, or `None` for a token that names no report.
+    async fn resolve_receipt(&self, token: &str) -> WorldResult<Option<Value>> {
+        let _ = token;
+        Err(WorldError::Failed(
+            "this world resolves no receipts (card X-2)".into(),
         ))
     }
 }
@@ -504,6 +502,12 @@ impl GatewayWorld for Guard {
     }
     async fn telemetry_logs(&self, app: &App) -> WorldResult<Vec<Value>> {
         guarded("telemetry_logs", self.0.telemetry_logs(app).await)
+    }
+    async fn app_reports(&self, app: &App) -> WorldResult<Vec<Value>> {
+        guarded("app_reports", self.0.app_reports(app).await)
+    }
+    async fn resolve_receipt(&self, token: &str) -> WorldResult<Option<Value>> {
+        guarded("resolve_receipt", self.0.resolve_receipt(token).await)
     }
 }
 
