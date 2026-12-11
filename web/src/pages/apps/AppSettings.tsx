@@ -88,6 +88,24 @@ export function manifestPublicRole(manifest: Record<string, unknown> | null | un
 }
 
 /**
+ * The role names that the app's live version declares, read from the live manifest that came with
+ * `app` (so never from an older role list; Kimi's review of PUBROLE-1, findings 2 and 3).
+ */
+function liveRoleNames(app: App): string[] {
+  const roles = (app.live_deployment?.manifest as Record<string, unknown> | null | undefined)?.roles
+  if (!roles || typeof roles !== 'object' || Array.isArray(roles)) return []
+  return Object.keys(roles)
+}
+
+/**
+ * The role that visitors without an account really get once the app is public with `stored` as
+ * its `public_role` (the server gives a stored role only while the live version declares it).
+ */
+function activePublicRole(app: App, stored: string | null): string | null {
+  return stored !== null && liveRoleNames(app).includes(stored) ? stored : null
+}
+
+/**
  * True when the live version's app.yaml asks for `access: public` and the app is not public (card
  * APP-1). The first publish applies it only when the publisher may make the app public (the
  * space's approval, an owner or admin); otherwise the app stays open to people it is shared with,
@@ -148,7 +166,9 @@ export function ManifestAccessNote({ app, publicApproved, onChanged }: { app: Ap
   // The switch only once the space's approval is known to be on (the server checks it again).
   const canSwitch = Boolean(app.my_permissions?.configure) && publicApproved === true && !notAdmin
   const manifestRole = manifestPublicRole(app.live_deployment?.manifest as Record<string, unknown> | null | undefined)
-  const wantedRole = app.settings.public_role ?? manifestRole
+  // A stored role wins over app.yaml's (the switch then sends only `access`); it applies only while
+  // the live version declares it.
+  const wantedRole = app.settings.public_role != null ? activePublicRole(app, app.settings.public_role) : manifestRole
 
   async function open() {
     setBusy(true)
@@ -225,14 +245,13 @@ function AccessCard({ app, publicApproved, onChanged }: { app: App; publicApprov
   const [error, setError] = useState<unknown>()
   const [busy, setBusy] = useState(false)
   const [confirm, setConfirm] = useState(false)
-  const rolesState = useApi(() => listRoles(app.node.id), [app.node.id, app.live_deployment?.id])
   const canChange = Boolean(app.my_permissions?.configure)
   const notApproved = publicApproved === false
   const notAdmin = tenant.kind === 'team' && !isAdmin
   const publicBlocked = notApproved || notAdmin
-  const activeRoles = (rolesState.data?.items ?? []).filter((r) => r.active)
-  const roleInactive = Boolean(publicRole && rolesState.data && !activeRoles.some((r) => r.name === publicRole))
-  const effectivePublicRole = publicRole && !roleInactive ? publicRole : null
+  const activeRoles = liveRoleNames(app)
+  const roleInactive = publicRole !== null && !activeRoles.includes(publicRole)
+  const effectivePublicRole = activePublicRole(app, publicRole)
   const dirty = access !== current || publicRole !== currentRole
 
   async function save() {
@@ -294,8 +313,8 @@ function AccessCard({ app, publicApproved, onChanged }: { app: App; publicApprov
                 </option>
               )}
               {activeRoles.map((r) => (
-                <option key={r.name} value={r.name}>
-                  {r.name}
+                <option key={r} value={r}>
+                  {r}
                 </option>
               ))}
             </Select>
