@@ -1637,6 +1637,32 @@ async fn effective_roles_public_role_for_anonymous_outsider_and_member() {
         w.roles_of(Some(w.guest)).await.is_empty(),
         "an unshared guest on a signed_in publication must not get the default role"
     );
+    // The holders of the default role agree (Kimi's re-check): not the unshared guest.
+    async fn default_holders(w: &World) -> Vec<Holder> {
+        let mut all = Vec::new();
+        let mut cursor = None;
+        loop {
+            let page =
+                w.s.apps
+                    .role_holders(
+                        &w.c(w.owner),
+                        w.app,
+                        "member",
+                        PageRequest {
+                            cursor,
+                            limit: Some(100),
+                        },
+                    )
+                    .await
+                    .unwrap();
+            all.extend(page.items);
+            match page.next_cursor {
+                Some(c) => cursor = Some(c),
+                None => return all,
+            }
+        }
+    }
+    assert!(!default_holders(&w).await.contains(&Holder::User(w.guest)));
     w.authz
         .write(vec![RelationshipUpdate::Touch(Relationship {
             object: ObjectRef::node(w.app),
@@ -1650,4 +1676,5 @@ async fn effective_roles_public_role_for_anonymous_outsider_and_member() {
         ["member"],
         "a guest with their own share keeps the default role on a signed_in publication"
     );
+    assert!(default_holders(&w).await.contains(&Holder::User(w.guest)));
 }
