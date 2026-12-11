@@ -848,8 +848,10 @@ lower; a cleanup (unpublish, move out, trash) only ever lowers access, never rai
 public-apps approval closes every open publication of the tenant in the same transaction (system
 actor) and stays closed after a re-approval; the gateway admits a `signed_in` session through a
 stale `user:*` tuple only while a `signed_in` publication lists the app and the approval is on
-(otherwise only members). Public visitors get no app role (empty `roles`, fail closed) until card
-PUBROLE-1 adds the app's explicit public role (the person's decision of 2026-12-11). The feed
+(otherwise only members). Public visitors who are not members (anonymous visitors and signed-in
+outsiders) get the app's explicit `public_role` when `access: public` and the role is active in
+the live manifest, or no role (empty `roles`, fail closed; decision 0010, card PUBROLE-1); never
+the app's `default` role. Members keep their normal roles. The feed
 gives `gained` and `lost` markers for publication changes. `project.publication_changed` was
 written in the release that adds it, without the read-only release of design 12.7 (backlog P-190).
 Migration 0039 (`project_publications` app access record).

@@ -317,12 +317,12 @@ pub(super) async fn record_cases(store: Arc<dyn TelemetryStore>, pool: Option<Pg
     let enabled = f.apps.get_app(t, a).await.unwrap().unwrap().settings;
     let off = AppSettings {
         raw_copy_days: 0,
-        ..enabled
+        ..enabled.clone()
     };
-    for (before, after) in [(enabled, off), (off, enabled)] {
-        let data = crate::apps::store::settings_changed_data(&["raw_copy_days"], &after);
+    for (before, after) in [(&enabled, &off), (&off, &enabled)] {
+        let data = crate::apps::store::settings_changed_data(&["raw_copy_days"], after);
         f.apps
-            .update_settings(&ctx(t, u), a, &before, &after, data)
+            .update_settings(&ctx(t, u), a, before, after, data)
             .await
             .unwrap()
             .unwrap();

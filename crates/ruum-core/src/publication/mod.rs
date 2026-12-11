@@ -444,7 +444,7 @@ pub fn app_access_plan(
 /// Applies a publication-driven access transition to `AppSettings` (matching APP-1 / decision
 /// 0006-19: raising to `public` turns the report widget off).
 pub fn next_app_settings(current: &AppSettings, target: Access) -> AppSettings {
-    let mut next = *current;
+    let mut next = current.clone();
     if target == Access::Public && current.access != Access::Public {
         next.access = Access::Public;
         next.report_widget.enabled = false;

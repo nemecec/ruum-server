@@ -200,7 +200,7 @@ function seed(): Map<string, AppState> {
   const app = appIds.app
   const s: AppState = {
     tenant: ids.team,
-    settings: { access: 'platform', telemetry_mode: 'privacy', raw_copy_days: 0, report_widget: { enabled: true, position: 'bottom_right' }, auto_rollback: { enabled: true, error_rate_factor: 3 } },
+    settings: { access: 'platform', public_role: null, telemetry_mode: 'privacy', raw_copy_days: 0, report_widget: { enabled: true, position: 'bottom_right' }, auto_rollback: { enabled: true, error_rate_factor: 3 } },
     slug: 'garden-planner',
     deployments: [],
     liveId: appIds.live2,
@@ -493,6 +493,9 @@ export const appHandlers: HttpHandler[] = [
       if (body.settings?.access === 'public' && !membership(tenant).tenant.app_approval?.public_apps) {
         throw new Fail(403, 'permission_denied', 'Public apps are not approved for this tenant.', 'public_apps_not_allowed')
       }
+      if (body.settings?.public_role != null) {
+        throw new Fail(422, 'validation_failed', `${body.settings.public_role} is not a role of the live release of this app`, '/settings/public_role')
+      }
       const name = placeName(parent.id, body.name, tenant, body.on_conflict)
       // The name's own address belonged to a deleted app of this space (card ADDR-1).
       const former = formerOf(tenant).get(slugOf(name))
@@ -524,7 +527,7 @@ export const appHandlers: HttpHandler[] = [
       db.nodes.push(node)
       const s: AppState = {
         tenant,
-        settings: { access: 'platform', telemetry_mode: 'privacy', raw_copy_days: 0, report_widget: { enabled: true, position: 'bottom_right' }, auto_rollback: { enabled: true, error_rate_factor: 3 }, ...body.settings },
+        settings: { access: 'platform', public_role: null, telemetry_mode: 'privacy', raw_copy_days: 0, report_widget: { enabled: true, position: 'bottom_right' }, auto_rollback: { enabled: true, error_rate_factor: 3 }, ...body.settings },
         slug: slugOf(name),
         deployments: [],
         liveId: null,
@@ -583,6 +586,16 @@ export const appHandlers: HttpHandler[] = [
     const { node, s } = findApp(params.node_id, tenant)
     if (body.access === 'public' && !membership(tenant).tenant.app_approval?.public_apps) {
       throw new Fail(403, 'permission_denied', 'Public apps need the approval of a Ruum platform admin for this tenant.', 'public_apps_not_allowed')
+    }
+    if (body.public_role !== undefined && body.public_role !== null) {
+      const live = s.deployments.find((d) => d.id === s.liveId)
+      const manifestRoles = (live?.manifest as { roles?: Record<string, unknown> } | null | undefined)?.roles
+      const declared =
+        s.roles.some((r) => r.name === body.public_role && r.active) ||
+        Boolean(manifestRoles && typeof manifestRoles === 'object' && Object.hasOwn(manifestRoles, body.public_role))
+      if (!declared) {
+        throw new Fail(422, 'validation_failed', `${body.public_role} is not a role of the live release of this app`, '/public_role')
+      }
     }
     s.settings = {
       ...s.settings,
@@ -665,14 +678,34 @@ export const appHandlers: HttpHandler[] = [
     const first = s.liveId === null
     const live = goLive(node, s, d)
     record('app.deployed', node.id, tenant)
-    // Card APP-1, as the server does: the first publish takes `access: public` of app.yaml when the
-    // space is approved and the person may make the app public (the mock person is an owner), and a
-    // person made the deployment and wrote its app.yaml (never an agent's preview or text).
-    const asks = (d.manifest as { access?: unknown } | null)?.access === 'public'
+    // Card APP-1 & PUBROLE-1, as the server does: the first publish takes `access: public` and
+    // `public_role` of app.yaml when a person made the deployment and wrote its app.yaml (never an
+    // agent's preview or text) and the publisher has the required rights.
+    const manifestObj = d.manifest as { access?: unknown; public_role?: unknown; roles?: Record<string, unknown> } | null
+    const asks = manifestObj?.access === 'public'
+    const manifestRole =
+      typeof manifestObj?.public_role === 'string' &&
+      manifestObj.roles &&
+      typeof manifestObj.roles === 'object' &&
+      Object.hasOwn(manifestObj.roles, manifestObj.public_role)
+        ? manifestObj.public_role
+        : null
     const byPerson = d.created_by.actor.kind === 'user' && d.created_by.on_behalf_of === null && manifestByPerson(d)
-    if (first && asks && byPerson && s.settings.access !== 'public' && membership(tenant).tenant.app_approval?.public_apps && s.perms.configure) {
-      s.settings = { ...s.settings, access: 'public', report_widget: { ...s.settings.report_widget, enabled: false } }
-      record('app.settings_changed', node.id, tenant)
+    if (first && byPerson && s.perms.configure) {
+      if (asks && s.settings.access !== 'public') {
+        if (membership(tenant).tenant.app_approval?.public_apps) {
+          s.settings = {
+            ...s.settings,
+            access: 'public',
+            public_role: s.settings.public_role ?? manifestRole,
+            report_widget: { ...s.settings.report_widget, enabled: false },
+          }
+          record('app.settings_changed', node.id, tenant)
+        }
+      } else if (!asks && manifestRole && !s.settings.public_role) {
+        s.settings = { ...s.settings, public_role: manifestRole }
+        record('app.settings_changed', node.id, tenant)
+      }
     }
     return live
   }),

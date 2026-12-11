@@ -899,7 +899,7 @@ mod tests {
 
     #[test]
     fn a_websocket_needs_the_apps_own_origin() {
-        let user = Visitor::Anonymous;
+        let user = Visitor::Anonymous { roles: Vec::new() };
         let agent = Visitor::Agent {
             sub: "pairwise:a".into(),
             on_behalf_of: "pairwise:b".into(),

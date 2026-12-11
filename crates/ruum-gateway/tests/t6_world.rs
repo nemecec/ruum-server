@@ -1261,3 +1261,203 @@ async fn a_partner_key_is_refused_by_a_static_site() {
     assert_eq!(r.status, 403);
     assert!(!r.text().contains("static secret page"));
 }
+
+// ---------------------------------------------------------------------------------------------
+// Public role of a public app (card PUBROLE-1, decision 0010).
+// ---------------------------------------------------------------------------------------------
+
+/// On an `access: public` app with platform approval:
+/// - Without `public_role`: anonymous visitors and signed-in outsiders (users of another tenant)
+///   get empty `roles` (`[]`), NEVER the app's `default` role; members keep their normal roles
+///   (default or explicit).
+/// - With `public_role` set via `updateAppSettings`: anonymous visitors and signed-in outsiders
+///   get exactly `[public_role]`, while members keep their normal roles.
+/// - Clearing `public_role` back to `null` drops it back to `[]`.
+/// - Tenant isolation: tenant A's `public_role` never leaks to tenant B's public app, and tenant
+///   B's user visiting tenant A's public app gets only tenant A's `public_role` (or `[]`).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn public_role_claims_for_anonymous_outsider_and_member_visitors() {
+    use ruum_core::apps::settings::SettingsInput;
+    use ruum_core::journal::EventType;
+    use ruum_testkit::gateway::Relation;
+    use ruum_testkit::gateway::token::{Expect, verify_user_token};
+
+    let w = World::new().await.unwrap();
+    let t = w.seed_tenant("acme").await.unwrap();
+    w.set_public_approval(&t, true).await.unwrap();
+    let a = w.seed_app(&t, "garden", Access::Public).await.unwrap();
+    let manifest = serde_json::json!({
+        "runtime": "static",
+        "roles": {
+            "member": { "description": "Member", "default": true },
+            "approver": { "description": "Approver" },
+            "visitor": { "description": "Public visitor" },
+        }
+    });
+    let d = w.seed_live_manifest(&a, manifest).await.unwrap();
+    let echo = gateway::Echo::start().await;
+    w.set_upstream(&d, &echo.url).await.unwrap();
+    let host = format!("garden.acme.{APPS_DOMAIN}");
+
+    let tid = World::tenant_id(&t).unwrap();
+    let app_id = World::node_id(&a.id).unwrap();
+    let ctx = w.owner_ctx(tid).unwrap();
+
+    // Seed a member of tenant A (gets `default` role `member`), a second member with explicit
+    // `approver` role, and an outsider in tenant B (globex).
+    let mari = w.seed_user(&t, "mari").await.unwrap();
+    let kati = w.seed_user(&t, "kati").await.unwrap();
+    for u in [&mari, &kati] {
+        w.state
+            .services
+            .tenants
+            .set_member_role(
+                &ctx,
+                World::user_id(u).unwrap(),
+                ruum_core::tenants::MemberRole::Member,
+            )
+            .await
+            .unwrap();
+    }
+    w.grant(&kati, &a, &Relation::Role("approver".into()))
+        .await
+        .unwrap();
+
+    let other = w.seed_tenant("globex").await.unwrap();
+    w.set_public_approval(&other, true).await.unwrap();
+    let outsider = w.seed_user(&other, "outsider").await.unwrap();
+
+    // Also seed a second public app in tenant B (no `public_role`) to verify cross-tenant
+    // isolation at the gateway.
+    let b = w.seed_app(&other, "meadow", Access::Public).await.unwrap();
+    let bd = w
+        .seed_deployment(
+            &b,
+            Env::Live,
+            &gateway::files(&[("index.html", b"meadow")]),
+            None,
+        )
+        .await
+        .unwrap();
+    w.set_live(&b, &bd).await.unwrap();
+    let echo_b = gateway::Echo::start().await;
+    w.set_upstream(&bd, &echo_b.url).await.unwrap();
+    let host_b = format!("meadow.globex.{APPS_DOMAIN}");
+
+    let mari_cookie = try_sign_in(&w, &mari, &host)
+        .await
+        .expect("member signs in");
+    let kati_cookie = try_sign_in(&w, &kati, &host)
+        .await
+        .expect("approver signs in");
+    let outsider_cookie = try_sign_in(&w, &outsider, &host)
+        .await
+        .expect("outsider signs in on public app");
+
+    let roles_for = |h: &str, app_uuid: &str, cookie: Option<&str>| {
+        let w = &w;
+        async move {
+            let r = w.gateway_get(h, "/", cookie).await.unwrap();
+            assert_eq!(r.status, 200, "request to {h} failed: {}", r.status);
+            let echoed = gateway::echoed("public_role check", &r).unwrap();
+            let hdrs = gateway::echoed_header(&echoed, "ruum-user");
+            assert_eq!(hdrs.len(), 1);
+            let claims =
+                verify_user_token(&hdrs[0], &w.gw.tokens.jwks(), &Expect::live(ISSUER, app_uuid))
+                    .expect("Ruum-User token must verify");
+            let roles: Vec<String> = claims["roles"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|v| v.as_str().unwrap().to_string())
+                .collect();
+            (claims["actor"].as_str().unwrap().to_string(), roles)
+        }
+    };
+
+    // 1. Default (`public_role: None`): anonymous and outsider get `[]`, members keep normal roles.
+    let (actor, roles) = roles_for(&host, &a.id, None).await;
+    assert_eq!(actor, "anonymous");
+    assert!(roles.is_empty(), "anonymous with no public_role: {roles:?}");
+
+    let (actor, roles) = roles_for(&host, &a.id, Some(&outsider_cookie)).await;
+    assert_eq!(actor, "user");
+    assert!(roles.is_empty(), "outsider with no public_role: {roles:?}");
+
+    let (_, roles) = roles_for(&host, &a.id, Some(&mari_cookie)).await;
+    assert_eq!(roles, ["member"]);
+    let (_, roles) = roles_for(&host, &a.id, Some(&kati_cookie)).await;
+    assert_eq!(roles, ["approver"]);
+
+    // 2. Set `public_role: "visitor"` and notify the gateway.
+    w.state
+        .services
+        .apps
+        .update_settings(
+            &ctx,
+            app_id,
+            SettingsInput {
+                public_role: Some(Some("visitor".into())),
+                ..Default::default()
+            },
+            None,
+        )
+        .await
+        .unwrap();
+    w.gw.on_journal_event(
+        tid,
+        app_id,
+        EventType::AppSettingsChanged,
+        &serde_json::json!({}),
+    );
+
+    let (actor, roles) = roles_for(&host, &a.id, None).await;
+    assert_eq!(actor, "anonymous");
+    assert_eq!(roles, ["visitor"]);
+
+    let (actor, roles) = roles_for(&host, &a.id, Some(&outsider_cookie)).await;
+    assert_eq!(actor, "user");
+    assert_eq!(roles, ["visitor"]);
+
+    // Members still keep their normal roles (never replaced by `visitor`).
+    let (_, roles) = roles_for(&host, &a.id, Some(&mari_cookie)).await;
+    assert_eq!(roles, ["member"]);
+    let (_, roles) = roles_for(&host, &a.id, Some(&kati_cookie)).await;
+    assert_eq!(roles, ["approver"]);
+
+    // Tenant B's public app is completely unaffected by tenant A's `public_role`.
+    let (_, roles_b) = roles_for(&host_b, &b.id, None).await;
+    assert!(
+        roles_b.is_empty(),
+        "tenant A's public_role must never leak to tenant B's app: {roles_b:?}"
+    );
+
+    // 3. Clear `public_role` back to `null` -> anonymous and outsider return to `[]`.
+    w.state
+        .services
+        .apps
+        .update_settings(
+            &ctx,
+            app_id,
+            SettingsInput {
+                public_role: Some(None),
+                ..Default::default()
+            },
+            None,
+        )
+        .await
+        .unwrap();
+    w.gw.on_journal_event(
+        tid,
+        app_id,
+        EventType::AppSettingsChanged,
+        &serde_json::json!({}),
+    );
+
+    let (_, roles) = roles_for(&host, &a.id, None).await;
+    assert!(roles.is_empty());
+    let (_, roles) = roles_for(&host, &a.id, Some(&outsider_cookie)).await;
+    assert!(roles.is_empty());
+    let (_, roles) = roles_for(&host, &a.id, Some(&mari_cookie)).await;
+    assert_eq!(roles, ["member"]);
+}
