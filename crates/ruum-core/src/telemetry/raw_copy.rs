@@ -218,6 +218,9 @@ pub struct RawCopies {
     pub(super) days: Arc<dyn DayKeys>,
     pub(super) keys: TenantKeys,
     store: Arc<dyn TelemetryStore>,
+    /// Every app of a tenant, for the erasure job (backlog T-183): the "never again" marker
+    /// goes to each app, also to apps where the person has no key yet.
+    pub(super) apps: Option<Arc<dyn crate::apps::store::AppStore>>,
 }
 
 impl RawCopies {
@@ -226,7 +229,18 @@ impl RawCopies {
         keys: TenantKeys,
         store: Arc<dyn TelemetryStore>,
     ) -> Self {
-        Self { days, keys, store }
+        Self {
+            days,
+            keys,
+            store,
+            apps: None,
+        }
+    }
+
+    /// The app directory of the erasure job (card G-4, backlog T-183).
+    pub(super) fn with_apps(mut self, apps: Arc<dyn crate::apps::store::AppStore>) -> Self {
+        self.apps = Some(apps);
+        self
     }
 
     pub(super) async fn attach(

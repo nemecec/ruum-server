@@ -11,15 +11,31 @@ use std::sync::Arc;
 use std::time::Duration;
 
 impl RawCopies {
-    /// The pairwise subjects of one person differ between apps. Recompute the
-    /// gateway subject for each app with keys, including apps in the trash.
+    /// Shreds one person's raw copies in `tenant` and marks the person in **every app of the
+    /// tenant** (trashed apps included), so a later batch of a visit issued before the erasure
+    /// gets no new key, also in an app where the person had no key yet (card G-4, backlog
+    /// T-183, Kimi finding on O-3b). The pairwise subjects of one person differ between apps:
+    /// the job recomputes the gateway subject for each app. Apps come from the app directory in
+    /// pages of [`APPS_PER_PAGE`]; apps that still hold keys but are no longer in the directory
+    /// (none in PostgreSQL: the keys cascade with the app row) are shredded too.
     pub async fn shred_person(&self, tenant: TenantId, user: UserId) -> Result<u64> {
-        let mut apps = self.days.apps(tenant, None).await?;
-        if apps.is_empty() {
-            return Ok(0);
-        }
         let root = self.keys.tenant_key(tenant).await?;
         let mut count = 0;
+        if let Some(directory) = &self.apps {
+            let mut after = None;
+            loop {
+                let page = directory.list_app_ids(tenant, after, APPS_PER_PAGE).await?;
+                for app in &page {
+                    let subject = pairwise(root.as_bytes(), *app, user.0);
+                    count += self.shred_end_user(tenant, *app, &subject).await?;
+                }
+                if page.len() < APPS_PER_PAGE as usize {
+                    break;
+                }
+                after = page.last().copied();
+            }
+        }
+        let mut apps = self.days.apps(tenant, None).await?;
         while let Some(last) = apps.last().copied() {
             for app in apps {
                 let subject = pairwise(root.as_bytes(), app, user.0);
@@ -30,6 +46,9 @@ impl RawCopies {
         Ok(count)
     }
 }
+
+/// Apps per page of the app directory in [`RawCopies::shred_person`].
+pub const APPS_PER_PAGE: u32 = 64;
 
 #[async_trait]
 impl crate::tenants::MemberCleanup for RawCopies {

@@ -43,7 +43,8 @@ impl Fixture {
                 d
             }
         };
-        let copies = Arc::new(RawCopies::new(days, keys.clone(), store.clone()));
+        let copies =
+            Arc::new(RawCopies::new(days, keys.clone(), store.clone()).with_apps(apps.clone()));
         let mut ingest = PipelineIngest::new(
             store.clone(),
             Arc::new(MemoryFieldClasses::new()),
@@ -474,13 +475,67 @@ async fn erasure_cases(area: Area) {
     let owner_subject = f.subject(&sources[0].0, owner).await;
     let owner_records = f.put(&sources[0].0, &owner_subject, Uuid::now_v7()).await;
     assert_eq!(owner_records.len(), 1);
+    // Backlog T-183: an app of the tenant where the member has no key yet, and a team where
+    // nobody has a key row at all. The erasure must mark the member in both.
+    let keyless = f.app(tenant, owner, 1).await;
+    let keyless_subject = f.subject(&keyless, member.id).await;
+    let empty_team = area
+        .tenants
+        .create_team(&crate::Actor::user(owner), "Team without keys".into())
+        .await
+        .unwrap();
+    let (_, token) = area
+        .tenants
+        .invite(
+            &ctx(empty_team.id, owner),
+            member.email.clone(),
+            MemberRole::Member,
+            None,
+        )
+        .await
+        .unwrap();
+    area.tenants
+        .accept_invitation(&crate::Actor::user(member.id), &token)
+        .await
+        .unwrap();
+    let empty_src = f.app(empty_team.id, owner, 1).await;
+    let empty_subject = f.subject(&empty_src, member.id).await;
     area.tenants
         .remove_member(&ctx(tenant, owner), member.id)
         .await
         .unwrap();
+    area.tenants
+        .remove_member(&ctx(empty_team.id, owner), member.id)
+        .await
+        .unwrap();
     if let Some(p) = &pool {
         assert!(!erasure::process_jobs(p, &f.copies, tenant).await.unwrap());
+        assert!(
+            !erasure::process_jobs(p, &f.copies, empty_team.id)
+                .await
+                .unwrap()
+        );
     }
+    // A delayed first batch of the removed member (a visit issued before the removal) gets no
+    // key in the app without keys, nor in the team without key rows (T-183).
+    assert!(
+        f.put(&keyless, &keyless_subject, Uuid::now_v7())
+            .await
+            .is_empty(),
+        "an app without keys was not marked"
+    );
+    assert!(
+        f.put(&empty_src, &empty_subject, Uuid::now_v7())
+            .await
+            .is_empty(),
+        "a tenant without key rows was not marked"
+    );
+    // The marker is per person: the owner still gets a raw copy in those apps.
+    let keyless_owner = f.subject(&keyless, owner).await;
+    assert_eq!(
+        f.put(&keyless, &keyless_owner, Uuid::now_v7()).await.len(),
+        1
+    );
     assert!(
         f.can_read(&sources[0].0, &owner_subject, &owner_records)
             .await
