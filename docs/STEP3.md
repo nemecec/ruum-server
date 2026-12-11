@@ -851,7 +851,8 @@ stale `user:*` tuple only while a `signed_in` publication lists the app and the 
 (otherwise only members). Public visitors who are not members (anonymous visitors and signed-in
 outsiders) get the app's explicit `public_role` when `access: public` and the role is active in
 the live manifest, or no role (empty `roles`, fail closed; decision 0010, card PUBROLE-1); never
-the app's `default` role. Members keep their normal roles. The feed
+the app's `default` role. A `signed_in` publication never sets `access: public`, so its signed-in
+outsiders get no app role. Members keep their normal roles. The feed
 gives `gained` and `lost` markers for publication changes. `project.publication_changed` was
 written in the release that adds it, without the read-only release of design 12.7 (backlog P-190).
 Migration 0039 (`project_publications` app access record).

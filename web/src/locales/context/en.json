@@ -1444,6 +1444,11 @@
       "tone": "calm",
       "maxLength": 160
     },
+    "apps.publish.firstOpen": {
+      "description": "Publish dialog of an app, first publish. Replaces the usual first-publish text when the app is already open to everyone (access public, with the space's approval) before its first live version: after the publish anyone can use it. {n} is the version number, {app} the app name. Security text: exact.",
+      "tone": "calm",
+      "maxLength": 240
+    },
     "apps.publish.firstPublic": {
       "description": "Publish dialog of an app, first publish. Replaces the usual first-publish text when app.yaml asks for public access and the person may make the app public: after the publish anyone can use it. {n} is the version number, {app} the app name. Security text: exact.",
       "tone": "calm",

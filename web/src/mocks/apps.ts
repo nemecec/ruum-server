@@ -701,7 +701,9 @@ export const appHandlers: HttpHandler[] = [
           }
           record('app.settings_changed', node.id, tenant)
         }
-      } else if (!asks && manifestRole && !s.settings.public_role) {
+      } else if (manifestRole && !s.settings.public_role) {
+        // No `access: public` asked, or the app is already public (as the server: a stored role
+        // is never replaced; Kimi's re-review of PUBROLE-1, finding 4).
         s.settings = { ...s.settings, public_role: manifestRole }
         record('app.settings_changed', node.id, tenant)
       }

@@ -1638,30 +1638,6 @@ async fn effective_roles_public_role_for_anonymous_outsider_and_member() {
         "an unshared guest on a signed_in publication must not get the default role"
     );
     // The holders of the default role agree (Kimi's re-check): not the unshared guest.
-    async fn default_holders(w: &World) -> Vec<Holder> {
-        let mut all = Vec::new();
-        let mut cursor = None;
-        loop {
-            let page =
-                w.s.apps
-                    .role_holders(
-                        &w.c(w.owner),
-                        w.app,
-                        "member",
-                        PageRequest {
-                            cursor,
-                            limit: Some(100),
-                        },
-                    )
-                    .await
-                    .unwrap();
-            all.extend(page.items);
-            match page.next_cursor {
-                Some(c) => cursor = Some(c),
-                None => return all,
-            }
-        }
-    }
     assert!(!default_holders(&w).await.contains(&Holder::User(w.guest)));
     w.authz
         .write(vec![RelationshipUpdate::Touch(Relationship {
@@ -1676,5 +1652,114 @@ async fn effective_roles_public_role_for_anonymous_outsider_and_member() {
         ["member"],
         "a guest with their own share keeps the default role on a signed_in publication"
     );
+    assert!(default_holders(&w).await.contains(&Holder::User(w.guest)));
+}
+
+/// Every holder of the default role `member` of the world's app (all pages).
+async fn default_holders(w: &World) -> Vec<Holder> {
+    let mut all = Vec::new();
+    let mut cursor = None;
+    loop {
+        let page =
+            w.s.apps
+                .role_holders(
+                    &w.c(w.owner),
+                    w.app,
+                    "member",
+                    PageRequest {
+                        cursor,
+                        limit: Some(100),
+                    },
+                )
+                .await
+                .unwrap();
+        all.extend(page.items);
+        match page.next_cursor {
+            Some(c) => cursor = Some(c),
+            None => return all,
+        }
+    }
+}
+
+/// Kimi's re-review of PUBROLE-1, finding 1: on a `signed_in` publication (`user:*` on the app),
+/// a guest whose only own access is a member link that targets the app's parent folder gets no
+/// default role and is no holder of it; `view` on the parent alone does not count, because it
+/// follows the member link. A grant on an ancestor folder (two levels up) is the guest's own
+/// access: then the guest gets the default role.
+#[tokio::test]
+async fn a_member_link_to_the_parent_folder_gives_a_guest_no_default_role_on_a_signed_in_publication()
+ {
+    let w = world().await;
+    w.release(ROLES).await;
+    let parent = w
+        .authz
+        .read(&ObjectRef::node(w.app))
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|r| r.relation == "parent")
+        .expect("the app has a parent folder")
+        .subject
+        .object;
+    let shared =
+        w.s.nodes
+            .create(
+                &w.c(w.owner),
+                NewNode {
+                    parent_id: w.team.root_node_id,
+                    name: "Shared with the guest".into(),
+                    kind: NodeKind::Folder,
+                    node_type: None,
+                    link: None,
+                    on_conflict: OnConflict::Fail,
+                },
+            )
+            .await
+            .unwrap()
+            .value
+            .id;
+    let touch = |object: ObjectRef, relation: &str, subject: SubjectRef| {
+        RelationshipUpdate::Touch(Relationship {
+            object,
+            relation: relation.into(),
+            subject,
+        })
+    };
+    w.authz
+        .write(vec![
+            // The `signed_in` publication of the app.
+            touch(ObjectRef::node(w.app), "viewer", SubjectRef::any_user()),
+            // The guest's own grant on a folder elsewhere, and a member link from the app's
+            // parent folder to it (the graph form of a member link).
+            touch(ObjectRef::node(shared), "viewer", SubjectRef::user(w.guest)),
+            touch(
+                parent.clone(),
+                "collection",
+                SubjectRef::object(ObjectRef::node(shared)),
+            ),
+        ])
+        .await
+        .unwrap();
+    let guest = SubjectRef::user(w.guest);
+    assert!(
+        w.authz.check(&guest, "view", &parent, None).await.unwrap(),
+        "the member link gives the guest view on the parent folder"
+    );
+    assert!(
+        w.roles_of(Some(w.guest)).await.is_empty(),
+        "a member link to the parent folder is not the guest's own access"
+    );
+    assert!(!default_holders(&w).await.contains(&Holder::User(w.guest)));
+
+    // A grant to the guest on the team root (two levels above the app) is their own access.
+    w.authz
+        .write(vec![touch(
+            ObjectRef::node(w.team.root_node_id),
+            "viewer",
+            SubjectRef::user(w.guest),
+        )])
+        .await
+        .unwrap();
+    assert_eq!(w.roles_of(Some(w.guest)).await, ["member"]);
     assert!(default_holders(&w).await.contains(&Holder::User(w.guest)));
 }

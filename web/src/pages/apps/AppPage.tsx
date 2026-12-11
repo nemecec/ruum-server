@@ -416,19 +416,32 @@ export function PublishDialog(props: {
   // app public (the space's approval, an owner or admin, `manage`); the server decides the same.
   const asksPublic =
     !back && !live && (d.manifest as { access?: unknown } | null)?.access === 'public' && (app.settings.access ?? 'platform') !== 'public'
-  const space = useApi(() => (asksPublic ? getTenant(tenant.id) : Promise.resolve(null)), [tenant.id, asksPublic])
+  // Card PUBROLE-1 (Kimi's re-review, finding 4): an app that is already open to everyone before
+  // its first live version is public as soon as it is published, so the dialog says so and names
+  // the role that visitors without an account get.
+  const alreadyPublic = !back && !live && app.settings.access === 'public'
+  const pubRole = manifestPublicRole(d.manifest as Record<string, unknown> | null | undefined)
+  const storedRole = app.settings.public_role ?? null
+  // The server takes app.yaml's `public_role` at the first publish only when no role is stored.
+  const roleFromYaml = alreadyPublic && !storedRole && pubRole !== null
+  const space = useApi(
+    () => (asksPublic || alreadyPublic ? getTenant(tenant.id) : Promise.resolve(null)),
+    [tenant.id, asksPublic, alreadyPublic],
+  )
   // An agent's preview never decides `access`, also when a person publishes it (review of APP-1,
   // item 1), and neither does an app.yaml an agent wrote, also when a person deployed it (Kimi
   // re-check of the fix): the server reads who wrote the source version, and so does the dialog.
   const byAgent = d.created_by.actor.kind !== 'user' || d.created_by.on_behalf_of !== null
-  const written = useApi(() => (asksPublic && !byAgent ? manifestByPerson(d) : Promise.resolve(null)), [d.id, asksPublic, byAgent])
+  const needsWriter = (asksPublic || roleFromYaml) && !byAgent
+  const written = useApi(() => (needsWriter ? manifestByPerson(d) : Promise.resolve(null)), [d.id, needsWriter])
   const agentPart = byAgent || written.data === false
   // The outcome is known only once the space's approval and the writer of app.yaml are read: until
   // then (or when a read failed) neither outcome is promised and Publish waits (Kimi review of
   // APP-1, finding 1).
   const approval = space.data?.app_approval?.public_apps
-  const writerKnown = byAgent || (!written.loading && !written.error && typeof written.data === 'boolean')
-  const accessKnown = !asksPublic || (!space.loading && !space.error && typeof approval === 'boolean' && writerKnown)
+  const writerKnown = !needsWriter || (!written.loading && !written.error && typeof written.data === 'boolean')
+  const accessKnown =
+    !(asksPublic || alreadyPublic) || (!space.loading && !space.error && typeof approval === 'boolean' && writerKnown)
   const notApproved = approval === false
   // The server checks the person's tenant role in every space kind (a guest of a personal space
   // with `manage` is not an owner; Kimi review of APP-1, finding 2).
@@ -436,7 +449,23 @@ export function PublishDialog(props: {
   const opensPublic =
     asksPublic && accessKnown && approval === true && !notAdmin && !agentPart && Boolean(app.my_permissions?.configure)
   const staysShared = asksPublic && accessKnown && !opensPublic
-  const pubRole = manifestPublicRole(d.manifest as Record<string, unknown> | null | undefined)
+  // Visitors without an account get the stored role when the new version declares it, else
+  // app.yaml's role when a person wrote it and may configure the app: the server decides the same
+  // (it never replaces a stored role at a publish).
+  const isPublicAfter = alreadyPublic && accessKnown && approval === true
+  const newRoles = (d.manifest as { roles?: unknown } | null)?.roles
+  const declared = (role: string) =>
+    Boolean(newRoles && typeof newRoles === 'object' && !Array.isArray(newRoles) && Object.hasOwn(newRoles, role))
+  const yamlRoleApplies = opensPublic || (roleFromYaml && !agentPart && Boolean(app.my_permissions?.configure))
+  const roleAfter = !(opensPublic || isPublicAfter)
+    ? null
+    : storedRole
+      ? declared(storedRole)
+        ? storedRole
+        : null
+      : yamlRoleApplies
+        ? pubRole
+        : null
   const message = back
     ? force
       ? t('apps.back.migration')
@@ -445,7 +474,9 @@ export function PublishDialog(props: {
       ? t('apps.publish.text', { n: next, app: app.node.name, live: liveNumber })
       : opensPublic
         ? t('apps.publish.firstPublic', { n: next, app: app.node.name })
-        : t('apps.publish.first', { n: next, app: app.node.name })
+        : isPublicAfter
+          ? t('apps.publish.firstOpen', { n: next, app: app.node.name })
+          : t('apps.publish.first', { n: next, app: app.node.name })
 
   async function confirm() {
     setBusy(true)
@@ -485,8 +516,8 @@ export function PublishDialog(props: {
           </Note>
         )}
         <Text id={messageId}>{message}</Text>
-        {opensPublic && (
-          <Text>{pubRole ? t('apps.settings.publicRole.role', { role: pubRole }) : t('apps.settings.publicRole.none')}</Text>
+        {(opensPublic || isPublicAfter) && (
+          <Text>{roleAfter ? t('apps.settings.publicRole.role', { role: roleAfter }) : t('apps.settings.publicRole.none')}</Text>
         )}
         {staysShared && (
           <Note tone="warning">
@@ -502,8 +533,8 @@ export function PublishDialog(props: {
             </Stack>
           </Note>
         )}
-        {asksPublic && space.error ? <ErrorNote error={space.error} onRetry={space.reload} /> : null}
-        {asksPublic && written.error ? <ErrorNote error={written.error} onRetry={written.reload} /> : null}
+        {(asksPublic || alreadyPublic) && space.error ? <ErrorNote error={space.error} onRetry={space.reload} /> : null}
+        {needsWriter && written.error ? <ErrorNote error={written.error} onRetry={written.reload} /> : null}
         <ErrorNote error={error} />
         <Actions>
           <Button onClick={props.onClose} disabled={busy}>

@@ -82,6 +82,10 @@ use std::sync::Arc;
 use time::OffsetDateTime;
 use uuid::Uuid;
 
+/// The most folder levels that `AppService::guest_has_own_view` walks up (the authz engines
+/// stop a check at about 50 levels, so a deeper tree gives no `view` through `parent` either).
+const MAX_TREE_DEPTH: usize = 64;
+
 // ---------------------------------------------------------------------------- manifest roles
 
 /// One role of a manifest (`roles` of `app.yaml`).
@@ -1063,46 +1067,54 @@ impl AppService {
     /// Whether a guest has their own `view` on `app`, not only the `node:<app>#viewer@user:*` of a
     /// `signed_in` publication (card PUBROLE-1, Kimi's review finding 1). Without `user:*` in the
     /// graph, `view` answers it. With `user:*`, the graph cannot tell the two apart, so this asks
-    /// what the wildcard never gives: `comment` or more on the app, a grant on the app node to the
-    /// guest or to a group the guest is in, or `view` on the parent folder (`user:*` is written
-    /// only on the items of a project, never on a folder). Access only through a member link
-    /// (`collection`) is not found here: such a guest gets no default role (fail closed).
+    /// what the wildcard never gives: `comment` or more on the app, or a grant (`viewer` or
+    /// higher) to the guest, or to a group or tenant set that holds the guest, on the app node
+    /// or on one of its ancestor folders. Member links (`collection`) are not followed at any
+    /// level (Kimi's re-review of PUBROLE-1, finding 1: `view` on the parent folder also follows
+    /// a member link that targets the folder or one of its ancestors). Such a guest gets no
+    /// default role (fail closed). Guests are never team members, so the team root gives them
+    /// nothing; share links are their own principals and never a guest's grant.
     async fn guest_has_own_view(&self, app: NodeId, subject: &SubjectRef) -> Result<bool> {
         let authz = &self.deps().authz;
         let node = ObjectRef::node(app);
         if !authz.check(subject, "view", &node, None).await? {
             return Ok(false);
         }
+        // A probe for `user:*`: the nil user never holds a grant of its own (user ids are
+        // UUIDv7), so its `view` comes only from a wildcard.
         let open_to_all = authz
             .check(&SubjectRef::user(UserId(Uuid::nil())), "view", &node, None)
             .await?;
         if !open_to_all || authz.check(subject, "comment", &node, None).await? {
             return Ok(true);
         }
-        for r in authz.read(&node).await? {
-            match r.relation.as_str() {
-                "viewer" | "commenter" | "editor" | "manager" => {
-                    if r.subject == *subject {
-                        return Ok(true);
+        // Walk up the tree through `parent` only (never `collection`). The depth bound stops a
+        // cycle that the tree rules forbid anyway.
+        let mut at = Some(node);
+        for _ in 0..MAX_TREE_DEPTH {
+            let Some(current) = at.take() else {
+                break;
+            };
+            for r in authz.read(&current).await? {
+                match r.relation.as_str() {
+                    "viewer" | "commenter" | "editor" | "manager" => {
+                        if r.subject == *subject {
+                            return Ok(true);
+                        }
+                        // A subject set (`group#member`, `tenant#member`, ...) that holds the
+                        // guest. A wildcard (`user:*`, `anonymous:*`) has no relation and never
+                        // equals the guest.
+                        if let Some(rel) = r.subject.relation.as_deref()
+                            && authz.check(subject, rel, &r.subject.object, None).await?
+                        {
+                            return Ok(true);
+                        }
                     }
-                    if r.subject.object.object_type == "group"
-                        && r.subject.relation.as_deref() == Some("member")
-                        && authz
-                            .check(subject, "member", &r.subject.object, None)
-                            .await?
-                    {
-                        return Ok(true);
+                    "parent" if r.subject.object.object_type == "node" => {
+                        at = Some(r.subject.object.clone());
                     }
+                    _ => {}
                 }
-                "parent"
-                    if r.subject.object.object_type == "node"
-                        && authz
-                            .check(subject, "view", &r.subject.object, None)
-                            .await? =>
-                {
-                    return Ok(true);
-                }
-                _ => {}
             }
         }
         Ok(false)
