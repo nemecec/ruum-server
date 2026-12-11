@@ -595,7 +595,10 @@ mod tests {
         let cleared = apply(&s2, &clear, person(MemberRole::Member, false)).unwrap();
         assert_eq!(cleared.public_role, None);
         // Invalid syntax is 422 at `/public_role`.
-        for bad in [json!({ "public_role": "UPPER" }), json!({ "public_role": "" })] {
+        for bad in [
+            json!({ "public_role": "UPPER" }),
+            json!({ "public_role": "" }),
+        ] {
             assert_eq!(
                 hint(apply(&cur, &input(bad), person(MemberRole::Owner, true))),
                 (ErrorCode::ValidationFailed, Some("/public_role".into()))

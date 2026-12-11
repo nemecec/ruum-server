@@ -3445,17 +3445,20 @@ export interface paths {
         head?: never;
         /**
          * Change the settings of a web app
-         * @description Changes the settings that are not in the archive: `access`, the telemetry mode (`privacy`
-         *     or `full`, design 9.6), the raw-copy retention, the report widget (design 9.7) and the
-         *     automatic rollback. Needs `manage`. `access: public` needs the platform admin's approval
-         *     for the tenant (`403 permission_denied`, hint `public_apps_not_allowed`) and the tenant
-         *     admins' choice: in a team tenant only an owner or admin makes an app public (decision 22;
-         *     `403 permission_denied`, hint `tenant_admin_required`). Agents may not change `access`,
-         *     may not raise `telemetry_mode` to `full` and may not raise `raw_copy_days` (`403
-         *     user_required`): full telemetry and the raw copy are a person's choice (design 9.6). An
-         *     agent may lower both, and may change the report widget and the automatic rollback within
-         *     its scope. The change takes effect at the gateway within a few seconds. Writes
-         *     `app.settings_changed`.
+         * @description Changes the settings that are not in the archive: `access`, `public_role` (decision 0010),
+         *     the telemetry mode (`privacy` or `full`, design 9.6), the raw-copy retention, the report
+         *     widget (design 9.7) and the automatic rollback. Needs `manage` (`configure`). `access:
+         *     public` needs the platform admin's approval for the tenant (`403 permission_denied`, hint
+         *     `public_apps_not_allowed`) and the tenant admins' choice: in a team tenant only an owner or
+         *     admin makes an app public (decision 22; `403 permission_denied`, hint
+         *     `tenant_admin_required`). `public_role` must name a role declared by the app's live
+         *     release, or `null` for no role (`422 validation_failed`, hint `/public_role`). Agents may
+         *     not change `access` or `public_role`, may not raise `telemetry_mode` to `full` and may not
+         *     raise `raw_copy_days` (`403 user_required`): full telemetry, the raw copy, public access
+         *     and the public role are a person's choice (design 9.6, decision 0010). An agent may lower
+         *     telemetry and raw-copy retention, and may change the report widget and the automatic
+         *     rollback within its scope. The change takes effect at the gateway within a few seconds.
+         *     Writes `app.settings_changed`.
          */
         patch: operations["updateAppSettings"];
         trace?: never;

@@ -3965,19 +3965,18 @@ roles:
 
     // Owner changes `public_role` via `update_settings` to another declared role, refuses an
     // unknown role, and clears it back to `None`.
-    let bad = w
-        .s
-        .apps
-        .update_settings(
-            &w.o(),
-            app,
-            SettingsInput {
-                public_role: Some(Some("ghost".into())),
-                ..Default::default()
-            },
-            None,
-        )
-        .await;
+    let bad =
+        w.s.apps
+            .update_settings(
+                &w.o(),
+                app,
+                SettingsInput {
+                    public_role: Some(Some("ghost".into())),
+                    ..Default::default()
+                },
+                None,
+            )
+            .await;
     assert_eq!(bad.unwrap_err().http_status(), 422);
 
     w.s.apps

@@ -262,9 +262,7 @@ async fn check_inner(gw: &Gateway, site: &Site, headers: &HeaderMap, count_rate:
         && site.info.access == "public"
         && site.info.public_approved;
     let public_roles = || -> Vec<String> {
-        if public_open
-            && let Some(role) = &site.info.public_role
-        {
+        if public_open && let Some(role) = &site.info.public_role {
             vec![role.clone()]
         } else {
             Vec::new()
