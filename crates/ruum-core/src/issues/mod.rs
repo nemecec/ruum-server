@@ -32,6 +32,7 @@
 //! later cards: [`reports`] and [`reveal`] (X-2) and [`errors`] (O-3a).
 
 pub(crate) mod admission;
+pub mod app_reports;
 pub mod errors;
 pub mod events;
 pub mod limits;
@@ -194,6 +195,10 @@ pub struct IssueLinks {
     /// The sessions that work on the issue (step 5).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub session_ids: Vec<Uuid>,
+    /// The reference of a failed answer of Ruum's API that a report named (card ERR-1, ten
+    /// Crockford base32 characters; set by the platform only, card G-4).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error_reference: Option<String>,
 }
 
 impl IssueLinks {

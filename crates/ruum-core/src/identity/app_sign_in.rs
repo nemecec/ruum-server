@@ -514,6 +514,12 @@ pub mod wire {
         pub visit: String,
         /// The gateway-verified pairwise user subject (from the session or anonymous visit).
         pub user: String,
+        /// The visit as a UUID (from `__Host-ruum_visit`, never from the body), sent with a
+        /// signed-in visitor's batch: the core keeps the raw copy of its `personal` values under
+        /// this visit and `user`, the subject the core's own session check gave the gateway
+        /// (card G-4, backlog T-168). Older gateways omit it: no raw copy.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub visit_id: Option<Uuid>,
         pub events: Vec<BrowserEventWire>,
     }
 
@@ -522,6 +528,116 @@ pub mod wire {
     pub struct BrowserTelemetryResponse {
         pub accepted: u64,
         pub dropped: u64,
+        /// The locators of the records that got a raw copy (card G-4): the gateway keeps them
+        /// in its visit map, so a report attaches only records of the reporter's own visit.
+        /// Absent from an older core.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        pub records: Vec<crate::telemetry::raw_copy::RecordId>,
+    }
+
+    /// The visit of a report (card G-4): what the gateway knows of the reporter's visit, from
+    /// its own cookies and visit map, never from a client value. No `Debug`: it holds the app
+    /// session secret.
+    #[derive(Clone, Serialize, Deserialize)]
+    pub struct ReportVisitWire {
+        pub tenant_id: TenantId,
+        pub app_id: NodeId,
+        pub deployment_id: Uuid,
+        pub environment: AppEnv,
+        /// The app session secret of a signed-in reporter; the core finds the person and the
+        /// pairwise subject in its own session store.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub session: Option<String>,
+        /// The anonymous subject of the visit (`anonymous:<22>`) when nobody is signed in.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub anonymous: Option<String>,
+        /// The hashed visit of browser records (`v_<22>`, `ruum.visit`).
+        pub visit: String,
+        /// The visit as a UUID: the raw copies of the visit are kept under it.
+        pub visit_id: Uuid,
+        /// The traces the gateway started for this visit on this app (at most 64).
+        #[serde(default)]
+        pub traces: Vec<String>,
+        /// The raw-copy locators of the visit's records from the gateway's visit map.
+        #[serde(default)]
+        pub records: Vec<crate::telemetry::raw_copy::RecordId>,
+    }
+
+    /// `POST /reports/app`: the name of the app for the report page (card G-4).
+    #[derive(Clone, Debug, Serialize, Deserialize)]
+    pub struct ReportAppQuery {
+        pub tenant_id: TenantId,
+        pub app_id: NodeId,
+        pub deployment_id: Uuid,
+    }
+
+    /// The answer of `POST /reports/app` (`404` when the app or the deployment does not serve).
+    #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+    pub struct ReportAppInfo {
+        /// Untrusted text.
+        pub app_name: String,
+    }
+
+    /// One `personal` field of a preview record (`ReportPreview.records[*].personal_fields`).
+    /// No `Debug`: it holds the reporter's own value.
+    #[derive(Clone, PartialEq, Serialize, Deserialize)]
+    pub struct ReportPreviewField {
+        pub field: String,
+        pub value: Option<String>,
+    }
+
+    /// One record of a preview. No `Debug`.
+    #[derive(Clone, PartialEq, Serialize, Deserialize)]
+    pub struct ReportPreviewRecord {
+        #[serde(with = "time::serde::rfc3339")]
+        pub at: time::OffsetDateTime,
+        pub level: String,
+        pub template: Option<String>,
+        pub personal_fields: Vec<ReportPreviewField>,
+    }
+
+    /// The answer of `POST /reports/preview`: `ReportPreview` of `gateway.openapi.yaml`.
+    #[derive(Clone, Default, PartialEq, Serialize, Deserialize)]
+    pub struct ReportPreviewWire {
+        pub raw_copy: bool,
+        pub records_without_personal_fields: u64,
+        pub records: Vec<ReportPreviewRecord>,
+    }
+
+    /// `POST /reports/file`: a report with the reporter's choices (card G-4). No `Debug`: it
+    /// holds the session secret and the reporter's e-mail.
+    #[derive(Clone, Serialize, Deserialize)]
+    pub struct AppReportWire {
+        pub visit: ReportVisitWire,
+        pub description: String,
+        /// `route`, `browser`, `screen`, `app_version` as the reporter saw them (untrusted).
+        #[serde(default)]
+        pub context: serde_json::Value,
+        /// Field name (or `*`) to `include`, `pseudonymise` or `remove`.
+        #[serde(default)]
+        pub choices: std::collections::BTreeMap<String, String>,
+        #[serde(default = "attach_logs_default")]
+        pub attach_logs: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub email: Option<String>,
+        /// The reference of a failed answer of Ruum's API (card ERR-1, ten Crockford base32
+        /// characters).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub error_reference: Option<String>,
+    }
+
+    fn attach_logs_default() -> bool {
+        true
+    }
+
+    /// The answer of `POST /reports/file` (`AppReportReceipt`). No `Debug`: the receipt token.
+    #[derive(Clone, Serialize, Deserialize)]
+    pub struct AppReportFiled {
+        /// Only for a reporter who can see the issue in Ruum (a member or guest).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub issue_id: Option<Uuid>,
+        /// Shown once to a reporter who is not a member or guest of the tenant.
+        pub receipt_token: Option<String>,
     }
 
     /// `POST /partner-key`: resolves the state of a partner API key that the gateway found through

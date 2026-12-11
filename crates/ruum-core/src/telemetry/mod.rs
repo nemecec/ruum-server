@@ -45,6 +45,7 @@ pub mod denylist;
 pub mod erasure;
 pub mod errors;
 mod issue_reveal;
+pub(crate) use issue_reveal::path_name;
 pub mod lgtm;
 pub mod memory;
 pub mod otlp;
@@ -1300,11 +1301,30 @@ impl PipelineIngest {
     /// automatic rollback (W-3c) and O-3a can cap their fingerprints.
     pub async fn ingest_browser(
         &self,
-        _source: &source::BrowserSource,
+        source: &source::BrowserSource,
         identity: &SourceIdentity,
         meta: &BrowserMeta,
         input: BrowserBatchInput,
     ) -> Result<IngestReport> {
+        Ok(self
+            .ingest_browser_visit(source, identity, meta, input, None)
+            .await?
+            .0)
+    }
+
+    /// [`Self::ingest_browser`] that keeps the raw copy of a signed-in visitor's `personal`
+    /// values under `visit` (card G-4, backlog T-168), like [`TelemetryIngest::ingest_visit`]:
+    /// only with a gateway-verified visit whose subject the core took from its own session
+    /// store, only when the app keeps raw copies, and never after an erasure marked the
+    /// subject in this app (T-183). Returns the locators of the records with a raw copy.
+    pub async fn ingest_browser_visit(
+        &self,
+        _source: &source::BrowserSource,
+        identity: &SourceIdentity,
+        meta: &BrowserMeta,
+        input: BrowserBatchInput,
+        visit: Option<&raw_copy::Visit>,
+    ) -> Result<(IngestReport, Vec<raw_copy::RecordId>)> {
         let target = *identity;
         let classes = self.classes.classes(identity.tenant, identity.app).await?;
         let tenant_key = self.keys.tenant_key(identity.tenant).await?;
@@ -1312,11 +1332,25 @@ impl PipelineIngest {
         let secret_values = self.secrets.secrets(identity).await?;
         let matcher = secrets::SecretMatcher::new(secret_values.iter().map(|s| s.expose()));
 
+        // The raw copy: a verified visit of this source and an app that keeps the copy.
+        let raw = match (visit, &self.visit_keys) {
+            (Some(v), Some((copies, apps))) if v.source == *identity => {
+                let days = apps
+                    .get_app(identity.tenant, identity.app)
+                    .await?
+                    .map_or(0, |a| a.settings.raw_copy_days);
+                (days > 0).then_some((copies.clone(), v, days))
+            }
+            _ => None,
+        };
+        let mut captured = raw_copy::CapturedBatch::default();
+
         let mut out = ClassifiedBatch::default();
         let mut report = IngestReport::default();
 
         for item in input.logs {
-            let (classified, r) = classify::process(
+            let mut one = raw_copy::CapturedBatch::default();
+            let (classified, r) = classify::classify_batch(
                 identity,
                 Batch {
                     logs: vec![item.record],
@@ -1326,9 +1360,13 @@ impl PipelineIngest {
                 &pseudonymizer,
                 &matcher,
                 &self.limits,
+                raw.as_ref().map(|_| &mut one),
             );
             merge_ingest_report(&mut report, r);
             if let Some(mut stored) = classified.logs.into_iter().next() {
+                if raw.is_some() {
+                    captured.logs.push(one.logs.pop().unwrap_or_default());
+                }
                 // Only the core sets these: a client field of the same name never shadows the
                 // scrubbed route or the trace ID that the gateway verified (Kimi review of G-2,
                 // finding 3).
@@ -1412,6 +1450,15 @@ impl PipelineIngest {
             }
         }
 
+        let records = match &raw {
+            Some((copies, visit, days)) => {
+                copies
+                    .attach(identity, visit, *days, &mut out, captured, &mut report)
+                    .await?
+            }
+            None => Vec::new(),
+        };
+
         if !out.is_empty() {
             let bytes = out.byte_size();
             report.bytes = bytes as u64;
@@ -1447,6 +1494,6 @@ impl PipelineIngest {
                 self.store.write(&target, out).await?;
             }
         }
-        Ok(report)
+        Ok((report, records))
     }
 }

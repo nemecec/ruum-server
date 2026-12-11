@@ -225,7 +225,11 @@ pub mod gateway {
         SessionInfo, SessionRequest, StaticFileLink, StaticFileQuery, UpstreamAnswer,
         UpstreamQuery,
     };
+    use ruum_core::identity::app_sign_in::wire::{
+        AppReportWire, ReportAppInfo, ReportAppQuery, ReportVisitWire,
+    };
     use ruum_core::identity::app_sign_in::{AppBinding, AppEnv, pairwise};
+    use ruum_core::issues::app_reports::{self, Reporter};
     use ruum_core::runtime::Environment as RuntimeEnvironment;
     use ruum_core::telemetry::source::BearerToken;
     use ruum_core::telemetry::{
@@ -258,6 +262,9 @@ pub mod gateway {
             .route(&format!("{PREFIX}/upstream"), post(upstream))
             .route(&format!("{PREFIX}/static/file"), post(static_file))
             .route(&format!("{PREFIX}/telemetry"), post(telemetry))
+            .route(&format!("{PREFIX}/reports/app"), post(reports_app))
+            .route(&format!("{PREFIX}/reports/preview"), post(reports_preview))
+            .route(&format!("{PREFIX}/reports/file"), post(reports_file))
             // Each request gets its own authz freshness floor, as on the public router (decision
             // 0002-4). Without it the floor helpers do nothing here, and a check falls back to
             // this process's own last token: a revoke made on another replica could still pass.
@@ -821,6 +828,13 @@ pub mod gateway {
                 AppEnv::Preview => RuntimeEnvironment::Preview,
             },
         };
+        // The raw copy of a signed-in visitor (card G-4, backlog T-168): the gateway sends the
+        // visit only with the pairwise subject that the core's own session check gave it (an
+        // anonymous subject never gets a raw copy: `Visit::new` refuses it). The gateway is
+        // authenticated as the `browser` source above.
+        let raw_visit = req.visit_id.and_then(|visit_id| {
+            ruum_core::telemetry::raw_copy::Visit::new(identity, &req.user, visit_id).ok()
+        });
         let meta = BrowserMeta {
             app_host: req.app_host,
             browser: req.browser,
@@ -916,10 +930,18 @@ pub mod gateway {
         match s
             .services
             .telemetry
-            .ingest_browser(&s.services, &proof, &identity, &meta, input, secrets)
+            .ingest_browser_visit(
+                &s.services,
+                &proof,
+                &identity,
+                &meta,
+                input,
+                secrets,
+                raw_visit.as_ref(),
+            )
             .await
         {
-            Ok(report) => {
+            Ok((report, records)) => {
                 let accepted = report.stored_logs + report.stored_metrics;
                 let pipeline_dropped: u64 = report.dropped.values().copied().sum();
                 (
@@ -927,11 +949,192 @@ pub mod gateway {
                     Json(BrowserTelemetryResponse {
                         accepted,
                         dropped: pre_dropped + pipeline_dropped,
+                        records,
                     }),
                 )
                     .into_response()
             }
             Err(e) => failed("browser telemetry ingest", e),
+        }
+    }
+
+    /// The person and the pairwise subject of a live app session that serves `binding` and may
+    /// still use the app (`use` live, `open_preview` preview), or `None`.
+    async fn signed_in_subject(
+        s: &AppState,
+        binding: &AppBinding,
+        secret: &str,
+    ) -> ruum_core::Result<Option<(UserId, String)>> {
+        let Some(session) = s
+            .services
+            .identity
+            .app_session(binding.tenant_id, secret)
+            .await?
+        else {
+            return Ok(None);
+        };
+        if !session.serves(binding)
+            || !may_open(s, binding, session.user_id).await?
+            || stale_public_grant(s, binding, session.user_id).await?
+        {
+            return Ok(None);
+        }
+        let sub = subject(s, binding.tenant_id, binding.app_id, session.user_id.0).await?;
+        Ok(Some((session.user_id, sub)))
+    }
+
+    /// The gateway's credential (the same as for browser telemetry): the report routes act on
+    /// the gateway's word about the visit, so only the gateway may call them (card G-4).
+    fn report_caller(s: &AppState, headers: &HeaderMap) -> bool {
+        let bearer = gateway_bearer(headers);
+        s.services
+            .telemetry
+            .browser_auth()
+            .authenticate(bearer.as_ref())
+            .is_ok()
+    }
+
+    /// Why a report route refuses: the deployment, the reporter or the request.
+    enum ReportRefusal {
+        NotFound,
+        Forbidden,
+    }
+
+    /// The reporter of a report visit (card G-4): a signed-in visitor from the core's own
+    /// session store, or the gateway's anonymous subject on a public app that the tenant
+    /// approved. The deployment must serve and the app must not be in the trash.
+    async fn reporter_of(
+        s: &AppState,
+        v: &ReportVisitWire,
+    ) -> ruum_core::Result<Result<Reporter, ReportRefusal>> {
+        let info = match deployment_info(s, v.tenant_id, v.app_id, v.deployment_id).await? {
+            Some(info) if info.serving && info.environment == v.environment => info,
+            _ => return Ok(Err(ReportRefusal::NotFound)),
+        };
+        if app_in_trash(s, v.tenant_id, v.app_id).await? {
+            return Ok(Err(ReportRefusal::NotFound));
+        }
+        if let Some(secret) = &v.session {
+            let binding = AppBinding::of(v.tenant_id, v.app_id, info.environment, v.deployment_id);
+            let Some((user, subject)) = signed_in_subject(s, &binding, secret).await? else {
+                return Ok(Err(ReportRefusal::Forbidden));
+            };
+            let member = s
+                .services
+                .tenants
+                .role_of(v.tenant_id, user)
+                .await?
+                .is_some();
+            return Ok(Ok(Reporter {
+                subject,
+                user: Some(user),
+                member,
+            }));
+        }
+        let public = info.access == "public" && info.public_approved;
+        match v.anonymous.as_deref() {
+            Some(a)
+                if public
+                    && a.strip_prefix("anonymous:").is_some_and(|r| {
+                        r.len() == 22
+                            && r.bytes()
+                                .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+                    }) =>
+            {
+                Ok(Ok(Reporter {
+                    subject: a.to_string(),
+                    user: None,
+                    member: false,
+                }))
+            }
+            _ => Ok(Err(ReportRefusal::Forbidden)),
+        }
+    }
+
+    fn report_refused(r: ReportRefusal) -> Response {
+        match r {
+            ReportRefusal::NotFound => StatusCode::NOT_FOUND.into_response(),
+            ReportRefusal::Forbidden => StatusCode::FORBIDDEN.into_response(),
+        }
+    }
+
+    /// `POST /internal/gateway/v1/reports/app` (card G-4): the app's name for the report page.
+    async fn reports_app(
+        State(s): State<AppState>,
+        headers: HeaderMap,
+        Json(q): Json<ReportAppQuery>,
+    ) -> Response {
+        if !report_caller(&s, &headers) {
+            return StatusCode::UNAUTHORIZED.into_response();
+        }
+        match deployment_info(&s, q.tenant_id, q.app_id, q.deployment_id).await {
+            Ok(Some(info)) if info.serving => {}
+            Ok(_) => return StatusCode::NOT_FOUND.into_response(),
+            Err(e) => return failed("report app", e),
+        }
+        match s
+            .services
+            .issues
+            .store()
+            .app_name(q.tenant_id, q.app_id)
+            .await
+        {
+            Ok(Some(app_name)) => Json(ReportAppInfo { app_name }).into_response(),
+            Ok(None) => StatusCode::NOT_FOUND.into_response(),
+            Err(e) => failed("report app", e),
+        }
+    }
+
+    /// `POST /internal/gateway/v1/reports/preview` (card G-4): `previewAppReport`.
+    async fn reports_preview(
+        State(s): State<AppState>,
+        headers: HeaderMap,
+        Json(v): Json<ReportVisitWire>,
+    ) -> Response {
+        if !report_caller(&s, &headers) {
+            return StatusCode::UNAUTHORIZED.into_response();
+        }
+        let reporter = match reporter_of(&s, &v).await {
+            Ok(Ok(r)) => r,
+            Ok(Err(r)) => return report_refused(r),
+            Err(e) => return failed("report preview", e),
+        };
+        match app_reports::preview(&s.services, &v, &reporter).await {
+            Ok(p) => Json(p).into_response(),
+            Err(e) => failed("report preview", e),
+        }
+    }
+
+    /// `POST /internal/gateway/v1/reports/file` (card G-4): `createAppReport`. A refused
+    /// request (`422`) carries the error JSON of the core.
+    async fn reports_file(
+        State(s): State<AppState>,
+        headers: HeaderMap,
+        Json(r): Json<AppReportWire>,
+    ) -> Response {
+        if !report_caller(&s, &headers) {
+            return StatusCode::UNAUTHORIZED.into_response();
+        }
+        let reporter = match reporter_of(&s, &r.visit).await {
+            Ok(Ok(rep)) => rep,
+            Ok(Err(refusal)) => return report_refused(refusal),
+            Err(e) => return failed("report", e),
+        };
+        match app_reports::file(&s.services, r, &reporter).await {
+            Ok(filed) => (StatusCode::CREATED, Json(filed)).into_response(),
+            Err(ruum_core::Error::Api(a))
+                if matches!(
+                    a.code,
+                    ruum_core::ErrorCode::ValidationFailed | ruum_core::ErrorCode::NotFound
+                ) =>
+            {
+                (
+                    StatusCode::UNPROCESSABLE_ENTITY,
+                    Json(serde_json::json!({ "error": { "code": a.code, "message": a.message } })),
+                )
+                    .into_response()
+            }
+            Err(e) => failed("report", e),
         }
     }
 

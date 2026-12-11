@@ -44,7 +44,8 @@
         "fingerprint": { "type": "string", "pattern": "^[0-9a-f]{32}$" },
         "parent_issue_id": { "type": "string", "format": "uuid" },
         "deployment_id": { "type": "string", "format": "uuid" },
-        "session_ids": { "type": "array", "maxItems": 50, "items": { "type": "string", "format": "uuid" } }
+        "session_ids": { "type": "array", "maxItems": 50, "items": { "type": "string", "format": "uuid" } },
+        "error_reference": { "type": "string", "pattern": "^[0-9A-HJKMNP-TV-Z]{10}$", "description": "The reference of a failed answer of Ruum's API (ten Crockford base32 characters, design 9.7 note ERR-1) that a report named, so the issue links to the log line. Set by the platform only (card G-4)." }
       }
     },
     "muted_until": { "oneOf": [ { "type": "string", "format": "date-time" }, { "type": "null" } ] }

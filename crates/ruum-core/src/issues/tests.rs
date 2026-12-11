@@ -252,6 +252,7 @@ impl World {
                     fingerprint: None,
                     parent_issue_id: None,
                     deployment_id: None,
+                    error_reference: None,
                 },
             )
             .await
@@ -691,6 +692,7 @@ async fn a_copy_of_a_monitoring_issue_is_not_the_error_group_and_a_purge_removes
                     fingerprint: Some("3f2a9c1e5b7d4a6f8e0c2b4d6f8a0c2e".into()),
                     parent_issue_id: None,
                     deployment_id: None,
+                    error_reference: None,
                 },
             )
             .await
@@ -2309,6 +2311,7 @@ async fn file_report_mints_token_holds_raw_copy_and_decrypts_included_fields() {
                         available_fields: vec!["customer".into(), "phone".into()],
                     }],
                     hold_raw_copy: true,
+                    error_reference: None,
                 },
             )
             .await
@@ -2425,6 +2428,7 @@ async fn receipt_tokens_are_isolated_across_tenants() {
                     fingerprint: None,
                     parent_issue_id: None,
                     deployment_id: None,
+                    error_reference: None,
                 },
             )
             .await
@@ -3131,5 +3135,300 @@ mod monitoring {
         let rows = groups(&w, id.app).await;
         assert_eq!(rows.len(), 1);
         assert_eq!(rows[0].counts.as_ref().unwrap().occurrences, 2);
+    }
+}
+
+/// Card G-4: the core side of the report origin (`issues::app_reports`) on the memory
+/// services: only the reporter's own visit, `include` only with a raw copy and only into the
+/// issue, a receipt token once for a reporter who is not a member, the ERR-1 reference.
+mod report_origin {
+    use super::*;
+    use crate::identity::app_sign_in::wire::{AppReportWire, ReportVisitWire};
+    use crate::identity::app_sign_in::{AppEnv, pairwise};
+    use crate::issues::app_reports::{self, Reporter};
+    use crate::runtime::{Environment, SecretValue};
+    use crate::telemetry::raw_copy::{RecordId, Visit};
+    use crate::telemetry::{self as t, Attribute, LogBody, LogRecord, Severity, SourceIdentity};
+
+    struct Scene {
+        w: World,
+        id: SourceIdentity,
+        proof: t::source::BrowserSource,
+    }
+
+    async fn scene(raw_copy_days: u32) -> Scene {
+        let w = world().await;
+        let app = w.app().await;
+        if raw_copy_days > 0 {
+            let store = w.s.apps.store();
+            let row = store.get_app(w.team.id, app).await.unwrap().unwrap();
+            let mut settings = row.settings.clone();
+            settings.raw_copy_days = raw_copy_days;
+            store
+                .update_settings(&w.o(), app, &row.settings, &settings, json!({}))
+                .await
+                .unwrap()
+                .unwrap();
+        }
+        let key = Uuid::now_v7().simple().to_string();
+        let proof =
+            t::source::BrowserSourceAuthenticator::with_token(SecretValue::new(key.clone()))
+                .authenticate(Some(&t::source::BearerToken::new(key)))
+                .unwrap();
+        Scene {
+            id: SourceIdentity {
+                tenant: w.team.id,
+                app,
+                deployment: Uuid::now_v7(),
+                environment: Environment::Live,
+            },
+            w,
+            proof,
+        }
+    }
+
+    impl Scene {
+        async fn subject(&self, user: UserId) -> String {
+            let key = self
+                .w
+                .s
+                .tenant_keys
+                .tenant_key(self.id.tenant)
+                .await
+                .unwrap();
+            pairwise(key.as_bytes(), self.id.app, user.0)
+        }
+
+        /// One browser error of `user` in `visit` with the personal field `order` = `value`.
+        async fn browse(
+            &self,
+            user: &str,
+            visit: &str,
+            raw: Option<Uuid>,
+            value: &str,
+        ) -> Vec<RecordId> {
+            let meta = t::BrowserMeta {
+                app_host: None,
+                browser: None,
+                user: user.into(),
+                visit: visit.into(),
+            };
+            let input = t::BrowserBatchInput {
+                logs: vec![t::BrowserLogInput {
+                    record: LogRecord {
+                        time: crate::now(),
+                        severity: Severity::Error,
+                        body: LogBody::Template {
+                            template: "Cannot save {order}".into(),
+                            fields: vec![Attribute::new("order", value)],
+                        },
+                        attributes: vec![],
+                    },
+                    kind: "error".into(),
+                    route: Some("/orders".into()),
+                    trace_id: None,
+                }],
+                ..Default::default()
+            };
+            // As the internal route: only a pairwise subject makes a raw-copy visit.
+            let v = raw.and_then(|id| Visit::new(self.id, user, id).ok());
+            self.w
+                .s
+                .telemetry
+                .ingest_browser_visit(
+                    &self.w.s,
+                    &self.proof,
+                    &self.id,
+                    &meta,
+                    input,
+                    Arc::new(vec![]),
+                    v.as_ref(),
+                )
+                .await
+                .unwrap()
+                .1
+        }
+
+        fn visit(&self, visit: &str, visit_id: Uuid, records: Vec<RecordId>) -> ReportVisitWire {
+            ReportVisitWire {
+                tenant_id: self.id.tenant,
+                app_id: self.id.app,
+                deployment_id: self.id.deployment,
+                environment: AppEnv::Live,
+                session: None,
+                anonymous: None,
+                visit: visit.into(),
+                visit_id,
+                traces: vec![],
+                records,
+            }
+        }
+
+        fn report(&self, visit: ReportVisitWire, choices: &[(&str, &str)]) -> AppReportWire {
+            AppReportWire {
+                visit,
+                description: "The order page froze\nafter saving".into(),
+                context: json!({ "route": "/orders?id=5", "browser": "Firefox", "x": "y" }),
+                choices: choices
+                    .iter()
+                    .map(|(a, b)| (a.to_string(), b.to_string()))
+                    .collect(),
+                attach_logs: true,
+                email: None,
+                error_reference: Some("7K3QX9M2AB".into()),
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn a_member_includes_only_own_values_into_the_issue() {
+        let sc = scene(7).await;
+        let alice = sc.subject(sc.w.member).await;
+        let bob = sc.subject(sc.w.owner).await;
+        let (va, vb) = (Uuid::now_v7(), Uuid::now_v7());
+        let mine = sc
+            .browse(&alice, "v_alice", Some(va), "alice-order-17")
+            .await;
+        assert_eq!(mine.len(), 1, "a signed-in visit keeps a raw copy (T-168)");
+        let theirs = sc.browse(&bob, "v_bob", Some(vb), "bob-order-99").await;
+        assert_eq!(theirs.len(), 1);
+        // Bob's record in Alice's visit (another visitor, same visit hash) is never offered.
+        let _ = sc
+            .browse(&bob, "v_alice", Some(va), "bob-in-alice-visit")
+            .await;
+        let reporter = Reporter {
+            subject: alice.clone(),
+            user: Some(sc.w.member),
+            member: true,
+        };
+        // A gateway map that names another visitor's locator changes nothing: no stored
+        // record of Alice's visit matches it.
+        let mut records = mine.clone();
+        records.extend(theirs.clone());
+        let visit = sc.visit("v_alice", va, records);
+        let p = app_reports::preview(&sc.w.s, &visit, &reporter)
+            .await
+            .unwrap();
+        assert!(p.raw_copy);
+        assert_eq!(p.records.len(), 1);
+        let text = serde_json::to_string(&p).unwrap();
+        assert!(text.contains("alice-order-17"), "{text}");
+        assert!(!text.contains("bob-order-99") && !text.contains("bob-in-alice-visit"));
+        assert_eq!(p.records[0].personal_fields[0].field, "order");
+        let filed = app_reports::file(
+            &sc.w.s,
+            sc.report(visit, &[("order", "include"), ("someone", "include")]),
+            &reporter,
+        )
+        .await
+        .unwrap();
+        assert!(
+            filed.receipt_token.is_none(),
+            "a member gets no receipt token"
+        );
+        let issue_id = NodeId(filed.issue_id.expect("a member sees the issue"));
+        let row =
+            sc.w.s
+                .issues
+                .store()
+                .report_full(sc.id.tenant, issue_id)
+                .await
+                .unwrap()
+                .unwrap();
+        let revealed = row.revealed.to_string();
+        assert!(revealed.contains("alice-order-17"), "{revealed}");
+        assert!(!revealed.contains("bob"), "{revealed}");
+        assert_eq!(row.choices, json!({ "order": "include" }));
+        assert!(row.raw_copy_hold_until.is_some(), "the visit is held");
+        assert_eq!(row.visit_id, va.simple().to_string());
+        assert_eq!(
+            row.context,
+            json!({ "route": "/orders", "browser": "Firefox" })
+        );
+        assert_eq!(row.records, 1);
+        let issue =
+            sc.w.s
+                .issues
+                .get(&sc.w.s, &sc.w.o(), issue_id)
+                .await
+                .unwrap();
+        assert_eq!(issue.content.source, IssueSource::Report);
+        assert_eq!(
+            issue.content.links.error_reference.as_deref(),
+            Some("7K3QX9M2AB")
+        );
+        assert_eq!(issue.content.title, "The order page froze");
+    }
+
+    #[tokio::test]
+    async fn without_a_raw_copy_include_is_pseudonymise_and_a_stranger_gets_a_receipt() {
+        let sc = scene(0).await;
+        let anon = "anonymous:abcdefghijklmnopqrstuv";
+        // An anonymous visit keeps no raw copy, whatever the gateway sends.
+        assert!(
+            sc.browse(anon, "v_anon", Some(Uuid::now_v7()), "anon-value")
+                .await
+                .is_empty()
+        );
+        let reporter = Reporter {
+            subject: anon.into(),
+            user: None,
+            member: false,
+        };
+        let visit = sc.visit("v_anon", Uuid::now_v7(), vec![]);
+        let p = app_reports::preview(&sc.w.s, &visit, &reporter)
+            .await
+            .unwrap();
+        assert!(!p.raw_copy);
+        assert_eq!(p.records.len(), 1);
+        assert!(p.records[0].personal_fields[0].value.is_none());
+        let filed = app_reports::file(&sc.w.s, sc.report(visit, &[("*", "include")]), &reporter)
+            .await
+            .unwrap();
+        assert!(
+            filed.issue_id.is_none(),
+            "a stranger does not see the issue id"
+        );
+        let token = filed.receipt_token.expect("a receipt token, once");
+        assert!(token.starts_with(reports::RECEIPT_TOKEN_PREFIX));
+        let (tenant, issue) =
+            sc.w.s
+                .issues
+                .store()
+                .lookup_receipt(&crate::identity::secret::sha256(&token), crate::now())
+                .await
+                .unwrap()
+                .expect("the token resolves its report");
+        let row =
+            sc.w.s
+                .issues
+                .store()
+                .report_full(tenant, issue)
+                .await
+                .unwrap()
+                .unwrap();
+        assert_eq!(row.choices, json!({ "order": "pseudonymise" }));
+        assert_eq!(row.revealed, json!({}));
+        assert!(row.raw_copy_hold_until.is_none());
+        assert!(!row.reporter_member);
+    }
+
+    #[tokio::test]
+    async fn bad_reports_are_refused() {
+        let sc = scene(0).await;
+        let reporter = Reporter {
+            subject: "anonymous:abcdefghijklmnopqrstuv".into(),
+            user: None,
+            member: false,
+        };
+        let visit = sc.visit("v_x", Uuid::now_v7(), vec![]);
+        let mut r = sc.report(visit.clone(), &[]);
+        r.description = "  ".into();
+        assert!(app_reports::file(&sc.w.s, r, &reporter).await.is_err());
+        let mut r = sc.report(visit.clone(), &[]);
+        r.error_reference = Some("not-a-ref".into());
+        assert!(app_reports::file(&sc.w.s, r, &reporter).await.is_err());
+        let r = sc.report(visit, &[("order", "show")]);
+        assert!(app_reports::file(&sc.w.s, r, &reporter).await.is_err());
     }
 }

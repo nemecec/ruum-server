@@ -1663,6 +1663,7 @@ mod seed {
                         fingerprint: None,
                         parent_issue_id: None,
                         deployment_id: None,
+                        error_reference: None,
                     },
                 )
                 .await?;
