@@ -745,7 +745,9 @@ fn visit_wire(gw: &Gateway, v: &Visit) -> ReportVisitWire {
         .visits
         .traces(&v.visit)
         .into_iter()
-        .filter(|t| t.site == site && (session_hash.is_none() || t.session == session_hash))
+        // The traces of this session only: an anonymous report never takes the traces that
+        // a signed-in session of the same browser started, and the other way round.
+        .filter(|t| t.site == site && t.session == session_hash)
         .map(|t| t.trace_id)
         .collect();
     // Raw copies exist only for a signed-in visitor, and only of this session and site.
