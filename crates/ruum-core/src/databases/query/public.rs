@@ -201,10 +201,7 @@ impl PublicQueryCache {
 
     /// Number of entries currently stored (for unit tests).
     pub fn len(&self) -> usize {
-        self.entries
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .len()
+        self.entries.lock().unwrap_or_else(|e| e.into_inner()).len()
     }
 
     /// Whether the cache currently holds no entries (for unit tests).
@@ -363,9 +360,7 @@ pub async fn query_public(
         .timeout_ms
         .min(d.settings.statement_timeout_ms)
         .max(super::MIN_TIMEOUT_MS);
-    let timeout_ms = req
-        .timeout_ms
-        .map_or(timeout_cap, |ms| ms.min(timeout_cap));
+    let timeout_ms = req.timeout_ms.map_or(timeout_cap, |ms| ms.min(timeout_cap));
     let max_bytes = config
         .max_result_bytes
         .min(u64::try_from(d.settings.max_result_bytes).unwrap_or(u64::MAX));

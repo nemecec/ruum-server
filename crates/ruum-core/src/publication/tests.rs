@@ -405,25 +405,27 @@ async fn unpublishable_items_are_refused_with_422_and_write_no_tuples() {
     let file = w.make_file(w.project, "notes.txt").await;
     let db = w.make_db(w.project, "garden-db").await;
     w.wait_db_ready(db).await;
-    w.exec_owner_sql(db, "create table plants (id integer primary key, name text)")
-        .await;
-    let branch = w
-        .s
-        .databases
-        .create_branch(
-            &w.owner_ctx(),
-            db,
-            crate::databases::branches::CreateBranch {
-                name: "full-branch".into(),
-                data: crate::providers::DataCopy::Full,
-                on_conflict: OnConflict::Fail,
-            },
-        )
-        .await
-        .unwrap()
-        .value
-        .node
-        .id;
+    w.exec_owner_sql(
+        db,
+        "create table plants (id integer primary key, name text)",
+    )
+    .await;
+    let branch =
+        w.s.databases
+            .create_branch(
+                &w.owner_ctx(),
+                db,
+                crate::databases::branches::CreateBranch {
+                    name: "full-branch".into(),
+                    data: crate::providers::DataCopy::Full,
+                    on_conflict: OnConflict::Fail,
+                },
+            )
+            .await
+            .unwrap()
+            .value
+            .node
+            .id;
     w.wait_db_ready(branch).await;
     let outside_app = w.make_app(w.other_folder, "Outside").await;
     let outside_db = w.make_db(w.other_folder, "Outside-db").await;
@@ -2375,23 +2377,21 @@ async fn publish_database_writes_non_inheriting_relation_and_branches_stay_unrea
 
     let w = world().await;
     // Add a guest of the tenant with NO grants on the project or database.
-    let guest_user = w
-        .s
-        .identity
-        .upsert_from_login(&login("guest-pub-db"))
-        .await
-        .unwrap();
-    let (_, inv_token) = w
-        .s
-        .tenants
-        .invite(
-            &w.owner_ctx(),
-            guest_user.email.clone(),
-            MemberRole::Guest,
-            None,
-        )
-        .await
-        .unwrap();
+    let guest_user =
+        w.s.identity
+            .upsert_from_login(&login("guest-pub-db"))
+            .await
+            .unwrap();
+    let (_, inv_token) =
+        w.s.tenants
+            .invite(
+                &w.owner_ctx(),
+                guest_user.email.clone(),
+                MemberRole::Guest,
+                None,
+            )
+            .await
+            .unwrap();
     w.s.tenants
         .accept_invitation(&Actor::user(guest_user.id), &inv_token)
         .await
@@ -2468,23 +2468,22 @@ async fn publish_database_writes_non_inheriting_relation_and_branches_stay_unrea
         .unwrap();
 
     // Create a `data: full` branch BEFORE publication.
-    let branch_before = w
-        .s
-        .databases
-        .create_branch(
-            &w.owner_ctx(),
-            db,
-            CreateBranch {
-                name: "full-before".into(),
-                data: DataCopy::Full,
-                on_conflict: OnConflict::Fail,
-            },
-        )
-        .await
-        .unwrap()
-        .value
-        .node
-        .id;
+    let branch_before =
+        w.s.databases
+            .create_branch(
+                &w.owner_ctx(),
+                db,
+                CreateBranch {
+                    name: "full-before".into(),
+                    data: DataCopy::Full,
+                    on_conflict: OnConflict::Fail,
+                },
+            )
+            .await
+            .unwrap()
+            .value
+            .node
+            .id;
     w.wait_db_ready(branch_before).await;
 
     // Empty / invalid public_schema must be refused 422 and write no tuples.
@@ -2520,17 +2519,16 @@ async fn publish_database_writes_non_inheriting_relation_and_branches_stay_unrea
     assert!(w.public_tuples().is_empty());
 
     // Publish database with `main.plants` only.
-    let (pub_row, _) = w
-        .s
-        .publications
-        .update(
-            &w.owner_ctx(),
-            w.project,
-            publish_req(Audience::Public, vec![db_item(db, &["main.plants"])]),
-            None,
-        )
-        .await
-        .unwrap();
+    let (pub_row, _) =
+        w.s.publications
+            .update(
+                &w.owner_ctx(),
+                w.project,
+                publish_req(Audience::Public, vec![db_item(db, &["main.plants"])]),
+                None,
+            )
+            .await
+            .unwrap();
     assert_eq!(pub_row.audience, Audience::Public);
     assert_eq!(pub_row.items.len(), 1);
     assert_eq!(
@@ -2539,29 +2537,31 @@ async fn publish_database_writes_non_inheriting_relation_and_branches_stay_unrea
     );
 
     // Create a second `data: full` branch AFTER publication.
-    let branch_after = w
-        .s
-        .databases
-        .create_branch(
-            &w.owner_ctx(),
-            db,
-            CreateBranch {
-                name: "full-after".into(),
-                data: DataCopy::Full,
-                on_conflict: OnConflict::Fail,
-            },
-        )
-        .await
-        .unwrap()
-        .value
-        .node
-        .id;
+    let branch_after =
+        w.s.databases
+            .create_branch(
+                &w.owner_ctx(),
+                db,
+                CreateBranch {
+                    name: "full-after".into(),
+                    data: DataCopy::Full,
+                    on_conflict: OnConflict::Fail,
+                },
+            )
+            .await
+            .unwrap()
+            .value
+            .node
+            .id;
     w.wait_db_ready(branch_after).await;
 
     // ONLY `public_schema_reader@anonymous:*` on `db` exists; NEVER `viewer`.
     assert_eq!(
         w.public_tuples(),
-        vec![tuples::public_schema_reader(db, SubjectRef::any_anonymous())]
+        vec![tuples::public_schema_reader(
+            db,
+            SubjectRef::any_anonymous()
+        )]
     );
     assert!(
         w.authz
@@ -2616,7 +2616,11 @@ async fn publish_database_writes_non_inheriting_relation_and_branches_stay_unrea
             .await
             .unwrap_err(),
         );
-        assert_eq!(err.code, ErrorCode::NotFound, "guest must get 404 on {target}");
+        assert_eq!(
+            err.code,
+            ErrorCode::NotFound,
+            "guest must get 404 on {target}"
+        );
     }
 
     // Public queries succeed for EVERY caller kind (anonymous, signed-in outsider, guest, owner)
@@ -2690,7 +2694,9 @@ async fn publish_database_writes_non_inheriting_relation_and_branches_stay_unrea
         db,
         None,
         PublicQueryRequest {
-            sql: "select id, latin_name, email, secret_tok, unconfirmed_note from plants order by id".into(),
+            sql:
+                "select id, latin_name, email, secret_tok, unconfirmed_note from plants order by id"
+                    .into(),
             params: vec![],
             max_rows: None,
             timeout_ms: None,
@@ -2828,7 +2834,9 @@ async fn publish_database_writes_non_inheriting_relation_and_branches_stay_unrea
         db,
         None,
         PublicQueryRequest {
-            sql: "select id, latin_name, email, secret_tok, unconfirmed_note from plants order by id".into(),
+            sql:
+                "select id, latin_name, email, secret_tok, unconfirmed_note from plants order by id"
+                    .into(),
             params: vec![],
             max_rows: None,
             timeout_ms: None,
@@ -2978,11 +2986,11 @@ async fn publish_database_writes_non_inheriting_relation_and_branches_stay_unrea
             &w.owner_ctx(),
             db,
             MoveRequest {
-                new_parent_id: w.other_folder,
-                new_name: None,
+                parent_id: w.other_folder,
+                name: None,
                 on_conflict: OnConflict::Fail,
+                if_revision: None,
             },
-            None,
         )
         .await
         .unwrap();
@@ -3058,38 +3066,42 @@ async fn postgres_public_database_lifecycle_and_isolation_on(pool: sqlx::PgPool)
 
     let db = w.make_db(w.project, "pg-pub-db").await;
     w.wait_db_ready(db).await;
-    w.exec_owner_sql(db, "create table plants (id integer primary key, name text)")
-        .await;
+    w.exec_owner_sql(
+        db,
+        "create table plants (id integer primary key, name text)",
+    )
+    .await;
     w.exec_owner_sql(db, "insert into plants (id, name) values (1, 'Iris')")
         .await;
 
     // Publish database in Postgres.
-    let (pub_row, _) = w
-        .s
-        .publications
-        .update(
-            &w.owner_ctx(),
-            w.project,
-            publish_req(Audience::Public, vec![db_item(db, &["main.plants"])]),
-            None,
-        )
-        .await
-        .unwrap();
+    let (pub_row, _) =
+        w.s.publications
+            .update(
+                &w.owner_ctx(),
+                w.project,
+                publish_req(Audience::Public, vec![db_item(db, &["main.plants"])]),
+                None,
+            )
+            .await
+            .unwrap();
     assert_eq!(pub_row.audience, Audience::Public);
     assert_eq!(
         w.public_tuples(),
-        vec![tuples::public_schema_reader(db, SubjectRef::any_anonymous())]
+        vec![tuples::public_schema_reader(
+            db,
+            SubjectRef::any_anonymous()
+        )]
     );
 
     // Committed lookup finds it in the owning tenant, and NEVER in another tenant.
-    let found = w
-        .s
-        .publications
-        .store()
-        .published_database(w.team.id, db, false)
-        .await
-        .unwrap()
-        .expect("published in owning tenant");
+    let found =
+        w.s.publications
+            .store()
+            .published_database(w.team.id, db, false)
+            .await
+            .unwrap()
+            .expect("published in owning tenant");
     assert_eq!(found.public_tables, vec!["main.plants".to_string()]);
     assert!(
         w.s.publications

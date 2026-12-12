@@ -1476,8 +1476,15 @@ fn order_or_group_ordinal_hits_hidden(
                 if in_by
                     && matches!(
                         up.as_str(),
-                        "HAVING" | "WINDOW" | "LIMIT" | "OFFSET" | "FETCH" | "FOR" | "UNION"
-                            | "INTERSECT" | "EXCEPT"
+                        "HAVING"
+                            | "WINDOW"
+                            | "LIMIT"
+                            | "OFFSET"
+                            | "FETCH"
+                            | "FOR"
+                            | "UNION"
+                            | "INTERSECT"
+                            | "EXCEPT"
                     )
                 {
                     in_by = false;
@@ -2421,20 +2428,31 @@ mod tests {
     fn public_query_hidden_column_rules_allow_plain_select_and_block_oracles() {
         let m = map();
         let check = |sql: &str| {
-            Footprint::of(EngineKind::Postgres, sql, &m)
-                .public_query_uses_hidden_column(EngineKind::Postgres, sql, &m)
+            Footprint::of(EngineKind::Postgres, sql, &m).public_query_uses_hidden_column(
+                EngineKind::Postgres,
+                sql,
+                &m,
+            )
         };
         // Allowed: plain projections (including personal/secret, which Lens::Public hides),
         // filters and ordering on normal columns only, count(*).
         assert!(!check("select * from people"));
-        assert!(!check("select id, score, email, token from people where score > 5 order by id"));
+        assert!(!check(
+            "select id, score, email, token from people where score > 5 order by id"
+        ));
         assert!(!check("select id, score as s from people order by s"));
-        assert!(!check("select id, score from people order by 1 desc, 2 asc"));
+        assert!(!check(
+            "select id, score from people order by 1 desc, 2 asc"
+        ));
         assert!(!check("select count(*) from people where score >= 0"));
-        assert!(!check("select p.id, o.label from people p join orders o on p.id = o.id"));
+        assert!(!check(
+            "select p.id, o.label from people p join orders o on p.id = o.id"
+        ));
         // Refused: linking, filtering, ordering, grouping, distinct, expressions on hidden cols.
         assert!(check("select id from people where email = 'a@b.c'"));
-        assert!(check("select a.id, b.id from people a join people b on a.email = b.email"));
+        assert!(check(
+            "select a.id, b.id from people a join people b on a.email = b.email"
+        ));
         assert!(check("select distinct email from people"));
         assert!(check("select count(distinct email) from people"));
         assert!(check("select id from people group by email"));

@@ -805,19 +805,20 @@ impl PublicationService {
                     let engine_impl = db_deps.engines.get(db_row.engine).ok_or_else(|| {
                         Error::Internal("the engine of the database is gone".into())
                     })?;
-                    let catalog = engine_impl
-                        .catalog(&db_row.database_ref())
-                        .await
-                        .map_err(|e| match e {
-                            EngineError::NotReady => Error::Api(
-                                ApiError::new(
-                                    ErrorCode::Conflict,
-                                    "the database is not ready yet",
-                                )
-                                .with_hint("database_not_ready"),
-                            ),
-                            other => Error::Internal(format!("catalog: {other}")),
-                        })?;
+                    let catalog =
+                        engine_impl
+                            .catalog(&db_row.database_ref())
+                            .await
+                            .map_err(|e| match e {
+                                EngineError::NotReady => Error::Api(
+                                    ApiError::new(
+                                        ErrorCode::Conflict,
+                                        "the database is not ready yet",
+                                    )
+                                    .with_hint("database_not_ready"),
+                                ),
+                                other => Error::Internal(format!("catalog: {other}")),
+                            })?;
                     let own = own_schema(db_row.engine);
                     let mut canonical = Vec::with_capacity(entries.len());
                     let mut seen_tables: HashSet<String> = HashSet::with_capacity(entries.len());
@@ -843,9 +844,7 @@ impl PublicationService {
                         let Some(t) = found else {
                             return Err(validation_at(
                                 format!("/items/{idx}/public_schema/{j}"),
-                                format!(
-                                    "table or view {entry:?} does not exist in schema {own}"
-                                ),
+                                format!("table or view {entry:?} does not exist in schema {own}"),
                                 "invalid_public_schema",
                             ));
                         };
