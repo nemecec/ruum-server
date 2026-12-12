@@ -958,13 +958,14 @@ pub mod gateway {
         }
     }
 
-    /// The person and the pairwise subject of a live app session that serves `binding` and may
-    /// still use the app (`use` live, `open_preview` preview), or `None`.
+    /// The person and the pairwise subject of a live app session that serves `binding`, and
+    /// whether the person may use the app by an own right (`use` live, `open_preview`
+    /// preview, not only through a stale public grant), or `None`.
     async fn signed_in_subject(
         s: &AppState,
         binding: &AppBinding,
         secret: &str,
-    ) -> ruum_core::Result<Option<(UserId, String)>> {
+    ) -> ruum_core::Result<Option<(UserId, String, bool)>> {
         let Some(session) = s
             .services
             .identity
@@ -973,14 +974,13 @@ pub mod gateway {
         else {
             return Ok(None);
         };
-        if !session.serves(binding)
-            || !may_open(s, binding, session.user_id).await?
-            || stale_public_grant(s, binding, session.user_id).await?
-        {
+        if !session.serves(binding) {
             return Ok(None);
         }
+        let allowed = may_open(s, binding, session.user_id).await?
+            && !stale_public_grant(s, binding, session.user_id).await?;
         let sub = subject(s, binding.tenant_id, binding.app_id, session.user_id.0).await?;
-        Ok(Some((session.user_id, sub)))
+        Ok(Some((session.user_id, sub, allowed)))
     }
 
     /// The gateway's credential (the same as for browser telemetry): the report routes act on
@@ -1014,24 +1014,28 @@ pub mod gateway {
         if app_in_trash(s, v.tenant_id, v.app_id).await? {
             return Ok(Err(ReportRefusal::NotFound));
         }
+        // The gateway's `public_open`: a live app that is open to everyone, approved by the
+        // tenant. Its visitors may report, signed in or not.
+        let public =
+            info.environment == AppEnv::Live && info.access == "public" && info.public_approved;
         if let Some(secret) = &v.session {
             let binding = AppBinding::of(v.tenant_id, v.app_id, info.environment, v.deployment_id);
-            let Some((user, subject)) = signed_in_subject(s, &binding, secret).await? else {
+            let Some((user, subject, allowed)) = signed_in_subject(s, &binding, secret).await?
+            else {
                 return Ok(Err(ReportRefusal::Forbidden));
             };
-            let member = s
-                .services
-                .tenants
-                .role_of(v.tenant_id, user)
-                .await?
-                .is_some();
+            // A signed-in outsider (no own right on the app) uses a public app as the gateway
+            // admits it, so the person may report on it too (Kimi's G-4 draft 1, confirmed by
+            // the second review). Whether the reporter sees the issue (no receipt) is decided
+            // when it is filed (`app_reports::file`).
+            if !allowed && !public {
+                return Ok(Err(ReportRefusal::Forbidden));
+            }
             return Ok(Ok(Reporter {
                 subject,
                 user: Some(user),
-                member,
             }));
         }
-        let public = info.access == "public" && info.public_approved;
         match v.anonymous.as_deref() {
             Some(a)
                 if public
@@ -1044,7 +1048,6 @@ pub mod gateway {
                 Ok(Ok(Reporter {
                     subject: a.to_string(),
                     user: None,
-                    member: false,
                 }))
             }
             _ => Ok(Err(ReportRefusal::Forbidden)),

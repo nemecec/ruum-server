@@ -3299,7 +3299,6 @@ mod report_origin {
         let reporter = Reporter {
             subject: alice.clone(),
             user: Some(sc.w.member),
-            member: true,
         };
         // A gateway map that names another visitor's locator changes nothing: no stored
         // record of Alice's visit matches it.
@@ -3373,7 +3372,6 @@ mod report_origin {
         let reporter = Reporter {
             subject: anon.into(),
             user: None,
-            member: false,
         };
         let visit = sc.visit("v_anon", Uuid::now_v7(), vec![]);
         let p = app_reports::preview(&sc.w.s, &visit, &reporter)
@@ -3413,13 +3411,60 @@ mod report_origin {
         assert!(!row.reporter_member);
     }
 
+    /// Review of G-4, finding 4: whether a reporter gets the issue id (and no receipt token)
+    /// depends on `view` on the app's issues, not on a tenant role. A guest with a share of
+    /// the app only gets a receipt token; a guest with `view` on the folder sees the issue.
+    #[tokio::test]
+    async fn only_a_reporter_who_sees_the_issue_gets_its_id() {
+        let sc = scene(0).await;
+        // A guest of the tenant with a share of the app only (not of its folder).
+        let guest =
+            sc.w.s
+                .identity
+                .upsert_from_login(&login("app-guest"))
+                .await
+                .unwrap();
+        let (_, token) =
+            sc.w.s
+                .tenants
+                .invite(&sc.w.o(), guest.email.clone(), MemberRole::Guest, None)
+                .await
+                .unwrap();
+        sc.w.s
+            .tenants
+            .accept_invitation(&Actor::user(guest.id), &token)
+            .await
+            .unwrap();
+        sc.w.s
+            .sharing
+            .add_grant(
+                &sc.w.o(),
+                sc.id.app,
+                Grantee::User { id: guest.id },
+                Role::View,
+            )
+            .await
+            .unwrap();
+        for (user, sees) in [(guest.id, false), (sc.w.viewer, true), (sc.w.member, true)] {
+            let reporter = Reporter {
+                subject: sc.subject(user).await,
+                user: Some(user),
+            };
+            let visit = sc.visit("v_guest", Uuid::now_v7(), vec![]);
+            let filed = app_reports::file(&sc.w.s, sc.report(visit, &[]), &reporter)
+                .await
+                .unwrap();
+            assert_eq!(filed.issue_id.is_some(), sees, "{user:?}");
+            assert_eq!(filed.receipt_token.is_none(), sees, "{user:?}");
+        }
+    }
+
     #[tokio::test]
     async fn bad_reports_are_refused() {
         let sc = scene(0).await;
         let reporter = Reporter {
             subject: "anonymous:abcdefghijklmnopqrstuv".into(),
             user: None,
-            member: false,
         };
         let visit = sc.visit("v_x", Uuid::now_v7(), vec![]);
         let mut r = sc.report(visit.clone(), &[]);

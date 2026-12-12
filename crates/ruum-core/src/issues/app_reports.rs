@@ -16,7 +16,10 @@
 //!   opens); every other record shows `null`.
 //! - [`file`] applies the choices (`include` only for a field with a raw copy; `pseudonymise`
 //!   by default; `remove`) and files the issue through [`IssueService::file_report`] (the bug
-//!   template, the raw-copy hold, the receipt token for a reporter who is not a member or guest).
+//!   template, the raw-copy hold, the receipt token for a reporter who cannot see the issue).
+//!   [`sees_issues`] decides it by `view` on the folder of the app's issues, not by a tenant
+//!   role (review of G-4, finding 4): a guest with a share of the app only, or a signed-in
+//!   outsider of a public app, gets a receipt token and no issue id.
 
 use super::reports::{FieldChoice, FileReport};
 use super::service::IssueService;
@@ -59,8 +62,6 @@ pub struct Reporter {
     pub subject: String,
     /// The person of a signed-in visitor.
     pub user: Option<UserId>,
-    /// A member or guest of the tenant (sees the issue in Ruum; no receipt token).
-    pub member: bool,
 }
 
 impl Reporter {
@@ -395,6 +396,31 @@ fn choices_of(
     Ok(out)
 }
 
+/// Whether the reporter can see the issues filed under `folder` in Ruum (`view` on the folder;
+/// the issue inherits it). An anonymous reporter never can.
+pub async fn sees_issues(
+    s: &Services,
+    tenant: crate::TenantId,
+    folder: crate::NodeId,
+    reporter: &Reporter,
+) -> Result<bool> {
+    let Some(user) = reporter.user else {
+        return Ok(false);
+    };
+    let ctx = crate::Context {
+        tenant,
+        actor: crate::Actor::user(user),
+        scope: None,
+        idempotency_key: None,
+    };
+    match crate::authz::require(&*s.authz, &*s.nodes, &ctx, folder, crate::authz::Role::View).await
+    {
+        Ok(()) => Ok(true),
+        Err(Error::Api(_)) => Ok(false),
+        Err(e) => Err(e),
+    }
+}
+
 /// `createAppReport`: files the report as an issue of the app (see the module docs).
 pub async fn file(
     s: &Services,
@@ -431,6 +457,7 @@ pub async fn file(
         .monitoring_folder(v.tenant_id, v.app_id)
         .await?
         .ok_or_else(|| Error::not_found("app"))?;
+    let sees = sees_issues(s, v.tenant_id, folder, reporter).await?;
     let mut fields = Map::new();
     fields.insert("steps".into(), Value::String(description.to_string()));
     fields.insert("actual".into(), Value::String(description.to_string()));
@@ -453,7 +480,7 @@ pub async fn file(
                 deployment_id: None,
                 visit_id: v.visit_id.simple().to_string(),
                 reporter: reporter.short()?,
-                reporter_member: reporter.member,
+                reporter_member: sees,
                 reporter_email: report.email.clone().filter(|e| !e.trim().is_empty()),
                 choices,
                 context: context_of(&report.context),
@@ -466,7 +493,7 @@ pub async fn file(
         )
         .await?;
     Ok(AppReportFiled {
-        issue_id: reporter.member.then_some(filed.issue.value.node.id.0),
+        issue_id: sees.then_some(filed.issue.value.node.id.0),
         receipt_token: filed.receipt_token,
     })
 }
