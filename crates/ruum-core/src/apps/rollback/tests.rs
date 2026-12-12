@@ -2070,3 +2070,101 @@ async fn a_tick_that_stops_waiting_never_stops_its_release_half_way() {
     assert_eq!(watch.attempts, 0);
     assert_eq!(w.rolled_back_entries(app).await.len(), 1);
 }
+
+/// Kimi round 8: a release that runs longer than one hold keeps the watch. The renewal moves
+/// the end of the hold ahead while the release holds the token, so a tick after the first hold
+/// ran out finds nothing to take; it stops when the release's token is gone or when it is
+/// dropped.
+#[tokio::test]
+async fn a_long_release_keeps_its_hold_while_it_runs() {
+    let w = world().await;
+    let app = w.app("long-release").await;
+    w.publish_static(app, "v1", "<h1>v1</h1>").await;
+    let v2 = w.publish_static(app, "v2", "<h1>v2</h1>").await;
+    let store = w.s.apps.store();
+    let now = crate::now();
+    let hold = Uuid::now_v7();
+    // The release took the claim, and its first hold ends in a second.
+    assert!(
+        store
+            .hand_over_rollback_watch(
+                w.team.id,
+                v2.id,
+                None,
+                Some(hold),
+                now + time::Duration::seconds(1)
+            )
+            .await
+            .unwrap()
+    );
+    let held_until = || {
+        let store = store.clone();
+        let tenant = w.team.id;
+        async move {
+            store
+                .get_rollback_watch(tenant, v2.id)
+                .await
+                .unwrap()
+                .unwrap()
+                .claimed_until
+                .unwrap()
+        }
+    };
+    let renewal = ClaimRenewal::start(
+        store.clone(),
+        w.team.id,
+        v2.id,
+        hold,
+        Duration::from_millis(50),
+        RELEASE_CLAIM_HOLD,
+    );
+    tokio::time::sleep(Duration::from_millis(400)).await;
+    assert!(held_until().await > now + time::Duration::minutes(29));
+    // A tick long after the first hold ran out takes nothing.
+    let later = now + RELEASE_CLAIM_HOLD - time::Duration::minutes(1);
+    let taken = store
+        .claim_rollback_watches(
+            later,
+            later + WATCH_LEASE,
+            MAX_WATCHES_PER_TENANT_PER_TICK,
+            MAX_WATCHES_PER_TICK,
+        )
+        .await
+        .unwrap();
+    assert!(!taken.iter().any(|x| x.deployment_id == v2.id));
+    // Dropped (the release ended): the hold is no longer moved.
+    drop(renewal);
+    let end = now + time::Duration::seconds(5);
+    assert!(
+        store
+            .hand_over_rollback_watch(w.team.id, v2.id, Some(hold), Some(hold), end)
+            .await
+            .unwrap()
+    );
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert!((held_until().await - end).abs() < time::Duration::milliseconds(1));
+    // The token gone (handed back): a renewal changes nothing and stops.
+    let renewal = ClaimRenewal::start(
+        store.clone(),
+        w.team.id,
+        v2.id,
+        hold,
+        Duration::from_millis(50),
+        RELEASE_CLAIM_HOLD,
+    );
+    assert!(
+        store
+            .hand_over_rollback_watch(w.team.id, v2.id, Some(hold), None, end)
+            .await
+            .unwrap()
+    );
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let watch = store
+        .get_rollback_watch(w.team.id, v2.id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(watch.claim_token, None);
+    assert!((watch.claimed_until.unwrap() - end).abs() < time::Duration::milliseconds(1));
+    drop(renewal);
+}
