@@ -995,6 +995,124 @@ impl AppService {
             .await
     }
 
+    /// The live bindings of `prev_manifest` for an automatic rollback (card W-3c). The app is
+    /// the actor and has no right to grant anything (decision 0006-3), so only bindings that the
+    /// live principal holds now (same name, role and `on_behalf_of_user`, on a target that is
+    /// not in the trash, and for a database a target the data plane still accepts) are kept.
+    /// Any other binding fails closed with `binding_not_allowed`: the rollback then stays
+    /// undone and the issue asks a person to roll back.
+    ///
+    /// The target is the one the live principal holds now (`target_node_id` of the active row
+    /// with that name and role), not the target the previous deployment recorded. This is on
+    /// purpose: the binding name is the app's interface, the target can move between releases
+    /// (a person rebinds `db` to another database), and the rollback restores the previous
+    /// code, never older data access. It grants nothing new: every kept binding is a subset of
+    /// what the app holds at the moment of the rollback (review of round 2, finding 8).
+    pub(super) async fn check_auto_rollback_bindings(
+        &self,
+        app_ctx: &Context,
+        app: NodeId,
+        prev_manifest: &Value,
+    ) -> Result<Vec<Resolved>> {
+        let Some(map) = prev_manifest.get("bindings").and_then(Value::as_object) else {
+            return Ok(Vec::new());
+        };
+        if map.is_empty() {
+            return Ok(Vec::new());
+        }
+        if map.len() > 30 {
+            return Err(binding_invalid(
+                "",
+                "/bindings".into(),
+                "too_many_bindings",
+                "an app has at most 30 bindings",
+            ));
+        }
+        let active = self.active_live_rows(app_ctx.tenant, app).await?;
+        let mut names: Vec<&String> = map.keys().collect();
+        names.sort();
+        let mut out = Vec::with_capacity(names.len());
+        for name in names {
+            let b = &map[name.as_str()];
+            if b.get("api").and_then(Value::as_str).is_some() {
+                return Err(binding_not_allowed(name));
+            }
+            let role = match b.get("role").and_then(Value::as_str) {
+                Some("view") => Role::View,
+                Some("edit") => Role::Edit,
+                _ => {
+                    return Err(binding_invalid(
+                        name,
+                        format!("/bindings/{}/role", token(name)),
+                        "role_unknown",
+                        "a binding's role is view or edit",
+                    ));
+                }
+            };
+            let obo = b
+                .get("on_behalf_of_user")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            // A binding that the live principal does not hold now: the automatic rollback has
+            // no person whose right could grant it again, so it fails closed and a person rolls
+            // back by hand.
+            let Some(a) = active.iter().find(|a| {
+                a.kind == BindingKind::Node
+                    && a.name == *name
+                    && a.role == Some(role)
+                    && a.on_behalf_of_user == obo
+            }) else {
+                return Err(binding_not_allowed(name));
+            };
+            let node = match self.deps().nodes.get(app_ctx, a.target_node_id).await {
+                Ok(n) if n.trashed_at.is_none() => n,
+                Ok(_) => return Err(binding_not_allowed(name)),
+                Err(Error::Api(e))
+                    if matches!(e.code, ErrorCode::NotFound | ErrorCode::PermissionDenied) =>
+                {
+                    return Err(binding_not_allowed(name));
+                }
+                Err(e) => return Err(e),
+            };
+            let node_type = typed_type(&node);
+            let one = json!({ "bindings": { name: b } });
+            let problems = super::manifest::check_binding_roles(&one, |_| node_type.clone());
+            if let Some(p) = problems.first() {
+                return Err(binding_invalid(
+                    name,
+                    p.pointer.clone(),
+                    &p.code,
+                    &p.message,
+                ));
+            }
+            let kind = if node_type.as_deref() == Some("database") {
+                ResolvedKind::Database
+            } else {
+                ResolvedKind::Node
+            };
+            let pending = match (kind, self.db()) {
+                (ResolvedKind::Database, Some(db)) => {
+                    db.check_target(app_ctx.tenant, name, node.id).await?;
+                    false
+                }
+                (ResolvedKind::Database, None) => true,
+                _ => false,
+            };
+            out.push(Resolved {
+                name: name.to_string(),
+                kind,
+                target: node.id,
+                role: Some(role),
+                api: None,
+                scopes: Vec::new(),
+                on_behalf_of_user: obo,
+                pending,
+            });
+        }
+        refuse_not_ready(&out)?;
+        Ok(out)
+    }
+
     /// The live principal's active rows (at most 30 bindings per manifest; more only after a
     /// failure, which the next sync ends).
     async fn active_live_rows(&self, tenant: TenantId, app: NodeId) -> Result<Vec<BindingRow>> {

@@ -39,6 +39,7 @@ pub mod check;
 pub mod core_api;
 pub mod domains;
 pub mod host;
+pub mod metrics;
 pub mod pages;
 pub mod partner;
 pub mod proxy;
@@ -140,6 +141,8 @@ pub struct Gateway {
     pub telemetry: telemetry::TelemetryState,
     /// The report handoff and the report origin (card G-4).
     pub reports: reports::ReportState,
+    /// Per-deployment server-side HTTP counters flushed to the core (card W-3c).
+    pub metrics: metrics::DeploymentMetrics,
     upstream_http: reqwest::Client,
 }
 
@@ -167,6 +170,7 @@ impl Gateway {
             sandboxes: SandboxHold::new(Arc::new(sandbox::NoSandboxes), HoldConfig::default()),
             telemetry: telemetry::TelemetryState::disabled(),
             reports: reports::ReportState::disabled(),
+            metrics: metrics::DeploymentMetrics::new(),
             upstream_http: proxy::client(&proxy),
             proxy,
         }
@@ -256,6 +260,60 @@ impl Gateway {
         self.telemetry = telemetry::TelemetryState::new(sink, config);
         self
     }
+
+    /// Sends the counts the core has not taken yet to the core's internal `/metrics` endpoint
+    /// (card W-3c) and returns how many samples it took. The counts are cumulative per slot,
+    /// so what a failed send leaves is simply sent again next time (never counted twice). A
+    /// report the core refuses for good (`400`, `404` of an older core, `413`) is dropped, so
+    /// counts never pile up.
+    pub async fn flush_metrics(&self) -> core_api::CoreResult<usize> {
+        let pending = self.metrics.pending();
+        let mut sent = 0usize;
+        let mut result = Ok(());
+        for chunk in pending.chunks(metrics::MAX_FLUSH_BATCH) {
+            let report = ruum_core::identity::app_sign_in::wire::GatewayMetricsReport {
+                gateway_id: self.metrics.gateway_id(),
+                samples: chunk.iter().map(|p| p.sample.clone()).collect(),
+            };
+            match self.core.inner().report_metrics(&report).await {
+                Ok(core_api::MetricsAnswer::Stored) => {
+                    self.metrics.acknowledge(chunk);
+                    sent += chunk.len();
+                }
+                Ok(core_api::MetricsAnswer::Refused) => {
+                    tracing::warn!(
+                        target: "ruum::gateway",
+                        samples = chunk.len(),
+                        "the core refused deployment counts; they are dropped"
+                    );
+                    self.metrics.acknowledge(chunk);
+                }
+                Err(e) => {
+                    result = Err(e);
+                    break;
+                }
+            }
+        }
+        self.metrics.evict(ruum_core::now());
+        result.map(|()| sent)
+    }
+}
+
+/// Periodically flushes per-deployment server-side HTTP counts from `gw` to the core (card W-3c).
+pub fn spawn_metrics_flusher(
+    gw: Arc<Gateway>,
+    every: std::time::Duration,
+) -> tokio::task::JoinHandle<()> {
+    tokio::spawn(async move {
+        let mut tick = tokio::time::interval(every);
+        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        loop {
+            tick.tick().await;
+            if let Err(e) = gw.flush_metrics().await {
+                tracing::warn!(target: "ruum::gateway", error = %e, "could not flush deployment metrics to core");
+            }
+        }
+    })
 }
 
 impl Gateway {
@@ -540,7 +598,9 @@ pub async fn handle(State(gw): State<Arc<Gateway>>, req: Request) -> Response {
         None if site.info.sandbox => forward_sandbox(&gw, &site, &from, req).await,
         None => {
             let (parts, _) = req.into_parts();
-            static_files::serve(&gw, &site, &parts.method, &path, &parts.headers).await
+            let resp = static_files::serve(&gw, &site, &parts.method, &path, &parts.headers).await;
+            gw.metrics.record_static(&site, &visitor, resp.status());
+            resp
         }
     };
     if new_visit && let Ok(v) = HeaderValue::from_str(&session::visit_cookie(&visit)) {
@@ -610,7 +670,10 @@ async fn forward_fixed(
     };
     match proxy::send(gw, site, from, out, upstream).await {
         Sent::Answer(r) => r,
-        Sent::NoConnection(_) => pages::not_running(site.look()),
+        Sent::NoConnection(_) => {
+            gw.metrics.record_gateway_5xx(site, from.visitor);
+            pages::not_running(site.look())
+        }
     }
 }
 
@@ -644,8 +707,14 @@ async fn forward_sandbox(
         let url = match gw.sandboxes.route_until(&q, deadline).await {
             Route::Ready(u) => u,
             Route::Busy | Route::Starting => return pages::starting(site.look()),
-            Route::NotRunning => return pages::not_running(site.look()),
-            Route::Crashed => return pages::crashed(site.look()),
+            Route::NotRunning => {
+                gw.metrics.record_gateway_5xx(site, from.visitor);
+                return pages::not_running(site.look());
+            }
+            Route::Crashed => {
+                gw.metrics.record_gateway_5xx(site, from.visitor);
+                return pages::crashed(site.look());
+            }
             Route::OverLimit => return pages::over_limit(site.look()),
             Route::Unavailable => return pages::unavailable(site.look()),
         };
@@ -655,11 +724,15 @@ async fn forward_sandbox(
                 gw.sandboxes.forget(&q);
                 match back {
                     Some(o) => out = o,
-                    None => return pages::not_running(site.look()),
+                    None => {
+                        gw.metrics.record_gateway_5xx(site, from.visitor);
+                        return pages::not_running(site.look());
+                    }
                 }
             }
         }
     }
+    gw.metrics.record_gateway_5xx(site, from.visitor);
     pages::not_running(site.look())
 }
 
@@ -747,6 +820,7 @@ mod tests {
                 sub: sub.into(),
                 allowed: true,
                 roles: roles.iter().map(|r| r.to_string()).collect(),
+                admitted: true,
             },
             session: "s".into(),
         }

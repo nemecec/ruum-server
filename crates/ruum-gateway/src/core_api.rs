@@ -11,8 +11,9 @@ use async_trait::async_trait;
 use ruum_core::identity::app_sign_in::AppBinding;
 use ruum_core::identity::app_sign_in::wire::{
     ActivateDomainAnswer, ActivateDomainQuery, AgentAnswer, AgentRequest, DeploymentInfo,
-    DeploymentQuery, EndSessionRequest, LiveDeploymentInfo, LiveDeploymentQuery, PREFIX,
-    PartnerKeyInfo, PartnerKeyQuery, RedeemRequest, RedeemResponse, SessionInfo, SessionRequest,
+    DeploymentQuery, EndSessionRequest, GatewayMetricsReport, LiveDeploymentInfo,
+    LiveDeploymentQuery, PREFIX, PartnerKeyInfo, PartnerKeyQuery, RedeemRequest, RedeemResponse,
+    SessionInfo, SessionRequest,
 };
 use ruum_core::{NodeId, TenantId};
 use std::collections::HashMap;
@@ -66,6 +67,21 @@ pub trait CoreApi: Send + Sync {
         let _ = q;
         Ok(None)
     }
+
+    /// Sends per-deployment server-side HTTP counts from the gateway to the core (card W-3c).
+    async fn report_metrics(&self, report: &GatewayMetricsReport) -> CoreResult<MetricsAnswer> {
+        let _ = report;
+        Ok(MetricsAnswer::Stored)
+    }
+}
+
+/// The core's answer to a metrics report (card W-3c).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MetricsAnswer {
+    /// Stored (or skipped as invalid): the gateway drops what it sent.
+    Stored,
+    /// Refused for good (an older core, or a report it can never store): dropped too.
+    Refused,
 }
 
 /// The core's internal listener over HTTP.
@@ -175,6 +191,25 @@ impl CoreApi for HttpCore {
     ) -> CoreResult<Option<ActivateDomainAnswer>> {
         let r = self.post("/domain/activate", q).await?;
         Self::json_or_none("/domain/activate", r, reqwest::StatusCode::NOT_FOUND).await
+    }
+
+    async fn report_metrics(&self, report: &GatewayMetricsReport) -> CoreResult<MetricsAnswer> {
+        let r = self.post("/metrics", report).await?;
+        let status = r.status();
+        if status.is_success() {
+            Ok(MetricsAnswer::Stored)
+        } else if matches!(
+            status,
+            reqwest::StatusCode::BAD_REQUEST
+                | reqwest::StatusCode::NOT_FOUND
+                | reqwest::StatusCode::METHOD_NOT_ALLOWED
+                | reqwest::StatusCode::PAYLOAD_TOO_LARGE
+        ) {
+            // An older core without the endpoint, or a report it can never store.
+            Ok(MetricsAnswer::Refused)
+        } else {
+            Err(CoreError(format!("/metrics: status {status}")))
+        }
     }
 }
 
@@ -520,6 +555,7 @@ mod tests {
                 sub: "pairwise:x".into(),
                 allowed: self.allowed.load(Ordering::SeqCst),
                 roles: vec![],
+                admitted: self.allowed.load(Ordering::SeqCst),
             }))
         }
         async fn end_session(&self, _: &EndSessionRequest) -> CoreResult<()> {
