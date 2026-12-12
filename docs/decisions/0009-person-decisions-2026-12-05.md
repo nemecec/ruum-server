@@ -74,11 +74,17 @@ the person's earlier decisions; the run 24 digest lists them for the person to c
 9. **Step order.** After run 24, finish step 3 without waiting for the person: milestone M4
    issues and reports, template setup, custom domains, app API keys, project publication as far
    as the design allows (item 10), and database restore points.
-10. **Public projects: V-1a now (changes design 9.9, 2026-12-06).** Before restricted folders, a
-    narrower V-1a: only items **without children** can be made public: an app node, and a
-    database node through its public schema. Never a folder, never issues (and no repo before
-    step 4). The public grant stays per item (`viewer@user:*` or `viewer@anonymous:*` on the item),
-    never on the project folder, so no later node can inherit it. The full public project (the
-    checklist with issues and the private parts protected by the tree) still waits for restricted
-    folders. Card V-1a (planned for run 27). Text: `docs/DESIGN.md` 9.9 and `docs/STEP3.md`
-    "Public projects".
+10. **Public projects: V-1a and V-1b now (changes design 9.9, 2026-12-06).** Before restricted
+    folders, only childless app nodes and live databases through their public schemas can be made
+    public. Never a folder, never issues, never a database branch (and no repo before step 4). The
+    public grant stays per item, never on the project folder, so no later node can inherit it:
+    `viewer@user:*` or `viewer@anonymous:*` on app nodes (card V-1a, merged in run 27), and the
+    separate non-inheriting `public_schema_reader@user:*` or `public_schema_reader@anonymous:*`
+    relation (`read_public_schema`, never part of `view`, `query_read` or `parent->view`) on live
+    database nodes (card V-1b, T-195), so child branches (including `data: full` branches) never
+    inherit access and tenant guests gain no `Role::View`. Public database reads go through the
+    additive `queryPublicDatabase` path with personal/secret columns always shown as hidden
+    markers (never plain text or pseudonyms), non-public tables/schemas refused, a short timeout,
+    row cap, per-visitor and per-database rate limits, and short caching. The full public project
+    (the checklist with issues and the private parts protected by the tree) still waits for
+    restricted folders. Text: `docs/DESIGN.md` 9.9 and `docs/STEP3.md` "Public projects".

@@ -3854,6 +3854,61 @@ paths:
         '504':
           $ref: '#/components/responses/StatementTimeout'
 
+  /v1/public/tenants/{tenant_id}/databases/{node_id}/query:
+    parameters:
+      - $ref: '#/components/parameters/TenantId'
+      - $ref: '#/components/parameters/NodeId'
+    post:
+      tags: [databases]
+      operationId: queryPublicDatabase
+      x-ruum-area: query
+      summary: Run one read-only SQL query against a published database's public schema
+      description: |
+        Read-only query path for a database listed in a project publication (`audience: public`
+        for anonymous or signed-in callers; `audience: signed_in` for any signed-in Ruum user;
+        design 9.9, card V-1b).
+
+        Public (`security: []`): anonymous visitors need no credentials; signed-in users may send
+        a bearer token or session cookie (required when the database is published only for
+        `signed_in`). Invalid credentials are refused with `401`. Every caller kind (anonymous,
+        signed-in outsider, guest or member of the tenant) gets the same public-schema-only view:
+        only tables and views explicitly listed in the publication's `public_schema` are visible
+        (unqualified names), all other tables, system catalogs (`pg_catalog`, `information_schema`,
+        `pg_*`, `sqlite_*`) and `ruum_*` schemas are refused, and `personal` and `secret` columns
+        always return the hidden-value marker (never plain text and never pseudonyms, so outsiders
+        cannot link records). Branches are never readable through this path. Enforces a short
+        statement timeout (at most 2 s), a low row cap (at most 100 rows), per-visitor and
+        per-database rate limits (visitor IPs are never stored in meters), and short response
+        caching.
+      security: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/PublicQueryRequest'
+      responses:
+        '200':
+          description: Query result rows (read-only, personal and secret columns hidden).
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/QueryResult'
+        '400':
+          $ref: '#/components/responses/QueryFailed'
+        '401':
+          $ref: '#/components/responses/Unauthenticated'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '422':
+          $ref: '#/components/responses/ValidationFailed'
+        '429':
+          $ref: '#/components/responses/RateLimited'
+        '503':
+          $ref: '#/components/responses/DatabaseNotReady'
+        '504':
+          $ref: '#/components/responses/StatementTimeout'
+
   /v1/databases/{node_id}/queries:
     parameters:
       - $ref: '#/components/parameters/TenantHeader'
@@ -6015,17 +6070,20 @@ paths:
       x-ruum-user-only: true
       summary: Make chosen parts of a project public
       description: |
-        "Make public" with a checklist (design 9.9). Writes a `viewer` grant to the audience
-        (`user:*` for `signed_in`, `anonymous:*` for `public`) on each chosen item only, never on
-        the folder, so sessions, agent memory, logs and report data stay private. Needs `manage`
-        on the project folder and on each item, the platform admin's approval of public apps for
-        the tenant (hint `public_apps_not_allowed`) and, in a team tenant, an owner or admin
-        (hint `tenant_admin_required`). Users only. Until restricted folders exist (decision 8,
-        decision 0009-10), only items that cannot have children can be public (a web app node);
-        folders, databases (which can have branch children), issues, repos, files, nodes outside
-        the project or mismatched kinds are refused with `422 validation_failed`,
-        `error.details.pointer` `/items/<n>`, hint `item_not_publishable`. Writes
-        `project.publication_changed`.
+        "Make public" with a checklist (design 9.9). Writes a per-item public grant on each
+        chosen item only, never on the folder, so sessions, agent memory, logs and report data
+        stay private: `viewer` (`user:*` for `signed_in`, `anonymous:*` for `public`) on a
+        childless web app node (card V-1a), and the non-inheriting `public_schema_reader`
+        relation on a live database node (card V-1b; never reaches child branches and never
+        grants `view` or `query_read`). Needs `manage` on the project folder and on each item,
+        the platform admin's approval of public apps for the tenant (hint
+        `public_apps_not_allowed`) and, in a team tenant, an owner or admin (hint
+        `tenant_admin_required`). Users only. A `database` item needs a non-empty `public_schema`
+        of existing tables or views (`public.<table>` on Postgres, `main.<table>` on SQLite); a
+        database branch is refused. Until restricted folders exist (decision 8, decision 0009-10),
+        folders, issues, repos, files, database branches, nodes outside the project or mismatched
+        kinds are refused with `422 validation_failed`, `error.details.pointer` `/items/<n>`,
+        hint `item_not_publishable`. Writes `project.publication_changed`.
       parameters:
         - $ref: '#/components/parameters/IdempotencyKey'
         - $ref: '#/components/parameters/IfMatch'
@@ -9614,6 +9672,30 @@ components:
         approval_id:
           description: An approved `DatabaseApproval` for exactly this statement and these parameters.
           $ref: '#/components/schemas/Uuid'
+    PublicQueryRequest:
+      type: object
+      required: [sql]
+      properties:
+        sql:
+          type: string
+          minLength: 1
+          maxLength: 8000
+          description: One read-only SQL query against tables and views in `public_schema` (unqualified names). Never build it from values; pass them in `params`.
+        params:
+          type: array
+          maxItems: 64
+          description: The values of the placeholders, in order.
+          items: {}
+        max_rows:
+          type: integer
+          minimum: 1
+          maximum: 100
+          description: Lower than the public row cap (100); the cap when missing.
+        timeout_ms:
+          type: integer
+          minimum: 100
+          maximum: 2000
+          description: Lower than the public statement timeout (2000 ms); the cap when missing.
     ResultColumn:
       type: object
       required: [name, type, data_class, source, masking]

@@ -69,6 +69,13 @@ pub const UNPARSED: &str = "<unparsed statement>";
 pub const HINT_TRANSACTION_CONTROL: &str = "remove_transaction_control";
 /// The hint of a refused `public.` or `main.` before a name (decision 0004-35 b).
 pub const HINT_UNQUALIFIED_NAMES: &str = "unqualified_names";
+/// The hint of a public query referencing a table or view outside `public_schema` (card V-1b).
+pub const HINT_TABLE_NOT_IN_PUBLIC_SCHEMA: &str = "table_not_in_public_schema";
+/// The hint of a public query referencing a hidden (`personal`/`secret`/unconfirmed) column
+/// outside plain top-level `SELECT` projection (card V-1b).
+pub const HINT_HIDDEN_COLUMN_NOT_QUERYABLE: &str = "hidden_column_not_queryable";
+/// The hint of a statement kind or feature refused on the public query path (card V-1b).
+pub const HINT_PUBLIC_QUERY_NOT_ALLOWED: &str = "public_query_not_allowed";
 
 /// The stack of the parse thread (see the module docs).
 const PARSE_STACK_BYTES: usize = 64 * 1024 * 1024;
@@ -1227,6 +1234,535 @@ fn check_migration_statement(
     check_names(engine, sig)
 }
 
+// ------------------------------------------------------------------------- public queries (V-1b)
+
+/// System schemas, metadata views and probing functions that are never allowed in a public
+/// database query (card V-1b). Any name starting with `pg_`, `sqlite_` or `ruum_` is also
+/// refused, as are `table_to_xml*`, `schema_to_xml*`, `database_to_xml*`, `query_to_xml*` and
+/// `cursor_to_xml*`.
+const PUBLIC_FORBIDDEN_NAMES: &[&str] = &[
+    "information_schema",
+    "extensions",
+    "temp",
+    "current_user",
+    "session_user",
+    "current_role",
+    "current_schema",
+    "current_schemas",
+    "current_database",
+    "current_catalog",
+    "version",
+    "current_setting",
+    "inet_server_addr",
+    "inet_server_port",
+    "inet_client_addr",
+    "inet_client_port",
+    "txid_current",
+    "col_description",
+    "obj_description",
+    "shobj_description",
+    "enum_first",
+    "enum_last",
+    "enum_range",
+    "to_regclass",
+    "to_regproc",
+    "to_regprocedure",
+    "to_regoper",
+    "to_regoperator",
+    "to_regtype",
+    "to_regnamespace",
+    "to_regrole",
+    "to_regcollation",
+    "regclass",
+    "regproc",
+    "regprocedure",
+    "regoper",
+    "regoperator",
+    "regtype",
+    "regnamespace",
+    "regrole",
+    "regconfig",
+    "regdictionary",
+    "has_table_privilege",
+    "has_schema_privilege",
+    "has_column_privilege",
+    "has_database_privilege",
+    "has_function_privilege",
+    "has_sequence_privilege",
+    "has_any_column_privilege",
+    "has_type_privilege",
+    "ts_stat",
+    "ts_rewrite",
+];
+
+const PUBLIC_XML_PREFIXES: &[&str] = &[
+    "table_to_xml",
+    "schema_to_xml",
+    "database_to_xml",
+    "query_to_xml",
+    "cursor_to_xml",
+];
+
+/// Checks the stricter rules of a public database query (card V-1b, design 9.9), on a thread
+/// with [`PARSE_STACK_BYTES`]:
+///
+/// - Only a read-only `Statement::Query` runs (no `EXPLAIN`, no `PRAGMA`, no DML/DDL).
+/// - No system catalog, `pg_*`, `sqlite_*`, `ruum_*`, metadata probing functions or `LATERAL`.
+/// - Every table or view referenced anywhere in the query (including subqueries and CTEs) must
+///   be an unqualified name either declared as a CTE or explicitly listed in `allowed_tables`.
+/// - No table-valued functions in `FROM`/`JOIN`.
+pub fn check_public_query(
+    engine: EngineKind,
+    sql: &str,
+    allowed_tables: &std::collections::HashSet<String>,
+) -> Result<(), Refusal> {
+    let sql = sql.to_string();
+    let allowed = allowed_tables.clone();
+    let run = move || check_public_query_here(engine, &sql, &allowed);
+    match std::thread::Builder::new()
+        .name("ruum-sql-public".into())
+        .stack_size(PARSE_STACK_BYTES)
+        .spawn(run)
+        .map(|h| h.join())
+    {
+        Ok(Ok(res)) => res,
+        _ => Err(unparsed()),
+    }
+}
+
+fn check_public_query_here(
+    engine: EngineKind,
+    sql: &str,
+    allowed_tables: &std::collections::HashSet<String>,
+) -> Result<(), Refusal> {
+    let dialect = dialect(engine);
+    let tokens = Tokenizer::new(&*dialect, sql)
+        .with_unescape(false)
+        .tokenize()
+        .map_err(|_| unparsed())?;
+    let sig = significant(&tokens);
+    let parsed = Parser::parse_sql(&*dialect, sql).map_err(|_| unparsed())?;
+    let [statement] = parsed.as_slice() else {
+        return Err(Refusal::validation(
+            "send one statement per call",
+            "/sql: send one SQL statement",
+        ));
+    };
+
+    let Statement::Query(query) = statement else {
+        return Err(Refusal::not_allowed(
+            "only read-only SELECT queries run on a public database (EXPLAIN and PRAGMA are not \
+             allowed)",
+            Some(HINT_PUBLIC_QUERY_NOT_ALLOWED),
+        ));
+    };
+    if query_has_into(query) || !modifying_statements(query).is_empty() {
+        return Err(Refusal::not_allowed(
+            "a public database query is read-only",
+            Some(HINT_PUBLIC_QUERY_NOT_ALLOWED),
+        ));
+    }
+
+    // Refuse catalog/system names, metadata probing functions, `LATERAL` and 3-part names.
+    for (i, t) in sig.iter().enumerate() {
+        let Token::Word(w) = t else { continue };
+        let lower = w.value.to_ascii_lowercase();
+        if w.quote_style.is_none() && lower == "lateral" {
+            return Err(Refusal::not_allowed(
+                "LATERAL is not allowed in a public database query",
+                Some(HINT_PUBLIC_QUERY_NOT_ALLOWED),
+            ));
+        }
+        if lower.starts_with("pg_")
+            || lower.starts_with("sqlite_")
+            || lower.starts_with("ruum_")
+            || PUBLIC_FORBIDDEN_NAMES.contains(&lower.as_str())
+            || PUBLIC_XML_PREFIXES.iter().any(|p| lower.starts_with(p))
+        {
+            return Err(Refusal::not_allowed(
+                "system catalogs and metadata functions are not visible on a public database",
+                Some(HINT_PUBLIC_QUERY_NOT_ALLOWED),
+            ));
+        }
+        // Refuse 3-part qualified names (`a.b.c`).
+        if matches!(sig.get(i + 1), Some(Token::Period))
+            && matches!(sig.get(i + 3), Some(Token::Period))
+        {
+            return Err(Refusal::not_allowed(
+                "schema-qualified names are not allowed on a public database",
+                Some(HINT_TABLE_NOT_IN_PUBLIC_SCHEMA),
+            ));
+        }
+    }
+
+    let ctes = collect_public_ctes(&sig);
+    check_public_ast_query(engine, query, allowed_tables, &ctes)?;
+    check_public_token_tables(engine, &sig, allowed_tables, &ctes)?;
+    Ok(())
+}
+
+/// Collects CTE names declared in `WITH` clauses (`WITH [RECURSIVE] name [(cols)] AS (...)`).
+fn collect_public_ctes(sig: &[&Token]) -> Vec<(String, bool)> {
+    let mut ctes = Vec::new();
+    let mut i = 0;
+    while i < sig.len() {
+        let Some(Token::Word(w)) = sig.get(i) else {
+            i += 1;
+            continue;
+        };
+        let prev_allows = i > 0
+            && match sig[i - 1] {
+                Token::Comma => true,
+                Token::Word(p) if p.quote_style.is_none() => {
+                    p.value.eq_ignore_ascii_case("with")
+                        || p.value.eq_ignore_ascii_case("recursive")
+                }
+                _ => false,
+            };
+        if !prev_allows {
+            i += 1;
+            continue;
+        }
+        // Skip optional column list `(a, b)` after CTE name.
+        let mut after = i + 1;
+        if matches!(sig.get(after), Some(Token::LParen)) {
+            let mut d = 0i32;
+            while after < sig.len() {
+                match sig[after] {
+                    Token::LParen => d += 1,
+                    Token::RParen => {
+                        d -= 1;
+                        if d == 0 {
+                            after += 1;
+                            break;
+                        }
+                    }
+                    _ => {}
+                }
+                after += 1;
+            }
+        }
+        let is_as = matches!(
+            sig.get(after),
+            Some(Token::Word(a)) if a.quote_style.is_none() && a.value.eq_ignore_ascii_case("as")
+        );
+        if is_as {
+            let mut body = after + 1;
+            while matches!(
+                sig.get(body),
+                Some(Token::Word(m))
+                    if m.quote_style.is_none()
+                        && (m.value.eq_ignore_ascii_case("not")
+                            || m.value.eq_ignore_ascii_case("materialized"))
+            ) {
+                body += 1;
+            }
+            if matches!(sig.get(body), Some(Token::LParen)) {
+                ctes.push((w.value.clone(), w.quote_style.is_some()));
+            }
+        }
+        i += 1;
+    }
+    ctes
+}
+
+fn table_allowed(
+    engine: EngineKind,
+    name: &str,
+    quoted: bool,
+    allowed_tables: &std::collections::HashSet<String>,
+    ctes: &[(String, bool)],
+) -> bool {
+    let is_cte = ctes.iter().any(|(c, cq)| match engine {
+        EngineKind::Sqlite => c.eq_ignore_ascii_case(name),
+        EngineKind::Postgres => {
+            if quoted && *cq {
+                c == name
+            } else if !quoted && !*cq {
+                c.eq_ignore_ascii_case(name)
+            } else {
+                let lhs = if *cq { c.as_str() } else { &c.to_ascii_lowercase() };
+                let rhs = if quoted {
+                    name
+                } else {
+                    &name.to_ascii_lowercase()
+                };
+                lhs == rhs
+            }
+        }
+    });
+    if is_cte {
+        return true;
+    }
+    match engine {
+        EngineKind::Sqlite => allowed_tables.iter().any(|t| t.eq_ignore_ascii_case(name)),
+        EngineKind::Postgres => {
+            if quoted {
+                allowed_tables.contains(name)
+            } else {
+                allowed_tables.contains(&name.to_ascii_lowercase())
+            }
+        }
+    }
+}
+
+fn table_not_public_err() -> Refusal {
+    Refusal::not_allowed(
+        "this table or view is not in the database's public schema",
+        Some(HINT_TABLE_NOT_IN_PUBLIC_SCHEMA),
+    )
+}
+
+fn check_public_ast_query(
+    engine: EngineKind,
+    q: &Query,
+    allowed_tables: &std::collections::HashSet<String>,
+    ctes: &[(String, bool)],
+) -> Result<(), Refusal> {
+    if let Some(with) = &q.with {
+        for cte in &with.cte_tables {
+            check_public_ast_query(engine, &cte.query, allowed_tables, ctes)?;
+        }
+    }
+    check_public_ast_set(engine, &q.body, allowed_tables, ctes)
+}
+
+fn check_public_ast_set(
+    engine: EngineKind,
+    s: &SetExpr,
+    allowed_tables: &std::collections::HashSet<String>,
+    ctes: &[(String, bool)],
+) -> Result<(), Refusal> {
+    match s {
+        SetExpr::Select(select) => {
+            for twj in &select.from {
+                check_public_ast_twj(engine, twj, allowed_tables, ctes)?;
+            }
+            Ok(())
+        }
+        SetExpr::Query(inner) => check_public_ast_query(engine, inner, allowed_tables, ctes),
+        SetExpr::SetOperation { left, right, .. } => {
+            check_public_ast_set(engine, left, allowed_tables, ctes)?;
+            check_public_ast_set(engine, right, allowed_tables, ctes)
+        }
+        SetExpr::Values(_) => Ok(()),
+        _ => Err(Refusal::not_allowed(
+            "this query form is not allowed on a public database",
+            Some(HINT_PUBLIC_QUERY_NOT_ALLOWED),
+        )),
+    }
+}
+
+fn check_public_ast_twj(
+    engine: EngineKind,
+    twj: &TableWithJoins,
+    allowed_tables: &std::collections::HashSet<String>,
+    ctes: &[(String, bool)],
+) -> Result<(), Refusal> {
+    check_public_ast_factor(engine, &twj.relation, allowed_tables, ctes)?;
+    for j in &twj.joins {
+        check_public_ast_factor(engine, &j.relation, allowed_tables, ctes)?;
+    }
+    Ok(())
+}
+
+fn check_public_ast_factor(
+    engine: EngineKind,
+    factor: &TableFactor,
+    allowed_tables: &std::collections::HashSet<String>,
+    ctes: &[(String, bool)],
+) -> Result<(), Refusal> {
+    match factor {
+        TableFactor::Table { name, .. } => {
+            if name.0.len() != 1 {
+                return Err(table_not_public_err());
+            }
+            let Some(ident) = name.0[0].as_ident() else {
+                return Err(table_not_public_err());
+            };
+            if !table_allowed(
+                engine,
+                &ident.value,
+                ident.quote_style.is_some(),
+                allowed_tables,
+                ctes,
+            ) {
+                return Err(table_not_public_err());
+            }
+            Ok(())
+        }
+        TableFactor::Derived { subquery, .. } => {
+            check_public_ast_query(engine, subquery, allowed_tables, ctes)
+        }
+        TableFactor::NestedJoin {
+            table_with_joins, ..
+        } => check_public_ast_twj(engine, table_with_joins, allowed_tables, ctes),
+        _ => Err(Refusal::not_allowed(
+            "only plain tables, views and subqueries run on a public database",
+            Some(HINT_PUBLIC_QUERY_NOT_ALLOWED),
+        )),
+    }
+}
+
+/// Token-level pass over EVERY `FROM`, `JOIN`, `TABLE` and comma-separated `FROM` item at ANY
+/// parenthesis depth (catching subqueries inside `WHERE IN (SELECT ...)`, `EXISTS (...)`,
+/// scalar `SELECT` subqueries, `HAVING`, `ON`, `CASE`, and table-valued functions like
+/// `FROM generate_series(...)`).
+fn check_public_token_tables(
+    engine: EngineKind,
+    sig: &[&Token],
+    allowed_tables: &std::collections::HashSet<String>,
+    ctes: &[(String, bool)],
+) -> Result<(), Refusal> {
+    // Per-depth state: (is_select_scope, in_from_clause).
+    let mut stack: Vec<(bool, bool)> = vec![(true, false)];
+    let mut i = 0;
+    while i < sig.len() {
+        match sig[i] {
+            Token::LParen => {
+                // Inside `(SELECT ...)` or `(WITH ...)` or nested `((SELECT ...))` is a query
+                // scope; inside `EXTRACT(YEAR FROM x)` or `TRIM(... FROM x)` is NOT.
+                let mut probe = i + 1;
+                while matches!(sig.get(probe), Some(Token::LParen)) {
+                    probe += 1;
+                }
+                let is_query = matches!(
+                    sig.get(probe),
+                    Some(Token::Word(w))
+                        if w.quote_style.is_none()
+                            && (w.value.eq_ignore_ascii_case("select")
+                                || w.value.eq_ignore_ascii_case("with"))
+                );
+                // A parenthesized join directly inside a `FROM` list (`FROM (a JOIN b)`) keeps
+                // `in_from = true` when the parent is in `FROM` and the interior is not a query.
+                let parent_from = stack.last().is_some_and(|&(_, f)| f);
+                let prev_table_trigger = i > 0
+                    && match sig[i - 1] {
+                        Token::Comma => parent_from,
+                        Token::Word(p) if p.quote_style.is_none() => {
+                            p.value.eq_ignore_ascii_case("from")
+                                || p.value.eq_ignore_ascii_case("join")
+                        }
+                        _ => false,
+                    };
+                let nested_from = !is_query && prev_table_trigger;
+                stack.push((is_query, nested_from));
+                if nested_from {
+                    check_expected_table(engine, sig, i + 1, allowed_tables, ctes)?;
+                }
+                i += 1;
+                continue;
+            }
+            Token::RParen => {
+                if stack.len() > 1 {
+                    stack.pop();
+                }
+                i += 1;
+                continue;
+            }
+            _ => {}
+        }
+
+        let (is_select_scope, in_from) = *stack.last().unwrap_or(&(false, false));
+        let mut expect_table_at: Option<usize> = None;
+
+        match sig[i] {
+            Token::Word(w) if w.quote_style.is_none() => {
+                let up = w.value.to_ascii_uppercase();
+                if up == "FROM" && is_select_scope {
+                    if let Some(top) = stack.last_mut() {
+                        top.1 = true;
+                    }
+                    expect_table_at = Some(i + 1);
+                } else if up == "JOIN" || up == "TABLE" {
+                    expect_table_at = Some(i + 1);
+                } else if in_from
+                    && matches!(
+                        up.as_str(),
+                        "WHERE"
+                            | "GROUP"
+                            | "HAVING"
+                            | "WINDOW"
+                            | "ORDER"
+                            | "LIMIT"
+                            | "OFFSET"
+                            | "FETCH"
+                            | "FOR"
+                            | "UNION"
+                            | "INTERSECT"
+                            | "EXCEPT"
+                    )
+                    && let Some(top) = stack.last_mut()
+                {
+                    top.1 = false;
+                }
+            }
+            Token::Comma if in_from => {
+                expect_table_at = Some(i + 1);
+            }
+            Token::SemiColon => {
+                if let Some(top) = stack.last_mut() {
+                    top.1 = false;
+                }
+            }
+            _ => {}
+        }
+
+        if let Some(next) = expect_table_at {
+            check_expected_table(engine, sig, next, allowed_tables, ctes)?;
+        }
+        i += 1;
+    }
+    Ok(())
+}
+
+fn check_expected_table(
+    engine: EngineKind,
+    sig: &[&Token],
+    mut next: usize,
+    allowed_tables: &std::collections::HashSet<String>,
+    ctes: &[(String, bool)],
+) -> Result<(), Refusal> {
+    if matches!(
+        sig.get(next),
+        Some(Token::Word(o))
+            if o.quote_style.is_none() && o.value.eq_ignore_ascii_case("only")
+    ) {
+        next += 1;
+    }
+    match sig.get(next) {
+        Some(Token::LParen) => {
+            // Derived table or parenthesized join; its body will be scanned.
+            Ok(())
+        }
+        Some(Token::Word(tbl)) => {
+            if matches!(sig.get(next + 1), Some(Token::Period)) {
+                return Err(table_not_public_err());
+            }
+            if matches!(sig.get(next + 1), Some(Token::LParen)) {
+                return Err(Refusal::not_allowed(
+                    "table-valued functions are not allowed in a public database query",
+                    Some(HINT_PUBLIC_QUERY_NOT_ALLOWED),
+                ));
+            }
+            if !table_allowed(
+                engine,
+                &tbl.value,
+                tbl.quote_style.is_some(),
+                allowed_tables,
+                ctes,
+            ) {
+                return Err(table_not_public_err());
+            }
+            Ok(())
+        }
+        _ => Err(Refusal::not_allowed(
+            "this FROM or JOIN clause is not allowed on a public database",
+            Some(HINT_PUBLIC_QUERY_NOT_ALLOWED),
+        )),
+    }
+}
+
 #[cfg(test)]
 mod migration_tests {
     use super::*;
@@ -2069,5 +2605,54 @@ mod tests {
         );
         assert!(a.verdict.is_err());
         assert_eq!(a.normalized, "select * from public.users where email = $L1");
+    }
+
+    #[test]
+    fn public_query_allows_only_public_schema_tables_and_blocks_catalogs_and_non_public() {
+        let allowed: std::collections::HashSet<String> =
+            ["plants".to_string(), "species".to_string()]
+                .into_iter()
+                .collect();
+        // Allowed queries.
+        for sql in [
+            "select * from plants",
+            "select id, latin_name from plants where id = $1 order by id limit 10",
+            "select p.id, s.name from plants p join species s on p.species_id = s.id",
+            "select extract(year from created_at) from plants",
+            "select trim(both ' ' from latin_name) from plants",
+            "with p as (select id from plants) select id from p",
+            "select id from plants where id in (select id from species)",
+            "select 1 + 1",
+        ] {
+            assert!(
+                check_public_query(PG, sql, &allowed).is_ok(),
+                "expected allowed: {sql}"
+            );
+        }
+        // Refused queries: non-public tables, subqueries, comma joins, catalogs, EXPLAIN, TVFs.
+        for sql in [
+            "select * from secret_table",
+            "select * from plants, secret_table",
+            "select * from plants join secret_table on plants.id = secret_table.id",
+            "select * from plants where id in (select id from secret_table)",
+            "select (select count(*) from secret_table) from plants",
+            "with s as (select id from secret_table) select * from s",
+            "select * from pg_class",
+            "select * from information_schema.tables",
+            "select to_regclass('secret_table')",
+            "select 'secret_table'::regclass",
+            "select current_user",
+            "select * from generate_series(1, 10)",
+            "explain select * from plants",
+            "select * from other_schema.plants",
+            "select * from plants cross join lateral (select 1) x",
+        ] {
+            assert!(
+                check_public_query(PG, sql, &allowed).is_err(),
+                "expected refused: {sql}"
+            );
+        }
+        assert!(check_public_query(SQL, "pragma table_info('plants')", &allowed).is_err());
+        assert!(check_public_query(SQL, "select * from sqlite_master", &allowed).is_err());
     }
 }

@@ -9,20 +9,28 @@
 //! error body, the `sqlstate` of a failed statement and the `Retry-After` header of `503
 //! database_not_ready`.
 
-use crate::auth::{JsonBody, RequestContext};
+use crate::auth::{JsonBody, MaybePrincipal, RequestContext};
 use crate::error::{ApiResult, HttpError};
+use crate::limits::{client_ip, rate_limited_response};
 use crate::routes::nodes::{path_id, to_json};
 use crate::state::AppState;
 use axum::Router;
 use axum::extract::rejection::{PathRejection, QueryRejection};
-use axum::extract::{Json, Path, Query, State};
+use axum::extract::{ConnectInfo, FromRequestParts, Json, Path, Query, State};
+use axum::http::request::Parts;
+use axum::http::{HeaderMap, HeaderValue, header};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use ruum_core::databases::engine::StatementMode;
-use ruum_core::databases::query::{self, ListQueries, QueryRequest};
-use ruum_core::{ApiError, Cursor, Error, ErrorCode, PageRequest};
+use ruum_core::databases::query::{self, ListQueries, PublicQueryRequest, QueryRequest};
+use ruum_core::{
+    ApiError, Cursor, Error, ErrorCode, NodeId, PageRequest, PrincipalKind, TenantId, UserId,
+};
 use serde::Deserialize;
 use serde_json::json;
+use std::convert::Infallible;
+use std::net::SocketAddr;
+use std::time::Instant;
 use uuid::Uuid;
 
 pub fn router() -> Router<AppState> {
@@ -30,9 +38,30 @@ pub fn router() -> Router<AppState> {
         .route("/v1/databases/{node_id}/schema", get(get_database_schema))
         .route("/v1/databases/{node_id}/query", post(query_database))
         .route(
+            "/v1/public/tenants/{tenant_id}/databases/{node_id}/query",
+            post(query_public_database),
+        )
+        .route(
             "/v1/databases/{node_id}/queries",
             get(list_database_queries),
         )
+}
+
+/// Optional peer address extractor (infallible: `None` in router `oneshot` tests without
+/// `ConnectInfo`, `Some(addr)` on real TCP servers and tests that attach `ConnectInfo`).
+pub struct OptionalConnectInfo(pub Option<SocketAddr>);
+
+impl<S: Send + Sync> FromRequestParts<S> for OptionalConnectInfo {
+    type Rejection = Infallible;
+
+    async fn from_request_parts(parts: &mut Parts, _state: &S) -> Result<Self, Self::Rejection> {
+        Ok(OptionalConnectInfo(
+            parts
+                .extensions
+                .get::<ConnectInfo<SocketAddr>>()
+                .map(|c| c.0),
+        ))
+    }
 }
 
 fn answer(e: Error) -> Response {
@@ -77,6 +106,79 @@ pub async fn query_database(
         .await
         {
             Ok(r) => Json(to_json(&r)?).into_response(),
+            Err(e) => answer(e),
+        },
+    )
+}
+
+/// Runs one read-only SQL query against a published database's public schema (card V-1b).
+/// `POST /v1/public/tenants/{tenant_id}/databases/{node_id}/query`
+/// (operationId `queryPublicDatabase`).
+pub async fn query_public_database(
+    State(state): State<AppState>,
+    MaybePrincipal(who): MaybePrincipal,
+    OptionalConnectInfo(peer): OptionalConnectInfo,
+    headers: HeaderMap,
+    path: Result<Path<(Uuid, Uuid)>, PathRejection>,
+    JsonBody(body): JsonBody<PublicQueryRequest>,
+) -> ApiResult<Response> {
+    let Path((tenant_raw, node_raw)) = path.map_err(|_| {
+        Error::Api(
+            ApiError::new(ErrorCode::BadRequest, "the path IDs must be UUIDs")
+                .with_hint("send valid tenant_id and node_id UUIDs in the path"),
+        )
+    })?;
+    let tenant = TenantId(tenant_raw);
+    let node_id = NodeId(node_raw);
+
+    // Only a signed-in `user` principal qualifies for `audience: signed_in` (matching
+    // `node#public_schema_reader@user:*`); anonymous visitors, agents and share links match
+    // `audience: public` only.
+    let caller_user = who.as_ref().and_then(|w| {
+        (w.actor.actor.kind == PrincipalKind::User).then_some(UserId(w.actor.actor.id.0))
+    });
+    let visitor_ip = peer.map(|p| client_ip(p.ip(), &headers));
+
+    let cfg = &state.config.public_query;
+    if let Err((wait, msg)) = state.public_query_limiter.check(
+        visitor_ip,
+        caller_user,
+        tenant,
+        node_id,
+        cfg.per_visitor_per_minute,
+        cfg.per_database_per_minute,
+        Instant::now(),
+    ) {
+        return Ok(rate_limited_response(wait, msg));
+    }
+
+    Ok(
+        match query::query_public(
+            &state.services,
+            tenant,
+            node_id,
+            caller_user,
+            body,
+            cfg,
+            &state.public_query_cache,
+        )
+        .await
+        {
+            Ok(ans) => {
+                let mut res = Json(to_json(&ans.result)?).into_response();
+                let secs = ans.cache_ttl.as_secs();
+                let cc = if secs == 0 {
+                    "no-store".to_string()
+                } else if ans.cache_public {
+                    format!("public, max-age={secs}")
+                } else {
+                    format!("private, max-age={secs}")
+                };
+                if let Ok(v) = HeaderValue::from_str(&cc) {
+                    res.headers_mut().insert(header::CACHE_CONTROL, v);
+                }
+                res
+            }
             Err(e) => answer(e),
         },
     )

@@ -11,14 +11,14 @@
 //! with the node change.
 
 use super::{
-    Audience, PublicationItem, PublicationRow, PublicationStore, app_access_plan,
-    item_not_publishable, next_app_settings, publication_changed_data, tuple_diff,
+    Audience, ItemKind, PublicationItem, PublicationRow, PublicationStore, PublishedDatabase,
+    app_access_plan, item_not_publishable, next_app_settings, publication_changed_data, tuple_diff,
 };
 use crate::actor::Context;
 use crate::apps::settings::{Access, AppSettings};
 use crate::apps::store::settings_changed_data;
 use crate::authz::{Authz, RelationshipUpdate, outbox};
-use crate::error::{Error, Result};
+use crate::error::{ApiError, Error, ErrorCode, Result};
 use crate::ids::{NodeId, TenantId, UserId};
 use crate::journal::postgres::{append, begin_tenant};
 use crate::journal::{ChangeInfo, EventType, NewEntry};
@@ -27,7 +27,7 @@ use async_trait::async_trait;
 use serde_json::Value;
 use sqlx::postgres::PgRow;
 use sqlx::{PgConnection, PgPool, Row};
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::sync::Arc;
 use uuid::Uuid;
 
@@ -248,13 +248,16 @@ async fn lock_item_paths(
     Ok(())
 }
 
-/// Checks inside the transaction that `item_id` is a live `webapp` node inside `project_id` with
-/// no live children (closes TOCTOU races between service validation and commit).
+/// Checks inside the transaction that `item` is a live publishable node inside `project_id`
+/// (closes TOCTOU races between service validation and commit):
+/// - `ItemKind::App`: typed `webapp` node with no live children (V-1a);
+/// - `ItemKind::Database`: live non-branch typed `database` node (V-1b; branches are refused;
+///   child branches are allowed because `public_schema_reader` is non-inheriting).
 async fn verify_item_in_tx(
     conn: &mut PgConnection,
     tenant: TenantId,
     project_id: NodeId,
-    item_id: NodeId,
+    item: &PublicationItem,
     index: usize,
 ) -> Result<()> {
     let row: Option<(NodeKind, Option<String>)> = sqlx::query_as(
@@ -262,31 +265,73 @@ async fn verify_item_in_tx(
          where tenant_id = $1 and id = $2 and trashed_at is null for share",
     )
     .bind(tenant.0)
-    .bind(item_id.0)
+    .bind(item.node_id.0)
     .fetch_optional(&mut *conn)
     .await?;
     let Some((kind, node_type)) = row else {
         return Err(node_rules::node_not_found());
     };
-    if kind != NodeKind::Typed || node_type.as_deref() != Some(crate::apps::NODE_TYPE) {
-        return Err(item_not_publishable(
-            index,
-            "only web app nodes can be published as kind app",
-        ));
-    }
-    let has_child: bool = sqlx::query_scalar(
-        "select exists (select 1 from nodes \
-         where tenant_id = $1 and parent_id = $2 and trashed_at is null)",
-    )
-    .bind(tenant.0)
-    .bind(item_id.0)
-    .fetch_one(&mut *conn)
-    .await?;
-    if has_child {
-        return Err(item_not_publishable(
-            index,
-            "a node with child nodes cannot be published",
-        ));
+    match item.kind {
+        ItemKind::App => {
+            if kind != NodeKind::Typed || node_type.as_deref() != Some(crate::apps::NODE_TYPE) {
+                return Err(item_not_publishable(
+                    index,
+                    "only web app nodes can be published as kind app",
+                ));
+            }
+            let has_child: bool = sqlx::query_scalar(
+                "select exists (select 1 from nodes \
+                 where tenant_id = $1 and parent_id = $2 and trashed_at is null)",
+            )
+            .bind(tenant.0)
+            .bind(item.node_id.0)
+            .fetch_one(&mut *conn)
+            .await?;
+            if has_child {
+                return Err(item_not_publishable(
+                    index,
+                    "a node with child nodes cannot be published",
+                ));
+            }
+        }
+        ItemKind::Database => {
+            if kind != NodeKind::Typed || node_type.as_deref() != Some(crate::databases::NODE_TYPE)
+            {
+                return Err(item_not_publishable(
+                    index,
+                    "only database nodes can be published as kind database",
+                ));
+            }
+            let is_branch: Option<bool> = sqlx::query_scalar(
+                "select branch_of is not null from databases \
+                 where tenant_id = $1 and node_id = $2",
+            )
+            .bind(tenant.0)
+            .bind(item.node_id.0)
+            .fetch_optional(&mut *conn)
+            .await?;
+            match is_branch {
+                None => {
+                    return Err(Error::Api(
+                        ApiError::new(ErrorCode::Conflict, "the database is still being set up")
+                            .with_hint("database_not_ready"),
+                    ));
+                }
+                Some(true) => {
+                    return Err(item_not_publishable(
+                        index,
+                        "a database branch cannot be published; publish the live database instead",
+                    ));
+                }
+                Some(false) => {}
+            }
+        }
+        ItemKind::Repo | ItemKind::Issues => {
+            return Err(item_not_publishable(
+                index,
+                "this item kind cannot be published",
+            ));
+        }
     }
     let inside: bool = sqlx::query_scalar(
         "with recursive anc(id, parent_id, depth) as ( \
@@ -299,7 +344,7 @@ async fn verify_item_in_tx(
          select exists (select 1 from anc where parent_id = $3)",
     )
     .bind(tenant.0)
-    .bind(item_id.0)
+    .bind(item.node_id.0)
     .bind(project_id.0)
     .fetch_one(&mut *conn)
     .await?;
@@ -363,7 +408,7 @@ impl PublicationStore for PgPublicationStore {
         let listed: bool = sqlx::query_scalar(
             "select exists (select 1 from project_publications \
              where tenant_id = $1 and audience = 'signed_in' \
-             and items @> jsonb_build_array(jsonb_build_object('node_id', $2::text)))",
+             and items @> jsonb_build_array(jsonb_build_object('node_id', $2::text, 'kind', 'app')))",
         )
         .bind(tenant.0)
         .bind(node.0)
@@ -371,6 +416,59 @@ impl PublicationStore for PgPublicationStore {
         .await?;
         tx.commit().await?;
         Ok(listed)
+    }
+
+    async fn published_database(
+        &self,
+        tenant: TenantId,
+        database: NodeId,
+        signed_in: bool,
+    ) -> Result<Option<PublishedDatabase>> {
+        let mut tx = begin_tenant(&self.pool, tenant).await?;
+        let rows = sqlx::query(
+            "select audience, items from project_publications \
+             where tenant_id = $1 and (audience = 'public' or ($2 and audience = 'signed_in')) \
+             and items @> jsonb_build_array(jsonb_build_object('node_id', $3::text, 'kind', 'database'))",
+        )
+        .bind(tenant.0)
+        .bind(signed_in)
+        .bind(database.0)
+        .fetch_all(&mut *tx)
+        .await?;
+        tx.commit().await?;
+        if rows.is_empty() {
+            return Ok(None);
+        }
+        let mut public_tables = BTreeSet::new();
+        let mut signed_in_tables = BTreeSet::new();
+        for r in &rows {
+            let audience: Audience = r.try_get("audience")?;
+            let target = match audience {
+                Audience::Public => &mut public_tables,
+                Audience::SignedIn if signed_in => &mut signed_in_tables,
+                _ => continue,
+            };
+            let items_json: Value = r.try_get("items")?;
+            let items: Vec<PublicationItem> = serde_json::from_value(items_json)
+                .map_err(|e| Error::Internal(format!("project_publications.items: {e}")))?;
+            for item in items {
+                if item.node_id == database
+                    && item.kind == ItemKind::Database
+                    && let Some(schema) = item.public_schema
+                {
+                    for entry in schema {
+                        target.insert(entry);
+                    }
+                }
+            }
+        }
+        if public_tables.is_empty() && signed_in_tables.is_empty() {
+            return Ok(None);
+        }
+        Ok(Some(PublishedDatabase {
+            public_tables: public_tables.into_iter().collect(),
+            signed_in_tables: signed_in_tables.into_iter().collect(),
+        }))
     }
 
     async fn save(
@@ -417,7 +515,7 @@ impl PublicationStore for PgPublicationStore {
         }
 
         for (idx, item) in items.iter().enumerate() {
-            verify_item_in_tx(&mut tx, ctx.tenant, project, item.node_id, idx).await?;
+            verify_item_in_tx(&mut tx, ctx.tenant, project, item, idx).await?;
         }
 
         // The approval again, under the publication lock: a revocation changes it and closes the
@@ -442,6 +540,7 @@ impl PublicationStore for PgPublicationStore {
         let app_ids: Vec<NodeId> = old_items
             .iter()
             .chain(items.iter())
+            .filter(|i| i.kind == ItemKind::App)
             .map(|i| i.node_id)
             .collect();
         let app_settings = load_app_settings_locked(&mut tx, ctx.tenant, &app_ids).await?;
@@ -707,7 +806,12 @@ async fn apply_removals_tx(
     let affected_apps: Vec<NodeId> = all
         .iter()
         .filter(|r| to_remove.iter().any(|(p, _)| *p == r.project_node_id))
-        .flat_map(|r| r.items.iter().map(|i| i.node_id))
+        .flat_map(|r| {
+            r.items
+                .iter()
+                .filter(|i| i.kind == ItemKind::App)
+                .map(|i| i.node_id)
+        })
         .collect();
     let mut app_settings = load_app_settings_locked(conn, ctx.tenant, &affected_apps).await?;
     let now = crate::now();

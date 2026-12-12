@@ -1,8 +1,8 @@
 //! In-memory publication store for unit tests and the memory testkit backend.
 
 use super::{
-    Audience, PublicationCleanup, PublicationItem, PublicationRow, PublicationStore,
-    app_access_plan, next_app_settings, publication_changed_data, tuple_diff,
+    Audience, ItemKind, PublicationCleanup, PublicationItem, PublicationRow, PublicationStore,
+    PublishedDatabase, app_access_plan, next_app_settings, publication_changed_data, tuple_diff,
 };
 use crate::actor::Context;
 use crate::apps::settings::Access;
@@ -15,7 +15,7 @@ use crate::journal::{ChangeInfo, EventType, NewEntry};
 use crate::nodes::NodeStore;
 use crate::nodes::memory::MemoryNodeStore;
 use async_trait::async_trait;
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::sync::{Arc, Mutex};
 
 /// In-memory `project_publications` store.
@@ -106,7 +106,9 @@ impl MemoryPublicationStore {
             for (proj, _, _) in &affected {
                 if let Some(row) = map.get(&(ctx.tenant, *proj)) {
                     for item in &row.items {
-                        app_ids.insert(item.node_id);
+                        if item.kind == ItemKind::App {
+                            app_ids.insert(item.node_id);
+                        }
                     }
                 }
             }
@@ -218,8 +220,48 @@ impl PublicationStore for MemoryPublicationStore {
             .any(|((t, _), r)| {
                 *t == tenant
                     && r.audience == Audience::SignedIn
-                    && r.items.iter().any(|i| i.node_id == node)
+                    && r.items
+                        .iter()
+                        .any(|i| i.node_id == node && i.kind == ItemKind::App)
             }))
+    }
+
+    async fn published_database(
+        &self,
+        tenant: TenantId,
+        database: NodeId,
+        signed_in: bool,
+    ) -> Result<Option<PublishedDatabase>> {
+        let map = self.rows.lock().expect("publication lock");
+        let mut public_tables = BTreeSet::new();
+        let mut signed_in_tables = BTreeSet::new();
+        for ((t, _), r) in map.iter() {
+            if *t != tenant {
+                continue;
+            }
+            let target = match r.audience {
+                Audience::Public => &mut public_tables,
+                Audience::SignedIn if signed_in => &mut signed_in_tables,
+                _ => continue,
+            };
+            for item in &r.items {
+                if item.node_id == database
+                    && item.kind == ItemKind::Database
+                    && let Some(schema) = &item.public_schema
+                {
+                    for entry in schema {
+                        target.insert(entry.clone());
+                    }
+                }
+            }
+        }
+        if public_tables.is_empty() && signed_in_tables.is_empty() {
+            return Ok(None);
+        }
+        Ok(Some(PublishedDatabase {
+            public_tables: public_tables.into_iter().collect(),
+            signed_in_tables: signed_in_tables.into_iter().collect(),
+        }))
     }
 
     async fn save(
@@ -285,6 +327,7 @@ impl PublicationStore for MemoryPublicationStore {
         let app_ids: HashSet<NodeId> = old_items
             .iter()
             .chain(items.iter())
+            .filter(|i| i.kind == ItemKind::App)
             .map(|i| i.node_id)
             .collect();
         let current_access = self.read_app_access(ctx.tenant, app_ids).await?;

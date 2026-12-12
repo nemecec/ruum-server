@@ -1,0 +1,517 @@
+//! Public database reads (card V-1b, design 9.9): `queryPublicDatabase`
+//! (`POST /v1/public/tenants/{tenant_id}/databases/{node_id}/query`).
+//!
+//! Anonymous visitors and signed-in outsiders (and any other caller kind, including guests and
+//! members of the tenant) run read-only queries against ONLY the tables and views explicitly
+//! listed in a project publication's `public_schema`:
+//!
+//! 1. Tenant public-apps approval must be on (`404` otherwise, never leaking tenant state).
+//! 2. At least one committed `project_publications` row of the tenant must list this database for
+//!    the caller's audience (`public` for anyone; `signed_in` only for a signed-in Ruum user).
+//!    Checking the committed store closes the outbox lag window on unpublish, move, trash or
+//!    approval revocation (T-199).
+//! 3. The non-inheriting SpiceDB permission `read_public_schema` (`public_schema_reader` relation)
+//!    must hold for the matching subject (`anonymous:public` / `user:<id>`). Because that relation
+//!    is never part of `view`, `query_read` or `parent->view`, database branches (including
+//!    `data: full` branches) never become readable, and guests of the tenant gain no `Role::View`.
+//! 4. The database must be a ready, live (non-branch: `branch_of.is_none()`) database.
+//! 5. SQL rules: single read-only `SELECT` query (`rules::analyze` + `rules::check_public_query`);
+//!    no `EXPLAIN`, no `PRAGMA`, no system catalogs, no `pg_*`/`sqlite_*`/`ruum_*` names, no
+//!    tables outside `public_schema`, and no `personal`/`secret`/unconfirmed column referenced
+//!    outside plain top-level `SELECT` projections (`Footprint::public_query_uses_hidden_column`).
+//! 6. Execution runs as `RoleKind::MaskedRead` (read-only transaction, short timeout, low row and
+//!    byte cap) and shapes results through [`postgres_mask::Lens::Public`], which ALWAYS renders
+//!    `personal` and `secret` columns as the hidden-value marker (never plain text and never
+//!    pseudonyms, so outsiders cannot link records). Errors are always sanitized (`manage = false`).
+//! 7. Short bounded response cache (`PublicQueryCache`), keyed by `(tenant, database, allowed
+//!    tables, class-map fingerprint, sql hash, params hash, max_rows, timeout_ms)`, so unpublishing,
+//!    removing a table from `public_schema` or tightening a column class invalidates immediately.
+
+use super::{
+    QueryResult, Shape, class_map_of, engine_problem, not_ready_error, own_schema, param_value,
+    postgres_mask, read_only_error, refusal_error, rules, shape, validation_error,
+};
+use crate::authz::{ObjectRef, SubjectRef};
+use crate::databases::DatabaseStatus;
+use crate::error::{ApiError, Error, ErrorCode, Result};
+use crate::ids::{NodeId, TenantId, UserId};
+use crate::providers::ProviderState;
+use ruum_dbengine::{RoleKind, RoleRef, StatementMode, StatementRequest};
+use serde::Deserialize;
+use std::collections::{BTreeSet, HashMap, HashSet};
+use std::sync::Mutex;
+use std::time::{Duration, Instant};
+use uuid::Uuid;
+
+/// Default maximum statement timeout for public database queries (2 seconds).
+pub const PUBLIC_MAX_TIMEOUT_MS: u64 = 2_000;
+/// Default maximum rows returned by a public database query.
+pub const PUBLIC_MAX_ROWS: u64 = 100;
+/// Default maximum result size for a public database query (256 KiB).
+pub const PUBLIC_MAX_RESULT_BYTES: u64 = 256 * 1024;
+/// Maximum SQL length for a public database query (characters).
+pub const PUBLIC_MAX_SQL_CHARS: usize = 8_000;
+/// Maximum bound parameters for a public database query.
+pub const PUBLIC_MAX_PARAMS: usize = 64;
+/// Default short response cache TTL (5 seconds).
+pub const PUBLIC_CACHE_TTL: Duration = Duration::from_secs(5);
+/// Maximum cached responses across the whole process.
+pub const PUBLIC_CACHE_MAX_ENTRIES: usize = 512;
+/// Maximum cached responses per tenant (fairness across tenants).
+pub const PUBLIC_CACHE_MAX_PER_TENANT: usize = 32;
+/// Maximum serialized result size to cache (64 KiB).
+pub const PUBLIC_CACHE_MAX_ENTRY_BYTES: usize = 64 * 1024;
+/// Default rate limit per visitor (IP or user) per minute.
+pub const PUBLIC_RATE_LIMIT_PER_VISITOR: u32 = 30;
+/// Default rate limit per published database per minute.
+pub const PUBLIC_RATE_LIMIT_PER_DATABASE: u32 = 120;
+
+/// Runtime limits and cache configuration for `queryPublicDatabase`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PublicQueryConfig {
+    pub timeout_ms: u64,
+    pub max_rows: u64,
+    pub max_result_bytes: u64,
+    pub cache_ttl: Duration,
+    pub per_visitor_per_minute: u32,
+    pub per_database_per_minute: u32,
+}
+
+impl Default for PublicQueryConfig {
+    fn default() -> Self {
+        Self {
+            timeout_ms: PUBLIC_MAX_TIMEOUT_MS,
+            max_rows: PUBLIC_MAX_ROWS,
+            max_result_bytes: PUBLIC_MAX_RESULT_BYTES,
+            cache_ttl: PUBLIC_CACHE_TTL,
+            per_visitor_per_minute: PUBLIC_RATE_LIMIT_PER_VISITOR,
+            per_database_per_minute: PUBLIC_RATE_LIMIT_PER_DATABASE,
+        }
+    }
+}
+
+/// `PublicQueryRequest` (`contracts/openapi.yaml`). Never takes `mode` or `approval_id`.
+#[derive(Clone, Debug, Deserialize)]
+pub struct PublicQueryRequest {
+    pub sql: String,
+    #[serde(default)]
+    pub params: Vec<serde_json::Value>,
+    #[serde(default)]
+    pub max_rows: Option<u64>,
+    #[serde(default)]
+    pub timeout_ms: Option<u64>,
+}
+
+/// The result of [`query_public`] plus HTTP cache-control metadata.
+#[derive(Clone, Debug)]
+pub struct PublicQueryAnswer {
+    pub result: QueryResult,
+    /// True when every table in the effective `public_schema` came from an `audience: public`
+    /// publication (so `Cache-Control: public, max-age=...` is safe); false when any `signed_in`
+    /// publication contributed (`Cache-Control: private, max-age=...`).
+    pub cache_public: bool,
+    pub cache_ttl: Duration,
+    pub cache_hit: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+struct CacheKey {
+    tenant: TenantId,
+    node_id: NodeId,
+    allowed_tables: Vec<String>,
+    classes_fingerprint: [u8; 32],
+    sql_hash: [u8; 32],
+    params_hash: [u8; 32],
+    max_rows: u64,
+    timeout_ms: u64,
+}
+
+#[derive(Clone)]
+struct CacheEntry {
+    result: QueryResult,
+    stored_at: Instant,
+    expires_at: Instant,
+}
+
+/// Short, bounded, per-tenant-fair in-memory cache of public database query answers.
+#[derive(Default)]
+pub struct PublicQueryCache {
+    entries: Mutex<HashMap<CacheKey, CacheEntry>>,
+}
+
+impl PublicQueryCache {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    fn get(&self, key: &CacheKey, now: Instant) -> Option<QueryResult> {
+        let mut map = self.entries.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(entry) = map.get(key) {
+            if now < entry.expires_at {
+                return Some(entry.result.clone());
+            }
+            map.remove(key);
+        }
+        None
+    }
+
+    fn insert(&self, key: CacheKey, result: QueryResult, ttl: Duration, now: Instant) {
+        if ttl.is_zero() {
+            return;
+        }
+        // Skip caching oversized responses to keep memory bounded.
+        let approx_bytes = serde_json::to_vec(&result).map_or(usize::MAX, |v| v.len());
+        if approx_bytes > PUBLIC_CACHE_MAX_ENTRY_BYTES {
+            return;
+        }
+        let mut map = self.entries.lock().unwrap_or_else(|e| e.into_inner());
+        // Prune expired entries whenever the map grows.
+        if map.len() >= PUBLIC_CACHE_MAX_ENTRIES {
+            map.retain(|_, v| now < v.expires_at);
+        }
+        // Enforce per-tenant fairness cap before global cap.
+        let tenant = key.tenant;
+        let tenant_count = map.keys().filter(|k| k.tenant == tenant).count();
+        if tenant_count >= PUBLIC_CACHE_MAX_PER_TENANT
+            && let Some(oldest) = map
+                .iter()
+                .filter(|(k, _)| k.tenant == tenant)
+                .min_by_key(|(_, v)| v.stored_at)
+                .map(|(k, _)| k.clone())
+        {
+            map.remove(&oldest);
+        }
+        if map.len() >= PUBLIC_CACHE_MAX_ENTRIES
+            && let Some(oldest) = map
+                .iter()
+                .min_by_key(|(_, v)| v.stored_at)
+                .map(|(k, _)| k.clone())
+        {
+            map.remove(&oldest);
+        }
+        map.insert(
+            key,
+            CacheEntry {
+                result,
+                stored_at: now,
+                expires_at: now + ttl,
+            },
+        );
+    }
+
+    /// Number of entries currently stored (for unit tests).
+    pub fn len(&self) -> usize {
+        self.entries
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .len()
+    }
+
+    /// Whether the cache currently holds no entries (for unit tests).
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+}
+
+/// Runs one read-only SQL query against a published database's `public_schema` (card V-1b).
+///
+/// `caller_user` is `Some(user_id)` only when the caller authenticated as a Ruum `user`
+/// principal (bearer token or session cookie); anonymous visitors, agents and share links pass
+/// `None` so they match `audience: public` only. Every caller kind receives the same
+/// public-schema-only view with `personal` and `secret` columns shown as hidden markers.
+pub async fn query_public(
+    services: &crate::Services,
+    tenant: TenantId,
+    id: NodeId,
+    caller_user: Option<UserId>,
+    req: PublicQueryRequest,
+    config: &PublicQueryConfig,
+    cache: &PublicQueryCache,
+) -> Result<PublicQueryAnswer> {
+    // 1. Tenant public-apps approval must be on (uniform 404 so private tenants never leak).
+    let approved = services
+        .apps
+        .store()
+        .tenant_settings(tenant)
+        .await?
+        .is_some_and(|t| t.public_apps_approved);
+    if !approved {
+        return Err(Error::not_found("database"));
+    }
+
+    // 2. Committed publication lookup for this database and audience.
+    let Some(pub_db) = services
+        .publications
+        .store()
+        .published_database(tenant, id, caller_user.is_some())
+        .await?
+    else {
+        return Err(Error::not_found("database"));
+    };
+
+    // 3. Verify the non-inheriting `read_public_schema` permission in the authz graph.
+    let obj = ObjectRef::node(id);
+    let has_anon = !pub_db.public_tables.is_empty()
+        && services
+            .authz
+            .check(
+                &SubjectRef::anonymous("public"),
+                "read_public_schema",
+                &obj,
+                None,
+            )
+            .await?;
+    let has_user = match caller_user {
+        Some(u) if !pub_db.signed_in_tables.is_empty() => {
+            services
+                .authz
+                .check(&SubjectRef::user(u), "read_public_schema", &obj, None)
+                .await?
+        }
+        _ => false,
+    };
+
+    let mut allowed_entries: BTreeSet<String> = BTreeSet::new();
+    let mut public_set: BTreeSet<String> = BTreeSet::new();
+    if has_anon {
+        for e in &pub_db.public_tables {
+            allowed_entries.insert(e.clone());
+            public_set.insert(e.clone());
+        }
+    }
+    if has_user {
+        for e in &pub_db.signed_in_tables {
+            allowed_entries.insert(e.clone());
+        }
+    }
+    if allowed_entries.is_empty() {
+        return Err(Error::not_found("database"));
+    }
+    let cache_public = has_anon && allowed_entries.is_subset(&public_set);
+
+    // 4. Load the database metadata directly (no `Role::View` required) and refuse branches,
+    //    trashed, suspended, failed or deleted databases.
+    let d = services.databases.deps();
+    let Some(typed) = d.typed.get(tenant, id).await? else {
+        return Err(Error::not_found("database"));
+    };
+    if typed.reason.as_deref() == Some("restoring") {
+        return Err(not_ready_error().into());
+    }
+    match DatabaseStatus::of(&typed, false).state {
+        ProviderState::Ready | ProviderState::Degraded => {}
+        ProviderState::Provisioning | ProviderState::Updating => {
+            return Err(not_ready_error().into());
+        }
+        ProviderState::Suspended | ProviderState::Failed | ProviderState::Deleted => {
+            return Err(Error::not_found("database"));
+        }
+    }
+    let Some(row) = d.store.get(tenant, id).await? else {
+        return Err(not_ready_error().into());
+    };
+    if row.branch_of.is_some() {
+        return Err(Error::not_found("database"));
+    }
+    let Some(manifest) = d.store.manifest(tenant, typed.desired_version).await? else {
+        return Err(Error::Internal(format!("database {id} has no manifest")));
+    };
+
+    // 5. Extract allowed unqualified table/view names in the database's own schema.
+    let own = own_schema(row.engine);
+    let allowed_tables: HashSet<String> = allowed_entries
+        .iter()
+        .filter_map(|e| crate::publication::parse_public_schema_entry(own, e))
+        .map(str::to_string)
+        .collect();
+    if allowed_tables.is_empty() {
+        return Err(Error::not_found("database"));
+    }
+    let allowed_sorted: BTreeSet<String> = allowed_tables.iter().cloned().collect();
+
+    // 6. Validate request bounds and apply the stricter public caps.
+    if req.sql.trim().is_empty() {
+        return Err(validation_error("sql is empty", "/sql: send one SQL statement").into());
+    }
+    if req.sql.chars().count() > PUBLIC_MAX_SQL_CHARS {
+        return Err(validation_error(
+            format!("the statement is longer than {PUBLIC_MAX_SQL_CHARS} characters"),
+            "/sql: send a shorter statement",
+        )
+        .into());
+    }
+    if req.params.len() > PUBLIC_MAX_PARAMS {
+        return Err(validation_error(
+            format!("at most {PUBLIC_MAX_PARAMS} parameters"),
+            "/params: send fewer parameters",
+        )
+        .into());
+    }
+    if req.max_rows == Some(0) {
+        return Err(validation_error("max_rows is at least 1", "/max_rows").into());
+    }
+    if req.timeout_ms.is_some_and(|ms| ms < super::MIN_TIMEOUT_MS) {
+        return Err(validation_error(
+            format!("timeout_ms is at least {}", super::MIN_TIMEOUT_MS),
+            "/timeout_ms",
+        )
+        .into());
+    }
+    let max_rows_cap = config.max_rows.min(d.settings.max_rows).max(1);
+    let max_rows = req.max_rows.map_or(max_rows_cap, |n| n.min(max_rows_cap));
+    let timeout_cap = config
+        .timeout_ms
+        .min(d.settings.statement_timeout_ms)
+        .max(super::MIN_TIMEOUT_MS);
+    let timeout_ms = req
+        .timeout_ms
+        .map_or(timeout_cap, |ms| ms.min(timeout_cap));
+    let max_bytes = config
+        .max_result_bytes
+        .min(u64::try_from(d.settings.max_result_bytes).unwrap_or(u64::MAX));
+
+    // 7. Statement analysis and strict public-schema allow-list.
+    let engine = row.engine;
+    let sql_for_rules = req.sql.clone();
+    let allowed_for_rules = allowed_tables.clone();
+    let (analysis, public_verdict) = tokio::task::spawn_blocking(move || {
+        let a = rules::analyze(engine, &sql_for_rules);
+        let p = match &a.verdict {
+            Ok(rules::StatementKind::Read) => {
+                rules::check_public_query(engine, &sql_for_rules, &allowed_for_rules)
+            }
+            _ => Ok(()),
+        };
+        (a, p)
+    })
+    .await
+    .map_err(|e| Error::Internal(format!("the statement check stopped: {e}")))?;
+
+    let statement = analysis.verdict.map_err(refusal_error)?;
+    if statement != rules::StatementKind::Read {
+        return Err(read_only_error().into());
+    }
+    public_verdict.map_err(refusal_error)?;
+
+    // 8. Column classes and hidden-column oracle/linking check.
+    let classes = class_map_of(&services.databases, tenant, id, engine, &manifest).await?;
+    let sql_for_fp = req.sql.clone();
+    let map_for_fp = classes.clone();
+    let (footprint, uses_hidden) = tokio::task::spawn_blocking(move || {
+        let fp = postgres_mask::Footprint::of(engine, &sql_for_fp, &map_for_fp);
+        let hidden = fp.public_query_uses_hidden_column(engine, &sql_for_fp, &map_for_fp);
+        (fp, hidden)
+    })
+    .await
+    .map_err(|e| Error::Internal(format!("the statement check stopped: {e}")))?;
+
+    if footprint.writes() {
+        return Err(read_only_error().into());
+    }
+    if uses_hidden {
+        return Err(Error::Api(
+            ApiError::new(
+                ErrorCode::StatementNotAllowed,
+                "personal and secret columns cannot be used in filters, joins, grouping, ordering \
+                 or expressions on a public database",
+            )
+            .with_hint(rules::HINT_HIDDEN_COLUMN_NOT_QUERYABLE),
+        ));
+    }
+
+    // 9. Short response cache lookup (keyed by allowed tables + column class fingerprint).
+    let params_bytes = serde_json::to_vec(&req.params)
+        .map_err(|e| Error::Internal(format!("public query params: {e}")))?;
+    let cache_key = CacheKey {
+        tenant,
+        node_id: id,
+        allowed_tables: allowed_sorted.iter().cloned().collect(),
+        classes_fingerprint: classes.fingerprint(&allowed_sorted),
+        sql_hash: *blake3::hash(req.sql.as_bytes()).as_bytes(),
+        params_hash: *blake3::hash(&params_bytes).as_bytes(),
+        max_rows,
+        timeout_ms,
+    };
+    let now = Instant::now();
+    if !config.cache_ttl.is_zero()
+        && let Some(cached) = cache.get(&cache_key, now)
+    {
+        return Ok(PublicQueryAnswer {
+            result: cached,
+            cache_public,
+            cache_ttl: config.cache_ttl,
+            cache_hit: true,
+        });
+    }
+
+    // 10. Execute read-only as `RoleKind::MaskedRead` and shape with `Lens::Public`.
+    if d.store.restoring(tenant, id).await? {
+        return Err(not_ready_error().into());
+    }
+    let engine_impl = d
+        .engines
+        .get(engine)
+        .ok_or_else(|| Error::Internal("the engine of the database is gone".into()))?;
+    let key = d.queries.keys.engine_key(tenant, row.key_node_id).await?;
+    let role = RoleRef::new(row.database_ref(), RoleKind::MaskedRead)
+        .map_err(|e| Error::Internal(format!("role: {e}")))?;
+    let request = StatementRequest {
+        sql: req.sql,
+        params: req.params.iter().map(param_value).collect(),
+        mode: StatementMode::Read,
+        timeout: Duration::from_millis(timeout_ms),
+        max_rows,
+        max_bytes: Some(max_bytes),
+    };
+    let started = Instant::now();
+    let out = engine_impl
+        .execute(&role, &key, &request)
+        .await
+        .map_err(|e| engine_problem(e, false))?;
+    let elapsed = started.elapsed();
+
+    // Defense in depth: refuse if any result column came from a schema outside the database's
+    // own schema (system catalogs, extensions, ruum_*).
+    if out
+        .columns
+        .iter()
+        .any(|c| c.source.as_ref().is_some_and(|s| s.schema != own))
+    {
+        return Err(Error::Api(
+            ApiError::new(
+                ErrorCode::StatementNotAllowed,
+                "system catalogs and other schemas are not visible on a public database",
+            )
+            .with_hint(rules::HINT_PUBLIC_QUERY_NOT_ALLOWED),
+        ));
+    }
+
+    let view = Shape {
+        engine,
+        lens: postgres_mask::Lens::Public,
+        engine_masks: engine_impl.has_lens(),
+        is_agent: false,
+    };
+    let ran = shape(out, max_rows, &classes, &footprint, view);
+    let result = QueryResult {
+        query_id: Uuid::now_v7(),
+        mode: StatementMode::Read,
+        row_count: ran.rows.len(),
+        truncated: ran.truncated_reason.is_some(),
+        truncated_reason: ran.truncated_reason,
+        rows_affected: ran.rows_affected,
+        elapsed_ms: u64::try_from(elapsed.as_millis()).unwrap_or(u64::MAX),
+        content_trust: "untrusted",
+        restore_point_id: None,
+        columns: ran.columns,
+        rows: ran.rows,
+    };
+
+    cache.insert(cache_key, result.clone(), config.cache_ttl, Instant::now());
+    Ok(PublicQueryAnswer {
+        result,
+        cache_public,
+        cache_ttl: config.cache_ttl,
+        cache_hit: false,
+    })
+}

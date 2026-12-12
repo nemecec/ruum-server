@@ -67,12 +67,19 @@
 
 pub mod log;
 pub mod postgres_mask;
+pub mod public;
 pub mod rules;
 pub mod sqlite_mask;
 
 pub use log::{
     LogFilter, LogVisibility, MemoryQueryLog, PgQueryLog, QueryLogEntry, QueryLogStore,
     QueryOutcome,
+};
+pub use public::{
+    PUBLIC_CACHE_TTL, PUBLIC_MAX_PARAMS, PUBLIC_MAX_RESULT_BYTES, PUBLIC_MAX_ROWS,
+    PUBLIC_MAX_SQL_CHARS, PUBLIC_MAX_TIMEOUT_MS, PUBLIC_RATE_LIMIT_PER_DATABASE,
+    PUBLIC_RATE_LIMIT_PER_VISITOR, PublicQueryAnswer, PublicQueryCache, PublicQueryConfig,
+    PublicQueryRequest, query_public,
 };
 
 use super::{DatabaseRow, DatabaseService, DatabaseStatus, in_trash, refuse_share_link};
@@ -1430,7 +1437,9 @@ fn shape(
             // the lens: its value arrives as the engine read it. It keeps the class `personal`
             // (the platform has no class for it), but no marker and no `masking` label is put
             // on it, so a client never takes a raw value for a pseudonym (review-Q-2-s21-2 N-1).
-            let outside = c.source.as_ref().is_some_and(|s| s.schema != own);
+            // For `Lens::Public` (card V-1b), fail closed: never exempt an outside schema.
+            let outside = view.lens != postgres_mask::Lens::Public
+                && c.source.as_ref().is_some_and(|s| s.schema != own);
             facts.push(postgres_mask::ColumnFacts {
                 class: if outside {
                     DataClass::Normal
@@ -1464,7 +1473,9 @@ fn shape(
     } else {
         let marked = postgres_mask::mark_result(view.lens, &facts, &mut rows);
         for (c, m) in columns.iter_mut().zip(marked) {
-            if c.source.as_ref().is_some_and(|s| s.schema != own) {
+            if view.lens != postgres_mask::Lens::Public
+                && c.source.as_ref().is_some_and(|s| s.schema != own)
+            {
                 // Review-Q-2-s21-2 N-1: the class stays, the values are not masked.
                 c.masking = Masking::None;
                 continue;

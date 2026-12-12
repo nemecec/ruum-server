@@ -891,9 +891,8 @@ timeout, a row cap, a rate limit per visitor and caching. Issues are published w
 attachments. The extension of `queryDatabase` for anonymous callers is a later additive contract
 change (card V-1). Remix stays in the backlog.
 
-**V-1a as built (run 27)**: app items only. A `database` item is refused with `422
-item_not_publishable`, because a database's branches are child nodes that inherit `parent->view`;
-public schemas and public queries are card V-1b (backlog T-195). A published app is raised to
+**V-1a as built (run 27)** and **V-1b (public databases, T-195)**: V-1a shipped app items
+(`viewer@anonymous:*` or `viewer@user:*`). A published app is raised to
 `access: public` (audience `public`) and lowered back only when its recorded previous access was
 lower; a cleanup (unpublish, move out, trash) only ever lowers access, never raises it. A revoked
 public-apps approval closes every open publication of the tenant in the same transaction (system
@@ -904,9 +903,16 @@ outsiders) get the app's explicit `public_role` when `access: public` and the ro
 the live manifest, or no role (empty `roles`, fail closed; decision 0010, card PUBROLE-1); never
 the app's `default` role. A `signed_in` publication never sets `access: public`, so its signed-in
 outsiders get no app role. Members keep their normal roles. The feed
-gives `gained` and `lost` markers for publication changes. `project.publication_changed` was
-written in the release that adds it, without the read-only release of design 12.7 (backlog P-190).
-Migration 0039 (`project_publications` app access record).
+gives `gained` and `lost` markers for app publication changes (not databases, which never grant
+`view`). `project.publication_changed` was written in the release that adds it, without the
+read-only release of design 12.7 (backlog P-190). Migration 0039 (`project_publications` app
+access record). V-1b adds `database` items (live non-branch databases with a non-empty
+`public_schema` of existing tables or views) using the non-inheriting `public_schema_reader`
+relation (`read_public_schema`, never part of `view`, `query_read` or `parent->view`, so branches
+never inherit access and tenant guests gain no `Role::View`) and the additive read-only endpoint
+`queryPublicDatabase` (`POST /v1/public/tenants/{tenant_id}/databases/{node_id}/query`) with
+personal/secret columns always shown as hidden markers, non-public tables/catalogs refused, short
+timeout (2 s), row cap (100), per-visitor and per-database rate limits, and a short cache (5 s).
 
 ## Apps calling apps (design 9.10)
 
@@ -1820,8 +1826,9 @@ After:       restricted folders (decision 8), W-1, C-4; the narrower V-1a (items
 ```
 
 V-1a is built (run 27, migration 0039) for app items; the two findings of run 26 (T-199) are
-closed. Databases wait for card V-1b (T-195); the rest of V-1 (folders, issues, repos) waits for
-restricted folders.
+closed. V-1b (run 31, no new migration) adds database public schemas via the non-inheriting
+`public_schema_reader` relation and `queryPublicDatabase`. The rest of V-1 (folders, issues,
+repos) waits for restricted folders.
 
 ```markdown
 ID:          M-2a

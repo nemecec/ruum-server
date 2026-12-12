@@ -102,6 +102,13 @@ pub fn public_viewer(node: NodeId, subject: SubjectRef) -> Relationship {
     rel(ObjectRef::node(node), "viewer", subject)
 }
 
+/// `node:N#public_schema_reader@anonymous:*` or `node:N#public_schema_reader@user:*`: a
+/// non-inheriting public-schema read tuple on one published live database node, never granting
+/// `view` or `query_read` and never reaching branch children (card V-1b, design 9.9).
+pub fn public_schema_reader(node: NodeId, subject: SubjectRef) -> Relationship {
+    rel(ObjectRef::node(node), "public_schema_reader", subject)
+}
+
 /// `node:N#link_<viewer|commenter|editor>@share_link:S`.
 pub fn share_link(node: NodeId, link: ShareLinkId, role: ShareLinkRole) -> Relationship {
     rel(
