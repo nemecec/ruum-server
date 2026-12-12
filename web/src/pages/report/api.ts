@@ -150,32 +150,19 @@ export function generateHandoffState(): string {
   return btoa(bin).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '')
 }
 
-function readCookieValue(name: string): string | undefined {
-  if (typeof document === 'undefined') return undefined
-  return document.cookie
-    .split('; ')
-    .find((c) => c.startsWith(`${name}=`))
-    ?.slice(name.length + 1)
-}
-
-/** Sets `__Host-ruum_report_state` before navigating to the app origin's handoff endpoint. */
+/**
+ * Sets `__Host-ruum_report_state` before navigating to the app origin's handoff endpoint. A
+ * `__Host-` cookie needs `Secure`; browsers accept that on `https:` and on `http://localhost`.
+ */
 export function setHandoffStateCookie(state: string): void {
   if (typeof document === 'undefined') return
-  const secure = `${REPORT_STATE_COOKIE}=${state}; Path=/; Secure; SameSite=Strict; Max-Age=120`
-  document.cookie = secure
-  // On non-HTTPS local test environments (jsdom), tough-cookie drops `Secure` cookies on `http://`.
-  if (window.location.protocol !== 'https:' && readCookieValue(REPORT_STATE_COOKIE) !== state) {
-    document.cookie = `${REPORT_STATE_COOKIE}=${state}; Path=/; SameSite=Strict; Max-Age=120`
-  }
+  document.cookie = `${REPORT_STATE_COOKIE}=${state}; Path=/; Secure; SameSite=Strict; Max-Age=120`
 }
 
 /** Clears `__Host-ruum_report_state` (for example after an invalid or failed handoff). */
 export function clearHandoffStateCookie(): void {
   if (typeof document === 'undefined') return
   document.cookie = `${REPORT_STATE_COOKIE}=; Path=/; Secure; SameSite=Strict; Max-Age=0`
-  if (window.location.protocol !== 'https:') {
-    document.cookie = `${REPORT_STATE_COOKIE}=; Path=/; SameSite=Strict; Max-Age=0`
-  }
 }
 
 /** The top-level handoff URL on the app origin (`GET /.ruum/v1/reports/handoff?state=...`). */

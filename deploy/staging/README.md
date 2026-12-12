@@ -1204,15 +1204,14 @@ Before turning the widget on for a test app on staging:
 1. **Gateway telemetry credential (backlog O-65):** mount the shared token file as
    `RUUM_GATEWAY_TELEMETRY_TOKEN_FILE` on `ruum-gateway` (and the matching server setting); without
    it, the gateway fails closed (`503`) on `/.ruum-report/v1/*`.
-2. **Replica note (backlog T-235):** handoff codes and report sessions live in each gateway
-   process's memory today, and `ruum-gateway` runs two replicas on staging. Sticky routing for
-   `/.ruum-report/` (or shared session storage) is required before enabling the widget with more
-   than one replica; for a single-app test, either route to one replica or wait for T-235.
+2. **Replica note (backlog T-235):** handoff codes and report sessions live in the memory of each
+   gateway process, and the chart runs at least two `ruum-gateway` replicas. A handoff code made
+   on one replica is unknown to the other, so about half of the handoffs fail until T-235 moves
+   them to a shared store. Expect retries in a test, or test on the laptop stack.
 3. **Enable the chart switch:** deploy with `reports.widgetEnabled: true` in the values file
    (sets `RUUM_GATEWAY_REPORTS_WIDGET_ENABLED=on`).
-4. **Enable the widget on the test app:** for `platform` apps `report_widget.enabled` defaults to
-   `true`; for `public` apps, a manager turns on **"Report a problem" button** in the app's
-   **Settings** tab (`PATCH /v1/apps/<app_id>/settings`).
+4. **Check the widget setting of the test app:** `report_widget.enabled` (default `true`) in the
+   app's **Settings** tab (`updateAppSettings`).
 5. **Turn it back off** after the test by deploying with `reports.widgetEnabled: false`.
 
 ## Costs

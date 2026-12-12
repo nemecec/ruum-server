@@ -58,7 +58,7 @@ function statusBadgeTone(status: IssueReceipt['status']): BadgeTone {
       return 'success'
     case 'in_progress':
     case 'regressed':
-      return 'info'
+      return 'primary'
     default:
       return 'neutral'
   }
@@ -364,7 +364,7 @@ function ReceiptView({
                   <Row justify="between" gap={2}>
                     <Row gap={2}>
                       <Code>{c.field}</Code>
-                      <Badge tone={c.choice === 'include' ? 'info' : 'neutral'}>
+                      <Badge tone={c.choice === 'include' ? 'primary' : 'neutral'}>
                         {t('receipt.choice.label', { choice: c.choice })}
                       </Badge>
                     </Row>

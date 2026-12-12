@@ -164,6 +164,16 @@ export function ReportPage() {
   })
 
   const startedRef = useRef(false)
+  // Whether the page is still shown. The redemption must survive the effect's re-run after
+  // `navigate('/report')` (and StrictMode's second run): the code is spent on the first try, so a
+  // cancelled first answer would leave the page waiting forever.
+  const mountedRef = useRef(true)
+  useEffect(() => {
+    mountedRef.current = true
+    return () => {
+      mountedRef.current = false
+    }
+  }, [])
 
   const beginHandoff = useCallback((origin: string, ctx: StoredHandoffCtx) => {
     saveHandoffCtx(ctx)
@@ -194,14 +204,13 @@ export function ReportPage() {
         return
       }
 
-      let cancelled = false
       void createReportSession(code, handoffState).then(
         (session) => {
-          if (!cancelled) setState({ step: 'ready', session, initialCtx })
+          if (mountedRef.current) setState({ step: 'ready', session, initialCtx })
         },
         (err) => {
           clearHandoffStateCookie()
-          if (cancelled) return
+          if (!mountedRef.current) return
           if (err instanceof RuumApiError) {
             if (err.status === 400 || err.status === 401 || err.status === 403) {
               setState({ step: 'ended' })
@@ -215,9 +224,7 @@ export function ReportPage() {
           setState({ step: 'failed', error: err })
         },
       )
-      return () => {
-        cancelled = true
-      }
+      return
     }
 
     if (state.step === 'starting') {
@@ -371,6 +378,15 @@ function ReportForm({
   const [busy, setBusy] = useState(false)
   const [submitError, setSubmitError] = useState<unknown>()
 
+  // The parent passes new callbacks on each render; the preview must not load again for that
+  // (each load counts against the session's preview limit).
+  const onEndedRef = useRef(onEnded)
+  const onRateLimitedRef = useRef(onRateLimited)
+  useEffect(() => {
+    onEndedRef.current = onEnded
+    onRateLimitedRef.current = onRateLimited
+  })
+
   const loadPreview = useCallback(() => {
     setPreviewLoading(true)
     setPreviewError(undefined)
@@ -396,11 +412,11 @@ function ReportForm({
         setPreviewLoading(false)
         if (err instanceof RuumApiError) {
           if (err.status === 401 || err.status === 403) {
-            onEnded()
+            onEndedRef.current()
             return
           }
           if (err.status === 429) {
-            onRateLimited()
+            onRateLimitedRef.current()
             return
           }
         }
@@ -410,7 +426,7 @@ function ReportForm({
     return () => {
       cancelled = true
     }
-  }, [session.csrf_token, onEnded, onRateLimited])
+  }, [session.csrf_token])
 
   useEffect(() => loadPreview(), [loadPreview])
 

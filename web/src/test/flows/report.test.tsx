@@ -1,3 +1,5 @@
+// @vitest-environment-options {"url": "https://ruum.localhost/"}
+// The report origin uses `__Host-` cookies, which need a secure origin (jsdom's default is http).
 import { screen, waitFor, within } from '@testing-library/react'
 import { http, HttpResponse } from 'msw'
 import { afterEach, describe, expect, it, vi } from 'vitest'
@@ -10,11 +12,11 @@ import { renderApp, team } from '../render'
 import { recordRequests } from '../requests'
 
 function setStateCookie(state = DEMO_REPORT_STATE) {
-  document.cookie = `${REPORT_STATE_COOKIE}=${state}; Path=/`
+  document.cookie = `${REPORT_STATE_COOKIE}=${state}; Path=/; Secure`
 }
 
 function clearStateCookie() {
-  document.cookie = `${REPORT_STATE_COOKIE}=; Path=/; Max-Age=0`
+  document.cookie = `${REPORT_STATE_COOKIE}=; Path=/; Secure; Max-Age=0`
 }
 
 afterEach(() => {

@@ -132,32 +132,37 @@ All ports bind to `127.0.0.1`. The stack does not use 5433, 8080, 8787 or 8788 (
   `/report/*` and `/r` get `Referrer-Policy: no-referrer` and
   `Content-Security-Policy: frame-ancestors 'none'`. If an upstream does not run, Caddy answers 502
   with a short message. The other `*.ruumapps.localhost` hosts answer 503 until the app gateway
-  block is wired.
-
-### Turning the report widget on for a test app (laptop)
-
-The report widget button in `/.ruum/v1/script.js` stays **off by default**
-(`RUUM_GATEWAY_REPORTS_WIDGET_ENABLED=off`). To test the full report flow on a laptop app:
-
-1. Start `ruum-server` with an internal listener (`RUUM_INTERNAL_BIND=127.0.0.1:8493`) and a
-   browser telemetry token file (`RUUM_GATEWAY_TELEMETRY_TOKEN_FILE` shared with the gateway).
-2. Start `ruum-gateway` on port 8494 (`RUUM_GATEWAY_BIND=127.0.0.1:8494`) with:
-   - `RUUM_GATEWAY_REPORTS_WIDGET_ENABLED=on`
-   - `RUUM_GATEWAY_REPORT_ORIGIN=https://ruum.localhost` (or `http://localhost:5173` when using
-     Vite directly, which also proxies `/.ruum-report/*` to `RUUM_GATEWAY_URL`, default
-     `http://127.0.0.1:8494`)
-   - `RUUM_GATEWAY_TELEMETRY_TOKEN_FILE=<path to token file>`
-3. Recreate Caddy if you changed `deploy/dev/caddy/Caddyfile` (`docker compose -f deploy/dev/docker-compose.yml up -d caddy`).
-4. In the test app's **Settings** tab (or `PATCH /v1/apps/<app_id>/settings`), make sure
-   `report_widget.enabled` is `true` (on by default for `platform` apps; off by default for
-   `public` apps until a manager turns it on). Load the app with `<script src="/.ruum/v1/script.js"></script>`
-   and click **Report a problem**.
+  is routed there (step 3).
 - **Forgejo**: only with `--step4`. It uses SQLite for now; step 4 decides the database.
 - **oidc-mock**: only with `--sso-mock`. `mock-oauth2-server` of NAV, for automated tests of
   sign-in through an external provider. See "Sign-in providers".
 
 Memory limits: Postgres 1 GB, postgres-data and Zitadel 768 MB each, SpiceDB, Garage, NATS, OpenBao and litestream 256 MB each,
 Mailpit and Caddy 128 MB each, Forgejo 512 MB, oidc-mock 256 MB. When idle, the stack uses about 350 MB.
+
+### Turning the report widget on for a test app (laptop)
+
+The report widget button in `/.ruum/v1/script.js` stays **off by default**
+(`RUUM_GATEWAY_REPORTS_WIDGET_ENABLED=off`). To test the full report flow on a laptop app:
+
+1. Start `ruum-server` with an internal listener (`RUUM_INTERNAL_BIND=127.0.0.1:8493`) and the
+   gateway credential file (`RUUM_GATEWAY_TELEMETRY_TOKEN_FILE`, the same file as the gateway's).
+2. Start `ruum-gateway` on port 8494 (`RUUM_GATEWAY_BIND=127.0.0.1:8494`,
+   `RUUM_GATEWAY_INTERNAL_URL=http://127.0.0.1:8493`) with:
+   - `RUUM_GATEWAY_REPORTS_WIDGET_ENABLED=on`
+   - `RUUM_GATEWAY_REPORT_ORIGIN=https://ruum.localhost` (or `http://localhost:5173` when you use
+     Vite directly; Vite also proxies `/.ruum-report/*` to `RUUM_GATEWAY_URL`, default
+     `http://127.0.0.1:8494`)
+   - `RUUM_GATEWAY_TELEMETRY_TOKEN_FILE=<path to the token file>`
+   Without the token file the report paths answer `503` (fail closed).
+3. Recreate Caddy after a change of `deploy/dev/caddy/Caddyfile`
+   (`docker compose -f deploy/dev/docker-compose.yml up -d caddy`). The app host must reach the
+   gateway too: the `*.ruumapps.localhost` block answers 503 today, so point it at the gateway
+   (`reverse_proxy {$RUUM_GATEWAY_UPSTREAM:host.docker.internal:8494}`) in a local edit.
+4. In the test app's **Settings** tab (or `updateAppSettings`), make sure
+   `report_widget.enabled` is `true`. Load a page of the app that includes
+   `<script src="/.ruum/v1/script.js"></script>` and click **Report a problem**.
+5. Set `RUUM_GATEWAY_REPORTS_WIDGET_ENABLED=off` again after the test.
 
 ## SQLite storage
 
