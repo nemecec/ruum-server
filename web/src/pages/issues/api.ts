@@ -17,6 +17,8 @@ export type IssueEvent = Schemas['IssueEvent']
 export type IssueWrite = Schemas['IssueWrite']
 export type CreateIssueRequest = Schemas['CreateIssueRequest']
 export type UpdateIssueRequest = Schemas['UpdateIssueRequest']
+export type CreateRevealRequestRequest = Schemas['CreateRevealRequestRequest']
+export type RevealRequest = Schemas['RevealRequest']
 export type Template = Schemas['Template']
 export type Node = Schemas['Node']
 
@@ -105,6 +107,16 @@ export function listIssueEvents(issueId: string, cursor?: string, limit = 20) {
         path: { node_id: issueId },
         query: { ...(cursor ? { cursor } : {}), limit },
       },
+    }),
+  )
+}
+
+/** Asks the reporter of a report issue to reveal named `personal` fields (`createIssueRevealRequest`). */
+export function createIssueRevealRequest(issueId: string, body: CreateRevealRequestRequest) {
+  return unwrap(
+    client.POST('/v1/issues/{node_id}/reveal-requests', {
+      params: { path: { node_id: issueId } },
+      body,
     }),
   )
 }

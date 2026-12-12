@@ -20,6 +20,7 @@ import {
   Breadcrumbs,
   Button,
   Card,
+  Checkbox,
   Code,
   Crumb,
   CurrentCrumb,
@@ -27,6 +28,7 @@ import {
   Fact,
   Facts,
   Field,
+  Fieldset,
   List,
   ListEmpty,
   ListRow,
@@ -53,6 +55,7 @@ import {
 import { getApp } from '../apps/api'
 import { loadAncestors } from '../files/api'
 import {
+  createIssueRevealRequest,
   getIssue,
   issuePath,
   issuesPath,
@@ -385,6 +388,12 @@ function IssueDetail({ issue, tenantId, onReload }: { issue: Issue; tenantId: st
             </Fact>
           )}
 
+          {issue.content.links.error_reference && (
+            <Fact label={t('issues.field.errorReference')}>
+              <Code>{issue.content.links.error_reference}</Code>
+            </Fact>
+          )}
+
           <Fact label={t('issues.field.updated')}>
             <span title={formatDate(issue.node.updated_at)}>{formatWhen(issue.node.updated_at)}</span>
             {' · '}
@@ -422,8 +431,8 @@ function IssueDetail({ issue, tenantId, onReload }: { issue: Issue; tenantId: st
       )}
 
       {/* Report attachments are only present when the API returned `report` (requires `edit`).
-          Reveal requests belong to cards X-2 / U-4b; this card never tries to reveal hidden fields. */}
-      {issue.report && <IssueReportCard report={issue.report} />}
+          Editors may ask the reporter to reveal pseudonymised fields while the raw copy exists (X-2 / U-4b). */}
+      {issue.report && <IssueReportCard issueId={issue.node.id} report={issue.report} editable={editable} />}
 
       <IssueEventsSection issue={issue} editable={editable} />
     </Stack>
@@ -593,43 +602,174 @@ function EditIssueCard(props: {
   )
 }
 
-function IssueReportCard({ report }: { report: NonNullable<Issue['report']> }) {
+function revealRequestErrorText(err: unknown, fields: string[]): string | undefined {
+  if (!(err instanceof RuumApiError)) return undefined
+  if (err.code === 'conflict') {
+    if (err.hint === 'field_refused') return t('issues.report.ask.refused', { fields: fields.join(', ') })
+    if (err.hint === 'raw_copy_gone') return t('issues.report.ask.gone')
+    if (err.hint === 'field_removed') return t('issues.report.ask.removed')
+    if (err.hint === 'field_already_included') return t('issues.report.ask.alreadyIncluded')
+  }
+  return undefined
+}
+
+function IssueReportCard({
+  issueId,
+  report,
+  editable,
+}: {
+  issueId: string
+  report: NonNullable<Issue['report']>
+  editable: boolean
+}) {
+  const { toast } = useToast()
+  const askableFields = report.choices.filter((c) => c.choice === 'pseudonymise').map((c) => c.field)
+  const rawCopyActive = Boolean(report.raw_copy_until && Date.parse(report.raw_copy_until) > Date.now())
+  const canAsk = editable && rawCopyActive && askableFields.length > 0
+
+  const [asking, setAsking] = useState(false)
+  const [selected, setSelected] = useState<string[]>([])
+  const [reason, setReason] = useState('')
+  const [busy, setBusy] = useState(false)
+  const [error, setError] = useState<unknown>()
+  const [lastAsked, setLastAsked] = useState<string[]>([])
+
+  function toggleField(field: string) {
+    setSelected((prev) => (prev.includes(field) ? prev.filter((f) => f !== field) : [...prev, field]))
+  }
+
+  async function submitAsk(e: FormEvent) {
+    e.preventDefault()
+    const cleanReason = reason.trim()
+    if (selected.length === 0 || !cleanReason) return
+    setBusy(true)
+    setError(undefined)
+    setLastAsked(selected)
+    try {
+      await createIssueRevealRequest(issueId, { fields: selected, reason: cleanReason })
+      toast(t('issues.report.ask.sent', { fields: selected.join(', ') }))
+      setAsking(false)
+      setSelected([])
+      setReason('')
+    } catch (err) {
+      setError(err)
+    } finally {
+      setBusy(false)
+    }
+  }
+
   return (
     <Card aria-labelledby="issue-report-heading">
-      <h2 id="issue-report-heading">{t('issues.report.heading')}</h2>
-      <Facts>
-        <Fact label={t('issues.report.reporter')}>
-          <PseudonymChip pseudonym={report.reporter.pseudonym} />
-        </Fact>
-        {report.route && (
-          <Fact label={t('issues.report.route')}>
-            <Code>{report.route}</Code>
+      <Stack gap={3}>
+        <Toolbar>
+          <h2 id="issue-report-heading">{t('issues.report.heading')}</h2>
+          {canAsk && (
+            <Button
+              size="sm"
+              disabled={busy}
+              onClick={() => {
+                setAsking((v) => !v)
+                setError(undefined)
+              }}
+            >
+              {asking ? t('common.cancel') : t('issues.report.ask.button')}
+            </Button>
+          )}
+        </Toolbar>
+        <Facts>
+          <Fact label={t('issues.report.reporter')}>
+            <PseudonymChip pseudonym={report.reporter.pseudonym} />
           </Fact>
+          {report.route && (
+            <Fact label={t('issues.report.route')}>
+              <Code>{report.route}</Code>
+            </Fact>
+          )}
+          {report.browser && <Fact label={t('issues.report.browser')}>{report.browser}</Fact>}
+          {report.screen && <Fact label={t('issues.report.screen')}>{report.screen}</Fact>}
+          <Fact label={t('issues.report.records')}>{t('issues.report.recordsCount', { n: report.records })}</Fact>
+        </Facts>
+        {report.choices.length > 0 && (
+          <Stack gap={2}>
+            <Text weight="strong" size="sm">
+              {t('issues.report.choicesHeading')}
+            </Text>
+            <List>
+              {report.choices.map((c) => (
+                <ListRow key={c.field}>
+                  <Code>{c.field}</Code>
+                  <Badge tone="neutral">{t('issues.report.choice', { choice: c.choice })}</Badge>
+                </ListRow>
+              ))}
+            </List>
+          </Stack>
         )}
-        {report.browser && <Fact label={t('issues.report.browser')}>{report.browser}</Fact>}
-        {report.screen && <Fact label={t('issues.report.screen')}>{report.screen}</Fact>}
-        <Fact label={t('issues.report.records')}>{t('issues.report.recordsCount', { n: report.records })}</Fact>
-      </Facts>
-      {report.choices.length > 0 && (
-        <Stack gap={2}>
-          <Text weight="strong" size="sm">
-            {t('issues.report.choicesHeading')}
+        {report.revealed && report.revealed.length > 0 && (
+          <Stack gap={2}>
+            <Text weight="strong" size="sm">
+              {t('issues.report.revealedHeading')}
+            </Text>
+            <List>
+              {report.revealed.map((item) => (
+                <ListRow key={item.field} block>
+                  <Code>{item.field}</Code>
+                  <Row gap={2}>
+                    {item.values.map((val, idx) => (
+                      <IssueFieldValue key={idx} value={val} />
+                    ))}
+                  </Row>
+                </ListRow>
+              ))}
+            </List>
+          </Stack>
+        )}
+        {asking && canAsk && (
+          <Stack as="form" gap={3} onSubmit={(e) => void submitAsk(e)}>
+            <Fieldset plain legend={t('issues.report.ask.fieldsLabel')}>
+              <Stack gap={2}>
+                {askableFields.map((field) => (
+                  <Checkbox
+                    key={field}
+                    label={<Code>{field}</Code>}
+                    checked={selected.includes(field)}
+                    disabled={busy}
+                    onChange={() => toggleField(field)}
+                  />
+                ))}
+              </Stack>
+            </Fieldset>
+            <Field label={t('issues.report.ask.reasonLabel')} hint={t('issues.report.ask.reasonHint')}>
+              <TextArea
+                required
+                rows={3}
+                maxLength={500}
+                value={reason}
+                disabled={busy}
+                onChange={(e) => setReason(e.target.value)}
+              />
+            </Field>
+            {error !== undefined && <ErrorNote error={error} text={revealRequestErrorText(error, lastAsked)} />}
+            <Actions>
+              <Button onClick={() => setAsking(false)} disabled={busy}>
+                {t('common.cancel')}
+              </Button>
+              <Button
+                type="submit"
+                variant="primary"
+                disabled={busy || selected.length === 0 || !reason.trim()}
+                busy={busy}
+              >
+                {t('issues.report.ask.send')}
+              </Button>
+            </Actions>
+          </Stack>
+        )}
+        {report.raw_copy_until && (
+          <Text tone="muted" size="sm">
+            {t('issues.report.rawCopyUntil', { date: formatDay(report.raw_copy_until) })}
           </Text>
-          <List>
-            {report.choices.map((c) => (
-              <ListRow key={c.field}>
-                <Code>{c.field}</Code>
-                <Badge tone="neutral">{t('issues.report.choice', { choice: c.choice })}</Badge>
-              </ListRow>
-            ))}
-          </List>
-        </Stack>
-      )}
-      {report.raw_copy_until && (
-        <Text tone="muted" size="sm">
-          {t('issues.report.rawCopyUntil', { date: formatDay(report.raw_copy_until) })}
-        </Text>
-      )}
+        )}
+      </Stack>
     </Card>
   )
 }

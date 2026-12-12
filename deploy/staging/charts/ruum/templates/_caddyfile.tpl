@@ -43,7 +43,7 @@
 		# saw it is not locked out for a year.
 		Strict-Transport-Security "max-age={{ if eq .Values.acme.issuer "letsencrypt-staging" }}300{{ else }}31536000{{ end }}; includeSubDomains"
 		X-Content-Type-Options nosniff
-		Referrer-Policy strict-origin-when-cross-origin
+		?Referrer-Policy strict-origin-when-cross-origin
 		-Server
 	}
 }
@@ -61,8 +61,23 @@
 	handle @server {
 		reverse_proxy ruum-server.ruum.svc.cluster.local:8491
 	}
+{{- if include "ruum.apps" . }}
+	# The report origin (cards G-4, U-4b, backlog T-238): /.ruum-report/* on the platform origin
+	# goes to the app gateway, which holds the report session cookie and CSRF check (and sets
+	# Referrer-Policy: no-referrer, Cache-Control: no-store, frame-ancestors 'none').
+	@report path /.ruum-report/*
+	handle @report {
+		reverse_proxy ruum-gateway.ruum.svc.cluster.local:8494
+	}
+{{- end }}
 	handle {
 		root * /srv
+		# Report and receipt pages must never be framed and never send a Referer (backlog P-201).
+		@report_pages path /report /report/* /r
+		header @report_pages {
+			Referrer-Policy no-referrer
+			Content-Security-Policy "frame-ancestors 'none'"
+		}
 		# Card APP-1 (design 12.7, the reload notice): index.html, /version.json and every page
 		# address are checked with the edge on each load (no-cache), so an open tab sees a new
 		# release. Only the files under /assets/ that exist carry a content hash in their name

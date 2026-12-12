@@ -22,6 +22,9 @@ import { IssuesPage } from '../pages/issues/IssuesPage'
 import { NotFoundPage } from '../pages/NotFound'
 import { OAuthConsentPage } from '../pages/OAuthConsent'
 import { PlatformPage } from '../pages/platform/PlatformPage'
+import { IssueRedirectPage } from '../pages/report/IssueRedirectPage'
+import { ReceiptPage } from '../pages/report/ReceiptPage'
+import { ReportPage } from '../pages/report/ReportPage'
 import { ShareLinkPage } from '../pages/share/ShareLinkPage'
 import { SignInPage } from '../pages/SignIn'
 import { TemplatesPage } from '../pages/templates/TemplatesPage'
@@ -43,6 +46,14 @@ export const routes: RouteObject[] = [
       { path: '/signin', element: <SignInPage /> },
       // A share link (`<public_url>/s#<token>`): no sign-in, the reduced shell.
       { path: '/s', element: <ShareLinkPage /> },
+      // The report origin (`/report` and `/report/callback`, card U-4b): no sign-in, top-level window.
+      {
+        path: '/report',
+        element: <ReportPage />,
+        children: [{ path: 'callback', element: null }],
+      },
+      // A report receipt (`/r#<token>`, card U-4b): token stays in the fragment, no sign-in.
+      { path: '/r', element: <ReceiptPage /> },
       {
         element: (
           <RequireSession>
@@ -59,6 +70,8 @@ export const routes: RouteObject[] = [
           { path: 'settings', element: <SectionRedirect to={['admin', 'policy']} /> },
           // The Ruum admin console (card ADMIN-1): the address in the staging steps.
           { path: 'platform', element: <SectionRedirect to={['platform']} /> },
+          // A report confirmation link for a signed-in reporter who can see the issue (card U-4b).
+          { path: 'issues/:issueId', element: <IssueRedirectPage /> },
           { path: 'oauth/consent', element: <OAuthConsentPage /> },
           { path: 'invitations/accept', element: <AcceptInvitationPage /> },
           {

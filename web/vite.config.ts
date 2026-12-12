@@ -17,6 +17,7 @@ import { mockAuth } from './mock-auth.ts'
 // client. Start the server with `RUUM_OIDC_REDIRECT_URI=http://localhost:5173/auth/callback`; Vite
 // forwards that path to `loginCallback` (`/v1/auth/callback`). See README.md.
 const api = process.env.RUUM_API_URL ?? 'http://127.0.0.1:8490'
+const gateway = process.env.RUUM_GATEWAY_URL ?? 'http://127.0.0.1:8494'
 const port = Number(process.env.RUUM_WEB_PORT ?? 5173)
 
 /** The proxy settings of one path of the API. */
@@ -39,6 +40,17 @@ function toServer(extra: ProxyOptions = {}): ProxyOptions {
       })
     },
     ...extra,
+  }
+}
+
+/** Proxy settings for the gateway's report origin (`/.ruum-report/*`, backlog T-238). */
+function toGateway(): ProxyOptions {
+  return {
+    target: gateway,
+    // Keep the platform Host header (`ruum.localhost` / `localhost`): the gateway checks it
+    // against `RUUM_GATEWAY_REPORT_ORIGIN`, and keep `Secure` on `__Host-ruum_report`.
+    changeOrigin: false,
+    secure: false,
   }
 }
 
@@ -93,6 +105,7 @@ export default defineConfig(({ mode }) => {
             '/mcp': toServer(),
             '/healthz': toServer(),
             '/.well-known': toServer(),
+            '/.ruum-report': toGateway(),
             '/auth/callback': toServer({ rewrite: (path) => `/v1${path}` }),
           },
     },
@@ -104,6 +117,7 @@ export default defineConfig(({ mode }) => {
             '/v1': toServer(),
             '/healthz': toServer(),
             '/.well-known': toServer(),
+            '/.ruum-report': toGateway(),
             '/auth/callback': toServer({ rewrite: (path) => `/v1${path}` }),
           },
     },

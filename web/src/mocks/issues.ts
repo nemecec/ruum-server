@@ -25,6 +25,18 @@ export const issueIds = {
   feature: '0190a000-0000-7000-8000-000000000f13',
   event1: '0190a000-0000-7000-8000-000000000f21',
   event2: '0190a000-0000-7000-8000-000000000f22',
+  revealReq: '0190a000-0000-7000-8000-000000000f31',
+}
+
+/** Seeded receipt token for `issueIds.report` (`/r#<token>`, card U-4b). */
+export const demoReceiptToken = 'ruum_rcpt_demo_receipt_token_0123456789abcdef'
+
+type StoredRevealRequest = {
+  id: string
+  fields: { field: string; state: 'pending' | 'allowed' | 'refused' }[]
+  reason: string
+  created_at: string
+  decided_at: string | null
 }
 
 type StoredIssue = {
@@ -34,6 +46,12 @@ type StoredIssue = {
   counts: IssueCounts | null
   report: IssueReport | null
   events: IssueEvent[]
+  /** Reporter-authored title kept for the receipt (never later edits by the team). */
+  reportTitle?: string
+  receiptToken?: string | null
+  refusedFields?: string[]
+  revealRequests?: StoredRevealRequest[]
+  rawValues?: Record<string, string[]>
 }
 
 const t0 = '2026-11-05T14:00:00Z'
@@ -355,10 +373,27 @@ function seed(): Map<string, StoredIssue> {
       choices: [
         { field: 'email', choice: 'pseudonymise' },
         { field: 'name', choice: 'remove' },
+        { field: 'order_id', choice: 'pseudonymise' },
       ],
-      raw_copy_until: '2026-12-06T10:00:00Z',
+      raw_copy_until: new Date(Date.now() + 14 * 86_400_000).toISOString(),
     },
     events: [],
+    reportTitle: repTitle,
+    receiptToken: demoReceiptToken,
+    refusedFields: [],
+    revealRequests: [
+      {
+        id: issueIds.revealReq,
+        fields: [{ field: 'email', state: 'pending' }],
+        reason: 'We could not find which account ran into the blank card.',
+        created_at: t2,
+        decided_at: null,
+      },
+    ],
+    rawValues: {
+      email: ['helena@example.com'],
+      order_id: ['ORD-42'],
+    },
   }
 
   const featStored: StoredIssue = {
@@ -419,6 +454,11 @@ export function addMockIssue(opts: {
   counts?: IssueCounts | null
   report?: IssueReport | null
   events?: IssueEvent[]
+  reportTitle?: string
+  receiptToken?: string | null
+  refusedFields?: string[]
+  revealRequests?: StoredRevealRequest[]
+  rawValues?: Record<string, string[]>
 }): StoredIssue {
   const id = opts.id ?? newId()
   const tenant = opts.tenant ?? ids.team
@@ -432,9 +472,50 @@ export function addMockIssue(opts: {
     counts: opts.counts ?? null,
     report: opts.report ?? null,
     events: opts.events ?? [],
+    reportTitle: opts.reportTitle ?? opts.content.title,
+    receiptToken: opts.receiptToken ?? null,
+    refusedFields: opts.refusedFields ?? [],
+    revealRequests: opts.revealRequests ?? [],
+    rawValues: opts.rawValues ?? {},
   }
   store().set(id, stored)
   return stored
+}
+
+/** Builds `IssueReceipt` for a stored report issue (card X-2). */
+function toReceiptView(stored: StoredIssue): Schemas['IssueReceipt'] {
+  const report = stored.report
+  const nowMs = Date.now()
+  const rawCopyUntil =
+    report?.raw_copy_until && Date.parse(report.raw_copy_until) > nowMs ? report.raw_copy_until : null
+  const openRequests = (stored.revealRequests ?? [])
+    .filter((r) => !r.decided_at)
+    .map((r) => ({
+      id: r.id,
+      fields: r.fields.map((f) => ({ ...f })),
+      reason: r.reason,
+      created_at: r.created_at,
+    }))
+  return {
+    issue_title: stored.reportTitle ?? stored.content.title,
+    status: stored.content.status,
+    choices: (report?.choices ?? []).map((c) => ({ ...c })),
+    reveal_requests: openRequests,
+    raw_copy_until: rawCopyUntil,
+  }
+}
+
+function findByReceiptToken(token: string): StoredIssue {
+  if (token.length < 20 || token.length > 200) {
+    throw new Fail(404, 'not_found', 'Issue receipt not found.')
+  }
+  for (const stored of store().values()) {
+    if (stored.receiptToken !== token) continue
+    const node = db.nodes.find((n) => n.id === stored.nodeId && n.tenant_id === stored.tenant && !n.trashed_at)
+    if (!node || !stored.report) break
+    return stored
+  }
+  throw new Fail(404, 'not_found', 'Issue receipt not found.')
 }
 
 function isInside(nodeId: string, ancestorId: string, tenant: string): boolean {
@@ -679,4 +760,137 @@ export const issueHandlers: HttpHandler[] = [
     const p = page(stored.events, query)
     return { ...p, content_trust: 'untrusted' as const }
   }),
+
+  // ------------------------------------------------------------------ createIssueRevealRequest (X-2)
+  route(
+    'post',
+    '/v1/issues/{node_id}/reveal-requests',
+    ({ params, body, tenant }) => {
+      const node = findNode(params.node_id, tenant)
+      const stored = store().get(node.id)
+      if (!stored || stored.tenant !== tenant || node.trashed_at) throw new Fail(404, 'not_found', 'Issue not found.')
+      if (roleRank(node.my_role) < 3) throw new Fail(403, 'permission_denied', 'Asking for details needs edit access.')
+      const report = stored.report
+      if (!report) throw new Fail(409, 'conflict', 'This issue is not a user report.', 'not_a_report')
+      const reason = body.reason.trim()
+      if (!reason || reason.length > 500) throw new Fail(422, 'validation_failed', 'Reason is 1 to 500 characters.')
+      if (!body.fields.length || body.fields.length > 50) {
+        throw new Fail(422, 'validation_failed', 'fields must have 1 to 50 entries.')
+      }
+      const seen = new Set<string>()
+      for (const f of body.fields) {
+        if (seen.has(f)) throw new Fail(422, 'validation_failed', 'Duplicate field name.')
+        seen.add(f)
+        const choice = report.choices.find((c) => c.field === f)
+        if (!choice) throw new Fail(422, 'validation_failed', 'Every field must be a personal field of the report.')
+        if ((stored.refusedFields ?? []).includes(f)) {
+          throw new Fail(409, 'conflict', 'The reporter refused one or more of these fields.', 'field_refused')
+        }
+        if (choice.choice === 'remove') {
+          throw new Fail(409, 'conflict', 'The reporter removed one or more of these fields.', 'field_removed')
+        }
+        if (choice.choice === 'include') {
+          throw new Fail(409, 'conflict', 'One or more of these fields are already included.', 'field_already_included')
+        }
+      }
+      if (!report.raw_copy_until || Date.parse(report.raw_copy_until) <= Date.now()) {
+        throw new Fail(409, 'conflict', 'The raw copy is gone.', 'raw_copy_gone')
+      }
+      const req: StoredRevealRequest = {
+        id: newId(),
+        fields: [...body.fields].sort().map((field) => ({ field, state: 'pending' })),
+        reason,
+        created_at: now(),
+        decided_at: null,
+      }
+      stored.revealRequests = [...(stored.revealRequests ?? []), req]
+      record('issue.reveal_requested', node.id, tenant, { request_id: req.id, fields: body.fields })
+      return {
+        id: req.id,
+        issue_id: node.id,
+        fields: req.fields,
+        reason: req.reason,
+        requested_by: byUser(),
+        created_at: req.created_at,
+      }
+    },
+    { status: 201 },
+  ),
+
+  // ------------------------------------------------------------------ resolveIssueReceipt (X-2)
+  route(
+    'post',
+    '/v1/issue-receipts/resolve',
+    ({ body }) => {
+      const stored = findByReceiptToken(body.token)
+      return toReceiptView(stored)
+    },
+    { public: true },
+  ),
+
+  // ------------------------------------------------------------------ decideIssueReveal (X-2)
+  route(
+    'post',
+    '/v1/issue-receipts/decision',
+    ({ body }) => {
+      const stored = findByReceiptToken(body.token)
+      const report = stored.report!
+      if (!body.fields.length || body.fields.length > 50) {
+        throw new Fail(422, 'validation_failed', 'fields must have 1 to 50 entries.')
+      }
+      const seen = new Set<string>()
+      for (const d of body.fields) {
+        if (seen.has(d.field)) throw new Fail(422, 'validation_failed', 'Duplicate field name.')
+        seen.add(d.field)
+        const existing = report.choices.find((c) => c.field === d.field)
+        if (!existing) throw new Fail(422, 'validation_failed', 'Every field must be a personal field of the report.')
+        if (d.choice === 'allow' && existing.choice === 'remove') {
+          throw new Fail(409, 'conflict', 'This field was removed and cannot be recovered.', 'field_removed')
+        }
+      }
+      const targetReq = body.request_id
+        ? (stored.revealRequests ?? []).find((r) => r.id === body.request_id)
+        : undefined
+      if (body.request_id && !targetReq) {
+        throw new Fail(404, 'not_found', 'Reveal request not found.')
+      }
+      if (targetReq) {
+        for (const d of body.fields) {
+          if (!targetReq.fields.some((f) => f.field === d.field)) {
+            throw new Fail(422, 'validation_failed', 'Every field must belong to the named reveal request.')
+          }
+        }
+      }
+      const allowing = body.fields.some((d) => d.choice === 'allow')
+      if (allowing && (!report.raw_copy_until || Date.parse(report.raw_copy_until) <= Date.now())) {
+        throw new Fail(409, 'conflict', 'The raw copy is gone.', 'raw_copy_gone')
+      }
+      const refused = new Set(stored.refusedFields ?? [])
+      for (const d of body.fields) {
+        const entry = report.choices.find((c) => c.field === d.field)!
+        if (d.choice === 'allow') {
+          entry.choice = 'include'
+          refused.delete(d.field)
+          const rawVals = stored.rawValues?.[d.field] ?? [`revealed-${d.field}`]
+          const prevRevealed = report.revealed ?? []
+          const idx = prevRevealed.findIndex((r) => r.field === d.field)
+          if (idx >= 0) prevRevealed[idx] = { field: d.field, values: rawVals }
+          else prevRevealed.push({ field: d.field, values: rawVals })
+          report.revealed = prevRevealed
+        } else {
+          refused.add(d.field)
+        }
+        if (targetReq) {
+          const rf = targetReq.fields.find((f) => f.field === d.field)
+          if (rf) rf.state = d.choice === 'allow' ? 'allowed' : 'refused'
+        }
+      }
+      stored.refusedFields = [...refused]
+      if (targetReq && targetReq.fields.every((f) => f.state !== 'pending')) {
+        targetReq.decided_at = now()
+      }
+      return toReceiptView(stored)
+    },
+    { public: true },
+  ),
 ]

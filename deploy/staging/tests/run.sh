@@ -1446,7 +1446,17 @@ YAML
   grep -qF 'reverse_proxy ruum-gateway.ruum.svc.cluster.local:8494' "$TMP/apps-site" && grep -qF 'on_demand' "$TMP/apps-site" &&
     ok "the edge sends *.*.apps.staging.ruumapps.net to the gateway, with on-demand TLS" || bad "the apps site of the edge is missing or does not go to the gateway"
   grep -q 'Strict-Transport-Security\|platform_headers' "$TMP/apps-site" && bad "the edge adds HSTS on the apps site (the gateway sets it per app host, without includeSubDomains)" || ok "the edge adds no HSTS on the apps site (the gateway sets it per app host)"
-  [[ "$(grep -c 'ruum-gateway' "$TMP/Caddyfile-apps")" == 1 ]] && ok "only the apps site reaches the gateway" || bad "another site of the edge reaches the gateway"
+  # Card U-4b (backlog T-238): the public site also routes /.ruum-report/* to the gateway, and
+  # serves /report and /r with Referrer-Policy: no-referrer and frame-ancestors 'none'.
+  awk '/^staging\.ruum\.space \{$/ {on=1} on {print} on && /^\}$/ {exit}' "$TMP/Caddyfile-apps" >"$TMP/public-site"
+  grep -qF '@report path /.ruum-report/*' "$TMP/public-site" &&
+    grep -qF 'reverse_proxy ruum-gateway.ruum.svc.cluster.local:8494' "$TMP/public-site" &&
+    grep -qF '@report_pages path /report /report/* /r' "$TMP/public-site" &&
+    grep -qF 'Referrer-Policy no-referrer' "$TMP/public-site" &&
+    grep -qF 'Content-Security-Policy "frame-ancestors '\''none'\''"' "$TMP/public-site" &&
+    ok "the public site routes /.ruum-report/* to the gateway and hardens /report and /r (T-238, P-201)" ||
+    bad "the public site is missing the /.ruum-report/* route or /report /r security headers"
+  [[ "$(grep -c 'ruum-gateway' "$TMP/Caddyfile-apps")" == 2 ]] && ok "only the apps site and /.ruum-report/* on the public site reach the gateway" || bad "an unexpected site of the edge reaches the gateway"
   # The network policies of the app runtime (charts/platform).
   echo "== the app runtime (card I-6): network policies"
   P="$TMP/platform.yaml"

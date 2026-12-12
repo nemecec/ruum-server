@@ -1191,6 +1191,30 @@ certificate issuance need one host on a domain the person owns:
    and a flattened `CNAME` (ALIAS) fails the check. A host can have at most 237 characters, so
    that `_ruum-challenge.<host>` is a valid DNS name.
 
+## Turning the report widget on for a test app
+
+The report widget button stays **off by default** (`reports.widgetEnabled: false` in
+`deploy/staging/charts/ruum/values.yaml`, which sets `RUUM_GATEWAY_REPORTS_WIDGET_ENABLED=off` on
+`ruum-gateway`). The staging edge already routes `https://staging.ruum.space/.ruum-report/*` to
+`ruum-gateway` and serves `/report`, `/report/*` and `/r` with `Referrer-Policy: no-referrer` and
+`Content-Security-Policy: frame-ancestors 'none'` (cards G-4 and U-4b, backlog T-238).
+
+Before turning the widget on for a test app on staging:
+
+1. **Gateway telemetry credential (backlog O-65):** mount the shared token file as
+   `RUUM_GATEWAY_TELEMETRY_TOKEN_FILE` on `ruum-gateway` (and the matching server setting); without
+   it, the gateway fails closed (`503`) on `/.ruum-report/v1/*`.
+2. **Replica note (backlog T-235):** handoff codes and report sessions live in each gateway
+   process's memory today, and `ruum-gateway` runs two replicas on staging. Sticky routing for
+   `/.ruum-report/` (or shared session storage) is required before enabling the widget with more
+   than one replica; for a single-app test, either route to one replica or wait for T-235.
+3. **Enable the chart switch:** deploy with `reports.widgetEnabled: true` in the values file
+   (sets `RUUM_GATEWAY_REPORTS_WIDGET_ENABLED=on`).
+4. **Enable the widget on the test app:** for `platform` apps `report_widget.enabled` defaults to
+   `true`; for `public` apps, a manager turns on **"Report a problem" button** in the app's
+   **Settings** tab (`PATCH /v1/apps/<app_id>/settings`).
+5. **Turn it back off** after the test by deploying with `reports.widgetEnabled: false`.
+
 ## Costs
 
 `up.sh` prints the plan's price from the live `GET /pricing` (gross, VAT included as the API

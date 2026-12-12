@@ -18,6 +18,18 @@ ruum.localhost {
 	handle @server {
 		reverse_proxy {$RUUM_UPSTREAM}
 	}
+	# The report origin (cards G-4, U-4b, backlog T-238): Caddy routes /.ruum-report/* on the
+	# platform origin to the app gateway, which holds the report session cookie and CSRF check.
+	@report path /.ruum-report/*
+	handle @report {
+		reverse_proxy {$RUUM_GATEWAY_UPSTREAM:host.docker.internal:8494}
+	}
+	# Report and receipt pages must never be framed and never send a Referer (backlog P-201).
+	@report_pages path /report /report/* /r
+	header @report_pages {
+		Referrer-Policy no-referrer
+		Content-Security-Policy "frame-ancestors 'none'"
+	}
 	# Everything else is the web UI: Vite on the host (cd web && npm run dev:server).
 	handle {
 		reverse_proxy {$RUUM_WEB_UPSTREAM:host.docker.internal:5173}
@@ -27,6 +39,10 @@ ruum.localhost {
 		@server_down path /v1/* /healthz /.well-known/* /mcp /mcp/*
 		handle @server_down {
 			respond "Ruum server is not running on {$RUUM_UPSTREAM}. Start it with cargo run." 502
+		}
+		@report_down path /.ruum-report/*
+		handle @report_down {
+			respond "Ruum app gateway is not running on {$RUUM_GATEWAY_UPSTREAM:host.docker.internal:8494}. Start it with cargo run -p ruum-gateway." 502
 		}
 		handle {
 			respond "The Ruum web UI is not running on {$RUUM_WEB_UPSTREAM:host.docker.internal:5173}. Start it with: cd web && npm run dev:server" 502

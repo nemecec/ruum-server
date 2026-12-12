@@ -127,8 +127,31 @@ All ports bind to `127.0.0.1`. The stack does not use 5433, 8080, 8787 or 8788 (
   Caddyfile (`docker compose ... up -d caddy`). All other paths go to the web UI, Vite on the host port
   5173 (`RUUM_WEB_UPSTREAM` in `.env`; see `web/README.md`). The content domain
   `*.content.ruumapps.localhost` (download and preview links) also goes to the Ruum server, with
-  the Host header kept. If an upstream does not run, Caddy answers 502 with a short message. The
-  other `*.ruumapps.localhost` hosts answer 503 until the app gateway exists (step 3).
+  the Host header kept. The path `/.ruum-report/*` on `ruum.localhost` goes to the app gateway on
+  host port 8494 (`RUUM_GATEWAY_UPSTREAM` in `.env`, card U-4b / T-238), and `/report`,
+  `/report/*` and `/r` get `Referrer-Policy: no-referrer` and
+  `Content-Security-Policy: frame-ancestors 'none'`. If an upstream does not run, Caddy answers 502
+  with a short message. The other `*.ruumapps.localhost` hosts answer 503 until the app gateway
+  block is wired.
+
+### Turning the report widget on for a test app (laptop)
+
+The report widget button in `/.ruum/v1/script.js` stays **off by default**
+(`RUUM_GATEWAY_REPORTS_WIDGET_ENABLED=off`). To test the full report flow on a laptop app:
+
+1. Start `ruum-server` with an internal listener (`RUUM_INTERNAL_BIND=127.0.0.1:8493`) and a
+   browser telemetry token file (`RUUM_GATEWAY_TELEMETRY_TOKEN_FILE` shared with the gateway).
+2. Start `ruum-gateway` on port 8494 (`RUUM_GATEWAY_BIND=127.0.0.1:8494`) with:
+   - `RUUM_GATEWAY_REPORTS_WIDGET_ENABLED=on`
+   - `RUUM_GATEWAY_REPORT_ORIGIN=https://ruum.localhost` (or `http://localhost:5173` when using
+     Vite directly, which also proxies `/.ruum-report/*` to `RUUM_GATEWAY_URL`, default
+     `http://127.0.0.1:8494`)
+   - `RUUM_GATEWAY_TELEMETRY_TOKEN_FILE=<path to token file>`
+3. Recreate Caddy if you changed `deploy/dev/caddy/Caddyfile` (`docker compose -f deploy/dev/docker-compose.yml up -d caddy`).
+4. In the test app's **Settings** tab (or `PATCH /v1/apps/<app_id>/settings`), make sure
+   `report_widget.enabled` is `true` (on by default for `platform` apps; off by default for
+   `public` apps until a manager turns it on). Load the app with `<script src="/.ruum/v1/script.js"></script>`
+   and click **Report a problem**.
 - **Forgejo**: only with `--step4`. It uses SQLite for now; step 4 decides the database.
 - **oidc-mock**: only with `--sso-mock`. `mock-oauth2-server` of NAV, for automated tests of
   sign-in through an external provider. See "Sign-in providers".

@@ -97,8 +97,9 @@ gateway:
   wsGlobal: 1024
   wsPerTenant: 256
 
-# The report widget button in the browser script (card G-2, decision 0006-19): off until card G-4
-# serves the report page and handoff.
+# The report widget button in the browser script (cards G-2, G-4, U-4b, decision 0006-19):
+# stays off by default. Turn on only for testing (see deploy/staging/README.md "Turning the
+# report widget on for a test app").
 reports:
   widgetEnabled: false
 

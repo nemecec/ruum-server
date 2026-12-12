@@ -8938,6 +8938,621 @@
       "description": "New project from template: one part of the \"You get\" line on a template card, a count of one kind of thing the template makes ({kind}: app, database or folder; {n}: the count). The parts are joined into a list (\"1 app and 1 database\").",
       "tone": "neutral",
       "maxLength": 20
+    },
+    "issues.field.errorReference": {
+      "description": "Issue page: fact label for the 5xx server error reference linked to a report issue.",
+      "tone": "neutral",
+      "maxLength": 25
+    },
+    "issues.opening": {
+      "description": "Issue redirect page: loading label while locating the space that holds an issue.",
+      "tone": "neutral",
+      "maxLength": 25
+    },
+    "issues.report.ask.alreadyIncluded": {
+      "description": "Issue page: conflict error when requesting reveal of a field that is already included.",
+      "tone": "calm",
+      "maxLength": 85
+    },
+    "issues.report.ask.button": {
+      "description": "Issue page: button on a report card to open the form asking the reporter to reveal personal fields.",
+      "tone": "neutral",
+      "maxLength": 25
+    },
+    "issues.report.ask.fieldsLabel": {
+      "description": "Issue page: legend for the checkboxes picking which personal fields to request from the reporter.",
+      "tone": "neutral",
+      "maxLength": 30
+    },
+    "issues.report.ask.gone": {
+      "description": "Issue page: conflict error when the raw copy hold expired before a reveal request was sent.",
+      "tone": "calm",
+      "maxLength": 110
+    },
+    "issues.report.ask.reasonHint": {
+      "description": "Issue page: helper under the reveal request reason textarea reminding editors that the reporter reads it.",
+      "tone": "calm",
+      "maxLength": 40
+    },
+    "issues.report.ask.reasonLabel": {
+      "description": "Issue page: label for the reason textarea in the reveal request form.",
+      "tone": "neutral",
+      "maxLength": 20
+    },
+    "issues.report.ask.refused": {
+      "description": "Issue page: conflict error when requesting reveal of fields ({fields}) the reporter already refused.",
+      "tone": "calm",
+      "maxLength": 95
+    },
+    "issues.report.ask.removed": {
+      "description": "Issue page: conflict error when requesting reveal of a field the reporter removed.",
+      "tone": "calm",
+      "maxLength": 100
+    },
+    "issues.report.ask.send": {
+      "description": "Issue page: submit button to send a reveal request to the reporter.",
+      "tone": "neutral",
+      "maxLength": 25
+    },
+    "issues.report.ask.sent": {
+      "description": "Issue page: toast confirmation after sending a reveal request for {fields}.",
+      "tone": "calm",
+      "maxLength": 60
+    },
+    "issues.report.revealedHeading": {
+      "description": "Issue page: subheading on a report card above personal field values the reporter chose to share.",
+      "tone": "neutral",
+      "maxLength": 25
+    },
+    "receipt.changeWindow": {
+      "description": "Receipt page: retention notice naming {date} until which the reporter can allow personal values.",
+      "tone": "calm",
+      "maxLength": 105
+    },
+    "receipt.choice.label": {
+      "description": "Receipt page: badge showing the reporter's stored privacy choice ({choice}: include, pseudonymise or remove).",
+      "tone": "calm",
+      "maxLength": 30
+    },
+    "receipt.error.decisionChanged": {
+      "description": "Receipt page: error message on 409 decision_changed when another tab updated the receipt concurrently.",
+      "tone": "calm",
+      "maxLength": 90
+    },
+    "receipt.error.fieldRemoved": {
+      "description": "Receipt page: error message on 409 field_removed if a removed field is requested to be allowed.",
+      "tone": "calm",
+      "maxLength": 95
+    },
+    "receipt.failed.title": {
+      "description": "Receipt page: heading when resolving the receipt fails with a network or server error.",
+      "tone": "calm",
+      "maxLength": 40
+    },
+    "receipt.loading": {
+      "description": "Receipt page: loading label while resolving the receipt token from the URL fragment.",
+      "tone": "calm",
+      "maxLength": 35
+    },
+    "receipt.notFound.text": {
+      "description": "Receipt page: explanation when the receipt token is missing, unknown, expired or the issue was trashed.",
+      "tone": "calm",
+      "maxLength": 85
+    },
+    "receipt.notFound.title": {
+      "description": "Receipt page: heading when the receipt token is missing, unknown or expired.",
+      "tone": "calm",
+      "maxLength": 35
+    },
+    "receipt.rateLimited.text": {
+      "description": "Receipt page: explanation when the public receipt endpoint answers 429 rate_limited.",
+      "tone": "calm",
+      "maxLength": 85
+    },
+    "receipt.rateLimited.title": {
+      "description": "Receipt page: heading when the receipt endpoint rate limits the visitor.",
+      "tone": "calm",
+      "maxLength": 35
+    },
+    "receipt.requests.afterAllow": {
+      "description": "Receipt page: confirmation status after the reporter allows {field}.",
+      "tone": "calm",
+      "maxLength": 70
+    },
+    "receipt.requests.afterRefuse": {
+      "description": "Receipt page: confirmation status after the reporter refuses {field}.",
+      "tone": "calm",
+      "maxLength": 95
+    },
+    "receipt.requests.allow": {
+      "description": "Receipt page: button to allow the team to see a requested personal field.",
+      "tone": "calm",
+      "maxLength": 20
+    },
+    "receipt.requests.allowed": {
+      "description": "Receipt page: badge for a field in a reveal request that the reporter allowed.",
+      "tone": "calm",
+      "maxLength": 20
+    },
+    "receipt.requests.asked": {
+      "description": "Receipt page: line above a reveal request showing when ({when}) the team sent it.",
+      "tone": "calm",
+      "maxLength": 70
+    },
+    "receipt.requests.fieldsLabel": {
+      "description": "Receipt page: accessible label for the list of fields in a reveal request.",
+      "tone": "calm",
+      "maxLength": 30
+    },
+    "receipt.requests.heading": {
+      "description": "Receipt page: section heading for open reveal requests from the app's team.",
+      "tone": "calm",
+      "maxLength": 25
+    },
+    "receipt.requests.reasonLabel": {
+      "description": "Receipt page: label above the untrusted reason text written by the app's team.",
+      "tone": "calm",
+      "maxLength": 50
+    },
+    "receipt.requests.refuse": {
+      "description": "Receipt page: button to refuse a requested personal field.",
+      "tone": "calm",
+      "maxLength": 20
+    },
+    "receipt.requests.refused": {
+      "description": "Receipt page: badge for a field in a reveal request that the reporter refused.",
+      "tone": "calm",
+      "maxLength": 20
+    },
+    "receipt.shared.allowField": {
+      "description": "Receipt page: button in the Change panel to allow {field} after all while original values still exist.",
+      "tone": "calm",
+      "maxLength": 45
+    },
+    "receipt.shared.change": {
+      "description": "Receipt page: button to open the per-field allow-after-all controls under What you shared.",
+      "tone": "calm",
+      "maxLength": 20
+    },
+    "receipt.shared.done": {
+      "description": "Receipt page: button to close the per-field allow-after-all controls.",
+      "tone": "calm",
+      "maxLength": 20
+    },
+    "receipt.shared.heading": {
+      "description": "Receipt page: section heading showing the reporter's per-field privacy choices.",
+      "tone": "calm",
+      "maxLength": 30
+    },
+    "receipt.shared.none": {
+      "description": "Receipt page: note when the report has no personal field choices.",
+      "tone": "calm",
+      "maxLength": 70
+    },
+    "receipt.status.closed": {
+      "description": "Receipt page: third step of the status stepper.",
+      "tone": "calm",
+      "maxLength": 20
+    },
+    "receipt.status.closedNote": {
+      "description": "Receipt page: note shown under the status stepper once the report is closed.",
+      "tone": "calm",
+      "maxLength": 75
+    },
+    "receipt.status.heading": {
+      "description": "Receipt page: heading of the report status card.",
+      "tone": "calm",
+      "maxLength": 20
+    },
+    "receipt.status.inProgress": {
+      "description": "Receipt page: second step of the status stepper.",
+      "tone": "calm",
+      "maxLength": 25
+    },
+    "receipt.status.label": {
+      "description": "Receipt page: status badge text for {status} (regressed maps to Being worked on).",
+      "tone": "calm",
+      "maxLength": 25
+    },
+    "receipt.status.received": {
+      "description": "Receipt page: first step of the status stepper.",
+      "tone": "calm",
+      "maxLength": 20
+    },
+    "receipt.status.stepperLabel": {
+      "description": "Receipt page: accessible name of the status stepper.",
+      "tone": "calm",
+      "maxLength": 30
+    },
+    "receipt.stepState": {
+      "description": "Receipt page: screen-reader state label for one step of the status stepper ({state}).",
+      "tone": "calm",
+      "maxLength": 25
+    },
+    "receipt.subtitle": {
+      "description": "Receipt page: short calm subtitle under the report title.",
+      "tone": "calm",
+      "maxLength": 85
+    },
+    "receipt.title": {
+      "description": "Receipt page: main heading showing the reporter-authored report title ({title}).",
+      "tone": "calm",
+      "maxLength": 40
+    },
+    "receipt.valuesGone": {
+      "description": "Receipt page: note when the raw copy retention window has ended.",
+      "tone": "calm",
+      "maxLength": 120
+    },
+    "report.choice.help": {
+      "description": "Report page: brief explanation of the three per-field privacy choices.",
+      "tone": "calm",
+      "maxLength": 185
+    },
+    "report.choice.include": {
+      "description": "Report page: choice to decrypt and include the reporter's own value for a personal field.",
+      "tone": "calm",
+      "maxLength": 25
+    },
+    "report.choice.pseudonymise": {
+      "description": "Report page: default choice to replace a personal field with a keyed stand-in.",
+      "tone": "calm",
+      "maxLength": 30
+    },
+    "report.choice.remove": {
+      "description": "Report page: choice to strip a personal field for good.",
+      "tone": "calm",
+      "maxLength": 20
+    },
+    "report.confirmOrigin.continue": {
+      "description": "Report page: confirm button before redirecting to a custom-domain app's handoff URL.",
+      "tone": "calm",
+      "maxLength": 20
+    },
+    "report.confirmOrigin.text": {
+      "description": "Report page: confirmation prompt naming custom domain {host} before starting the gateway handoff.",
+      "tone": "calm",
+      "maxLength": 130
+    },
+    "report.confirmOrigin.title": {
+      "description": "Report page: heading of the confirmation card for custom-domain handoffs.",
+      "tone": "calm",
+      "maxLength": 35
+    },
+    "report.description.empty": {
+      "description": "Report page: validation error when the description textarea is submitted empty.",
+      "tone": "calm",
+      "maxLength": 45
+    },
+    "report.description.label": {
+      "description": "Report page: label of the required description textarea in section 1.",
+      "tone": "calm",
+      "maxLength": 60
+    },
+    "report.description.placeholder": {
+      "description": "Report page: example placeholder inside the description textarea.",
+      "tone": "calm",
+      "maxLength": 75
+    },
+    "report.description.tooLong": {
+      "description": "Report page: validation error when the description exceeds 5,000 characters.",
+      "tone": "calm",
+      "maxLength": 60
+    },
+    "report.details.label": {
+      "description": "Report page: row label for page, browser, screen size and app version in What Ruum attaches.",
+      "tone": "calm",
+      "maxLength": 20
+    },
+    "report.details.page": {
+      "description": "Report page: route part of the Details line ({route} is the path without query string).",
+      "tone": "calm",
+      "maxLength": 30
+    },
+    "report.details.remove": {
+      "description": "Report page: accessible label for the Remove button on the Details attachment row.",
+      "tone": "calm",
+      "maxLength": 25
+    },
+    "report.details.removed": {
+      "description": "Report page: collapsed row text after the reporter removes Details.",
+      "tone": "calm",
+      "maxLength": 30
+    },
+    "report.details.version": {
+      "description": "Report page: app version part of the Details line ({version}).",
+      "tone": "calm",
+      "maxLength": 30
+    },
+    "report.done.close": {
+      "description": "Report page: button to close the report tab and return to the app.",
+      "tone": "calm",
+      "maxLength": 25
+    },
+    "report.done.generic": {
+      "description": "Report page: fallback confirmation message when neither an issue ID nor receipt token was returned.",
+      "tone": "calm",
+      "maxLength": 60
+    },
+    "report.done.member": {
+      "description": "Report page: confirmation message for a reporter who can see the filed issue for {app} in Ruum.",
+      "tone": "calm",
+      "maxLength": 95
+    },
+    "report.done.openIssue": {
+      "description": "Report page: primary button on confirmation for a reporter who can view the issue in Ruum.",
+      "tone": "calm",
+      "maxLength": 25
+    },
+    "report.done.openReceipt": {
+      "description": "Report page: button on confirmation to open the receipt link immediately.",
+      "tone": "calm",
+      "maxLength": 25
+    },
+    "report.done.receiptLink": {
+      "description": "Report page: label of the one-time receipt link copy box.",
+      "tone": "calm",
+      "maxLength": 35
+    },
+    "report.done.receiptOnce": {
+      "description": "Report page: helper text under the one-time receipt link copy box.",
+      "tone": "calm",
+      "maxLength": 75
+    },
+    "report.done.title": {
+      "description": "Report page: confirmation heading after a report is successfully filed.",
+      "tone": "calm",
+      "maxLength": 40
+    },
+    "report.done.visitor": {
+      "description": "Report page: confirmation message for a reporter who receives a receipt link.",
+      "tone": "calm",
+      "maxLength": 90
+    },
+    "report.email.hint": {
+      "description": "Report page: privacy helper under the optional reply email input.",
+      "tone": "calm",
+      "maxLength": 95
+    },
+    "report.email.invalid": {
+      "description": "Report page: validation error when the optional email field is not a valid email.",
+      "tone": "calm",
+      "maxLength": 70
+    },
+    "report.email.label": {
+      "description": "Report page: label of the optional reply email input in section 3.",
+      "tone": "calm",
+      "maxLength": 45
+    },
+    "report.email.placeholder": {
+      "description": "Report page: placeholder inside the optional reply email input.",
+      "tone": "calm",
+      "maxLength": 30
+    },
+    "report.ended.text": {
+      "description": "Report page: explanation when the report session expired and the app name is unknown.",
+      "tone": "calm",
+      "maxLength": 75
+    },
+    "report.ended.textApp": {
+      "description": "Report page: explanation when the report session expired for {app}.",
+      "tone": "calm",
+      "maxLength": 85
+    },
+    "report.ended.title": {
+      "description": "Report page: heading when the handoff code or report session is invalid, used or expired.",
+      "tone": "calm",
+      "maxLength": 40
+    },
+    "report.errorRef.hint": {
+      "description": "Report page: helper text under the optional 5xx error reference input.",
+      "tone": "calm",
+      "maxLength": 105
+    },
+    "report.errorRef.invalid": {
+      "description": "Report page: validation error when the optional error reference does not match 10 Crockford base32 characters.",
+      "tone": "calm",
+      "maxLength": 90
+    },
+    "report.errorRef.label": {
+      "description": "Report page: label of the optional 5xx error reference input in section 1.",
+      "tone": "calm",
+      "maxLength": 35
+    },
+    "report.errorRef.placeholder": {
+      "description": "Report page: example 10-character Crockford base32 code placeholder in the error reference field.",
+      "tone": "calm",
+      "maxLength": 16
+    },
+    "report.failed.title": {
+      "description": "Report page: heading when creating the report session fails with a server or network error.",
+      "tone": "calm",
+      "maxLength": 40
+    },
+    "report.field.legend": {
+      "description": "Report page: legend for the radio group choosing how to handle personal field {field}.",
+      "tone": "calm",
+      "maxLength": 40
+    },
+    "report.field.noRawCopy": {
+      "description": "Report page: note under a personal field that has no raw copy even when the app keeps raw copies.",
+      "tone": "calm",
+      "maxLength": 120
+    },
+    "report.field.notKept": {
+      "description": "Report page: placeholder shown next to a personal field name when no original value is stored.",
+      "tone": "calm",
+      "maxLength": 20
+    },
+    "report.guide.text": {
+      "description": "Report page: guidance shown when someone opens /report directly without an app handoff.",
+      "tone": "calm",
+      "maxLength": 100
+    },
+    "report.guide.title": {
+      "description": "Report page: heading shown when /report is opened directly without an app handoff.",
+      "tone": "calm",
+      "maxLength": 30
+    },
+    "report.offline": {
+      "description": "Report page: warning shown when the browser is offline and Send report is disabled.",
+      "tone": "calm",
+      "maxLength": 60
+    },
+    "report.putBack": {
+      "description": "Report page: button to restore a removed attachment row (Details or Records).",
+      "tone": "calm",
+      "maxLength": 20
+    },
+    "report.rateLimited.text": {
+      "description": "Report page: explanation when the gateway answers 429 rate_limited.",
+      "tone": "calm",
+      "maxLength": 85
+    },
+    "report.rateLimited.title": {
+      "description": "Report page: heading when the reporter or app hits the report rate limit.",
+      "tone": "calm",
+      "maxLength": 30
+    },
+    "report.records.backendStandIns": {
+      "description": "Report page: privacy disclosure (backlog P-201) explaining that backend trace records may contain pseudonyms of other people's fields.",
+      "tone": "calm",
+      "maxLength": 120
+    },
+    "report.records.forAll": {
+      "description": "Report page: label of the select control that sets the privacy choice for all shown personal fields.",
+      "tone": "calm",
+      "maxLength": 25
+    },
+    "report.records.forAllMixed": {
+      "description": "Report page: option shown in Do this for all when personal fields have mixed choices.",
+      "tone": "calm",
+      "maxLength": 35
+    },
+    "report.records.label": {
+      "description": "Report page: row label for the visit log records in What Ruum attaches.",
+      "tone": "calm",
+      "maxLength": 30
+    },
+    "report.records.loading": {
+      "description": "Report page: loading label while previewAppReport fetches the candidate records.",
+      "tone": "calm",
+      "maxLength": 45
+    },
+    "report.records.noPersonal": {
+      "description": "Report page: summary when {total} visit records were found and none have personal fields.",
+      "tone": "calm",
+      "maxLength": 130
+    },
+    "report.records.none": {
+      "description": "Report page: summary when no log records were recorded for this visit.",
+      "tone": "calm",
+      "maxLength": 55
+    },
+    "report.records.notKeptReason": {
+      "description": "Report page: note shown when {app} has raw copies disabled so Share as it is is unavailable.",
+      "tone": "calm",
+      "maxLength": 115
+    },
+    "report.records.ownVisit": {
+      "description": "Report page: privacy reassurance that only the reporter's own visit records and values are shown.",
+      "tone": "calm",
+      "maxLength": 130
+    },
+    "report.records.personalFields": {
+      "description": "Report page: accessible label for the list of personal fields with privacy choice controls.",
+      "tone": "calm",
+      "maxLength": 55
+    },
+    "report.records.previewList": {
+      "description": "Report page: accessible label for the expandable list of candidate records.",
+      "tone": "calm",
+      "maxLength": 40
+    },
+    "report.records.remove": {
+      "description": "Report page: accessible label for the Remove button on the Records attachment row.",
+      "tone": "calm",
+      "maxLength": 40
+    },
+    "report.records.removed": {
+      "description": "Report page: collapsed row text after the reporter opts out of attaching visit records.",
+      "tone": "calm",
+      "maxLength": 45
+    },
+    "report.records.showPreview": {
+      "description": "Report page: disclosure summary toggling the list of {n} candidate records with personal fields.",
+      "tone": "calm",
+      "maxLength": 55
+    },
+    "report.records.summary": {
+      "description": "Report page: summary telling the reporter {total} records were found and {personal} have personal fields.",
+      "tone": "calm",
+      "maxLength": 140
+    },
+    "report.redeeming": {
+      "description": "Report page: loading label while redeeming the handoff code for a report session.",
+      "tone": "calm",
+      "maxLength": 35
+    },
+    "report.remove": {
+      "description": "Report page: button to exclude an attachment row (Details or Records) from the report.",
+      "tone": "calm",
+      "maxLength": 20
+    },
+    "report.screenshot.label": {
+      "description": "Report page: row label for screenshots in What Ruum attaches.",
+      "tone": "calm",
+      "maxLength": 20
+    },
+    "report.screenshot.unavailable": {
+      "description": "Report page: honest note explaining that screenshots and drawings are not accepted by the server yet.",
+      "tone": "calm",
+      "maxLength": 90
+    },
+    "report.send": {
+      "description": "Report page: primary submit button to file the report.",
+      "tone": "calm",
+      "maxLength": 25
+    },
+    "report.sending": {
+      "description": "Report page: submit button label while createAppReport is in flight.",
+      "tone": "calm",
+      "maxLength": 25
+    },
+    "report.starting": {
+      "description": "Report page: loading label while redirecting to the app origin handoff.",
+      "tone": "calm",
+      "maxLength": 35
+    },
+    "report.step1.heading": {
+      "description": "Report page: heading of section 1 where the reporter describes the problem.",
+      "tone": "calm",
+      "maxLength": 30
+    },
+    "report.step2.heading": {
+      "description": "Report page: heading of section 2 listing every attachment and privacy choice before sending.",
+      "tone": "calm",
+      "maxLength": 35
+    },
+    "report.step2.intro": {
+      "description": "Report page: calm intro under What Ruum attaches.",
+      "tone": "calm",
+      "maxLength": 95
+    },
+    "report.step3.heading": {
+      "description": "Report page: heading of section 3 with the optional email and Send report button.",
+      "tone": "calm",
+      "maxLength": 20
+    },
+    "report.subtitle": {
+      "description": "Report page: calm subtitle under the title explaining who receives the report for {app}.",
+      "tone": "calm",
+      "maxLength": 95
+    },
+    "report.title": {
+      "description": "Report page: main heading naming the app ({app}) the reporter came from.",
+      "tone": "calm",
+      "maxLength": 45
     }
   }
 }
