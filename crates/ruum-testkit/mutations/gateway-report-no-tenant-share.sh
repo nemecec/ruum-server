@@ -2,6 +2,6 @@
 # Security rule: tenant isolation of the report limits: a tenant holds at most its share.
 DESCRIPTION="a tenant's report codes have no share limit"
 FILE="crates/ruum-gateway/src/reports.rs"
-PERL='s/\.unwrap_or\(0\) >= tenant_max\.max\(1\)/.unwrap_or(0) >= usize::MAX/'
+PERL='s/\.map_or\(0, \|h\| h\.count\) >= tenant_max\.max\(1\)/.map_or(0, |h| h.count) >= usize::MAX/'
 TESTS="-p ruum-gateway --lib reports::tests"
 PLACEHOLDER=0

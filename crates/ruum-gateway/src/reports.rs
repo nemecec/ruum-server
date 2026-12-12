@@ -295,12 +295,22 @@ struct Visit {
     session: Option<String>,
     /// The visit cookie's value.
     visit: String,
+    /// The app is open to everyone (the gateway's `public_open`): its reports count in the
+    /// tenant's and the app's buckets, signed in or not.
+    public: bool,
+    /// The pairwise subject of a signed-in visitor (stable over the person's app sessions).
+    subject: Option<String>,
 }
 
 impl Visit {
-    /// The key of the visitor in the limits: the session, or the visit.
+    /// The key of the visitor in the limits: the pairwise subject of a signed-in visitor (so a
+    /// new app session does not give a new allowance; Kimi review of G-4 round 2, finding 1),
+    /// or the visit.
     fn visitor_key(&self) -> [u8; 32] {
-        credential_key(self.session.as_deref().unwrap_or(&self.visit))
+        match &self.subject {
+            Some(sub) => credential_key(&format!("report-subject\0{}\0{sub}", self.app)),
+            None => credential_key(&self.visit),
+        }
     }
 }
 
@@ -323,14 +333,24 @@ struct Entry<V> {
 }
 
 /// Codes or sessions, bounded in all and per tenant. Entries have one life (`ttl`) and come in
-/// time order, so the oldest entry is at the front of `order`. A full map lets its oldest entry
-/// go (it never refuses everybody); a tenant that holds its share gets no new entry, and only
-/// that tenant is refused (review of G-4, finding 2).
+/// time order, so the oldest entry is at the front of `order`. A tenant that holds its share
+/// gets no new entry, and only that tenant is refused. A full map never refuses everybody: it
+/// lets go the oldest entry of the tenant that holds the most entries, so the visitors of one
+/// tenant cannot push out the codes and sessions of a tenant that holds fewer (review of G-4,
+/// finding 2, and Kimi's round 2, finding 2).
 struct Pending<V> {
     entries: HashMap<[u8; 32], Entry<V>>,
     /// Keys in the order they came; a key that is gone from `entries` is skipped.
     order: VecDeque<[u8; 32]>,
-    per_tenant: HashMap<TenantId, usize>,
+    per_tenant: HashMap<TenantId, Holder>,
+}
+
+/// The entries of one tenant in [`Pending`]: how many, and their keys in the order they came
+/// (a key that is gone is skipped).
+#[derive(Default)]
+struct Holder {
+    count: usize,
+    order: VecDeque<[u8; 32]>,
 }
 
 impl<V> Default for Pending<V> {
@@ -370,15 +390,14 @@ impl<V> Pending<V> {
                 }
             }
         }
-        if self.per_tenant.get(&tenant).copied().unwrap_or(0) >= tenant_max.max(1) {
+        if self.per_tenant.get(&tenant).map_or(0, |h| h.count) >= tenant_max.max(1) {
             return false;
         }
-        // A full map lets its oldest entries go.
+        // A full map lets go the oldest entry of the largest holder.
         while self.entries.len() >= max.max(1) {
-            let Some(k) = self.order.pop_front() else {
+            if !self.evict_from_largest() {
                 break;
-            };
-            self.remove(&k);
+            }
         }
         self.entries.insert(
             key,
@@ -389,20 +408,52 @@ impl<V> Pending<V> {
             },
         );
         self.order.push_back(key);
-        *self.per_tenant.entry(tenant).or_insert(0) += 1;
-        // Keys of removed entries wait in `order` until they reach the front; keep it bounded.
+        let holder = self.per_tenant.entry(tenant).or_default();
+        holder.count += 1;
+        holder.order.push_back(key);
+        // Keys of removed entries wait in the queues until they reach the front; keep them
+        // bounded.
+        let entries = &self.entries;
+        if holder.order.len() > 2 * holder.count + 64 {
+            holder.order.retain(|k| entries.contains_key(k));
+        }
         if self.order.len() > 2 * max.max(1) + 64 {
-            let entries = &self.entries;
             self.order.retain(|k| entries.contains_key(k));
         }
         true
     }
 
+    /// Removes the oldest entry of the tenant that holds the most; `false` when there is none.
+    fn evict_from_largest(&mut self) -> bool {
+        let Some(tenant) = self
+            .per_tenant
+            .iter()
+            .max_by_key(|(_, h)| h.count)
+            .map(|(t, _)| *t)
+        else {
+            return false;
+        };
+        loop {
+            let Some(k) = self
+                .per_tenant
+                .get_mut(&tenant)
+                .and_then(|h| h.order.pop_front())
+            else {
+                // Only gone keys were left (cannot happen while the count is above 0).
+                self.per_tenant.remove(&tenant);
+                return !self.per_tenant.is_empty();
+            };
+            if self.remove(&k).is_some() {
+                return true;
+            }
+        }
+    }
+
     fn remove(&mut self, key: &[u8; 32]) -> Option<Entry<V>> {
         let e = self.entries.remove(key)?;
-        if let Some(n) = self.per_tenant.get_mut(&e.tenant) {
-            *n -= 1;
-            if *n == 0 {
+        if let Some(h) = self.per_tenant.get_mut(&e.tenant) {
+            h.count -= 1;
+            if h.count == 0 {
                 self.per_tenant.remove(&e.tenant);
             }
         }
@@ -593,7 +644,7 @@ fn tenant_key(tenant: TenantId) -> [u8; 32] {
     credential_key(&format!("report-tenant\0{tenant}"))
 }
 
-/// The buckets of an anonymous visitor of a public app: the tenant's and the app's.
+/// The buckets of a visitor of a public app (signed in or not): the tenant's and the app's.
 fn public_buckets(
     v: &Visit,
     tenant_kind: u8,
@@ -601,7 +652,7 @@ fn public_buckets(
     app_kind: u8,
     app_max: u32,
 ) -> Vec<Bucket> {
-    if v.session.is_some() {
+    if !v.public {
         return Vec::new();
     }
     vec![
@@ -687,9 +738,9 @@ pub async fn handoff(
         check::Outcome::BadRequest => return pages::bad_request(site.look()),
     };
     let (visit_cookie, new_visit) = session::visit_of(headers);
-    let session = match visitor {
-        Visitor::User { session, .. } => Some(session),
-        Visitor::Anonymous { .. } => None,
+    let (session, subject) = match visitor {
+        Visitor::User { session, info } => (Some(session), Some(info.sub)),
+        Visitor::Anonymous { .. } => (None, None),
         // Agents and partners file no reports of the people who use the app.
         Visitor::Agent { .. } | Visitor::Partner { .. } => {
             return pages::forbidden(site.look());
@@ -702,6 +753,10 @@ pub async fn handoff(
         environment: site.info.environment,
         session,
         visit: visit_cookie.clone(),
+        public: site.info.environment == AppEnv::Live
+            && site.info.access == "public"
+            && site.info.public_approved,
+        subject,
     };
     let limits = config.limits;
     // The tenant's and the app's buckets first (anonymous visitors of a public app); a refused
@@ -1397,16 +1452,51 @@ mod tests {
         assert!(!p.insert(key(3), a, 3, ttl, 4, 2));
         assert!(p.insert(key(4), b, 4, ttl, 4, 2));
         assert!(p.insert(key(5), b, 5, ttl, 4, 2));
-        // Full: a new tenant's entry takes the place of the oldest one.
+        // Full: a new tenant's entry takes the place of the oldest entry of a largest
+        // holder (a and b hold 2 each).
         let c = TenantId::new();
         assert!(p.insert(key(6), c, 6, ttl, 4, 2));
         assert_eq!(p.len(), 4);
-        assert!(p.get_mut(&key(1)).is_none(), "the oldest entry went");
+        let gone = [1, 2, 4, 5]
+            .into_iter()
+            .filter(|i| p.get_mut(&key(*i)).is_none())
+            .collect::<Vec<_>>();
+        assert!(gone == [1] || gone == [4], "{gone:?}");
         assert!(p.get_mut(&key(6)).is_some());
-        // Tenant a has room again; a removed entry frees its tenant's share.
-        assert!(p.insert(key(7), a, 7, ttl, 4, 2));
+        // Kimi round 2, finding 2: a full map lets go the entry of the largest holder, never
+        // the one of a small holder.
+        let mut q: Pending<u32> = Pending::default();
+        let (big, small, other, new) = (
+            TenantId::new(),
+            TenantId::new(),
+            TenantId::new(),
+            TenantId::new(),
+        );
+        for i in 100..104 {
+            assert!(q.insert(key(i), big, i, ttl, 6, 4));
+        }
+        assert!(q.insert(key(200), small, 200, ttl, 6, 4));
+        assert!(q.insert(key(300), other, 300, ttl, 6, 4));
+        assert!(q.insert(key(400), new, 400, ttl, 6, 4));
+        assert_eq!(q.len(), 6);
+        assert!(
+            q.get_mut(&key(200)).is_some(),
+            "a small holder lost its entry"
+        );
+        assert!(
+            q.get_mut(&key(300)).is_some(),
+            "a small holder lost its entry"
+        );
+        assert!(
+            q.get_mut(&key(100)).is_none(),
+            "the largest holder's oldest goes"
+        );
+        // A removed entry frees its tenant's share.
+        let e = TenantId::new();
+        assert!(p.insert(key(7), e, 7, ttl, 4, 1));
+        assert!(!p.insert(key(8), e, 8, ttl, 4, 1));
         assert_eq!(p.remove(&key(7)).map(|e| e.value), Some(7));
-        assert!(p.insert(key(8), a, 8, ttl, 4, 2));
+        assert!(p.insert(key(8), e, 8, ttl, 4, 1));
         // Expired entries go first.
         let mut p: Pending<u32> = Pending::default();
         assert!(p.insert(key(1), a, 1, Duration::ZERO, 4, 1));
@@ -1455,6 +1545,8 @@ mod tests {
             environment: AppEnv::Live,
             session: session.cloned(),
             visit: cookie.clone(),
+            public: false,
+            subject: None,
         };
         let fields = |w: &ReportVisitWire| {
             w.records
