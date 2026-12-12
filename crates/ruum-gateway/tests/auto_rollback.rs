@@ -1,9 +1,13 @@
 //! End-to-end tests of card W-3c through the real `ruum-gateway` handler and real `ruum-api`
 //! internal listener (`/internal/gateway/v1/metrics` and `/internal/gateway/v1/telemetry`):
 //!
-//! - a scripted burst of 5xx through the gateway flushes server-side counts to the core and
-//!   triggers automatic rollback to the previous live version, writing `app.rolled_back` and
-//!   opening an issue with actor "the app";
+//! - a scripted burst of 5xx that five admitted visitors get through the gateway flushes
+//!   server-side counts to the core and triggers automatic rollback to the previous live
+//!   version, writing `app.rolled_back` and opening an issue with actor "the app";
+//! - one visitor's burst of app 5xx and slow GETs never rolls back, and a flood of good
+//!   requests never blocks a rollback (the rule counts visitors, not requests);
+//! - a request with a body never counts a gateway timeout; a GET that times out does;
+//! - a report sent twice (a lost answer) is counted once;
 //! - gateway 502 (crashed sandbox) counts as a server-side error while platform 503 (`OverLimit`)
 //!   never counts as a deployment error;
 //! - a visitor flood of 4xx from the app's own handler and a forged burst of browser error events
@@ -19,18 +23,24 @@ use ruum_core::actor::{Actor, Context, PrincipalKind};
 use ruum_core::apps::rollback::{AutoRollbackConfig, evaluate_once};
 use ruum_core::apps::settings::{Access, SettingsInput};
 use ruum_core::apps::store::{
-    ApprovalChange, Archive, DeploymentSource, DeploymentState, Environment, NewDeployment,
-    Release, ReleaseKind, RollbackWatchState, floor_minute,
+    ApprovalChange, Archive, DeploymentSource, DeploymentState, Environment, GatewayMetricTotals,
+    NewDeployment, Release, ReleaseKind, RollbackWatchState,
 };
 use ruum_core::apps::{AppParts, CreateApp};
 use ruum_core::identity::VerifiedLogin;
-use ruum_core::identity::app_sign_in::wire::{UpstreamAnswer, UpstreamQuery};
+use ruum_core::identity::app_sign_in::wire::{
+    ActivateDomainAnswer, ActivateDomainQuery, AgentAnswer, AgentRequest, DeploymentInfo,
+    DeploymentQuery, EndSessionRequest, GatewayMetricsReport, LiveDeploymentInfo,
+    LiveDeploymentQuery, PartnerKeyInfo, PartnerKeyQuery, RedeemRequest, RedeemResponse,
+    SessionInfo, SessionRequest, UpstreamAnswer, UpstreamQuery,
+};
 use ruum_core::journal::EventType;
 use ruum_core::nodes::OnConflict;
 use ruum_core::runtime::SecretValue;
 use ruum_core::telemetry::source::BrowserSourceAuthenticator;
-use ruum_gateway::core_api::{CoreResult, HttpCore};
+use ruum_gateway::core_api::{CoreApi, CoreResult, HttpCore, MetricsAnswer};
 use ruum_gateway::host::{AppHost, MemoryHostLookup, Resolved};
+use ruum_gateway::proxy::ProxyConfig;
 use ruum_gateway::sandbox::{HoldConfig, Sandboxes};
 use ruum_gateway::static_files::NoSiteFiles;
 use ruum_gateway::telemetry::{HttpTelemetrySink, TelemetryConfig};
@@ -51,6 +61,75 @@ async fn spawn_status_upstream(status: StatusCode) -> String {
         let _ = axum::serve(listener, app).await;
     });
     format!("http://{addr}")
+}
+
+/// An upstream that answers after `delay` (slower than the gateway's first-byte timeout).
+async fn spawn_slow_upstream(delay: std::time::Duration) -> String {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let app = axum::Router::new().fallback(move || async move {
+        tokio::time::sleep(delay).await;
+        (StatusCode::OK, "late")
+    });
+    tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+    format!("http://{addr}")
+}
+
+/// The real core over HTTP, except that an app session cookie `member-N` is a person with
+/// `use` on the app and `outsider-N` a signed-in outsider (the core's sign-in flow is tested
+/// elsewhere; here only the visitor kinds matter).
+struct SessionCore {
+    http: HttpCore,
+}
+
+#[async_trait]
+impl CoreApi for SessionCore {
+    async fn deployment(&self, q: &DeploymentQuery) -> CoreResult<Option<DeploymentInfo>> {
+        self.http.deployment(q).await
+    }
+    async fn redeem(&self, r: &RedeemRequest) -> CoreResult<Option<RedeemResponse>> {
+        self.http.redeem(r).await
+    }
+    async fn session(&self, r: &SessionRequest) -> CoreResult<Option<SessionInfo>> {
+        let allowed = if r.session.starts_with("member-") {
+            true
+        } else if r.session.starts_with("outsider-") {
+            false
+        } else {
+            return Ok(None);
+        };
+        Ok(Some(SessionInfo {
+            sub: format!("sub-{}", r.session),
+            allowed,
+            roles: Vec::new(),
+        }))
+    }
+    async fn end_session(&self, r: &EndSessionRequest) -> CoreResult<()> {
+        self.http.end_session(r).await
+    }
+    async fn agent(&self, r: &AgentRequest) -> CoreResult<AgentAnswer> {
+        self.http.agent(r).await
+    }
+    async fn partner_key(&self, q: &PartnerKeyQuery) -> CoreResult<Option<PartnerKeyInfo>> {
+        self.http.partner_key(q).await
+    }
+    async fn live_deployment(
+        &self,
+        q: &LiveDeploymentQuery,
+    ) -> CoreResult<Option<LiveDeploymentInfo>> {
+        self.http.live_deployment(q).await
+    }
+    async fn activate_domain(
+        &self,
+        q: &ActivateDomainQuery,
+    ) -> CoreResult<Option<ActivateDomainAnswer>> {
+        self.http.activate_domain(q).await
+    }
+    async fn report_metrics(&self, report: &GatewayMetricsReport) -> CoreResult<MetricsAnswer> {
+        self.http.report_metrics(report).await
+    }
 }
 
 struct MockSandboxes {
@@ -84,11 +163,16 @@ struct Scene {
     owner_ctx: Context,
     app_id: ruum_core::NodeId,
     host_name: String,
+    internal_url: String,
     v1_id: Uuid,
     v2_id: Uuid,
 }
 
 async fn setup_scene(sandbox_app: bool) -> Scene {
+    setup_scene_with(sandbox_app, ProxyConfig::default()).await
+}
+
+async fn setup_scene_with(sandbox_app: bool, proxy: ProxyConfig) -> Scene {
     let (mut services, handles) = Services::in_memory_with_handles();
     let mut parts = AppParts::memory(Some(handles.journal.clone()));
     parts.config.apps_domain = DOMAIN.into();
@@ -306,11 +390,14 @@ async fn setup_scene(sandbox_app: bool) -> Scene {
                 ui_origin: "https://ruum.localhost".into(),
             },
             hosts.clone(),
-            Arc::new(HttpCore::new(&internal_url).unwrap()),
+            Arc::new(SessionCore {
+                http: HttpCore::new(&internal_url).unwrap(),
+            }),
             UserTokenSigner::generate("https://ruum.localhost"),
             Arc::new(NoSiteFiles),
         )
         .with_sandboxes(sandboxes.clone(), HoldConfig::default())
+        .with_proxy(proxy)
         .with_telemetry(sink, TelemetryConfig::default()),
     );
 
@@ -322,19 +409,69 @@ async fn setup_scene(sandbox_app: bool) -> Scene {
         owner_ctx,
         app_id: app.node.id,
         host_name,
+        internal_url,
         v1_id,
         v2_id,
     }
 }
 
 async fn get_app(gw: &Arc<Gateway>, host: &str, path: &str) -> StatusCode {
-    let req = Request::builder()
-        .method(Method::GET)
+    send_as(gw, host, Method::GET, path, None, None).await
+}
+
+/// A request as the visitor with app session `session` (`None`: anonymous).
+async fn send_as(
+    gw: &Arc<Gateway>,
+    host: &str,
+    method: Method,
+    path: &str,
+    session: Option<&str>,
+    body: Option<&'static str>,
+) -> StatusCode {
+    let mut b = Request::builder()
+        .method(method)
         .uri(path)
-        .header(header::HOST, host)
-        .body(Body::empty())
-        .unwrap();
+        .header(header::HOST, host);
+    if let Some(s) = session {
+        b = b.header(header::COOKIE, format!("__Host-ruum_app={s}"));
+    }
+    let req = match body {
+        Some(text) => b
+            .header(header::CONTENT_TYPE, "text/plain")
+            .header(header::CONTENT_LENGTH, text.len())
+            .body(Body::from(text))
+            .unwrap(),
+        None => b.body(Body::empty()).unwrap(),
+    };
     ruum_gateway::handle(State(gw.clone()), req).await.status()
+}
+
+/// The counts the core holds for `deployment`.
+async fn totals(sc: &Scene, deployment: Uuid) -> GatewayMetricTotals {
+    let now = ruum_core::now();
+    sc.services
+        .apps
+        .store()
+        .gateway_metric_totals(
+            sc.tenant,
+            sc.app_id,
+            deployment,
+            now - time::Duration::hours(1),
+            now + time::Duration::hours(1),
+        )
+        .await
+        .unwrap()
+}
+
+async fn live_of(sc: &Scene) -> Option<Uuid> {
+    sc.services
+        .apps
+        .store()
+        .get_app(sc.tenant, sc.app_id)
+        .await
+        .unwrap()
+        .unwrap()
+        .live_deployment_id
 }
 
 #[tokio::test]
@@ -343,31 +480,31 @@ async fn scripted_5xx_burst_through_gateway_triggers_auto_rollback_and_issue() {
     let bad_upstream = spawn_status_upstream(StatusCode::INTERNAL_SERVER_ERROR).await;
     sc.gw.upstreams.set(sc.v2_id, &bad_upstream);
 
-    for _ in 0..25 {
-        let status = get_app(&sc.gw, &sc.host_name, "/broken").await;
-        assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR);
+    // Five people the workspace admitted get server errors.
+    for i in 0..5 {
+        let member = format!("member-{i}");
+        for _ in 0..5 {
+            let status = send_as(
+                &sc.gw,
+                &sc.host_name,
+                Method::GET,
+                "/broken",
+                Some(&member),
+                None,
+            )
+            .await;
+            assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR);
+        }
     }
     let flushed = sc.gw.flush_metrics().await.unwrap();
     assert_eq!(flushed, 1);
 
-    let now = ruum_core::now();
-    let totals = sc
-        .services
-        .apps
-        .store()
-        .gateway_metric_totals(
-            sc.tenant,
-            sc.app_id,
-            Some(sc.v2_id),
-            None,
-            floor_minute(now - time::Duration::minutes(5)),
-            floor_minute(now),
-        )
-        .await
-        .unwrap();
-    assert_eq!(totals.requests, 25);
-    assert_eq!(totals.upstream_5xx, 25);
-    assert_eq!(totals.gateway_5xx, 0);
+    let t = totals(&sc, sc.v2_id).await;
+    assert_eq!(t.requests, 25);
+    assert_eq!(t.upstream_5xx, 25);
+    assert_eq!(t.gateway_5xx, 0);
+    assert_eq!((t.sources, t.error_sources), (5, 5));
+    assert!(!t.anonymous);
 
     let round = evaluate_once(&sc.services, &AutoRollbackConfig::default())
         .await
@@ -447,32 +584,24 @@ async fn gateway_502_counts_while_over_limit_503_never_triggers_rollback() {
         .unwrap();
     assert_eq!(round.rolled_back, 0);
 
-    // 2. Crashed sandbox -> gateway 502: counts as `gateway_5xx` and rolls back.
+    // 2. Crashed sandbox -> gateway 502: counts as `gateway_5xx` for five admitted people
+    //    and rolls back.
     sc.sandboxes.set(UpstreamAnswer::Crashed);
-    for _ in 0..25 {
-        let status = get_app(&sc.gw, &sc.host_name, "/").await;
-        assert_eq!(status, StatusCode::BAD_GATEWAY);
+    for i in 0..5 {
+        let member = format!("member-{i}");
+        for _ in 0..5 {
+            let status =
+                send_as(&sc.gw, &sc.host_name, Method::GET, "/", Some(&member), None).await;
+            assert_eq!(status, StatusCode::BAD_GATEWAY);
+        }
     }
     assert_eq!(sc.gw.flush_metrics().await.unwrap(), 1);
 
-    let now = ruum_core::now();
-    let totals = sc
-        .services
-        .apps
-        .store()
-        .gateway_metric_totals(
-            sc.tenant,
-            sc.app_id,
-            Some(sc.v2_id),
-            None,
-            floor_minute(now - time::Duration::minutes(5)),
-            floor_minute(now),
-        )
-        .await
-        .unwrap();
-    assert_eq!(totals.requests, 25);
-    assert_eq!(totals.gateway_5xx, 25);
-    assert_eq!(totals.upstream_5xx, 0);
+    let t = totals(&sc, sc.v2_id).await;
+    assert_eq!(t.requests, 25);
+    assert_eq!(t.gateway_5xx, 25);
+    assert_eq!(t.upstream_5xx, 0);
+    assert_eq!(t.visitors_with_errors(), 5);
 
     // The 502s fire the rollback. The scene's images are not in a registry, so the start of
     // v1 before the switch (the check of a person's rollback too) refuses it: the rollback is
@@ -549,23 +678,10 @@ async fn visitor_4xx_flood_and_forged_browser_telemetry_never_trigger_rollback()
     assert_eq!(sc.gw.flush_metrics().await.unwrap(), 0);
 
     // Neither 4xx floods nor browser telemetry count as server-side 5xx.
-    let now = ruum_core::now();
-    let totals = sc
-        .services
-        .apps
-        .store()
-        .gateway_metric_totals(
-            sc.tenant,
-            sc.app_id,
-            Some(sc.v2_id),
-            None,
-            floor_minute(now - time::Duration::minutes(5)),
-            floor_minute(now),
-        )
-        .await
-        .unwrap();
-    assert_eq!(totals.requests, 60);
-    assert_eq!(totals.errors_5xx, 0);
+    let t = totals(&sc, sc.v2_id).await;
+    assert_eq!(t.requests, 60);
+    assert_eq!(t.errors_5xx(), 0);
+    assert_eq!(t.visitors_with_errors(), 0);
 
     let round = evaluate_once(&sc.services, &AutoRollbackConfig::default())
         .await
@@ -583,4 +699,262 @@ async fn visitor_4xx_flood_and_forged_browser_telemetry_never_trigger_rollback()
         .unwrap()
         .live_deployment_id;
     assert_eq!(live, Some(sc.v2_id));
+}
+
+#[tokio::test]
+async fn one_visitors_burst_of_app_5xx_and_slow_gets_never_rolls_back() {
+    let proxy = ProxyConfig {
+        first_byte: std::time::Duration::from_millis(200),
+        ..ProxyConfig::default()
+    };
+    let sc = setup_scene_with(false, proxy).await;
+    let bad = spawn_status_upstream(StatusCode::INTERNAL_SERVER_ERROR).await;
+    let slow = spawn_slow_upstream(std::time::Duration::from_secs(2)).await;
+
+    // One admitted person and the anonymous visitors (a new cookie each time, or none), and
+    // a signed-in outsider with many accounts, send failing requests to a route that fails
+    // and slow GETs that pass the first-byte timeout.
+    sc.gw.upstreams.set(sc.v2_id, &bad);
+    for _ in 0..40 {
+        let s = send_as(
+            &sc.gw,
+            &sc.host_name,
+            Method::GET,
+            "/boom",
+            Some("member-mallory"),
+            None,
+        )
+        .await;
+        assert_eq!(s, StatusCode::INTERNAL_SERVER_ERROR);
+        let s = send_as(&sc.gw, &sc.host_name, Method::GET, "/boom", None, None).await;
+        assert_eq!(s, StatusCode::INTERNAL_SERVER_ERROR);
+    }
+    for i in 0..20 {
+        let account = format!("outsider-{i}");
+        let s = send_as(
+            &sc.gw,
+            &sc.host_name,
+            Method::GET,
+            "/boom",
+            Some(&account),
+            None,
+        )
+        .await;
+        assert_eq!(s, StatusCode::INTERNAL_SERVER_ERROR);
+    }
+    sc.gw.upstreams.set(sc.v2_id, &slow);
+    for _ in 0..3 {
+        let s = send_as(
+            &sc.gw,
+            &sc.host_name,
+            Method::GET,
+            "/slow",
+            Some("member-mallory"),
+            None,
+        )
+        .await;
+        assert_eq!(s, StatusCode::GATEWAY_TIMEOUT);
+        let s = send_as(&sc.gw, &sc.host_name, Method::GET, "/slow", None, None).await;
+        assert_eq!(s, StatusCode::GATEWAY_TIMEOUT);
+    }
+    assert_eq!(sc.gw.flush_metrics().await.unwrap(), 1);
+
+    let t = totals(&sc, sc.v2_id).await;
+    assert_eq!(t.requests, 106);
+    assert_eq!(t.upstream_5xx, 100);
+    assert_eq!(t.gateway_5xx, 6);
+    // 106 failed requests, but two visitors: one person, and everyone else as one.
+    assert_eq!(t.visitors_with_errors(), 2);
+    assert_eq!(t.visitors(), 2);
+
+    let round = evaluate_once(&sc.services, &AutoRollbackConfig::default())
+        .await
+        .unwrap();
+    assert_eq!(round.rolled_back, 0, "{round:?}");
+    assert_eq!(round.still_watching, 1, "{round:?}");
+    assert_eq!(live_of(&sc).await, Some(sc.v2_id));
+}
+
+#[tokio::test]
+async fn a_flood_of_good_requests_never_blocks_a_rollback() {
+    let sc = setup_scene(false).await;
+    let good = spawn_status_upstream(StatusCode::OK).await;
+    let bad = spawn_status_upstream(StatusCode::INTERNAL_SERVER_ERROR).await;
+
+    // One person and the anonymous visitors flood the new version with good requests.
+    sc.gw.upstreams.set(sc.v2_id, &good);
+    for _ in 0..300 {
+        assert_eq!(
+            send_as(
+                &sc.gw,
+                &sc.host_name,
+                Method::GET,
+                "/",
+                Some("member-flood"),
+                None
+            )
+            .await,
+            StatusCode::OK
+        );
+        assert_eq!(get_app(&sc.gw, &sc.host_name, "/").await, StatusCode::OK);
+    }
+    // Five other people get server errors: 5 of 7 visitors, while only 5 of 605 requests.
+    sc.gw.upstreams.set(sc.v2_id, &bad);
+    for i in 0..5 {
+        let member = format!("member-{i}");
+        assert_eq!(
+            send_as(
+                &sc.gw,
+                &sc.host_name,
+                Method::GET,
+                "/x",
+                Some(&member),
+                None
+            )
+            .await,
+            StatusCode::INTERNAL_SERVER_ERROR
+        );
+    }
+    assert_eq!(sc.gw.flush_metrics().await.unwrap(), 1);
+    let t = totals(&sc, sc.v2_id).await;
+    assert_eq!(t.requests, 605);
+    assert_eq!((t.visitors(), t.visitors_with_errors()), (7, 5));
+
+    let round = evaluate_once(&sc.services, &AutoRollbackConfig::default())
+        .await
+        .unwrap();
+    assert_eq!(round.rolled_back, 1, "{round:?}");
+    assert_ne!(live_of(&sc).await, Some(sc.v2_id));
+}
+
+#[tokio::test]
+async fn a_request_with_a_body_never_counts_a_timeout_and_a_get_does() {
+    let proxy = ProxyConfig {
+        first_byte: std::time::Duration::from_millis(200),
+        ..ProxyConfig::default()
+    };
+    let sc = setup_scene_with(false, proxy).await;
+    let slow = spawn_slow_upstream(std::time::Duration::from_secs(2)).await;
+    sc.gw.upstreams.set(sc.v2_id, &slow);
+
+    // A POST with a body that the app answers too late: a slow upload may be the visitor's
+    // doing, so nothing is counted.
+    let s = send_as(
+        &sc.gw,
+        &sc.host_name,
+        Method::POST,
+        "/upload",
+        Some("member-a"),
+        Some("a body"),
+    )
+    .await;
+    assert_eq!(s, StatusCode::GATEWAY_TIMEOUT);
+    assert!(sc.gw.metrics.snapshot().is_empty());
+    assert_eq!(sc.gw.flush_metrics().await.unwrap(), 0);
+
+    // A GET that times out counts one gateway 5xx.
+    let s = send_as(
+        &sc.gw,
+        &sc.host_name,
+        Method::GET,
+        "/",
+        Some("member-a"),
+        None,
+    )
+    .await;
+    assert_eq!(s, StatusCode::GATEWAY_TIMEOUT);
+    let snap = sc.gw.metrics.snapshot();
+    assert_eq!(snap.len(), 1);
+    assert_eq!(
+        (snap[0].requests, snap[0].gateway_5xx, snap[0].upstream_5xx),
+        (1, 1, 0)
+    );
+    assert_eq!((snap[0].sources, snap[0].error_sources), (1, 1));
+}
+
+#[tokio::test]
+async fn a_report_sent_again_is_counted_once() {
+    let sc = setup_scene(false).await;
+    let bad = spawn_status_upstream(StatusCode::INTERNAL_SERVER_ERROR).await;
+    sc.gw.upstreams.set(sc.v2_id, &bad);
+    for i in 0..3 {
+        let member = format!("member-{i}");
+        send_as(&sc.gw, &sc.host_name, Method::GET, "/", Some(&member), None).await;
+    }
+    // The same report three times (an answer lost after the core stored it, twice).
+    let report = GatewayMetricsReport {
+        gateway_id: sc.gw.metrics.gateway_id(),
+        samples: sc
+            .gw
+            .metrics
+            .pending()
+            .into_iter()
+            .map(|p| p.sample)
+            .collect(),
+    };
+    let core = HttpCore::new(&sc.internal_url).unwrap();
+    for _ in 0..3 {
+        assert_eq!(
+            core.report_metrics(&report).await.unwrap(),
+            MetricsAnswer::Stored
+        );
+    }
+    // And the gateway's own flush of the same counts.
+    assert_eq!(sc.gw.flush_metrics().await.unwrap(), 1);
+    let t = totals(&sc, sc.v2_id).await;
+    assert_eq!(t.requests, 3);
+    assert_eq!(t.upstream_5xx, 3);
+    assert_eq!((t.sources, t.error_sources), (3, 3));
+
+    // Two more requests: the slot's total, not a sum of reports.
+    send_as(
+        &sc.gw,
+        &sc.host_name,
+        Method::GET,
+        "/",
+        Some("member-0"),
+        None,
+    )
+    .await;
+    send_as(
+        &sc.gw,
+        &sc.host_name,
+        Method::GET,
+        "/",
+        Some("member-9"),
+        None,
+    )
+    .await;
+    assert_eq!(sc.gw.flush_metrics().await.unwrap(), 1);
+    let t = totals(&sc, sc.v2_id).await;
+    assert_eq!(t.requests, 5);
+    assert_eq!((t.sources, t.error_sources), (4, 4));
+
+    // A report with stale, future, foreign-tenant or impossible samples stores nothing.
+    let mut bad_samples = report.samples.clone();
+    for s in &mut bad_samples {
+        s.slot_at = ruum_core::now() - time::Duration::hours(3);
+    }
+    let mut future = report.samples[0].clone();
+    future.slot_at = ruum_core::now() + time::Duration::hours(1);
+    future.requests = 1_000;
+    bad_samples.push(future);
+    let mut impossible = report.samples[0].clone();
+    impossible.error_sources = impossible.sources + 1;
+    impossible.requests = 1_000;
+    bad_samples.push(impossible);
+    let mut foreign = report.samples[0].clone();
+    foreign.tenant_id = ruum_core::TenantId::new();
+    foreign.requests = 1_000;
+    bad_samples.push(foreign);
+    let junk = GatewayMetricsReport {
+        gateway_id: Uuid::now_v7(),
+        samples: bad_samples,
+    };
+    assert_eq!(
+        core.report_metrics(&junk).await.unwrap(),
+        MetricsAnswer::Stored
+    );
+    let t = totals(&sc, sc.v2_id).await;
+    assert_eq!(t.requests, 5);
 }

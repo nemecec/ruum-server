@@ -215,7 +215,7 @@ pub mod gateway {
     use axum::response::{IntoResponse, Response};
     use axum::routing::post;
     use ruum_core::apps::settings::{Access, WidgetPosition};
-    use ruum_core::apps::store::{DeploymentState, Environment, GatewayMetricDelta, floor_minute};
+    use ruum_core::apps::store::{DeploymentState, Environment, GatewayMetricSlot};
     use ruum_core::authz::{ObjectRef, Role, SubjectRef};
     use ruum_core::identity::app_sign_in::wire::{
         ActivateDomainAnswer, ActivateDomainQuery, AgentAnswer, AgentRequest, BrowserEventKind,
@@ -247,8 +247,8 @@ pub mod gateway {
     pub const MAX_INTERNAL_METRICS_BYTES: usize = 128 * 1024;
     /// The most deployment samples in one gateway metrics flush.
     pub const MAX_METRICS_SAMPLES: usize = 500;
-    /// Sanity cap on requests in a single flush sample for one deployment.
-    const MAX_REQUESTS_PER_SAMPLE: u64 = 1_000_000;
+    /// How far a slot start may lie in the future of the core's clock (clock skew).
+    const METRICS_SLOT_SKEW: time::Duration = time::Duration::minutes(2);
 
     /// The routes under [`PREFIX`].
     pub fn router(app: AppState) -> Router {
@@ -942,9 +942,13 @@ pub mod gateway {
         }
     }
 
-    /// `POST /internal/gateway/v1/metrics` (card W-3c): records per-deployment server-side HTTP
-    /// counters flushed from `ruum-gateway`. Grouped by tenant so every store transaction stays
-    /// strictly single-tenant; unknown, non-live or invalid samples are ignored.
+    /// `POST /internal/gateway/v1/metrics` (card W-3c): stores the cumulative per-slot counts
+    /// of live deployments that `ruum-gateway` reports. Grouped by tenant so every store
+    /// transaction stays single-tenant. Invalid samples, slots older than the metrics retention
+    /// or in the future, and deployments that are not the app's current live one are skipped.
+    /// The counts are cumulative and the store keeps the larger value, so a resent report never
+    /// counts twice: when a tenant's write fails, the other tenants are still stored and the
+    /// answer is `503`, and the gateway sends the whole report again.
     async fn metrics(State(s): State<AppState>, headers: HeaderMap, body: Body) -> Response {
         if let Some(len) = headers
             .get(header::CONTENT_LENGTH)
@@ -963,43 +967,51 @@ pub mod gateway {
         if req.samples.len() > MAX_METRICS_SAMPLES {
             return StatusCode::BAD_REQUEST.into_response();
         }
-        let bucket = floor_minute(ruum_core::now());
-        let mut by_tenant: std::collections::BTreeMap<TenantId, Vec<GatewayMetricDelta>> =
+        let now = ruum_core::now();
+        let oldest = now - ruum_core::apps::rollback::METRICS_RETENTION;
+        let newest = now + METRICS_SLOT_SKEW;
+        let mut by_tenant: std::collections::BTreeMap<TenantId, Vec<GatewayMetricSlot>> =
             std::collections::BTreeMap::new();
         for sample in req.samples {
-            if sample.requests == 0 || sample.requests > MAX_REQUESTS_PER_SAMPLE {
+            let slot = GatewayMetricSlot {
+                tenant_id: sample.tenant_id,
+                app_node_id: sample.app_id,
+                deployment_id: sample.deployment_id,
+                gateway_id: req.gateway_id,
+                slot_at: sample.slot_at,
+                requests: sample.requests,
+                upstream_5xx: sample.upstream_5xx,
+                gateway_5xx: sample.gateway_5xx,
+                sources: sample.sources,
+                error_sources: sample.error_sources,
+                anonymous: sample.anonymous,
+                anonymous_error: sample.anonymous_error,
+            };
+            if !slot.is_valid() || slot.slot_at < oldest || slot.slot_at > newest {
                 continue;
             }
-            if sample
-                .upstream_5xx
-                .checked_add(sample.gateway_5xx)
-                .is_none_or(|e| e > sample.requests)
-            {
-                continue;
-            }
-            by_tenant
-                .entry(sample.tenant_id)
-                .or_default()
-                .push(GatewayMetricDelta {
-                    tenant_id: sample.tenant_id,
-                    app_node_id: sample.app_id,
-                    deployment_id: sample.deployment_id,
-                    bucket_at: bucket,
-                    requests: sample.requests,
-                    upstream_5xx: sample.upstream_5xx,
-                    gateway_5xx: sample.gateway_5xx,
-                });
+            by_tenant.entry(slot.tenant_id).or_default().push(slot);
         }
-        for (tenant, deltas) in by_tenant {
+        let mut failed_tenants = 0usize;
+        for (tenant, slots) in by_tenant {
             if let Err(e) = s
                 .services
                 .apps
                 .store()
-                .record_gateway_metrics(tenant, &deltas)
+                .record_gateway_metrics(tenant, &slots)
                 .await
             {
-                return failed("gateway metrics", e);
+                failed_tenants += 1;
+                tracing::warn!(
+                    target: "ruum::apps",
+                    tenant = %tenant,
+                    error = %e,
+                    "could not store the gateway counts of a tenant; the gateway sends them again"
+                );
             }
+        }
+        if failed_tenants > 0 {
+            return StatusCode::SERVICE_UNAVAILABLE.into_response();
         }
         StatusCode::NO_CONTENT.into_response()
     }

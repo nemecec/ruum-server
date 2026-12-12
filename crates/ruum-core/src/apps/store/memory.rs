@@ -32,8 +32,9 @@ struct Inner {
     build_slots: HashMap<(TenantId, Uuid), (Uuid, std::time::Instant)>,
     /// A workspace's own limits (`tenants.max_sandboxes`, `tenants.max_builds`).
     limits: HashMap<TenantId, (Option<u32>, Option<u32>)>,
-    /// Per-minute server-side HTTP counters reported by `ruum-gateway` (card W-3c).
-    gateway_metrics: HashMap<(TenantId, NodeId, Uuid, OffsetDateTime), GatewayMetricTotals>,
+    /// Cumulative per-slot counts reported by `ruum-gateway` (card W-3c), keyed by tenant,
+    /// app, deployment, gateway and slot start.
+    gateway_metrics: HashMap<(TenantId, NodeId, Uuid, Uuid, OffsetDateTime), GatewayMetricSlot>,
     /// Post-publish automatic rollback watches (card W-3c).
     rollback_watches: HashMap<(TenantId, Uuid), RollbackWatch>,
 }
@@ -850,7 +851,7 @@ impl AppStore for MemoryAppStore {
         sandbox_slots.retain(|(t, d, _), _| *t != tenant || deployments.contains_key(&(*t, *d)));
         build_slots.retain(|(t, d), _| *t != tenant || deployments.contains_key(&(*t, *d)));
         st.gateway_metrics
-            .retain(|(t, a, _, _), _| !(*t == tenant && *a == node));
+            .retain(|(t, a, _, _, _), _| !(*t == tenant && *a == node));
         st.rollback_watches
             .retain(|(t, _), w| !(*t == tenant && w.app_node_id == node));
         st.apps.remove(&(tenant, node));
@@ -1423,13 +1424,19 @@ impl AppStore for MemoryAppStore {
         }
         let mut st = self.st();
         let tenant = ctx.tenant;
-        let live = st
+        let app_row = st
             .apps
             .get(&(tenant, d.app_node_id))
-            .ok_or_else(|| Error::not_found("app"))?
-            .live_deployment_id;
+            .ok_or_else(|| Error::not_found("app"))?;
+        let live = app_row.live_deployment_id;
         if live != r.expected_live {
             return Err(live_changed());
+        }
+        // The setting is read again under the store's lock (card W-3c, Kimi finding 1).
+        if r.rollback.is_some_and(|rb| rb.reason.is_automatic())
+            && !app_row.settings.auto_rollback.enabled
+        {
+            return Err(auto_rollback_disabled());
         }
         let previous = live.map(|p| {
             let v = st.deployments.get(&(tenant, p)).and_then(|x| x.version_id);
@@ -1490,6 +1497,8 @@ impl AppStore for MemoryAppStore {
                     reason: None,
                     issue_node_id: None,
                     rolled_back_to_id: None,
+                    attempts: 0,
+                    next_attempt_at: None,
                 },
             );
         }
@@ -2117,38 +2126,36 @@ impl AppStore for MemoryAppStore {
     async fn record_gateway_metrics(
         &self,
         tenant: TenantId,
-        deltas: &[GatewayMetricDelta],
+        slots: &[GatewayMetricSlot],
     ) -> Result<usize> {
         let mut st = self.st();
         let mut recorded = 0usize;
-        for delta in deltas {
-            if delta.tenant_id != tenant || delta.requests == 0 {
+        for slot in slots {
+            if slot.tenant_id != tenant || !slot.is_valid() {
                 continue;
             }
-            let Some(errors) = delta.upstream_5xx.checked_add(delta.gateway_5xx) else {
-                continue;
-            };
-            if errors > delta.requests {
-                continue;
-            }
-            let valid = st
-                .deployments
-                .get(&(tenant, delta.deployment_id))
-                .is_some_and(|d| {
-                    d.app_node_id == delta.app_node_id && d.environment == Environment::Live
-                });
-            if !valid {
+            let live = st
+                .apps
+                .get(&(tenant, slot.app_node_id))
+                .and_then(|a| a.live_deployment_id);
+            if live != Some(slot.deployment_id) {
                 continue;
             }
-            let bucket = floor_minute(delta.bucket_at);
-            let entry = st
-                .gateway_metrics
-                .entry((tenant, delta.app_node_id, delta.deployment_id, bucket))
-                .or_default();
-            entry.requests = entry.requests.saturating_add(delta.requests);
-            entry.errors_5xx = entry.errors_5xx.saturating_add(errors);
-            entry.gateway_5xx = entry.gateway_5xx.saturating_add(delta.gateway_5xx);
-            entry.upstream_5xx = entry.upstream_5xx.saturating_add(delta.upstream_5xx);
+            let key = (
+                tenant,
+                slot.app_node_id,
+                slot.deployment_id,
+                slot.gateway_id,
+                slot.slot_at,
+            );
+            let entry = st.gateway_metrics.entry(key).or_insert(*slot);
+            entry.requests = entry.requests.max(slot.requests);
+            entry.gateway_5xx = entry.gateway_5xx.max(slot.gateway_5xx);
+            entry.upstream_5xx = entry.upstream_5xx.max(slot.upstream_5xx);
+            entry.sources = entry.sources.max(slot.sources);
+            entry.error_sources = entry.error_sources.max(slot.error_sources);
+            entry.anonymous |= slot.anonymous;
+            entry.anonymous_error |= slot.anonymous_error;
             recorded += 1;
         }
         Ok(recorded)
@@ -2158,27 +2165,23 @@ impl AppStore for MemoryAppStore {
         &self,
         tenant: TenantId,
         app: NodeId,
-        deployment: Option<Uuid>,
-        exclude_deployment: Option<Uuid>,
+        deployment: Uuid,
         from: OffsetDateTime,
         to: OffsetDateTime,
     ) -> Result<GatewayMetricTotals> {
         let st = self.st();
         let mut out = GatewayMetricTotals::default();
-        for ((t, a, d, bucket), v) in &st.gateway_metrics {
-            if *t != tenant || *a != app || *bucket < from || *bucket > to {
-                continue;
-            }
-            if deployment.is_some_and(|want| *d != want) {
-                continue;
-            }
-            if exclude_deployment.is_some_and(|ex| *d == ex) {
+        for ((t, a, d, _, slot_at), v) in &st.gateway_metrics {
+            if *t != tenant || *a != app || *d != deployment || *slot_at < from || *slot_at >= to {
                 continue;
             }
             out.requests = out.requests.saturating_add(v.requests);
-            out.errors_5xx = out.errors_5xx.saturating_add(v.errors_5xx);
             out.gateway_5xx = out.gateway_5xx.saturating_add(v.gateway_5xx);
             out.upstream_5xx = out.upstream_5xx.saturating_add(v.upstream_5xx);
+            out.sources = out.sources.saturating_add(v.sources);
+            out.error_sources = out.error_sources.saturating_add(v.error_sources);
+            out.anonymous |= v.anonymous;
+            out.anonymous_error |= v.anonymous_error;
         }
         Ok(out)
     }
@@ -2186,21 +2189,45 @@ impl AppStore for MemoryAppStore {
     async fn prune_gateway_metrics(&self, before: OffsetDateTime) -> Result<usize> {
         let mut st = self.st();
         let len = st.gateway_metrics.len();
-        st.gateway_metrics.retain(|(_, _, _, b), _| *b >= before);
+        st.gateway_metrics.retain(|(_, _, _, _, s), _| *s >= before);
         Ok(len - st.gateway_metrics.len())
     }
 
-    async fn list_active_rollback_watches(&self, limit: u32) -> Result<Vec<RollbackWatch>> {
+    async fn list_active_rollback_watches(
+        &self,
+        now: OffsetDateTime,
+        limit: u32,
+    ) -> Result<Vec<RollbackWatch>> {
         let st = self.st();
         let mut active: Vec<RollbackWatch> = st
             .rollback_watches
             .values()
-            .filter(|w| w.state == RollbackWatchState::Watching)
+            .filter(|w| {
+                w.state == RollbackWatchState::Watching
+                    && w.next_attempt_at.is_none_or(|at| at <= now)
+            })
             .cloned()
             .collect();
-        active.sort_by_key(|w| (w.published_at, w.deployment_id));
+        active.sort_by_key(|w| (w.next_attempt_at.unwrap_or(w.published_at), w.deployment_id));
         active.truncate(limit as usize);
         Ok(active)
+    }
+
+    async fn defer_rollback_watch(
+        &self,
+        tenant: TenantId,
+        deployment: Uuid,
+        attempts: i32,
+        next_attempt_at: OffsetDateTime,
+    ) -> Result<()> {
+        let mut st = self.st();
+        if let Some(w) = st.rollback_watches.get_mut(&(tenant, deployment))
+            && w.state == RollbackWatchState::Watching
+        {
+            w.attempts = attempts.max(0);
+            w.next_attempt_at = Some(next_attempt_at);
+        }
+        Ok(())
     }
 
     async fn get_rollback_watch(

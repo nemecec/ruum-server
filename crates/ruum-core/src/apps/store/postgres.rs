@@ -2118,18 +2118,27 @@ impl AppStore for PgAppStore {
         }
         let tenant = ctx.tenant;
         let mut tx = begin_tenant(&self.pool, tenant).await?;
-        let live: Option<Option<Uuid>> = sqlx::query_scalar(
-            "select live_deployment_id from apps where tenant_id = $1 and node_id = $2 for update",
+        let locked: Option<(Option<Uuid>, Value)> = sqlx::query_as(
+            "select live_deployment_id, settings from apps \
+             where tenant_id = $1 and node_id = $2 for update",
         )
         .bind(tenant)
         .bind(d.app_node_id)
         .fetch_optional(&mut *tx)
         .await?;
-        let Some(live) = live else {
+        let Some((live, settings)) = locked else {
             return Err(Error::not_found("app"));
         };
         if live != r.expected_live {
             return Err(live_changed());
+        }
+        // The setting is read again under the app row's lock, which `update_settings` takes
+        // too: a person who turned the automatic rollback off before this point wins (card
+        // W-3c, Kimi finding 1).
+        if r.rollback.is_some_and(|rb| rb.reason.is_automatic())
+            && !AppSettings::from_stored(&settings).auto_rollback.enabled
+        {
+            return Err(auto_rollback_disabled());
         }
         let previous = match live {
             Some(p) => {
@@ -3086,51 +3095,50 @@ impl AppStore for PgAppStore {
     async fn record_gateway_metrics(
         &self,
         tenant: TenantId,
-        deltas: &[GatewayMetricDelta],
+        slots: &[GatewayMetricSlot],
     ) -> Result<usize> {
         let mut tx = begin_tenant(&self.pool, tenant).await?;
         let mut recorded = 0usize;
-        for delta in deltas {
-            if delta.tenant_id != tenant || delta.requests == 0 {
+        for slot in slots {
+            if slot.tenant_id != tenant || !slot.is_valid() {
                 continue;
             }
-            let Some(errors) = delta.upstream_5xx.checked_add(delta.gateway_5xx) else {
-                continue;
-            };
-            if errors > delta.requests {
-                continue;
-            }
-            let (Ok(req_i), Ok(err_i), Ok(gw_i), Ok(up_i)) = (
-                i64::try_from(delta.requests),
-                i64::try_from(errors),
-                i64::try_from(delta.gateway_5xx),
-                i64::try_from(delta.upstream_5xx),
-            ) else {
-                continue;
-            };
+            let big = |v: u64| i64::try_from(v).unwrap_or(i64::MAX);
+            // Cumulative counts: the larger value of each field wins, so a report stored twice
+            // changes nothing. Only the app's current live deployment is accepted.
             let res = sqlx::query(
                 "insert into app_gateway_metrics ( \
-                     tenant_id, app_node_id, deployment_id, bucket_at, \
-                     requests, errors_5xx, gateway_5xx, upstream_5xx \
+                     tenant_id, app_node_id, deployment_id, gateway_id, slot_at, \
+                     requests, gateway_5xx, upstream_5xx, sources, error_sources, \
+                     anonymous, anonymous_error, updated_at \
                  ) \
-                 select d.tenant_id, d.app_node_id, d.id, $4, $5, $6, $7, $8 \
-                 from app_deployments d \
-                 where d.tenant_id = $1 and d.app_node_id = $2 and d.id = $3 \
-                   and d.environment = 'live' \
-                 on conflict (tenant_id, app_node_id, deployment_id, bucket_at) do update \
-                     set requests = app_gateway_metrics.requests + excluded.requests, \
-                         errors_5xx = app_gateway_metrics.errors_5xx + excluded.errors_5xx, \
-                         gateway_5xx = app_gateway_metrics.gateway_5xx + excluded.gateway_5xx, \
-                         upstream_5xx = app_gateway_metrics.upstream_5xx + excluded.upstream_5xx",
+                 select a.tenant_id, a.node_id, a.live_deployment_id, $4, $5, $6, $7, $8, $9, \
+                        $10, $11, $12, now() \
+                 from apps a \
+                 where a.tenant_id = $1 and a.node_id = $2 and a.live_deployment_id = $3 \
+                 on conflict (tenant_id, app_node_id, deployment_id, gateway_id, slot_at) \
+                 do update set \
+                     requests = greatest(app_gateway_metrics.requests, excluded.requests), \
+                     gateway_5xx = greatest(app_gateway_metrics.gateway_5xx, excluded.gateway_5xx), \
+                     upstream_5xx = greatest(app_gateway_metrics.upstream_5xx, excluded.upstream_5xx), \
+                     sources = greatest(app_gateway_metrics.sources, excluded.sources), \
+                     error_sources = greatest(app_gateway_metrics.error_sources, excluded.error_sources), \
+                     anonymous = app_gateway_metrics.anonymous or excluded.anonymous, \
+                     anonymous_error = app_gateway_metrics.anonymous_error or excluded.anonymous_error, \
+                     updated_at = now()",
             )
             .bind(tenant)
-            .bind(delta.app_node_id)
-            .bind(delta.deployment_id)
-            .bind(floor_minute(delta.bucket_at))
-            .bind(req_i)
-            .bind(err_i)
-            .bind(gw_i)
-            .bind(up_i)
+            .bind(slot.app_node_id)
+            .bind(slot.deployment_id)
+            .bind(slot.gateway_id)
+            .bind(slot.slot_at)
+            .bind(big(slot.requests))
+            .bind(big(slot.gateway_5xx))
+            .bind(big(slot.upstream_5xx))
+            .bind(big(slot.sources))
+            .bind(big(slot.error_sources))
+            .bind(slot.anonymous)
+            .bind(slot.anonymous_error)
             .execute(&mut *tx)
             .await?;
             if res.rows_affected() > 0 {
@@ -3145,8 +3153,7 @@ impl AppStore for PgAppStore {
         &self,
         tenant: TenantId,
         app: NodeId,
-        deployment: Option<Uuid>,
-        exclude_deployment: Option<Uuid>,
+        deployment: Uuid,
         from: OffsetDateTime,
         to: OffsetDateTime,
     ) -> Result<GatewayMetricTotals> {
@@ -3154,41 +3161,39 @@ impl AppStore for PgAppStore {
         let row = sqlx::query(
             "select \
                  coalesce(sum(requests), 0)::bigint as requests, \
-                 coalesce(sum(errors_5xx), 0)::bigint as errors_5xx, \
                  coalesce(sum(gateway_5xx), 0)::bigint as gateway_5xx, \
-                 coalesce(sum(upstream_5xx), 0)::bigint as upstream_5xx \
+                 coalesce(sum(upstream_5xx), 0)::bigint as upstream_5xx, \
+                 coalesce(sum(sources), 0)::bigint as sources, \
+                 coalesce(sum(error_sources), 0)::bigint as error_sources, \
+                 coalesce(bool_or(anonymous), false) as anonymous, \
+                 coalesce(bool_or(anonymous_error), false) as anonymous_error \
              from app_gateway_metrics \
-             where tenant_id = $1 \
-               and app_node_id = $2 \
-               and ($3::uuid is null or deployment_id = $3) \
-               and ($4::uuid is null or deployment_id <> $4) \
-               and bucket_at >= $5 \
-               and bucket_at <= $6",
+             where tenant_id = $1 and app_node_id = $2 and deployment_id = $3 \
+               and slot_at >= $4 and slot_at < $5",
         )
         .bind(tenant)
         .bind(app)
         .bind(deployment)
-        .bind(exclude_deployment)
         .bind(from)
         .bind(to)
         .fetch_one(&mut *tx)
         .await?;
         tx.commit().await?;
-        let requests: i64 = row.try_get("requests")?;
-        let errors_5xx: i64 = row.try_get("errors_5xx")?;
-        let gateway_5xx: i64 = row.try_get("gateway_5xx")?;
-        let upstream_5xx: i64 = row.try_get("upstream_5xx")?;
+        let n = |name: &str| -> Result<u64> { Ok(row.try_get::<i64, _>(name)?.max(0) as u64) };
         Ok(GatewayMetricTotals {
-            requests: requests.max(0) as u64,
-            errors_5xx: errors_5xx.max(0) as u64,
-            gateway_5xx: gateway_5xx.max(0) as u64,
-            upstream_5xx: upstream_5xx.max(0) as u64,
+            requests: n("requests")?,
+            gateway_5xx: n("gateway_5xx")?,
+            upstream_5xx: n("upstream_5xx")?,
+            sources: n("sources")?,
+            error_sources: n("error_sources")?,
+            anonymous: row.try_get("anonymous")?,
+            anonymous_error: row.try_get("anonymous_error")?,
         })
     }
 
     async fn prune_gateway_metrics(&self, before: OffsetDateTime) -> Result<usize> {
         let mut tx = begin_system(&self.pool).await?;
-        let res = sqlx::query("delete from app_gateway_metrics where bucket_at < $1")
+        let res = sqlx::query("delete from app_gateway_metrics where slot_at < $1")
             .bind(before)
             .execute(&mut *tx)
             .await?;
@@ -3196,19 +3201,47 @@ impl AppStore for PgAppStore {
         Ok(res.rows_affected() as usize)
     }
 
-    async fn list_active_rollback_watches(&self, limit: u32) -> Result<Vec<RollbackWatch>> {
+    async fn list_active_rollback_watches(
+        &self,
+        now: OffsetDateTime,
+        limit: u32,
+    ) -> Result<Vec<RollbackWatch>> {
         let mut tx = begin_system(&self.pool).await?;
         let rows = sqlx::query(sqlx::AssertSqlSafe(format!(
             "select {ROLLBACK_WATCH_COLUMNS} from app_rollback_watches \
              where state = 'watching' \
-             order by published_at asc, deployment_id asc \
-             limit $1"
+               and (next_attempt_at is null or next_attempt_at <= $1) \
+             order by coalesce(next_attempt_at, published_at) asc, deployment_id asc \
+             limit $2"
         )))
+        .bind(now)
         .bind(i64::from(limit))
         .fetch_all(&mut *tx)
         .await?;
         tx.commit().await?;
         rows.iter().map(rollback_watch_row).collect()
+    }
+
+    async fn defer_rollback_watch(
+        &self,
+        tenant: TenantId,
+        deployment: Uuid,
+        attempts: i32,
+        next_attempt_at: OffsetDateTime,
+    ) -> Result<()> {
+        let mut tx = begin_tenant(&self.pool, tenant).await?;
+        sqlx::query(
+            "update app_rollback_watches set attempts = $3, next_attempt_at = $4 \
+             where tenant_id = $1 and deployment_id = $2 and state = 'watching'",
+        )
+        .bind(tenant)
+        .bind(deployment)
+        .bind(attempts.max(0))
+        .bind(next_attempt_at)
+        .execute(&mut *tx)
+        .await?;
+        tx.commit().await?;
+        Ok(())
     }
 
     async fn get_rollback_watch(
@@ -3308,7 +3341,7 @@ impl AppStore for PgAppStore {
 const ROLLBACK_WATCH_COLUMNS: &str = "tenant_id, app_node_id, deployment_id, \
     previous_deployment_id, published_at, watch_until, migrations_applied, state, \
     crash_count, unhealthy_count, last_crashed_instance, resolved_at, reason, \
-    issue_node_id, rolled_back_to_id";
+    issue_node_id, rolled_back_to_id, attempts, next_attempt_at";
 
 fn rollback_watch_row(r: &PgRow) -> Result<RollbackWatch> {
     let state_str: String = r.try_get("state")?;
@@ -3330,6 +3363,8 @@ fn rollback_watch_row(r: &PgRow) -> Result<RollbackWatch> {
         reason: r.try_get("reason")?,
         issue_node_id: r.try_get::<Option<Uuid>, _>("issue_node_id")?.map(NodeId),
         rolled_back_to_id: r.try_get("rolled_back_to_id")?,
+        attempts: r.try_get("attempts")?,
+        next_attempt_at: r.try_get("next_attempt_at")?,
     })
 }
 

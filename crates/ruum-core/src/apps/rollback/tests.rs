@@ -6,7 +6,7 @@ use crate::apps::deployments::{
 };
 use crate::apps::settings::{RollbackInput, SettingsInput};
 use crate::apps::store::{
-    Archive, DeploymentSource, DeploymentState, GatewayMetricDelta, NewDeployment,
+    Archive, DeploymentSource, DeploymentState, GatewayMetricSlot, NewDeployment,
     ROLLBACK_WATCH_WINDOW, Release,
 };
 use crate::apps::{AppDeployment, AppParts, CreateApp};
@@ -15,8 +15,8 @@ use crate::journal::EventType;
 use crate::nodes::{NewNode, NodeKind, OnConflict};
 use crate::runtime::program::{Step, command};
 use crate::runtime::{
-    HealthCheck, ImageRef, Limits, MemoryBuilder, MemoryDriver, MemoryRegistry, MemoryUsage,
-    OciDigest, RuntimeDriver, SecretValue, ServiceSpec, WorkloadKind, WorkloadSpec,
+    HealthCheck, ImageRef, JobSpec, Limits, MemoryBuilder, MemoryDriver, MemoryRegistry,
+    MemoryUsage, OciDigest, RuntimeDriver, SecretValue, ServiceSpec, WorkloadKind, WorkloadSpec,
 };
 use crate::telemetry::source::{BearerToken, BrowserSourceAuthenticator};
 use crate::telemetry::{
@@ -306,6 +306,43 @@ impl World {
         released.deployment
     }
 
+    /// Stores one gateway slot of `deployment`: `requests` with `errors` app 5xx, from
+    /// `visitors` admitted visitors of whom `error_visitors` got an error.
+    #[allow(clippy::too_many_arguments)]
+    async fn record(
+        &self,
+        app: NodeId,
+        deployment: Uuid,
+        slot_at: OffsetDateTime,
+        requests: u64,
+        errors: u64,
+        visitors: u64,
+        error_visitors: u64,
+    ) -> usize {
+        self.s
+            .apps
+            .store()
+            .record_gateway_metrics(
+                self.team.id,
+                &[GatewayMetricSlot {
+                    tenant_id: self.team.id,
+                    app_node_id: app,
+                    deployment_id: deployment,
+                    gateway_id: Uuid::now_v7(),
+                    slot_at,
+                    requests,
+                    upstream_5xx: errors,
+                    gateway_5xx: 0,
+                    sources: visitors,
+                    error_sources: error_visitors,
+                    anonymous: false,
+                    anonymous_error: false,
+                }],
+            )
+            .await
+            .unwrap()
+    }
+
     async fn live_id(&self, app: NodeId) -> Option<Uuid> {
         self.s
             .apps
@@ -329,105 +366,104 @@ impl World {
     }
 }
 
+/// Totals of `visitors` admitted visitors, `error_visitors` of them with an error, and
+/// `requests` requests (all of them failing when `failing`).
+fn totals(visitors: u64, error_visitors: u64, requests: u64, failing: u64) -> GatewayMetricTotals {
+    GatewayMetricTotals {
+        requests,
+        gateway_5xx: 0,
+        upstream_5xx: failing,
+        sources: visitors,
+        error_sources: error_visitors,
+        anonymous: false,
+        anonymous_error: false,
+    }
+}
+
 #[test]
 fn error_rate_threshold_rules() {
     let cfg = AutoRollbackConfig::default();
     let zero = GatewayMetricTotals::default();
 
-    // Below minimum requests (20) or minimum errors (5): never triggers.
-    assert!(
-        evaluate_error_rate(
-            zero,
-            GatewayMetricTotals {
-                requests: 19,
-                errors_5xx: 19,
-                gateway_5xx: 19,
-                upstream_5xx: 0,
-            },
-            3.0,
-            &cfg,
-        )
-        .is_none()
-    );
-    assert!(
-        evaluate_error_rate(
-            zero,
-            GatewayMetricTotals {
-                requests: 100,
-                errors_5xx: 4,
-                gateway_5xx: 4,
-                upstream_5xx: 0,
-            },
-            3.0,
-            &cfg,
-        )
-        .is_none()
-    );
-    // At or below 1%: never triggers even with many requests.
-    assert!(
-        evaluate_error_rate(
-            zero,
-            GatewayMetricTotals {
-                requests: 1000,
-                errors_5xx: 10,
-                gateway_5xx: 10,
-                upstream_5xx: 0,
-            },
-            3.0,
-            &cfg,
-        )
-        .is_none()
-    );
-    // Above 1% with zero baseline and >= min samples: triggers.
-    assert!(
-        evaluate_error_rate(
-            zero,
-            GatewayMetricTotals {
-                requests: 100,
-                errors_5xx: 5,
-                gateway_5xx: 0,
-                upstream_5xx: 5,
-            },
-            3.0,
-            &cfg,
-        )
-        .is_some()
-    );
-    // With 5% baseline and factor 3.0, 14% stays below 15%, 15% triggers.
-    let base = GatewayMetricTotals {
-        requests: 200,
-        errors_5xx: 10,
-        gateway_5xx: 0,
-        upstream_5xx: 10,
+    // Fewer than five visitors with an error: never, however many requests failed.
+    assert!(evaluate_error_rate(zero, totals(4, 4, 10_000, 10_000), 3.0, &cfg).is_none());
+    // One person plus every anonymous visitor (one visitor together) with 100,000 failures.
+    let one_person_and_anonymous = GatewayMetricTotals {
+        anonymous: true,
+        anonymous_error: true,
+        ..totals(1, 1, 100_000, 100_000)
     };
-    assert!(
-        evaluate_error_rate(
-            base,
-            GatewayMetricTotals {
-                requests: 100,
-                errors_5xx: 14,
-                gateway_5xx: 14,
-                upstream_5xx: 0,
-            },
-            3.0,
-            &cfg,
-        )
-        .is_none()
+    assert_eq!(one_person_and_anonymous.visitors_with_errors(), 2);
+    assert!(evaluate_error_rate(zero, one_person_and_anonymous, 3.0, &cfg).is_none());
+    // At or below 1 % of the visitors: never.
+    assert!(evaluate_error_rate(zero, totals(1_000, 10, 5_000, 10), 3.0, &cfg).is_none());
+    // Five of 100 visitors (5 %) with no errors before: fires.
+    let t = evaluate_error_rate(zero, totals(100, 5, 400, 5), 3.0, &cfg).unwrap();
+    assert_eq!(t.reason(), RollbackReason::ErrorRate);
+    assert_eq!(t.error_rates(), (Some(0.0), Some(0.05)));
+    // With 5 % of the visitors failing before and factor 3: 14 % stays, 15 % fires.
+    let base = totals(200, 10, 1_000, 10);
+    assert!(evaluate_error_rate(base, totals(100, 14, 300, 14), 3.0, &cfg).is_none());
+    assert!(evaluate_error_rate(base, totals(100, 15, 300, 15), 3.0, &cfg).is_some());
+
+    // Kimi finding 3: a flood of good requests does not dilute the rule. One visitor sends a
+    // million good requests; five of the other six visitors fail: fires, although the share
+    // of failed requests is tiny.
+    let diluted = totals(7, 5, 1_000_005, 5);
+    assert!(diluted.errors_5xx() as f64 / (diluted.requests as f64) < 0.0001);
+    assert!(evaluate_error_rate(zero, diluted, 3.0, &cfg).is_some());
+    // And a flood of failing requests of one visitor before the publish does not raise the
+    // baseline enough to block a real failure: it is one visitor of many.
+    let noisy_base = GatewayMetricTotals {
+        anonymous: true,
+        anonymous_error: true,
+        ..totals(99, 0, 1_000_000, 900_000)
+    };
+    assert!(evaluate_error_rate(noisy_base, totals(50, 10, 200, 40), 3.0, &cfg).is_some());
+}
+
+#[test]
+fn only_exits_the_app_caused_are_crashes() {
+    // Review finding 2: the platform's stops never count.
+    assert!(is_app_crash(ExitStatus::completed(1)));
+    assert!(is_app_crash(ExitStatus::completed(0)));
+    assert!(is_app_crash(ExitStatus::of(ExitReason::OutOfMemory)));
+    assert!(!is_app_crash(ExitStatus::of(ExitReason::Killed)));
+    assert!(!is_app_crash(ExitStatus::of(ExitReason::TimedOut)));
+}
+
+#[test]
+fn one_workspace_never_takes_a_whole_tick() {
+    let watch = |tenant: TenantId| RollbackWatch {
+        tenant_id: tenant,
+        app_node_id: NodeId::new(),
+        deployment_id: Uuid::now_v7(),
+        previous_deployment_id: Uuid::now_v7(),
+        published_at: crate::now(),
+        watch_until: crate::now() + ROLLBACK_WATCH_WINDOW,
+        migrations_applied: 0,
+        state: RollbackWatchState::Watching,
+        crash_count: 0,
+        unhealthy_count: 0,
+        last_crashed_instance: None,
+        resolved_at: None,
+        reason: None,
+        issue_node_id: None,
+        rolled_back_to_id: None,
+        attempts: 0,
+        next_attempt_at: None,
+    };
+    let (busy, quiet) = (TenantId::new(), TenantId::new());
+    let mut all: Vec<RollbackWatch> = (0..500).map(|_| watch(busy)).collect();
+    all.push(watch(quiet));
+    let picked = fair_share(all);
+    assert_eq!(
+        picked.iter().filter(|w| w.tenant_id == busy).count(),
+        MAX_WATCHES_PER_TENANT_PER_TICK
     );
-    assert!(
-        evaluate_error_rate(
-            base,
-            GatewayMetricTotals {
-                requests: 100,
-                errors_5xx: 15,
-                gateway_5xx: 15,
-                upstream_5xx: 0,
-            },
-            3.0,
-            &cfg,
-        )
-        .is_some()
-    );
+    assert_eq!(picked.iter().filter(|w| w.tenant_id == quiet).count(), 1);
+    let many: Vec<RollbackWatch> = (0..1_000).map(|_| watch(TenantId::new())).collect();
+    assert_eq!(fair_share(many).len(), MAX_WATCHES_PER_TICK as usize);
 }
 
 #[tokio::test]
@@ -445,22 +481,7 @@ async fn first_publish_has_no_rollback_watch() {
             .unwrap()
             .is_none()
     );
-    w.s.apps
-        .store()
-        .record_gateway_metrics(
-            w.team.id,
-            &[GatewayMetricDelta {
-                tenant_id: w.team.id,
-                app_node_id: app,
-                deployment_id: v1.id,
-                bucket_at: crate::now(),
-                requests: 50,
-                upstream_5xx: 50,
-                gateway_5xx: 0,
-            }],
-        )
-        .await
-        .unwrap();
+    assert_eq!(w.record(app, v1.id, crate::now(), 50, 50, 20, 20).await, 1);
     let round = evaluate_once(&w.s, &AutoRollbackConfig::default())
         .await
         .unwrap();
@@ -473,37 +494,16 @@ async fn burst_of_5xx_rolls_back_writes_app_actor_event_and_opens_issue() {
     let w = world().await;
     let app = w.app("shop").await;
     let v1 = w.publish_static(app, "v1", "<h1>v1</h1>").await;
-    let v2 = w.publish_static(app, "v2", "<h1>v2</h1>").await;
-
-    // Baseline traffic on v1: 100 healthy requests.
+    // Baseline on v1 while it is live: 100 visitors, no errors.
     let now = crate::now();
-    w.s.apps
-        .store()
-        .record_gateway_metrics(
-            w.team.id,
-            &[
-                GatewayMetricDelta {
-                    tenant_id: w.team.id,
-                    app_node_id: app,
-                    deployment_id: v1.id,
-                    bucket_at: now - time::Duration::minutes(5),
-                    requests: 100,
-                    upstream_5xx: 0,
-                    gateway_5xx: 0,
-                },
-                GatewayMetricDelta {
-                    tenant_id: w.team.id,
-                    app_node_id: app,
-                    deployment_id: v2.id,
-                    bucket_at: now,
-                    requests: 25,
-                    upstream_5xx: 8,
-                    gateway_5xx: 2,
-                },
-            ],
-        )
-        .await
-        .unwrap();
+    assert_eq!(
+        w.record(app, v1.id, now - time::Duration::minutes(5), 400, 0, 100, 0)
+            .await,
+        1
+    );
+    let v2 = w.publish_static(app, "v2", "<h1>v2</h1>").await;
+    // After the publish: 10 of 25 visitors get server errors.
+    assert_eq!(w.record(app, v2.id, crate::now(), 60, 30, 25, 10).await, 1);
 
     let round = evaluate_once(&w.s, &AutoRollbackConfig::default())
         .await
@@ -585,23 +585,8 @@ async fn visitor_4xx_flood_and_browser_events_never_trigger_rollback() {
     let _v1 = w.publish_static(app, "v1", "<h1>v1</h1>").await;
     let v2 = w.publish_static(app, "v2", "<h1>v2</h1>").await;
 
-    // 1. Visitor flood of 200 4xx responses from the app's own handler (requests = 200, 5xx = 0).
-    w.s.apps
-        .store()
-        .record_gateway_metrics(
-            w.team.id,
-            &[GatewayMetricDelta {
-                tenant_id: w.team.id,
-                app_node_id: app,
-                deployment_id: v2.id,
-                bucket_at: crate::now(),
-                requests: 200,
-                upstream_5xx: 0,
-                gateway_5xx: 0,
-            }],
-        )
-        .await
-        .unwrap();
+    // 1. Visitor flood of 200 4xx responses from the app's own handler (no 5xx).
+    assert_eq!(w.record(app, v2.id, crate::now(), 200, 0, 50, 0).await, 1);
 
     // 2. Forged burst of 40 browser error events through `ingest_browser`.
     let auth = BrowserSourceAuthenticator::with_token(SecretValue::new(
@@ -683,22 +668,7 @@ async fn disabled_setting_and_window_expiry_are_honored() {
         .await
         .unwrap();
 
-    w.s.apps
-        .store()
-        .record_gateway_metrics(
-            w.team.id,
-            &[GatewayMetricDelta {
-                tenant_id: w.team.id,
-                app_node_id: app,
-                deployment_id: v2.id,
-                bucket_at: crate::now(),
-                requests: 50,
-                upstream_5xx: 50,
-                gateway_5xx: 0,
-            }],
-        )
-        .await
-        .unwrap();
+    assert_eq!(w.record(app, v2.id, crate::now(), 50, 50, 10, 10).await, 1);
 
     let watch =
         w.s.apps
@@ -938,22 +908,7 @@ async fn deployment_with_migrations_does_not_auto_roll_back_and_opens_issue() {
         .await;
 
     // Trigger a 5xx burst on v2.
-    w.s.apps
-        .store()
-        .record_gateway_metrics(
-            w.team.id,
-            &[GatewayMetricDelta {
-                tenant_id: w.team.id,
-                app_node_id: app,
-                deployment_id: v2.id,
-                bucket_at: crate::now(),
-                requests: 30,
-                upstream_5xx: 20,
-                gateway_5xx: 0,
-            }],
-        )
-        .await
-        .unwrap();
+    assert_eq!(w.record(app, v2.id, crate::now(), 30, 20, 10, 10).await, 1);
 
     let round = evaluate_once(&w.s, &AutoRollbackConfig::default())
         .await
@@ -987,4 +942,253 @@ async fn deployment_with_migrations_does_not_auto_roll_back_and_opens_issue() {
         .await
         .unwrap();
     assert_eq!(round2.checked, 0);
+}
+
+/// Review finding 1: one visitor's burst after a publish (a route that fails in both versions,
+/// slow GETs) is one visitor with an error, so it never rolls back however many requests fail.
+#[tokio::test]
+async fn one_visitors_burst_never_rolls_back() {
+    let w = world().await;
+    let app = w.app("burst").await;
+    let _v1 = w.publish_static(app, "v1", "<h1>v1</h1>").await;
+    let v2 = w.publish_static(app, "v2", "<h1>v2</h1>").await;
+    // One person and the anonymous visitors (one visitor together): 20,000 failed requests.
+    let stored =
+        w.s.apps
+            .store()
+            .record_gateway_metrics(
+                w.team.id,
+                &[GatewayMetricSlot {
+                    tenant_id: w.team.id,
+                    app_node_id: app,
+                    deployment_id: v2.id,
+                    gateway_id: Uuid::now_v7(),
+                    slot_at: crate::now(),
+                    requests: 20_000,
+                    upstream_5xx: 15_000,
+                    gateway_5xx: 5_000,
+                    sources: 1,
+                    error_sources: 1,
+                    anonymous: true,
+                    anonymous_error: true,
+                }],
+            )
+            .await
+            .unwrap();
+    assert_eq!(stored, 1);
+    let round = evaluate_once(&w.s, &AutoRollbackConfig::default())
+        .await
+        .unwrap();
+    assert_eq!(round.rolled_back, 0, "{round:?}");
+    assert_eq!(round.still_watching, 1, "{round:?}");
+    assert_eq!(w.live_id(app).await, Some(v2.id));
+}
+
+/// Review finding 2: the platform's own stop of a live instance (here the run timeout,
+/// `Exited(TimedOut)`) is not a crash of the app and never rolls back; the app's own exit does.
+#[tokio::test]
+async fn platform_stops_never_count_as_crashes() {
+    let w = world().await;
+    let app = w.app("stopped-by-platform").await;
+    let v1 = w.release_node22_live(app, None, "v1", 0, json!([])).await;
+    let v2 = w
+        .release_node22_live(app, Some(v1.id), "v2", 0, json!([]))
+        .await;
+    let digest = OciDigest::parse(v2.image_digest.as_deref().unwrap()).unwrap();
+    // The memory driver ends a run that passes its timeout with `Exited(TimedOut)`, as the
+    // real driver does for the platform's run timeout.
+    let inst = w
+        .driver
+        .start(WorkloadSpec {
+            identity: WorkloadIdentity {
+                tenant: w.team.id,
+                app,
+                deployment: v2.id,
+                environment: RuntimeEnv::Live,
+            },
+            kind: WorkloadKind::Job(JobSpec {
+                timeout: Duration::from_millis(20),
+            }),
+            image: ImageRef::Oci(digest),
+            command: command(&[Step::Sleep(Duration::from_secs(5))]),
+            env: Vec::new(),
+            previous_secrets: Vec::new(),
+            workload_token: SecretValue::new("tok"),
+            limits: Limits {
+                cpu_millis: 250,
+                memory_bytes: 128 * 1024 * 1024,
+                disk_bytes: 64 * 1024 * 1024,
+            },
+            routes: Vec::new(),
+        })
+        .await
+        .unwrap();
+    w.s.apps
+        .store()
+        .put_sandbox_instance(w.team.id, v2.id, Environment::Live, inst.id.0, None)
+        .await
+        .unwrap();
+    let mut exited = None;
+    for _ in 0..200 {
+        let st = w.driver.status(w.team.id, inst.id).await.unwrap();
+        if let InstanceState::Exited(e) = st.state {
+            exited = Some(e);
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert_eq!(exited.map(|e| e.reason), Some(ExitReason::TimedOut));
+
+    let round = evaluate_once(&w.s, &AutoRollbackConfig::default())
+        .await
+        .unwrap();
+    assert_eq!(round.rolled_back, 0, "{round:?}");
+    assert_eq!(round.still_watching, 1, "{round:?}");
+    assert_eq!(w.live_id(app).await, Some(v2.id));
+    let watch =
+        w.s.apps
+            .store()
+            .get_rollback_watch(w.team.id, v2.id)
+            .await
+            .unwrap()
+            .unwrap();
+    assert_eq!(watch.crash_count, 0);
+}
+
+/// Review finding 6 and Kimi findings 4 and 5: a failed try waits longer each time (the
+/// watcher leaves it alone meanwhile), and after one more window past its end the watcher gives
+/// up with `rollback_blocked` and an issue instead of trying forever or passing.
+#[tokio::test]
+async fn failed_tries_back_off_and_then_give_up_with_an_issue() {
+    let w = world().await;
+    let app = w.app("flaky").await;
+    let _v1 = w.publish_static(app, "v1", "<h1>v1</h1>").await;
+    let v2 = w.publish_static(app, "v2", "<h1>v2</h1>").await;
+    let store = w.s.apps.store();
+    let watch = store
+        .get_rollback_watch(w.team.id, v2.id)
+        .await
+        .unwrap()
+        .unwrap();
+    let failure = Error::Internal("the runtime could not be read (unavailable)".into());
+
+    let now = crate::now();
+    assert!(!after_failure(&w.s, &watch, &failure, now).await.unwrap());
+    let watch = store
+        .get_rollback_watch(w.team.id, v2.id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(watch.attempts, 1);
+    assert_eq!(watch.state, RollbackWatchState::Watching);
+    let wr = &w;
+    let v2_id = v2.id;
+    let due = |at| async move {
+        wr.s.apps
+            .store()
+            .list_active_rollback_watches(at, 100)
+            .await
+            .unwrap()
+            .iter()
+            .any(|x| x.deployment_id == v2_id)
+    };
+    assert!(!due(now).await, "left alone until its next try");
+    assert!(due(now + RETRY_DELAY).await);
+
+    // The second failure waits twice as long.
+    assert!(!after_failure(&w.s, &watch, &failure, now).await.unwrap());
+    let watch = store
+        .get_rollback_watch(w.team.id, v2.id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(watch.attempts, 2);
+    assert!(!due(now + RETRY_DELAY).await);
+    assert!(due(now + RETRY_DELAY * 2).await);
+
+    // Past the deadline: given up, with an issue that asks a person to look.
+    let late = watch.watch_until + ROLLBACK_WATCH_WINDOW + time::Duration::seconds(1);
+    assert!(after_failure(&w.s, &watch, &failure, late).await.unwrap());
+    let watch = store
+        .get_rollback_watch(w.team.id, v2.id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(watch.state, RollbackWatchState::RollbackBlocked);
+    assert!(
+        watch
+            .reason
+            .as_deref()
+            .is_some_and(|r| r.contains("gave up"))
+    );
+    let issue_id = watch.issue_node_id.expect("an issue");
+    let issue = w.s.issues.get(&w.s, &w.o(), issue_id).await.unwrap();
+    assert!(issue.content.title.contains("stopped watching"));
+    assert_eq!(issue.node.created_by.actor.kind, PrincipalKind::App);
+    assert_eq!(w.live_id(app).await, Some(v2.id));
+}
+
+/// Kimi finding 1: a person who turns the automatic rollback off before the release wins,
+/// also when the watcher already decided to roll back.
+#[tokio::test]
+async fn turning_the_setting_off_before_the_release_wins() {
+    let w = world().await;
+    let app = w.app("opt-out-race").await;
+    let v1 = w.publish_static(app, "v1", "<h1>v1</h1>").await;
+    let v2 = w.publish_static(app, "v2", "<h1>v2</h1>").await;
+    // The watcher read the app while the setting was on.
+    let app_row =
+        w.s.apps
+            .store()
+            .get_app(w.team.id, app)
+            .await
+            .unwrap()
+            .unwrap();
+    assert!(app_row.settings.auto_rollback.enabled);
+    let prev =
+        w.s.apps
+            .store()
+            .get_deployment(w.team.id, app, v1.id)
+            .await
+            .unwrap()
+            .unwrap();
+    w.s.apps
+        .update_settings(
+            &w.o(),
+            app,
+            SettingsInput {
+                auto_rollback: Some(RollbackInput {
+                    enabled: Some(false),
+                    error_rate_factor: None,
+                }),
+                ..SettingsInput::default()
+            },
+            None,
+        )
+        .await
+        .unwrap();
+    let e =
+        w.s.apps
+            .go_live_as(
+                &app_actor_context(w.team.id, app),
+                &app_row,
+                &prev,
+                ReleaseKind::Rollback,
+                prev.version_id,
+                None,
+                false,
+                Some(RollbackDetails {
+                    reason: RollbackReason::ErrorRate,
+                    error_rate_before: Some(0.0),
+                    error_rate_after: Some(0.5),
+                }),
+            )
+            .await
+            .unwrap_err();
+    match e {
+        Error::Api(a) => assert_eq!(a.hint.as_deref(), Some("auto_rollback_disabled")),
+        other => panic!("{other:?}"),
+    }
+    assert_eq!(w.live_id(app).await, Some(v2.id));
+    assert!(w.rolled_back_entries(app).await.is_empty());
 }

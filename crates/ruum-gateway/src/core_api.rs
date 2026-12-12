@@ -68,11 +68,20 @@ pub trait CoreApi: Send + Sync {
         Ok(None)
     }
 
-    /// Flushes per-deployment server-side HTTP counters from the gateway to the core (card W-3c).
-    async fn report_metrics(&self, report: &GatewayMetricsReport) -> CoreResult<()> {
+    /// Sends per-deployment server-side HTTP counts from the gateway to the core (card W-3c).
+    async fn report_metrics(&self, report: &GatewayMetricsReport) -> CoreResult<MetricsAnswer> {
         let _ = report;
-        Ok(())
+        Ok(MetricsAnswer::Stored)
     }
+}
+
+/// The core's answer to a metrics report (card W-3c).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MetricsAnswer {
+    /// Stored (or skipped as invalid): the gateway drops what it sent.
+    Stored,
+    /// Refused for good (an older core, or a report it can never store): dropped too.
+    Refused,
 }
 
 /// The core's internal listener over HTTP.
@@ -184,12 +193,22 @@ impl CoreApi for HttpCore {
         Self::json_or_none("/domain/activate", r, reqwest::StatusCode::NOT_FOUND).await
     }
 
-    async fn report_metrics(&self, report: &GatewayMetricsReport) -> CoreResult<()> {
+    async fn report_metrics(&self, report: &GatewayMetricsReport) -> CoreResult<MetricsAnswer> {
         let r = self.post("/metrics", report).await?;
-        if r.status().is_success() {
-            Ok(())
+        let status = r.status();
+        if status.is_success() {
+            Ok(MetricsAnswer::Stored)
+        } else if matches!(
+            status,
+            reqwest::StatusCode::BAD_REQUEST
+                | reqwest::StatusCode::NOT_FOUND
+                | reqwest::StatusCode::METHOD_NOT_ALLOWED
+                | reqwest::StatusCode::PAYLOAD_TOO_LARGE
+        ) {
+            // An older core without the endpoint, or a report it can never store.
+            Ok(MetricsAnswer::Refused)
         } else {
-            Err(CoreError(format!("/metrics: status {}", r.status())))
+            Err(CoreError(format!("/metrics: status {status}")))
         }
     }
 }

@@ -4,35 +4,45 @@
 -- Expand only (design 12.7, decision 42): two new tenant-scoped tables with forced row-level
 -- security. The previous release does not read or write them.
 --
--- 1. `app_gateway_metrics`: per-minute server-side HTTP request and 5xx counters reported by
---    `ruum-gateway` for live deployments only. Browser events (`/.ruum/v1/telemetry`), 4xx
---    client responses and gateway capacity/hold 503s never enter this table.
+-- 1. `app_gateway_metrics`: cumulative server-side counts that `ruum-gateway` reports for the
+--    current live deployment of an app, one row per deployment, gateway process and counting
+--    slot (15 minutes from the deployment's first request at that gateway). A resent report
+--    keeps the larger value of each field, so it never counts twice. The rollback rule counts
+--    visitors: `sources` are distinct people the workspace admitted and partner keys (the
+--    gateway keeps their keyed hashes in memory only; no visitor identifier is stored), and all
+--    other visitors (anonymous, signed-in outsiders of a public app) together are one visitor
+--    (`anonymous`). Browser events (`/.ruum/v1/telemetry`),
+--    4xx client responses and gateway capacity/hold 503s never enter this table.
 -- 2. `app_rollback_watches`: one watch per forward publish that had a previous live deployment,
 --    active for 15 minutes after `published_at`. Tracks runtime crash and unhealthy-check
---    observations and records the final outcome (`rolled_back`, `migration_blocked`,
---    `rollback_blocked`, `passed`, `superseded`) so each publish is acted on at most once across
---    all server replicas.
+--    observations, failed tries with a back-off (`attempts`, `next_attempt_at`), and records the
+--    final outcome (`rolled_back`, `migration_blocked`, `rollback_blocked`, `passed`,
+--    `superseded`) so each publish is acted on at most once across all server replicas.
 
 create table app_gateway_metrics (
     tenant_id       uuid not null references tenants (id),
     app_node_id     uuid not null,
     deployment_id   uuid not null,
-    bucket_at       timestamptz not null,
+    gateway_id      uuid not null,
+    slot_at         timestamptz not null,
     requests        bigint not null default 0 check (requests >= 0),
-    errors_5xx      bigint not null default 0 check (errors_5xx >= 0 and errors_5xx <= requests),
-    gateway_5xx     bigint not null default 0 check (gateway_5xx >= 0),
-    upstream_5xx    bigint not null default 0 check (upstream_5xx >= 0),
-    check (gateway_5xx + upstream_5xx = errors_5xx),
-    primary key (tenant_id, app_node_id, deployment_id, bucket_at),
+    gateway_5xx     bigint not null default 0 check (gateway_5xx >= 0 and gateway_5xx <= requests),
+    upstream_5xx    bigint not null default 0 check (upstream_5xx >= 0 and upstream_5xx <= requests),
+    sources         bigint not null default 0 check (sources >= 0 and sources <= requests),
+    error_sources   bigint not null default 0 check (error_sources >= 0 and error_sources <= sources),
+    anonymous       boolean not null default false,
+    anonymous_error boolean not null default false check (anonymous or not anonymous_error),
+    updated_at      timestamptz not null default now(),
+    primary key (tenant_id, app_node_id, deployment_id, gateway_id, slot_at),
     foreign key (tenant_id, app_node_id) references apps (tenant_id, node_id) on delete cascade,
     foreign key (tenant_id, deployment_id) references app_deployments (tenant_id, id) on delete cascade
 );
 
-create index app_gateway_metrics_app_bucket_idx
-    on app_gateway_metrics (tenant_id, app_node_id, bucket_at);
+create index app_gateway_metrics_deployment_slot_idx
+    on app_gateway_metrics (tenant_id, app_node_id, deployment_id, slot_at);
 
-create index app_gateway_metrics_bucket_idx
-    on app_gateway_metrics (bucket_at);
+create index app_gateway_metrics_slot_idx
+    on app_gateway_metrics (slot_at);
 
 alter table app_gateway_metrics enable row level security;
 alter table app_gateway_metrics force row level security;
@@ -64,6 +74,8 @@ create table app_rollback_watches (
     reason                  text,
     issue_node_id           uuid,
     rolled_back_to_id       uuid,
+    attempts                integer not null default 0 check (attempts >= 0),
+    next_attempt_at         timestamptz,
     created_at              timestamptz not null default now(),
     check (watch_until >= published_at),
     primary key (tenant_id, deployment_id),

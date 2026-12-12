@@ -1,0 +1,267 @@
+//! Unit tests of the gateway's deployment counts (card W-3c).
+
+use super::*;
+use crate::host::{AppHost, Resolved};
+use ruum_core::identity::app_sign_in::AppBinding;
+use ruum_core::identity::app_sign_in::wire::{DeploymentInfo, SessionInfo};
+
+fn site(env: AppEnv) -> Site {
+    let tenant_id = TenantId::new();
+    let app_id = NodeId::new();
+    let deployment_id = Uuid::now_v7();
+    Site {
+        host: AppHost {
+            tenant_slug: "acme".into(),
+            app_slug: "shop".into(),
+            short_id: (env == AppEnv::Preview).then(|| "abcd1234".into()),
+        },
+        name: "shop.acme.ruumapps.localhost".into(),
+        resolved: Resolved {
+            tenant_id,
+            app_id,
+            deployment_id,
+        },
+        info: DeploymentInfo {
+            environment: env,
+            access: "platform".into(),
+            public_approved: false,
+            public_role: None,
+            serving: true,
+            sandbox: true,
+            telemetry_mode: "privacy".into(),
+            report_widget_enabled: false,
+            report_widget_position: "bottom_right".into(),
+        },
+        binding: AppBinding::of(tenant_id, app_id, env, deployment_id),
+        ui_origin: "https://ruum.localhost".into(),
+        custom_domain: false,
+    }
+}
+
+fn anonymous() -> Visitor {
+    Visitor::Anonymous { roles: Vec::new() }
+}
+
+fn user(sub: &str) -> Visitor {
+    Visitor::User {
+        info: SessionInfo {
+            sub: sub.into(),
+            allowed: true,
+            roles: Vec::new(),
+        },
+        session: format!("secret-of-{sub}"),
+    }
+}
+
+fn partner() -> Visitor {
+    Visitor::Partner {
+        key_id: Uuid::now_v7(),
+        name: "partner".into(),
+        api: "orders".into(),
+        scopes: Vec::new(),
+    }
+}
+
+fn only(m: &DeploymentMetrics) -> GatewayMetricSample {
+    let p = m.pending();
+    assert_eq!(p.len(), 1, "{p:?}");
+    p[0].sample.clone()
+}
+
+#[test]
+fn counts_only_live_deployments_and_separates_4xx_from_5xx() {
+    let m = DeploymentMetrics::new();
+    let live = site(AppEnv::Live);
+    let preview = site(AppEnv::Preview);
+    let v = anonymous();
+
+    // Preview requests are ignored completely.
+    m.record_upstream(&preview, &v, StatusCode::INTERNAL_SERVER_ERROR);
+    m.record_gateway_5xx(&preview, &v);
+    assert!(m.pending().is_empty());
+
+    // Live 2xx and 4xx count as requests only; 5xx from the app counts as `upstream_5xx`;
+    // gateway 5xx as `gateway_5xx`; a static 503 (the platform's) is not counted at all.
+    m.record_upstream(&live, &v, StatusCode::OK);
+    m.record_upstream(&live, &v, StatusCode::BAD_REQUEST);
+    m.record_upstream(&live, &v, StatusCode::NOT_FOUND);
+    m.record_upstream(&live, &v, StatusCode::TOO_MANY_REQUESTS);
+    m.record_upstream(&live, &v, StatusCode::INTERNAL_SERVER_ERROR);
+    m.record_upstream(&live, &v, StatusCode::SERVICE_UNAVAILABLE);
+    m.record_gateway_5xx(&live, &v);
+    m.record_static(&live, &v, StatusCode::SERVICE_UNAVAILABLE);
+    m.record_static(&live, &v, StatusCode::OK);
+    m.record_static(&live, &v, StatusCode::NOT_FOUND);
+
+    let s = only(&m);
+    assert_eq!(s.requests, 9);
+    assert_eq!(s.upstream_5xx, 2);
+    assert_eq!(s.gateway_5xx, 1);
+    assert!(s.anonymous && s.anonymous_error);
+    assert_eq!((s.sources, s.error_sources), (0, 0));
+}
+
+#[test]
+fn one_visitor_is_one_visitor_however_many_requests_it_sends() {
+    let m = DeploymentMetrics::new();
+    let live = site(AppEnv::Live);
+
+    // A burst of failing and slow requests of one signed-in visitor: one visitor with errors.
+    let mallory = user("mallory");
+    for _ in 0..500 {
+        m.record_upstream(&live, &mallory, StatusCode::INTERNAL_SERVER_ERROR);
+        m.record_gateway_5xx(&live, &mallory);
+    }
+    // Many anonymous visitors (or one with a new cookie every time): one visitor together.
+    for _ in 0..500 {
+        m.record_upstream(&live, &anonymous(), StatusCode::INTERNAL_SERVER_ERROR);
+    }
+    let s = only(&m);
+    assert_eq!(s.requests, 1_500);
+    assert_eq!(s.sources, 1);
+    assert_eq!(s.error_sources, 1);
+    assert!(s.anonymous && s.anonymous_error);
+
+    // A flood of good requests of one visitor adds one visitor, not thousands.
+    let flood = user("flooder");
+    for _ in 0..5_000 {
+        m.record_upstream(&live, &flood, StatusCode::OK);
+    }
+    let s = only(&m);
+    assert_eq!(s.sources, 2);
+    assert_eq!(s.error_sources, 1);
+
+    // Distinct people and partner keys each count once.
+    for i in 0..4 {
+        m.record_upstream(
+            &live,
+            &user(&format!("person-{i}")),
+            StatusCode::BAD_GATEWAY,
+        );
+    }
+    m.record_upstream(&live, &partner(), StatusCode::INTERNAL_SERVER_ERROR);
+    let s = only(&m);
+    assert_eq!(s.sources, 7);
+    assert_eq!(s.error_sources, 6);
+}
+
+#[test]
+fn signed_in_outsiders_of_a_public_app_are_anonymous() {
+    let m = DeploymentMetrics::new();
+    let outsider = |sub: &str| Visitor::User {
+        info: SessionInfo {
+            sub: sub.into(),
+            allowed: false,
+            roles: Vec::new(),
+        },
+        session: format!("secret-of-{sub}"),
+    };
+    assert_eq!(m.source_of(&outsider("x")), Source::Anonymous);
+    let live = site(AppEnv::Live);
+    for i in 0..50 {
+        m.record_upstream(
+            &live,
+            &outsider(&format!("account-{i}")),
+            StatusCode::INTERNAL_SERVER_ERROR,
+        );
+    }
+    let s = only(&m);
+    assert_eq!((s.sources, s.error_sources), (0, 0));
+    assert!(s.anonymous_error);
+}
+
+#[test]
+fn visitor_keys_are_keyed_per_process_and_never_the_subject() {
+    let a = DeploymentMetrics::new();
+    let b = DeploymentMetrics::new();
+    let v = user("alice");
+    assert_eq!(a.source_of(&v), a.source_of(&v));
+    assert_ne!(a.source_of(&v), b.source_of(&v));
+    assert_ne!(a.source_of(&v), a.source_of(&user("bob")));
+    assert_eq!(a.source_of(&anonymous()), Source::Anonymous);
+    assert_ne!(a.gateway_id(), b.gateway_id());
+}
+
+#[test]
+fn counts_are_cumulative_and_stay_until_the_core_takes_them() {
+    let m = DeploymentMetrics::new();
+    let live = site(AppEnv::Live);
+    let v = user("carol");
+    m.record_upstream(&live, &v, StatusCode::INTERNAL_SERVER_ERROR);
+    m.record_upstream(&live, &v, StatusCode::OK);
+
+    // Not taken: the same counts are pending again (a resend, never a second delta).
+    let first = m.pending();
+    assert_eq!(m.pending(), first);
+    assert_eq!(first[0].sample.requests, 2);
+
+    // Taken: nothing pending until the next request, which sends the slot's total.
+    m.acknowledge(&first);
+    assert!(m.pending().is_empty());
+    m.record_upstream(&live, &v, StatusCode::OK);
+    let next = only(&m);
+    assert_eq!(next.slot_at, first[0].sample.slot_at);
+    assert_eq!(next.requests, 3);
+    assert_eq!(next.upstream_5xx, 1);
+    assert_eq!(next.sources, 1);
+    assert_eq!(next.error_sources, 1);
+
+    // An acknowledgement of an older version leaves the newer counts pending.
+    m.acknowledge(&first);
+    assert_eq!(only(&m).requests, 3);
+}
+
+#[test]
+fn a_slot_ends_after_its_length_and_waits_to_be_sent() {
+    let m = DeploymentMetrics::new();
+    let live = site(AppEnv::Live);
+    let key = DeploymentMetrics::key(&live).unwrap();
+    let t0 = ruum_core::now();
+    m.add_at(key, m.source_of(&user("a")), true, false, t0);
+    m.add_at(key, m.source_of(&user("b")), false, false, t0);
+    // The next request after the slot's length starts a new slot.
+    let t1 = t0 + SLOT + time::Duration::seconds(1);
+    m.add_at(key, m.source_of(&user("a")), false, false, t1);
+
+    let mut p = m.pending();
+    p.sort_by_key(|p| p.sample.slot_at);
+    assert_eq!(p.len(), 2);
+    assert_eq!(p[0].sample.slot_at, t0);
+    assert_eq!(
+        (
+            p[0].sample.requests,
+            p[0].sample.sources,
+            p[0].sample.error_sources
+        ),
+        (2, 2, 1)
+    );
+    assert_eq!(p[1].sample.slot_at, t1);
+    assert_eq!(
+        (
+            p[1].sample.requests,
+            p[1].sample.sources,
+            p[1].sample.error_sources
+        ),
+        (1, 1, 0)
+    );
+
+    // Once taken, the ended slot is gone; an idle deployment is dropped after its slot.
+    m.acknowledge(&p);
+    assert!(m.pending().is_empty());
+    m.evict(t1 + SLOT + time::Duration::seconds(1));
+    assert!(m.snapshot().is_empty());
+}
+
+#[test]
+fn slots_the_core_never_takes_are_dropped_after_the_retention() {
+    let m = DeploymentMetrics::new();
+    let live = site(AppEnv::Live);
+    let key = DeploymentMetrics::key(&live).unwrap();
+    let t0 = ruum_core::now();
+    m.add_at(key, Source::Anonymous, true, false, t0);
+    m.add_at(key, Source::Anonymous, true, false, t0 + SLOT);
+    assert_eq!(m.pending().len(), 2);
+    m.evict(t0 + MAX_SLOT_AGE + SLOT + time::Duration::seconds(1));
+    assert!(m.pending().is_empty());
+    assert!(m.snapshot().is_empty());
+}

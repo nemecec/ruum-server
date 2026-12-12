@@ -8,14 +8,25 @@
 //! so automatic rollbacks cannot ping-pong.
 //!
 //! Only **server-side signals** count:
-//! - Gateway `5xx` error rate (`app_gateway_metrics`, populated only by `ruum-gateway` via
-//!   `POST /internal/gateway/v1/metrics`), compared against the baseline hour before publish
-//!   (above `auto_rollback.error_rate_factor`, default `3.0`, and above `1 %`, with minimum
-//!   request and error sample floors). `4xx` responses (including from the app's own handler),
-//!   gateway capacity/hold `503`s (`OverLimit`, `Starting`, `Busy`, `Unavailable`), and browser
-//!   events (`/.ruum/v1/telemetry`) never count.
-//! - Sandbox crashes (`InstanceState::Exited(_)`) observed directly from
-//!   [`crate::runtime::RuntimeDriver::status`].
+//! - Gateway `5xx` errors, counted per **visitor** (`app_gateway_metrics`, populated only by
+//!   `ruum-gateway` via `POST /internal/gateway/v1/metrics`). A visitor is a person the
+//!   workspace admitted (an app session with `use` on the app) or a partner key the app issued;
+//!   all other visitors together are one visitor, because an anonymous visitor has no credential
+//!   the gateway can trust and a signed-in outsider of a public app holds just any account. The rule fires when at least
+//!   [`DEFAULT_MIN_ERROR_VISITORS`] visitors got a server error in the 15 minutes after the
+//!   publish, and the share of visitors with an error is above `1 %` and at least
+//!   `auto_rollback.error_rate_factor` (default `3.0`) times the share of the hour before
+//!   (previous deployment). So one visitor can neither force a rollback (a burst of failing or
+//!   slow requests is one visitor) nor block one (a flood of good requests is one visitor). A
+//!   request with a body never counts a gateway timeout or broken answer (a slow upload is the
+//!   visitor's doing). `4xx` responses (including from the app's own handler), gateway
+//!   capacity/hold `503`s (`OverLimit`, `Starting`, `Busy`, `Unavailable`), and browser events
+//!   (`/.ruum/v1/telemetry`) never count. A public app whose visitors are all anonymous or
+//!   outsiders never reaches the floor: for it only crashes and failed health checks roll back.
+//! - Sandbox crashes observed directly from [`crate::runtime::RuntimeDriver::status`]: only
+//!   exits the app caused (`Exited` with reason `Completed`, any code, or `OutOfMemory`). The
+//!   platform's own stops (`Killed` by a forced scale to zero or a failed start, `TimedOut` by
+//!   the run timeout) never count.
 //! - Failed health checks (`Health::Unhealthy`, which the driver sets after `failure_threshold`
 //!   consecutive failed HTTP health probes).
 //!
@@ -32,7 +43,7 @@
 
 use super::store::{
     self, DeploymentRow, Environment, GatewayMetricTotals, ReleaseKind, RollbackDetails,
-    RollbackReason, RollbackWatch, RollbackWatchState, floor_minute,
+    RollbackReason, RollbackWatch, RollbackWatchState,
 };
 use crate::actor::{Actor, Context, PrincipalKind, PrincipalRef};
 use crate::error::{Error, Result};
@@ -50,6 +61,12 @@ use std::time::Duration;
 use time::OffsetDateTime;
 use uuid::Uuid;
 
+/// The length of the gateway's counting slot of a deployment: the counts of one visitor within
+/// one slot at one gateway are one visitor, and the window after a publish falls in the first
+/// slot of the new deployment (which starts at its first request, after the publish).
+pub const GATEWAY_SLOT: time::Duration = time::Duration::minutes(15);
+/// How far the gateway's clock may be ahead of the core's when it starts a slot.
+pub const SLOT_CLOCK_SKEW: time::Duration = time::Duration::minutes(2);
 /// How often the background rollback watcher polls active watches.
 pub const WATCH_EVERY: Duration = Duration::from_secs(15);
 /// Baseline window before publish used to compare the post-publish 5xx error rate (1 hour).
@@ -58,22 +75,35 @@ pub const BASELINE_WINDOW: time::Duration = time::Duration::hours(1);
 pub const METRICS_RETENTION: time::Duration = time::Duration::hours(2);
 /// Minimum server-side error rate required to trigger a 5xx rollback (1 %, `docs/STEP3.md`).
 pub const MIN_ERROR_RATE: f64 = 0.01;
-/// Minimum server-side requests in the watch window before a 5xx rate rollback can fire.
-pub const DEFAULT_MIN_REQUESTS: u64 = 20;
-/// Minimum server-side 5xx responses in the watch window before a 5xx rate rollback can fire.
-pub const DEFAULT_MIN_ERRORS: u64 = 5;
+/// Minimum visitors (admitted people and partner keys; all other visitors together count as
+/// one) that got a server error in the watch window before the 5xx rule can fire.
+pub const DEFAULT_MIN_ERROR_VISITORS: u64 = 5;
 /// Default number of unexpected live service crashes that trigger a rollback.
 pub const DEFAULT_CRASH_THRESHOLD: i32 = 1;
 /// Default number of `Health::Unhealthy` observations that trigger a rollback.
 pub const DEFAULT_UNHEALTHY_THRESHOLD: i32 = 1;
 /// Maximum active watches evaluated in one background tick.
 pub const MAX_WATCHES_PER_TICK: u32 = 200;
+/// Maximum watches of one workspace evaluated in one tick (the others wait for the next one),
+/// so one workspace's many or slow watches never starve another's.
+pub const MAX_WATCHES_PER_TENANT_PER_TICK: usize = 20;
+/// How many due watches one tick reads before it applies the per-workspace limit.
+pub const WATCH_FETCH_PER_TICK: u32 = 1_000;
+/// The longest one watch's evaluation may take before it counts as failed.
+pub const WATCH_TIMEOUT: Duration = Duration::from_secs(60);
+/// After a failed evaluation or rollback try, the watch waits this long times the number of
+/// tries (at most [`MAX_RETRY_DELAY`]) before the next one.
+pub const RETRY_DELAY: time::Duration = time::Duration::minutes(1);
+/// The longest wait between two tries.
+pub const MAX_RETRY_DELAY: time::Duration = time::Duration::minutes(5);
+/// The runtime is still read this long after the window, so the last part of the window is
+/// observed too.
+pub const RUNTIME_GRACE: time::Duration = time::Duration::minutes(1);
 
 /// Threshold configuration for the automatic rollback evaluator.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct AutoRollbackConfig {
-    pub min_requests: u64,
-    pub min_errors: u64,
+    pub min_error_visitors: u64,
     pub min_error_rate: f64,
     pub crash_threshold: i32,
     pub unhealthy_threshold: i32,
@@ -82,8 +112,7 @@ pub struct AutoRollbackConfig {
 impl Default for AutoRollbackConfig {
     fn default() -> Self {
         Self {
-            min_requests: DEFAULT_MIN_REQUESTS,
-            min_errors: DEFAULT_MIN_ERRORS,
+            min_error_visitors: DEFAULT_MIN_ERROR_VISITORS,
             min_error_rate: MIN_ERROR_RATE,
             crash_threshold: DEFAULT_CRASH_THRESHOLD,
             unhealthy_threshold: DEFAULT_UNHEALTHY_THRESHOLD,
@@ -94,13 +123,17 @@ impl Default for AutoRollbackConfig {
 /// Which server-side signal crossed its threshold.
 #[derive(Clone, Debug, PartialEq)]
 pub enum RollbackTrigger {
+    /// The share of visitors with a server error (see [`GatewayMetricTotals::error_rate`]).
     ErrorRate {
-        before_requests: u64,
-        before_errors: u64,
+        before_visitors: u64,
+        before_error_visitors: u64,
         before_rate: f64,
+        after_visitors: u64,
+        after_error_visitors: u64,
+        after_rate: f64,
+        /// Requests and `5xx` answers after the publish (for the issue text only).
         after_requests: u64,
         after_errors: u64,
-        after_rate: f64,
         factor: f64,
     },
     CrashLoop {
@@ -140,13 +173,18 @@ impl RollbackTrigger {
         match self {
             RollbackTrigger::ErrorRate {
                 before_rate,
+                after_visitors,
+                after_error_visitors,
                 after_requests,
                 after_errors,
                 after_rate,
                 factor,
                 ..
             } => format!(
-                "Gateway 5xx rate rose from {:.2}% to {:.2}% ({after_errors}/{after_requests} requests, threshold {factor:.1}x and > 1.00%)",
+                "The share of visitors who got a server error (5xx) rose from {:.2}% to {:.2}% \
+                 ({after_error_visitors} of {after_visitors} visitors; {after_errors} of \
+                 {after_requests} requests; threshold {factor:.1}x and > 1.00%; admitted people \
+                 and partner keys count one each, all other visitors together count as one)",
                 before_rate * 100.0,
                 after_rate * 100.0,
             ),
@@ -203,14 +241,16 @@ pub struct RollbackRound {
     pub errors: usize,
 }
 
-/// Pure comparison of baseline vs. post-publish server-side HTTP 5xx error rates.
+/// Pure comparison of the share of visitors with a server error before and after a publish.
+/// Fires only when at least `cfg.min_error_visitors` visitors got an error after the publish,
+/// the share is above `cfg.min_error_rate`, and it is at least `factor` times the share before.
 pub fn evaluate_error_rate(
     before: GatewayMetricTotals,
     after: GatewayMetricTotals,
     factor: f64,
     cfg: &AutoRollbackConfig,
 ) -> Option<RollbackTrigger> {
-    if after.requests < cfg.min_requests || after.errors_5xx < cfg.min_errors {
+    if after.visitors_with_errors() < cfg.min_error_visitors.max(1) {
         return None;
     }
     if !factor.is_finite() || factor <= 0.0 {
@@ -221,17 +261,26 @@ pub fn evaluate_error_rate(
     // "At least `factor` times": a rounding error of the product never decides (0.05 * 3).
     if after_rate > cfg.min_error_rate && after_rate + 1e-12 >= before_rate * factor {
         Some(RollbackTrigger::ErrorRate {
-            before_requests: before.requests,
-            before_errors: before.errors_5xx,
+            before_visitors: before.visitors(),
+            before_error_visitors: before.visitors_with_errors(),
             before_rate,
-            after_requests: after.requests,
-            after_errors: after.errors_5xx,
+            after_visitors: after.visitors(),
+            after_error_visitors: after.visitors_with_errors(),
             after_rate,
+            after_requests: after.requests,
+            after_errors: after.errors_5xx(),
             factor,
         })
     } else {
         None
     }
+}
+
+/// Whether an exit was the app's own doing: it ended by itself (any code) or went over its
+/// memory. The platform's stops (`Killed`: a forced scale to zero or a failed start;
+/// `TimedOut`: the run timeout) are not crashes of the app.
+pub fn is_app_crash(exit: ExitStatus) -> bool {
+    matches!(exit.reason, ExitReason::Completed | ExitReason::OutOfMemory)
 }
 
 /// The platform actor for an app's own automatic actions (`{kind: app, id: <app>}`,
@@ -267,15 +316,22 @@ async fn app_in_trash(services: &Services, tenant: TenantId, app: NodeId) -> Res
     }
 }
 
-/// Finds the current live sandbox instance for `watch`, if any.
-async fn live_instance(services: &Services, watch: &RollbackWatch) -> Option<InstanceId> {
+/// A runtime read that failed: the watch is tried again later and never passes on it
+/// (Kimi finding 5). The text holds only the error's code.
+fn runtime_unreadable(code: &str) -> Error {
+    Error::Internal(format!("the runtime could not be read ({code})"))
+}
+
+/// Finds the current live sandbox instance for `watch`, if any. A failed read is an error, not
+/// "no instance".
+async fn live_instance(services: &Services, watch: &RollbackWatch) -> Result<Option<InstanceId>> {
     let store = services.apps.store();
-    if let Ok(Some(slot)) = store
+    if let Some(slot) = store
         .sandbox_slot(watch.tenant_id, watch.deployment_id, Environment::Live)
-        .await
+        .await?
         && let Some(id) = slot.instance
     {
-        return Some(InstanceId(id));
+        return Ok(Some(InstanceId(id)));
     }
     if let Some(dir) = &services.sandboxes
         && let Some(id) = dir.instance_of(&UpstreamQuery {
@@ -285,7 +341,7 @@ async fn live_instance(services: &Services, watch: &RollbackWatch) -> Option<Ins
             environment: AppEnv::Live,
         })
     {
-        return Some(id);
+        return Ok(Some(id));
     }
     let identity = WorkloadIdentity {
         tenant: watch.tenant_id,
@@ -293,21 +349,20 @@ async fn live_instance(services: &Services, watch: &RollbackWatch) -> Option<Ins
         deployment: watch.deployment_id,
         environment: RuntimeEnv::Live,
     };
-    services
+    let mut ids = services
         .apps
         .deps()
         .runtime
         .instances_of(&identity)
         .await
-        .ok()
-        .and_then(|mut ids| {
-            ids.sort_by_key(|i| i.0);
-            ids.pop()
-        })
+        .map_err(|e| runtime_unreadable(e.code()))?;
+    ids.sort_by_key(|i| i.0);
+    Ok(ids.pop())
 }
 
-/// Checks runtime crashes (`InstanceState::Exited`) and failed health checks (`Health::Unhealthy`)
-/// directly from the authoritative [`crate::runtime::RuntimeDriver`].
+/// Checks runtime crashes (exits the app caused, [`is_app_crash`]) and failed health checks
+/// (`Health::Unhealthy`) directly from the authoritative [`crate::runtime::RuntimeDriver`].
+/// A failed read is an error: the watch is tried again and never passes without a reading.
 async fn check_runtime_signals(
     services: &Services,
     watch: &RollbackWatch,
@@ -317,7 +372,7 @@ async fn check_runtime_signals(
     if !super::sandboxes::is_sandbox(live_dep.manifest.as_ref()) {
         return Ok(None);
     }
-    let Some(id) = live_instance(services, watch).await else {
+    let Some(id) = live_instance(services, watch).await? else {
         return Ok(None);
     };
     let st = match services
@@ -328,7 +383,9 @@ async fn check_runtime_signals(
         .await
     {
         Ok(st) => st,
-        Err(_) => return Ok(None),
+        // The instance is gone (the sweeper removed it): nothing to observe.
+        Err(crate::runtime::RuntimeError::NotFound { .. }) => return Ok(None),
+        Err(e) => return Err(runtime_unreadable(e.code())),
     };
     if st.identity.tenant != watch.tenant_id
         || st.identity.app != watch.app_node_id
@@ -339,7 +396,7 @@ async fn check_runtime_signals(
     }
     let store = services.apps.store();
     match st.state {
-        InstanceState::Exited(exit) => {
+        InstanceState::Exited(exit) if is_app_crash(exit) => {
             let crashes = if watch.last_crashed_instance == Some(id.0) {
                 watch.crash_count.max(1)
             } else {
@@ -389,8 +446,12 @@ async fn check_runtime_signals(
             }
             Health::Healthy | Health::Unknown => {}
         },
-        // Normal lifecycle states: starting, scaled to zero, or intentionally stopped.
-        InstanceState::Starting | InstanceState::ScaledToZero | InstanceState::Stopped => {}
+        // Normal lifecycle states (starting, scaled to zero, intentionally stopped) and the
+        // platform's own stops (`Killed`, `TimedOut`): not the app's crash.
+        InstanceState::Exited(_)
+        | InstanceState::Starting
+        | InstanceState::ScaledToZero
+        | InstanceState::Stopped => {}
     }
     Ok(None)
 }
@@ -426,36 +487,33 @@ pub async fn evaluate_watch(
         return resolve(&**store, watch, RollbackWatchState::Superseded, now).await;
     };
 
-    // Check server-side signals only: runtime crashes/health, then gateway 5xx error rate.
-    // The runtime is read only inside the window; the 5xx counts stop at its end.
-    let mut trigger = if now < watch.watch_until {
+    // Check server-side signals only: runtime crashes/health, then the visitors' 5xx. The
+    // runtime is read inside the window and shortly after it (the last part of the window).
+    let mut trigger = if now < watch.watch_until + RUNTIME_GRACE {
         check_runtime_signals(services, watch, &live_dep, cfg).await?
     } else {
         None
     };
     if trigger.is_none() {
-        let before_from = floor_minute(watch.published_at - BASELINE_WINDOW);
-        let before_to = floor_minute(watch.published_at);
-        let after_from = floor_minute(watch.published_at);
-        let after_to = floor_minute(now.min(watch.watch_until));
+        // The previous deployment's slots of the hour before the publish (a slot that started
+        // up to one slot length earlier still overlaps it), and the new deployment's slots of
+        // the window (the gateway's clock may be a little ahead).
         let before = store
             .gateway_metric_totals(
                 tenant,
                 app,
-                None,
-                Some(watch.deployment_id),
-                before_from,
-                before_to,
+                watch.previous_deployment_id,
+                watch.published_at - BASELINE_WINDOW - GATEWAY_SLOT,
+                watch.published_at,
             )
             .await?;
         let after = store
             .gateway_metric_totals(
                 tenant,
                 app,
-                Some(watch.deployment_id),
-                None,
-                after_from,
-                after_to,
+                watch.deployment_id,
+                watch.published_at - SLOT_CLOCK_SKEW,
+                watch.watch_until,
             )
             .await?;
         trigger = evaluate_error_rate(
@@ -502,27 +560,33 @@ pub async fn evaluate_watch(
         .await?;
     if fresh_watch.migrations_applied > 0 || !crossed.is_empty() {
         let summary = trigger.summary();
-        let issue_node_id = open_rollback_issue(
-            services,
-            &fresh_watch,
-            IssueKind::MigrationBlocked {
-                crossed: &crossed,
-                migrations_applied: fresh_watch.migrations_applied,
-            },
-            &trigger,
-        )
-        .await?;
-        store
+        // The watch is resolved first: a release since the first read (a person's, or another
+        // replica's rollback) superseded it in its own transaction, and then no issue is opened
+        // (Kimi finding 10).
+        if !store
             .resolve_rollback_watch(
                 tenant,
                 watch.deployment_id,
                 RollbackWatchState::MigrationBlocked,
                 now,
                 Some(&summary),
-                issue_node_id,
+                None,
                 None,
             )
-            .await?;
+            .await?
+        {
+            return Ok(WatchOutcome::Superseded);
+        }
+        let issue_node_id = open_issue_and_link(
+            services,
+            &fresh_watch,
+            IssueKind::MigrationBlocked {
+                crossed: &crossed,
+                migrations_applied: fresh_watch.migrations_applied,
+            },
+            Some(&trigger),
+        )
+        .await;
         return Ok(WatchOutcome::MigrationBlocked {
             issue_node_id,
             trigger,
@@ -551,43 +615,16 @@ pub async fn evaluate_watch(
         Ok(released) => {
             // Stop the broken deployment's sandbox instance promptly (best-effort).
             stop_broken_instance(services, &fresh_watch).await;
-            let issue_node_id = match open_rollback_issue(
+            let issue_node_id = open_issue_and_link(
                 services,
                 &fresh_watch,
                 IssueKind::RolledBack {
                     restored_from_deployment: prev_dep.id,
                     new_deployment_id: released.deployment.id,
                 },
-                &trigger,
+                Some(&trigger),
             )
-            .await
-            {
-                Ok(id) => id,
-                Err(e) => {
-                    tracing::warn!(
-                        target: "ruum::apps",
-                        tenant = %tenant,
-                        app = %app,
-                        deployment = %watch.deployment_id,
-                        error = %e,
-                        "automatic rollback succeeded, but opening its issue failed"
-                    );
-                    None
-                }
-            };
-            if let Some(issue_id) = issue_node_id
-                && let Err(e) = store
-                    .set_rollback_watch_issue(tenant, watch.deployment_id, issue_id)
-                    .await
-            {
-                tracing::warn!(
-                    target: "ruum::apps",
-                    tenant = %tenant,
-                    app = %app,
-                    error = %e,
-                    "could not link rollback issue to watch row"
-                );
-            }
+            .await;
             return Ok(WatchOutcome::RolledBack {
                 to_deployment_id: released.deployment.id,
                 issue_node_id,
@@ -616,37 +653,27 @@ pub async fn evaluate_watch(
         Error::Api(a) => format!("{}: {}", a.code.as_str(), a.message),
         _ => "the rollback failed on the server".to_string(),
     };
-    let issue_node_id = match open_rollback_issue(
-        services,
-        &fresh_watch,
-        IssueKind::RollbackBlocked { reason: &reason },
-        &trigger,
-    )
-    .await
-    {
-        Ok(id) => id,
-        Err(e) => {
-            tracing::warn!(
-                target: "ruum::apps",
-                tenant = %tenant,
-                app = %app,
-                error = %e,
-                "could not open issue for blocked automatic rollback"
-            );
-            None
-        }
-    };
-    store
+    if !store
         .resolve_rollback_watch(
             tenant,
             watch.deployment_id,
             RollbackWatchState::RollbackBlocked,
             now,
             Some(&reason),
-            issue_node_id,
+            None,
             None,
         )
-        .await?;
+        .await?
+    {
+        return Ok(WatchOutcome::Superseded);
+    }
+    let issue_node_id = open_issue_and_link(
+        services,
+        &fresh_watch,
+        IssueKind::RollbackBlocked { reason: &reason },
+        Some(&trigger),
+    )
+    .await;
     Ok(WatchOutcome::RollbackBlocked {
         issue_node_id,
         trigger,
@@ -695,7 +722,7 @@ async fn resolve(
 }
 
 async fn stop_broken_instance(services: &Services, watch: &RollbackWatch) {
-    if let Some(id) = live_instance(services, watch).await {
+    if let Ok(Some(id)) = live_instance(services, watch).await {
         if let Err(e) = services.apps.deps().runtime.stop(watch.tenant_id, id).await {
             tracing::warn!(
                 target: "ruum::apps",
@@ -723,13 +750,58 @@ enum IssueKind<'a> {
     RollbackBlocked {
         reason: &'a str,
     },
+    /// The watcher could not read the signals or finish its tries before its deadline.
+    GaveUp {
+        reason: &'a str,
+    },
+}
+
+/// Opens the issue of a resolved watch and links it to the watch. A failure is logged: the
+/// watch's state already says what happened.
+async fn open_issue_and_link(
+    services: &Services,
+    watch: &RollbackWatch,
+    kind: IssueKind<'_>,
+    trigger: Option<&RollbackTrigger>,
+) -> Option<NodeId> {
+    let (tenant, app) = (watch.tenant_id, watch.app_node_id);
+    let issue = match open_rollback_issue(services, watch, kind, trigger).await {
+        Ok(id) => id,
+        Err(e) => {
+            tracing::warn!(
+                target: "ruum::apps",
+                tenant = %tenant,
+                app = %app,
+                deployment = %watch.deployment_id,
+                error = %e,
+                "could not open the issue of an automatic rollback watch"
+            );
+            None
+        }
+    };
+    if let Some(issue_id) = issue
+        && let Err(e) = services
+            .apps
+            .store()
+            .set_rollback_watch_issue(tenant, watch.deployment_id, issue_id)
+            .await
+    {
+        tracing::warn!(
+            target: "ruum::apps",
+            tenant = %tenant,
+            app = %app,
+            error = %e,
+            "could not link the rollback issue to its watch"
+        );
+    }
+    issue
 }
 
 async fn open_rollback_issue(
     services: &Services,
     watch: &RollbackWatch,
     kind: IssueKind<'_>,
-    trigger: &RollbackTrigger,
+    trigger: Option<&RollbackTrigger>,
 ) -> Result<Option<NodeId>> {
     let (tenant, app) = (watch.tenant_id, watch.app_node_id);
     let fp = rollback_fingerprint(watch.deployment_id);
@@ -749,18 +821,22 @@ async fn open_rollback_issue(
     else {
         return Ok(None);
     };
-    let signal_summary = trigger.summary();
+    let signal_summary = trigger.map_or_else(
+        || "no signal crossed a threshold before the watcher stopped".to_string(),
+        RollbackTrigger::summary,
+    );
+    let what = |t: Option<&RollbackTrigger>| match t {
+        Some(RollbackTrigger::ErrorRate { .. }) => "high 5xx error rate after publish",
+        Some(RollbackTrigger::CrashLoop { .. }) => "live app crashed after publish",
+        Some(RollbackTrigger::Unhealthy { .. }) => "live health checks failed after publish",
+        None => "signals not read after publish",
+    };
     let (title, error_type, severity, body) = match kind {
         IssueKind::RolledBack {
             restored_from_deployment,
             new_deployment_id,
         } => {
-            let short = match trigger {
-                RollbackTrigger::ErrorRate { .. } => "high 5xx error rate after publish",
-                RollbackTrigger::CrashLoop { .. } => "live app crashed after publish",
-                RollbackTrigger::Unhealthy { .. } => "live health checks failed after publish",
-            };
-            let title = format!("Automatic rollback: {short}");
+            let title = format!("Automatic rollback: {}", what(trigger));
             let body = format!(
                 "Ruum automatically rolled back deployment `{}` to the previous live release `{}` \
                  (new live deployment `{}`).\n\n\
@@ -787,11 +863,7 @@ async fn open_rollback_issue(
             };
             let title = format!(
                 "Automatic rollback skipped (migrations applied): {}",
-                match trigger {
-                    RollbackTrigger::ErrorRate { .. } => "high 5xx error rate after publish",
-                    RollbackTrigger::CrashLoop { .. } => "live app crashed after publish",
-                    RollbackTrigger::Unhealthy { .. } => "live health checks failed after publish",
-                }
+                what(trigger)
             );
             let body = format!(
                 "Deployment `{}` crossed the automatic rollback threshold after publish, but Ruum \
@@ -816,6 +888,19 @@ async fn open_rollback_issue(
                 watch.deployment_id, watch.previous_deployment_id,
             );
             (title, "AutoRollbackBlocked", "critical", body)
+        }
+        IssueKind::GaveUp { reason } => {
+            let title = "Automatic rollback stopped watching after publish".to_string();
+            let body = format!(
+                "Ruum could not finish watching deployment `{}` after its publish, so it did not \
+                 decide whether to roll back to `{}`.\n\n\
+                 Signal: {signal_summary}\n\
+                 Reason: {reason}\n\n\
+                 Check the app's logs and health, then roll back or publish a fix manually if \
+                 the new release does not work.",
+                watch.deployment_id, watch.previous_deployment_id,
+            );
+            (title, "AutoRollbackBlocked", "high", body)
         }
     };
     let mut fields = Map::new();
@@ -849,18 +934,90 @@ async fn open_rollback_issue(
     Ok(Some(written.value.node.id))
 }
 
-/// Evaluates all currently active rollback watches once and prunes expired gateway metric buckets.
+/// The due watches of one tick: the earliest due first, at most
+/// [`MAX_WATCHES_PER_TENANT_PER_TICK`] per workspace and [`MAX_WATCHES_PER_TICK`] in all.
+fn fair_share(watches: Vec<RollbackWatch>) -> Vec<RollbackWatch> {
+    let mut per_tenant: std::collections::HashMap<TenantId, usize> =
+        std::collections::HashMap::new();
+    let mut out = Vec::new();
+    for w in watches {
+        if out.len() >= MAX_WATCHES_PER_TICK as usize {
+            break;
+        }
+        let n = per_tenant.entry(w.tenant_id).or_default();
+        if *n >= MAX_WATCHES_PER_TENANT_PER_TICK {
+            continue;
+        }
+        *n += 1;
+        out.push(w);
+    }
+    out
+}
+
+/// After a failed evaluation or rollback try: the watch waits (one more [`RETRY_DELAY`] per
+/// try, at most [`MAX_RETRY_DELAY`]), so a broken app does not take a build slot of its
+/// workspace every round. After one more window past its end the watcher gives up: the watch
+/// becomes `rollback_blocked` and an issue asks a person to look (Kimi findings 4 and 5).
+async fn after_failure(
+    services: &Services,
+    watch: &RollbackWatch,
+    e: &Error,
+    now: OffsetDateTime,
+) -> Result<bool> {
+    let store = services.apps.store();
+    let attempts = watch.attempts.saturating_add(1);
+    if now >= watch.watch_until + store::ROLLBACK_WATCH_WINDOW {
+        let reason = match e {
+            Error::Api(a) => format!(
+                "the watcher gave up after {attempts} tries ({})",
+                a.code.as_str()
+            ),
+            _ => format!("the watcher gave up after {attempts} tries (a server error)"),
+        };
+        if store
+            .resolve_rollback_watch(
+                watch.tenant_id,
+                watch.deployment_id,
+                RollbackWatchState::RollbackBlocked,
+                now,
+                Some(&reason),
+                None,
+                None,
+            )
+            .await?
+        {
+            open_issue_and_link(services, watch, IssueKind::GaveUp { reason: &reason }, None).await;
+        }
+        return Ok(true);
+    }
+    let delay = (RETRY_DELAY * attempts).min(MAX_RETRY_DELAY);
+    store
+        .defer_rollback_watch(watch.tenant_id, watch.deployment_id, attempts, now + delay)
+        .await?;
+    Ok(false)
+}
+
+/// Evaluates the due rollback watches once and prunes expired gateway metric slots.
 pub async fn evaluate_once(services: &Services, cfg: &AutoRollbackConfig) -> Result<RollbackRound> {
     let now = crate::now();
-    let watches = services
-        .apps
-        .store()
-        .list_active_rollback_watches(MAX_WATCHES_PER_TICK)
-        .await?;
+    let watches = fair_share(
+        services
+            .apps
+            .store()
+            .list_active_rollback_watches(now, WATCH_FETCH_PER_TICK)
+            .await?,
+    );
     let mut round = RollbackRound::default();
     for watch in watches {
         round.checked += 1;
-        match evaluate_watch(services, &watch, cfg, now).await {
+        let outcome =
+            match tokio::time::timeout(WATCH_TIMEOUT, evaluate_watch(services, &watch, cfg, now))
+                .await
+            {
+                Ok(r) => r,
+                Err(_) => Err(Error::Internal("the evaluation took too long".into())),
+            };
+        match outcome {
             Ok(WatchOutcome::StillWatching | WatchOutcome::Disabled) => round.still_watching += 1,
             Ok(WatchOutcome::Passed) => round.passed += 1,
             Ok(WatchOutcome::Superseded) => round.superseded += 1,
@@ -909,16 +1066,28 @@ pub async fn evaluate_once(services: &Services, cfg: &AutoRollbackConfig) -> Res
                     tenant = %watch.tenant_id,
                     app = %watch.app_node_id,
                     deployment = %watch.deployment_id,
+                    attempts = watch.attempts.saturating_add(1),
                     error = %e,
-                    "automatic rollback evaluation failed; will retry on next tick"
+                    "automatic rollback evaluation failed; it is tried again later"
                 );
+                match after_failure(services, &watch, &e, now).await {
+                    Ok(true) => round.rollback_blocked += 1,
+                    Ok(false) => {}
+                    Err(e) => tracing::warn!(
+                        target: "ruum::apps",
+                        tenant = %watch.tenant_id,
+                        deployment = %watch.deployment_id,
+                        error = %e,
+                        "could not record a failed automatic rollback try"
+                    ),
+                }
             }
         }
     }
     if let Err(e) = services
         .apps
         .store()
-        .prune_gateway_metrics(floor_minute(now - METRICS_RETENTION))
+        .prune_gateway_metrics(now - METRICS_RETENTION)
         .await
     {
         tracing::warn!(target: "ruum::apps", error = %e, "could not prune expired gateway metrics");

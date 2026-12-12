@@ -429,36 +429,95 @@ pub struct RollbackWatch {
     pub reason: Option<String>,
     pub issue_node_id: Option<NodeId>,
     pub rolled_back_to_id: Option<Uuid>,
+    /// Failed evaluations or rollback tries so far (back-off, card W-3c review 6).
+    pub attempts: i32,
+    /// The watcher leaves the watch alone until this time (`None`: at once).
+    pub next_attempt_at: Option<OffsetDateTime>,
 }
 
-/// One minute-bucketed increment into `app_gateway_metrics` (card W-3c).
+/// One gateway's cumulative counts of one live deployment in one counting slot
+/// (`app_gateway_metrics`, card W-3c). Writing the same slot again keeps the larger value of
+/// each field, so a resent report never counts twice.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct GatewayMetricDelta {
+pub struct GatewayMetricSlot {
     pub tenant_id: TenantId,
     pub app_node_id: NodeId,
     pub deployment_id: Uuid,
-    pub bucket_at: OffsetDateTime,
+    /// The sending gateway process.
+    pub gateway_id: Uuid,
+    /// The start of the gateway's counting slot.
+    pub slot_at: OffsetDateTime,
     pub requests: u64,
     pub upstream_5xx: u64,
     pub gateway_5xx: u64,
+    /// Distinct admitted people and partner keys with a counted request.
+    pub sources: u64,
+    /// Distinct admitted people and partner keys that got a counted server error.
+    pub error_sources: u64,
+    /// Other visitors (anonymous, signed-in outsiders; all together one visitor) made a
+    /// counted request.
+    pub anonymous: bool,
+    /// Other visitors got a counted server error.
+    pub anonymous_error: bool,
 }
 
-/// Summed server-side HTTP counts over a time window (card W-3c).
+impl GatewayMetricSlot {
+    /// Whether the counts can be stored: no error count above its total, no anonymous error
+    /// without an anonymous request, and every count fits the database (`bigint`).
+    pub fn is_valid(&self) -> bool {
+        let fits = |v: u64| i64::try_from(v).is_ok();
+        fits(self.requests)
+            && fits(self.sources)
+            && self.upstream_5xx <= self.requests
+            && self.gateway_5xx <= self.requests
+            && self.sources <= self.requests
+            && self.error_sources <= self.sources
+            && (!self.anonymous_error || self.anonymous)
+            && (self.requests > 0)
+    }
+}
+
+/// Server-side HTTP counts of one deployment over a time window (card W-3c).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct GatewayMetricTotals {
     pub requests: u64,
-    pub errors_5xx: u64,
     pub gateway_5xx: u64,
     pub upstream_5xx: u64,
+    /// Distinct admitted people and partner keys (summed over gateways and slots).
+    pub sources: u64,
+    pub error_sources: u64,
+    /// Some other visitor made a request (all other visitors are one visitor).
+    pub anonymous: bool,
+    pub anonymous_error: bool,
 }
 
 impl GatewayMetricTotals {
-    /// Server-side 5xx error ratio in `0.0..=1.0`, or `0.0` with zero requests.
+    /// Server-side `5xx` answers (informational; the rule counts visitors).
+    pub fn errors_5xx(self) -> u64 {
+        self.gateway_5xx.saturating_add(self.upstream_5xx)
+    }
+
+    /// Visitors with a counted request: admitted people and partner keys, plus one for all
+    /// other visitors together.
+    pub fn visitors(self) -> u64 {
+        self.sources.saturating_add(u64::from(self.anonymous))
+    }
+
+    /// Visitors that got a counted server error (all other visitors together count once).
+    pub fn visitors_with_errors(self) -> u64 {
+        self.error_sources
+            .saturating_add(u64::from(self.anonymous_error))
+    }
+
+    /// The share of visitors that got a server error, in `0.0..=1.0` (`0.0` without visitors).
+    /// Neither a flood of failing requests nor a flood of good requests of one visitor moves it
+    /// by more than one visitor.
     pub fn error_rate(self) -> f64 {
-        if self.requests == 0 {
+        let all = self.visitors();
+        if all == 0 {
             0.0
         } else {
-            (self.errors_5xx as f64 / self.requests as f64).clamp(0.0, 1.0)
+            (self.visitors_with_errors() as f64 / all as f64).clamp(0.0, 1.0)
         }
     }
 }
@@ -1631,34 +1690,50 @@ pub trait AppStore: Send + Sync {
 
     // --------------------------------------------------------- automatic rollback (W-3c)
 
-    /// Records minute-bucketed server-side HTTP counts from `ruum-gateway` for live deployments
-    /// of `tenant` (`app_gateway_metrics`). Deltas for unknown, non-live or wrong-tenant
-    /// deployments or invalid counts (`upstream_5xx + gateway_5xx > requests`) are ignored.
-    /// Returns how many deltas were recorded.
+    /// Stores cumulative per-slot counts from `ruum-gateway` (`app_gateway_metrics`). A row of
+    /// the same deployment, gateway and slot keeps the larger value of each field, so the same
+    /// report stored twice changes nothing. Only the app's **current** live deployment of
+    /// `tenant` is accepted; slots of other tenants, apps or deployments and invalid counts
+    /// ([`GatewayMetricSlot::is_valid`]) are skipped. Returns how many slots were stored.
     async fn record_gateway_metrics(
         &self,
         tenant: TenantId,
-        deltas: &[GatewayMetricDelta],
+        slots: &[GatewayMetricSlot],
     ) -> Result<usize>;
 
-    /// Sums server-side HTTP counts of `(tenant, app)` over minute buckets in `[from, to]`
-    /// (inclusive). Optionally restricts to `deployment` or excludes `exclude_deployment`.
+    /// Sums the counts of `deployment` of `(tenant, app)` over slots that start in
+    /// `[from, to)`.
     async fn gateway_metric_totals(
         &self,
         tenant: TenantId,
         app: NodeId,
-        deployment: Option<Uuid>,
-        exclude_deployment: Option<Uuid>,
+        deployment: Uuid,
         from: OffsetDateTime,
         to: OffsetDateTime,
     ) -> Result<GatewayMetricTotals>;
 
-    /// Deletes rows of `app_gateway_metrics` older than `before` across tenants (platform job).
+    /// Deletes rows of `app_gateway_metrics` whose slot starts before `before` across tenants
+    /// (platform job).
     async fn prune_gateway_metrics(&self, before: OffsetDateTime) -> Result<usize>;
 
-    /// Active (`watching`) rollback watches across tenants, oldest publish first, at most
-    /// `limit` (platform job).
-    async fn list_active_rollback_watches(&self, limit: u32) -> Result<Vec<RollbackWatch>>;
+    /// Active (`watching`) rollback watches across tenants that are due at `now`
+    /// (`next_attempt_at` empty or passed), the earliest due first, at most `limit` (platform
+    /// job).
+    async fn list_active_rollback_watches(
+        &self,
+        now: OffsetDateTime,
+        limit: u32,
+    ) -> Result<Vec<RollbackWatch>>;
+
+    /// Records a failed evaluation or rollback try of an active watch: `attempts` and the
+    /// time before which the watcher leaves it alone.
+    async fn defer_rollback_watch(
+        &self,
+        tenant: TenantId,
+        deployment: Uuid,
+        attempts: i32,
+        next_attempt_at: OffsetDateTime,
+    ) -> Result<()>;
 
     /// One rollback watch of `deployment` in `tenant`.
     async fn get_rollback_watch(
@@ -1698,6 +1773,18 @@ pub trait AppStore: Send + Sync {
         deployment: Uuid,
         issue_node_id: NodeId,
     ) -> Result<()>;
+}
+
+/// `409 conflict` (hint `auto_rollback_disabled`) when an automatic rollback reaches the
+/// release after a person turned the automatic rollback off (card W-3c).
+pub(crate) fn auto_rollback_disabled() -> Error {
+    Error::Api(
+        crate::error::ApiError::new(
+            crate::error::ErrorCode::Conflict,
+            "the automatic rollback is off",
+        )
+        .with_hint("auto_rollback_disabled"),
+    )
 }
 
 /// `409 conflict` when the site lock of a tenant stays taken (a site is written, or the

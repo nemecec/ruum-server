@@ -1324,10 +1324,7 @@ impl AppService {
         }
         // A person turned the automatic rollback off while it was decided (card W-3c).
         if auto.is_some() && !current.settings.auto_rollback.enabled {
-            return Err(Error::Api(
-                ApiError::new(ErrorCode::Conflict, "the automatic rollback is off")
-                    .with_hint("auto_rollback_disabled"),
-            ));
+            return Err(store::auto_rollback_disabled());
         }
         // An approved agent publish grants exactly the plan the person approved (card W-3b).
         if let Some(a) = approval {

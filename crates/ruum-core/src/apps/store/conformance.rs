@@ -3229,6 +3229,41 @@ pub(crate) async fn gateway_metrics_and_rollback_watches_stay_in_their_tenant(h:
         .unwrap();
     assert!(s.get_rollback_watch(a, d1_id).await.unwrap().is_none());
 
+    let now = crate::now();
+    let slot = |deployment: Uuid, slot_at: OffsetDateTime, requests: u64| GatewayMetricSlot {
+        tenant_id: a,
+        app_node_id: app_a,
+        deployment_id: deployment,
+        gateway_id: Uuid::nil(),
+        slot_at,
+        requests,
+        upstream_5xx: 0,
+        gateway_5xx: 0,
+        sources: 0,
+        error_sources: 0,
+        anonymous: false,
+        anonymous_error: false,
+    };
+    // While d1 is live, its counts are taken (the baseline of the next publish).
+    let gw1 = Uuid::now_v7();
+    let base_at = now - time::Duration::minutes(10);
+    assert_eq!(
+        s.record_gateway_metrics(
+            a,
+            &[GatewayMetricSlot {
+                gateway_id: gw1,
+                upstream_5xx: 1,
+                sources: 10,
+                error_sources: 1,
+                anonymous: true,
+                ..slot(d1_id, base_at, 50)
+            }],
+        )
+        .await
+        .unwrap(),
+        1
+    );
+
     // Second publish: creates a `watching` row referencing d1.
     let d2 = deployment(app_a, Environment::Live, DeploymentState::Live);
     let d2_id = d2.id;
@@ -3253,6 +3288,7 @@ pub(crate) async fn gateway_metrics_and_rollback_watches_stay_in_their_tenant(h:
     assert_eq!(w.previous_deployment_id, d1_id);
     assert_eq!(w.migrations_applied, 2);
     assert_eq!(w.state, RollbackWatchState::Watching);
+    assert_eq!((w.attempts, w.next_attempt_at), (0, None));
     // Tenant B cannot see or mutate tenant A's watch.
     assert!(s.get_rollback_watch(b, d2_id).await.unwrap().is_none());
     assert!(
@@ -3269,114 +3305,218 @@ pub(crate) async fn gateway_metrics_and_rollback_watches_stay_in_their_tenant(h:
         .unwrap()
     );
 
-    // Gateway metrics: records live deployments, ignores previews, unknown IDs, wrong tenant and
-    // invalid counts (`errors > requests`).
-    let now = crate::now();
+    // Gateway metrics: only the app's current live deployment (d2) is taken; previews, a
+    // deployment that is no longer live, wrong tenants and invalid counts are skipped.
+    let gw2 = Uuid::now_v7();
+    let d2_slot = GatewayMetricSlot {
+        gateway_id: gw2,
+        upstream_5xx: 4,
+        gateway_5xx: 2,
+        sources: 6,
+        error_sources: 5,
+        anonymous: true,
+        anonymous_error: true,
+        ..slot(d2_id, now, 20)
+    };
     let recorded = s
         .record_gateway_metrics(
             a,
             &[
-                GatewayMetricDelta {
-                    tenant_id: a,
-                    app_node_id: app_a,
-                    deployment_id: d1_id,
-                    bucket_at: now - time::Duration::minutes(10),
-                    requests: 50,
-                    upstream_5xx: 1,
-                    gateway_5xx: 0,
-                },
-                GatewayMetricDelta {
-                    tenant_id: a,
-                    app_node_id: app_a,
-                    deployment_id: d2_id,
-                    bucket_at: now,
-                    requests: 20,
-                    upstream_5xx: 4,
-                    gateway_5xx: 2,
-                },
-                // Preview: ignored.
-                GatewayMetricDelta {
-                    tenant_id: a,
-                    app_node_id: app_a,
-                    deployment_id: prev_id,
-                    bucket_at: now,
-                    requests: 10,
+                d2_slot,
+                // Preview: skipped.
+                GatewayMetricSlot {
                     upstream_5xx: 10,
-                    gateway_5xx: 0,
+                    ..slot(prev_id, now, 10)
                 },
-                // Invalid (errors > requests): ignored.
-                GatewayMetricDelta {
-                    tenant_id: a,
-                    app_node_id: app_a,
-                    deployment_id: d2_id,
-                    bucket_at: now,
-                    requests: 5,
-                    upstream_5xx: 4,
-                    gateway_5xx: 2,
+                // d1 is no longer live: skipped.
+                GatewayMetricSlot {
+                    gateway_id: gw1,
+                    upstream_5xx: 9,
+                    ..slot(d1_id, base_at, 90)
                 },
-                // Cross-tenant: ignored.
-                GatewayMetricDelta {
+                // Invalid counts: skipped.
+                GatewayMetricSlot {
+                    upstream_5xx: 6,
+                    ..slot(d2_id, now, 5)
+                },
+                GatewayMetricSlot {
+                    sources: 3,
+                    error_sources: 4,
+                    ..slot(d2_id, now, 5)
+                },
+                GatewayMetricSlot {
+                    anonymous_error: true,
+                    ..slot(d2_id, now, 5)
+                },
+                // Cross-tenant: skipped.
+                GatewayMetricSlot {
                     tenant_id: b,
                     app_node_id: app_b,
-                    deployment_id: d2_id,
-                    bucket_at: now,
-                    requests: 10,
-                    upstream_5xx: 10,
-                    gateway_5xx: 0,
+                    ..slot(d2_id, now, 10)
                 },
             ],
         )
         .await
         .unwrap();
-    assert_eq!(recorded, 2);
+    assert_eq!(recorded, 1);
+    // The same cumulative counts again, and an older smaller report: nothing changes.
+    s.record_gateway_metrics(a, &[d2_slot, d2_slot])
+        .await
+        .unwrap();
+    s.record_gateway_metrics(
+        a,
+        &[GatewayMetricSlot {
+            requests: 3,
+            upstream_5xx: 1,
+            gateway_5xx: 0,
+            sources: 1,
+            error_sources: 1,
+            anonymous: false,
+            anonymous_error: false,
+            ..d2_slot
+        }],
+    )
+    .await
+    .unwrap();
 
+    let window = |from: OffsetDateTime| (from, now + time::Duration::minutes(1));
+    let (from, to) = window(now - time::Duration::minutes(1));
     let after = s
-        .gateway_metric_totals(
-            a,
-            app_a,
-            Some(d2_id),
-            None,
-            floor_minute(now - time::Duration::minutes(1)),
-            floor_minute(now),
-        )
+        .gateway_metric_totals(a, app_a, d2_id, from, to)
         .await
         .unwrap();
     assert_eq!(
         after,
         GatewayMetricTotals {
             requests: 20,
-            errors_5xx: 6,
             gateway_5xx: 2,
             upstream_5xx: 4,
+            sources: 6,
+            error_sources: 5,
+            anonymous: true,
+            anonymous_error: true,
         }
     );
+    assert_eq!((after.visitors(), after.visitors_with_errors()), (7, 6));
+    // A larger count of the same slot raises it; another gateway's slot adds to it.
+    s.record_gateway_metrics(
+        a,
+        &[
+            GatewayMetricSlot {
+                requests: 30,
+                sources: 8,
+                ..d2_slot
+            },
+            GatewayMetricSlot {
+                gateway_id: Uuid::now_v7(),
+                sources: 1,
+                ..slot(d2_id, now, 4)
+            },
+        ],
+    )
+    .await
+    .unwrap();
+    let after = s
+        .gateway_metric_totals(a, app_a, d2_id, from, to)
+        .await
+        .unwrap();
+    assert_eq!(
+        (after.requests, after.sources, after.error_sources),
+        (34, 9, 5)
+    );
+    // A slot is counted by its start: `[from, to)`.
+    let empty = s
+        .gateway_metric_totals(a, app_a, d2_id, now + time::Duration::seconds(1), to)
+        .await
+        .unwrap();
+    assert_eq!(empty, GatewayMetricTotals::default());
+
+    let (from, to) = window(now - time::Duration::hours(1));
     let baseline = s
-        .gateway_metric_totals(
-            a,
-            app_a,
-            None,
-            Some(d2_id),
-            floor_minute(now - time::Duration::hours(1)),
-            floor_minute(now),
-        )
+        .gateway_metric_totals(a, app_a, d1_id, from, to)
         .await
         .unwrap();
     assert_eq!(baseline.requests, 50);
-    assert_eq!(baseline.errors_5xx, 1);
+    assert_eq!(baseline.upstream_5xx, 1);
+    assert_eq!((baseline.sources, baseline.error_sources), (10, 1));
 
     // Tenant B sees zero for tenant A's app.
     let cross = s
-        .gateway_metric_totals(
-            b,
-            app_a,
-            None,
-            None,
-            floor_minute(now - time::Duration::hours(1)),
-            floor_minute(now),
-        )
+        .gateway_metric_totals(b, app_a, d2_id, from, to)
         .await
         .unwrap();
     assert_eq!(cross, GatewayMetricTotals::default());
+
+    // A failed try defers the watch: it is not due until `next_attempt_at`.
+    let due = |at: OffsetDateTime| async move {
+        s.list_active_rollback_watches(at, 1_000)
+            .await
+            .unwrap()
+            .into_iter()
+            .any(|w| w.tenant_id == a && w.deployment_id == d2_id)
+    };
+    assert!(due(now).await);
+    s.defer_rollback_watch(a, d2_id, 2, now + time::Duration::minutes(2))
+        .await
+        .unwrap();
+    // Tenant B cannot defer tenant A's watch.
+    s.defer_rollback_watch(b, d2_id, 9, now + time::Duration::hours(9))
+        .await
+        .unwrap();
+    let w = s.get_rollback_watch(a, d2_id).await.unwrap().unwrap();
+    assert_eq!(w.attempts, 2);
+    assert_eq!(
+        w.next_attempt_at.map(|t| t.unix_timestamp()),
+        Some((now + time::Duration::minutes(2)).unix_timestamp())
+    );
+    assert!(!due(now).await);
+    assert!(due(now + time::Duration::minutes(3)).await);
+
+    // An automatic rollback refuses in the release itself when the setting is off now
+    // (Kimi finding 1): nothing changes.
+    let current = s.get_app(a, app_a).await.unwrap().unwrap();
+    let mut off = current.settings.clone();
+    off.auto_rollback.enabled = false;
+    s.update_settings(&ca, app_a, &current.settings, &off, serde_json::json!({}))
+        .await
+        .unwrap()
+        .expect("settings written");
+    let refused = s
+        .release(
+            &ca,
+            deployment(app_a, Environment::Live, DeploymentState::Live),
+            Release {
+                kind: ReleaseKind::Rollback,
+                expected_live: Some(d2_id),
+                restored_from: Some(v1.version.id),
+                rollback_of: Some(d1_id),
+                approval_id: None,
+                migrations_applied: 0,
+                rollback: Some(RollbackDetails {
+                    reason: RollbackReason::FailedCheck,
+                    error_rate_before: None,
+                    error_rate_after: None,
+                }),
+            },
+        )
+        .await;
+    match refused {
+        Err(crate::Error::Api(e)) => {
+            assert_eq!(e.code, crate::error::ErrorCode::Conflict);
+            assert_eq!(e.hint.as_deref(), Some("auto_rollback_disabled"));
+        }
+        other => panic!("expected auto_rollback_disabled, got {other:?}"),
+    }
+    let after_refusal = s.get_app(a, app_a).await.unwrap().unwrap();
+    assert_eq!(after_refusal.live_deployment_id, Some(d2_id));
+    assert_eq!(
+        s.get_rollback_watch(a, d2_id).await.unwrap().unwrap().state,
+        RollbackWatchState::Watching
+    );
+    s.update_settings(&ca, app_a, &off, &current.settings, serde_json::json!({}))
+        .await
+        .unwrap()
+        .expect("settings written back");
 
     // Update runtime signals on the watch.
     let inst = Uuid::now_v7();
@@ -3434,24 +3574,24 @@ pub(crate) async fn gateway_metrics_and_rollback_watches_stay_in_their_tenant(h:
         Some(issue_id)
     );
 
-    // Pruning old buckets drops only the older bucket.
+    // Pruning drops only slots that start before the limit.
     let pruned = s
-        .prune_gateway_metrics(floor_minute(now - time::Duration::minutes(5)))
+        .prune_gateway_metrics(now - time::Duration::minutes(5))
         .await
         .unwrap();
     assert!(pruned >= 1);
+    let (from, to) = window(now - time::Duration::hours(1));
+    assert_eq!(
+        s.gateway_metric_totals(a, app_a, d1_id, from, to)
+            .await
+            .unwrap(),
+        GatewayMetricTotals::default()
+    );
     let after_prune = s
-        .gateway_metric_totals(
-            a,
-            app_a,
-            Some(d2_id),
-            None,
-            floor_minute(now - time::Duration::hours(1)),
-            floor_minute(now),
-        )
+        .gateway_metric_totals(a, app_a, d2_id, from, to)
         .await
         .unwrap();
-    assert_eq!(after_prune.requests, 20);
+    assert_eq!(after_prune.requests, 34);
 }
 
 pub(crate) async fn run_all(h: &dyn Harness) {

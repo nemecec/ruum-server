@@ -7,46 +7,185 @@
 //! body-size refusals (`413`), and platform capacity/hold/availability `503` pages
 //! (`Route::OverLimit`, `Route::Starting`, `Route::Busy`, `Route::Unavailable`, WebSocket limits)
 //! never count as server-side deployment errors.
+//!
+//! **Visitors, not requests.** The rollback rule counts visitors, so one visitor can neither
+//! force a rollback (a burst of failing or slow requests) nor block one (a flood of good
+//! requests). A visitor is a person the workspace admitted (an app session with `use` on the
+//! app; the pairwise subject) or a partner key the app issued. All other visitors together are
+//! one visitor: anonymous visitors have no credential the gateway can trust (the same rule as
+//! the telemetry rate limits), and a signed-in outsider of a public app holds just any
+//! account, which anyone can make. The
+//! gateway keeps a keyed hash of each visitor (a random key per process) in memory only, for one
+//! counting slot; it never sends or stores it (privacy, design 8.5, decision 0006-18). Only the
+//! number of distinct visitors leaves the process.
+//!
+//! **Slots and cumulative counts.** A deployment's counting slot starts at its first counted
+//! request at this gateway and lasts [`SLOT`] (the watch window after a publish falls in the
+//! first slot of the new deployment). The gateway sends each slot's counts so far; the core
+//! keeps the largest value it got. So a report that is sent again after a lost answer or a
+//! partial failure never counts twice, and the gateway keeps a slot until the core took it.
 
 use crate::Site;
+use crate::check::Visitor;
 use http::StatusCode;
 use ruum_core::identity::app_sign_in::AppEnv;
 use ruum_core::identity::app_sign_in::wire::GatewayMetricSample;
 use ruum_core::{NodeId, TenantId};
 use std::collections::HashMap;
 use std::sync::Mutex;
+use time::OffsetDateTime;
 use uuid::Uuid;
 
-/// Maximum distinct live deployments kept in memory between flushes.
+/// Maximum distinct live deployments kept in memory.
 pub const MAX_TRACKED_DEPLOYMENTS: usize = 10_000;
 /// Maximum samples sent in one `POST /internal/gateway/v1/metrics` flush.
 pub const MAX_FLUSH_BATCH: usize = 500;
+/// The length of a counting slot (the same as the core's `rollback::GATEWAY_SLOT`).
+pub const SLOT: time::Duration = ruum_core::apps::rollback::GATEWAY_SLOT;
+/// Distinct visitors kept per slot; more are not counted (the share stays as it was).
+pub const MAX_VISITORS_PER_SLOT: usize = 1_000;
+/// Distinct visitors kept across all deployments.
+pub const MAX_VISITOR_KEYS: usize = 200_000;
+/// Ended slots that wait to be sent, per deployment; older ones are dropped.
+pub const MAX_ENDED_SLOTS: usize = 8;
+/// A slot that the core did not take for this long is dropped (the core ignores it anyway).
+pub const MAX_SLOT_AGE: time::Duration = ruum_core::apps::rollback::METRICS_RETENTION;
 
-/// Accumulated counts for one live deployment since the last flush.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct Counts {
-    pub requests: u64,
-    pub upstream_5xx: u64,
-    pub gateway_5xx: u64,
-}
-
-impl Counts {
-    pub fn errors_5xx(self) -> u64 {
-        self.upstream_5xx.saturating_add(self.gateway_5xx)
-    }
+/// Who sent a request, for the visitor counts.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Source {
+    /// Every anonymous visitor (one visitor together).
+    Anonymous,
+    /// A keyed hash of a signed-in person, an agent or a partner key.
+    Named(u128),
 }
 
 type Key = (TenantId, NodeId, Uuid);
 
-/// Bounded in-process counters per live deployment, drained periodically to the core.
+/// The counts of one deployment in one slot.
+#[derive(Clone, Debug)]
+struct Slot {
+    start: OffsetDateTime,
+    requests: u64,
+    upstream_5xx: u64,
+    gateway_5xx: u64,
+    /// Named visitors of the slot and whether each got a counted server error.
+    named: HashMap<u128, bool>,
+    /// The number of named visitors of an ended slot (its visitors are dropped).
+    frozen_visitors: Option<u64>,
+    error_named: u64,
+    anonymous: bool,
+    anonymous_error: bool,
+    /// Changes so far, and the change count that the core took.
+    version: u64,
+    sent: u64,
+}
+
+impl Slot {
+    fn new(start: OffsetDateTime) -> Self {
+        Self {
+            start,
+            requests: 0,
+            upstream_5xx: 0,
+            gateway_5xx: 0,
+            named: HashMap::new(),
+            frozen_visitors: None,
+            error_named: 0,
+            anonymous: false,
+            anonymous_error: false,
+            version: 0,
+            sent: 0,
+        }
+    }
+
+    fn sample(&self, key: &Key) -> GatewayMetricSample {
+        GatewayMetricSample {
+            tenant_id: key.0,
+            app_id: key.1,
+            deployment_id: key.2,
+            slot_at: self.start,
+            requests: self.requests,
+            upstream_5xx: self.upstream_5xx,
+            gateway_5xx: self.gateway_5xx,
+            sources: self.frozen_visitors.unwrap_or(self.named.len() as u64),
+            error_sources: self.error_named,
+            anonymous: self.anonymous,
+            anonymous_error: self.anonymous_error,
+        }
+    }
+}
+
+/// The slots of one deployment: the current one and ended ones not yet taken by the core.
+#[derive(Debug)]
+struct Entry {
+    current: Slot,
+    ended: Vec<Slot>,
+}
+
 #[derive(Default)]
+struct State {
+    entries: HashMap<Key, Entry>,
+    /// Named visitors kept in all current slots.
+    keys: usize,
+}
+
+/// One sample waiting for the core, with what [`DeploymentMetrics::acknowledge`] needs.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Pending {
+    pub sample: GatewayMetricSample,
+    version: u64,
+}
+
+/// Bounded in-process counters per live deployment, sent periodically to the core.
 pub struct DeploymentMetrics {
-    counts: Mutex<HashMap<Key, Counts>>,
+    gateway_id: Uuid,
+    hash_key: [u8; 32],
+    state: Mutex<State>,
+}
+
+impl Default for DeploymentMetrics {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 impl DeploymentMetrics {
     pub fn new() -> Self {
-        Self::default()
+        let mut hash_key = [0u8; 32];
+        rand::fill(&mut hash_key[..]);
+        Self {
+            gateway_id: Uuid::now_v7(),
+            hash_key,
+            state: Mutex::new(State::default()),
+        }
+    }
+
+    /// This gateway process's ID in the reports.
+    pub fn gateway_id(&self) -> Uuid {
+        self.gateway_id
+    }
+
+    /// The visitor of a request for the counts: a keyed hash of a credential the gateway
+    /// verified, or [`Source::Anonymous`].
+    pub fn source_of(&self, visitor: &Visitor) -> Source {
+        let named = |kind: &str, id: &str| {
+            let mut h = blake3::Hasher::new_keyed(&self.hash_key);
+            h.update(kind.as_bytes());
+            h.update(b"\0");
+            h.update(id.as_bytes());
+            let mut b = [0u8; 16];
+            b.copy_from_slice(&h.finalize().as_bytes()[..16]);
+            Source::Named(u128::from_le_bytes(b))
+        };
+        match visitor {
+            Visitor::Anonymous { .. } => Source::Anonymous,
+            // A person the workspace admitted (`use` on the app). A signed-in outsider of a
+            // public app holds just any account: as untrusted as an anonymous visitor.
+            Visitor::User { info, .. } if info.allowed => named("user", &info.sub),
+            Visitor::User { .. } => Source::Anonymous,
+            Visitor::Agent { sub, .. } => named("agent", sub),
+            Visitor::Partner { key_id, .. } => named("partner", &key_id.to_string()),
+        }
     }
 
     fn key(site: &Site) -> Option<Key> {
@@ -57,174 +196,174 @@ impl DeploymentMetrics {
         ))
     }
 
-    fn add(&self, key: Key, requests: u64, upstream_5xx: u64, gateway_5xx: u64) {
-        if requests == 0 {
+    fn add(&self, key: Key, source: Source, upstream_5xx: bool, gateway_5xx: bool) {
+        self.add_at(key, source, upstream_5xx, gateway_5xx, ruum_core::now());
+    }
+
+    fn add_at(
+        &self,
+        key: Key,
+        source: Source,
+        upstream_5xx: bool,
+        gateway_5xx: bool,
+        now: OffsetDateTime,
+    ) {
+        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if !st.entries.contains_key(&key) && st.entries.len() >= MAX_TRACKED_DEPLOYMENTS {
             return;
         }
-        let mut map = self.counts.lock().unwrap_or_else(|e| e.into_inner());
-        if !map.contains_key(&key) && map.len() >= MAX_TRACKED_DEPLOYMENTS {
-            return;
+        let State { entries, keys } = &mut *st;
+        let entry = entries.entry(key).or_insert_with(|| Entry {
+            current: Slot::new(now),
+            ended: Vec::new(),
+        });
+        if now >= entry.current.start + SLOT {
+            // The slot ended: keep its counts (not its visitors) until the core takes them.
+            let mut done = std::mem::replace(&mut entry.current, Slot::new(now));
+            *keys = keys.saturating_sub(done.named.len());
+            if done.version != done.sent {
+                // The sample needs the number of visitors only.
+                done.frozen_visitors = Some(done.named.len() as u64);
+                done.named = HashMap::new();
+                entry.ended.push(done);
+                if entry.ended.len() > MAX_ENDED_SLOTS {
+                    entry.ended.remove(0);
+                }
+            }
         }
-        let entry = map.entry(key).or_default();
-        entry.requests = entry.requests.saturating_add(requests);
-        entry.upstream_5xx = entry.upstream_5xx.saturating_add(upstream_5xx);
-        entry.gateway_5xx = entry.gateway_5xx.saturating_add(gateway_5xx);
+        let slot = &mut entry.current;
+        let error = upstream_5xx || gateway_5xx;
+        slot.requests = slot.requests.saturating_add(1);
+        slot.upstream_5xx = slot.upstream_5xx.saturating_add(u64::from(upstream_5xx));
+        slot.gateway_5xx = slot.gateway_5xx.saturating_add(u64::from(gateway_5xx));
+        match source {
+            Source::Anonymous => {
+                slot.anonymous = true;
+                slot.anonymous_error |= error;
+            }
+            Source::Named(id) => {
+                let room = slot.named.len() < MAX_VISITORS_PER_SLOT && *keys < MAX_VISITOR_KEYS;
+                match slot.named.get_mut(&id) {
+                    Some(had_error) => {
+                        if error && !*had_error {
+                            *had_error = true;
+                            slot.error_named += 1;
+                        }
+                    }
+                    None if room => {
+                        slot.named.insert(id, error);
+                        *keys += 1;
+                        slot.error_named += u64::from(error);
+                    }
+                    // Full: this visitor is not counted (its requests still are).
+                    None => {}
+                }
+            }
+        }
+        slot.version += 1;
     }
 
     /// Records a response returned by the deployment's upstream app handler.
-    /// `500..=599` increments `upstream_5xx`; `1xx`..`4xx` increment `requests` only.
-    pub fn record_upstream(&self, site: &Site, status: StatusCode) {
+    /// `500..=599` counts as a server error; `1xx`..`4xx` count as requests only.
+    pub fn record_upstream(&self, site: &Site, visitor: &Visitor, status: StatusCode) {
         let Some(key) = Self::key(site) else {
             return;
         };
-        let err = u64::from(status.is_server_error());
-        self.add(key, 1, err, 0);
+        self.add(
+            key,
+            self.source_of(visitor),
+            status.is_server_error(),
+            false,
+        );
     }
 
     /// Records a gateway `502`/`504` caused by the live deployment's upstream crashing,
     /// failing to connect/respond, or timing out.
-    pub fn record_gateway_5xx(&self, site: &Site) {
+    pub fn record_gateway_5xx(&self, site: &Site, visitor: &Visitor) {
         let Some(key) = Self::key(site) else {
             return;
         };
-        self.add(key, 1, 0, 1);
+        self.add(key, self.source_of(visitor), false, true);
     }
 
     /// Records a non-503 response served for a static live deployment (`2xx`/`3xx`/`4xx`).
     /// Platform/object-store `503` answers are not deployment errors and are skipped.
-    pub fn record_static(&self, site: &Site, status: StatusCode) {
+    pub fn record_static(&self, site: &Site, visitor: &Visitor, status: StatusCode) {
         if status.is_server_error() {
             return;
         }
         let Some(key) = Self::key(site) else {
             return;
         };
-        self.add(key, 1, 0, 0);
+        self.add(key, self.source_of(visitor), false, false);
     }
 
-    /// Returns a point-in-time snapshot without clearing the counters (for tests).
-    pub fn snapshot(&self) -> Vec<GatewayMetricSample> {
-        let map = self.counts.lock().unwrap_or_else(|e| e.into_inner());
-        map.iter()
-            .filter(|(_, c)| c.requests > 0)
-            .map(
-                |((tenant_id, app_id, deployment_id), c)| GatewayMetricSample {
-                    tenant_id: *tenant_id,
-                    app_id: *app_id,
-                    deployment_id: *deployment_id,
-                    requests: c.requests,
-                    upstream_5xx: c.upstream_5xx,
-                    gateway_5xx: c.gateway_5xx,
-                },
-            )
-            .collect()
-    }
-
-    /// Drains all accumulated counters for flushing to the core.
-    pub fn drain(&self) -> Vec<GatewayMetricSample> {
-        let mut map = self.counts.lock().unwrap_or_else(|e| e.into_inner());
-        map.drain()
-            .filter(|(_, c)| c.requests > 0)
-            .map(
-                |((tenant_id, app_id, deployment_id), c)| GatewayMetricSample {
-                    tenant_id,
-                    app_id,
-                    deployment_id,
-                    requests: c.requests,
-                    upstream_5xx: c.upstream_5xx,
-                    gateway_5xx: c.gateway_5xx,
-                },
-            )
-            .collect()
-    }
-
-    /// Merges unsent samples back when a flush to the core fails transiently.
-    pub fn restore(&self, samples: Vec<GatewayMetricSample>) {
-        for s in samples {
-            self.add(
-                (s.tenant_id, s.app_id, s.deployment_id),
-                s.requests,
-                s.upstream_5xx,
-                s.gateway_5xx,
-            );
+    /// The samples the core has not taken yet: ended slots and current slots with changes.
+    /// Nothing is removed; [`Self::acknowledge`] does that once the core took them.
+    pub fn pending(&self) -> Vec<Pending> {
+        let st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let mut out = Vec::new();
+        for (key, e) in &st.entries {
+            for s in &e.ended {
+                out.push(Pending {
+                    sample: s.sample(key),
+                    version: s.version,
+                });
+            }
+            if e.current.version != e.current.sent {
+                out.push(Pending {
+                    sample: e.current.sample(key),
+                    version: e.current.version,
+                });
+            }
         }
+        out
+    }
+
+    /// The core took (or refused for good) `done`: ended slots are dropped, and a current slot
+    /// counts as sent up to the change count of its sample.
+    pub fn acknowledge(&self, done: &[Pending]) {
+        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        for p in done {
+            let key = (p.sample.tenant_id, p.sample.app_id, p.sample.deployment_id);
+            let Some(e) = st.entries.get_mut(&key) else {
+                continue;
+            };
+            e.ended
+                .retain(|s| !(s.start == p.sample.slot_at && s.version <= p.version));
+            if e.current.start == p.sample.slot_at {
+                e.current.sent = e.current.sent.max(p.version);
+            }
+        }
+    }
+
+    /// Drops deployments whose slot ended with nothing left to send, and slots too old for the
+    /// core. Keeps memory bounded when traffic or the core stops.
+    pub fn evict(&self, now: OffsetDateTime) {
+        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let State { entries, keys } = &mut *st;
+        entries.retain(|_, e| {
+            e.ended.retain(|s| s.start + MAX_SLOT_AGE > now);
+            let idle = now >= e.current.start + SLOT
+                && (e.current.version == e.current.sent || e.current.start + MAX_SLOT_AGE <= now);
+            if idle && e.ended.is_empty() {
+                *keys = keys.saturating_sub(e.current.named.len());
+                false
+            } else {
+                true
+            }
+        });
+    }
+
+    /// A point-in-time view of the current slots (for tests).
+    pub fn snapshot(&self) -> Vec<GatewayMetricSample> {
+        let st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        st.entries
+            .iter()
+            .map(|(key, e)| e.current.sample(key))
+            .collect()
     }
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::host::{AppHost, Resolved};
-    use ruum_core::identity::app_sign_in::AppBinding;
-    use ruum_core::identity::app_sign_in::wire::DeploymentInfo;
-
-    fn site(env: AppEnv) -> Site {
-        let tenant_id = TenantId::new();
-        let app_id = NodeId::new();
-        let deployment_id = Uuid::now_v7();
-        Site {
-            host: AppHost {
-                tenant_slug: "acme".into(),
-                app_slug: "shop".into(),
-                short_id: (env == AppEnv::Preview).then(|| "abcd1234".into()),
-            },
-            name: "shop.acme.ruumapps.localhost".into(),
-            resolved: Resolved {
-                tenant_id,
-                app_id,
-                deployment_id,
-            },
-            info: DeploymentInfo {
-                environment: env,
-                access: "platform".into(),
-                public_approved: false,
-                serving: true,
-                sandbox: true,
-                telemetry_mode: "privacy".into(),
-                report_widget_enabled: false,
-                report_widget_position: "bottom_right".into(),
-            },
-            binding: AppBinding::of(tenant_id, app_id, env, deployment_id),
-            ui_origin: "https://ruum.localhost".into(),
-            custom_domain: false,
-        }
-    }
-
-    #[test]
-    fn counts_only_live_deployments_and_separates_4xx_from_5xx() {
-        let m = DeploymentMetrics::new();
-        let live = site(AppEnv::Live);
-        let preview = site(AppEnv::Preview);
-
-        // Preview requests are ignored completely.
-        m.record_upstream(&preview, StatusCode::INTERNAL_SERVER_ERROR);
-        m.record_gateway_5xx(&preview);
-        assert!(m.snapshot().is_empty());
-
-        // Live 2xx and 4xx increment requests only; 5xx increments upstream_5xx; gateway 5xx
-        // increments gateway_5xx.
-        m.record_upstream(&live, StatusCode::OK);
-        m.record_upstream(&live, StatusCode::BAD_REQUEST);
-        m.record_upstream(&live, StatusCode::NOT_FOUND);
-        m.record_upstream(&live, StatusCode::TOO_MANY_REQUESTS);
-        m.record_upstream(&live, StatusCode::INTERNAL_SERVER_ERROR);
-        m.record_upstream(&live, StatusCode::SERVICE_UNAVAILABLE);
-        m.record_gateway_5xx(&live);
-        // Static 503 is ignored; static 200 and 404 count as non-error requests.
-        m.record_static(&live, StatusCode::SERVICE_UNAVAILABLE);
-        m.record_static(&live, StatusCode::OK);
-        m.record_static(&live, StatusCode::NOT_FOUND);
-
-        let drained = m.drain();
-        assert_eq!(drained.len(), 1);
-        assert_eq!(drained[0].requests, 9);
-        assert_eq!(drained[0].upstream_5xx, 2);
-        assert_eq!(drained[0].gateway_5xx, 1);
-        assert!(m.snapshot().is_empty());
-
-        // Restore merges back on transient flush failure.
-        m.restore(drained);
-        assert_eq!(m.snapshot().len(), 1);
-        assert_eq!(m.snapshot()[0].requests, 9);
-    }
-}
+mod tests;

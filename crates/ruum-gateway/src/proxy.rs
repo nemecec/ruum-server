@@ -616,7 +616,7 @@ pub async fn send(
     // broken upload): it never counts toward the automatic rollback (card W-3c).
     let failed = || {
         if !had_body {
-            gw.metrics.record_gateway_5xx(site);
+            gw.metrics.record_gateway_5xx(site, from.visitor);
         }
     };
     let up = match tokio::time::timeout(cfg.first_byte, request.send()).await {
@@ -652,10 +652,10 @@ pub async fn send(
     if status == StatusCode::SWITCHING_PROTOCOLS {
         let (Some(visitor_side), Some(slot)) = (out.upgrade.take(), socket) else {
             // A 101 to a request that asked for no upgrade.
-            gw.metrics.record_gateway_5xx(site);
+            gw.metrics.record_gateway_5xx(site, from.visitor);
             return Sent::Answer(pages::not_running(site.look()));
         };
-        gw.metrics.record_upstream(site, status);
+        gw.metrics.record_upstream(site, from.visitor, status);
         headers.insert(header::CONNECTION, HeaderValue::from_static("upgrade"));
         headers.insert(header::UPGRADE, HeaderValue::from_static("websocket"));
         tokio::spawn(splice(
@@ -672,7 +672,7 @@ pub async fn send(
         *r.headers_mut() = headers;
         return Sent::Answer(r);
     }
-    gw.metrics.record_upstream(site, status);
+    gw.metrics.record_upstream(site, from.visitor, status);
     let stream = up.bytes_stream().map_err(std::io::Error::other);
     let mut r = Response::new(Body::from_stream(stream));
     *r.status_mut() = status;
