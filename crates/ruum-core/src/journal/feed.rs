@@ -741,11 +741,15 @@ impl Memo<'_> {
             if data["audience"].as_str() != Some("signed_in") {
                 return HashSet::new();
             }
+            // Only items whose publication writes `viewer@user:*` (apps) change node `view`
+            // visibility. Database items write `public_schema_reader`, never `viewer` (card V-1b),
+            // so they must not emit `gained` or `lost` markers on the changes feed.
             data["items"]
                 .as_array()
                 .map(|items| {
                     items
                         .iter()
+                        .filter(|i| i["kind"].as_str() != Some("database"))
                         .filter_map(|i| i["node_id"].as_str()?.parse::<NodeId>().ok())
                         .collect()
                 })

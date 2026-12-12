@@ -97,10 +97,11 @@ definition app {
     relation app_node: node
 }
 
-// Visitors without sign-in (step 3, design 9.9 audience `public`). Only `node#viewer` names it
-// (`anonymous:*`), on the items of a public project; the API checks anonymous subjects only in
-// the public read paths of those items. A public APP needs no tuple: the gateway lets everybody
-// in when the app's setting `access` is `public`.
+// Visitors without sign-in (step 3, design 9.9 audience `public`). `node#viewer` names it
+// (`anonymous:*`) on childless app items of a public project; `node#public_schema_reader` names
+// it on published database nodes (non-inheriting, never part of `view` or `query_read`, card
+// V-1b). The API checks anonymous subjects only in the public read paths of those items. A public
+// APP needs no tuple: the gateway lets everybody in when the app's setting `access` is `public`.
 definition anonymous {}
 
 // An AI agent principal. It always acts for one user (no team agents in step 1, decision 13).
@@ -240,6 +241,16 @@ definition node {
     // An agent may see real `personal` values (otherwise pseudonyms).
     permission agent_read_personal = personal_reader
 
+    // Public-schema reads of a published database (card V-1b, design 9.9).
+    // Deliberately NON-INHERITING and NEVER part of `view`, `query_read`, or `parent->view`:
+    // a database node has child branch nodes (`node:<branch>#parent@node:<db>`), including
+    // `data: full` branches with real personal data. Writing `public_schema_reader` on a database
+    // node grants ONLY `read_public_schema` on that exact database node — never `view`, never
+    // `query_read`, never access to any branch (existing or created later), and never `Role::View`
+    // for guests of the tenant.
+    relation public_schema_reader: user:* | anonymous:*
+    permission read_public_schema = public_schema_reader
+
     // ---------------------------------------------------------------- step 3: web apps (DRAFT)
     // Web app nodes are ordinary nodes (kind `typed`, type `webapp`); what each role means for an
     // app (design section 3.2):
@@ -345,8 +356,11 @@ definition app_api_scope {
 //   a grant of role r to user U:                 app_role:A/r#holder@user:U
 //   an API scope s of API x of app B, bound by A: app_api_scope:B/x/s#app@node:B
 //                                                app_api_scope:B/x/s#consumer@app:A
-//   the item I of a public project, audience public:     node:I#viewer@anonymous:*
-//   ...                                  audience signed_in:  node:I#viewer@user:*
+//   the app item I of a public project, audience public:        node:I#viewer@anonymous:*
+//   ...                                 audience signed_in:     node:I#viewer@user:*
+//   the database D of a public project, audience public:        node:D#public_schema_reader@anonymous:*
+//   ...                                 audience signed_in:     node:D#public_schema_reader@user:*
+//   (non-inheriting: never reaches branches of D and never grants view or query_read)
 //   A binding's end (a new live deployment drops it, the preview expires, the app is trashed)
 //   deletes its tuple and writes `app.binding_revoked`. The rows of `app_bindings` and
 //   `app_role_grants` imply every tuple above, so the graph can be rebuilt.

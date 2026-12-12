@@ -40,6 +40,10 @@ async fn can(cx: &Ctx, subject: &SubjectRef, perm: &str, node: NodeId) -> Result
         .map_err(|e| Fail::Failed(format!("authz check failed: {e}")))
 }
 
+async fn can_read_public_schema(cx: &Ctx, subject: &SubjectRef, node: NodeId) -> Result<bool, Fail> {
+    can(cx, subject, "read_public_schema", node).await
+}
+
 async fn has_public_tuple(cx: &Ctx, node: NodeId) -> Result<bool, Fail> {
     let rels = cx
         .state
@@ -49,7 +53,7 @@ async fn has_public_tuple(cx: &Ctx, node: NodeId) -> Result<bool, Fail> {
         .await
         .map_err(|e| Fail::Failed(format!("authz read failed: {e}")))?;
     Ok(rels.iter().any(|r| {
-        r.relation == "viewer"
+        (r.relation == "viewer" || r.relation == "public_schema_reader")
             && (r.subject == SubjectRef::any_anonymous() || r.subject == SubjectRef::any_user())
     }))
 }
@@ -64,7 +68,7 @@ pub fn cases() -> Vec<Case> {
                 "createNode",
                 "createApp"
             ],
-            "a folder, a file, an issue node, the issues and repo kinds, a database (it can have branch children), a mismatched kind and an app outside the project are 422 validation_failed with hint item_not_publishable at /items/0, and no public tuple is written (card V-1a)",
+            "a folder, a file, an issue node, the issues and repo kinds, mismatched kinds and items outside the project are 422 validation_failed with hint item_not_publishable at /items/0, and no public tuple is written (cards V-1a, V-1b)",
             |cx| {
                 let tid = cx.a().id;
                 let projects = cx.a().projects;
@@ -109,11 +113,19 @@ pub fn cases() -> Vec<Case> {
                     ),
                     ("repo kind", json!({ "node_id": projects, "kind": "repo" })),
                     (
-                        "database kind (has branch child_types)",
+                        "mismatched kind (app as database)",
                         json!({
-                            "node_id": cx.a().database,
+                            "node_id": cx.a().app,
                             "kind": "database",
-                            "public_schema": ["public.plants"],
+                            "public_schema": ["main.plants"],
+                        }),
+                    ),
+                    (
+                        "folder as database",
+                        json!({
+                            "node_id": sub_id,
+                            "kind": "database",
+                            "public_schema": ["main.plants"],
                         }),
                     ),
                     (
@@ -686,6 +698,496 @@ pub fn cases() -> Vec<Case> {
                     &["not_found"],
                 )
                 .await?;
+                Ok(())
+            }
+        ),
+        case!(
+            "publish_database_public_schema_branches_guests_and_masking",
+            [
+                "updateProjectPublication",
+                "getProjectPublication",
+                "queryPublicDatabase",
+                "queryDatabase",
+                "getDatabase",
+                "confirmColumnClasses",
+                "createDatabaseBranch",
+            ],
+            "publishing a database writes only the non-inheriting public_schema_reader relation: branches (existing and created later) never become readable, non-public tables/schemas are refused, personal/secret/unconfirmed columns return hidden markers for every caller kind, tenant guests get no extra rights, and unpublishing removes the relation (card V-1b)",
+            |cx| {
+                let tid = cx.a().id;
+                let projects = cx.a().projects;
+                let db = cx.a().database;
+                let owner_b = cx.w.b.principal(Who::Owner).clone();
+                let anon = SubjectRef::anonymous("v1b-http-anon");
+                let stranger = SubjectRef::user(UserId::new());
+                let pub_query_url = format!("/v1/public/tenants/{tid}/databases/{db}/query");
+
+                // Add personal, secret and unconfirmed columns to `plants`, plus a private table.
+                for sql in [
+                    "alter table plants add column owner_email text",
+                    "alter table plants add column api_secret text",
+                    "alter table plants add column unconfirmed_note text",
+                    "update plants set owner_email = 'alice@garden.test', \
+                     api_secret = 'sec-token-42', unconfirmed_note = 'private-memo' where id = 1",
+                    "update plants set owner_email = 'bob@garden.test', \
+                     api_secret = null, unconfirmed_note = null where id = 2",
+                    "create table private_ledger (id integer primary key, secret_val text)",
+                    "insert into private_ledger (id, secret_val) values (1, 'ledger-secret-99')",
+                ] {
+                    cx.ok(
+                        Who::Owner,
+                        RequestSpec::post(format!("/v1/databases/{db}/query"))
+                            .tenant(tid)
+                            .json(json!({ "sql": sql, "mode": "write" })),
+                        &[200],
+                    )
+                    .await?;
+                }
+                cx.ok(
+                    Who::Owner,
+                    RequestSpec::post(format!("/v1/databases/{db}/columns/confirm"))
+                        .tenant(tid)
+                        .json(json!({
+                            "columns": [
+                                { "schema": "main", "table": "plants", "column": "id", "class": "normal" },
+                                { "schema": "main", "table": "plants", "column": "latin_name", "class": "normal" },
+                                { "schema": "main", "table": "plants", "column": "common_name", "class": "normal" },
+                                { "schema": "main", "table": "plants", "column": "owner_email", "class": "personal" },
+                                { "schema": "main", "table": "plants", "column": "api_secret", "class": "secret" },
+                            ]
+                        })),
+                    &[200],
+                )
+                .await?;
+
+                // Make a `data: full` branch BEFORE publication.
+                let br1 = cx
+                    .ok(
+                        Who::Owner,
+                        RequestSpec::post(format!("/v1/databases/{db}/branches"))
+                            .tenant(tid)
+                            .json(json!({ "name": "full-before-pub", "data": "full" })),
+                        &[202],
+                    )
+                    .await?;
+                let branch_before: NodeId = serde_json::from_value(br1["database"]["node"]["id"].clone())
+                    .map_err(|e| Fail::Failed(format!("branch_before id: {e}")))?;
+                for _ in 0..200 {
+                    let s = cx
+                        .ok(
+                            Who::Owner,
+                            RequestSpec::get(format!("/v1/databases/{branch_before}")).tenant(tid),
+                            &[200],
+                        )
+                        .await?;
+                    if s["status"]["state"] == "ready" {
+                        break;
+                    }
+                    tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+                }
+
+                // A branch itself cannot be published.
+                let br_err = cx
+                    .refused(
+                        Who::Owner,
+                        put_pub(
+                            tid,
+                            projects,
+                            json!({
+                                "audience": "public",
+                                "items": [{
+                                    "node_id": branch_before,
+                                    "kind": "database",
+                                    "public_schema": ["main.plants"],
+                                }],
+                            }),
+                        ),
+                        422,
+                        &["validation_failed"],
+                    )
+                    .await?;
+                check!(
+                    br_err["hint"] == "item_not_publishable",
+                    "branch must be item_not_publishable: {br_err}"
+                );
+
+                // Publish live database with `main.plants` only (`private_ledger` stays private).
+                let pub_ans = cx
+                    .ok(
+                        Who::Owner,
+                        put_pub(
+                            tid,
+                            projects,
+                            json!({
+                                "audience": "public",
+                                "items": [{
+                                    "node_id": db,
+                                    "kind": "database",
+                                    "public_schema": ["main.plants"],
+                                }],
+                            }),
+                        ),
+                        &[200],
+                    )
+                    .await?;
+                check!(pub_ans["audience"] == "public", "{pub_ans}");
+
+                // Make a `data: full` branch AFTER publication.
+                let br2 = cx
+                    .ok(
+                        Who::Owner,
+                        RequestSpec::post(format!("/v1/databases/{db}/branches"))
+                            .tenant(tid)
+                            .json(json!({ "name": "full-after-pub", "data": "full" })),
+                        &[202],
+                    )
+                    .await?;
+                let branch_after: NodeId = serde_json::from_value(br2["database"]["node"]["id"].clone())
+                    .map_err(|e| Fail::Failed(format!("branch_after id: {e}")))?;
+                for _ in 0..200 {
+                    let s = cx
+                        .ok(
+                            Who::Owner,
+                            RequestSpec::get(format!("/v1/databases/{branch_after}")).tenant(tid),
+                            &[200],
+                        )
+                        .await?;
+                    if s["status"]["state"] == "ready" {
+                        break;
+                    }
+                    tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+                }
+
+                // Authz: read_public_schema holds ONLY on `db`, NEVER on branches or folder;
+                // view and query_read NEVER hold on `db` or branches.
+                check!(
+                    can_read_public_schema(&cx, &anon, db).await?,
+                    "db must grant read_public_schema to anonymous"
+                );
+                check!(
+                    !can_view(&cx, &anon, db).await? && !can(&cx, &anon, "query_read", db).await?,
+                    "db must not grant view or query_read to anonymous"
+                );
+                for br in [branch_before, branch_after] {
+                    check!(
+                        !can_read_public_schema(&cx, &anon, br).await?,
+                        "branch {br} must never inherit read_public_schema"
+                    );
+                    check!(
+                        !can_view(&cx, &anon, br).await?
+                            && !can(&cx, &anon, "query_read", br).await?,
+                        "branch {br} must never inherit view or query_read"
+                    );
+                }
+
+                // Every caller kind (anonymous, signed-in outsider, tenant guest, owner) sees
+                // normal columns plain and personal/secret/unconfirmed columns as hidden markers.
+                let query_body = json!({
+                    "sql": "select id, latin_name, owner_email, api_secret, unconfirmed_note from plants order by id"
+                });
+                let callers: Vec<(&str, &ruum_testkit::fixtures::Principal)> = vec![
+                    ("anonymous", cx.w.a.principal(Who::Anonymous)),
+                    ("signed-in outsider", &owner_b),
+                    ("tenant guest", cx.w.a.principal(Who::Guest)),
+                    ("owner", cx.w.a.principal(Who::Owner)),
+                ];
+                for (label, principal) in callers {
+                    let res = cx
+                        .call(principal, RequestSpec::post(&pub_query_url).json(query_body.clone()))
+                        .await?;
+                    check!(
+                        res.status.as_u16() == 200,
+                        "{label}: expected 200, got {}: {}",
+                        res.status,
+                        res.text()
+                    );
+                    let cc = res
+                        .headers
+                        .get("cache-control")
+                        .and_then(|v| v.to_str().ok())
+                        .unwrap_or("");
+                    check!(
+                        cc.contains("public") && cc.contains("max-age="),
+                        "{label}: expected public Cache-Control, got {cc:?}"
+                    );
+                    let body: Value = serde_json::from_slice(&res.body)
+                        .map_err(|e| Fail::Failed(format!("{label}: json: {e}")))?;
+                    check!(body["row_count"] == 2, "{label}: {body}");
+                    check!(body["rows"][0][0] == 1, "{label}: {body}");
+                    check!(body["rows"][0][1] == "Rosa canina", "{label}: {body}");
+                    check!(
+                        body["rows"][0][2] == json!({ "$ruum": "hidden", "class": "personal" }),
+                        "{label}: personal must be hidden marker: {body}"
+                    );
+                    check!(
+                        body["rows"][0][3] == json!({ "$ruum": "hidden", "class": "secret" }),
+                        "{label}: secret must be hidden marker: {body}"
+                    );
+                    check!(
+                        body["rows"][0][4] == json!({ "$ruum": "hidden", "class": "personal" }),
+                        "{label}: unconfirmed must be hidden marker: {body}"
+                    );
+                    check!(body["rows"][1][3].is_null(), "{label}: NULL stays NULL: {body}");
+                    let raw = res.text();
+                    for leak in [
+                        "alice@garden.test",
+                        "bob@garden.test",
+                        "sec-token-42",
+                        "private-memo",
+                        "pseudonym",
+                    ] {
+                        check!(!raw.contains(leak), "{label}: leaked {leak:?}: {raw}");
+                    }
+                }
+
+                // Tenant guest gets NO more than the public: 404 on queryDatabase, getDatabase
+                // and both branches.
+                cx.refused(
+                    Who::Guest,
+                    RequestSpec::get(format!("/v1/databases/{db}")).tenant(tid),
+                    404,
+                    &["not_found"],
+                )
+                .await?;
+                cx.refused(
+                    Who::Guest,
+                    RequestSpec::post(format!("/v1/databases/{db}/query"))
+                        .tenant(tid)
+                        .json(json!({ "sql": "select * from plants" })),
+                    404,
+                    &["not_found"],
+                )
+                .await?;
+                for br in [branch_before, branch_after] {
+                    cx.refused(
+                        Who::Guest,
+                        RequestSpec::post(format!("/v1/databases/{br}/query"))
+                            .tenant(tid)
+                            .json(json!({ "sql": "select * from plants" })),
+                        404,
+                        &["not_found"],
+                    )
+                    .await?;
+                    cx.refused(
+                        Who::Anonymous,
+                        RequestSpec::post(format!("/v1/public/tenants/{tid}/databases/{br}/query"))
+                            .json(json!({ "sql": "select * from plants" })),
+                        404,
+                        &["not_found"],
+                    )
+                    .await?;
+                }
+
+                // Non-public table, system catalog and linking queries are refused 422.
+                for bad_sql in [
+                    "select * from private_ledger",
+                    "select * from sqlite_master",
+                    "select id from plants where owner_email = 'alice@garden.test'",
+                    "select a.id, b.id from plants a join plants b on a.owner_email = b.owner_email",
+                    "select distinct owner_email from plants",
+                ] {
+                    cx.refused(
+                        Who::Anonymous,
+                        RequestSpec::post(&pub_query_url).json(json!({ "sql": bad_sql })),
+                        422,
+                        &["statement_not_allowed"],
+                    )
+                    .await?;
+                }
+
+                // Row cap truncates results.
+                let capped = cx
+                    .ok(
+                        Who::Anonymous,
+                        RequestSpec::post(&pub_query_url)
+                            .json(json!({ "sql": "select id, latin_name from plants order by id", "max_rows": 1 })),
+                        &[200],
+                    )
+                    .await?;
+                check!(
+                    capped["row_count"] == 1
+                        && capped["truncated"] == true
+                        && capped["truncated_reason"] == "max_rows",
+                    "row cap: {capped}"
+                );
+
+                // Wrong tenant path returns 404.
+                cx.refused_as(
+                    &owner_b,
+                    RequestSpec::post(format!(
+                        "/v1/public/tenants/{}/databases/{db}/query",
+                        cx.w.b.id
+                    ))
+                    .json(json!({ "sql": "select id from plants" })),
+                    404,
+                    &["not_found"],
+                )
+                .await?;
+
+                // Switch to signed_in: anonymous gets 404, signed-in outsider gets 200 with
+                // private Cache-Control and hidden markers.
+                cx.ok(
+                    Who::Owner,
+                    put_pub(
+                        tid,
+                        projects,
+                        json!({
+                            "audience": "signed_in",
+                            "items": [{
+                                "node_id": db,
+                                "kind": "database",
+                                "public_schema": ["main.plants"],
+                            }],
+                        }),
+                    ),
+                    &[200],
+                )
+                .await?;
+                check!(
+                    !can_read_public_schema(&cx, &anon, db).await?
+                        && can_read_public_schema(&cx, &stranger, db).await?,
+                    "signed_in must allow user:* and deny anonymous:*"
+                );
+                cx.refused(
+                    Who::Anonymous,
+                    RequestSpec::post(&pub_query_url).json(json!({ "sql": "select id from plants" })),
+                    404,
+                    &["not_found"],
+                )
+                .await?;
+                let signed_res = cx
+                    .call(
+                        &owner_b,
+                        RequestSpec::post(&pub_query_url)
+                            .json(json!({ "sql": "select id, owner_email from plants order by id" })),
+                    )
+                    .await?;
+                check!(signed_res.status.as_u16() == 200, "{}", signed_res.text());
+                let cc = signed_res
+                    .headers
+                    .get("cache-control")
+                    .and_then(|v| v.to_str().ok())
+                    .unwrap_or("");
+                check!(
+                    cc.contains("private"),
+                    "signed_in must set Cache-Control: private, got {cc:?}"
+                );
+
+                // Unpublish removes the relation and returns 404 for everyone.
+                cx.ok(
+                    Who::Owner,
+                    put_pub(tid, projects, json!({ "audience": "private", "items": [] })),
+                    &[200],
+                )
+                .await?;
+                check!(
+                    !has_public_tuple(&cx, db).await?,
+                    "unpublish must remove public_schema_reader tuple"
+                );
+                cx.refused_as(
+                    &owner_b,
+                    RequestSpec::post(&pub_query_url).json(json!({ "sql": "select id from plants" })),
+                    404,
+                    &["not_found"],
+                )
+                .await?;
+                Ok(())
+            }
+        ),
+        case!(
+            "public_database_query_rate_limits_enforced_over_http",
+            ["updateProjectPublication", "queryPublicDatabase"],
+            "queryPublicDatabase enforces per-visitor IP and per-database rate limits with 429 and Retry-After, and rejects invalid bearer tokens with 401 (card V-1b)",
+            |cx| {
+                use axum::body::Body;
+                use axum::extract::ConnectInfo;
+                use axum::http::{Request, header};
+                use ruum_core::databases::query::PublicQueryConfig;
+                use std::net::SocketAddr;
+                use tower::ServiceExt as _;
+
+                let tid = cx.a().id;
+                let projects = cx.a().projects;
+                let db = cx.a().database;
+                cx.ok(
+                    Who::Owner,
+                    put_pub(
+                        tid,
+                        projects,
+                        json!({
+                            "audience": "public",
+                            "items": [{
+                                "node_id": db,
+                                "kind": "database",
+                                "public_schema": ["main.plants"],
+                            }],
+                        }),
+                    ),
+                    &[200],
+                )
+                .await?;
+
+                let mut cfg = cx.state.config.clone();
+                cfg.public_query = PublicQueryConfig {
+                    per_visitor_per_minute: 2,
+                    per_database_per_minute: 3,
+                    ..PublicQueryConfig::default()
+                };
+                let app = ruum_api::router(ruum_api::AppState::new(cx.state.services.clone(), cfg));
+                let path = format!("/v1/public/tenants/{tid}/databases/{db}/query");
+                let send_from = |peer: &str, auth: Option<&str>| {
+                    let app = app.clone();
+                    let path = path.clone();
+                    let peer: SocketAddr = peer.parse().unwrap();
+                    let auth = auth.map(str::to_string);
+                    async move {
+                        let mut b = Request::builder()
+                            .method(Method::POST)
+                            .uri(&path)
+                            .header(header::CONTENT_TYPE, "application/json");
+                        if let Some(a) = auth {
+                            b = b.header(header::AUTHORIZATION, a);
+                        }
+                        let mut req = b
+                            .body(Body::from(r#"{"sql":"select count(*) from plants"}"#))
+                            .unwrap();
+                        req.extensions_mut().insert(ConnectInfo(peer));
+                        app.oneshot(req).await.unwrap()
+                    }
+                };
+
+                // Invalid bearer token -> 401.
+                let bad_auth = send_from("203.0.113.1:5000", Some("Bearer invalid-token")).await;
+                check!(
+                    bad_auth.status().as_u16() == 401,
+                    "invalid bearer must be 401, got {}",
+                    bad_auth.status()
+                );
+
+                // IP 1 gets 2 requests; 3rd hits per-visitor limit (429 + Retry-After) without
+                // consuming the database's 3rd slot.
+                for _ in 0..2 {
+                    let r = send_from("203.0.113.10:5000", None).await;
+                    check!(r.status().as_u16() == 200, "got {}", r.status());
+                }
+                let r_vis = send_from("203.0.113.10:5001", None).await;
+                check!(
+                    r_vis.status().as_u16() == 429 && r_vis.headers().contains_key(header::RETRY_AFTER),
+                    "expected 429 + Retry-After for visitor limit, got {}",
+                    r_vis.status()
+                );
+
+                // IP 2 gets the 3rd database slot.
+                let r_ip2 = send_from("203.0.113.11:5000", None).await;
+                check!(r_ip2.status().as_u16() == 200, "got {}", r_ip2.status());
+
+                // IP 3 hits the per-database limit (429 + Retry-After).
+                let r_db = send_from("203.0.113.12:5000", None).await;
+                check!(
+                    r_db.status().as_u16() == 429 && r_db.headers().contains_key(header::RETRY_AFTER),
+                    "expected 429 + Retry-After for database limit, got {}",
+                    r_db.status()
+                );
                 Ok(())
             }
         ),

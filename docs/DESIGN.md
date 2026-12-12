@@ -1199,16 +1199,25 @@ exist, only items that cannot have children can be public** (an app, a database 
 schema); folders, issues and repos wait for restricted folders (decision 8), so a grant on an item
 can never reach a later child.
 
-**V-1a comes first** (decision 0009-10, 2026-12-06): before restricted folders, only items **without
-children** can be made public: an app node, and a database node through its public schema. Never a
-folder, never issues (and no repo before step 4). The public grant stays per item, never on the
-project folder, so no node added later can inherit it. Card V-1a (run 27) built it for app nodes; a database node has
-branches as child nodes, so public schemas are a card of their own (V-1b).
+**V-1a and V-1b come first** (decision 0009-10, 2026-12-06): before restricted folders, only
+childless app nodes and live databases through their public schemas can be made public. Never a
+folder, never issues, never a database branch (and no repo before step 4). The public grant stays
+per item, never on the project folder, so no node added later can inherit it. Card V-1a (run 27)
+built it for app nodes (`viewer@anonymous:*` or `viewer@user:*`). Card V-1b adds database public
+schemas using a separate **non-inheriting** relation (`public_schema_reader`, permission
+`read_public_schema`, never reached through `parent->view`, never granting `view` or `query_read`
+on the database or its child branches) and the additive read-only public query endpoint
+(`queryPublicDatabase`, `POST /v1/public/tenants/{tenant_id}/databases/{node_id}/query`).
 
-**Databases are not public by default.** The owner chooses tables or views for a **public schema**;
-the public sees nothing else. `personal` columns are fully hidden for the public (the hidden-value
-marker), because consistent pseudonyms would still let outsiders link records. Public queries have a
-short timeout, a row cap, a rate limit per visitor and caching.
+**Databases are not public by default.** The owner chooses tables or views for a **public schema**
+(explicit allow-list; tables added later stay private until listed); the public sees nothing else
+(non-public tables, system catalogs and Ruum schemas are refused). Both `personal` (including
+unconfirmed) and `secret` columns are fully hidden for every caller on the public query path (the
+hidden-value marker, never plain text and never pseudonyms, and hidden columns cannot be used in
+filters, joins, grouping, ordering or expressions), because consistent pseudonyms would still let
+outsiders link records. Guests of the tenant gain no `view` or `query_read` rights from a
+publication. Public queries have a short timeout, a row cap, per-visitor and per-database rate
+limits, and short caching.
 
 **Writes through the app are the app's business.** Visitors cannot write through Ruum (API, repo,
 database), but the app itself has write access through its binding, so a form in the app can still

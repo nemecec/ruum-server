@@ -969,6 +969,43 @@ pub fn cases() -> Vec<Case> {
             &[],
             cases::poracle_copy_keeps_key,
         ),
+        c(
+            "query.public_hidden",
+            Operation,
+            "queryPublicDatabase: personal, secret and unconfirmed columns are always hidden markers (never plain text or pseudonyms) for anonymous, signed-in outsiders, guests and owners; non-public tables and catalogs are refused (card V-1b)",
+            &["updateProjectPublication", "queryPublicDatabase"],
+            PG,
+            MEMORY_LENS,
+            FILTER,
+            &[],
+            cases::query_public_hidden,
+        ),
+        c(
+            "query.public_no_linking",
+            Operation,
+            "queryPublicDatabase: linking and value-probing queries on personal or secret columns (WHERE, JOIN ON, GROUP BY, ORDER BY, DISTINCT, expressions) are refused (card V-1b)",
+            &["updateProjectPublication", "queryPublicDatabase"],
+            PG,
+            MEMORY_LENS,
+            FILTER,
+            &[],
+            cases::query_public_no_linking,
+        ),
+        c(
+            "query.public_branch_unreadable",
+            Operation,
+            "queryPublicDatabase: data:full branches (created before or after publication) never become readable, and tenant guests get no queryDatabase rights on the database or branches (card V-1b)",
+            &[
+                "updateProjectPublication",
+                "queryPublicDatabase",
+                "createDatabaseBranch",
+            ],
+            PG,
+            MEMORY_LENS,
+            FILTER,
+            &[],
+            cases::query_public_branch_unreadable,
+        ),
         // ---------------------------------------------------------------- exports
         c(
             "export.person_full",
@@ -3883,6 +3920,184 @@ mod cases {
             let f = c.fixture().await?;
             let text = export(c, A, &f.db, "masked").await?;
             export_clean(c, &text, true)
+        })
+    }
+
+    async fn publish_fixture_people(c: &mut Ctx, db: &Db) -> Step<()> {
+        let project = c.w.a.private;
+        let schema = c.engine.schema();
+        let spec = RequestSpec::new(
+            axum::http::Method::PUT,
+            format!("/v1/projects/{project}/publication"),
+        )
+        .tenant(c.w.a.id)
+        .json(json!({
+            "audience": "public",
+            "items": [{
+                "node_id": db.id,
+                "kind": "database",
+                "public_schema": [format!("{schema}.people")],
+            }],
+        }));
+        let res = client::send(&c.app, &spec, c.w.a.principal(Who::Owner)).await;
+        want(&res, 200, None, "updateProjectPublication (database)")
+    }
+
+    async fn send_public_query(
+        c: &Ctx,
+        who: &crate::fixtures::Principal,
+        db_id: &str,
+        sql: &str,
+    ) -> Step<Response> {
+        let spec = RequestSpec::post(format!(
+            "/v1/public/tenants/{}/databases/{db_id}/query",
+            c.w.a.id
+        ))
+        .json(json!({ "sql": sql }));
+        let res = client::send(&c.app, &spec, who).await;
+        let found = leaks(&res, &c.all_markers());
+        ensure!(
+            found.is_empty(),
+            "queryPublicDatabase leaked raw markers {found:?} to {}: {}",
+            who.who.name(),
+            excerpt(&res)
+        );
+        Ok(res)
+    }
+
+    pub fn query_public_hidden(c: &mut Ctx) -> F<'_> {
+        Box::pin(async move {
+            let f = c.fixture().await?;
+            publish_fixture_people(c, &f.db).await?;
+            let sql = "select id, nick, score, email, name, token, note from people order by id";
+            let callers = [
+                c.w.a.principal(Who::Anonymous).clone(),
+                c.w.b.principal(Who::Owner).clone(),
+                c.w.a.principal(Who::Guest).clone(),
+                c.w.a.principal(Who::Owner).clone(),
+            ];
+            for who in &callers {
+                let res = send_public_query(c, who, &f.db.id, sql).await?;
+                want(&res, 200, None, "queryPublicDatabase")?;
+                let r = Rows::parse(&res)?;
+                ensure!(
+                    r.len() == f.people.len(),
+                    "{}: expected {} rows, got {}",
+                    who.who.name(),
+                    f.people.len(),
+                    r.len()
+                );
+                want_column(&r, 0, "normal", "none", "id")?;
+                want_column(&r, 1, "normal", "none", "nick")?;
+                want_column(&r, 2, "normal", "none", "score")?;
+                want_column(&r, 3, "personal", "hidden", "email")?;
+                want_column(&r, 4, "personal", "hidden", "name")?;
+                want_column(&r, 5, "secret", "hidden", "token")?;
+                want_column(&r, 6, "personal", "hidden", "note (unconfirmed)")?;
+                for (i, p) in f.people.iter().enumerate() {
+                    ensure!(r.int(i, 2)? == p.score, "score must match");
+                    let email = r.cell(i, 3)?;
+                    ensure!(
+                        is_hidden(&email, "personal"),
+                        "{}: email row {i} must be hidden marker, got {email}",
+                        who.who.name()
+                    );
+                    ensure!(
+                        pseudonym_id(&email).is_none(),
+                        "{}: email row {i} must not be a pseudonym",
+                        who.who.name()
+                    );
+                    let token = r.cell(i, 5)?;
+                    if p.token.is_some() {
+                        ensure!(
+                            is_hidden(&token, "secret"),
+                            "{}: token row {i} must be hidden secret, got {token}",
+                            who.who.name()
+                        );
+                    } else {
+                        ensure!(token.is_null(), "NULL secret must stay NULL");
+                    }
+                    let note = r.cell(i, 6)?;
+                    if p.note.is_some() {
+                        ensure!(
+                            is_hidden(&note, "personal"),
+                            "{}: unconfirmed note row {i} must be hidden personal, got {note}",
+                            who.who.name()
+                        );
+                    } else {
+                        ensure!(note.is_null(), "NULL note must stay NULL");
+                    }
+                }
+            }
+            // Non-public table (`orders`) and system catalog are refused.
+            let anon = c.w.a.principal(Who::Anonymous).clone();
+            for bad in ["select * from orders", "select * from pg_class"] {
+                let res = send_public_query(c, &anon, &f.db.id, bad).await?;
+                want(&res, 422, Some("statement_not_allowed"), bad)?;
+            }
+            Ok(())
+        })
+    }
+
+    pub fn query_public_no_linking(c: &mut Ctx) -> F<'_> {
+        Box::pin(async move {
+            let f = c.fixture().await?;
+            publish_fixture_people(c, &f.db).await?;
+            let anon = c.w.a.principal(Who::Anonymous).clone();
+            let outsider = c.w.b.principal(Who::Owner).clone();
+            for who in [&anon, &outsider] {
+                for bad in [
+                    "select a.id, b.id from people a join people b on a.email = b.email",
+                    "select id from people where email = 'x'",
+                    "select distinct email from people",
+                    "select count(distinct email) from people",
+                    "select id from people group by email",
+                    "select id from people order by email",
+                    "select id, lower(email) from people",
+                    "select id from people where token is not null",
+                ] {
+                    let res = send_public_query(c, who, &f.db.id, bad).await?;
+                    want(&res, 422, Some("statement_not_allowed"), bad)?;
+                }
+            }
+            Ok(())
+        })
+    }
+
+    pub fn query_public_branch_unreadable(c: &mut Ctx) -> F<'_> {
+        Box::pin(async move {
+            let f = c.fixture().await?;
+            let branch_before = c.branch(&f.db, "full").await?;
+            publish_fixture_people(c, &f.db).await?;
+            let branch_after = c.branch(&f.db, "full").await?;
+
+            let anon = c.w.a.principal(Who::Anonymous).clone();
+            let outsider = c.w.b.principal(Who::Owner).clone();
+            let guest = c.w.a.principal(Who::Guest).clone();
+
+            for br in [&branch_before, &branch_after] {
+                for who in [&anon, &outsider, &guest] {
+                    let res =
+                        send_public_query(c, who, &br.id, "select * from people").await?;
+                    want(&res, 404, Some("not_found"), "public query on full branch")?;
+                }
+                let auth_spec = RequestSpec::post(format!("/v1/databases/{}/query", br.id))
+                    .tenant(c.w.a.id)
+                    .json(json!({ "sql": "select * from people" }));
+                let res = client::send(&c.app, &auth_spec, &guest).await;
+                let found = leaks(&res, &c.all_markers());
+                ensure!(found.is_empty(), "guest query on branch leaked {found:?}");
+                want(&res, 404, Some("not_found"), "guest queryDatabase on branch")?;
+            }
+            // Guest also gets 404 on authenticated `queryDatabase` on the live published DB.
+            let live_spec = RequestSpec::post(format!("/v1/databases/{}/query", f.db.id))
+                .tenant(c.w.a.id)
+                .json(json!({ "sql": "select * from people" }));
+            let res = client::send(&c.app, &live_spec, &guest).await;
+            let found = leaks(&res, &c.all_markers());
+            ensure!(found.is_empty(), "guest query on live db leaked {found:?}");
+            want(&res, 404, Some("not_found"), "guest queryDatabase on live db")?;
+            Ok(())
         })
     }
 }

@@ -656,6 +656,11 @@ fn operation_rule(op: &str) -> Option<Rule> {
             Database,
             Role::View,
         ),
+        "queryPublicDatabase" => Rule::new(
+            "public; returns 404 unless the database is listed in a public or signed_in project \
+             publication (the fixture publication is private)",
+            |_| Access::Hidden,
+        ),
         "listDatabaseQueries" => node(
             "Needs view; entries are filtered (manage: all; view: own and own agents'; agents: \
              own) (decision 0004-20, UX C-19)",

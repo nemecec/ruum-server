@@ -183,11 +183,42 @@ impl World {
             .all()
             .into_iter()
             .filter(|r| {
-                r.relation == "viewer"
+                (r.relation == "viewer" || r.relation == "public_schema_reader")
                     && (r.subject == SubjectRef::any_anonymous()
                         || r.subject == SubjectRef::any_user())
             })
             .collect()
+    }
+
+    async fn wait_db_ready(&self, db: NodeId) {
+        for _ in 0..200 {
+            let d = self.s.databases.get(&self.owner_ctx(), db).await.unwrap();
+            if d.status.state == crate::providers::ProviderState::Ready {
+                return;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        panic!("database {db} did not become ready");
+    }
+
+    async fn exec_owner_sql(&self, db: NodeId, sql: &str) {
+        use crate::databases::query::{QueryRequest, query};
+        use ruum_dbengine::StatementMode;
+        query(
+            &self.s.databases,
+            &self.owner_ctx(),
+            db,
+            QueryRequest {
+                sql: sql.into(),
+                params: vec![],
+                mode: Some(StatementMode::Write),
+                max_rows: None,
+                timeout_ms: None,
+                approval_id: None,
+            },
+        )
+        .await
+        .unwrap();
     }
 }
 
@@ -373,7 +404,30 @@ async fn unpublishable_items_are_refused_with_422_and_write_no_tuples() {
     let sub = w.make_folder(w.project, "Sub").await;
     let file = w.make_file(w.project, "notes.txt").await;
     let db = w.make_db(w.project, "garden-db").await;
+    w.wait_db_ready(db).await;
+    w.exec_owner_sql(db, "create table plants (id integer primary key, name text)")
+        .await;
+    let branch = w
+        .s
+        .databases
+        .create_branch(
+            &w.owner_ctx(),
+            db,
+            crate::databases::branches::CreateBranch {
+                name: "full-branch".into(),
+                data: crate::providers::DataCopy::Full,
+                on_conflict: OnConflict::Fail,
+            },
+        )
+        .await
+        .unwrap()
+        .value
+        .node
+        .id;
+    w.wait_db_ready(branch).await;
     let outside_app = w.make_app(w.other_folder, "Outside").await;
+    let outside_db = w.make_db(w.other_folder, "Outside-db").await;
+    w.wait_db_ready(outside_db).await;
 
     let cases = [
         (
@@ -401,11 +455,35 @@ async fn unpublishable_items_are_refused_with_422_and_write_no_tuples() {
             },
         ),
         (
-            "database as database (can have branch children)",
+            "app as database (mismatched kind)",
             PublicationItem {
-                node_id: db,
+                node_id: w.app,
                 kind: ItemKind::Database,
-                public_schema: Some(vec!["public.plants".into()]),
+                public_schema: Some(vec!["main.plants".into()]),
+            },
+        ),
+        (
+            "folder as database (mismatched kind)",
+            PublicationItem {
+                node_id: sub,
+                kind: ItemKind::Database,
+                public_schema: Some(vec!["main.plants".into()]),
+            },
+        ),
+        (
+            "database branch",
+            PublicationItem {
+                node_id: branch,
+                kind: ItemKind::Database,
+                public_schema: Some(vec!["main.plants".into()]),
+            },
+        ),
+        (
+            "database outside project",
+            PublicationItem {
+                node_id: outside_db,
+                kind: ItemKind::Database,
+                public_schema: Some(vec!["main.plants".into()]),
             },
         ),
         (
@@ -2219,4 +2297,842 @@ async fn a_save_and_a_trash_of_its_project_never_deadlock_on(pool: sqlx::PgPool)
             .expect("the publication row");
     assert_eq!(row.audience, Audience::Private);
     assert!(row.items.is_empty());
+}
+
+// ------------------------------------------------------------------------- V-1b: public databases
+
+fn db_item(node_id: NodeId, tables: &[&str]) -> PublicationItem {
+    PublicationItem {
+        node_id,
+        kind: ItemKind::Database,
+        public_schema: Some(tables.iter().map(|s| (*s).to_string()).collect()),
+    }
+}
+
+#[test]
+fn tuple_diff_for_database_writes_only_public_schema_reader() {
+    let db = NodeId::new();
+    let updates = tuple_diff(
+        Audience::Private,
+        &[],
+        Audience::Public,
+        &[db_item(db, &["public.plants"])],
+        &[],
+    );
+    assert_eq!(
+        updates,
+        vec![RelationshipUpdate::Touch(tuples::public_schema_reader(
+            db,
+            SubjectRef::any_anonymous()
+        ))]
+    );
+
+    // Switching from public to signed_in replaces only the public_schema_reader tuple.
+    let updates = tuple_diff(
+        Audience::Public,
+        &[db_item(db, &["public.plants"])],
+        Audience::SignedIn,
+        &[db_item(db, &["public.plants"])],
+        &[],
+    );
+    assert_eq!(
+        updates,
+        vec![
+            RelationshipUpdate::Delete(tuples::public_schema_reader(
+                db,
+                SubjectRef::any_anonymous()
+            )),
+            RelationshipUpdate::Touch(tuples::public_schema_reader(db, SubjectRef::any_user())),
+        ]
+    );
+
+    // Unpublishing deletes public_schema_reader.
+    let updates = tuple_diff(
+        Audience::SignedIn,
+        &[db_item(db, &["public.plants"])],
+        Audience::Private,
+        &[],
+        &[],
+    );
+    assert_eq!(
+        updates,
+        vec![RelationshipUpdate::Delete(tuples::public_schema_reader(
+            db,
+            SubjectRef::any_user()
+        ))]
+    );
+}
+
+#[tokio::test]
+async fn publish_database_writes_non_inheriting_relation_and_branches_stay_unreadable() {
+    use crate::databases::branches::CreateBranch;
+    use crate::databases::classes::{ConfirmItem, ConfirmRequest};
+    use crate::databases::query::{
+        Masking, PublicQueryCache, PublicQueryConfig, PublicQueryRequest, query_public,
+    };
+    use crate::providers::DataCopy;
+    use ruum_dbengine::DataClass;
+
+    let w = world().await;
+    // Add a guest of the tenant with NO grants on the project or database.
+    let guest_user = w
+        .s
+        .identity
+        .upsert_from_login(&login("guest-pub-db"))
+        .await
+        .unwrap();
+    let (_, inv_token) = w
+        .s
+        .tenants
+        .invite(
+            &w.owner_ctx(),
+            guest_user.email.clone(),
+            MemberRole::Guest,
+            None,
+        )
+        .await
+        .unwrap();
+    w.s.tenants
+        .accept_invitation(&Actor::user(guest_user.id), &inv_token)
+        .await
+        .unwrap();
+    let guest_ctx = ctx(w.team.id, guest_user.id);
+    let stranger_id = UserId::new();
+    let anon = SubjectRef::anonymous("v1b-anon");
+    let stranger = SubjectRef::user(stranger_id);
+    let guest_subj = SubjectRef::user(guest_user.id);
+
+    // Provision a database with a public table (`plants`) and a private table (`private_notes`).
+    let db = w.make_db(w.project, "garden-v1b").await;
+    w.wait_db_ready(db).await;
+    w.exec_owner_sql(
+        db,
+        "create table plants (id integer primary key, latin_name text not null, \
+         email text, secret_tok text, unconfirmed_note text)",
+    )
+    .await;
+    w.exec_owner_sql(
+        db,
+        "create table private_notes (id integer primary key, body text)",
+    )
+    .await;
+    w.exec_owner_sql(
+        db,
+        "insert into plants (id, latin_name, email, secret_tok, unconfirmed_note) values \
+         (1, 'Rosa canina', 'alice@example.test', 'tok-secret-1', 'raw-note-1'), \
+         (2, 'Bellis perennis', 'bob@example.test', null, 'raw-note-2'), \
+         (3, 'Pinus sylvestris', 'alice@example.test', 'tok-secret-3', null)",
+    )
+    .await;
+    w.exec_owner_sql(
+        db,
+        "insert into private_notes (id, body) values (1, 'top-secret-row')",
+    )
+    .await;
+    w.s.databases
+        .confirm_columns(
+            &w.owner_ctx(),
+            "https://ruum.test",
+            db,
+            ConfirmRequest {
+                columns: vec![
+                    ConfirmItem {
+                        schema: "main".into(),
+                        table: "plants".into(),
+                        column: "id".into(),
+                        class: DataClass::Normal,
+                    },
+                    ConfirmItem {
+                        schema: "main".into(),
+                        table: "plants".into(),
+                        column: "latin_name".into(),
+                        class: DataClass::Normal,
+                    },
+                    ConfirmItem {
+                        schema: "main".into(),
+                        table: "plants".into(),
+                        column: "email".into(),
+                        class: DataClass::Personal,
+                    },
+                    ConfirmItem {
+                        schema: "main".into(),
+                        table: "plants".into(),
+                        column: "secret_tok".into(),
+                        class: DataClass::Secret,
+                    },
+                ],
+            },
+            None,
+        )
+        .await
+        .unwrap();
+
+    // Create a `data: full` branch BEFORE publication.
+    let branch_before = w
+        .s
+        .databases
+        .create_branch(
+            &w.owner_ctx(),
+            db,
+            CreateBranch {
+                name: "full-before".into(),
+                data: DataCopy::Full,
+                on_conflict: OnConflict::Fail,
+            },
+        )
+        .await
+        .unwrap()
+        .value
+        .node
+        .id;
+    w.wait_db_ready(branch_before).await;
+
+    // Empty / invalid public_schema must be refused 422 and write no tuples.
+    for bad_schema in [
+        None,
+        Some(vec![]),
+        Some(vec!["main.no_such_table".into()]),
+        Some(vec!["pg_catalog.pg_class".into()]),
+        Some(vec!["public.plants".into()]),
+        Some(vec!["plants".into()]),
+        Some(vec!["main.plants".into(), "main.plants".into()]),
+    ] {
+        let err = api_error(
+            w.s.publications
+                .update(
+                    &w.owner_ctx(),
+                    w.project,
+                    publish_req(
+                        Audience::Public,
+                        vec![PublicationItem {
+                            node_id: db,
+                            kind: ItemKind::Database,
+                            public_schema: bad_schema,
+                        }],
+                    ),
+                    None,
+                )
+                .await
+                .unwrap_err(),
+        );
+        assert_eq!(err.code, ErrorCode::ValidationFailed, "{err:?}");
+    }
+    assert!(w.public_tuples().is_empty());
+
+    // Publish database with `main.plants` only.
+    let (pub_row, _) = w
+        .s
+        .publications
+        .update(
+            &w.owner_ctx(),
+            w.project,
+            publish_req(Audience::Public, vec![db_item(db, &["main.plants"])]),
+            None,
+        )
+        .await
+        .unwrap();
+    assert_eq!(pub_row.audience, Audience::Public);
+    assert_eq!(pub_row.items.len(), 1);
+    assert_eq!(
+        pub_row.items[0].public_schema,
+        Some(vec!["main.plants".to_string()])
+    );
+
+    // Create a second `data: full` branch AFTER publication.
+    let branch_after = w
+        .s
+        .databases
+        .create_branch(
+            &w.owner_ctx(),
+            db,
+            CreateBranch {
+                name: "full-after".into(),
+                data: DataCopy::Full,
+                on_conflict: OnConflict::Fail,
+            },
+        )
+        .await
+        .unwrap()
+        .value
+        .node
+        .id;
+    w.wait_db_ready(branch_after).await;
+
+    // ONLY `public_schema_reader@anonymous:*` on `db` exists; NEVER `viewer`.
+    assert_eq!(
+        w.public_tuples(),
+        vec![tuples::public_schema_reader(db, SubjectRef::any_anonymous())]
+    );
+    assert!(
+        w.authz
+            .check(&anon, "read_public_schema", &ObjectRef::node(db), None)
+            .await
+            .unwrap()
+    );
+    // Branches (before and after) and the project folder NEVER inherit `read_public_schema`,
+    // `view` or `query_read`.
+    for target in [branch_before, branch_after, w.project] {
+        for perm in ["read_public_schema", "view", "query_read"] {
+            for subj in [&anon, &stranger, &guest_subj] {
+                assert!(
+                    !w.authz
+                        .check(subj, perm, &ObjectRef::node(target), None)
+                        .await
+                        .unwrap(),
+                    "target {target} must not grant {perm} to {subj:?}"
+                );
+            }
+        }
+    }
+    // `db` itself also NEVER grants `view` or `query_read` to anonymous, outsider or guest.
+    for perm in ["view", "query_read"] {
+        for subj in [&anon, &stranger, &guest_subj] {
+            assert!(
+                !w.authz
+                    .check(subj, perm, &ObjectRef::node(db), None)
+                    .await
+                    .unwrap(),
+                "db must not grant {perm} to {subj:?}"
+            );
+        }
+    }
+
+    // Tenant guest gets 404 on authenticated `queryDatabase` on `db` and on both branches.
+    for target in [db, branch_before, branch_after] {
+        let err = api_error(
+            crate::databases::query::query(
+                &w.s.databases,
+                &guest_ctx,
+                target,
+                crate::databases::query::QueryRequest {
+                    sql: "select * from plants".into(),
+                    params: vec![],
+                    mode: None,
+                    max_rows: None,
+                    timeout_ms: None,
+                    approval_id: None,
+                },
+            )
+            .await
+            .unwrap_err(),
+        );
+        assert_eq!(err.code, ErrorCode::NotFound, "guest must get 404 on {target}");
+    }
+
+    // Public queries succeed for EVERY caller kind (anonymous, signed-in outsider, guest, owner)
+    // and ALWAYS mask personal, unconfirmed and secret columns as hidden markers (never plain
+    // text, never pseudonyms).
+    let cfg = PublicQueryConfig::default();
+    let cache = PublicQueryCache::new();
+    for caller in [None, Some(stranger_id), Some(guest_user.id), Some(w.owner)] {
+        let ans = query_public(
+            &w.s,
+            w.team.id,
+            db,
+            caller,
+            PublicQueryRequest {
+                sql: "select id, latin_name, email, secret_tok, unconfirmed_note from plants order by id".into(),
+                params: vec![],
+                max_rows: None,
+                timeout_ms: None,
+            },
+            &cfg,
+            &cache,
+        )
+        .await
+        .unwrap();
+        assert!(ans.cache_public);
+        let res = ans.result;
+        assert_eq!(res.row_count, 3);
+        assert_eq!(res.columns[0].masking, Masking::None);
+        assert_eq!(res.columns[1].masking, Masking::None);
+        assert_eq!(res.columns[2].masking, Masking::Hidden);
+        assert_eq!(res.columns[3].masking, Masking::Hidden);
+        assert_eq!(res.columns[4].masking, Masking::Hidden);
+        assert_eq!(res.rows[0][0], json!(1));
+        assert_eq!(res.rows[0][1], json!("Rosa canina"));
+        assert_eq!(
+            res.rows[0][2],
+            json!({ "$ruum": "hidden", "class": "personal" })
+        );
+        assert_eq!(
+            res.rows[0][3],
+            json!({ "$ruum": "hidden", "class": "secret" })
+        );
+        assert_eq!(
+            res.rows[0][4],
+            json!({ "$ruum": "hidden", "class": "personal" })
+        );
+        // NULL stays NULL.
+        assert_eq!(res.rows[1][3], json!(null));
+        assert_eq!(res.rows[2][4], json!(null));
+        let serialized = serde_json::to_string(&res).unwrap();
+        for forbidden in [
+            "alice@example.test",
+            "bob@example.test",
+            "tok-secret-1",
+            "tok-secret-3",
+            "raw-note-1",
+            "raw-note-2",
+            "pseudonym",
+        ] {
+            assert!(
+                !serialized.contains(forbidden),
+                "leaked {forbidden:?} to caller {caller:?}: {serialized}"
+            );
+        }
+    }
+
+    // Second identical call hits the short cache.
+    let hit = query_public(
+        &w.s,
+        w.team.id,
+        db,
+        None,
+        PublicQueryRequest {
+            sql: "select id, latin_name, email, secret_tok, unconfirmed_note from plants order by id".into(),
+            params: vec![],
+            max_rows: None,
+            timeout_ms: None,
+        },
+        &cfg,
+        &cache,
+    )
+    .await
+    .unwrap();
+    assert!(hit.cache_hit);
+
+    // Row cap truncates results.
+    let capped = query_public(
+        &w.s,
+        w.team.id,
+        db,
+        None,
+        PublicQueryRequest {
+            sql: "select id, latin_name from plants order by id".into(),
+            params: vec![],
+            max_rows: Some(2),
+            timeout_ms: None,
+        },
+        &cfg,
+        &cache,
+    )
+    .await
+    .unwrap();
+    assert_eq!(capped.result.row_count, 2);
+    assert!(capped.result.truncated);
+    assert_eq!(capped.result.truncated_reason, Some("max_rows"));
+
+    // Non-public table, catalog, writes, and linking/oracle queries are refused.
+    for bad_sql in [
+        "select * from private_notes",
+        "select * from plants where id in (select id from private_notes)",
+        "select * from sqlite_master",
+        "select * from pg_class",
+        "select a.id, b.id from plants a join plants b on a.email = b.email",
+        "select id from plants where email = 'alice@example.test'",
+        "select distinct email from plants",
+        "select id from plants group by email",
+        "select id from plants order by email",
+        "select count(distinct email) from plants",
+        "select lower(email) from plants",
+    ] {
+        let err = api_error(
+            query_public(
+                &w.s,
+                w.team.id,
+                db,
+                None,
+                PublicQueryRequest {
+                    sql: bad_sql.into(),
+                    params: vec![],
+                    max_rows: None,
+                    timeout_ms: None,
+                },
+                &cfg,
+                &cache,
+            )
+            .await
+            .unwrap_err(),
+        );
+        assert_eq!(
+            err.code,
+            ErrorCode::StatementNotAllowed,
+            "{bad_sql}: got {err:?}"
+        );
+    }
+    let write_err = api_error(
+        query_public(
+            &w.s,
+            w.team.id,
+            db,
+            None,
+            PublicQueryRequest {
+                sql: "delete from plants where id = 1".into(),
+                params: vec![],
+                max_rows: None,
+                timeout_ms: None,
+            },
+            &cfg,
+            &cache,
+        )
+        .await
+        .unwrap_err(),
+    );
+    assert_eq!(write_err.code, ErrorCode::ReadOnlyQuery);
+
+    // Branches are 404 through query_public.
+    for b in [branch_before, branch_after] {
+        let err = api_error(
+            query_public(
+                &w.s,
+                w.team.id,
+                b,
+                None,
+                PublicQueryRequest {
+                    sql: "select * from plants".into(),
+                    params: vec![],
+                    max_rows: None,
+                    timeout_ms: None,
+                },
+                &cfg,
+                &cache,
+            )
+            .await
+            .unwrap_err(),
+        );
+        assert_eq!(err.code, ErrorCode::NotFound);
+    }
+
+    // Tightening a column's class invalidates the cache immediately.
+    w.s.databases
+        .confirm_columns(
+            &w.owner_ctx(),
+            "https://ruum.test",
+            db,
+            ConfirmRequest {
+                columns: vec![ConfirmItem {
+                    schema: "main".into(),
+                    table: "plants".into(),
+                    column: "latin_name".into(),
+                    class: DataClass::Personal,
+                }],
+            },
+            None,
+        )
+        .await
+        .unwrap();
+    let after_tighten = query_public(
+        &w.s,
+        w.team.id,
+        db,
+        None,
+        PublicQueryRequest {
+            sql: "select id, latin_name, email, secret_tok, unconfirmed_note from plants order by id".into(),
+            params: vec![],
+            max_rows: None,
+            timeout_ms: None,
+        },
+        &cfg,
+        &cache,
+    )
+    .await
+    .unwrap();
+    assert!(!after_tighten.cache_hit);
+    assert_eq!(
+        after_tighten.result.rows[0][1],
+        json!({ "$ruum": "hidden", "class": "personal" })
+    );
+
+    // Switch to `signed_in`: anonymous gets 404, signed-in outsider gets 200 (still masked!).
+    w.s.publications
+        .update(
+            &w.owner_ctx(),
+            w.project,
+            publish_req(Audience::SignedIn, vec![db_item(db, &["main.plants"])]),
+            None,
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        w.public_tuples(),
+        vec![tuples::public_schema_reader(db, SubjectRef::any_user())]
+    );
+    let anon_err = api_error(
+        query_public(
+            &w.s,
+            w.team.id,
+            db,
+            None,
+            PublicQueryRequest {
+                sql: "select id from plants".into(),
+                params: vec![],
+                max_rows: None,
+                timeout_ms: None,
+            },
+            &cfg,
+            &cache,
+        )
+        .await
+        .unwrap_err(),
+    );
+    assert_eq!(anon_err.code, ErrorCode::NotFound);
+    let signed_in_ok = query_public(
+        &w.s,
+        w.team.id,
+        db,
+        Some(stranger_id),
+        PublicQueryRequest {
+            sql: "select id, email from plants order by id".into(),
+            params: vec![],
+            max_rows: None,
+            timeout_ms: None,
+        },
+        &cfg,
+        &cache,
+    )
+    .await
+    .unwrap();
+    assert!(!signed_in_ok.cache_public);
+    assert_eq!(
+        signed_in_ok.result.rows[0][1],
+        json!({ "$ruum": "hidden", "class": "personal" })
+    );
+
+    // Revoking public-apps approval closes the signed_in database publication immediately.
+    w.approve_public_apps(false).await;
+    assert!(w.public_tuples().is_empty());
+    let revoked_err = api_error(
+        query_public(
+            &w.s,
+            w.team.id,
+            db,
+            Some(stranger_id),
+            PublicQueryRequest {
+                sql: "select id from plants".into(),
+                params: vec![],
+                max_rows: None,
+                timeout_ms: None,
+            },
+            &cfg,
+            &cache,
+        )
+        .await
+        .unwrap_err(),
+    );
+    assert_eq!(revoked_err.code, ErrorCode::NotFound);
+
+    // Re-approving does not reopen it; republishing and unpublishing removes the tuple.
+    w.approve_public_apps(true).await;
+    w.s.publications
+        .update(
+            &w.owner_ctx(),
+            w.project,
+            publish_req(Audience::Public, vec![db_item(db, &["main.plants"])]),
+            None,
+        )
+        .await
+        .unwrap();
+    w.s.publications
+        .update(
+            &w.owner_ctx(),
+            w.project,
+            publish_req(Audience::Private, vec![]),
+            None,
+        )
+        .await
+        .unwrap();
+    assert!(w.public_tuples().is_empty());
+    let unpub_err = api_error(
+        query_public(
+            &w.s,
+            w.team.id,
+            db,
+            None,
+            PublicQueryRequest {
+                sql: "select id from plants".into(),
+                params: vec![],
+                max_rows: None,
+                timeout_ms: None,
+            },
+            &cfg,
+            &cache,
+        )
+        .await
+        .unwrap_err(),
+    );
+    assert_eq!(unpub_err.code, ErrorCode::NotFound);
+
+    // Republish then move out of project -> removes tuple and returns 404.
+    w.s.publications
+        .update(
+            &w.owner_ctx(),
+            w.project,
+            publish_req(Audience::Public, vec![db_item(db, &["main.plants"])]),
+            None,
+        )
+        .await
+        .unwrap();
+    w.s.nodes
+        .move_node(
+            &w.owner_ctx(),
+            db,
+            MoveRequest {
+                new_parent_id: w.other_folder,
+                new_name: None,
+                on_conflict: OnConflict::Fail,
+            },
+            None,
+        )
+        .await
+        .unwrap();
+    assert!(w.public_tuples().is_empty());
+    assert!(
+        w.s.publications
+            .store()
+            .published_database(w.team.id, db, true)
+            .await
+            .unwrap()
+            .is_none()
+    );
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn postgres_public_database_lifecycle_and_isolation(
+    _sqlx: sqlx::postgres::PgPoolOptions,
+    connect: sqlx::postgres::PgConnectOptions,
+) {
+    crate::identity::tests::with_detached_test_pool(
+        connect,
+        postgres_public_database_lifecycle_and_isolation_on,
+    )
+    .await;
+}
+
+async fn postgres_public_database_lifecycle_and_isolation_on(pool: sqlx::PgPool) {
+    // Turn FORCE RLS off on `project_publications` so only the `tenant_id = $1` query filter
+    // keeps another tenant out (kills `publication-public-db-tenant-filter-postgres.sh`).
+    sqlx::query("alter table project_publications no force row level security")
+        .execute(&pool)
+        .await
+        .unwrap();
+
+    let mut s = Services::in_memory();
+    let authz = Arc::new(MemoryAuthz::default());
+    s.authz = authz.clone();
+    s.freshness = Arc::new(crate::authz::outbox::PgFreshness::new(pool.clone()));
+    s.journal = Arc::new(crate::journal::postgres::PgJournal::new(pool.clone()));
+    let nodes: Arc<dyn NodeStore> = Arc::new(crate::nodes::postgres::PgNodeStore::new(
+        pool.clone(),
+        authz.clone(),
+    ));
+    s.nodes = nodes.clone();
+    s.typed_nodes = Arc::new(crate::providers::postgres::PgTypedNodeStore::new(
+        pool.clone(),
+    ));
+    let id_settings = crate::identity::setup::IdentitySettings::default();
+    crate::identity::setup::install(&mut s, &id_settings, Some(pool.clone())).unwrap();
+    let db_parts = crate::databases::DatabaseParts {
+        engines: crate::databases::Engines::memory(),
+        keys: Arc::new(crate::privacy::keys::TenantKeys::new(
+            Arc::new(crate::privacy::keys::PgTenantKeyStore::new(pool.clone())),
+            crate::databases::throwaway_kek(),
+        )),
+        store: Arc::new(crate::databases::PgDatabaseStore::new(pool.clone())),
+        typed: Arc::new(crate::providers::postgres::PgTypedNodeStore::new(
+            pool.clone(),
+        )),
+        columns: Arc::new(crate::databases::classes::postgres::PgColumnStore::new(
+            pool.clone(),
+        )),
+        masking: Arc::new(crate::privacy::RecordingMaskingRules::new()),
+        grants: Arc::new(crate::databases::access::grants::PgGrantStore::new(
+            pool.clone(),
+        )),
+        queries: Arc::new(crate::databases::query::PgQueryLog::new(pool.clone())),
+    };
+    crate::databases::install(&mut s, db_parts).unwrap();
+    crate::apps::install(&mut s, crate::apps::AppParts::postgres(pool.clone())).unwrap();
+    install_postgres(&mut s, pool.clone());
+    let w = world_with(s, authz).await;
+
+    let db = w.make_db(w.project, "pg-pub-db").await;
+    w.wait_db_ready(db).await;
+    w.exec_owner_sql(db, "create table plants (id integer primary key, name text)")
+        .await;
+    w.exec_owner_sql(db, "insert into plants (id, name) values (1, 'Iris')")
+        .await;
+
+    // Publish database in Postgres.
+    let (pub_row, _) = w
+        .s
+        .publications
+        .update(
+            &w.owner_ctx(),
+            w.project,
+            publish_req(Audience::Public, vec![db_item(db, &["main.plants"])]),
+            None,
+        )
+        .await
+        .unwrap();
+    assert_eq!(pub_row.audience, Audience::Public);
+    assert_eq!(
+        w.public_tuples(),
+        vec![tuples::public_schema_reader(db, SubjectRef::any_anonymous())]
+    );
+
+    // Committed lookup finds it in the owning tenant, and NEVER in another tenant.
+    let found = w
+        .s
+        .publications
+        .store()
+        .published_database(w.team.id, db, false)
+        .await
+        .unwrap()
+        .expect("published in owning tenant");
+    assert_eq!(found.public_tables, vec!["main.plants".to_string()]);
+    assert!(
+        w.s.publications
+            .store()
+            .published_database(TenantId::new(), db, true)
+            .await
+            .unwrap()
+            .is_none(),
+        "another tenant must not see this tenant's published database"
+    );
+
+    // Public query works end to end against PgPublicationStore.
+    let ans = crate::databases::query::query_public(
+        &w.s,
+        w.team.id,
+        db,
+        None,
+        crate::databases::query::PublicQueryRequest {
+            sql: "select id, name from plants".into(),
+            params: vec![],
+            max_rows: None,
+            timeout_ms: None,
+        },
+        &crate::databases::query::PublicQueryConfig::default(),
+        &crate::databases::query::PublicQueryCache::new(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(ans.result.row_count, 1);
+    assert_eq!(
+        ans.result.rows[0][1],
+        json!({ "$ruum": "hidden", "class": "personal" })
+    );
+
+    // Trashing removes it from `project_publications` and deletes `public_schema_reader`.
+    w.s.nodes.trash(&w.owner_ctx(), db, None).await.unwrap();
+    assert!(w.public_tuples().is_empty());
+    assert!(
+        w.s.publications
+            .store()
+            .published_database(w.team.id, db, true)
+            .await
+            .unwrap()
+            .is_none()
+    );
 }

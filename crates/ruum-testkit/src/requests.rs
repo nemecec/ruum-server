@@ -314,6 +314,11 @@ pub fn standard(op: &str, t: &TenantFixture) -> Option<RequestSpec> {
         "queryDatabase" => RequestSpec::post(db("/query"))
             .tenant(tid)
             .json(json!({ "sql": "select count(*) from plants", "mode": "read" })),
+        "queryPublicDatabase" => RequestSpec::post(format!(
+            "/v1/public/tenants/{tid}/databases/{}/query",
+            t.database
+        ))
+        .json(json!({ "sql": "select count(*) from plants" })),
         "listDatabaseQueries" => RequestSpec::get(db("/queries")).tenant(tid),
         "listDatabaseColumns" => RequestSpec::get(db("/columns")).tenant(tid),
         "suggestColumnClasses" => RequestSpec::post(db("/columns/suggestions"))

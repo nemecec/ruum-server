@@ -180,6 +180,7 @@ async fn main() -> anyhow::Result<()> {
             dav_url: config.dav_url.clone(),
             signup: config.signup.clone().map(std::sync::Arc::new),
             platform_admins: std::sync::Arc::new(config.platform_admins.clone()),
+            ..ApiConfig::default()
         },
     );
     if config.platform_admins.is_empty() {

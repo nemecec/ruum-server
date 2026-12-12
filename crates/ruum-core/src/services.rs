@@ -273,6 +273,7 @@ impl Services {
                 authz: authz.clone(),
                 tenants: tenants.clone(),
                 apps: apps.store().clone(),
+                databases: databases.clone(),
                 providers: providers.clone(),
                 store: pub_store,
             },

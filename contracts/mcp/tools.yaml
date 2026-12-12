@@ -654,3 +654,6 @@ not_exposed:
   - operation: decideIssueReveal
     reason: not_for_agents
     note: 'the choice of the reporter on the receipt page'
+  - operation: queryPublicDatabase
+    reason: not_for_agents
+    note: 'public read-only query path for anonymous and signed-in outsiders (card V-1b); agents use query_database'

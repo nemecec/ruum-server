@@ -75,7 +75,7 @@ use super::own_schema;
 use ruum_dbengine::{DataClass, EngineKind};
 use sqlparser::dialect::{Dialect, PostgreSqlDialect, SQLiteDialect};
 use sqlparser::tokenizer::{Token, Tokenizer};
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 /// The lens constant of a masked value (`ruum_dbengine::postgres::lens::SECRET_CONSTANT`).
 pub use ruum_dbengine::postgres::lens::SECRET_CONSTANT;
@@ -137,6 +137,35 @@ impl ClassMap {
             Some(cols) => cols.values().copied().fold(DataClass::Normal, stricter),
             None => DataClass::Personal,
         }
+    }
+
+    /// A deterministic fingerprint of the column classes of `tables` (used in the public query
+    /// cache key so any class tightening or newly discovered column invalidates cached results
+    /// immediately; card V-1b).
+    pub fn fingerprint(&self, tables: &BTreeSet<String>) -> [u8; 32] {
+        let mut h = blake3::Hasher::new();
+        for table in tables {
+            h.update(&(table.len() as u64).to_le_bytes());
+            h.update(table.as_bytes());
+            if let Some(cols) = self.tables.get(table) {
+                let sorted: BTreeMap<&str, DataClass> =
+                    cols.iter().map(|(c, &k)| (c.as_str(), k)).collect();
+                h.update(&(sorted.len() as u64).to_le_bytes());
+                for (col, class) in sorted {
+                    h.update(&(col.len() as u64).to_le_bytes());
+                    h.update(col.as_bytes());
+                    let tag = match class {
+                        DataClass::Normal => 0u8,
+                        DataClass::Personal => 1u8,
+                        DataClass::Secret => 2u8,
+                    };
+                    h.update(&[tag]);
+                }
+            } else {
+                h.update(&0u64.to_le_bytes());
+            }
+        }
+        *h.finalize().as_bytes()
     }
 }
 
@@ -1113,6 +1142,373 @@ impl Footprint {
     pub fn writes(&self) -> bool {
         self.writes
     }
+
+    /// Whether a public-schema read query (card V-1b, design 9.9) references any `personal`,
+    /// `secret` or unconfirmed column outside a plain top-level `SELECT` column projection
+    /// (`col`, `t.col`, `col AS alias`, `*`, `t.*`).
+    ///
+    /// Refusing hidden columns in `WHERE`, `JOIN ON`, `USING`, `GROUP BY`, `HAVING`, `ORDER BY`,
+    /// `DISTINCT`, `UNION`/`INTERSECT`/`EXCEPT`, CTEs, subqueries and expressions (`lower(email)`,
+    /// `count(distinct email)`, `case when email = ... then null ...`) prevents outsiders from
+    /// linking records through consistent pseudonyms or probing hidden values on any engine.
+    pub fn public_query_uses_hidden_column(
+        &self,
+        engine: EngineKind,
+        sql: &str,
+        tables: &ClassMap,
+    ) -> bool {
+        let Some(ts) = tokens(engine, sql) else {
+            return true;
+        };
+        let depth = depths(&ts);
+        let mut i = 0;
+
+        // CTEs (`WITH [RECURSIVE] name [(cols)] AS [NOT] [MATERIALIZED] (...)`): every CTE body
+        // may reference only `normal` columns so hidden columns cannot be smuggled through CTEs.
+        if ts.first().is_some_and(|t| t.is_kw("WITH")) {
+            i = 1;
+            loop {
+                while i < ts.len() && ts[i] != T::LParen {
+                    i += 1;
+                }
+                if i >= ts.len() {
+                    return true;
+                }
+                let after = skip_group(&ts, i);
+                if ts.get(after).is_some_and(|t| t.is_kw("AS")) {
+                    // Column list `cte (a, b) AS (...)`: advance to the body group.
+                    i = after;
+                    continue;
+                }
+                let body = &ts[i + 1..after.saturating_sub(1).max(i + 1)];
+                if self.class_of_refs(&self.refs_in(body, tables), tables) != DataClass::Normal {
+                    return true;
+                }
+                i = after;
+                if matches!(ts.get(i), Some(T::Comma)) {
+                    i += 1;
+                    continue;
+                }
+                break;
+            }
+        }
+
+        // Only a plain top-level `SELECT` can project hidden columns (which `Lens::Public` then
+        // masks to the hidden marker). Any `VALUES` or set operation (`UNION`, `INTERSECT`,
+        // `EXCEPT`) requires every referenced column to be `normal`.
+        if !ts.get(i).is_some_and(|t| t.is_kw("SELECT")) || depth.get(i).copied() != Some(0) {
+            return self.class_of_refs(&self.all, tables) != DataClass::Normal;
+        }
+        if ts[i..].iter().zip(&depth[i..]).any(|(t, d)| {
+            *d == 0 && (t.is_kw("UNION") || t.is_kw("INTERSECT") || t.is_kw("EXCEPT"))
+        }) {
+            return self.class_of_refs(&self.all, tables) != DataClass::Normal;
+        }
+
+        i += 1;
+        if ts.get(i).is_some_and(|t| t.is_kw("ALL")) {
+            i += 1;
+        } else if ts.get(i).is_some_and(|t| t.is_kw("DISTINCT")) {
+            // `SELECT DISTINCT email` deduplicates hidden values and leaks record linkage.
+            return self.class_of_refs(&self.all, tables) != DataClass::Normal;
+        }
+
+        let start = i;
+        let mut end = ts.len();
+        for j in start..ts.len() {
+            if depth[j] == 0
+                && (ts[j].kw().is_some_and(|k| AFTER_SELECT_LIST.contains(&k))
+                    || ts[j] == T::SemiColon)
+            {
+                end = j;
+                break;
+            }
+        }
+
+        // Inspect each item in the top-level select list.
+        let mut has_wildcard = false;
+        let mut item_classes: Vec<DataClass> = Vec::new();
+        let mut select_aliases: Vec<(Name, DataClass)> = Vec::new();
+        let mut item_start = start;
+        for j in start..=end {
+            if j == end || (ts[j] == T::Comma && depth[j] == 0) {
+                let part = &ts[item_start..j];
+                item_start = j + 1;
+                match part {
+                    [T::Star] => {
+                        has_wildcard = true;
+                        item_classes.push(DataClass::Personal);
+                        continue;
+                    }
+                    [q, T::Period, T::Star] if q.is_name() => {
+                        has_wildcard = true;
+                        item_classes.push(DataClass::Personal);
+                        continue;
+                    }
+                    _ => {}
+                }
+                let (body, alias) = split_select_alias(part, self.fold);
+                let is_plain_column = match body {
+                    [col] if col.is_name() => {
+                        let name = col.name(self.fold).expect("a name");
+                        let reserved_only = col.kw().is_some_and(|k| RESERVED.contains(&k))
+                            && !tables
+                                .tables
+                                .values()
+                                .any(|cols| cols.keys().any(|c| name.matches(c)));
+                        let table_only = (tables.table_name(&name).is_some()
+                            || self.alias(&name).is_some())
+                            && !tables
+                                .tables
+                                .values()
+                                .any(|cols| cols.keys().any(|c| name.matches(c)));
+                        !reserved_only && !table_only
+                    }
+                    [q, T::Period, col] if q.is_name() && col.is_name() => true,
+                    _ => false,
+                };
+                let cls = self.class_of_refs(&self.refs_in(body, tables), tables);
+                if is_plain_column {
+                    item_classes.push(cls);
+                    if let Some(a) = alias {
+                        select_aliases.push((a, cls));
+                    }
+                } else {
+                    if cls != DataClass::Normal {
+                        return true;
+                    }
+                    item_classes.push(DataClass::Normal);
+                    if let Some(a) = alias {
+                        select_aliases.push((a, DataClass::Normal));
+                    }
+                }
+            }
+        }
+
+        // Inspect clauses after the select list (`FROM`, `JOIN ... ON`, `USING`, `WHERE`,
+        // `GROUP BY`, `HAVING`, `WINDOW`, `ORDER BY`, `LIMIT`, `OFFSET`).
+        let tail = &ts[end..];
+        let tail_depth = depths(tail);
+        if self.tail_uses_hidden_column(tail, &tail_depth, tables, &select_aliases) {
+            return true;
+        }
+
+        // Check numeric ordinals in `ORDER BY` / `GROUP BY` (e.g. `ORDER BY 2`).
+        if order_or_group_ordinal_hits_hidden(engine, sql, has_wildcard, &item_classes) {
+            return true;
+        }
+
+        false
+    }
+
+    /// Walks the clauses after a top-level `SELECT` list, skipping table names and alias
+    /// definitions in `FROM`/`JOIN` table positions and verifying that every expression span
+    /// (`ON`, `USING`, `WHERE`, `GROUP BY`, `HAVING`, `WINDOW`, `ORDER BY`, `LIMIT`, `OFFSET`,
+    /// derived subqueries) touches only `normal` columns.
+    fn tail_uses_hidden_column(
+        &self,
+        tail: &[T],
+        depth: &[i32],
+        tables: &ClassMap,
+        select_aliases: &[(Name, DataClass)],
+    ) -> bool {
+        let mut expr_tokens: Vec<T> = Vec::new();
+        let mut i = 0;
+        let mut in_table_spec = false;
+        let mut table_spec_depth = 0;
+
+        while i < tail.len() {
+            let t = &tail[i];
+            let d = depth[i];
+
+            if !in_table_spec {
+                if t.is_kw("FROM") || t.is_kw("JOIN") {
+                    in_table_spec = true;
+                    table_spec_depth = d;
+                    i += 1;
+                    continue;
+                }
+                expr_tokens.push(t.clone());
+                i += 1;
+                continue;
+            }
+
+            // Inside a `FROM` / `JOIN` table list at `table_spec_depth`.
+            if d == table_spec_depth {
+                if *t == T::LParen {
+                    // Derived table `(SELECT ...)` or parenthesized join: check its whole body
+                    // strictly (derived tables in public queries may only touch `normal` columns).
+                    let after = skip_group(tail, i);
+                    let inner = &tail[i + 1..after.saturating_sub(1).max(i + 1)];
+                    if self.class_of_refs(&self.refs_in(inner, tables), tables) != DataClass::Normal
+                    {
+                        return true;
+                    }
+                    i = after;
+                    continue;
+                }
+                if t.kw().is_some_and(|k| {
+                    matches!(
+                        k,
+                        "ON" | "USING"
+                            | "WHERE"
+                            | "GROUP"
+                            | "HAVING"
+                            | "WINDOW"
+                            | "ORDER"
+                            | "LIMIT"
+                            | "OFFSET"
+                            | "FETCH"
+                            | "FOR"
+                    )
+                }) || *t == T::SemiColon
+                {
+                    in_table_spec = false;
+                    // Keep `ON`/`USING`/`WHERE`/... delimiter so expression tokens don't merge.
+                    expr_tokens.push(t.clone());
+                    i += 1;
+                    continue;
+                }
+                // Table name, comma, `AS`, alias, join modifier (`LEFT`, `OUTER`, `JOIN`, ...):
+                // not a column expression.
+                i += 1;
+                continue;
+            }
+            // Tokens nested inside something in table_spec (handled by LParen above, defensive).
+            expr_tokens.push(t.clone());
+            i += 1;
+        }
+
+        if expr_tokens.is_empty() {
+            return false;
+        }
+        let refs = self.refs_in(&expr_tokens, tables);
+        for r in &refs.refs {
+            let cls = match r {
+                Ref::Column(None, c) => {
+                    if let Some((_, alias_cls)) = select_aliases.iter().find(|(a, _)| {
+                        a.text.eq_ignore_ascii_case(&c.text) && (a.quoted == c.quoted || self.fold)
+                    }) {
+                        *alias_cls
+                    } else {
+                        self.class_of(r, tables)
+                    }
+                }
+                _ => self.class_of(r, tables),
+            };
+            if cls != DataClass::Normal {
+                return true;
+            }
+        }
+        false
+    }
+}
+
+/// Splits an optional trailing select-list alias (`expr AS a` or `expr a`), returning `(body,
+/// Option<alias>)`.
+fn split_select_alias(part: &[T], fold: bool) -> (&[T], Option<Name>) {
+    if let [rest @ .., last] = part
+        && last.is_name()
+        && !last.kw().is_some_and(|k| RESERVED.contains(&k))
+        && let [.., before] = rest
+        && (before.is_name() || matches!(before, T::RParen | T::Lit))
+        && !before
+            .kw()
+            .is_some_and(|k| RESERVED.contains(&k) && k != "AS")
+    {
+        let alias = last.name(fold);
+        let body = if before.is_kw("AS") {
+            &rest[..rest.len() - 1]
+        } else {
+            rest
+        };
+        (body, alias)
+    } else {
+        (part, None)
+    }
+}
+
+/// Checks whether a top-level `ORDER BY` or `GROUP BY` uses a positional integer ordinal
+/// (e.g. `ORDER BY 2`) that points to a hidden column, a wildcard or an out-of-range item.
+fn order_or_group_ordinal_hits_hidden(
+    engine: EngineKind,
+    sql: &str,
+    has_wildcard: bool,
+    item_classes: &[DataClass],
+) -> bool {
+    let dialect = dialect(engine);
+    let Ok(raw) = Tokenizer::new(&*dialect, sql).tokenize() else {
+        return true;
+    };
+    let sig: Vec<&Token> = raw
+        .iter()
+        .filter(|t| !matches!(t, Token::Whitespace(_) | Token::EOF))
+        .collect();
+    let mut depth = 0i32;
+    let mut in_by = false;
+    let mut expect_item = false;
+    let mut i = 0;
+    while i < sig.len() {
+        let t = sig[i];
+        match t {
+            Token::LParen => {
+                depth += 1;
+                expect_item = false;
+            }
+            Token::RParen => {
+                depth -= 1;
+                expect_item = false;
+            }
+            Token::Word(w) if depth == 0 && w.quote_style.is_none() => {
+                let up = w.value.to_ascii_uppercase();
+                if matches!(up.as_str(), "ORDER" | "GROUP")
+                    && matches!(
+                        sig.get(i + 1),
+                        Some(Token::Word(b))
+                            if b.quote_style.is_none() && b.value.eq_ignore_ascii_case("by")
+                    )
+                {
+                    in_by = true;
+                    expect_item = true;
+                    i += 2;
+                    continue;
+                }
+                if in_by
+                    && matches!(
+                        up.as_str(),
+                        "HAVING" | "WINDOW" | "LIMIT" | "OFFSET" | "FETCH" | "FOR" | "UNION"
+                            | "INTERSECT" | "EXCEPT"
+                    )
+                {
+                    in_by = false;
+                    expect_item = false;
+                } else if in_by {
+                    expect_item = false;
+                }
+            }
+            Token::Comma if depth == 0 && in_by => {
+                expect_item = true;
+            }
+            Token::Number(n, _) if depth == 0 && in_by && expect_item => {
+                expect_item = false;
+                let ok = !has_wildcard
+                    && n.parse::<usize>()
+                        .ok()
+                        .and_then(|pos| pos.checked_sub(1))
+                        .and_then(|idx| item_classes.get(idx))
+                        .is_some_and(|c| *c == DataClass::Normal);
+                if !ok {
+                    return true;
+                }
+            }
+            _ if depth == 0 && in_by => {
+                expect_item = false;
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    false
 }
 
 trait MaxPersonal {
@@ -1319,6 +1715,9 @@ pub enum Lens {
     NoSecret,
     /// `masked_read`, `masked_write`: `personal` columns as pseudonyms, `secret` masked.
     Masked,
+    /// Public-schema reads (card V-1b, design 9.9): both `personal` and `secret` columns are
+    /// always the hidden-value marker (never plain text and never pseudonyms).
+    Public,
 }
 
 /// Whether `s` has the shape of a pseudonym of the platform (`p_` and 12 hex characters).
@@ -1380,6 +1779,20 @@ pub fn mark_result(
             (Lens::NoSecret, DataClass::Personal) => None,
             (_, DataClass::Secret) => {
                 let m = hidden(DataClass::Secret);
+                for r in rows.iter_mut() {
+                    if let Some(cell) = r.get_mut(i)
+                        && !cell.is_null()
+                    {
+                        *cell = m.clone();
+                    }
+                }
+                Some(true)
+            }
+            (Lens::Public, DataClass::Personal) => {
+                // Card V-1b: personal columns are ALWAYS the hidden-value marker for public
+                // reads (never plain text and never pseudonyms, so outsiders cannot link
+                // records). NULL stays NULL.
+                let m = hidden(DataClass::Personal);
                 for r in rows.iter_mut() {
                     if let Some(cell) = r.get_mut(i)
                         && !cell.is_null()
@@ -1933,6 +2346,122 @@ mod tests {
         assert!(!is_pseudonym("p_0123456789AB"));
         assert!(!is_pseudonym("p_0123456789a"));
         assert!(!is_pseudonym("x_0123456789ab"));
+    }
+
+    #[test]
+    fn public_lens_hides_personal_and_secret_and_never_emits_pseudonyms() {
+        let mut rows = vec![
+            vec![
+                json!(1),
+                json!("p_0123456789ab"),
+                json!("alice@example.com"),
+                json!(SECRET_CONSTANT),
+                json!(null),
+            ],
+            vec![
+                json!(2),
+                json!(null),
+                json!("bob@example.com"),
+                json!("raw-secret"),
+                json!("plain"),
+            ],
+        ];
+        let marked = mark_result(
+            Lens::Public,
+            &[
+                ColumnFacts {
+                    class: N,
+                    has_source: true,
+                },
+                ColumnFacts {
+                    class: P,
+                    has_source: true,
+                },
+                ColumnFacts {
+                    class: P,
+                    has_source: false,
+                },
+                ColumnFacts {
+                    class: S,
+                    has_source: true,
+                },
+                ColumnFacts {
+                    class: N,
+                    has_source: true,
+                },
+            ],
+            &mut rows,
+        );
+        assert_eq!(rows[0][0], json!(1));
+        assert_eq!(
+            rows[0][1],
+            json!({ "$ruum": "hidden", "class": "personal" })
+        );
+        assert_eq!(
+            rows[0][2],
+            json!({ "$ruum": "hidden", "class": "personal" })
+        );
+        assert_eq!(rows[0][3], json!({ "$ruum": "hidden", "class": "secret" }));
+        assert_eq!(rows[0][4], json!(null));
+        assert_eq!(rows[1][1], json!(null));
+        assert_eq!(
+            rows[1][2],
+            json!({ "$ruum": "hidden", "class": "personal" })
+        );
+        assert_eq!(rows[1][3], json!({ "$ruum": "hidden", "class": "secret" }));
+        assert_eq!(rows[1][4], json!("plain"));
+        assert_eq!(marked[0].masking, None);
+        assert_eq!(marked[1].masking, Some(true));
+        assert_eq!(marked[2].masking, Some(true));
+        assert_eq!(marked[3].masking, Some(true));
+        assert_eq!(marked[4].masking, None);
+    }
+
+    #[test]
+    fn public_query_hidden_column_rules_allow_plain_select_and_block_oracles() {
+        let m = map();
+        let check = |sql: &str| {
+            Footprint::of(EngineKind::Postgres, sql, &m)
+                .public_query_uses_hidden_column(EngineKind::Postgres, sql, &m)
+        };
+        // Allowed: plain projections (including personal/secret, which Lens::Public hides),
+        // filters and ordering on normal columns only, count(*).
+        assert!(!check("select * from people"));
+        assert!(!check("select id, score, email, token from people where score > 5 order by id"));
+        assert!(!check("select id, score as s from people order by s"));
+        assert!(!check("select id, score from people order by 1 desc, 2 asc"));
+        assert!(!check("select count(*) from people where score >= 0"));
+        assert!(!check("select p.id, o.label from people p join orders o on p.id = o.id"));
+        // Refused: linking, filtering, ordering, grouping, distinct, expressions on hidden cols.
+        assert!(check("select id from people where email = 'a@b.c'"));
+        assert!(check("select a.id, b.id from people a join people b on a.email = b.email"));
+        assert!(check("select distinct email from people"));
+        assert!(check("select count(distinct email) from people"));
+        assert!(check("select id from people group by email"));
+        assert!(check("select id from people order by email"));
+        assert!(check("select id, email as e from people order by e"));
+        assert!(check("select id, email from people order by 2"));
+        assert!(check("select id, lower(email) from people"));
+        assert!(check(
+            "select case when email = 'a' then null else 1 end from people"
+        ));
+        assert!(check("select id from people where token is not null"));
+        assert!(check(
+            "with x as (select id, email from people) select id from x"
+        ));
+        assert!(check(
+            "select id from people where id in (select id from people where email = 'x')"
+        ));
+    }
+
+    #[test]
+    fn class_map_fingerprint_changes_when_class_tightens() {
+        let mut m = map();
+        let tables: BTreeSet<String> = ["people".to_string()].into_iter().collect();
+        let f1 = m.fingerprint(&tables);
+        m.add("people", "score", DataClass::Personal);
+        let f2 = m.fingerprint(&tables);
+        assert_ne!(f1, f2);
     }
 }
 

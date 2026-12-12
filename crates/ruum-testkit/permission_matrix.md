@@ -118,6 +118,7 @@ members with a lower content role (decision 0003-1): that role on the whole team
 | `updateDatabaseManifest` | 401 | ok | ok | ok | 403 | 403 | 403 | 404 | 403 | 403 | 403 | ok | 403 | 403/404 | 403 | 403 | Needs manage (settings); an agent may not change data_classes (unchanged here) |
 | `getDatabaseSchema` | 401 | ok | ok | ok | ok | ok | ok | 404 | ok | ok | ok | ok | ok | 403/404 | ok | 403 | Needs view on the database |
 | `queryDatabase` | 401 | ok | ok | ok | ok | ok | ok | 404 | ok | ok | ok | ok | ok | 403/404 | ok | 403 | mode read needs view (agents read masked values); the standard query is a read |
+| `queryPublicDatabase` | 404 | 404 | 404 | 404 | 404 | 404 | 404 | 404 | 404 | 404 | 404 | 404 | 404 | 404 | 404 | 404 | public; returns 404 unless the database is listed in a public or signed_in project publication (the fixture publication is private) |
 | `listDatabaseQueries` | 401 | ok | ok | ok | ok | ok | ok | 404 | ok | ok | ok | ok | ok | 403/404 | ok | 403 | Needs view; entries are filtered (manage: all; view: own and own agents'; agents: own) (decision 0004-20, UX C-19) |
 | `listDatabaseColumns` | 401 | ok | ok | ok | ok | ok | ok | 404 | ok | ok | ok | ok | ok | 403/404 | ok | 403 | Needs view on the database |
 | `suggestColumnClasses` | 401 | ok | ok | ok | 403 | 403 | ok | 404 | 403 | 403 | ok | ok | 403 | 403/404 | 403 | 403 | Needs edit on the database |

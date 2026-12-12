@@ -17,11 +17,14 @@
 //!   APP-1 / decision 0006-19), recording its prior `access` in
 //!   `project_publications.app_previous_access` so unpublishing, switching away from `public`,
 //!   moving out of the project folder or trashing restores it.
-//! - **Database nodes** (`kind: database`, typed node `database`, provider `ruum.database`):
-//!   `DatabaseProvider` declares `child_types: ["database"]` (decision 0004-18: branches are child
-//!   nodes of their database with `node:<branch>#parent@node:<db>`), so a database node CAN have
-//!   children that inherit `parent->view`. V-1a therefore refuses `database` items with
-//!   `422 validation_failed`, `error.details.pointer: "/items/<n>"`, hint `item_not_publishable`.
+//! - **Database nodes** (`kind: database`, typed node `database`, provider `ruum.database`; card
+//!   V-1b): a live (non-branch) database node may be published with a non-empty `public_schema`
+//!   of existing tables or views (`public.<table>` on Postgres, `main.<table>` on SQLite).
+//!   Publishing a database writes ONLY the non-inheriting `node:<db>#public_schema_reader@user:*`
+//!   or `@anonymous:*` tuple — NEVER `node#viewer`, so child branches (including `data: full`
+//!   branches, existing or created later) never inherit access and guests of the tenant get no
+//!   `Role::View` or `query_read` rights. Database branches themselves are refused with
+//!   `422 item_not_publishable`.
 //! - **Folders, files, links, issues, repos, nodes outside the project, mismatched kinds**:
 //!   refused with `422 validation_failed`, `error.details.pointer: "/items/<n>"`, hint
 //!   `item_not_publishable`.
@@ -94,7 +97,10 @@ mod tests;
 use crate::actor::{Actor, Context, PrincipalKind, require_user_actor};
 use crate::apps::settings::{Access, AppSettings};
 use crate::apps::store::AppStore;
-use crate::authz::{self, Authz, RelationshipUpdate, Role, SubjectRef, tuples};
+use crate::authz::{self, Authz, Relationship, RelationshipUpdate, Role, SubjectRef, tuples};
+use crate::databases::DatabaseService;
+use crate::databases::engine::{EngineError, EngineKind};
+use crate::databases::query::own_schema;
 use crate::error::{ApiError, Error, ErrorCode, Result};
 use crate::ids::{NodeId, TenantId, UserId};
 use crate::journal::ChangeInfo;
@@ -111,6 +117,10 @@ use time::OffsetDateTime;
 
 /// The most items a single `updateProjectPublication` request may list (`openapi.yaml`).
 pub const MAX_ITEMS: usize = 20;
+/// The most tables or views a single published database item may expose in `public_schema`.
+pub const MAX_PUBLIC_SCHEMA_TABLES: usize = 100;
+/// The longest `schema.table` entry in `public_schema` (`openapi.yaml`).
+pub const MAX_PUBLIC_SCHEMA_ENTRY_LEN: usize = 200;
 
 /// `ProjectPublicationAudience` (`publication_audience` enum in migration 0011).
 #[derive(
@@ -147,7 +157,7 @@ impl Audience {
 }
 
 /// `ProjectPublicationItem.kind`.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ItemKind {
     App,
@@ -295,12 +305,52 @@ pub fn publication_changed_data(audience: Audience, items: &[PublicationItem]) -
     })
 }
 
+/// The committed public-schema visibility for one database node across all publications of its
+/// tenant (card V-1b). Kept split by audience so `signed_in`-only tables never leak to anonymous
+/// callers or receive `Cache-Control: public`.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct PublishedDatabase {
+    /// Sorted, deduplicated `<schema>.<table>` entries published with `audience: public`.
+    pub public_tables: Vec<String>,
+    /// Sorted, deduplicated `<schema>.<table>` entries published with `audience: signed_in`.
+    /// Empty when queried for an anonymous caller.
+    pub signed_in_tables: Vec<String>,
+}
+
+/// The relationship tuple written for one published item:
+/// - `ItemKind::App`: `node:<item>#viewer@<subject>` (childless node; V-1a)
+/// - `ItemKind::Database`: `node:<item>#public_schema_reader@<subject>` (non-inheriting; V-1b)
+pub fn item_tuple(node: NodeId, kind: ItemKind, subject: SubjectRef) -> Option<Relationship> {
+    match kind {
+        ItemKind::App => Some(tuples::public_viewer(node, subject)),
+        ItemKind::Database => Some(tuples::public_schema_reader(node, subject)),
+        ItemKind::Repo | ItemKind::Issues => None,
+    }
+}
+
+/// Parses one `public_schema` entry (`<schema>.<table>`), returning the table name when the
+/// schema matches `own` (`public` on Postgres, `main` on SQLite) and the table name is non-empty,
+/// contains no dots and does not start with `ruum_`.
+pub fn parse_public_schema_entry<'a>(own: &str, entry: &'a str) -> Option<&'a str> {
+    if entry.len() > MAX_PUBLIC_SCHEMA_ENTRY_LEN {
+        return None;
+    }
+    let (schema, table) = entry.split_once('.')?;
+    if schema != own || table.is_empty() || table.contains('.') {
+        return None;
+    }
+    if table.to_ascii_lowercase().starts_with("ruum_") {
+        return None;
+    }
+    Some(table)
+}
+
 /// The relationship tuple difference between `(old_audience, old_items)` and
 /// `(new_audience, new_items)` for one project, given all other publications of the same tenant.
 ///
-/// Every tuple is written on an item node (`node:<item>#viewer@user:*` or `@anonymous:*`), never
-/// on the project folder. A tuple that another publication of the tenant still needs is never
-/// deleted.
+/// Every tuple is written on an item node (`viewer` for apps, non-inheriting
+/// `public_schema_reader` for databases), never on the project folder. A tuple that another
+/// publication of the tenant still needs is never deleted.
 pub fn tuple_diff(
     old_audience: Audience,
     old_items: &[PublicationItem],
@@ -308,41 +358,40 @@ pub fn tuple_diff(
     new_items: &[PublicationItem],
     others: &[PublicationRow],
 ) -> Vec<RelationshipUpdate> {
-    let mut had: BTreeSet<(NodeId, Audience)> = BTreeSet::new();
+    let mut had: BTreeSet<(NodeId, ItemKind, Audience)> = BTreeSet::new();
     if old_audience != Audience::Private {
         for item in old_items {
-            had.insert((item.node_id, old_audience));
+            had.insert((item.node_id, item.kind, old_audience));
         }
     }
-    let mut want: BTreeSet<(NodeId, Audience)> = BTreeSet::new();
+    let mut want: BTreeSet<(NodeId, ItemKind, Audience)> = BTreeSet::new();
     if new_audience != Audience::Private {
         for item in new_items {
-            want.insert((item.node_id, new_audience));
+            want.insert((item.node_id, item.kind, new_audience));
         }
     }
-    let mut kept_elsewhere: BTreeSet<(NodeId, Audience)> = BTreeSet::new();
+    let mut kept_elsewhere: BTreeSet<(NodeId, ItemKind, Audience)> = BTreeSet::new();
     for other in others {
         if other.audience != Audience::Private {
             for item in &other.items {
-                kept_elsewhere.insert((item.node_id, other.audience));
+                kept_elsewhere.insert((item.node_id, item.kind, other.audience));
             }
         }
     }
     let mut updates = Vec::new();
-    for (node, aud) in had.difference(&want) {
-        if !kept_elsewhere.contains(&(*node, *aud))
-            && let Some(subject) = viewer_subject(*aud)
+    for &(node, kind, aud) in had.difference(&want) {
+        if !kept_elsewhere.contains(&(node, kind, aud))
+            && let Some(subject) = viewer_subject(aud)
+            && let Some(rel) = item_tuple(node, kind, subject)
         {
-            updates.push(RelationshipUpdate::Delete(tuples::public_viewer(
-                *node, subject,
-            )));
+            updates.push(RelationshipUpdate::Delete(rel));
         }
     }
-    for (node, aud) in want.difference(&had) {
-        if let Some(subject) = viewer_subject(*aud) {
-            updates.push(RelationshipUpdate::Touch(tuples::public_viewer(
-                *node, subject,
-            )));
+    for &(node, kind, aud) in want.difference(&had) {
+        if let Some(subject) = viewer_subject(aud)
+            && let Some(rel) = item_tuple(node, kind, subject)
+        {
+            updates.push(RelationshipUpdate::Touch(rel));
         }
     }
     updates
@@ -462,11 +511,22 @@ pub trait PublicationStore: Send + Sync {
     /// Reads the stored publication row for `project`, if any.
     async fn get(&self, tenant: TenantId, project: NodeId) -> Result<Option<PublicationRow>>;
 
-    /// Whether a `signed_in` publication of the tenant lists `node` as committed now: the only
+    /// Whether a `signed_in` publication of the tenant lists `node` as an app item now: the only
     /// state that backs `node:<node>#viewer@user:*`. The gateway's session check asks it when
     /// `user:*` is in the graph, because a deletion of the tuple can still wait in the outbox
     /// (Kimi's re-check of the V-1a round 2 fixes, finding 1).
     async fn signed_in_lists(&self, tenant: TenantId, node: NodeId) -> Result<bool>;
+
+    /// Returns the committed `public_schema` tables/views for `database` across all matching
+    /// publications of `tenant` (`audience: public` always; `audience: signed_in` only when
+    /// `signed_in` is true; card V-1b). Returns `None` when no matching publication lists
+    /// `database` with a non-empty `public_schema`.
+    async fn published_database(
+        &self,
+        tenant: TenantId,
+        database: NodeId,
+        signed_in: bool,
+    ) -> Result<Option<PublishedDatabase>>;
 
     /// Atomically updates `project_publications`, bumps the project folder's revision (checking
     /// `if_revision`), updates affected apps' live `access`, writes the relationship tuple diff
@@ -545,6 +605,7 @@ pub struct PublicationDeps {
     pub authz: Arc<dyn Authz>,
     pub tenants: Arc<dyn TenantStore>,
     pub apps: Arc<dyn AppStore>,
+    pub databases: Arc<DatabaseService>,
     pub providers: Arc<ProviderRegistry>,
     pub store: Arc<dyn PublicationStore>,
 }
@@ -673,13 +734,140 @@ impl PublicationService {
                     ));
                 }
                 ItemKind::Database => {
-                    // Database nodes declare `child_types: ["database"]` for branches
-                    // (decision 0004-18), which inherit `parent->view`. V-1a only publishes
-                    // items that cannot have children.
-                    return Err(item_not_publishable(
-                        idx,
-                        "databases can have branch child nodes and cannot be published in V-1a",
-                    ));
+                    // Card V-1b: a live (non-branch) database node inside the project folder may
+                    // be published with a non-empty `public_schema` of existing tables or views
+                    // in its own schema. Only the non-inheriting `public_schema_reader` tuple is
+                    // written, never `viewer`, so child branches never inherit access.
+                    let node = d.nodes.get(ctx, item.node_id).await?;
+                    if node.trashed_at.is_some() {
+                        return Err(node_rules::node_not_found());
+                    }
+                    authz::require(&*d.authz, &*d.nodes, ctx, item.node_id, Role::Manage).await?;
+
+                    let is_database = node.kind == NodeKind::Typed
+                        && node.node_type.as_deref() == Some(crate::databases::NODE_TYPE);
+                    if !is_database {
+                        return Err(item_not_publishable(
+                            idx,
+                            "only database nodes can be published as kind database",
+                        ));
+                    }
+
+                    // The database must live inside the project folder (at any depth).
+                    let ancestors = d.nodes.ancestors(ctx, item.node_id).await?;
+                    if !ancestors.contains(&project_id) {
+                        return Err(item_not_publishable(
+                            idx,
+                            "the item is not inside this project folder",
+                        ));
+                    }
+
+                    // Load the database row: must be provisioned and MUST NOT be a branch.
+                    let db_deps = d.databases.deps();
+                    let Some(db_row) = db_deps.store.get(ctx.tenant, item.node_id).await? else {
+                        return Err(Error::Api(
+                            ApiError::new(
+                                ErrorCode::Conflict,
+                                "the database is still being set up",
+                            )
+                            .with_hint("database_not_ready"),
+                        ));
+                    };
+                    if db_row.branch_of.is_some() {
+                        return Err(item_not_publishable(
+                            idx,
+                            "a database branch cannot be published; publish the live database \
+                             instead",
+                        ));
+                    }
+
+                    // Validate `public_schema`: non-empty list of existing tables/views in the
+                    // database's own schema (`public` on Postgres, `main` on SQLite).
+                    let entries = item.public_schema.unwrap_or_default();
+                    if entries.is_empty() {
+                        return Err(validation_at(
+                            format!("/items/{idx}/public_schema"),
+                            "a published database needs at least one table or view in \
+                             public_schema",
+                            "public_schema_required",
+                        ));
+                    }
+                    if entries.len() > MAX_PUBLIC_SCHEMA_TABLES {
+                        return Err(validation_at(
+                            format!("/items/{idx}/public_schema"),
+                            format!(
+                                "at most {MAX_PUBLIC_SCHEMA_TABLES} tables or views can be listed \
+                                 in public_schema"
+                            ),
+                            "public_schema_too_large",
+                        ));
+                    }
+                    let engine_impl = db_deps.engines.get(db_row.engine).ok_or_else(|| {
+                        Error::Internal("the engine of the database is gone".into())
+                    })?;
+                    let catalog = engine_impl
+                        .catalog(&db_row.database_ref())
+                        .await
+                        .map_err(|e| match e {
+                            EngineError::NotReady => Error::Api(
+                                ApiError::new(
+                                    ErrorCode::Conflict,
+                                    "the database is not ready yet",
+                                )
+                                .with_hint("database_not_ready"),
+                            ),
+                            other => Error::Internal(format!("catalog: {other}")),
+                        })?;
+                    let own = own_schema(db_row.engine);
+                    let mut canonical = Vec::with_capacity(entries.len());
+                    let mut seen_tables: HashSet<String> = HashSet::with_capacity(entries.len());
+                    for (j, entry) in entries.iter().enumerate() {
+                        let Some(table_name) = parse_public_schema_entry(own, entry) else {
+                            return Err(validation_at(
+                                format!("/items/{idx}/public_schema/{j}"),
+                                format!(
+                                    "each public_schema entry must be {own}.<table> in the \
+                                     database's own schema"
+                                ),
+                                "invalid_public_schema",
+                            ));
+                        };
+                        let found = catalog.tables.iter().find(|t| {
+                            t.schema == own
+                                && !t.name.to_ascii_lowercase().starts_with("ruum_")
+                                && match db_row.engine {
+                                    EngineKind::Postgres => t.name == table_name,
+                                    EngineKind::Sqlite => t.name.eq_ignore_ascii_case(table_name),
+                                }
+                        });
+                        let Some(t) = found else {
+                            return Err(validation_at(
+                                format!("/items/{idx}/public_schema/{j}"),
+                                format!(
+                                    "table or view {entry:?} does not exist in schema {own}"
+                                ),
+                                "invalid_public_schema",
+                            ));
+                        };
+                        let key = match db_row.engine {
+                            EngineKind::Postgres => t.name.clone(),
+                            EngineKind::Sqlite => t.name.to_ascii_lowercase(),
+                        };
+                        if !seen_tables.insert(key) {
+                            return Err(validation_at(
+                                format!("/items/{idx}/public_schema/{j}"),
+                                "each table or view can appear at most once in public_schema",
+                                "duplicate_public_table",
+                            ));
+                        }
+                        canonical.push(format!("{own}.{}", t.name));
+                    }
+
+                    normalized.push(PublicationItem {
+                        node_id: item.node_id,
+                        kind: ItemKind::Database,
+                        public_schema: Some(canonical),
+                    });
                 }
                 ItemKind::App => {
                     if item.public_schema.is_some() {
@@ -803,6 +991,7 @@ pub fn install_memory(services: &mut crate::Services, handles: &crate::services:
         authz: services.authz.clone(),
         tenants: services.tenants.clone(),
         apps: services.apps.store().clone(),
+        databases: services.databases.clone(),
         providers: services.providers.clone(),
         store,
     }));
@@ -825,6 +1014,7 @@ pub fn install_postgres(services: &mut crate::Services, pool: sqlx::PgPool) {
         authz: services.authz.clone(),
         tenants: services.tenants.clone(),
         apps: services.apps.store().clone(),
+        databases: services.databases.clone(),
         providers: services.providers.clone(),
         store,
     }));

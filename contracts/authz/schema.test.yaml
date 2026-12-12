@@ -115,6 +115,12 @@ relationships: |-
   node:signed_in_item#parent@node:projects
   node:signed_in_item#viewer@user:*
   node:private_sibling#parent@node:projects
+  node:public_db#parent@node:projects
+  node:public_db#public_schema_reader@anonymous:*
+  node:public_db_full_branch#parent@node:public_db
+  node:signed_in_db#parent@node:projects
+  node:signed_in_db#public_schema_reader@user:*
+  node:signed_in_db_full_branch#parent@node:signed_in_db
 assertions:
   assertTrue:
     - node:plan#share@user:mari
@@ -213,6 +219,9 @@ assertions:
     # Public project items: anyone (anonymous) or anyone signed in.
     - node:public_item#view@anonymous:any
     - node:signed_in_item#view@user:stranger
+    # Public project databases (card V-1b): non-inheriting public_schema_reader.
+    - node:public_db#read_public_schema@anonymous:any
+    - node:signed_in_db#read_public_schema@user:stranger
   assertFalse:
     - node:projects#view@user:jaan
     - node:plan#manage@user:jaan
@@ -310,3 +319,22 @@ assertions:
     - node:signed_in_item#view@anonymous:any
     - node:private_sibling#view@anonymous:any
     - node:private_sibling#view@user:stranger
+    # Public database reads (card V-1b): public_schema_reader never grants view or query_read on
+    # the database, never reaches branches through parent, and never reaches the project folder.
+    - node:public_db#view@anonymous:any
+    - node:public_db#query_read@anonymous:any
+    - node:public_db#view@user:stranger
+    - node:public_db#query_read@user:stranger
+    - node:signed_in_db#view@user:stranger
+    - node:signed_in_db#query_read@user:stranger
+    - node:signed_in_db#read_public_schema@anonymous:any
+    - node:public_db_full_branch#read_public_schema@anonymous:any
+    - node:public_db_full_branch#view@anonymous:any
+    - node:public_db_full_branch#query_read@anonymous:any
+    - node:public_db_full_branch#view@user:stranger
+    - node:public_db_full_branch#query_read@user:stranger
+    - node:signed_in_db_full_branch#read_public_schema@user:stranger
+    - node:signed_in_db_full_branch#view@user:stranger
+    - node:signed_in_db_full_branch#query_read@user:stranger
+    - node:projects#read_public_schema@anonymous:any
+    - node:projects#read_public_schema@user:stranger
