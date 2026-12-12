@@ -3578,6 +3578,7 @@ pub(crate) async fn gateway_metrics_and_rollback_watches_stay_in_their_tenant(h:
                     reason: RollbackReason::FailedCheck,
                     error_rate_before: None,
                     error_rate_after: None,
+                    claim: None,
                 }),
             },
         )
@@ -3611,6 +3612,48 @@ pub(crate) async fn gateway_metrics_and_rollback_watches_stay_in_their_tenant(h:
         (1, 2, Some(inst))
     );
 
+    // Kimi round 5: an automatic rollback whose claim is not the watch's (a tick whose claim
+    // ran out) is refused in the release, and nothing changes.
+    let refused = s
+        .release(
+            &ca,
+            deployment(app_a, Environment::Live, DeploymentState::Live),
+            Release {
+                kind: ReleaseKind::Rollback,
+                expected_live: Some(d2_id),
+                restored_from: Some(v1.version.id),
+                rollback_of: Some(d1_id),
+                approval_id: None,
+                migrations_applied: 0,
+                rollback: Some(RollbackDetails {
+                    reason: RollbackReason::ErrorRate,
+                    error_rate_before: Some(0.02),
+                    error_rate_after: Some(0.30),
+                    claim: Some(Uuid::now_v7()),
+                }),
+            },
+        )
+        .await;
+    match refused {
+        Err(crate::Error::Api(e)) => {
+            assert_eq!(e.code, crate::error::ErrorCode::Conflict);
+            assert_eq!(e.hint.as_deref(), Some(AUTO_ROLLBACK_CLAIM_LOST));
+        }
+        other => panic!("expected auto_rollback_claim_lost, got {other:?}"),
+    }
+    assert_eq!(
+        s.get_app(a, app_a)
+            .await
+            .unwrap()
+            .unwrap()
+            .live_deployment_id,
+        Some(d2_id)
+    );
+    assert_eq!(
+        s.get_rollback_watch(a, d2_id).await.unwrap().unwrap().state,
+        RollbackWatchState::Watching
+    );
+
     // Automatic rollback marks d2 `rolled_back`, resolves the watch `rolled_back`, and creates
     // no new watch for the rollback release.
     let d3 = deployment(app_a, Environment::Live, DeploymentState::Live);
@@ -3629,6 +3672,7 @@ pub(crate) async fn gateway_metrics_and_rollback_watches_stay_in_their_tenant(h:
                 reason: RollbackReason::ErrorRate,
                 error_rate_before: Some(0.02),
                 error_rate_after: Some(0.30),
+                claim: None,
             }),
         },
     )

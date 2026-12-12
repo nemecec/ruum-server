@@ -369,6 +369,12 @@ pub struct RollbackDetails {
     pub reason: RollbackReason,
     pub error_rate_before: Option<f64>,
     pub error_rate_after: Option<f64>,
+    /// The `claim_token` of the watch as the watcher's tick claimed it (`None`: a watch that
+    /// no tick claimed). An automatic release goes through only while the watch of the live
+    /// deployment still watches and still holds this token, checked under the release's locks,
+    /// so a tick whose claim ran out never rolls back over another tick's decision (Kimi round
+    /// 5). Not stored.
+    pub claim: Option<Uuid>,
 }
 
 /// How long after a publish the automatic rollback watches a new live deployment (15 minutes,
@@ -935,6 +941,7 @@ pub fn release_entries(
             reason: RollbackReason::Manual,
             error_rate_before: None,
             error_rate_after: None,
+            claim: None,
         });
         out.push((
             EventType::AppRolledBack,
@@ -1897,6 +1904,22 @@ pub(crate) fn auto_rollback_disabled() -> Error {
         .with_hint("auto_rollback_disabled"),
     )
 }
+
+/// `409 conflict` (hint `auto_rollback_claim_lost`) when an automatic rollback reaches the
+/// release but the watch of the live deployment no longer watches or another tick of the
+/// watcher took it over (card W-3c, Kimi round 5).
+pub(crate) fn auto_rollback_claim_lost() -> Error {
+    Error::Api(
+        crate::error::ApiError::new(
+            crate::error::ErrorCode::Conflict,
+            "another check of the automatic rollback decides",
+        )
+        .with_hint(AUTO_ROLLBACK_CLAIM_LOST),
+    )
+}
+
+/// The hint of [`auto_rollback_claim_lost`].
+pub const AUTO_ROLLBACK_CLAIM_LOST: &str = "auto_rollback_claim_lost";
 
 /// `409 conflict` when the site lock of a tenant stays taken (a site is written, or the
 /// garbage collection of static sites runs).

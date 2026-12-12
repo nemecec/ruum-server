@@ -1240,6 +1240,7 @@ async fn turning_the_setting_off_before_the_release_wins() {
                     reason: RollbackReason::ErrorRate,
                     error_rate_before: Some(0.0),
                     error_rate_after: Some(0.5),
+                    claim: None,
                 }),
             )
             .await
@@ -1611,4 +1612,170 @@ async fn a_tick_whose_claim_ran_out_never_rolls_back() {
         "{outcome:?}"
     );
     assert_ne!(w.live_id(app).await, Some(v2.id));
+}
+
+/// Kimi round 5: a tick that passed its own check of the claim, then stalled while another
+/// tick took the watch over (and maybe resolved it), cannot roll back: the release itself
+/// checks, under its locks, that the watch still watches and still holds the deciding tick's
+/// claim. The tick that holds the claim can.
+#[tokio::test]
+async fn the_release_refuses_a_tick_whose_claim_ran_out() {
+    let w = world().await;
+    let app = w.app("late-release").await;
+    let v1 = w.publish_static(app, "v1", "<h1>v1</h1>").await;
+    let v2 = w.publish_static(app, "v2", "<h1>v2</h1>").await;
+    let store = w.s.apps.store();
+    let app_row = store.get_app(w.team.id, app).await.unwrap().unwrap();
+    let prev = store
+        .get_deployment(w.team.id, app, v1.id)
+        .await
+        .unwrap()
+        .unwrap();
+    let now = crate::now();
+    let claim = |at: OffsetDateTime| {
+        let store = store.clone();
+        async move {
+            store
+                .claim_rollback_watches(
+                    at,
+                    at + WATCH_LEASE,
+                    MAX_WATCHES_PER_TENANT_PER_TICK,
+                    MAX_WATCHES_PER_TICK,
+                )
+                .await
+                .unwrap()
+                .into_iter()
+                .find(|x| x.deployment_id == v2.id)
+                .expect("claimed")
+        }
+    };
+    let release = |claim: Option<Uuid>| {
+        let (w, app_row, prev) = (&w, &app_row, &prev);
+        async move {
+            w.s.apps
+                .go_live_as(
+                    &app_actor_context(w.team.id, app),
+                    app_row,
+                    prev,
+                    ReleaseKind::Rollback,
+                    prev.version_id,
+                    None,
+                    false,
+                    Some(RollbackDetails {
+                        reason: RollbackReason::FailedCheck,
+                        error_rate_before: None,
+                        error_rate_after: None,
+                        claim,
+                    }),
+                )
+                .await
+        }
+    };
+    let lost = |r: Result<_>| match r {
+        Err(Error::Api(a)) => assert_eq!(a.hint.as_deref(), Some(store::AUTO_ROLLBACK_CLAIM_LOST)),
+        Err(e) => panic!("{e:?}"),
+        Ok(_) => panic!("the release went through"),
+    };
+    let stalled = claim(now).await;
+    let taken_over = claim(now + WATCH_LEASE).await;
+    // The stalled tick, after its own check, reaches the release: refused.
+    lost(release(stalled.claim_token).await);
+    lost(release(None).await);
+    assert_eq!(w.live_id(app).await, Some(v2.id));
+    // The other tick lets the watch pass: still refused, and the watch stays `passed`.
+    assert!(
+        store
+            .resolve_rollback_watch(
+                w.team.id,
+                v2.id,
+                taken_over.claim_token,
+                RollbackWatchState::Passed,
+                now,
+                None,
+                None,
+                None,
+            )
+            .await
+            .unwrap()
+    );
+    lost(release(stalled.claim_token).await);
+    lost(release(taken_over.claim_token).await);
+    assert_eq!(w.live_id(app).await, Some(v2.id));
+    let watch = store
+        .get_rollback_watch(w.team.id, v2.id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(watch.state, RollbackWatchState::Passed);
+    assert!(w.rolled_back_entries(app).await.is_empty());
+}
+
+/// Kimi round 5: the holder of the claim (and a watch no tick claimed, with no claim) rolls
+/// back through the same release check.
+#[tokio::test]
+async fn the_release_takes_the_holder_of_the_claim() {
+    let w = world().await;
+    for (name, claimed) in [("holder", true), ("unclaimed", false)] {
+        let app = w.app(name).await;
+        let v1 = w
+            .publish_static(app, &format!("{name}-v1"), "<h1>v1</h1>")
+            .await;
+        let v2 = w
+            .publish_static(app, &format!("{name}-v2"), "<h1>v2</h1>")
+            .await;
+        let store = w.s.apps.store();
+        let app_row = store.get_app(w.team.id, app).await.unwrap().unwrap();
+        let prev = store
+            .get_deployment(w.team.id, app, v1.id)
+            .await
+            .unwrap()
+            .unwrap();
+        let token = if claimed {
+            let now = crate::now();
+            store
+                .claim_rollback_watches(
+                    now,
+                    now + WATCH_LEASE,
+                    MAX_WATCHES_PER_TENANT_PER_TICK,
+                    MAX_WATCHES_PER_TICK,
+                )
+                .await
+                .unwrap()
+                .into_iter()
+                .find(|x| x.deployment_id == v2.id)
+                .expect("claimed")
+                .claim_token
+        } else {
+            None
+        };
+        let released =
+            w.s.apps
+                .go_live_as(
+                    &app_actor_context(w.team.id, app),
+                    &app_row,
+                    &prev,
+                    ReleaseKind::Rollback,
+                    prev.version_id,
+                    None,
+                    false,
+                    Some(RollbackDetails {
+                        reason: RollbackReason::FailedCheck,
+                        error_rate_before: None,
+                        error_rate_after: None,
+                        claim: token,
+                    }),
+                )
+                .await
+                .unwrap();
+        assert_eq!(w.live_id(app).await, Some(released.deployment.id));
+        assert_eq!(
+            store
+                .get_rollback_watch(w.team.id, v2.id)
+                .await
+                .unwrap()
+                .unwrap()
+                .state,
+            RollbackWatchState::RolledBack
+        );
+    }
 }

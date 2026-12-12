@@ -2160,6 +2160,26 @@ impl AppStore for PgAppStore {
         {
             return Err(auto_rollback_disabled());
         }
+        // An automatic rollback goes through only while the watch of the live deployment still
+        // watches and the tick that decided still holds its claim. The row stays locked until
+        // the switch marks it, so another tick can neither resolve it nor take it meanwhile
+        // (Kimi round 5).
+        if let Some(rb) = r.rollback.filter(|rb| rb.reason.is_automatic()) {
+            let held: Option<i32> = sqlx::query_scalar(
+                "select 1 from app_rollback_watches \
+                 where tenant_id = $1 and deployment_id = $2 and state = 'watching' \
+                   and claim_token is not distinct from $3 \
+                 for update",
+            )
+            .bind(tenant)
+            .bind(live)
+            .bind(rb.claim)
+            .fetch_optional(&mut *tx)
+            .await?;
+            if held.is_none() {
+                return Err(auto_rollback_claim_lost());
+            }
+        }
         let previous = match live {
             Some(p) => {
                 let v: Option<Option<Uuid>> = sqlx::query_scalar(
