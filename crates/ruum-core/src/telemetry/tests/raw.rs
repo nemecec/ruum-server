@@ -296,12 +296,36 @@ pub(super) async fn record_cases(store: Arc<dyn TelemetryStore>, pool: Option<Pg
     assert!(Visit::new(src, &u.to_string(), vid).is_err());
     assert!(
         f.copies
-            .hold_raw_copy(t, a, report, Some(crate::now() + Duration::days(31)))
+            .hold_raw_copy(
+                t,
+                a,
+                &subject,
+                report,
+                Some(crate::now() + Duration::days(31))
+            )
             .await
             .is_err()
     );
+    // Kimi review of G-4, round 4, finding 2: another person on the same visit (one browser,
+    // two accounts). The report holds only the reporter's keys.
+    let bystander = f.put(&src, &stranger, vid).await;
+    assert_eq!(bystander.len(), 1);
+    let until = std::time::Instant::now() + std::time::Duration::from_secs(90);
+    while !f.can_read(&src, &stranger, &bystander).await {
+        assert!(
+            std::time::Instant::now() < until,
+            "the other person's record did not arrive"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+    }
     f.copies
-        .hold_raw_copy(t, a, report, Some(crate::now() + Duration::days(4)))
+        .hold_raw_copy(
+            t,
+            a,
+            &subject,
+            report,
+            Some(crate::now() + Duration::days(4)),
+        )
         .await
         .unwrap();
     // A second visit on the same day gets no protection from the report.
@@ -337,7 +361,9 @@ pub(super) async fn record_cases(store: Arc<dyn TelemetryStore>, pool: Option<Pg
         );
     }
     let expired = crate::now() + Duration::days(2);
-    assert_eq!(f.copies.days.sweep(t, expired).await.unwrap(), 1);
+    // The unheld key of the second visit and the other person's key of the held visit go.
+    assert_eq!(f.copies.days.sweep(t, expired).await.unwrap(), 2);
+    assert!(!f.can_read(&src, &stranger, &bystander).await);
     assert!(
         f.copies
             .reveal_into_issue(t, a, &subject, &ids, &chosen)
@@ -351,10 +377,13 @@ pub(super) async fn record_cases(store: Arc<dyn TelemetryStore>, pool: Option<Pg
         ..report
     };
     f.copies
-        .hold_raw_copy(t, a, second, Some(expired + Duration::hours(1)))
+        .hold_raw_copy(t, a, &subject, second, Some(expired + Duration::hours(1)))
         .await
         .unwrap();
-    f.copies.hold_raw_copy(t, a, report, None).await.unwrap();
+    f.copies
+        .hold_raw_copy(t, a, &subject, report, None)
+        .await
+        .unwrap();
     assert_eq!(f.copies.days.sweep(t, expired).await.unwrap(), 0);
     assert_eq!(
         f.copies
