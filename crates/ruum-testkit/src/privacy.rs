@@ -1669,8 +1669,13 @@ impl Ctx {
 
     /// Makes a branch of `src` as `member` (`masked`, `schema_only` or `full`).
     pub async fn branch(&mut self, src: &Db, data: &str) -> Step<Db> {
+        self.branch_named(src, data, "branch").await
+    }
+
+    /// [`Ctx::branch`] with its own name suffix, for a case that makes two branches of one kind.
+    pub async fn branch_named(&mut self, src: &Db, data: &str, suffix: &str) -> Step<Db> {
         let spec = RequestSpec::post(self.path(src, "/branches"))
-            .json(json!({ "name": format!("{} {data} branch", self.case), "data": data }));
+            .json(json!({ "name": format!("{} {data} {suffix}", self.case), "data": data }));
         let res = self.send(Who::Member, src, spec).await?;
         want(&res, 202, None, &format!("createDatabaseBranch {data}"))?;
         let id = res
@@ -4067,9 +4072,9 @@ mod cases {
     pub fn query_public_branch_unreadable(c: &mut Ctx) -> F<'_> {
         Box::pin(async move {
             let f = c.fixture().await?;
-            let branch_before = c.branch(&f.db, "full").await?;
+            let branch_before = c.branch_named(&f.db, "full", "branch before").await?;
             publish_fixture_people(c, &f.db).await?;
-            let branch_after = c.branch(&f.db, "full").await?;
+            let branch_after = c.branch_named(&f.db, "full", "branch after").await?;
 
             let anon = c.w.a.principal(Who::Anonymous).clone();
             let outsider = c.w.b.principal(Who::Owner).clone();
@@ -4077,8 +4082,7 @@ mod cases {
 
             for br in [&branch_before, &branch_after] {
                 for who in [&anon, &outsider, &guest] {
-                    let res =
-                        send_public_query(c, who, &br.id, "select * from people").await?;
+                    let res = send_public_query(c, who, &br.id, "select * from people").await?;
                     want(&res, 404, Some("not_found"), "public query on full branch")?;
                 }
                 let auth_spec = RequestSpec::post(format!("/v1/databases/{}/query", br.id))
@@ -4087,7 +4091,12 @@ mod cases {
                 let res = client::send(&c.app, &auth_spec, &guest).await;
                 let found = leaks(&res, &c.all_markers());
                 ensure!(found.is_empty(), "guest query on branch leaked {found:?}");
-                want(&res, 404, Some("not_found"), "guest queryDatabase on branch")?;
+                want(
+                    &res,
+                    404,
+                    Some("not_found"),
+                    "guest queryDatabase on branch",
+                )?;
             }
             // Guest also gets 404 on authenticated `queryDatabase` on the live published DB.
             let live_spec = RequestSpec::post(format!("/v1/databases/{}/query", f.db.id))
@@ -4096,7 +4105,12 @@ mod cases {
             let res = client::send(&c.app, &live_spec, &guest).await;
             let found = leaks(&res, &c.all_markers());
             ensure!(found.is_empty(), "guest query on live db leaked {found:?}");
-            want(&res, 404, Some("not_found"), "guest queryDatabase on live db")?;
+            want(
+                &res,
+                404,
+                Some("not_found"),
+                "guest queryDatabase on live db",
+            )?;
             Ok(())
         })
     }

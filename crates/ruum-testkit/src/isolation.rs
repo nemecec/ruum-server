@@ -986,7 +986,12 @@ pub fn case(op: &str, w: &World) -> Option<IsolationCase> {
             "public database query: unpublished database of tenant A and mismatched tenant path \
              return 404 with no leak",
             vec![
-                Probe::new("B's owner, A's unpublished database", o, std_req(op, a), NotFound),
+                Probe::new(
+                    "B's owner, A's unpublished database",
+                    o,
+                    std_req(op, a),
+                    NotFound,
+                ),
                 Probe::new(
                     "B's owner, A's database under tenant B's path",
                     o,

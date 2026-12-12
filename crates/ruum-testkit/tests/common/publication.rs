@@ -40,7 +40,11 @@ async fn can(cx: &Ctx, subject: &SubjectRef, perm: &str, node: NodeId) -> Result
         .map_err(|e| Fail::Failed(format!("authz check failed: {e}")))
 }
 
-async fn can_read_public_schema(cx: &Ctx, subject: &SubjectRef, node: NodeId) -> Result<bool, Fail> {
+async fn can_read_public_schema(
+    cx: &Ctx,
+    subject: &SubjectRef,
+    node: NodeId,
+) -> Result<bool, Fail> {
     can(cx, subject, "read_public_schema", node).await
 }
 
@@ -770,8 +774,9 @@ pub fn cases() -> Vec<Case> {
                         &[202],
                     )
                     .await?;
-                let branch_before: NodeId = serde_json::from_value(br1["database"]["node"]["id"].clone())
-                    .map_err(|e| Fail::Failed(format!("branch_before id: {e}")))?;
+                let branch_before: NodeId =
+                    serde_json::from_value(br1["database"]["node"]["id"].clone())
+                        .map_err(|e| Fail::Failed(format!("branch_before id: {e}")))?;
                 for _ in 0..200 {
                     let s = cx
                         .ok(
@@ -842,8 +847,9 @@ pub fn cases() -> Vec<Case> {
                         &[202],
                     )
                     .await?;
-                let branch_after: NodeId = serde_json::from_value(br2["database"]["node"]["id"].clone())
-                    .map_err(|e| Fail::Failed(format!("branch_after id: {e}")))?;
+                let branch_after: NodeId =
+                    serde_json::from_value(br2["database"]["node"]["id"].clone())
+                        .map_err(|e| Fail::Failed(format!("branch_after id: {e}")))?;
                 for _ in 0..200 {
                     let s = cx
                         .ok(
@@ -893,7 +899,10 @@ pub fn cases() -> Vec<Case> {
                 ];
                 for (label, principal) in callers {
                     let res = cx
-                        .call(principal, RequestSpec::post(&pub_query_url).json(query_body.clone()))
+                        .call(
+                            principal,
+                            RequestSpec::post(&pub_query_url).json(query_body.clone()),
+                        )
                         .await?;
                     check!(
                         res.status.as_u16() == 200,
@@ -927,7 +936,10 @@ pub fn cases() -> Vec<Case> {
                         body["rows"][0][4] == json!({ "$ruum": "hidden", "class": "personal" }),
                         "{label}: unconfirmed must be hidden marker: {body}"
                     );
-                    check!(body["rows"][1][3].is_null(), "{label}: NULL stays NULL: {body}");
+                    check!(
+                        body["rows"][1][3].is_null(),
+                        "{label}: NULL stays NULL: {body}"
+                    );
                     let raw = res.text();
                     for leak in [
                         "alice@garden.test",
@@ -1050,7 +1062,8 @@ pub fn cases() -> Vec<Case> {
                 );
                 cx.refused(
                     Who::Anonymous,
-                    RequestSpec::post(&pub_query_url).json(json!({ "sql": "select id from plants" })),
+                    RequestSpec::post(&pub_query_url)
+                        .json(json!({ "sql": "select id from plants" })),
                     404,
                     &["not_found"],
                 )
@@ -1058,8 +1071,9 @@ pub fn cases() -> Vec<Case> {
                 let signed_res = cx
                     .call(
                         &owner_b,
-                        RequestSpec::post(&pub_query_url)
-                            .json(json!({ "sql": "select id, owner_email from plants order by id" })),
+                        RequestSpec::post(&pub_query_url).json(
+                            json!({ "sql": "select id, owner_email from plants order by id" }),
+                        ),
                     )
                     .await?;
                 check!(signed_res.status.as_u16() == 200, "{}", signed_res.text());
@@ -1086,7 +1100,8 @@ pub fn cases() -> Vec<Case> {
                 );
                 cx.refused_as(
                     &owner_b,
-                    RequestSpec::post(&pub_query_url).json(json!({ "sql": "select id from plants" })),
+                    RequestSpec::post(&pub_query_url)
+                        .json(json!({ "sql": "select id from plants" })),
                     404,
                     &["not_found"],
                 )
@@ -1172,7 +1187,8 @@ pub fn cases() -> Vec<Case> {
                 }
                 let r_vis = send_from("203.0.113.10:5001", None).await;
                 check!(
-                    r_vis.status().as_u16() == 429 && r_vis.headers().contains_key(header::RETRY_AFTER),
+                    r_vis.status().as_u16() == 429
+                        && r_vis.headers().contains_key(header::RETRY_AFTER),
                     "expected 429 + Retry-After for visitor limit, got {}",
                     r_vis.status()
                 );
@@ -1184,7 +1200,8 @@ pub fn cases() -> Vec<Case> {
                 // IP 3 hits the per-database limit (429 + Retry-After).
                 let r_db = send_from("203.0.113.12:5000", None).await;
                 check!(
-                    r_db.status().as_u16() == 429 && r_db.headers().contains_key(header::RETRY_AFTER),
+                    r_db.status().as_u16() == 429
+                        && r_db.headers().contains_key(header::RETRY_AFTER),
                     "expected 429 + Retry-After for database limit, got {}",
                     r_db.status()
                 );

@@ -246,8 +246,7 @@ impl PublicQueryLimiter {
             }
             // Check per-database budget while holding the visitor check outcome.
             let mut dbs = self.databases.lock().unwrap_or_else(|e| e.into_inner());
-            if let Some(wait) =
-                Self::peek_limited(&mut dbs, &(tenant, database), per_database, now)
+            if let Some(wait) = Self::peek_limited(&mut dbs, &(tenant, database), per_database, now)
             {
                 return Err((wait, "this public database is busy; too many queries"));
             }
@@ -475,13 +474,15 @@ mod tests {
         // Another database (db2) is unaffected for ip3.
         assert!(limiter.check(Some(ip3), None, t, db2, 2, 3, now).is_ok());
         // Signed-in user limit holds even when IP changes.
+        // (Fresh IPs: ip2 and ip3 already used their one request under a cap of 1.)
         let u = UserId::new();
-        assert!(limiter.check(Some(ip2), Some(u), t, db2, 1, 5, now).is_ok());
-        assert!(
-            limiter
-                .check(Some(ip3), Some(u), t, db2, 1, 5, now)
-                .is_err()
-        );
+        let ip4: IpAddr = "203.0.113.13".parse().unwrap();
+        let ip5: IpAddr = "203.0.113.14".parse().unwrap();
+        assert!(limiter.check(Some(ip4), Some(u), t, db2, 1, 5, now).is_ok());
+        let err = limiter
+            .check(Some(ip5), Some(u), t, db2, 1, 5, now)
+            .unwrap_err();
+        assert!(err.1.contains("visitor"), "got {err:?}");
         // After WINDOW passes, limits reset.
         assert!(
             limiter

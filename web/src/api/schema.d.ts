@@ -2619,6 +2619,44 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/v1/public/tenants/{tenant_id}/databases/{node_id}/query": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                tenant_id: components["parameters"]["TenantId"];
+                node_id: components["parameters"]["NodeId"];
+            };
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Run one read-only SQL query against a published database's public schema
+         * @description Read-only query path for a database listed in a project publication (`audience: public`
+         *     for anonymous or signed-in callers; `audience: signed_in` for any signed-in Ruum user;
+         *     design 9.9, card V-1b).
+         *
+         *     Public (`security: []`): anonymous visitors need no credentials; signed-in users may send
+         *     a bearer token or session cookie (required when the database is published only for
+         *     `signed_in`). Invalid credentials are refused with `401`. Every caller kind (anonymous,
+         *     signed-in outsider, guest or member of the tenant) gets the same public-schema-only view:
+         *     only tables and views explicitly listed in the publication's `public_schema` are visible
+         *     (unqualified names), all other tables, system catalogs (`pg_catalog`, `information_schema`,
+         *     `pg_*`, `sqlite_*`) and `ruum_*` schemas are refused, and `personal` and `secret` columns
+         *     always return the hidden-value marker (never plain text and never pseudonyms, so outsiders
+         *     cannot link records). Branches are never readable through this path. Enforces a short
+         *     statement timeout (at most 2 s), a low row cap (at most 100 rows), per-visitor and
+         *     per-database rate limits (visitor IPs are never stored in meters), and short response
+         *     caching.
+         */
+        post: operations["queryPublicDatabase"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/v1/databases/{node_id}/queries": {
         parameters: {
             query?: never;
@@ -4344,17 +4382,20 @@ export interface paths {
         get: operations["getProjectPublication"];
         /**
          * Make chosen parts of a project public
-         * @description "Make public" with a checklist (design 9.9). Writes a `viewer` grant to the audience
-         *     (`user:*` for `signed_in`, `anonymous:*` for `public`) on each chosen item only, never on
-         *     the folder, so sessions, agent memory, logs and report data stay private. Needs `manage`
-         *     on the project folder and on each item, the platform admin's approval of public apps for
-         *     the tenant (hint `public_apps_not_allowed`) and, in a team tenant, an owner or admin
-         *     (hint `tenant_admin_required`). Users only. Until restricted folders exist (decision 8,
-         *     decision 0009-10), only items that cannot have children can be public (a web app node);
-         *     folders, databases (which can have branch children), issues, repos, files, nodes outside
-         *     the project or mismatched kinds are refused with `422 validation_failed`,
-         *     `error.details.pointer` `/items/<n>`, hint `item_not_publishable`. Writes
-         *     `project.publication_changed`.
+         * @description "Make public" with a checklist (design 9.9). Writes a per-item public grant on each
+         *     chosen item only, never on the folder, so sessions, agent memory, logs and report data
+         *     stay private: `viewer` (`user:*` for `signed_in`, `anonymous:*` for `public`) on a
+         *     childless web app node (card V-1a), and the non-inheriting `public_schema_reader`
+         *     relation on a live database node (card V-1b; never reaches child branches and never
+         *     grants `view` or `query_read`). Needs `manage` on the project folder and on each item,
+         *     the platform admin's approval of public apps for the tenant (hint
+         *     `public_apps_not_allowed`) and, in a team tenant, an owner or admin (hint
+         *     `tenant_admin_required`). Users only. A `database` item needs a non-empty `public_schema`
+         *     of existing tables or views (`public.<table>` on Postgres, `main.<table>` on SQLite); a
+         *     database branch is refused. Until restricted folders exist (decision 8, decision 0009-10),
+         *     folders, issues, repos, files, database branches, nodes outside the project or mismatched
+         *     kinds are refused with `422 validation_failed`, `error.details.pointer` `/items/<n>`,
+         *     hint `item_not_publishable`. Writes `project.publication_changed`.
          */
         put: operations["updateProjectPublication"];
         post?: never;
@@ -6251,6 +6292,16 @@ export interface components {
             timeout_ms?: number;
             /** @description An approved `DatabaseApproval` for exactly this statement and these parameters. */
             approval_id?: components["schemas"]["Uuid"];
+        };
+        PublicQueryRequest: {
+            /** @description One read-only SQL query against tables and views in `public_schema` (unqualified names). Never build it from values; pass them in `params`. */
+            sql: string;
+            /** @description The values of the placeholders, in order. */
+            params?: unknown[];
+            /** @description Lower than the public row cap (100); the cap when missing. */
+            max_rows?: number;
+            /** @description Lower than the public statement timeout (2000 ms); the cap when missing. */
+            timeout_ms?: number;
         };
         ResultColumn: {
             name: string;
@@ -11353,6 +11404,40 @@ export interface operations {
             403: components["responses"]["PermissionDenied"];
             404: components["responses"]["NotFound"];
             409: components["responses"]["Conflict"];
+            422: components["responses"]["ValidationFailed"];
+            429: components["responses"]["RateLimited"];
+            503: components["responses"]["DatabaseNotReady"];
+            504: components["responses"]["StatementTimeout"];
+        };
+    };
+    queryPublicDatabase: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                tenant_id: components["parameters"]["TenantId"];
+                node_id: components["parameters"]["NodeId"];
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["PublicQueryRequest"];
+            };
+        };
+        responses: {
+            /** @description Query result rows (read-only, personal and secret columns hidden). */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["QueryResult"];
+                };
+            };
+            400: components["responses"]["QueryFailed"];
+            401: components["responses"]["Unauthenticated"];
+            404: components["responses"]["NotFound"];
             422: components["responses"]["ValidationFailed"];
             429: components["responses"]["RateLimited"];
             503: components["responses"]["DatabaseNotReady"];

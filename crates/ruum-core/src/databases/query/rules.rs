@@ -1481,7 +1481,11 @@ fn table_allowed(
             } else if !quoted && !*cq {
                 c.eq_ignore_ascii_case(name)
             } else {
-                let lhs = if *cq { c.as_str() } else { &c.to_ascii_lowercase() };
+                let lhs = if *cq {
+                    c.as_str()
+                } else {
+                    &c.to_ascii_lowercase()
+                };
                 let rhs = if quoted {
                     name
                 } else {
@@ -2652,7 +2656,13 @@ mod tests {
                 "expected refused: {sql}"
             );
         }
-        assert!(check_public_query(SQL, "pragma table_info('plants')", &allowed).is_err());
-        assert!(check_public_query(SQL, "select * from sqlite_master", &allowed).is_err());
+        assert!(
+            check_public_query(EngineKind::Sqlite, "pragma table_info('plants')", &allowed)
+                .is_err()
+        );
+        assert!(
+            check_public_query(EngineKind::Sqlite, "select * from sqlite_master", &allowed)
+                .is_err()
+        );
     }
 }
