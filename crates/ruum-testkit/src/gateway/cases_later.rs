@@ -905,7 +905,9 @@ pub fn cases() -> Vec<GatewayCase> {
                     );
                     let token = body["receipt_token"].as_str().unwrap_or("").to_string();
                     cx.secret(&token);
-                    let random = token.rsplit('_').next().unwrap_or("");
+                    // The random part follows the prefix; base64url may hold `_` itself, so
+                    // the part after the last `_` is not the random part.
+                    let random = token.strip_prefix("ruum_rcpt_").unwrap_or("");
                     gw_check!(
                         random.len() >= 22
                             && random
