@@ -152,7 +152,7 @@ admin tunnel open while it runs (`--no-tunnel` skips it). The command gets no va
 | `... up.sh --apply --restore-from <generation>` | The same, with Postgres restored from an older backup path (disaster-recovery test). |
 | `RUUM_STAGING_APPLY=yes deploy/staging/up.sh --apply --infra-only` | Only the plan, the checks, the apply, the talosconfig and the kubeconfig. |
 | `deploy/staging/ops/tunnel-setup.sh [--before-bootstrap]` | The admin tunnel: the key (only if missing), the `ruumtunnel` user on the build server, the host key, a test ("Admin access"). `--before-bootstrap` (up.sh runs it in a fresh create, before a missing bootstrap and before a new node's machine config): the test waits for the Talos API of new nodes and skips stg-1's Kubernetes API. |
-| `deploy/staging/release.sh <branch> [<sha>]` | The whole release of one commit of a work branch, from a checkout of that commit ("Releasing a commit", card REL-1): the commit checks, the push, ci of the branch, the fast-forward of main, ci and images of main (a dispatch of `images.yml` when no run comes), the platform step, the deploy and the staging checks. It stops at the first failure. |
+| `deploy/staging/release.sh <branch> [<sha>]` | The whole release of one commit of a work branch, from a checkout of that commit ("Releasing a commit", card REL-1): the commit checks, the push, ci and the image builds of the branch, the fast-forward of main, ci and images of main (a dispatch of `images.yml` when no run comes), the platform step, the deploy and the staging checks. It stops at the first failure. |
 | `deploy/staging/deploy.sh <sha>` | Deploys a green commit of main by digest: checks it on the Mac (`gh`), then writes a release request that the deploy controller checks again by itself (`cosign`, GitHub) and runs ("The deploy controller"); `--rollback` to go back to the previous release on purpose, `--rollback-older` stops with the admin path to go back further ("Going back past the previous release"); one deploy at a time (Lease `ruum/ruum-deploy`); `--acme zerossl` to switch the CA. |
 | `deploy/staging/status.sh [--checks]` | What exists, its price, orphans, nodes, pods, backups, deployed commit; with `--checks` also the smoke checks, Zitadel drift and the object storage check (`ruum-server storage-check` in the server pod: one blob and one static file written, read back, the file also through a signed link, and deleted; card S3-EP). |
 | `deploy/staging/status.sh --netpol` | The network policy probe (`ops/netpol-probe.sh`): an unknown pod reaches no platform port; ruum-server reaches only Postgres, SpiceDB HTTP, NATS and Mailpit; the edge reaches only ruum-server, Zitadel and the app gateway; the gateway reaches only the internal listener and Postgres among the platform ports; a sandbox (runtime class gvisor, `ruum-apps`) reaches only the egress proxy. A probe without an answer runs again (`NETPOL_PROBE_TRIES`, default 3); a path still without one is an `INFRA` line (the admin tunnel or the API, not a policy result). Every answer of every try counts: a wrong answer in a try that lost the tunnel is a `FAIL` even when a later try answers right. Exit 1 on a wrong answer (`FAIL`), else 2 on an `INFRA` line; 64 on a bad `NETPOL_PROBE_*` setting. Not read-only (a temporary namespace, ephemeral containers, a sandbox pod). |
@@ -291,7 +291,11 @@ the platform step installs the manifests and the deploy controller of this check
    gitleaks (Docker, the repository's `.gitleaks.toml`) exits 0. The script reads the exit status
    of gitleaks directly, never through a pipe.
 2. Push `<branch>`.
-3. Wait for the `ci` run of that push.
+3. Wait for the `ci` run of that push, then for the `images` run of that push: every job
+   `build <image> (no push)` must have run and passed (card OPS-7: run 27's main passed ci, but
+   two images did not compile). `images.yml` builds every image on each push of a branch named
+   `integ*`, `rel*`, `ops*` or `s3*`; on another branch it builds only when the branch changes a
+   file of the images, so the release of such a branch stops here.
 4. Fast-forward main to `<sha>` and push it. If main moved and cannot fast-forward, the script
    stops: rebase the branch and release again.
 5. Wait for the `ci` run of the push to main.
