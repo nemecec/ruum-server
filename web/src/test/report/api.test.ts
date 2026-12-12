@@ -6,11 +6,11 @@ import {
   HANDOFF_STATE_RE,
   readFragmentToken,
   receiptUrlForToken,
-  sanitizeRoute,
   summarizePreviewFields,
   validateAppOrigin,
   type ReportPreview,
 } from '../../pages/report/api'
+import { isReportPagePath, REPORT_PAGE_HEADERS, reportPageHeaders } from '../../../report-headers'
 
 describe('report origin helpers', () => {
   it('validates app origins and blocks open redirects and unsafe schemes', () => {
@@ -23,6 +23,10 @@ describe('report origin helpers', () => {
     expect(validateAppOrigin('https://garden.acme.ruumapps.net?x=1')).toEqual({ kind: 'invalid' })
     expect(validateAppOrigin('https://acme.content.ruumapps.net')).toEqual({ kind: 'invalid' })
     expect(validateAppOrigin('https://acme.content.ruumapps.localhost')).toEqual({ kind: 'invalid' })
+    // Staging's content domain sits under its own name (deploy/staging values.yaml hosts.content).
+    expect(validateAppOrigin('https://content.staging.ruumapps.net')).toEqual({ kind: 'invalid' })
+    expect(validateAppOrigin('https://acme.content.staging.ruumapps.net')).toEqual({ kind: 'invalid' })
+    expect(validateAppOrigin('https://content.ruumapps.net')).toEqual({ kind: 'invalid' })
     expect(validateAppOrigin('https://127.0.0.1')).toEqual({ kind: 'invalid' })
     expect(validateAppOrigin(window.location.origin)).toEqual({ kind: 'invalid' })
 
@@ -38,6 +42,9 @@ describe('report origin helpers', () => {
       host: 'k3m9q2xa--garden.acme.ruumapps.localhost',
     })
 
+    // Staging app hosts (`<app>.<tenant>.apps.staging.ruumapps.net`) stay trusted.
+    expect(validateAppOrigin('https://garden.acme.apps.staging.ruumapps.net')).toMatchObject({ kind: 'trusted' })
+
     // Custom domains require an explicit user confirmation before navigating.
     expect(validateAppOrigin('https://tracker.studiolinn.example')).toEqual({
       kind: 'confirm',
@@ -52,12 +59,6 @@ describe('report origin helpers', () => {
     expect(buildHandoffUrl('https://garden.acme.ruumapps.net', state)).toBe(
       `https://garden.acme.ruumapps.net/.ruum/v1/reports/handoff?state=${state}`,
     )
-  })
-
-  it('strips query strings and fragments from routes', () => {
-    expect(sanitizeRoute('/orders/42?token=secret#frag')).toBe('/orders/42')
-    expect(sanitizeRoute('https://evil.example/orders')).toBeUndefined()
-    expect(sanitizeRoute('')).toBeUndefined()
   })
 
   it('summarises preview fields and builds explicit per-field choices without wildcard include', () => {
@@ -108,6 +109,29 @@ describe('report origin helpers', () => {
     expect('*' in explicit).toBe(false)
   })
 
+  it('never shows or sends a field named "*" (the wildcard of the choices)', () => {
+    const preview: ReportPreview = {
+      raw_copy: true,
+      records_without_personal_fields: 0,
+      records: [
+        {
+          at: '2026-12-12T10:00:00Z',
+          level: 'error',
+          template: null,
+          personal_fields: [
+            { field: '*', value: 'everything' },
+            { field: 'email', value: 'helena@example.com' },
+          ],
+        },
+      ],
+    }
+    const summary = summarizePreviewFields(preview)
+    expect(summary.map((f) => f.field)).toEqual(['email'])
+    const forged = [...summary, { field: '*', values: ['x'], canInclude: true, recordCount: 1 }]
+    const explicit = buildExplicitChoices(forged, new Map([['*', 'include'], ['email', 'include']]))
+    expect(explicit).toEqual({ email: 'include' })
+  })
+
   it('keeps receipt tokens strictly in the URL fragment', () => {
     const token = 'test-receipt-token-in-the-fragment'
     const url = receiptUrlForToken(token)
@@ -117,5 +141,34 @@ describe('report origin helpers', () => {
     expect(parsed.hash).toBe(`#${token}`)
     expect(readFragmentToken(parsed.hash)).toBe(token)
     expect(readFragmentToken('#%E0%A4%A')).toBe('')
+  })
+})
+
+describe('report page headers on the Vite servers (report-headers.ts)', () => {
+  it('sets no-referrer and frame-ancestors on /report, /report/* and /r only', () => {
+    expect(isReportPagePath('/report')).toBe(true)
+    expect(isReportPagePath('/report/callback?code=x&state=y')).toBe(true)
+    expect(isReportPagePath('/r')).toBe(true)
+    expect(isReportPagePath('/r?x=1')).toBe(true)
+    expect(isReportPagePath('/reports')).toBe(false)
+    expect(isReportPagePath('/rx')).toBe(false)
+    expect(isReportPagePath('/assets/index.js')).toBe(false)
+    expect(isReportPagePath(undefined)).toBe(false)
+
+    const set = (url: string) => {
+      const headers: Record<string, string> = {}
+      let nextCalled = false
+      reportPageHeaders({ url }, { setHeader: (n: string, v: string) => (headers[n] = v) }, () => {
+        nextCalled = true
+      })
+      expect(nextCalled).toBe(true)
+      return headers
+    }
+    expect(set('/report/callback?code=abc&state=def')).toEqual({
+      'Referrer-Policy': 'no-referrer',
+      'Content-Security-Policy': "frame-ancestors 'none'",
+    })
+    expect(set('/r')).toEqual(REPORT_PAGE_HEADERS)
+    expect(set('/t/acme/issues')).toEqual({})
   })
 })

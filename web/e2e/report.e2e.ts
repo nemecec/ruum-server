@@ -40,8 +40,13 @@ test('receipt page against the real server rejects unknown fragment tokens witho
   const seenUrls: string[] = []
   page.on('request', (req) => seenUrls.push(req.url()))
 
-  await page.goto(`/r#${token}`)
+  const receiptResponse = await page.goto(`/r#${token}`)
+  // The Vite servers send the same page headers as Caddy (report-headers.ts).
+  expect(receiptResponse?.headers()['referrer-policy']).toBe('no-referrer')
+  expect(receiptResponse?.headers()['content-security-policy']).toBe("frame-ancestors 'none'")
   await expect(page.getByRole('heading', { name: "This link doesn't work", level: 1 })).toBeVisible()
+  // The token leaves the address bar at once.
+  await expect.poll(() => new URL(page.url()).hash).toBe('')
   await expect(page.locator('meta[name="referrer"]')).toHaveAttribute('content', 'no-referrer')
   // Token never appears in any outgoing network request URL.
   expect(seenUrls.some((u) => u.includes(token))).toBe(false)
@@ -176,13 +181,21 @@ test('full report and receipt flow strips callback code, sends explicit per-fiel
     })
   })
 
-  await page.goto(`/report/callback?code=${handoffCode}&state=${handoffState}`)
+  // No request of the callback page (its scripts, styles and API calls) carries the code in `Referer`.
+  const referers: string[] = []
+  page.on('request', (req) => {
+    const referer = req.headers()['referer']
+    if (referer) referers.push(referer)
+  })
+  const callbackResponse = await page.goto(`/report/callback?code=${handoffCode}&state=${handoffState}`)
+  expect(callbackResponse?.headers()['referrer-policy']).toBe('no-referrer')
   await expect(page.getByRole('heading', { name: 'Report a problem with Project tracker', level: 1 })).toBeVisible()
 
   // Handoff code and state must be removed from the address bar immediately.
   expect(new URL(page.url()).pathname).toBe('/report')
   expect(new URL(page.url()).search).toBe('')
   await expect(page.locator('meta[name="referrer"]')).toHaveAttribute('content', 'no-referrer')
+  expect(referers.filter((r) => r.includes(handoffCode))).toEqual([])
 
   // Preview and privacy disclosures are visible before sending.
   await expect(page.getByText('Ruum found 5 records of your visit. 1 of them holds personal details.')).toBeVisible()
@@ -213,7 +226,8 @@ test('full report and receipt flow strips callback code, sends explicit per-fiel
   await expect(page.getByRole('heading', { name: 'Your report: Hours form went blank after saving', level: 1 })).toBeVisible()
   expect(new URL(page.url()).pathname).toBe('/r')
   expect(new URL(page.url()).search).toBe('')
-  expect(new URL(page.url()).hash).toBe(`#${receiptToken}`)
+  // The token is read once and leaves the address (and the history entry) at once.
+  await expect.poll(() => new URL(page.url()).hash).toBe('')
   expect(resolvedCount).toBeGreaterThanOrEqual(1)
   await expect(page.getByRole('heading', { name: 'The team asks', level: 2 })).toBeVisible()
   await axe(page, 'receipt page with reveal request')

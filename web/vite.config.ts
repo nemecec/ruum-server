@@ -3,6 +3,7 @@ import react from '@vitejs/plugin-react'
 import type { Connect, Plugin, ProxyOptions } from 'vite'
 import { defineConfig } from 'vitest/config'
 import { mockAuth } from './mock-auth.ts'
+import { reportPageHeaders } from './report-headers.ts'
 
 // Two ways to run the UI:
 //
@@ -82,10 +83,21 @@ function webVersion(): Plugin {
   }
 }
 
+/**
+ * `Referrer-Policy: no-referrer` and `frame-ancestors 'none'` on `/report`, `/report/*` and `/r` in
+ * the dev and preview servers, as Caddy does (report-headers.ts).
+ */
+function reportHeaders(): Plugin {
+  const serve = (server: { middlewares: Connect.Server }) => {
+    server.middlewares.use(reportPageHeaders)
+  }
+  return { name: 'ruum-report-headers', configureServer: serve, configurePreviewServer: serve }
+}
+
 export default defineConfig(({ mode }) => {
   const mock = mode === 'mock'
   return {
-    plugins: [react(), webVersion(), ...(mock ? [mockAuth()] : [])],
+    plugins: [react(), webVersion(), reportHeaders(), ...(mock ? [mockAuth()] : [])],
     server: {
       port,
       strictPort: true,

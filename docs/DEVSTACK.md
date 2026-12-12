@@ -152,7 +152,9 @@ The report widget button in `/.ruum/v1/script.js` stays **off by default**
    - `RUUM_GATEWAY_REPORTS_WIDGET_ENABLED=on`
    - `RUUM_GATEWAY_REPORT_ORIGIN=https://ruum.localhost` (or `http://localhost:5173` when you use
      Vite directly; Vite also proxies `/.ruum-report/*` to `RUUM_GATEWAY_URL`, default
-     `http://127.0.0.1:8494`)
+     `http://127.0.0.1:8494`, and sends the same `Referrer-Policy` and `frame-ancestors` headers
+     on `/report`, `/report/*` and `/r` as Caddy, `web/report-headers.ts`). Prefer
+     `https://ruum.localhost`: Safari refuses the `__Host-` state cookie on `http://localhost`.
    - `RUUM_GATEWAY_TELEMETRY_TOKEN_FILE=<path to the token file>`
    Without the token file the report paths answer `503` (fail closed).
 3. Recreate Caddy after a change of `deploy/dev/caddy/Caddyfile`

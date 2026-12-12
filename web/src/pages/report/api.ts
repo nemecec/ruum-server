@@ -88,12 +88,20 @@ export const REPORT_STATE_COOKIE = '__Host-ruum_report_state'
 export const REPORT_CSRF_HEADER = 'Ruum-Report-Csrf'
 /** Crockford base32 reference of a `5xx` server error (card ERR-1). */
 export const ERROR_REFERENCE_RE = /^[0-9A-HJKMNP-TV-Z]{10}$/
+/** The wildcard key of the report choices object: never shown and never sent by this page. */
+const WILDCARD_FIELD = '*'
 /** Handoff state format (`contracts/apps/gateway.openapi.yaml`). */
 export const HANDOFF_STATE_RE = /^[A-Za-z0-9_-]{32,64}$/
 
 /** A known Ruum apps subdomain (`<app>.<tenant>.ruumapps.net` or `.ruumapps.localhost`, never `content`). */
 const RUUM_APPS_HOST_RE = /^[a-z0-9-]+(?:\.[a-z0-9-]+)+\.(?:ruumapps\.net|ruumapps\.localhost)$/i
-const CONTENT_HOST_RE = /\.content\.ruumapps\.(?:net|localhost)$/i
+/**
+ * A content host under the Ruum apps domains: a `content` label at any position, so
+ * `<tenant>.content.ruumapps.net` and staging's `content.staging.ruumapps.net` and
+ * `<tenant>.content.staging.ruumapps.net` too. `content` is a reserved tenant and app slug
+ * (`ruum-core` apps/slugs.rs), so no app host has that label.
+ */
+const CONTENT_HOST_RE = /(?:^|\.)content\.(?:[a-z0-9-]+\.)*ruumapps\.(?:net|localhost)$/i
 const IPV4_RE = /^\d{1,3}(?:\.\d{1,3}){3}$/
 
 export type AppOriginCheck =
@@ -170,14 +178,6 @@ export function buildHandoffUrl(appOrigin: string, state: string): string {
   return `${appOrigin}/.ruum/v1/reports/handoff?state=${encodeURIComponent(state)}`
 }
 
-/** Removes any query string or fragment from a route path and caps its length at 500 characters. */
-export function sanitizeRoute(raw: string | null | undefined): string | undefined {
-  if (!raw) return undefined
-  const cut = raw.trim().split(/[?#]/)[0]?.trim() ?? ''
-  if (!cut || !cut.startsWith('/')) return undefined
-  return cut.slice(0, 500)
-}
-
 /** A short browser family and major version (avoids sending the full user-agent string). */
 export function shortBrowserLabel(ua: string = typeof navigator === 'undefined' ? '' : navigator.userAgent): string | undefined {
   const edge = /Edg\/(\d+)/.exec(ua)
@@ -191,18 +191,19 @@ export function shortBrowserLabel(ua: string = typeof navigator === 'undefined' 
   return undefined
 }
 
-/** Collects the visible Details object that the reporter sees and may remove before sending. */
-export function detectReportContext(opts: { route?: string | null; appVersion?: string | null } = {}): ReportContext {
+/**
+ * Collects the visible Details object that the reporter sees and may remove before sending: only
+ * what this page measures itself (browser family and window size). The page takes no route,
+ * version or error reference from its link: a crafted link could make them look like facts that
+ * Ruum collected (review of U-4b).
+ */
+export function detectReportContext(): ReportContext {
   const out: ReportContext = {}
-  const route = sanitizeRoute(opts.route)
-  if (route) out.route = route
   const browser = shortBrowserLabel()
   if (browser) out.browser = browser
   if (typeof window !== 'undefined' && window.innerWidth > 0 && window.innerHeight > 0) {
     out.screen = `${Math.round(window.innerWidth)}x${Math.round(window.innerHeight)}`
   }
-  const version = opts.appVersion?.trim()
-  if (version) out.app_version = version.slice(0, 100)
   return out
 }
 
@@ -255,6 +256,9 @@ export function summarizePreviewFields(preview: ReportPreview): PreviewFieldSumm
   for (const rec of preview.records) {
     const seenInRecord = new Set<string>()
     for (const pf of rec.personal_fields) {
+      // `"*"` is the wildcard of the choices object (P-201); the core never names a field so, and
+      // a field with that name is never shown or sent.
+      if (pf.field === WILDCARD_FIELD) continue
       let entry = map.get(pf.field)
       if (!entry) {
         entry = { values: new Set(), canInclude: false, recordCount: 0 }
@@ -289,6 +293,7 @@ export function buildExplicitChoices(
 ): Record<string, ReportChoice> {
   const out = new Map<string, ReportChoice>()
   for (const f of fields) {
+    if (f.field === WILDCARD_FIELD) continue
     const picked = chosen.get(f.field) ?? 'pseudonymise'
     out.set(f.field, picked === 'include' && !f.canInclude ? 'pseudonymise' : picked)
   }

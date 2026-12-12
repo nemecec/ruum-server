@@ -4,12 +4,14 @@
 // Runs on the platform origin in a top-level window so app code can never script the consent
 // step or read the reporter's personal values. Handles:
 // 1. Handoff initiation from `?app_origin=<origin>` (known Ruum app hosts proceed at once;
-//    custom domains ask confirmation so arbitrary origins are never a silent open redirect).
+//    custom domains ask confirmation so arbitrary origins are never a silent open redirect). No
+//    other query parameter is read: a crafted link must not prefill facts (route, version, error
+//    reference) that would look collected by Ruum.
 // 2. Callback redemption (`/report/callback?code=...&state=...`): strips `code` and `state` from
 //    the address bar immediately, sends `no-referrer`, and redeems the one-time code via
 //    `POST /.ruum-report/v1/session`.
 // 3. Preview (`GET /.ruum-report/v1/preview`), per-field privacy choices (explicit per shown
-//    field, never `"*": "include"`), explicit notice that screenshots/drawings are not stored
+//    field, never `"*": "include"`; records are sent only after a preview was shown), explicit notice that screenshots/drawings are not stored
 //    yet and that backend records of the visit's traces may carry stand-ins for other people's
 //    fields, and submission (`POST /.ruum-report/v1/reports`).
 // 4. Confirmation handling both receipt shapes (`issue_id` for reporters who can see the issue;
@@ -62,7 +64,6 @@ import {
   HANDOFF_STATE_RE,
   previewAppReport,
   receiptUrlForToken,
-  sanitizeRoute,
   setHandoffStateCookie,
   summarizePreviewFields,
   useNoReferrer,
@@ -73,44 +74,6 @@ import {
   type ReportPreview,
   type ReportSession,
 } from './api'
-
-const HANDOFF_CTX_KEY = 'ruum.report.handoffCtx'
-
-type StoredHandoffCtx = {
-  route?: string
-  appVersion?: string
-  errorReference?: string
-}
-
-function saveHandoffCtx(ctx: StoredHandoffCtx): void {
-  try {
-    if (ctx.route || ctx.appVersion || ctx.errorReference) {
-      sessionStorage.setItem(HANDOFF_CTX_KEY, JSON.stringify(ctx))
-    } else {
-      sessionStorage.removeItem(HANDOFF_CTX_KEY)
-    }
-  } catch {
-    // Storage may be unavailable in private browsing; details still include browser and screen.
-  }
-}
-
-function takeHandoffCtx(): StoredHandoffCtx {
-  try {
-    const raw = sessionStorage.getItem(HANDOFF_CTX_KEY)
-    sessionStorage.removeItem(HANDOFF_CTX_KEY)
-    if (!raw) return {}
-    const parsed = JSON.parse(raw) as Record<string, unknown>
-    const route = typeof parsed.route === 'string' ? sanitizeRoute(parsed.route) : undefined
-    const appVersion = typeof parsed.appVersion === 'string' ? parsed.appVersion.trim().slice(0, 100) : undefined
-    const errorReference =
-      typeof parsed.errorReference === 'string' && ERROR_REFERENCE_RE.test(parsed.errorReference.trim())
-        ? parsed.errorReference.trim()
-        : undefined
-    return { route, appVersion, errorReference }
-  } catch {
-    return {}
-  }
-}
 
 function subscribeOnline(onChange: () => void) {
   window.addEventListener('online', onChange)
@@ -131,13 +94,13 @@ function useOnline(): boolean {
 
 type PageState =
   | { step: 'guide' }
-  | { step: 'confirmOrigin'; origin: string; host: string; ctx: StoredHandoffCtx }
+  | { step: 'confirmOrigin'; origin: string; host: string }
   | { step: 'starting' }
   | { step: 'redeeming' }
   | { step: 'ended'; appName?: string }
   | { step: 'rateLimited' }
   | { step: 'failed'; error: unknown }
-  | { step: 'ready'; session: ReportSession; initialCtx: StoredHandoffCtx }
+  | { step: 'ready'; session: ReportSession }
   | { step: 'done'; appName: string; receipt: AppReportReceipt }
 
 export function ReportPage() {
@@ -151,15 +114,7 @@ export function ReportPage() {
     if (!appOrigin) return { step: 'guide' }
     const check = validateAppOrigin(appOrigin)
     if (check.kind === 'invalid') return { step: 'guide' }
-    const ctx: StoredHandoffCtx = {
-      route: sanitizeRoute(params.get('route')),
-      appVersion: params.get('app_version')?.trim().slice(0, 100) || undefined,
-      errorReference:
-        params.get('error_reference') && ERROR_REFERENCE_RE.test(params.get('error_reference')!.trim())
-          ? params.get('error_reference')!.trim()
-          : undefined,
-    }
-    if (check.kind === 'confirm') return { step: 'confirmOrigin', origin: check.origin, host: check.host, ctx }
+    if (check.kind === 'confirm') return { step: 'confirmOrigin', origin: check.origin, host: check.host }
     return { step: 'starting' }
   })
 
@@ -175,8 +130,7 @@ export function ReportPage() {
     }
   }, [])
 
-  const beginHandoff = useCallback((origin: string, ctx: StoredHandoffCtx) => {
-    saveHandoffCtx(ctx)
+  const beginHandoff = useCallback((origin: string) => {
     const handoffState = generateHandoffState()
     setHandoffStateCookie(handoffState)
     browser.assign(buildHandoffUrl(origin, handoffState))
@@ -190,7 +144,6 @@ export function ReportPage() {
       const params = new URLSearchParams(location.search)
       const code = params.get('code') ?? ''
       const handoffState = params.get('state') ?? ''
-      const initialCtx = takeHandoffCtx()
 
       // Remove `code` and `state` from the URL immediately (backlog P-201).
       if (typeof window !== 'undefined' && window.location.pathname.startsWith('/report') && window.location.search) {
@@ -206,7 +159,7 @@ export function ReportPage() {
 
       void createReportSession(code, handoffState).then(
         (session) => {
-          if (mountedRef.current) setState({ step: 'ready', session, initialCtx })
+          if (mountedRef.current) setState({ step: 'ready', session })
         },
         (err) => {
           clearHandoffStateCookie()
@@ -232,15 +185,7 @@ export function ReportPage() {
       const params = new URLSearchParams(location.search)
       const check = validateAppOrigin(params.get('app_origin'))
       if (check.kind === 'trusted') {
-        const ctx: StoredHandoffCtx = {
-          route: sanitizeRoute(params.get('route')),
-          appVersion: params.get('app_version')?.trim().slice(0, 100) || undefined,
-          errorReference:
-            params.get('error_reference') && ERROR_REFERENCE_RE.test(params.get('error_reference')!.trim())
-              ? params.get('error_reference')!.trim()
-              : undefined,
-        }
-        beginHandoff(check.origin, ctx)
+        beginHandoff(check.origin)
       } else {
         setState({ step: 'guide' })
       }
@@ -275,7 +220,7 @@ export function ReportPage() {
                     onClick={() => {
                       startedRef.current = true
                       setState({ step: 'starting' })
-                      beginHandoff(state.origin, state.ctx)
+                      beginHandoff(state.origin)
                     }}
                   >
                     {t('report.confirmOrigin.continue')}
@@ -327,7 +272,6 @@ export function ReportPage() {
           {state.step === 'ready' && (
             <ReportForm
               session={state.session}
-              initialCtx={state.initialCtx}
               onEnded={() => setState({ step: 'ended', appName: state.session.app_name })}
               onRateLimited={() => setState({ step: 'rateLimited' })}
               onDone={(receipt) => setState({ step: 'done', appName: state.session.app_name, receipt })}
@@ -343,13 +287,11 @@ export function ReportPage() {
 
 function ReportForm({
   session,
-  initialCtx,
   onEnded,
   onRateLimited,
   onDone,
 }: {
   session: ReportSession
-  initialCtx: StoredHandoffCtx
   onEnded: () => void
   onRateLimited: () => void
   onDone: (receipt: AppReportReceipt) => void
@@ -359,13 +301,10 @@ function ReportForm({
   const [descriptionError, setDescriptionError] = useState<string>()
   const [email, setEmail] = useState('')
   const [emailError, setEmailError] = useState<string>()
-  const [errorRef, setErrorRef] = useState(initialCtx.errorReference ?? '')
+  const [errorRef, setErrorRef] = useState('')
   const [errorRefError, setErrorRefError] = useState<string>()
 
-  const context = useMemo<ReportContext>(
-    () => detectReportContext({ route: initialCtx.route, appVersion: initialCtx.appVersion }),
-    [initialCtx.route, initialCtx.appVersion],
-  )
+  const context = useMemo<ReportContext>(() => detectReportContext(), [])
   const hasContext = Object.keys(context).length > 0
   const [includeContext, setIncludeContext] = useState(hasContext)
   const [attachLogs, setAttachLogs] = useState(true)
@@ -485,6 +424,10 @@ function ReportForm({
       return
     }
 
+    // Records go only with a preview the reporter has seen (fail closed: without one the gateway
+    // would attach records with default choices the reporter never saw).
+    if (attachLogs && !preview) return
+
     setBusy(true)
     try {
       const explicitChoices = attachLogs && fields.length > 0 ? buildExplicitChoices(fields, chosen) : undefined
@@ -514,10 +457,8 @@ function ReportForm({
   }
 
   const contextParts: string[] = []
-  if (context.route) contextParts.push(t('report.details.page', { route: context.route }))
   if (context.browser) contextParts.push(context.browser)
   if (context.screen) contextParts.push(context.screen)
-  if (context.app_version) contextParts.push(t('report.details.version', { version: context.app_version }))
 
   return (
     <Stack as="form" gap={5} noValidate onSubmit={(e) => void submit(e)}>
@@ -642,7 +583,12 @@ function ReportForm({
                   {previewLoading && <Skeleton lines={3} label={t('report.records.loading')} />}
 
                   {!previewLoading && previewError !== undefined && (
-                    <ErrorNote error={previewError} onRetry={() => loadPreview()} />
+                    <Stack gap={2}>
+                      <ErrorNote error={previewError} onRetry={() => loadPreview()} />
+                      <Text size="sm" tone="muted">
+                        {t('report.records.previewNeeded')}
+                      </Text>
+                    </Stack>
                   )}
 
                   {!previewLoading && preview && (
@@ -815,7 +761,7 @@ function ReportForm({
             <Button
               type="submit"
               variant="primary"
-              disabled={busy || !online || (attachLogs && previewLoading)}
+              disabled={busy || !online || (attachLogs && (previewLoading || !preview))}
               busy={busy}
             >
               {busy ? t('report.sending') : t('report.send')}

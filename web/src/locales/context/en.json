@@ -9244,11 +9244,6 @@
       "tone": "calm",
       "maxLength": 20
     },
-    "report.details.page": {
-      "description": "Report page: route part of the Details line ({route} is the path without query string).",
-      "tone": "calm",
-      "maxLength": 30
-    },
     "report.details.remove": {
       "description": "Report page: accessible label for the Remove button on the Details attachment row.",
       "tone": "calm",
@@ -9256,11 +9251,6 @@
     },
     "report.details.removed": {
       "description": "Report page: collapsed row text after the reporter removes Details.",
-      "tone": "calm",
-      "maxLength": 30
-    },
-    "report.details.version": {
-      "description": "Report page: app version part of the Details line ({version}).",
       "tone": "calm",
       "maxLength": 30
     },
@@ -9468,6 +9458,11 @@
       "description": "Report page: accessible label for the expandable list of candidate records.",
       "tone": "calm",
       "maxLength": 40
+    },
+    "report.records.previewNeeded": {
+      "description": "Report page: shown under the error when the preview of the visit's records failed to load. The Send button stays off until a preview loads or the reporter removes the records (nothing is sent unseen).",
+      "tone": "calm",
+      "maxLength": 150
     },
     "report.records.remove": {
       "description": "Report page: accessible label for the Remove button on the Records attachment row.",

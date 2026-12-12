@@ -3,12 +3,15 @@
 // Public, reduced shell, no sign-in required. Reads the receipt token strictly from the URL
 // fragment (`#`), sends it only in POST bodies (`resolveIssueReceipt`, `decideIssueReveal`),
 // never puts it in a URL path, query string, `document.title`, or log, and sets `no-referrer`.
+// The page keeps the token in memory and at once replaces the address with a bare `/r`, so the
+// token is not kept in the browser history for the receipt's lifetime (review of U-4b): the link
+// in the email or the one the reporter saved still opens the receipt later.
 // Shows the report's status stepper, any open reveal requests from the team (with Allow / Don't
 // allow per field), and the reporter's current choices (with "Allow after all" while the raw
 // copy hold is active).
 
 import { useCallback, useEffect, useState } from 'react'
-import { useLocation } from 'react-router'
+import { useLocation, useNavigate } from 'react-router'
 import { RuumApiError } from '../../api/client'
 import { formatDay, formatWhen } from '../../components/format'
 import { t } from '../../i18n'
@@ -83,9 +86,20 @@ function decisionErrorText(err: unknown): string | undefined {
 
 export function ReceiptPage() {
   useNoReferrer()
-  // The token stays in the URL fragment only: never in a URL path or query, never logged.
+  // The token comes from the URL fragment only: never from a URL path or query, never logged.
   const { hash } = useLocation()
-  const token = readFragmentToken(hash)
+  const navigate = useNavigate()
+  const [token, setToken] = useState(() => readFragmentToken(hash))
+  const [tokenHash, setTokenHash] = useState(hash)
+  // Another receipt link opened in this tab (a new fragment) replaces the token.
+  if (hash && hash !== tokenHash) {
+    setTokenHash(hash)
+    setToken(readFragmentToken(hash))
+  }
+  useEffect(() => {
+    // The address loses the fragment without a new history entry.
+    if (hash) navigate({ pathname: '/r', search: '', hash: '' }, { replace: true })
+  }, [hash, navigate])
   const validToken = token.length >= 20 && token.length <= 200
 
   const [state, setState] = useState<ReceiptState>(validToken ? { step: 'loading' } : { step: 'notFound' })

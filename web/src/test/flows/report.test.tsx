@@ -52,19 +52,17 @@ describe('report page (/report and /report/callback, card U-4b)', () => {
     expect(document.cookie).toContain(`${REPORT_STATE_COOKIE}=`)
   })
 
-  it('auto-starts handoff for trusted Ruum app origins and strips query strings from route context', async () => {
+  it('auto-starts handoff for trusted Ruum app origins and takes no other facts from the link', async () => {
     db.signedIn = false
     const { assign } = renderApp(
-      '/report?app_origin=https://garden.acme.ruumapps.net&route=%2Forders%3Fsecret%3D1%23top',
+      '/report?app_origin=https://garden.acme.ruumapps.net&route=%2Forders&app_version=9.9&error_reference=7K3Q9M2X4B',
     )
     await waitFor(() => expect(assign).toHaveBeenCalledTimes(1))
     expect(assign.mock.calls[0][0]).toMatch(
       /^https:\/\/garden\.acme\.ruumapps\.net\/\.ruum\/v1\/reports\/handoff\?state=[A-Za-z0-9_-]{32,64}$/,
     )
-    const saved = sessionStorage.getItem('ruum.report.handoffCtx') ?? ''
-    expect(saved).toContain('/orders')
-    expect(saved).not.toContain('secret')
-    expect(saved).not.toContain('top')
+    // A crafted link cannot prefill route, version or error reference (review of U-4b).
+    expect(sessionStorage.length).toBe(0)
   })
 
   it('redeems handoff code, removes code from URL, previews choices, submits without screenshots, and opens the receipt', async () => {
@@ -223,15 +221,50 @@ describe('report page (/report and /report/callback, card U-4b)', () => {
     renderApp(`/report/callback?code=${DEMO_REPORT_CODE}&state=${DEMO_REPORT_STATE}`)
     expect(await screen.findByRole('heading', { name: 'Too many reports', level: 1 })).toBeInTheDocument()
   })
+
+  it('sends no records the reporter has not seen when the preview fails (fails closed)', async () => {
+    db.signedIn = false
+    setStateCookie()
+    server.use(
+      http.get('/.ruum-report/v1/preview', () =>
+        HttpResponse.json({ error: { code: 'internal', message: 'Preview failed.' } }, { status: 500 }),
+      ),
+    )
+    const { user } = renderApp(`/report/callback?code=${DEMO_REPORT_CODE}&state=${DEMO_REPORT_STATE}`)
+    expect(await screen.findByRole('heading', { name: 'Report a problem with Garden planner', level: 1 })).toBeInTheDocument()
+    expect(
+      await screen.findByText(
+        'Ruum sends the records of your visit only after you have seen them. Try again, or remove the records to send the report without them.',
+      ),
+    ).toBeInTheDocument()
+    // No details prefilled from the link: the error reference starts empty.
+    expect(screen.getByLabelText('Error reference (optional)')).toHaveValue('')
+
+    await user.type(screen.getByLabelText('What were you doing, and what went wrong?'), 'Page froze.')
+    const send = screen.getByRole('button', { name: 'Send report' })
+    expect(send).toBeDisabled()
+    expect(mockReportState().filed).toHaveLength(0)
+
+    await user.click(screen.getByRole('button', { name: 'Remove records of this visit' }))
+    expect(send).toBeEnabled()
+    await user.click(send)
+    expect(await screen.findByRole('heading', { name: 'Thanks, your report is in', level: 1 })).toBeInTheDocument()
+    expect(mockReportState().filed).toHaveLength(1)
+    expect(mockReportState().filed[0].attachLogs).toBe(false)
+  })
 })
 
 describe('receipt page (/r#token) and reveal requests (X-2, card U-4b)', () => {
   it('resolves a receipt from the URL fragment without sending cookies, tenant headers, or token in any URL', async () => {
     db.signedIn = false
     const seen = recordRequests()
-    const { user } = renderApp(`/r#${demoReceiptToken}`)
+    const { user, router } = renderApp(`/r#${demoReceiptToken}`)
 
     expect(await screen.findByRole('heading', { name: 'Your report: Plant notes did not save', level: 1 })).toBeInTheDocument()
+    // The token leaves the address at once, by a replace, so no history entry keeps it.
+    expect(router.state.location.pathname).toBe('/r')
+    expect(router.state.location.hash).toBe('')
+    expect(router.state.historyAction).toBe('REPLACE')
     expect(document.head.querySelector('meta[name="referrer"]')?.getAttribute('content')).toBe('no-referrer')
     expect(screen.queryByRole('navigation', { name: 'Main' })).not.toBeInTheDocument()
 
