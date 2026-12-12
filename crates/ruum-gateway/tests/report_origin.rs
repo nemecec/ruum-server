@@ -492,3 +492,47 @@ async fn a_signed_in_outsider_reports_on_a_public_app() {
         "the outsider's report was filed as an anonymous visit"
     );
 }
+
+/// Kimi's review of G-4 round 2, finding 1: a signed-in visitor of a public app counts in the
+/// app's bucket, and the visitor's own bucket follows the person, not the app session (a new
+/// sign-in gives no new allowance).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn signed_in_visitors_of_a_public_app_count_in_its_limits() {
+    let w = World::with(Opts {
+        report_limits: Some(ReportLimits {
+            reports_per_visitor: 1,
+            reports_per_app: 2,
+            ..ReportLimits::default()
+        }),
+        ..Opts::default()
+    })
+    .await
+    .unwrap();
+    let (a, host) = public_app(&w, "plaza", "board").await;
+    let elsewhere = w.seed_tenant("globex").await.unwrap();
+    let outsider = w.seed_user(&elsewhere, "ines").await.unwrap();
+    let (cookies, _) = signed_in(&w, &outsider, &host).await;
+    let (report, csrf, _) = report_session(&w, &host, &cookies).await;
+    let r = file(&w, &report, &csrf, &[("description", "first")]).await;
+    assert_eq!(r.status, 201, "{}", r.text());
+    // A new app session of the same person: the person's allowance is spent.
+    let (cookies, _) = signed_in(&w, &outsider, &host).await;
+    let (report, csrf, _) = report_session(&w, &host, &cookies).await;
+    let r = file(&w, &report, &csrf, &[("description", "second")]).await;
+    assert_eq!(r.status, 429, "{}", r.text());
+    // An anonymous visitor files the app's second report; then the app's bucket is full for a
+    // signed-in person too.
+    let (report, csrf, _) = report_session(&w, &host, "").await;
+    assert_eq!(
+        file(&w, &report, &csrf, &[("description", "third")])
+            .await
+            .status,
+        201
+    );
+    let other = w.seed_user(&elsewhere, "olev").await.unwrap();
+    let (cookies, _) = signed_in(&w, &other, &host).await;
+    let (report, csrf, _) = report_session(&w, &host, &cookies).await;
+    let r = file(&w, &report, &csrf, &[("description", "fourth")]).await;
+    assert_eq!(r.status, 429, "{}", r.text());
+    assert_eq!(w.app_reports(&a).await.unwrap().len(), 2);
+}

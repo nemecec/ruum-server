@@ -611,8 +611,19 @@ impl IssueService {
             .map(|(f, _)| f.clone())
             .collect();
         let mut revealed_map = Map::new();
+        let mut raw_copy_hold_until = raw_copy_hold_until;
         if !included.is_empty() && raw_copy_hold_until.is_some() {
-            let decrypted = self.raw_copy(s).reveal(&raw, &included).await?;
+            // The raw copy can go between `exists` and `reveal` (an erasure wins): then the
+            // report is filed without the values and without a hold, never left half filed
+            // (Kimi review of G-4, draft 4).
+            let decrypted = match self.raw_copy(s).reveal(&raw, &included).await {
+                Ok(d) => d,
+                Err(e) if crate::telemetry::issue_reveal::is_gone(&e) => {
+                    raw_copy_hold_until = None;
+                    BTreeMap::new()
+                }
+                Err(e) => return Err(e),
+            };
             for (field, entries) in decrypted {
                 let stored = StoredReveal::from_entries(entries, false);
                 revealed_map.insert(
