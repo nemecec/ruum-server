@@ -68,6 +68,7 @@ import {
   summarizePreviewFields,
   useNoReferrer,
   validateAppOrigin,
+  WILDCARD_FIELD,
   type AppReportReceipt,
   type ReportChoice,
   type ReportContext,
@@ -714,9 +715,11 @@ function ReportForm({
                                 </Row>
                                 {rec.template && <Text size="sm">{rec.template}</Text>}
                                 <Row gap={2}>
-                                  {rec.personal_fields.map((pf) => (
-                                    <Code key={pf.field}>{pf.field}</Code>
-                                  ))}
+                                  {rec.personal_fields
+                                    .filter((pf) => pf.field !== WILDCARD_FIELD)
+                                    .map((pf) => (
+                                      <Code key={pf.field}>{pf.field}</Code>
+                                    ))}
                                 </Row>
                               </ListRow>
                             ))}

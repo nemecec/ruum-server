@@ -100,6 +100,12 @@ export function ReceiptPage() {
     // The address loses the fragment without a new history entry.
     if (hash) navigate({ pathname: '/r', search: '', hash: '' }, { replace: true })
   }, [hash, navigate])
+  // A new token mounts a new receipt view: answers that arrive late for the old token (a load, a
+  // retry, a decision) go to the unmounted view and are dropped, so receipts never mix.
+  return <ReceiptForToken key={token} token={token} />
+}
+
+function ReceiptForToken({ token }: { token: string }) {
   const validToken = token.length >= 20 && token.length <= 200
 
   const [state, setState] = useState<ReceiptState>(validToken ? { step: 'loading' } : { step: 'notFound' })

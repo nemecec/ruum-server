@@ -89,7 +89,7 @@ export const REPORT_CSRF_HEADER = 'Ruum-Report-Csrf'
 /** Crockford base32 reference of a `5xx` server error (card ERR-1). */
 export const ERROR_REFERENCE_RE = /^[0-9A-HJKMNP-TV-Z]{10}$/
 /** The wildcard key of the report choices object: never shown and never sent by this page. */
-const WILDCARD_FIELD = '*'
+export const WILDCARD_FIELD = '*'
 /** Handoff state format (`contracts/apps/gateway.openapi.yaml`). */
 export const HANDOFF_STATE_RE = /^[A-Za-z0-9_-]{32,64}$/
 

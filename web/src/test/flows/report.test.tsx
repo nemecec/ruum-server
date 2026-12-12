@@ -1,6 +1,6 @@
 // @vitest-environment-options {"url": "https://ruum.localhost/"}
 // The report origin uses `__Host-` cookies, which need a secure origin (jsdom's default is http).
-import { screen, waitFor, within } from '@testing-library/react'
+import { act, screen, waitFor, within } from '@testing-library/react'
 import { http, HttpResponse } from 'msw'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { db } from '../../mocks/db'
@@ -204,6 +204,37 @@ describe('report page (/report and /report/callback, card U-4b)', () => {
     expect(mockReportState().filed[0].choices).toEqual({})
   })
 
+  it('never shows a preview field named "*" (the wildcard of the choices)', async () => {
+    db.signedIn = false
+    const st = mockReportState()
+    st.preview = {
+      raw_copy: true,
+      records_without_personal_fields: 0,
+      records: [
+        {
+          at: '2026-12-12T10:15:00Z',
+          level: 'error',
+          template: 'Failed for {email}',
+          personal_fields: [
+            { field: '*', value: 'all' },
+            { field: 'email', value: 'helena@example.com' },
+          ],
+        },
+      ],
+    }
+    setStateCookie()
+    const { user } = renderApp(`/report/callback?code=${DEMO_REPORT_CODE}&state=${DEMO_REPORT_STATE}`)
+    expect(await screen.findByRole('group', { name: 'email: what to share' })).toBeInTheDocument()
+    await user.click(screen.getByText(/^Show /))
+    expect(screen.queryByText('*')).not.toBeInTheDocument()
+    expect(screen.queryByRole('group', { name: '*: what to share' })).not.toBeInTheDocument()
+
+    await user.type(screen.getByLabelText('What were you doing, and what went wrong?'), 'Wildcard check.')
+    await user.click(screen.getByRole('button', { name: 'Send report' }))
+    expect(await screen.findByRole('heading', { name: 'Thanks, your report is in', level: 1 })).toBeInTheDocument()
+    expect(mockReportState().filed[0].choices).toEqual({ email: 'pseudonymise' })
+  })
+
   it('shows the ended state when the handoff code or state cookie is invalid', async () => {
     db.signedIn = false
     renderApp(`/report/callback?code=${DEMO_REPORT_CODE}&state=${DEMO_REPORT_STATE}`)
@@ -308,6 +339,38 @@ describe('receipt page (/r#token) and reveal requests (X-2, card U-4b)', () => {
       token: demoReceiptToken,
       fields: [{ field: 'email', choice: 'allow' }],
     })
+  })
+
+  it('drops a late answer for the previous token when another receipt link opens in the same tab', async () => {
+    db.signedIn = false
+    let release!: () => void
+    const gate = new Promise<void>((resolve) => {
+      release = resolve
+    })
+    let calls = 0
+    // Token A: the first resolve fails, the retry (a button, not the effect) waits; later ones
+    // fall through to the normal mock handler.
+    server.use(
+      http.post('/v1/issue-receipts/resolve', async () => {
+        calls += 1
+        if (calls === 1) return HttpResponse.json({ error: { code: 'internal', message: 'Boom.' } }, { status: 500 })
+        if (calls === 2) await gate
+        return undefined
+      }),
+    )
+    const { router, user } = renderApp(`/r#${demoReceiptToken}`)
+    await user.click(await screen.findByRole('button', { name: 'Try again' }))
+    await waitFor(() => expect(calls).toBe(2))
+    expect(router.state.location.hash).toBe('')
+
+    await act(() => router.navigate('/r#ruum_rcpt_unknown_token_000000000000000000'))
+    expect(await screen.findByRole('heading', { name: "This link doesn't work", level: 1 })).toBeInTheDocument()
+
+    // Token A's answer arrives late: it must not replace token B's state.
+    release()
+    await act(() => new Promise((r) => setTimeout(r, 50)))
+    expect(screen.getByRole('heading', { name: "This link doesn't work", level: 1 })).toBeInTheDocument()
+    expect(screen.queryByRole('heading', { name: 'Your report: Plant notes did not save', level: 1 })).not.toBeInTheDocument()
   })
 
   it('shows a calm not-found state for missing, short, or unknown receipt tokens', async () => {
