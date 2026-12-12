@@ -1362,8 +1362,40 @@ impl AppService {
                     .await?,
             )
         };
+        let mut auto = auto;
+        let mut held = None;
         let mut migration_rollbacks = Vec::new();
         let checked = async {
+            // The automatic release takes the watch's claim from the deciding tick before it
+            // changes anything (Kimi round 7, finding 2): under a token of its own and for
+            // [`super::rollback::RELEASE_CLAIM_HOLD`], so neither another tick nor the deciding
+            // tick's own later writes (after its timeout) end the claim while the starts, the hooks
+            // and the revocation of the dropped grants run. The store's final check then cannot
+            // refuse a release that already changed things. The setting cannot change meanwhile
+            // either: `update_settings` takes the live switch for it. A failed release hands the
+            // claim back below.
+            if let Some(a) = auto.as_mut() {
+                let live = app
+                    .live_deployment_id
+                    .ok_or_else(store::auto_rollback_claim_lost)?;
+                let hold = Uuid::now_v7();
+                if !self
+                    .deps
+                    .store
+                    .hand_over_rollback_watch(
+                        ctx.tenant,
+                        live,
+                        a.claim,
+                        Some(hold),
+                        crate::now() + super::rollback::RELEASE_CLAIM_HOLD,
+                    )
+                    .await?
+                {
+                    return Err(store::auto_rollback_claim_lost());
+                }
+                held = Some((live, a.claim, hold));
+                a.claim = Some(hold);
+            }
             // Card W-4: the generated secrets follow the options of the new manifest (no value
             // changes), under the switch that rotations take too. A failure stops the release;
             // a release that fails after this puts the options of the live manifest back below,
@@ -1562,6 +1594,25 @@ impl AppService {
                 Ok(r)
             }
             Err(e) => {
+                // The automatic release hands the watch's claim back to the deciding tick, which
+                // records the failure (or, when it gave up waiting, the claim runs out and
+                // another tick takes the watch).
+                if let Some((live, claim, hold)) = held
+                    && let Err(r) = self
+                        .deps
+                        .store
+                        .hand_over_rollback_watch(
+                            ctx.tenant,
+                            live,
+                            Some(hold),
+                            claim,
+                            crate::now() + super::rollback::WATCH_LEASE,
+                        )
+                        .await
+                {
+                    tracing::warn!(tenant = %ctx.tenant, app = %app.node_id, error = %r,
+                        "the claim of an automatic rollback watch could not be handed back");
+                }
                 // Restore the live databases whose migrations ran before this release failed
                 // (the hooks, the release write): the answer tells how (`details.rollback`).
                 let report = self

@@ -996,6 +996,66 @@ async fn a_report_sent_again_is_counted_once() {
     assert_eq!(t.requests, 5);
 }
 
+/// Kimi round 7, finding 1: a report of 500 samples is larger than the real core takes
+/// (`413`), and the gateway dropped it. The reports the gateway cuts by size reach the real
+/// core through its internal route: a flush of more than 500 samples stores every one, this
+/// deployment's counts among them.
+#[tokio::test]
+async fn a_flush_of_many_deployments_reaches_the_real_core() {
+    let sc = setup_scene(false).await;
+    let bad = spawn_status_upstream(StatusCode::INTERNAL_SERVER_ERROR).await;
+    sc.gw.upstreams.set(sc.v2_id, &bad);
+    for i in 0..3 {
+        let member = format!("member-{i}");
+        send_as(&sc.gw, &sc.host_name, Method::GET, "/", Some(&member), None).await;
+    }
+    let pending = sc.gw.metrics.pending();
+    assert_eq!(pending.len(), 1);
+    let real = pending[0].sample.clone();
+    // 1,200 samples of other deployments, with long numbers; this deployment's in between.
+    let mut samples: Vec<_> = (0..1_200)
+        .map(|_| {
+            let mut s = real.clone();
+            s.tenant_id = ruum_core::TenantId::new();
+            s.app_id = ruum_core::NodeId::new();
+            s.deployment_id = Uuid::now_v7();
+            s.requests = 9_000_000_000_000_000_000;
+            s.upstream_5xx = 1_000_000_000_000_000_000;
+            s.gateway_5xx = 1_000_000_000_000_000_000;
+            s.sources = 1_000_000_000_000;
+            s.error_sources = 1_000_000_000_000;
+            s
+        })
+        .collect();
+    samples.insert(700, real);
+    let gateway_id = sc.gw.metrics.gateway_id();
+    let core = HttpCore::new(&sc.internal_url).unwrap();
+    // A full batch of 500 samples is too large for the core.
+    let full = GatewayMetricsReport {
+        gateway_id,
+        samples: samples[..ruum_gateway::metrics::MAX_FLUSH_BATCH].to_vec(),
+    };
+    assert_eq!(
+        core.report_metrics(&full).await.unwrap(),
+        MetricsAnswer::TooLarge
+    );
+    let batches = ruum_gateway::metrics::report_batches(&samples);
+    assert!(batches.len() > 2, "{batches:?}");
+    for b in batches {
+        let report = GatewayMetricsReport {
+            gateway_id,
+            samples: samples[b].to_vec(),
+        };
+        assert_eq!(
+            core.report_metrics(&report).await.unwrap(),
+            MetricsAnswer::Stored
+        );
+    }
+    let t = totals(&sc, sc.v2_id).await;
+    assert_eq!((t.requests, t.upstream_5xx), (3, 3));
+    assert_eq!((t.sources, t.error_sources), (3, 3));
+}
+
 /// Review of round 2, finding 1: accounts of signed-in outsiders of a `signed_in` publication
 /// (`allowed` through `user:*`, not `admitted`) are one visitor together. Twenty such accounts
 /// with server errors never roll back, and three hundred with good requests never block the

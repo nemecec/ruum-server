@@ -446,7 +446,9 @@ pub struct RollbackWatch {
     /// (Kimi round 3, finding 3).
     pub claimed_until: Option<OffsetDateTime>,
     /// The claim's token: the watcher's writes of that tick carry it, so a tick whose claim
-    /// ran out (another tick took the watch) changes nothing (Kimi round 4, finding 4).
+    /// ran out (another tick took the watch) changes nothing (Kimi round 4, finding 4). A
+    /// resolved watch keeps its last token and `claimed_until`; nothing checks them then (the
+    /// release needs `watching`, and the issue retries are not fenced; review of round 3, note 3).
     pub claim_token: Option<Uuid>,
     /// What the watch's issue says, stored before the watch is resolved, so a later try at a
     /// lost issue opens the same issue (card W-3c, `rollback::IssuePlan`).
@@ -1848,6 +1850,20 @@ pub trait AppStore: Send + Sync {
         claim: Option<Uuid>,
         at: OffsetDateTime,
     ) -> Result<()>;
+
+    /// Hands the claim of an active watch from token `from` to token `to` until `until`, and
+    /// answers whether it did: only while the watch still watches and still holds `from`. The
+    /// automatic release takes the claim this way before it changes anything (Kimi round 7,
+    /// finding 2), so neither the deciding tick's own later writes nor another tick can end
+    /// the claim while the release runs; a failed release hands it back.
+    async fn hand_over_rollback_watch(
+        &self,
+        tenant: TenantId,
+        deployment: Uuid,
+        from: Option<Uuid>,
+        to: Option<Uuid>,
+        until: OffsetDateTime,
+    ) -> Result<bool>;
 
     /// One rollback watch of `deployment` in `tenant`.
     async fn get_rollback_watch(

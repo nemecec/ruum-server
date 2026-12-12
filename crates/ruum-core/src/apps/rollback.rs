@@ -139,6 +139,12 @@ pub const ISSUE_TIMEOUT: Duration = Duration::from_secs(30);
 /// ([`MAX_WATCHES_PER_TICK`] / [`WATCH_CONCURRENCY`] rounds of [`WATCH_TIMEOUT`]) and their
 /// bookkeeping, so another replica takes the watch again only when this tick died.
 pub const WATCH_LEASE: time::Duration = time::Duration::minutes(6);
+/// How long an automatic release holds the claim of its watch (Kimi round 7, finding 2): far
+/// longer than a release takes (the live switch waits at most 30 seconds, then the starts and
+/// the hooks), so no other tick takes the watch while the release runs. The release ends the
+/// claim when it commits (the watch is `rolled_back`) or hands it back when it fails; only a
+/// server that died during the release leaves the watch alone this long.
+pub const RELEASE_CLAIM_HOLD: time::Duration = time::Duration::minutes(30);
 /// After a failed evaluation or rollback try, the watch waits this long times the number of
 /// tries (at most [`MAX_RETRY_DELAY`]) before the next one.
 pub const RETRY_DELAY: time::Duration = time::Duration::minutes(1);
@@ -658,24 +664,36 @@ pub async fn evaluate_watch(
     );
     rolled_back_plan.store(services, watch).await?;
     let (error_rate_before, error_rate_after) = trigger.error_rates();
-    let released = services
-        .apps
-        .go_live_as(
-            &app_actor_context(tenant, app),
-            &app_row,
-            &prev_dep,
-            ReleaseKind::Rollback,
-            prev_dep.version_id,
-            None,
-            false,
-            Some(RollbackDetails {
-                reason: trigger.reason(),
-                error_rate_before,
-                error_rate_after,
-                claim: watch.claim_token,
-            }),
-        )
-        .await;
+    // The release runs as a task of its own: when the tick stops waiting for it
+    // ([`WATCH_TIMEOUT`]), the release still runs to its end (it commits, or it fails and puts
+    // things back), and never stops half way after it changed things (Kimi round 7, finding 2).
+    let details = RollbackDetails {
+        reason: trigger.reason(),
+        error_rate_before,
+        error_rate_after,
+        claim: watch.claim_token,
+    };
+    let release = {
+        let (services, app_row, prev_dep) = (services.clone(), app_row.clone(), prev_dep.clone());
+        tokio::spawn(async move {
+            services
+                .apps
+                .go_live_as(
+                    &app_actor_context(tenant, app),
+                    &app_row,
+                    &prev_dep,
+                    ReleaseKind::Rollback,
+                    prev_dep.version_id,
+                    None,
+                    false,
+                    Some(details),
+                )
+                .await
+        })
+    };
+    let released = release
+        .await
+        .map_err(|e| Error::Internal(format!("the automatic release stopped: {e}")))?;
     let e = match released {
         Ok(released) => {
             // Stop the broken deployment's sandbox instance promptly (best-effort).
@@ -765,14 +783,15 @@ fn is_transient(e: &Error) -> bool {
     }
 }
 
-/// Moves `watch` to `state` (when it still watches) and answers the matching outcome.
+/// Moves `watch` to `state` (when it still watches and this tick still holds its claim) and
+/// answers the matching outcome: `Superseded` when nothing changed (review of round 3, note 2).
 async fn resolve(
     store: &dyn store::AppStore,
     watch: &RollbackWatch,
     state: RollbackWatchState,
     now: OffsetDateTime,
 ) -> Result<WatchOutcome> {
-    store
+    let resolved = store
         .resolve_rollback_watch(
             watch.tenant_id,
             watch.deployment_id,
@@ -785,7 +804,7 @@ async fn resolve(
         )
         .await?;
     Ok(match state {
-        RollbackWatchState::Passed => WatchOutcome::Passed,
+        RollbackWatchState::Passed if resolved => WatchOutcome::Passed,
         _ => WatchOutcome::Superseded,
     })
 }
@@ -1160,7 +1179,9 @@ async fn after_failure(
         };
         let plan = IssuePlan::new(IssueKind::GaveUp { reason: &reason }, None, watch);
         plan.store(services, watch).await?;
-        if store
+        // A tick whose claim ran out changed nothing: it did not give up (review of round 3,
+        // note 2).
+        let gave_up = store
             .resolve_rollback_watch(
                 watch.tenant_id,
                 watch.deployment_id,
@@ -1171,14 +1192,14 @@ async fn after_failure(
                 None,
                 None,
             )
-            .await?
-        {
+            .await?;
+        if gave_up {
             // Bounded: a lost issue is tried again on a later tick.
             let _ =
                 tokio::time::timeout(ISSUE_TIMEOUT, open_issue_and_link(services, watch, &plan))
                     .await;
         }
-        return Ok(true);
+        return Ok(gave_up);
     }
     // The store adds the try itself (another replica's failure is never overwritten) and only
     // moves `next_attempt_at` later.

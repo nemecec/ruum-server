@@ -1321,6 +1321,15 @@ impl AppService {
             tenant_role: role,
             public_apps_approved: false,
         };
+        // A change of the automatic rollback waits for a release of the app that runs (card
+        // W-3c, Kimi round 7, finding 2): an automatic release checks the setting under the
+        // live switch before it changes anything, and the setting must not change after that
+        // check, or the release would stop half way. `409` with `retry_after` when the switch
+        // stays busy.
+        let _switch = match input.auto_rollback {
+            Some(_) => Some(self.lock_live_switch(ctx.tenant, id).await?),
+            None => None,
+        };
         // Read, check and write with a compare-and-swap: when another change lands between the
         // read and the write, read again and run the rules again on the newer row, so a write
         // based on an old copy never puts back a value the rules refuse (review W-1, 1).

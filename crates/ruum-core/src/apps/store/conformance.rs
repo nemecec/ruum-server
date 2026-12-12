@@ -3926,7 +3926,100 @@ pub(crate) async fn run_all(h: &dyn Harness) {
     gateway_metrics_and_rollback_watches_stay_in_their_tenant(h).await;
     rollback_watches_are_taken_fairly(h).await;
     a_claim_that_ran_out_changes_nothing(h).await;
+    a_release_holds_the_claim_under_its_own_token(h).await;
     issue_retries_take_every_tenant_in_turn(h).await;
+}
+
+/// Kimi round 7, finding 2: the automatic release takes the claim from the deciding tick under
+/// a token of its own (only while the watch watches and the tick holds it). Then neither the
+/// tick's token nor another tick changes the watch until the release hands it back.
+pub(crate) async fn a_release_holds_the_claim_under_its_own_token(h: &dyn Harness) {
+    let s = h.store();
+    let (a, ua) = h.tenant().await;
+    let watched = watched_publish(h, a, ua).await;
+    let now = crate::now();
+    let lease = time::Duration::minutes(6);
+    let tick = s
+        .claim_rollback_watches(now, now + lease, 10, 10_000)
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|w| w.tenant_id == a && w.deployment_id == watched)
+        .and_then(|w| w.claim_token)
+        .expect("claimed");
+    let hold = Uuid::now_v7();
+    let held_until = now + time::Duration::minutes(30);
+    // A token the watch does not hold takes nothing; another tenant's watch is not there.
+    assert!(
+        !s.hand_over_rollback_watch(a, watched, Some(hold), Some(hold), held_until)
+            .await
+            .unwrap()
+    );
+    assert!(
+        !s.hand_over_rollback_watch(a, watched, None, Some(hold), held_until)
+            .await
+            .unwrap()
+    );
+    let (b, _) = h.tenant().await;
+    assert!(
+        !s.hand_over_rollback_watch(b, watched, Some(tick), Some(hold), held_until)
+            .await
+            .unwrap()
+    );
+    assert!(
+        s.hand_over_rollback_watch(a, watched, Some(tick), Some(hold), held_until)
+            .await
+            .unwrap()
+    );
+    let w = s.get_rollback_watch(a, watched).await.unwrap().unwrap();
+    assert_eq!(w.claim_token, Some(hold));
+    // Stored to the microsecond (Postgres).
+    let until = w.claimed_until.expect("held");
+    assert!((until - held_until).abs() < time::Duration::milliseconds(1));
+    // After the tick's lease: no other tick takes it, and the tick's writes change nothing.
+    let later = now + lease + time::Duration::minutes(1);
+    assert!(
+        !s.claim_rollback_watches(later, later + lease, 10, 10_000)
+            .await
+            .unwrap()
+            .iter()
+            .any(|w| w.tenant_id == a && w.deployment_id == watched)
+    );
+    s.defer_rollback_watch(a, watched, Some(tick), later)
+        .await
+        .unwrap();
+    assert_eq!(s.get_rollback_watch(a, watched).await.unwrap().unwrap(), w);
+    // Handed back: the tick records its result again.
+    assert!(
+        s.hand_over_rollback_watch(a, watched, Some(hold), Some(tick), later)
+            .await
+            .unwrap()
+    );
+    s.defer_rollback_watch(a, watched, Some(tick), later)
+        .await
+        .unwrap();
+    let w = s.get_rollback_watch(a, watched).await.unwrap().unwrap();
+    assert_eq!((w.attempts, w.claim_token), (1, None));
+    // A resolved watch is never taken.
+    assert!(
+        s.resolve_rollback_watch(
+            a,
+            watched,
+            None,
+            RollbackWatchState::Passed,
+            later,
+            None,
+            None,
+            None,
+        )
+        .await
+        .unwrap()
+    );
+    assert!(
+        !s.hand_over_rollback_watch(a, watched, None, Some(hold), held_until)
+            .await
+            .unwrap()
+    );
 }
 
 /// Kimi round 4, finding 4: a tick whose claim ran out (it stalled past the lease) and that

@@ -714,6 +714,13 @@ pub mod wire {
         pub anonymous_error: bool,
     }
 
+    /// The largest [`GatewayMetricsReport`] body the core takes (bytes of its JSON). The core
+    /// answers `413` to a larger one; the gateway builds its reports by their serialized size,
+    /// so it never sends one (Kimi round 7, finding 1).
+    pub const MAX_METRICS_REPORT_BYTES: usize = 128 * 1024;
+    /// The most samples in one [`GatewayMetricsReport`].
+    pub const MAX_METRICS_REPORT_SAMPLES: usize = 500;
+
     /// `POST /metrics`: counts of live deployments flushed from `ruum-gateway` to the core
     /// (card W-3c). The core answers `204` when every sample was stored or skipped as invalid,
     /// `400` for a report it can never store, and `503` when a tenant's write failed (the

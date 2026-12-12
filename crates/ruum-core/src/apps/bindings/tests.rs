@@ -2208,3 +2208,133 @@ async fn an_automatic_rollback_refuses_a_binding_to_a_trashed_target() {
             .unwrap_err();
     not_allowed(&e, "docs");
 }
+
+/// A live-release hook that, once armed, waits in the next release until it is opened.
+struct ReleaseGate {
+    armed: std::sync::atomic::AtomicBool,
+    entered: tokio::sync::Notify,
+    open: tokio::sync::Notify,
+}
+
+impl ReleaseGate {
+    fn armed() -> Arc<Self> {
+        Arc::new(Self {
+            armed: std::sync::atomic::AtomicBool::new(true),
+            entered: tokio::sync::Notify::new(),
+            open: tokio::sync::Notify::new(),
+        })
+    }
+}
+
+#[async_trait::async_trait]
+impl crate::apps::deployments::LiveReleaseHook for ReleaseGate {
+    async fn live_changed(
+        &self,
+        _tenant: TenantId,
+        _app: NodeId,
+        _before: Option<&Value>,
+        _after: &Value,
+        _actor: &crate::actor::Actor,
+    ) -> crate::error::Result<()> {
+        if self.armed.swap(false, std::sync::atomic::Ordering::SeqCst) {
+            self.entered.notify_one();
+            self.open.notified().await;
+        }
+        Ok(())
+    }
+}
+
+/// Kimi round 7, finding 2: a person who turns the automatic rollback off while an automatic
+/// release runs (its hooks wait) never leaves the live version without its grants. The change
+/// waits for the release (both take the live switch), so the release never stops after it
+/// revoked the grants the old version does not plan: the old version goes live without them,
+/// and only then is the setting off. Before the fix the store refused the release at its end
+/// (`auto_rollback_disabled`), and the new version stayed live without its binding.
+#[tokio::test]
+async fn turning_the_setting_off_during_an_automatic_release_never_strips_the_live_grants() {
+    let w = world().await;
+    let app = w.app_in(&w.m(), w.projects, "Planner").await;
+    let v1 = w.ready(&w.m(), app, "runtime: static\n", w.projects).await;
+    let v1 = w.publish(&w.m(), app, v1).await;
+    let v2 = w
+        .ready(&w.m(), app, &binding("../Docs", "view"), w.projects)
+        .await;
+    let v2 = w.publish(&w.m(), app, v2).await;
+    assert!(w.sees(app.0, w.docs).await);
+
+    let store = w.s.apps.store();
+    let app_row = store.get_app(w.team.id, app).await.unwrap().unwrap();
+    assert!(app_row.settings.auto_rollback.enabled);
+    let prev = store
+        .get_deployment(w.team.id, app, v1)
+        .await
+        .unwrap()
+        .unwrap();
+    let gate = ReleaseGate::armed();
+    w.s.apps.add_live_hook(gate.clone());
+    let release = {
+        let s = w.s.clone();
+        let tenant = w.team.id;
+        tokio::spawn(async move {
+            s.apps
+                .go_live_as(
+                    &auto_ctx_of(tenant, app),
+                    &app_row,
+                    &prev,
+                    crate::apps::store::ReleaseKind::Rollback,
+                    prev.version_id,
+                    None,
+                    false,
+                    Some(crate::apps::store::RollbackDetails {
+                        reason: crate::apps::store::RollbackReason::ErrorRate,
+                        error_rate_before: Some(0.0),
+                        error_rate_after: Some(0.5),
+                        claim: None,
+                    }),
+                )
+                .await
+        })
+    };
+    gate.entered.notified().await;
+    let off = {
+        let s = w.s.clone();
+        let c = w.o();
+        tokio::spawn(async move {
+            s.apps
+                .update_settings(
+                    &c,
+                    app,
+                    crate::apps::settings::SettingsInput {
+                        auto_rollback: Some(crate::apps::settings::RollbackInput {
+                            enabled: Some(false),
+                            error_rate_factor: None,
+                        }),
+                        ..Default::default()
+                    },
+                    None,
+                )
+                .await
+        })
+    };
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert!(!off.is_finished(), "the setting changed during the release");
+    gate.open.notify_one();
+    let released = release.await.unwrap().unwrap();
+    off.await.unwrap().unwrap();
+
+    let live = store
+        .get_app(w.team.id, app)
+        .await
+        .unwrap()
+        .unwrap()
+        .live_deployment_id;
+    assert_ne!(live, Some(v2), "the release stopped half way");
+    assert_eq!(live, Some(released.deployment.id));
+    assert!(!w.sees(app.0, w.docs).await);
+    let after = store.get_app(w.team.id, app).await.unwrap().unwrap();
+    assert!(!after.settings.auto_rollback.enabled);
+}
+
+fn auto_ctx_of(tenant: TenantId, app: NodeId) -> Context {
+    crate::apps::rollback::app_actor_context(tenant, app)
+}
