@@ -47,8 +47,15 @@ pub const MAX_TRACKED_DEPLOYMENTS: usize = 10_000;
 pub const MAX_TRACKED_DEPLOYMENTS_PER_TENANT: usize = 1_000;
 /// The shortest time between two warnings about deployments that were not counted.
 const DROP_WARNING_EVERY: std::time::Duration = std::time::Duration::from_secs(60);
-/// Maximum samples sent in one `POST /internal/gateway/v1/metrics` flush.
-pub const MAX_FLUSH_BATCH: usize = 500;
+/// Maximum samples sent in one `POST /internal/gateway/v1/metrics` report (the core's limit).
+pub const MAX_FLUSH_BATCH: usize =
+    ruum_core::identity::app_sign_in::wire::MAX_METRICS_REPORT_SAMPLES;
+/// The most bytes of JSON in one report: the core's limit
+/// ([`ruum_core::identity::app_sign_in::wire::MAX_METRICS_REPORT_BYTES`]) less a margin for
+/// the report's own fields. A full batch of [`MAX_FLUSH_BATCH`] samples is larger than the
+/// core's limit, so the reports are cut by size too (Kimi round 7, finding 1).
+pub const MAX_FLUSH_BYTES: usize =
+    ruum_core::identity::app_sign_in::wire::MAX_METRICS_REPORT_BYTES - 1024;
 /// The length of a counting slot (the same as the core's `rollback::GATEWAY_SLOT`).
 pub const SLOT: time::Duration = ruum_core::apps::rollback::GATEWAY_SLOT;
 /// Distinct visitors kept per slot; more are not counted (the share stays as it was).
@@ -499,6 +506,30 @@ impl DeploymentMetrics {
             .map(|(key, e)| e.current.sample(key))
             .collect()
     }
+}
+
+/// Cuts `samples` into the reports the gateway sends, in order: each holds at most
+/// [`MAX_FLUSH_BATCH`] samples and at most [`MAX_FLUSH_BYTES`] bytes of samples as JSON (the
+/// same encoding as the report), so the core never refuses a report for its size (Kimi round
+/// 7, finding 1). A sample larger than that alone is a report of its own.
+pub fn report_batches(samples: &[GatewayMetricSample]) -> Vec<std::ops::Range<usize>> {
+    let mut out = Vec::new();
+    let mut start = 0;
+    let mut bytes = 0usize;
+    for (i, sample) in samples.iter().enumerate() {
+        // The sample and the comma before it.
+        let len = serde_json::to_vec(sample).map_or(MAX_FLUSH_BYTES, |v| v.len()) + 1;
+        if i > start && (i - start >= MAX_FLUSH_BATCH || bytes + len > MAX_FLUSH_BYTES) {
+            out.push(start..i);
+            start = i;
+            bytes = 0;
+        }
+        bytes += len;
+    }
+    if start < samples.len() {
+        out.push(start..samples.len());
+    }
+    out
 }
 
 /// Takes `n` visitors of `tenant` off its count.

@@ -1779,3 +1779,294 @@ async fn the_release_takes_the_holder_of_the_claim() {
         );
     }
 }
+
+/// A live-release hook that, once armed, waits in the next release until it is opened.
+struct ReleaseGate {
+    armed: std::sync::atomic::AtomicBool,
+    entered: tokio::sync::Notify,
+    open: tokio::sync::Notify,
+}
+
+impl ReleaseGate {
+    fn armed() -> Arc<Self> {
+        Arc::new(Self {
+            armed: std::sync::atomic::AtomicBool::new(true),
+            entered: tokio::sync::Notify::new(),
+            open: tokio::sync::Notify::new(),
+        })
+    }
+}
+
+#[async_trait::async_trait]
+impl crate::apps::deployments::LiveReleaseHook for ReleaseGate {
+    async fn live_changed(
+        &self,
+        _tenant: TenantId,
+        _app: NodeId,
+        _before: Option<&Value>,
+        _after: &Value,
+        _actor: &Actor,
+    ) -> Result<()> {
+        if self.armed.swap(false, std::sync::atomic::Ordering::SeqCst) {
+            self.entered.notify_one();
+            self.open.notified().await;
+        }
+        Ok(())
+    }
+}
+
+/// Kimi round 7, finding 2: while an automatic release runs (its hooks wait), no other tick
+/// takes the watch, even after the deciding tick's claim ran out, and the deciding tick's own
+/// late writes change nothing: the release holds the claim under a token of its own, so the
+/// store never refuses it after it changed things. Before the fix another tick took the watch,
+/// and the release was refused at its end (`auto_rollback_claim_lost`).
+#[tokio::test]
+async fn no_tick_takes_a_watch_while_its_automatic_release_runs() {
+    let w = world().await;
+    let app = w.app("held").await;
+    let v1 = w.publish_static(app, "v1", "<h1>v1</h1>").await;
+    let v2 = w.publish_static(app, "v2", "<h1>v2</h1>").await;
+    let store = w.s.apps.store();
+    let app_row = store.get_app(w.team.id, app).await.unwrap().unwrap();
+    let prev = store
+        .get_deployment(w.team.id, app, v1.id)
+        .await
+        .unwrap()
+        .unwrap();
+    let now = crate::now();
+    let claim_at = |at: OffsetDateTime| {
+        let store = store.clone();
+        async move {
+            store
+                .claim_rollback_watches(
+                    at,
+                    at + WATCH_LEASE,
+                    MAX_WATCHES_PER_TENANT_PER_TICK,
+                    MAX_WATCHES_PER_TICK,
+                )
+                .await
+                .unwrap()
+                .into_iter()
+                .find(|x| x.deployment_id == v2.id)
+        }
+    };
+    let deciding = claim_at(now).await.expect("claimed");
+    let gate = ReleaseGate::armed();
+    w.s.apps.add_live_hook(gate.clone());
+    let release = {
+        let (s, tenant, token) = (w.s.clone(), w.team.id, deciding.claim_token);
+        tokio::spawn(async move {
+            s.apps
+                .go_live_as(
+                    &app_actor_context(tenant, app),
+                    &app_row,
+                    &prev,
+                    ReleaseKind::Rollback,
+                    prev.version_id,
+                    None,
+                    false,
+                    Some(RollbackDetails {
+                        reason: RollbackReason::FailedCheck,
+                        error_rate_before: None,
+                        error_rate_after: None,
+                        claim: token,
+                    }),
+                )
+                .await
+        })
+    };
+    gate.entered.notified().await;
+    // The deciding tick's claim ran out: another tick finds nothing to take.
+    assert!(
+        claim_at(now + WATCH_LEASE + time::Duration::minutes(1))
+            .await
+            .is_none(),
+        "another tick took the watch during the release"
+    );
+    // The deciding tick's own late writes change nothing.
+    store
+        .defer_rollback_watch(
+            w.team.id,
+            v2.id,
+            deciding.claim_token,
+            now + time::Duration::minutes(1),
+        )
+        .await
+        .unwrap();
+    assert!(
+        !store
+            .resolve_rollback_watch(
+                w.team.id,
+                v2.id,
+                deciding.claim_token,
+                RollbackWatchState::Passed,
+                now,
+                None,
+                None,
+                None,
+            )
+            .await
+            .unwrap()
+    );
+    gate.open.notify_one();
+    let released = release.await.unwrap().unwrap();
+    assert_eq!(w.live_id(app).await, Some(released.deployment.id));
+    let watch = store
+        .get_rollback_watch(w.team.id, v2.id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(watch.state, RollbackWatchState::RolledBack);
+    assert_eq!(w.rolled_back_entries(app).await.len(), 1);
+}
+
+/// Kimi round 7, finding 2: a failed automatic release hands the claim back to the deciding
+/// tick, which then records the failure as before.
+#[tokio::test]
+async fn a_failed_automatic_release_hands_the_claim_back() {
+    let w = world().await;
+    let app = w.app("handed-back").await;
+    let v1 = w.publish_static(app, "v1", "<h1>v1</h1>").await;
+    let v2 = w.publish_static(app, "v2", "<h1>v2</h1>").await;
+    let store = w.s.apps.store();
+    let app_row = store.get_app(w.team.id, app).await.unwrap().unwrap();
+    let prev = store
+        .get_deployment(w.team.id, app, v1.id)
+        .await
+        .unwrap()
+        .unwrap();
+    let now = crate::now();
+    let deciding = store
+        .claim_rollback_watches(
+            now,
+            now + WATCH_LEASE,
+            MAX_WATCHES_PER_TENANT_PER_TICK,
+            MAX_WATCHES_PER_TICK,
+        )
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|x| x.deployment_id == v2.id)
+        .expect("claimed");
+    // A hook that refuses the release (after the claim was taken).
+    struct Refuse;
+    #[async_trait::async_trait]
+    impl crate::apps::deployments::LiveReleaseHook for Refuse {
+        async fn live_changed(
+            &self,
+            _: TenantId,
+            _: NodeId,
+            _: Option<&Value>,
+            _: &Value,
+            _: &Actor,
+        ) -> Result<()> {
+            Err(Error::Internal("the hook failed".into()))
+        }
+    }
+    w.s.apps.add_live_hook(Arc::new(Refuse));
+    let e =
+        w.s.apps
+            .go_live_as(
+                &app_actor_context(w.team.id, app),
+                &app_row,
+                &prev,
+                ReleaseKind::Rollback,
+                prev.version_id,
+                None,
+                false,
+                Some(RollbackDetails {
+                    reason: RollbackReason::FailedCheck,
+                    error_rate_before: None,
+                    error_rate_after: None,
+                    claim: deciding.claim_token,
+                }),
+            )
+            .await;
+    assert!(e.is_err());
+    assert_eq!(w.live_id(app).await, Some(v2.id));
+    let watch = store
+        .get_rollback_watch(w.team.id, v2.id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(watch.state, RollbackWatchState::Watching);
+    assert_eq!(watch.claim_token, deciding.claim_token);
+    // The deciding tick records the failure with its own token.
+    store
+        .defer_rollback_watch(
+            w.team.id,
+            v2.id,
+            deciding.claim_token,
+            now + time::Duration::minutes(1),
+        )
+        .await
+        .unwrap();
+    let watch = store
+        .get_rollback_watch(w.team.id, v2.id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!((watch.attempts, watch.claim_token), (1, None));
+}
+
+/// Kimi round 7, finding 2: a tick that stops waiting for its evaluation (the evaluation's
+/// timeout) never stops its automatic release half way: the release runs as a task of its own
+/// and ends (here it commits). Before the fix the release stopped where it was, after the
+/// starts, the hooks or the revocation of grants.
+#[tokio::test]
+async fn a_tick_that_stops_waiting_never_stops_its_release_half_way() {
+    let w = world().await;
+    let app = w.app("impatient").await;
+    let v1 = w.publish_static(app, "v1", "<h1>v1</h1>").await;
+    let now = crate::now();
+    w.record(app, v1.id, now - time::Duration::minutes(5), 400, 0, 100, 0)
+        .await;
+    let v2 = w.publish_static(app, "v2", "<h1>v2</h1>").await;
+    // 10 of 25 visitors get server errors: a rollback is due.
+    w.record(app, v2.id, crate::now(), 60, 30, 25, 10).await;
+    let store = w.s.apps.store();
+    let now = crate::now();
+    let watch = store
+        .claim_rollback_watches(
+            now,
+            now + WATCH_LEASE,
+            MAX_WATCHES_PER_TENANT_PER_TICK,
+            MAX_WATCHES_PER_TICK,
+        )
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|x| x.deployment_id == v2.id)
+        .expect("claimed");
+    let gate = ReleaseGate::armed();
+    w.s.apps.add_live_hook(gate.clone());
+    // The tick stops waiting while the release's hooks run.
+    let cfg = AutoRollbackConfig::default();
+    tokio::select! {
+        r = evaluate_watch(&w.s, &watch, &cfg, now) => {
+            panic!("the evaluation ended while its hook waits: {r:?}")
+        }
+        () = gate.entered.notified() => {}
+    }
+    // The tick records the failure as `check_one` does: nothing changes.
+    let e = Error::Internal("the evaluation took too long".into());
+    assert!(!after_failure(&w.s, &watch, &e, now).await.unwrap());
+    gate.open.notify_one();
+    let mut live = w.live_id(app).await;
+    for _ in 0..100 {
+        if live != Some(v2.id) {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        live = w.live_id(app).await;
+    }
+    assert_ne!(live, Some(v2.id), "the release stopped half way");
+    let watch = store
+        .get_rollback_watch(w.team.id, v2.id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(watch.state, RollbackWatchState::RolledBack);
+    assert_eq!(watch.attempts, 0);
+    assert_eq!(w.rolled_back_entries(app).await.len(), 1);
+}

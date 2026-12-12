@@ -2379,6 +2379,25 @@ impl AppStore for MemoryAppStore {
         Ok(())
     }
 
+    async fn hand_over_rollback_watch(
+        &self,
+        tenant: TenantId,
+        deployment: Uuid,
+        from: Option<Uuid>,
+        to: Option<Uuid>,
+        until: OffsetDateTime,
+    ) -> Result<bool> {
+        let mut st = self.st();
+        match st.rollback_watches.get_mut(&(tenant, deployment)) {
+            Some(w) if w.state == RollbackWatchState::Watching && w.claim_token == from => {
+                w.claim_token = to;
+                w.claimed_until = Some(until);
+                Ok(true)
+            }
+            _ => Ok(false),
+        }
+    }
+
     async fn get_rollback_watch(
         &self,
         tenant: TenantId,

@@ -248,9 +248,11 @@ pub mod gateway {
     /// The most browser events in one batch (`TelemetryBatch.events.maxItems`).
     pub const MAX_BROWSER_EVENTS: usize = 50;
     /// The largest internal gateway metrics batch accepted from `ruum-gateway` (card W-3c).
-    pub const MAX_INTERNAL_METRICS_BYTES: usize = 128 * 1024;
+    pub const MAX_INTERNAL_METRICS_BYTES: usize =
+        ruum_core::identity::app_sign_in::wire::MAX_METRICS_REPORT_BYTES;
     /// The most deployment samples in one gateway metrics flush.
-    pub const MAX_METRICS_SAMPLES: usize = 500;
+    pub const MAX_METRICS_SAMPLES: usize =
+        ruum_core::identity::app_sign_in::wire::MAX_METRICS_REPORT_SAMPLES;
     /// How far a slot start may lie in the future of the core's clock (clock skew).
     const METRICS_SLOT_SKEW: time::Duration = time::Duration::minutes(2);
 

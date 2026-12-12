@@ -82,6 +82,10 @@ pub enum MetricsAnswer {
     Stored,
     /// Refused for good (an older core, or a report it can never store): dropped too.
     Refused,
+    /// The report was larger than the core takes (`413`): the gateway sends its samples again
+    /// in smaller reports, and drops only a single sample the core refuses (Kimi round 7,
+    /// finding 1).
+    TooLarge,
 }
 
 /// The core's internal listener over HTTP.
@@ -198,12 +202,13 @@ impl CoreApi for HttpCore {
         let status = r.status();
         if status.is_success() {
             Ok(MetricsAnswer::Stored)
+        } else if status == reqwest::StatusCode::PAYLOAD_TOO_LARGE {
+            Ok(MetricsAnswer::TooLarge)
         } else if matches!(
             status,
             reqwest::StatusCode::BAD_REQUEST
                 | reqwest::StatusCode::NOT_FOUND
                 | reqwest::StatusCode::METHOD_NOT_ALLOWED
-                | reqwest::StatusCode::PAYLOAD_TOO_LARGE
         ) {
             // An older core without the endpoint, or a report it can never store.
             Ok(MetricsAnswer::Refused)

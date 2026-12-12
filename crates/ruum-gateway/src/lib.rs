@@ -263,14 +263,22 @@ impl Gateway {
 
     /// Sends the counts the core has not taken yet to the core's internal `/metrics` endpoint
     /// (card W-3c) and returns how many samples it took. The counts are cumulative per slot,
-    /// so what a failed send leaves is simply sent again next time (never counted twice). A
-    /// report the core refuses for good (`400`, `404` of an older core, `413`) is dropped, so
-    /// counts never pile up.
+    /// so what a failed send leaves is simply sent again next time (never counted twice). The
+    /// reports are cut by sample count and by size ([`metrics::report_batches`]). A report the
+    /// core finds too large (`413`, a core with a smaller limit) is sent again in two halves,
+    /// so only a single sample the core never takes is dropped (Kimi round 7, finding 1). A
+    /// report the core refuses for good (`400`, `404` of an older core) is dropped, so counts
+    /// never pile up.
     pub async fn flush_metrics(&self) -> core_api::CoreResult<usize> {
         let pending = self.metrics.pending();
+        let mut queue: std::collections::VecDeque<std::ops::Range<usize>> = {
+            let samples: Vec<_> = pending.iter().map(|p| p.sample.clone()).collect();
+            metrics::report_batches(&samples).into()
+        };
         let mut sent = 0usize;
         let mut result = Ok(());
-        for chunk in pending.chunks(metrics::MAX_FLUSH_BATCH) {
+        while let Some(range) = queue.pop_front() {
+            let chunk = &pending[range.clone()];
             let report = ruum_core::identity::app_sign_in::wire::GatewayMetricsReport {
                 gateway_id: self.metrics.gateway_id(),
                 samples: chunk.iter().map(|p| p.sample.clone()).collect(),
@@ -280,10 +288,18 @@ impl Gateway {
                     self.metrics.acknowledge(chunk);
                     sent += chunk.len();
                 }
-                Ok(core_api::MetricsAnswer::Refused) => {
+                Ok(core_api::MetricsAnswer::TooLarge) if chunk.len() > 1 => {
+                    let mid = range.start + chunk.len() / 2;
+                    queue.push_front(mid..range.end);
+                    queue.push_front(range.start..mid);
+                }
+                Ok(
+                    answer @ (core_api::MetricsAnswer::Refused | core_api::MetricsAnswer::TooLarge),
+                ) => {
                     tracing::warn!(
                         target: "ruum::gateway",
                         samples = chunk.len(),
+                        answer = ?answer,
                         "the core refused deployment counts; they are dropped"
                     );
                     self.metrics.acknowledge(chunk);
