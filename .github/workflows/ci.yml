@@ -391,3 +391,10 @@ jobs:
         run: shellcheck -x -S warning deploy/staging/*.sh deploy/staging/ops/*.sh deploy/staging/k8s/*.sh deploy/staging/tests/*.sh
       - name: Staging tests
         run: deploy/staging/tests/run.sh
+      # Card OPS-7: every file that the Rust images' code reads with include_str!/include_bytes!
+      # is copied by their Dockerfiles' build stages (run 27's main did not build its images),
+      # and the tests of that check.
+      - name: Image build stages have the compile-time reads (card OPS-7)
+        run: |
+          deploy/images/check-includes-test.sh
+          deploy/images/check-includes.py

@@ -15,7 +15,11 @@
 #      says so and names a new branch name to use (<branch>-r1, or the next -rN that origin does
 #      not have) with the exact commands to rename the branch and release again, instead of
 #      git's raw rejection (cards REL-2, OPS-3);
-#   3. wait for the `ci` run of the push of <sha> on <branch>;
+#   3. wait for the `ci` run of the push of <sha> on <branch>, then for the `images` run of that
+#      push: its jobs "build <image> (no push)" must all have run and passed (card OPS-7: run
+#      27's main passed ci, but two of its images did not compile). images.yml builds every image
+#      on a push of a branch named integ*, rel*, ops* or s3*; on another branch the builds can be
+#      skipped, and then the release stops before main moves;
 #   4. fast-forward main to <sha> and push it (a push that is no fast-forward is refused by git);
 #   5. wait for the `ci` run of the push of <sha> on main;
 #   6. wait for the `images` run of <sha>. A skipped images run does not count: GitHub starts one
@@ -409,7 +413,9 @@ wait_run() {
   done
 }
 
-# wait_for WORKFLOW BRANCH EVENT_RE WHAT: waits for the run to appear, then for its end.
+# wait_for WORKFLOW BRANCH EVENT_RE WHAT: waits for the run to appear, then for its end. The
+# run's id goes to RUN_ID.
+RUN_ID=""
 wait_for() {
   local id deadline
   deadline=$(($(now) + APPEAR_TIMEOUT))
@@ -419,7 +425,27 @@ wait_for() {
     (($(now) < deadline)) || die "$4: no $1 run for $sha on $2 within $APPEAR_TIMEOUT s"
     sleep "$POLL"
   done
+  RUN_ID="$id"
   wait_run "$id" "$4"
+}
+
+# image_builds ID: dies unless the run ID of images.yml ran its image builds (the jobs
+# "build <image> (no push)") and every one passed (card OPS-7). The jobs are read after the run
+# passed (wait_run), also after a rerun.
+image_builds() {
+  local json names bad
+  json="$(gh run view "$1" --repo "$REPO" --json jobs)" || die "gh run view $1 --json jobs failed"
+  names="$(jq -r '.jobs[] | select(.name | test("^build .* \\(no push\\)$")) | "\(.name)\t\(.conclusion)"' <<<"$json")" ||
+    die "unreadable answer of gh run view $1 --json jobs"
+  [[ -n "$names" ]] || die "the images run $1 of $branch has no image build job (https://github.com/$REPO/actions/runs/$1)"
+  bad="$(awk -F'\t' '$2 != "success"' <<<"$names")"
+  if [[ -n "$bad" ]]; then
+    if ! awk -F'\t' '$2 != "skipped" { f = 1 } END { exit f }' <<<"$bad"; then
+      die "image builds of $branch did not pass in run $1:"$'\n'"$bad"
+    fi
+    die "the images run $1 skipped the image builds of $branch: images.yml builds every image only on a push of a branch named integ*, rel*, ops* or s3*; release such a branch (https://github.com/$REPO/actions/runs/$1)"
+  fi
+  say "image builds of $branch: $(wc -l <<<"$names" | tr -d ' ') images built (run $1)"
 }
 
 # run_logged NAME COMMAND...: runs a command with its output on the terminal and in a file
@@ -505,8 +531,10 @@ fi
 cat "$push_err" >&2
 rm -f "$push_err"
 
-step "3. ci of $branch"
+step "3. ci and image builds of $branch"
 wait_for ci.yml "$branch" push "ci of $branch"
+wait_for images.yml "$branch" push "image builds of $branch"
+image_builds "$RUN_ID"
 
 step "4. fast-forward main"
 git -C "$ROOT" fetch -q origin || die "git fetch origin failed"

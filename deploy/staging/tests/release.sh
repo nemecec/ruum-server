@@ -32,7 +32,7 @@ EOF
 # gh: answers come from files in $FAKE_STATE. For a key K, the Nth call prints K.N when it exists,
 # else K. Keys: list-<workflow>-<branch> (gh run list; list-...-dispatched after a workflow_dispatch),
 # view-<id> (gh run view --json status; view-<id>-rerun after a rerun, with attempt 2 unless the
-# answer has one), jobs-<id>, log-<id>. gh api user prints the file login (default nemecec).
+# answer has one), jobs-<id> (jobs-<id>.N for the Nth read, card OPS-7), log-<id>. gh api user prints the file login (default nemecec).
 # view-<id>-fails: how many of the next state reads of run <id> fail (an API hiccup, card OPS-4).
 cat >"$TMP/bin/gh" <<EOF
 #!/usr/bin/env bash
@@ -62,7 +62,7 @@ case "\$1 \$2" in
     id="\$3"
     case "\$*" in
       *--log-failed*) cat "\$S/log-\$id" 2>/dev/null ;;
-      *"--json jobs"*) cat "\$S/jobs-\$id" ;;
+      *"--json jobs"*) answer "jobs-\$id" ;;
       *) f="\$S/view-\$id-fails"
          if [[ -s "\$f" ]] && (( \$(cat "\$f") > 0 )); then
            echo \$((\$(cat "\$f") - 1)) >"\$f"
@@ -138,7 +138,20 @@ setup() {
   run 101 push >"$S/list-ci-ops_x"
   run 201 push >"$S/list-ci-main"
   run 301 workflow_run >"$S/list-images-main"
-  for id in 101 201 301 401; do view completed success >"$S/view-$id"; done
+  # Card OPS-7: the images run of the branch's push, with its image builds passed.
+  run 501 push >"$S/list-images-ops_x"
+  builds success success >"$S/jobs-501"
+  for id in 101 201 301 401 501; do view completed success >"$S/view-$id"; done
+}
+# builds CONCLUSION...: a gh run view --json jobs answer of an images run: the job scope and one
+# job "build <image> (no push)" per conclusion.
+builds() {
+  local out='{"jobs":[{"name":"scope of the image builds","conclusion":"success"}' i=0 c
+  for c in "$@"; do
+    i=$((i + 1))
+    out+=",{\"name\":\"build image$i (no push)\",\"conclusion\":\"$c\"}"
+  done
+  printf '%s]}\n' "$out"
 }
 # run ID EVENT: a gh run list answer with one run of $SHA.
 run() { printf '[{"databaseId":%s,"headSha":"%s","event":"%s","status":"completed","conclusion":"success","createdAt":"2026-12-03T10:00:00Z"}]\n' "$1" "$SHA" "$2"; }
@@ -177,6 +190,9 @@ grep -qE "^docker run .* detect .*--log-opts=[0-9a-f]{40}\.\.$SHA --redact" "$S/
 order "docker run" "push -u origin $SHA:refs/heads/ops/x" "gitleaks runs before the push"
 order "push -u origin $SHA:refs/heads/ops/x" "gh run list --repo nemecec/ruum-server --workflow ci.yml --branch ops/x" "the branch is pushed before its ci is read"
 order "--workflow ci.yml --branch ops/x" "push origin $SHA:refs/heads/main" "main moves only after the branch's ci"
+order "--workflow images.yml --branch ops/x" "push origin $SHA:refs/heads/main" "main moves only after the branch's image builds (card OPS-7)"
+called "gh run view 501 --repo nemecec/ruum-server --json jobs" "reads the image build jobs of the branch's images run (card OPS-7)"
+has "image builds of ops/x: 2 images built (run 501)" "says how many images were built (card OPS-7)"
 order "push origin $SHA:refs/heads/main" "--workflow ci.yml --branch main" "main's ci is read after the push of main"
 order "--workflow images.yml --branch main" "secrets-push.sh platform APPLY=yes" "the platform step comes after the images"
 called "secrets-push.sh platform APPLY=yes" "the platform step runs with RUUM_STAGING_APPLY=yes"
@@ -577,6 +593,7 @@ setup meta
 b='ops/$(touch${IFS}pwned)`touch${IFS}pwned2`'
 "$REAL_GIT" -C "$W" branch -q -m ops/x "$b"
 cp "$S/list-ci-ops_x" "$S/list-ci-${b//\//_}"
+cp "$S/list-images-ops_x" "$S/list-images-${b//\//_}"
 release "$b"
 code 0 "a branch name with shell characters is released as data"
 [[ ! -e "$W/pwned" && ! -e "$W/pwned2" && ! -e "$W/deploy/staging/pwned" ]] && ok "release: nothing in the branch name runs" || bad "release: the branch name ran a command"
@@ -655,6 +672,54 @@ printf 'publish ruum-server\tx\tvulnerability found\n' >"$S/log-301"
 release ops/x
 code 1 "a failed images run stops the release"
 not_called "secrets-push.sh" "no platform step without images"
+
+echo "== release.sh: image builds of the branch (card OPS-7)"
+setup buildsskipped
+builds skipped >"$S/jobs-501"
+release ops/x
+code 1 "image builds that the images run skipped stop the release"
+has "skipped the image builds of ops/x" "names the skipped builds"
+has "integ*, rel*, ops* or s3*" "names the branches that build every image"
+[[ "$(origin_at buildsskipped main)" != "$SHA" ]] && ok "release: main does not move without image builds" || bad "release: main moved without image builds"
+setup buildsfail
+builds success failure >"$S/jobs-501"
+release ops/x
+code 1 "a failed image build stops the release"
+has "image builds of ops/x did not pass in run 501" "names the failed build"
+has "build image2 (no push)" "names the failed image"
+[[ "$(origin_at buildsfail main)" != "$SHA" ]] && ok "release: main does not move after a failed image build" || bad "release: main moved after a failed image build"
+setup buildsmixed
+builds success skipped cancelled >"$S/jobs-501"
+release ops/x
+code 1 "a cancelled image build next to a skipped one stops the release as a failure"
+has "did not pass in run 501" "a cancelled build is not taken for a skipped run"
+setup buildsnone
+printf '{"jobs":[{"name":"scope of the image builds","conclusion":"success"}]}\n' >"$S/jobs-501"
+release ops/x
+code 1 "an images run without image build jobs stops the release"
+has "has no image build job" "names the missing build jobs"
+setup buildsnorun
+echo '[]' >"$S/list-images-ops_x"
+release ops/x
+code 1 "no images run of the branch's push stops the release"
+has "no images.yml run for $SHA on ops/x" "names the missing images run"
+not_called "push origin $SHA:refs/heads/main" "main is not pushed without the branch's images run"
+setup buildsred
+view completed failure >"$S/view-501"
+jobs "build ruum-server (no push)" >"$S/jobs-501"
+printf 'build ruum-server (no push)\tx\terror: couldn\x27t read gallery/x.yaml\n' >"$S/log-501"
+release ops/x
+code 1 "a failed images run of the branch stops the release before main"
+not_called "push origin $SHA:refs/heads/main" "main is not pushed after a failed images run of the branch"
+setup buildsinfra
+view completed failure >"$S/view-501"
+view completed success >"$S/view-501-rerun"
+jobs "build ruum-server (no push)" >"$S/jobs-501.1"
+builds success success >"$S/jobs-501"
+printf 'build ruum-server (no push)\tx\tERROR: failed to fetch: 502 Bad Gateway\n' >"$S/log-501"
+release ops/x
+code 0 "an image build that failed on the infrastructure is run again once"
+called "gh run rerun 501" "reruns the failed image build"
 
 echo "== release.sh: staging"
 setup net

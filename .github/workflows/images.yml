@@ -17,7 +17,12 @@
 #   steps as above. A CI change outside a card (decision 0008-3): the trigger, its input and
 #   `actions: read` for that check, nothing else.
 # - build-check: on branches and pull requests that change the images, build without pushing,
-#   with a read-only token.
+#   with a read-only token. Card OPS-7: on every push of a branch named integ*, rel*, ops* or s3*
+#   (the branches that release.sh moves main to) it builds every image whatever the branch
+#   changed, and release.sh waits for these builds before main moves (run 27's main passed ci,
+#   but two images did not compile). The job `scope` decides; a push of another branch builds
+#   only when the branch changes a file of the list in `scope` (the paths filter that the push
+#   trigger had before).
 name: images
 
 on:
@@ -31,11 +36,9 @@ on:
         description: Full SHA of a commit on main with a green ci run of a push
         required: true
         type: string
+  # Card OPS-7: every branch push starts the workflow; the job `scope` decides whether it builds.
   push:
     branches-ignore: [main]
-    paths: [deploy/images/**, .github/workflows/images.yml, .dockerignore, web/package-lock.json, Cargo.lock,
-      deploy/staging/charts/ruum/**, deploy/staging/ops/**, deploy/staging/setup.sh, deploy/staging/versions.env,
-      crates/ruum-runtime/supervisor/**]
   pull_request:
     paths: [deploy/images/**, .github/workflows/images.yml, .dockerignore,
       deploy/staging/charts/ruum/**, deploy/staging/ops/**, deploy/staging/setup.sh, deploy/staging/versions.env,
@@ -48,9 +51,56 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
+  # Card OPS-7: whether build-check runs. A pull request: always (its trigger has the paths
+  # filter). A push of a branch named integ*, rel*, ops* or s3*: always. A push of another
+  # branch: when it changes a file of the list below compared with main (the merge base), as the
+  # push trigger's paths filter did before. The branch name is read from the environment, never
+  # put into the script.
+  scope:
+    name: scope of the image builds
+    if: github.event_name == 'push' || github.event_name == 'pull_request'
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+    outputs:
+      build: ${{ steps.decide.outputs.build }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        if: github.event_name == 'push'
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Decide
+        id: decide
+        env:
+          EVENT: ${{ github.event_name }}
+          BRANCH: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          build=false
+          if [[ "$EVENT" == pull_request ]]; then
+            build=true
+            why="a pull request that changes the images"
+          elif [[ "$BRANCH" =~ ^(integ|rel|ops|s3) ]]; then
+            build=true
+            why="a branch that release.sh can move main to"
+          else
+            base="$(git merge-base origin/main HEAD)"
+            changed="$(git diff --name-only "$base" HEAD)"
+            if grep -Eq '^(deploy/images/|\.github/workflows/images\.yml$|\.dockerignore$|web/package-lock\.json$|Cargo\.lock$|deploy/staging/charts/ruum/|deploy/staging/ops/|deploy/staging/setup\.sh$|deploy/staging/versions\.env$|crates/ruum-runtime/supervisor/)' <<<"$changed"; then
+              build=true
+              why="the branch changes a file of the images"
+            else
+              why="the branch changes no file of the images"
+            fi
+          fi
+          echo "build=$build" >> "$GITHUB_OUTPUT"
+          echo "build the images: $build ($why)" | tee -a "$GITHUB_STEP_SUMMARY"
+
   build-check:
     name: build ${{ matrix.image }} (no push)
-    if: github.event_name == 'push' || github.event_name == 'pull_request'
+    needs: scope
+    if: needs.scope.outputs.build == 'true'
     runs-on: ubuntu-24.04
     permissions:
       contents: read
