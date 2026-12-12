@@ -1624,7 +1624,18 @@ async fn tenant_isolation_refuses_other_tenant_item_and_isolates_reads() {
 /// Postgres end-to-end test: `PgPublicationStore` atomic save + outbox + `PgNodeStore` move,
 /// trash and purge cleanup + tenant isolation.
 #[sqlx::test(migrations = "../../migrations")]
-async fn postgres_publication_lifecycle_and_isolation(pool: sqlx::PgPool) {
+async fn postgres_publication_lifecycle_and_isolation(
+    _sqlx: sqlx::postgres::PgPoolOptions,
+    connect: sqlx::postgres::PgConnectOptions,
+) {
+    crate::identity::tests::with_detached_test_pool(
+        connect,
+        publication_lifecycle_and_isolation_on,
+    )
+    .await;
+}
+
+async fn publication_lifecycle_and_isolation_on(pool: sqlx::PgPool) {
     // Row-level security is not forced on `project_publications` here, so only the queries'
     // `tenant_id` filters keep another tenant away from the rows (the mutation
     // `publication-tenant-filter-postgres`).
@@ -1638,6 +1649,10 @@ async fn postgres_publication_lifecycle_and_isolation(pool: sqlx::PgPool) {
 
 /// The Postgres stores (nodes, typed nodes, journal, identity, apps, publications) over `pool`,
 /// with the in-memory engine.
+/// The world over Postgres stores. Its services keep `pool` past the test (the in-memory parts
+/// of [`Services::in_memory`] hold one another, and the provider registry with them, and
+/// `apps::install` registers a provider over `pool` there), so the tests run on a pool of their
+/// own that they close at the end, never on sqlx's shared pool (backlog T-222, card OPS-7).
 async fn pg_world(pool: sqlx::PgPool) -> World {
     let mut s = Services::in_memory();
     let authz = Arc::new(MemoryAuthz::default());
@@ -1811,7 +1826,18 @@ async fn postgres_lifecycle(w: World) {
 /// console) closes the open publications in its own transaction; a later save is refused by the
 /// store; a removal never raises a lowered app back to `public`.
 #[sqlx::test(migrations = "../../migrations")]
-async fn postgres_revoked_approval_closes_publications(pool: sqlx::PgPool) {
+async fn postgres_revoked_approval_closes_publications(
+    _sqlx: sqlx::postgres::PgPoolOptions,
+    connect: sqlx::postgres::PgConnectOptions,
+) {
+    crate::identity::tests::with_detached_test_pool(
+        connect,
+        revoked_approval_closes_publications_on,
+    )
+    .await;
+}
+
+async fn revoked_approval_closes_publications_on(pool: sqlx::PgPool) {
     let w = pg_world(pool).await;
     let outsider = SubjectRef::user(UserId::new());
     let uses = |node: NodeId| {
@@ -1919,7 +1945,18 @@ async fn postgres_revoked_approval_closes_publications(pool: sqlx::PgPool) {
 /// T-199 on Postgres: a move by a member that removes one app never raises a lowered app that
 /// stays in the publication (Kimi re-check, finding 1).
 #[sqlx::test(migrations = "../../migrations")]
-async fn postgres_cleanup_never_raises_a_lowered_app_that_stays(pool: sqlx::PgPool) {
+async fn postgres_cleanup_never_raises_a_lowered_app_that_stays(
+    _sqlx: sqlx::postgres::PgPoolOptions,
+    connect: sqlx::postgres::PgConnectOptions,
+) {
+    crate::identity::tests::with_detached_test_pool(
+        connect,
+        cleanup_never_raises_a_lowered_app_that_stays_on,
+    )
+    .await;
+}
+
+async fn cleanup_never_raises_a_lowered_app_that_stays_on(pool: sqlx::PgPool) {
     let w = pg_world(pool).await;
     let second = publish_two_and_lower_the_second(&w).await;
     grant_member_move_rights(&w).await;
@@ -1952,7 +1989,18 @@ async fn postgres_cleanup_never_raises_a_lowered_app_that_stays(pool: sqlx::PgPo
 /// starts then. The save must wait for the publication lock and then read the revocation, never
 /// commit a publication that the revocation did not see.
 #[sqlx::test(migrations = "../../migrations")]
-async fn postgres_a_save_racing_a_revocation_is_refused(pool: sqlx::PgPool) {
+async fn postgres_a_save_racing_a_revocation_is_refused(
+    _sqlx: sqlx::postgres::PgPoolOptions,
+    connect: sqlx::postgres::PgConnectOptions,
+) {
+    crate::identity::tests::with_detached_test_pool(
+        connect,
+        a_save_racing_a_revocation_is_refused_on,
+    )
+    .await;
+}
+
+async fn a_save_racing_a_revocation_is_refused_on(pool: sqlx::PgPool) {
     let w = pg_world(pool.clone()).await;
     let mut revoke = crate::journal::postgres::begin_tenant(&pool, w.team.id)
         .await
@@ -2001,7 +2049,18 @@ async fn postgres_a_save_racing_a_revocation_is_refused(pool: sqlx::PgPool) {
 /// deadlocks with a move or a trash, which take the publication lock before their own journal
 /// entry. Before the fix the move held the journal counter while it waited for the lock.
 #[sqlx::test(migrations = "../../migrations")]
-async fn postgres_publication_writers_and_moves_take_locks_in_one_order(pool: sqlx::PgPool) {
+async fn postgres_publication_writers_and_moves_take_locks_in_one_order(
+    _sqlx: sqlx::postgres::PgPoolOptions,
+    connect: sqlx::postgres::PgConnectOptions,
+) {
+    crate::identity::tests::with_detached_test_pool(
+        connect,
+        publication_writers_and_moves_take_locks_in_one_order_on,
+    )
+    .await;
+}
+
+async fn publication_writers_and_moves_take_locks_in_one_order_on(pool: sqlx::PgPool) {
     let w = pg_world(pool.clone()).await;
     // Something is published, so the move and trash cleanups take the publication lock.
     w.s.publications
@@ -2099,7 +2158,18 @@ async fn until_lock_waiters(pool: &sqlx::PgPool, n: i64) {
 /// the trash waited for the app: Postgres reported a deadlock. Now the save takes the publication
 /// lock first and the trash waits for it before it locks any node row.
 #[sqlx::test(migrations = "../../migrations")]
-async fn postgres_a_save_and_a_trash_of_its_project_never_deadlock(pool: sqlx::PgPool) {
+async fn postgres_a_save_and_a_trash_of_its_project_never_deadlock(
+    _sqlx: sqlx::postgres::PgPoolOptions,
+    connect: sqlx::postgres::PgConnectOptions,
+) {
+    crate::identity::tests::with_detached_test_pool(
+        connect,
+        a_save_and_a_trash_of_its_project_never_deadlock_on,
+    )
+    .await;
+}
+
+async fn a_save_and_a_trash_of_its_project_never_deadlock_on(pool: sqlx::PgPool) {
     let w = pg_world(pool.clone()).await;
     let mut holder = crate::journal::postgres::begin_tenant(&pool, w.team.id)
         .await

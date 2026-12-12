@@ -299,6 +299,39 @@ pub(crate) async fn close_test_pool(pool: sqlx::PgPool) {
     }
 }
 
+/// The pool of one `#[sqlx::test]` whose services may keep the pool after the test (backlog
+/// T-222, card OPS-7): the test's own pool on sqlx's test database, at most 5 connections, with
+/// [`TEST_POOL_ACQUIRE_TIMEOUT`], NOT borrowed from sqlx's shared pool. sqlx's test pools take
+/// their connection slots from one shared pool of 20 and give them back only when the test pool
+/// itself is dropped; services that hold one another (an `Arc` cycle) never drop it, so each
+/// such test took up to 5 slots for good, and the later tests of the binary failed with
+/// `failed to connect to setup test database: PoolTimedOut`. A leaked pool of its own costs
+/// nothing once it is closed ([`close_test_pool`]: no open connection, so sqlx can still drop
+/// the test database).
+pub(crate) async fn detached_test_pool(connect: sqlx::postgres::PgConnectOptions) -> sqlx::PgPool {
+    sqlx::postgres::PgPoolOptions::new()
+        .max_connections(5)
+        .idle_timeout(Some(std::time::Duration::from_secs(1)))
+        .acquire_timeout(TEST_POOL_ACQUIRE_TIMEOUT)
+        .connect_with(connect)
+        .await
+        .expect("failed to connect test pool")
+}
+
+/// Runs `test` on a [`detached_test_pool`] and closes the pool after it ([`close_test_pool`]).
+/// The test takes `(opts, connect)` from `#[sqlx::test]` and passes `connect` here.
+pub(crate) async fn with_detached_test_pool<F, Fut>(
+    connect: sqlx::postgres::PgConnectOptions,
+    test: F,
+) where
+    F: FnOnce(sqlx::PgPool) -> Fut,
+    Fut: std::future::Future<Output = ()>,
+{
+    let pool = detached_test_pool(connect).await;
+    test(pool.clone()).await;
+    close_test_pool(pool).await;
+}
+
 /// One test per implementation for each `async fn(Area)` named.
 #[macro_export]
 #[doc(hidden)]
