@@ -567,35 +567,78 @@ async fn check_runtime_signals(
     Ok(None)
 }
 
-/// Evaluates one active rollback watch at timestamp `now`.
+/// Evaluates one active rollback watch at timestamp `now`. A due release runs as a task of its
+/// own (see [`Release`]); this waits for it. A failed release is answered as an error and is not
+/// recorded here: the caller records it ([`check_one`] does).
 pub async fn evaluate_watch(
     services: &Services,
     watch: &RollbackWatch,
     cfg: &AutoRollbackConfig,
     now: OffsetDateTime,
 ) -> Result<WatchOutcome> {
+    match decide(services, watch, cfg, now).await? {
+        Decision::Outcome(outcome) => Ok(outcome),
+        Decision::Release(release) => {
+            let (services, watch) = (services.clone(), watch.clone());
+            tokio::spawn(async move { release.run(&services, &watch, now).await })
+                .await
+                .map_err(|e| Error::Internal(format!("the automatic release stopped: {e}")))?
+        }
+    }
+}
+
+/// What the evaluation of a watch decided before any release.
+enum Decision {
+    Outcome(WatchOutcome),
+    /// A threshold was crossed and the previous deployment can go live again.
+    Release(Box<Release>),
+}
+
+/// An automatic release that is due, with everything that its end needs. [`Release::run`]
+/// releases and then does the steps after the release (on success: the broken instance is
+/// stopped and the issue opened; on failure: the reason is classified). It always runs as a
+/// task of its own, so the evaluation's timeout never stops it half way (Kimi round 7,
+/// finding 2), and the steps after it run also when the tick stopped waiting (review of round
+/// 7, note 2).
+struct Release {
+    app_row: store::AppRow,
+    prev_dep: DeploymentRow,
+    fresh_watch: RollbackWatch,
+    trigger: RollbackTrigger,
+    plan: IssuePlan,
+    details: RollbackDetails,
+}
+
+/// Evaluates the signals of one watch and decides: an outcome, or a release that is due.
+async fn decide(
+    services: &Services,
+    watch: &RollbackWatch,
+    cfg: &AutoRollbackConfig,
+    now: OffsetDateTime,
+) -> Result<Decision> {
+    let outcome = |o: Result<WatchOutcome>| o.map(Decision::Outcome);
     let store = services.apps.store();
     let (tenant, app) = (watch.tenant_id, watch.app_node_id);
 
     let Some(app_row) = store.get_app(tenant, app).await? else {
-        return resolve(&**store, watch, RollbackWatchState::Superseded, now).await;
+        return outcome(resolve(&**store, watch, RollbackWatchState::Superseded, now).await);
     };
     if app_row.live_deployment_id != Some(watch.deployment_id)
         || app_in_trash(services, tenant, app).await?
     {
-        return resolve(&**store, watch, RollbackWatchState::Superseded, now).await;
+        return outcome(resolve(&**store, watch, RollbackWatchState::Superseded, now).await);
     }
     if !app_row.settings.auto_rollback.enabled {
         if now >= watch.watch_until {
-            return resolve(&**store, watch, RollbackWatchState::Passed, now).await;
+            return outcome(resolve(&**store, watch, RollbackWatchState::Passed, now).await);
         }
-        return Ok(WatchOutcome::Disabled);
+        return Ok(Decision::Outcome(WatchOutcome::Disabled));
     }
     let Some(live_dep) = store
         .get_deployment(tenant, app, watch.deployment_id)
         .await?
     else {
-        return resolve(&**store, watch, RollbackWatchState::Superseded, now).await;
+        return outcome(resolve(&**store, watch, RollbackWatchState::Superseded, now).await);
     };
 
     // Check server-side signals only: runtime crashes/health, then the visitors' 5xx. The
@@ -636,9 +679,9 @@ pub async fn evaluate_watch(
 
     let Some(trigger) = trigger else {
         if now >= watch.watch_until {
-            return resolve(&**store, watch, RollbackWatchState::Passed, now).await;
+            return outcome(resolve(&**store, watch, RollbackWatchState::Passed, now).await);
         }
-        return Ok(WatchOutcome::StillWatching);
+        return Ok(Decision::Outcome(WatchOutcome::StillWatching));
     };
 
     // Threshold crossed. The watch is read again: a release since the first read resolved it.
@@ -650,20 +693,20 @@ pub async fn evaluate_watch(
         .get_rollback_watch(tenant, watch.deployment_id)
         .await?
     else {
-        return Ok(WatchOutcome::Superseded);
+        return Ok(Decision::Outcome(WatchOutcome::Superseded));
     };
     // Another tick took the watch after this tick's claim ran out (this one stalled): that
     // tick decides, and this one stops before the release (Kimi round 4, finding 4).
     if fresh_watch.state != RollbackWatchState::Watching
         || fresh_watch.claim_token != watch.claim_token
     {
-        return Ok(WatchOutcome::Superseded);
+        return Ok(Decision::Outcome(WatchOutcome::Superseded));
     }
     let Some(prev_dep) = store
         .get_deployment(tenant, app, watch.previous_deployment_id)
         .await?
     else {
-        return resolve(&**store, watch, RollbackWatchState::Superseded, now).await;
+        return outcome(resolve(&**store, watch, RollbackWatchState::Superseded, now).await);
     };
 
     // W-3a-m rule: never undo a database migration automatically; if the new version (or any
@@ -701,13 +744,13 @@ pub async fn evaluate_watch(
             )
             .await?
         {
-            return Ok(WatchOutcome::Superseded);
+            return Ok(Decision::Outcome(WatchOutcome::Superseded));
         }
         let issue_node_id = open_issue_and_link(services, &fresh_watch, &plan).await;
-        return Ok(WatchOutcome::MigrationBlocked {
+        return Ok(Decision::Outcome(WatchOutcome::MigrationBlocked {
             issue_node_id,
             trigger,
-        });
+        }));
     }
 
     // The plan of the rolled-back issue (the new deployment's ID is the watch's
@@ -722,107 +765,126 @@ pub async fn evaluate_watch(
     );
     rolled_back_plan.store(services, watch).await?;
     let (error_rate_before, error_rate_after) = trigger.error_rates();
-    // The release runs as a task of its own: when the tick stops waiting for it
-    // ([`WATCH_TIMEOUT`]), the release still runs to its end (it commits, or it fails and puts
-    // things back), and never stops half way after it changed things (Kimi round 7, finding 2).
     let details = RollbackDetails {
         reason: trigger.reason(),
         error_rate_before,
         error_rate_after,
         claim: watch.claim_token,
     };
-    let release = {
-        let (services, app_row, prev_dep) = (services.clone(), app_row.clone(), prev_dep.clone());
-        tokio::spawn(async move {
-            services
-                .apps
-                .go_live_as(
-                    &app_actor_context(tenant, app),
-                    &app_row,
-                    &prev_dep,
-                    ReleaseKind::Rollback,
-                    prev_dep.version_id,
-                    None,
-                    false,
-                    Some(details),
-                )
-                .await
-        })
-    };
-    let released = release
-        .await
-        .map_err(|e| Error::Internal(format!("the automatic release stopped: {e}")))?;
-    let e = match released {
-        Ok(released) => {
-            // Stop the broken deployment's sandbox instance promptly (best-effort).
-            stop_broken_instance(services, &fresh_watch).await;
-            let plan = IssuePlan {
-                new_deployment: Some(released.deployment.id),
-                ..rolled_back_plan
-            };
-            let issue_node_id = open_issue_and_link(services, &fresh_watch, &plan).await;
-            return Ok(WatchOutcome::RolledBack {
-                to_deployment_id: released.deployment.id,
-                issue_node_id,
-                trigger,
-            });
-        }
-        Err(e) => e,
-    };
-    // Another tick took the watch (this one stalled after the read above) or resolved it: that
-    // tick decides, checked in the release itself (Kimi round 5).
-    if let Error::Api(a) = &e
-        && a.hint.as_deref() == Some(store::AUTO_ROLLBACK_CLAIM_LOST)
-    {
-        return Ok(WatchOutcome::Superseded);
-    }
-
-    // The rollback did not run. A release or a setting change since the first read explains
-    // it: nothing to report.
-    match store.get_app(tenant, app).await? {
-        Some(a) if a.live_deployment_id == Some(watch.deployment_id) => {
-            if !a.settings.auto_rollback.enabled {
-                return Ok(WatchOutcome::Disabled);
-            }
-        }
-        _ => return resolve(&**store, watch, RollbackWatchState::Superseded, now).await,
-    }
-    // A passing failure (a busy switch, the build slots of the workspace, an outage) is tried
-    // again on the next round, for at most one more watch window.
-    if is_transient(&e) && now < watch.watch_until + store::ROLLBACK_WATCH_WINDOW {
-        return Err(e);
-    }
-    let reason = match &e {
-        Error::Api(a) => format!("{}: {}", a.code.as_str(), a.message),
-        _ => "the rollback failed on the server".to_string(),
-    };
-    let plan = IssuePlan::new(
-        IssueKind::RollbackBlocked { reason: &reason },
-        Some(&trigger),
-        &fresh_watch,
-    );
-    plan.store(services, watch).await?;
-    if !store
-        .resolve_rollback_watch(
-            tenant,
-            watch.deployment_id,
-            watch.claim_token,
-            RollbackWatchState::RollbackBlocked,
-            now,
-            Some(&reason),
-            None,
-            None,
-        )
-        .await?
-    {
-        return Ok(WatchOutcome::Superseded);
-    }
-    let issue_node_id = open_issue_and_link(services, &fresh_watch, &plan).await;
-    Ok(WatchOutcome::RollbackBlocked {
-        issue_node_id,
+    Ok(Decision::Release(Box::new(Release {
+        app_row,
+        prev_dep,
+        fresh_watch,
         trigger,
-        reason,
-    })
+        plan: rolled_back_plan,
+        details,
+    })))
+}
+
+impl Release {
+    /// Releases the previous deployment and does the steps after it. An error is a failed
+    /// release that may pass (tried again later); the caller records it ([`after_failure`]).
+    async fn run(
+        self,
+        services: &Services,
+        watch: &RollbackWatch,
+        now: OffsetDateTime,
+    ) -> Result<WatchOutcome> {
+        let Release {
+            app_row,
+            prev_dep,
+            fresh_watch,
+            trigger,
+            plan: rolled_back_plan,
+            details,
+        } = self;
+        let store = services.apps.store();
+        let (tenant, app) = (watch.tenant_id, watch.app_node_id);
+        let released = services
+            .apps
+            .go_live_as(
+                &app_actor_context(tenant, app),
+                &app_row,
+                &prev_dep,
+                ReleaseKind::Rollback,
+                prev_dep.version_id,
+                None,
+                false,
+                Some(details),
+            )
+            .await;
+        let e = match released {
+            Ok(released) => {
+                // Stop the broken deployment's sandbox instance promptly (best-effort).
+                stop_broken_instance(services, &fresh_watch).await;
+                let plan = IssuePlan {
+                    new_deployment: Some(released.deployment.id),
+                    ..rolled_back_plan
+                };
+                let issue_node_id = open_issue_and_link(services, &fresh_watch, &plan).await;
+                return Ok(WatchOutcome::RolledBack {
+                    to_deployment_id: released.deployment.id,
+                    issue_node_id,
+                    trigger,
+                });
+            }
+            Err(e) => e,
+        };
+        // Another tick took the watch (this one stalled after the read above) or resolved it:
+        // that tick decides, checked in the release itself (Kimi round 5).
+        if let Error::Api(a) = &e
+            && a.hint.as_deref() == Some(store::AUTO_ROLLBACK_CLAIM_LOST)
+        {
+            return Ok(WatchOutcome::Superseded);
+        }
+
+        // The rollback did not run. A release or a setting change since the first read
+        // explains it: nothing to report.
+        match store.get_app(tenant, app).await? {
+            Some(a) if a.live_deployment_id == Some(watch.deployment_id) => {
+                if !a.settings.auto_rollback.enabled {
+                    return Ok(WatchOutcome::Disabled);
+                }
+            }
+            _ => return resolve(&**store, watch, RollbackWatchState::Superseded, now).await,
+        }
+        // A passing failure (a busy switch, the build slots of the workspace, an outage) is
+        // tried again on the next round, for at most one more watch window.
+        if is_transient(&e) && now < watch.watch_until + store::ROLLBACK_WATCH_WINDOW {
+            return Err(e);
+        }
+        let reason = match &e {
+            Error::Api(a) => format!("{}: {}", a.code.as_str(), a.message),
+            _ => "the rollback failed on the server".to_string(),
+        };
+        let plan = IssuePlan::new(
+            IssueKind::RollbackBlocked { reason: &reason },
+            Some(&trigger),
+            &fresh_watch,
+        );
+        plan.store(services, watch).await?;
+        if !store
+            .resolve_rollback_watch(
+                tenant,
+                watch.deployment_id,
+                watch.claim_token,
+                RollbackWatchState::RollbackBlocked,
+                now,
+                Some(&reason),
+                None,
+                None,
+            )
+            .await?
+        {
+            return Ok(WatchOutcome::Superseded);
+        }
+        let issue_node_id = open_issue_and_link(services, &fresh_watch, &plan).await;
+        Ok(WatchOutcome::RollbackBlocked {
+            issue_node_id,
+            trigger,
+            reason,
+        })
+    }
 }
 
 /// Whether a failed rollback may pass on its own: retried instead of reported.
@@ -1280,6 +1342,9 @@ enum Checked {
     Failed {
         gave_up: bool,
     },
+    /// The automatic release still ran when the tick stopped waiting for it. Its task records
+    /// its end itself (review of round 7, change 1).
+    Releasing,
 }
 
 /// Evaluates one claimed watch within [`WATCH_TIMEOUT`] and records the result at once: a
@@ -1292,14 +1357,73 @@ async fn check_one(
     cfg: &AutoRollbackConfig,
     now: OffsetDateTime,
 ) -> Checked {
-    let outcome = match tokio::time::timeout(
-        WATCH_TIMEOUT,
-        evaluate_watch(services, watch, cfg, now),
-    )
-    .await
-    {
+    check_one_within(services, watch, cfg, now, WATCH_TIMEOUT).await
+}
+
+/// [`check_one`] that waits at most `release_wait` (and never past [`WATCH_TIMEOUT`]) for an
+/// automatic release.
+///
+/// A due release runs as a task of its own that also records its end: a failed release counts
+/// its try and backs off, or gives up ([`after_failure`]), with the deciding tick's token, which
+/// the release handed back. The tick never records a release itself, so a release that runs
+/// past the tick's wait and then fails is counted exactly once and the watcher gives up on it
+/// like on any other failure (review of round 7, change 1). Before, the tick's fenced writes
+/// changed nothing while the release held the claim, and the release was tried again without
+/// end.
+async fn check_one_within(
+    services: &Services,
+    watch: &RollbackWatch,
+    cfg: &AutoRollbackConfig,
+    now: OffsetDateTime,
+    release_wait: Duration,
+) -> Checked {
+    let deadline = tokio::time::Instant::now() + WATCH_TIMEOUT;
+    let decided = match tokio::time::timeout_at(deadline, decide(services, watch, cfg, now)).await {
         Ok(r) => r,
         Err(_) => Err(Error::Internal("the evaluation took too long".into())),
+    };
+    let outcome = match decided {
+        Ok(Decision::Outcome(outcome)) => Ok(outcome),
+        Ok(Decision::Release(release)) => {
+            let task = {
+                let (services, watch) = (services.clone(), watch.clone());
+                tokio::spawn(async move {
+                    match release.run(&services, &watch, now).await {
+                        Ok(outcome) => Checked::Outcome(outcome),
+                        // The release took time: the try counts from its end.
+                        Err(e) => {
+                            record_failure(&services, &watch, &e, crate::now().max(now)).await
+                        }
+                    }
+                })
+            };
+            let wait_until = deadline.min(tokio::time::Instant::now() + release_wait);
+            return match tokio::time::timeout_at(wait_until, task).await {
+                Ok(Ok(checked)) => checked,
+                Ok(Err(e)) => {
+                    // A release task that panicked: its hold runs out, and the watch is due
+                    // again then.
+                    tracing::warn!(
+                        target: "ruum::apps",
+                        tenant = %watch.tenant_id,
+                        deployment = %watch.deployment_id,
+                        error = %e,
+                        "the automatic release stopped"
+                    );
+                    Checked::Failed { gave_up: false }
+                }
+                Err(_) => {
+                    tracing::info!(
+                        target: "ruum::apps",
+                        tenant = %watch.tenant_id,
+                        deployment = %watch.deployment_id,
+                        "an automatic release still runs; it records its own end"
+                    );
+                    Checked::Releasing
+                }
+            };
+        }
+        Err(e) => Err(e),
     };
     let store = services.apps.store();
     match outcome {
@@ -1322,30 +1446,38 @@ async fn check_one(
             }
             Checked::Outcome(outcome)
         }
+        Err(e) => record_failure(services, watch, &e, now).await,
+    }
+}
+
+/// Logs a failed evaluation or release and records it ([`after_failure`]).
+async fn record_failure(
+    services: &Services,
+    watch: &RollbackWatch,
+    e: &Error,
+    now: OffsetDateTime,
+) -> Checked {
+    tracing::warn!(
+        target: "ruum::apps",
+        tenant = %watch.tenant_id,
+        app = %watch.app_node_id,
+        deployment = %watch.deployment_id,
+        attempts = watch.attempts.saturating_add(1),
+        error = %e,
+        "automatic rollback evaluation failed; it is tried again later"
+    );
+    match after_failure(services, watch, e, now).await {
+        Ok(gave_up) => Checked::Failed { gave_up },
         Err(e) => {
+            // The claim runs out, and the watch is due again then.
             tracing::warn!(
                 target: "ruum::apps",
                 tenant = %watch.tenant_id,
-                app = %watch.app_node_id,
                 deployment = %watch.deployment_id,
-                attempts = watch.attempts.saturating_add(1),
                 error = %e,
-                "automatic rollback evaluation failed; it is tried again later"
+                "could not record a failed automatic rollback try"
             );
-            match after_failure(services, watch, &e, now).await {
-                Ok(gave_up) => Checked::Failed { gave_up },
-                Err(e) => {
-                    // The claim runs out, and the watch is due again then.
-                    tracing::warn!(
-                        target: "ruum::apps",
-                        tenant = %watch.tenant_id,
-                        deployment = %watch.deployment_id,
-                        error = %e,
-                        "could not record a failed automatic rollback try"
-                    );
-                    Checked::Failed { gave_up: false }
-                }
-            }
+            Checked::Failed { gave_up: false }
         }
     }
 }
@@ -1468,6 +1600,8 @@ pub async fn evaluate_once(services: &Services, cfg: &AutoRollbackConfig) -> Res
                     round.rollback_blocked += 1;
                 }
             }
+            // Counted in `checked` only: its task records its end.
+            Checked::Releasing => {}
         }
     }
     if let Err(e) = retry_missing_issues(services, now).await {

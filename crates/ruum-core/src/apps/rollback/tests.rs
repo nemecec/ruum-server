@@ -2071,6 +2071,137 @@ async fn a_tick_that_stops_waiting_never_stops_its_release_half_way() {
     assert_eq!(w.rolled_back_entries(app).await.len(), 1);
 }
 
+/// A live hook that waits until the test opens it, then fails the release.
+struct FailingGate {
+    entered: tokio::sync::Notify,
+    open: tokio::sync::Notify,
+}
+
+#[async_trait::async_trait]
+impl crate::apps::deployments::LiveReleaseHook for FailingGate {
+    async fn live_changed(
+        &self,
+        _tenant: TenantId,
+        _app: NodeId,
+        _before: Option<&Value>,
+        _after: &Value,
+        _actor: &Actor,
+    ) -> Result<()> {
+        self.entered.notify_one();
+        self.open.notified().await;
+        Err(Error::Internal("the hook failed late".into()))
+    }
+}
+
+/// Review of round 7, change 1: an automatic release that still runs when the tick stops
+/// waiting for it, and then fails, is recorded by its own task: the try counts and the watch
+/// backs off, and past one more window the watcher stops (`rollback_blocked` with an issue).
+/// Before the fix nothing recorded it (the tick's fenced writes changed nothing while the
+/// release held the claim, and the release handed the claim back with no try counted), so the
+/// watcher started the same release again about every 6 minutes without end.
+#[tokio::test]
+async fn a_release_that_fails_after_the_tick_stopped_waiting_is_counted() {
+    let w = world().await;
+    let app = w.app("slow-failure").await;
+    let v1 = w.publish_static(app, "v1", "<h1>v1</h1>").await;
+    let now = crate::now();
+    w.record(app, v1.id, now - time::Duration::minutes(5), 400, 0, 100, 0)
+        .await;
+    let v2 = w.publish_static(app, "v2", "<h1>v2</h1>").await;
+    // 10 of 25 visitors get server errors: a rollback is due.
+    w.record(app, v2.id, crate::now(), 60, 30, 25, 10).await;
+    let store = w.s.apps.store();
+    let gate = Arc::new(FailingGate {
+        entered: tokio::sync::Notify::new(),
+        open: tokio::sync::Notify::new(),
+    });
+    w.s.apps.add_live_hook(gate.clone());
+    let cfg = AutoRollbackConfig::default();
+    let claim = |at: OffsetDateTime| {
+        let store = store.clone();
+        async move {
+            store
+                .claim_rollback_watches(
+                    at,
+                    at + WATCH_LEASE,
+                    MAX_WATCHES_PER_TENANT_PER_TICK,
+                    MAX_WATCHES_PER_TICK,
+                )
+                .await
+                .unwrap()
+                .into_iter()
+                .find(|x| x.deployment_id == v2.id)
+        }
+    };
+    let read = || {
+        let store = store.clone();
+        let tenant = w.team.id;
+        async move {
+            store
+                .get_rollback_watch(tenant, v2.id)
+                .await
+                .unwrap()
+                .unwrap()
+        }
+    };
+    // The tick stops waiting at once; the release runs on and fails afterwards.
+    let run_late_failure = |watch: RollbackWatch, at: OffsetDateTime| {
+        let (w, gate, cfg) = (&w, gate.clone(), cfg);
+        async move {
+            let checked = check_one_within(&w.s, &watch, &cfg, at, Duration::ZERO).await;
+            assert!(matches!(checked, Checked::Releasing), "the tick waited");
+            tokio::time::timeout(Duration::from_secs(10), gate.entered.notified())
+                .await
+                .expect("the release runs");
+            gate.open.notify_one();
+        }
+    };
+
+    let now = crate::now();
+    let watch = claim(now).await.expect("claimed");
+    run_late_failure(watch, now).await;
+    let mut recorded = read().await;
+    for _ in 0..200 {
+        if recorded.attempts > 0 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        recorded = read().await;
+    }
+    assert_eq!(recorded.attempts, 1, "the failed release was not counted");
+    assert_eq!(recorded.state, RollbackWatchState::Watching);
+    assert_eq!(recorded.claim_token, None);
+    assert!(recorded.next_attempt_at.is_some_and(|at| at > now));
+    assert_eq!(w.live_id(app).await, Some(v2.id));
+    assert!(
+        claim(now).await.is_none(),
+        "the watch backs off before its next try"
+    );
+
+    // Past one more window, the next try fails the same way, and the watcher stops.
+    let late = recorded.watch_until + ROLLBACK_WATCH_WINDOW + time::Duration::seconds(1);
+    let watch = claim(late).await.expect("due again");
+    run_late_failure(watch, late).await;
+    let mut recorded = read().await;
+    for _ in 0..200 {
+        if recorded.state != RollbackWatchState::Watching {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        recorded = read().await;
+    }
+    assert_eq!(recorded.state, RollbackWatchState::RollbackBlocked);
+    assert!(
+        recorded.issue_node_id.is_some(),
+        "an issue asks a person to look"
+    );
+    assert_eq!(w.live_id(app).await, Some(v2.id));
+    assert!(
+        claim(late + time::Duration::hours(1)).await.is_none(),
+        "the watcher tried again"
+    );
+}
+
 /// Kimi round 8: a release that runs longer than one hold keeps the watch. The renewal moves
 /// the end of the hold ahead while the release holds the token, so a tick after the first hold
 /// ran out finds nothing to take; it stops when the release's token is gone or when it is
