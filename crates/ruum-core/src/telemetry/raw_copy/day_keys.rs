@@ -18,10 +18,15 @@ pub(in crate::telemetry) trait DayKeys: Send + Sync {
     /// `generation` orders the calls of one report (card X-2): a call with a lower generation
     /// than the report's last one changes nothing, so a stale release never ends a newer hold.
     /// A release keeps the report's row as an ended hold with its generation.
+    /// A hold takes only the keys of the reporter `subject` (one visit can carry the keys of
+    /// several people: one browser, two accounts); a release (`until` None) also ends the
+    /// report's holds of other subjects that an earlier release of the code made.
+    #[allow(clippy::too_many_arguments)]
     async fn hold(
         &self,
         tenant: TenantId,
         app: NodeId,
+        subject: &str,
         visit: ReportVisit,
         until: Option<OffsetDateTime>,
         generation: i64,
@@ -123,6 +128,7 @@ impl DayKeys for MemoryDayKeys {
         &self,
         t: TenantId,
         a: NodeId,
+        subject: &str,
         v: ReportVisit,
         until: Option<OffsetDateTime>,
         generation: i64,
@@ -132,11 +138,12 @@ impl DayKeys for MemoryDayKeys {
         let Some(tenant) = tenants.get_mut(&t) else {
             return Ok(());
         };
-        for (_, row) in tenant
-            .rows
-            .iter_mut()
-            .filter(|(s, r)| s.app == a && s.visit == v.visit && r.live(now))
-        {
+        for (_, row) in tenant.rows.iter_mut().filter(|(s, r)| {
+            s.app == a
+                && s.visit == v.visit
+                && r.live(now)
+                && (s.subject == subject || (until.is_none() && r.holds.contains_key(&v.report)))
+        }) {
             let (start, last) = row
                 .holds
                 .get(&v.report)
@@ -287,6 +294,7 @@ impl DayKeys for PgDayKeys {
         &self,
         t: TenantId,
         a: NodeId,
+        subject: &str,
         v: ReportVisit,
         until: Option<OffsetDateTime>,
         generation: i64,
@@ -296,14 +304,20 @@ impl DayKeys for PgDayKeys {
         // Closing one report cannot release another report's hold. Lock the key
         // before calculating its effective deadline, in the same order on every call.
         let slots: Vec<(String, Date)> = sqlx::query_as(
-            "select end_user, key_day from telemetry_end_user_day_keys where tenant_id=$1
+            "select end_user, key_day from telemetry_end_user_day_keys k where tenant_id=$1
              and app_node_id=$2 and visit_id=$3 and greatest(expires_at,hold_until)>$4
+             and (end_user=$5 or ($6 and exists (select 1 from telemetry_raw_holds h
+                where h.tenant_id=$1 and h.app_node_id=$2 and h.end_user=k.end_user
+                and h.visit_id=$3 and h.key_day=k.key_day and h.report_id=$7)))
              order by end_user,key_day for update",
         )
         .bind(t)
         .bind(a)
         .bind(v.visit)
         .bind(now)
+        .bind(subject)
+        .bind(until.is_none())
+        .bind(v.report)
         .fetch_all(&mut *tx)
         .await?;
         for (subject, day) in slots {
