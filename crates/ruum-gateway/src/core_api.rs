@@ -555,6 +555,7 @@ mod tests {
                 sub: "pairwise:x".into(),
                 allowed: self.allowed.load(Ordering::SeqCst),
                 roles: vec![],
+                admitted: self.allowed.load(Ordering::SeqCst),
             }))
         }
         async fn end_session(&self, _: &EndSessionRequest) -> CoreResult<()> {

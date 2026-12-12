@@ -1499,6 +1499,7 @@ impl AppStore for MemoryAppStore {
                     rolled_back_to_id: None,
                     attempts: 0,
                     next_attempt_at: None,
+                    checked_at: None,
                 },
             );
         }
@@ -2127,6 +2128,7 @@ impl AppStore for MemoryAppStore {
         &self,
         tenant: TenantId,
         slots: &[GatewayMetricSlot],
+        received_at: OffsetDateTime,
     ) -> Result<usize> {
         let mut st = self.st();
         let mut recorded = 0usize;
@@ -2139,6 +2141,14 @@ impl AppStore for MemoryAppStore {
                 .get(&(tenant, slot.app_node_id))
                 .and_then(|a| a.live_deployment_id);
             if live != Some(slot.deployment_id) {
+                continue;
+            }
+            // A slot of the watch window is frozen at its end.
+            let frozen = st
+                .rollback_watches
+                .get(&(tenant, slot.deployment_id))
+                .is_some_and(|w| slot.slot_at < w.watch_until && w.watch_until <= received_at);
+            if frozen {
                 continue;
             }
             let key = (
@@ -2178,8 +2188,8 @@ impl AppStore for MemoryAppStore {
             out.requests = out.requests.saturating_add(v.requests);
             out.gateway_5xx = out.gateway_5xx.saturating_add(v.gateway_5xx);
             out.upstream_5xx = out.upstream_5xx.saturating_add(v.upstream_5xx);
-            out.sources = out.sources.saturating_add(v.sources);
-            out.error_sources = out.error_sources.saturating_add(v.error_sources);
+            out.sources = out.sources.max(v.sources);
+            out.error_sources = out.error_sources.max(v.error_sources);
             out.anonymous |= v.anonymous;
             out.anonymous_error |= v.anonymous_error;
         }
@@ -2196,6 +2206,7 @@ impl AppStore for MemoryAppStore {
     async fn list_active_rollback_watches(
         &self,
         now: OffsetDateTime,
+        per_tenant: u32,
         limit: u32,
     ) -> Result<Vec<RollbackWatch>> {
         let st = self.st();
@@ -2208,9 +2219,48 @@ impl AppStore for MemoryAppStore {
             })
             .cloned()
             .collect();
-        active.sort_by_key(|w| (w.next_attempt_at.unwrap_or(w.published_at), w.deployment_id));
+        active.sort_by_key(|w| {
+            (
+                w.checked_at.is_some(),
+                w.checked_at,
+                w.published_at,
+                w.deployment_id,
+            )
+        });
+        let mut taken: HashMap<TenantId, u32> = HashMap::new();
+        active.retain(|w| {
+            let n = taken.entry(w.tenant_id).or_default();
+            *n += 1;
+            *n <= per_tenant
+        });
         active.truncate(limit as usize);
         Ok(active)
+    }
+
+    async fn list_rollback_watches_without_issue(
+        &self,
+        after: OffsetDateTime,
+        before: OffsetDateTime,
+        limit: u32,
+    ) -> Result<Vec<RollbackWatch>> {
+        let st = self.st();
+        let mut out: Vec<RollbackWatch> = st
+            .rollback_watches
+            .values()
+            .filter(|w| {
+                matches!(
+                    w.state,
+                    RollbackWatchState::RolledBack
+                        | RollbackWatchState::MigrationBlocked
+                        | RollbackWatchState::RollbackBlocked
+                ) && w.issue_node_id.is_none()
+                    && w.resolved_at.is_some_and(|at| after <= at && at < before)
+            })
+            .cloned()
+            .collect();
+        out.sort_by_key(|w| (w.resolved_at, w.deployment_id));
+        out.truncate(limit as usize);
+        Ok(out)
     }
 
     async fn defer_rollback_watch(
@@ -2226,6 +2276,21 @@ impl AppStore for MemoryAppStore {
         {
             w.attempts = attempts.max(0);
             w.next_attempt_at = Some(next_attempt_at);
+        }
+        Ok(())
+    }
+
+    async fn touch_rollback_watch(
+        &self,
+        tenant: TenantId,
+        deployment: Uuid,
+        at: OffsetDateTime,
+    ) -> Result<()> {
+        let mut st = self.st();
+        if let Some(w) = st.rollback_watches.get_mut(&(tenant, deployment))
+            && w.state == RollbackWatchState::Watching
+        {
+            w.checked_at = Some(at);
         }
         Ok(())
     }

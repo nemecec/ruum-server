@@ -8,16 +8,21 @@
 --    current live deployment of an app, one row per deployment, gateway process and counting
 --    slot (15 minutes from the deployment's first request at that gateway). A resent report
 --    keeps the larger value of each field, so it never counts twice. The rollback rule counts
---    visitors: `sources` are distinct people the workspace admitted and partner keys (the
---    gateway keeps their keyed hashes in memory only; no visitor identifier is stored), and all
---    other visitors (anonymous, signed-in outsiders of a public app) together are one visitor
---    (`anonymous`). Browser events (`/.ruum/v1/telemetry`),
---    4xx client responses and gateway capacity/hold 503s never enter this table.
+--    visitors: `sources` are distinct people the workspace itself admitted and partner keys
+--    (the gateway keeps their keyed hashes in memory only; no visitor identifier is stored),
+--    and all other visitors (anonymous, signed-in outsiders of a public app or of a `signed_in`
+--    publication) together are one visitor (`anonymous`). The rule reads the largest visitor
+--    count of one row, so a person who reaches several gateways counts once. A row of a slot
+--    that starts in a watch window takes no report the core receives after the window ends.
+--    Browser events (`/.ruum/v1/telemetry`), 4xx client responses and gateway capacity/hold
+--    503s never enter this table.
 -- 2. `app_rollback_watches`: one watch per forward publish that had a previous live deployment,
 --    active for 15 minutes after `published_at`. Tracks runtime crash and unhealthy-check
---    observations, failed tries with a back-off (`attempts`, `next_attempt_at`), and records the
---    final outcome (`rolled_back`, `migration_blocked`, `rollback_blocked`, `passed`,
---    `superseded`) so each publish is acted on at most once across all server replicas.
+--    observations, failed tries with a back-off (`attempts`, `next_attempt_at`), the last check
+--    (`checked_at`: the watches checked longest ago go first), and records the final outcome (`rolled_back`,
+--    `migration_blocked`, `rollback_blocked`, `passed`, `superseded`) so each publish is acted on
+--    at most once across all server replicas. A resolved watch without its issue gets the issue
+--    on a later try.
 
 create table app_gateway_metrics (
     tenant_id       uuid not null references tenants (id),
@@ -76,6 +81,7 @@ create table app_rollback_watches (
     rolled_back_to_id       uuid,
     attempts                integer not null default 0 check (attempts >= 0),
     next_attempt_at         timestamptz,
+    checked_at              timestamptz,
     created_at              timestamptz not null default now(),
     check (watch_until >= published_at),
     primary key (tenant_id, deployment_id),
@@ -90,6 +96,11 @@ create index app_rollback_watches_active_idx
 
 create index app_rollback_watches_app_idx
     on app_rollback_watches (tenant_id, app_node_id, published_at desc);
+
+create index app_rollback_watches_without_issue_idx
+    on app_rollback_watches (resolved_at)
+    where issue_node_id is null
+      and state in ('rolled_back', 'migration_blocked', 'rollback_blocked');
 
 alter table app_rollback_watches enable row level security;
 alter table app_rollback_watches force row level security;

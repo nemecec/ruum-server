@@ -784,6 +784,7 @@ mod tests {
                 sub: sub.into(),
                 allowed: true,
                 roles: roles.iter().map(|r| r.to_string()).collect(),
+                admitted: true,
             },
             session: "s".into(),
         }

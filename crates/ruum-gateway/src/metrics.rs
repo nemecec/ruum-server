@@ -10,14 +10,16 @@
 //!
 //! **Visitors, not requests.** The rollback rule counts visitors, so one visitor can neither
 //! force a rollback (a burst of failing or slow requests) nor block one (a flood of good
-//! requests). A visitor is a person the workspace admitted (an app session with `use` on the
-//! app; the pairwise subject) or a partner key the app issued. All other visitors together are
-//! one visitor: anonymous visitors have no credential the gateway can trust (the same rule as
-//! the telemetry rate limits), and a signed-in outsider of a public app holds just any
-//! account, which anyone can make. The
-//! gateway keeps a keyed hash of each visitor (a random key per process) in memory only, for one
-//! counting slot; it never sends or stores it (privacy, design 8.5, decision 0006-18). Only the
-//! number of distinct visitors leaves the process.
+//! requests). A visitor is a person the workspace itself admitted (an app session that the core
+//! marks `admitted`: `use` on the app other than through the `user:*` grant of a `signed_in`
+//! publication; the pairwise subject) or a partner key the app issued. All other visitors
+//! together are one visitor: anonymous visitors have no credential the gateway can trust (the
+//! same rule as the telemetry rate limits), and a signed-in outsider (of a public app, or of a
+//! `signed_in` publication) holds just any account, which anyone can make. The gateway keeps a
+//! keyed hash of each visitor (a random key per process) in memory only, for one counting slot;
+//! it never sends or stores it (privacy, design 8.5, decision 0006-18). Only the number of
+//! distinct visitors leaves the process. The core takes the largest count of one gateway's slot
+//! as the number of visitors, so a person who reaches several gateway replicas still counts once.
 //!
 //! **Slots and cumulative counts.** A deployment's counting slot starts at its first counted
 //! request at this gateway and lasts [`SLOT`] (the watch window after a publish falls in the
@@ -36,8 +38,15 @@ use std::sync::Mutex;
 use time::OffsetDateTime;
 use uuid::Uuid;
 
-/// Maximum distinct live deployments kept in memory.
+/// Maximum distinct live deployments kept in memory. When the map is full, the deployment idle
+/// for the longest time leaves it (one with nothing left to send first), so a new publish is
+/// always counted.
 pub const MAX_TRACKED_DEPLOYMENTS: usize = 10_000;
+/// Maximum live deployments of one workspace kept in memory, so one workspace's many apps
+/// never push out another workspace's counts. More are not counted (with a warning).
+pub const MAX_TRACKED_DEPLOYMENTS_PER_TENANT: usize = 1_000;
+/// The shortest time between two warnings about deployments that were not counted.
+const DROP_WARNING_EVERY: std::time::Duration = std::time::Duration::from_secs(60);
 /// Maximum samples sent in one `POST /internal/gateway/v1/metrics` flush.
 pub const MAX_FLUSH_BATCH: usize = 500;
 /// The length of a counting slot (the same as the core's `rollback::GATEWAY_SLOT`).
@@ -120,6 +129,15 @@ impl Slot {
 struct Entry {
     current: Slot,
     ended: Vec<Slot>,
+    /// The last counted request.
+    last_at: OffsetDateTime,
+}
+
+impl Entry {
+    /// Nothing waits for the core.
+    fn settled(&self) -> bool {
+        self.ended.is_empty() && self.current.version == self.current.sent
+    }
 }
 
 #[derive(Default)]
@@ -127,6 +145,71 @@ struct State {
     entries: HashMap<Key, Entry>,
     /// Named visitors kept in all current slots.
     keys: usize,
+    /// Deployments kept per workspace.
+    per_tenant: HashMap<TenantId, usize>,
+    /// When the last warning about a deployment that was not counted was logged.
+    warned_at: Option<std::time::Instant>,
+}
+
+impl State {
+    /// Removes `key` and its visitors from the counts.
+    fn remove(&mut self, key: &Key) {
+        if let Some(e) = self.entries.remove(key) {
+            self.keys = self.keys.saturating_sub(e.current.named.len());
+            self.forget_tenant(key.0);
+        }
+    }
+
+    fn forget_tenant(&mut self, tenant: TenantId) {
+        if let Some(n) = self.per_tenant.get_mut(&tenant) {
+            *n = n.saturating_sub(1);
+            if *n == 0 {
+                self.per_tenant.remove(&tenant);
+            }
+        }
+    }
+
+    /// Makes room for a new deployment of `tenant`: false when its workspace has too many.
+    fn room_for(&mut self, tenant: TenantId) -> bool {
+        if self.per_tenant.get(&tenant).copied().unwrap_or(0) >= MAX_TRACKED_DEPLOYMENTS_PER_TENANT
+        {
+            self.warn("a workspace has too many live deployments with traffic");
+            return false;
+        }
+        if self.entries.len() >= MAX_TRACKED_DEPLOYMENTS {
+            // The deployment idle for the longest time leaves: one with nothing to send first.
+            let oldest = |settled: bool| {
+                self.entries
+                    .iter()
+                    .filter(|(_, e)| !settled || e.settled())
+                    .min_by_key(|(_, e)| e.last_at)
+                    .map(|(k, _)| *k)
+            };
+            let Some(victim) = oldest(true).or_else(|| oldest(false)) else {
+                return false;
+            };
+            self.remove(&victim);
+            self.warn("too many live deployments with traffic; the longest idle one is dropped");
+        }
+        true
+    }
+
+    /// A warning, at most once per [`DROP_WARNING_EVERY`].
+    fn warn(&mut self, what: &str) {
+        let now = std::time::Instant::now();
+        if self
+            .warned_at
+            .is_some_and(|at| now.duration_since(at) < DROP_WARNING_EVERY)
+        {
+            return;
+        }
+        self.warned_at = Some(now);
+        tracing::warn!(
+            target: "ruum::gateway",
+            deployments = self.entries.len(),
+            "deployment counts for the automatic rollback: {what}"
+        );
+    }
 }
 
 /// One sample waiting for the core, with what [`DeploymentMetrics::acknowledge`] needs.
@@ -179,9 +262,10 @@ impl DeploymentMetrics {
         };
         match visitor {
             Visitor::Anonymous { .. } => Source::Anonymous,
-            // A person the workspace admitted (`use` on the app). A signed-in outsider of a
-            // public app holds just any account: as untrusted as an anonymous visitor.
-            Visitor::User { info, .. } if info.allowed => named("user", &info.sub),
+            // A person the workspace itself admitted. A signed-in outsider of a public app or
+            // of a `signed_in` publication (`allowed` through `user:*` only) holds just any
+            // account: as untrusted as an anonymous visitor.
+            Visitor::User { info, .. } if info.allowed && info.admitted => named("user", &info.sub),
             Visitor::User { .. } => Source::Anonymous,
             Visitor::Agent { sub, .. } => named("agent", sub),
             Visitor::Partner { key_id, .. } => named("partner", &key_id.to_string()),
@@ -209,14 +293,19 @@ impl DeploymentMetrics {
         now: OffsetDateTime,
     ) {
         let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        if !st.entries.contains_key(&key) && st.entries.len() >= MAX_TRACKED_DEPLOYMENTS {
-            return;
+        if !st.entries.contains_key(&key) {
+            if !st.room_for(key.0) {
+                return;
+            }
+            *st.per_tenant.entry(key.0).or_default() += 1;
         }
-        let State { entries, keys } = &mut *st;
+        let State { entries, keys, .. } = &mut *st;
         let entry = entries.entry(key).or_insert_with(|| Entry {
             current: Slot::new(now),
             ended: Vec::new(),
+            last_at: now,
         });
+        entry.last_at = entry.last_at.max(now);
         if now >= entry.current.start + SLOT {
             // The slot ended: keep its counts (not its visitors) until the core takes them.
             let mut done = std::mem::replace(&mut entry.current, Slot::new(now));
@@ -341,18 +430,27 @@ impl DeploymentMetrics {
     /// core. Keeps memory bounded when traffic or the core stops.
     pub fn evict(&self, now: OffsetDateTime) {
         let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        let State { entries, keys } = &mut *st;
-        entries.retain(|_, e| {
+        let mut gone = Vec::new();
+        for (key, e) in st.entries.iter_mut() {
             e.ended.retain(|s| s.start + MAX_SLOT_AGE > now);
             let idle = now >= e.current.start + SLOT
                 && (e.current.version == e.current.sent || e.current.start + MAX_SLOT_AGE <= now);
             if idle && e.ended.is_empty() {
-                *keys = keys.saturating_sub(e.current.named.len());
-                false
-            } else {
-                true
+                gone.push(*key);
             }
-        });
+        }
+        for key in gone {
+            st.remove(&key);
+        }
+    }
+
+    /// The number of deployments kept in memory (for tests).
+    pub fn tracked(&self) -> usize {
+        self.state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .entries
+            .len()
     }
 
     /// A point-in-time view of the current slots (for tests).

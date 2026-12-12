@@ -10,25 +10,47 @@
 //! Only **server-side signals** count:
 //! - Gateway `5xx` errors, counted per **visitor** (`app_gateway_metrics`, populated only by
 //!   `ruum-gateway` via `POST /internal/gateway/v1/metrics`). A visitor is a person the
-//!   workspace admitted (an app session with `use` on the app) or a partner key the app issued;
-//!   all other visitors together are one visitor, because an anonymous visitor has no credential
-//!   the gateway can trust and a signed-in outsider of a public app holds just any account. The rule fires when at least
-//!   [`DEFAULT_MIN_ERROR_VISITORS`] visitors got a server error in the 15 minutes after the
-//!   publish, and the share of visitors with an error is above `1 %` and at least
-//!   `auto_rollback.error_rate_factor` (default `3.0`) times the share of the hour before
-//!   (previous deployment). So one visitor can neither force a rollback (a burst of failing or
-//!   slow requests is one visitor) nor block one (a flood of good requests is one visitor). A
-//!   request with a body never counts a gateway timeout or broken answer (a slow upload is the
-//!   visitor's doing). `4xx` responses (including from the app's own handler), gateway
-//!   capacity/hold `503`s (`OverLimit`, `Starting`, `Busy`, `Unavailable`), and browser events
-//!   (`/.ruum/v1/telemetry`) never count. A public app whose visitors are all anonymous or
-//!   outsiders never reaches the floor: for it only crashes and failed health checks roll back.
+//!   workspace itself admitted (the core's `admitted`: `use` on the app other than through the
+//!   `user:*` grant of a `signed_in` publication) or a partner key the app issued. All other
+//!   visitors together are one visitor: an anonymous visitor has no credential the gateway can
+//!   trust, and a signed-in outsider (of a public app or of a `signed_in` publication) holds
+//!   just any account. The rule fires when at least [`DEFAULT_MIN_ERROR_VISITORS`] visitors got
+//!   a server error in the 15 minutes after the publish, and the share of visitors with an
+//!   error is above `1 %` and at least `auto_rollback.error_rate_factor` (default `3.0`) times
+//!   the share of the hour before (previous deployment). So one visitor can neither force a
+//!   rollback (a burst of failing or slow requests is one visitor) nor block one (a flood of
+//!   good requests is one visitor). A request with a body never counts a gateway timeout or
+//!   broken answer (a slow upload is the visitor's doing). `4xx` responses (including from the
+//!   app's own handler), gateway capacity/hold `503`s (`OverLimit`, `Starting`, `Busy`,
+//!   `Unavailable`), and browser events (`/.ruum/v1/telemetry`) never count.
+//!   - The visitors of a window are the largest count of one gateway's slot
+//!     ([`GatewayMetricTotals`]), so a person who reaches several gateway replicas counts once.
+//!   - A slot of the window takes no report that the core receives after the window ends, so
+//!     a request after the window never counts. The last few seconds of the window (the
+//!     gateway sends every 5 s) may not count either.
 //! - Sandbox crashes observed directly from [`crate::runtime::RuntimeDriver::status`]: only
 //!   exits the app caused (`Exited` with reason `Completed`, any code, or `OutOfMemory`). The
 //!   platform's own stops (`Killed` by a forced scale to zero or a failed start, `TimedOut` by
 //!   the run timeout) never count.
 //! - Failed health checks (`Health::Unhealthy`, which the driver sets after `failure_threshold`
 //!   consecutive failed HTTP health probes).
+//! - A sandbox watch never passes without a runtime reading at or after the end of the window:
+//!   the runtime is read at every evaluation until the watch is resolved, and a failed read is
+//!   tried again with a back-off until the watcher gives up with an issue. The runtime gives no
+//!   exit time, so a crash that the last reading shows counts even when it happened just after
+//!   the window (only when that reading came late).
+//!
+//! Accepted limits (for the person and the digest):
+//! - A public app whose visitors are all anonymous or signed-in outsiders never reaches the
+//!   floor of five visitors: for it only crashes and failed health checks roll back.
+//! - Five colluding admitted people or partner keys can force a rollback (one person with
+//!   `manage` can make five partner keys, but can also roll back by hand). Gateway replicas do
+//!   not lower this number.
+//! - One event of the crash or health rule rolls back (thresholds of 1): a visitor who can make
+//!   the new version exit (an input that crashes it or uses up its memory) or fail its health
+//!   checks (a load spike) forces a rollback, also when the old version has the same bug.
+//! - In every case the only impact is that the previous version goes live again and an issue
+//!   is opened.
 //!
 //! When a threshold is crossed:
 //! - If the new live deployment (or any release after the previous deployment) applied database
@@ -71,7 +93,7 @@ pub const SLOT_CLOCK_SKEW: time::Duration = time::Duration::minutes(2);
 pub const WATCH_EVERY: Duration = Duration::from_secs(15);
 /// Baseline window before publish used to compare the post-publish 5xx error rate (1 hour).
 pub const BASELINE_WINDOW: time::Duration = time::Duration::hours(1);
-/// How long `app_gateway_metrics` minute buckets are retained before pruning (2 hours).
+/// How long `app_gateway_metrics` slots are kept before pruning (2 hours).
 pub const METRICS_RETENTION: time::Duration = time::Duration::hours(2);
 /// Minimum server-side error rate required to trigger a 5xx rollback (1 %, `docs/STEP3.md`).
 pub const MIN_ERROR_RATE: f64 = 0.01;
@@ -85,20 +107,26 @@ pub const DEFAULT_UNHEALTHY_THRESHOLD: i32 = 1;
 /// Maximum active watches evaluated in one background tick.
 pub const MAX_WATCHES_PER_TICK: u32 = 200;
 /// Maximum watches of one workspace evaluated in one tick (the others wait for the next one),
-/// so one workspace's many or slow watches never starve another's.
-pub const MAX_WATCHES_PER_TENANT_PER_TICK: usize = 20;
-/// How many due watches one tick reads before it applies the per-workspace limit.
-pub const WATCH_FETCH_PER_TICK: u32 = 1_000;
+/// so one workspace's many or slow watches never starve another's. The store applies it before
+/// [`MAX_WATCHES_PER_TICK`].
+pub const MAX_WATCHES_PER_TENANT_PER_TICK: u32 = 20;
+/// How many watches one tick evaluates at the same time, so one slow watch never holds up the
+/// others.
+pub const WATCH_CONCURRENCY: usize = 8;
 /// The longest one watch's evaluation may take before it counts as failed.
 pub const WATCH_TIMEOUT: Duration = Duration::from_secs(60);
+/// A resolved watch without its issue (a failed try to open it) gets it again for this long.
+pub const ISSUE_RETRY_WINDOW: time::Duration = time::Duration::hours(1);
+/// A resolved watch is old enough for another try at its issue after this time, so the
+/// watcher never opens it while the first try still runs.
+pub const ISSUE_RETRY_AFTER: time::Duration = time::Duration::minutes(2);
+/// Issues opened again in one tick, at most.
+pub const MAX_ISSUE_RETRIES_PER_TICK: u32 = 20;
 /// After a failed evaluation or rollback try, the watch waits this long times the number of
 /// tries (at most [`MAX_RETRY_DELAY`]) before the next one.
 pub const RETRY_DELAY: time::Duration = time::Duration::minutes(1);
 /// The longest wait between two tries.
 pub const MAX_RETRY_DELAY: time::Duration = time::Duration::minutes(5);
-/// The runtime is still read this long after the window, so the last part of the window is
-/// observed too.
-pub const RUNTIME_GRACE: time::Duration = time::Duration::minutes(1);
 
 /// Threshold configuration for the automatic rollback evaluator.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -189,10 +217,9 @@ impl RollbackTrigger {
                 after_rate * 100.0,
             ),
             RollbackTrigger::CrashLoop { exit, crashes } => {
+                // Only exits the app caused ([`is_app_crash`]) get here.
                 let detail = match (exit.reason, exit.code) {
                     (ExitReason::OutOfMemory, _) => "out of memory".to_string(),
-                    (ExitReason::TimedOut, _) => "timed out".to_string(),
-                    (ExitReason::Killed, _) => "killed".to_string(),
                     (ExitReason::Completed, Some(code)) => format!("exit code {code}"),
                     _ => "exited unexpectedly".to_string(),
                 };
@@ -488,12 +515,11 @@ pub async fn evaluate_watch(
     };
 
     // Check server-side signals only: runtime crashes/health, then the visitors' 5xx. The
-    // runtime is read inside the window and shortly after it (the last part of the window).
-    let mut trigger = if now < watch.watch_until + RUNTIME_GRACE {
-        check_runtime_signals(services, watch, &live_dep, cfg).await?
-    } else {
-        None
-    };
+    // runtime is read at every evaluation, also the one after the window that lets the watch
+    // pass: a failed read is an error (tried again, then given up with an issue), so a sandbox
+    // watch never passes without a reading at or after the end of the window (Kimi round 2,
+    // finding 4).
+    let mut trigger = check_runtime_signals(services, watch, &live_dep, cfg).await?;
     if trigger.is_none() {
         // The previous deployment's slots of the hour before the publish (a slot that started
         // up to one slot length earlier still overlaps it), and the new deployment's slots of
@@ -821,15 +847,27 @@ async fn open_rollback_issue(
     else {
         return Ok(None);
     };
-    let signal_summary = trigger.map_or_else(
-        || "no signal crossed a threshold before the watcher stopped".to_string(),
-        RollbackTrigger::summary,
-    );
-    let what = |t: Option<&RollbackTrigger>| match t {
-        Some(RollbackTrigger::ErrorRate { .. }) => "high 5xx error rate after publish",
-        Some(RollbackTrigger::CrashLoop { .. }) => "live app crashed after publish",
-        Some(RollbackTrigger::Unhealthy { .. }) => "live health checks failed after publish",
-        None => "signals not read after publish",
+    // A later try at the issue (Kimi round 2, finding 6) has no trigger: the watch's stored
+    // reason says what happened then.
+    let signal_summary = match (trigger, watch.reason.as_deref()) {
+        (Some(t), _) => t.summary(),
+        (None, Some("error_rate")) => "the share of visitors with a server error (5xx) rose \
+                                      (see the app.rolled_back event)"
+            .to_string(),
+        (None, Some("failed_check")) => {
+            "the live sandbox crashed or failed its health checks".to_string()
+        }
+        (None, Some(reason)) => reason.to_string(),
+        (None, None) => "no signal crossed a threshold before the watcher stopped".to_string(),
+    };
+    let what = |t: Option<&RollbackTrigger>| match (t, watch.reason.as_deref()) {
+        (Some(RollbackTrigger::ErrorRate { .. }), _) | (None, Some("error_rate")) => {
+            "high 5xx error rate after publish"
+        }
+        (Some(RollbackTrigger::CrashLoop { .. }), _) => "live app crashed after publish",
+        (Some(RollbackTrigger::Unhealthy { .. }), _) => "live health checks failed after publish",
+        (None, Some("failed_check")) => "live app failed its checks after publish",
+        (None, _) => "signals not read after publish",
     };
     let (title, error_type, severity, body) = match kind {
         IssueKind::RolledBack {
@@ -934,26 +972,6 @@ async fn open_rollback_issue(
     Ok(Some(written.value.node.id))
 }
 
-/// The due watches of one tick: the earliest due first, at most
-/// [`MAX_WATCHES_PER_TENANT_PER_TICK`] per workspace and [`MAX_WATCHES_PER_TICK`] in all.
-fn fair_share(watches: Vec<RollbackWatch>) -> Vec<RollbackWatch> {
-    let mut per_tenant: std::collections::HashMap<TenantId, usize> =
-        std::collections::HashMap::new();
-    let mut out = Vec::new();
-    for w in watches {
-        if out.len() >= MAX_WATCHES_PER_TICK as usize {
-            break;
-        }
-        let n = per_tenant.entry(w.tenant_id).or_default();
-        if *n >= MAX_WATCHES_PER_TENANT_PER_TICK {
-            continue;
-        }
-        *n += 1;
-        out.push(w);
-    }
-    out
-}
-
 /// After a failed evaluation or rollback try: the watch waits (one more [`RETRY_DELAY`] per
 /// try, at most [`MAX_RETRY_DELAY`]), so a broken app does not take a build slot of its
 /// workspace every round. After one more window past its end the watcher gives up: the watch
@@ -997,26 +1015,110 @@ async fn after_failure(
     Ok(false)
 }
 
-/// Evaluates the due rollback watches once and prunes expired gateway metric slots.
-pub async fn evaluate_once(services: &Services, cfg: &AutoRollbackConfig) -> Result<RollbackRound> {
-    let now = crate::now();
-    let watches = fair_share(
-        services
-            .apps
-            .store()
-            .list_active_rollback_watches(now, WATCH_FETCH_PER_TICK)
-            .await?,
-    );
-    let mut round = RollbackRound::default();
+/// Evaluates one watch within [`WATCH_TIMEOUT`]. A watch that still watches records the
+/// check (`checked_at`), so the next tick takes the watches checked longer ago first.
+async fn check_one(
+    services: &Services,
+    watch: &RollbackWatch,
+    cfg: &AutoRollbackConfig,
+    now: OffsetDateTime,
+) -> Result<WatchOutcome> {
+    let outcome = match tokio::time::timeout(
+        WATCH_TIMEOUT,
+        evaluate_watch(services, watch, cfg, now),
+    )
+    .await
+    {
+        Ok(r) => r?,
+        Err(_) => return Err(Error::Internal("the evaluation took too long".into())),
+    };
+    if matches!(
+        outcome,
+        WatchOutcome::StillWatching | WatchOutcome::Disabled
+    ) && let Err(e) = services
+        .apps
+        .store()
+        .touch_rollback_watch(watch.tenant_id, watch.deployment_id, now)
+        .await
+    {
+        // Only the order of the next tick depends on it.
+        tracing::warn!(
+            target: "ruum::apps",
+            tenant = %watch.tenant_id,
+            deployment = %watch.deployment_id,
+            error = %e,
+            "could not record the check of an automatic rollback watch"
+        );
+    }
+    Ok(outcome)
+}
+
+/// Opens the missing issues of resolved watches (a failed first try; Kimi round 2, finding 6).
+/// The issue's fingerprint makes a second try find the first issue instead of a new one.
+async fn retry_missing_issues(services: &Services, now: OffsetDateTime) -> Result<usize> {
+    let watches = services
+        .apps
+        .store()
+        .list_rollback_watches_without_issue(
+            now - ISSUE_RETRY_WINDOW,
+            now - ISSUE_RETRY_AFTER,
+            MAX_ISSUE_RETRIES_PER_TICK,
+        )
+        .await?;
+    let mut opened = 0;
     for watch in watches {
+        let kind = match watch.state {
+            RollbackWatchState::RolledBack => IssueKind::RolledBack {
+                restored_from_deployment: watch.previous_deployment_id,
+                new_deployment_id: watch
+                    .rolled_back_to_id
+                    .unwrap_or(watch.previous_deployment_id),
+            },
+            RollbackWatchState::MigrationBlocked => IssueKind::MigrationBlocked {
+                crossed: &[],
+                migrations_applied: watch.migrations_applied,
+            },
+            RollbackWatchState::RollbackBlocked => IssueKind::RollbackBlocked {
+                reason: watch
+                    .reason
+                    .as_deref()
+                    .unwrap_or("the rollback did not complete"),
+            },
+            _ => continue,
+        };
+        if open_issue_and_link(services, &watch, kind, None)
+            .await
+            .is_some()
+        {
+            opened += 1;
+        }
+    }
+    Ok(opened)
+}
+
+/// Evaluates the due rollback watches once (at most [`MAX_WATCHES_PER_TENANT_PER_TICK`] of one
+/// workspace and [`MAX_WATCHES_PER_TICK`] in all, [`WATCH_CONCURRENCY`] at a time), opens
+/// missing issues again, and prunes expired gateway metric slots.
+pub async fn evaluate_once(services: &Services, cfg: &AutoRollbackConfig) -> Result<RollbackRound> {
+    use futures::StreamExt;
+
+    let now = crate::now();
+    let watches = services
+        .apps
+        .store()
+        .list_active_rollback_watches(now, MAX_WATCHES_PER_TENANT_PER_TICK, MAX_WATCHES_PER_TICK)
+        .await?;
+    let checked: Vec<(RollbackWatch, Result<WatchOutcome>)> = futures::stream::iter(watches)
+        .map(|watch| async move {
+            let outcome = check_one(services, &watch, cfg, now).await;
+            (watch, outcome)
+        })
+        .buffer_unordered(WATCH_CONCURRENCY)
+        .collect()
+        .await;
+    let mut round = RollbackRound::default();
+    for (watch, outcome) in checked {
         round.checked += 1;
-        let outcome =
-            match tokio::time::timeout(WATCH_TIMEOUT, evaluate_watch(services, &watch, cfg, now))
-                .await
-            {
-                Ok(r) => r,
-                Err(_) => Err(Error::Internal("the evaluation took too long".into())),
-            };
         match outcome {
             Ok(WatchOutcome::StillWatching | WatchOutcome::Disabled) => round.still_watching += 1,
             Ok(WatchOutcome::Passed) => round.passed += 1,
@@ -1083,6 +1185,13 @@ pub async fn evaluate_once(services: &Services, cfg: &AutoRollbackConfig) -> Res
                 }
             }
         }
+    }
+    if let Err(e) = retry_missing_issues(services, now).await {
+        tracing::warn!(
+            target: "ruum::apps",
+            error = %e,
+            "could not open the missing issues of automatic rollback watches"
+        );
     }
     if let Err(e) = services
         .apps

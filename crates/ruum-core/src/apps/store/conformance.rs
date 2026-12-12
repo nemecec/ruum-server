@@ -3258,6 +3258,7 @@ pub(crate) async fn gateway_metrics_and_rollback_watches_stay_in_their_tenant(h:
                 anonymous: true,
                 ..slot(d1_id, base_at, 50)
             }],
+            now,
         )
         .await
         .unwrap(),
@@ -3355,12 +3356,13 @@ pub(crate) async fn gateway_metrics_and_rollback_watches_stay_in_their_tenant(h:
                     ..slot(d2_id, now, 10)
                 },
             ],
+            now,
         )
         .await
         .unwrap();
     assert_eq!(recorded, 1);
     // The same cumulative counts again, and an older smaller report: nothing changes.
-    s.record_gateway_metrics(a, &[d2_slot, d2_slot])
+    s.record_gateway_metrics(a, &[d2_slot, d2_slot], now)
         .await
         .unwrap();
     s.record_gateway_metrics(
@@ -3375,6 +3377,7 @@ pub(crate) async fn gateway_metrics_and_rollback_watches_stay_in_their_tenant(h:
             anonymous_error: false,
             ..d2_slot
         }],
+        now,
     )
     .await
     .unwrap();
@@ -3398,7 +3401,9 @@ pub(crate) async fn gateway_metrics_and_rollback_watches_stay_in_their_tenant(h:
         }
     );
     assert_eq!((after.visitors(), after.visitors_with_errors()), (7, 6));
-    // A larger count of the same slot raises it; another gateway's slot adds to it.
+    // A larger count of the same slot raises it. Another gateway's slot adds its requests, but
+    // the visitors are the largest count of one slot: the same person can reach several
+    // gateways (review of round 2, finding 2).
     s.record_gateway_metrics(
         a,
         &[
@@ -3413,6 +3418,7 @@ pub(crate) async fn gateway_metrics_and_rollback_watches_stay_in_their_tenant(h:
                 ..slot(d2_id, now, 4)
             },
         ],
+        now,
     )
     .await
     .unwrap();
@@ -3422,7 +3428,7 @@ pub(crate) async fn gateway_metrics_and_rollback_watches_stay_in_their_tenant(h:
         .unwrap();
     assert_eq!(
         (after.requests, after.sources, after.error_sources),
-        (34, 9, 5)
+        (34, 8, 5)
     );
     // A slot is counted by its start: `[from, to)`.
     let empty = s
@@ -3447,9 +3453,79 @@ pub(crate) async fn gateway_metrics_and_rollback_watches_stay_in_their_tenant(h:
         .unwrap();
     assert_eq!(cross, GatewayMetricTotals::default());
 
+    // Kimi round 2, finding 3: a slot that starts in the watch window takes no report the core
+    // receives after the window ends (its cumulative counts could hold later requests). A slot
+    // that starts after the window is stored as before.
+    let watch_until = s
+        .get_rollback_watch(a, d2_id)
+        .await
+        .unwrap()
+        .unwrap()
+        .watch_until;
+    let late = watch_until + time::Duration::seconds(1);
+    let grown = GatewayMetricSlot {
+        requests: 500,
+        error_sources: 6,
+        ..d2_slot
+    };
+    assert_eq!(
+        s.record_gateway_metrics(a, &[grown], late).await.unwrap(),
+        0
+    );
+    let in_window = s
+        .gateway_metric_totals(
+            a,
+            app_a,
+            d2_id,
+            now - time::Duration::minutes(1),
+            watch_until,
+        )
+        .await
+        .unwrap();
+    assert_eq!((in_window.requests, in_window.error_sources), (34, 5));
+    assert_eq!(
+        s.record_gateway_metrics(
+            a,
+            &[GatewayMetricSlot {
+                gateway_id: Uuid::now_v7(),
+                ..slot(d2_id, watch_until, 3)
+            }],
+            late,
+        )
+        .await
+        .unwrap(),
+        1
+    );
+    // Received just before the end, the same slot still grows.
+    let just_before = watch_until - time::Duration::seconds(1);
+    assert_eq!(
+        s.record_gateway_metrics(
+            a,
+            &[GatewayMetricSlot {
+                requests: 40,
+                ..d2_slot
+            }],
+            just_before
+        )
+        .await
+        .unwrap(),
+        1
+    );
+    let in_window = s
+        .gateway_metric_totals(
+            a,
+            app_a,
+            d2_id,
+            now - time::Duration::minutes(1),
+            watch_until,
+        )
+        .await
+        .unwrap();
+    assert_eq!(in_window.requests, 44);
+
     // A failed try defers the watch: it is not due until `next_attempt_at`.
     let due = |at: OffsetDateTime| async move {
-        s.list_active_rollback_watches(at, 1_000)
+        s.list_active_rollback_watches(at, 1_000, 1_000)
             .await
             .unwrap()
             .into_iter()
@@ -3560,6 +3636,28 @@ pub(crate) async fn gateway_metrics_and_rollback_watches_stay_in_their_tenant(h:
     assert_eq!(w.reason.as_deref(), Some("error_rate"));
     assert!(s.get_rollback_watch(a, d3_id).await.unwrap().is_none());
 
+    // A resolved watch without its issue is listed for another try at it, until it has one.
+    let missing = |w: &RollbackWatch| w.tenant_id == a && w.deployment_id == d2_id;
+    let around = (
+        crate::now() - time::Duration::hours(1),
+        crate::now() + time::Duration::hours(1),
+    );
+    assert!(
+        s.list_rollback_watches_without_issue(around.0, around.1, 1_000)
+            .await
+            .unwrap()
+            .iter()
+            .any(missing)
+    );
+    assert!(
+        !s.list_rollback_watches_without_issue(around.1, around.1, 1_000)
+            .await
+            .unwrap()
+            .iter()
+            .any(missing),
+        "only the given window"
+    );
+
     // Link issue node ID to the resolved watch.
     let issue_id = NodeId::new();
     s.set_rollback_watch_issue(a, d2_id, issue_id)
@@ -3572,6 +3670,13 @@ pub(crate) async fn gateway_metrics_and_rollback_watches_stay_in_their_tenant(h:
             .unwrap()
             .issue_node_id,
         Some(issue_id)
+    );
+    assert!(
+        !s.list_rollback_watches_without_issue(around.0, around.1, 1_000)
+            .await
+            .unwrap()
+            .iter()
+            .any(missing)
     );
 
     // Pruning drops only slots that start before the limit.
@@ -3591,7 +3696,92 @@ pub(crate) async fn gateway_metrics_and_rollback_watches_stay_in_their_tenant(h:
         .gateway_metric_totals(a, app_a, d2_id, from, to)
         .await
         .unwrap();
-    assert_eq!(after_prune.requests, 34);
+    assert_eq!(after_prune.requests, 44);
+}
+
+/// A new app of `tenant` with two forward publishes: the second is watched. Returns it.
+async fn watched_publish(h: &dyn Harness, tenant: TenantId, user: UserId) -> Uuid {
+    let s = h.store();
+    let c = ctx(tenant, user);
+    let node = h.app_node(tenant, user).await;
+    s.insert_app(&c, app(node, &unique("rb-fair")))
+        .await
+        .unwrap();
+    let mut live = None;
+    for _ in 0..2 {
+        let d = deployment(node, Environment::Live, DeploymentState::Live);
+        let id = d.id;
+        s.release(
+            &c,
+            d,
+            Release {
+                kind: ReleaseKind::Publish,
+                expected_live: live,
+                restored_from: None,
+                rollback_of: None,
+                approval_id: None,
+                migrations_applied: 0,
+                rollback: None,
+            },
+        )
+        .await
+        .unwrap();
+        live = Some(id);
+    }
+    live.unwrap()
+}
+
+/// Card W-3c (review of round 2, finding 7; Kimi round 2, finding 5): the watcher's list
+/// applies the limit per tenant before the overall one, and takes the watches checked longest
+/// ago first, so neither one tenant's many watches nor the same earliest watches take every
+/// tick. A tenant can record a check only on its own watch.
+pub(crate) async fn rollback_watches_are_taken_fairly(h: &dyn Harness) {
+    let s = h.store();
+    let (a, ua) = h.tenant().await;
+    let (b, ub) = h.tenant().await;
+    let mut mine = Vec::new();
+    for _ in 0..3 {
+        mine.push(watched_publish(h, a, ua).await);
+    }
+    let theirs = watched_publish(h, b, ub).await;
+    let now = crate::now();
+    let listed = |per_tenant: u32| async move {
+        s.list_active_rollback_watches(now, per_tenant, 10_000)
+            .await
+            .unwrap()
+            .into_iter()
+            .filter(|w| w.tenant_id == a || w.tenant_id == b)
+            .map(|w| w.deployment_id)
+            .collect::<Vec<Uuid>>()
+    };
+    // Two of tenant a's (never checked: the earliest publishes) and tenant b's one.
+    let two = listed(2).await;
+    assert_eq!(two.len(), 3, "{two:?}");
+    assert!(two.contains(&mine[0]) && two.contains(&mine[1]) && two.contains(&theirs));
+    assert_eq!(listed(10).await.len(), 4);
+
+    // A checked watch goes behind the ones not checked since. Tenant b cannot touch a's watch.
+    s.touch_rollback_watch(a, mine[0], now).await.unwrap();
+    s.touch_rollback_watch(b, mine[1], now).await.unwrap();
+    let w = s.get_rollback_watch(a, mine[0]).await.unwrap().unwrap();
+    assert_eq!(
+        w.checked_at.map(|t| t.unix_timestamp()),
+        Some(now.unix_timestamp())
+    );
+    assert_eq!(
+        s.get_rollback_watch(a, mine[1])
+            .await
+            .unwrap()
+            .unwrap()
+            .checked_at,
+        None
+    );
+    let two = listed(2).await;
+    assert!(two.contains(&mine[1]) && two.contains(&mine[2]) && !two.contains(&mine[0]));
+    // The overall limit keeps the earliest of all: never-checked watches first.
+    let first = s.list_active_rollback_watches(now, 2, 1).await.unwrap();
+    assert_eq!(first.len(), 1);
+    assert!(first[0].checked_at.is_none());
 }
 
 pub(crate) async fn run_all(h: &dyn Harness) {
@@ -3618,6 +3808,7 @@ pub(crate) async fn run_all(h: &dyn Harness) {
     former_addresses_page_by_slug(h).await;
     moved_pages_change_one_address_at_a_time(h).await;
     gateway_metrics_and_rollback_watches_stay_in_their_tenant(h).await;
+    rollback_watches_are_taken_fairly(h).await;
 }
 
 #[cfg(test)]

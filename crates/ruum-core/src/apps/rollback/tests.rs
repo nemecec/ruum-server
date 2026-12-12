@@ -34,6 +34,92 @@ struct World {
     folder: NodeId,
     registry: Arc<MemoryRegistry>,
     driver: Arc<MemoryDriver>,
+    /// The runtime the services use: the memory driver, whose status reads can be made to
+    /// fail.
+    flaky: Arc<FlakyDriver>,
+}
+
+/// The memory driver, except that `status` fails while `fail_status` is set (an outage of the
+/// runtime's API).
+struct FlakyDriver {
+    inner: Arc<MemoryDriver>,
+    fail_status: std::sync::atomic::AtomicBool,
+}
+
+#[async_trait::async_trait]
+impl RuntimeDriver for FlakyDriver {
+    fn name(&self) -> &str {
+        self.inner.name()
+    }
+    async fn start(
+        &self,
+        spec: WorkloadSpec,
+    ) -> std::result::Result<crate::runtime::InstanceStatus, crate::runtime::RuntimeError> {
+        self.inner.start(spec).await
+    }
+    async fn start_as(
+        &self,
+        spec: WorkloadSpec,
+        id: InstanceId,
+    ) -> std::result::Result<crate::runtime::InstanceStatus, crate::runtime::RuntimeError> {
+        self.inner.start_as(spec, id).await
+    }
+    async fn status(
+        &self,
+        tenant: TenantId,
+        instance: InstanceId,
+    ) -> std::result::Result<crate::runtime::InstanceStatus, crate::runtime::RuntimeError> {
+        if self.fail_status.load(std::sync::atomic::Ordering::SeqCst) {
+            return Err(crate::runtime::RuntimeError::Unavailable {
+                reason: "the runtime's API does not answer".into(),
+            });
+        }
+        self.inner.status(tenant, instance).await
+    }
+    async fn instances_of(
+        &self,
+        identity: &WorkloadIdentity,
+    ) -> std::result::Result<Vec<InstanceId>, crate::runtime::RuntimeError> {
+        self.inner.instances_of(identity).await
+    }
+    async fn stop(
+        &self,
+        tenant: TenantId,
+        instance: InstanceId,
+    ) -> std::result::Result<(), crate::runtime::RuntimeError> {
+        self.inner.stop(tenant, instance).await
+    }
+    async fn touch(
+        &self,
+        tenant: TenantId,
+        instance: InstanceId,
+    ) -> std::result::Result<(), crate::runtime::RuntimeError> {
+        self.inner.touch(tenant, instance).await
+    }
+    async fn wake(
+        &self,
+        tenant: TenantId,
+        instance: InstanceId,
+    ) -> std::result::Result<crate::runtime::InstanceStatus, crate::runtime::RuntimeError> {
+        self.inner.wake(tenant, instance).await
+    }
+    async fn logs(
+        &self,
+        tenant: TenantId,
+        instance: InstanceId,
+        after: Option<u64>,
+        limit: usize,
+    ) -> std::result::Result<Vec<crate::runtime::LogLine>, crate::runtime::RuntimeError> {
+        self.inner.logs(tenant, instance, after, limit).await
+    }
+    async fn rotate_token(
+        &self,
+        tenant: TenantId,
+        instance: InstanceId,
+        token: SecretValue,
+    ) -> std::result::Result<(), crate::runtime::RuntimeError> {
+        self.inner.rotate_token(tenant, instance, token).await
+    }
 }
 
 fn ctx(tenant: TenantId, user: UserId) -> Context {
@@ -62,8 +148,12 @@ async fn world() -> World {
     let registry = MemoryRegistry::new();
     let runtime_usage = Arc::new(MemoryUsage::new());
     let driver = Arc::new(MemoryDriver::new(registry.clone(), runtime_usage.clone()));
+    let flaky = Arc::new(FlakyDriver {
+        inner: driver.clone(),
+        fail_status: std::sync::atomic::AtomicBool::new(false),
+    });
     let mut parts = AppParts::memory(Some(handles.journal.clone()));
-    parts.runtime = driver.clone();
+    parts.runtime = flaky.clone();
     crate::apps::install(&mut s, parts).unwrap();
     s.apps.set_node22(node22::Node22 {
         builder: Arc::new(MemoryBuilder::new(registry.clone(), runtime_usage)),
@@ -104,6 +194,7 @@ async fn world() -> World {
         folder,
         registry,
         driver,
+        flaky,
     }
 }
 
@@ -338,6 +429,7 @@ impl World {
                     anonymous: false,
                     anonymous_error: false,
                 }],
+                crate::now(),
             )
             .await
             .unwrap()
@@ -430,40 +522,6 @@ fn only_exits_the_app_caused_are_crashes() {
     assert!(is_app_crash(ExitStatus::of(ExitReason::OutOfMemory)));
     assert!(!is_app_crash(ExitStatus::of(ExitReason::Killed)));
     assert!(!is_app_crash(ExitStatus::of(ExitReason::TimedOut)));
-}
-
-#[test]
-fn one_workspace_never_takes_a_whole_tick() {
-    let watch = |tenant: TenantId| RollbackWatch {
-        tenant_id: tenant,
-        app_node_id: NodeId::new(),
-        deployment_id: Uuid::now_v7(),
-        previous_deployment_id: Uuid::now_v7(),
-        published_at: crate::now(),
-        watch_until: crate::now() + ROLLBACK_WATCH_WINDOW,
-        migrations_applied: 0,
-        state: RollbackWatchState::Watching,
-        crash_count: 0,
-        unhealthy_count: 0,
-        last_crashed_instance: None,
-        resolved_at: None,
-        reason: None,
-        issue_node_id: None,
-        rolled_back_to_id: None,
-        attempts: 0,
-        next_attempt_at: None,
-    };
-    let (busy, quiet) = (TenantId::new(), TenantId::new());
-    let mut all: Vec<RollbackWatch> = (0..500).map(|_| watch(busy)).collect();
-    all.push(watch(quiet));
-    let picked = fair_share(all);
-    assert_eq!(
-        picked.iter().filter(|w| w.tenant_id == busy).count(),
-        MAX_WATCHES_PER_TENANT_PER_TICK
-    );
-    assert_eq!(picked.iter().filter(|w| w.tenant_id == quiet).count(), 1);
-    let many: Vec<RollbackWatch> = (0..1_000).map(|_| watch(TenantId::new())).collect();
-    assert_eq!(fair_share(many).len(), MAX_WATCHES_PER_TICK as usize);
 }
 
 #[tokio::test]
@@ -972,6 +1030,7 @@ async fn one_visitors_burst_never_rolls_back() {
                     anonymous: true,
                     anonymous_error: true,
                 }],
+                crate::now(),
             )
             .await
             .unwrap();
@@ -1086,7 +1145,7 @@ async fn failed_tries_back_off_and_then_give_up_with_an_issue() {
     let due = |at| async move {
         wr.s.apps
             .store()
-            .list_active_rollback_watches(at, 100)
+            .list_active_rollback_watches(at, 100, 100)
             .await
             .unwrap()
             .iter()
@@ -1191,4 +1250,186 @@ async fn turning_the_setting_off_before_the_release_wins() {
     }
     assert_eq!(w.live_id(app).await, Some(v2.id));
     assert!(w.rolled_back_entries(app).await.is_empty());
+}
+
+/// Review of round 2, finding 2 (Kimi finding 2): the same three people counted by three
+/// gateway replicas are three visitors, not nine, so they never reach the floor of five.
+#[tokio::test]
+async fn people_counted_by_several_gateways_count_once() {
+    let w = world().await;
+    let app = w.app("replicas").await;
+    let _v1 = w.publish_static(app, "v1", "<h1>v1</h1>").await;
+    let v2 = w.publish_static(app, "v2", "<h1>v2</h1>").await;
+    for _ in 0..3 {
+        // `record` sends each slot from a new gateway process.
+        assert_eq!(w.record(app, v2.id, crate::now(), 30, 30, 3, 3).await, 1);
+    }
+    let round = evaluate_once(&w.s, &AutoRollbackConfig::default())
+        .await
+        .unwrap();
+    assert_eq!(round.rolled_back, 0, "{round:?}");
+    assert_eq!(round.still_watching, 1, "{round:?}");
+    assert_eq!(w.live_id(app).await, Some(v2.id));
+    // Five people at one gateway fire.
+    assert_eq!(w.record(app, v2.id, crate::now(), 10, 10, 5, 5).await, 1);
+    let round = evaluate_once(&w.s, &AutoRollbackConfig::default())
+        .await
+        .unwrap();
+    assert_eq!(round.rolled_back, 1, "{round:?}");
+}
+
+/// Kimi round 2, finding 3: the counts of a slot of the window that the core receives after
+/// the window ended never count, so requests after the window can never roll back.
+#[tokio::test]
+async fn counts_received_after_the_window_never_roll_back() {
+    let w = world().await;
+    let app = w.app("late-counts").await;
+    let _v1 = w.publish_static(app, "v1", "<h1>v1</h1>").await;
+    let v2 = w.publish_static(app, "v2", "<h1>v2</h1>").await;
+    let store = w.s.apps.store();
+    let watch = store
+        .get_rollback_watch(w.team.id, v2.id)
+        .await
+        .unwrap()
+        .unwrap();
+    let slot = GatewayMetricSlot {
+        tenant_id: w.team.id,
+        app_node_id: app,
+        deployment_id: v2.id,
+        gateway_id: Uuid::now_v7(),
+        slot_at: watch.published_at,
+        requests: 50,
+        upstream_5xx: 50,
+        gateway_5xx: 0,
+        sources: 10,
+        error_sources: 10,
+        anonymous: false,
+        anonymous_error: false,
+    };
+    let after_window = watch.watch_until + time::Duration::seconds(3);
+    assert_eq!(
+        store
+            .record_gateway_metrics(w.team.id, &[slot], after_window)
+            .await
+            .unwrap(),
+        0
+    );
+    let outcome = evaluate_watch(&w.s, &watch, &AutoRollbackConfig::default(), after_window)
+        .await
+        .unwrap();
+    assert_eq!(outcome, WatchOutcome::Passed);
+    assert_eq!(w.live_id(app).await, Some(v2.id));
+}
+
+/// Kimi round 2, finding 4: when the runtime cannot be read, a sandbox watch never passes,
+/// however late the evaluation is; the watcher tries again and then gives up with an issue.
+#[tokio::test]
+async fn a_sandbox_watch_never_passes_without_a_runtime_reading() {
+    let w = world().await;
+    let app = w.app("unreadable").await;
+    let v1 = w.release_node22_live(app, None, "v1", 0, json!([])).await;
+    let v2 = w
+        .release_node22_live(app, Some(v1.id), "v2", 0, json!([]))
+        .await;
+    let store = w.s.apps.store();
+    store
+        .put_sandbox_instance(w.team.id, v2.id, Environment::Live, Uuid::now_v7(), None)
+        .await
+        .unwrap();
+    let watch = store
+        .get_rollback_watch(w.team.id, v2.id)
+        .await
+        .unwrap()
+        .unwrap();
+    w.flaky
+        .fail_status
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    for late in [
+        time::Duration::seconds(1),
+        time::Duration::minutes(2),
+        time::Duration::minutes(10),
+    ] {
+        let at = watch.watch_until + late;
+        let e = evaluate_watch(&w.s, &watch, &AutoRollbackConfig::default(), at).await;
+        assert!(e.is_err(), "{late}: {e:?}");
+        assert!(
+            !after_failure(&w.s, &watch, &e.unwrap_err(), at)
+                .await
+                .unwrap()
+        );
+    }
+    assert_eq!(
+        store
+            .get_rollback_watch(w.team.id, v2.id)
+            .await
+            .unwrap()
+            .unwrap()
+            .state,
+        RollbackWatchState::Watching
+    );
+    // Past the deadline: given up with an issue, never passed.
+    let at = watch.watch_until + ROLLBACK_WATCH_WINDOW + time::Duration::seconds(1);
+    let e = evaluate_watch(&w.s, &watch, &AutoRollbackConfig::default(), at)
+        .await
+        .unwrap_err();
+    assert!(after_failure(&w.s, &watch, &e, at).await.unwrap());
+    let watch = store
+        .get_rollback_watch(w.team.id, v2.id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(watch.state, RollbackWatchState::RollbackBlocked);
+    assert!(watch.issue_node_id.is_some());
+    assert_eq!(w.live_id(app).await, Some(v2.id));
+}
+
+/// Kimi round 2, finding 6: a watch resolved without its issue (the first try failed) gets the
+/// issue on a later tick, once, linked to the watch.
+#[tokio::test]
+async fn a_missing_issue_is_opened_on_a_later_tick() {
+    let w = world().await;
+    let app = w.app("lost-issue").await;
+    let _v1 = w.publish_static(app, "v1", "<h1>v1</h1>").await;
+    let v2 = w.publish_static(app, "v2", "<h1>v2</h1>").await;
+    let store = w.s.apps.store();
+    let resolved_at = crate::now() - ISSUE_RETRY_AFTER - time::Duration::seconds(5);
+    assert!(
+        store
+            .resolve_rollback_watch(
+                w.team.id,
+                v2.id,
+                RollbackWatchState::RollbackBlocked,
+                resolved_at,
+                Some("conflict: the previous release did not start"),
+                None,
+                None,
+            )
+            .await
+            .unwrap()
+    );
+    evaluate_once(&w.s, &AutoRollbackConfig::default())
+        .await
+        .unwrap();
+    let watch = store
+        .get_rollback_watch(w.team.id, v2.id)
+        .await
+        .unwrap()
+        .unwrap();
+    let issue_id = watch.issue_node_id.expect("the issue on a later tick");
+    let issue = w.s.issues.get(&w.s, &w.o(), issue_id).await.unwrap();
+    assert!(issue.content.title.contains("could not complete"));
+    assert!(issue.content.body.contains("did not start"));
+    assert_eq!(issue.node.created_by.actor.kind, PrincipalKind::App);
+    // Not again: the watch has its issue now.
+    assert!(
+        store
+            .list_rollback_watches_without_issue(
+                crate::now() - ISSUE_RETRY_WINDOW,
+                crate::now(),
+                100
+            )
+            .await
+            .unwrap()
+            .is_empty()
+    );
 }

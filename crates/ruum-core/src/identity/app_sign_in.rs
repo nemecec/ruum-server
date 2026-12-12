@@ -362,6 +362,13 @@ pub mod wire {
         pub allowed: bool,
         /// The active app roles of the person (card B-2; empty until it is merged).
         pub roles: Vec<String>,
+        /// The workspace itself admitted the person (card W-3c): `allowed`, and not only
+        /// through the `user:*` grant of a `signed_in` publication, which every account holds.
+        /// Only the visitor counts of the automatic rollback read it: a person who is not
+        /// admitted counts together with the anonymous visitors. An older core does not send
+        /// it, so it is `false` then (the safe side: no named visitors).
+        #[serde(default)]
+        pub admitted: bool,
     }
 
     /// `POST /session/end`: logout on the app origin.

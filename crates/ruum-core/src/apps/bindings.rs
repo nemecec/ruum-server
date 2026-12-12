@@ -1001,6 +1001,13 @@ impl AppService {
     /// not in the trash, and for a database a target the data plane still accepts) are kept.
     /// Any other binding fails closed with `binding_not_allowed`: the rollback then stays
     /// undone and the issue asks a person to roll back.
+    ///
+    /// The target is the one the live principal holds now (`target_node_id` of the active row
+    /// with that name and role), not the target the previous deployment recorded. This is on
+    /// purpose: the binding name is the app's interface, the target can move between releases
+    /// (a person rebinds `db` to another database), and the rollback restores the previous
+    /// code, never older data access. It grants nothing new: every kept binding is a subset of
+    /// what the app holds at the moment of the rollback (review of round 2, finding 8).
     pub(super) async fn check_auto_rollback_bindings(
         &self,
         app_ctx: &Context,

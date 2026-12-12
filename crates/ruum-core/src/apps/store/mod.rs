@@ -433,6 +433,9 @@ pub struct RollbackWatch {
     pub attempts: i32,
     /// The watcher leaves the watch alone until this time (`None`: at once).
     pub next_attempt_at: Option<OffsetDateTime>,
+    /// The last evaluation that left the watch watching: the watcher takes the watches checked
+    /// longest ago first, so the same watches never take every tick (Kimi round 2, finding 5).
+    pub checked_at: Option<OffsetDateTime>,
 }
 
 /// One gateway's cumulative counts of one live deployment in one counting slot
@@ -478,13 +481,23 @@ impl GatewayMetricSlot {
 }
 
 /// Server-side HTTP counts of one deployment over a time window (card W-3c).
+///
+/// The request counts are sums over the gateways and slots (for the issue text only). The
+/// visitor counts are the **largest** count of one gateway's slot: each gateway process and
+/// slot counts a person once, but the same person can reach several gateway replicas (an L4
+/// load balancer spreads connections) or two slots, so a sum could count one person several
+/// times. The largest count is a lower bound of the distinct visitors (review of round 2,
+/// finding 2). When the load balancer spreads real traffic evenly, every replica sees most of
+/// the visitors, so a real outage still reaches the floor.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct GatewayMetricTotals {
     pub requests: u64,
     pub gateway_5xx: u64,
     pub upstream_5xx: u64,
-    /// Distinct admitted people and partner keys (summed over gateways and slots).
+    /// Distinct admitted people and partner keys: the largest count of one gateway's slot.
     pub sources: u64,
+    /// Distinct admitted people and partner keys with a server error: the largest count of one
+    /// gateway's slot.
     pub error_sources: u64,
     /// Some other visitor made a request (all other visitors are one visitor).
     pub anonymous: bool,
@@ -520,12 +533,6 @@ impl GatewayMetricTotals {
             (self.visitors_with_errors() as f64 / all as f64).clamp(0.0, 1.0)
         }
     }
-}
-
-/// Truncates `t` to the start of its UTC minute, for `app_gateway_metrics.bucket_at`.
-pub fn floor_minute(t: OffsetDateTime) -> OffsetDateTime {
-    let secs = t.unix_timestamp().div_euclid(60) * 60;
-    OffsetDateTime::from_unix_timestamp(secs).unwrap_or(t)
 }
 
 /// How [`AppStore::release`] writes a release.
@@ -1694,15 +1701,23 @@ pub trait AppStore: Send + Sync {
     /// the same deployment, gateway and slot keeps the larger value of each field, so the same
     /// report stored twice changes nothing. Only the app's **current** live deployment of
     /// `tenant` is accepted; slots of other tenants, apps or deployments and invalid counts
-    /// ([`GatewayMetricSlot::is_valid`]) are skipped. Returns how many slots were stored.
+    /// ([`GatewayMetricSlot::is_valid`]) are skipped.
+    ///
+    /// A slot that starts before the end of its deployment's rollback watch is **frozen** at
+    /// that end: a report received at `received_at` (the core's clock) at or after
+    /// `watch_until` is skipped for it. Its cumulative counts could hold requests after the
+    /// window, and a request after the window must never count (Kimi round 2, finding 3).
+    /// Every request of a report received before `watch_until` was made before it. Returns how
+    /// many slots were stored.
     async fn record_gateway_metrics(
         &self,
         tenant: TenantId,
         slots: &[GatewayMetricSlot],
+        received_at: OffsetDateTime,
     ) -> Result<usize>;
 
-    /// Sums the counts of `deployment` of `(tenant, app)` over slots that start in
-    /// `[from, to)`.
+    /// The counts of `deployment` of `(tenant, app)` over slots that start in `[from, to)`:
+    /// requests summed, visitors as the largest count of one slot ([`GatewayMetricTotals`]).
     async fn gateway_metric_totals(
         &self,
         tenant: TenantId,
@@ -1717,11 +1732,25 @@ pub trait AppStore: Send + Sync {
     async fn prune_gateway_metrics(&self, before: OffsetDateTime) -> Result<usize>;
 
     /// Active (`watching`) rollback watches across tenants that are due at `now`
-    /// (`next_attempt_at` empty or passed), the earliest due first, at most `limit` (platform
-    /// job).
+    /// (`next_attempt_at` empty or passed), the ones checked longest ago first (never checked
+    /// first, then by `checked_at`, then by `published_at`): at most `per_tenant` of one tenant
+    /// and at most `limit` in all (platform job). The limit per tenant applies before the
+    /// overall one, so one tenant's many watches never keep another tenant's out.
     async fn list_active_rollback_watches(
         &self,
         now: OffsetDateTime,
+        per_tenant: u32,
+        limit: u32,
+    ) -> Result<Vec<RollbackWatch>>;
+
+    /// Resolved watches that should have an issue (`rolled_back`, `migration_blocked`,
+    /// `rollback_blocked`) but have none, resolved in `[after, before)`, the earliest first, at
+    /// most `limit` (platform job): the watcher opens their issue again after a failed try
+    /// (Kimi round 2, finding 6).
+    async fn list_rollback_watches_without_issue(
+        &self,
+        after: OffsetDateTime,
+        before: OffsetDateTime,
         limit: u32,
     ) -> Result<Vec<RollbackWatch>>;
 
@@ -1733,6 +1762,14 @@ pub trait AppStore: Send + Sync {
         deployment: Uuid,
         attempts: i32,
         next_attempt_at: OffsetDateTime,
+    ) -> Result<()>;
+
+    /// Records that an active watch was evaluated at `at` and still watches (`checked_at`).
+    async fn touch_rollback_watch(
+        &self,
+        tenant: TenantId,
+        deployment: Uuid,
+        at: OffsetDateTime,
     ) -> Result<()>;
 
     /// One rollback watch of `deployment` in `tenant`.

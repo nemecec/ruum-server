@@ -584,21 +584,8 @@ pub mod gateway {
         s: &AppState,
         binding: &AppBinding,
         user: UserId,
+        open_to_all: bool,
     ) -> ruum_core::Result<bool> {
-        let permission = match binding.environment {
-            AppEnv::Live => "use",
-            AppEnv::Preview => "open_preview",
-        };
-        let open_to_all = s
-            .services
-            .authz
-            .check(
-                &SubjectRef::user(NOBODY),
-                permission,
-                &ObjectRef::node(binding.app_id),
-                None,
-            )
-            .await?;
         if !open_to_all {
             return Ok(false);
         }
@@ -618,8 +605,36 @@ pub mod gateway {
         {
             return Ok(false);
         }
+        Ok(!is_member(s, binding, user).await?)
+    }
+
+    /// Whether every account may open the app: [`NOBODY`] has the permission, which only the
+    /// `user:*` grant of a `signed_in` publication gives. Asked at the request floor that
+    /// [`may_open`] raised.
+    async fn open_to_all(s: &AppState, binding: &AppBinding) -> ruum_core::Result<bool> {
+        let permission = match binding.environment {
+            AppEnv::Live => "use",
+            AppEnv::Preview => "open_preview",
+        };
+        s.services
+            .authz
+            .check(
+                &SubjectRef::user(NOBODY),
+                permission,
+                &ObjectRef::node(binding.app_id),
+                None,
+            )
+            .await
+    }
+
+    /// A member (or admin or owner) of the app's tenant.
+    async fn is_member(
+        s: &AppState,
+        binding: &AppBinding,
+        user: UserId,
+    ) -> ruum_core::Result<bool> {
         let role = s.services.tenants.role_of(binding.tenant_id, user).await?;
-        Ok(!role.is_some_and(|r| r >= ruum_core::tenants::MemberRole::Member))
+        Ok(role.is_some_and(|r| r >= ruum_core::tenants::MemberRole::Member))
     }
 
     async fn session_info(
@@ -648,8 +663,20 @@ pub mod gateway {
         {
             return Ok(None);
         }
-        let allowed = may_open(s, b, session.user_id).await?
-            && !stale_public_grant(s, b, session.user_id).await?;
+        let (allowed, admitted) = if may_open(s, b, session.user_id).await? {
+            let open = open_to_all(s, b).await?;
+            let allowed = !stale_public_grant(s, b, session.user_id, open).await?;
+            // Admitted by the workspace itself (card W-3c review, finding 1): when every
+            // account may open the app (`user:*` of a `signed_in` publication), the graph
+            // cannot tell a person's own right from that grant, so only a member of the
+            // tenant counts as admitted. A person with only a direct grant counts with the
+            // anonymous visitors then: the safe side for the visitor counts of the automatic
+            // rollback, which are the only reader.
+            let admitted = allowed && (!open || is_member(s, b, session.user_id).await?);
+            (allowed, admitted)
+        } else {
+            (false, false)
+        };
         // The roles claim (plan seam 3, card B-2): the active app roles of the user, or the
         // default role. Empty when the user may not open the app. The role reads pass no token:
         // they read at the request floor that `may_open` raised to the tenant's newest token, so
@@ -666,6 +693,7 @@ pub mod gateway {
             sub: subject(s, b.tenant_id, b.app_id, session.user_id.0).await?,
             allowed,
             roles,
+            admitted,
         }))
     }
 
@@ -946,6 +974,8 @@ pub mod gateway {
     /// of live deployments that `ruum-gateway` reports. Grouped by tenant so every store
     /// transaction stays single-tenant. Invalid samples, slots older than the metrics retention
     /// or in the future, and deployments that are not the app's current live one are skipped.
+    /// A slot of a rollback watch window takes no report received after the window ends (the
+    /// core's clock), so a request after the window never counts.
     /// The counts are cumulative and the store keeps the larger value, so a resent report never
     /// counts twice: when a tenant's write fails, the other tenants are still stored and the
     /// answer is `503`, and the gateway sends the whole report again.
@@ -998,7 +1028,7 @@ pub mod gateway {
                 .services
                 .apps
                 .store()
-                .record_gateway_metrics(tenant, &slots)
+                .record_gateway_metrics(tenant, &slots, now)
                 .await
             {
                 failed_tenants += 1;

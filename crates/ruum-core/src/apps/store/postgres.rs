@@ -3096,6 +3096,7 @@ impl AppStore for PgAppStore {
         &self,
         tenant: TenantId,
         slots: &[GatewayMetricSlot],
+        received_at: OffsetDateTime,
     ) -> Result<usize> {
         let mut tx = begin_tenant(&self.pool, tenant).await?;
         let mut recorded = 0usize;
@@ -3105,7 +3106,8 @@ impl AppStore for PgAppStore {
             }
             let big = |v: u64| i64::try_from(v).unwrap_or(i64::MAX);
             // Cumulative counts: the larger value of each field wins, so a report stored twice
-            // changes nothing. Only the app's current live deployment is accepted.
+            // changes nothing. Only the app's current live deployment is accepted, and a slot
+            // of the watch window is frozen at its end (no insert and no update after it).
             let res = sqlx::query(
                 "insert into app_gateway_metrics ( \
                      tenant_id, app_node_id, deployment_id, gateway_id, slot_at, \
@@ -3116,6 +3118,10 @@ impl AppStore for PgAppStore {
                         $10, $11, $12, now() \
                  from apps a \
                  where a.tenant_id = $1 and a.node_id = $2 and a.live_deployment_id = $3 \
+                   and not exists ( \
+                       select 1 from app_rollback_watches w \
+                       where w.tenant_id = $1 and w.deployment_id = $3 \
+                         and $5 < w.watch_until and w.watch_until <= $13) \
                  on conflict (tenant_id, app_node_id, deployment_id, gateway_id, slot_at) \
                  do update set \
                      requests = greatest(app_gateway_metrics.requests, excluded.requests), \
@@ -3139,6 +3145,7 @@ impl AppStore for PgAppStore {
             .bind(big(slot.error_sources))
             .bind(slot.anonymous)
             .bind(slot.anonymous_error)
+            .bind(received_at)
             .execute(&mut *tx)
             .await?;
             if res.rows_affected() > 0 {
@@ -3163,8 +3170,8 @@ impl AppStore for PgAppStore {
                  coalesce(sum(requests), 0)::bigint as requests, \
                  coalesce(sum(gateway_5xx), 0)::bigint as gateway_5xx, \
                  coalesce(sum(upstream_5xx), 0)::bigint as upstream_5xx, \
-                 coalesce(sum(sources), 0)::bigint as sources, \
-                 coalesce(sum(error_sources), 0)::bigint as error_sources, \
+                 coalesce(max(sources), 0)::bigint as sources, \
+                 coalesce(max(error_sources), 0)::bigint as error_sources, \
                  coalesce(bool_or(anonymous), false) as anonymous, \
                  coalesce(bool_or(anonymous_error), false) as anonymous_error \
              from app_gateway_metrics \
@@ -3204,17 +3211,54 @@ impl AppStore for PgAppStore {
     async fn list_active_rollback_watches(
         &self,
         now: OffsetDateTime,
+        per_tenant: u32,
+        limit: u32,
+    ) -> Result<Vec<RollbackWatch>> {
+        let mut tx = begin_system(&self.pool).await?;
+        // Each tenant's watches checked longest ago first (at most `per_tenant`), then the
+        // overall limit: one tenant's many due watches never keep another tenant's out, and the
+        // same watches never take every tick.
+        let rows = sqlx::query(sqlx::AssertSqlSafe(format!(
+            "select {ROLLBACK_WATCH_COLUMNS} from ( \
+                 select *, \
+                        row_number() over ( \
+                            partition by tenant_id \
+                            order by checked_at asc nulls first, published_at, deployment_id \
+                        ) as tenant_rank \
+                 from app_rollback_watches \
+                 where state = 'watching' \
+                   and (next_attempt_at is null or next_attempt_at <= $1) \
+             ) due \
+             where tenant_rank <= $2 \
+             order by checked_at asc nulls first, published_at asc, deployment_id asc \
+             limit $3"
+        )))
+        .bind(now)
+        .bind(i64::from(per_tenant))
+        .bind(i64::from(limit))
+        .fetch_all(&mut *tx)
+        .await?;
+        tx.commit().await?;
+        rows.iter().map(rollback_watch_row).collect()
+    }
+
+    async fn list_rollback_watches_without_issue(
+        &self,
+        after: OffsetDateTime,
+        before: OffsetDateTime,
         limit: u32,
     ) -> Result<Vec<RollbackWatch>> {
         let mut tx = begin_system(&self.pool).await?;
         let rows = sqlx::query(sqlx::AssertSqlSafe(format!(
             "select {ROLLBACK_WATCH_COLUMNS} from app_rollback_watches \
-             where state = 'watching' \
-               and (next_attempt_at is null or next_attempt_at <= $1) \
-             order by coalesce(next_attempt_at, published_at) asc, deployment_id asc \
-             limit $2"
+             where state in ('rolled_back', 'migration_blocked', 'rollback_blocked') \
+               and issue_node_id is null \
+               and resolved_at >= $1 and resolved_at < $2 \
+             order by resolved_at asc, deployment_id asc \
+             limit $3"
         )))
-        .bind(now)
+        .bind(after)
+        .bind(before)
         .bind(i64::from(limit))
         .fetch_all(&mut *tx)
         .await?;
@@ -3238,6 +3282,26 @@ impl AppStore for PgAppStore {
         .bind(deployment)
         .bind(attempts.max(0))
         .bind(next_attempt_at)
+        .execute(&mut *tx)
+        .await?;
+        tx.commit().await?;
+        Ok(())
+    }
+
+    async fn touch_rollback_watch(
+        &self,
+        tenant: TenantId,
+        deployment: Uuid,
+        at: OffsetDateTime,
+    ) -> Result<()> {
+        let mut tx = begin_tenant(&self.pool, tenant).await?;
+        sqlx::query(
+            "update app_rollback_watches set checked_at = $3 \
+             where tenant_id = $1 and deployment_id = $2 and state = 'watching'",
+        )
+        .bind(tenant)
+        .bind(deployment)
+        .bind(at)
         .execute(&mut *tx)
         .await?;
         tx.commit().await?;
@@ -3341,7 +3405,7 @@ impl AppStore for PgAppStore {
 const ROLLBACK_WATCH_COLUMNS: &str = "tenant_id, app_node_id, deployment_id, \
     previous_deployment_id, published_at, watch_until, migrations_applied, state, \
     crash_count, unhealthy_count, last_crashed_instance, resolved_at, reason, \
-    issue_node_id, rolled_back_to_id, attempts, next_attempt_at";
+    issue_node_id, rolled_back_to_id, attempts, next_attempt_at, checked_at";
 
 fn rollback_watch_row(r: &PgRow) -> Result<RollbackWatch> {
     let state_str: String = r.try_get("state")?;
@@ -3365,6 +3429,7 @@ fn rollback_watch_row(r: &PgRow) -> Result<RollbackWatch> {
         rolled_back_to_id: r.try_get("rolled_back_to_id")?,
         attempts: r.try_get("attempts")?,
         next_attempt_at: r.try_get("next_attempt_at")?,
+        checked_at: r.try_get("checked_at")?,
     })
 }
 

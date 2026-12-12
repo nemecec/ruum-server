@@ -77,9 +77,12 @@ async fn spawn_slow_upstream(delay: std::time::Duration) -> String {
     format!("http://{addr}")
 }
 
-/// The real core over HTTP, except that an app session cookie `member-N` is a person with
-/// `use` on the app and `outsider-N` a signed-in outsider (the core's sign-in flow is tested
-/// elsewhere; here only the visitor kinds matter).
+/// The real core over HTTP, except that an app session cookie `member-N` is a person the
+/// workspace admitted, `outsider-N` a signed-in outsider of the public app (no `use`), and
+/// `account-N` a signed-in outsider of a `signed_in` publication: `use` through `user:*`, so
+/// `allowed` but not `admitted`, as the real core answers (`t6_world.rs`
+/// `signed_in_outsiders_count_as_one_visitor_for_the_automatic_rollback`). The core's sign-in
+/// flow is tested elsewhere; here only the visitor kinds matter.
 struct SessionCore {
     http: HttpCore,
 }
@@ -93,10 +96,12 @@ impl CoreApi for SessionCore {
         self.http.redeem(r).await
     }
     async fn session(&self, r: &SessionRequest) -> CoreResult<Option<SessionInfo>> {
-        let allowed = if r.session.starts_with("member-") {
-            true
+        let (allowed, admitted) = if r.session.starts_with("member-") {
+            (true, true)
         } else if r.session.starts_with("outsider-") {
-            false
+            (false, false)
+        } else if r.session.starts_with("account-") {
+            (true, false)
         } else {
             return Ok(None);
         };
@@ -104,6 +109,7 @@ impl CoreApi for SessionCore {
             sub: format!("sub-{}", r.session),
             allowed,
             roles: Vec::new(),
+            admitted,
         }))
     }
     async fn end_session(&self, r: &EndSessionRequest) -> CoreResult<()> {
@@ -164,8 +170,52 @@ struct Scene {
     app_id: ruum_core::NodeId,
     host_name: String,
     internal_url: String,
+    hosts: Arc<MemoryHostLookup>,
+    proxy: ProxyConfig,
     v1_id: Uuid,
     v2_id: Uuid,
+}
+
+/// A gateway process on the scene's core (each one has its own `gateway_id` and visitor key).
+fn gateway(
+    hosts: Arc<MemoryHostLookup>,
+    internal_url: &str,
+    sandboxes: Arc<MockSandboxes>,
+    proxy: ProxyConfig,
+) -> Arc<Gateway> {
+    let sink = Arc::new(
+        HttpTelemetrySink::new(internal_url, Some(SecretValue::new(TELEMETRY_TOKEN))).unwrap(),
+    );
+    Arc::new(
+        Gateway::new(
+            Config {
+                apps_domain: DOMAIN.into(),
+                platform_url: "https://ruum.localhost".into(),
+                ui_origin: "https://ruum.localhost".into(),
+            },
+            hosts,
+            Arc::new(SessionCore {
+                http: HttpCore::new(internal_url).unwrap(),
+            }),
+            UserTokenSigner::generate("https://ruum.localhost"),
+            Arc::new(NoSiteFiles),
+        )
+        .with_sandboxes(sandboxes, HoldConfig::default())
+        .with_proxy(proxy)
+        .with_telemetry(sink, TelemetryConfig::default()),
+    )
+}
+
+impl Scene {
+    /// Another gateway replica in front of the same core.
+    fn replica(&self) -> Arc<Gateway> {
+        gateway(
+            self.hosts.clone(),
+            &self.internal_url,
+            self.sandboxes.clone(),
+            self.proxy.clone(),
+        )
+    }
 }
 
 async fn setup_scene(sandbox_app: bool) -> Scene {
@@ -379,26 +429,11 @@ async fn setup_scene_with(sandbox_app: bool, proxy: ProxyConfig) -> Scene {
         },
     );
     let sandboxes = Arc::new(MockSandboxes::new(UpstreamAnswer::NotRunning));
-    let sink = Arc::new(
-        HttpTelemetrySink::new(&internal_url, Some(SecretValue::new(TELEMETRY_TOKEN))).unwrap(),
-    );
-    let gw = Arc::new(
-        Gateway::new(
-            Config {
-                apps_domain: DOMAIN.into(),
-                platform_url: "https://ruum.localhost".into(),
-                ui_origin: "https://ruum.localhost".into(),
-            },
-            hosts.clone(),
-            Arc::new(SessionCore {
-                http: HttpCore::new(&internal_url).unwrap(),
-            }),
-            UserTokenSigner::generate("https://ruum.localhost"),
-            Arc::new(NoSiteFiles),
-        )
-        .with_sandboxes(sandboxes.clone(), HoldConfig::default())
-        .with_proxy(proxy)
-        .with_telemetry(sink, TelemetryConfig::default()),
+    let gw = gateway(
+        hosts.clone(),
+        &internal_url,
+        sandboxes.clone(),
+        proxy.clone(),
     );
 
     Scene {
@@ -410,6 +445,8 @@ async fn setup_scene_with(sandbox_app: bool, proxy: ProxyConfig) -> Scene {
         app_id: app.node.id,
         host_name,
         internal_url,
+        hosts,
+        proxy,
         v1_id,
         v2_id,
     }
@@ -957,4 +994,96 @@ async fn a_report_sent_again_is_counted_once() {
     );
     let t = totals(&sc, sc.v2_id).await;
     assert_eq!(t.requests, 5);
+}
+
+/// Review of round 2, finding 1: accounts of signed-in outsiders of a `signed_in` publication
+/// (`allowed` through `user:*`, not `admitted`) are one visitor together. Twenty such accounts
+/// with server errors never roll back, and three hundred with good requests never block the
+/// rollback that five admitted people cause.
+#[tokio::test]
+async fn signed_in_publication_accounts_neither_force_nor_block_a_rollback() {
+    let sc = setup_scene(false).await;
+    let good = spawn_status_upstream(StatusCode::OK).await;
+    let bad = spawn_status_upstream(StatusCode::INTERNAL_SERVER_ERROR).await;
+
+    sc.gw.upstreams.set(sc.v2_id, &bad);
+    for i in 0..20 {
+        let account = format!("account-{i}");
+        let s = send_as(
+            &sc.gw,
+            &sc.host_name,
+            Method::GET,
+            "/",
+            Some(&account),
+            None,
+        )
+        .await;
+        assert_eq!(s, StatusCode::INTERNAL_SERVER_ERROR);
+    }
+    assert_eq!(sc.gw.flush_metrics().await.unwrap(), 1);
+    let t = totals(&sc, sc.v2_id).await;
+    assert_eq!((t.visitors(), t.visitors_with_errors()), (1, 1));
+    let round = evaluate_once(&sc.services, &AutoRollbackConfig::default())
+        .await
+        .unwrap();
+    assert_eq!(round.rolled_back, 0, "{round:?}");
+    assert_eq!(live_of(&sc).await, Some(sc.v2_id));
+
+    sc.gw.upstreams.set(sc.v2_id, &good);
+    for i in 20..320 {
+        let account = format!("account-{i}");
+        let s = send_as(
+            &sc.gw,
+            &sc.host_name,
+            Method::GET,
+            "/",
+            Some(&account),
+            None,
+        )
+        .await;
+        assert_eq!(s, StatusCode::OK);
+    }
+    sc.gw.upstreams.set(sc.v2_id, &bad);
+    for i in 0..5 {
+        let member = format!("member-{i}");
+        let s = send_as(&sc.gw, &sc.host_name, Method::GET, "/", Some(&member), None).await;
+        assert_eq!(s, StatusCode::INTERNAL_SERVER_ERROR);
+    }
+    assert_eq!(sc.gw.flush_metrics().await.unwrap(), 1);
+    let t = totals(&sc, sc.v2_id).await;
+    assert_eq!(t.requests, 325);
+    // 300 good accounts are one visitor with the 20 failed ones: 6 of 6 visitors failed.
+    assert_eq!((t.visitors(), t.visitors_with_errors()), (6, 6));
+    let round = evaluate_once(&sc.services, &AutoRollbackConfig::default())
+        .await
+        .unwrap();
+    assert_eq!(round.rolled_back, 1, "{round:?}");
+    assert_ne!(live_of(&sc).await, Some(sc.v2_id));
+}
+
+/// Review of round 2, finding 2 (and Kimi finding 2): a person who reaches several gateway
+/// replicas counts once. Two members and the anonymous visitors send failing requests through
+/// three gateways: three visitors with errors, below the floor of five, so no rollback (a sum
+/// over the gateways would count seven).
+#[tokio::test]
+async fn a_person_who_reaches_several_gateways_counts_once() {
+    let sc = setup_scene(false).await;
+    let bad = spawn_status_upstream(StatusCode::INTERNAL_SERVER_ERROR).await;
+    let gateways = [sc.gw.clone(), sc.replica(), sc.replica()];
+    for gw in &gateways {
+        gw.upstreams.set(sc.v2_id, &bad);
+        for who in [Some("member-a"), Some("member-b"), None] {
+            let s = send_as(gw, &sc.host_name, Method::GET, "/", who, None).await;
+            assert_eq!(s, StatusCode::INTERNAL_SERVER_ERROR);
+        }
+        assert_eq!(gw.flush_metrics().await.unwrap(), 1);
+    }
+    let t = totals(&sc, sc.v2_id).await;
+    assert_eq!(t.requests, 9);
+    assert_eq!((t.visitors(), t.visitors_with_errors()), (3, 3));
+    let round = evaluate_once(&sc.services, &AutoRollbackConfig::default())
+        .await
+        .unwrap();
+    assert_eq!(round.rolled_back, 0, "{round:?}");
+    assert_eq!(live_of(&sc).await, Some(sc.v2_id));
 }

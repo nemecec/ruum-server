@@ -48,6 +48,7 @@ fn user(sub: &str) -> Visitor {
             sub: sub.into(),
             allowed: true,
             roles: Vec::new(),
+            admitted: true,
         },
         session: format!("secret-of-{sub}"),
     }
@@ -153,6 +154,7 @@ fn signed_in_outsiders_of_a_public_app_are_anonymous() {
             sub: sub.into(),
             allowed: false,
             roles: Vec::new(),
+            admitted: false,
         },
         session: format!("secret-of-{sub}"),
     };
@@ -168,6 +170,85 @@ fn signed_in_outsiders_of_a_public_app_are_anonymous() {
     let s = only(&m);
     assert_eq!((s.sources, s.error_sources), (0, 0));
     assert!(s.anonymous_error);
+}
+
+/// Review of round 2, finding 1: a `signed_in` publication gives every account `use` through
+/// `user:*`, so the core answers `allowed` but not `admitted` for an outsider. Such accounts
+/// count together with the anonymous visitors; an admitted person counts alone. An older core
+/// that does not send `admitted` makes every person anonymous (the safe side).
+#[test]
+fn signed_in_outsiders_of_a_signed_in_publication_are_anonymous() {
+    let m = DeploymentMetrics::new();
+    let person = |sub: &str, admitted: bool| Visitor::User {
+        info: SessionInfo {
+            sub: sub.into(),
+            allowed: true,
+            roles: Vec::new(),
+            admitted,
+        },
+        session: format!("secret-of-{sub}"),
+    };
+    assert_eq!(m.source_of(&person("x", false)), Source::Anonymous);
+    assert!(matches!(m.source_of(&person("x", true)), Source::Named(_)));
+    let old_core: SessionInfo =
+        serde_json::from_str(r#"{"sub":"x","allowed":true,"roles":[]}"#).unwrap();
+    assert!(!old_core.admitted);
+    let live = site(AppEnv::Live);
+    for i in 0..50 {
+        m.record_upstream(
+            &live,
+            &person(&format!("account-{i}"), false),
+            StatusCode::INTERNAL_SERVER_ERROR,
+        );
+    }
+    m.record_upstream(&live, &person("member", true), StatusCode::OK);
+    let s = only(&m);
+    assert_eq!((s.sources, s.error_sources), (1, 0));
+    assert!(s.anonymous && s.anonymous_error);
+}
+
+/// A key of another deployment of `tenant`.
+fn key_of(tenant: TenantId) -> Key {
+    (tenant, NodeId::new(), Uuid::now_v7())
+}
+
+/// Review of round 2, finding 6: one workspace's many deployments never push out another
+/// workspace's counts, and a full map makes room for a new deployment (the longest idle one
+/// with nothing to send leaves), so a new publish is always counted.
+#[test]
+fn a_full_map_never_stops_counting_a_new_deployment() {
+    let m = DeploymentMetrics::new();
+    let t0 = ruum_core::now();
+    // One busy workspace: only its first deployments are kept.
+    let busy = TenantId::new();
+    for _ in 0..MAX_TRACKED_DEPLOYMENTS_PER_TENANT + 5 {
+        m.add_at(key_of(busy), Source::Anonymous, false, false, t0);
+    }
+    assert_eq!(m.tracked(), MAX_TRACKED_DEPLOYMENTS_PER_TENANT);
+    // Many workspaces fill the map, each request later than the busy workspace's.
+    let mut i = 1;
+    while m.tracked() < MAX_TRACKED_DEPLOYMENTS {
+        let at = t0 + time::Duration::milliseconds(i);
+        m.add_at(key_of(TenantId::new()), Source::Anonymous, false, false, at);
+        i += 1;
+    }
+    // The counts were sent, except those of one later deployment.
+    m.acknowledge(&m.pending());
+    let unsent = key_of(TenantId::new());
+    let busy_kept =
+        |m: &DeploymentMetrics| m.snapshot().iter().filter(|s| s.tenant_id == busy).count();
+    // A new publish elsewhere is counted: the longest idle deployment with nothing to send
+    // (one of the busy workspace's) left.
+    let later = t0 + time::Duration::hours(1);
+    m.add_at(unsent, Source::Anonymous, true, false, later);
+    assert_eq!(m.tracked(), MAX_TRACKED_DEPLOYMENTS);
+    assert_eq!(busy_kept(&m), MAX_TRACKED_DEPLOYMENTS_PER_TENANT - 1);
+    let fresh = key_of(TenantId::new());
+    m.add_at(fresh, Source::Anonymous, true, false, later);
+    assert_eq!(m.tracked(), MAX_TRACKED_DEPLOYMENTS);
+    assert_eq!(busy_kept(&m), MAX_TRACKED_DEPLOYMENTS_PER_TENANT - 2);
+    let deployments: Vec<Uuid> = m.snapshot().iter().map(|s| s.deployment_id).collect();
+    assert!(deployments.contains(&fresh.2) && deployments.contains(&unsent.2));
 }
 
 #[test]

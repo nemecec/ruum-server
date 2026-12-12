@@ -1468,3 +1468,94 @@ async fn public_role_claims_for_anonymous_outsider_and_member_visitors() {
     let (_, roles) = roles_for(&w, &host, &a.id, Some(&mari_cookie)).await;
     assert_eq!(roles, ["member"]);
 }
+
+/// Card W-3c, review of round 2 (finding 1): a `signed_in` publication gives every account
+/// `use` on the app through `user:*`. The real core answers `allowed` for such an outsider but
+/// `admitted` only for members of the workspace, so the gateway counts the outsiders' accounts
+/// together as one visitor for the automatic rollback, and each member as one visitor.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn signed_in_outsiders_count_as_one_visitor_for_the_automatic_rollback() {
+    use ruum_core::identity::app_sign_in::AppBinding;
+    use ruum_core::identity::app_sign_in::wire::SessionRequest;
+
+    let w = World::new().await.unwrap();
+    let t = w.seed_tenant("acme").await.unwrap();
+    w.set_public_approval(&t, true).await.unwrap();
+    let a = w.seed_app(&t, "garden", Access::Platform).await.unwrap();
+    let d = w
+        .seed_deployment(
+            &a,
+            Env::Live,
+            &gateway::files(&[("index.html", b"T6-PUBLISHED")]),
+            None,
+        )
+        .await
+        .unwrap();
+    w.set_live(&a, &d).await.unwrap();
+    let host = format!("garden.acme.{APPS_DOMAIN}");
+    let tid = World::tenant_id(&t).unwrap();
+    let ctx = w.owner_ctx(tid).unwrap();
+    let app_id = World::node_id(&a.id).unwrap();
+    publish_signed_in(&w, &ctx, app_id).await;
+
+    // Two members of acme, and three outsiders (people of another tenant).
+    let mut people = Vec::new();
+    for name in ["mari", "kati"] {
+        let u = w.seed_user(&t, name).await.unwrap();
+        w.state
+            .services
+            .tenants
+            .set_member_role(
+                &ctx,
+                World::user_id(&u).unwrap(),
+                ruum_core::tenants::MemberRole::Member,
+            )
+            .await
+            .unwrap();
+        people.push((u, true));
+    }
+    let other = w.seed_tenant("globex").await.unwrap();
+    for name in ["ines", "olev", "peeter"] {
+        people.push((w.seed_user(&other, name).await.unwrap(), false));
+    }
+
+    for (u, member) in &people {
+        let cookie = try_sign_in(&w, u, &host)
+            .await
+            .expect("a signed-in person opens a signed_in publication");
+        // The core's own answer for the session.
+        let session = cookie.strip_prefix("__Host-ruum_app=").unwrap();
+        let info =
+            w.gw.core
+                .inner()
+                .session(&SessionRequest {
+                    binding: AppBinding::live(tid, app_id),
+                    session: session.into(),
+                })
+                .await
+                .unwrap()
+                .expect("a live session");
+        assert!(info.allowed, "{}: use through the publication", u.id);
+        assert_eq!(
+            info.admitted, *member,
+            "{}: admitted only as a member",
+            u.id
+        );
+        let r = w
+            .gateway_get(&host, "/index.html", Some(&cookie))
+            .await
+            .unwrap();
+        assert_eq!(r.status, 200);
+    }
+
+    // The gateway's counts: two members, and the outsiders together as one visitor.
+    let samples: Vec<_> =
+        w.gw.metrics
+            .snapshot()
+            .into_iter()
+            .filter(|s| s.deployment_id.to_string() == d.id)
+            .collect();
+    assert_eq!(samples.len(), 1, "{samples:?}");
+    assert_eq!(samples[0].sources, 2, "{samples:?}");
+    assert!(samples[0].anonymous, "{samples:?}");
+}
