@@ -1364,6 +1364,7 @@ impl AppService {
         };
         let mut auto = auto;
         let mut held = None;
+        let mut renewal = None;
         let mut migration_rollbacks = Vec::new();
         let checked = async {
             // The automatic release takes the watch's claim from the deciding tick before it
@@ -1395,6 +1396,15 @@ impl AppService {
                 }
                 held = Some((live, a.claim, hold));
                 a.claim = Some(hold);
+                // However long the release takes (Kimi round 8).
+                renewal = Some(super::rollback::ClaimRenewal::start(
+                    self.deps.store.clone(),
+                    ctx.tenant,
+                    live,
+                    hold,
+                    super::rollback::RELEASE_CLAIM_RENEW_EVERY,
+                    super::rollback::RELEASE_CLAIM_HOLD,
+                ));
             }
             // Card W-4: the generated secrets follow the options of the new manifest (no value
             // changes), under the switch that rotations take too. A failure stops the release;
@@ -1597,6 +1607,7 @@ impl AppService {
                 // The automatic release hands the watch's claim back to the deciding tick, which
                 // records the failure (or, when it gave up waiting, the claim runs out and
                 // another tick takes the watch).
+                drop(renewal.take());
                 if let Some((live, claim, hold)) = held
                     && let Err(r) = self
                         .deps

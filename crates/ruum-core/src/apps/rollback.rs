@@ -139,12 +139,70 @@ pub const ISSUE_TIMEOUT: Duration = Duration::from_secs(30);
 /// ([`MAX_WATCHES_PER_TICK`] / [`WATCH_CONCURRENCY`] rounds of [`WATCH_TIMEOUT`]) and their
 /// bookkeeping, so another replica takes the watch again only when this tick died.
 pub const WATCH_LEASE: time::Duration = time::Duration::minutes(6);
-/// How long an automatic release holds the claim of its watch (Kimi round 7, finding 2): far
-/// longer than a release takes (the live switch waits at most 30 seconds, then the starts and
-/// the hooks), so no other tick takes the watch while the release runs. The release ends the
-/// claim when it commits (the watch is `rolled_back`) or hands it back when it fails; only a
-/// server that died during the release leaves the watch alone this long.
+/// How long an automatic release holds the claim of its watch at a time (Kimi round 7,
+/// finding 2). While the release runs, [`ClaimRenewal`] moves the end of the hold this far ahead
+/// every [`RELEASE_CLAIM_RENEW_EVERY`], so no other tick takes the watch however long the release
+/// takes (Kimi round 8). The release ends the claim when it commits (the watch is
+/// `rolled_back`) or hands it back when it fails; only a server that died during the release
+/// leaves the watch alone this long.
 pub const RELEASE_CLAIM_HOLD: time::Duration = time::Duration::minutes(30);
+/// How often a running automatic release renews its hold ([`RELEASE_CLAIM_HOLD`]).
+pub const RELEASE_CLAIM_RENEW_EVERY: Duration = Duration::from_secs(5 * 60);
+
+/// Keeps the hold of a running automatic release on its watch (Kimi round 8): a task that moves
+/// the end of the hold [`RELEASE_CLAIM_HOLD`] ahead every `every`, only while the watch still
+/// watches and still holds the release's token. Dropping it stops the renewal, so a release
+/// that ends (or a server that dies) lets the hold run out. A renewal that fails is logged and
+/// tried again at the next turn.
+pub(crate) struct ClaimRenewal(tokio::task::AbortHandle);
+
+impl ClaimRenewal {
+    pub(crate) fn start(
+        store: std::sync::Arc<dyn store::AppStore>,
+        tenant: TenantId,
+        deployment: Uuid,
+        hold: Uuid,
+        every: Duration,
+        hold_for: time::Duration,
+    ) -> Self {
+        let task = tokio::spawn(async move {
+            let mut tick = tokio::time::interval(every);
+            tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            tick.tick().await;
+            loop {
+                tick.tick().await;
+                match store
+                    .hand_over_rollback_watch(
+                        tenant,
+                        deployment,
+                        Some(hold),
+                        Some(hold),
+                        crate::now() + hold_for,
+                    )
+                    .await
+                {
+                    Ok(true) => {}
+                    // The release committed or handed the claim back.
+                    Ok(false) => break,
+                    Err(e) => tracing::warn!(
+                        target: "ruum::apps",
+                        tenant = %tenant,
+                        deployment = %deployment,
+                        error = %e,
+                        "could not renew the claim of a running automatic rollback"
+                    ),
+                }
+            }
+        });
+        Self(task.abort_handle())
+    }
+}
+
+impl Drop for ClaimRenewal {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
 /// After a failed evaluation or rollback try, the watch waits this long times the number of
 /// tries (at most [`MAX_RETRY_DELAY`]) before the next one.
 pub const RETRY_DELAY: time::Duration = time::Duration::minutes(1);
