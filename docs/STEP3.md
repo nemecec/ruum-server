@@ -1814,9 +1814,10 @@ After:       U-3 and the operations each screen needs
 ```
 
 U-4 is split (run 25 planner): **U-4a** (issues: list, board, issue page, create dialog, the app's
-Issues tab) is built in run 27; its 140 Estonian messages are `machine` until the copywriter
-reviews them (backlog P-192). U-4b (report and receipt pages) and U-4c (the screens of W-5, B-3a,
-D-4, L-2, the publication checklist and the app approval view with `force`, T-207) are open.
+Issues tab) is built in run 27; its 140 Estonian messages were reviewed by Astra on 2026-12-11
+(backlog P-192). **U-4c** (the screens of W-5, B-3a, D-4, L-2, the publication checklist and the
+app approval view with `force`, T-207, and the rest of P-132) is built in run 28, web only; its
+new Estonian messages are `machine` (backlog P-200). U-4b (report and receipt pages) is open.
 
 ```markdown
 ID:          T-5
@@ -1952,6 +1953,41 @@ person, P-173). **M4**: X-1, X-2, G-2, O-3b, **O-3a** (errors into issues) and *
 issues UI) are merged; G-4 (the report origin, with T-168, T-183, T-200) and U-4b (the report and
 receipt pages) are open, and the report widget stays off until G-4. Not in a milestone: W-5 and
 V-1a are merged; M-2a (the CLI, M1's last card) is merged.
+
+Choices of run 28 (OPS-6, PUBROLE-1, U-4c; provisional, `docs/digests/2026-12-12-run28.md`):
+
+- **No migration in run 28**: `public_role` lives in the `apps.settings` jsonb; the highest
+  migration stays 0039.
+- **OPS-6**: `release.sh` reruns the sqlx `PoolTimedOut` at test pool setup (T-220) only when at
+  most 3 tests of a job show it and only the fixtures' own messages count; the Sigstore
+  transparency-log outage gets up to 3 reruns of the failed image jobs, 5 minutes apart, and the
+  attestation stays required. The CI unit job's throwaway Postgres runs with `fsync`,
+  `synchronous_commit` and `full_page_writes` off (a CI line of the card, decision 0008-3).
+- **PUBROLE-1** (decision 0010): setting `public_role` is a `manage` (configure) action, also on
+  an app that is already public; opening the app stays an owner or admin action with platform
+  approval. `app.yaml`'s `public_role` without `access: public` is stored at a person's first
+  publish and has no effect while access is `platform`; a stored role is never replaced by a
+  later `app.yaml`. Signed-in outsiders admitted by a `signed_in` publication now get no app
+  role (before: the `default` role; PR1-2 asks the person). A guest keeps the `default` role
+  only with their own access (a direct grant, a group, a member link, or `view` through the
+  folder tree), never through `user:*`. A publication that opens an app does not name its stored
+  role yet (PR1-1).
+- **U-4c**: web only. Hidden actions follow the contract's rights (domains and API keys need
+  `manage`; domains also the space switch and a team admin; Logs and traffic `read_telemetry`;
+  Backups create `query_write`, restore `change_schema`). The Backups tab says that
+  point-in-time restore is not available (planner decision 4) and sends no request for SQLite.
+  A failed template setup keeps what the earlier steps made (planner decision 8) and says so.
+  "Give access" builds an `app.yaml` snippet to copy (no bindings API). Missing secrets in the
+  publish dialog are a warning, not a block. "New project from template" is on the Apps toolbar
+  only (P-197). The app approval view shows `changes.force` and `changes.force_across` (T-207).
+  New Estonian texts stay `machine` (P-200).
+- **Not accepted**: G-4 and W-3c stay on their branches (T-225, T-226); both stopped when the
+  Mac's disk was full.
+
+Milestones after run 28: M1 and M2 are done. **M3**: unchanged (the M3 benchmark over MCP needs
+M-2b and a person, P-173). **M4**: unchanged at 6 of 8 parts (X-1, X-2, G-2, O-3b, O-3a, U-4a
+merged); G-4 is built but not accepted (T-225), U-4b is open, and the report widget stays off.
+Not in a milestone: OPS-6, PUBROLE-1 and U-4c are merged.
 
 Migrations go through the queue: 0011 is the only migration of the step; a change during step 3
 is made in place by a migration task (it is not released), as in step 2.
