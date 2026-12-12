@@ -27,11 +27,14 @@
 //! handoffs and reports per visitor, per app and per tenant in fixed windows ([`ReportLimits`]).
 //! An anonymous visitor of a public app counts in the tenant's and the app's buckets first; a
 //! request that a bucket refuses counts nowhere. A new anonymous visit (no visit cookie yet)
-//! gets no entry of its own, so a client without cookies cannot make an entry per request. No
-//! map refuses everybody when it is full (review of G-4, finding 2): a full map lets its oldest
-//! entry go, and the codes and sessions of one tenant may take only
-//! [`ReportLimits::pending_per_tenant`] of the map. So the visitors of one tenant can never
-//! stop the reports of another tenant. The codes, the sessions and the windows live in this
+//! gets no entry of its own, so a client without cookies cannot make an entry per request. A
+//! full window map lets its oldest entry go (review of G-4, finding 2). The codes and sessions
+//! of one tenant may take only [`ReportLimits::pending_per_tenant`] of their map, and a request
+//! never ends a live code or session of another tenant (Kimi review of G-4, round 4, finding
+//! 1): a full map lets go the requesting tenant's own oldest entry, or refuses only that
+//! tenant when it holds none. So the visitors of one tenant can never cancel the reports of
+//! another tenant; to fill a map, at least `max_pending / pending_per_tenant` tenants must
+//! each hold their whole share at once. The codes, the sessions and the windows live in this
 //! gateway process (one gateway on staging; several replicas need the session in a shared
 //! store: backlog row of this card).
 //!
@@ -233,8 +236,9 @@ pub struct ReportLimits {
     pub reports_per_tenant: u32,
     /// Previews per report session.
     pub previews_per_session: u32,
-    /// The most codes, sessions and window entries the gateway keeps (each map). A full map
-    /// lets its oldest entry go; it never refuses everybody.
+    /// The most codes, sessions and window entries the gateway keeps (each map). A full
+    /// window map lets its oldest entry go; a full code or session map lets go the requesting
+    /// tenant's own oldest entry, or refuses only that tenant when it holds none.
     pub max_pending: usize,
     /// The most codes (and the most sessions) of one tenant at once: above it only that
     /// tenant's handoffs and sessions are refused.
@@ -334,10 +338,10 @@ struct Entry<V> {
 
 /// Codes or sessions, bounded in all and per tenant. Entries have one life (`ttl`) and come in
 /// time order, so the oldest entry is at the front of `order`. A tenant that holds its share
-/// gets no new entry, and only that tenant is refused. A full map never refuses everybody: it
-/// lets go the oldest entry of the tenant that holds the most entries, so the visitors of one
-/// tenant cannot push out the codes and sessions of a tenant that holds fewer (review of G-4,
-/// finding 2, and Kimi's round 2, finding 2).
+/// gets no new entry, and only that tenant is refused (review of G-4, finding 2). A request
+/// never ends a live entry of another tenant (Kimi review of G-4, round 4, finding 1): a full
+/// map lets go the requesting tenant's own oldest entry, or refuses that tenant when it holds
+/// none.
 struct Pending<V> {
     entries: HashMap<[u8; 32], Entry<V>>,
     /// Keys in the order they came; a key that is gone from `entries` is skipped.
@@ -365,7 +369,7 @@ impl<V> Default for Pending<V> {
 
 impl<V> Pending<V> {
     /// Adds `value` under `key`; `false` (and nothing added) when `tenant` holds
-    /// `tenant_max` entries already.
+    /// `tenant_max` entries already, or when the map is full and `tenant` holds no entry.
     fn insert(
         &mut self,
         key: [u8; 32],
@@ -393,10 +397,11 @@ impl<V> Pending<V> {
         if self.per_tenant.get(&tenant).map_or(0, |h| h.count) >= tenant_max.max(1) {
             return false;
         }
-        // A full map lets go the oldest entry of the largest holder.
+        // A full map lets go the requesting tenant's own oldest entry, never another
+        // tenant's live entry.
         while self.entries.len() >= max.max(1) {
-            if !self.evict_from_largest() {
-                break;
+            if !self.evict_oldest_of(tenant) {
+                return false;
             }
         }
         self.entries.insert(
@@ -423,25 +428,18 @@ impl<V> Pending<V> {
         true
     }
 
-    /// Removes the oldest entry of the tenant that holds the most; `false` when there is none.
-    fn evict_from_largest(&mut self) -> bool {
-        let Some(tenant) = self
-            .per_tenant
-            .iter()
-            .max_by_key(|(_, h)| h.count)
-            .map(|(t, _)| *t)
-        else {
-            return false;
-        };
+    /// Removes the oldest entry of `tenant`; `false` when it holds none.
+    fn evict_oldest_of(&mut self, tenant: TenantId) -> bool {
         loop {
             let Some(k) = self
                 .per_tenant
                 .get_mut(&tenant)
                 .and_then(|h| h.order.pop_front())
             else {
-                // Only gone keys were left (cannot happen while the count is above 0).
+                // No entry, or only gone keys were left (cannot happen while the count is
+                // above 0).
                 self.per_tenant.remove(&tenant);
-                return !self.per_tenant.is_empty();
+                return false;
             };
             if self.remove(&k).is_some() {
                 return true;
@@ -1438,8 +1436,9 @@ mod tests {
         assert_eq!(w.visitors.counts.len(), w.visitors.order.len());
     }
 
-    /// Review of G-4, finding 2: codes and sessions are bounded per tenant, and a full map
-    /// lets its oldest entry go.
+    /// Review of G-4, finding 2: codes and sessions are bounded per tenant. Kimi review of
+    /// G-4, round 4, finding 1: a full map never ends another tenant's live entry, whether
+    /// that tenant holds fewer, as many or more entries than the requester.
     #[test]
     fn pending_entries_are_bounded_per_tenant_and_in_all() {
         let ttl = Duration::from_secs(60);
@@ -1452,46 +1451,51 @@ mod tests {
         assert!(!p.insert(key(3), a, 3, ttl, 4, 2));
         assert!(p.insert(key(4), b, 4, ttl, 4, 2));
         assert!(p.insert(key(5), b, 5, ttl, 4, 2));
-        // Full: a new tenant's entry takes the place of the oldest entry of a largest
-        // holder (a and b hold 2 each).
+        // Full: a new tenant that holds nothing is refused; nobody's entry goes.
         let c = TenantId::new();
-        assert!(p.insert(key(6), c, 6, ttl, 4, 2));
+        assert!(!p.insert(key(6), c, 6, ttl, 4, 2));
         assert_eq!(p.len(), 4);
-        let gone = [1, 2, 4, 5]
-            .into_iter()
-            .filter(|i| p.get_mut(&key(*i)).is_none())
-            .collect::<Vec<_>>();
-        assert!(gone == [1] || gone == [4], "{gone:?}");
-        assert!(p.get_mut(&key(6)).is_some());
-        // Kimi round 2, finding 2: a full map lets go the entry of the largest holder, never
-        // the one of a small holder.
-        let mut q: Pending<u32> = Pending::default();
-        let (big, small, other, new) = (
-            TenantId::new(),
-            TenantId::new(),
-            TenantId::new(),
-            TenantId::new(),
-        );
-        for i in 100..104 {
-            assert!(q.insert(key(i), big, i, ttl, 6, 4));
+        for i in [1, 2, 4, 5] {
+            assert!(p.get_mut(&key(i)).is_some(), "entry {i} went");
         }
-        assert!(q.insert(key(200), small, 200, ttl, 6, 4));
-        assert!(q.insert(key(300), other, 300, ttl, 6, 4));
-        assert!(q.insert(key(400), new, 400, ttl, 6, 4));
-        assert_eq!(q.len(), 6);
-        assert!(
-            q.get_mut(&key(200)).is_some(),
-            "a small holder lost its entry"
+        assert!(p.get_mut(&key(6)).is_none());
+        // The victims hold codes or sessions first (an equal, a larger and a smaller holder);
+        // the attacker fills the rest of the map and keeps asking.
+        let mut q: Pending<u32> = Pending::default();
+        let (equal, big, small, attacker) = (
+            TenantId::new(),
+            TenantId::new(),
+            TenantId::new(),
+            TenantId::new(),
         );
-        assert!(
-            q.get_mut(&key(300)).is_some(),
-            "a small holder lost its entry"
-        );
-        assert!(
-            q.get_mut(&key(100)).is_none(),
-            "the largest holder's oldest goes"
-        );
-        // A removed entry frees its tenant's share.
+        for i in 100..103 {
+            assert!(q.insert(key(i), equal, i, ttl, 10, 4));
+        }
+        for i in 200..204 {
+            assert!(q.insert(key(i), big, i, ttl, 10, 4));
+        }
+        assert!(q.insert(key(300), small, 300, ttl, 10, 4));
+        for i in 400..402 {
+            assert!(q.insert(key(i), attacker, i, ttl, 10, 4));
+        }
+        assert_eq!(q.len(), 10);
+        for i in 402..500 {
+            // Full: the attacker's new entry takes the place of its own oldest entry.
+            assert!(q.insert(key(i), attacker, i, ttl, 10, 4));
+            assert_eq!(q.len(), 10);
+        }
+        let victims = (100..103).chain(200..204).chain([300]);
+        for i in victims {
+            assert!(q.get_mut(&key(i)).is_some(), "the victim's entry {i} went");
+        }
+        assert!(q.get_mut(&key(400)).is_none(), "the attacker's oldest goes");
+        assert!(q.get_mut(&key(499)).is_some());
+        // A tenant without an entry in the full map is refused, and only it.
+        assert!(!q.insert(key(600), TenantId::new(), 600, ttl, 10, 4));
+        assert_eq!(q.remove(&key(300)).map(|e| e.value), Some(300));
+        assert!(q.insert(key(601), TenantId::new(), 601, ttl, 10, 4));
+        // A removed entry frees its tenant's share (and a place in the full map).
+        assert_eq!(p.remove(&key(5)).map(|e| e.value), Some(5));
         let e = TenantId::new();
         assert!(p.insert(key(7), e, 7, ttl, 4, 1));
         assert!(!p.insert(key(8), e, 8, ttl, 4, 1));

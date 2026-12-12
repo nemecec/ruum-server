@@ -83,7 +83,7 @@ pub(crate) fn is_gone(e: &Error) -> bool {
 #[async_trait]
 impl RawCopy for RawCopies {
     async fn hold(&self, r: &ReportRawCopy, until: Option<OffsetDateTime>) -> Result<()> {
-        self.hold_raw_copy_at(r.tenant, r.app, r.visit, until, r.generation)
+        self.hold_raw_copy_at(r.tenant, r.app, &r.subject, r.visit, until, r.generation)
             .await
     }
 

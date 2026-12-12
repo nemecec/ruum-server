@@ -325,15 +325,19 @@ impl RawCopies {
     }
 
     /// Set the expiry of a report hold. Pass None when the issue closes.
-    /// A retry cannot move the 30-day ceiling beyond the first hold.
+    /// A retry cannot move the 30-day ceiling beyond the first hold. Only the keys of the
+    /// reporter `subject` are held: another person's keys of the same visit (one browser, two
+    /// accounts) keep their normal retention (Kimi review of G-4, round 4, finding 2).
     pub async fn hold_raw_copy(
         &self,
         tenant: TenantId,
         app: NodeId,
+        subject: &str,
         visit: ReportVisit,
         until: Option<OffsetDateTime>,
     ) -> Result<()> {
-        self.hold_raw_copy_at(tenant, app, visit, until, 0).await
+        self.hold_raw_copy_at(tenant, app, subject, visit, until, 0)
+            .await
     }
 
     /// [`Self::hold_raw_copy`] at the report's hold `generation` (card X-2): a call with a
@@ -343,6 +347,7 @@ impl RawCopies {
         &self,
         tenant: TenantId,
         app: NodeId,
+        subject: &str,
         visit: ReportVisit,
         until: Option<OffsetDateTime>,
         generation: i64,
@@ -357,7 +362,7 @@ impl RawCopies {
             )));
         }
         self.days
-            .hold(tenant, app, visit, until, generation, now)
+            .hold(tenant, app, subject, visit, until, generation, now)
             .await
     }
 
@@ -545,15 +550,64 @@ mod tests {
             report: Uuid::now_v7(),
             filed_at: now,
         };
-        let (t, a) = (slot.tenant, slot.app);
+        let (t, a, s) = (slot.tenant, slot.app, slot.subject.as_str());
         let until = Some(now + Duration::days(10));
-        days.hold(t, a, report, until, 0, now).await.unwrap();
-        days.hold(t, a, report, None, 1, now).await.unwrap(); // the close
-        days.hold(t, a, report, until, 2, now).await.unwrap(); // the reopen
-        days.hold(t, a, report, None, 1, now).await.unwrap(); // the stale close, late
+        days.hold(t, a, s, report, until, 0, now).await.unwrap();
+        days.hold(t, a, s, report, None, 1, now).await.unwrap(); // the close
+        days.hold(t, a, s, report, until, 2, now).await.unwrap(); // the reopen
+        days.hold(t, a, s, report, None, 1, now).await.unwrap(); // the stale close, late
         let after_base = now + Duration::days(3);
         assert!(days.lookup(&slot, after_base).await.unwrap().is_some());
-        days.hold(t, a, report, None, 2, now).await.unwrap(); // a close at the current generation
+        days.hold(t, a, s, report, None, 2, now).await.unwrap(); // a close at the current generation
         assert!(days.lookup(&slot, after_base).await.unwrap().is_none());
+    }
+
+    /// Kimi review of G-4, round 4, finding 2: one visit (one browser) can carry the keys of
+    /// two people. A report holds only the reporter's keys; the other person's keys keep their
+    /// normal retention. A release still ends a hold of another subject that the report holds.
+    #[tokio::test]
+    async fn a_report_holds_only_the_reporters_keys() {
+        let days = MemoryDayKeys::default();
+        let now = crate::now();
+        let alice = Slot {
+            tenant: TenantId::new(),
+            app: NodeId::new(),
+            subject: "pairwise:aaaaaaaaaaaaaaaaaaaaaa".into(),
+            visit: Uuid::now_v7(),
+            day: now.date(),
+        };
+        let bob = Slot {
+            subject: "pairwise:bbbbbbbbbbbbbbbbbbbbbb".into(),
+            ..alice.clone()
+        };
+        days.acquire(&alice, 1, vec![1; 60], now).await.unwrap();
+        days.acquire(&bob, 1, vec![2; 60], now).await.unwrap();
+        let report = ReportVisit {
+            visit: alice.visit,
+            report: Uuid::now_v7(),
+            filed_at: now,
+        };
+        let (t, a) = (alice.tenant, alice.app);
+        let until = Some(now + Duration::days(10));
+        days.hold(t, a, &alice.subject, report, until, 0, now)
+            .await
+            .unwrap();
+        let after_base = now + Duration::days(3);
+        assert!(days.lookup(&alice, after_base).await.unwrap().is_some());
+        assert!(
+            days.lookup(&bob, after_base).await.unwrap().is_none(),
+            "a report of Alice kept Bob's key"
+        );
+        // A hold of Bob's key under this report (made by an earlier release of the code) ends
+        // with the report's release.
+        days.hold(t, a, &bob.subject, report, until, 1, now)
+            .await
+            .unwrap();
+        assert!(days.lookup(&bob, after_base).await.unwrap().is_some());
+        days.hold(t, a, &alice.subject, report, None, 2, now)
+            .await
+            .unwrap();
+        assert!(days.lookup(&alice, after_base).await.unwrap().is_none());
+        assert!(days.lookup(&bob, after_base).await.unwrap().is_none());
     }
 }
