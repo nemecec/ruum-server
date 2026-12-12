@@ -771,49 +771,22 @@ async fn raw_self(to: std::net::SocketAddr, from: &str, token: &str) -> Option<u
         .and_then(|c| c.parse().ok())
 }
 
-/// A kept-alive connection from the source address `from` that the server has counted: it sends
-/// one `GET /v1/self` without `Connection: close` and returns once the answer `200` came, so the
-/// server took the connection's slots before the answer (backlog T-224: an event, not a fixed
-/// wait). A connection closed without an answer (a slot of an earlier connection that was not
-/// yet free) is tried again on a fresh connection, up to 10 s.
-async fn held_connection(
-    to: std::net::SocketAddr,
-    from: &str,
-    token: &str,
-) -> tokio::net::TcpStream {
-    use tokio::io::{AsyncReadExt, AsyncWriteExt};
-    let deadline = Instant::now() + Duration::from_secs(10);
-    loop {
-        let sock = tokio::net::TcpSocket::new_v4().unwrap();
-        sock.bind(format!("{from}:0").parse().unwrap()).unwrap();
-        let mut s = sock.connect(to).await.unwrap();
-        let req = format!(
-            "GET /v1/self HTTP/1.1\r\nHost: ruum.internal\r\nAuthorization: Bearer {token}\r\n\r\n"
-        );
-        let mut head = Vec::new();
-        if s.write_all(req.as_bytes()).await.is_ok() {
-            let mut buf = [0u8; 1024];
-            while !head.windows(4).any(|w| w == b"\r\n\r\n") {
-                match tokio::time::timeout(Duration::from_secs(5), s.read(&mut buf)).await {
-                    Ok(Ok(n)) if n > 0 => head.extend_from_slice(&buf[..n]),
-                    _ => break,
-                }
-            }
-        }
-        let text = String::from_utf8_lossy(&head);
-        if text.starts_with("HTTP/1.1 200") {
-            return s;
-        }
-        assert!(
-            text.is_empty(),
-            "a held connection got another answer: {text}"
-        );
-        assert!(
-            Instant::now() < deadline,
-            "no held connection from {from} within 10 s"
-        );
-        tokio::time::sleep(Duration::from_millis(20)).await;
-    }
+/// An idle connection from the source address `from`: it connects and sends nothing, so the
+/// tenant's share must count connections that never send a request (Kimi review 4).
+async fn idle_connection(to: std::net::SocketAddr, from: &str) -> tokio::net::TcpStream {
+    let sock = tokio::net::TcpSocket::new_v4().unwrap();
+    sock.bind(format!("{from}:0").parse().unwrap()).unwrap();
+    sock.connect(to).await.unwrap()
+}
+
+/// Whether the server still keeps the idle connection `s` open: a refused connection is closed
+/// at once (end of stream); an open idle one has nothing to read.
+async fn still_open(s: &mut tokio::net::TcpStream) -> bool {
+    use tokio::io::AsyncReadExt;
+    let mut buf = [0u8; 64];
+    tokio::time::timeout(Duration::from_millis(20), s.read(&mut buf))
+        .await
+        .is_err()
 }
 
 /// Kimi review 4: with a caller network lookup, one tenant's connections stop at its share,
@@ -846,21 +819,54 @@ async fn one_tenant_cannot_hold_every_connection() {
         raw_self(w.runtime, "127.0.0.1", ta.expose()).await,
         Some(200)
     );
-    // Two idle connections of acme fill its share: each has had its answer, so the server
-    // counts both (backlog T-224).
-    let hold1 = held_connection(w.runtime, "127.0.0.1", ta.expose()).await;
-    let hold2 = held_connection(w.runtime, "127.0.0.1", ta.expose()).await;
-    assert_eq!(
-        raw_self(w.runtime, "127.0.0.1", ta.expose()).await,
-        None,
-        "a third connection of acme"
-    );
+    // Two idle connections of acme (no request at all) fill its share. Wait on the event, not a
+    // fixed time (backlog T-224): poll a third connection until the server refuses it, with
+    // only `200` accepted in between (the idle ones were not counted yet). A poll's own slot can
+    // make the server refuse an idle connection that came in at the same moment: such a closed
+    // idle connection is opened again. A refusal counts once both idle connections are still
+    // open and a second poll is refused too. The header timeout (10 s) would close idle
+    // connections, so the deadline stays well below it.
+    let mut holds = [
+        idle_connection(w.runtime, "127.0.0.1").await,
+        idle_connection(w.runtime, "127.0.0.1").await,
+    ];
+    let deadline = Instant::now() + Duration::from_secs(5);
+    'refused: loop {
+        for confirm in [false, true] {
+            match raw_self(w.runtime, "127.0.0.1", ta.expose()).await {
+                Some(200) => break,
+                None => {
+                    let mut open = true;
+                    for h in holds.iter_mut() {
+                        open &= still_open(h).await;
+                    }
+                    if !open {
+                        break;
+                    }
+                    if confirm {
+                        break 'refused;
+                    }
+                }
+                other => panic!("a third connection of acme: {other:?}"),
+            }
+        }
+        assert!(
+            Instant::now() < deadline,
+            "acme's two idle connections did not fill its share within 5 s"
+        );
+        for h in holds.iter_mut() {
+            if !still_open(h).await {
+                *h = idle_connection(w.runtime, "127.0.0.1").await;
+            }
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
     // Globex is not touched by acme's share.
     assert_eq!(
         raw_self(w.runtime, "127.0.0.2", tb.expose()).await,
         Some(200)
     );
-    drop((hold1, hold2));
+    drop(holds);
     // The server frees the slots when it sees the connections end: wait for that, up to 10 s.
     let deadline = Instant::now() + Duration::from_secs(10);
     loop {
