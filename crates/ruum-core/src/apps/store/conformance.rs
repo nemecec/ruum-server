@@ -3532,11 +3532,16 @@ pub(crate) async fn gateway_metrics_and_rollback_watches_stay_in_their_tenant(h:
             .any(|w| w.tenant_id == a && w.deployment_id == d2_id)
     };
     assert!(due(now).await);
-    s.defer_rollback_watch(a, d2_id, 2, now + time::Duration::minutes(2))
+    // The store adds each try, and the next try only moves later (an earlier one, of a slower
+    // replica, never shortens it).
+    s.defer_rollback_watch(a, d2_id, now + time::Duration::minutes(2))
+        .await
+        .unwrap();
+    s.defer_rollback_watch(a, d2_id, now + time::Duration::minutes(1))
         .await
         .unwrap();
     // Tenant B cannot defer tenant A's watch.
-    s.defer_rollback_watch(b, d2_id, 9, now + time::Duration::hours(9))
+    s.defer_rollback_watch(b, d2_id, now + time::Duration::hours(9))
         .await
         .unwrap();
     let w = s.get_rollback_watch(a, d2_id).await.unwrap().unwrap();
@@ -3636,26 +3641,44 @@ pub(crate) async fn gateway_metrics_and_rollback_watches_stay_in_their_tenant(h:
     assert_eq!(w.reason.as_deref(), Some("error_rate"));
     assert!(s.get_rollback_watch(a, d3_id).await.unwrap().is_none());
 
-    // A resolved watch without its issue is listed for another try at it, until it has one.
-    let missing = |w: &RollbackWatch| w.tenant_id == a && w.deployment_id == d2_id;
-    let around = (
-        crate::now() - time::Duration::hours(1),
-        crate::now() + time::Duration::hours(1),
-    );
-    assert!(
-        s.list_rollback_watches_without_issue(around.0, around.1, 1_000)
+    // A resolved watch without its issue is claimed for another try at it until it has one;
+    // each try moves the next one later (1 minute, then 2).
+    let t = crate::now();
+    let around = (t - time::Duration::hours(1), t + time::Duration::hours(1));
+    let claimed = |at: OffsetDateTime, from: OffsetDateTime| async move {
+        s.claim_rollback_issue_retries(from, around.1, at, 1_000, 1_000)
             .await
             .unwrap()
-            .iter()
-            .any(missing)
-    );
+            .into_iter()
+            .find(|w| w.tenant_id == a && w.deployment_id == d2_id)
+    };
     assert!(
-        !s.list_rollback_watches_without_issue(around.1, around.1, 1_000)
-            .await
-            .unwrap()
-            .iter()
-            .any(missing),
+        claimed(t, around.1).await.is_none(),
         "only the given window"
+    );
+    let first = claimed(t, around.0).await.expect("claimed");
+    assert_eq!(first.issue_attempts, 1);
+    assert!(claimed(t, around.0).await.is_none(), "backs off");
+    let second = claimed(t + time::Duration::minutes(1), around.0)
+        .await
+        .expect("due again after a minute");
+    assert_eq!(second.issue_attempts, 2);
+    assert!(
+        claimed(t + time::Duration::minutes(2), around.0)
+            .await
+            .is_none()
+    );
+    // The issue plan is stored only while the watch watches.
+    s.set_rollback_watch_plan(a, d2_id, &serde_json::json!({"kind": "gave_up"}))
+        .await
+        .unwrap();
+    assert_eq!(
+        s.get_rollback_watch(a, d2_id)
+            .await
+            .unwrap()
+            .unwrap()
+            .issue_plan,
+        None
     );
 
     // Link issue node ID to the resolved watch.
@@ -3672,11 +3695,9 @@ pub(crate) async fn gateway_metrics_and_rollback_watches_stay_in_their_tenant(h:
         Some(issue_id)
     );
     assert!(
-        !s.list_rollback_watches_without_issue(around.0, around.1, 1_000)
+        claimed(t + time::Duration::hours(1), around.0)
             .await
-            .unwrap()
-            .iter()
-            .any(missing)
+            .is_none()
     );
 
     // Pruning drops only slots that start before the limit.
@@ -3782,6 +3803,48 @@ pub(crate) async fn rollback_watches_are_taken_fairly(h: &dyn Harness) {
     let first = s.list_active_rollback_watches(now, 2, 1).await.unwrap();
     assert_eq!(first.len(), 1);
     assert!(first[0].checked_at.is_none());
+
+    // Kimi round 3, finding 3: a tick claims its watches; another replica's tick gets none of
+    // them while the claim holds, and a recorded check or failure ends the claim.
+    let ours = |ws: Vec<RollbackWatch>| {
+        ws.into_iter()
+            .filter(|w| w.tenant_id == a || w.tenant_id == b)
+            .map(|w| w.deployment_id)
+            .collect::<Vec<Uuid>>()
+    };
+    let until = now + time::Duration::minutes(6);
+    let one = ours(
+        s.claim_rollback_watches(now, until, 10, 10_000)
+            .await
+            .unwrap(),
+    );
+    assert_eq!(one.len(), 4, "{one:?}");
+    let other = ours(
+        s.claim_rollback_watches(now, until, 10, 10_000)
+            .await
+            .unwrap(),
+    );
+    assert!(other.is_empty(), "{other:?}");
+    assert!(listed(10).await.is_empty());
+    let w = s.get_rollback_watch(a, mine[2]).await.unwrap().unwrap();
+    assert_eq!(
+        w.claimed_until.map(|t| t.unix_timestamp()),
+        Some(until.unix_timestamp())
+    );
+    s.touch_rollback_watch(a, mine[2], now).await.unwrap();
+    s.defer_rollback_watch(b, theirs, now).await.unwrap();
+    let back = listed(10).await;
+    assert!(
+        back.contains(&mine[2]) && back.contains(&theirs) && back.len() == 2,
+        "{back:?}"
+    );
+    // A claim that ran out (a tick that died) is taken again.
+    let later = ours(
+        s.claim_rollback_watches(until, until + time::Duration::minutes(6), 10, 10_000)
+            .await
+            .unwrap(),
+    );
+    assert_eq!(later.len(), 4, "{later:?}");
 }
 
 pub(crate) async fn run_all(h: &dyn Harness) {

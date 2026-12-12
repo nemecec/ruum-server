@@ -1500,6 +1500,10 @@ impl AppStore for MemoryAppStore {
                     attempts: 0,
                     next_attempt_at: None,
                     checked_at: None,
+                    claimed_until: None,
+                    issue_plan: None,
+                    issue_attempts: 0,
+                    issue_retry_at: None,
                 },
             );
         }
@@ -2210,40 +2214,36 @@ impl AppStore for MemoryAppStore {
         limit: u32,
     ) -> Result<Vec<RollbackWatch>> {
         let st = self.st();
-        let mut active: Vec<RollbackWatch> = st
-            .rollback_watches
-            .values()
-            .filter(|w| {
-                w.state == RollbackWatchState::Watching
-                    && w.next_attempt_at.is_none_or(|at| at <= now)
-            })
-            .cloned()
-            .collect();
-        active.sort_by_key(|w| {
-            (
-                w.checked_at.is_some(),
-                w.checked_at,
-                w.published_at,
-                w.deployment_id,
-            )
-        });
-        let mut taken: HashMap<TenantId, u32> = HashMap::new();
-        active.retain(|w| {
-            let n = taken.entry(w.tenant_id).or_default();
-            *n += 1;
-            *n <= per_tenant
-        });
-        active.truncate(limit as usize);
-        Ok(active)
+        Ok(due_watches(&st, now, per_tenant, limit))
     }
 
-    async fn list_rollback_watches_without_issue(
+    async fn claim_rollback_watches(
+        &self,
+        now: OffsetDateTime,
+        until: OffsetDateTime,
+        per_tenant: u32,
+        limit: u32,
+    ) -> Result<Vec<RollbackWatch>> {
+        let mut st = self.st();
+        let mut due = due_watches(&st, now, per_tenant, limit);
+        for w in &mut due {
+            w.claimed_until = Some(until);
+            if let Some(row) = st.rollback_watches.get_mut(&(w.tenant_id, w.deployment_id)) {
+                row.claimed_until = Some(until);
+            }
+        }
+        Ok(due)
+    }
+
+    async fn claim_rollback_issue_retries(
         &self,
         after: OffsetDateTime,
         before: OffsetDateTime,
+        now: OffsetDateTime,
+        per_tenant: u32,
         limit: u32,
     ) -> Result<Vec<RollbackWatch>> {
-        let st = self.st();
+        let mut st = self.st();
         let mut out: Vec<RollbackWatch> = st
             .rollback_watches
             .values()
@@ -2255,27 +2255,61 @@ impl AppStore for MemoryAppStore {
                         | RollbackWatchState::RollbackBlocked
                 ) && w.issue_node_id.is_none()
                     && w.resolved_at.is_some_and(|at| after <= at && at < before)
+                    && w.issue_retry_at.is_none_or(|at| at <= now)
             })
             .cloned()
             .collect();
         out.sort_by_key(|w| (w.resolved_at, w.deployment_id));
+        let mut taken: HashMap<TenantId, u32> = HashMap::new();
+        out.retain(|w| {
+            let n = taken.entry(w.tenant_id).or_default();
+            *n += 1;
+            *n <= per_tenant
+        });
         out.truncate(limit as usize);
+        for w in &mut out {
+            let delay = issue_retry_delay(w.issue_attempts);
+            w.issue_attempts = w.issue_attempts.saturating_add(1);
+            w.issue_retry_at = Some(now + delay);
+            if let Some(row) = st.rollback_watches.get_mut(&(w.tenant_id, w.deployment_id)) {
+                row.issue_attempts = w.issue_attempts;
+                row.issue_retry_at = w.issue_retry_at;
+            }
+        }
         Ok(out)
+    }
+
+    async fn set_rollback_watch_plan(
+        &self,
+        tenant: TenantId,
+        deployment: Uuid,
+        plan: &serde_json::Value,
+    ) -> Result<()> {
+        let mut st = self.st();
+        if let Some(w) = st.rollback_watches.get_mut(&(tenant, deployment))
+            && w.state == RollbackWatchState::Watching
+        {
+            w.issue_plan = Some(plan.clone());
+        }
+        Ok(())
     }
 
     async fn defer_rollback_watch(
         &self,
         tenant: TenantId,
         deployment: Uuid,
-        attempts: i32,
         next_attempt_at: OffsetDateTime,
     ) -> Result<()> {
         let mut st = self.st();
         if let Some(w) = st.rollback_watches.get_mut(&(tenant, deployment))
             && w.state == RollbackWatchState::Watching
         {
-            w.attempts = attempts.max(0);
-            w.next_attempt_at = Some(next_attempt_at);
+            w.attempts = w.attempts.saturating_add(1);
+            w.next_attempt_at = Some(
+                w.next_attempt_at
+                    .map_or(next_attempt_at, |at| at.max(next_attempt_at)),
+            );
+            w.claimed_until = None;
         }
         Ok(())
     }
@@ -2291,6 +2325,7 @@ impl AppStore for MemoryAppStore {
             && w.state == RollbackWatchState::Watching
         {
             w.checked_at = Some(at);
+            w.claimed_until = None;
         }
         Ok(())
     }
@@ -2396,4 +2431,34 @@ impl Drop for Undo<'_> {
             undo(&mut self.store.inner.lock().unwrap_or_else(|e| e.into_inner()));
         }
     }
+}
+
+/// The due watches of [`AppStore::list_active_rollback_watches`].
+fn due_watches(st: &Inner, now: OffsetDateTime, per_tenant: u32, limit: u32) -> Vec<RollbackWatch> {
+    let mut active: Vec<RollbackWatch> = st
+        .rollback_watches
+        .values()
+        .filter(|w| {
+            w.state == RollbackWatchState::Watching
+                && w.next_attempt_at.is_none_or(|at| at <= now)
+                && w.claimed_until.is_none_or(|at| at <= now)
+        })
+        .cloned()
+        .collect();
+    active.sort_by_key(|w| {
+        (
+            w.checked_at.is_some(),
+            w.checked_at,
+            w.published_at,
+            w.deployment_id,
+        )
+    });
+    let mut taken: HashMap<TenantId, u32> = HashMap::new();
+    active.retain(|w| {
+        let n = taken.entry(w.tenant_id).or_default();
+        *n += 1;
+        *n <= per_tenant
+    });
+    active.truncate(limit as usize);
+    active
 }

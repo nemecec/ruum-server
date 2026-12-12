@@ -55,6 +55,14 @@ pub const SLOT: time::Duration = ruum_core::apps::rollback::GATEWAY_SLOT;
 pub const MAX_VISITORS_PER_SLOT: usize = 1_000;
 /// Distinct visitors kept across all deployments.
 pub const MAX_VISITOR_KEYS: usize = 200_000;
+/// Distinct visitors kept for the deployments of one workspace, so one workspace (with many
+/// partner keys, say) never fills the budget of all (Kimi round 3, finding 1).
+pub const MAX_VISITOR_KEYS_PER_TENANT: usize = 20_000;
+/// Distinct visitors that every workspace may keep even when [`MAX_VISITOR_KEYS`] is reached,
+/// so other workspaces filling the budget never hide its visitors with a server error. The
+/// extra memory is bounded by this times [`MAX_TRACKED_DEPLOYMENTS`] (at most one workspace
+/// per deployment): about a million keys of 17 bytes.
+pub const RESERVED_VISITOR_KEYS_PER_TENANT: usize = 100;
 /// Ended slots that wait to be sent, per deployment; older ones are dropped.
 pub const MAX_ENDED_SLOTS: usize = 8;
 /// A slot that the core did not take for this long is dropped (the core ignores it anyway).
@@ -145,6 +153,8 @@ struct State {
     entries: HashMap<Key, Entry>,
     /// Named visitors kept in all current slots.
     keys: usize,
+    /// Named visitors kept in the current slots of each workspace.
+    tenant_keys: HashMap<TenantId, usize>,
     /// Deployments kept per workspace.
     per_tenant: HashMap<TenantId, usize>,
     /// When the last warning about a deployment that was not counted was logged.
@@ -156,6 +166,7 @@ impl State {
     fn remove(&mut self, key: &Key) {
         if let Some(e) = self.entries.remove(key) {
             self.keys = self.keys.saturating_sub(e.current.named.len());
+            release_keys(&mut self.tenant_keys, key.0, e.current.named.len());
             self.forget_tenant(key.0);
         }
     }
@@ -299,7 +310,12 @@ impl DeploymentMetrics {
             }
             *st.per_tenant.entry(key.0).or_default() += 1;
         }
-        let State { entries, keys, .. } = &mut *st;
+        let State {
+            entries,
+            keys,
+            tenant_keys,
+            ..
+        } = &mut *st;
         let entry = entries.entry(key).or_insert_with(|| Entry {
             current: Slot::new(now),
             ended: Vec::new(),
@@ -310,6 +326,7 @@ impl DeploymentMetrics {
             // The slot ended: keep its counts (not its visitors) until the core takes them.
             let mut done = std::mem::replace(&mut entry.current, Slot::new(now));
             *keys = keys.saturating_sub(done.named.len());
+            release_keys(tenant_keys, key.0, done.named.len());
             if done.version != done.sent {
                 // The sample needs the number of visitors only.
                 done.frozen_visitors = Some(done.named.len() as u64);
@@ -331,7 +348,10 @@ impl DeploymentMetrics {
                 slot.anonymous_error |= error;
             }
             Source::Named(id) => {
-                let room = slot.named.len() < MAX_VISITORS_PER_SLOT && *keys < MAX_VISITOR_KEYS;
+                let mine = tenant_keys.get(&key.0).copied().unwrap_or(0);
+                let room = slot.named.len() < MAX_VISITORS_PER_SLOT
+                    && mine < MAX_VISITOR_KEYS_PER_TENANT
+                    && (*keys < MAX_VISITOR_KEYS || mine < RESERVED_VISITOR_KEYS_PER_TENANT);
                 match slot.named.get_mut(&id) {
                     Some(had_error) => {
                         if error && !*had_error {
@@ -342,6 +362,7 @@ impl DeploymentMetrics {
                     None if room => {
                         slot.named.insert(id, error);
                         *keys += 1;
+                        *tenant_keys.entry(key.0).or_default() += 1;
                         slot.error_named += u64::from(error);
                     }
                     // Full: this visitor is not counted (its requests still are).
@@ -460,6 +481,16 @@ impl DeploymentMetrics {
             .iter()
             .map(|(key, e)| e.current.sample(key))
             .collect()
+    }
+}
+
+/// Takes `n` visitors of `tenant` off its count.
+fn release_keys(tenant_keys: &mut HashMap<TenantId, usize>, tenant: TenantId, n: usize) {
+    if let Some(k) = tenant_keys.get_mut(&tenant) {
+        *k = k.saturating_sub(n);
+        if *k == 0 {
+            tenant_keys.remove(&tenant);
+        }
     }
 }
 

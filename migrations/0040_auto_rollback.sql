@@ -19,10 +19,12 @@
 -- 2. `app_rollback_watches`: one watch per forward publish that had a previous live deployment,
 --    active for 15 minutes after `published_at`. Tracks runtime crash and unhealthy-check
 --    observations, failed tries with a back-off (`attempts`, `next_attempt_at`), the last check
---    (`checked_at`: the watches checked longest ago go first), and records the final outcome (`rolled_back`,
---    `migration_blocked`, `rollback_blocked`, `passed`, `superseded`) so each publish is acted on
---    at most once across all server replicas. A resolved watch without its issue gets the issue
---    on a later try.
+--    (`checked_at`: the watches checked longest ago go first), the claim of one watcher tick
+--    (`claimed_until`, so two server replicas never evaluate one watch at once), and records
+--    the final outcome (`rolled_back`, `migration_blocked`, `rollback_blocked`, `passed`,
+--    `superseded`) so each publish is acted on at most once across all server replicas. A resolved watch without its issue gets the issue
+--    on a later try (`issue_plan` says what it says, `issue_attempts` and `issue_retry_at` back
+--    the tries off).
 
 create table app_gateway_metrics (
     tenant_id       uuid not null references tenants (id),
@@ -82,6 +84,10 @@ create table app_rollback_watches (
     attempts                integer not null default 0 check (attempts >= 0),
     next_attempt_at         timestamptz,
     checked_at              timestamptz,
+    claimed_until           timestamptz,
+    issue_plan              jsonb,
+    issue_attempts          integer not null default 0 check (issue_attempts >= 0),
+    issue_retry_at          timestamptz,
     created_at              timestamptz not null default now(),
     check (watch_until >= published_at),
     primary key (tenant_id, deployment_id),

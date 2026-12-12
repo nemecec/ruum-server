@@ -105,14 +105,14 @@ pub const DEFAULT_CRASH_THRESHOLD: i32 = 1;
 /// Default number of `Health::Unhealthy` observations that trigger a rollback.
 pub const DEFAULT_UNHEALTHY_THRESHOLD: i32 = 1;
 /// Maximum active watches evaluated in one background tick.
-pub const MAX_WATCHES_PER_TICK: u32 = 200;
+pub const MAX_WATCHES_PER_TICK: u32 = 64;
 /// Maximum watches of one workspace evaluated in one tick (the others wait for the next one),
 /// so one workspace's many or slow watches never starve another's. The store applies it before
 /// [`MAX_WATCHES_PER_TICK`].
 pub const MAX_WATCHES_PER_TENANT_PER_TICK: u32 = 20;
 /// How many watches one tick evaluates at the same time, so one slow watch never holds up the
 /// others.
-pub const WATCH_CONCURRENCY: usize = 8;
+pub const WATCH_CONCURRENCY: usize = 16;
 /// The longest one watch's evaluation may take before it counts as failed.
 pub const WATCH_TIMEOUT: Duration = Duration::from_secs(60);
 /// A resolved watch without its issue (a failed try to open it) gets it again for this long.
@@ -122,6 +122,16 @@ pub const ISSUE_RETRY_WINDOW: time::Duration = time::Duration::hours(1);
 pub const ISSUE_RETRY_AFTER: time::Duration = time::Duration::minutes(2);
 /// Issues opened again in one tick, at most.
 pub const MAX_ISSUE_RETRIES_PER_TICK: u32 = 20;
+/// Issues of one workspace opened again in one tick, at most.
+pub const MAX_ISSUE_RETRIES_PER_TENANT: u32 = 2;
+/// The longest wait between two tries at a lost issue.
+pub const MAX_ISSUE_RETRY_DELAY: time::Duration = time::Duration::minutes(15);
+/// The longest one try at an issue may take.
+pub const ISSUE_TIMEOUT: Duration = Duration::from_secs(30);
+/// How long a tick holds its claim on a watch: longer than the tick's slowest evaluations
+/// ([`MAX_WATCHES_PER_TICK`] / [`WATCH_CONCURRENCY`] rounds of [`WATCH_TIMEOUT`]) and their
+/// bookkeeping, so another replica takes the watch again only when this tick died.
+pub const WATCH_LEASE: time::Duration = time::Duration::minutes(6);
 /// After a failed evaluation or rollback try, the watch waits this long times the number of
 /// tries (at most [`MAX_RETRY_DELAY`]) before the next one.
 pub const RETRY_DELAY: time::Duration = time::Duration::minutes(1);
@@ -586,6 +596,17 @@ pub async fn evaluate_watch(
         .await?;
     if fresh_watch.migrations_applied > 0 || !crossed.is_empty() {
         let summary = trigger.summary();
+        let plan = IssuePlan::new(
+            IssueKind::MigrationBlocked {
+                crossed: &crossed,
+                migrations_applied: fresh_watch.migrations_applied,
+            },
+            Some(&trigger),
+            &fresh_watch,
+        );
+        // The plan of the issue is stored while the watch still watches, so a later try at the
+        // issue tells the same story (Kimi round 3, finding 4).
+        plan.store(services, &fresh_watch).await?;
         // The watch is resolved first: a release since the first read (a person's, or another
         // replica's rollback) superseded it in its own transaction, and then no issue is opened
         // (Kimi finding 10).
@@ -603,22 +624,24 @@ pub async fn evaluate_watch(
         {
             return Ok(WatchOutcome::Superseded);
         }
-        let issue_node_id = open_issue_and_link(
-            services,
-            &fresh_watch,
-            IssueKind::MigrationBlocked {
-                crossed: &crossed,
-                migrations_applied: fresh_watch.migrations_applied,
-            },
-            Some(&trigger),
-        )
-        .await;
+        let issue_node_id = open_issue_and_link(services, &fresh_watch, &plan).await;
         return Ok(WatchOutcome::MigrationBlocked {
             issue_node_id,
             trigger,
         });
     }
 
+    // The plan of the rolled-back issue (the new deployment's ID is the watch's
+    // `rolled_back_to_id` after the release).
+    let rolled_back_plan = IssuePlan::new(
+        IssueKind::RolledBack {
+            restored_from_deployment: prev_dep.id,
+            new_deployment_id: None,
+        },
+        Some(&trigger),
+        &fresh_watch,
+    );
+    rolled_back_plan.store(services, &fresh_watch).await?;
     let (error_rate_before, error_rate_after) = trigger.error_rates();
     let released = services
         .apps
@@ -641,16 +664,11 @@ pub async fn evaluate_watch(
         Ok(released) => {
             // Stop the broken deployment's sandbox instance promptly (best-effort).
             stop_broken_instance(services, &fresh_watch).await;
-            let issue_node_id = open_issue_and_link(
-                services,
-                &fresh_watch,
-                IssueKind::RolledBack {
-                    restored_from_deployment: prev_dep.id,
-                    new_deployment_id: released.deployment.id,
-                },
-                Some(&trigger),
-            )
-            .await;
+            let plan = IssuePlan {
+                new_deployment: Some(released.deployment.id),
+                ..rolled_back_plan
+            };
+            let issue_node_id = open_issue_and_link(services, &fresh_watch, &plan).await;
             return Ok(WatchOutcome::RolledBack {
                 to_deployment_id: released.deployment.id,
                 issue_node_id,
@@ -679,6 +697,12 @@ pub async fn evaluate_watch(
         Error::Api(a) => format!("{}: {}", a.code.as_str(), a.message),
         _ => "the rollback failed on the server".to_string(),
     };
+    let plan = IssuePlan::new(
+        IssueKind::RollbackBlocked { reason: &reason },
+        Some(&trigger),
+        &fresh_watch,
+    );
+    plan.store(services, &fresh_watch).await?;
     if !store
         .resolve_rollback_watch(
             tenant,
@@ -693,13 +717,7 @@ pub async fn evaluate_watch(
     {
         return Ok(WatchOutcome::Superseded);
     }
-    let issue_node_id = open_issue_and_link(
-        services,
-        &fresh_watch,
-        IssueKind::RollbackBlocked { reason: &reason },
-        Some(&trigger),
-    )
-    .await;
+    let issue_node_id = open_issue_and_link(services, &fresh_watch, &plan).await;
     Ok(WatchOutcome::RollbackBlocked {
         issue_node_id,
         trigger,
@@ -767,7 +785,7 @@ async fn stop_broken_instance(services: &Services, watch: &RollbackWatch) {
 enum IssueKind<'a> {
     RolledBack {
         restored_from_deployment: Uuid,
-        new_deployment_id: Uuid,
+        new_deployment_id: Option<Uuid>,
     },
     MigrationBlocked {
         crossed: &'a [Value],
@@ -782,16 +800,161 @@ enum IssueKind<'a> {
     },
 }
 
+/// What the issue of a resolved watch says, stored on the watch (`issue_plan`) before it is
+/// resolved, so a later try at a lost issue opens the same issue (Kimi round 3, finding 4).
+/// It holds IDs, counts, migration names and the signal summary: never visitor input.
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+struct IssuePlan {
+    /// `rolled_back`, `migration_blocked`, `rollback_blocked` or `gave_up`.
+    kind: String,
+    /// What happened, for the title.
+    what: String,
+    /// The signal summary.
+    signal: String,
+    #[serde(default)]
+    reason: Option<String>,
+    #[serde(default)]
+    migrations: Vec<String>,
+    #[serde(default)]
+    migrations_applied: i32,
+    #[serde(default)]
+    restored_from: Option<Uuid>,
+    #[serde(default)]
+    new_deployment: Option<Uuid>,
+}
+
+impl IssuePlan {
+    fn new(kind: IssueKind<'_>, trigger: Option<&RollbackTrigger>, watch: &RollbackWatch) -> Self {
+        let what = match trigger {
+            Some(RollbackTrigger::ErrorRate { .. }) => "high 5xx error rate after publish",
+            Some(RollbackTrigger::CrashLoop { .. }) => "live app crashed after publish",
+            Some(RollbackTrigger::Unhealthy { .. }) => "live health checks failed after publish",
+            None => "signals not read after publish",
+        };
+        let signal = trigger.map_or_else(
+            || "no signal crossed a threshold before the watcher stopped".to_string(),
+            RollbackTrigger::summary,
+        );
+        let mut plan = IssuePlan {
+            kind: String::new(),
+            what: what.into(),
+            signal,
+            reason: None,
+            migrations: Vec::new(),
+            migrations_applied: watch.migrations_applied,
+            restored_from: None,
+            new_deployment: None,
+        };
+        match kind {
+            IssueKind::RolledBack {
+                restored_from_deployment,
+                new_deployment_id,
+            } => {
+                plan.kind = "rolled_back".into();
+                plan.restored_from = Some(restored_from_deployment);
+                plan.new_deployment = new_deployment_id;
+            }
+            IssueKind::MigrationBlocked {
+                crossed,
+                migrations_applied,
+            } => {
+                plan.kind = "migration_blocked".into();
+                plan.migrations_applied = migrations_applied;
+                plan.migrations = crossed
+                    .iter()
+                    .filter_map(|m| m.get("name").and_then(Value::as_str).map(str::to_owned))
+                    .collect();
+            }
+            IssueKind::RollbackBlocked { reason } => {
+                plan.kind = "rollback_blocked".into();
+                plan.reason = Some(reason.into());
+            }
+            IssueKind::GaveUp { reason } => {
+                plan.kind = "gave_up".into();
+                plan.reason = Some(reason.into());
+            }
+        }
+        plan
+    }
+
+    /// The stored plan of a resolved watch, or one made from its state (a watch resolved by
+    /// an older release, or a plan that could not be read).
+    fn of(watch: &RollbackWatch) -> Option<Self> {
+        if let Some(plan) = watch
+            .issue_plan
+            .as_ref()
+            .and_then(|v| serde_json::from_value::<IssuePlan>(v.clone()).ok())
+        {
+            return Some(IssuePlan {
+                new_deployment: plan.new_deployment.or(watch.rolled_back_to_id),
+                ..plan
+            });
+        }
+        let reason = watch
+            .reason
+            .as_deref()
+            .unwrap_or("the rollback did not complete");
+        let kind = match watch.state {
+            RollbackWatchState::RolledBack => IssueKind::RolledBack {
+                restored_from_deployment: watch.previous_deployment_id,
+                new_deployment_id: watch.rolled_back_to_id,
+            },
+            RollbackWatchState::MigrationBlocked => IssueKind::MigrationBlocked {
+                crossed: &[],
+                migrations_applied: watch.migrations_applied,
+            },
+            RollbackWatchState::RollbackBlocked if reason.starts_with("the watcher gave up") => {
+                IssueKind::GaveUp { reason }
+            }
+            RollbackWatchState::RollbackBlocked => IssueKind::RollbackBlocked { reason },
+            _ => return None,
+        };
+        let gave_up = matches!(kind, IssueKind::GaveUp { .. });
+        let mut plan = IssuePlan::new(kind, None, watch);
+        if !gave_up {
+            // A signal crossed its threshold; only its kind is known here.
+            let (what, signal) = match watch.reason.as_deref() {
+                Some("error_rate") => (
+                    "high 5xx error rate after publish",
+                    "the share of visitors with a server error (5xx) rose (see the app.rolled_back event)",
+                ),
+                Some("failed_check") => (
+                    "live app failed its checks after publish",
+                    "the live sandbox crashed or failed its health checks",
+                ),
+                _ => (
+                    "a signal crossed its threshold after publish",
+                    "a server-side signal crossed its threshold (see the app's events)",
+                ),
+            };
+            plan.what = what.into();
+            plan.signal = signal.into();
+        }
+        Some(plan)
+    }
+
+    /// Stores the plan on the watch while it still watches.
+    async fn store(&self, services: &Services, watch: &RollbackWatch) -> Result<()> {
+        let value = serde_json::to_value(self)
+            .map_err(|e| Error::Internal(format!("the issue plan: {e}")))?;
+        services
+            .apps
+            .store()
+            .set_rollback_watch_plan(watch.tenant_id, watch.deployment_id, &value)
+            .await
+    }
+}
+
 /// Opens the issue of a resolved watch and links it to the watch. A failure is logged: the
-/// watch's state already says what happened.
+/// watch's state already says what happened, and a later tick tries again
+/// ([`retry_missing_issues`]).
 async fn open_issue_and_link(
     services: &Services,
     watch: &RollbackWatch,
-    kind: IssueKind<'_>,
-    trigger: Option<&RollbackTrigger>,
+    plan: &IssuePlan,
 ) -> Option<NodeId> {
     let (tenant, app) = (watch.tenant_id, watch.app_node_id);
-    let issue = match open_rollback_issue(services, watch, kind, trigger).await {
+    let issue = match open_rollback_issue(services, watch, plan).await {
         Ok(id) => id,
         Err(e) => {
             tracing::warn!(
@@ -826,8 +989,7 @@ async fn open_issue_and_link(
 async fn open_rollback_issue(
     services: &Services,
     watch: &RollbackWatch,
-    kind: IssueKind<'_>,
-    trigger: Option<&RollbackTrigger>,
+    plan: &IssuePlan,
 ) -> Result<Option<NodeId>> {
     let (tenant, app) = (watch.tenant_id, watch.app_node_id);
     let fp = rollback_fingerprint(watch.deployment_id);
@@ -847,62 +1009,34 @@ async fn open_rollback_issue(
     else {
         return Ok(None);
     };
-    // A later try at the issue (Kimi round 2, finding 6) has no trigger: the watch's stored
-    // reason says what happened then.
-    let signal_summary = match (trigger, watch.reason.as_deref()) {
-        (Some(t), _) => t.summary(),
-        (None, Some("error_rate")) => "the share of visitors with a server error (5xx) rose \
-                                      (see the app.rolled_back event)"
-            .to_string(),
-        (None, Some("failed_check")) => {
-            "the live sandbox crashed or failed its health checks".to_string()
-        }
-        (None, Some(reason)) => reason.to_string(),
-        (None, None) => "no signal crossed a threshold before the watcher stopped".to_string(),
-    };
-    let what = |t: Option<&RollbackTrigger>| match (t, watch.reason.as_deref()) {
-        (Some(RollbackTrigger::ErrorRate { .. }), _) | (None, Some("error_rate")) => {
-            "high 5xx error rate after publish"
-        }
-        (Some(RollbackTrigger::CrashLoop { .. }), _) => "live app crashed after publish",
-        (Some(RollbackTrigger::Unhealthy { .. }), _) => "live health checks failed after publish",
-        (None, Some("failed_check")) => "live app failed its checks after publish",
-        (None, _) => "signals not read after publish",
-    };
-    let (title, error_type, severity, body) = match kind {
-        IssueKind::RolledBack {
-            restored_from_deployment,
-            new_deployment_id,
-        } => {
-            let title = format!("Automatic rollback: {}", what(trigger));
+    let signal_summary = plan.signal.clone();
+    let what = plan.what.as_str();
+    let reason = plan.reason.as_deref().unwrap_or("not recorded");
+    let (title, error_type, severity, body) = match plan.kind.as_str() {
+        "rolled_back" => {
+            let title = format!("Automatic rollback: {what}");
+            let new_live = plan
+                .new_deployment
+                .map_or_else(|| "not recorded".to_string(), |d| d.to_string());
             let body = format!(
                 "Ruum automatically rolled back deployment `{}` to the previous live release `{}` \
-                 (new live deployment `{}`).\n\n\
+                 (new live deployment `{new_live}`).\n\n\
                  Signal: {signal_summary}\n\n\
                  Only server-side signals (gateway 5xx responses, runtime crashes and health \
                  checks) triggered this rollback. Inspect the deployment logs, fix the issue in a \
                  new preview, and publish again.",
-                watch.deployment_id, restored_from_deployment, new_deployment_id,
+                watch.deployment_id,
+                plan.restored_from.unwrap_or(watch.previous_deployment_id),
             );
             (title, "AutoRollback", "high", body)
         }
-        IssueKind::MigrationBlocked {
-            crossed,
-            migrations_applied,
-        } => {
-            let names: Vec<String> = crossed
-                .iter()
-                .filter_map(|m| m.get("name").and_then(Value::as_str).map(str::to_owned))
-                .collect();
-            let mig_note = if names.is_empty() {
-                format!("{migrations_applied} database migration(s)")
+        "migration_blocked" => {
+            let mig_note = if plan.migrations.is_empty() {
+                format!("{} database migration(s)", plan.migrations_applied)
             } else {
-                format!("database migration(s): {}", names.join(", "))
+                format!("database migration(s): {}", plan.migrations.join(", "))
             };
-            let title = format!(
-                "Automatic rollback skipped (migrations applied): {}",
-                what(trigger)
-            );
+            let title = format!("Automatic rollback skipped (migrations applied): {what}");
             let body = format!(
                 "Deployment `{}` crossed the automatic rollback threshold after publish, but Ruum \
                  did **not** roll back automatically because this release applied {mig_note}.\n\n\
@@ -914,20 +1048,7 @@ async fn open_rollback_issue(
             );
             (title, "AutoRollbackBlocked", "critical", body)
         }
-        IssueKind::RollbackBlocked { reason } => {
-            let title = "Automatic rollback could not complete after publish".to_string();
-            let body = format!(
-                "Deployment `{}` crossed the automatic rollback threshold after publish, but Ruum \
-                 could not restore the previous live release `{}` automatically.\n\n\
-                 Signal: {signal_summary}\n\
-                 Reason: {reason}\n\n\
-                 Inspect the app's bindings, secrets and deployment logs, then roll back or \
-                 publish a fix manually.",
-                watch.deployment_id, watch.previous_deployment_id,
-            );
-            (title, "AutoRollbackBlocked", "critical", body)
-        }
-        IssueKind::GaveUp { reason } => {
+        "gave_up" => {
             let title = "Automatic rollback stopped watching after publish".to_string();
             let body = format!(
                 "Ruum could not finish watching deployment `{}` after its publish, so it did not \
@@ -939,6 +1060,19 @@ async fn open_rollback_issue(
                 watch.deployment_id, watch.previous_deployment_id,
             );
             (title, "AutoRollbackBlocked", "high", body)
+        }
+        _ => {
+            let title = "Automatic rollback could not complete after publish".to_string();
+            let body = format!(
+                "Deployment `{}` crossed the automatic rollback threshold after publish, but Ruum \
+                 could not restore the previous live release `{}` automatically.\n\n\
+                 Signal: {signal_summary}\n\
+                 Reason: {reason}\n\n\
+                 Inspect the app's bindings, secrets and deployment logs, then roll back or \
+                 publish a fix manually.",
+                watch.deployment_id, watch.previous_deployment_id,
+            );
+            (title, "AutoRollbackBlocked", "critical", body)
         }
     };
     let mut fields = Map::new();
@@ -992,6 +1126,8 @@ async fn after_failure(
             ),
             _ => format!("the watcher gave up after {attempts} tries (a server error)"),
         };
+        let plan = IssuePlan::new(IssueKind::GaveUp { reason: &reason }, None, watch);
+        plan.store(services, watch).await?;
         if store
             .resolve_rollback_watch(
                 watch.tenant_id,
@@ -1004,101 +1140,142 @@ async fn after_failure(
             )
             .await?
         {
-            open_issue_and_link(services, watch, IssueKind::GaveUp { reason: &reason }, None).await;
+            // Bounded: a lost issue is tried again on a later tick.
+            let _ =
+                tokio::time::timeout(ISSUE_TIMEOUT, open_issue_and_link(services, watch, &plan))
+                    .await;
         }
         return Ok(true);
     }
+    // The store adds the try itself (another replica's failure is never overwritten) and only
+    // moves `next_attempt_at` later.
     let delay = (RETRY_DELAY * attempts).min(MAX_RETRY_DELAY);
     store
-        .defer_rollback_watch(watch.tenant_id, watch.deployment_id, attempts, now + delay)
+        .defer_rollback_watch(watch.tenant_id, watch.deployment_id, now + delay)
         .await?;
     Ok(false)
 }
 
-/// Evaluates one watch within [`WATCH_TIMEOUT`]. A watch that still watches records the
-/// check (`checked_at`), so the next tick takes the watches checked longer ago first.
+/// What one watch's turn in a tick came to.
+enum Checked {
+    Outcome(WatchOutcome),
+    /// The evaluation failed; the watch backs off, or the watcher gave up on it (`true`).
+    Failed {
+        gave_up: bool,
+    },
+}
+
+/// Evaluates one claimed watch within [`WATCH_TIMEOUT`] and records the result at once: a
+/// watch that still watches records the check (`checked_at`, so the next tick takes the watches
+/// checked longer ago first), and a failure backs off (or gives up) before the next watch of
+/// the tick is done (Kimi round 3, finding 3). Both release the claim.
 async fn check_one(
     services: &Services,
     watch: &RollbackWatch,
     cfg: &AutoRollbackConfig,
     now: OffsetDateTime,
-) -> Result<WatchOutcome> {
+) -> Checked {
     let outcome = match tokio::time::timeout(
         WATCH_TIMEOUT,
         evaluate_watch(services, watch, cfg, now),
     )
     .await
     {
-        Ok(r) => r?,
-        Err(_) => return Err(Error::Internal("the evaluation took too long".into())),
+        Ok(r) => r,
+        Err(_) => Err(Error::Internal("the evaluation took too long".into())),
     };
-    if matches!(
-        outcome,
-        WatchOutcome::StillWatching | WatchOutcome::Disabled
-    ) && let Err(e) = services
-        .apps
-        .store()
-        .touch_rollback_watch(watch.tenant_id, watch.deployment_id, now)
-        .await
-    {
-        // Only the order of the next tick depends on it.
-        tracing::warn!(
-            target: "ruum::apps",
-            tenant = %watch.tenant_id,
-            deployment = %watch.deployment_id,
-            error = %e,
-            "could not record the check of an automatic rollback watch"
-        );
+    let store = services.apps.store();
+    match outcome {
+        Ok(outcome) => {
+            if matches!(
+                outcome,
+                WatchOutcome::StillWatching | WatchOutcome::Disabled
+            ) && let Err(e) = store
+                .touch_rollback_watch(watch.tenant_id, watch.deployment_id, now)
+                .await
+            {
+                // Only the order of the next tick depends on it; the claim runs out.
+                tracing::warn!(
+                    target: "ruum::apps",
+                    tenant = %watch.tenant_id,
+                    deployment = %watch.deployment_id,
+                    error = %e,
+                    "could not record the check of an automatic rollback watch"
+                );
+            }
+            Checked::Outcome(outcome)
+        }
+        Err(e) => {
+            tracing::warn!(
+                target: "ruum::apps",
+                tenant = %watch.tenant_id,
+                app = %watch.app_node_id,
+                deployment = %watch.deployment_id,
+                attempts = watch.attempts.saturating_add(1),
+                error = %e,
+                "automatic rollback evaluation failed; it is tried again later"
+            );
+            match after_failure(services, watch, &e, now).await {
+                Ok(gave_up) => Checked::Failed { gave_up },
+                Err(e) => {
+                    // The claim runs out, and the watch is due again then.
+                    tracing::warn!(
+                        target: "ruum::apps",
+                        tenant = %watch.tenant_id,
+                        deployment = %watch.deployment_id,
+                        error = %e,
+                        "could not record a failed automatic rollback try"
+                    );
+                    Checked::Failed { gave_up: false }
+                }
+            }
+        }
     }
-    Ok(outcome)
 }
 
 /// Opens the missing issues of resolved watches (a failed first try; Kimi round 2, finding 6).
-/// The issue's fingerprint makes a second try find the first issue instead of a new one.
+/// The store claims each one and moves its next try later (one minute, doubled per try, at most
+/// [`MAX_ISSUE_RETRY_DELAY`]), at most [`MAX_ISSUE_RETRIES_PER_TENANT`] of one workspace, so
+/// rows that can never get an issue neither take every tick nor keep another workspace's out
+/// (Kimi round 3, finding 2). Each try has [`ISSUE_TIMEOUT`]. The issue's fingerprint makes a
+/// second try find the first issue instead of a new one.
 async fn retry_missing_issues(services: &Services, now: OffsetDateTime) -> Result<usize> {
+    use futures::StreamExt;
+
     let watches = services
         .apps
         .store()
-        .list_rollback_watches_without_issue(
+        .claim_rollback_issue_retries(
             now - ISSUE_RETRY_WINDOW,
             now - ISSUE_RETRY_AFTER,
+            now,
+            MAX_ISSUE_RETRIES_PER_TENANT,
             MAX_ISSUE_RETRIES_PER_TICK,
         )
         .await?;
-    let mut opened = 0;
-    for watch in watches {
-        let kind = match watch.state {
-            RollbackWatchState::RolledBack => IssueKind::RolledBack {
-                restored_from_deployment: watch.previous_deployment_id,
-                new_deployment_id: watch
-                    .rolled_back_to_id
-                    .unwrap_or(watch.previous_deployment_id),
-            },
-            RollbackWatchState::MigrationBlocked => IssueKind::MigrationBlocked {
-                crossed: &[],
-                migrations_applied: watch.migrations_applied,
-            },
-            RollbackWatchState::RollbackBlocked => IssueKind::RollbackBlocked {
-                reason: watch
-                    .reason
-                    .as_deref()
-                    .unwrap_or("the rollback did not complete"),
-            },
-            _ => continue,
-        };
-        if open_issue_and_link(services, &watch, kind, None)
-            .await
-            .is_some()
-        {
-            opened += 1;
-        }
-    }
+    let opened = futures::stream::iter(watches)
+        .map(|watch| async move {
+            let Some(plan) = IssuePlan::of(&watch) else {
+                return false;
+            };
+            matches!(
+                tokio::time::timeout(ISSUE_TIMEOUT, open_issue_and_link(services, &watch, &plan))
+                    .await,
+                Ok(Some(_))
+            )
+        })
+        .buffer_unordered(WATCH_CONCURRENCY)
+        .filter(|ok| std::future::ready(*ok))
+        .count()
+        .await;
     Ok(opened)
 }
 
-/// Evaluates the due rollback watches once (at most [`MAX_WATCHES_PER_TENANT_PER_TICK`] of one
-/// workspace and [`MAX_WATCHES_PER_TICK`] in all, [`WATCH_CONCURRENCY`] at a time), opens
-/// missing issues again, and prunes expired gateway metric slots.
+/// Evaluates the due rollback watches once and prunes expired gateway metric slots. The store
+/// claims the watches of this tick ([`WATCH_LEASE`]), at most
+/// [`MAX_WATCHES_PER_TENANT_PER_TICK`] of one workspace and [`MAX_WATCHES_PER_TICK`] in all, so
+/// another server replica's tick leaves them alone; they are evaluated [`WATCH_CONCURRENCY`] at
+/// a time, and each result is recorded at once. Missing issues are opened again.
 pub async fn evaluate_once(services: &Services, cfg: &AutoRollbackConfig) -> Result<RollbackRound> {
     use futures::StreamExt;
 
@@ -1106,24 +1283,31 @@ pub async fn evaluate_once(services: &Services, cfg: &AutoRollbackConfig) -> Res
     let watches = services
         .apps
         .store()
-        .list_active_rollback_watches(now, MAX_WATCHES_PER_TENANT_PER_TICK, MAX_WATCHES_PER_TICK)
+        .claim_rollback_watches(
+            now,
+            now + WATCH_LEASE,
+            MAX_WATCHES_PER_TENANT_PER_TICK,
+            MAX_WATCHES_PER_TICK,
+        )
         .await?;
-    let checked: Vec<(RollbackWatch, Result<WatchOutcome>)> = futures::stream::iter(watches)
+    let checked: Vec<(RollbackWatch, Checked)> = futures::stream::iter(watches)
         .map(|watch| async move {
-            let outcome = check_one(services, &watch, cfg, now).await;
-            (watch, outcome)
+            let checked = check_one(services, &watch, cfg, now).await;
+            (watch, checked)
         })
         .buffer_unordered(WATCH_CONCURRENCY)
         .collect()
         .await;
     let mut round = RollbackRound::default();
-    for (watch, outcome) in checked {
+    for (watch, checked) in checked {
         round.checked += 1;
-        match outcome {
-            Ok(WatchOutcome::StillWatching | WatchOutcome::Disabled) => round.still_watching += 1,
-            Ok(WatchOutcome::Passed) => round.passed += 1,
-            Ok(WatchOutcome::Superseded) => round.superseded += 1,
-            Ok(WatchOutcome::RolledBack {
+        match checked {
+            Checked::Outcome(WatchOutcome::StillWatching | WatchOutcome::Disabled) => {
+                round.still_watching += 1
+            }
+            Checked::Outcome(WatchOutcome::Passed) => round.passed += 1,
+            Checked::Outcome(WatchOutcome::Superseded) => round.superseded += 1,
+            Checked::Outcome(WatchOutcome::RolledBack {
                 to_deployment_id,
                 trigger,
                 ..
@@ -1139,7 +1323,7 @@ pub async fn evaluate_once(services: &Services, cfg: &AutoRollbackConfig) -> Res
                     "automatic rollback switched live deployment back to previous release"
                 );
             }
-            Ok(WatchOutcome::MigrationBlocked { trigger, .. }) => {
+            Checked::Outcome(WatchOutcome::MigrationBlocked { trigger, .. }) => {
                 round.migration_blocked += 1;
                 tracing::warn!(
                     target: "ruum::apps",
@@ -1150,7 +1334,7 @@ pub async fn evaluate_once(services: &Services, cfg: &AutoRollbackConfig) -> Res
                     "automatic rollback skipped because deployment applied database migrations"
                 );
             }
-            Ok(WatchOutcome::RollbackBlocked { reason, .. }) => {
+            Checked::Outcome(WatchOutcome::RollbackBlocked { reason, .. }) => {
                 round.rollback_blocked += 1;
                 tracing::warn!(
                     target: "ruum::apps",
@@ -1161,27 +1345,10 @@ pub async fn evaluate_once(services: &Services, cfg: &AutoRollbackConfig) -> Res
                     "automatic rollback could not restore previous release"
                 );
             }
-            Err(e) => {
+            Checked::Failed { gave_up } => {
                 round.errors += 1;
-                tracing::warn!(
-                    target: "ruum::apps",
-                    tenant = %watch.tenant_id,
-                    app = %watch.app_node_id,
-                    deployment = %watch.deployment_id,
-                    attempts = watch.attempts.saturating_add(1),
-                    error = %e,
-                    "automatic rollback evaluation failed; it is tried again later"
-                );
-                match after_failure(services, &watch, &e, now).await {
-                    Ok(true) => round.rollback_blocked += 1,
-                    Ok(false) => {}
-                    Err(e) => tracing::warn!(
-                        target: "ruum::apps",
-                        tenant = %watch.tenant_id,
-                        deployment = %watch.deployment_id,
-                        error = %e,
-                        "could not record a failed automatic rollback try"
-                    ),
+                if gave_up {
+                    round.rollback_blocked += 1;
                 }
             }
         }

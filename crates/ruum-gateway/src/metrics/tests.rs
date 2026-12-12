@@ -346,3 +346,48 @@ fn slots_the_core_never_takes_are_dropped_after_the_retention() {
     assert!(m.pending().is_empty());
     assert!(m.snapshot().is_empty());
 }
+
+/// Kimi round 3, finding 1: workspaces that fill the global visitor budget (with many partner
+/// keys, say) never hide another workspace's visitors with a server error: each workspace has
+/// its own budget, and a reserve that the global budget never takes.
+#[test]
+fn other_workspaces_never_use_up_a_workspaces_visitors() {
+    let m = DeploymentMetrics::new();
+    let t0 = ruum_core::now();
+    let mut n: u128 = 0;
+    let mut fresh = || {
+        n += 1;
+        Source::Named(n)
+    };
+    let per_deployment = MAX_VISITORS_PER_SLOT;
+    let deployments = MAX_VISITOR_KEYS_PER_TENANT / per_deployment;
+    let attackers = MAX_VISITOR_KEYS / MAX_VISITOR_KEYS_PER_TENANT;
+    let mut first_attacker = None;
+    for _ in 0..attackers {
+        let tenant = TenantId::new();
+        first_attacker.get_or_insert(tenant);
+        for _ in 0..deployments {
+            let key = key_of(tenant);
+            for _ in 0..per_deployment {
+                m.add_at(key, fresh(), false, false, t0);
+            }
+        }
+    }
+    // One workspace's budget: another deployment of the first attacker adds no visitor.
+    let extra = key_of(first_attacker.unwrap());
+    m.add_at(extra, fresh(), true, false, t0);
+    let sample = |key: Key| {
+        m.snapshot()
+            .into_iter()
+            .find(|s| s.deployment_id == key.2)
+            .unwrap()
+    };
+    assert_eq!((sample(extra).sources, sample(extra).error_sources), (0, 0));
+    // The global budget is full, but a victim's five people with server errors still count.
+    let victim = key_of(TenantId::new());
+    for _ in 0..5 {
+        m.add_at(victim, fresh(), true, false, t0);
+    }
+    let v = sample(victim);
+    assert_eq!((v.sources, v.error_sources), (5, 5));
+}

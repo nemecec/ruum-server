@@ -1421,15 +1421,126 @@ async fn a_missing_issue_is_opened_on_a_later_tick() {
     assert!(issue.content.body.contains("did not start"));
     assert_eq!(issue.node.created_by.actor.kind, PrincipalKind::App);
     // Not again: the watch has its issue now.
+    let later = crate::now() + time::Duration::hours(1);
     assert!(
         store
-            .list_rollback_watches_without_issue(
+            .claim_rollback_issue_retries(
                 crate::now() - ISSUE_RETRY_WINDOW,
                 crate::now(),
+                later,
+                100,
                 100
             )
             .await
             .unwrap()
             .is_empty()
     );
+}
+
+/// Kimi round 3, finding 4: a later try at a lost issue tells what the first try would have
+/// told: a watcher that gave up says it stopped watching (not that a rollback failed), and a
+/// migration-blocked issue keeps the migration names. Kimi round 3, finding 2: rows that can
+/// never get an issue back off and never keep another workspace's issue out.
+#[tokio::test]
+async fn a_later_try_opens_the_issue_the_first_try_planned() {
+    let w = world().await;
+    let store = w.s.apps.store();
+    let resolved_at = crate::now() - ISSUE_RETRY_AFTER - time::Duration::seconds(5);
+    let mut watches = Vec::new();
+    for name in ["gave-up", "migrated"] {
+        let app = w.app(name).await;
+        let _v1 = w
+            .publish_static(app, &format!("{name}-v1"), "<h1>v1</h1>")
+            .await;
+        let v2 = w
+            .publish_static(app, &format!("{name}-v2"), "<h1>v2</h1>")
+            .await;
+        watches.push(
+            store
+                .get_rollback_watch(w.team.id, v2.id)
+                .await
+                .unwrap()
+                .unwrap(),
+        );
+    }
+    let gave_up_reason = "the watcher gave up after 9 tries (a server error)";
+    IssuePlan::new(
+        IssueKind::GaveUp {
+            reason: gave_up_reason,
+        },
+        None,
+        &watches[0],
+    )
+    .store(&w.s, &watches[0])
+    .await
+    .unwrap();
+    let crossed = [json!({"name": "0002_add_orders_total"})];
+    IssuePlan::new(
+        IssueKind::MigrationBlocked {
+            crossed: &crossed,
+            migrations_applied: 1,
+        },
+        None,
+        &watches[1],
+    )
+    .store(&w.s, &watches[1])
+    .await
+    .unwrap();
+    for (watch, state, reason) in [
+        (
+            &watches[0],
+            RollbackWatchState::RollbackBlocked,
+            gave_up_reason,
+        ),
+        (
+            &watches[1],
+            RollbackWatchState::MigrationBlocked,
+            "the share of visitors rose",
+        ),
+    ] {
+        assert!(
+            store
+                .resolve_rollback_watch(
+                    w.team.id,
+                    watch.deployment_id,
+                    state,
+                    resolved_at,
+                    Some(reason),
+                    None,
+                    None,
+                )
+                .await
+                .unwrap()
+        );
+    }
+    // One workspace gets at most two retries per tick; both are this workspace's.
+    evaluate_once(&w.s, &AutoRollbackConfig::default())
+        .await
+        .unwrap();
+    let wr = &w;
+    let issue_of = |d: Uuid| async move {
+        let watch =
+            wr.s.apps
+                .store()
+                .get_rollback_watch(wr.team.id, d)
+                .await
+                .unwrap()
+                .unwrap();
+        let id = watch.issue_node_id.expect("an issue on a later tick");
+        wr.s.issues.get(&wr.s, &wr.o(), id).await.unwrap().content
+    };
+    let gave_up = issue_of(watches[0].deployment_id).await;
+    assert!(
+        gave_up.title.contains("stopped watching"),
+        "{}",
+        gave_up.title
+    );
+    assert!(gave_up.body.contains("gave up after 9 tries"));
+    let migrated = issue_of(watches[1].deployment_id).await;
+    assert!(
+        migrated.title.contains("migrations applied"),
+        "{}",
+        migrated.title
+    );
+    assert!(migrated.body.contains("0002_add_orders_total"));
 }

@@ -436,6 +436,15 @@ pub struct RollbackWatch {
     /// The last evaluation that left the watch watching: the watcher takes the watches checked
     /// longest ago first, so the same watches never take every tick (Kimi round 2, finding 5).
     pub checked_at: Option<OffsetDateTime>,
+    /// A tick of the watcher took the watch until this time; other ticks leave it alone
+    /// (Kimi round 3, finding 3).
+    pub claimed_until: Option<OffsetDateTime>,
+    /// What the watch's issue says, stored before the watch is resolved, so a later try at a
+    /// lost issue opens the same issue (card W-3c, `rollback::IssuePlan`).
+    pub issue_plan: Option<serde_json::Value>,
+    /// Tries at a lost issue so far, and when the next one is due.
+    pub issue_attempts: i32,
+    pub issue_retry_at: Option<OffsetDateTime>,
 }
 
 /// One gateway's cumulative counts of one live deployment in one counting slot
@@ -533,6 +542,13 @@ impl GatewayMetricTotals {
             (self.visitors_with_errors() as f64 / all as f64).clamp(0.0, 1.0)
         }
     }
+}
+
+/// The wait before the next try at a lost issue of a rollback watch after `attempts` tries:
+/// one minute, doubled per try, at most 15 minutes (the Postgres store computes the same).
+pub fn issue_retry_delay(attempts: i32) -> time::Duration {
+    let doublings = attempts.clamp(0, 4) as u32;
+    (time::Duration::minutes(1) * 2i32.pow(doublings)).min(time::Duration::minutes(15))
 }
 
 /// How [`AppStore::release`] writes a release.
@@ -1732,10 +1748,11 @@ pub trait AppStore: Send + Sync {
     async fn prune_gateway_metrics(&self, before: OffsetDateTime) -> Result<usize>;
 
     /// Active (`watching`) rollback watches across tenants that are due at `now`
-    /// (`next_attempt_at` empty or passed), the ones checked longest ago first (never checked
-    /// first, then by `checked_at`, then by `published_at`): at most `per_tenant` of one tenant
-    /// and at most `limit` in all (platform job). The limit per tenant applies before the
-    /// overall one, so one tenant's many watches never keep another tenant's out.
+    /// (`next_attempt_at` empty or passed, and no tick's claim runs past `now`), the ones
+    /// checked longest ago first (never checked first, then by `checked_at`, then by
+    /// `published_at`): at most `per_tenant` of one tenant and at most `limit` in all (platform
+    /// job). The limit per tenant applies before the overall one, so one tenant's many watches
+    /// never keep another tenant's out.
     async fn list_active_rollback_watches(
         &self,
         now: OffsetDateTime,
@@ -1743,28 +1760,53 @@ pub trait AppStore: Send + Sync {
         limit: u32,
     ) -> Result<Vec<RollbackWatch>>;
 
-    /// Resolved watches that should have an issue (`rolled_back`, `migration_blocked`,
-    /// `rollback_blocked`) but have none, resolved in `[after, before)`, the earliest first, at
-    /// most `limit` (platform job): the watcher opens their issue again after a failed try
-    /// (Kimi round 2, finding 6).
-    async fn list_rollback_watches_without_issue(
+    /// The watches [`AppStore::list_active_rollback_watches`] would answer, claimed for one tick
+    /// until `until` (`claimed_until`) in the same statement: a tick of another server replica
+    /// does not get them while the claim holds (platform job). A watch that another tick
+    /// claimed meanwhile is not returned.
+    async fn claim_rollback_watches(
         &self,
-        after: OffsetDateTime,
-        before: OffsetDateTime,
+        now: OffsetDateTime,
+        until: OffsetDateTime,
+        per_tenant: u32,
         limit: u32,
     ) -> Result<Vec<RollbackWatch>>;
 
-    /// Records a failed evaluation or rollback try of an active watch: `attempts` and the
-    /// time before which the watcher leaves it alone.
+    /// Resolved watches that should have an issue (`rolled_back`, `migration_blocked`,
+    /// `rollback_blocked`) but have none, resolved in `[after, before)`, whose next try is due
+    /// at `now` (`issue_retry_at`): the earliest first, at most `per_tenant` of one tenant and
+    /// `limit` in all (platform job). Each returned watch is claimed in the same statement: one
+    /// more `issue_attempts`, and `issue_retry_at` one minute later, doubled per try, at most 15
+    /// minutes (Kimi round 2, finding 6; round 3, finding 2).
+    async fn claim_rollback_issue_retries(
+        &self,
+        after: OffsetDateTime,
+        before: OffsetDateTime,
+        now: OffsetDateTime,
+        per_tenant: u32,
+        limit: u32,
+    ) -> Result<Vec<RollbackWatch>>;
+
+    /// Stores the issue plan of an active (`watching`) watch, before it is resolved.
+    async fn set_rollback_watch_plan(
+        &self,
+        tenant: TenantId,
+        deployment: Uuid,
+        plan: &serde_json::Value,
+    ) -> Result<()>;
+
+    /// Records a failed evaluation or rollback try of an active watch: one more `attempts`
+    /// (added in the store, so a try of another replica is never overwritten), and the time
+    /// before which the watcher leaves it alone (it only moves later). Ends the tick's claim.
     async fn defer_rollback_watch(
         &self,
         tenant: TenantId,
         deployment: Uuid,
-        attempts: i32,
         next_attempt_at: OffsetDateTime,
     ) -> Result<()>;
 
     /// Records that an active watch was evaluated at `at` and still watches (`checked_at`).
+    /// Ends the tick's claim.
     async fn touch_rollback_watch(
         &self,
         tenant: TenantId,

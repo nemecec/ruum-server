@@ -3215,23 +3215,9 @@ impl AppStore for PgAppStore {
         limit: u32,
     ) -> Result<Vec<RollbackWatch>> {
         let mut tx = begin_system(&self.pool).await?;
-        // Each tenant's watches checked longest ago first (at most `per_tenant`), then the
-        // overall limit: one tenant's many due watches never keep another tenant's out, and the
-        // same watches never take every tick.
         let rows = sqlx::query(sqlx::AssertSqlSafe(format!(
-            "select {ROLLBACK_WATCH_COLUMNS} from ( \
-                 select *, \
-                        row_number() over ( \
-                            partition by tenant_id \
-                            order by checked_at asc nulls first, published_at, deployment_id \
-                        ) as tenant_rank \
-                 from app_rollback_watches \
-                 where state = 'watching' \
-                   and (next_attempt_at is null or next_attempt_at <= $1) \
-             ) due \
-             where tenant_rank <= $2 \
-             order by checked_at asc nulls first, published_at asc, deployment_id asc \
-             limit $3"
+            "select {ROLLBACK_WATCH_COLUMNS} from ({DUE_WATCHES}) due \
+             order by checked_at asc nulls first, published_at asc, deployment_id asc"
         )))
         .bind(now)
         .bind(i64::from(per_tenant))
@@ -3242,45 +3228,140 @@ impl AppStore for PgAppStore {
         rows.iter().map(rollback_watch_row).collect()
     }
 
-    async fn list_rollback_watches_without_issue(
+    async fn claim_rollback_watches(
+        &self,
+        now: OffsetDateTime,
+        until: OffsetDateTime,
+        per_tenant: u32,
+        limit: u32,
+    ) -> Result<Vec<RollbackWatch>> {
+        let mut tx = begin_system(&self.pool).await?;
+        // The update checks the claim again on the row it locks, so a tick of another replica
+        // that picked the same rows gets none of the ones claimed first.
+        let rows = sqlx::query(sqlx::AssertSqlSafe(format!(
+            "update app_rollback_watches w set claimed_until = $4 \
+             from ({DUE_WATCHES}) due \
+             where w.tenant_id = due.tenant_id and w.deployment_id = due.deployment_id \
+               and w.state = 'watching' \
+               and (w.claimed_until is null or w.claimed_until <= $1) \
+             returning {}",
+            ROLLBACK_WATCH_COLUMNS
+                .split(", ")
+                .map(|c| format!("w.{}", c.trim()))
+                .collect::<Vec<_>>()
+                .join(", ")
+        )))
+        .bind(now)
+        .bind(i64::from(per_tenant))
+        .bind(i64::from(limit))
+        .bind(until)
+        .fetch_all(&mut *tx)
+        .await?;
+        tx.commit().await?;
+        let mut out: Vec<RollbackWatch> =
+            rows.iter().map(rollback_watch_row).collect::<Result<_>>()?;
+        out.sort_by_key(|w| {
+            (
+                w.checked_at.is_some(),
+                w.checked_at,
+                w.published_at,
+                w.deployment_id,
+            )
+        });
+        Ok(out)
+    }
+
+    async fn claim_rollback_issue_retries(
         &self,
         after: OffsetDateTime,
         before: OffsetDateTime,
+        now: OffsetDateTime,
+        per_tenant: u32,
         limit: u32,
     ) -> Result<Vec<RollbackWatch>> {
         let mut tx = begin_system(&self.pool).await?;
         let rows = sqlx::query(sqlx::AssertSqlSafe(format!(
-            "select {ROLLBACK_WATCH_COLUMNS} from app_rollback_watches \
-             where state in ('rolled_back', 'migration_blocked', 'rollback_blocked') \
-               and issue_node_id is null \
-               and resolved_at >= $1 and resolved_at < $2 \
-             order by resolved_at asc, deployment_id asc \
-             limit $3"
+            "update app_rollback_watches w \
+             set issue_attempts = w.issue_attempts + 1, \
+                 issue_retry_at = $3 + least( \
+                     interval '1 minute' * power(2, least(greatest(w.issue_attempts, 0), 4)), \
+                     interval '15 minutes') \
+             from ( \
+                 select tenant_id, deployment_id from ( \
+                     select tenant_id, deployment_id, resolved_at, \
+                            row_number() over ( \
+                                partition by tenant_id order by resolved_at, deployment_id \
+                            ) as tenant_rank \
+                     from app_rollback_watches \
+                     where state in ('rolled_back', 'migration_blocked', 'rollback_blocked') \
+                       and issue_node_id is null \
+                       and resolved_at >= $1 and resolved_at < $2 \
+                       and (issue_retry_at is null or issue_retry_at <= $3) \
+                 ) ranked \
+                 where tenant_rank <= $4 \
+                 order by resolved_at, deployment_id \
+                 limit $5 \
+             ) due \
+             where w.tenant_id = due.tenant_id and w.deployment_id = due.deployment_id \
+               and w.issue_node_id is null \
+               and (w.issue_retry_at is null or w.issue_retry_at <= $3) \
+             returning {}",
+            ROLLBACK_WATCH_COLUMNS
+                .split(", ")
+                .map(|c| format!("w.{}", c.trim()))
+                .collect::<Vec<_>>()
+                .join(", ")
         )))
         .bind(after)
         .bind(before)
+        .bind(now)
+        .bind(i64::from(per_tenant))
         .bind(i64::from(limit))
         .fetch_all(&mut *tx)
         .await?;
         tx.commit().await?;
-        rows.iter().map(rollback_watch_row).collect()
+        let mut out: Vec<RollbackWatch> =
+            rows.iter().map(rollback_watch_row).collect::<Result<_>>()?;
+        out.sort_by_key(|w| (w.resolved_at, w.deployment_id));
+        Ok(out)
+    }
+
+    async fn set_rollback_watch_plan(
+        &self,
+        tenant: TenantId,
+        deployment: Uuid,
+        plan: &Value,
+    ) -> Result<()> {
+        let mut tx = begin_tenant(&self.pool, tenant).await?;
+        sqlx::query(
+            "update app_rollback_watches set issue_plan = $3 \
+             where tenant_id = $1 and deployment_id = $2 and state = 'watching'",
+        )
+        .bind(tenant)
+        .bind(deployment)
+        .bind(plan)
+        .execute(&mut *tx)
+        .await?;
+        tx.commit().await?;
+        Ok(())
     }
 
     async fn defer_rollback_watch(
         &self,
         tenant: TenantId,
         deployment: Uuid,
-        attempts: i32,
         next_attempt_at: OffsetDateTime,
     ) -> Result<()> {
         let mut tx = begin_tenant(&self.pool, tenant).await?;
         sqlx::query(
-            "update app_rollback_watches set attempts = $3, next_attempt_at = $4 \
+            "update app_rollback_watches \
+             set attempts = attempts + 1, \
+                 next_attempt_at = greatest(coalesce(next_attempt_at, $3), $3), \
+                 claimed_until = null \
              where tenant_id = $1 and deployment_id = $2 and state = 'watching'",
         )
         .bind(tenant)
         .bind(deployment)
-        .bind(attempts.max(0))
         .bind(next_attempt_at)
         .execute(&mut *tx)
         .await?;
@@ -3296,7 +3377,7 @@ impl AppStore for PgAppStore {
     ) -> Result<()> {
         let mut tx = begin_tenant(&self.pool, tenant).await?;
         sqlx::query(
-            "update app_rollback_watches set checked_at = $3 \
+            "update app_rollback_watches set checked_at = $3, claimed_until = null \
              where tenant_id = $1 and deployment_id = $2 and state = 'watching'",
         )
         .bind(tenant)
@@ -3405,7 +3486,27 @@ impl AppStore for PgAppStore {
 const ROLLBACK_WATCH_COLUMNS: &str = "tenant_id, app_node_id, deployment_id, \
     previous_deployment_id, published_at, watch_until, migrations_applied, state, \
     crash_count, unhealthy_count, last_crashed_instance, resolved_at, reason, \
-    issue_node_id, rolled_back_to_id, attempts, next_attempt_at, checked_at";
+    issue_node_id, rolled_back_to_id, attempts, next_attempt_at, checked_at, claimed_until, \
+    issue_plan, issue_attempts, issue_retry_at";
+
+/// The due watches of [`AppStore::list_active_rollback_watches`] (`$1` now, `$2` per tenant,
+/// `$3` the limit): each tenant's watches checked longest ago first (at most `$2`), then the
+/// overall limit, so one tenant's many due watches never keep another tenant's out and the
+/// same watches never take every tick.
+const DUE_WATCHES: &str = "select * from ( \
+         select *, \
+                row_number() over ( \
+                    partition by tenant_id \
+                    order by checked_at asc nulls first, published_at, deployment_id \
+                ) as tenant_rank \
+         from app_rollback_watches \
+         where state = 'watching' \
+           and (next_attempt_at is null or next_attempt_at <= $1) \
+           and (claimed_until is null or claimed_until <= $1) \
+     ) ranked \
+     where tenant_rank <= $2 \
+     order by checked_at asc nulls first, published_at asc, deployment_id asc \
+     limit $3";
 
 fn rollback_watch_row(r: &PgRow) -> Result<RollbackWatch> {
     let state_str: String = r.try_get("state")?;
@@ -3430,6 +3531,10 @@ fn rollback_watch_row(r: &PgRow) -> Result<RollbackWatch> {
         attempts: r.try_get("attempts")?,
         next_attempt_at: r.try_get("next_attempt_at")?,
         checked_at: r.try_get("checked_at")?,
+        claimed_until: r.try_get("claimed_until")?,
+        issue_plan: r.try_get("issue_plan")?,
+        issue_attempts: r.try_get("issue_attempts")?,
+        issue_retry_at: r.try_get("issue_retry_at")?,
     })
 }
 
