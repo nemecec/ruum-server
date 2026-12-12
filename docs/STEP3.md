@@ -816,9 +816,37 @@ do not federate in the first version of federation (typed nodes are read-only pl
   the record count, the locators and the choices; the records stay in the telemetry store under
   normal retention (no stored snapshot; P-202). Signed-in browser batches keep a raw copy (T-168),
   and the erasure job marks every app of the tenant (T-183). The issue's `links.error_reference`
-  carries the ERR-1 reference (additive). Not built: the error-group link (T-235), the report and
-  receipt pages (U-4b), the `/.ruum-report/` route of the laptop stack and staging (T-238). The
-  report widget stays off (`RUUM_GATEWAY_REPORTS_WIDGET_ENABLED`) until U-4b.
+  carries the ERR-1 reference (additive). Not built: the error-group link (T-235). The report
+  and receipt pages and the `/.ruum-report/` route came with U-4b (run 30, below).
+- **Report pages as built (U-4b, run 30; provisional)**: `/report` and `/report/callback` (one
+  route) start the handoff, redeem the code and show three steps (what happened, what Ruum
+  attaches, send). `?app_origin=` is the only query parameter read: it must be a bare origin
+  (no path, query, fragment or credentials), https on https pages, not the platform origin, no IP
+  literal, never a `content` host of the apps domain; a `*.ruumapps.net` or
+  `*.ruumapps.localhost` host starts the handoff at once, any other host after a click. The state
+  cookie is `__Host-ruum_report_state` (`Secure`, `SameSite=Strict`, 120 s, 256 random bits). The
+  callback removes `code` and `state` from the address at once (replace, no history entry), and
+  every page and fetch sends `no-referrer`. Records are sent only after the reporter has seen the
+  preview (fail closed when the preview fails; "Remove records" sends the report without them).
+  Choices are explicit per shown field (default `pseudonymise`, `include` only where the preview
+  has the reporter's raw value), never `"*"` (a field named `*` is neither shown nor sent). Details
+  are only the browser family and window size that the page measures (one removable item; no
+  route, version or error reference from the address, T-244); the error reference is a manual
+  field. Screenshots and drawings are not offered (P-201). Both receipt shapes: an issue ID
+  ("Open issue" to `/issues/:id`, which finds the member's workspace that has the issue) or the
+  receipt link `/r#<token>`, shown once. `/r#<token>` reads the token from the fragment, removes
+  it from the address and the history at once (a reload of a bare `/r` shows "This link doesn't
+  work"), sends it only in POST bodies with no cookies, tenant or CSRF header, shows the status,
+  the open reveal requests (Allow / Don't allow per field, "allow after all" while the raw copy is
+  held) and the `409` hints of X-2; a new token in the same tab mounts a new view, so late answers
+  for the old token are dropped. The issue page shows `report.revealed` values to people with
+  `edit` and offers them "Ask to see more" (`createIssueRevealRequest`) while the raw copy is held
+  (P-206). Caddy routes `/.ruum-report/*` of the platform origin to the gateway on the laptop
+  stack (`RUUM_GATEWAY_UPSTREAM`, host port 8494) and on staging (only when apps are on), and
+  sets `Referrer-Policy: no-referrer` and `frame-ancestors 'none'` on `/report`, `/report/*` and
+  `/r`; the Vite dev and preview servers do the same (`web/report-headers.ts`). The report widget
+  stays off (`reports.widgetEnabled: false`, `RUUM_GATEWAY_REPORTS_WIDGET_ENABLED` default off;
+  P-204) until T-235, T-241 and T-242 are done.
 - **Revealed values and agents** (review S2): a reporter's `include` or reveal shows the value to
   people with `edit`; agents that work on the issue see the pseudonym, unless the consent text
   says otherwise.
@@ -1094,7 +1122,8 @@ O-63). The trash has no scan cap (decision 0009-3): `listTrash` pages with
 
 1. **The app gateway** as a compose service built from `crates/ruum-gateway` (or `cargo run -p
    ruum-gateway` beside the server), with Caddy's `*.ruumapps.localhost` block proxying to it
-   (today it answers `503 not built yet`) and the platform origin's `/.ruum-report/` route. The
+   (today it answers `503 not built yet`; backlog T-241) and the platform origin's
+   `/.ruum-report/` route (built in run 30 with U-4b, T-238). The
    runtime API binary listens on the app networks as `ruum.internal`.
 2. **The runtime on the laptop**: the Docker driver talks to the Docker engine through a
    **socket proxy** that allows only container, image and network calls under the label
@@ -1642,6 +1671,7 @@ Done when:   T-6's report cases pass: an app script cannot read the preview, pos
              mail have redacted `Debug` (T-200, Kimi findings on X-2).
              Built (run 29, with T-168, T-183 and T-200): "Reports as built (G-4, run 29)"
              under "Issues and reports"; the report widget stays off until U-4b.
+             U-4b is built in run 30; the widget stays off (P-204).
 After:       G-1a, O-3, X-2
 ```
 
@@ -1842,7 +1872,9 @@ U-4 is split (run 25 planner): **U-4a** (issues: list, board, issue page, create
 Issues tab) is built in run 27; its 140 Estonian messages were reviewed by Astra on 2026-12-11
 (backlog P-192). **U-4c** (the screens of W-5, B-3a, D-4, L-2, the publication checklist and the
 app approval view with `force`, T-207, and the rest of P-132) is built in run 28, web only; its
-new Estonian messages are `machine` (backlog P-200). U-4b (report and receipt pages) is open.
+new Estonian messages are `machine` (backlog P-200). **U-4b** (report and receipt pages, the
+`/.ruum-report/` route T-238) is built in run 30 from an outside draft; see "Report pages as built
+(U-4b, run 30)" under "Issues and reports"; its 122 new Estonian messages are `machine` (P-205).
 
 ```markdown
 ID:          T-5
@@ -2034,6 +2066,28 @@ M-2b and a person, P-173). **M4 reports**: **7 of 8 parts** (X-1, X-2, G-2, O-3b
 now **G-4** merged); U-4b (the report and receipt pages) is the last part, and the report widget
 stays off until it is built and the report origin is routed (T-238). Not in a milestone: OPS-7 is
 merged.
+
+Choices of run 30 (U-4b; provisional, `docs/digests/2026-12-14-run30.md`):
+
+- **No migration in run 30**: the highest migration stays 0039 (W-3c's 0040 is not merged).
+- **U-4b**: only `?app_origin=` is read from the report link (the draft's `route`,
+  `app_version` and `error_reference` parameters were removed after Kimi, T-244); Ruum app
+  hosts start the handoff without a click, other hosts after one (T-243); records only after a
+  shown preview; the receipt token leaves the address at once; "Ask to see more" on the issue
+  page is kept (P-206); the new Estonian messages are `machine` (P-205). See "Report pages as
+  built (U-4b, run 30)".
+- **The report widget stays off**, on staging too (P-204): staging runs at least 2 gateway
+  replicas and codes and sessions live in one gateway process (T-235), and no browser run with a
+  real gateway exists yet (T-241). Decision 0006-19 (on for `platform` apps) applies once it goes
+  on.
+- **Not accepted**: W-3c stays on `s3/w-3c-r3` (T-246): the second review found one required
+  change after Kimi round 9 APPROVE.
+
+Milestones after run 30: M1 and M2 are done. **M3**: unchanged (the M3 benchmark over MCP needs
+M-2b and a person, P-173). **M4 reports**: **done, 8 of 8 parts** (X-1, X-2, G-2, O-3b, O-3a,
+U-4a, G-4 and now **U-4b** merged). Every part is built and tested on its own; the milestone's
+test "file a report and fix the issue" has not yet run end to end with a real gateway (the
+browser tests intercept the gateway paths; T-241), and the widget switch stays off (P-204).
 
 Migrations go through the queue: 0011 is the only migration of the step; a change during step 3
 is made in place by a migration task (it is not released), as in step 2.

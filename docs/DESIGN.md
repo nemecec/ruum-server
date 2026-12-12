@@ -1108,6 +1108,15 @@ the visit, never those of another person on the same visit. Public apps limit re
 per app and per workspace, to stop spam; one workspace's visitors never use up another
 workspace's reports.
 
+The report page as built (provisional, card U-4b, run 30): the page does not offer the screenshot
+and drawing tools yet (the gateway refuses them until a card stores them); the details are only
+what the page measures itself (browser family and window size), removable as one item, because a
+route, version or error reference from the page address could be forged by a crafted link (they
+come later from the gateway's report session, backlog T-244); the error reference is a field the
+reporter fills in. Records are sent only after the reporter has seen their preview. The receipt
+link's token leaves the address bar and the history as soon as the receipt page reads it, so the
+saved or e-mailed link is the only copy.
+
 **References of server errors (card ERR-1, provisional).** Errors are surfaced, not left for people
 to report. Every `5xx` answer of Ruum's own API carries a short `reference` in its error JSON (ten
 Crockford base32 characters); the server writes one log line with the same reference and the
