@@ -24,10 +24,19 @@
 //! reaches the app. On the platform origin every other path answers `404`.
 //!
 //! Limits (decision 0006-19, design 9.7 "Public apps limit reports per visitor and per app"):
-//! handoffs and reports per visitor and per app in fixed windows ([`ReportLimits`]); an
-//! anonymous visitor of a public app counts in the app's bucket too. The codes, the sessions and
-//! the windows live in this gateway process (one gateway on staging; several replicas need the
-//! session in a shared store: backlog row of this card).
+//! handoffs and reports per visitor, per app and per tenant in fixed windows ([`ReportLimits`]).
+//! An anonymous visitor of a public app counts in the tenant's and the app's buckets first; a
+//! request that a bucket refuses counts nowhere. A new anonymous visit (no visit cookie yet)
+//! gets no entry of its own, so a client without cookies cannot make an entry per request. No
+//! map refuses everybody when it is full (review of G-4, finding 2): a full map lets its oldest
+//! entry go, and the codes and sessions of one tenant may take only
+//! [`ReportLimits::pending_per_tenant`] of the map. So the visitors of one tenant can never
+//! stop the reports of another tenant. The codes, the sessions and the windows live in this
+//! gateway process (one gateway on staging; several replicas need the session in a shared
+//! store: backlog row of this card).
+//!
+//! The screenshot and the drawing are not stored yet (U-4b stores them): a report with a
+//! non-empty `screenshot` or `drawing` part is refused with `422`, never accepted and dropped.
 
 use crate::check::{self, Visitor};
 use crate::core_api::{CoreError, CoreResult, credential_key};
@@ -48,7 +57,7 @@ use ruum_core::identity::secret::constant_time_eq;
 use ruum_core::runtime::SecretValue;
 use ruum_core::{NodeId, TenantId};
 use serde_json::{Value, json};
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use uuid::Uuid;
@@ -73,8 +82,11 @@ pub const MAX_SCREENSHOT: usize = 5 * 1024 * 1024;
 pub const MAX_REPORT_BODY: usize = MAX_SCREENSHOT + 256 * 1024;
 /// The largest `createReportSession` body.
 const MAX_SESSION_BODY: usize = 4 * 1024;
-/// The most codes and sessions the gateway keeps at once (each).
+/// The most codes and sessions the gateway keeps at once (each), and the most entries of each
+/// window map (the default of [`ReportLimits::max_pending`]).
 pub const MAX_PENDING: usize = 20_000;
+/// The longest description (`AppReport.description.maxLength`; the core checks it again).
+const MAX_DESCRIPTION: usize = 5000;
 /// The most parts of a report body.
 const MAX_PARTS: usize = 12;
 
@@ -211,12 +223,22 @@ pub struct ReportLimits {
     pub handoffs_per_visitor: u32,
     /// Handoffs per app from anonymous visitors of a public app.
     pub handoffs_per_app: u32,
+    /// Handoffs per tenant from anonymous visitors of its public apps.
+    pub handoffs_per_tenant: u32,
     /// Reports per visitor.
     pub reports_per_visitor: u32,
     /// Reports per app from anonymous visitors of a public app.
     pub reports_per_app: u32,
+    /// Reports per tenant from anonymous visitors of its public apps.
+    pub reports_per_tenant: u32,
     /// Previews per report session.
     pub previews_per_session: u32,
+    /// The most codes, sessions and window entries the gateway keeps (each map). A full map
+    /// lets its oldest entry go; it never refuses everybody.
+    pub max_pending: usize,
+    /// The most codes (and the most sessions) of one tenant at once: above it only that
+    /// tenant's handoffs and sessions are refused.
+    pub pending_per_tenant: usize,
 }
 
 impl Default for ReportLimits {
@@ -225,9 +247,13 @@ impl Default for ReportLimits {
             window: Duration::from_secs(3600),
             handoffs_per_visitor: 30,
             handoffs_per_app: 600,
+            handoffs_per_tenant: 3000,
             reports_per_visitor: 10,
             reports_per_app: 100,
+            reports_per_tenant: 500,
             previews_per_session: 60,
+            max_pending: MAX_PENDING,
+            pending_per_tenant: MAX_PENDING / 8,
         }
     }
 }
@@ -281,41 +307,196 @@ impl Visit {
 struct Grant {
     visit: Visit,
     state: String,
-    at: Instant,
 }
 
 struct ReportSession {
     visit: Visit,
     csrf: String,
-    at: Instant,
     previews: u32,
 }
 
-/// Fixed-window counters, bounded.
-#[derive(Default)]
-struct Windows {
-    counts: HashMap<(u8, [u8; 32]), (Instant, u32)>,
+/// One entry of [`Pending`].
+struct Entry<V> {
+    tenant: TenantId,
+    at: Instant,
+    value: V,
 }
 
-impl Windows {
-    /// Counts one under `key` and answers whether it is within `max` in `window`.
-    fn admit(&mut self, kind: u8, key: [u8; 32], max: u32, window: Duration) -> bool {
+/// Codes or sessions, bounded in all and per tenant. Entries have one life (`ttl`) and come in
+/// time order, so the oldest entry is at the front of `order`. A full map lets its oldest entry
+/// go (it never refuses everybody); a tenant that holds its share gets no new entry, and only
+/// that tenant is refused (review of G-4, finding 2).
+struct Pending<V> {
+    entries: HashMap<[u8; 32], Entry<V>>,
+    /// Keys in the order they came; a key that is gone from `entries` is skipped.
+    order: VecDeque<[u8; 32]>,
+    per_tenant: HashMap<TenantId, usize>,
+}
+
+impl<V> Default for Pending<V> {
+    fn default() -> Self {
+        Pending {
+            entries: HashMap::new(),
+            order: VecDeque::new(),
+            per_tenant: HashMap::new(),
+        }
+    }
+}
+
+impl<V> Pending<V> {
+    /// Adds `value` under `key`; `false` (and nothing added) when `tenant` holds
+    /// `tenant_max` entries already.
+    fn insert(
+        &mut self,
+        key: [u8; 32],
+        tenant: TenantId,
+        value: V,
+        ttl: Duration,
+        max: usize,
+        tenant_max: usize,
+    ) -> bool {
         let now = Instant::now();
-        if self.counts.len() >= MAX_PENDING {
-            self.counts
-                .retain(|_, (start, _)| now.duration_since(*start) < window);
+        // The expired entries, and the keys that are gone, at the front go first.
+        while let Some(front) = self.order.front() {
+            match self.entries.get(front) {
+                Some(e) if now.duration_since(e.at) < ttl => break,
+                Some(_) => {
+                    let k = *front;
+                    self.remove(&k);
+                    self.order.pop_front();
+                }
+                None => {
+                    self.order.pop_front();
+                }
+            }
         }
-        if self.counts.len() >= MAX_PENDING {
+        if self.per_tenant.get(&tenant).copied().unwrap_or(0) >= tenant_max.max(1) {
             return false;
         }
-        let e = self.counts.entry((kind, key)).or_insert((now, 0));
-        if now.duration_since(e.0) >= window {
-            *e = (now, 0);
+        // A full map lets its oldest entries go.
+        while self.entries.len() >= max.max(1) {
+            let Some(k) = self.order.pop_front() else {
+                break;
+            };
+            self.remove(&k);
         }
-        if e.1 >= max {
+        self.entries.insert(
+            key,
+            Entry {
+                tenant,
+                at: now,
+                value,
+            },
+        );
+        self.order.push_back(key);
+        *self.per_tenant.entry(tenant).or_insert(0) += 1;
+        // Keys of removed entries wait in `order` until they reach the front; keep it bounded.
+        if self.order.len() > 2 * max.max(1) + 64 {
+            let entries = &self.entries;
+            self.order.retain(|k| entries.contains_key(k));
+        }
+        true
+    }
+
+    fn remove(&mut self, key: &[u8; 32]) -> Option<Entry<V>> {
+        let e = self.entries.remove(key)?;
+        if let Some(n) = self.per_tenant.get_mut(&e.tenant) {
+            *n -= 1;
+            if *n == 0 {
+                self.per_tenant.remove(&e.tenant);
+            }
+        }
+        Some(e)
+    }
+
+    fn get_mut(&mut self, key: &[u8; 32]) -> Option<&mut Entry<V>> {
+        self.entries.get_mut(key)
+    }
+
+    fn len(&self) -> usize {
+        self.entries.len()
+    }
+}
+
+/// Fixed-window counters, bounded: a full map lets its oldest entry go.
+#[derive(Default)]
+struct Counts {
+    counts: HashMap<(u8, [u8; 32]), (Instant, u32)>,
+    /// Keys in the order they came (every key of `counts` once).
+    order: VecDeque<(u8, [u8; 32])>,
+}
+
+impl Counts {
+    /// Whether one more under `key` is within `max` in `window`.
+    fn room(&self, key: &(u8, [u8; 32]), max: u32, now: Instant, window: Duration) -> bool {
+        match self.counts.get(key) {
+            Some((start, n)) if now.duration_since(*start) < window => *n < max,
+            _ => max > 0,
+        }
+    }
+
+    /// Counts one under `key`.
+    fn count(&mut self, key: (u8, [u8; 32]), now: Instant, window: Duration, cap: usize) {
+        if let Some(e) = self.counts.get_mut(&key) {
+            if now.duration_since(e.0) >= window {
+                *e = (now, 1);
+            } else {
+                e.1 += 1;
+            }
+            return;
+        }
+        while let Some(front) = self.order.front() {
+            let expired = self
+                .counts
+                .get(front)
+                .is_none_or(|(start, _)| now.duration_since(*start) >= window);
+            if !expired && self.counts.len() < cap.max(1) {
+                break;
+            }
+            let k = *front;
+            self.order.pop_front();
+            self.counts.remove(&k);
+        }
+        self.counts.insert(key, (now, 1));
+        self.order.push_back(key);
+    }
+}
+
+/// The limits' windows: the buckets of apps and tenants, and the buckets of visitors, in two
+/// maps (so visitors never push out the bucket of an app).
+#[derive(Default)]
+struct Windows {
+    scopes: Counts,
+    visitors: Counts,
+}
+
+/// A bucket to count in: its kind, its key and its most per window.
+type Bucket = (u8, [u8; 32], u32);
+
+impl Windows {
+    /// Counts one in each of `scopes` (apps, tenants) and in `visitor`, only when every one of
+    /// them has room: a request that one bucket refuses counts in none.
+    fn admit(
+        &mut self,
+        scopes: &[Bucket],
+        visitor: Option<Bucket>,
+        window: Duration,
+        cap: usize,
+    ) -> bool {
+        let now = Instant::now();
+        let all_room = scopes
+            .iter()
+            .all(|(k, key, max)| self.scopes.room(&(*k, *key), *max, now, window))
+            && visitor.is_none_or(|(k, key, max)| self.visitors.room(&(k, key), max, now, window));
+        if !all_room {
             return false;
         }
-        e.1 += 1;
+        for (k, key, _) in scopes {
+            self.scopes.count((*k, *key), now, window, cap);
+        }
+        if let Some((k, key, _)) = visitor {
+            self.visitors.count((k, key), now, window, cap);
+        }
         true
     }
 }
@@ -324,13 +505,24 @@ const HANDOFF_VISITOR: u8 = 1;
 const HANDOFF_APP: u8 = 2;
 const REPORT_VISITOR: u8 = 3;
 const REPORT_APP: u8 = 4;
+const HANDOFF_TENANT: u8 = 5;
+const REPORT_TENANT: u8 = 6;
+
+/// The sizes of the report state's maps (tests).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PendingSizes {
+    pub codes: usize,
+    pub sessions: usize,
+    pub visitor_windows: usize,
+    pub scope_windows: usize,
+}
 
 /// The reports part of a gateway.
 pub struct ReportState {
     config: Option<ReportConfig>,
     core: Arc<dyn ReportCore>,
-    codes: Mutex<HashMap<[u8; 32], Grant>>,
-    sessions: Mutex<HashMap<[u8; 32], ReportSession>>,
+    codes: Mutex<Pending<Grant>>,
+    sessions: Mutex<Pending<ReportSession>>,
     windows: Mutex<Windows>,
     code_ttl: Duration,
 }
@@ -367,24 +559,55 @@ impl ReportState {
         self.config.as_ref().map(|c| c.platform_host.as_str())
     }
 
-    fn admit(&self, kind: u8, key: [u8; 32], max: u32) -> bool {
-        let window = self
-            .config
-            .as_ref()
-            .map_or(Duration::from_secs(3600), |c| c.limits.window);
-        self.windows
-            .lock()
-            .expect("report windows")
-            .admit(kind, key, max, window)
+    fn admit(&self, scopes: &[Bucket], visitor: Option<Bucket>) -> bool {
+        let limits = self.limits();
+        self.windows.lock().expect("report windows").admit(
+            scopes,
+            visitor,
+            limits.window,
+            limits.max_pending,
+        )
     }
 
     fn limits(&self) -> ReportLimits {
         self.config.as_ref().map(|c| c.limits).unwrap_or_default()
     }
+
+    /// The sizes of the maps of codes, sessions and windows (tests).
+    pub fn sizes(&self) -> PendingSizes {
+        let windows = self.windows.lock().expect("report windows");
+        PendingSizes {
+            codes: self.codes.lock().expect("report codes").len(),
+            sessions: self.sessions.lock().expect("report sessions").len(),
+            visitor_windows: windows.visitors.counts.len(),
+            scope_windows: windows.scopes.counts.len(),
+        }
+    }
 }
 
 fn app_key(tenant: TenantId, app: NodeId) -> [u8; 32] {
     credential_key(&format!("report-app\0{tenant}\0{app}"))
+}
+
+fn tenant_key(tenant: TenantId) -> [u8; 32] {
+    credential_key(&format!("report-tenant\0{tenant}"))
+}
+
+/// The buckets of an anonymous visitor of a public app: the tenant's and the app's.
+fn public_buckets(
+    v: &Visit,
+    tenant_kind: u8,
+    tenant_max: u32,
+    app_kind: u8,
+    app_max: u32,
+) -> Vec<Bucket> {
+    if v.session.is_some() {
+        return Vec::new();
+    }
+    vec![
+        (tenant_kind, tenant_key(v.tenant), tenant_max),
+        (app_kind, app_key(v.tenant, v.app), app_max),
+    ]
 }
 
 /// Whether `state` has the form of the contract (`^[A-Za-z0-9_-]{32,64}$`).
@@ -466,7 +689,7 @@ pub async fn handoff(
     let (visit_cookie, new_visit) = session::visit_of(headers);
     let session = match visitor {
         Visitor::User { session, .. } => Some(session),
-        Visitor::Anonymous => None,
+        Visitor::Anonymous { .. } => None,
         // Agents and partners file no reports of the people who use the app.
         Visitor::Agent { .. } | Visitor::Partner { .. } => {
             return pages::forbidden(site.look());
@@ -481,38 +704,41 @@ pub async fn handoff(
         visit: visit_cookie.clone(),
     };
     let limits = config.limits;
-    let anonymous = visit.session.is_none();
-    if !gw.reports.admit(
-        HANDOFF_VISITOR,
-        visit.visitor_key(),
-        limits.handoffs_per_visitor,
-    ) || (anonymous
-        && !gw.reports.admit(
-            HANDOFF_APP,
-            app_key(visit.tenant, visit.app),
-            limits.handoffs_per_app,
-        ))
-    {
+    // The tenant's and the app's buckets first (anonymous visitors of a public app); a refused
+    // request counts nowhere. A new anonymous visit has counted nothing yet and gets no entry,
+    // so a client that sends no cookie cannot make an entry per request.
+    let scopes = public_buckets(
+        &visit,
+        HANDOFF_TENANT,
+        limits.handoffs_per_tenant,
+        HANDOFF_APP,
+        limits.handoffs_per_app,
+    );
+    let visitor = (visit.session.is_some() || !new_visit).then(|| {
+        (
+            HANDOFF_VISITOR,
+            visit.visitor_key(),
+            limits.handoffs_per_visitor,
+        )
+    });
+    if !gw.reports.admit(&scopes, visitor) {
         return pages::rate_limited(site.look(), limits.window.as_secs());
     }
     let code = session::random_value();
-    {
-        let mut codes = gw.reports.codes.lock().expect("report codes");
-        let ttl = gw.reports.code_ttl;
-        if codes.len() >= MAX_PENDING {
-            codes.retain(|_, g| g.at.elapsed() < ttl);
-        }
-        if codes.len() >= MAX_PENDING {
-            return pages::rate_limited(site.look(), ttl.as_secs());
-        }
-        codes.insert(
-            credential_key(&code),
-            Grant {
-                visit,
-                state: state.clone(),
-                at: Instant::now(),
-            },
-        );
+    let tenant = visit.tenant;
+    let added = gw.reports.codes.lock().expect("report codes").insert(
+        credential_key(&code),
+        tenant,
+        Grant {
+            visit,
+            state: state.clone(),
+        },
+        gw.reports.code_ttl,
+        limits.max_pending,
+        limits.pending_per_tenant,
+    );
+    if !added {
+        return pages::rate_limited(site.look(), gw.reports.code_ttl.as_secs());
     }
     let q: String = url::form_urlencoded::Serializer::new(String::new())
         .append_pair("code", &code)
@@ -641,12 +867,15 @@ async fn create_session(gw: &Gateway, req: Request) -> Response {
         .lock()
         .expect("report codes")
         .remove(&credential_key(&body.code));
-    let Some(grant) = grant else {
+    let Some(Entry {
+        at, value: grant, ..
+    }) = grant
+    else {
         return bad();
     };
     let cookie_ok = gateway_cookie(&headers, STATE_COOKIE)
         .is_some_and(|c| constant_time_eq(c.as_bytes(), body.state.as_bytes()));
-    if grant.at.elapsed() >= gw.reports.code_ttl
+    if at.elapsed() >= gw.reports.code_ttl
         || !constant_time_eq(grant.state.as_bytes(), body.state.as_bytes())
         || !cookie_ok
     {
@@ -668,26 +897,25 @@ async fn create_session(gw: &Gateway, req: Request) -> Response {
     };
     let id = session::random_value();
     let csrf = session::random_value();
-    {
-        let mut sessions = gw.reports.sessions.lock().expect("report sessions");
-        if sessions.len() >= MAX_PENDING {
-            sessions.retain(|_, s| s.at.elapsed() < SESSION_TTL);
-        }
-        if sessions.len() >= MAX_PENDING {
-            return error(
-                StatusCode::TOO_MANY_REQUESTS,
-                "rate_limited",
-                "Too many report sessions.",
-            );
-        }
-        sessions.insert(
-            credential_key(&id),
-            ReportSession {
-                visit: grant.visit,
-                csrf: csrf.clone(),
-                at: Instant::now(),
-                previews: 0,
-            },
+    let limits = gw.reports.limits();
+    let tenant = grant.visit.tenant;
+    let added = gw.reports.sessions.lock().expect("report sessions").insert(
+        credential_key(&id),
+        tenant,
+        ReportSession {
+            visit: grant.visit,
+            csrf: csrf.clone(),
+            previews: 0,
+        },
+        SESSION_TTL,
+        limits.max_pending,
+        limits.pending_per_tenant,
+    );
+    if !added {
+        return error(
+            StatusCode::TOO_MANY_REQUESTS,
+            "rate_limited",
+            "Too many report sessions.",
         );
     }
     let expires =
@@ -715,13 +943,14 @@ fn session_of(gw: &Gateway, headers: &HeaderMap) -> Result<([u8; 32], Visit), Bo
     };
     let key = credential_key(&id);
     let mut sessions = gw.reports.sessions.lock().expect("report sessions");
-    let Some(s) = sessions.get(&key) else {
+    let Some(s) = sessions.get_mut(&key) else {
         return Err(Box::new(unauthenticated()));
     };
     if s.at.elapsed() >= SESSION_TTL {
         sessions.remove(&key);
         return Err(Box::new(unauthenticated()));
     }
+    let s = &s.value;
     let mut csrf = headers.get_all(CSRF_HEADER).iter();
     let ok = match (csrf.next(), csrf.next()) {
         (Some(v), None) => constant_time_eq(v.as_bytes(), s.csrf.as_bytes()),
@@ -735,14 +964,17 @@ fn session_of(gw: &Gateway, headers: &HeaderMap) -> Result<([u8; 32], Visit), Bo
 
 /// What the core gets about the visit: the gateway's cookies and visit map only.
 fn visit_wire(gw: &Gateway, v: &Visit) -> ReportVisitWire {
+    visit_wire_of(&gw.visits, v)
+}
+
+fn visit_wire_of(visits: &session::Visits, v: &Visit) -> ReportVisitWire {
     let site = VisitSite {
         tenant: v.tenant,
         app: v.app,
         deployment: v.deployment,
     };
     let session_hash = v.session.as_deref().map(credential_key);
-    let traces = gw
-        .visits
+    let traces = visits
         .traces(&v.visit)
         .into_iter()
         // The traces of this session only: an anonymous report never takes the traces that
@@ -752,8 +984,7 @@ fn visit_wire(gw: &Gateway, v: &Visit) -> ReportVisitWire {
         .collect();
     // Raw copies exist only for a signed-in visitor, and only of this session and site.
     let records = match session_hash {
-        Some(h) => gw
-            .visits
+        Some(h) => visits
             .records(&v.visit)
             .into_iter()
             .filter(|r| r.site == site && r.session == Some(h))
@@ -785,7 +1016,7 @@ async fn preview(gw: &Gateway, headers: &HeaderMap) -> Response {
     };
     {
         let mut sessions = gw.reports.sessions.lock().expect("report sessions");
-        let Some(s) = sessions.get_mut(&key) else {
+        let Some(s) = sessions.get_mut(&key).map(|e| &mut e.value) else {
             return unauthenticated();
         };
         if s.previews >= gw.reports.limits().previews_per_session {
@@ -937,6 +1168,16 @@ async fn create_report(gw: &Gateway, req: Request) -> Response {
             "The screenshot is larger than 5 MiB.",
         );
     }
+    // The screenshot and the drawing are not stored yet (U-4b stores them): refused, never
+    // accepted and dropped (review of G-4, finding 3).
+    if parts
+        .iter()
+        .any(|p| (p.name == "screenshot" || p.name == "drawing") && !p.data.is_empty())
+    {
+        return invalid(
+            "Screenshots and drawings are not stored yet. Send the report without them.",
+        );
+    }
     let text = |name: &str| text_part(&parts, name);
     let (Ok(description), Ok(context), Ok(choices), Ok(attach), Ok(email), Ok(reference)) = (
         text("description"),
@@ -951,6 +1192,9 @@ async fn create_report(gw: &Gateway, req: Request) -> Response {
     let Some(description) = description else {
         return invalid("The description is required.");
     };
+    if description.chars().count() > MAX_DESCRIPTION {
+        return invalid("The description has at most 5000 characters.");
+    }
     let context = match context.as_deref().map(serde_json::from_str::<Value>) {
         None => Value::Null,
         Some(Ok(v)) => v,
@@ -969,19 +1213,24 @@ async fn create_report(gw: &Gateway, req: Request) -> Response {
         Some("false") => false,
         Some(_) => return invalid("attach_logs is true or false."),
     };
-    // Limits: per visitor, and per app for anonymous visitors of a public app.
+    // Limits: per tenant and per app for anonymous visitors of a public app (counted first),
+    // and per visitor; a refused report counts nowhere.
     let limits = gw.reports.limits();
+    let scopes = public_buckets(
+        &visit,
+        REPORT_TENANT,
+        limits.reports_per_tenant,
+        REPORT_APP,
+        limits.reports_per_app,
+    );
     if !gw.reports.admit(
-        REPORT_VISITOR,
-        visit.visitor_key(),
-        limits.reports_per_visitor,
-    ) || (visit.session.is_none()
-        && !gw.reports.admit(
-            REPORT_APP,
-            app_key(visit.tenant, visit.app),
-            limits.reports_per_app,
-        ))
-    {
+        &scopes,
+        Some((
+            REPORT_VISITOR,
+            visit.visitor_key(),
+            limits.reports_per_visitor,
+        )),
+    ) {
         let mut r = error(
             StatusCode::TOO_MANY_REQUESTS,
             "rate_limited",
@@ -1084,14 +1333,145 @@ mod tests {
         let mut w = Windows::default();
         let k = [1u8; 32];
         let window = Duration::from_millis(50);
-        assert!(w.admit(1, k, 2, window));
-        assert!(w.admit(1, k, 2, window));
-        assert!(!w.admit(1, k, 2, window));
+        let v = |kind, key| Some((kind, key, 2));
+        assert!(w.admit(&[], v(1, k), window, 100));
+        assert!(w.admit(&[], v(1, k), window, 100));
+        assert!(!w.admit(&[], v(1, k), window, 100));
         // Another kind or key has its own count.
-        assert!(w.admit(2, k, 2, window));
-        assert!(w.admit(1, [2u8; 32], 2, window));
+        assert!(w.admit(&[], v(2, k), window, 100));
+        assert!(w.admit(&[], v(1, [2u8; 32]), window, 100));
         std::thread::sleep(Duration::from_millis(60));
-        assert!(w.admit(1, k, 2, window));
+        assert!(w.admit(&[], v(1, k), window, 100));
+    }
+
+    /// Review of G-4, finding 2: the app's bucket is checked first, and a request that a
+    /// bucket refuses counts in no other bucket.
+    #[test]
+    fn a_refused_request_counts_nowhere() {
+        let mut w = Windows::default();
+        let window = Duration::from_secs(60);
+        let app = (HANDOFF_APP, [7u8; 32], 1);
+        assert!(w.admit(&[app], Some((HANDOFF_VISITOR, [1u8; 32], 5)), window, 100));
+        assert_eq!(w.visitors.counts.len(), 1);
+        // The app is full: other visitors are refused and get no entry.
+        for i in 2..50u8 {
+            assert!(!w.admit(&[app], Some((HANDOFF_VISITOR, [i; 32], 5)), window, 100));
+        }
+        assert_eq!(w.visitors.counts.len(), 1, "a refused request made entries");
+        // The visitor's own bucket refuses: the app's bucket did not count it.
+        let mut w = Windows::default();
+        let visitor = Some((HANDOFF_VISITOR, [1u8; 32], 1));
+        let app = (HANDOFF_APP, [7u8; 32], 2);
+        assert!(w.admit(&[app], visitor, window, 100));
+        assert!(!w.admit(&[app], visitor, window, 100));
+        assert!(w.admit(&[app], Some((HANDOFF_VISITOR, [2u8; 32], 1)), window, 100));
+    }
+
+    /// Review of G-4, finding 2: a full window map lets its oldest entry go; it never refuses
+    /// a new visitor.
+    #[test]
+    fn a_full_window_map_never_refuses_everybody() {
+        let mut w = Windows::default();
+        let window = Duration::from_secs(60);
+        for i in 0..=255u8 {
+            assert!(
+                w.admit(&[], Some((HANDOFF_VISITOR, [i; 32], 1)), window, 16),
+                "visitor {i} was refused"
+            );
+        }
+        assert!(w.visitors.counts.len() <= 16);
+        assert_eq!(w.visitors.counts.len(), w.visitors.order.len());
+    }
+
+    /// Review of G-4, finding 2: codes and sessions are bounded per tenant, and a full map
+    /// lets its oldest entry go.
+    #[test]
+    fn pending_entries_are_bounded_per_tenant_and_in_all() {
+        let ttl = Duration::from_secs(60);
+        let mut p: Pending<u32> = Pending::default();
+        let (a, b) = (TenantId::new(), TenantId::new());
+        let key = |i: u32| credential_key(&format!("k{i}"));
+        // Tenant a holds its share (2 of 4): only tenant a is refused.
+        assert!(p.insert(key(1), a, 1, ttl, 4, 2));
+        assert!(p.insert(key(2), a, 2, ttl, 4, 2));
+        assert!(!p.insert(key(3), a, 3, ttl, 4, 2));
+        assert!(p.insert(key(4), b, 4, ttl, 4, 2));
+        assert!(p.insert(key(5), b, 5, ttl, 4, 2));
+        // Full: a new tenant's entry takes the place of the oldest one.
+        let c = TenantId::new();
+        assert!(p.insert(key(6), c, 6, ttl, 4, 2));
+        assert_eq!(p.len(), 4);
+        assert!(p.get_mut(&key(1)).is_none(), "the oldest entry went");
+        assert!(p.get_mut(&key(6)).is_some());
+        // Tenant a has room again; a removed entry frees its tenant's share.
+        assert!(p.insert(key(7), a, 7, ttl, 4, 2));
+        assert_eq!(p.remove(&key(7)).map(|e| e.value), Some(7));
+        assert!(p.insert(key(8), a, 8, ttl, 4, 2));
+        // Expired entries go first.
+        let mut p: Pending<u32> = Pending::default();
+        assert!(p.insert(key(1), a, 1, Duration::ZERO, 4, 1));
+        assert!(p.insert(key(2), a, 2, Duration::ZERO, 4, 1));
+        assert_eq!(p.len(), 1);
+    }
+
+    /// Review of G-4, finding 5: a report takes the traces and raw-copy records of its own
+    /// session and site only (one browser visit, anonymous first, then two sessions).
+    #[test]
+    fn a_report_takes_only_its_own_sessions_traces_and_records() {
+        use ruum_core::telemetry::raw_copy::RecordId;
+        let visits = session::Visits::default();
+        let tenant = TenantId::new();
+        let app = NodeId::new();
+        let deployment = Uuid::now_v7();
+        let site = VisitSite {
+            tenant,
+            app,
+            deployment,
+        };
+        let other_site = VisitSite {
+            app: NodeId::new(),
+            ..site
+        };
+        let cookie = session::random_value();
+        let (s1, s2) = (session::random_value(), session::random_value());
+        let trace = |n: u8| format!("{n:032x}");
+        let record = |n: u8| RecordId {
+            id: Uuid::now_v7(),
+            time: time::OffsetDateTime::now_utc(),
+            trace_id: None,
+            available_fields: vec![format!("field{n}")],
+        };
+        visits.record(&cookie, None, site, trace(1));
+        visits.record(&cookie, Some(&s1), site, trace(2));
+        visits.record(&cookie, Some(&s2), site, trace(3));
+        visits.record(&cookie, Some(&s1), other_site, trace(4));
+        visits.record_raw(&cookie, Some(&s1), site, vec![record(1)]);
+        visits.record_raw(&cookie, Some(&s2), site, vec![record(2)]);
+        visits.record_raw(&cookie, Some(&s1), other_site, vec![record(3)]);
+        let visit = |session: Option<&String>| Visit {
+            tenant,
+            app,
+            deployment,
+            environment: AppEnv::Live,
+            session: session.cloned(),
+            visit: cookie.clone(),
+        };
+        let fields = |w: &ReportVisitWire| {
+            w.records
+                .iter()
+                .flat_map(|r| r.available_fields.clone())
+                .collect::<Vec<_>>()
+        };
+        let anonymous = visit_wire_of(&visits, &visit(None));
+        assert_eq!(anonymous.traces, vec![trace(1)]);
+        assert!(anonymous.records.is_empty());
+        assert!(anonymous.anonymous.is_some());
+        let first = visit_wire_of(&visits, &visit(Some(&s1)));
+        assert_eq!(first.traces, vec![trace(2)]);
+        assert_eq!(fields(&first), vec!["field1".to_string()]);
+        let second = visit_wire_of(&visits, &visit(Some(&s2)));
+        assert_eq!(second.traces, vec![trace(3)]);
+        assert_eq!(fields(&second), vec!["field2".to_string()]);
     }
 
     #[test]

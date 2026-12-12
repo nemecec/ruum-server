@@ -11,7 +11,7 @@ use support::*;
 use ruum_core::apps::settings::SettingsInput;
 use ruum_gateway::reports::ReportLimits;
 use ruum_testkit::gateway::{self, Access, Env, GatewayWorld, Req};
-use serde_json::{Value, json};
+use serde_json::json;
 use std::time::Duration;
 
 const PLATFORM: &str = "ruum.localhost";
@@ -191,14 +191,22 @@ async fn a_signed_in_reporter_sees_and_includes_own_values() {
     .await;
     assert_eq!(filed.status, 201, "{}", filed.text());
     let body = filed.json().unwrap();
+    // Review of G-4, finding 4: Mari is a guest with a share of the app only. She cannot see
+    // the app's issues, so she gets no issue id and a receipt token to follow her report.
     assert!(
-        body["issue_id"].is_string(),
-        "a guest of the tenant sees the issue: {body}"
+        body.get("issue_id").is_none(),
+        "a guest who cannot see the issue gets no issue id: {body}"
     );
-    assert_eq!(body["receipt_token"], Value::Null);
+    assert!(
+        body["receipt_token"]
+            .as_str()
+            .is_some_and(|t| t.starts_with("ruum_rcpt_")),
+        "a guest who cannot see the issue gets a receipt token: {body}"
+    );
     let reports = w.app_reports(&a).await.unwrap();
     assert_eq!(reports.len(), 1);
     let rep = &reports[0];
+    assert_eq!(rep["reporter_member"], false);
     assert_eq!(rep["raw_records"], 1);
     assert_eq!(rep["records"], 1);
     assert_eq!(rep["choices"], json!({ "order": "include" }));
@@ -308,6 +316,23 @@ async fn bad_reports_are_refused_without_filing() {
     )
     .await;
     assert_eq!(r.status, 413);
+    // Review of G-4, finding 3: a screenshot or a drawing is not stored yet, so it is refused,
+    // never accepted and dropped. An empty part is no screenshot.
+    for part in ["screenshot", "drawing"] {
+        let r = file(
+            &w,
+            &report,
+            &csrf,
+            &[("description", "x"), (part, "PNG-or-shapes")],
+        )
+        .await;
+        assert_eq!(r.status, 422, "{part}: {}", r.text());
+        assert!(r.text().contains("not stored yet"), "{}", r.text());
+    }
+    // A description over 5000 characters is refused in the gateway.
+    let long = "d".repeat(5001);
+    let r = file(&w, &report, &csrf, &[("description", &long)]).await;
+    assert_eq!(r.status, 422, "{}", r.text());
     // Not multipart.
     let r = send(
         &w,
@@ -332,5 +357,138 @@ async fn bad_reports_are_refused_without_filing() {
             .await
             .status,
         404
+    );
+}
+
+/// A public, approved, live app `slug` of a new tenant `tenant`: the app and its host.
+async fn public_app(w: &World, tenant: &str, slug: &str) -> (gateway::App, String) {
+    let t = w.seed_tenant(tenant).await.unwrap();
+    w.set_public_approval(&t, true).await.unwrap();
+    let a = w.seed_app(&t, slug, Access::Public).await.unwrap();
+    let d = w
+        .seed_deployment(
+            &a,
+            Env::Live,
+            &gateway::files(&[("index.html", b"hi")]),
+            None,
+        )
+        .await
+        .unwrap();
+    w.set_live(&a, &d).await.unwrap();
+    let host = format!("{slug}.{}.{APPS_DOMAIN}", t.slug);
+    (a, host)
+}
+
+/// A handoff without cookies (a new anonymous visit each time): its status.
+async fn bare_handoff(w: &World, host: &str) -> u16 {
+    let st = state();
+    send(
+        w,
+        Req::get(host, &format!("/.ruum/v1/reports/handoff?state={st}"))
+            .header("Sec-Fetch-Mode", "navigate"),
+    )
+    .await
+    .status
+}
+
+/// Review of G-4, finding 2 (and Kimi's draft 3): requests without cookies to the handoff of
+/// one tenant's public app make no window entry each, take at most the tenant's share of the
+/// codes, and never stop the reports of another tenant.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn one_tenants_visitors_never_stop_another_tenants_reports() {
+    let w = World::with(Opts {
+        report_limits: Some(ReportLimits {
+            handoffs_per_app: 1000,
+            handoffs_per_tenant: 1000,
+            max_pending: 8,
+            pending_per_tenant: 4,
+            ..ReportLimits::default()
+        }),
+        ..Opts::default()
+    })
+    .await
+    .unwrap();
+    let (_, flooded) = public_app(&w, "plaza", "board").await;
+    let (b, other) = public_app(&w, "market", "stall").await;
+    let mut refused = 0;
+    for _ in 0..40 {
+        match bare_handoff(&w, &flooded).await {
+            302 => {}
+            429 => refused += 1,
+            s => panic!("a bare handoff answered {s}"),
+        }
+    }
+    // The tenant's share of the codes (4, while they live) is all the flood gets.
+    assert!(refused > 0, "the tenant's share of the codes did not hold");
+    let sizes = w.gw.reports.sizes();
+    assert_eq!(sizes.visitor_windows, 0, "a new visit made a window entry");
+    assert!(sizes.codes <= 4, "{sizes:?}");
+    // A visitor of another tenant still gets a code, a session and files a report.
+    assert_eq!(bare_handoff(&w, &other).await, 302);
+    let (report, csrf, _) = report_session(&w, &other, "").await;
+    let r = file(&w, &report, &csrf, &[("description", "still works")]).await;
+    assert_eq!(r.status, 201, "{}", r.text());
+    assert_eq!(w.app_reports(&b).await.unwrap().len(), 1);
+}
+
+/// Review of G-4, finding 2: the app's bucket is checked before the visitor's, and a
+/// handoff that the app's bucket refuses counts nowhere.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_handoff_refused_by_the_app_counts_nowhere() {
+    let w = World::with(Opts {
+        report_limits: Some(ReportLimits {
+            handoffs_per_app: 2,
+            ..ReportLimits::default()
+        }),
+        ..Opts::default()
+    })
+    .await
+    .unwrap();
+    let (_, host) = public_app(&w, "plaza", "board").await;
+    assert_eq!(bare_handoff(&w, &host).await, 302);
+    assert_eq!(bare_handoff(&w, &host).await, 302);
+    for _ in 0..10 {
+        assert_eq!(bare_handoff(&w, &host).await, 429);
+    }
+    let sizes = w.gw.reports.sizes();
+    assert_eq!(sizes.visitor_windows, 0, "{sizes:?}");
+    assert_eq!(sizes.codes, 2, "{sizes:?}");
+}
+
+/// Kimi's draft 1, confirmed by the second review: a signed-in person who is not in the
+/// tenant may use a public app (the gateway's `public_open`), so the person may report on it
+/// too. The report is filed with the person's pairwise subject, and the person gets a receipt.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_signed_in_outsider_reports_on_a_public_app() {
+    let w = World::new().await.unwrap();
+    let (a, host) = public_app(&w, "plaza", "board").await;
+    let elsewhere = w.seed_tenant("globex").await.unwrap();
+    let outsider = w.seed_user(&elsewhere, "ines").await.unwrap();
+    let (cookies, visit) = signed_in(&w, &outsider, &host).await;
+    let (report, csrf, _) = report_session(&w, &host, &cookies).await;
+    let p = send(
+        &w,
+        Req::get(PLATFORM, "/.ruum-report/v1/preview")
+            .header("Cookie", &report)
+            .header("Ruum-Report-Csrf", &csrf),
+    )
+    .await;
+    assert_eq!(p.status, 200, "{}", p.text());
+    let r = file(&w, &report, &csrf, &[("description", "The board is empty")]).await;
+    assert_eq!(r.status, 201, "{}", r.text());
+    let body = r.json().unwrap();
+    assert!(body.get("issue_id").is_none(), "{body}");
+    assert!(body["receipt_token"].is_string(), "{body}");
+    let reports = w.app_reports(&a).await.unwrap();
+    assert_eq!(reports.len(), 1);
+    assert_eq!(reports[0]["reporter_member"], false);
+    // Filed as the signed-in person (a pairwise subject), not as an anonymous visit.
+    let reporter = reports[0]["reporter"].as_str().unwrap_or_default();
+    assert_eq!(reporter.len(), 22, "{reporter}");
+    let anonymous = ruum_gateway::session::anonymous_subject(&visit);
+    assert_ne!(
+        Some(reporter),
+        anonymous.strip_prefix("anonymous:"),
+        "the outsider's report was filed as an anonymous visit"
     );
 }
