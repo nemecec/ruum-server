@@ -796,6 +796,29 @@ do not federate in the first version of federation (typed nodes are read-only pl
   then routes, then stores. `listIssueEvents` reads the classified store only (masked like
   `searchAppLogs`); the browser family comes only from the gateway's envelope field (Chrome,
   Firefox, Safari, Edge). Migrations 0035 and 0036 (the index `CONCURRENTLY`).
+- **Reports as built (G-4, run 29; provisional)**: the gateway serves the handoff
+  (`/.ruum-report/v1/` and the `/report/callback` code on the report origin,
+  `RUUM_GATEWAY_REPORT_ORIGIN`, default the platform URL), `createReportSession`,
+  `previewAppReport` and `createAppReport`; the core calls use the credential of
+  `RUUM_GATEWAY_TELEMETRY_TOKEN_FILE` and fail closed (`503`) without it. Limits (first guesses,
+  backlog T-232): per visitor (30 handoffs, 10 reports an hour), per app (600 handoffs, 100 reports an hour) and per workspace (3000
+  handoffs, 500 reports an hour); the app and workspace buckets are checked first and a refused
+  request counts nowhere; a new anonymous visit gets no bucket of its own; a signed-in visitor's
+  bucket follows the pairwise subject. Codes and report sessions have a share per workspace
+  (`max_pending / 8`); a full map lets go only the requester's own oldest entry, or refuses only
+  the requester (`429`), never another workspace's entry (T-234). A non-empty `screenshot` or
+  `drawing` answers `422` until a card stores them (P-201). A reporter who cannot see the issue
+  (`view` on the app's issues folder) gets a receipt token and no issue ID. A signed-in outsider
+  may report on a public, live and approved app (with the pairwise subject). A report takes only
+  its own session's traces and records, and holds only the reporter's own raw-copy keys of the
+  visit; a release also ends the report's older holds on other people's keys. A raw copy erased
+  between the check and the reveal files the report without values. The issue keeps the visit,
+  the record count, the locators and the choices; the records stay in the telemetry store under
+  normal retention (no stored snapshot; P-202). Signed-in browser batches keep a raw copy (T-168),
+  and the erasure job marks every app of the tenant (T-183). The issue's `links.error_reference`
+  carries the ERR-1 reference (additive). Not built: the error-group link (T-235), the report and
+  receipt pages (U-4b), the `/.ruum-report/` route of the laptop stack and staging (T-238). The
+  report widget stays off (`RUUM_GATEWAY_REPORTS_WIDGET_ENABLED`) until U-4b.
 - **Revealed values and agents** (review S2): a reporter's `include` or reveal shows the value to
   people with `edit`; agents that work on the issue see the pseudonym, unless the consent text
   says otherwise.
@@ -1617,6 +1640,8 @@ Done when:   T-6's report cases pass: an app script cannot read the preview, pos
              Also (run 26): before G-4 calls `file_report`, a reopen with no raw copy keeps the
              reporter e-mail deletion date, and report rows, revealed values and the reveal
              mail have redacted `Debug` (T-200, Kimi findings on X-2).
+             Built (run 29, with T-168, T-183 and T-200): "Reports as built (G-4, run 29)"
+             under "Issues and reports"; the report widget stays off until U-4b.
 After:       G-1a, O-3, X-2
 ```
 
@@ -1988,6 +2013,27 @@ Milestones after run 28: M1 and M2 are done. **M3**: unchanged (the M3 benchmark
 M-2b and a person, P-173). **M4**: unchanged at 6 of 8 parts (X-1, X-2, G-2, O-3b, O-3a, U-4a
 merged); G-4 is built but not accepted (T-225), U-4b is open, and the report widget stays off.
 Not in a milestone: OPS-6, PUBROLE-1 and U-4c are merged.
+
+Choices of run 29 (OPS-7, G-4; provisional, `docs/digests/2026-12-13-run29.md`):
+
+- **No migration in run 29**: the highest migration stays 0039 (W-3c's 0040 is not merged).
+- **OPS-7**: every push of a branch named `integ*`, `rel*`, `ops*` or `s3*` builds all six
+  images without pushing; other branches build only when they touch the image paths.
+  `release.sh` waits for those builds before `main` moves, so a branch with another name that
+  changes no image file cannot be released. The T-222 fix is in the tests (pools of their own for
+  the `publication` Postgres tests); the `Arc` cycles of `Services::in_memory()` stay (T-229).
+  `deploy/images/check-includes.py` errs towards failing (T-230).
+- **G-4**: the limits, the full-map rule, the receipt rule, outsiders on public apps, screenshots
+  and drawings refused, view by visit instead of a stored snapshot: see "Reports as built (G-4,
+  run 29)" and backlog T-231 to T-236, T-238, T-239, P-201 to P-203. Design 9.7 now says "who
+  cannot see the issue" for the receipt and "per workspace" for the limits.
+- **Not accepted**: W-3c stays on `s3/w-3c-r2` (T-237): Kimi round 4 asked for changes.
+
+Milestones after run 29: M1 and M2 are done. **M3**: unchanged (the M3 benchmark over MCP needs
+M-2b and a person, P-173). **M4 reports**: **7 of 8 parts** (X-1, X-2, G-2, O-3b, O-3a, U-4a and
+now **G-4** merged); U-4b (the report and receipt pages) is the last part, and the report widget
+stays off until it is built and the report origin is routed (T-238). Not in a milestone: OPS-7 is
+merged.
 
 Migrations go through the queue: 0011 is the only migration of the step; a change during step 3
 is made in place by a migration task (it is not released), as in step 2.

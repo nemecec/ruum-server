@@ -1100,8 +1100,13 @@ and can remove each item:
 - the reporter as a pairwise pseudonym, plus an email only if the reporter types one for a reply.
 
 The report becomes an issue from the app's bug template, linked to the matching error group.
-Reporters who are not members of the tenant get a receipt link that shows only the status of their
-report. Public apps limit reports per visitor and per app, to stop spam.
+Reporters who cannot see the issue get a receipt link that shows only the status of their report
+(provisional, card G-4, run 29: "see" means `view` on the app's issues folder, so a guest with a
+share of the app only, a signed-in outsider of a public app and an anonymous visitor get a receipt;
+a reporter who sees the issue gets its ID). A report holds only the reporter's own raw copies of
+the visit, never those of another person on the same visit. Public apps limit reports per visitor,
+per app and per workspace, to stop spam; one workspace's visitors never use up another
+workspace's reports.
 
 **References of server errors (card ERR-1, provisional).** Errors are surfaced, not left for people
 to report. Every `5xx` answer of Ruum's own API carries a short `reference` in its error JSON (ten
