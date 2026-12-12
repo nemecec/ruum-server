@@ -1398,6 +1398,7 @@ async fn a_missing_issue_is_opened_on_a_later_tick() {
             .resolve_rollback_watch(
                 w.team.id,
                 v2.id,
+                None,
                 RollbackWatchState::RollbackBlocked,
                 resolved_at,
                 Some("conflict: the previous release did not start"),
@@ -1503,6 +1504,7 @@ async fn a_later_try_opens_the_issue_the_first_try_planned() {
                 .resolve_rollback_watch(
                     w.team.id,
                     watch.deployment_id,
+                    watch.claim_token,
                     state,
                     resolved_at,
                     Some(reason),
@@ -1543,4 +1545,70 @@ async fn a_later_try_opens_the_issue_the_first_try_planned() {
         migrated.title
     );
     assert!(migrated.body.contains("0002_add_orders_total"));
+}
+
+/// Kimi round 4, finding 4: a tick that stalled past its claim and wakes up after another tick
+/// took the watch neither rolls back nor records anything: the other tick decides.
+#[tokio::test]
+async fn a_tick_whose_claim_ran_out_never_rolls_back() {
+    let w = world().await;
+    let app = w.app("stalled").await;
+    let v1 = w.publish_static(app, "v1", "<h1>v1</h1>").await;
+    let now = crate::now();
+    w.record(app, v1.id, now - time::Duration::minutes(5), 400, 0, 100, 0)
+        .await;
+    let v2 = w.publish_static(app, "v2", "<h1>v2</h1>").await;
+    // 10 of 25 visitors get server errors: a rollback is due.
+    w.record(app, v2.id, crate::now(), 60, 30, 25, 10).await;
+
+    let store = w.s.apps.store();
+    let now = crate::now();
+    let claim = |at: OffsetDateTime| {
+        let store = store.clone();
+        async move {
+            store
+                .claim_rollback_watches(
+                    at,
+                    at + WATCH_LEASE,
+                    MAX_WATCHES_PER_TENANT_PER_TICK,
+                    MAX_WATCHES_PER_TICK,
+                )
+                .await
+                .unwrap()
+                .into_iter()
+                .find(|x| x.deployment_id == v2.id)
+                .expect("claimed")
+        }
+    };
+    let stalled = claim(now).await;
+    let taken_over = claim(now + WATCH_LEASE).await;
+    assert_ne!(stalled.claim_token, taken_over.claim_token);
+
+    let outcome = evaluate_watch(&w.s, &stalled, &AutoRollbackConfig::default(), now)
+        .await
+        .unwrap();
+    assert!(matches!(outcome, WatchOutcome::Superseded), "{outcome:?}");
+    assert_eq!(
+        w.live_id(app).await,
+        Some(v2.id),
+        "the stalled tick rolled back"
+    );
+    let watch = store
+        .get_rollback_watch(w.team.id, v2.id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(watch.state, RollbackWatchState::Watching);
+    assert_eq!(watch.claim_token, taken_over.claim_token);
+    assert_eq!(watch.issue_plan, None);
+
+    // The tick that holds the claim rolls back.
+    let outcome = evaluate_watch(&w.s, &taken_over, &AutoRollbackConfig::default(), now)
+        .await
+        .unwrap();
+    assert!(
+        matches!(outcome, WatchOutcome::RolledBack { .. }),
+        "{outcome:?}"
+    );
+    assert_ne!(w.live_id(app).await, Some(v2.id));
 }
