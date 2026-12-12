@@ -52,6 +52,7 @@ pub mod deployments;
 pub mod domains;
 pub mod limits;
 pub mod roles;
+pub mod rollback;
 pub mod runtime_api;
 pub mod runtime_tokens;
 pub mod sandboxes;

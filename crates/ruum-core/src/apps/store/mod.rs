@@ -338,6 +338,219 @@ impl ReleaseKind {
     }
 }
 
+/// Why a rollback happened (`app.rolled_back.reason` in `app.rolled_back.schema.json`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum RollbackReason {
+    #[default]
+    Manual,
+    ErrorRate,
+    FailedCheck,
+}
+
+impl RollbackReason {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            RollbackReason::Manual => "manual",
+            RollbackReason::ErrorRate => "error_rate",
+            RollbackReason::FailedCheck => "failed_check",
+        }
+    }
+
+    /// True when the platform performed the rollback automatically (the replaced deployment's
+    /// state becomes `rolled_back` instead of `superseded`, `openapi.yaml`).
+    pub fn is_automatic(self) -> bool {
+        !matches!(self, RollbackReason::Manual)
+    }
+}
+
+/// Details of an automatic rollback carried into [`Release`] (card W-3c).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct RollbackDetails {
+    pub reason: RollbackReason,
+    pub error_rate_before: Option<f64>,
+    pub error_rate_after: Option<f64>,
+}
+
+/// How long after a publish the automatic rollback watches a new live deployment (15 minutes,
+/// `docs/STEP3.md`, `contracts/openapi.yaml`).
+pub const ROLLBACK_WATCH_WINDOW: time::Duration = time::Duration::minutes(15);
+
+/// The state of a post-publish automatic rollback watch (`app_rollback_watches.state`, card W-3c).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RollbackWatchState {
+    Watching,
+    RolledBack,
+    MigrationBlocked,
+    RollbackBlocked,
+    Passed,
+    Superseded,
+}
+
+impl RollbackWatchState {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            RollbackWatchState::Watching => "watching",
+            RollbackWatchState::RolledBack => "rolled_back",
+            RollbackWatchState::MigrationBlocked => "migration_blocked",
+            RollbackWatchState::RollbackBlocked => "rollback_blocked",
+            RollbackWatchState::Passed => "passed",
+            RollbackWatchState::Superseded => "superseded",
+        }
+    }
+
+    pub fn parse(s: &str) -> Option<Self> {
+        Some(match s {
+            "watching" => RollbackWatchState::Watching,
+            "rolled_back" => RollbackWatchState::RolledBack,
+            "migration_blocked" => RollbackWatchState::MigrationBlocked,
+            "rollback_blocked" => RollbackWatchState::RollbackBlocked,
+            "passed" => RollbackWatchState::Passed,
+            "superseded" => RollbackWatchState::Superseded,
+            _ => return None,
+        })
+    }
+}
+
+/// One row of `app_rollback_watches` (card W-3c).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RollbackWatch {
+    pub tenant_id: TenantId,
+    pub app_node_id: NodeId,
+    pub deployment_id: Uuid,
+    pub previous_deployment_id: Uuid,
+    pub published_at: OffsetDateTime,
+    pub watch_until: OffsetDateTime,
+    pub migrations_applied: i32,
+    pub state: RollbackWatchState,
+    pub crash_count: i32,
+    pub unhealthy_count: i32,
+    pub last_crashed_instance: Option<Uuid>,
+    pub resolved_at: Option<OffsetDateTime>,
+    pub reason: Option<String>,
+    pub issue_node_id: Option<NodeId>,
+    pub rolled_back_to_id: Option<Uuid>,
+    /// Failed evaluations or rollback tries so far (back-off, card W-3c review 6).
+    pub attempts: i32,
+    /// The watcher leaves the watch alone until this time (`None`: at once).
+    pub next_attempt_at: Option<OffsetDateTime>,
+    /// The last evaluation that left the watch watching: the watcher takes the watches checked
+    /// longest ago first, so the same watches never take every tick (Kimi round 2, finding 5).
+    pub checked_at: Option<OffsetDateTime>,
+    /// A tick of the watcher took the watch until this time; other ticks leave it alone
+    /// (Kimi round 3, finding 3).
+    pub claimed_until: Option<OffsetDateTime>,
+    /// What the watch's issue says, stored before the watch is resolved, so a later try at a
+    /// lost issue opens the same issue (card W-3c, `rollback::IssuePlan`).
+    pub issue_plan: Option<serde_json::Value>,
+    /// Tries at a lost issue so far, and when the next one is due.
+    pub issue_attempts: i32,
+    pub issue_retry_at: Option<OffsetDateTime>,
+}
+
+/// One gateway's cumulative counts of one live deployment in one counting slot
+/// (`app_gateway_metrics`, card W-3c). Writing the same slot again keeps the larger value of
+/// each field, so a resent report never counts twice.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct GatewayMetricSlot {
+    pub tenant_id: TenantId,
+    pub app_node_id: NodeId,
+    pub deployment_id: Uuid,
+    /// The sending gateway process.
+    pub gateway_id: Uuid,
+    /// The start of the gateway's counting slot.
+    pub slot_at: OffsetDateTime,
+    pub requests: u64,
+    pub upstream_5xx: u64,
+    pub gateway_5xx: u64,
+    /// Distinct admitted people and partner keys with a counted request.
+    pub sources: u64,
+    /// Distinct admitted people and partner keys that got a counted server error.
+    pub error_sources: u64,
+    /// Other visitors (anonymous, signed-in outsiders; all together one visitor) made a
+    /// counted request.
+    pub anonymous: bool,
+    /// Other visitors got a counted server error.
+    pub anonymous_error: bool,
+}
+
+impl GatewayMetricSlot {
+    /// Whether the counts can be stored: no error count above its total, no anonymous error
+    /// without an anonymous request, and every count fits the database (`bigint`).
+    pub fn is_valid(&self) -> bool {
+        let fits = |v: u64| i64::try_from(v).is_ok();
+        fits(self.requests)
+            && fits(self.sources)
+            && self.upstream_5xx <= self.requests
+            && self.gateway_5xx <= self.requests
+            && self.sources <= self.requests
+            && self.error_sources <= self.sources
+            && (!self.anonymous_error || self.anonymous)
+            && (self.requests > 0)
+    }
+}
+
+/// Server-side HTTP counts of one deployment over a time window (card W-3c).
+///
+/// The request counts are sums over the gateways and slots (for the issue text only). The
+/// visitor counts are the **largest** count of one gateway's slot: each gateway process and
+/// slot counts a person once, but the same person can reach several gateway replicas (an L4
+/// load balancer spreads connections) or two slots, so a sum could count one person several
+/// times. The largest count is a lower bound of the distinct visitors (review of round 2,
+/// finding 2). When the load balancer spreads real traffic evenly, every replica sees most of
+/// the visitors, so a real outage still reaches the floor.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct GatewayMetricTotals {
+    pub requests: u64,
+    pub gateway_5xx: u64,
+    pub upstream_5xx: u64,
+    /// Distinct admitted people and partner keys: the largest count of one gateway's slot.
+    pub sources: u64,
+    /// Distinct admitted people and partner keys with a server error: the largest count of one
+    /// gateway's slot.
+    pub error_sources: u64,
+    /// Some other visitor made a request (all other visitors are one visitor).
+    pub anonymous: bool,
+    pub anonymous_error: bool,
+}
+
+impl GatewayMetricTotals {
+    /// Server-side `5xx` answers (informational; the rule counts visitors).
+    pub fn errors_5xx(self) -> u64 {
+        self.gateway_5xx.saturating_add(self.upstream_5xx)
+    }
+
+    /// Visitors with a counted request: admitted people and partner keys, plus one for all
+    /// other visitors together.
+    pub fn visitors(self) -> u64 {
+        self.sources.saturating_add(u64::from(self.anonymous))
+    }
+
+    /// Visitors that got a counted server error (all other visitors together count once).
+    pub fn visitors_with_errors(self) -> u64 {
+        self.error_sources
+            .saturating_add(u64::from(self.anonymous_error))
+    }
+
+    /// The share of visitors that got a server error, in `0.0..=1.0` (`0.0` without visitors).
+    /// Neither a flood of failing requests nor a flood of good requests of one visitor moves it
+    /// by more than one visitor.
+    pub fn error_rate(self) -> f64 {
+        let all = self.visitors();
+        if all == 0 {
+            0.0
+        } else {
+            (self.visitors_with_errors() as f64 / all as f64).clamp(0.0, 1.0)
+        }
+    }
+}
+
+/// The wait before the next try at a lost issue of a rollback watch after `attempts` tries:
+/// one minute, doubled per try, at most 15 minutes (the Postgres store computes the same).
+pub fn issue_retry_delay(attempts: i32) -> time::Duration {
+    let doublings = attempts.clamp(0, 4) as u32;
+    (time::Duration::minutes(1) * 2i32.pow(doublings)).min(time::Duration::minutes(15))
+}
+
 /// How [`AppStore::release`] writes a release.
 #[derive(Clone, Debug)]
 pub struct Release {
@@ -355,6 +568,8 @@ pub struct Release {
     pub approval_id: Option<Uuid>,
     /// How many new migrations ran on live databases during this release (W-3a-m).
     pub migrations_applied: usize,
+    /// Automatic rollback metadata (card W-3c); `None` for manual publishes and manual rollbacks.
+    pub rollback: Option<RollbackDetails>,
 }
 
 /// What [`AppStore::release`] wrote.
@@ -667,7 +882,7 @@ pub fn release_version(
 }
 
 /// The journal entries of a release, in order: `version.created` (or `version.restored`),
-/// `app.deployed`, and for a rollback `app.rolled_back` (reason `manual`).
+/// `app.deployed`, and for a rollback `app.rolled_back` (`manual`, `error_rate` or `failed_check`).
 pub fn release_entries(
     d: &NewDeployment,
     version: &Version,
@@ -713,14 +928,19 @@ pub fn release_entries(
     if r.kind == ReleaseKind::Rollback
         && let Some((from, _)) = previous
     {
+        let rb = r.rollback.unwrap_or(RollbackDetails {
+            reason: RollbackReason::Manual,
+            error_rate_before: None,
+            error_rate_after: None,
+        });
         out.push((
             EventType::AppRolledBack,
             serde_json::json!({
                 "from_deployment_id": from,
                 "to_deployment_id": d.id,
-                "reason": "manual",
-                "error_rate_before": null,
-                "error_rate_after": null,
+                "reason": rb.reason.as_str(),
+                "error_rate_before": rb.error_rate_before,
+                "error_rate_after": rb.error_rate_after,
             }),
         ));
     }
@@ -1500,6 +1720,160 @@ pub trait AppStore: Send + Sync {
         app: NodeId,
         limit: u32,
     ) -> Result<usize>;
+
+    // --------------------------------------------------------- automatic rollback (W-3c)
+
+    /// Stores cumulative per-slot counts from `ruum-gateway` (`app_gateway_metrics`). A row of
+    /// the same deployment, gateway and slot keeps the larger value of each field, so the same
+    /// report stored twice changes nothing. Only the app's **current** live deployment of
+    /// `tenant` is accepted; slots of other tenants, apps or deployments and invalid counts
+    /// ([`GatewayMetricSlot::is_valid`]) are skipped.
+    ///
+    /// A slot that starts before the end of its deployment's rollback watch is **frozen** at
+    /// that end: a report received at `received_at` (the core's clock) at or after
+    /// `watch_until` is skipped for it. Its cumulative counts could hold requests after the
+    /// window, and a request after the window must never count (Kimi round 2, finding 3).
+    /// Every request of a report received before `watch_until` was made before it. Returns how
+    /// many slots were stored.
+    async fn record_gateway_metrics(
+        &self,
+        tenant: TenantId,
+        slots: &[GatewayMetricSlot],
+        received_at: OffsetDateTime,
+    ) -> Result<usize>;
+
+    /// The counts of `deployment` of `(tenant, app)` over slots that start in `[from, to)`:
+    /// requests summed, visitors as the largest count of one slot ([`GatewayMetricTotals`]).
+    async fn gateway_metric_totals(
+        &self,
+        tenant: TenantId,
+        app: NodeId,
+        deployment: Uuid,
+        from: OffsetDateTime,
+        to: OffsetDateTime,
+    ) -> Result<GatewayMetricTotals>;
+
+    /// Deletes rows of `app_gateway_metrics` whose slot starts before `before` across tenants
+    /// (platform job).
+    async fn prune_gateway_metrics(&self, before: OffsetDateTime) -> Result<usize>;
+
+    /// Active (`watching`) rollback watches across tenants that are due at `now`
+    /// (`next_attempt_at` empty or passed, and no tick's claim runs past `now`), the ones
+    /// checked longest ago first (never checked first, then by `checked_at`, then by
+    /// `published_at`): at most `per_tenant` of one tenant and at most `limit` in all (platform
+    /// job). The limit per tenant applies before the overall one, so one tenant's many watches
+    /// never keep another tenant's out.
+    async fn list_active_rollback_watches(
+        &self,
+        now: OffsetDateTime,
+        per_tenant: u32,
+        limit: u32,
+    ) -> Result<Vec<RollbackWatch>>;
+
+    /// The watches [`AppStore::list_active_rollback_watches`] would answer, claimed for one tick
+    /// until `until` (`claimed_until`) in the same statement: a tick of another server replica
+    /// does not get them while the claim holds (platform job). A watch that another tick
+    /// claimed meanwhile is not returned.
+    async fn claim_rollback_watches(
+        &self,
+        now: OffsetDateTime,
+        until: OffsetDateTime,
+        per_tenant: u32,
+        limit: u32,
+    ) -> Result<Vec<RollbackWatch>>;
+
+    /// Resolved watches that should have an issue (`rolled_back`, `migration_blocked`,
+    /// `rollback_blocked`) but have none, resolved in `[after, before)`, whose next try is due
+    /// at `now` (`issue_retry_at`): the earliest first, at most `per_tenant` of one tenant and
+    /// `limit` in all (platform job). Each returned watch is claimed in the same statement: one
+    /// more `issue_attempts`, and `issue_retry_at` one minute later, doubled per try, at most 15
+    /// minutes (Kimi round 2, finding 6; round 3, finding 2).
+    async fn claim_rollback_issue_retries(
+        &self,
+        after: OffsetDateTime,
+        before: OffsetDateTime,
+        now: OffsetDateTime,
+        per_tenant: u32,
+        limit: u32,
+    ) -> Result<Vec<RollbackWatch>>;
+
+    /// Stores the issue plan of an active (`watching`) watch, before it is resolved.
+    async fn set_rollback_watch_plan(
+        &self,
+        tenant: TenantId,
+        deployment: Uuid,
+        plan: &serde_json::Value,
+    ) -> Result<()>;
+
+    /// Records a failed evaluation or rollback try of an active watch: one more `attempts`
+    /// (added in the store, so a try of another replica is never overwritten), and the time
+    /// before which the watcher leaves it alone (it only moves later). Ends the tick's claim.
+    async fn defer_rollback_watch(
+        &self,
+        tenant: TenantId,
+        deployment: Uuid,
+        next_attempt_at: OffsetDateTime,
+    ) -> Result<()>;
+
+    /// Records that an active watch was evaluated at `at` and still watches (`checked_at`).
+    /// Ends the tick's claim.
+    async fn touch_rollback_watch(
+        &self,
+        tenant: TenantId,
+        deployment: Uuid,
+        at: OffsetDateTime,
+    ) -> Result<()>;
+
+    /// One rollback watch of `deployment` in `tenant`.
+    async fn get_rollback_watch(
+        &self,
+        tenant: TenantId,
+        deployment: Uuid,
+    ) -> Result<Option<RollbackWatch>>;
+
+    /// Updates crash and unhealthy-check observations on an active (`watching`) rollback watch.
+    async fn update_rollback_watch_signals(
+        &self,
+        tenant: TenantId,
+        deployment: Uuid,
+        crash_count: i32,
+        unhealthy_count: i32,
+        last_crashed_instance: Option<Uuid>,
+    ) -> Result<()>;
+
+    /// Transitions an active (`watching`) rollback watch to a terminal state. Returns `true`
+    /// iff the row was still `watching` and updated.
+    #[allow(clippy::too_many_arguments)]
+    async fn resolve_rollback_watch(
+        &self,
+        tenant: TenantId,
+        deployment: Uuid,
+        state: RollbackWatchState,
+        now: OffsetDateTime,
+        reason: Option<&str>,
+        issue_node_id: Option<NodeId>,
+        rolled_back_to_id: Option<Uuid>,
+    ) -> Result<bool>;
+
+    /// Records the issue node opened for a resolved rollback watch (`app_rollback_watches.issue_node_id`).
+    async fn set_rollback_watch_issue(
+        &self,
+        tenant: TenantId,
+        deployment: Uuid,
+        issue_node_id: NodeId,
+    ) -> Result<()>;
+}
+
+/// `409 conflict` (hint `auto_rollback_disabled`) when an automatic rollback reaches the
+/// release after a person turned the automatic rollback off (card W-3c).
+pub(crate) fn auto_rollback_disabled() -> Error {
+    Error::Api(
+        crate::error::ApiError::new(
+            crate::error::ErrorCode::Conflict,
+            "the automatic rollback is off",
+        )
+        .with_hint("auto_rollback_disabled"),
+    )
 }
 
 /// `409 conflict` when the site lock of a tenant stays taken (a site is written, or the

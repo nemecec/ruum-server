@@ -215,15 +215,15 @@ pub mod gateway {
     use axum::response::{IntoResponse, Response};
     use axum::routing::post;
     use ruum_core::apps::settings::{Access, WidgetPosition};
-    use ruum_core::apps::store::{DeploymentState, Environment};
+    use ruum_core::apps::store::{DeploymentState, Environment, GatewayMetricSlot};
     use ruum_core::authz::{ObjectRef, Role, SubjectRef};
     use ruum_core::identity::app_sign_in::wire::{
         ActivateDomainAnswer, ActivateDomainQuery, AgentAnswer, AgentRequest, BrowserEventKind,
         BrowserFieldValue, BrowserTelemetryRequest, BrowserTelemetryResponse, DeploymentInfo,
-        DeploymentQuery, EndSessionRequest, LiveDeploymentInfo, LiveDeploymentQuery, PREFIX,
-        PartnerKeyInfo, PartnerKeyQuery, RedeemRequest, RedeemResponse, STATIC_MISSING_HEADER,
-        SessionInfo, SessionRequest, StaticFileLink, StaticFileQuery, UpstreamAnswer,
-        UpstreamQuery,
+        DeploymentQuery, EndSessionRequest, GatewayMetricsReport, LiveDeploymentInfo,
+        LiveDeploymentQuery, PREFIX, PartnerKeyInfo, PartnerKeyQuery, RedeemRequest,
+        RedeemResponse, STATIC_MISSING_HEADER, SessionInfo, SessionRequest, StaticFileLink,
+        StaticFileQuery, UpstreamAnswer, UpstreamQuery,
     };
     use ruum_core::identity::app_sign_in::wire::{
         AppReportWire, ReportAppInfo, ReportAppQuery, ReportVisitWire,
@@ -247,6 +247,12 @@ pub mod gateway {
     pub const MAX_WEB_VITAL: f64 = 3_600_000.0;
     /// The most browser events in one batch (`TelemetryBatch.events.maxItems`).
     pub const MAX_BROWSER_EVENTS: usize = 50;
+    /// The largest internal gateway metrics batch accepted from `ruum-gateway` (card W-3c).
+    pub const MAX_INTERNAL_METRICS_BYTES: usize = 128 * 1024;
+    /// The most deployment samples in one gateway metrics flush.
+    pub const MAX_METRICS_SAMPLES: usize = 500;
+    /// How far a slot start may lie in the future of the core's clock (clock skew).
+    const METRICS_SLOT_SKEW: time::Duration = time::Duration::minutes(2);
 
     /// The routes under [`PREFIX`].
     pub fn router(app: AppState) -> Router {
@@ -265,6 +271,7 @@ pub mod gateway {
             .route(&format!("{PREFIX}/reports/app"), post(reports_app))
             .route(&format!("{PREFIX}/reports/preview"), post(reports_preview))
             .route(&format!("{PREFIX}/reports/file"), post(reports_file))
+            .route(&format!("{PREFIX}/metrics"), post(metrics))
             // Each request gets its own authz freshness floor, as on the public router (decision
             // 0002-4). Without it the floor helpers do nothing here, and a check falls back to
             // this process's own last token: a revoke made on another replica could still pass.
@@ -584,21 +591,8 @@ pub mod gateway {
         s: &AppState,
         binding: &AppBinding,
         user: UserId,
+        open_to_all: bool,
     ) -> ruum_core::Result<bool> {
-        let permission = match binding.environment {
-            AppEnv::Live => "use",
-            AppEnv::Preview => "open_preview",
-        };
-        let open_to_all = s
-            .services
-            .authz
-            .check(
-                &SubjectRef::user(NOBODY),
-                permission,
-                &ObjectRef::node(binding.app_id),
-                None,
-            )
-            .await?;
         if !open_to_all {
             return Ok(false);
         }
@@ -618,8 +612,36 @@ pub mod gateway {
         {
             return Ok(false);
         }
+        Ok(!is_member(s, binding, user).await?)
+    }
+
+    /// Whether every account may open the app: [`NOBODY`] has the permission, which only the
+    /// `user:*` grant of a `signed_in` publication gives. Asked at the request floor that
+    /// [`may_open`] raised.
+    async fn open_to_all(s: &AppState, binding: &AppBinding) -> ruum_core::Result<bool> {
+        let permission = match binding.environment {
+            AppEnv::Live => "use",
+            AppEnv::Preview => "open_preview",
+        };
+        s.services
+            .authz
+            .check(
+                &SubjectRef::user(NOBODY),
+                permission,
+                &ObjectRef::node(binding.app_id),
+                None,
+            )
+            .await
+    }
+
+    /// A member (or admin or owner) of the app's tenant.
+    async fn is_member(
+        s: &AppState,
+        binding: &AppBinding,
+        user: UserId,
+    ) -> ruum_core::Result<bool> {
         let role = s.services.tenants.role_of(binding.tenant_id, user).await?;
-        Ok(!role.is_some_and(|r| r >= ruum_core::tenants::MemberRole::Member))
+        Ok(role.is_some_and(|r| r >= ruum_core::tenants::MemberRole::Member))
     }
 
     async fn session_info(
@@ -648,8 +670,20 @@ pub mod gateway {
         {
             return Ok(None);
         }
-        let allowed = may_open(s, b, session.user_id).await?
-            && !stale_public_grant(s, b, session.user_id).await?;
+        let (allowed, admitted) = if may_open(s, b, session.user_id).await? {
+            let open = open_to_all(s, b).await?;
+            let allowed = !stale_public_grant(s, b, session.user_id, open).await?;
+            // Admitted by the workspace itself (card W-3c review, finding 1): when every
+            // account may open the app (`user:*` of a `signed_in` publication), the graph
+            // cannot tell a person's own right from that grant, so only a member of the
+            // tenant counts as admitted. A person with only a direct grant counts with the
+            // anonymous visitors then: the safe side for the visitor counts of the automatic
+            // rollback, which are the only reader.
+            let admitted = allowed && (!open || is_member(s, b, session.user_id).await?);
+            (allowed, admitted)
+        } else {
+            (false, false)
+        };
         // The roles claim (plan seam 3, card B-2): the active app roles of the user, or the
         // default role. Empty when the user may not open the app. The role reads pass no token:
         // they read at the request floor that `may_open` raised to the tenant's newest token, so
@@ -666,6 +700,7 @@ pub mod gateway {
             sub: subject(s, b.tenant_id, b.app_id, session.user_id.0).await?,
             allowed,
             roles,
+            admitted,
         }))
     }
 
@@ -978,7 +1013,8 @@ pub mod gateway {
             return Ok(None);
         }
         let allowed = may_open(s, binding, session.user_id).await?
-            && !stale_public_grant(s, binding, session.user_id).await?;
+            && !stale_public_grant(s, binding, session.user_id, open_to_all(s, binding).await?)
+                .await?;
         let sub = subject(s, binding.tenant_id, binding.app_id, session.user_id.0).await?;
         Ok(Some((session.user_id, sub, allowed)))
     }
@@ -1139,6 +1175,82 @@ pub mod gateway {
             }
             Err(e) => failed("report", e),
         }
+    }
+
+    /// `POST /internal/gateway/v1/metrics` (card W-3c): stores the cumulative per-slot counts
+    /// of live deployments that `ruum-gateway` reports. Grouped by tenant so every store
+    /// transaction stays single-tenant. Invalid samples, slots older than the metrics retention
+    /// or in the future, and deployments that are not the app's current live one are skipped.
+    /// A slot of a rollback watch window takes no report received after the window ends (the
+    /// core's clock), so a request after the window never counts.
+    /// The counts are cumulative and the store keeps the larger value, so a resent report never
+    /// counts twice: when a tenant's write fails, the other tenants are still stored and the
+    /// answer is `503`, and the gateway sends the whole report again.
+    async fn metrics(State(s): State<AppState>, headers: HeaderMap, body: Body) -> Response {
+        if let Some(len) = headers
+            .get(header::CONTENT_LENGTH)
+            .and_then(|v| v.to_str().ok())
+            .and_then(|s| s.trim().parse::<usize>().ok())
+            && len > MAX_INTERNAL_METRICS_BYTES
+        {
+            return StatusCode::PAYLOAD_TOO_LARGE.into_response();
+        }
+        let Ok(bytes) = axum::body::to_bytes(body, MAX_INTERNAL_METRICS_BYTES).await else {
+            return StatusCode::PAYLOAD_TOO_LARGE.into_response();
+        };
+        let Ok(req) = serde_json::from_slice::<GatewayMetricsReport>(&bytes) else {
+            return StatusCode::BAD_REQUEST.into_response();
+        };
+        if req.samples.len() > MAX_METRICS_SAMPLES {
+            return StatusCode::BAD_REQUEST.into_response();
+        }
+        let now = ruum_core::now();
+        let oldest = now - ruum_core::apps::rollback::METRICS_RETENTION;
+        let newest = now + METRICS_SLOT_SKEW;
+        let mut by_tenant: std::collections::BTreeMap<TenantId, Vec<GatewayMetricSlot>> =
+            std::collections::BTreeMap::new();
+        for sample in req.samples {
+            let slot = GatewayMetricSlot {
+                tenant_id: sample.tenant_id,
+                app_node_id: sample.app_id,
+                deployment_id: sample.deployment_id,
+                gateway_id: req.gateway_id,
+                slot_at: sample.slot_at,
+                requests: sample.requests,
+                upstream_5xx: sample.upstream_5xx,
+                gateway_5xx: sample.gateway_5xx,
+                sources: sample.sources,
+                error_sources: sample.error_sources,
+                anonymous: sample.anonymous,
+                anonymous_error: sample.anonymous_error,
+            };
+            if !slot.is_valid() || slot.slot_at < oldest || slot.slot_at > newest {
+                continue;
+            }
+            by_tenant.entry(slot.tenant_id).or_default().push(slot);
+        }
+        let mut failed_tenants = 0usize;
+        for (tenant, slots) in by_tenant {
+            if let Err(e) = s
+                .services
+                .apps
+                .store()
+                .record_gateway_metrics(tenant, &slots, now)
+                .await
+            {
+                failed_tenants += 1;
+                tracing::warn!(
+                    target: "ruum::apps",
+                    tenant = %tenant,
+                    error = %e,
+                    "could not store the gateway counts of a tenant; the gateway sends them again"
+                );
+            }
+        }
+        if failed_tenants > 0 {
+            return StatusCode::SERVICE_UNAVAILABLE.into_response();
+        }
+        StatusCode::NO_CONTENT.into_response()
     }
 
     async fn partner_key_info(
@@ -1717,6 +1829,7 @@ mod tests {
                     rollback_of: None,
                     approval_id: None,
                     migrations_applied: 0,
+                    rollback: None,
                 },
             )
             .await

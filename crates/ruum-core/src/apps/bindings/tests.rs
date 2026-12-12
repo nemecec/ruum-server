@@ -2099,3 +2099,112 @@ async fn the_slow_repair_pass_is_bounded_and_goes_on_from_its_cursor() {
     // The preview's active row on `Docs` is not the slow pass's.
     assert!(w.sees(dep, w.docs).await);
 }
+
+// ------------------------------------------------------- automatic rollback (card W-3c)
+
+/// The app's own context, as the automatic rollback acts (`{kind: app}`, no person).
+fn auto_ctx(w: &World, app: NodeId) -> Context {
+    crate::apps::rollback::app_actor_context(w.team.id, app)
+}
+
+/// Review of W-3c, finding 5: the automatic rollback keeps only bindings that the live
+/// principal holds now, and grants nothing with anyone's right. Each refusal is shown next to
+/// the same check passing.
+#[tokio::test]
+async fn an_automatic_rollback_keeps_only_bindings_the_live_principal_holds_now() {
+    let w = world().await;
+    let app = w.app_in(&w.m(), w.projects, "Planner").await;
+    let v1 = w
+        .ready(&w.m(), app, &binding("../Docs", "view"), w.projects)
+        .await;
+    w.publish(&w.m(), app, v1).await;
+    let v1_manifest = live_manifest(&w, app).await;
+
+    // While the binding is held: kept, on the target the live principal holds.
+    let kept =
+        w.s.apps
+            .check_auto_rollback_bindings(&auto_ctx(&w, app), app, &v1_manifest)
+            .await
+            .unwrap();
+    assert_eq!(kept.len(), 1);
+    assert_eq!((kept[0].name.as_str(), kept[0].target), ("docs", w.docs));
+    assert_eq!(kept[0].role, Some(Role::View));
+
+    // The same binding with another role (or for another user) is not held: refused.
+    let mut other_role = v1_manifest.clone();
+    other_role["bindings"]["docs"]["role"] = json!("edit");
+    let e =
+        w.s.apps
+            .check_auto_rollback_bindings(&auto_ctx(&w, app), app, &other_role)
+            .await
+            .unwrap_err();
+    not_allowed(&e, "docs");
+    let mut for_user = v1_manifest.clone();
+    for_user["bindings"]["docs"]["on_behalf_of_user"] = json!(true);
+    let e =
+        w.s.apps
+            .check_auto_rollback_bindings(&auto_ctx(&w, app), app, &for_user)
+            .await
+            .unwrap_err();
+    not_allowed(&e, "docs");
+
+    // An API binding is never granted by the app itself.
+    let api = json!({ "bindings": { "orders": { "api": "orders", "scopes": ["read"] } } });
+    let e =
+        w.s.apps
+            .check_auto_rollback_bindings(&auto_ctx(&w, app), app, &api)
+            .await
+            .unwrap_err();
+    not_allowed(&e, "orders");
+
+    // The broken release dropped the binding: the rollback cannot bring it back, and no
+    // grant is written.
+    let plain = w.ready(&w.o(), app, "runtime: static\n", w.projects).await;
+    w.publish(&w.o(), app, plain).await;
+    assert!(!w.sees(app.0, w.docs).await);
+    let granted_before = w.entries(EventType::AppBindingGranted).len();
+    let e =
+        w.s.apps
+            .check_auto_rollback_bindings(&auto_ctx(&w, app), app, &v1_manifest)
+            .await
+            .unwrap_err();
+    not_allowed(&e, "docs");
+    assert_eq!(
+        w.entries(EventType::AppBindingGranted).len(),
+        granted_before
+    );
+    assert!(!w.sees(app.0, w.docs).await);
+}
+
+/// A binding whose target is in the trash is refused even while its row is active.
+#[tokio::test]
+async fn an_automatic_rollback_refuses_a_binding_to_a_trashed_target() {
+    let w = world().await;
+    let app = w.app_in(&w.m(), w.projects, "Planner").await;
+    let target = folder(&w.s, &w.m(), w.projects, "Soon in the trash").await;
+    let v1 = w
+        .ready(
+            &w.m(),
+            app,
+            &binding("../Soon in the trash", "view"),
+            w.projects,
+        )
+        .await;
+    w.publish(&w.m(), app, v1).await;
+    let manifest = live_manifest(&w, app).await;
+    assert_eq!(
+        w.s.apps
+            .check_auto_rollback_bindings(&auto_ctx(&w, app), app, &manifest)
+            .await
+            .unwrap()
+            .len(),
+        1
+    );
+    w.s.nodes.trash(&w.m(), target, None).await.unwrap();
+    let e =
+        w.s.apps
+            .check_auto_rollback_bindings(&auto_ctx(&w, app), app, &manifest)
+            .await
+            .unwrap_err();
+    not_allowed(&e, "docs");
+}

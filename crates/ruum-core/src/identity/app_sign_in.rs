@@ -362,6 +362,13 @@ pub mod wire {
         pub allowed: bool,
         /// The active app roles of the person (card B-2; empty until it is merged).
         pub roles: Vec<String>,
+        /// The workspace itself admitted the person (card W-3c): `allowed`, and not only
+        /// through the `user:*` grant of a `signed_in` publication, which every account holds.
+        /// Only the visitor counts of the automatic rollback read it: a person who is not
+        /// admitted counts together with the anonymous visitors. An older core does not send
+        /// it, so it is `false` then (the safe side: no named visitors).
+        #[serde(default)]
+        pub admitted: bool,
     }
 
     /// `POST /session/end`: logout on the app origin.
@@ -665,6 +672,57 @@ pub mod wire {
         /// is still declared in the live manifest as `external` + `http` with `partners` in
         /// `audience`, and at least one of the key's scopes is still declared on that API.
         pub api_open: bool,
+    }
+
+    /// One gateway's counts of one live deployment in one counting slot (card W-3c).
+    ///
+    /// The counts are **cumulative** for the slot: the gateway sends the same slot again with
+    /// larger numbers, and the core keeps the largest value of each field. So a resent report
+    /// (a lost answer, a partial failure) never counts twice.
+    ///
+    /// Only live deployments are reported; browser telemetry (`/.ruum/v1/telemetry`), 4xx client
+    /// responses and gateway capacity/hold `503`s never count as errors.
+    ///
+    /// The rollback rule counts **visitors**, not requests: `sources` are the distinct people the
+    /// workspace admitted (an app session with `use` on the app) and partner keys (keyed hashes
+    /// kept in the gateway's memory only, never sent). All other visitors together are one
+    /// visitor (`anonymous`): anonymous visitors have no credential the gateway can trust, and a
+    /// signed-in outsider of a public app holds just any account. One visitor can neither force
+    /// a rollback with many failing requests nor block one with many good requests.
+    #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+    pub struct GatewayMetricSample {
+        pub tenant_id: TenantId,
+        pub app_id: NodeId,
+        pub deployment_id: Uuid,
+        /// The start of the gateway's counting slot of this deployment (its own clock).
+        #[serde(with = "time::serde::rfc3339")]
+        pub slot_at: time::OffsetDateTime,
+        /// HTTP requests routed to this live deployment in the slot.
+        pub requests: u64,
+        /// Upstream `5xx` (`500..=599`) returned by the app's own handler.
+        pub upstream_5xx: u64,
+        /// Gateway `5xx` (`502`/`504`) because the upstream crashed, failed to connect/answer,
+        /// or timed out (never for a request with a body).
+        pub gateway_5xx: u64,
+        /// Distinct admitted people and partner keys with a counted request in the slot.
+        pub sources: u64,
+        /// Distinct admitted people and partner keys that got a counted server error.
+        pub error_sources: u64,
+        /// Another visitor (anonymous, or a signed-in outsider) made a counted request.
+        pub anonymous: bool,
+        /// Another visitor (anonymous, or a signed-in outsider) got a counted server error.
+        pub anonymous_error: bool,
+    }
+
+    /// `POST /metrics`: counts of live deployments flushed from `ruum-gateway` to the core
+    /// (card W-3c). The core answers `204` when every sample was stored or skipped as invalid,
+    /// `400` for a report it can never store, and `503` when a tenant's write failed (the
+    /// gateway sends the same cumulative counts again).
+    #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+    pub struct GatewayMetricsReport {
+        /// The sending gateway process (a new random ID at every start).
+        pub gateway_id: Uuid,
+        pub samples: Vec<GatewayMetricSample>,
     }
 }
 

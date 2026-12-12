@@ -612,8 +612,18 @@ pub async fn send(
     if let Some(b) = body {
         request = request.body(limited(b, cfg.max_body, over.clone()));
     }
+    // A failed or slow answer to a request with a body may be the visitor's doing (a slow or
+    // broken upload): it never counts toward the automatic rollback (card W-3c).
+    let failed = || {
+        if !had_body {
+            gw.metrics.record_gateway_5xx(site, from.visitor);
+        }
+    };
     let up = match tokio::time::timeout(cfg.first_byte, request.send()).await {
-        Err(_) => return Sent::Answer(pages::timeout(site.look())),
+        Err(_) => {
+            failed();
+            return Sent::Answer(pages::timeout(site.look()));
+        }
         Ok(Err(_)) if over.load(Ordering::SeqCst) => {
             return Sent::Answer(pages::too_large(site.look()));
         }
@@ -621,9 +631,13 @@ pub async fn send(
             tracing::warn!(target: "ruum::gateway", "the upstream took no connection");
             return Sent::NoConnection((!had_body).then_some(out));
         }
-        Ok(Err(e)) if e.is_timeout() => return Sent::Answer(pages::timeout(site.look())),
+        Ok(Err(e)) if e.is_timeout() => {
+            failed();
+            return Sent::Answer(pages::timeout(site.look()));
+        }
         Ok(Err(e)) => {
             tracing::warn!(target: "ruum::gateway", error = %e.without_url(), "the upstream did not answer");
+            failed();
             return Sent::Answer(pages::page(
                 StatusCode::BAD_GATEWAY,
                 "The app did not answer.",
@@ -638,8 +652,10 @@ pub async fn send(
     if status == StatusCode::SWITCHING_PROTOCOLS {
         let (Some(visitor_side), Some(slot)) = (out.upgrade.take(), socket) else {
             // A 101 to a request that asked for no upgrade.
+            gw.metrics.record_gateway_5xx(site, from.visitor);
             return Sent::Answer(pages::not_running(site.look()));
         };
+        gw.metrics.record_upstream(site, from.visitor, status);
         headers.insert(header::CONNECTION, HeaderValue::from_static("upgrade"));
         headers.insert(header::UPGRADE, HeaderValue::from_static("websocket"));
         tokio::spawn(splice(
@@ -656,6 +672,7 @@ pub async fn send(
         *r.headers_mut() = headers;
         return Sent::Answer(r);
     }
+    gw.metrics.record_upstream(site, from.visitor, status);
     let stream = up.bytes_stream().map_err(std::io::Error::other);
     let mut r = Response::new(Body::from_stream(stream));
     *r.status_mut() = status;
