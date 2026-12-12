@@ -1991,7 +1991,9 @@ async fn a_failed_automatic_release_hands_the_claim_back() {
         .unwrap();
     assert_eq!(watch.state, RollbackWatchState::Watching);
     assert_eq!(watch.claim_token, deciding.claim_token);
-    // The deciding tick records the failure with its own token.
+    // The release counted its try when it took the claim (second review of round 7, change 1).
+    assert_eq!(watch.attempts, 1);
+    // The deciding tick records with its own token again.
     store
         .defer_rollback_watch(
             w.team.id,
@@ -2006,7 +2008,7 @@ async fn a_failed_automatic_release_hands_the_claim_back() {
         .await
         .unwrap()
         .unwrap();
-    assert_eq!((watch.attempts, watch.claim_token), (1, None));
+    assert_eq!((watch.attempts, watch.claim_token), (2, None));
 }
 
 /// Kimi round 7, finding 2: a tick that stops waiting for its evaluation (the evaluation's
@@ -2067,7 +2069,8 @@ async fn a_tick_that_stops_waiting_never_stops_its_release_half_way() {
         .unwrap()
         .unwrap();
     assert_eq!(watch.state, RollbackWatchState::RolledBack);
-    assert_eq!(watch.attempts, 0);
+    // The release's own try (counted when it took the claim), and nothing from the tick.
+    assert_eq!(watch.attempts, 1);
     assert_eq!(w.rolled_back_entries(app).await.len(), 1);
 }
 
@@ -2160,17 +2163,24 @@ async fn a_release_that_fails_after_the_tick_stopped_waiting_is_counted() {
     let now = crate::now();
     let watch = claim(now).await.expect("claimed");
     run_late_failure(watch, now).await;
+    // The release's task ends the claim after the failure.
     let mut recorded = read().await;
     for _ in 0..200 {
-        if recorded.attempts > 0 {
+        if recorded.claim_token.is_none() {
             break;
         }
         tokio::time::sleep(Duration::from_millis(50)).await;
         recorded = read().await;
     }
-    assert_eq!(recorded.attempts, 1, "the failed release was not counted");
+    assert_eq!(
+        recorded.claim_token, None,
+        "the failed release kept the watch"
+    );
+    assert_eq!(
+        recorded.attempts, 1,
+        "the failed release was not counted once"
+    );
     assert_eq!(recorded.state, RollbackWatchState::Watching);
-    assert_eq!(recorded.claim_token, None);
     assert!(recorded.next_attempt_at.is_some_and(|at| at > now));
     assert_eq!(w.live_id(app).await, Some(v2.id));
     assert!(
@@ -2178,28 +2188,126 @@ async fn a_release_that_fails_after_the_tick_stopped_waiting_is_counted() {
         "the watch backs off before its next try"
     );
 
-    // Past one more window, the next try fails the same way, and the watcher stops.
+    // Past one more window, the watcher gives up instead of starting the release again.
     let late = recorded.watch_until + ROLLBACK_WATCH_WINDOW + time::Duration::seconds(1);
     let watch = claim(late).await.expect("due again");
-    run_late_failure(watch, late).await;
-    let mut recorded = read().await;
-    for _ in 0..200 {
-        if recorded.state != RollbackWatchState::Watching {
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(50)).await;
-        recorded = read().await;
-    }
+    let checked = check_one_within(&w.s, &watch, &cfg, late, Duration::ZERO).await;
+    let Checked::Outcome(WatchOutcome::RollbackBlocked {
+        issue_node_id,
+        reason,
+        ..
+    }) = checked
+    else {
+        panic!("the watcher did not give up");
+    };
+    assert!(reason.contains("gave up"), "{reason}");
+    assert!(issue_node_id.is_some(), "an issue asks a person to look");
+    let recorded = read().await;
     assert_eq!(recorded.state, RollbackWatchState::RollbackBlocked);
-    assert!(
-        recorded.issue_node_id.is_some(),
-        "an issue asks a person to look"
-    );
+    assert_eq!(recorded.issue_node_id, issue_node_id);
     assert_eq!(w.live_id(app).await, Some(v2.id));
     assert!(
         claim(late + time::Duration::hours(1)).await.is_none(),
         "the watcher tried again"
     );
+}
+
+/// A live hook that panics.
+struct PanickingHook;
+
+#[async_trait::async_trait]
+impl crate::apps::deployments::LiveReleaseHook for PanickingHook {
+    async fn live_changed(
+        &self,
+        _tenant: TenantId,
+        _app: NodeId,
+        _before: Option<&Value>,
+        _after: &Value,
+        _actor: &Actor,
+    ) -> Result<()> {
+        panic!("the hook panicked (on purpose, in a test)");
+    }
+}
+
+/// Kimi round 10, findings 1 and 2: a release whose end is never recorded with the deciding
+/// tick's token (here it panics after it took the claim, so the claim is never handed back) is
+/// still counted, when it takes the claim, and after its hold ran out and past one more window
+/// the watcher gives up instead of starting it again. The tick that waited answers a failure.
+#[tokio::test]
+async fn a_release_that_panics_is_counted_and_not_started_for_ever() {
+    let w = world().await;
+    let app = w.app("panicking").await;
+    let v1 = w.publish_static(app, "v1", "<h1>v1</h1>").await;
+    let now = crate::now();
+    w.record(app, v1.id, now - time::Duration::minutes(5), 400, 0, 100, 0)
+        .await;
+    let v2 = w.publish_static(app, "v2", "<h1>v2</h1>").await;
+    w.record(app, v2.id, crate::now(), 60, 30, 25, 10).await;
+    let store = w.s.apps.store();
+    w.s.apps.add_live_hook(Arc::new(PanickingHook));
+    let cfg = AutoRollbackConfig::default();
+    let claim = |at: OffsetDateTime| {
+        let store = store.clone();
+        async move {
+            store
+                .claim_rollback_watches(
+                    at,
+                    at + WATCH_LEASE,
+                    MAX_WATCHES_PER_TENANT_PER_TICK,
+                    MAX_WATCHES_PER_TICK,
+                )
+                .await
+                .unwrap()
+                .into_iter()
+                .find(|x| x.deployment_id == v2.id)
+        }
+    };
+
+    let now = crate::now();
+    let watch = claim(now).await.expect("claimed");
+    let checked = check_one_within(&w.s, &watch, &cfg, now, WATCH_TIMEOUT).await;
+    assert!(
+        matches!(checked, Checked::Failed { gave_up: false }),
+        "the panic was not answered as a failure"
+    );
+    let recorded = store
+        .get_rollback_watch(w.team.id, v2.id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(recorded.state, RollbackWatchState::Watching);
+    assert_eq!(
+        recorded.attempts, 1,
+        "the release that started was not counted"
+    );
+    assert_ne!(
+        recorded.claim_token, watch.claim_token,
+        "the release still holds it"
+    );
+    assert_eq!(w.live_id(app).await, Some(v2.id));
+
+    // After the release's hold ran out and past one more window: given up, not started again.
+    let held_until = recorded.claimed_until.expect("held");
+    let late =
+        (recorded.watch_until + ROLLBACK_WATCH_WINDOW).max(held_until) + time::Duration::seconds(1);
+    let watch = claim(late).await.expect("due again");
+    let checked = check_one_within(&w.s, &watch, &cfg, late, WATCH_TIMEOUT).await;
+    assert!(
+        matches!(
+            checked,
+            Checked::Outcome(WatchOutcome::RollbackBlocked { .. })
+        ),
+        "the watcher did not give up"
+    );
+    let recorded = store
+        .get_rollback_watch(w.team.id, v2.id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(recorded.state, RollbackWatchState::RollbackBlocked);
+    assert!(recorded.issue_node_id.is_some());
+    assert_eq!(recorded.attempts, 1);
+    assert_eq!(w.live_id(app).await, Some(v2.id));
 }
 
 /// Kimi round 8: a release that runs longer than one hold keeps the watch. The renewal moves

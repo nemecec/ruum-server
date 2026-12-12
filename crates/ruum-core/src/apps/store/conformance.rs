@@ -3927,6 +3927,7 @@ pub(crate) async fn run_all(h: &dyn Harness) {
     rollback_watches_are_taken_fairly(h).await;
     a_claim_that_ran_out_changes_nothing(h).await;
     a_release_holds_the_claim_under_its_own_token(h).await;
+    a_release_counts_its_try_when_it_takes_the_claim(h).await;
     issue_retries_take_every_tenant_in_turn(h).await;
 }
 
@@ -4019,6 +4020,90 @@ pub(crate) async fn a_release_holds_the_claim_under_its_own_token(h: &dyn Harnes
         !s.hand_over_rollback_watch(a, watched, None, Some(hold), held_until)
             .await
             .unwrap()
+    );
+}
+
+/// Second review of round 7, change 1: the automatic release counts its try in the same write
+/// that takes the claim (only while the watch watches and the tick holds it), and
+/// `next_attempt_at` only moves later.
+pub(crate) async fn a_release_counts_its_try_when_it_takes_the_claim(h: &dyn Harness) {
+    let s = h.store();
+    let (a, ua) = h.tenant().await;
+    let watched = watched_publish(h, a, ua).await;
+    let now = crate::now();
+    let lease = time::Duration::minutes(6);
+    let tick = s
+        .claim_rollback_watches(now, now + lease, 10, 10_000)
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|w| w.tenant_id == a && w.deployment_id == watched)
+        .and_then(|w| w.claim_token)
+        .expect("claimed");
+    let hold = Uuid::now_v7();
+    let held_until = now + time::Duration::minutes(30);
+    let next = now + time::Duration::minutes(5);
+    // A token the watch does not hold, or another tenant: nothing taken, nothing counted.
+    assert!(
+        !s.take_rollback_watch_for_release(a, watched, Some(hold), hold, held_until, next)
+            .await
+            .unwrap()
+    );
+    let (b, _) = h.tenant().await;
+    assert!(
+        !s.take_rollback_watch_for_release(b, watched, Some(tick), hold, held_until, next)
+            .await
+            .unwrap()
+    );
+    let w = s.get_rollback_watch(a, watched).await.unwrap().unwrap();
+    assert_eq!((w.attempts, w.claim_token), (0, Some(tick)));
+    assert!(
+        s.take_rollback_watch_for_release(a, watched, Some(tick), hold, held_until, next)
+            .await
+            .unwrap()
+    );
+    let w = s.get_rollback_watch(a, watched).await.unwrap().unwrap();
+    assert_eq!((w.attempts, w.claim_token), (1, Some(hold)));
+    let until = w.claimed_until.expect("held");
+    assert!((until - held_until).abs() < time::Duration::milliseconds(1));
+    let at = w.next_attempt_at.expect("next try");
+    assert!((at - next).abs() < time::Duration::milliseconds(1));
+    // Taken again with an earlier next try: counted, and the next try stays.
+    assert!(
+        s.take_rollback_watch_for_release(a, watched, Some(hold), hold, held_until, now)
+            .await
+            .unwrap()
+    );
+    let w = s.get_rollback_watch(a, watched).await.unwrap().unwrap();
+    assert_eq!(w.attempts, 2);
+    assert!((w.next_attempt_at.unwrap() - next).abs() < time::Duration::milliseconds(1));
+    // A resolved watch is never taken.
+    assert!(
+        s.resolve_rollback_watch(
+            a,
+            watched,
+            Some(hold),
+            RollbackWatchState::Passed,
+            now,
+            None,
+            None,
+            None,
+        )
+        .await
+        .unwrap()
+    );
+    assert!(
+        !s.take_rollback_watch_for_release(a, watched, Some(hold), hold, held_until, next)
+            .await
+            .unwrap()
+    );
+    assert_eq!(
+        s.get_rollback_watch(a, watched)
+            .await
+            .unwrap()
+            .unwrap()
+            .attempts,
+        2
     );
 }
 
