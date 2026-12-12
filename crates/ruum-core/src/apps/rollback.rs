@@ -672,6 +672,7 @@ pub async fn evaluate_watch(
                 reason: trigger.reason(),
                 error_rate_before,
                 error_rate_after,
+                claim: watch.claim_token,
             }),
         )
         .await;
@@ -692,6 +693,13 @@ pub async fn evaluate_watch(
         }
         Err(e) => e,
     };
+    // Another tick took the watch (this one stalled after the read above) or resolved it: that
+    // tick decides, checked in the release itself (Kimi round 5).
+    if let Error::Api(a) = &e
+        && a.hint.as_deref() == Some(store::AUTO_ROLLBACK_CLAIM_LOST)
+    {
+        return Ok(WatchOutcome::Superseded);
+    }
 
     // The rollback did not run. A release or a setting change since the first read explains
     // it: nothing to report.

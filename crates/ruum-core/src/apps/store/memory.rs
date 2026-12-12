@@ -1456,6 +1456,18 @@ impl AppStore for MemoryAppStore {
         {
             return Err(auto_rollback_disabled());
         }
+        // An automatic rollback goes through only while the watch of the live deployment still
+        // watches and the deciding tick still holds its claim (Kimi round 5).
+        if let Some(rb) = r.rollback.filter(|rb| rb.reason.is_automatic()) {
+            let held = live
+                .and_then(|l| st.rollback_watches.get(&(tenant, l)))
+                .is_some_and(|w| {
+                    w.state == RollbackWatchState::Watching && w.claim_token == rb.claim
+                });
+            if !held {
+                return Err(auto_rollback_claim_lost());
+            }
+        }
         let previous = live.map(|p| {
             let v = st.deployments.get(&(tenant, p)).and_then(|x| x.version_id);
             (p, v)
