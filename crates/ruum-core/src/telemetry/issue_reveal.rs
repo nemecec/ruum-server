@@ -76,7 +76,7 @@ fn per_record<'a>(
         .collect()
 }
 
-fn is_gone(e: &Error) -> bool {
+pub(crate) fn is_gone(e: &Error) -> bool {
     matches!(e, Error::Api(a) if a.hint.as_deref() == Some("raw_copy_gone"))
 }
 

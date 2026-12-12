@@ -44,7 +44,7 @@ pub mod conformance;
 pub mod denylist;
 pub mod erasure;
 pub mod errors;
-mod issue_reveal;
+pub(crate) mod issue_reveal;
 pub(crate) use issue_reveal::path_name;
 pub mod lgtm;
 pub mod memory;
