@@ -1519,6 +1519,7 @@ impl AppStore for MemoryAppStore {
                     next_attempt_at: None,
                     checked_at: None,
                     claimed_until: None,
+                    claim_token: None,
                     issue_plan: None,
                     issue_attempts: 0,
                     issue_retry_at: None,
@@ -2244,10 +2245,13 @@ impl AppStore for MemoryAppStore {
     ) -> Result<Vec<RollbackWatch>> {
         let mut st = self.st();
         let mut due = due_watches(&st, now, per_tenant, limit);
+        let token = Uuid::now_v7();
         for w in &mut due {
             w.claimed_until = Some(until);
+            w.claim_token = Some(token);
             if let Some(row) = st.rollback_watches.get_mut(&(w.tenant_id, w.deployment_id)) {
                 row.claimed_until = Some(until);
+                row.claim_token = Some(token);
             }
         }
         Ok(due)
@@ -2277,13 +2281,20 @@ impl AppStore for MemoryAppStore {
             })
             .cloned()
             .collect();
-        out.sort_by_key(|w| (w.resolved_at, w.deployment_id));
+        // Tenant by tenant (Kimi round 4, finding 2): each tenant's rows ranked by tries, then
+        // age; then every tenant's first row before any tenant's second.
+        out.sort_by_key(|w| (w.issue_attempts, w.resolved_at, w.deployment_id));
         let mut taken: HashMap<TenantId, u32> = HashMap::new();
-        out.retain(|w| {
-            let n = taken.entry(w.tenant_id).or_default();
-            *n += 1;
-            *n <= per_tenant
-        });
+        let mut ranked: Vec<(u32, RollbackWatch)> = out
+            .into_iter()
+            .filter_map(|w| {
+                let n = taken.entry(w.tenant_id).or_default();
+                *n += 1;
+                (*n <= per_tenant).then_some((*n, w))
+            })
+            .collect();
+        ranked.sort_by_key(|(rank, w)| (*rank, w.issue_attempts, w.resolved_at, w.deployment_id));
+        let mut out: Vec<RollbackWatch> = ranked.into_iter().map(|(_, w)| w).collect();
         out.truncate(limit as usize);
         for w in &mut out {
             let delay = issue_retry_delay(w.issue_attempts);
@@ -2301,11 +2312,13 @@ impl AppStore for MemoryAppStore {
         &self,
         tenant: TenantId,
         deployment: Uuid,
+        claim: Option<Uuid>,
         plan: &serde_json::Value,
     ) -> Result<()> {
         let mut st = self.st();
         if let Some(w) = st.rollback_watches.get_mut(&(tenant, deployment))
             && w.state == RollbackWatchState::Watching
+            && w.claim_token == claim
         {
             w.issue_plan = Some(plan.clone());
         }
@@ -2316,11 +2329,13 @@ impl AppStore for MemoryAppStore {
         &self,
         tenant: TenantId,
         deployment: Uuid,
+        claim: Option<Uuid>,
         next_attempt_at: OffsetDateTime,
     ) -> Result<()> {
         let mut st = self.st();
         if let Some(w) = st.rollback_watches.get_mut(&(tenant, deployment))
             && w.state == RollbackWatchState::Watching
+            && w.claim_token == claim
         {
             w.attempts = w.attempts.saturating_add(1);
             w.next_attempt_at = Some(
@@ -2328,6 +2343,7 @@ impl AppStore for MemoryAppStore {
                     .map_or(next_attempt_at, |at| at.max(next_attempt_at)),
             );
             w.claimed_until = None;
+            w.claim_token = None;
         }
         Ok(())
     }
@@ -2336,14 +2352,17 @@ impl AppStore for MemoryAppStore {
         &self,
         tenant: TenantId,
         deployment: Uuid,
+        claim: Option<Uuid>,
         at: OffsetDateTime,
     ) -> Result<()> {
         let mut st = self.st();
         if let Some(w) = st.rollback_watches.get_mut(&(tenant, deployment))
             && w.state == RollbackWatchState::Watching
+            && w.claim_token == claim
         {
             w.checked_at = Some(at);
             w.claimed_until = None;
+            w.claim_token = None;
         }
         Ok(())
     }
@@ -2364,6 +2383,7 @@ impl AppStore for MemoryAppStore {
         &self,
         tenant: TenantId,
         deployment: Uuid,
+        claim: Option<Uuid>,
         crash_count: i32,
         unhealthy_count: i32,
         last_crashed_instance: Option<Uuid>,
@@ -2371,6 +2391,7 @@ impl AppStore for MemoryAppStore {
         let mut st = self.st();
         if let Some(w) = st.rollback_watches.get_mut(&(tenant, deployment))
             && w.state == RollbackWatchState::Watching
+            && w.claim_token == claim
         {
             w.crash_count = crash_count.max(0);
             w.unhealthy_count = unhealthy_count.max(0);
@@ -2383,6 +2404,7 @@ impl AppStore for MemoryAppStore {
         &self,
         tenant: TenantId,
         deployment: Uuid,
+        claim: Option<Uuid>,
         state: RollbackWatchState,
         now: OffsetDateTime,
         reason: Option<&str>,
@@ -2393,7 +2415,7 @@ impl AppStore for MemoryAppStore {
         let Some(w) = st.rollback_watches.get_mut(&(tenant, deployment)) else {
             return Ok(false);
         };
-        if w.state != RollbackWatchState::Watching {
+        if w.state != RollbackWatchState::Watching || w.claim_token != claim {
             return Ok(false);
         }
         w.state = state;

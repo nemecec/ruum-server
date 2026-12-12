@@ -3256,13 +3256,17 @@ impl AppStore for PgAppStore {
         limit: u32,
     ) -> Result<Vec<RollbackWatch>> {
         let mut tx = begin_system(&self.pool).await?;
-        // The update checks the claim again on the row it locks, so a tick of another replica
-        // that picked the same rows gets none of the ones claimed first.
+        // The update checks the whole due rule again on the row it locks (Postgres reads the
+        // row's newest version there), so a tick of another replica that picked the same rows
+        // gets none of the ones claimed or deferred first (Kimi round 4, finding 3). Each claim
+        // gets a new token, which the tick's own writes carry (finding 4).
+        let token = Uuid::now_v7();
         let rows = sqlx::query(sqlx::AssertSqlSafe(format!(
-            "update app_rollback_watches w set claimed_until = $4 \
+            "update app_rollback_watches w set claimed_until = $4, claim_token = $5 \
              from ({DUE_WATCHES}) due \
              where w.tenant_id = due.tenant_id and w.deployment_id = due.deployment_id \
                and w.state = 'watching' \
+               and (w.next_attempt_at is null or w.next_attempt_at <= $1) \
                and (w.claimed_until is null or w.claimed_until <= $1) \
              returning {}",
             ROLLBACK_WATCH_COLUMNS
@@ -3275,6 +3279,7 @@ impl AppStore for PgAppStore {
         .bind(i64::from(per_tenant))
         .bind(i64::from(limit))
         .bind(until)
+        .bind(token)
         .fetch_all(&mut *tx)
         .await?;
         tx.commit().await?;
@@ -3308,9 +3313,10 @@ impl AppStore for PgAppStore {
                      interval '15 minutes') \
              from ( \
                  select tenant_id, deployment_id from ( \
-                     select tenant_id, deployment_id, resolved_at, \
+                     select tenant_id, deployment_id, resolved_at, issue_attempts, \
                             row_number() over ( \
-                                partition by tenant_id order by resolved_at, deployment_id \
+                                partition by tenant_id \
+                                order by issue_attempts, resolved_at, deployment_id \
                             ) as tenant_rank \
                      from app_rollback_watches \
                      where state in ('rolled_back', 'migration_blocked', 'rollback_blocked') \
@@ -3319,7 +3325,7 @@ impl AppStore for PgAppStore {
                        and (issue_retry_at is null or issue_retry_at <= $3) \
                  ) ranked \
                  where tenant_rank <= $4 \
-                 order by resolved_at, deployment_id \
+                 order by tenant_rank, issue_attempts, resolved_at, deployment_id \
                  limit $5 \
              ) due \
              where w.tenant_id = due.tenant_id and w.deployment_id = due.deployment_id \
@@ -3350,16 +3356,19 @@ impl AppStore for PgAppStore {
         &self,
         tenant: TenantId,
         deployment: Uuid,
+        claim: Option<Uuid>,
         plan: &Value,
     ) -> Result<()> {
         let mut tx = begin_tenant(&self.pool, tenant).await?;
         sqlx::query(
             "update app_rollback_watches set issue_plan = $3 \
-             where tenant_id = $1 and deployment_id = $2 and state = 'watching'",
+             where tenant_id = $1 and deployment_id = $2 and state = 'watching' \
+               and claim_token is not distinct from $4",
         )
         .bind(tenant)
         .bind(deployment)
         .bind(plan)
+        .bind(claim)
         .execute(&mut *tx)
         .await?;
         tx.commit().await?;
@@ -3370,6 +3379,7 @@ impl AppStore for PgAppStore {
         &self,
         tenant: TenantId,
         deployment: Uuid,
+        claim: Option<Uuid>,
         next_attempt_at: OffsetDateTime,
     ) -> Result<()> {
         let mut tx = begin_tenant(&self.pool, tenant).await?;
@@ -3377,12 +3387,14 @@ impl AppStore for PgAppStore {
             "update app_rollback_watches \
              set attempts = attempts + 1, \
                  next_attempt_at = greatest(coalesce(next_attempt_at, $3), $3), \
-                 claimed_until = null \
-             where tenant_id = $1 and deployment_id = $2 and state = 'watching'",
+                 claimed_until = null, claim_token = null \
+             where tenant_id = $1 and deployment_id = $2 and state = 'watching' \
+               and claim_token is not distinct from $4",
         )
         .bind(tenant)
         .bind(deployment)
         .bind(next_attempt_at)
+        .bind(claim)
         .execute(&mut *tx)
         .await?;
         tx.commit().await?;
@@ -3393,16 +3405,20 @@ impl AppStore for PgAppStore {
         &self,
         tenant: TenantId,
         deployment: Uuid,
+        claim: Option<Uuid>,
         at: OffsetDateTime,
     ) -> Result<()> {
         let mut tx = begin_tenant(&self.pool, tenant).await?;
         sqlx::query(
-            "update app_rollback_watches set checked_at = $3, claimed_until = null \
-             where tenant_id = $1 and deployment_id = $2 and state = 'watching'",
+            "update app_rollback_watches \
+             set checked_at = $3, claimed_until = null, claim_token = null \
+             where tenant_id = $1 and deployment_id = $2 and state = 'watching' \
+               and claim_token is not distinct from $4",
         )
         .bind(tenant)
         .bind(deployment)
         .bind(at)
+        .bind(claim)
         .execute(&mut *tx)
         .await?;
         tx.commit().await?;
@@ -3431,6 +3447,7 @@ impl AppStore for PgAppStore {
         &self,
         tenant: TenantId,
         deployment: Uuid,
+        claim: Option<Uuid>,
         crash_count: i32,
         unhealthy_count: i32,
         last_crashed_instance: Option<Uuid>,
@@ -3439,13 +3456,15 @@ impl AppStore for PgAppStore {
         sqlx::query(
             "update app_rollback_watches \
              set crash_count = $3, unhealthy_count = $4, last_crashed_instance = $5 \
-             where tenant_id = $1 and deployment_id = $2 and state = 'watching'",
+             where tenant_id = $1 and deployment_id = $2 and state = 'watching' \
+               and claim_token is not distinct from $6",
         )
         .bind(tenant)
         .bind(deployment)
         .bind(crash_count.max(0))
         .bind(unhealthy_count.max(0))
         .bind(last_crashed_instance)
+        .bind(claim)
         .execute(&mut *tx)
         .await?;
         tx.commit().await?;
@@ -3456,6 +3475,7 @@ impl AppStore for PgAppStore {
         &self,
         tenant: TenantId,
         deployment: Uuid,
+        claim: Option<Uuid>,
         state: RollbackWatchState,
         now: OffsetDateTime,
         reason: Option<&str>,
@@ -3467,7 +3487,8 @@ impl AppStore for PgAppStore {
             "update app_rollback_watches \
              set state = $3, resolved_at = $4, reason = $5, issue_node_id = $6, \
                  rolled_back_to_id = $7 \
-             where tenant_id = $1 and deployment_id = $2 and state = 'watching'",
+             where tenant_id = $1 and deployment_id = $2 and state = 'watching' \
+               and claim_token is not distinct from $8",
         )
         .bind(tenant)
         .bind(deployment)
@@ -3476,6 +3497,7 @@ impl AppStore for PgAppStore {
         .bind(reason)
         .bind(issue_node_id.map(|n| n.0))
         .bind(rolled_back_to_id)
+        .bind(claim)
         .execute(&mut *tx)
         .await?;
         tx.commit().await?;
@@ -3507,7 +3529,7 @@ const ROLLBACK_WATCH_COLUMNS: &str = "tenant_id, app_node_id, deployment_id, \
     previous_deployment_id, published_at, watch_until, migrations_applied, state, \
     crash_count, unhealthy_count, last_crashed_instance, resolved_at, reason, \
     issue_node_id, rolled_back_to_id, attempts, next_attempt_at, checked_at, claimed_until, \
-    issue_plan, issue_attempts, issue_retry_at";
+    claim_token, issue_plan, issue_attempts, issue_retry_at";
 
 /// The due watches of [`AppStore::list_active_rollback_watches`] (`$1` now, `$2` per tenant,
 /// `$3` the limit): each tenant's watches checked longest ago first (at most `$2`), then the
@@ -3552,6 +3574,7 @@ fn rollback_watch_row(r: &PgRow) -> Result<RollbackWatch> {
         next_attempt_at: r.try_get("next_attempt_at")?,
         checked_at: r.try_get("checked_at")?,
         claimed_until: r.try_get("claimed_until")?,
+        claim_token: r.try_get("claim_token")?,
         issue_plan: r.try_get("issue_plan")?,
         issue_attempts: r.try_get("issue_attempts")?,
         issue_retry_at: r.try_get("issue_retry_at")?,

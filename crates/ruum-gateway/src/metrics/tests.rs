@@ -373,9 +373,10 @@ fn other_workspaces_never_use_up_a_workspaces_visitors() {
             }
         }
     }
-    // One workspace's budget: another deployment of the first attacker adds no visitor.
+    // One workspace's budget: another deployment of the first attacker adds no good visitor
+    // (only its own server errors, which harm no one else, take the error reserve).
     let extra = key_of(first_attacker.unwrap());
-    m.add_at(extra, fresh(), true, false, t0);
+    m.add_at(extra, fresh(), false, false, t0);
     let sample = |key: Key| {
         m.snapshot()
             .into_iter()
@@ -390,4 +391,104 @@ fn other_workspaces_never_use_up_a_workspaces_visitors() {
     }
     let v = sample(victim);
     assert_eq!((v.sources, v.error_sources), (5, 5));
+}
+
+/// Fills the global visitor budget with other workspaces' visitors (as in
+/// `other_workspaces_never_use_up_a_workspaces_visitors`).
+fn fill_the_global_budget(
+    m: &DeploymentMetrics,
+    t0: OffsetDateTime,
+    fresh: &mut impl FnMut() -> Source,
+) {
+    let deployments = MAX_VISITOR_KEYS_PER_TENANT / MAX_VISITORS_PER_SLOT;
+    for _ in 0..MAX_VISITOR_KEYS / MAX_VISITOR_KEYS_PER_TENANT {
+        let tenant = TenantId::new();
+        for _ in 0..deployments {
+            let key = key_of(tenant);
+            for _ in 0..MAX_VISITORS_PER_SLOT {
+                m.add_at(key, fresh(), false, false, t0);
+            }
+        }
+    }
+}
+
+fn sample_of(m: &DeploymentMetrics, key: Key) -> GatewayMetricSample {
+    m.snapshot()
+        .into_iter()
+        .find(|s| s.deployment_id == key.2)
+        .unwrap()
+}
+
+/// Kimi round 4, finding 1: with the global budget full, a workspace whose earlier good
+/// visitors (of its older deployments and other apps) used up a reserve per workspace still
+/// counts the people of a new deployment: the reserve is per slot.
+#[test]
+fn a_workspaces_earlier_good_visitors_never_hide_a_new_deployments_errors() {
+    let m = DeploymentMetrics::new();
+    let t0 = ruum_core::now();
+    let mut n: u128 = 0;
+    let mut fresh = || {
+        n += 1;
+        Source::Named(n)
+    };
+    fill_the_global_budget(&m, t0, &mut fresh);
+    // The victim's busy older deployments: 100 good visitors on each of three.
+    let victim = TenantId::new();
+    for _ in 0..3 {
+        let older = key_of(victim);
+        for _ in 0..RESERVED_VISITOR_KEYS_PER_SLOT {
+            m.add_at(older, fresh(), false, false, t0);
+        }
+        let o = sample_of(&m, older);
+        assert_eq!((o.sources, o.error_sources), (100, 0));
+    }
+    // The new deployment: five people get server errors.
+    let new = key_of(victim);
+    for _ in 0..5 {
+        m.add_at(new, fresh(), true, false, t0);
+    }
+    let v = sample_of(&m, new);
+    assert_eq!((v.sources, v.error_sources), (5, 5));
+}
+
+/// Kimi round 4, finding 1: a new deployment whose own first visitors were good (its reserve
+/// is used up) still counts the people who then get server errors, up to the error reserve.
+#[test]
+fn a_new_deployments_own_good_visitors_never_hide_its_errors() {
+    let m = DeploymentMetrics::new();
+    let t0 = ruum_core::now();
+    let mut n: u128 = 0;
+    let mut fresh = || {
+        n += 1;
+        Source::Named(n)
+    };
+    fill_the_global_budget(&m, t0, &mut fresh);
+    let new = key_of(TenantId::new());
+    for _ in 0..RESERVED_VISITOR_KEYS_PER_SLOT + 50 {
+        m.add_at(new, fresh(), false, false, t0);
+    }
+    let v = sample_of(&m, new);
+    assert_eq!(
+        (v.sources, v.error_sources),
+        (RESERVED_VISITOR_KEYS_PER_SLOT as u64, 0),
+        "good visitors past the reserve are not counted"
+    );
+    for _ in 0..5 {
+        m.add_at(new, fresh(), true, false, t0);
+    }
+    let v = sample_of(&m, new);
+    assert_eq!((v.sources, v.error_sources), (105, 5));
+    // The error reserve is bounded.
+    for _ in 0..100 {
+        m.add_at(new, fresh(), false, true, t0);
+    }
+    let v = sample_of(&m, new);
+    assert_eq!(
+        v.error_sources, RESERVED_ERROR_VISITORS_PER_SLOT,
+        "the error reserve has a bound"
+    );
+    assert_eq!(
+        v.sources,
+        RESERVED_VISITOR_KEYS_PER_SLOT as u64 + RESERVED_ERROR_VISITORS_PER_SLOT
+    );
 }

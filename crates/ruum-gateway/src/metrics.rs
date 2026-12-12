@@ -58,11 +58,25 @@ pub const MAX_VISITOR_KEYS: usize = 200_000;
 /// Distinct visitors kept for the deployments of one workspace, so one workspace (with many
 /// partner keys, say) never fills the budget of all (Kimi round 3, finding 1).
 pub const MAX_VISITOR_KEYS_PER_TENANT: usize = 20_000;
-/// Distinct visitors that every workspace may keep even when [`MAX_VISITOR_KEYS`] is reached,
-/// so other workspaces filling the budget never hide its visitors with a server error. The
-/// extra memory is bounded by this times [`MAX_TRACKED_DEPLOYMENTS`] (at most one workspace
-/// per deployment): about a million keys of 17 bytes.
-pub const RESERVED_VISITOR_KEYS_PER_TENANT: usize = 100;
+/// Distinct visitors that every deployment's current slot may keep even when
+/// [`MAX_VISITOR_KEYS`] is reached, so other workspaces filling the budget never hide the
+/// visitors of a new deployment. Per slot, not per workspace: a workspace's visitors of its
+/// older deployments or other apps never use up a new deployment's share (Kimi round 4,
+/// finding 1). The workspace's own budget ([`MAX_VISITOR_KEYS_PER_TENANT`]) still applies. The
+/// extra memory is bounded by this times [`MAX_TRACKED_DEPLOYMENTS`]: about a million keys of
+/// 17 bytes.
+pub const RESERVED_VISITOR_KEYS_PER_SLOT: usize = 100;
+/// Visitors with a counted server error that every deployment's current slot may keep beyond
+/// all budgets but the slot's own ([`MAX_VISITORS_PER_SLOT`]), so neither other workspaces nor
+/// the workspace's own good visitors (of this deployment, its older ones or its other apps) hide
+/// a real outage: the rule needs only [`ruum_core::apps::rollback::DEFAULT_MIN_ERROR_VISITORS`]
+/// (Kimi round 4, finding 1). Only admitted people and partner keys of the deployment's own
+/// workspace can get there, and only with a server error of the deployment itself. When the
+/// budgets are full this counts error visitors that good visitors past the reserve are not:
+/// the share can then come out larger than it is (accepted: it takes at least the floor of
+/// real error visitors, and the share of the hour before still has to be beaten). The extra
+/// memory is bounded by this times [`MAX_TRACKED_DEPLOYMENTS`].
+pub const RESERVED_ERROR_VISITORS_PER_SLOT: u64 = 20;
 /// Ended slots that wait to be sent, per deployment; older ones are dropped.
 pub const MAX_ENDED_SLOTS: usize = 8;
 /// A slot that the core did not take for this long is dropped (the core ignores it anyway).
@@ -349,9 +363,12 @@ impl DeploymentMetrics {
             }
             Source::Named(id) => {
                 let mine = tenant_keys.get(&key.0).copied().unwrap_or(0);
-                let room = slot.named.len() < MAX_VISITORS_PER_SLOT
-                    && mine < MAX_VISITOR_KEYS_PER_TENANT
-                    && (*keys < MAX_VISITOR_KEYS || mine < RESERVED_VISITOR_KEYS_PER_TENANT);
+                let in_slot = slot.named.len() < MAX_VISITORS_PER_SLOT;
+                let budget = mine < MAX_VISITOR_KEYS_PER_TENANT
+                    && (*keys < MAX_VISITOR_KEYS
+                        || slot.named.len() < RESERVED_VISITOR_KEYS_PER_SLOT);
+                let error_reserve = error && slot.error_named < RESERVED_ERROR_VISITORS_PER_SLOT;
+                let room = in_slot && (budget || error_reserve);
                 match slot.named.get_mut(&id) {
                     Some(had_error) => {
                         if error && !*had_error {

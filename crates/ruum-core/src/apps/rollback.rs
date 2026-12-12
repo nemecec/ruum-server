@@ -49,6 +49,13 @@
 //! - One event of the crash or health rule rolls back (thresholds of 1): a visitor who can make
 //!   the new version exit (an input that crashes it or uses up its memory) or fail its health
 //!   checks (a load spike) forces a rollback, also when the old version has the same bug.
+//! - When other workspaces fill the gateway's visitor budget, a deployment's slot still counts
+//!   its first 100 visitors and up to 20 visitors with a server error past that
+//!   (`ruum-gateway` `metrics.rs`), so an outage is never hidden; the share of visitors with an
+//!   error can then come out larger than it is (it still needs five real error visitors and
+//!   more than `error_rate_factor` times the share of the hour before).
+//! - Issue retries go tenant by tenant, fewest tries first: a tenant's lost issue waits at most
+//!   until the rows of other tenants with fewer or as many tries have had one more try.
 //! - In every case the only impact is that the previous version goes live again and an issue
 //!   is opened.
 //!
@@ -443,6 +450,7 @@ async fn check_runtime_signals(
                 .update_rollback_watch_signals(
                     watch.tenant_id,
                     watch.deployment_id,
+                    watch.claim_token,
                     crashes,
                     watch.unhealthy_count,
                     Some(id.0),
@@ -459,6 +467,7 @@ async fn check_runtime_signals(
                     .update_rollback_watch_signals(
                         watch.tenant_id,
                         watch.deployment_id,
+                        watch.claim_token,
                         watch.crash_count,
                         unhealthy,
                         watch.last_crashed_instance,
@@ -475,6 +484,7 @@ async fn check_runtime_signals(
                     .update_rollback_watch_signals(
                         watch.tenant_id,
                         watch.deployment_id,
+                        watch.claim_token,
                         watch.crash_count,
                         0,
                         watch.last_crashed_instance,
@@ -578,7 +588,11 @@ pub async fn evaluate_watch(
     else {
         return Ok(WatchOutcome::Superseded);
     };
-    if fresh_watch.state != RollbackWatchState::Watching {
+    // Another tick took the watch after this tick's claim ran out (this one stalled): that
+    // tick decides, and this one stops before the release (Kimi round 4, finding 4).
+    if fresh_watch.state != RollbackWatchState::Watching
+        || fresh_watch.claim_token != watch.claim_token
+    {
         return Ok(WatchOutcome::Superseded);
     }
     let Some(prev_dep) = store
@@ -606,7 +620,7 @@ pub async fn evaluate_watch(
         );
         // The plan of the issue is stored while the watch still watches, so a later try at the
         // issue tells the same story (Kimi round 3, finding 4).
-        plan.store(services, &fresh_watch).await?;
+        plan.store(services, watch).await?;
         // The watch is resolved first: a release since the first read (a person's, or another
         // replica's rollback) superseded it in its own transaction, and then no issue is opened
         // (Kimi finding 10).
@@ -614,6 +628,7 @@ pub async fn evaluate_watch(
             .resolve_rollback_watch(
                 tenant,
                 watch.deployment_id,
+                watch.claim_token,
                 RollbackWatchState::MigrationBlocked,
                 now,
                 Some(&summary),
@@ -641,7 +656,7 @@ pub async fn evaluate_watch(
         Some(&trigger),
         &fresh_watch,
     );
-    rolled_back_plan.store(services, &fresh_watch).await?;
+    rolled_back_plan.store(services, watch).await?;
     let (error_rate_before, error_rate_after) = trigger.error_rates();
     let released = services
         .apps
@@ -702,11 +717,12 @@ pub async fn evaluate_watch(
         Some(&trigger),
         &fresh_watch,
     );
-    plan.store(services, &fresh_watch).await?;
+    plan.store(services, watch).await?;
     if !store
         .resolve_rollback_watch(
             tenant,
             watch.deployment_id,
+            watch.claim_token,
             RollbackWatchState::RollbackBlocked,
             now,
             Some(&reason),
@@ -752,6 +768,7 @@ async fn resolve(
         .resolve_rollback_watch(
             watch.tenant_id,
             watch.deployment_id,
+            watch.claim_token,
             state,
             now,
             None,
@@ -933,14 +950,20 @@ impl IssuePlan {
         Some(plan)
     }
 
-    /// Stores the plan on the watch while it still watches.
+    /// Stores the plan on the watch while it still watches and the tick's claim on it holds
+    /// (`watch` is the watch as the tick claimed it).
     async fn store(&self, services: &Services, watch: &RollbackWatch) -> Result<()> {
         let value = serde_json::to_value(self)
             .map_err(|e| Error::Internal(format!("the issue plan: {e}")))?;
         services
             .apps
             .store()
-            .set_rollback_watch_plan(watch.tenant_id, watch.deployment_id, &value)
+            .set_rollback_watch_plan(
+                watch.tenant_id,
+                watch.deployment_id,
+                watch.claim_token,
+                &value,
+            )
             .await
     }
 }
@@ -1133,6 +1156,7 @@ async fn after_failure(
             .resolve_rollback_watch(
                 watch.tenant_id,
                 watch.deployment_id,
+                watch.claim_token,
                 RollbackWatchState::RollbackBlocked,
                 now,
                 Some(&reason),
@@ -1152,7 +1176,12 @@ async fn after_failure(
     // moves `next_attempt_at` later.
     let delay = (RETRY_DELAY * attempts).min(MAX_RETRY_DELAY);
     store
-        .defer_rollback_watch(watch.tenant_id, watch.deployment_id, now + delay)
+        .defer_rollback_watch(
+            watch.tenant_id,
+            watch.deployment_id,
+            watch.claim_token,
+            now + delay,
+        )
         .await?;
     Ok(false)
 }
@@ -1192,7 +1221,7 @@ async fn check_one(
                 outcome,
                 WatchOutcome::StillWatching | WatchOutcome::Disabled
             ) && let Err(e) = store
-                .touch_rollback_watch(watch.tenant_id, watch.deployment_id, now)
+                .touch_rollback_watch(watch.tenant_id, watch.deployment_id, watch.claim_token, now)
                 .await
             {
                 // Only the order of the next tick depends on it; the claim runs out.

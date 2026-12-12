@@ -3296,6 +3296,7 @@ pub(crate) async fn gateway_metrics_and_rollback_watches_stay_in_their_tenant(h:
         !s.resolve_rollback_watch(
             b,
             d2_id,
+            None,
             RollbackWatchState::Passed,
             crate::now(),
             None,
@@ -3534,14 +3535,14 @@ pub(crate) async fn gateway_metrics_and_rollback_watches_stay_in_their_tenant(h:
     assert!(due(now).await);
     // The store adds each try, and the next try only moves later (an earlier one, of a slower
     // replica, never shortens it).
-    s.defer_rollback_watch(a, d2_id, now + time::Duration::minutes(2))
+    s.defer_rollback_watch(a, d2_id, None, now + time::Duration::minutes(2))
         .await
         .unwrap();
-    s.defer_rollback_watch(a, d2_id, now + time::Duration::minutes(1))
+    s.defer_rollback_watch(a, d2_id, None, now + time::Duration::minutes(1))
         .await
         .unwrap();
     // Tenant B cannot defer tenant A's watch.
-    s.defer_rollback_watch(b, d2_id, now + time::Duration::hours(9))
+    s.defer_rollback_watch(b, d2_id, None, now + time::Duration::hours(9))
         .await
         .unwrap();
     let w = s.get_rollback_watch(a, d2_id).await.unwrap().unwrap();
@@ -3601,7 +3602,7 @@ pub(crate) async fn gateway_metrics_and_rollback_watches_stay_in_their_tenant(h:
 
     // Update runtime signals on the watch.
     let inst = Uuid::now_v7();
-    s.update_rollback_watch_signals(a, d2_id, 1, 2, Some(inst))
+    s.update_rollback_watch_signals(a, d2_id, None, 1, 2, Some(inst))
         .await
         .unwrap();
     let w = s.get_rollback_watch(a, d2_id).await.unwrap().unwrap();
@@ -3669,7 +3670,7 @@ pub(crate) async fn gateway_metrics_and_rollback_watches_stay_in_their_tenant(h:
             .is_none()
     );
     // The issue plan is stored only while the watch watches.
-    s.set_rollback_watch_plan(a, d2_id, &serde_json::json!({"kind": "gave_up"}))
+    s.set_rollback_watch_plan(a, d2_id, None, &serde_json::json!({"kind": "gave_up"}))
         .await
         .unwrap();
     assert_eq!(
@@ -3782,8 +3783,8 @@ pub(crate) async fn rollback_watches_are_taken_fairly(h: &dyn Harness) {
     assert_eq!(listed(10).await.len(), 4);
 
     // A checked watch goes behind the ones not checked since. Tenant b cannot touch a's watch.
-    s.touch_rollback_watch(a, mine[0], now).await.unwrap();
-    s.touch_rollback_watch(b, mine[1], now).await.unwrap();
+    s.touch_rollback_watch(a, mine[0], None, now).await.unwrap();
+    s.touch_rollback_watch(b, mine[1], None, now).await.unwrap();
     let w = s.get_rollback_watch(a, mine[0]).await.unwrap().unwrap();
     assert_eq!(
         w.checked_at.map(|t| t.unix_timestamp()),
@@ -3813,11 +3814,16 @@ pub(crate) async fn rollback_watches_are_taken_fairly(h: &dyn Harness) {
             .collect::<Vec<Uuid>>()
     };
     let until = now + time::Duration::minutes(6);
-    let one = ours(
-        s.claim_rollback_watches(now, until, 10, 10_000)
-            .await
-            .unwrap(),
-    );
+    let claimed = s
+        .claim_rollback_watches(now, until, 10, 10_000)
+        .await
+        .unwrap();
+    let token = claimed
+        .iter()
+        .find(|w| w.tenant_id == a)
+        .and_then(|w| w.claim_token);
+    assert!(token.is_some());
+    let one = ours(claimed);
     assert_eq!(one.len(), 4, "{one:?}");
     let other = ours(
         s.claim_rollback_watches(now, until, 10, 10_000)
@@ -3831,8 +3837,11 @@ pub(crate) async fn rollback_watches_are_taken_fairly(h: &dyn Harness) {
         w.claimed_until.map(|t| t.unix_timestamp()),
         Some(until.unix_timestamp())
     );
-    s.touch_rollback_watch(a, mine[2], now).await.unwrap();
-    s.defer_rollback_watch(b, theirs, now).await.unwrap();
+    assert_eq!(w.claim_token, token);
+    s.touch_rollback_watch(a, mine[2], token, now)
+        .await
+        .unwrap();
+    s.defer_rollback_watch(b, theirs, token, now).await.unwrap();
     let back = listed(10).await;
     assert!(
         back.contains(&mine[2]) && back.contains(&theirs) && back.len() == 2,
@@ -3872,6 +3881,185 @@ pub(crate) async fn run_all(h: &dyn Harness) {
     moved_pages_change_one_address_at_a_time(h).await;
     gateway_metrics_and_rollback_watches_stay_in_their_tenant(h).await;
     rollback_watches_are_taken_fairly(h).await;
+    a_claim_that_ran_out_changes_nothing(h).await;
+    issue_retries_take_every_tenant_in_turn(h).await;
+}
+
+/// Kimi round 4, finding 4: a tick whose claim ran out (it stalled past the lease) and that
+/// another tick took over changes nothing with its writes: not the signals, the plan, the
+/// check, the try count, the claim or the state. The tick that holds the claim still can.
+pub(crate) async fn a_claim_that_ran_out_changes_nothing(h: &dyn Harness) {
+    let s = h.store();
+    let (a, ua) = h.tenant().await;
+    let watched = watched_publish(h, a, ua).await;
+    let now = crate::now();
+    let lease = time::Duration::minutes(6);
+    let token_of = |ws: Vec<RollbackWatch>| {
+        ws.into_iter()
+            .find(|w| w.tenant_id == a && w.deployment_id == watched)
+            .and_then(|w| w.claim_token)
+            .expect("claimed")
+    };
+    let stale = token_of(
+        s.claim_rollback_watches(now, now + lease, 10, 10_000)
+            .await
+            .unwrap(),
+    );
+    // The first tick stalls; its claim runs out and another tick takes the watch.
+    let later = now + lease;
+    let fresh = token_of(
+        s.claim_rollback_watches(later, later + lease, 10, 10_000)
+            .await
+            .unwrap(),
+    );
+    assert_ne!(stale, fresh);
+    let before = s.get_rollback_watch(a, watched).await.unwrap().unwrap();
+    assert_eq!(before.claim_token, Some(fresh));
+
+    // The stalled tick wakes up: every write of its own is refused.
+    for claim in [Some(stale), None] {
+        s.update_rollback_watch_signals(a, watched, claim, 7, 7, Some(Uuid::now_v7()))
+            .await
+            .unwrap();
+        s.set_rollback_watch_plan(a, watched, claim, &serde_json::json!({"kind": "gave_up"}))
+            .await
+            .unwrap();
+        s.touch_rollback_watch(a, watched, claim, later)
+            .await
+            .unwrap();
+        s.defer_rollback_watch(a, watched, claim, later + time::Duration::hours(1))
+            .await
+            .unwrap();
+        assert!(
+            !s.resolve_rollback_watch(
+                a,
+                watched,
+                claim,
+                RollbackWatchState::Passed,
+                later,
+                None,
+                None,
+                None,
+            )
+            .await
+            .unwrap()
+        );
+    }
+    let after = s.get_rollback_watch(a, watched).await.unwrap().unwrap();
+    assert_eq!(after, before, "a stale claim changed the watch");
+
+    // The tick that holds the claim records its result, and that ends the claim.
+    s.update_rollback_watch_signals(a, watched, Some(fresh), 1, 0, None)
+        .await
+        .unwrap();
+    s.touch_rollback_watch(a, watched, Some(fresh), later)
+        .await
+        .unwrap();
+    let w = s.get_rollback_watch(a, watched).await.unwrap().unwrap();
+    assert_eq!(w.crash_count, 1);
+    assert_eq!((w.claimed_until, w.claim_token), (None, None));
+    // An unclaimed watch takes the writes of a caller without a claim (and only those).
+    s.defer_rollback_watch(a, watched, Some(stale), later)
+        .await
+        .unwrap();
+    assert_eq!(
+        s.get_rollback_watch(a, watched)
+            .await
+            .unwrap()
+            .unwrap()
+            .attempts,
+        0
+    );
+    assert!(
+        s.resolve_rollback_watch(
+            a,
+            watched,
+            None,
+            RollbackWatchState::Passed,
+            later,
+            None,
+            None,
+            None,
+        )
+        .await
+        .unwrap()
+    );
+}
+
+/// Kimi round 4, finding 2: many tenants whose resolved watches never get an issue cannot keep
+/// another tenant's row out of the issue retries. Each tick takes every tenant's first row
+/// before any tenant's second, so with ten such tenants (two rows each would fill a tick of
+/// twenty, oldest first) a newer row of an eleventh tenant is still taken.
+pub(crate) async fn issue_retries_take_every_tenant_in_turn(h: &dyn Harness) {
+    let s = h.store();
+    // A window of its own, far from the other tests' rows.
+    let base = crate::now() - time::Duration::days(30);
+    let mut hostile = Vec::new();
+    for t in 0..10i64 {
+        let (tenant, user) = h.tenant().await;
+        hostile.push(tenant);
+        for r in 0..3i64 {
+            let id = watched_publish(h, tenant, user).await;
+            assert!(
+                s.resolve_rollback_watch(
+                    tenant,
+                    id,
+                    None,
+                    RollbackWatchState::RollbackBlocked,
+                    base + time::Duration::seconds(t * 3 + r),
+                    Some("the rollback failed on the server"),
+                    None,
+                    None,
+                )
+                .await
+                .unwrap()
+            );
+        }
+    }
+    let (victim, vu) = h.tenant().await;
+    let mine = watched_publish(h, victim, vu).await;
+    assert!(
+        s.resolve_rollback_watch(
+            victim,
+            mine,
+            None,
+            RollbackWatchState::RollbackBlocked,
+            base + time::Duration::minutes(10),
+            Some("the rollback failed on the server"),
+            None,
+            None,
+        )
+        .await
+        .unwrap()
+    );
+    let window = (
+        base - time::Duration::seconds(1),
+        base + time::Duration::hours(1),
+    );
+    let at = window.1;
+    let taken = s
+        .claim_rollback_issue_retries(window.0, window.1, at, 2, 20)
+        .await
+        .unwrap();
+    assert_eq!(taken.len(), 20, "{taken:?}");
+    assert!(
+        taken
+            .iter()
+            .any(|w| w.tenant_id == victim && w.deployment_id == mine),
+        "the newer row of the eleventh tenant was kept out"
+    );
+    for t in &hostile {
+        let n = taken.iter().filter(|w| w.tenant_id == *t).count();
+        assert!((1..=2).contains(&n), "{n} rows of one tenant");
+    }
+    // The rows taken back off; at the same time the next tick takes the rest, fewest tries
+    // first.
+    let next = s
+        .claim_rollback_issue_retries(window.0, window.1, at, 2, 20)
+        .await
+        .unwrap();
+    assert!(next.iter().all(|w| w.issue_attempts == 1), "{next:?}");
+    assert!(!next.iter().any(|w| w.tenant_id == victim));
 }
 
 #[cfg(test)]
@@ -4375,6 +4563,91 @@ pub(crate) mod tests {
             pool,
         };
         run_all(&h).await;
+    }
+
+    /// Kimi round 4, finding 3: a tick of another replica that picked a watch before this one
+    /// deferred it (a failed try: `next_attempt_at` later) and waited for the row lock claims
+    /// nothing. The update checks the whole due rule again on the newest row version. The test
+    /// holds the row lock, lets the claim pick the row and wait for it, defers the watch, and
+    /// lets go.
+    #[sqlx::test(migrations = "../../migrations")]
+    async fn postgres_a_claim_checks_a_deferral_made_meanwhile(pool: sqlx::PgPool) {
+        let h = Pg {
+            store: PgAppStore::new(pool.clone()),
+            pool: pool.clone(),
+        };
+        let (a, ua) = h.tenant().await;
+        let watched = watched_publish(&h, a, ua).await;
+        let now = crate::now();
+
+        let mut holder = pool.begin().await.unwrap();
+        sqlx::query("set local ruum.system = 'on'")
+            .execute(&mut *holder)
+            .await
+            .unwrap();
+        sqlx::query(
+            "select 1 from app_rollback_watches \
+             where tenant_id = $1 and deployment_id = $2 for update",
+        )
+        .bind(a)
+        .bind(watched)
+        .execute(&mut *holder)
+        .await
+        .unwrap();
+
+        let other = PgAppStore::new(pool.clone());
+        let claim = tokio::spawn(async move {
+            other
+                .claim_rollback_watches(now, now + time::Duration::minutes(6), 10, 10_000)
+                .await
+                .unwrap()
+        });
+        // Wait until the claim waits for the row lock.
+        let mut waiting = false;
+        for _ in 0..200 {
+            let n: i64 = sqlx::query_scalar(
+                "select count(*) from pg_stat_activity \
+                 where datname = current_database() and wait_event_type = 'Lock' \
+                   and query like 'update app_rollback_watches w set claimed_until%'",
+            )
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+            if n > 0 {
+                waiting = true;
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+        assert!(waiting, "the claim never waited for the row lock");
+
+        // Meanwhile this replica's try failed: the watch waits five minutes.
+        sqlx::query(
+            "update app_rollback_watches \
+             set attempts = attempts + 1, next_attempt_at = $3, claimed_until = null, \
+                 claim_token = null \
+             where tenant_id = $1 and deployment_id = $2",
+        )
+        .bind(a)
+        .bind(watched)
+        .bind(now + time::Duration::minutes(5))
+        .execute(&mut *holder)
+        .await
+        .unwrap();
+        holder.commit().await.unwrap();
+
+        let claimed = claim.await.unwrap();
+        assert!(
+            !claimed.iter().any(|w| w.deployment_id == watched),
+            "a deferred watch was claimed: {claimed:?}"
+        );
+        let w = h
+            .store()
+            .get_rollback_watch(a, watched)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!((w.attempts, w.claim_token), (1, None));
     }
 
     /// Kimi re-check 5 of ADDR-1: the previous release's purge does not clear a moved page's

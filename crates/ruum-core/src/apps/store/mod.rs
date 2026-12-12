@@ -439,6 +439,9 @@ pub struct RollbackWatch {
     /// A tick of the watcher took the watch until this time; other ticks leave it alone
     /// (Kimi round 3, finding 3).
     pub claimed_until: Option<OffsetDateTime>,
+    /// The claim's token: the watcher's writes of that tick carry it, so a tick whose claim
+    /// ran out (another tick took the watch) changes nothing (Kimi round 4, finding 4).
+    pub claim_token: Option<Uuid>,
     /// What the watch's issue says, stored before the watch is resolved, so a later try at a
     /// lost issue opens the same issue (card W-3c, `rollback::IssuePlan`).
     pub issue_plan: Option<serde_json::Value>,
@@ -1771,9 +1774,10 @@ pub trait AppStore: Send + Sync {
     ) -> Result<Vec<RollbackWatch>>;
 
     /// The watches [`AppStore::list_active_rollback_watches`] would answer, claimed for one tick
-    /// until `until` (`claimed_until`) in the same statement: a tick of another server replica
-    /// does not get them while the claim holds (platform job). A watch that another tick
-    /// claimed meanwhile is not returned.
+    /// until `until` (`claimed_until`) with a new `claim_token` in the same statement: a tick
+    /// of another server replica does not get them while the claim holds (platform job). The
+    /// whole due rule is checked again on each row the statement locks, so a watch that another
+    /// tick claimed or deferred meanwhile is not returned (Kimi round 4, finding 3).
     async fn claim_rollback_watches(
         &self,
         now: OffsetDateTime,
@@ -1784,8 +1788,11 @@ pub trait AppStore: Send + Sync {
 
     /// Resolved watches that should have an issue (`rolled_back`, `migration_blocked`,
     /// `rollback_blocked`) but have none, resolved in `[after, before)`, whose next try is due
-    /// at `now` (`issue_retry_at`): the earliest first, at most `per_tenant` of one tenant and
-    /// `limit` in all (platform job). Each returned watch is claimed in the same statement: one
+    /// at `now` (`issue_retry_at`): at most `per_tenant` of one tenant and `limit` in all
+    /// (platform job). The rows are taken tenant by tenant: first every tenant's first row, then
+    /// every tenant's second, and so on; within that the fewest tries first, then the earliest.
+    /// So however many tenants hold rows that never get an issue, a tenant with a due row is
+    /// never kept out by them for long: each pick adds a try (Kimi round 4, finding 2). Each returned watch is claimed in the same statement: one
     /// more `issue_attempts`, and `issue_retry_at` one minute later, doubled per try, at most 15
     /// minutes (Kimi round 2, finding 6; round 3, finding 2).
     async fn claim_rollback_issue_retries(
@@ -1798,29 +1805,40 @@ pub trait AppStore: Send + Sync {
     ) -> Result<Vec<RollbackWatch>>;
 
     /// Stores the issue plan of an active (`watching`) watch, before it is resolved.
+    ///
+    /// `claim` is the `claim_token` of the watch the caller evaluated (`None` for a watch that
+    /// no tick claimed): the watcher's writes change the watch only while its token is still
+    /// the stored one, so a tick whose claim ran out and that another tick took over changes
+    /// nothing (Kimi round 4, finding 4). The same holds for [`Self::defer_rollback_watch`],
+    /// [`Self::touch_rollback_watch`], [`Self::update_rollback_watch_signals`] and
+    /// [`Self::resolve_rollback_watch`].
     async fn set_rollback_watch_plan(
         &self,
         tenant: TenantId,
         deployment: Uuid,
+        claim: Option<Uuid>,
         plan: &serde_json::Value,
     ) -> Result<()>;
 
     /// Records a failed evaluation or rollback try of an active watch: one more `attempts`
     /// (added in the store, so a try of another replica is never overwritten), and the time
-    /// before which the watcher leaves it alone (it only moves later). Ends the tick's claim.
+    /// before which the watcher leaves it alone (it only moves later). Ends the tick's claim
+    /// (only while `claim` holds).
     async fn defer_rollback_watch(
         &self,
         tenant: TenantId,
         deployment: Uuid,
+        claim: Option<Uuid>,
         next_attempt_at: OffsetDateTime,
     ) -> Result<()>;
 
     /// Records that an active watch was evaluated at `at` and still watches (`checked_at`).
-    /// Ends the tick's claim.
+    /// Ends the tick's claim (only while `claim` holds).
     async fn touch_rollback_watch(
         &self,
         tenant: TenantId,
         deployment: Uuid,
+        claim: Option<Uuid>,
         at: OffsetDateTime,
     ) -> Result<()>;
 
@@ -1831,23 +1849,27 @@ pub trait AppStore: Send + Sync {
         deployment: Uuid,
     ) -> Result<Option<RollbackWatch>>;
 
-    /// Updates crash and unhealthy-check observations on an active (`watching`) rollback watch.
+    /// Updates crash and unhealthy-check observations on an active (`watching`) rollback watch
+    /// (only while `claim` holds).
+    #[allow(clippy::too_many_arguments)]
     async fn update_rollback_watch_signals(
         &self,
         tenant: TenantId,
         deployment: Uuid,
+        claim: Option<Uuid>,
         crash_count: i32,
         unhealthy_count: i32,
         last_crashed_instance: Option<Uuid>,
     ) -> Result<()>;
 
     /// Transitions an active (`watching`) rollback watch to a terminal state. Returns `true`
-    /// iff the row was still `watching` and updated.
+    /// iff the row was still `watching`, `claim` still held, and the row was updated.
     #[allow(clippy::too_many_arguments)]
     async fn resolve_rollback_watch(
         &self,
         tenant: TenantId,
         deployment: Uuid,
+        claim: Option<Uuid>,
         state: RollbackWatchState,
         now: OffsetDateTime,
         reason: Option<&str>,

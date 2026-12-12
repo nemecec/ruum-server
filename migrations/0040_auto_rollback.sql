@@ -20,7 +20,8 @@
 --    active for 15 minutes after `published_at`. Tracks runtime crash and unhealthy-check
 --    observations, failed tries with a back-off (`attempts`, `next_attempt_at`), the last check
 --    (`checked_at`: the watches checked longest ago go first), the claim of one watcher tick
---    (`claimed_until`, so two server replicas never evaluate one watch at once), and records
+--    (`claimed_until`, so two server replicas never evaluate one watch at once; `claim_token`,
+--    so a tick whose claim ran out changes nothing after another tick took the watch), and records
 --    the final outcome (`rolled_back`, `migration_blocked`, `rollback_blocked`, `passed`,
 --    `superseded`) so each publish is acted on at most once across all server replicas. A resolved watch without its issue gets the issue
 --    on a later try (`issue_plan` says what it says, `issue_attempts` and `issue_retry_at` back
@@ -85,6 +86,7 @@ create table app_rollback_watches (
     next_attempt_at         timestamptz,
     checked_at              timestamptz,
     claimed_until           timestamptz,
+    claim_token             uuid,
     issue_plan              jsonb,
     issue_attempts          integer not null default 0 check (issue_attempts >= 0),
     issue_retry_at          timestamptz,
