@@ -648,6 +648,32 @@ publish with the hour before; above `auto_rollback.error_rate_factor` (default 3
 it publishes the previous live deployment and writes `app.rolled_back` (reason `error_rate`, actor
 the app), then tells the session (step 5) and opens an issue.
 
+**Automatic rollback as built (W-3c, run 31)**: a forward publish of an app that already had a
+live deployment records a watch (`app_rollback_watches`, migration 0040) for the 15 minutes after
+it; first publishes and rollbacks are never watched, so rollbacks cannot ping-pong. A watcher in
+`ruum-server` (`apps/rollback.rs`, every 15 s, one claim per watch across replicas with a claim
+token that every write of the tick must hold) reads three server-side signals: the gateway's
+`5xx` answers, counted **per visitor** in `app_gateway_metrics` (reported by `ruum-gateway` on its
+internal route; a visitor is a person the workspace admitted or a partner key, and all anonymous
+visitors and signed-in outsiders together are one visitor; a request with a body never counts a
+gateway timeout or broken answer; `4xx`, the gateway's own capacity `503`s and browser events
+never count), crashes the app caused (an exit with any code or out of memory; never `Killed` or
+`TimedOut`) and failed health checks. The `5xx` rule needs at least 5 visitors with a server error,
+a share above 1 % and at least `error_rate_factor` times the share of the hour before; the visitors
+of a window are the largest count of one gateway's slot, so replicas do not lower the floor. One
+crash or one `Unhealthy` reading rolls back (reason `failed_check` for a failed check). When the
+new release, or a release after the previous deployment, applied migrations, the watcher never
+switches back: it marks the watch `migration_blocked` and opens an issue. Otherwise it publishes
+the previous deployment under the app's live switch as the app (actor `{kind: app}`), writes
+`app.rolled_back`, stops the broken instance and opens an issue. The release runs as a task of its
+own that renews its hold every 5 minutes, has a time limit of 15 minutes up to its final write
+(`AUTO_RELEASE_TIMEOUT`) and records its own failure; failed tries back off, and no automatic
+release starts more than 30 minutes after the end of a watch (`RELEASE_DEADLINE`; the watch is
+then given up as `rollback_blocked` with an issue). A change of `auto_rollback` in
+`updateAppSettings` waits for a running publish or rollback (the live switch) and answers `409
+conflict` with `retry_after` after 30 seconds. Accepted limits and numbers: backlog W3C-D1,
+W3C-D2, P-210; database-level timeouts T-247.
+
 **The actor of platform actions** (review R14): the automatic rollback, monitoring issues, preview
 expiry, scheduled rotation and the regression check have the app as actor (`{kind: app, id: <app
 node>}`), `on_behalf_of` null, the reason in `data`.
@@ -1446,6 +1472,8 @@ May change:  crates/ruum-core/src/apps/rollback.rs (new).
 Done when:   it fires on a scripted burst of 5xx; it never fires on browser events (a forged
              error burst through /.ruum/v1/telemetry changes nothing); it writes app.rolled_back
              with the app as actor and opens an issue.
+             Built (run 31, migration 0040): "Automatic rollback as built (W-3c, run
+             31)" under "Deploy, publish, roll back"; the contract text is W3C-1.
 After:       W-3a, O-2, X-1, G-1b
 ```
 
@@ -2095,6 +2123,33 @@ M-2b and a person, P-173). **M4 reports**: **done, 8 of 8 parts** (X-1, X-2, G-2
 U-4a, G-4 and now **U-4b** merged). Every part is built and tested on its own; the milestone's
 test "file a report and fix the issue" has not yet run end to end with a real gateway (the
 browser tests intercept the gateway paths; T-241), and the widget switch stays off (P-204).
+
+Choices of run 31 (W-3c, V-1b; provisional, `docs/digests/2026-12-15-run31.md`):
+
+- **Migration 0040** (`0040_auto_rollback.sql`, W-3c): two new tenant-scoped tables with forced
+  row-level security (`app_gateway_metrics`, `app_rollback_watches`); expand only, the previous
+  release does not read them. V-1b needs no migration.
+- **W-3c**: the `5xx` rule counts visitors, not requests (W3C-D1); the accepted limits of W3C-D2
+  (anonymous-only public apps roll back only on crashes and failed checks, five colluding admitted
+  people can force a rollback, one crash or one failed check rolls back); an automatic release
+  has 15 minutes up to its final write and none starts more than 30 minutes after a watch ends
+  (P-210); a settings change of `auto_rollback` waits up to 30 s for the live switch, then `409`.
+  The integration wrote the contract text (W3C-1). See "Automatic rollback as built (W-3c, run
+  31)". Database-level timeouts are open (T-247).
+- **V-1b**: `queryPublicDatabase` is a separate additive operation, not an extension of
+  `queryDatabase`; plain `SELECT` only (no `WITH`, `NATURAL JOIN`, `ROLLUP`/`CUBE`/`GROUPING
+  SETS`, at most 8 tables, no name over 63 bytes on Postgres); a NULL in a hidden column stays
+  NULL (P-207); no CORS (P-208); SQLite databases may be published, with the token heuristic as
+  the only barrier there (T-249, P-209); limits per process (T-250); no `database_queries` row for
+  public queries (design 21.2). Decision 0009 item 10 keeps the person's text with a note below
+  it.
+- **Not accepted**: none.
+
+Milestones after run 31: M1 and M2 are done. **M3**: unchanged (the M3 benchmark over MCP needs
+M-2b and a person, P-173). **M4 reports**: **8 of 8 parts built** (unchanged since run 30); the
+end-to-end run with a real gateway is open (T-241) and the report widget stays off (P-204). Not
+in a milestone: **W-3c** (the automatic rollback of "Deploy, publish, roll back", layer 1 of
+design 19.1) and **V-1b** (public databases, the database part of V-1) are merged.
 
 Migrations go through the queue: 0011 is the only migration of the step; a change during step 3
 is made in place by a migration task (it is not released), as in step 2.
