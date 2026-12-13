@@ -30,8 +30,7 @@ use sqlparser::ast::{
     Distinct, Expr, FunctionArg, FunctionArgExpr, FunctionArgumentClause, FunctionArguments,
     GroupByExpr, Ident, JoinConstraint, JoinOperator, JsonPathElem, LimitClause, ObjectName,
     OrderByKind, Query, Select, SelectItem, SelectItemQualifiedWildcardKind, SetExpr, Statement,
-    Subscript, TableAlias, TableFactor, TableWithJoins, Value, WildcardAdditionalOptions,
-    WindowType,
+    TableAlias, TableFactor, TableWithJoins, Value, WildcardAdditionalOptions, WindowType,
 };
 use sqlparser::dialect::{Dialect, PostgreSqlDialect, SQLiteDialect};
 use sqlparser::parser::Parser;
@@ -203,6 +202,13 @@ fn check_ident_hygiene(ident: &Ident) -> Result<(), Refusal> {
             "system catalogs and metadata functions are not visible on a public database",
         ));
     }
+    // `ALL` is a reserved word in both engines; the dialects read an unquoted `all` in some
+    // places (`ORDER BY ALL`) as a name. Refuse it, so it can never mean "every column".
+    if ident.quote_style.is_none() && ident.value.eq_ignore_ascii_case("all") {
+        return Err(query_not_allowed(
+            "ALL is not allowed as a name in a public database query; quote the name",
+        ));
+    }
     Ok(())
 }
 
@@ -261,9 +267,7 @@ enum ScopeRelation {
 impl ScopeRelation {
     fn exposed(&self) -> &str {
         match self {
-            ScopeRelation::Base { exposed, .. } | ScopeRelation::Derived { exposed, .. } => {
-                exposed
-            }
+            ScopeRelation::Base { exposed, .. } | ScopeRelation::Derived { exposed, .. } => exposed,
         }
     }
 
@@ -449,7 +453,7 @@ impl<'a> Validator<'a> {
             }
             SetExpr::Values(values) => {
                 for row in &values.rows {
-                    for expr in row {
+                    for expr in &row.content {
                         let cls = self.validate_expr(expr, outer_scopes, None)?;
                         if cls != DataClass::Normal {
                             return self.fail_hidden();
@@ -487,7 +491,7 @@ impl<'a> Validator<'a> {
             SetExpr::Query(inner) => self.validate_query(inner, outer_scopes, false),
             SetExpr::Values(values) => {
                 for row in &values.rows {
-                    for expr in row {
+                    for expr in &row.content {
                         let cls = self.validate_expr(expr, outer_scopes, None)?;
                         if cls != DataClass::Normal {
                             return self.fail_hidden();
@@ -603,10 +607,12 @@ impl<'a> Validator<'a> {
         // 3. DISTINCT / DISTINCT ON: deduplicating hidden columns leaks record linkage.
         let mut allow_hidden_projection = is_top_level;
         if let Some(distinct) = &select.distinct {
-            allow_hidden_projection = false;
             match distinct {
-                Distinct::Distinct => {}
+                // `SELECT ALL` is the default: no deduplication.
+                Distinct::All => {}
+                Distinct::Distinct => allow_hidden_projection = false,
                 Distinct::On(exprs) => {
+                    allow_hidden_projection = false;
                     for expr in exprs {
                         let cls = self.validate_expr(expr, scopes, None)?;
                         if cls != DataClass::Normal {
@@ -671,6 +677,11 @@ impl<'a> Validator<'a> {
                     if let Some(col_name) = inferred_output_name(self.engine, expr) {
                         output_columns.insert(col_name);
                     }
+                }
+                SelectItem::ExprWithAliases { .. } => {
+                    return Err(query_not_allowed(
+                        "this SELECT item form is not allowed on a public database",
+                    ));
                 }
                 SelectItem::ExprWithAlias { expr, alias } => {
                     check_ident_hygiene(alias)?;
@@ -781,8 +792,7 @@ impl<'a> Validator<'a> {
                         if let Some(pos) = positive_ordinal(&oe.expr) {
                             self.check_ordinal(pos, has_wildcard, item_classes)?;
                         } else {
-                            let cls =
-                                self.validate_expr(&oe.expr, scopes, Some(output_aliases))?;
+                            let cls = self.validate_expr(&oe.expr, scopes, Some(output_aliases))?;
                             if cls != DataClass::Normal {
                                 return self.fail_hidden();
                             }
@@ -982,12 +992,14 @@ impl<'a> Validator<'a> {
                     ));
                 }
                 let ident = single_ident(name)?;
-                let Some(canonical) = resolve_allowed_table(self.engine, ident, self.allowed_tables)
+                let Some(canonical) =
+                    resolve_allowed_table(self.engine, ident, self.allowed_tables)
                 else {
                     return Err(table_not_public());
                 };
                 self.record_table(canonical)?;
-                let (exposed, opaque_class) = self.resolve_table_alias(canonical, alias.as_ref())?;
+                let (exposed, opaque_class) =
+                    self.resolve_table_alias(canonical, alias.as_ref())?;
                 scope.push_relation(ScopeRelation::Base {
                     exposed,
                     table: canonical.to_string(),
@@ -1066,10 +1078,9 @@ impl<'a> Validator<'a> {
             for col in &alias.columns {
                 check_ident_hygiene(&col.name)?;
             }
-            Some(
-                self.classes
-                    .map_or(DataClass::Normal, |c| c.strictest_table_class(canonical_table)),
-            )
+            Some(self.classes.map_or(DataClass::Normal, |c| {
+                c.strictest_table_class(canonical_table)
+            }))
         } else {
             None
         };
@@ -1086,10 +1097,11 @@ impl<'a> Validator<'a> {
         let Some(map) = self.all_tables.or(self.classes) else {
             return Ok(());
         };
-        if let Some(existing) = map.resolve_table(self.engine, &alias.value, alias.quote_style.is_some())
+        if let Some(existing) =
+            map.resolve_table(self.engine, &alias.value, alias.quote_style.is_some())
             && own_table != Some(existing)
         {
-            return self.fail_hidden().map(|_| ());
+            return self.fail_hidden::<()>();
         }
         Ok(())
     }
@@ -1184,15 +1196,14 @@ impl<'a> Validator<'a> {
                 // ... GROUP BY email`), Postgres resolves to the input column, so take the
                 // stricter of the two (Kimi review of V-1b, finding 2).
                 if let Some(aliases) = output_aliases
-                    && let Some((_, alias_cls)) =
-                        aliases.iter().find(|(a, _)| idents_match(self.engine, a, ident))
+                    && let Some((_, alias_cls)) = aliases
+                        .iter()
+                        .find(|(a, _)| idents_match(self.engine, a, ident))
                 {
                     let mut cls = *alias_cls;
                     if self.any_scope_has_column(ident, scopes, classes) {
-                        cls = stricter(
-                            cls,
-                            self.resolve_unqualified_column(ident, scopes, classes),
-                        );
+                        cls =
+                            stricter(cls, self.resolve_unqualified_column(ident, scopes, classes));
                     }
                     if let Some(wr) = whole_row {
                         cls = stricter(cls, wr);
@@ -1389,27 +1400,7 @@ impl<'a> Validator<'a> {
                 }
                 Ok(cls)
             }
-            Expr::Interval(interval) => {
-                self.validate_expr(&interval.value, scopes, output_aliases)
-            }
-            Expr::Subscript { expr, subscript } => {
-                let mut cls = self.validate_expr(expr, scopes, output_aliases)?;
-                match subscript.as_ref() {
-                    Subscript::Index { index } => {
-                        cls = stricter(cls, self.validate_expr(index, scopes, output_aliases)?);
-                    }
-                    Subscript::Slice {
-                        lower_bound,
-                        upper_bound,
-                        stride,
-                    } => {
-                        for bound in [lower_bound, upper_bound, stride].into_iter().flatten() {
-                            cls = stricter(cls, self.validate_expr(bound, scopes, output_aliases)?);
-                        }
-                    }
-                }
-                Ok(cls)
-            }
+            Expr::Interval(interval) => self.validate_expr(&interval.value, scopes, output_aliases),
             Expr::JsonAccess { value, path } => {
                 let mut cls = self.validate_expr(value, scopes, output_aliases)?;
                 for elem in &path.path {
@@ -1443,6 +1434,13 @@ impl<'a> Validator<'a> {
         })?;
         let fn_lower = fn_ident.value.to_ascii_lowercase();
         let is_count = fn_lower == "count";
+        // The SQLite dialect reads `ROLLUP(...)`, `CUBE(...)` and `GROUPING(...)` as plain
+        // function calls (the Postgres dialect has AST nodes for them): refuse them by name too.
+        if matches!(fn_lower.as_str(), "rollup" | "cube" | "grouping") {
+            return Err(query_not_allowed(
+                "ROLLUP, CUBE and GROUPING SETS are not allowed in a public database query",
+            ));
+        }
         if !matches!(func.parameters, FunctionArguments::None) {
             return Err(query_not_allowed(
                 "parametric function calls are not allowed on a public database",
@@ -1476,6 +1474,11 @@ impl<'a> Validator<'a> {
                                     .map_or(DataClass::Normal, |s| s.strictest_all(self.classes));
                                 cls = stricter(cls, wc);
                             }
+                        }
+                        FunctionArgExpr::WildcardWithOptions(_) => {
+                            return Err(query_not_allowed(
+                                "wildcard modifiers are not allowed on a public database",
+                            ));
                         }
                         FunctionArgExpr::QualifiedWildcard(obj) => {
                             let qual = single_ident(obj)?;
@@ -1527,10 +1530,7 @@ impl<'a> Validator<'a> {
                         cls = stricter(cls, self.validate_expr(p, scopes, output_aliases)?);
                     }
                     for oe in &spec.order_by {
-                        cls = stricter(
-                            cls,
-                            self.validate_expr(&oe.expr, scopes, output_aliases)?,
-                        );
+                        cls = stricter(cls, self.validate_expr(&oe.expr, scopes, output_aliases)?);
                     }
                 }
                 WindowType::NamedWindow(_) => {

@@ -324,9 +324,7 @@ impl Services {
                 handles.journal.clone(),
             ))),
             publications,
-            public_query_limiter: Arc::new(
-                crate::databases::query::MemoryPublicQueryLimiter::new(),
-            ),
+            public_query_limiter: Arc::new(crate::databases::query::MemoryPublicQueryLimiter::new()),
         };
         (services, handles)
     }

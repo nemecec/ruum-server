@@ -3234,6 +3234,7 @@ async fn pubq2_sqlite_ast_escapes_and_slow_query_timeout() {
                     },
                 ],
             },
+            None,
         )
         .await
         .unwrap();
@@ -3242,15 +3243,12 @@ async fn pubq2_sqlite_ast_escapes_and_slow_query_timeout() {
         .update(
             &w.owner_ctx(),
             w.project,
-            UpdatePublication {
+            UpdatePublicationRequest {
                 audience: Audience::Public,
                 items: vec![PublicationItem {
                     node_id: db,
                     kind: ItemKind::Database,
-                    public_schema: Some(vec![
-                        "main.plants".into(),
-                        "main.public_plants".into(),
-                    ]),
+                    public_schema: Some(vec!["main.plants".into(), "main.public_plants".into()]),
                 }],
             },
             None,

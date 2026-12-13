@@ -79,14 +79,6 @@ pub async fn run(pool: &PgPool, migrator: &Migrator, wait: Duration) -> anyhow::
         .await
         .context("connect for the migrations")?
         .detach();
-    // Migrations run DDL on a detached connection that closes when done; clear the serving pool's
-    // session timeouts so a legitimate DDL migration is not aborted mid-flight (card PUBQ-2).
-    sqlx::raw_sql(
-        "SET statement_timeout = 0; SET lock_timeout = 0; SET idle_in_transaction_session_timeout = 0;",
-    )
-    .execute(&mut conn)
-    .await
-    .context("clear session timeouts on the migration connection")?;
     let start = Instant::now();
     let mut told = false;
     loop {

@@ -83,13 +83,11 @@ async fn main() -> anyhow::Result<()> {
     // RUUM_MIGRATE=false without DATABASE_URL refuses to start (Kimi review of O-25, finding 6).
     let plan = migrate::plan(config.database_url.is_some(), migrate_only, config.migrate)?;
     let pool = if let Some(url) = &config.database_url {
-        let pool = ruum_core::db_pool::connect_core_pool(
-            url,
-            config.db_max_connections,
-            config.db_timeouts,
-        )
-        .await
-        .context("connect to DATABASE_URL")?;
+        let pool = sqlx::postgres::PgPoolOptions::new()
+            .max_connections(config.db_max_connections)
+            .connect(url)
+            .await
+            .context("connect to DATABASE_URL")?;
         let migrator = migrate::load(&config.migrations_dir).await?;
         if plan == migrate::Plan::Migrate {
             let applied = migrate::run(&pool, &migrator, migrate::LOCK_WAIT).await?;

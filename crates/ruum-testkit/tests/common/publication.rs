@@ -1249,8 +1249,10 @@ pub fn cases() -> Vec<Case> {
                 };
                 // Two distinct server router instances (separate AppState and caches), sharing
                 // the backing limiter store (Postgres `public_query_limits` on the Postgres suite).
-                let server_a =
-                    ruum_api::router(ruum_api::AppState::new(cx.state.services.clone(), cfg.clone()));
+                let server_a = ruum_api::router(ruum_api::AppState::new(
+                    cx.state.services.clone(),
+                    cfg.clone(),
+                ));
                 let server_b =
                     ruum_api::router(ruum_api::AppState::new(cx.state.services.clone(), cfg));
                 let path = format!("/v1/public/tenants/{tid}/databases/{db}/query");
@@ -1272,9 +1274,17 @@ pub fn cases() -> Vec<Case> {
 
                 // IP 1 uses 1 slot on server A and 1 slot on server B -> 3rd on server A gets 429.
                 let r1 = send(&server_a, "198.51.100.10:5000").await;
-                check!(r1.status().as_u16() == 200, "server A #1 got {}", r1.status());
+                check!(
+                    r1.status().as_u16() == 200,
+                    "server A #1 got {}",
+                    r1.status()
+                );
                 let r2 = send(&server_b, "198.51.100.10:5001").await;
-                check!(r2.status().as_u16() == 200, "server B #2 got {}", r2.status());
+                check!(
+                    r2.status().as_u16() == 200,
+                    "server B #2 got {}",
+                    r2.status()
+                );
                 let r3 = send(&server_a, "198.51.100.10:5002").await;
                 check!(
                     r3.status().as_u16() == 429 && r3.headers().contains_key(header::RETRY_AFTER),
@@ -1284,7 +1294,11 @@ pub fn cases() -> Vec<Case> {
 
                 // IP 2 takes the database's 3rd slot on server B.
                 let r4 = send(&server_b, "198.51.100.11:5000").await;
-                check!(r4.status().as_u16() == 200, "server B #3 got {}", r4.status());
+                check!(
+                    r4.status().as_u16() == 200,
+                    "server B #3 got {}",
+                    r4.status()
+                );
 
                 // IP 3 hits the shared per-database limit on server A.
                 let r5 = send(&server_a, "198.51.100.12:5000").await;
@@ -1298,7 +1312,11 @@ pub fn cases() -> Vec<Case> {
         ),
         case!(
             "public_database_query_blocks_escapes_and_kills_slow_query",
-            ["updateProjectPublication", "queryDatabase", "queryPublicDatabase"],
+            [
+                "updateProjectPublication",
+                "queryDatabase",
+                "queryPublicDatabase"
+            ],
             "queryPublicDatabase refuses public-schema escape queries via AST validation and kills a slow query with 504 statement_timeout (card PUBQ-2, T-247/T-249)",
             |cx| {
                 let tid = cx.a().id;
@@ -1363,16 +1381,24 @@ pub fn cases() -> Vec<Case> {
                 }
 
                 // A slow cross-join public query is killed by the timeout (504 statement_timeout).
-                cx.refused(
-                    Who::Anonymous,
-                    RequestSpec::post(&pub_query_url).json(json!({
-                        "sql": "select count(*) from plants a, plants b, plants c, plants d, plants e, plants f",
-                        "timeout_ms": 100,
-                    })),
-                    504,
-                    &["statement_timeout"],
-                )
-                .await?;
+                // `Ctx::call` fails every 5xx answer, so this one goes through the client
+                // directly and checks the expected 504 itself.
+                let req = RequestSpec::post(&pub_query_url).json(json!({
+                    "sql": "select count(*) from plants a, plants b, plants c, plants d, plants e, plants f",
+                    "timeout_ms": 100,
+                }));
+                if let Some(op) = super::operation_of(req.method.as_str(), &req.uri) {
+                    cx.called.lock().expect("lock").insert(op);
+                }
+                let res = ruum_testkit::client::send(&cx.app, &req, cx.p(Who::Anonymous)).await;
+                check!(
+                    res.status.as_u16() == 504
+                        && res.error_code().as_deref() == Some("statement_timeout"),
+                    "slow public query: got {} {:?}, expected 504 statement_timeout: {}",
+                    res.status,
+                    res.error_code(),
+                    res.text()
+                );
                 Ok(())
             }
         ),

@@ -149,7 +149,9 @@ pub async fn query_public_database(
         .await
     {
         Ok(Ok(())) => {}
-        Ok(Err(refused)) => return Ok(rate_limited_response(refused.wait_seconds, refused.message)),
+        Ok(Err(refused)) => {
+            return Ok(rate_limited_response(refused.wait_seconds, refused.message));
+        }
         Err(e) => return Ok(answer(e)),
     }
     let access = match query::authorize_public(&state.services, tenant, node_id, caller_user).await
@@ -169,7 +171,9 @@ pub async fn query_public_database(
         .await
     {
         Ok(Ok(())) => {}
-        Ok(Err(refused)) => return Ok(rate_limited_response(refused.wait_seconds, refused.message)),
+        Ok(Err(refused)) => {
+            return Ok(rate_limited_response(refused.wait_seconds, refused.message));
+        }
         Err(e) => return Ok(answer(e)),
     }
 

@@ -503,7 +503,9 @@ impl PublicQueryLimiterStore for PgPublicQueryLimiter {
             return Ok(Err(PublicRateLimitRefusal::database(wait_secs)));
         }
 
-        tx.commit().await.map_err(|e| map_public_timeout(e.into()))?;
+        tx.commit()
+            .await
+            .map_err(|e| map_public_timeout(e.into()))?;
         Ok(Ok(()))
     }
 }
@@ -513,6 +515,116 @@ mod tests {
     use super::*;
     use std::sync::Arc;
     use uuid::Uuid;
+
+    // The in-memory tests of V-1b (moved from `ruum-api::limits` with the limiter, card PUBQ-2).
+
+    /// The order of the handler: the visitor first, the database after the lookup.
+    #[allow(clippy::too_many_arguments)]
+    fn check(
+        l: &MemoryPublicQueryLimiter,
+        ip: Option<IpAddr>,
+        user: Option<UserId>,
+        t: TenantId,
+        db: NodeId,
+        per_visitor: u32,
+        per_database: u32,
+        now: Instant,
+    ) -> std::result::Result<(), PublicRateLimitRefusal> {
+        l.check_visitor_at(ip, user, per_visitor, now)?;
+        l.check_database_at(t, db, per_database, now)
+    }
+
+    #[test]
+    fn public_query_limiter_enforces_visitor_and_database_limits_independently() {
+        let limiter = MemoryPublicQueryLimiter::default();
+        let l = &limiter;
+        let t = TenantId::new();
+        let db1 = NodeId::new();
+        let db2 = NodeId::new();
+        let ip1: IpAddr = "203.0.113.10".parse().unwrap();
+        let ip2: IpAddr = "203.0.113.11".parse().unwrap();
+        let ip3: IpAddr = "203.0.113.12".parse().unwrap();
+        let now = Instant::now();
+
+        // Per-visitor cap = 2, per-database cap = 3.
+        assert!(check(l, Some(ip1), None, t, db1, 2, 3, now).is_ok());
+        assert!(check(l, Some(ip1), None, t, db1, 2, 3, now).is_ok());
+        // Third request from ip1 is refused by visitor limit and does NOT consume db1's 3rd slot.
+        let err = check(l, Some(ip1), None, t, db1, 2, 3, now).unwrap_err();
+        assert!(err.message.contains("visitor"), "got {err:?}");
+        // ip2 still gets db1's 3rd slot.
+        assert!(check(l, Some(ip2), None, t, db1, 2, 3, now).is_ok());
+        // ip3 now hits db1's per-database limit.
+        let err = check(l, Some(ip3), None, t, db1, 2, 3, now).unwrap_err();
+        assert!(err.message.contains("database"), "got {err:?}");
+        // Another database (db2) is unaffected for ip3.
+        assert!(check(l, Some(ip3), None, t, db2, 2, 3, now).is_ok());
+        // Signed-in user limit holds even when IP changes.
+        // (Fresh IPs: ip2 and ip3 already used their one request under a cap of 1.)
+        let u = UserId::new();
+        let ip4: IpAddr = "203.0.113.13".parse().unwrap();
+        let ip5: IpAddr = "203.0.113.14".parse().unwrap();
+        assert!(check(l, Some(ip4), Some(u), t, db2, 1, 5, now).is_ok());
+        let err = check(l, Some(ip5), Some(u), t, db2, 1, 5, now).unwrap_err();
+        assert!(err.message.contains("visitor"), "got {err:?}");
+        // After the window passes, limits reset.
+        assert!(check(l, Some(ip1), None, t, db1, 2, 3, now + PUBLIC_LIMIT_WINDOW).is_ok());
+    }
+
+    /// Review of V-1b, required change 1: the addresses of one IPv6 /64 share one window; an
+    /// IPv4 address mapped into IPv6 counts as the IPv4 address.
+    #[test]
+    fn public_query_visitors_count_by_ipv6_prefix() {
+        let l = MemoryPublicQueryLimiter::default();
+        let now = Instant::now();
+        let a: IpAddr = "2001:db8:1:2::1".parse().unwrap();
+        let b: IpAddr = "2001:db8:1:2:ffff:ffff:ffff:fffe".parse().unwrap();
+        let other: IpAddr = "2001:db8:1:3::1".parse().unwrap();
+        assert!(l.check_visitor_at(Some(a), None, 2, now).is_ok());
+        assert!(l.check_visitor_at(Some(b), None, 2, now).is_ok());
+        assert!(l.check_visitor_at(Some(b), None, 2, now).is_err());
+        assert!(l.check_visitor_at(Some(other), None, 2, now).is_ok());
+
+        let v4: IpAddr = "203.0.113.20".parse().unwrap();
+        let mapped: IpAddr = "::ffff:203.0.113.20".parse().unwrap();
+        let v4_next: IpAddr = "203.0.113.21".parse().unwrap();
+        assert!(l.check_visitor_at(Some(v4), None, 1, now).is_ok());
+        assert!(l.check_visitor_at(Some(mapped), None, 1, now).is_err());
+        assert!(l.check_visitor_at(Some(v4_next), None, 1, now).is_ok());
+    }
+
+    /// Review of V-1b, required change 1: a flood of other database keys never resets the
+    /// window of a live database; a full table refuses new databases instead.
+    #[test]
+    fn a_flood_of_database_keys_does_not_reset_a_live_window() {
+        let l = MemoryPublicQueryLimiter::default();
+        let t = TenantId::new();
+        let target = NodeId::new();
+        let now = Instant::now();
+        for _ in 0..3 {
+            assert!(l.check_database_at(t, target, 3, now).is_ok());
+        }
+        assert!(l.check_database_at(t, target, 3, now).is_err());
+        let mut refused = 0;
+        for i in 0..(PRUNE_AT + 50) {
+            let at = now + Duration::from_millis(1 + (i as u64 % 100));
+            if l.check_database_at(TenantId::new(), NodeId::new(), 3, at)
+                .is_err()
+            {
+                refused += 1;
+            }
+        }
+        assert!(refused > 0, "a full table refuses new databases");
+        let err = l
+            .check_database_at(t, target, 3, now + Duration::from_millis(200))
+            .unwrap_err();
+        assert!(err.message.contains("database"), "got {err:?}");
+        // The window of the target ends on time, and its key has a place again.
+        assert!(
+            l.check_database_at(t, target, 3, now + PUBLIC_LIMIT_WINDOW)
+                .is_ok()
+        );
+    }
 
     async fn seed_tenant(pool: &PgPool) -> TenantId {
         let tid = TenantId::new();
@@ -544,7 +656,10 @@ mod tests {
         per_visitor: u32,
         per_database: u32,
     ) -> std::result::Result<(), PublicRateLimitRefusal> {
-        limiter.check_visitor_pre(ip, user, per_visitor).await.unwrap()?;
+        limiter
+            .check_visitor_pre(ip, user, per_visitor)
+            .await
+            .unwrap()?;
         limiter
             .check_authorized(tenant, db, ip, user, per_visitor, per_database)
             .await
@@ -567,8 +682,16 @@ mod tests {
         let ip3: IpAddr = "203.0.113.12".parse().unwrap();
 
         // Visitor cap = 2, database cap = 3, split across server A and server B.
-        assert!(run_call(&server_a, tenant, db1, Some(ip1), None, 2, 3).await.is_ok());
-        assert!(run_call(&server_b, tenant, db1, Some(ip1), None, 2, 3).await.is_ok());
+        assert!(
+            run_call(&server_a, tenant, db1, Some(ip1), None, 2, 3)
+                .await
+                .is_ok()
+        );
+        assert!(
+            run_call(&server_b, tenant, db1, Some(ip1), None, 2, 3)
+                .await
+                .is_ok()
+        );
         // 3rd call from ip1 hits server B: refused by shared visitor limit without using db1's 3rd slot.
         let err = run_call(&server_b, tenant, db1, Some(ip1), None, 2, 3)
             .await
@@ -577,7 +700,11 @@ mod tests {
         assert!(err.wait_seconds >= 1);
 
         // ip2 on server A still gets db1's 3rd slot.
-        assert!(run_call(&server_a, tenant, db1, Some(ip2), None, 2, 3).await.is_ok());
+        assert!(
+            run_call(&server_a, tenant, db1, Some(ip2), None, 2, 3)
+                .await
+                .is_ok()
+        );
 
         // ip3 on server B hits db1's shared per-database limit (3/3 already used across A+B).
         let err = run_call(&server_b, tenant, db1, Some(ip3), None, 2, 3)
@@ -586,13 +713,21 @@ mod tests {
         assert_eq!(err.message, DATABASE_LIMITED_MSG);
 
         // Another database (db2) is unaffected for ip3 on server A.
-        assert!(run_call(&server_a, tenant, db2, Some(ip3), None, 2, 3).await.is_ok());
+        assert!(
+            run_call(&server_a, tenant, db2, Some(ip3), None, 2, 3)
+                .await
+                .is_ok()
+        );
 
         // Signed-in user limit holds across two servers even when client IP changes.
         let user = UserId::new();
         let ip4: IpAddr = "203.0.113.13".parse().unwrap();
         let ip5: IpAddr = "203.0.113.14".parse().unwrap();
-        assert!(run_call(&server_a, tenant, db2, Some(ip4), Some(user), 1, 10).await.is_ok());
+        assert!(
+            run_call(&server_a, tenant, db2, Some(ip4), Some(user), 1, 10)
+                .await
+                .is_ok()
+        );
         let err = run_call(&server_b, tenant, db2, Some(ip5), Some(user), 1, 10)
             .await
             .unwrap_err();
@@ -601,7 +736,11 @@ mod tests {
         // IPv6 /64 prefix shares one visitor window across server A and server B.
         let v6a: IpAddr = "2001:db8:1:2::1".parse().unwrap();
         let v6b: IpAddr = "2001:db8:1:2:ffff::9".parse().unwrap();
-        assert!(run_call(&server_a, tenant, db2, Some(v6a), None, 1, 10).await.is_ok());
+        assert!(
+            run_call(&server_a, tenant, db2, Some(v6a), None, 1, 10)
+                .await
+                .is_ok()
+        );
         let err = run_call(&server_b, tenant, db2, Some(v6b), None, 1, 10)
             .await
             .unwrap_err();
@@ -671,11 +810,23 @@ mod tests {
         let db = NodeId::new();
         let ip: IpAddr = "203.0.113.50".parse().unwrap();
 
-        assert!(run_call(&limiter, tenant_a, db, Some(ip), None, 1, 1).await.is_ok());
-        assert!(run_call(&limiter, tenant_a, db, Some(ip), None, 1, 1).await.is_err());
+        assert!(
+            run_call(&limiter, tenant_a, db, Some(ip), None, 1, 1)
+                .await
+                .is_ok()
+        );
+        assert!(
+            run_call(&limiter, tenant_a, db, Some(ip), None, 1, 1)
+                .await
+                .is_err()
+        );
 
         // Tenant B on a second replica (fresh local pre-filter) is completely unaffected by A.
         let limiter_b = PgPublicQueryLimiter::new(pool.clone());
-        assert!(run_call(&limiter_b, tenant_b, db, Some(ip), None, 1, 1).await.is_ok());
+        assert!(
+            run_call(&limiter_b, tenant_b, db, Some(ip), None, 1, 1)
+                .await
+                .is_ok()
+        );
     }
 }

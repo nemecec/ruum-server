@@ -1,10 +1,11 @@
-# Card PUBQ-2 (T-247) mutation: `apply_timeouts` stops attaching `statement_timeout`,
-# `lock_timeout` and `idle_in_transaction_session_timeout` to core Postgres pool connections.
-# Security rule: every core pool connection must enforce database-level timeouts so slow queries
-# and lock waits cannot hold connections indefinitely. Needs DATABASE_URL.
+# Card PUBQ-2 (T-247) mutation: `begin_tenant_with_timeout` sets `statement_timeout` and
+# `lock_timeout` to 0 (no limit), so a slow public-query statement or lock wait on the core pool
+# holds its connection for ever.
+# Security rule: the core-pool work of a public query runs under database-level timeouts.
+# Needs DATABASE_URL (eval "$(scripts/dev.sh env)").
 CARD="PUBQ-2"
-DESCRIPTION="core Postgres pool connections do not set statement_timeout and lock_timeout"
+DESCRIPTION="public-query core-pool transactions run without statement_timeout and lock_timeout"
 FILE="crates/ruum-core/src/db_pool.rs"
-PERL='s/pub fn apply_timeouts\(opts: PgConnectOptions, timeouts: CorePoolTimeouts\) -> PgConnectOptions \{/pub fn apply_timeouts(opts: PgConnectOptions, timeouts: CorePoolTimeouts) -> PgConnectOptions { if true { let _ = timeouts; return opts; }/'
-TESTS="-p ruum-core --lib db_pool::tests::core_pool_enforces_statement_and_lock_timeouts -- --exact"
+PERL='s/\.bind\(pg_ms\((statement|lock)_timeout\)\)/.bind("0".to_string())/g'
+TESTS="-p ruum-core --lib db_pool::tests::public_core_transaction_enforces_statement_and_lock_timeouts -- --exact"
 PLACEHOLDER=0
