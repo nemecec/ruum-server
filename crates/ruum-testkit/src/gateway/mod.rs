@@ -327,6 +327,22 @@ pub trait GatewayWorld: Send + Sync {
             "this world runs no sandbox deployments (card G-1b)".into(),
         ))
     }
+    /// A short-lived `app_binding` token (card B-3b) of the live app `caller` for its API binding
+    /// to `target`'s API `api` with `scopes`: the world records the active binding row and its
+    /// tuples, as a publish does, and mints the token as `issueBindingToken` does. A world
+    /// without API bindings fails the case.
+    async fn app_binding_token(
+        &self,
+        caller: &App,
+        target: &App,
+        api: &str,
+        scopes: &[&str],
+    ) -> WorldResult<Secret> {
+        let _ = (caller, target, api, scopes);
+        Err(WorldError::Failed(
+            "this world has no API bindings (card B-3b)".into(),
+        ))
+    }
     /// The tenant's public approval of public apps (backlog S-33).
     async fn set_public_approval(&self, tenant: &Tenant, approved: bool) -> WorldResult<()>;
     /// Removes `removed` and gives its host name to `new` (same tenant), past the retired-slug
@@ -461,6 +477,18 @@ impl GatewayWorld for Guard {
     }
     async fn partner_key(&self, app: &App, api: &str) -> WorldResult<Secret> {
         guarded("partner_key", self.0.partner_key(app, api).await)
+    }
+    async fn app_binding_token(
+        &self,
+        caller: &App,
+        target: &App,
+        api: &str,
+        scopes: &[&str],
+    ) -> WorldResult<Secret> {
+        guarded(
+            "app_binding_token",
+            self.0.app_binding_token(caller, target, api, scopes).await,
+        )
     }
     async fn set_upstream(&self, deployment: &Deployment, url: &str) -> WorldResult<()> {
         guarded("set_upstream", self.0.set_upstream(deployment, url).await)

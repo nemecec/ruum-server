@@ -1064,6 +1064,13 @@ impl TelemetryService {
     ///
     /// Never carries any credential, secret, or raw platform user ID: `on_behalf_of` is already
     /// the pairwise subject for the called app.
+    ///
+    /// The bytes are metered to the called app first (`Meter::TelemetryBytes`, design 21.5: no
+    /// stored telemetry without usage), as the ingest pipeline does: when the meter refuses (a
+    /// hard cap) or fails, nothing is stored and the error comes back, so the call does not
+    /// pass (review of B-3b, required change 1; Kimi review of B-3b, finding 5). The record is
+    /// made by the platform from verified values only (no app input), so it skips the class
+    /// handling of app records; the rate of the calls is bounded by `apps::call_rates`.
     #[allow(clippy::too_many_arguments)]
     pub async fn record_app_api_call(
         &self,
@@ -1105,16 +1112,23 @@ impl TelemetryService {
             fields,
             attributes,
         };
-        self.store
-            .write(
-                &target,
-                super::ClassifiedBatch {
-                    logs: vec![log],
-                    metrics: Vec::new(),
-                    spans: Vec::new(),
-                },
-            )
-            .await
+        let batch = super::ClassifiedBatch {
+            logs: vec![log],
+            metrics: Vec::new(),
+            spans: Vec::new(),
+        };
+        self.usage
+            .record(crate::usage::UsageEvent {
+                tenant: target.tenant,
+                app: target.app,
+                deployment: None,
+                charged: crate::usage::Charged::App,
+                meter: crate::usage::Meter::TelemetryBytes,
+                quantity: i64::try_from(batch.byte_size()).unwrap_or(i64::MAX),
+                at: crate::now(),
+            })
+            .await?;
+        self.store.write(&target, batch).await
     }
 
     /// The store the reads go to.

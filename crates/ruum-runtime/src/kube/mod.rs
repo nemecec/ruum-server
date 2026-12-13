@@ -1075,6 +1075,17 @@ impl Inner {
                 ip: ip.to_string(),
                 alias: s.alias.clone(),
             });
+            // The API binding addresses of the record get the internal gateway's address too:
+            // the pod has no DNS (Kimi review of B-3b, finding 4).
+            if *r == Route::InternalGateway {
+                let values = rec.env.iter().filter_map(|e| e.value.as_deref());
+                for name in ruum_core::runtime::internal_binding_hosts(&s.alias, values) {
+                    out.push(HostAlias {
+                        ip: ip.to_string(),
+                        alias: name,
+                    });
+                }
+            }
         }
         Ok(out)
     }

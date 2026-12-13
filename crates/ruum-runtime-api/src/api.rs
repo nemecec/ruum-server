@@ -583,7 +583,9 @@ pub async fn exchange(
     })))
 }
 
+/// The body of `issueBindingToken` (`additionalProperties: false` in the contract).
 #[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 struct BindingTokenBody {
     #[serde(default)]
     scopes: Option<Vec<String>>,
@@ -612,8 +614,8 @@ pub async fn issue_binding_token(
     let scopes = if bytes.is_empty() {
         None
     } else {
-        let parsed: BindingTokenBody =
-            serde_json::from_slice(&bytes).map_err(|_| bad_request("the body is not JSON"))?;
+        let parsed: BindingTokenBody = serde_json::from_slice(&bytes)
+            .map_err(|_| bad_request("the body is not JSON, or has a field other than scopes"))?;
         parsed.scopes
     };
     let answer = rt
@@ -655,6 +657,15 @@ pub async fn issue_binding_token(
             "the binding is not an active external API binding or does not grant the requested scopes",
         )),
         BindingTokenAnswer::Gone => Err(refused("the principal no longer serves")),
+        BindingTokenAnswer::RateLimited { retry_after } => {
+            let mut e = ApiError::new(
+                StatusCode::TOO_MANY_REQUESTS,
+                "rate_limited",
+                "the app calls other apps too often; try again later",
+            );
+            e.retry_after = Some(retry_after);
+            Err(e)
+        }
     }
 }
 

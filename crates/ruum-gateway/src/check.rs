@@ -156,8 +156,8 @@ pub async fn check(gw: &Gateway, site: &Site, headers: &HeaderMap) -> Outcome {
     check_inner(gw, site, headers, true).await
 }
 
-/// Rechecks credentials for an already-open WebSocket without counting against partner rate
-/// limits.
+/// Rechecks credentials for an already-open WebSocket without counting against partner or app
+/// binding rate limits (an app binding recheck writes no telemetry row either).
 pub(crate) async fn recheck(gw: &Gateway, site: &Site, headers: &HeaderMap) -> Outcome {
     check_inner(gw, site, headers, false).await
 }
@@ -240,7 +240,9 @@ async fn check_partner(gw: &Gateway, site: &Site, token: &str, count_rate: bool)
     }
 }
 
-async fn check_app_binding(gw: &Gateway, site: &Site, token: &str) -> Outcome {
+/// `count_rate` is false for a WebSocket recheck: the core then neither counts the check against
+/// the caller's rate nor writes a telemetry row (review of B-3b, required change 2).
+async fn check_app_binding(gw: &Gateway, site: &Site, token: &str, count_rate: bool) -> Outcome {
     // App binding tokens work on live apps-domain hosts only (never previews or custom domains),
     // and only when the called deployment runs code (sandbox or fixed test upstream).
     if site.info.environment != AppEnv::Live {
@@ -261,6 +263,7 @@ async fn check_app_binding(gw: &Gateway, site: &Site, token: &str) -> Outcome {
             tenant_id: site.resolved.tenant_id,
             app_id: site.resolved.app_id,
             token: token.to_string(),
+            recheck: !count_rate,
         })
         .await
     {
@@ -282,6 +285,7 @@ async fn check_app_binding(gw: &Gateway, site: &Site, token: &str) -> Outcome {
         }
         Ok(AppBindingAnswer::Unauthorized) => Outcome::Unauthorized,
         Ok(AppBindingAnswer::Forbidden) => Outcome::Forbidden,
+        Ok(AppBindingAnswer::RateLimited { retry_after }) => Outcome::RateLimited { retry_after },
         Err(e) => {
             tracing::warn!(target: "ruum::gateway", error = %e, "the app binding check failed");
             Outcome::Unavailable
@@ -299,7 +303,7 @@ async fn check_inner(gw: &Gateway, site: &Site, headers: &HeaderMap, count_rate:
         }
         match ruum_core::apps::runtime_tokens::peek_typ(token).as_deref() {
             Some(ruum_core::apps::workload_tokens::BINDING_TYP) => {
-                return check_app_binding(gw, site, token).await;
+                return check_app_binding(gw, site, token, count_rate).await;
             }
             Some(
                 ruum_core::apps::workload_tokens::WORKLOAD_TYP

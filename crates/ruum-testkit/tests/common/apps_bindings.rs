@@ -735,6 +735,120 @@ pub fn cases() -> Vec<Case> {
             }
         ),
         case!(
+            "api_binding_to_another_tenants_app_does_not_resolve",
+            [
+                "createApp",
+                "createNode",
+                "putContent",
+                "createAppDeployment",
+                "listAppDeployments"
+            ],
+            "tenant isolation (review of B-3b, required change 5): member of tenant A deploys an \
+             app whose API binding shop names tenant B's app (node:<id>, API orders), even with \
+             a forged manage tuple on that app: 403 permission_denied binding_not_allowed, the \
+             same error body as for an unknown node ID, no deployment, no binding row in either \
+             tenant and no app_api_scope tuple on B's app (CLAUDE.md: no query joins two \
+             tenants)",
+            |cx| {
+                let other = cx.w.b.app;
+                let member = cx.a().user_id(Who::Member);
+                cx.state
+                    .services
+                    .authz
+                    .write(vec![ruum_core::authz::RelationshipUpdate::Touch(
+                        ruum_core::authz::Relationship {
+                            object: ruum_core::authz::ObjectRef::node(other),
+                            relation: ruum_core::authz::Role::Manage.relation().into(),
+                            subject: ruum_core::authz::SubjectRef::user(member),
+                        },
+                    )])
+                    .await
+                    .map_err(|e| Fail::Failed(format!("the forged tuple: {e}")))?;
+                let app = app_id(&new_app(&cx, Who::Member, cx.a().projects, "nosy").await?)?;
+                let bound_to = |node: String| {
+                    format!(
+                        "runtime: static\nbindings:\n  shop:\n    node: node:{node}\n    \
+                         api: orders\n    scopes: [orders.read]\n"
+                    )
+                };
+                let cross = site(
+                    &cx,
+                    Who::Member,
+                    cx.a().projects,
+                    "nosy site",
+                    &bound_to(other.to_string()),
+                )
+                .await?;
+                let unknown = site(
+                    &cx,
+                    Who::Member,
+                    cx.a().projects,
+                    "unknown site",
+                    &bound_to(uuid::Uuid::now_v7().to_string()),
+                )
+                .await?;
+                let cross_err = cx
+                    .refused(
+                        Who::Member,
+                        create_deployment(&cx, &app, from_folder(&cross.folder, None)),
+                        403,
+                        &["permission_denied"],
+                    )
+                    .await?;
+                let unknown_err = cx
+                    .refused(
+                        Who::Member,
+                        create_deployment(&cx, &app, from_folder(&unknown.folder, None)),
+                        403,
+                        &["permission_denied"],
+                    )
+                    .await?;
+                check!(
+                    cross_err["hint"] == "binding_not_allowed" && cross_err == unknown_err,
+                    "tenant B's app is told apart from an unknown node: {cross_err} vs \
+                     {unknown_err}"
+                );
+                no_new_deployment(&cx, &app, &[], "a binding to another tenant's app").await?;
+                let store = cx.state.services.apps.store();
+                for tenant in [cx.a().id, cx.w.b.id] {
+                    let rows = store
+                        .list_bindings(
+                            tenant,
+                            &ruum_core::apps::store::BindingQuery {
+                                target: Some(other),
+                                limit: 100,
+                                ..Default::default()
+                            },
+                        )
+                        .await
+                        .map_err(|e| Fail::Failed(format!("binding rows: {e}")))?;
+                    check!(
+                        rows.iter()
+                            .all(|r| r.app_node_id.0 != uuid_of(&app).unwrap_or_default()),
+                        "a binding row of the app on tenant B's app: {rows:?}"
+                    );
+                }
+                for scope in ["orders.read", "orders.write"] {
+                    let tuples = cx
+                        .state
+                        .services
+                        .authz
+                        .read(&ruum_core::apps::bindings::api_scope_object(
+                            other, "orders", scope,
+                        ))
+                        .await
+                        .map_err(|e| Fail::Failed(format!("the tuples: {e}")))?;
+                    check!(
+                        tuples
+                            .iter()
+                            .all(|t| t.subject.object.object_id != app.as_str()),
+                        "an app_api_scope tuple of the app on tenant B's app: {tuples:?}"
+                    );
+                }
+                Ok(())
+            }
+        ),
+        case!(
             "preview_api_binding_gets_only_preview_scopes",
             [
                 "createApp",

@@ -47,6 +47,7 @@ pub mod apis;
 pub mod approvals;
 pub mod archive;
 pub mod bindings;
+pub mod call_rates;
 pub mod check;
 pub mod deployments;
 pub mod domains;

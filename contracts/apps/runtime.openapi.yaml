@@ -109,6 +109,12 @@ paths:
         round), or when its `typ` is not `app_user`. Refused (`403`) when its `actor` is not
         `user` or `agent`, unless the binding has `delegate: true` (then the chain rules of
         design 9.10 apply, at most 3 hops).
+
+        `actor: app` (card B-3b): a called app that got an app-to-app call acting for a user
+        (`Ruum-User` with `actor: app`, `on_behalf_of` and `chain`) exchanges it to call on. The
+        token then covers only its API bindings with `delegate: true` (never a node binding),
+        and only while the `chain` has fewer than 3 entries; the user is the token's
+        `on_behalf_of`. A delegation that carries an agent never reaches another app.
       requestBody:
         required: true
         content:
@@ -243,8 +249,16 @@ paths:
                 $ref: '#/components/schemas/BindingToken'
         '401':
           description: A missing, expired or non-serving workload or delegated token.
+        '400':
+          description: The body is not JSON, or has a field other than `scopes`.
         '403':
-          description: No active external HTTP API binding of this name, a requested scope is not granted, delegation is not allowed, or the delegation chain is full.
+          description: No active external HTTP API binding of this name, a requested scope is not granted, delegation is not allowed (also a delegation that carries an agent), or the delegation chain is full.
+        '413':
+          description: The body is too large.
+        '429':
+          description: Too many requests at once, or the app is over its rate of app-to-app checks (per calling principal); see `Retry-After`.
+        '503':
+          description: The platform cannot answer now; try again.
   /v1/events/{topic}:
     parameters:
       - name: topic

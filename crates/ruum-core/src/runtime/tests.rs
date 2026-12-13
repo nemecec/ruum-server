@@ -1167,3 +1167,39 @@ fn secret_values_have_a_length_cap() {
     assert_eq!(err.code(), "invalid_spec");
     assert!(err.to_string().contains("16384"), "{err}");
 }
+
+// ------------------------------------------------------------------------------ binding hosts
+
+/// The `/etc/hosts` names of API binding addresses (Kimi review of B-3b, finding 4): only exact
+/// `http://<binding>.<api>.<alias>` values with valid names, sorted, without repeats.
+#[test]
+fn internal_binding_hosts_take_only_exact_binding_addresses() {
+    let values = [
+        "http://orders.api.ruum.internal",
+        "http://billing_v2.v1_api.ruum.internal",
+        "http://orders.api.ruum.internal",
+        "https://orders.api.ruum.internal",
+        "http://ruum.internal",
+        "http://orders.ruum.internal",
+        "http://a.b.c.ruum.internal",
+        "http://Orders.api.ruum.internal",
+        "http://orders.api-x.ruum.internal",
+        "http://orders.api.ruum.internal/path",
+        "http://orders.api.evil.internal",
+        "postgres://x",
+    ];
+    assert_eq!(
+        internal_binding_hosts("ruum.internal", values),
+        vec![
+            "billing_v2.v1_api.ruum.internal".to_owned(),
+            "orders.api.ruum.internal".to_owned(),
+        ]
+    );
+    let many: Vec<String> = (0..40)
+        .map(|i| format!("http://b{i}.api.ruum.internal"))
+        .collect();
+    assert_eq!(
+        internal_binding_hosts("ruum.internal", many.iter().map(String::as_str)).len(),
+        MAX_BINDING_HOSTS
+    );
+}

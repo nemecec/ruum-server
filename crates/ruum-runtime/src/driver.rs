@@ -812,6 +812,34 @@ impl Inner {
         Ok((false, hosts))
     }
 
+    /// `hosts` and an `/etc/hosts` line for each API binding address of the spec, with the
+    /// internal gateway's address (`ruum_core::runtime::internal_binding_hosts`; Kimi review of
+    /// B-3b, finding 4): the sandbox has no DNS for `<binding>.<api>.ruum.internal`.
+    fn with_binding_hosts(&self, spec: &WorkloadSpec, mut hosts: Vec<String>) -> Vec<String> {
+        if !spec.routes.contains(&Route::InternalGateway) {
+            return hosts;
+        }
+        let Some(shared) = self.cfg.routes.get(&Route::InternalGateway) else {
+            return hosts;
+        };
+        let prefix = format!("{}:", shared.alias);
+        let Some(ip) = hosts
+            .iter()
+            .find_map(|h| h.strip_prefix(&prefix))
+            .map(str::to_owned)
+        else {
+            return hosts;
+        };
+        let values = spec.env.iter().filter_map(|v| match &v.value {
+            EnvValue::Plain(p) => Some(p.as_str()),
+            EnvValue::Secret(_) => None,
+        });
+        for name in ruum_core::runtime::internal_binding_hosts(&shared.alias, values) {
+            hosts.push(format!("{name}:{ip}"));
+        }
+        hosts
+    }
+
     /// Reads the addresses of the attached shared containers back from the engine, as
     /// `alias:ip` lines for the sandbox's `/etc/hosts`.
     async fn shared_hosts(
@@ -2018,6 +2046,7 @@ impl RuntimeDriver for DockerDriver {
                 return Err(e);
             }
         };
+        let hosts = inner.with_binding_hosts(&spec, hosts);
         let name = container_name(id);
         let inst = Arc::new(Instance {
             id,

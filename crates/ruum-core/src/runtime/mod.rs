@@ -244,6 +244,37 @@ impl Route {
     }
 }
 
+/// The most binding host names a sandbox gets (an app has at most 30 bindings).
+pub const MAX_BINDING_HOSTS: usize = 30;
+
+/// The host names of the API binding addresses among `values` (the plain environment values of
+/// a spec): each value exactly `http://<binding>.<api>.<alias>` with two valid binding names,
+/// where `alias` is the internal gateway's name (`ruum.internal`). Sorted, without repeats, at
+/// most [`MAX_BINDING_HOSTS`].
+///
+/// A sandbox has no DNS: a driver writes these names into its `/etc/hosts` with the internal
+/// gateway's address, as it does for `alias` (Kimi review of B-3b, finding 4). A name that an
+/// app makes up only points at the internal gateway, which checks every call.
+pub fn internal_binding_hosts<'a>(
+    alias: &str,
+    values: impl IntoIterator<Item = &'a str>,
+) -> Vec<String> {
+    use crate::apps::runtime_tokens::valid_binding_name;
+    let mut out: Vec<String> = values
+        .into_iter()
+        .filter_map(|v| {
+            let host = v.strip_prefix("http://")?;
+            let rest = host.strip_suffix(alias)?.strip_suffix('.')?;
+            let (binding, api) = rest.split_once('.')?;
+            (valid_binding_name(binding) && valid_binding_name(api)).then(|| host.to_owned())
+        })
+        .collect();
+    out.sort();
+    out.dedup();
+    out.truncate(MAX_BINDING_HOSTS);
+    out
+}
+
 /// The resource limits of a sandbox (rule 1). Every value is required and above zero.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct Limits {

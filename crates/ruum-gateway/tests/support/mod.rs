@@ -1484,6 +1484,72 @@ impl GatewayWorld for World {
         Ok(secret)
     }
 
+    async fn app_binding_token(
+        &self,
+        caller: &App,
+        target: &App,
+        api: &str,
+        scopes: &[&str],
+    ) -> WorldResult<Secret> {
+        use ruum_core::apps::runtime_api::RuntimeApiService;
+        use ruum_core::apps::runtime_api::wire::{BindingTokenAnswer, BindingTokenQuery, Caller};
+        use ruum_core::apps::store::{BindingKind, NewBinding};
+        use ruum_core::identity::app_sign_in::AppEnv;
+        let tid = Self::tenant_id(&caller.tenant)?;
+        let caller_id = Self::node_id(&caller.id)?;
+        let target_id = Self::node_id(&target.id)?;
+        let ctx = self.owner_ctx(tid)?;
+        let store = self.state.services.apps.store();
+        let live = store
+            .get_app(tid, caller_id)
+            .await
+            .map_err(|e| failed("the calling app", e))?
+            .and_then(|a| a.live_deployment_id)
+            .ok_or_else(|| WorldError::Failed("the calling app has no live deployment".into()))?;
+        let name = format!("b{}", self.next());
+        store
+            .grant_bindings(
+                &ctx,
+                &*self.state.services.authz,
+                vec![NewBinding {
+                    id: Uuid::now_v7(),
+                    app_node_id: caller_id,
+                    deployment_id: live,
+                    principal_id: caller_id.0,
+                    name: name.clone(),
+                    kind: BindingKind::Api,
+                    target_node_id: target_id,
+                    role: None,
+                    api: Some(api.to_string()),
+                    scopes: scopes.iter().map(|s| s.to_string()).collect(),
+                    on_behalf_of_user: false,
+                }],
+            )
+            .await
+            .map_err(|e| failed("the API binding", e))?;
+        let answer = RuntimeApiService::new(&self.state.services)
+            .issue_binding_token(&BindingTokenQuery {
+                caller: Caller {
+                    tenant_id: tid,
+                    app_id: caller_id,
+                    principal: caller_id.0,
+                    deployment_id: live,
+                    environment: AppEnv::Live,
+                },
+                binding: name,
+                scopes: None,
+                delegation: None,
+            })
+            .await
+            .map_err(|e| failed("the binding token", e))?;
+        match answer {
+            BindingTokenAnswer::Issued { access_token, .. } => Ok(Secret(access_token)),
+            other => Err(WorldError::Failed(format!(
+                "issueBindingToken refused: {other:?}"
+            ))),
+        }
+    }
+
     async fn set_upstream(&self, deployment: &Deployment, url: &str) -> WorldResult<()> {
         let id: Uuid = deployment
             .id
