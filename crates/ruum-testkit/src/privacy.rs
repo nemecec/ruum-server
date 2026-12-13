@@ -4076,6 +4076,9 @@ mod cases {
                      and trim(both ' ' from a.email) = trim(both ' ' from b.email)",
                     "select id from people where id in (select id from people) \
                      and 'x' in (select email from people)",
+                    // Kimi re-check 3 of V-1b: an alias with the name of a table.
+                    "select people.email || '' as leaked, (select 1 from people as people) \
+                     from people",
                 ] {
                     let res = send_public_query(c, who, &f.db.id, bad).await?;
                     want(&res, 422, Some("statement_not_allowed"), bad)?;
