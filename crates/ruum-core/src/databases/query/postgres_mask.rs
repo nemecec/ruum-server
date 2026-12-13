@@ -1171,6 +1171,16 @@ impl Footprint {
         self.writes
     }
 
+    /// The number of different table names in table positions (card V-1b: the public path caps
+    /// it, because the class of each reference looks at every column of every named table).
+    pub fn distinct_tables(&self) -> usize {
+        self.table_words
+            .iter()
+            .map(|n| n.text.to_ascii_lowercase())
+            .collect::<HashSet<_>>()
+            .len()
+    }
+
     /// Whether a public-schema read query (card V-1b, design 9.9) references any `personal`,
     /// `secret` or unconfirmed column outside a plain top-level `SELECT` column projection
     /// (`col`, `t.col`, `col AS alias`, `*`, `t.*`).
@@ -1400,6 +1410,18 @@ impl Footprint {
 
         // Check numeric ordinals in `ORDER BY` / `GROUP BY` (e.g. `ORDER BY 2`).
         if order_or_group_ordinal_hits_hidden(engine, sql, has_wildcard, &item_classes) {
+            return true;
+        }
+
+        // A projected hidden column next to any `GROUP BY`: grouping can reach it in ways the
+        // ordinal check does not see (`group by rollup(1)`: Kimi re-check 5 of V-1b), and the
+        // group sizes link records.
+        if (has_wildcard || item_classes.iter().any(|c| *c != DataClass::Normal))
+            && ts
+                .iter()
+                .zip(&depth)
+                .any(|(t, d)| *d == 0 && t.is_kw("GROUP"))
+        {
             return true;
         }
 
@@ -2632,6 +2654,13 @@ mod tests {
             "select people.email || '' as leaked, (select 1 from orders as people) from people"
         ));
         assert!(check("select people.id from orders as people"));
+        // Kimi re-check 5: grouping ordinals inside ROLLUP; any GROUP BY with a hidden column
+        // projected.
+        assert!(check(
+            "select email, count(*) from people group by rollup(1)"
+        ));
+        assert!(check("select id, email from people group by id"));
+        assert!(!check("select id, count(*) from people group by id"));
         // Kimi re-check 4: a quoted upper-case normal column next to a personal one.
         let mut m2 = map();
         m2.add("people", "EMAIL", DataClass::Normal);
