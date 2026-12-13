@@ -215,6 +215,24 @@ pub const MAX_RETRY_DELAY: time::Duration = time::Duration::minutes(5);
 /// failed, a cleanup longer than the lease, a panic after the release took the claim): those
 /// tries count nowhere, but a later tick still evaluates the watch.
 pub const RELEASE_DEADLINE: time::Duration = time::Duration::minutes(30);
+/// The longest an automatic release may take up to its final write (Kimi round 13, finding 1).
+/// Past it the release stops and fails through its cleanup: the claim goes back to the deciding
+/// tick, and the try is recorded like any other failure. So a start, a hook or a revocation that
+/// never ends keeps neither the watch (whose hold the release renews) nor the live switch.
+/// Shorter than [`RELEASE_CLAIM_HOLD`]; longer than the longest start check.
+pub const AUTO_RELEASE_TIMEOUT: Duration = Duration::from_secs(15 * 60);
+
+/// The error of an automatic release that took longer than [`AUTO_RELEASE_TIMEOUT`]: it may
+/// pass, so it is tried again (and counted) like a busy switch.
+pub(crate) fn release_took_too_long() -> Error {
+    Error::Api(
+        crate::error::ApiError::new(
+            crate::error::ErrorCode::Unavailable,
+            "the automatic rollback took too long",
+        )
+        .with_hint("it is tried again later"),
+    )
+}
 
 /// Threshold configuration for the automatic rollback evaluator.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -762,6 +780,9 @@ async fn decide(
 
     // Past the release deadline no release starts again: the watcher gives up with an issue.
     // An earlier failure (of an evaluation or of a release) does not stop a release before it.
+    // The time is read again here: the reads above, or the watches before this one in the tick,
+    // may have taken a while (Kimi round 13, finding 2).
+    let now = crate::now().max(now);
     if now >= fresh_watch.watch_until + RELEASE_DEADLINE {
         return give_up_release(services, watch, &fresh_watch, trigger, now)
             .await
@@ -863,9 +884,10 @@ impl Release {
             }
             _ => return resolve(&**store, watch, RollbackWatchState::Superseded, now).await,
         }
-        // A passing failure (a busy switch, the build slots of the workspace, an outage) is
-        // tried again on the next round, for at most one more watch window.
-        if is_transient(&e) && now < watch.watch_until + store::ROLLBACK_WATCH_WINDOW {
+        // A passing failure (a busy switch, the build slots of the workspace, an outage) goes
+        // to the caller, which counts the try and backs off, or, past one more watch window,
+        // gives up with the `gave_up` issue ([`after_failure`]; Kimi round 13, finding 3).
+        if is_transient(&e) {
             return Err(e);
         }
         let reason = match &e {
@@ -913,7 +935,7 @@ async fn give_up_release(
 ) -> Result<WatchOutcome> {
     let store = services.apps.store();
     let reason = format!(
-        "the watcher gave up: no rollback within {} minutes after the end of the watch ({} failed tries)",
+        "the watcher gave up: no rollback within {} minutes after the end of the watch ({} recorded failed tries)",
         RELEASE_DEADLINE.whole_minutes(),
         fresh_watch.attempts
     );
@@ -1457,6 +1479,13 @@ async fn check_one_within(
                             Err(Error::Internal("the automatic release panicked".into()))
                         });
                     match ran {
+                        Ok(WatchOutcome::Disabled) => {
+                            // The setting was turned off before the release took the claim, and
+                            // the claim is the tick's again: the check ends it, as for a
+                            // `Disabled` decision (review of round 4, note 3).
+                            touch(&services, &watch, now).await;
+                            Checked::Outcome(WatchOutcome::Disabled)
+                        }
                         Ok(outcome) => Checked::Outcome(outcome),
                         // The release took time: the try counts from its end.
                         Err(e) => {
@@ -1493,28 +1522,36 @@ async fn check_one_within(
         }
         Err(e) => Err(e),
     };
-    let store = services.apps.store();
     match outcome {
         Ok(outcome) => {
             if matches!(
                 outcome,
                 WatchOutcome::StillWatching | WatchOutcome::Disabled
-            ) && let Err(e) = store
-                .touch_rollback_watch(watch.tenant_id, watch.deployment_id, watch.claim_token, now)
-                .await
-            {
-                // Only the order of the next tick depends on it; the claim runs out.
-                tracing::warn!(
-                    target: "ruum::apps",
-                    tenant = %watch.tenant_id,
-                    deployment = %watch.deployment_id,
-                    error = %e,
-                    "could not record the check of an automatic rollback watch"
-                );
+            ) {
+                touch(services, watch, now).await;
             }
             Checked::Outcome(outcome)
         }
         Err(e) => record_failure(services, watch, &e, now).await,
+    }
+}
+
+/// Records the check of a watch that still watches (`checked_at`) and ends the tick's claim.
+async fn touch(services: &Services, watch: &RollbackWatch, now: OffsetDateTime) {
+    if let Err(e) = services
+        .apps
+        .store()
+        .touch_rollback_watch(watch.tenant_id, watch.deployment_id, watch.claim_token, now)
+        .await
+    {
+        // Only the order of the next tick depends on it; the claim runs out.
+        tracing::warn!(
+            target: "ruum::apps",
+            tenant = %watch.tenant_id,
+            deployment = %watch.deployment_id,
+            error = %e,
+            "could not record the check of an automatic rollback watch"
+        );
     }
 }
 
@@ -1609,7 +1646,9 @@ pub async fn evaluate_once(services: &Services, cfg: &AutoRollbackConfig) -> Res
         .await?;
     let checked: Vec<(RollbackWatch, Checked)> = futures::stream::iter(watches)
         .map(|watch| async move {
-            let checked = check_one(services, &watch, cfg, now).await;
+            // The time when this watch's turn starts: a watch may wait behind slower ones of
+            // the tick (Kimi round 13, finding 2).
+            let checked = check_one(services, &watch, cfg, crate::now().max(now)).await;
             (watch, checked)
         })
         .buffer_unordered(WATCH_CONCURRENCY)

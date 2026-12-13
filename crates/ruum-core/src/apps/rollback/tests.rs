@@ -2198,15 +2198,138 @@ async fn a_release_that_fails_after_the_tick_stopped_waiting_is_counted() {
         recorded = read().await;
     }
     assert_eq!(recorded.state, RollbackWatchState::RollbackBlocked);
+    // The last try counts too, and the issue is the `gave_up` one (Kimi round 13, finding 3).
+    let reason = recorded.reason.clone().unwrap_or_default();
+    assert!(reason.contains("gave up after 2 tries"), "{reason}");
+    assert_eq!(
+        recorded
+            .issue_plan
+            .as_ref()
+            .and_then(|p| p.get("kind"))
+            .and_then(Value::as_str),
+        Some("gave_up")
+    );
+    let issue_id = recorded
+        .issue_node_id
+        .expect("an issue asks a person to look");
+    let issue = w.s.issues.get(&w.s, &w.o(), issue_id).await.unwrap();
     assert!(
-        recorded.issue_node_id.is_some(),
-        "an issue asks a person to look"
+        issue.content.title.contains("stopped watching"),
+        "{}",
+        issue.content.title
     );
     assert_eq!(w.live_id(app).await, Some(v2.id));
     assert!(
         claim(late + time::Duration::hours(1)).await.is_none(),
         "the watcher tried again"
     );
+}
+
+/// A live hook that never ends.
+struct EndlessHook {
+    entered: tokio::sync::Notify,
+}
+
+#[async_trait::async_trait]
+impl crate::apps::deployments::LiveReleaseHook for EndlessHook {
+    async fn live_changed(
+        &self,
+        _tenant: TenantId,
+        _app: NodeId,
+        _before: Option<&Value>,
+        _after: &Value,
+        _actor: &Actor,
+    ) -> Result<()> {
+        self.entered.notify_one();
+        std::future::pending().await
+    }
+}
+
+/// Kimi round 13, finding 1: an automatic release that never ends (here a hook that never
+/// answers) stops at its time limit ([`AUTO_RELEASE_TIMEOUT`]) and fails through its cleanup.
+/// The claim goes back to the deciding tick, the release's task records the try (past one more
+/// window: the watcher gives up with an issue), and the live switch is free again. Before the
+/// fix the release renewed its hold for ever: no tick took the watch again, so neither
+/// [`RELEASE_DEADLINE`] nor an issue ended it, and the live switch stayed taken.
+#[tokio::test]
+async fn a_release_that_never_ends_stops_at_its_time_limit() {
+    let w = world().await;
+    let app = w.app("endless").await;
+    let v1 = w.publish_static(app, "v1", "<h1>v1</h1>").await;
+    let now = crate::now();
+    w.record(app, v1.id, now - time::Duration::minutes(5), 400, 0, 100, 0)
+        .await;
+    let v2 = w.publish_static(app, "v2", "<h1>v2</h1>").await;
+    w.record(app, v2.id, crate::now(), 60, 30, 25, 10).await;
+    let store = w.s.apps.store();
+    let hook = Arc::new(EndlessHook {
+        entered: tokio::sync::Notify::new(),
+    });
+    w.s.apps.add_live_hook(hook.clone());
+    w.s.apps
+        .set_auto_release_timeout(Some(Duration::from_millis(300)));
+    let cfg = AutoRollbackConfig::default();
+    let watch = store
+        .get_rollback_watch(w.team.id, v2.id)
+        .await
+        .unwrap()
+        .unwrap();
+    // Past one more window (so the recorded failure gives up), before the release deadline.
+    let late = watch.watch_until + ROLLBACK_WATCH_WINDOW + time::Duration::seconds(1);
+    assert!(late < watch.watch_until + RELEASE_DEADLINE);
+    let watch = store
+        .claim_rollback_watches(
+            late,
+            late + WATCH_LEASE,
+            MAX_WATCHES_PER_TENANT_PER_TICK,
+            MAX_WATCHES_PER_TICK,
+        )
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|x| x.deployment_id == v2.id)
+        .expect("due");
+    let checked = check_one_within(&w.s, &watch, &cfg, late, Duration::ZERO).await;
+    assert!(matches!(checked, Checked::Releasing), "the tick waited");
+    tokio::time::timeout(Duration::from_secs(10), hook.entered.notified())
+        .await
+        .expect("the release runs");
+
+    let read = || async {
+        store
+            .get_rollback_watch(w.team.id, v2.id)
+            .await
+            .unwrap()
+            .unwrap()
+    };
+    let mut recorded = read().await;
+    for _ in 0..200 {
+        if recorded.state != RollbackWatchState::Watching && recorded.issue_node_id.is_some() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        recorded = read().await;
+    }
+    assert_eq!(
+        recorded.state,
+        RollbackWatchState::RollbackBlocked,
+        "the release that never ends still holds the watch"
+    );
+    let reason = recorded.reason.clone().unwrap_or_default();
+    assert!(reason.contains("gave up after 1 tries"), "{reason}");
+    assert!(
+        recorded.issue_node_id.is_some(),
+        "an issue asks a person to look"
+    );
+    assert_eq!(w.live_id(app).await, Some(v2.id));
+    // The live switch is free again.
+    let switch = tokio::time::timeout(
+        Duration::from_secs(5),
+        w.s.apps.lock_live_switch(w.team.id, app),
+    )
+    .await
+    .expect("the live switch is still taken");
+    assert!(switch.is_ok());
 }
 
 /// A live hook that panics.

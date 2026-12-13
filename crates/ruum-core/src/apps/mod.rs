@@ -567,6 +567,10 @@ pub struct AppService {
     /// tests of the purge at scale, backlog W2S-4).
     #[cfg(test)]
     purge_page_override: std::sync::Mutex<Option<u32>>,
+    /// A time limit of the automatic release instead of
+    /// [`rollback::AUTO_RELEASE_TIMEOUT`] (the tests of a release that never ends).
+    #[cfg(test)]
+    auto_release_timeout_override: std::sync::Mutex<Option<std::time::Duration>>,
 }
 
 /// Share-link bearers call no app operation (`403 user_required`).
@@ -671,7 +675,32 @@ impl AppService {
             storage_limit_override: std::sync::Mutex::new(None),
             #[cfg(test)]
             purge_page_override: std::sync::Mutex::new(None),
+            #[cfg(test)]
+            auto_release_timeout_override: std::sync::Mutex::new(None),
         }
+    }
+
+    /// The time limit of an automatic release up to its final write
+    /// ([`rollback::AUTO_RELEASE_TIMEOUT`]).
+    pub(crate) fn auto_release_timeout(&self) -> std::time::Duration {
+        #[cfg(test)]
+        if let Some(limit) = *self
+            .auto_release_timeout_override
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+        {
+            return limit;
+        }
+        rollback::AUTO_RELEASE_TIMEOUT
+    }
+
+    /// Sets the time limit of an automatic release (tests; `None`: the default).
+    #[cfg(test)]
+    pub(crate) fn set_auto_release_timeout(&self, limit: Option<std::time::Duration>) {
+        *self
+            .auto_release_timeout_override
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = limit;
     }
 
     /// The custom domains store (card W-5).

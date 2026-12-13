@@ -740,6 +740,9 @@ async fn forward_sandbox(
                 gw.sandboxes.forget(&q);
                 match back {
                     Some(o) => out = o,
+                    // A request with a body is not sent twice. It still counts: the upstream
+                    // took no connection, so no byte of the body was sent, and the visitor did
+                    // not cause it (the body rule covers slow or broken answers only).
                     None => {
                         gw.metrics.record_gateway_5xx(site, from.visitor);
                         return pages::not_running(site.look());

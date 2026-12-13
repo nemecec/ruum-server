@@ -1366,160 +1366,179 @@ impl AppService {
         let mut held = None;
         let mut renewal = None;
         let mut migration_rollbacks = Vec::new();
+        // An automatic release has a time limit up to its final write (Kimi round 13, finding
+        // 1): a start, a hook or a revocation that never ends would otherwise keep the renewed
+        // claim of its watch and the live switch for ever. Past the limit the steps stop, and the
+        // release fails through the cleanup below (the claim goes back to the deciding tick,
+        // which records the try). The final write is not cut off: it commits or not as a whole.
+        let release_limit = auto.is_some().then(|| self.auto_release_timeout());
         let checked = async {
-            // The automatic release takes the watch's claim from the deciding tick before it
-            // changes anything (Kimi round 7, finding 2): under a token of its own and for
-            // [`super::rollback::RELEASE_CLAIM_HOLD`], so neither another tick nor the deciding
-            // tick's own later writes (after its timeout) end the claim while the starts, the hooks
-            // and the revocation of the dropped grants run. The store's final check then cannot
-            // refuse a release that already changed things. The setting cannot change meanwhile
-            // either: `update_settings` takes the live switch for it. A failed release hands the
-            // claim back below.
-            if let Some(a) = auto.as_mut() {
-                let live = app
-                    .live_deployment_id
-                    .ok_or_else(store::auto_rollback_claim_lost)?;
-                let hold = Uuid::now_v7();
-                if !self
-                    .deps
-                    .store
-                    .hand_over_rollback_watch(
+            let prepared = async {
+                // The automatic release takes the watch's claim from the deciding tick before it
+                // changes anything (Kimi round 7, finding 2): under a token of its own and for
+                // [`super::rollback::RELEASE_CLAIM_HOLD`], so neither another tick nor the deciding
+                // tick's own later writes (after its timeout) end the claim while the starts, the hooks
+                // and the revocation of the dropped grants run. The store's final check then cannot
+                // refuse a release that already changed things. The setting cannot change meanwhile
+                // either: `update_settings` takes the live switch for it. A failed release hands the
+                // claim back below.
+                if let Some(a) = auto.as_mut() {
+                    let live = app
+                        .live_deployment_id
+                        .ok_or_else(store::auto_rollback_claim_lost)?;
+                    let hold = Uuid::now_v7();
+                    if !self
+                        .deps
+                        .store
+                        .hand_over_rollback_watch(
+                            ctx.tenant,
+                            live,
+                            a.claim,
+                            Some(hold),
+                            crate::now() + super::rollback::RELEASE_CLAIM_HOLD,
+                        )
+                        .await?
+                    {
+                        return Err(store::auto_rollback_claim_lost());
+                    }
+                    held = Some((live, a.claim, hold));
+                    a.claim = Some(hold);
+                    // However long the release takes (Kimi round 8).
+                    renewal = Some(super::rollback::ClaimRenewal::start(
+                        self.deps.store.clone(),
                         ctx.tenant,
                         live,
-                        a.claim,
-                        Some(hold),
-                        crate::now() + super::rollback::RELEASE_CLAIM_HOLD,
-                    )
-                    .await?
-                {
-                    return Err(store::auto_rollback_claim_lost());
-                }
-                held = Some((live, a.claim, hold));
-                a.claim = Some(hold);
-                // However long the release takes (Kimi round 8).
-                renewal = Some(super::rollback::ClaimRenewal::start(
-                    self.deps.store.clone(),
-                    ctx.tenant,
-                    live,
-                    hold,
-                    super::rollback::RELEASE_CLAIM_RENEW_EVERY,
-                    super::rollback::RELEASE_CLAIM_HOLD,
-                ));
-            }
-            // Card W-4: the generated secrets follow the options of the new manifest (no value
-            // changes), under the switch that rotations take too. A failure stops the release;
-            // a release that fails after this puts the options of the live manifest back below,
-            // so a failed publish leaves them as they were (second review of W-4, A), and a
-            // release never goes live without its options (Kimi re-check r1 of W-4, round 4).
-            // The rules of the secrets once more, under the switch that setAppSecret and
-            // deleteAppSecret take too: a secret that changed kind since the first check stops
-            // the release instead of going live undelivered (Kimi re-check r1 of W-4, round 6).
-            self.prepare_secrets(ctx, app.node_id, &manifest, Environment::Live)
-                .await?;
-            self.follow_live_secrets(ctx, app.node_id, &manifest, false)
-                .await?;
-            if let Some(index) = &index {
-                let image = index.image()?;
-                stages::start_static(
-                    &*self.deps.runtime,
-                    ctx.tenant,
-                    app.node_id,
-                    id,
-                    crate::runtime::Environment::Live,
-                    image,
-                )
-                .await
-                .map_err(|e| {
-                    Error::Internal(format!("the runtime refused the image: {}", e.message))
-                })?;
-                let check = stages::check_site(index, &manifest);
-                if !check.passed {
-                    return Err(Error::Api(
-                        ApiError::new(
-                            ErrorCode::Conflict,
-                            "the site of this deployment does not pass its check",
-                        )
-                        .with_hint("deploy a new preview"),
+                        hold,
+                        super::rollback::RELEASE_CLAIM_RENEW_EVERY,
+                        super::rollback::RELEASE_CLAIM_HOLD,
                     ));
                 }
-            } else if let Some(digest) = image_digest.as_deref()
-                && planned.is_empty()
-            {
-                // The image starts once as the live environment before the switch. With
-                // bindings it does not: the live credentials exist only after the switch, and
-                // the preview passed the start with this image (backlog I613-3).
-                let identity = crate::runtime::WorkloadIdentity {
-                    tenant: ctx.tenant,
-                    app: app.node_id,
-                    deployment: id,
-                    environment: crate::runtime::Environment::Live,
-                };
-                let refused = |e: StageError| {
-                    Error::Api(
-                        ApiError::new(
-                            ErrorCode::Conflict,
-                            format!("the live instance did not start: {}", e.message),
-                        )
-                        .with_hint("read the logs of the preview, fix it and deploy a new preview")
-                        .with_details(json!({ "stage": "start", "reason": e.reason })),
+                // Card W-4: the generated secrets follow the options of the new manifest (no value
+                // changes), under the switch that rotations take too. A failure stops the release;
+                // a release that fails after this puts the options of the live manifest back below,
+                // so a failed publish leaves them as they were (second review of W-4, A), and a
+                // release never goes live without its options (Kimi re-check r1 of W-4, round 4).
+                // The rules of the secrets once more, under the switch that setAppSecret and
+                // deleteAppSecret take too: a secret that changed kind since the first check stops
+                // the release instead of going live undelivered (Kimi re-check r1 of W-4, round 6).
+                self.prepare_secrets(ctx, app.node_id, &manifest, Environment::Live)
+                    .await?;
+                self.follow_live_secrets(ctx, app.node_id, &manifest, false)
+                    .await?;
+                if let Some(index) = &index {
+                    let image = index.image()?;
+                    stages::start_static(
+                        &*self.deps.runtime,
+                        ctx.tenant,
+                        app.node_id,
+                        id,
+                        crate::runtime::Environment::Live,
+                        image,
                     )
-                };
-                // A build slot of the workspace covers the start (card LIM-1); a publish does
-                // not wait for one inside the request: `429 workspace_limit_reached`. The slot
-                // is the published deployment's (the live row does not exist yet).
-                let build_slot = match crate::apps::limits::BuildSlot::claim(
-                    self.deps.store.clone(),
-                    &self.deps.config.limits,
-                    ctx.tenant,
-                    dep.id,
-                )
-                .await?
-                {
-                    Ok(slot) => slot,
-                    Err(limit) => return Err(crate::apps::limits::limit_reached("builds", limit)),
-                };
-                let spec = self
-                    .node22_check_spec(ctx.tenant, identity, &manifest, digest, false)
                     .await
+                    .map_err(|e| {
+                        Error::Internal(format!("the runtime refused the image: {}", e.message))
+                    })?;
+                    let check = stages::check_site(index, &manifest);
+                    if !check.passed {
+                        return Err(Error::Api(
+                            ApiError::new(
+                                ErrorCode::Conflict,
+                                "the site of this deployment does not pass its check",
+                            )
+                            .with_hint("deploy a new preview"),
+                        ));
+                    }
+                } else if let Some(digest) = image_digest.as_deref()
+                    && planned.is_empty()
+                {
+                    // The image starts once as the live environment before the switch. With
+                    // bindings it does not: the live credentials exist only after the switch, and
+                    // the preview passed the start with this image (backlog I613-3).
+                    let identity = crate::runtime::WorkloadIdentity {
+                        tenant: ctx.tenant,
+                        app: app.node_id,
+                        deployment: id,
+                        environment: crate::runtime::Environment::Live,
+                    };
+                    let refused = |e: StageError| {
+                        Error::Api(
+                            ApiError::new(
+                                ErrorCode::Conflict,
+                                format!("the live instance did not start: {}", e.message),
+                            )
+                            .with_hint(
+                                "read the logs of the preview, fix it and deploy a new preview",
+                            )
+                            .with_details(json!({ "stage": "start", "reason": e.reason })),
+                        )
+                    };
+                    // A build slot of the workspace covers the start (card LIM-1); a publish does
+                    // not wait for one inside the request: `429 workspace_limit_reached`. The slot
+                    // is the published deployment's (the live row does not exist yet).
+                    let build_slot = match crate::apps::limits::BuildSlot::claim(
+                        self.deps.store.clone(),
+                        &self.deps.config.limits,
+                        ctx.tenant,
+                        dep.id,
+                    )
+                    .await?
+                    {
+                        Ok(slot) => slot,
+                        Err(limit) => {
+                            return Err(crate::apps::limits::limit_reached("builds", limit));
+                        }
+                    };
+                    let spec = self
+                        .node22_check_spec(ctx.tenant, identity, &manifest, digest, false)
+                        .await
+                        .map_err(refused)?;
+                    let lost = build_slot.lost();
+                    tokio::select! {
+                        c = self.node22_start_check(spec, &manifest, true, Some(build_slot)) => c,
+                        () = lost => Err(StageError::new(
+                            "start",
+                            "build_slot_lost",
+                            "the build slot of this space was lost; try again",
+                        )),
+                    }
                     .map_err(refused)?;
-                let lost = build_slot.lost();
-                tokio::select! {
-                    c = self.node22_start_check(spec, &manifest, true, Some(build_slot)) => c,
-                    () = lost => Err(StageError::new(
-                        "start",
-                        "build_slot_lost",
-                        "the build slot of this space was lost; try again",
-                    )),
                 }
-                .map_err(refused)?;
-            }
-            let live_migs = self
-                .run_live_migrations(
-                    ctx,
-                    app.node_id,
-                    id,
-                    &planned,
-                    &planned_migrations,
-                    approval.and_then(|a| a.migrations),
-                    &allowed_migrations,
-                    &mut migration_rollbacks,
-                )
-                .await?;
-            for hook in self.live_hooks() {
-                hook.live_changed(
-                    ctx.tenant,
-                    app.node_id,
-                    before.as_ref(),
-                    &manifest,
-                    &ctx.actor,
-                )
-                .await?;
-            }
-            // The live grants that this release drops end before it commits (Kimi run 13
-            // B-1, finding 1): a failure here stops the release, so no committed release
-            // leaves a dropped grant active.
-            self.revoke_unplanned_live(ctx, app.node_id, &planned)
-                .await?;
+                let live_migs = self
+                    .run_live_migrations(
+                        ctx,
+                        app.node_id,
+                        id,
+                        &planned,
+                        &planned_migrations,
+                        approval.and_then(|a| a.migrations),
+                        &allowed_migrations,
+                        &mut migration_rollbacks,
+                    )
+                    .await?;
+                for hook in self.live_hooks() {
+                    hook.live_changed(
+                        ctx.tenant,
+                        app.node_id,
+                        before.as_ref(),
+                        &manifest,
+                        &ctx.actor,
+                    )
+                    .await?;
+                }
+                // The live grants that this release drops end before it commits (Kimi run 13
+                // B-1, finding 1): a failure here stops the release, so no committed release
+                // leaves a dropped grant active.
+                self.revoke_unplanned_live(ctx, app.node_id, &planned)
+                    .await?;
+                Ok::<_, Error>(live_migs)
+            };
+            let live_migs = match release_limit {
+                Some(limit) => tokio::time::timeout(limit, prepared)
+                    .await
+                    .unwrap_or_else(|_| Err(super::rollback::release_took_too_long())),
+                None => prepared.await,
+            }?;
             let now = crate::now();
             let d = NewDeployment {
                 image_digest: image_digest.clone(),
@@ -1604,9 +1623,9 @@ impl AppService {
                 Ok(r)
             }
             Err(e) => {
-                // The automatic release hands the watch's claim back to the deciding tick, which
-                // records the failure (or, when it gave up waiting, the claim runs out and
-                // another tick takes the watch).
+                // The automatic release hands the watch's claim back to the deciding tick. The
+                // release's own task then records the failure with that tick's token, also when
+                // the tick stopped waiting (review of round 7, change 1).
                 drop(renewal.take());
                 if let Some((live, claim, hold)) = held
                     && let Err(r) = self
