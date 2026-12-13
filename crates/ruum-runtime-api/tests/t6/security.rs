@@ -922,6 +922,31 @@ async fn a_user_token_is_exchanged_once_across_runtime_api_processes() {
     );
 }
 
+/// The runtime API refuses a `partner`, `anonymous` or unknown actor itself, before it asks the
+/// core (hint `actor_not_exchanged`; the core's own refusal has another hint). Cards R-3, B-3b.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_edge_refuses_actors_that_never_exchange() {
+    let w = World::new().await.unwrap();
+    let app = w
+        .seed_app("acme", "garden", &[file("doc", true)])
+        .await
+        .unwrap();
+    let seed = w.seed(&app).unwrap();
+    let wt = w.workload_token(&app, Env::Live).await.unwrap();
+    let v = w.visitor(&seed).await.unwrap();
+    for actor in ["partner", "anonymous", "robot"] {
+        let ut = w.user_token_of(&seed, Env::Live, v, actor).await.unwrap();
+        let r = w.exchange(wt.expose(), ut.expose()).await.unwrap();
+        refused_with(&r, 403, "permission_denied", actor);
+        assert_eq!(
+            r.json().unwrap()["error"]["hint"],
+            "actor_not_exchanged",
+            "actor {actor}: {}",
+            r.text()
+        );
+    }
+}
+
 /// The exchange: once per user token; a token past its `exp`; an app without a binding that
 /// acts for the user (`403`); an unknown person.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

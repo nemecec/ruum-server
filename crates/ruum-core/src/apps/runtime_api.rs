@@ -1515,7 +1515,11 @@ impl RuntimeApiService {
         let (on_behalf_of, chain, sealed_user, sealed_agent) = match delegation {
             None => (None, Vec::new(), None, None),
             Some(d) => {
+                // A delegation that carries an agent is refused: the next app's `Ruum-User` has
+                // no place for the agent, so its scope would not reach the later hops (review of
+                // the B-3b draft). Agents use live apps only when S1 arrives.
                 if !row.on_behalf_of_user
+                    || d.agent.is_some()
                     || !d.bindings.iter().any(|b| b == &row.name)
                     || d.chain.len() >= MAX_DELEGATION_HOPS
                     || !d.chain.iter().all(|e| valid_chain_entry(e))
@@ -1759,7 +1763,10 @@ impl RuntimeApiService {
         let on_behalf_of = match bt.user {
             None => None,
             Some(sealed_user) => {
-                if !row.on_behalf_of_user || bt.chain.len() > MAX_DELEGATION_HOPS {
+                if !row.on_behalf_of_user
+                    || bt.agent.is_some()
+                    || bt.chain.len() > MAX_DELEGATION_HOPS
+                {
                     return Ok(AppBindingAnswer::Forbidden);
                 }
                 match self

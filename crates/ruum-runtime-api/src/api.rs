@@ -544,7 +544,7 @@ pub async fn exchange(
     // `user`, `agent`, and `app` (with `on_behalf_of` and chain < 3 hops; cards B-3b + G-3) may
     // be exchanged; `partner`, `anonymous`, and unknown actors are always refused.
     if user.actor != "user" && user.actor != "agent" && user.actor != "app" {
-        return Err(denied("this actor cannot be exchanged"));
+        return Err(denied("this actor cannot be exchanged").hint("actor_not_exchanged"));
     }
     let answer = rt
         .core
