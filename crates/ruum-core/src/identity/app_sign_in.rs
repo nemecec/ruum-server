@@ -655,6 +655,10 @@ pub mod wire {
         pub app_id: NodeId,
         /// The raw `Authorization: Bearer` JWT (`typ: app_binding`). Never logged.
         pub token: String,
+        /// A recheck of an open WebSocket: the core neither counts it against the caller's
+        /// rate nor writes a telemetry row (review of B-3b, required change 2).
+        #[serde(default)]
+        pub recheck: bool,
     }
 
     impl std::fmt::Debug for AppBindingQuery {
@@ -663,6 +667,7 @@ pub mod wire {
                 .field("tenant_id", &self.tenant_id)
                 .field("app_id", &self.app_id)
                 .field("token", &"[redacted]")
+                .field("recheck", &self.recheck)
                 .finish()
         }
     }
@@ -699,6 +704,11 @@ pub mod wire {
         /// Binding revoked, scope revoked/dropped, delegation not allowed, chain full, or API no
         /// longer external+http (`403`).
         Forbidden,
+        /// The calling principal is over its rate of app-to-app checks (`429` with
+        /// `Retry-After`; `crate::apps::call_rates`).
+        RateLimited {
+            retry_after: u64,
+        },
     }
 
     /// `POST /partner-key`: resolves the state of a partner API key that the gateway found through

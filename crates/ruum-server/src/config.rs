@@ -165,6 +165,12 @@ impl Config {
 pub struct WorkloadTokenSettings {
     pub key_file: Option<PathBuf>,
     pub jwks_file: Option<PathBuf>,
+    /// `RUUM_APP_USER_TOKEN_KEY_FILE` (cards B-3b and G-3): the Ed25519 seed of the platform user
+    /// tokens, the app gateway's `RUUM_GATEWAY_TOKEN_KEY_FILE` (decision 0006-1). The core signs
+    /// the `Ruum-User` of internal gateway (app-to-app) calls with it, so called apps check one
+    /// key set and the runtime API holds no private key. Optional: without it every internal
+    /// gateway call answers `503`.
+    pub app_user_key_file: Option<PathBuf>,
 }
 
 impl WorkloadTokenSettings {
@@ -172,6 +178,7 @@ impl WorkloadTokenSettings {
         Self {
             key_file: var("RUUM_WORKLOAD_TOKEN_KEY_FILE").map(PathBuf::from),
             jwks_file: var("RUUM_WORKLOAD_JWKS_FILE").map(PathBuf::from),
+            app_user_key_file: var("RUUM_APP_USER_TOKEN_KEY_FILE").map(PathBuf::from),
         }
     }
 }

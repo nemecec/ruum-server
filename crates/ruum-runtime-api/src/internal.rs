@@ -6,13 +6,16 @@
 //!    (`crate::api::authenticate`).
 //! 2. Asks the core (`POST /internal/runtime/v1/call`) to verify the active API binding, the
 //!    called app's live manifest and SpiceDB `app_api_scope#call` tuples, any delegation chain
-//!    (at most 3 hops), and the called app's sandbox upstream, and to record the call in the
-//!    called app's telemetry attributed to the calling app.
+//!    (at most 3 hops), the caller's rate (`429`), and the called app's sandbox upstream, to
+//!    record the call in the called app's telemetry attributed to the calling app (metered; no
+//!    record, no call), and to sign the call's `Ruum-User`.
 //! 3. Strips `Authorization`, every `ruum-*`/`ruum_*` header, `X-Forwarded-*`, `Forwarded`,
 //!    `X-Real-IP`, `Cookie`, `Host`, hop-by-hop headers and headers named in `Connection`.
-//! 4. Signs a fresh short-lived (`60 s`) `Ruum-User` JWT (`actor: app`, `sub: app:<principal>`,
-//!    `api`, `scopes`, and optional pairwise `on_behalf_of` + `chain`) with the platform user
-//!    token key and attaches `Ruum-User`, `Ruum-Request-Id`, and `traceparent`.
+//! 4. Attaches the core's short-lived (`60 s`) `Ruum-User` JWT (`actor: app`,
+//!    `sub: app:<principal>`, `api`, `scopes`, and optional pairwise `on_behalf_of` + `chain`),
+//!    `Ruum-Request-Id`, and `traceparent`. The core signs it with the platform user-token key:
+//!    this binary, which takes requests from sandbox code, holds no private key (review of
+//!    B-3b, required change 3; decision 0006-1).
 //! 5. Forwards the request directly to the called app's resolved upstream (no redirects, no
 //!    proxy from the environment) and returns the cleaned response.
 
@@ -25,7 +28,6 @@ use axum::response::{IntoResponse, Response};
 use futures::StreamExt;
 use ruum_core::NodeId;
 use ruum_core::apps::runtime_api::wire::{ApiCallAnswer, ApiCallQuery};
-use serde::Serialize;
 use std::collections::HashMap;
 use std::net::SocketAddr;
 use std::sync::{Arc, RwLock};
@@ -34,8 +36,6 @@ use uuid::Uuid;
 
 /// Maximum request body size forwarded through the internal gateway (10 MiB).
 pub const MAX_CALL_BODY_BYTES: usize = 10 * 1024 * 1024;
-/// Lifetime of the short-lived `Ruum-User` token attached to internal gateway calls.
-pub const USER_TOKEN_SECONDS: i64 = 60;
 /// Timeout waiting for the called app's response headers.
 const UPSTREAM_FIRST_BYTE_TIMEOUT: Duration = Duration::from_secs(30);
 
@@ -238,32 +238,6 @@ pub fn next_traceparent(headers: &HeaderMap) -> String {
     format!("00-{trace_id}-{span_id}-01")
 }
 
-fn is_empty_slice(s: &[String]) -> bool {
-    s.is_empty()
-}
-
-#[derive(Serialize)]
-struct AppUserClaims<'a> {
-    iss: &'a str,
-    aud: String,
-    typ: &'static str,
-    env: &'static str,
-    sub: String,
-    tenant: &'a str,
-    roles: Vec<String>,
-    node_roles: serde_json::Map<String, serde_json::Value>,
-    actor: &'static str,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    on_behalf_of: Option<&'a str>,
-    api: &'a str,
-    scopes: &'a [String],
-    #[serde(skip_serializing_if = "is_empty_slice")]
-    chain: &'a [String],
-    iat: i64,
-    exp: i64,
-    jti: String,
-}
-
 /// Handles one app-to-app call to `http://<binding>.<api>.<internal_host><path>`.
 pub async fn handle(rt: Arc<RuntimeApi>, binding: String, api: String, req: Request) -> Response {
     match handle_inner(rt, binding, api, req).await {
@@ -315,58 +289,55 @@ async fn handle_inner(
         .await
         .map_err(api::core_failed)?;
 
-    let (target_app_id, tenant_slug, resolved_api, scopes, on_behalf_of, chain, upstream_url) =
-        match answer {
-            ApiCallAnswer::Allowed {
-                target_app_id,
-                tenant_slug,
-                api,
-                scopes,
-                on_behalf_of,
-                chain,
-                upstream_url,
-                ..
-            } => (
-                target_app_id,
-                tenant_slug,
-                api,
-                scopes,
-                on_behalf_of,
-                chain,
-                upstream_url,
-            ),
-            ApiCallAnswer::Denied => {
-                return Err(api::denied("the app may not call this bound API"));
-            }
-            ApiCallAnswer::Gone => {
-                return Err(api::refused("the principal no longer serves"));
-            }
-            ApiCallAnswer::Starting => {
-                let mut e = ApiError::new(
-                    StatusCode::SERVICE_UNAVAILABLE,
-                    "unavailable",
-                    "the called app is starting; try again",
-                );
-                e.retry_after = Some(2);
-                return Err(e);
-            }
-            ApiCallAnswer::OverLimit => {
-                let mut e = ApiError::new(
-                    StatusCode::SERVICE_UNAVAILABLE,
-                    "unavailable",
-                    "the called app is busy; try again",
-                );
-                e.retry_after = Some(2);
-                return Err(e);
-            }
-            ApiCallAnswer::NotRunning => {
-                return Err(ApiError::new(
-                    StatusCode::BAD_GATEWAY,
-                    "unavailable",
-                    "the called app is not running",
-                ));
-            }
-        };
+    let (target_app_id, resolved_api, upstream_url, user_token) = match answer {
+        ApiCallAnswer::Allowed {
+            target_app_id,
+            api,
+            upstream_url,
+            user_token,
+            ..
+        } => (target_app_id, api, upstream_url, user_token),
+        ApiCallAnswer::RateLimited { retry_after } => {
+            let mut e = ApiError::new(
+                StatusCode::TOO_MANY_REQUESTS,
+                "rate_limited",
+                "the app calls other apps too often; try again later",
+            );
+            e.retry_after = Some(retry_after);
+            return Err(e);
+        }
+        ApiCallAnswer::Denied => {
+            return Err(api::denied("the app may not call this bound API"));
+        }
+        ApiCallAnswer::Gone => {
+            return Err(api::refused("the principal no longer serves"));
+        }
+        ApiCallAnswer::Starting => {
+            let mut e = ApiError::new(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "unavailable",
+                "the called app is starting; try again",
+            );
+            e.retry_after = Some(2);
+            return Err(e);
+        }
+        ApiCallAnswer::OverLimit => {
+            let mut e = ApiError::new(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "unavailable",
+                "the called app is busy; try again",
+            );
+            e.retry_after = Some(2);
+            return Err(e);
+        }
+        ApiCallAnswer::NotRunning => {
+            return Err(ApiError::new(
+                StatusCode::BAD_GATEWAY,
+                "unavailable",
+                "the called app is not running",
+            ));
+        }
+    };
 
     let Some(base_upstream) = rt.upstreams.get(target_app_id).or(upstream_url) else {
         return Err(ApiError::new(
@@ -376,37 +347,14 @@ async fn handle_inner(
         ));
     };
 
-    let Some(signer) = &rt.user_signer else {
+    // The core signs the `Ruum-User`; a core without the key answers no token (fail closed).
+    let Some(user_token) = user_token else {
         tracing::error!(
             target: "ruum::runtime_api",
-            "internal gateway refused call: no user token signing key configured"
+            "internal gateway refused call: the core sent no Ruum-User"
         );
         return Err(api::unavailable());
     };
-
-    let now = ruum_core::now().unix_timestamp();
-    let claims = AppUserClaims {
-        iss: &rt.config.issuer,
-        aud: format!("app:{}", target_app_id.0),
-        typ: "app_user",
-        env: "live",
-        sub: format!("app:{}", a.caller.principal),
-        tenant: &tenant_slug,
-        roles: Vec::new(),
-        node_roles: serde_json::Map::new(),
-        actor: "app",
-        on_behalf_of: on_behalf_of.as_deref(),
-        api: &resolved_api,
-        scopes: &scopes,
-        chain: &chain,
-        iat: now,
-        exp: now + USER_TOKEN_SECONDS,
-        jti: Uuid::now_v7().to_string(),
-    };
-    let user_token = signer.sign(&claims).map_err(|e| {
-        tracing::error!(target: "ruum::runtime_api", error = %e, "failed to sign internal Ruum-User token");
-        api::unavailable()
-    })?;
 
     let req_bytes =
         api::capped_body(body, MAX_CALL_BODY_BYTES, rt.config.caps.body_timeout).await?;
@@ -414,7 +362,7 @@ async fn handle_inner(
     let request_id = Uuid::now_v7();
 
     let mut out_headers = clean_request_headers(&parts.headers);
-    if let Ok(v) = HeaderValue::from_str(&user_token) {
+    if let Ok(v) = HeaderValue::from_str(user_token.expose()) {
         out_headers.insert(HeaderName::from_static("ruum-user"), v);
     }
     if let Ok(v) = HeaderValue::from_str(&request_id.to_string()) {

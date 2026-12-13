@@ -103,10 +103,9 @@ pub async fn services_with(
     install(&mut services, identity, pool.clone()).context("set up the identity area")?;
     install_databases(&mut services, pool.clone(), &handles).await?;
     // The workload key before the apps area: node22 instances get tokens it signs (card I6-13).
-    services.workload_tokens = workload_tokens(
-        &identity.public_url,
-        &crate::config::WorkloadTokenSettings::from_env(),
-    )?;
+    let token_settings = crate::config::WorkloadTokenSettings::from_env();
+    services.workload_tokens = workload_tokens(&identity.public_url, &token_settings)?;
+    services.app_user_tokens = app_user_tokens(&token_settings)?;
     install_apps(&mut services, pool.clone(), &handles)?;
     install_issues(&mut services, pool.clone(), &handles)?;
     // The setups of `instantiateTemplate` (card L-2): `template_setups` with a pool.
@@ -836,6 +835,20 @@ pub fn workload_tokens(
     Ok(Some(Arc::new(issuer)))
 }
 
+/// The platform user-token key of `RUUM_APP_USER_TOKEN_KEY_FILE` (cards B-3b and G-3): the core
+/// signs the `Ruum-User` of internal gateway calls with it. `None` without the setting.
+pub fn app_user_tokens(
+    settings: &crate::config::WorkloadTokenSettings,
+) -> anyhow::Result<Option<Arc<ruum_core::apps::workload_tokens::Ed25519Key>>> {
+    let Some(path) = &settings.app_user_key_file else {
+        return Ok(None);
+    };
+    let key = ruum_core::apps::workload_tokens::Ed25519Key::from_key_file(path, "app user token")
+        .map_err(|e| anyhow::anyhow!("{e}"))?;
+    tracing::info!(kid = %key.kid, "app user tokens: the core signs internal gateway calls");
+    Ok(Some(Arc::new(key)))
+}
+
 /// How often the preview sweeper ends expired previews.
 const PREVIEW_SWEEP_EVERY: Duration = Duration::from_secs(300);
 
@@ -1447,6 +1460,7 @@ mod workload_token_tests {
         let settings = WorkloadTokenSettings {
             key_file: Some(key.clone()),
             jwks_file: Some(jwks.clone()),
+            app_user_key_file: None,
         };
         let issuer = workload_tokens("https://ruum.localhost/", &settings)
             .unwrap()

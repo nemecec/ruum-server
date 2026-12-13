@@ -14,11 +14,9 @@
 //! - `RUUM_RUNTIME_USER_JWKS_FILE` (required): the public key set of the gateway's user tokens
 //!   (`RUUM_GATEWAY_JWKS_FILE` of the gateway).
 //! - Delegated tokens need no setting: the core signs them with the workload key, and this
-//!   binary checks them with the workload key set.
-//! - `RUUM_RUNTIME_USER_TOKEN_KEY_FILE` (optional; cards B-3b and G-3): the private key of the
-//!   user tokens (the gateway's key, so called apps check `Ruum-User` with one key set). The
-//!   internal gateway signs the `Ruum-User` header of app-to-app calls with it. Without it, the
-//!   binary holds no private key and every internal gateway call answers `503`.
+//!   binary checks them with the workload key set. It holds no private key: the core also signs
+//!   the `Ruum-User` of internal gateway calls (cards B-3b and G-3; the core's
+//!   `RUUM_APP_USER_TOKEN_KEY_FILE`; without it every internal gateway call answers `503`).
 //! - `RUUM_RUNTIME_REQUIRE_NETWORK=1`: refuse to start without a caller network lookup. This
 //!   card has no lookup for a real network (Docker: I-4, Cilium: I-6), so with it set the binary
 //!   does not start; without it, it logs once that it runs without network checks.
@@ -70,21 +68,7 @@ async fn run() -> Result<(), String> {
         "no caller network lookup: tokens are not checked against the network of the sandbox"
     );
     let core = HttpCore::new(&required("INTERNAL_URL")?).map_err(|e| e.to_string())?;
-    let mut runtime = RuntimeApi::new(config, workload, user, Arc::new(core));
-    if let Some(key_path) = var("USER_TOKEN_KEY_FILE") {
-        let key = ruum_core::apps::workload_tokens::Ed25519Key::from_key_file(
-            &PathBuf::from(key_path),
-            "user token",
-        )
-        .map_err(|e| e.to_string())?;
-        runtime = runtime.with_user_signer(Arc::new(key));
-    } else {
-        tracing::warn!(
-            target: "ruum::runtime_api",
-            "no user token signing key configured: internal gateway app-to-app calls will return 503"
-        );
-    }
-    let rt = Arc::new(runtime);
+    let rt = Arc::new(RuntimeApi::new(config, workload, user, Arc::new(core)));
     let listener = tokio::net::TcpListener::bind(&bind)
         .await
         .map_err(|e| format!("cannot listen on {bind}: {e}"))?;

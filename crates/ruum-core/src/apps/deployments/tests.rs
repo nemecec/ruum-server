@@ -3188,6 +3188,45 @@ mod node22_pipeline {
         assert_eq!(s.limits.memory_bytes, 128 * 1024 * 1024);
         assert_eq!(s.limits.cpu_millis, 125);
         assert_eq!(s.routes, vec![Route::EgressProxy, Route::Pooler]);
+        // A caller (an API binding's internal gateway address) and a called app (a declared
+        // HTTP API) both get the internal gateway route (Kimi review of B-3b, finding 3).
+        let address = crate::runtime::EnvVar::plain(
+            "ORDERS_ADDRESS",
+            crate::apps::bindings::api_binding_address("orders", "api"),
+        );
+        let caller = n22::workload_spec(
+            identity,
+            &m,
+            Some(&digest),
+            &plan,
+            &settings,
+            token.clone(),
+            vec![address],
+        )
+        .unwrap();
+        assert_eq!(
+            caller.routes,
+            vec![Route::EgressProxy, Route::InternalGateway]
+        );
+        let mut called_manifest = m.clone();
+        called_manifest["apis"] = serde_json::json!({
+            "orders": { "visibility": "internal", "protocol": "http", "spec": "o.yaml",
+                        "scopes": ["orders.read"] }
+        });
+        let called = n22::workload_spec(
+            identity,
+            &called_manifest,
+            Some(&digest),
+            &plan,
+            &settings,
+            token.clone(),
+            vec![],
+        )
+        .unwrap();
+        assert_eq!(
+            called.routes,
+            vec![Route::EgressProxy, Route::InternalGateway]
+        );
         let WorkloadKind::Service(svc) = &s.kind else {
             panic!()
         };

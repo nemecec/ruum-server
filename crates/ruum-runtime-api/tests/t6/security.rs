@@ -1646,3 +1646,280 @@ async fn internal_gateway_enforces_delegation_flag_and_user_right() {
     assert_eq!(claims["on_behalf_of"], w.subject(&sb, guest).await.unwrap());
     assert_eq!(claims["chain"], json!([format!("app:{}", sa.app.0)]));
 }
+
+/// The `app:<id>` binding to `orchard`'s API `api` named `name`, with `delegate`.
+fn api_binding(name: &str, delegate: bool) -> Binding {
+    Binding {
+        name: name.into(),
+        kind: BindingKind::App {
+            app_slug: "orchard".into(),
+            api: "api".into(),
+            tenant_slug: None,
+        },
+        on_behalf_of_user: false,
+        delegate,
+    }
+}
+
+/// Review of B-3b, required change 4 (Kimi finding 7): a delegated token that carries an agent
+/// never reaches another app, neither through the internal gateway nor as an `app_binding`
+/// token, although the agent is the user's own, its scope allows `manage`, and the user may use
+/// the called app. The same user without the agent passes (the control).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_delegation_that_carries_an_agent_never_calls_another_app() {
+    use ruum_core::agents::{AgentScope, NewAgent};
+    use ruum_testkit::gateway::Echo;
+
+    let w = World::new().await.unwrap();
+    let echo = Echo::start().await;
+    let b = w.seed_app("acme", "orchard", &[]).await.unwrap();
+    w.set_upstream(&b, &echo.url).await.unwrap();
+    let a = w
+        .seed_app(
+            "acme",
+            "garden",
+            &[file("doc", true), api_binding("delegated_orders", true)],
+        )
+        .await
+        .unwrap();
+    let sa = w.seed(&a).unwrap();
+    let wt = w.workload_token(&a, Env::Live).await.unwrap();
+    // acme's owner (manage on every app of acme: `use` on orchard). An owner, not a guest: a
+    // tenant may refuse guests' agents.
+    let v = sa.owner;
+    let host = format!("delegated_orders.api.{INTERNAL_HOST}");
+    let delegated = |ut: String| {
+        let w = &w;
+        let wt = wt.expose().to_string();
+        async move {
+            let ex = w.exchange(&wt, &ut).await.unwrap();
+            assert_eq!(ex.status, 200, "{}", ex.text());
+            ex.json().unwrap()["access_token"]
+                .as_str()
+                .unwrap()
+                .to_string()
+        }
+    };
+
+    // The control: the user's own delegated token calls orchard and gets a binding token.
+    let ut = w.user_token_of(&sa, Env::Live, v, "user").await.unwrap();
+    let dt = delegated(ut.expose().to_string()).await;
+    let ok = w
+        .send(Req::get(&host, "/items").header("Authorization", &format!("Bearer {dt}")))
+        .await
+        .unwrap();
+    assert_eq!(ok.status, 200, "{}", ok.text());
+    let ok = w
+        .send(
+            Req::post(INTERNAL_HOST, "/v1/bindings/delegated_orders/token")
+                .header("Authorization", &format!("Bearer {dt}")),
+        )
+        .await
+        .unwrap();
+    assert_eq!(ok.status, 200, "{}", ok.text());
+    let hits = echo.hits();
+
+    // The user's agent (scope up to manage) acting for the user.
+    let agent = w
+        .state
+        .services
+        .agents
+        .register(
+            &World::ctx(sa.tenant, v),
+            NewAgent {
+                name: "b3b agent".into(),
+                description: None,
+                scope: AgentScope {
+                    subtree: None,
+                    max_role: Role::Manage,
+                    expires_at: None,
+                    budget: Default::default(),
+                },
+            },
+        )
+        .await
+        .unwrap();
+    let key = w
+        .state
+        .services
+        .tenant_keys
+        .tenant_key(sa.tenant)
+        .await
+        .unwrap();
+    let agent_sub = ruum_core::identity::app_sign_in::pairwise(key.as_bytes(), sa.app, agent.id.0);
+    let claims = w.users.claims(
+        format!("app:{}", sa.app.0),
+        "live",
+        &sa.tenant_slug,
+        &ruum_gateway::token::TokenSubject {
+            sub: agent_sub,
+            actor: "agent",
+            name: None,
+            on_behalf_of: Some(w.subject(&sa, v).await.unwrap()),
+            chain: None,
+            roles: vec![],
+            api: None,
+            scopes: None,
+        },
+    );
+    let agent_ut = w.users.sign(&claims).unwrap();
+    let agent_dt = delegated(agent_ut).await;
+    let (_, dclaims) = decode_unverified(&agent_dt).unwrap();
+    assert!(
+        dclaims.get("agent").is_some_and(|a| !a.is_null()),
+        "the delegated token carries no agent: {dclaims}"
+    );
+    let r = w
+        .send(Req::get(&host, "/items").header("Authorization", &format!("Bearer {agent_dt}")))
+        .await
+        .unwrap();
+    refused_with(
+        &r,
+        403,
+        "permission_denied",
+        "an internal call with an agent",
+    );
+    let r = w
+        .send(
+            Req::post(INTERNAL_HOST, "/v1/bindings/delegated_orders/token")
+                .header("Authorization", &format!("Bearer {agent_dt}")),
+        )
+        .await
+        .unwrap();
+    refused_with(
+        &r,
+        403,
+        "permission_denied",
+        "a binding token with an agent",
+    );
+    assert_eq!(echo.hits(), hits, "orchard got a call with an agent");
+}
+
+/// Review of B-3b, required change 2: the core counts the app-to-app checks of each calling
+/// principal. Over the rate, the internal gateway and `issueBindingToken` answer `429` with
+/// `Retry-After`, and the called app gets nothing; another caller (the preview) still passes.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn app_to_app_checks_are_rate_limited_per_caller() {
+    use ruum_testkit::gateway::Echo;
+
+    let w = World::new().await.unwrap();
+    let echo = Echo::start().await;
+    let b = w.seed_app("acme", "orchard", &[]).await.unwrap();
+    w.set_upstream(&b, &echo.url).await.unwrap();
+    let a = w
+        .seed_app("acme", "garden", &[api_binding("orders", false)])
+        .await
+        .unwrap();
+    let wt = w.workload_token(&a, Env::Live).await.unwrap();
+    let pt = w.workload_token(&a, Env::Preview).await.unwrap();
+    let host = format!("orders.api.{INTERNAL_HOST}");
+    w.state.services.app_calls.set_limit(2);
+    let call = |t: String| {
+        let w = &w;
+        let host = host.clone();
+        async move {
+            w.send(Req::get(&host, "/items").header("Authorization", &format!("Bearer {t}")))
+                .await
+                .unwrap()
+        }
+    };
+    for i in 0..2 {
+        let r = call(wt.expose().to_string()).await;
+        assert_eq!(r.status, 200, "call {i}: {}", r.text());
+    }
+    let hits = echo.hits();
+    let r = call(wt.expose().to_string()).await;
+    refused_with(&r, 429, "rate_limited", "the third call in a minute");
+    let retry: Vec<u64> = r
+        .headers_all("retry-after")
+        .iter()
+        .filter_map(|v| v.parse().ok())
+        .collect();
+    assert!(
+        retry.len() == 1 && (1..=60).contains(&retry[0]),
+        "Retry-After: {retry:?}"
+    );
+    let r = w
+        .send(
+            Req::post(INTERNAL_HOST, "/v1/bindings/orders/token")
+                .header("Authorization", &format!("Bearer {}", wt.expose())),
+        )
+        .await
+        .unwrap();
+    refused_with(&r, 429, "rate_limited", "a binding token over the rate");
+    assert_eq!(echo.hits(), hits, "a call over the rate reached orchard");
+    // The preview is another principal with its own count.
+    let r = call(pt.expose().to_string()).await;
+    assert_eq!(r.status, 200, "the preview: {}", r.text());
+}
+
+/// Kimi review of B-3b, finding 2: a running preview's calls use the called app's live
+/// `preview_scopes` at each call. When orchard publishes a manifest that drops `read` from its
+/// `preview_scopes` (but keeps it in `scopes`), garden's preview can no longer call orchard or
+/// get a binding token for `read`; garden's live app still can.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn narrowed_preview_scopes_stop_running_previews_at_once() {
+    use ruum_testkit::gateway::Echo;
+
+    let w = World::new().await.unwrap();
+    let echo = Echo::start().await;
+    let b = w.seed_app("acme", "orchard", &[]).await.unwrap();
+    w.set_upstream(&b, &echo.url).await.unwrap();
+    let sb = w.seed(&b).unwrap();
+    let a = w
+        .seed_app("acme", "garden", &[api_binding("orders", false)])
+        .await
+        .unwrap();
+    let wt = w.workload_token(&a, Env::Live).await.unwrap();
+    let pt = w.workload_token(&a, Env::Preview).await.unwrap();
+    let host = format!("orders.api.{INTERNAL_HOST}");
+    let call = |t: String| {
+        let w = &w;
+        let host = host.clone();
+        async move {
+            w.send(Req::get(&host, "/items").header("Authorization", &format!("Bearer {t}")))
+                .await
+                .unwrap()
+        }
+    };
+    let token = |t: String| {
+        let w = &w;
+        async move {
+            w.send(
+                Req::post(INTERNAL_HOST, "/v1/bindings/orders/token")
+                    .header("Authorization", &format!("Bearer {t}"))
+                    .json(&json!({ "scopes": ["read"] })),
+            )
+            .await
+            .unwrap()
+        }
+    };
+    let r = call(pt.expose().to_string()).await;
+    assert_eq!(r.status, 200, "the preview before: {}", r.text());
+    assert_eq!(token(pt.expose().to_string()).await.status, 200);
+
+    // orchard keeps `read` in `scopes` but allows previews only `write`.
+    let owner = World::ctx(sb.tenant, sb.owner);
+    let narrowed = manifest(
+        &[],
+        "apis:\n  api:\n    visibility: external\n    protocol: http\n    spec: events.yaml\n    \
+         scopes: [\"read\", \"write\"]\n    preview_scopes: [\"write\"]\n",
+    );
+    let d = w.deploy(&owner, sb.app, &narrowed, None).await.unwrap();
+    w.publish(&owner, sb.app, d).await.unwrap();
+
+    let hits = echo.hits();
+    let r = call(pt.expose().to_string()).await;
+    refused_with(
+        &r,
+        403,
+        "permission_denied",
+        "the preview after the narrowing",
+    );
+    let r = token(pt.expose().to_string()).await;
+    refused_with(&r, 403, "permission_denied", "a preview binding token");
+    assert_eq!(echo.hits(), hits, "orchard got a preview call");
+    let r = call(wt.expose().to_string()).await;
+    assert_eq!(r.status, 200, "the live app after: {}", r.text());
+    assert_eq!(token(wt.expose().to_string()).await.status, 200);
+}

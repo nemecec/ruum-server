@@ -70,9 +70,6 @@ pub struct RuntimeApi {
     pub core: Arc<dyn CoreApi>,
     /// The caller's network identity; `None`: no network checks (see [`caller`]).
     pub network: Option<Arc<dyn CallerNetwork>>,
-    /// Signing key for `Ruum-User` tokens emitted by the internal gateway (`crate::internal`);
-    /// `None` fails closed (`503`) on internal gateway calls.
-    pub user_signer: Option<Arc<ruum_core::apps::workload_tokens::Ed25519Key>>,
     /// Fixed test upstreams by target app ID (used by acceptance tests; never from request input).
     pub upstreams: internal::TestUpstreams,
     /// HTTP client for forwarding internal gateway calls to called apps (no redirects, no proxy).
@@ -96,7 +93,6 @@ impl RuntimeApi {
             user_keys,
             core,
             network: None,
-            user_signer: None,
             upstreams: internal::TestUpstreams::default(),
             upstream_http: internal::upstream_client(),
             principals: PrincipalCache::default(),
@@ -108,15 +104,6 @@ impl RuntimeApi {
     /// Checks every token against the network identity of its caller.
     pub fn with_network(mut self, network: Arc<dyn CallerNetwork>) -> Self {
         self.network = Some(network);
-        self
-    }
-
-    /// Configures the Ed25519 key used by the internal gateway to sign `Ruum-User` tokens.
-    pub fn with_user_signer(
-        mut self,
-        signer: Arc<ruum_core::apps::workload_tokens::Ed25519Key>,
-    ) -> Self {
-        self.user_signer = Some(signer);
         self
     }
 }

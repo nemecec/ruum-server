@@ -81,6 +81,14 @@ pub struct Services {
     /// The issuer of workload tokens (card R-3, `RUUM_WORKLOAD_TOKEN_KEY_FILE`): what the node
     /// `SpecMaker` of card I-4 calls to fill `WorkloadSpec::workload_token`. `None` without a key.
     pub workload_tokens: Option<Arc<crate::apps::workload_tokens::WorkloadTokenIssuer>>,
+    /// The private key of the platform user tokens (the app gateway's key, decision 0006-1):
+    /// the core signs the `Ruum-User` of an internal gateway call with it (cards B-3b and G-3;
+    /// `RUUM_APP_USER_TOKEN_KEY_FILE`). The runtime API holds no private key. `None`: the core
+    /// answers every internal gateway call `unavailable` (fail closed).
+    pub app_user_tokens: Option<Arc<crate::apps::workload_tokens::Ed25519Key>>,
+    /// The rate limit of app-to-app API checks per calling principal (card B-3b,
+    /// `apps::call_rates`).
+    pub app_calls: Arc<crate::apps::call_rates::AppCallLimiter>,
     /// The telemetry store, its class source and the read operations (card O-2): in memory
     /// here; the server and the Postgres suites install the Postgres class source.
     pub telemetry: Arc<crate::telemetry::query::TelemetryService>,
@@ -314,6 +322,8 @@ impl Services {
             apps,
             sandboxes: None,
             workload_tokens: None,
+            app_user_tokens: None,
+            app_calls: Arc::default(),
             telemetry,
             templates: Arc::new(crate::templates::TemplateService::empty()),
             issues,

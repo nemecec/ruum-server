@@ -1315,7 +1315,7 @@ pub mod gateway {
     async fn app_binding(State(s): State<AppState>, Json(q): Json<AppBindingQuery>) -> Response {
         let svc = ruum_core::apps::runtime_api::RuntimeApiService::new(&s.services);
         match svc
-            .verify_gateway_binding_token(q.tenant_id, q.app_id, &q.token)
+            .verify_gateway_binding_token(q.tenant_id, q.app_id, &q.token, q.recheck)
             .await
         {
             Ok(answer) => Json(answer).into_response(),

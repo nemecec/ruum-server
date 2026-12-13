@@ -169,6 +169,14 @@ impl World {
         let issuer = Arc::new(WorkloadTokenIssuer::generate(ISSUER));
         let mut state = AppState::in_memory();
         state.services.workload_tokens = Some(issuer.clone());
+        // The gateway's user-token key, held by the core: it signs the `Ruum-User` of internal
+        // gateway calls (review of B-3b, required change 3).
+        let user_seed = ruum_core::identity::secret::random_bytes();
+        let user_signer = Arc::new(
+            ruum_core::apps::workload_tokens::Ed25519Key::from_seed(user_seed)
+                .map_err(|e| failed("user key", e))?,
+        );
+        state.services.app_user_tokens = Some(user_signer.clone());
         let platform_l = listen().await;
         let internal_l = listen().await;
         let runtime_l = listen().await;
@@ -180,13 +188,8 @@ impl World {
             state.clone(),
             ruum_api::internal::TlsAskConfig::for_content_url("https://content.ruumapps.net", 20),
         );
-        let user_seed = ruum_core::identity::secret::random_bytes();
         let users = Arc::new(
             UserTokenSigner::from_seed(ISSUER, user_seed).map_err(|e| failed("user signer", e))?,
-        );
-        let user_signer = Arc::new(
-            ruum_core::apps::workload_tokens::Ed25519Key::from_seed(user_seed)
-                .map_err(|e| failed("user key", e))?,
         );
         let mut config = Config::new(ISSUER, INTERNAL_HOST);
         if let Some(c) = opts.caps {
@@ -198,8 +201,7 @@ impl World {
             KeySet::from_jwks(&issuer.jwks()).map_err(|e| failed("workload keys", e))?,
             KeySet::from_jwks(&users.jwks()).map_err(|e| failed("user keys", e))?,
             Arc::new(core),
-        )
-        .with_user_signer(user_signer.clone());
+        );
         if let Some(n) = opts.network {
             rt = rt.with_network(n);
         }
@@ -770,15 +772,12 @@ impl World {
     pub async fn second_runtime(&self) -> WorldResult<SocketAddr> {
         let core =
             HttpCore::new(&format!("http://{}", self.internal)).map_err(|e| failed("core", e))?;
-        let rt = Arc::new(
-            RuntimeApi::new(
-                Config::new(ISSUER, INTERNAL_HOST),
-                KeySet::from_jwks(&self.issuer.jwks()).map_err(|e| failed("workload keys", e))?,
-                KeySet::from_jwks(&self.users.jwks()).map_err(|e| failed("user keys", e))?,
-                Arc::new(core),
-            )
-            .with_user_signer(self.user_signer.clone()),
-        );
+        let rt = Arc::new(RuntimeApi::new(
+            Config::new(ISSUER, INTERNAL_HOST),
+            KeySet::from_jwks(&self.issuer.jwks()).map_err(|e| failed("workload keys", e))?,
+            KeySet::from_jwks(&self.users.jwks()).map_err(|e| failed("user keys", e))?,
+            Arc::new(core),
+        ));
         let l = listen().await;
         let addr = l.local_addr().map_err(|e| failed("addr", e))?;
         self.tasks

@@ -1248,6 +1248,81 @@ async fn a_metering_failure_stores_nothing() {
     assert!(store.tenants().is_empty(), "the store has a storage tenant");
 }
 
+/// An app-to-app call record (card B-3b) is metered to the called app like any stored
+/// telemetry, before it is stored; when the meter fails, nothing is stored and the error comes
+/// back, so the call does not pass (review of B-3b, required change 1; Kimi finding 5).
+#[tokio::test]
+async fn app_call_records_are_metered_and_fail_closed() {
+    struct FailingSink;
+    #[async_trait]
+    impl crate::usage::UsageSink for FailingSink {
+        async fn record(&self, _: crate::usage::UsageEvent) -> Result<()> {
+            Err(crate::error::Error::Internal("metering is down".into()))
+        }
+    }
+    let id = identity();
+    let caller = NodeId::new();
+    // Metered.
+    let usage = Arc::new(MemoryUsageSink::default());
+    let svc = query::TelemetryService::memory(tenant_keys(), usage.clone(), None);
+    svc.record_app_api_call(
+        id,
+        caller,
+        caller.0,
+        "orders",
+        &["orders.read".to_owned()],
+        None,
+        &[],
+        "internal_gateway",
+    )
+    .await
+    .unwrap();
+    let charged = usage.total(
+        id.tenant,
+        id.app,
+        crate::usage::Charged::App,
+        crate::usage::Meter::TelemetryBytes,
+    );
+    assert!(charged > 0, "the call record was not metered");
+    let stored = svc
+        .store()
+        .read(id.tenant, &TelemetryFilter::app(id.app))
+        .await
+        .unwrap();
+    assert_eq!(stored.logs.len(), 1);
+    assert_eq!(
+        usage.total(
+            id.tenant,
+            caller,
+            crate::usage::Charged::App,
+            crate::usage::Meter::TelemetryBytes,
+        ),
+        0,
+        "the calling app was charged"
+    );
+    // A failing meter: an error, and nothing stored.
+    let svc = query::TelemetryService::memory(tenant_keys(), Arc::new(FailingSink), None);
+    let r = svc
+        .record_app_api_call(
+            id,
+            caller,
+            caller.0,
+            "orders",
+            &["orders.read".to_owned()],
+            None,
+            &[],
+            "gateway",
+        )
+        .await;
+    assert!(r.is_err(), "a failing meter must refuse the call");
+    let stored = svc
+        .store()
+        .read(id.tenant, &TelemetryFilter::app(id.app))
+        .await
+        .unwrap();
+    assert!(stored.is_empty(), "a call record was stored without usage");
+}
+
 #[tokio::test]
 async fn reads_filter_by_time_severity_and_fields() {
     let f = Fixture::new();

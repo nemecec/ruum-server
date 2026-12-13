@@ -966,7 +966,20 @@ timeout (2 s), row cap (100), per-visitor and per-database rate limits, and a sh
   with `actor: partner`, `sub: partner:<key-id>`, `api` and `scopes`, no roles. Rate limits are
   per gateway process. **Revocation is TTL-bound**: the gateway has no journal feed in
   production, so a revoked key stops within the 3-second answer cache plus one request (backlog
-  T-190). Internal APIs (B-3b) and events (R-6) are still refused in a node22 manifest.
+  T-190). Events (R-6) are still refused in a node22 manifest.
+- **API bindings as built (B-3b with G-3, run 32)**: `internal` and `external` `http` APIs bind
+  (`events` waits for R-6). The internal gateway (`ruum-runtime-api`) answers
+  `<binding>.<api>.ruum.internal` (the drivers write these names into the sandbox's
+  `/etc/hosts`); the core checks the active row, the called app's live manifest (a preview:
+  its live `preview_scopes`), `app_api_scope#call`, the delegation (user `use` on the called
+  app; a delegation with an agent is refused; at most 3 hops), counts the caller's checks
+  (1200 a minute per calling principal and core process, provisional; `429` with
+  `Retry-After`), meters and records the call in the called app's telemetry (no record, no
+  call), and signs the `Ruum-User` (`RUUM_APP_USER_TOKEN_KEY_FILE`: the gateway's user-token
+  key; the runtime API holds no private key). External APIs take a 60-second `app_binding`
+  token from `issueBindingToken`, checked uncached at the app gateway on live apps-domain hosts.
+  Not built: staging wiring (the key, DNS, the Cilium path per binding), WebSockets and
+  streaming through the internal gateway, retries and circuit breaking, calls between tenants.
 - **Events**: an app publishes declared topics through the runtime API; subscribers get them at
   least once at a path, with retries, a dead-letter queue and replay (NATS JetStream; card R-6).
   Ruum's own events for nodes in a binding's scope come the same way.

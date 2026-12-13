@@ -269,12 +269,41 @@ pub mod wire {
             #[serde(default, skip_serializing_if = "Option::is_none")]
             upstream_url: Option<String>,
             sandbox: bool,
+            /// The `Ruum-User` of the call (`actor: app`, 60 s), signed by the core with the
+            /// platform user-token key (review of B-3b, required change 3: the runtime API holds
+            /// no private key). `None` from a core without the key: the runtime API answers
+            /// `503`.
+            #[serde(default, skip_serializing_if = "Option::is_none")]
+            user_token: Option<SignedUserToken>,
         },
         Starting,
         OverLimit,
         NotRunning,
         Denied,
         Gone,
+        /// The caller is over its rate of app-to-app checks ([`crate::apps::call_rates`]); the
+        /// edge answers `429` with `Retry-After: retry_after`.
+        RateLimited {
+            retry_after: u64,
+        },
+    }
+
+    /// A signed `Ruum-User` JWT between the core and the runtime API: serialized as the plain
+    /// token, never printed by `Debug`.
+    #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+    #[serde(transparent)]
+    pub struct SignedUserToken(pub String);
+
+    impl SignedUserToken {
+        pub fn expose(&self) -> &str {
+            &self.0
+        }
+    }
+
+    impl std::fmt::Debug for SignedUserToken {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str("SignedUserToken([redacted])")
+        }
     }
 
     /// `POST /binding-token`: mints a short-lived `app_binding` token (card B-3b).
@@ -300,6 +329,10 @@ pub mod wire {
         },
         Denied,
         Gone,
+        /// Over the caller's rate of app-to-app checks (`429`).
+        RateLimited {
+            retry_after: u64,
+        },
     }
 
     /// `POST /content` and `POST /children`.
@@ -373,7 +406,7 @@ pub mod wire {
 // ------------------------------------------------------------------------------- sealing
 
 /// The key that seals the subjects of one app (`what`: `user` or `agent`).
-fn sealing_key(tenant_key: &[u8; 32], app: NodeId, what: &str) -> [u8; 32] {
+pub fn sealing_key(tenant_key: &[u8; 32], app: NodeId, what: &str) -> [u8; 32] {
     let mut h = blake3::Hasher::new_derive_key("ruum runtime-api delegated subject v1");
     h.update(tenant_key);
     h.update(app.0.as_bytes());
@@ -1422,6 +1455,11 @@ impl RuntimeApiService {
         require_external: bool,
     ) -> Result<std::result::Result<AuthorizedApiBinding, ApiAuthFailure>> {
         use crate::apps::runtime_tokens::{MAX_DELEGATION_HOPS, valid_chain_entry};
+        // The rate of the caller's checks first, before any store read or SpiceDB check (review
+        // of B-3b, required change 2; `apps::call_rates`).
+        if let Some(retry_after) = self.s.app_calls.hit(c.tenant_id, c.principal) {
+            return Ok(Err(ApiAuthFailure::RateLimited(retry_after)));
+        }
         self.fresh(c.tenant_id).await?;
         if self.serving(c).await?.is_none() {
             return Ok(Err(ApiAuthFailure::Gone));
@@ -1457,9 +1495,9 @@ impl RuntimeApiService {
             return Ok(Err(ApiAuthFailure::Denied));
         }
         // Candidate scopes: intersection of the active binding row's scopes and the called app's
-        // live manifest scopes.
-        let live_scopes: std::collections::BTreeSet<&str> =
-            manifest_api.scopes.iter().map(String::as_str).collect();
+        // live manifest scopes; for a preview caller, its live `preview_scopes` (so narrowing them
+        // takes effect at once for running previews; Kimi review of B-3b, finding 2).
+        let live_scopes = caller_scope_cap(&manifest_api, c.environment);
         let granted: Vec<String> = row
             .scopes
             .iter()
@@ -1537,13 +1575,17 @@ impl RuntimeApiService {
                 (Some(obo), next_chain, Some(d.user), d.agent)
             }
         };
-        let tenant_slug = self
+        // The `tenant` claim of the called app's `Ruum-User`: never empty (review of B-3b).
+        let Some(tenant_slug) = self
             .apps()
             .store()
             .tenant_settings(c.tenant_id)
             .await?
             .map(|t| t.slug)
-            .unwrap_or_default();
+            .filter(|s| !s.is_empty())
+        else {
+            return Err(Error::Internal("the tenant has no slug".into()));
+        };
         Ok(Ok(AuthorizedApiBinding {
             binding_id: row.id,
             target_app_id: target,
@@ -1580,6 +1622,9 @@ impl RuntimeApiService {
             Ok(a) => a,
             Err(ApiAuthFailure::Gone) => return Ok(ApiCallAnswer::Gone),
             Err(ApiAuthFailure::Denied) => return Ok(ApiCallAnswer::Denied),
+            Err(ApiAuthFailure::RateLimited(retry_after)) => {
+                return Ok(ApiCallAnswer::RateLimited { retry_after });
+            }
         };
         let upstream_url = if auth.target_sandbox {
             match &self.s.sandboxes {
@@ -1606,15 +1651,27 @@ impl RuntimeApiService {
         } else {
             None
         };
-        // Record the call in the called app's telemetry attributed to the calling app (actor).
+        // The called app's `Ruum-User`, signed here: the runtime API holds no private key
+        // (review of B-3b, required change 3; decision 0006-1). Without the key no call passes.
+        let (Some(key), Some(issuer)) = (&self.s.app_user_tokens, &self.s.workload_tokens) else {
+            tracing::error!(
+                target: "ruum::runtime_api",
+                "an internal gateway call was refused: the core has no user token key \
+                 (RUUM_APP_USER_TOKEN_KEY_FILE)"
+            );
+            return Err(Error::Internal("no user token key".into()));
+        };
+        let user_token = sign_app_call_user_token(key, issuer.issuer(), &q.caller, &auth)?;
+        // Record the call in the called app's telemetry attributed to the calling app (actor):
+        // metered, and the call does not pass when the record fails (review of B-3b, required
+        // change 1; Kimi review, finding 5).
         let target_id = SourceIdentity {
             tenant: q.caller.tenant_id,
             app: auth.target_app_id,
             deployment: auth.target_deployment_id,
             environment: RuntimeEnv::Live,
         };
-        if let Err(e) = self
-            .s
+        self.s
             .telemetry
             .record_app_api_call(
                 target_id,
@@ -1626,16 +1683,7 @@ impl RuntimeApiService {
                 &auth.chain,
                 "internal_gateway",
             )
-            .await
-        {
-            tracing::warn!(
-                target: "ruum::runtime_api",
-                tenant = %q.caller.tenant_id,
-                target_app = %auth.target_app_id,
-                error = %e,
-                "could not write app API call telemetry log"
-            );
-        }
+            .await?;
         Ok(ApiCallAnswer::Allowed {
             target_app_id: auth.target_app_id,
             target_deployment_id: auth.target_deployment_id,
@@ -1646,6 +1694,7 @@ impl RuntimeApiService {
             chain: auth.chain,
             upstream_url,
             sandbox: auth.target_sandbox,
+            user_token: Some(SignedUserToken(user_token)),
         })
     }
 
@@ -1667,6 +1716,9 @@ impl RuntimeApiService {
             Ok(a) => a,
             Err(ApiAuthFailure::Gone) => return Ok(BindingTokenAnswer::Gone),
             Err(ApiAuthFailure::Denied) => return Ok(BindingTokenAnswer::Denied),
+            Err(ApiAuthFailure::RateLimited(retry_after)) => {
+                return Ok(BindingTokenAnswer::RateLimited { retry_after });
+            }
         };
         let Some(issuer) = &self.s.workload_tokens else {
             return Err(Error::Internal("no workload token key".into()));
@@ -1696,11 +1748,14 @@ impl RuntimeApiService {
     /// tenant, target app, caller serving state, live binding revocation, target live API and
     /// scopes (including SpiceDB `app_api_scope#call`), and delegation — and logs the call as the
     /// calling app in the called app's telemetry.
+    /// A `recheck` (an open WebSocket) neither counts against the caller's rate nor writes a
+    /// telemetry row.
     pub async fn verify_gateway_binding_token(
         &self,
         tenant: TenantId,
         target_app: NodeId,
         token: &str,
+        recheck: bool,
     ) -> Result<crate::identity::app_sign_in::wire::AppBindingAnswer> {
         use crate::apps::runtime_tokens::MAX_DELEGATION_HOPS;
         use crate::identity::app_sign_in::wire::{AppBindingAnswer, AppBindingInfo};
@@ -1715,6 +1770,11 @@ impl RuntimeApiService {
         // Tenant and target app isolation: cross-tenant or wrong-app tokens are refused 401.
         if bt.caller.tenant != tenant || bt.target_app != target_app {
             return Ok(AppBindingAnswer::Unauthorized);
+        }
+        // The rate of the caller's checks, before any store read (review of B-3b, required
+        // change 2). The principal comes from the verified token.
+        if !recheck && let Some(retry_after) = self.s.app_calls.hit(tenant, bt.caller.principal) {
+            return Ok(AppBindingAnswer::RateLimited { retry_after });
         }
         self.fresh(tenant).await?;
         let caller = caller_of(&bt.caller);
@@ -1740,8 +1800,7 @@ impl RuntimeApiService {
         if !manifest_api.allows_external_binding_tokens() {
             return Ok(AppBindingAnswer::Forbidden);
         }
-        let live_scopes: std::collections::BTreeSet<&str> =
-            manifest_api.scopes.iter().map(String::as_str).collect();
+        let live_scopes = caller_scope_cap(&manifest_api, caller.environment);
         for scope in &bt.scopes {
             if !row.scopes.contains(scope) || !live_scopes.contains(scope.as_str()) {
                 return Ok(AppBindingAnswer::Forbidden);
@@ -1784,34 +1843,28 @@ impl RuntimeApiService {
                 }
             }
         };
-        let target_id = SourceIdentity {
-            tenant,
-            app: target_app,
-            deployment: target_dep.id,
-            environment: RuntimeEnv::Live,
-        };
-        if let Err(e) = self
-            .s
-            .telemetry
-            .record_app_api_call(
-                target_id,
-                bt.caller.app,
-                bt.caller.principal,
-                &bt.api,
-                &bt.scopes,
-                on_behalf_of.as_deref(),
-                &bt.chain,
-                "gateway",
-            )
-            .await
-        {
-            tracing::warn!(
-                target: "ruum::gateway_api",
-                tenant = %tenant,
-                target_app = %target_app,
-                error = %e,
-                "could not write gateway app API call telemetry log"
-            );
+        // Metered, and the call does not pass when the record fails (review of B-3b, required
+        // change 1; Kimi review, finding 5). A WebSocket recheck is the same call: no new row.
+        if !recheck {
+            let target_id = SourceIdentity {
+                tenant,
+                app: target_app,
+                deployment: target_dep.id,
+                environment: RuntimeEnv::Live,
+            };
+            self.s
+                .telemetry
+                .record_app_api_call(
+                    target_id,
+                    bt.caller.app,
+                    bt.caller.principal,
+                    &bt.api,
+                    &bt.scopes,
+                    on_behalf_of.as_deref(),
+                    &bt.chain,
+                    "gateway",
+                )
+                .await?;
         }
         Ok(AppBindingAnswer::Allowed(AppBindingInfo {
             caller_principal: bt.caller.principal,
@@ -1828,6 +1881,84 @@ impl RuntimeApiService {
 enum ApiAuthFailure {
     Gone,
     Denied,
+    RateLimited(u64),
+}
+
+/// The scopes the called app's live manifest allows a caller of `env`: `scopes` for a live
+/// caller; for a preview, its `preview_scopes` within `scopes` (decision 0006-5), read at every
+/// call so that narrowing them takes effect for running previews (Kimi review of B-3b, finding
+/// 2).
+fn caller_scope_cap(
+    api: &super::apis::ManifestApi,
+    env: AppEnv,
+) -> std::collections::BTreeSet<&str> {
+    let all = api.scopes.iter().map(String::as_str);
+    match env {
+        AppEnv::Live => all.collect(),
+        AppEnv::Preview => all
+            .filter(|s| api.preview_scopes.iter().any(|p| p == s))
+            .collect(),
+    }
+}
+
+/// The lifetime of the `Ruum-User` of an internal gateway call.
+pub const APP_CALL_USER_TOKEN_SECONDS: i64 = 60;
+
+fn is_empty_slice(s: &[String]) -> bool {
+    s.is_empty()
+}
+
+/// The claims of the `Ruum-User` of an internal gateway call (`contracts/apps/user-token.
+/// schema.json`, `actor: app`).
+#[derive(serde::Serialize)]
+struct AppCallUserClaims<'a> {
+    iss: &'a str,
+    aud: String,
+    typ: &'static str,
+    env: &'static str,
+    sub: String,
+    tenant: &'a str,
+    roles: Vec<String>,
+    node_roles: serde_json::Map<String, Value>,
+    actor: &'static str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    on_behalf_of: Option<&'a str>,
+    api: &'a str,
+    scopes: &'a [String],
+    #[serde(skip_serializing_if = "is_empty_slice")]
+    chain: &'a [String],
+    iat: i64,
+    exp: i64,
+    jti: String,
+}
+
+/// Signs the `Ruum-User` of an allowed internal gateway call with the platform user-token key
+/// (review of B-3b, required change 3).
+fn sign_app_call_user_token(
+    key: &crate::apps::workload_tokens::Ed25519Key,
+    issuer: &str,
+    caller: &Caller,
+    auth: &AuthorizedApiBinding,
+) -> Result<String> {
+    let now = crate::now().unix_timestamp();
+    key.sign(&AppCallUserClaims {
+        iss: issuer,
+        aud: format!("app:{}", auth.target_app_id.0),
+        typ: "app_user",
+        env: "live",
+        sub: format!("app:{}", caller.principal),
+        tenant: &auth.tenant_slug,
+        roles: Vec::new(),
+        node_roles: serde_json::Map::new(),
+        actor: "app",
+        on_behalf_of: auth.on_behalf_of.as_deref(),
+        api: &auth.api,
+        scopes: &auth.scopes,
+        chain: &auth.chain,
+        iat: now,
+        exp: now + APP_CALL_USER_TOKEN_SECONDS,
+        jti: Uuid::now_v7().to_string(),
+    })
 }
 
 struct AuthorizedApiBinding {

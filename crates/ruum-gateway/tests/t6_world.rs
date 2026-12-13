@@ -1886,3 +1886,218 @@ async fn app_binding_token_calls_external_api_and_enforces_revocation_expiry_and
     assert_eq!(after_revoke.status, 403);
     assert_eq!(echo_shop.hits(), hits_before_refusals);
 }
+
+/// A called app `shop` and a calling app `caller` in `acme`, both live, with the active API
+/// binding `shop` of `caller` to `shop.orders` (`orders.read`, acting for users). Card B-3b.
+struct BindingScene {
+    acme: gateway::Tenant,
+    tid: ruum_core::TenantId,
+    shop: ruum_core::NodeId,
+    caller: ruum_core::NodeId,
+    caller_live: Uuid,
+    binding: Uuid,
+    host: String,
+    echo: gateway::Echo,
+}
+
+async fn binding_scene(w: &World) -> BindingScene {
+    use ruum_core::apps::store::{BindingKind, NewBinding};
+    let acme = w.seed_tenant("acme").await.unwrap();
+    let tid = World::tenant_id(&acme).unwrap();
+    let ctx = w.owner_ctx(tid).unwrap();
+    let shop = w.seed_app(&acme, "shop", Access::Platform).await.unwrap();
+    let shop_live = w
+        .seed_deployment(
+            &shop,
+            Env::Live,
+            &gateway::files(&[("index.html", b"shop")]),
+            None,
+        )
+        .await
+        .unwrap();
+    w.set_live(&shop, &shop_live).await.unwrap();
+    let echo = gateway::Echo::start().await;
+    w.set_upstream(&shop_live, &echo.url).await.unwrap();
+    let caller = w.seed_app(&acme, "caller", Access::Platform).await.unwrap();
+    let caller_live = w
+        .seed_deployment(
+            &caller,
+            Env::Live,
+            &gateway::files(&[("index.html", b"caller")]),
+            None,
+        )
+        .await
+        .unwrap();
+    w.set_live(&caller, &caller_live).await.unwrap();
+    let shop_id = World::node_id(&shop.id).unwrap();
+    let caller_id = World::node_id(&caller.id).unwrap();
+    let caller_live = Uuid::parse_str(&caller_live.id).unwrap();
+    let rows = w
+        .state
+        .services
+        .apps
+        .store()
+        .grant_bindings(
+            &ctx,
+            &*w.state.services.authz,
+            vec![NewBinding {
+                id: Uuid::now_v7(),
+                app_node_id: caller_id,
+                deployment_id: caller_live,
+                principal_id: caller_id.0,
+                name: "shop".into(),
+                kind: BindingKind::Api,
+                target_node_id: shop_id,
+                role: None,
+                api: Some("orders".into()),
+                scopes: vec!["orders.read".into()],
+                on_behalf_of_user: true,
+            }],
+        )
+        .await
+        .unwrap();
+    BindingScene {
+        acme,
+        tid,
+        shop: shop_id,
+        caller: caller_id,
+        caller_live,
+        binding: rows[0].id,
+        host: format!("shop.acme.{APPS_DOMAIN}"),
+        echo,
+    }
+}
+
+async fn send_bearer(w: &World, host: &str, token: &str) -> gateway::Resp {
+    let req = Req::get(host, "/api/orders").header("Authorization", &format!("Bearer {token}"));
+    gateway::http::send(w.gateway, &req, Duration::from_secs(20))
+        .await
+        .unwrap()
+}
+
+/// Review of B-3b, required change 4 (Kimi finding 7): a validly signed `app_binding` token
+/// that carries an agent is refused at the app gateway (`403`), although the agent is the
+/// owner's own (scope up to manage) and the owner may use `shop`. The same token without the
+/// agent passes (the control). Such a token is forged here: `issueBindingToken` never mints one.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_app_binding_token_that_carries_an_agent_is_refused() {
+    use ruum_core::agents::{AgentScope, NewAgent};
+    use ruum_core::apps::runtime_api::{seal, sealing_key};
+    use ruum_core::apps::runtime_tokens::{BindingTokenClaims, Workload};
+    use ruum_core::authz::Role;
+    use ruum_core::identity::app_sign_in::AppEnv;
+
+    let w = World::new().await.unwrap();
+    let s = binding_scene(&w).await;
+    let ctx = w.owner_ctx(s.tid).unwrap();
+    let owner = ruum_core::UserId(ctx.actor.actor.id.0);
+    let agent = w
+        .state
+        .services
+        .agents
+        .register(
+            &ctx,
+            NewAgent {
+                name: "b3b agent".into(),
+                description: None,
+                scope: AgentScope {
+                    subtree: None,
+                    max_role: Role::Manage,
+                    expires_at: None,
+                    budget: Default::default(),
+                },
+            },
+        )
+        .await
+        .unwrap();
+    let key = w
+        .state
+        .services
+        .tenant_keys
+        .tenant_key(s.tid)
+        .await
+        .unwrap();
+    let sealed_user = seal(&sealing_key(key.as_bytes(), s.caller, "user"), owner.0);
+    let sealed_agent = seal(&sealing_key(key.as_bytes(), s.caller, "agent"), agent.id.0);
+    let token = |agent: Option<Uuid>| {
+        let claims = BindingTokenClaims::new(
+            ISSUER,
+            &Workload {
+                tenant: s.tid,
+                app: s.caller,
+                principal: s.caller.0,
+                deployment: s.caller_live,
+                environment: AppEnv::Live,
+            },
+            s.shop,
+            s.binding,
+            "orders".into(),
+            vec!["orders.read".into()],
+            Some(sealed_user),
+            agent,
+            Vec::new(),
+        );
+        w.workload_tokens
+            .sign_binding_token(&claims)
+            .unwrap()
+            .expose()
+            .to_string()
+    };
+    let ok = send_bearer(&w, &s.host, &token(None)).await;
+    assert_eq!(ok.status, 200, "the owner's own token: {}", ok.text());
+    let hits = s.echo.hits();
+    let r = send_bearer(&w, &s.host, &token(Some(sealed_agent))).await;
+    assert_eq!(r.status, 403, "a token with an agent: {}", r.text());
+    assert_eq!(s.echo.hits(), hits, "shop got a call with an agent");
+    let _ = &s.acme;
+}
+
+/// Review of B-3b, required change 2: the core counts the `app_binding` checks of each calling
+/// principal; over the rate the app gateway answers `429` with `Retry-After` and the called app
+/// gets nothing.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn app_binding_checks_are_rate_limited() {
+    use ruum_core::apps::runtime_api::RuntimeApiService;
+    use ruum_core::apps::runtime_api::wire::{BindingTokenAnswer, BindingTokenQuery, Caller};
+    use ruum_core::identity::app_sign_in::AppEnv;
+
+    let w = World::new().await.unwrap();
+    let s = binding_scene(&w).await;
+    let issued = RuntimeApiService::new(&w.state.services)
+        .issue_binding_token(&BindingTokenQuery {
+            caller: Caller {
+                tenant_id: s.tid,
+                app_id: s.caller,
+                principal: s.caller.0,
+                deployment_id: s.caller_live,
+                environment: AppEnv::Live,
+            },
+            binding: "shop".into(),
+            scopes: None,
+            delegation: None,
+        })
+        .await
+        .unwrap();
+    let BindingTokenAnswer::Issued { access_token, .. } = issued else {
+        panic!("expected Issued, got {issued:?}");
+    };
+    // The issue counted once; two more checks pass, the next is over.
+    w.state.services.app_calls.set_limit(3);
+    for i in 0..2 {
+        let r = send_bearer(&w, &s.host, &access_token).await;
+        assert_eq!(r.status, 200, "call {i}: {}", r.text());
+    }
+    let hits = s.echo.hits();
+    let r = send_bearer(&w, &s.host, &access_token).await;
+    assert_eq!(r.status, 429, "over the rate: {}", r.text());
+    let retry: Vec<u64> = r
+        .headers_all("retry-after")
+        .iter()
+        .filter_map(|v| v.parse().ok())
+        .collect();
+    assert!(
+        retry.len() == 1 && (1..=60).contains(&retry[0]),
+        "Retry-After: {retry:?}"
+    );
+    assert_eq!(s.echo.hits(), hits, "a call over the rate reached shop");
+}

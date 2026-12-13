@@ -298,10 +298,16 @@ pub fn workload_spec(
     // An API binding's variable is its internal gateway address (`bindings::api_binding_address`;
     // the name is not tested here: `deploy/staging/tests/server-env.sh` reads every `RUUM_*`
     // literal as a server setting).
-    if extra.iter().any(|e| {
+    // An app that declares an HTTP API is called through the internal gateway, so the internal
+    // gateway must reach its network too (Kimi review of B-3b, finding 3).
+    let calls_out = extra.iter().any(|e| {
         matches!(&e.value, EnvValue::Plain(v)
             if v.starts_with("http://") && v.ends_with(".ruum.internal"))
-    }) {
+    });
+    let called = crate::apps::apis::manifest_apis(manifest)
+        .iter()
+        .any(|a| a.allows_app_bindings());
+    if calls_out || called {
         routes.push(Route::InternalGateway);
     }
     if extra.iter().any(|e| matches!(e.value, EnvValue::Secret(_))) {
