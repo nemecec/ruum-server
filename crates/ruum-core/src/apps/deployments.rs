@@ -1403,7 +1403,9 @@ impl AppService {
                     }
                     held = Some((live, a.claim, hold));
                     a.claim = Some(hold);
-                    // However long the release takes (Kimi round 8).
+                    // However long the release takes (Kimi round 8), up to its time limit: a
+                    // final write that never ends keeps the watch at most one more hold
+                    // (Kimi round 14, finding 2).
                     renewal = Some(super::rollback::ClaimRenewal::start(
                         self.deps.store.clone(),
                         ctx.tenant,
@@ -1411,6 +1413,7 @@ impl AppService {
                         hold,
                         super::rollback::RELEASE_CLAIM_RENEW_EVERY,
                         super::rollback::RELEASE_CLAIM_HOLD,
+                        self.auto_release_timeout(),
                     ));
                 }
                 // Card W-4: the generated secrets follow the options of the new manifest (no value
@@ -1427,15 +1430,24 @@ impl AppService {
                     .await?;
                 if let Some(index) = &index {
                     let image = index.image()?;
-                    stages::start_static(
-                        &*self.deps.runtime,
-                        ctx.tenant,
-                        app.node_id,
-                        id,
-                        crate::runtime::Environment::Live,
-                        image,
-                    )
+                    // A task of its own: it stops the instance it started also when the
+                    // release stops waiting for it (the time limit of an automatic release;
+                    // Kimi round 14, finding 1).
+                    let (runtime, tenant, app_id) =
+                        (self.deps.runtime.clone(), ctx.tenant, app.node_id);
+                    tokio::spawn(async move {
+                        stages::start_static(
+                            &*runtime,
+                            tenant,
+                            app_id,
+                            id,
+                            crate::runtime::Environment::Live,
+                            image,
+                        )
+                        .await
+                    })
                     .await
+                    .map_err(|e| Error::Internal(format!("the static start stopped: {e}")))?
                     .map_err(|e| {
                         Error::Internal(format!("the runtime refused the image: {}", e.message))
                     })?;

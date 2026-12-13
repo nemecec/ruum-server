@@ -44,6 +44,10 @@ struct World {
 struct FlakyDriver {
     inner: Arc<MemoryDriver>,
     fail_status: std::sync::atomic::AtomicBool,
+    /// When set, the next stop waits for it before it stops.
+    stop_gate: std::sync::Mutex<Option<Arc<tokio::sync::Notify>>>,
+    /// The last instance started.
+    last_started: std::sync::Mutex<Option<InstanceId>>,
 }
 
 #[async_trait::async_trait]
@@ -55,7 +59,9 @@ impl RuntimeDriver for FlakyDriver {
         &self,
         spec: WorkloadSpec,
     ) -> std::result::Result<crate::runtime::InstanceStatus, crate::runtime::RuntimeError> {
-        self.inner.start(spec).await
+        let status = self.inner.start(spec).await?;
+        *self.last_started.lock().unwrap() = Some(status.id);
+        Ok(status)
     }
     async fn start_as(
         &self,
@@ -87,6 +93,10 @@ impl RuntimeDriver for FlakyDriver {
         tenant: TenantId,
         instance: InstanceId,
     ) -> std::result::Result<(), crate::runtime::RuntimeError> {
+        let gate = self.stop_gate.lock().unwrap().take();
+        if let Some(gate) = gate {
+            gate.notified().await;
+        }
         self.inner.stop(tenant, instance).await
     }
     async fn touch(
@@ -151,6 +161,8 @@ async fn world() -> World {
     let flaky = Arc::new(FlakyDriver {
         inner: driver.clone(),
         fail_status: std::sync::atomic::AtomicBool::new(false),
+        stop_gate: std::sync::Mutex::new(None),
+        last_started: std::sync::Mutex::new(None),
     });
     let mut parts = AppParts::memory(Some(handles.journal.clone()));
     parts.runtime = flaky.clone();
@@ -2528,6 +2540,7 @@ async fn a_long_release_keeps_its_hold_while_it_runs() {
         hold,
         Duration::from_millis(50),
         RELEASE_CLAIM_HOLD,
+        AUTO_RELEASE_TIMEOUT,
     );
     tokio::time::sleep(Duration::from_millis(400)).await;
     assert!(held_until().await > now + time::Duration::minutes(29));
@@ -2562,6 +2575,7 @@ async fn a_long_release_keeps_its_hold_while_it_runs() {
         hold,
         Duration::from_millis(50),
         RELEASE_CLAIM_HOLD,
+        AUTO_RELEASE_TIMEOUT,
     );
     assert!(
         store
@@ -2578,4 +2592,120 @@ async fn a_long_release_keeps_its_hold_while_it_runs() {
     assert_eq!(watch.claim_token, None);
     assert!((watch.claimed_until.unwrap() - end).abs() < time::Duration::milliseconds(1));
     drop(renewal);
+}
+
+/// Kimi round 14, finding 2: the renewal of a release's hold stops after the release's time
+/// limit, so a final write that never ends keeps the watch at most one more hold.
+#[tokio::test]
+async fn the_renewal_of_a_hold_stops_after_the_time_limit() {
+    let w = world().await;
+    let app = w.app("renewal-limit").await;
+    w.publish_static(app, "v1", "<h1>v1</h1>").await;
+    let v2 = w.publish_static(app, "v2", "<h1>v2</h1>").await;
+    let store = w.s.apps.store();
+    let now = crate::now();
+    let hold = Uuid::now_v7();
+    assert!(
+        store
+            .hand_over_rollback_watch(
+                w.team.id,
+                v2.id,
+                None,
+                Some(hold),
+                now + time::Duration::seconds(1)
+            )
+            .await
+            .unwrap()
+    );
+    let renewal = ClaimRenewal::start(
+        store.clone(),
+        w.team.id,
+        v2.id,
+        hold,
+        Duration::from_millis(50),
+        RELEASE_CLAIM_HOLD,
+        Duration::from_millis(200),
+    );
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    // Past the limit: the hold set now is not moved again.
+    let end = now + time::Duration::seconds(5);
+    assert!(
+        store
+            .hand_over_rollback_watch(w.team.id, v2.id, Some(hold), Some(hold), end)
+            .await
+            .unwrap()
+    );
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let watch = store
+        .get_rollback_watch(w.team.id, v2.id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(
+        (watch.claimed_until.unwrap() - end).abs() < time::Duration::milliseconds(1),
+        "the renewal still runs past its limit"
+    );
+    drop(renewal);
+}
+
+/// Kimi round 14, finding 1: a release that stops at its time limit while the static start
+/// waits for the runtime to stop its instance still stops that instance (the start runs as a
+/// task of its own), so no live instance is left running.
+#[tokio::test]
+async fn a_release_cut_off_during_the_static_start_still_stops_its_instance() {
+    let w = world().await;
+    let app = w.app("static-start").await;
+    let v1 = w.publish_static(app, "v1", "<h1>v1</h1>").await;
+    let now = crate::now();
+    w.record(app, v1.id, now - time::Duration::minutes(5), 400, 0, 100, 0)
+        .await;
+    let v2 = w.publish_static(app, "v2", "<h1>v2</h1>").await;
+    w.record(app, v2.id, crate::now(), 60, 30, 25, 10).await;
+    let store = w.s.apps.store();
+    let gate = Arc::new(tokio::sync::Notify::new());
+    *w.flaky.stop_gate.lock().unwrap() = Some(gate.clone());
+    *w.flaky.last_started.lock().unwrap() = None;
+    w.s.apps
+        .set_auto_release_timeout(Some(Duration::from_millis(300)));
+    let cfg = AutoRollbackConfig::default();
+    let now = crate::now();
+    let watch = store
+        .claim_rollback_watches(
+            now,
+            now + WATCH_LEASE,
+            MAX_WATCHES_PER_TENANT_PER_TICK,
+            MAX_WATCHES_PER_TICK,
+        )
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|x| x.deployment_id == v2.id)
+        .expect("due");
+    let checked = check_one_within(&w.s, &watch, &cfg, now, WATCH_TIMEOUT).await;
+    assert!(
+        matches!(checked, Checked::Failed { gave_up: false }),
+        "the release did not stop at its time limit"
+    );
+    assert_eq!(w.live_id(app).await, Some(v2.id));
+    let started = w
+        .flaky
+        .last_started
+        .lock()
+        .unwrap()
+        .expect("the static image started");
+    // The runtime answers the stop late; the instance is stopped then.
+    gate.notify_one();
+    let mut state = None;
+    for _ in 0..100 {
+        state = Some(w.driver.status(w.team.id, started).await.unwrap().state);
+        if state == Some(InstanceState::Stopped) {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert_eq!(
+        state,
+        Some(InstanceState::Stopped),
+        "the started live instance was left running"
+    );
 }

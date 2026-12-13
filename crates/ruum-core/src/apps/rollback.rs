@@ -141,8 +141,8 @@ pub const ISSUE_TIMEOUT: Duration = Duration::from_secs(30);
 pub const WATCH_LEASE: time::Duration = time::Duration::minutes(6);
 /// How long an automatic release holds the claim of its watch at a time (Kimi round 7,
 /// finding 2). While the release runs, [`ClaimRenewal`] moves the end of the hold this far ahead
-/// every [`RELEASE_CLAIM_RENEW_EVERY`], so no other tick takes the watch however long the release
-/// takes (Kimi round 8). The release ends the claim when it commits (the watch is
+/// every [`RELEASE_CLAIM_RENEW_EVERY`], so no other tick takes the watch while the release runs
+/// (Kimi round 8), up to its time limit ([`AUTO_RELEASE_TIMEOUT`]). The release ends the claim when it commits (the watch is
 /// `rolled_back`) or hands it back when it fails; only a server that died during the release
 /// leaves the watch alone this long.
 pub const RELEASE_CLAIM_HOLD: time::Duration = time::Duration::minutes(30);
@@ -153,7 +153,11 @@ pub const RELEASE_CLAIM_RENEW_EVERY: Duration = Duration::from_secs(5 * 60);
 /// the end of the hold [`RELEASE_CLAIM_HOLD`] ahead every `every`, only while the watch still
 /// watches and still holds the release's token. Dropping it stops the renewal, so a release
 /// that ends (or a server that dies) lets the hold run out. A renewal that fails is logged and
-/// tried again at the next turn.
+/// tried again at the next turn. It renews only for `renew_for` (the release's time limit,
+/// [`AUTO_RELEASE_TIMEOUT`]): a release whose final write never ends then keeps the watch at
+/// most one more hold, and a later tick takes the watch and gives up at [`RELEASE_DEADLINE`]
+/// (Kimi round 14, finding 2). That write still holds the release's token, so the store refuses
+/// it if it ever ends after another tick took the watch.
 pub(crate) struct ClaimRenewal(tokio::task::AbortHandle);
 
 impl ClaimRenewal {
@@ -164,13 +168,18 @@ impl ClaimRenewal {
         hold: Uuid,
         every: Duration,
         hold_for: time::Duration,
+        renew_for: Duration,
     ) -> Self {
         let task = tokio::spawn(async move {
+            let until = tokio::time::Instant::now() + renew_for;
             let mut tick = tokio::time::interval(every);
             tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
             tick.tick().await;
             loop {
                 tick.tick().await;
+                if tokio::time::Instant::now() >= until {
+                    break;
+                }
                 match store
                     .hand_over_rollback_watch(
                         tenant,
