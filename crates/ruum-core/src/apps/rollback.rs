@@ -208,9 +208,13 @@ impl Drop for ClaimRenewal {
 pub const RETRY_DELAY: time::Duration = time::Duration::minutes(1);
 /// The longest wait between two tries.
 pub const MAX_RETRY_DELAY: time::Duration = time::Duration::minutes(5);
-/// An automatic release that started counts as a try when it takes the claim, and the next try
-/// waits at least this long after its start.
-pub const RELEASE_RETRY_AFTER: time::Duration = MAX_RETRY_DELAY;
+/// No automatic release starts this long after the end of a watch (twice
+/// [`store::ROLLBACK_WATCH_WINDOW`]): a watch that still watches then, with a signal over its
+/// threshold, is given up with an issue (second review of round 7, change 1; Kimi rounds 10 and
+/// 11). It bounds the tries also when the end of a release was never recorded (a hand-back that
+/// failed, a cleanup longer than the lease, a panic after the release took the claim): those
+/// tries count nowhere, but a later tick still evaluates the watch.
+pub const RELEASE_DEADLINE: time::Duration = time::Duration::minutes(30);
 
 /// Threshold configuration for the automatic rollback evaluator.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -756,12 +760,9 @@ async fn decide(
         }));
     }
 
-    // Every automatic release that started counted a try: the store counts it when the release
-    // takes the claim. Past one more window after the end of the watch, a watch that was tried
-    // before is not released again: the watcher gives up with an issue, however the earlier tries
-    // ended (a failure recorded late or never, a hand-back that failed, a panic), so the tries
-    // are bounded (second review of round 7, change 1).
-    if fresh_watch.attempts > 0 && now >= fresh_watch.watch_until + store::ROLLBACK_WATCH_WINDOW {
+    // Past the release deadline no release starts again: the watcher gives up with an issue.
+    // An earlier failure (of an evaluation or of a release) does not stop a release before it.
+    if now >= fresh_watch.watch_until + RELEASE_DEADLINE {
         return give_up_release(services, watch, &fresh_watch, trigger, now)
             .await
             .map(Decision::Outcome);
@@ -901,8 +902,8 @@ impl Release {
     }
 }
 
-/// Gives up on a watch whose earlier tries did not roll back, before another release: the watch
-/// becomes `rollback_blocked` with the `gave_up` issue (when this tick still holds its claim).
+/// Gives up on a watch past [`RELEASE_DEADLINE`] instead of a release: the watch becomes
+/// `rollback_blocked` with the `gave_up` issue (when this tick still holds its claim).
 async fn give_up_release(
     services: &Services,
     watch: &RollbackWatch,
@@ -912,7 +913,8 @@ async fn give_up_release(
 ) -> Result<WatchOutcome> {
     let store = services.apps.store();
     let reason = format!(
-        "the watcher gave up after {} tries of the rollback",
+        "the watcher gave up: no rollback within {} minutes after the end of the watch ({} failed tries)",
+        RELEASE_DEADLINE.whole_minutes(),
         fresh_watch.attempts
     );
     let plan = IssuePlan::new(
@@ -1344,19 +1346,6 @@ async fn after_failure(
     e: &Error,
     now: OffsetDateTime,
 ) -> Result<bool> {
-    after_failure_of(services, watch, e, now, false).await
-}
-
-/// [`after_failure`]; `counted` is a failed release that the store already counted when it took
-/// the claim ([`store::AppStore::take_rollback_watch_for_release`]): it only ends the claim
-/// (or gives up), so the try is never counted twice.
-async fn after_failure_of(
-    services: &Services,
-    watch: &RollbackWatch,
-    e: &Error,
-    now: OffsetDateTime,
-    counted: bool,
-) -> Result<bool> {
     let store = services.apps.store();
     let attempts = watch.attempts.saturating_add(1);
     if now >= watch.watch_until + store::ROLLBACK_WATCH_WINDOW {
@@ -1390,12 +1379,6 @@ async fn after_failure_of(
                     .await;
         }
         return Ok(gave_up);
-    }
-    if counted {
-        store
-            .touch_rollback_watch(watch.tenant_id, watch.deployment_id, watch.claim_token, now)
-            .await?;
-        return Ok(false);
     }
     // The store adds the try itself (another replica's failure is never overwritten) and only
     // moves `next_attempt_at` later.
@@ -1445,7 +1428,9 @@ async fn check_one(
 /// past the tick's wait and then fails is counted exactly once and the watcher gives up on it
 /// like on any other failure (review of round 7, change 1). Before, the tick's fenced writes
 /// changed nothing while the release held the claim, and the release was tried again without
-/// end.
+/// end. A panic of the release is recorded as a failure (Kimi round 10, finding 2). A release
+/// whose end cannot be recorded with that token (the hand-back failed, a panic after the release
+/// took the claim) counts nowhere; [`RELEASE_DEADLINE`] still bounds the tries.
 async fn check_one_within(
     services: &Services,
     watch: &RollbackWatch,
@@ -1473,20 +1458,9 @@ async fn check_one_within(
                         });
                     match ran {
                         Ok(outcome) => Checked::Outcome(outcome),
+                        // The release took time: the try counts from its end.
                         Err(e) => {
-                            // A release that took the claim counted its try then.
-                            let counted = match services
-                                .apps
-                                .store()
-                                .get_rollback_watch(watch.tenant_id, watch.deployment_id)
-                                .await
-                            {
-                                Ok(Some(w)) => w.attempts > watch.attempts,
-                                _ => false,
-                            };
-                            // The release took time: the try counts from its end.
-                            record_failure(&services, &watch, &e, crate::now().max(now), counted)
-                                .await
+                            record_failure(&services, &watch, &e, crate::now().max(now)).await
                         }
                     }
                 })
@@ -1540,17 +1514,16 @@ async fn check_one_within(
             }
             Checked::Outcome(outcome)
         }
-        Err(e) => record_failure(services, watch, &e, now, false).await,
+        Err(e) => record_failure(services, watch, &e, now).await,
     }
 }
 
-/// Logs a failed evaluation or release and records it ([`after_failure_of`]).
+/// Logs a failed evaluation or release and records it ([`after_failure`]).
 async fn record_failure(
     services: &Services,
     watch: &RollbackWatch,
     e: &Error,
     now: OffsetDateTime,
-    counted: bool,
 ) -> Checked {
     tracing::warn!(
         target: "ruum::apps",
@@ -1561,12 +1534,7 @@ async fn record_failure(
         error = %e,
         "automatic rollback evaluation failed; it is tried again later"
     );
-    let recorded = if counted {
-        after_failure_of(services, watch, e, now, true).await
-    } else {
-        after_failure(services, watch, e, now).await
-    };
-    match recorded {
+    match after_failure(services, watch, e, now).await {
         Ok(gave_up) => Checked::Failed { gave_up },
         Err(e) => {
             // The claim runs out, and the watch is due again then.

@@ -2398,31 +2398,6 @@ impl AppStore for MemoryAppStore {
         }
     }
 
-    async fn take_rollback_watch_for_release(
-        &self,
-        tenant: TenantId,
-        deployment: Uuid,
-        from: Option<Uuid>,
-        to: Uuid,
-        until: OffsetDateTime,
-        next_attempt_at: OffsetDateTime,
-    ) -> Result<bool> {
-        let mut st = self.st();
-        match st.rollback_watches.get_mut(&(tenant, deployment)) {
-            Some(w) if w.state == RollbackWatchState::Watching && w.claim_token == from => {
-                w.claim_token = Some(to);
-                w.claimed_until = Some(until);
-                w.attempts = w.attempts.saturating_add(1);
-                w.next_attempt_at = Some(
-                    w.next_attempt_at
-                        .map_or(next_attempt_at, |at| at.max(next_attempt_at)),
-                );
-                Ok(true)
-            }
-            _ => Ok(false),
-        }
-    }
-
     async fn get_rollback_watch(
         &self,
         tenant: TenantId,

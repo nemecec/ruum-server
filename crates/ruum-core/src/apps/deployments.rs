@@ -1374,8 +1374,7 @@ impl AppService {
             // and the revocation of the dropped grants run. The store's final check then cannot
             // refuse a release that already changed things. The setting cannot change meanwhile
             // either: `update_settings` takes the live switch for it. A failed release hands the
-            // claim back below. The same write counts the release as a try of the watch, so a
-            // release whose end is never recorded still counts (second review of round 7).
+            // claim back below.
             if let Some(a) = auto.as_mut() {
                 let live = app
                     .live_deployment_id
@@ -1384,13 +1383,12 @@ impl AppService {
                 if !self
                     .deps
                     .store
-                    .take_rollback_watch_for_release(
+                    .hand_over_rollback_watch(
                         ctx.tenant,
                         live,
                         a.claim,
-                        hold,
+                        Some(hold),
                         crate::now() + super::rollback::RELEASE_CLAIM_HOLD,
-                        crate::now() + super::rollback::RELEASE_RETRY_AFTER,
                     )
                     .await?
                 {

@@ -1865,21 +1865,6 @@ pub trait AppStore: Send + Sync {
         until: OffsetDateTime,
     ) -> Result<bool>;
 
-    /// [`AppStore::hand_over_rollback_watch`] for the start of an automatic release, which also
-    /// counts the release as a try of the watch in the same write: `attempts + 1`, and
-    /// `next_attempt_at` at least `next_attempt_at`. So every release that started is counted,
-    /// however it ends (a failure recorded late, a hand-back that failed, a panic), and the
-    /// watcher's give-up rule bounds the tries (second review of round 7, change 1).
-    async fn take_rollback_watch_for_release(
-        &self,
-        tenant: TenantId,
-        deployment: Uuid,
-        from: Option<Uuid>,
-        to: Uuid,
-        until: OffsetDateTime,
-        next_attempt_at: OffsetDateTime,
-    ) -> Result<bool>;
-
     /// One rollback watch of `deployment` in `tenant`.
     async fn get_rollback_watch(
         &self,

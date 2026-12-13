@@ -3472,36 +3472,6 @@ impl AppStore for PgAppStore {
         Ok(done == 1)
     }
 
-    async fn take_rollback_watch_for_release(
-        &self,
-        tenant: TenantId,
-        deployment: Uuid,
-        from: Option<Uuid>,
-        to: Uuid,
-        until: OffsetDateTime,
-        next_attempt_at: OffsetDateTime,
-    ) -> Result<bool> {
-        let mut tx = begin_tenant(&self.pool, tenant).await?;
-        let done = sqlx::query(
-            "update app_rollback_watches \
-             set claim_token = $4, claimed_until = $5, attempts = attempts + 1, \
-                 next_attempt_at = greatest(coalesce(next_attempt_at, $6), $6) \
-             where tenant_id = $1 and deployment_id = $2 and state = 'watching' \
-               and claim_token is not distinct from $3",
-        )
-        .bind(tenant)
-        .bind(deployment)
-        .bind(from)
-        .bind(to)
-        .bind(until)
-        .bind(next_attempt_at)
-        .execute(&mut *tx)
-        .await?
-        .rows_affected();
-        tx.commit().await?;
-        Ok(done == 1)
-    }
-
     async fn get_rollback_watch(
         &self,
         tenant: TenantId,
