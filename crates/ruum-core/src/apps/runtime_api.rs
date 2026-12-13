@@ -1353,7 +1353,10 @@ impl RuntimeApiService {
         sealed_agent: Option<Uuid>,
     ) -> Result<Option<String>> {
         let key = self.s.tenant_keys.tenant_key(tenant).await?;
-        let user = UserId(open(&sealing_key(key.as_bytes(), caller_app, "user"), sealed_user));
+        let user = UserId(open(
+            &sealing_key(key.as_bytes(), caller_app, "user"),
+            sealed_user,
+        ));
         // Design 9.10: the effective right is the user's right intersected with A's binding and
         // B's API scopes. The user must hold `use` on the called app.
         if !self
@@ -1438,7 +1441,8 @@ impl RuntimeApiService {
             return Ok(Err(ApiAuthFailure::Denied));
         }
         let target = row.target_node_id;
-        let Some((_, target_dep, manifest)) = self.serving_target(c.tenant_id, target).await? else {
+        let Some((_, target_dep, manifest)) = self.serving_target(c.tenant_id, target).await?
+        else {
             return Ok(Err(ApiAuthFailure::Denied));
         };
         let Some(manifest_api) = super::apis::find_manifest_api(&manifest, &api_name) else {

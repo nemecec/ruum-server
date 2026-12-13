@@ -812,7 +812,10 @@ impl AppService {
                 // Card B-3b: an API binding gets its internal gateway address only, never a
                 // long-lived secret in its environment (design 9.10, decision 0006-10).
                 if let Some(api) = b.api.as_deref() {
-                    env.insert(name, EnvValue::Plain(super::api_binding_address(&b.name, api)));
+                    env.insert(
+                        name,
+                        EnvValue::Plain(super::api_binding_address(&b.name, api)),
+                    );
                 }
                 continue;
             }

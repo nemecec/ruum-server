@@ -462,7 +462,11 @@ pub(crate) fn too_large(max: usize) -> ApiError {
 /// Reads a body with a cap, while reading: `413` past `max` bytes, and `408` when the whole
 /// body has not arrived within `deadline` (a peer that trickles bytes holds its permit and its
 /// connection only that long; backlog S-71, M-59).
-pub(crate) async fn capped_body(body: Body, max: usize, deadline: Duration) -> Result<Bytes, ApiError> {
+pub(crate) async fn capped_body(
+    body: Body,
+    max: usize,
+    deadline: Duration,
+) -> Result<Bytes, ApiError> {
     match tokio::time::timeout(deadline, axum::body::to_bytes(body, max)).await {
         Ok(r) => r.map_err(|_| too_large(max)),
         Err(_) => {
@@ -973,7 +977,8 @@ mod tests {
             &self,
             _: &str,
             _: &ruum_core::apps::runtime_api::wire::ApiCallQuery,
-        ) -> crate::core_api::CoreResult<ruum_core::apps::runtime_api::wire::ApiCallAnswer> {
+        ) -> crate::core_api::CoreResult<ruum_core::apps::runtime_api::wire::ApiCallAnswer>
+        {
             Err(crate::core_api::CoreError("unused".into()))
         }
         async fn binding_token(

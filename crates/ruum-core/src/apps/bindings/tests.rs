@@ -1058,7 +1058,9 @@ async fn api_bindings_are_checked_then_wait_for_b3() {
     assert!(can_call(caller.0, shop, "orders", "orders.write").await);
 
     // Dropping the API binding on the next live publish revokes the row and deletes its tuples.
-    let plain = w.ready(&w.m(), caller, "runtime: static\n", w.projects).await;
+    let plain = w
+        .ready(&w.m(), caller, "runtime: static\n", w.projects)
+        .await;
     w.publish(&w.m(), caller, plain).await;
     assert!(!can_call(caller.0, shop, "orders", "orders.read").await);
     assert!(!can_call(caller.0, shop, "orders", "orders.write").await);
