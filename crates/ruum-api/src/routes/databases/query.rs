@@ -38,12 +38,24 @@ pub fn router() -> Router<AppState> {
         .route("/v1/databases/{node_id}/query", post(query_database))
         .route(
             "/v1/public/tenants/{tenant_id}/databases/{node_id}/query",
-            post(query_public_database),
+            // The whole route, its extractors too (the optional sign-in looks up a session),
+            // runs in the public core-pool timeout scope (card PUBQ-2, T-247).
+            post(query_public_database).layer(axum::middleware::from_fn(public_core_timeouts)),
         )
         .route(
             "/v1/databases/{node_id}/queries",
             get(list_database_queries),
         )
+}
+
+/// Runs the public query route in [`ruum_core::db_pool::with_public_core_timeouts`]: every
+/// core-pool transaction of the request, the session lookup of [`MaybePrincipal`] included,
+/// gets the public `statement_timeout` and `lock_timeout`.
+async fn public_core_timeouts(
+    req: axum::extract::Request,
+    next: axum::middleware::Next,
+) -> Response {
+    ruum_core::db_pool::with_public_core_timeouts(next.run(req)).await
 }
 
 /// Optional peer address extractor (infallible: `None` in router `oneshot` tests without

@@ -63,6 +63,9 @@ impl PgArea {
         sqlx::query("select set_config('ruum.system', 'on', true)")
             .execute(&mut *tx)
             .await?;
+        // On the public query route (sign-in is optional there) the lookups carry the public
+        // timeouts (card PUBQ-2, T-247).
+        crate::db_pool::apply_scoped_public_timeouts(&mut tx).await?;
         Ok(tx)
     }
 
@@ -73,6 +76,7 @@ impl PgArea {
         user: Option<UserId>,
     ) -> Result<Transaction<'static, Postgres>> {
         let mut tx = self.pool.begin().await?;
+        crate::db_pool::apply_scoped_public_timeouts(&mut tx).await?;
         sqlx::query(
             "select set_config('ruum.tenant_id', $1, true), set_config('ruum.user_id', $2, true)",
         )
@@ -1200,6 +1204,55 @@ impl IdempotencyStore for PgIdempotencyStore {
         .await?;
         tx.commit().await?;
         Ok(())
+    }
+}
+
+/// Kimi re-check 2 of PUBQ-2: the session lookup of the optional sign-in on the public query
+/// route runs in the public timeout scope, so a lookup blocked by a lock on `sessions` ends with
+/// `504 statement_timeout` after the lock timeout instead of holding a core connection.
+#[cfg(test)]
+mod public_timeout_tests {
+    use super::*;
+
+    #[sqlx::test(migrations = "../../migrations")]
+    async fn a_blocked_session_lookup_times_out_in_the_public_scope(
+        _opts: sqlx::postgres::PgPoolOptions,
+        connect: sqlx::postgres::PgConnectOptions,
+    ) {
+        use sqlx::Connection as _;
+        let pool = sqlx::postgres::PgPoolOptions::new()
+            .max_connections(2)
+            .connect_with(connect.clone())
+            .await
+            .expect("connect pool");
+        let tokens: Arc<dyn TokenIssuer> = Arc::new(crate::identity::JwtTokenIssuer::generate(
+            "https://ruum.localhost",
+            "https://ruum.localhost",
+        ));
+        let store = PgIdentityStore::new(PgArea::new(pool.clone(), tokens));
+        let mut holder = sqlx::PgConnection::connect_with(&connect)
+            .await
+            .expect("holder conn");
+        sqlx::query("begin")
+            .execute(&mut holder)
+            .await
+            .expect("begin holder");
+        sqlx::query("lock table sessions in access exclusive mode")
+            .execute(&mut holder)
+            .await
+            .expect("lock sessions");
+        let started = std::time::Instant::now();
+        let err = crate::db_pool::with_public_core_timeouts(store.session_by_secret("any-cookie"))
+            .await
+            .expect_err("a blocked lookup must time out");
+        assert!(started.elapsed() < std::time::Duration::from_secs(5));
+        assert_eq!(
+            crate::db_pool::map_public_timeout(err).to_api().code,
+            crate::error::ErrorCode::StatementTimeout
+        );
+        let _ = sqlx::query("rollback").execute(&mut holder).await;
+        let _ = holder.close().await;
+        pool.close().await;
     }
 }
 

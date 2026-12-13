@@ -318,7 +318,16 @@ impl FromRequestParts<AppState> for MaybePrincipal {
         authenticate(state, &parts.method, &parts.headers)
             .await
             .map(MaybePrincipal)
-            .map_err(|e| AuthRejection::new(state, e))
+            .map_err(|e| {
+                // On the public query route a core-pool timeout of the lookup is `504
+                // statement_timeout` (card PUBQ-2, T-247).
+                let e = if ruum_core::db_pool::scoped_public_core_timeouts().is_some() {
+                    ruum_core::db_pool::map_public_timeout(e)
+                } else {
+                    e
+                };
+                AuthRejection::new(state, e)
+            })
     }
 }
 

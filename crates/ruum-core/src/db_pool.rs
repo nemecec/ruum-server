@@ -51,6 +51,24 @@ pub fn scoped_public_core_timeouts() -> Option<(Duration, Duration)> {
     PUBLIC_CORE_TIMEOUTS.try_with(|t| *t).ok()
 }
 
+/// Inside [`with_public_core_timeouts`], sets the public `statement_timeout` and `lock_timeout`
+/// on an open transaction; outside it does nothing. For the stores that open their transactions
+/// without `journal::postgres::begin_tenant` (the identity area: the session lookup of the
+/// optional sign-in on the public route, Kimi re-check 2 of PUBQ-2).
+pub async fn apply_scoped_public_timeouts(tx: &mut Transaction<'static, Postgres>) -> Result<()> {
+    if let Some((statement, lock)) = scoped_public_core_timeouts() {
+        sqlx::query(
+            "select set_config('statement_timeout', $1, true), \
+                    set_config('lock_timeout', $2, true)",
+        )
+        .bind(pg_ms(statement))
+        .bind(pg_ms(lock))
+        .execute(&mut **tx)
+        .await?;
+    }
+    Ok(())
+}
+
 /// Sets `ruum.tenant_id` and the transaction-local `statement_timeout` and `lock_timeout` on an
 /// open transaction.
 pub async fn set_tenant_with_timeout(
