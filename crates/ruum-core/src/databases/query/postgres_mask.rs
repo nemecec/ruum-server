@@ -1197,24 +1197,34 @@ impl Footprint {
         let Some(ts) = tokens(engine, sql) else {
             return true;
         };
-        let same = |a: &Name, b: &Name| {
-            a.text.eq_ignore_ascii_case(&b.text) && (a.quoted == b.quoted || self.fold)
-        };
-        for (k, (a, _)) in self.aliases.iter().enumerate() {
-            if self.aliases[k + 1..].iter().any(|(b, _)| same(a, b)) {
+        // Aliases resolve without scopes here, so an alias defined twice, or one with the name
+        // of a table, could stand for another relation in another scope (Kimi re-checks of
+        // V-1b: `(select 1 from plants as people)` next to the real `people`). Both refuse.
+        let mut seen: HashSet<String> = HashSet::new();
+        for (a, _) in &self.aliases {
+            if tables.table_name(a).is_some() || !seen.insert(a.text.to_ascii_lowercase()) {
                 return true;
             }
         }
-        // The strictest class of the columns of every table named `name`; `None` when no table
-        // has such a column (a keyword, a function, a table or an alias).
+        // The strictest class of each column name over every table, looked up once per token
+        // (a scan of every column per token is too much work before the statement timeout:
+        // Kimi re-check of V-1b, finding 2). Unquoted names compare without ASCII case, quoted
+        // names exactly ([`Name::matches`]).
+        let mut folded: HashMap<String, DataClass> = HashMap::new();
+        let mut exact: HashMap<&str, DataClass> = HashMap::new();
+        for (col, class) in tables.tables.values().flat_map(|cols| cols.iter()) {
+            let f = folded.entry(col.to_ascii_lowercase()).or_insert(*class);
+            *f = stricter(*f, *class);
+            let e = exact.entry(col.as_str()).or_insert(*class);
+            *e = stricter(*e, *class);
+        }
+        // `None` when no table has such a column (a keyword, a function, a table or an alias).
         let by_name = |name: &Name| -> Option<DataClass> {
-            tables
-                .tables
-                .values()
-                .flat_map(|cols| cols.iter())
-                .filter(|(c, _)| name.matches(c))
-                .map(|(_, k)| *k)
-                .reduce(stricter)
+            if name.fold || !name.quoted {
+                folded.get(&name.text.to_ascii_lowercase()).copied()
+            } else {
+                exact.get(name.text.as_str()).copied()
+            }
         };
         for k in 0..ts.len() {
             if plain.iter().any(|&(s, e)| k >= s && k < e) {
@@ -2626,6 +2636,11 @@ mod tests {
         assert!(!check(
             "select id, trim(both ' ' from label) from orders where id in (select id from orders)"
         ));
+        // Kimi re-check 3 of V-1b: an alias with the name of a table.
+        assert!(check(
+            "select people.email || '' as leaked, (select 1 from orders as people) from people"
+        ));
+        assert!(check("select people.id from orders as people"));
         assert!(check(
             "with x as (select id, email from people) select id from x"
         ));
