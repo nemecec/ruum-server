@@ -74,8 +74,10 @@ async fn authenticate_bearer_for(
                 .identity
                 .get_user(crate::ids::UserId(claims.sub))
                 .await
-                .map_err(|_| {
-                    unauthenticated("the user of the token does not exist", "sign in again")
+                .map_err(|e| {
+                    keep_timeout(e, || {
+                        unauthenticated("the user of the token does not exist", "sign in again")
+                    })
                 })?;
             Ok(Authenticated {
                 actor: Actor::user(user.id),
@@ -127,11 +129,13 @@ async fn authenticate_bearer_for(
                 ));
             };
             // A tenant that no longer allows share links stops every link at once.
-            let t = s.tenants.find(tenant).await.map_err(|_| {
-                unauthenticated(
-                    "the share link token is not valid",
-                    "open the share link again",
-                )
+            let t = s.tenants.find(tenant).await.map_err(|e| {
+                keep_timeout(e, || {
+                    unauthenticated(
+                        "the share link token is not valid",
+                        "open the share link again",
+                    )
+                })
             })?;
             if !t.policy.allow_share_links {
                 return Err(unauthenticated(
@@ -208,6 +212,16 @@ pub async fn authenticate_app_agent(s: &Services, token: &str) -> Result<Authent
     })
 }
 
+/// `refused()` for a failed lookup, except a database statement or lock timeout, which stays as
+/// it is: the public query route answers it `504 statement_timeout`, not `401` (Kimi re-check 3
+/// of PUBQ-2).
+fn keep_timeout(e: Error, refused: impl FnOnce() -> Error) -> Error {
+    match e {
+        Error::Database(ref db) if crate::db_pool::is_timeout_error(db) => e,
+        _ => refused(),
+    }
+}
+
 /// Checks the secret of the session cookie.
 pub async fn authenticate_session(s: &Services, secret: &str) -> Result<Authenticated> {
     let session = s
@@ -276,6 +290,36 @@ pub async fn context_for(
         scope: who.scope.clone(),
         idempotency_key,
     })
+}
+
+/// Kimi re-check 3 of PUBQ-2: a lookup that hit a database timeout keeps its error (the public
+/// query route answers `504`); any other failed lookup is refused as before.
+#[cfg(test)]
+mod keep_timeout_tests {
+    use super::*;
+
+    #[sqlx::test(migrations = "../../migrations")]
+    async fn a_timeout_stays_and_other_failures_are_refused(pool: sqlx::PgPool) {
+        let mut tx = pool.begin().await.unwrap();
+        sqlx::query("set local statement_timeout = 1")
+            .execute(&mut *tx)
+            .await
+            .unwrap();
+        let timeout: Error = sqlx::query("select pg_sleep(1)")
+            .execute(&mut *tx)
+            .await
+            .expect_err("pg_sleep must be cut")
+            .into();
+        drop(tx);
+        let refused = || unauthenticated("refused", "sign in again");
+        let kept = keep_timeout(timeout, refused);
+        assert_eq!(
+            crate::db_pool::map_public_timeout(kept).to_api().code,
+            ErrorCode::StatementTimeout
+        );
+        let other = keep_timeout(Error::not_found("user"), refused);
+        assert_eq!(other.to_api().code, ErrorCode::Unauthenticated);
+    }
 }
 
 #[cfg(test)]

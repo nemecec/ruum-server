@@ -544,8 +544,16 @@ fn keeps_no_request_hash(method: &Method, path: &str) -> bool {
 /// hand an admin's answer to the same user's bearer token or other identity, without the
 /// handler's platform admin check (Kimi review of ADMIN-1, finding 1). Its only write sets
 /// absolute values, so a retry without a key is harmless.
+///
+/// The public read routes (`/v1/public/...`, `queryPublicDatabase`) run outside it too: they
+/// write nothing and the contract takes no `Idempotency-Key` there. The layer would look up the
+/// caller's session and claim a key on the core pool before the route's public timeout scope
+/// (`ruum_core::db_pool::with_public_core_timeouts`), without its statement and lock timeouts
+/// (Kimi re-check 3 of PUBQ-2).
 fn outside_idempotency(path: &str) -> bool {
-    path.starts_with("/v1/platform/") || path.starts_with("/v1/issue-receipts/")
+    path.starts_with("/v1/platform/")
+        || path.starts_with("/v1/issue-receipts/")
+        || path.starts_with("/v1/public/")
 }
 
 /// The idempotency layer (`Idempotency-Key`, table `idempotency_keys`). For a write with the
@@ -723,6 +731,18 @@ mod tests {
         assert_eq!(cookie(&h, "ruum_session").as_deref(), Some("abc"));
         assert_eq!(cookie(&h, "ruum_csrf").as_deref(), Some("x"));
         assert_eq!(cookie(&h, "nope"), None);
+    }
+
+    /// Kimi re-check 3 of PUBQ-2: the public read route runs outside the idempotency layer, so
+    /// no session lookup or key claim happens before its public timeout scope.
+    #[test]
+    fn the_public_query_route_is_outside_idempotency() {
+        let id = "0190b6c4-5f3e-7cc1-9a4b-1f2e3d4c5b6a";
+        assert!(outside_idempotency(&format!(
+            "/v1/public/tenants/{id}/databases/{id}/query"
+        )));
+        assert!(!outside_idempotency(&format!("/v1/databases/{id}/query")));
+        assert!(!outside_idempotency("/v1/publications"));
     }
 
     #[test]
