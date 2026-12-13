@@ -1349,7 +1349,8 @@ async fn headers_never_choose_the_tenant() {
 /// unbound host, revoked binding, missing SpiceDB tuple, and expired workload token.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn internal_gateway_enforces_binding_revocation_headers_and_logs_telemetry() {
-    use ruum_core::telemetry::query::{LogOrigin, LogQuery};
+    use ruum_core::telemetry::LogOrigin;
+    use ruum_core::telemetry::query::LogQuery;
     use ruum_core::telemetry::{ATTR_ACTOR, ATTR_API, ATTR_CALLER_APP, StoredValue};
     use ruum_testkit::gateway::Echo;
 
@@ -1459,10 +1460,7 @@ async fn internal_gateway_enforces_binding_revocation_headers_and_logs_telemetry
         .await
         .unwrap();
     let r = w
-        .send(
-            Req::get(&host, "/items")
-                .header("Authorization", &format!("Bearer {}", wt.expose())),
-        )
+        .send(Req::get(&host, "/items").header("Authorization", &format!("Bearer {}", wt.expose())))
         .await
         .unwrap();
     refused_with(&r, 403, "permission_denied", "missing app_api_scope tuple");
@@ -1478,24 +1476,21 @@ async fn internal_gateway_enforces_binding_revocation_headers_and_logs_telemetry
         .await
         .unwrap();
     let ok = w
-        .send(
-            Req::get(&host, "/items")
-                .header("Authorization", &format!("Bearer {}", wt.expose())),
-        )
+        .send(Req::get(&host, "/items").header("Authorization", &format!("Bearer {}", wt.expose())))
         .await
         .unwrap();
     assert_eq!(ok.status, 200);
 
     let owner = World::ctx(sa.tenant, sa.owner);
-    let plain = w.deploy(&owner, sa.app, &manifest(&[], ""), None).await.unwrap();
+    let plain = w
+        .deploy(&owner, sa.app, &manifest(&[], ""), None)
+        .await
+        .unwrap();
     let new_live = w.publish(&owner, sa.app, plain).await.unwrap();
     let new_wt = w.token_for(&sa, new_live, Env::Live);
     let hits_after_revoke = echo.hits();
     let r = w
-        .send(
-            Req::get(&host, "/items")
-                .header("Authorization", &format!("Bearer {new_wt}")),
-        )
+        .send(Req::get(&host, "/items").header("Authorization", &format!("Bearer {new_wt}")))
         .await
         .unwrap();
     refused_with(&r, 403, "permission_denied", "revoked API binding");
@@ -1576,7 +1571,10 @@ async fn internal_gateway_enforces_delegation_flag_and_user_right() {
         .await
         .unwrap();
     w.grant(guest, sa.app, Role::Edit).await.unwrap();
-    let ut = w.user_token_of(&sa, Env::Live, guest, "user").await.unwrap();
+    let ut = w
+        .user_token_of(&sa, Env::Live, guest, "user")
+        .await
+        .unwrap();
     let ex = w.exchange(wt.expose(), ut.expose()).await.unwrap();
     assert_eq!(ex.status, 200, "{}", ex.text());
     let dt = ex.json().unwrap()["access_token"]

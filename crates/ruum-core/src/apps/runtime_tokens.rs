@@ -260,9 +260,8 @@ pub fn verify_workload(token: &str, keys: &KeySet, issuer: &str) -> Result<Workl
 
 /// Whether `s` is a valid delegation chain entry (`app:<canonical-uuid>`, `user-token.schema.json`).
 pub fn valid_chain_entry(s: &str) -> bool {
-    s.strip_prefix("app:").is_some_and(|id| {
-        Uuid::parse_str(id).is_ok_and(|u| u.hyphenated().to_string() == id)
-    })
+    s.strip_prefix("app:")
+        .is_some_and(|id| Uuid::parse_str(id).is_ok_and(|u| u.hyphenated().to_string() == id))
 }
 
 /// Parses an optional `chain` claim: must be an array of at most [`MAX_DELEGATION_HOPS`] valid
@@ -507,7 +506,11 @@ pub fn verify_binding_token(
     let aud = string(&c, "aud")?;
     let target_app = aud
         .strip_prefix("app:")
-        .and_then(|s| Uuid::parse_str(s).ok().filter(|u| u.hyphenated().to_string() == s))
+        .and_then(|s| {
+            Uuid::parse_str(s)
+                .ok()
+                .filter(|u| u.hyphenated().to_string() == s)
+        })
         .map(NodeId)
         .ok_or_else(|| bad("aud is not app:<uuid>"))?;
     let caller = principal_claims(&c)?;
@@ -858,9 +861,7 @@ mod tests {
         // Chain longer than 3 hops is refused.
         let mut too_deep = claims.clone();
         too_deep.on_behalf_of = Some(Uuid::now_v7());
-        too_deep.chain = (0..4)
-            .map(|_| format!("app:{}", Uuid::now_v7()))
-            .collect();
+        too_deep.chain = (0..4).map(|_| format!("app:{}", Uuid::now_v7())).collect();
         let deep_tok = i.sign_binding_token(&too_deep).unwrap();
         assert!(verify_binding_token(deep_tok.expose(), &ks, ISS).is_err());
 

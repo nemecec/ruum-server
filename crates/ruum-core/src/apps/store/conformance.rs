@@ -1132,6 +1132,19 @@ fn new_binding(app: NodeId, dep: Uuid, name: &str, target: NodeId) -> NewBinding
     }
 }
 
+/// Whether `app:<principal>` may `call` `app_api_scope:<target>/orders/orders|read` (card B-3b).
+async fn can_call(authz: &dyn crate::authz::Authz, principal: Uuid, target: NodeId) -> bool {
+    authz
+        .check(
+            &crate::authz::SubjectRef::object(crate::authz::ObjectRef::new("app", principal)),
+            "call",
+            &crate::apps::bindings::api_scope_object(target, "orders", "orders.read"),
+            None,
+        )
+        .await
+        .unwrap()
+}
+
 async fn app_sees(authz: &dyn crate::authz::Authz, principal: Uuid, node: NodeId) -> bool {
     authz
         .check(
@@ -1389,19 +1402,7 @@ pub(crate) async fn bindings_stay_in_their_tenant(h: &dyn Harness) {
         .await
         .unwrap();
     assert_eq!(granted_api.len(), 2);
-    let can_call = |authz: &crate::authz::memory::MemoryAuthz| async move {
-        use crate::authz::Authz as _;
-        authz
-            .check(
-                &crate::authz::SubjectRef::object(crate::authz::ObjectRef::new("app", p.id)),
-                "call",
-                &crate::apps::bindings::api_scope_object(n, "orders", "orders.read"),
-                None,
-            )
-            .await
-            .unwrap()
-    };
-    assert!(can_call(&authz).await);
+    assert!(can_call(&authz, p.id, n).await);
     // Tenant B cannot revoke tenant A's API binding.
     assert!(
         s.revoke_bindings(&cb, &authz, &[granted_api[0].id], RevokeReason::Dropped)
@@ -1409,14 +1410,14 @@ pub(crate) async fn bindings_stay_in_their_tenant(h: &dyn Harness) {
             .unwrap()
             .is_empty()
     );
-    assert!(can_call(&authz).await);
+    assert!(can_call(&authz, p.id, n).await);
     // Tenant A revoking removes the consumer tuple.
     let revoked = s
         .revoke_bindings(&ca, &authz, &[granted_api[0].id], RevokeReason::Dropped)
         .await
         .unwrap();
     assert_eq!(revoked.len(), 1);
-    assert!(!can_call(&authz).await);
+    assert!(!can_call(&authz, p.id, n).await);
 }
 
 /// Card B-1d: the active `database_branch` rows of an app's binding by the draft label of

@@ -306,7 +306,12 @@ mod tests {
     /// `ruum.internal` / `*.ruum.internal` name directly through `ruum-egress`.
     #[test]
     fn apps_cannot_reach_other_apps_or_internal_gateway_through_egress() {
-        let policy = MemoryPolicy::new(DenyList::default(), vec![80, 443], LimitConfig::default(), 16);
+        let policy = MemoryPolicy::new(
+            DenyList::default(),
+            vec![80, 443],
+            LimitConfig::default(),
+            16,
+        );
         policy
             .register(
                 "app-a",

@@ -3,8 +3,10 @@
 //! deployer check, the rows of `app_bindings` and their tuples for the live and the preview
 //! principals, and the end of bindings. Database bindings (card B-1d, after step 2 card D-5)
 //! are in [`database`]: a masked branch per preview, an app role per binding, short-lived
-//! credentials at start. The scope tuples of API bindings, the network rule and the gateway
-//! headers are card B-3's.
+//! credentials at start. API bindings (card B-3b with G-3) write
+//! `app_api_scope:<target>/<api>/<scope>#consumer@app:<principal>`; calls go through the internal
+//! gateway (`ruum-runtime-api`) or, for an external API, with a short-lived `app_binding` token
+//! through the app gateway.
 //!
 //! # Resolution
 //!
@@ -50,8 +52,9 @@
 //!   called app after the scope, or an active holder of the role the API names in `granted_by`;
 //!   else `403 binding_not_allowed`). A preview's scopes are capped to the API's
 //!   `preview_scopes` ([`preview_scopes`]; a wider request is capped, not refused: decision
-//!   0006-5 "the stage `bindings` warns"). Then `409 bindings_not_ready` until card B-3, with the
-//!   granted scopes in `error.details.scopes`; no `app_api_scope` tuple is written.
+//!   0006-5 "the stage `bindings` warns"). An `http` API binding then gets its row and its
+//!   `app_api_scope` tuples (card B-3b); an `events` API binding answers `409
+//!   bindings_not_ready` until card R-6, with the granted scopes in `error.details.scopes`.
 //!
 //! `createAppDeployment` runs the check before its `202` ([`AppService::check_bindings`]); the
 //! stage `bindings` runs it again with the same deployer, writes the rows and tuples of the
@@ -154,7 +157,10 @@ fn app_subject(principal: Uuid) -> SubjectRef {
 /// `app_api_scope:<target>/<api>/<scope_pipe>` (`schema.zed`: `.` becomes `|`, reversible
 /// because neither API names nor scopes contain `|` or `/`; decision 0006 open question 22).
 pub fn api_scope_object(target: NodeId, api: &str, scope: &str) -> ObjectRef {
-    ObjectRef::new("app_api_scope", format!("{target}/{api}/{}", scope.replace('.', "|")))
+    ObjectRef::new(
+        "app_api_scope",
+        format!("{target}/{api}/{}", scope.replace('.', "|")),
+    )
 }
 
 /// `app_api_scope:<target>/<api>/<scope_pipe>#app@node:<target>`.
@@ -243,9 +249,7 @@ pub fn binding_consumer_tuples(b: &BindingRow) -> Vec<Relationship> {
             };
             b.scopes
                 .iter()
-                .map(|scope| {
-                    api_scope_consumer_tuple(b.target_node_id, api, scope, b.principal_id)
-                })
+                .map(|scope| api_scope_consumer_tuple(b.target_node_id, api, scope, b.principal_id))
                 .collect()
         }
     }
@@ -321,7 +325,7 @@ pub struct Resolved {
     /// The scopes the principal gets (after the preview cap).
     pub scopes: Vec<String>,
     pub on_behalf_of_user: bool,
-    /// The binding waits for a card: an API binding (card B-3), a database binding while the
+    /// The binding waits for a card: an `events` API binding (card R-6), a database binding while the
     /// database bindings are off ([`refuse_not_ready`]).
     pub pending: bool,
 }
@@ -521,8 +525,8 @@ fn token(s: &str) -> String {
     s.replace('~', "~0").replace('/', "~1")
 }
 
-/// `409 conflict`, hint `bindings_not_ready`, for the first pending binding: API bindings wait
-/// for card B-3, database bindings for a server whose database bindings are on (card B-1d;
+/// `409 conflict`, hint `bindings_not_ready`, for the first pending binding: `events` API
+/// bindings wait for card R-6, database bindings for a server whose database bindings are on (card B-1d;
 /// fail closed). Node bindings pass.
 pub fn refuse_not_ready(resolved: &[Resolved]) -> Result<()> {
     for r in resolved {
@@ -611,10 +615,7 @@ fn live_shapes(m: &Value) -> Shapes {
                                     .collect()
                             })
                             .unwrap_or_default();
-                        let delegate = b
-                            .get("delegate")
-                            .and_then(Value::as_bool)
-                            .unwrap_or(false);
+                        let delegate = b.get("delegate").and_then(Value::as_bool).unwrap_or(false);
                         (
                             name.clone(),
                             BindingShape::Api {
@@ -1063,7 +1064,10 @@ impl AppService {
         }
         // `app_api_scope#grant`: `manage` on the called app (after the scope), or an active
         // holder of the role that the API names in `granted_by`.
-        if !self.can_grant_api_spec(ctx, node.id, spec, deployer).await? {
+        if !self
+            .can_grant_api_spec(ctx, node.id, spec, deployer)
+            .await?
+        {
             return Err(binding_not_allowed(name));
         }
         let scopes = match env {
@@ -1075,7 +1079,10 @@ impl AppService {
         };
         // HTTP API bindings (internal and external) are built in card B-3b + G-3; event APIs wait
         // for card R-6 (`pending: true` -> `409 bindings_not_ready`).
-        let protocol = spec.get("protocol").and_then(Value::as_str).unwrap_or_default();
+        let protocol = spec
+            .get("protocol")
+            .and_then(Value::as_str)
+            .unwrap_or_default();
         let delegate = b.get("delegate").and_then(Value::as_bool).unwrap_or(false);
         Ok(Resolved {
             name: name.to_string(),
@@ -1285,10 +1292,7 @@ impl AppService {
         for name in names {
             let b = &map[name.as_str()];
             if let Some(api) = b.get("api").and_then(Value::as_str) {
-                let delegate = b
-                    .get("delegate")
-                    .and_then(Value::as_bool)
-                    .unwrap_or(false);
+                let delegate = b.get("delegate").and_then(Value::as_bool).unwrap_or(false);
                 let requested: Vec<String> = b
                     .get("scopes")
                     .and_then(Value::as_array)
@@ -1315,7 +1319,9 @@ impl AppService {
                     return Err(binding_not_allowed(name));
                 };
                 match self.deps().nodes.get(app_ctx, a.target_node_id).await {
-                    Ok(n) if n.trashed_at.is_none() && typed_type(&n).as_deref() == Some(NODE_TYPE) => {}
+                    Ok(n)
+                        if n.trashed_at.is_none()
+                            && typed_type(&n).as_deref() == Some(NODE_TYPE) => {}
                     Ok(_) => return Err(binding_not_allowed(name)),
                     Err(Error::Api(e))
                         if matches!(e.code, ErrorCode::NotFound | ErrorCode::PermissionDenied) =>
@@ -1324,14 +1330,19 @@ impl AppService {
                     }
                     Err(e) => return Err(e),
                 }
-                let live = self.live_manifest_of(app_ctx.tenant, a.target_node_id).await?;
+                let live = self
+                    .live_manifest_of(app_ctx.tenant, a.target_node_id)
+                    .await?;
                 let Some(spec) = live
                     .as_ref()
                     .and_then(|m| m.pointer(&format!("/apis/{}", token(api))))
                 else {
                     return Err(binding_not_allowed(name));
                 };
-                let protocol = spec.get("protocol").and_then(Value::as_str).unwrap_or_default();
+                let protocol = spec
+                    .get("protocol")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default();
                 let offered: Vec<&str> = spec
                     .get("scopes")
                     .and_then(Value::as_array)

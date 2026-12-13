@@ -1,5 +1,5 @@
 //! App acceptance cases of cards B-1 and B-1d: bindings (the grants of the
-//! preview and live principals, database bindings, revocation, API bindings that wait for B-3). See
+//! preview and live principals, database bindings, revocation, API bindings and their scopes, card B-3b). See
 //! `tests/common/apps.rs` for the rules (planned, pending, passed, failed) and
 //! `docs/TESTING.md`.
 

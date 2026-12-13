@@ -115,9 +115,7 @@ pub(crate) fn normalize_host(raw: &str) -> String {
 /// returns `None`.
 pub fn parse_internal_host(host: &str, internal_host: &str) -> Option<(String, String)> {
     let normalized = normalize_host(host);
-    let prefix = normalized
-        .strip_suffix(internal_host)?
-        .strip_suffix('.')?;
+    let prefix = normalized.strip_suffix(internal_host)?.strip_suffix('.')?;
     let (binding, api) = prefix.split_once('.')?;
     if api.contains('.') {
         return None;
@@ -294,7 +292,9 @@ async fn handle_inner(
         .map(|pq| pq.as_str())
         .unwrap_or("/");
     if !path_and_query.starts_with('/') || path_and_query.starts_with("//") {
-        return Err(api::bad_request("the request target must be a relative path"));
+        return Err(api::bad_request(
+            "the request target must be a relative path",
+        ));
     }
 
     if api::content_length_over(&parts.headers, MAX_CALL_BODY_BYTES) {
@@ -408,7 +408,8 @@ async fn handle_inner(
         api::unavailable()
     })?;
 
-    let req_bytes = api::capped_body(body, MAX_CALL_BODY_BYTES, rt.config.caps.body_timeout).await?;
+    let req_bytes =
+        api::capped_body(body, MAX_CALL_BODY_BYTES, rt.config.caps.body_timeout).await?;
     let traceparent = next_traceparent(&parts.headers);
     let request_id = Uuid::now_v7();
 
