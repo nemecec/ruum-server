@@ -139,6 +139,21 @@ impl ClassMap {
         }
     }
 
+    /// The map of `keep` only (names as the engine has them; SQLite compares without case):
+    /// the tables of a public schema (card V-1b).
+    pub fn only(&self, keep: &HashSet<String>, engine: EngineKind) -> ClassMap {
+        let tables = self
+            .tables
+            .iter()
+            .filter(|(t, _)| match engine {
+                EngineKind::Postgres => keep.contains(t.as_str()),
+                EngineKind::Sqlite => keep.iter().any(|k| k.eq_ignore_ascii_case(t)),
+            })
+            .map(|(t, c)| (t.clone(), c.clone()))
+            .collect();
+        ClassMap { tables }
+    }
+
     /// A deterministic fingerprint of the column classes of `tables` (used in the public query
     /// cache key so any class tightening or newly discovered column invalidates cached results
     /// immediately; card V-1b).
@@ -1151,11 +1166,94 @@ impl Footprint {
     /// `DISTINCT`, `UNION`/`INTERSECT`/`EXCEPT`, CTEs, subqueries and expressions (`lower(email)`,
     /// `count(distinct email)`, `case when email = ... then null ...`) prevents outsiders from
     /// linking records through consistent pseudonyms or probing hidden values on any engine.
+    ///
+    /// On top of the clause walk, every name outside the plain top-level projections is checked
+    /// against the hidden columns of `tables` by name (fail closed: a qualifier that does not
+    /// name one table counts every table), and an alias defined twice refuses the statement (Kimi
+    /// re-check of V-1b: a `FROM` inside `trim(... from x)` and an inner alias reused outside
+    /// hid references from the walk). Pass only the tables of the public schema in `tables`.
     pub fn public_query_uses_hidden_column(
         &self,
         engine: EngineKind,
         sql: &str,
         tables: &ClassMap,
+    ) -> bool {
+        let mut plain = Vec::new();
+        if self.public_hidden_in_clauses(engine, sql, tables, &mut plain) {
+            return true;
+        }
+        self.public_hidden_name_outside(engine, sql, tables, &plain)
+    }
+
+    /// Whether a name outside the token ranges `plain` (the plain top-level projections) can be
+    /// a hidden column of `tables`, or an alias is defined twice.
+    fn public_hidden_name_outside(
+        &self,
+        engine: EngineKind,
+        sql: &str,
+        tables: &ClassMap,
+        plain: &[(usize, usize)],
+    ) -> bool {
+        let Some(ts) = tokens(engine, sql) else {
+            return true;
+        };
+        let same = |a: &Name, b: &Name| {
+            a.text.eq_ignore_ascii_case(&b.text) && (a.quoted == b.quoted || self.fold)
+        };
+        for (k, (a, _)) in self.aliases.iter().enumerate() {
+            if self.aliases[k + 1..].iter().any(|(b, _)| same(a, b)) {
+                return true;
+            }
+        }
+        // The strictest class of the columns of every table named `name`; `None` when no table
+        // has such a column (a keyword, a function, a table or an alias).
+        let by_name = |name: &Name| -> Option<DataClass> {
+            tables
+                .tables
+                .values()
+                .flat_map(|cols| cols.iter())
+                .filter(|(c, _)| name.matches(c))
+                .map(|(_, k)| *k)
+                .reduce(stricter)
+        };
+        for k in 0..ts.len() {
+            if plain.iter().any(|&(s, e)| k >= s && k < e) {
+                continue;
+            }
+            let Some(name) = ts[k].name(self.fold) else {
+                continue;
+            };
+            let qualifier = (k >= 2 && ts[k - 1] == T::Period)
+                .then(|| ts[k - 2].name(self.fold))
+                .flatten();
+            let table = qualifier.and_then(|q| match self.alias(&q) {
+                Some(Some(t)) => tables.table_name(t),
+                Some(None) => None,
+                None => tables.table_name(&q),
+            });
+            let class = match table {
+                Some(t) => tables
+                    .column_names(&t)
+                    .find(|(c, _)| name.matches(c))
+                    .map(|(_, k)| k)
+                    .or_else(|| by_name(&name)),
+                None => by_name(&name),
+            };
+            if class.is_some_and(|c| c != DataClass::Normal) {
+                return true;
+            }
+        }
+        false
+    }
+
+    /// The clause walk of [`Footprint::public_query_uses_hidden_column`]; pushes the token
+    /// ranges of the plain top-level projections to `plain`.
+    fn public_hidden_in_clauses(
+        &self,
+        engine: EngineKind,
+        sql: &str,
+        tables: &ClassMap,
+        plain: &mut Vec<(usize, usize)>,
     ) -> bool {
         let Some(ts) = tokens(engine, sql) else {
             return true;
@@ -1233,6 +1331,7 @@ impl Footprint {
         for j in start..=end {
             if j == end || (ts[j] == T::Comma && depth[j] == 0) {
                 let part = &ts[item_start..j];
+                let part_start = item_start;
                 item_start = j + 1;
                 match part {
                     [T::Star] => {
@@ -1243,6 +1342,7 @@ impl Footprint {
                     [q, T::Period, T::Star] if q.is_name() => {
                         has_wildcard = true;
                         item_classes.push(DataClass::Personal);
+                        plain.push((part_start, j));
                         continue;
                     }
                     _ => {}
@@ -1269,6 +1369,7 @@ impl Footprint {
                 };
                 let cls = self.class_of_refs(&self.refs_in(body, tables), tables);
                 if is_plain_column {
+                    plain.push((part_start, j));
                     item_classes.push(cls);
                     if let Some(a) = alias {
                         select_aliases.push((a, cls));
@@ -1316,13 +1417,39 @@ impl Footprint {
         let mut i = 0;
         let mut in_table_spec = false;
         let mut table_spec_depth = 0;
+        // Whether each token sits in a query (the top level, or a group that starts with
+        // `SELECT`): a `FROM` in `trim(both ' ' from x)` or `extract(year from x)` is not a table
+        // list (Kimi re-check of V-1b, finding 1).
+        let mut in_query: Vec<bool> = Vec::with_capacity(tail.len());
+        let mut scopes = vec![true];
+        for (k, t) in tail.iter().enumerate() {
+            in_query.push(*scopes.last().unwrap_or(&false));
+            match t {
+                T::LParen => {
+                    let mut probe = k + 1;
+                    while matches!(tail.get(probe), Some(T::LParen)) {
+                        probe += 1;
+                    }
+                    scopes.push(tail.get(probe).is_some_and(|n| n.is_kw("SELECT")));
+                }
+                T::RParen if scopes.len() > 1 => {
+                    scopes.pop();
+                }
+                _ => {}
+            }
+        }
 
         while i < tail.len() {
             let t = &tail[i];
             let d = depth[i];
 
+            // The group of the table list closed: back to expressions.
+            if in_table_spec && d < table_spec_depth {
+                in_table_spec = false;
+            }
+
             if !in_table_spec {
-                if t.is_kw("FROM") || t.is_kw("JOIN") {
+                if (t.is_kw("FROM") || t.is_kw("JOIN")) && in_query[i] {
                     in_table_spec = true;
                     table_spec_depth = d;
                     i += 1;
@@ -2482,6 +2609,23 @@ mod tests {
             "select id as email from people where email = 'a@b.c'"
         ));
         assert!(check("select score as email from people order by email"));
+        // Kimi re-check of V-1b: a FROM inside a function, an alias reused in a subquery, a
+        // hidden column in the select list of a second subquery.
+        assert!(check(
+            "select a.id, b.id from people a join people b on a.id < b.id \
+             and trim(both ' ' from a.email) = trim(both ' ' from b.email)"
+        ));
+        assert!(check(
+            "select a.id, b.id from (select a.id, b.id from orders a, orders b) x, \
+             people a, people b where a.name = b.name"
+        ));
+        assert!(check(
+            "select id from people where id in (select id from orders) \
+             and 'x' in (select email from people)"
+        ));
+        assert!(!check(
+            "select id, trim(both ' ' from label) from orders where id in (select id from orders)"
+        ));
         assert!(check(
             "with x as (select id, email from people) select id from x"
         ));

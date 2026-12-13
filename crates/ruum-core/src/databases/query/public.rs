@@ -392,9 +392,10 @@ pub async fn query_public(
     let classes = class_map_of(&services.databases, tenant, id, engine, &manifest).await?;
     let sql_for_fp = req.sql.clone();
     let map_for_fp = classes.clone();
+    let public_map = classes.only(&allowed_tables, engine);
     let (footprint, uses_hidden) = tokio::task::spawn_blocking(move || {
         let fp = postgres_mask::Footprint::of(engine, &sql_for_fp, &map_for_fp);
-        let hidden = fp.public_query_uses_hidden_column(engine, &sql_for_fp, &map_for_fp);
+        let hidden = fp.public_query_uses_hidden_column(engine, &sql_for_fp, &public_map);
         (fp, hidden)
     })
     .await
@@ -501,7 +502,7 @@ pub async fn query_public(
         columns: ran.columns,
         rows: ran.rows,
     };
-    cap_serialized_bytes(&mut result, max_bytes);
+    cap_serialized_bytes(&mut result, max_bytes).map_err(Error::Api)?;
 
     cache.insert(cache_key, result.clone(), config.cache_ttl, Instant::now());
     Ok(PublicQueryAnswer {
@@ -515,12 +516,17 @@ pub async fn query_public(
 /// Holds the byte cap on the answer as sent (Kimi review of V-1b, finding 5): the engine counts
 /// raw values, and JSON (base64 for bytes, escapes, markers) can be larger. Drops rows from the
 /// end until the serialized result fits, and marks it `truncated` with `max_result_bytes`.
-fn cap_serialized_bytes(result: &mut QueryResult, max_bytes: u64) {
+/// Refuses the answer when it does not fit even without rows (Kimi re-check of V-1b: 1,664
+/// columns of a long table name).
+fn cap_serialized_bytes(
+    result: &mut QueryResult,
+    max_bytes: u64,
+) -> std::result::Result<(), ApiError> {
     fn size<T: serde::Serialize>(v: &T) -> u64 {
         serde_json::to_vec(v).map_or(u64::MAX, |b| u64::try_from(b.len()).unwrap_or(u64::MAX))
     }
     if size(&*result) <= max_bytes {
-        return;
+        return Ok(());
     }
     let rows = std::mem::take(&mut result.rows);
     result.truncated = true;
@@ -540,6 +546,13 @@ fn cap_serialized_bytes(result: &mut QueryResult, max_bytes: u64) {
     result.rows = rows;
     result.rows.truncate(keep);
     result.row_count = keep;
+    if size(&*result) > max_bytes {
+        return Err(validation_error(
+            format!("the answer is larger than {max_bytes} bytes even without rows"),
+            "/sql: select fewer columns",
+        ));
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -563,7 +576,7 @@ mod tests {
             content_trust: "untrusted",
             restore_point_id: None,
         };
-        cap_serialized_bytes(&mut r, 4_000);
+        cap_serialized_bytes(&mut r, 4_000).unwrap();
         let len = serde_json::to_vec(&r).unwrap().len();
         assert!(len <= 4_000, "{len} bytes");
         assert!(r.truncated);
@@ -573,7 +586,11 @@ mod tests {
 
         let mut small = r.clone();
         let before = small.rows.len();
-        cap_serialized_bytes(&mut small, 1_000_000);
+        cap_serialized_bytes(&mut small, 1_000_000).unwrap();
         assert_eq!(small.rows.len(), before);
+
+        // Columns alone over the cap: refused, not sent.
+        let mut wide = small.clone();
+        assert!(cap_serialized_bytes(&mut wide, 50).is_err());
     }
 }
