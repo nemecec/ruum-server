@@ -139,13 +139,27 @@ pub async fn query_public_database(
     });
     let visitor_ip = peer.map(|p| client_ip(p.ip(), &headers));
 
+    // The visitor's budget first, for every request; the database's budget only once the
+    // publication lookup found a published database (review of V-1b, required change 1), so
+    // requests for unknown databases make no window and cannot push a live one out.
     let cfg = &state.config.public_query;
-    if let Err((wait, msg)) = state.public_query_limiter.check(
+    let limiter = &state.public_query_limiter;
+    if let Err((wait, msg)) = limiter.check_visitor(
         visitor_ip,
         caller_user,
-        tenant,
-        node_id,
         cfg.per_visitor_per_minute,
+        Instant::now(),
+    ) {
+        return Ok(rate_limited_response(wait, msg));
+    }
+    let access = match query::authorize_public(&state.services, tenant, node_id, caller_user).await
+    {
+        Ok(a) => a,
+        Err(e) => return Ok(answer(e)),
+    };
+    if let Err((wait, msg)) = limiter.check_database(
+        access.tenant(),
+        access.database(),
         cfg.per_database_per_minute,
         Instant::now(),
     ) {
@@ -153,11 +167,9 @@ pub async fn query_public_database(
     }
 
     Ok(
-        match query::query_public(
+        match query::query_public_authorized(
             &state.services,
-            tenant,
-            node_id,
-            caller_user,
+            &access,
             body,
             cfg,
             &state.public_query_cache,

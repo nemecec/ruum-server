@@ -888,8 +888,8 @@ is built **after restricted folders** (design 16, decision 8):
 never on the folder. A database item needs a public schema; `personal` columns are the hidden
 marker for the public (no pseudonyms: outsiders could link records); public queries have a short
 timeout, a row cap, a rate limit per visitor and caching. Issues are published without report
-attachments. The extension of `queryDatabase` for anonymous callers is a later additive contract
-change (card V-1). Remix stays in the backlog.
+attachments. Anonymous callers read a public database through a separate additive operation,
+`queryPublicDatabase` (card V-1b), not through `queryDatabase`. Remix stays in the backlog.
 
 **V-1a as built (run 27)** and **V-1b (public databases, T-195)**: V-1a shipped app items
 (`viewer@anonymous:*` or `viewer@user:*`). A published app is raised to

@@ -36,7 +36,7 @@ use crate::databases::DatabaseStatus;
 use crate::error::{ApiError, Error, ErrorCode, Result};
 use crate::ids::{NodeId, TenantId, UserId};
 use crate::providers::ProviderState;
-use ruum_dbengine::{RoleKind, RoleRef, StatementMode, StatementRequest};
+use ruum_dbengine::{EngineKind, RelationKind, RoleKind, RoleRef, StatementMode, StatementRequest};
 use serde::Deserialize;
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::sync::Mutex;
@@ -227,6 +227,39 @@ pub async fn query_public(
     config: &PublicQueryConfig,
     cache: &PublicQueryCache,
 ) -> Result<PublicQueryAnswer> {
+    let access = authorize_public(services, tenant, id, caller_user).await?;
+    query_public_authorized(services, &access, req, config, cache).await
+}
+
+/// What [`authorize_public`] found: the published tables the caller may read. Only
+/// [`authorize_public`] makes one, so [`query_public_authorized`] always runs after the checks.
+#[derive(Debug, Clone)]
+pub struct PublicAccess {
+    tenant: TenantId,
+    id: NodeId,
+    allowed_entries: BTreeSet<String>,
+    cache_public: bool,
+}
+
+impl PublicAccess {
+    pub fn tenant(&self) -> TenantId {
+        self.tenant
+    }
+
+    pub fn database(&self) -> NodeId {
+        self.id
+    }
+}
+
+/// Steps 1 to 3 of [`query_public`]: the tenant approval, the committed publication row and the
+/// `read_public_schema` permission. The API counts the per-database rate limit only after this
+/// (review of V-1b, required change 1), so an unknown database makes no limiter window.
+pub async fn authorize_public(
+    services: &crate::Services,
+    tenant: TenantId,
+    id: NodeId,
+    caller_user: Option<UserId>,
+) -> Result<PublicAccess> {
     // 1. Tenant public-apps approval must be on (uniform 404 so private tenants never leak).
     let approved = services
         .apps
@@ -287,6 +320,26 @@ pub async fn query_public(
         return Err(Error::not_found("database"));
     }
     let cache_public = has_anon && allowed_entries.is_subset(&public_set);
+    Ok(PublicAccess {
+        tenant,
+        id,
+        allowed_entries,
+        cache_public,
+    })
+}
+
+/// Steps 4 to 10 of [`query_public`], for a caller that [`authorize_public`] let in.
+pub async fn query_public_authorized(
+    services: &crate::Services,
+    access: &PublicAccess,
+    req: PublicQueryRequest,
+    config: &PublicQueryConfig,
+    cache: &PublicQueryCache,
+) -> Result<PublicQueryAnswer> {
+    let tenant = access.tenant;
+    let id = access.id;
+    let allowed_entries = &access.allowed_entries;
+    let cache_public = access.cache_public;
 
     // 4. Load the database metadata directly (no `Role::View` required) and refuse branches,
     //    trashed, suspended, failed or deleted databases.
@@ -499,6 +552,41 @@ pub async fn query_public(
         ));
     }
 
+    // Defence in depth (review of V-1b, required change 2): a result column read from a table
+    // outside `public_schema` is refused, so a name that the SQL checks and the database read
+    // differently fails closed. On Postgres every relation (a view too) has its own lens view, so
+    // the source is the listed relation itself. SQLite names the base table of a view column, so
+    // an outside table there is accepted only when a listed entry is a view.
+    if let Some(outside) = outside_source_table(&out.columns, own, engine, &allowed_tables) {
+        let through_view = engine == EngineKind::Sqlite
+            && engine_impl
+                .catalog(&row.database_ref())
+                .await
+                .map_err(|e| engine_problem(e, false))?
+                .tables
+                .iter()
+                .any(|t| {
+                    t.schema == own
+                        && t.kind == RelationKind::View
+                        && allowed_tables
+                            .iter()
+                            .any(|a| a.eq_ignore_ascii_case(&t.name))
+                });
+        if !through_view {
+            tracing::warn!(
+                tenant = ?tenant, node = ?id, table = %outside,
+                "a public query read a table outside public_schema; refused"
+            );
+            return Err(Error::Api(
+                ApiError::new(
+                    ErrorCode::StatementNotAllowed,
+                    "only the tables listed in public_schema are visible on a public database",
+                )
+                .with_hint(rules::HINT_PUBLIC_QUERY_NOT_ALLOWED),
+            ));
+        }
+    }
+
     let view = Shape {
         engine,
         lens: postgres_mask::Lens::Public,
@@ -528,6 +616,25 @@ pub async fn query_public(
         cache_ttl: config.cache_ttl,
         cache_hit: false,
     })
+}
+
+/// The first source table of a result column in the database's own schema that is not one of
+/// the `allowed` tables (Postgres: exact names; SQLite: without case).
+fn outside_source_table<'a>(
+    columns: &'a [ruum_dbengine::ResultColumn],
+    own: &str,
+    engine: EngineKind,
+    allowed: &HashSet<String>,
+) -> Option<&'a str> {
+    columns
+        .iter()
+        .filter_map(|c| c.source.as_ref())
+        .filter(|s| s.schema == own)
+        .map(|s| s.table.as_str())
+        .find(|t| match engine {
+            EngineKind::Postgres => !allowed.contains(*t),
+            EngineKind::Sqlite => !allowed.iter().any(|a| a.eq_ignore_ascii_case(t)),
+        })
 }
 
 /// Holds the byte cap on the answer as sent (Kimi review of V-1b, finding 5): the engine counts
@@ -609,5 +716,62 @@ mod tests {
         // Columns alone over the cap: refused, not sent.
         let mut wide = small.clone();
         assert!(cap_serialized_bytes(&mut wide, 50).is_err());
+    }
+
+    /// Review of V-1b, required change 2: a result column from a table outside `public_schema`
+    /// is found (the engine output of a name that the SQL checks read differently).
+    #[test]
+    fn a_source_table_outside_public_schema_is_found() {
+        fn col(schema: &str, table: &str) -> ruum_dbengine::ResultColumn {
+            ruum_dbengine::ResultColumn {
+                name: "c".into(),
+                type_name: "text".into(),
+                source: Some(ruum_dbengine::ColumnRef {
+                    schema: schema.into(),
+                    table: table.into(),
+                    column: "c".into(),
+                }),
+            }
+        }
+        let expr = ruum_dbengine::ResultColumn {
+            name: "n".into(),
+            type_name: "int4".into(),
+            source: None,
+        };
+        let allowed: HashSet<String> = ["plants".to_string()].into_iter().collect();
+        let pg = EngineKind::Postgres;
+        let lite = EngineKind::Sqlite;
+
+        let ok = [col("public", "plants"), expr.clone()];
+        assert_eq!(outside_source_table(&ok, "public", pg, &allowed), None);
+        let bad = [
+            col("public", "plants"),
+            col("public", "people"),
+            expr.clone(),
+        ];
+        assert_eq!(
+            outside_source_table(&bad, "public", pg, &allowed),
+            Some("people")
+        );
+        // Postgres names compare exactly: a quoted `"Plants"` is another table.
+        let case = [col("public", "Plants")];
+        assert_eq!(
+            outside_source_table(&case, "public", pg, &allowed),
+            Some("Plants")
+        );
+        // SQLite names compare without case.
+        let lite_case = [col("main", "PLANTS")];
+        assert_eq!(
+            outside_source_table(&lite_case, "main", lite, &allowed),
+            None
+        );
+        let lite_bad = [col("main", "people")];
+        assert_eq!(
+            outside_source_table(&lite_bad, "main", lite, &allowed),
+            Some("people")
+        );
+        // Other schemas are the job of the schema check before it.
+        let other = [col("ruum_x", "people")];
+        assert_eq!(outside_source_table(&other, "public", pg, &allowed), None);
     }
 }

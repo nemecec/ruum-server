@@ -1217,10 +1217,17 @@ hidden-value marker, never plain text and never pseudonyms, and hidden columns c
 filters, joins, grouping, ordering or expressions), because consistent pseudonyms would still let
 outsiders link records. Guests of the tenant gain no `view` or `query_read` rights from a
 publication. Public queries have a short timeout, a row cap, per-visitor and per-database rate
-limits, and short caching. A listed table includes the rows of its partitions and inheritance
-children, as a query on it does in Postgres. The public path takes plain `SELECT` statements only:
-no `WITH`, `NATURAL JOIN`, `ROLLUP`/`CUBE`/`GROUPING SETS`, at most 8 tables, and a hidden column
-only as a plain item of the select list.
+limits, and short caching. A visitor counts by client address (an IPv6 address by its /64 prefix)
+and, when signed in, by user. The per-database window counts only after the publication lookup
+found the database, and a live window is never dropped to make room (a full table answers `429`),
+so requests for unknown databases cannot reset the limit of a real one. A listed table includes the
+rows of its partitions and inheritance children, as a query on it does in Postgres. The public
+path takes plain `SELECT` statements only: no `WITH`, `NATURAL JOIN`, `ROLLUP`/`CUBE`/`GROUPING
+SETS`, at most 8 tables, no name longer than 63 bytes on Postgres (Postgres cuts longer names, so
+a longer alias could name a hidden column), and a hidden column only as a plain item of the select
+list. As defence in depth, an answer with a column read from a table outside the public schema is
+refused (on SQLite, where a view column names its base table, only when no listed entry is a
+view).
 
 **Writes through the app are the app's business.** Visitors cannot write through Ruum (API, repo,
 database), but the app itself has write access through its binding, so a form in the app can still

@@ -4086,6 +4086,29 @@ mod cases {
                     want(&res, 422, Some("statement_not_allowed"), bad)?;
                 }
             }
+            // Final Kimi review of V-1b: Postgres cuts names to 63 bytes, so an alias of a
+            // 63-byte hidden (here unconfirmed) column plus one more byte named that column in
+            // GROUP BY. A name over 63 bytes is refused.
+            let long = "h".repeat(63);
+            c.migrate_ok(
+                &f.db,
+                &format!("alter table people add column \"{long}\" text"),
+            )
+            .await?;
+            let plain = format!("select id, \"{long}\" from people");
+            let res = send_public_query(c, &anon, &f.db.id, &plain).await?;
+            want(&res, 200, None, "a plain projection of a 63-byte column")?;
+            let bad =
+                format!("select array_agg(id) as \"{long}x\" from people group by \"{long}x\"");
+            let res = send_public_query(c, &anon, &f.db.id, &bad).await?;
+            want(&res, 422, Some("statement_not_allowed"), "a 64-byte alias")?;
+            // The hidden-column check refuses this query too; the name limit runs first and
+            // closes the whole class (another name the database reads cut to 63 bytes).
+            ensure!(
+                excerpt(&res).contains("63 bytes"),
+                "a 64-byte alias must be refused by the name limit: {}",
+                excerpt(&res)
+            );
             Ok(())
         })
     }
