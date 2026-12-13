@@ -4036,7 +4036,13 @@ mod cases {
             }
             // Non-public table (`orders`) and system catalog are refused.
             let anon = c.w.a.principal(Who::Anonymous).clone();
-            for bad in ["select * from orders", "select * from pg_class"] {
+            for bad in [
+                "select * from orders",
+                "select * from pg_class",
+                // Kimi review of V-1b, finding 1: a CTE name in a subquery is not in scope outside.
+                "select * from (with orders as (select 1) select 1) as x, orders",
+                "with orders as (select * from orders) select * from orders",
+            ] {
                 let res = send_public_query(c, &anon, &f.db.id, bad).await?;
                 want(&res, 422, Some("statement_not_allowed"), bad)?;
             }
@@ -4060,6 +4066,10 @@ mod cases {
                     "select id from people order by email",
                     "select id, lower(email) from people",
                     "select id from people where token is not null",
+                    // Kimi review of V-1b, findings 2 and 3.
+                    "select count(*) as email from people group by email",
+                    "select id as email from people where email = 'x'",
+                    "select a.id, b.id from people a natural join people b",
                 ] {
                     let res = send_public_query(c, who, &f.db.id, bad).await?;
                     want(&res, 422, Some("statement_not_allowed"), bad)?;

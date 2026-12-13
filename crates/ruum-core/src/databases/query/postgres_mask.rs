@@ -1389,7 +1389,19 @@ impl Footprint {
                     if let Some((_, alias_cls)) = select_aliases.iter().find(|(a, _)| {
                         a.text.eq_ignore_ascii_case(&c.text) && (a.quoted == c.quoted || self.fold)
                     }) {
-                        *alias_cls
+                        // A select alias is not visible in `WHERE` or `ON`, and Postgres resolves
+                        // an ambiguous `GROUP BY` name to the input column: when the alias has
+                        // the name of a real column, the stricter of the two counts (Kimi review
+                        // of V-1b, finding 2; `select count(*) as email ... group by email`).
+                        let names_column = tables
+                            .tables
+                            .values()
+                            .any(|cols| cols.keys().any(|col| c.matches(col)));
+                        if names_column {
+                            stricter(*alias_cls, self.class_of(r, tables))
+                        } else {
+                            *alias_cls
+                        }
                     } else {
                         self.class_of(r, tables)
                     }
@@ -2464,6 +2476,12 @@ mod tests {
             "select case when email = 'a' then null else 1 end from people"
         ));
         assert!(check("select id from people where token is not null"));
+        // Kimi review of V-1b, finding 2: an alias with the name of a hidden column.
+        assert!(check("select count(*) as email from people group by email"));
+        assert!(check(
+            "select id as email from people where email = 'a@b.c'"
+        ));
+        assert!(check("select score as email from people order by email"));
         assert!(check(
             "with x as (select id, email from people) select id from x"
         ));

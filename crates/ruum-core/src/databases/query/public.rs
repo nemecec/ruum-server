@@ -488,7 +488,7 @@ pub async fn query_public(
         is_agent: false,
     };
     let ran = shape(out, max_rows, &classes, &footprint, view);
-    let result = QueryResult {
+    let mut result = QueryResult {
         query_id: Uuid::now_v7(),
         mode: StatementMode::Read,
         row_count: ran.rows.len(),
@@ -501,6 +501,7 @@ pub async fn query_public(
         columns: ran.columns,
         rows: ran.rows,
     };
+    cap_serialized_bytes(&mut result, max_bytes);
 
     cache.insert(cache_key, result.clone(), config.cache_ttl, Instant::now());
     Ok(PublicQueryAnswer {
@@ -509,4 +510,70 @@ pub async fn query_public(
         cache_ttl: config.cache_ttl,
         cache_hit: false,
     })
+}
+
+/// Holds the byte cap on the answer as sent (Kimi review of V-1b, finding 5): the engine counts
+/// raw values, and JSON (base64 for bytes, escapes, markers) can be larger. Drops rows from the
+/// end until the serialized result fits, and marks it `truncated` with `max_result_bytes`.
+fn cap_serialized_bytes(result: &mut QueryResult, max_bytes: u64) {
+    fn size<T: serde::Serialize>(v: &T) -> u64 {
+        serde_json::to_vec(v).map_or(u64::MAX, |b| u64::try_from(b.len()).unwrap_or(u64::MAX))
+    }
+    if size(&*result) <= max_bytes {
+        return;
+    }
+    let rows = std::mem::take(&mut result.rows);
+    result.truncated = true;
+    result.truncated_reason = Some("max_result_bytes");
+    result.row_count = rows.len();
+    let mut total = size(&*result);
+    let mut keep = 0;
+    for row in &rows {
+        // The row and the comma before it.
+        let n = size(row).saturating_add(1);
+        if total.saturating_add(n) > max_bytes {
+            break;
+        }
+        total += n;
+        keep += 1;
+    }
+    result.rows = rows;
+    result.rows.truncate(keep);
+    result.row_count = keep;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_byte_cap_holds_on_the_serialized_answer() {
+        let mut r = QueryResult {
+            query_id: Uuid::now_v7(),
+            mode: StatementMode::Read,
+            columns: Vec::new(),
+            rows: (0..50)
+                .map(|i| vec![serde_json::json!(format!("{i:04}{}", "x".repeat(200)))])
+                .collect(),
+            row_count: 50,
+            truncated: false,
+            truncated_reason: None,
+            rows_affected: None,
+            elapsed_ms: 1,
+            content_trust: "untrusted",
+            restore_point_id: None,
+        };
+        cap_serialized_bytes(&mut r, 4_000);
+        let len = serde_json::to_vec(&r).unwrap().len();
+        assert!(len <= 4_000, "{len} bytes");
+        assert!(r.truncated);
+        assert_eq!(r.truncated_reason, Some("max_result_bytes"));
+        assert_eq!(r.row_count, r.rows.len());
+        assert!(!r.rows.is_empty() && r.rows.len() < 50);
+
+        let mut small = r.clone();
+        let before = small.rows.len();
+        cap_serialized_bytes(&mut small, 1_000_000);
+        assert_eq!(small.rows.len(), before);
+    }
 }
