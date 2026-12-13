@@ -4070,6 +4070,12 @@ mod cases {
                     "select count(*) as email from people group by email",
                     "select id as email from people where email = 'x'",
                     "select a.id, b.id from people a natural join people b",
+                    // Kimi re-check of V-1b: a FROM inside a function; a hidden column in a
+                    // second subquery.
+                    "select a.id, b.id from people a join people b on a.id < b.id \
+                     and trim(both ' ' from a.email) = trim(both ' ' from b.email)",
+                    "select id from people where id in (select id from people) \
+                     and 'x' in (select email from people)",
                 ] {
                     let res = send_public_query(c, who, &f.db.id, bad).await?;
                     want(&res, 422, Some("statement_not_allowed"), bad)?;
