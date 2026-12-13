@@ -102,8 +102,9 @@ pub struct ClassMap {
     /// Every column name, in ASCII lower case and as is: [`ClassMap::has_column`] answers
     /// without a scan of every column (Kimi re-check 4 of V-1b: a statement of many reserved
     /// words made millions of comparisons before the statement timeout).
-    folded_names: HashSet<String>,
-    exact_names: HashSet<String>,
+    /// The strictest class per name, so the index also answers [`ClassMap::strictest_named`].
+    folded_names: HashMap<String, DataClass>,
+    exact_names: HashMap<String, DataClass>,
 }
 
 impl ClassMap {
@@ -112,16 +113,30 @@ impl ClassMap {
         let cols = self.tables.entry(table.to_string()).or_default();
         let c = cols.entry(column.to_string()).or_insert(class);
         *c = stricter(*c, class);
-        self.folded_names.insert(column.to_ascii_lowercase());
-        self.exact_names.insert(column.to_string());
+        let f = self
+            .folded_names
+            .entry(column.to_ascii_lowercase())
+            .or_insert(class);
+        *f = stricter(*f, class);
+        let e = self.exact_names.entry(column.to_string()).or_insert(class);
+        *e = stricter(*e, class);
     }
 
     /// Whether a column of any table has `name` ([`Name::matches`]).
     fn has_column(&self, name: &Name) -> bool {
+        self.strictest_named(name).is_some()
+    }
+
+    /// The strictest class of the columns of every table that `name` can mean
+    /// ([`Name::matches`]: an unquoted name compares without ASCII case, so `email` covers a
+    /// quoted `"EMAIL"` too); `None` when no column has the name.
+    fn strictest_named(&self, name: &Name) -> Option<DataClass> {
         if name.fold || !name.quoted {
-            self.folded_names.contains(&name.text.to_ascii_lowercase())
+            self.folded_names
+                .get(&name.text.to_ascii_lowercase())
+                .copied()
         } else {
-            self.exact_names.contains(&name.text)
+            self.exact_names.get(&name.text).copied()
         }
     }
 
@@ -1174,9 +1189,17 @@ impl Footprint {
     /// The number of different table names in table positions (card V-1b: the public path caps
     /// it, because the class of each reference looks at every column of every named table).
     pub fn distinct_tables(&self) -> usize {
+        // A quoted Postgres name is its own table (`"Abc"` is not `"abc"`: Kimi re-check 6 of
+        // V-1b, finding 3); other names fold.
         self.table_words
             .iter()
-            .map(|n| n.text.to_ascii_lowercase())
+            .map(|n| {
+                if n.quoted && !n.fold {
+                    n.text.clone()
+                } else {
+                    n.text.to_ascii_lowercase()
+                }
+            })
             .collect::<HashSet<_>>()
             .len()
     }
@@ -1229,26 +1252,10 @@ impl Footprint {
                 return true;
             }
         }
-        // The strictest class of each column name over every table, looked up once per token
+        // The strictest class of each column name over every table, from the index of the map
         // (a scan of every column per token is too much work before the statement timeout:
-        // Kimi re-check of V-1b, finding 2). Unquoted names compare without ASCII case, quoted
-        // names exactly ([`Name::matches`]).
-        let mut folded: HashMap<String, DataClass> = HashMap::new();
-        let mut exact: HashMap<&str, DataClass> = HashMap::new();
-        for (col, class) in tables.tables.values().flat_map(|cols| cols.iter()) {
-            let f = folded.entry(col.to_ascii_lowercase()).or_insert(*class);
-            *f = stricter(*f, *class);
-            let e = exact.entry(col.as_str()).or_insert(*class);
-            *e = stricter(*e, *class);
-        }
-        // `None` when no table has such a column (a keyword, a function, a table or an alias).
-        let by_name = |name: &Name| -> Option<DataClass> {
-            if name.fold || !name.quoted {
-                folded.get(&name.text.to_ascii_lowercase()).copied()
-            } else {
-                exact.get(name.text.as_str()).copied()
-            }
-        };
+        // Kimi re-check of V-1b, finding 2).
+        let by_name = |name: &Name| tables.strictest_named(name);
         for (k, t) in ts.iter().enumerate() {
             if plain.iter().any(|&(s, e)| k >= s && k < e) {
                 continue;
@@ -1381,7 +1388,17 @@ impl Footprint {
                     [q, T::Period, col] if q.is_name() && col.is_name() => true,
                     _ => false,
                 };
-                let cls = self.class_of_refs(&self.refs_in(body, tables), tables);
+                let mut cls = self.class_of_refs(&self.refs_in(body, tables), tables);
+                // A plain projection takes the strictest class of its column name too: the
+                // resolution above picks one column when `email` and a quoted `"EMAIL"` both
+                // match, Postgres reads the lower-case one (Kimi re-check 6 of V-1b, finding 2).
+                for t in body {
+                    if let Some(n) = t.name(self.fold)
+                        && let Some(c) = tables.strictest_named(&n)
+                    {
+                        cls = stricter(cls, c);
+                    }
+                }
                 if is_plain_column {
                     plain.push((part_start, j));
                     item_classes.push(cls);
@@ -2661,9 +2678,28 @@ mod tests {
         ));
         assert!(check("select id, email from people group by id"));
         assert!(!check("select id, count(*) from people group by id"));
+        // Quoted case variants are different tables for the table budget.
+        let mut cases = ClassMap::default();
+        for t in ["abc", "Abc", "ABC"] {
+            cases.add(t, "id", DataClass::Normal);
+        }
+        let fp = Footprint::of(
+            EngineKind::Postgres,
+            r#"select 1 from "abc", "Abc", "ABC", abc, ABC"#,
+            &cases,
+        );
+        assert_eq!(fp.distinct_tables(), 3);
         // Kimi re-check 4: a quoted upper-case normal column next to a personal one.
         let mut m2 = map();
         m2.add("people", "EMAIL", DataClass::Normal);
+        let grouped = "select people.email, array_agg(people.id) from people group by 1";
+        assert!(
+            Footprint::of(EngineKind::Postgres, grouped, &m2).public_query_uses_hidden_column(
+                EngineKind::Postgres,
+                grouped,
+                &m2
+            )
+        );
         let sql =
             "select a.id, b.id from people a join people b on a.id < b.id and a.email = b.email";
         assert!(
