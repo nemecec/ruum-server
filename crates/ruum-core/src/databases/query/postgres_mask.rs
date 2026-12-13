@@ -303,9 +303,15 @@ struct Name {
 }
 
 impl Name {
+    /// SQLite compares names without case. Postgres folds an unquoted name to lower case
+    /// (ASCII only in UTF-8) and compares exactly, so an unquoted `people` never means a quoted
+    /// table `"PEOPLE"` (Kimi re-check 7 of V-1b: a case-insensitive match picked whichever of
+    /// the two the map listed first).
     fn matches(&self, engine_name: &str) -> bool {
-        if self.fold || !self.quoted {
+        if self.fold {
             self.text.eq_ignore_ascii_case(engine_name)
+        } else if !self.quoted {
+            self.text.to_ascii_lowercase() == engine_name
         } else {
             self.text == engine_name
         }
@@ -2689,6 +2695,21 @@ mod tests {
             &cases,
         );
         assert_eq!(fp.distinct_tables(), 3);
+        // Kimi re-check 7: a quoted upper-case table next to the real one; whole-row reads.
+        let rows = "select a.id, b.id from people as a join people as b on a.id < b.id \
+                    and to_json(a)->>'email' = to_json(b)->>'email'";
+        // Fresh maps: each has its own hash order.
+        for _ in 0..8 {
+            let mut m3 = map();
+            m3.add("PEOPLE", "id", DataClass::Normal);
+            assert!(
+                Footprint::of(EngineKind::Postgres, rows, &m3).public_query_uses_hidden_column(
+                    EngineKind::Postgres,
+                    rows,
+                    &m3
+                )
+            );
+        }
         // Kimi re-check 4: a quoted upper-case normal column next to a personal one.
         let mut m2 = map();
         m2.add("people", "EMAIL", DataClass::Normal);
