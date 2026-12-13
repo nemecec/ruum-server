@@ -1569,13 +1569,12 @@ async fn signed_in_outsiders_count_as_one_visitor_for_the_automatic_rollback() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn app_binding_token_calls_external_api_and_enforces_revocation_expiry_and_isolation() {
     use ruum_core::apps::runtime_api::RuntimeApiService;
-    use ruum_core::apps::runtime_api::wire::{
-        BindingTokenAnswer, BindingTokenQuery, Caller,
-    };
+    use ruum_core::apps::runtime_api::wire::{BindingTokenAnswer, BindingTokenQuery, Caller};
     use ruum_core::apps::runtime_tokens::{BindingTokenClaims, Workload};
     use ruum_core::apps::store::{BindingKind, NewBinding, RevokeReason};
     use ruum_core::identity::app_sign_in::AppEnv;
-    use ruum_core::telemetry::query::{LogOrigin, LogQuery};
+    use ruum_core::telemetry::LogOrigin;
+    use ruum_core::telemetry::query::LogQuery;
     use ruum_core::telemetry::{ATTR_ACTOR, ATTR_API, ATTR_CALLER_APP, StoredValue};
     use ruum_testkit::gateway::token::{Expect, verify_user_token};
 
@@ -1613,14 +1612,24 @@ async fn app_binding_token_calls_external_api_and_enforces_revocation_expiry_and
     w.set_upstream(&shop_preview, &echo_shop.url).await.unwrap();
 
     // Another app `billing` in acme (wrong target app) and `shop` in globex (cross-tenant).
-    let billing = w.seed_app(&acme, "billing", Access::Platform).await.unwrap();
+    let billing = w
+        .seed_app(&acme, "billing", Access::Platform)
+        .await
+        .unwrap();
     let billing_live = w
-        .seed_deployment(&billing, Env::Live, &gateway::files(&[("index.html", b"b")]), None)
+        .seed_deployment(
+            &billing,
+            Env::Live,
+            &gateway::files(&[("index.html", b"b")]),
+            None,
+        )
         .await
         .unwrap();
     w.set_live(&billing, &billing_live).await.unwrap();
     let echo_billing = gateway::Echo::start().await;
-    w.set_upstream(&billing_live, &echo_billing.url).await.unwrap();
+    w.set_upstream(&billing_live, &echo_billing.url)
+        .await
+        .unwrap();
 
     let globex_shop = w.seed_app(&globex, "shop", Access::Platform).await.unwrap();
     let globex_live = w
@@ -1634,7 +1643,9 @@ async fn app_binding_token_calls_external_api_and_enforces_revocation_expiry_and
         .unwrap();
     w.set_live(&globex_shop, &globex_live).await.unwrap();
     let echo_globex = gateway::Echo::start().await;
-    w.set_upstream(&globex_live, &echo_globex.url).await.unwrap();
+    w.set_upstream(&globex_live, &echo_globex.url)
+        .await
+        .unwrap();
 
     // Calling app `caller` in acme with an active API binding to `shop.orders` (`orders.read`).
     let caller_app = w.seed_app(&acme, "caller", Access::Platform).await.unwrap();
@@ -1712,15 +1723,15 @@ async fn app_binding_token_calls_external_api_and_enforces_revocation_expiry_and
     assert_eq!(denied, BindingTokenAnswer::Denied);
 
     let shop_host = format!("shop.acme.{APPS_DOMAIN}");
-    let shop_preview_host = format!("ab12cd34--shop.acme.{APPS_DOMAIN}");
+    let shop_preview_host = format!("{}--shop.acme.{APPS_DOMAIN}", shop_preview.short_id);
     let billing_host = format!("billing.acme.{APPS_DOMAIN}");
     let globex_host = format!("shop.globex.{APPS_DOMAIN}");
 
     let send_bearer = |host: String, tok: String| {
         let addr = w.gateway;
         async move {
-            let req = Req::get(&host, "/api/orders")
-                .header("Authorization", &format!("Bearer {tok}"));
+            let req =
+                Req::get(&host, "/api/orders").header("Authorization", &format!("Bearer {tok}"));
             gateway::http::send(addr, &req, Duration::from_secs(20))
                 .await
                 .unwrap()
@@ -1731,7 +1742,7 @@ async fn app_binding_token_calls_external_api_and_enforces_revocation_expiry_and
     let ok = send_bearer(shop_host.clone(), access_token.clone()).await;
     assert_eq!(ok.status, 200, "{}", ok.text());
     assert!(
-        ok.header_all("set-cookie")
+        ok.headers_all("set-cookie")
             .iter()
             .all(|c| !c.contains("__Host-ruum_visit")),
         "app binding calls should not set a visit cookie"
@@ -1741,12 +1752,8 @@ async fn app_binding_token_calls_external_api_and_enforces_revocation_expiry_and
     assert!(last.header_all("authorization").is_empty());
     let ru = last.header_all("ruum-user");
     assert_eq!(ru.len(), 1);
-    let claims = verify_user_token(
-        ru[0],
-        &w.gw.tokens.jwks(),
-        &Expect::live(ISSUER, &shop.id),
-    )
-    .expect("Ruum-User must verify for shop");
+    let claims = verify_user_token(ru[0], &w.gw.tokens.jwks(), &Expect::live(ISSUER, &shop.id))
+        .expect("Ruum-User must verify for shop");
     assert_eq!(claims["actor"], "app");
     assert_eq!(claims["sub"], format!("app:{}", caller_id.0));
     assert_eq!(claims["api"], "orders");

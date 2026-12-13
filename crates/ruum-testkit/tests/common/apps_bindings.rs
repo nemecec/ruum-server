@@ -1,7 +1,7 @@
 //! App cases of cards B-1 and B-1d: bindings (`docs/STEP3.md` rules 5 and 6, decisions 0006-3
 //! and 0006-5). A folder binding is granted to the preview principal and,
 //! at publish, to the live principal; a dropped binding loses its tuple; a superseded preview
-//! and a trashed app lose theirs; an API binding passes its check and waits for card B-3, a
+//! and a trashed app lose theirs; an API binding (card B-3b) gets its scope tuples, a
 //! preview getting only the called API's `preview_scopes`. A database binding (card B-1d)
 //! gives a preview a role on a masked branch of its own and the live app a role on the live
 //! database; a SQLite database is refused. The tuples are read from the engine of the services
@@ -629,7 +629,8 @@ pub fn cases() -> Vec<Case> {
                 "putContent",
                 "createAppDeployment",
                 "publishAppDeployment",
-                "listAppDeployments"
+                "listAppDeployments",
+                "getAppDeployment"
             ],
             "member (manage on the fixture app W) deploys an app with the binding shop to W's \
              API orders, scope orders.read: the preview succeeds with an active api binding row \
@@ -653,49 +654,47 @@ pub fn cases() -> Vec<Case> {
                     p["stages"]
                 );
                 let target_id = cx.a().app;
-                let preview_can_call = cx
-                    .state
-                    .services
-                    .authz
-                    .check(
-                        &ruum_core::authz::SubjectRef::object(ruum_core::authz::ObjectRef::new(
-                            "app",
-                            uuid_of(&pid)?,
-                        )),
-                        "call",
-                        &ruum_core::apps::bindings::api_scope_object(
-                            target_id,
-                            "orders",
-                            "orders.read",
-                        ),
-                        None,
-                    )
-                    .await
-                    .map_err(|e| Fail::Failed(format!("authz check: {e}")))?;
+                let preview_can_call =
+                    cx.state
+                        .services
+                        .authz
+                        .check(
+                            &ruum_core::authz::SubjectRef::object(
+                                ruum_core::authz::ObjectRef::new("app", uuid_of(&pid)?),
+                            ),
+                            "call",
+                            &ruum_core::apps::bindings::api_scope_object(
+                                target_id,
+                                "orders",
+                                "orders.read",
+                            ),
+                            None,
+                        )
+                        .await
+                        .map_err(|e| Fail::Failed(format!("authz check: {e}")))?;
                 check!(
                     preview_can_call,
                     "preview principal does not hold app_api_scope#call"
                 );
                 go_live(&cx, Who::Member, &app, &pid).await?;
-                let live_can_call = cx
-                    .state
-                    .services
-                    .authz
-                    .check(
-                        &ruum_core::authz::SubjectRef::object(ruum_core::authz::ObjectRef::new(
-                            "app",
-                            uuid_of(&app)?,
-                        )),
-                        "call",
-                        &ruum_core::apps::bindings::api_scope_object(
-                            target_id,
-                            "orders",
-                            "orders.read",
-                        ),
-                        None,
-                    )
-                    .await
-                    .map_err(|e| Fail::Failed(format!("authz check: {e}")))?;
+                let live_can_call =
+                    cx.state
+                        .services
+                        .authz
+                        .check(
+                            &ruum_core::authz::SubjectRef::object(
+                                ruum_core::authz::ObjectRef::new("app", uuid_of(&app)?),
+                            ),
+                            "call",
+                            &ruum_core::apps::bindings::api_scope_object(
+                                target_id,
+                                "orders",
+                                "orders.read",
+                            ),
+                            None,
+                        )
+                        .await
+                        .map_err(|e| Fail::Failed(format!("authz check: {e}")))?;
                 check!(
                     live_can_call,
                     "live principal does not hold app_api_scope#call after publish"
@@ -710,25 +709,24 @@ pub fn cases() -> Vec<Case> {
                 .await?;
                 let p2 = preview(&cx, Who::Member, &app, from_folder(&none.folder, None)).await?;
                 go_live(&cx, Who::Member, &app, &str_at(&p2, "/id")?).await?;
-                let after_drop = cx
-                    .state
-                    .services
-                    .authz
-                    .check(
-                        &ruum_core::authz::SubjectRef::object(ruum_core::authz::ObjectRef::new(
-                            "app",
-                            uuid_of(&app)?,
-                        )),
-                        "call",
-                        &ruum_core::apps::bindings::api_scope_object(
-                            target_id,
-                            "orders",
-                            "orders.read",
-                        ),
-                        None,
-                    )
-                    .await
-                    .map_err(|e| Fail::Failed(format!("authz check: {e}")))?;
+                let after_drop =
+                    cx.state
+                        .services
+                        .authz
+                        .check(
+                            &ruum_core::authz::SubjectRef::object(
+                                ruum_core::authz::ObjectRef::new("app", uuid_of(&app)?),
+                            ),
+                            "call",
+                            &ruum_core::apps::bindings::api_scope_object(
+                                target_id,
+                                "orders",
+                                "orders.read",
+                            ),
+                            None,
+                        )
+                        .await
+                        .map_err(|e| Fail::Failed(format!("authz check: {e}")))?;
                 check!(
                     !after_drop,
                     "live principal kept app_api_scope#call after dropping the binding"
@@ -744,7 +742,8 @@ pub fn cases() -> Vec<Case> {
                 "putContent",
                 "createAppDeployment",
                 "publishAppDeployment",
-                "listAppDeployments"
+                "listAppDeployments",
+                "getAppDeployment"
             ],
             "a preview's API binding to W's orders with the scopes orders.read and orders.write \
              gets only orders.read, the API's preview_scopes (capped, not refused; decision \
@@ -777,53 +776,54 @@ pub fn cases() -> Vec<Case> {
                     )
                     .await
                     .map_err(|e| Fail::Failed(format!("binding rows: {e}")))?;
-                check!(rows.len() == 1, "expected 1 preview api binding row: {rows:?}");
+                check!(
+                    rows.len() == 1,
+                    "expected 1 preview api binding row: {rows:?}"
+                );
                 check!(
                     rows[0].scopes == vec!["orders.read".to_string()],
                     "a preview got more than preview_scopes: {:?}",
                     rows[0].scopes
                 );
                 let target_id = cx.a().app;
-                let preview_write = cx
-                    .state
-                    .services
-                    .authz
-                    .check(
-                        &ruum_core::authz::SubjectRef::object(ruum_core::authz::ObjectRef::new(
-                            "app",
-                            uuid_of(&pid)?,
-                        )),
-                        "call",
-                        &ruum_core::apps::bindings::api_scope_object(
-                            target_id,
-                            "orders",
-                            "orders.write",
-                        ),
-                        None,
-                    )
-                    .await
-                    .map_err(|e| Fail::Failed(format!("authz check: {e}")))?;
+                let preview_write =
+                    cx.state
+                        .services
+                        .authz
+                        .check(
+                            &ruum_core::authz::SubjectRef::object(
+                                ruum_core::authz::ObjectRef::new("app", uuid_of(&pid)?),
+                            ),
+                            "call",
+                            &ruum_core::apps::bindings::api_scope_object(
+                                target_id,
+                                "orders",
+                                "orders.write",
+                            ),
+                            None,
+                        )
+                        .await
+                        .map_err(|e| Fail::Failed(format!("authz check: {e}")))?;
                 check!(!preview_write, "preview should not have orders.write");
                 go_live(&cx, Who::Member, &app, &pid).await?;
-                let live_write = cx
-                    .state
-                    .services
-                    .authz
-                    .check(
-                        &ruum_core::authz::SubjectRef::object(ruum_core::authz::ObjectRef::new(
-                            "app",
-                            uuid_of(&app)?,
-                        )),
-                        "call",
-                        &ruum_core::apps::bindings::api_scope_object(
-                            target_id,
-                            "orders",
-                            "orders.write",
-                        ),
-                        None,
-                    )
-                    .await
-                    .map_err(|e| Fail::Failed(format!("authz check: {e}")))?;
+                let live_write =
+                    cx.state
+                        .services
+                        .authz
+                        .check(
+                            &ruum_core::authz::SubjectRef::object(
+                                ruum_core::authz::ObjectRef::new("app", uuid_of(&app)?),
+                            ),
+                            "call",
+                            &ruum_core::apps::bindings::api_scope_object(
+                                target_id,
+                                "orders",
+                                "orders.write",
+                            ),
+                            None,
+                        )
+                        .await
+                        .map_err(|e| Fail::Failed(format!("authz check: {e}")))?;
                 check!(live_write, "live principal should have orders.write");
                 Ok(())
             }

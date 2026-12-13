@@ -563,14 +563,21 @@ pub fn cases() -> Vec<RuntimeCase> {
                         gw_fail!("{} got no request", target_app.slug);
                     };
                     let ru = last.header_all("ruum-user");
-                    gw_check!(ru.len() == 1, "{} got {} Ruum-User headers", target_app.slug, ru.len());
+                    gw_check!(
+                        ru.len() == 1,
+                        "{} got {} Ruum-User headers",
+                        target_app.slug,
+                        ru.len()
+                    );
                     cx.secret(ru[0]);
                     let claims = verify_user_token(
                         ru[0],
                         &cx.rt.user_token_jwks,
                         &Expect::live(&cx.rt.issuer, &target_app.id),
                     )
-                    .map_err(|e| Fail::Failed(format!("{} Ruum-User invalid: {e}", target_app.slug)))?;
+                    .map_err(|e| {
+                        Fail::Failed(format!("{} Ruum-User invalid: {e}", target_app.slug))
+                    })?;
                     expected_chain.push(format!("app:{}", caller_app.id));
                     gw_check!(
                         claims["actor"] == "app",
