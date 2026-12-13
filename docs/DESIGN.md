@@ -1217,7 +1217,10 @@ hidden-value marker, never plain text and never pseudonyms, and hidden columns c
 filters, joins, grouping, ordering or expressions), because consistent pseudonyms would still let
 outsiders link records. Guests of the tenant gain no `view` or `query_read` rights from a
 publication. Public queries have a short timeout, a row cap, per-visitor and per-database rate
-limits, and short caching.
+limits, and short caching. A listed table includes the rows of its partitions and inheritance
+children, as a query on it does in Postgres. The public path takes plain `SELECT` statements only:
+no `WITH`, `NATURAL JOIN`, `ROLLUP`/`CUBE`/`GROUPING SETS`, at most 8 tables, and a hidden column
+only as a plain item of the select list.
 
 **Writes through the app are the app's business.** Visitors cannot write through Ruum (API, repo,
 database), but the app itself has write access through its binding, so a form in the app can still
