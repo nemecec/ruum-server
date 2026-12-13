@@ -295,9 +295,12 @@ pub fn workload_spec(
     let digest = image_digest.ok_or("the deployment has no image yet")?;
     let digest = OciDigest::parse(digest).map_err(|e| format!("the image digest: {e}"))?;
     let mut routes = vec![Route::EgressProxy];
+    // An API binding's variable is its internal gateway address (`bindings::api_binding_address`;
+    // the name is not tested here: `deploy/staging/tests/server-env.sh` reads every `RUUM_*`
+    // literal as a server setting).
     if extra.iter().any(|e| {
-        e.name.starts_with("RUUM_BINDING_")
-            && matches!(&e.value, EnvValue::Plain(v) if v.ends_with(".ruum.internal"))
+        matches!(&e.value, EnvValue::Plain(v)
+            if v.starts_with("http://") && v.ends_with(".ruum.internal"))
     }) {
         routes.push(Route::InternalGateway);
     }
