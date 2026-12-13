@@ -149,15 +149,39 @@ enum VisitorKey {
     User(UserId),
 }
 
+impl VisitorKey {
+    /// The key of a client address (review of V-1b, required change 1): an IPv6 address counts
+    /// by its /64 prefix, because one visitor usually holds a whole /64 and could take a new
+    /// address for each request. An IPv4 address (also when mapped into IPv6) counts alone.
+    fn of_ip(ip: IpAddr) -> Self {
+        match ip.to_canonical() {
+            IpAddr::V6(v6) => {
+                let bits = u128::from(v6) & !((1u128 << 64) - 1);
+                VisitorKey::Ip(IpAddr::V6(bits.into()))
+            }
+            v4 => VisitorKey::Ip(v4),
+        }
+    }
+}
+
 /// Per-visitor and per-database fixed-window rate limiter for `queryPublicDatabase` (card V-1b).
 ///
-/// Visitor limits are checked BEFORE incrementing the database counter so one abusive visitor
-/// cannot exhaust another visitor's database budget. Both maps are bounded at [`PRUNE_AT`].
+/// The handler calls [`PublicQueryLimiter::check_visitor`] first, for every request, and
+/// [`PublicQueryLimiter::check_database`] only after the publication lookup found a published
+/// database (review of V-1b, required change 1): a request for a random `(tenant, node)` pair
+/// therefore makes no database window, and a live database window is never dropped to make
+/// room (a full table refuses with `429` instead). Both maps are bounded at [`PRUNE_AT`].
 #[derive(Default)]
 pub struct PublicQueryLimiter {
     visitors: Mutex<HashMap<VisitorKey, Window>>,
     databases: Mutex<HashMap<(TenantId, NodeId), Window>>,
 }
+
+/// A refusal of [`PublicQueryLimiter`]: the seconds to wait and the message.
+pub type Limited = (u64, &'static str);
+
+const VISITOR_LIMITED: &str = "too many public database queries from this visitor";
+const DATABASE_LIMITED: &str = "this public database is busy; too many queries";
 
 impl PublicQueryLimiter {
     pub fn new() -> Arc<Self> {
@@ -165,7 +189,7 @@ impl PublicQueryLimiter {
     }
 
     fn peek_limited<K: Eq + std::hash::Hash>(
-        map: &mut HashMap<K, Window>,
+        map: &HashMap<K, Window>,
         key: &K,
         limit: u32,
         now: Instant,
@@ -180,20 +204,28 @@ impl PublicQueryLimiter {
         None
     }
 
+    /// Counts one hit. When the table is full of live windows, `evict` says whether the oldest
+    /// live window may go (visitors) or the hit is refused (databases: `false`, so no flood can
+    /// reset the window of a busy database).
     fn record_hit<K: Eq + std::hash::Hash + Clone>(
         map: &mut HashMap<K, Window>,
         key: K,
         now: Instant,
-    ) {
-        if map.len() >= PRUNE_AT {
+        evict: bool,
+    ) -> bool {
+        if map.len() >= PRUNE_AT && !map.contains_key(&key) {
             map.retain(|_, x| now.duration_since(x.start) < WINDOW);
-            if map.len() >= PRUNE_AT
-                && let Some(oldest) = map
+            if map.len() >= PRUNE_AT {
+                if !evict {
+                    return false;
+                }
+                if let Some(oldest) = map
                     .iter()
                     .min_by_key(|(_, w)| w.start)
                     .map(|(k, _)| k.clone())
-            {
-                map.remove(&oldest);
+                {
+                    map.remove(&oldest);
+                }
             }
         }
         let w = map.entry(key).or_insert(Window {
@@ -207,56 +239,57 @@ impl PublicQueryLimiter {
             };
         }
         w.count += 1;
+        true
     }
 
-    /// Checks and counts one public database query request against per-visitor (IP and/or user)
-    /// and per-database windows. Returns `Err((retry_after_seconds, message))` when limited.
-    #[allow(clippy::too_many_arguments)]
-    pub fn check(
+    /// Checks and counts one request of a visitor (client address and, when signed in, the
+    /// user). Runs before any lookup, for every request, so probing unknown databases costs the
+    /// visitor's own budget.
+    pub fn check_visitor(
         &self,
         visitor_ip: Option<IpAddr>,
         visitor_user: Option<UserId>,
+        per_visitor: u32,
+        now: Instant,
+    ) -> Result<(), Limited> {
+        if per_visitor == 0 {
+            return Err((1, VISITOR_LIMITED));
+        }
+        let keys: Vec<VisitorKey> = visitor_ip
+            .map(VisitorKey::of_ip)
+            .into_iter()
+            .chain(visitor_user.map(VisitorKey::User))
+            .collect();
+        let mut visitors = self.visitors.lock().unwrap_or_else(|e| e.into_inner());
+        for k in &keys {
+            if let Some(wait) = Self::peek_limited(&visitors, k, per_visitor, now) {
+                return Err((wait, VISITOR_LIMITED));
+            }
+        }
+        for k in keys {
+            Self::record_hit(&mut visitors, k, now, true);
+        }
+        Ok(())
+    }
+
+    /// Checks and counts one request against a published database. Call it only after the
+    /// publication lookup found the database, so only real public databases hold windows.
+    pub fn check_database(
+        &self,
         tenant: TenantId,
         database: NodeId,
-        per_visitor: u32,
         per_database: u32,
         now: Instant,
-    ) -> Result<(), (u64, &'static str)> {
-        if per_visitor == 0 {
-            return Err((1, "too many public database queries from this visitor"));
-        }
+    ) -> Result<(), Limited> {
         if per_database == 0 {
-            return Err((1, "this public database is busy; too many queries"));
+            return Err((1, DATABASE_LIMITED));
         }
-        // Check per-visitor limits first (IP and/or user) before touching the per-database
-        // counter, so an abusive visitor cannot starve other visitors of the database budget.
-        {
-            let mut visitors = self.visitors.lock().unwrap_or_else(|e| e.into_inner());
-            if let Some(ip) = visitor_ip
-                && let Some(wait) =
-                    Self::peek_limited(&mut visitors, &VisitorKey::Ip(ip), per_visitor, now)
-            {
-                return Err((wait, "too many public database queries from this visitor"));
-            }
-            if let Some(user) = visitor_user
-                && let Some(wait) =
-                    Self::peek_limited(&mut visitors, &VisitorKey::User(user), per_visitor, now)
-            {
-                return Err((wait, "too many public database queries from this visitor"));
-            }
-            // Check per-database budget while holding the visitor check outcome.
-            let mut dbs = self.databases.lock().unwrap_or_else(|e| e.into_inner());
-            if let Some(wait) = Self::peek_limited(&mut dbs, &(tenant, database), per_database, now)
-            {
-                return Err((wait, "this public database is busy; too many queries"));
-            }
-            if let Some(ip) = visitor_ip {
-                Self::record_hit(&mut visitors, VisitorKey::Ip(ip), now);
-            }
-            if let Some(user) = visitor_user {
-                Self::record_hit(&mut visitors, VisitorKey::User(user), now);
-            }
-            Self::record_hit(&mut dbs, (tenant, database), now);
+        let mut dbs = self.databases.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(wait) = Self::peek_limited(&dbs, &(tenant, database), per_database, now) {
+            return Err((wait, DATABASE_LIMITED));
+        }
+        if !Self::record_hit(&mut dbs, (tenant, database), now, false) {
+            return Err((1, DATABASE_LIMITED));
         }
         Ok(())
     }
@@ -445,9 +478,26 @@ mod tests {
         assert_eq!(client_ip(peer, &h), peer);
     }
 
+    /// The order of the handler: the visitor first, the database after the lookup.
+    #[allow(clippy::too_many_arguments)]
+    fn check(
+        l: &PublicQueryLimiter,
+        ip: Option<IpAddr>,
+        user: Option<UserId>,
+        t: TenantId,
+        db: NodeId,
+        per_visitor: u32,
+        per_database: u32,
+        now: Instant,
+    ) -> Result<(), Limited> {
+        l.check_visitor(ip, user, per_visitor, now)?;
+        l.check_database(t, db, per_database, now)
+    }
+
     #[test]
     fn public_query_limiter_enforces_visitor_and_database_limits_independently() {
         let limiter = PublicQueryLimiter::default();
+        let l = &limiter;
         let t = TenantId::new();
         let db1 = NodeId::new();
         let db2 = NodeId::new();
@@ -457,37 +507,79 @@ mod tests {
         let now = Instant::now();
 
         // Per-visitor cap = 2, per-database cap = 3.
-        assert!(limiter.check(Some(ip1), None, t, db1, 2, 3, now).is_ok());
-        assert!(limiter.check(Some(ip1), None, t, db1, 2, 3, now).is_ok());
+        assert!(check(l, Some(ip1), None, t, db1, 2, 3, now).is_ok());
+        assert!(check(l, Some(ip1), None, t, db1, 2, 3, now).is_ok());
         // Third request from ip1 is refused by visitor limit and does NOT consume db1's 3rd slot.
-        let err = limiter
-            .check(Some(ip1), None, t, db1, 2, 3, now)
-            .unwrap_err();
+        let err = check(l, Some(ip1), None, t, db1, 2, 3, now).unwrap_err();
         assert!(err.1.contains("visitor"), "got {err:?}");
         // ip2 still gets db1's 3rd slot.
-        assert!(limiter.check(Some(ip2), None, t, db1, 2, 3, now).is_ok());
+        assert!(check(l, Some(ip2), None, t, db1, 2, 3, now).is_ok());
         // ip3 now hits db1's per-database limit.
-        let err = limiter
-            .check(Some(ip3), None, t, db1, 2, 3, now)
-            .unwrap_err();
+        let err = check(l, Some(ip3), None, t, db1, 2, 3, now).unwrap_err();
         assert!(err.1.contains("database"), "got {err:?}");
         // Another database (db2) is unaffected for ip3.
-        assert!(limiter.check(Some(ip3), None, t, db2, 2, 3, now).is_ok());
+        assert!(check(l, Some(ip3), None, t, db2, 2, 3, now).is_ok());
         // Signed-in user limit holds even when IP changes.
         // (Fresh IPs: ip2 and ip3 already used their one request under a cap of 1.)
         let u = UserId::new();
         let ip4: IpAddr = "203.0.113.13".parse().unwrap();
         let ip5: IpAddr = "203.0.113.14".parse().unwrap();
-        assert!(limiter.check(Some(ip4), Some(u), t, db2, 1, 5, now).is_ok());
-        let err = limiter
-            .check(Some(ip5), Some(u), t, db2, 1, 5, now)
-            .unwrap_err();
+        assert!(check(l, Some(ip4), Some(u), t, db2, 1, 5, now).is_ok());
+        let err = check(l, Some(ip5), Some(u), t, db2, 1, 5, now).unwrap_err();
         assert!(err.1.contains("visitor"), "got {err:?}");
         // After WINDOW passes, limits reset.
-        assert!(
-            limiter
-                .check(Some(ip1), None, t, db1, 2, 3, now + WINDOW)
-                .is_ok()
-        );
+        assert!(check(l, Some(ip1), None, t, db1, 2, 3, now + WINDOW).is_ok());
+    }
+
+    /// Review of V-1b, required change 1: the addresses of one IPv6 /64 share one window; an
+    /// IPv4 address mapped into IPv6 counts as the IPv4 address.
+    #[test]
+    fn public_query_visitors_count_by_ipv6_prefix() {
+        let l = PublicQueryLimiter::default();
+        let now = Instant::now();
+        let a: IpAddr = "2001:db8:1:2::1".parse().unwrap();
+        let b: IpAddr = "2001:db8:1:2:ffff:ffff:ffff:fffe".parse().unwrap();
+        let other: IpAddr = "2001:db8:1:3::1".parse().unwrap();
+        assert!(l.check_visitor(Some(a), None, 2, now).is_ok());
+        assert!(l.check_visitor(Some(b), None, 2, now).is_ok());
+        assert!(l.check_visitor(Some(b), None, 2, now).is_err());
+        assert!(l.check_visitor(Some(other), None, 2, now).is_ok());
+
+        let v4: IpAddr = "203.0.113.20".parse().unwrap();
+        let mapped: IpAddr = "::ffff:203.0.113.20".parse().unwrap();
+        let v4_next: IpAddr = "203.0.113.21".parse().unwrap();
+        assert!(l.check_visitor(Some(v4), None, 1, now).is_ok());
+        assert!(l.check_visitor(Some(mapped), None, 1, now).is_err());
+        assert!(l.check_visitor(Some(v4_next), None, 1, now).is_ok());
+    }
+
+    /// Review of V-1b, required change 1: a flood of other database keys never resets the
+    /// window of a live database; a full table refuses new databases instead.
+    #[test]
+    fn a_flood_of_database_keys_does_not_reset_a_live_window() {
+        let l = PublicQueryLimiter::default();
+        let t = TenantId::new();
+        let target = NodeId::new();
+        let now = Instant::now();
+        for _ in 0..3 {
+            assert!(l.check_database(t, target, 3, now).is_ok());
+        }
+        assert!(l.check_database(t, target, 3, now).is_err());
+        let mut refused = 0;
+        for i in 0..(PRUNE_AT + 50) {
+            let at = now + Duration::from_millis(1 + (i as u64 % 100));
+            if l.check_database(TenantId::new(), NodeId::new(), 3, at)
+                .is_err()
+            {
+                refused += 1;
+            }
+        }
+        assert!(refused > 0, "a full table refuses new databases");
+        let err = l
+            .check_database(t, target, 3, now + Duration::from_millis(200))
+            .unwrap_err();
+        assert!(err.1.contains("database"), "got {err:?}");
+        // The window of the target ends on time, and its key has a place again.
+        assert!(l.check_database(t, target, 3, now + WINDOW).is_ok());
     }
 }

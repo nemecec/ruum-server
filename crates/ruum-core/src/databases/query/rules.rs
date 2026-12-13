@@ -1330,6 +1330,21 @@ pub fn check_public_query(
     }
 }
 
+/// The longest identifier Postgres keeps (NAMEDATALEN - 1); a longer one is cut to this length.
+const PG_MAX_IDENTIFIER_BYTES: usize = 63;
+
+/// The length in bytes of the name a word token stands for. The tokens are not unescaped, so a
+/// doubled quote inside a quoted name counts once.
+fn identifier_bytes(w: &sqlparser::tokenizer::Word) -> usize {
+    match w.quote_style {
+        Some(q) => {
+            let doubled: String = [q, q].iter().collect();
+            w.value.len() - w.value.matches(doubled.as_str()).count() * q.len_utf8()
+        }
+        None => w.value.len(),
+    }
+}
+
 fn check_public_query_here(
     engine: EngineKind,
     sql: &str,
@@ -1366,6 +1381,20 @@ fn check_public_query_here(
     // Refuse catalog/system names, metadata probing functions, `LATERAL` and 3-part names.
     for (i, t) in sig.iter().enumerate() {
         let Token::Word(w) = t else { continue };
+        // Final Kimi review of V-1b: Postgres cuts every identifier to 63 bytes
+        // (NAMEDATALEN - 1), quoted or not, aliases included. The checks here compare whole
+        // names, so a 64-byte alias would name a hidden 63-byte column in the database
+        // (`group by "<63-byte personal column>x"`). No Postgres object has a longer name, so
+        // a longer word is refused.
+        if engine == EngineKind::Postgres && identifier_bytes(w) > PG_MAX_IDENTIFIER_BYTES {
+            return Err(Refusal::not_allowed(
+                format!(
+                    "a name in a public database query is at most {PG_MAX_IDENTIFIER_BYTES} \
+                     bytes long"
+                ),
+                Some(HINT_PUBLIC_QUERY_NOT_ALLOWED),
+            ));
+        }
         let lower = w.value.to_ascii_lowercase();
         // Kimi review of V-1b, finding 4: an unquoted name outside ASCII may fold differently in
         // the database than here (`Ä` against a quoted table `"Ä"` and a private `ä`). Quoted
@@ -2647,6 +2676,35 @@ mod tests {
                 "expected refused: {sql}"
             );
         }
+        // Final Kimi review of V-1b: Postgres cuts names to 63 bytes, so a longer alias could
+        // name a hidden 63-byte column. A 63-byte name passes; 64 bytes (quoted or not) does not.
+        let n63 = "h".repeat(63);
+        let n64 = "h".repeat(64);
+        assert!(
+            check_public_query(PG, &format!("select id as \"{n63}\" from plants"), &allowed)
+                .is_ok()
+        );
+        assert!(
+            check_public_query(PG, &format!("select id as {n63} from plants"), &allowed).is_ok()
+        );
+        for sql in [
+            format!("select array_agg(id) as \"{n64}\" from plants group by \"{n64}\""),
+            format!("select id as {n64} from plants"),
+            format!("select id from plants as {n64}"),
+        ] {
+            let r = check_public_query(PG, &sql, &allowed).unwrap_err();
+            assert_eq!(r.code, RefusalCode::StatementNotAllowed, "{sql}");
+        }
+        // A doubled quote is one byte of the name: 62 letters and `""` make a 63-byte name.
+        let quoted = format!("{}\"\"", "h".repeat(62));
+        assert!(
+            check_public_query(
+                PG,
+                &format!("select id as \"{quoted}\" from plants"),
+                &allowed
+            )
+            .is_ok()
+        );
         assert!(
             check_public_query(EngineKind::Sqlite, "pragma table_info('plants')", &allowed)
                 .is_err()

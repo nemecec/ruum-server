@@ -78,8 +78,8 @@ pub use log::{
 pub use public::{
     PUBLIC_CACHE_TTL, PUBLIC_MAX_PARAMS, PUBLIC_MAX_RESULT_BYTES, PUBLIC_MAX_ROWS,
     PUBLIC_MAX_SQL_CHARS, PUBLIC_MAX_TIMEOUT_MS, PUBLIC_RATE_LIMIT_PER_DATABASE,
-    PUBLIC_RATE_LIMIT_PER_VISITOR, PublicQueryAnswer, PublicQueryCache, PublicQueryConfig,
-    PublicQueryRequest, query_public,
+    PUBLIC_RATE_LIMIT_PER_VISITOR, PublicAccess, PublicQueryAnswer, PublicQueryCache,
+    PublicQueryConfig, PublicQueryRequest, authorize_public, query_public, query_public_authorized,
 };
 
 use super::{DatabaseRow, DatabaseService, DatabaseStatus, in_trash, refuse_share_link};
