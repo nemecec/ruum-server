@@ -8,6 +8,13 @@
 //! a lock wait cannot hold a core pool connection longer than the public query's limit. The
 //! settings reset when the transaction ends; other users of the pool keep their own settings.
 //!
+//! The other core-pool reads of a public query (tenant settings, database metadata, column
+//! classes, restore state, tenant keys) open their transactions with
+//! `journal::postgres::begin_tenant`. [`with_public_core_timeouts`] runs the public path in a
+//! task-local scope, and `begin_tenant` inside that scope sets the same transaction-local
+//! timeouts (Kimi review of PUBQ-2, finding 2). Work moved to another task (`tokio::spawn`) leaves
+//! the scope.
+//!
 //! Timeouts for the whole core pool (every role and connection) stay open in backlog T-247: they
 //! need values chosen by measurement.
 
@@ -22,6 +29,48 @@ pub const PUBLIC_CORE_STATEMENT_TIMEOUT: Duration = Duration::from_secs(2);
 /// Per-transaction `lock_timeout` for public-query metadata and limiter calls on the core pool
 /// (1 s).
 pub const PUBLIC_CORE_LOCK_TIMEOUT: Duration = Duration::from_secs(1);
+
+tokio::task_local! {
+    /// The `(statement_timeout, lock_timeout)` of the public query path in this task.
+    static PUBLIC_CORE_TIMEOUTS: (Duration, Duration);
+}
+
+/// Runs `fut` so that every tenant transaction it opens with `journal::postgres::begin_tenant`
+/// carries [`PUBLIC_CORE_STATEMENT_TIMEOUT`] and [`PUBLIC_CORE_LOCK_TIMEOUT`].
+pub async fn with_public_core_timeouts<F: std::future::Future>(fut: F) -> F::Output {
+    PUBLIC_CORE_TIMEOUTS
+        .scope(
+            (PUBLIC_CORE_STATEMENT_TIMEOUT, PUBLIC_CORE_LOCK_TIMEOUT),
+            fut,
+        )
+        .await
+}
+
+/// The public timeouts of the current task, when it runs inside [`with_public_core_timeouts`].
+pub fn scoped_public_core_timeouts() -> Option<(Duration, Duration)> {
+    PUBLIC_CORE_TIMEOUTS.try_with(|t| *t).ok()
+}
+
+/// Sets `ruum.tenant_id` and the transaction-local `statement_timeout` and `lock_timeout` on an
+/// open transaction.
+pub async fn set_tenant_with_timeout(
+    tx: &mut Transaction<'static, Postgres>,
+    tenant: TenantId,
+    statement_timeout: Duration,
+    lock_timeout: Duration,
+) -> Result<()> {
+    sqlx::query(
+        "select set_config('ruum.tenant_id', $1, true), \
+                set_config('statement_timeout', $2, true), \
+                set_config('lock_timeout', $3, true)",
+    )
+    .bind(tenant.0.to_string())
+    .bind(pg_ms(statement_timeout))
+    .bind(pg_ms(lock_timeout))
+    .execute(&mut **tx)
+    .await?;
+    Ok(())
+}
 
 /// Formats `d` as Postgres milliseconds (`>= 1ms`, clamped to `i32::MAX`) so a zero duration can
 /// never accidentally disable a timeout.
@@ -39,16 +88,7 @@ pub async fn begin_tenant_with_timeout(
     lock_timeout: Duration,
 ) -> Result<Transaction<'static, Postgres>> {
     let mut tx = pool.begin().await?;
-    sqlx::query(
-        "select set_config('ruum.tenant_id', $1, true), \
-                set_config('statement_timeout', $2, true), \
-                set_config('lock_timeout', $3, true)",
-    )
-    .bind(tenant.0.to_string())
-    .bind(pg_ms(statement_timeout))
-    .bind(pg_ms(lock_timeout))
-    .execute(&mut *tx)
-    .await?;
+    set_tenant_with_timeout(&mut tx, tenant, statement_timeout, lock_timeout).await?;
     Ok(tx)
 }
 
@@ -195,6 +235,75 @@ mod tests {
         .expect("read settings after tx");
         assert_eq!(after.get::<String, _>("st"), st0);
         assert_eq!(after.get::<String, _>("lt"), lt0);
+        pool.close().await;
+    }
+    async fn timeouts_of(tx: &mut Transaction<'static, Postgres>) -> (String, String) {
+        let row = sqlx::query(
+            "select current_setting('statement_timeout') as st, \
+                    current_setting('lock_timeout') as lt",
+        )
+        .fetch_one(&mut **tx)
+        .await
+        .expect("read settings");
+        (row.get("st"), row.get("lt"))
+    }
+
+    /// Kimi review of PUBQ-2, finding 2: inside `with_public_core_timeouts`, every tenant
+    /// transaction of `journal::postgres::begin_tenant` (so every store read of the public path,
+    /// here the column classes) carries the public timeouts; a read blocked by a held lock ends
+    /// with `504 statement_timeout` after the lock timeout. Outside the scope nothing changes.
+    #[sqlx::test(migrations = "../../migrations")]
+    async fn public_scope_puts_timeouts_on_every_tenant_transaction(
+        _opts: PgPoolOptions,
+        connect: PgConnectOptions,
+    ) {
+        use crate::databases::classes::ColumnStore as _;
+        use crate::journal::postgres::begin_tenant;
+        let pool = PgPoolOptions::new()
+            .max_connections(2)
+            .connect_with(connect.clone())
+            .await
+            .expect("connect pool");
+        let tenant = TenantId::new();
+        let mut tx = begin_tenant(&pool, tenant).await.expect("begin");
+        let (_, outside_lock) = timeouts_of(&mut tx).await;
+        assert_ne!(outside_lock, "1s");
+        drop(tx);
+
+        let inside = with_public_core_timeouts(async {
+            assert!(scoped_public_core_timeouts().is_some());
+            let mut tx = begin_tenant(&pool, tenant).await.expect("begin");
+            timeouts_of(&mut tx).await
+        })
+        .await;
+        assert_eq!(inside, ("2s".to_string(), "1s".to_string()));
+        assert!(scoped_public_core_timeouts().is_none());
+
+        // A column-class read waits on a lock held by another connection: the public scope ends
+        // it after the lock timeout.
+        let mut holder = sqlx::PgConnection::connect_with(&connect)
+            .await
+            .expect("holder conn");
+        sqlx::query("begin")
+            .execute(&mut holder)
+            .await
+            .expect("begin holder");
+        sqlx::query("lock table database_columns in access exclusive mode")
+            .execute(&mut holder)
+            .await
+            .expect("lock database_columns");
+        let store = crate::databases::classes::postgres::PgColumnStore::new(pool.clone());
+        let started = std::time::Instant::now();
+        let err = with_public_core_timeouts(store.list(tenant, crate::ids::NodeId::new()))
+            .await
+            .expect_err("a blocked read must time out");
+        assert!(started.elapsed() < Duration::from_secs(5));
+        assert_eq!(
+            map_public_timeout(err).to_api().code,
+            ErrorCode::StatementTimeout
+        );
+        let _ = sqlx::query("rollback").execute(&mut holder).await;
+        let _ = holder.close().await;
         pool.close().await;
     }
 }

@@ -1211,7 +1211,7 @@ pub fn cases() -> Vec<Case> {
         case!(
             "public_database_query_limits_shared_across_two_servers",
             ["updateProjectPublication", "queryPublicDatabase"],
-            "queryPublicDatabase shares visitor and per-database rate limits across two independent API router/AppState instances (card PUBQ-2, T-250)",
+            "queryPublicDatabase shares visitor and per-database rate limits across two servers: on Postgres each router has its own limiter instance (its own in-process state) and they share only `public_query_limits`; in memory the limits live in one process, so both routers share that one limiter (card PUBQ-2, T-250)",
             |cx| {
                 use axum::body::Body;
                 use axum::extract::ConnectInfo;
@@ -1247,14 +1247,20 @@ pub fn cases() -> Vec<Case> {
                     per_database_per_minute: 3,
                     ..PublicQueryConfig::default()
                 };
-                // Two distinct server router instances (separate AppState and caches), sharing
-                // the backing limiter store (Postgres `public_query_limits` on the Postgres suite).
+                // Two server router instances (separate AppState and caches). On Postgres, server
+                // B gets a limiter of its own, as another process would have: the two share only
+                // `public_query_limits`, not the in-process visitor pre-filter, so every 429 below
+                // comes from the shared table. In memory there is no shared store (the limits
+                // are per process), so both routers use the one limiter of the world.
                 let server_a = ruum_api::router(ruum_api::AppState::new(
                     cx.state.services.clone(),
                     cfg.clone(),
                 ));
-                let server_b =
-                    ruum_api::router(ruum_api::AppState::new(cx.state.services.clone(), cfg));
+                let mut services_b = cx.state.services.clone();
+                if let Some(other) = services_b.public_query_limiter.new_process() {
+                    services_b.public_query_limiter = other;
+                }
+                let server_b = ruum_api::router(ruum_api::AppState::new(services_b, cfg));
                 let path = format!("/v1/public/tenants/{tid}/databases/{db}/query");
                 let send = |app: &axum::Router, peer: &str| {
                     let app = app.clone();

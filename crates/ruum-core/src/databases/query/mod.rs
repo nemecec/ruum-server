@@ -74,8 +74,9 @@ pub mod rules;
 pub mod sqlite_mask;
 
 pub use limits::{
-    MemoryPublicQueryLimiter, PUBLIC_LIMIT_WINDOW, PUBLIC_LIMIT_WINDOW_SECS, PgPublicQueryLimiter,
-    PublicQueryLimiterStore, PublicRateLimitRefusal,
+    MemoryPublicQueryLimiter, PUBLIC_LIMIT_WINDOW, PUBLIC_LIMIT_WINDOW_SECS,
+    PUBLIC_QUERY_VISITOR_KEY_PURPOSE, PgPublicQueryLimiter, PublicQueryLimiterStore,
+    PublicRateLimitRefusal,
 };
 pub use log::{
     LogFilter, LogVisibility, MemoryQueryLog, PgQueryLog, QueryLogEntry, QueryLogStore,

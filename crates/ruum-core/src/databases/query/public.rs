@@ -254,7 +254,27 @@ impl PublicAccess {
 /// Steps 1 to 3 of [`query_public`]: the tenant approval, the committed publication row and the
 /// `read_public_schema` permission. The API counts the per-database rate limit only after this
 /// (review of V-1b, required change 1), so an unknown database makes no limiter window.
+///
+/// Every tenant transaction it opens on the core pool carries the public timeouts
+/// ([`crate::db_pool::with_public_core_timeouts`], card PUBQ-2 / T-247), and a timeout answers
+/// `504 statement_timeout`.
 pub async fn authorize_public(
+    services: &crate::Services,
+    tenant: TenantId,
+    id: NodeId,
+    caller_user: Option<UserId>,
+) -> Result<PublicAccess> {
+    crate::db_pool::with_public_core_timeouts(authorize_public_here(
+        services,
+        tenant,
+        id,
+        caller_user,
+    ))
+    .await
+    .map_err(crate::db_pool::map_public_timeout)
+}
+
+async fn authorize_public_here(
     services: &crate::Services,
     tenant: TenantId,
     id: NodeId,
@@ -332,7 +352,26 @@ pub async fn authorize_public(
 }
 
 /// Steps 4 to 10 of [`query_public`], for a caller that [`authorize_public`] let in.
+///
+/// Every tenant transaction it opens on the core pool (metadata, column classes, restore state,
+/// keys) carries the public timeouts
+/// ([`crate::db_pool::with_public_core_timeouts`], Kimi review of PUBQ-2, finding 2), and a
+/// core-pool timeout answers `504 statement_timeout`.
 pub async fn query_public_authorized(
+    services: &crate::Services,
+    access: &PublicAccess,
+    req: PublicQueryRequest,
+    config: &PublicQueryConfig,
+    cache: &PublicQueryCache,
+) -> Result<PublicQueryAnswer> {
+    crate::db_pool::with_public_core_timeouts(query_public_authorized_here(
+        services, access, req, config, cache,
+    ))
+    .await
+    .map_err(crate::db_pool::map_public_timeout)
+}
+
+async fn query_public_authorized_here(
     services: &crate::Services,
     access: &PublicAccess,
     req: PublicQueryRequest,

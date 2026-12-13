@@ -1247,6 +1247,10 @@ pub(super) const PUBLIC_FORBIDDEN_NAMES: &[&str] = &[
     "current_user",
     "session_user",
     "current_role",
+    // Postgres 16 and later: the authentication method and identity (review of PUBQ-2). `user`
+    // is not here: it is a common column name on SQLite; the AST check refuses the Postgres
+    // keyword function `user` (a call without parentheses).
+    "system_user",
     "current_schema",
     "current_schemas",
     "current_database",

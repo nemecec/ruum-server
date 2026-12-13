@@ -86,12 +86,18 @@ async fn next_seq(conn: &mut PgConnection, tenant: TenantId) -> Result<Option<i6
 }
 
 /// Opens a transaction with the row-level security setting of the tenant
-/// (`set_config('ruum.tenant_id', <tenant>, true)`). Any store may use it.
+/// (`set_config('ruum.tenant_id', <tenant>, true)`). Any store may use it. Inside
+/// [`crate::db_pool::with_public_core_timeouts`] (the public query path) the transaction also
+/// gets the public `statement_timeout` and `lock_timeout` (card PUBQ-2, T-247).
 pub async fn begin_tenant(
     pool: &PgPool,
     tenant: TenantId,
 ) -> Result<Transaction<'static, Postgres>> {
     let mut tx = pool.begin().await?;
+    if let Some((statement, lock)) = crate::db_pool::scoped_public_core_timeouts() {
+        crate::db_pool::set_tenant_with_timeout(&mut tx, tenant, statement, lock).await?;
+        return Ok(tx);
+    }
     sqlx::query("select set_config('ruum.tenant_id', $1, true)")
         .bind(tenant.0.to_string())
         .execute(&mut *tx)

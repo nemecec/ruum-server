@@ -114,8 +114,13 @@ pub async fn services_with(
         services.template_setups =
             Arc::new(ruum_core::templates::setup::PgSetupStore::new(pool.clone()));
         ruum_core::publication::install_postgres(&mut services, pool.clone());
+        // The visitor buckets are keyed with a secret derived from the signing key (set up by
+        // `install` above), the same on every replica.
+        let visitor_key = services
+            .tokens
+            .derive_key(ruum_core::databases::query::PUBLIC_QUERY_VISITOR_KEY_PURPOSE);
         services.public_query_limiter = Arc::new(
-            ruum_core::databases::query::PgPublicQueryLimiter::new(pool.clone()),
+            ruum_core::databases::query::PgPublicQueryLimiter::new(pool.clone(), visitor_key),
         );
     } else {
         ruum_core::publication::install_memory(&mut services, &handles);

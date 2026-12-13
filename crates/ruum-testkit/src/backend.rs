@@ -508,8 +508,12 @@ impl Pg {
         s.template_setups = Arc::new(ruum_core::templates::setup::PgSetupStore::new(pool.clone()));
         // Project publications (card V-1a) and shared public query limits (card PUBQ-2).
         ruum_core::publication::install_postgres(&mut s, pool.clone());
+        let visitor_key = s
+            .tokens
+            .derive_key(ruum_core::databases::query::PUBLIC_QUERY_VISITOR_KEY_PURPOSE);
         s.public_query_limiter = Arc::new(ruum_core::databases::query::PgPublicQueryLimiter::new(
             pool.clone(),
+            visitor_key,
         ));
         s
     }

@@ -1288,12 +1288,33 @@ impl<'a> Validator<'a> {
                 }
                 Ok(cls)
             }
-            Expr::Like { expr, pattern, .. }
-            | Expr::ILike { expr, pattern, .. }
-            | Expr::SimilarTo { expr, pattern, .. } => {
+            Expr::Like {
+                expr,
+                pattern,
+                escape_char,
+                ..
+            }
+            | Expr::ILike {
+                expr,
+                pattern,
+                escape_char,
+                ..
+            }
+            | Expr::SimilarTo {
+                expr,
+                pattern,
+                escape_char,
+                ..
+            } => {
                 let c1 = self.validate_expr(expr, scopes, output_aliases)?;
                 let c2 = self.validate_expr(pattern, scopes, output_aliases)?;
-                Ok(stricter(c1, c2))
+                let mut cls = stricter(c1, c2);
+                // The ESCAPE expression is an input too (Kimi review of PUBQ-2, finding 1):
+                // `'a' like 'aa' escape substr(token, 1, 1)` is an oracle on `token`.
+                if let Some(esc) = escape_char {
+                    cls = stricter(cls, self.validate_expr(esc, scopes, output_aliases)?);
+                }
+                Ok(cls)
             }
             Expr::Cast {
                 expr, data_type, ..
@@ -1444,6 +1465,24 @@ impl<'a> Validator<'a> {
         if !matches!(func.parameters, FunctionArguments::None) {
             return Err(query_not_allowed(
                 "parametric function calls are not allowed on a public database",
+            ));
+        }
+        // A call without parentheses is an SQL keyword function. The Postgres dialect reads
+        // `USER`, `CURRENT_USER`, `SESSION_USER` and `CURRENT_CATALOG` this way, and they name
+        // the request role or the database (review of PUBQ-2, finding 3). Only the date and time
+        // keywords are allowed.
+        if matches!(func.args, FunctionArguments::None)
+            && !matches!(
+                fn_lower.as_str(),
+                "current_date"
+                    | "current_time"
+                    | "current_timestamp"
+                    | "localtime"
+                    | "localtimestamp"
+            )
+        {
+            return Err(query_not_allowed(
+                "system catalogs and metadata functions are not visible on a public database",
             ));
         }
 
@@ -1813,6 +1852,13 @@ mod tests {
             "select _rowid_ from plants",
             // Multiple statements
             "select id from plants; select id from private_notes",
+            // Review of PUBQ-2: Postgres 16 `system_user`, the lexers on comments and quoting.
+            "select system_user",
+            "select system_user from plants",
+            "select id from plants /* /* */ , private_notes",
+            "select id from plants where latin_name = $$a$$ union select id from private_notes",
+            "select $$ $$, id from private_notes",
+            "select * from 'private_notes'",
         ];
 
         for engine in [EngineKind::Postgres, EngineKind::Sqlite] {
@@ -1823,6 +1869,42 @@ mod tests {
                 );
             }
         }
+        // Postgres keyword functions without parentheses (review of PUBQ-2, finding 3): the
+        // Postgres dialect reads them as calls; on SQLite `user` is an ordinary column name.
+        for sql in [
+            "select user",
+            "select user from plants",
+            "select id from plants where user = 'x'",
+            "select session_user",
+            "select current_catalog",
+        ] {
+            assert!(
+                check_public_structure(EngineKind::Postgres, sql, &allowed).is_err(),
+                "expected refused on Postgres: {sql}"
+            );
+        }
+        for sql in [
+            "select current_date, id from plants",
+            "select current_timestamp, id from plants",
+            "select localtimestamp, id from plants",
+        ] {
+            for engine in [EngineKind::Postgres, EngineKind::Sqlite] {
+                assert!(
+                    check_public_structure(engine, sql, &allowed).is_ok(),
+                    "expected allowed on {engine:?}: {sql}"
+                );
+            }
+        }
+        // SQLite has no nested comments: the comment ends at the first `*/`, so the rest is
+        // read (and refused). Postgres nests them, so there the whole tail is a comment.
+        assert!(
+            check_public_structure(
+                EngineKind::Sqlite,
+                "select id from plants /* /* */ , private_notes */",
+                &allowed
+            )
+            .is_err()
+        );
         // SQLite-specific escapes: PRAGMA, ATTACH, bracket/backtick quoting of non-public table.
         for sql in [
             "pragma table_info('plants')",
@@ -1877,6 +1959,7 @@ mod tests {
             "select id, count(*) over (partition by score order by id) from people",
             "select id, count(*) filter (where score > 1) from people group by id",
             "select id from plants union select id from species",
+            "select id from orders where label like 'a!%' escape '!'",
         ];
         let must_refuse = [
             "select id from people where email = 'a@b.c'",
@@ -1914,6 +1997,22 @@ mod tests {
             "select people.id from orders as people",
             // Unresolved column name fails closed.
             "select id from people where nonexistent_col = 1",
+            // Review of PUBQ-2, finding 4 (pins the hot spots of the walker):
+            // a correlated name through a derived wildcard binds to the outer hidden column in
+            // Postgres; only the by-name defence catches it.
+            "select id from people where exists (select 1 from (select * from orders) o where email = 'a')",
+            // Postgres attribute notation and whole-row arguments.
+            "select id from people p where email(p) = 'a'",
+            "select id from people p where (p).email = 'a'",
+            // Array subscripts and Unicode-escaped names on a hidden column.
+            "select id from people where token[1] = 'a'",
+            "select id from people where U&\"\\0065mail\" = 'a'",
+            // An output alias that is also a hidden input column.
+            "select id as email from people order by email",
+            // The ESCAPE expression of LIKE (Kimi review of PUBQ-2, finding 1).
+            "select id from people where 'a' like 'aa' escape substr(token, 1, 1)",
+            "select id from people where score = 1 or 'a' like 'aa' escape email",
+            "select 'a' like 'aa' escape substr(email, 1, 1) from people",
         ];
 
         for engine in [EngineKind::Postgres, EngineKind::Sqlite] {
@@ -1925,6 +2024,21 @@ mod tests {
                 let res = check_public_hidden_columns(engine, sql, &allowed, &pub_map, &m);
                 assert!(res.uses_hidden, "expected refused on {engine:?}: {sql}");
             }
+        }
+
+        // Postgres only: array subscripts in the select list and the keyword function `user`
+        // (on SQLite `token[1]` is `token` with the alias `1`, and `user` is a column name).
+        for sql in [
+            "select token[1] from people",
+            "select email[1] from people",
+            "select id from people where 'a' ilike 'aa' escape substr(token, 1, 1)",
+            "select id from people where 'a' similar to 'aa' escape substr(token, 1, 1)",
+            "select user from people",
+            "select system_user from people",
+        ] {
+            let res =
+                check_public_hidden_columns(EngineKind::Postgres, sql, &allowed, &pub_map, &m);
+            assert!(res.uses_hidden, "expected refused on Postgres: {sql}");
         }
 
         // Verify referenced_tables tracks ONLY tables actually referenced by the query.

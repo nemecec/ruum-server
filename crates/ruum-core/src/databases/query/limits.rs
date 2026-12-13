@@ -14,8 +14,11 @@
 //!
 //! - Visitor IPs are canonicalized (IPv4 alone; IPv6 by its `/64` prefix).
 //! - Postgres NEVER stores a raw visitor IP address or raw user ID: every visitor `bucket_key` is
-//!   a domain-separated BLAKE3 digest (`ip:<32 hex>`, `u:<32 hex>`), and expired windows are
-//!   deleted by `identity::sweep`.
+//!   a domain-separated BLAKE3 digest (`ip:<32 hex>`, `u:<32 hex>`) keyed with server secret
+//!   material ([`PUBLIC_QUERY_VISITOR_KEY_PURPOSE`] through `TokenIssuer::derive_key`), so a
+//!   reader of the core database or of a backup cannot enumerate the 2^32 IPv4 addresses back
+//!   from a key without the server's signing key. Expired windows are deleted by
+//!   `identity::sweep`.
 //! - Before `authorize_public`, [`PublicQueryLimiterStore::check_visitor_pre`] enforces a local
 //!   visitor cap so floods of requests for non-existent tenants or databases are stopped with
 //!   `429` without writing to Postgres or revealing whether a `tenant_id` exists.
@@ -42,6 +45,10 @@ use std::time::{Duration, Instant};
 pub const PUBLIC_LIMIT_WINDOW_SECS: i64 = 60;
 /// Duration of one public query rate-limit window.
 pub const PUBLIC_LIMIT_WINDOW: Duration = Duration::from_secs(60);
+
+/// The `TokenIssuer::derive_key` purpose of the secret key of the visitor bucket digests
+/// (review of PUBQ-2): the same on every replica with the same signing key.
+pub const PUBLIC_QUERY_VISITOR_KEY_PURPOSE: &str = "ruum.pubq.visitor.v1";
 
 /// Maximum live windows kept in an in-memory map before pruning/eviction.
 const PRUNE_AT: usize = 10_000;
@@ -92,10 +99,11 @@ impl VisitorKey {
         }
     }
 
-    /// Irreversible, tenant-scoped bucket key for `public_query_limits.bucket_key`. Never stores
-    /// a raw IP address or user UUID in Postgres.
-    fn pg_bucket_key(&self, tenant: TenantId) -> String {
-        let mut h = blake3::Hasher::new();
+    /// Tenant-scoped bucket key for `public_query_limits.bucket_key`: a BLAKE3 digest keyed with
+    /// `key` (server secret material), so it cannot be reversed by enumerating addresses without
+    /// that key. Never stores a raw IP address or user UUID in Postgres.
+    fn pg_bucket_key(&self, key: &[u8; 32], tenant: TenantId) -> String {
+        let mut h = blake3::Hasher::new_keyed(key);
         match self {
             VisitorKey::Ip(ip) => {
                 h.update(b"ruum.pubq.ip.v1:");
@@ -158,6 +166,13 @@ pub trait PublicQueryLimiterStore: Send + Sync {
         per_visitor: u32,
         per_database: u32,
     ) -> Result<std::result::Result<(), PublicRateLimitRefusal>>;
+
+    /// A limiter as another server process would have it: it shares only the durable store
+    /// (Postgres) and none of this instance's in-process state. `None` when the limits live only
+    /// in this process (the memory store), so there is nothing a second process could share.
+    fn new_process(&self) -> Option<std::sync::Arc<dyn PublicQueryLimiterStore>> {
+        None
+    }
 }
 
 // ----------------------------------------------------------------------------- in-memory store
@@ -301,10 +316,57 @@ impl PublicQueryLimiterStore for MemoryPublicQueryLimiter {
 
 // ----------------------------------------------------------------------------- Postgres store
 
-#[derive(Clone, Copy)]
-struct EpochWindow {
+/// The local visitor pre-filter of one process: counts of the current UTC-minute window only.
+///
+/// Every step is O(1) per visitor key under the mutex (Kimi review of PUBQ-2, finding 3): the
+/// map is cleared once when the window changes (not scanned on every request), and when it is
+/// full a new key evicts the oldest key of the window from an insertion queue instead of a
+/// scan for the smallest count. Evicting may forget a limited key; that only gives a visitor who
+/// already sends from more than [`PRUNE_AT`] keys a new local count, and the shared Postgres
+/// limit still counts every request that reaches a real database.
+#[derive(Default)]
+struct LocalVisitors {
     bucket: i64,
-    count: u32,
+    counts: HashMap<VisitorKey, u32>,
+    /// The keys of `counts` in insertion order (each key once per window).
+    order: std::collections::VecDeque<VisitorKey>,
+}
+
+impl LocalVisitors {
+    fn check(
+        &mut self,
+        keys: &[VisitorKey],
+        per_visitor: u32,
+        bucket: i64,
+        wait: u64,
+    ) -> std::result::Result<(), PublicRateLimitRefusal> {
+        if self.bucket != bucket {
+            self.bucket = bucket;
+            self.counts.clear();
+            self.order.clear();
+        }
+        if keys
+            .iter()
+            .any(|k| self.counts.get(k).is_some_and(|c| *c >= per_visitor))
+        {
+            return Err(PublicRateLimitRefusal::visitor(wait));
+        }
+        for k in keys {
+            if let Some(c) = self.counts.get_mut(k) {
+                *c = c.saturating_add(1);
+                continue;
+            }
+            while self.counts.len() >= PRUNE_AT {
+                let Some(oldest) = self.order.pop_front() else {
+                    break;
+                };
+                self.counts.remove(&oldest);
+            }
+            self.counts.insert(*k, 1);
+            self.order.push_back(*k);
+        }
+        Ok(())
+    }
 }
 
 /// Shared Postgres-backed implementation of [`PublicQueryLimiterStore`] (`public_query_limits`,
@@ -314,16 +376,22 @@ struct EpochWindow {
 /// keeping a UTC-minute-aligned local pre-filter for unauthenticated 404 probing floods.
 pub struct PgPublicQueryLimiter {
     pool: PgPool,
+    /// The secret key of the visitor bucket digests ([`PUBLIC_QUERY_VISITOR_KEY_PURPOSE`]).
+    visitor_key: [u8; 32],
     /// UTC-minute-aligned local pre-filter so requests for non-existent tenants/databases never
     /// write to Postgres and cannot probe tenant existence.
-    local_visitors: Mutex<HashMap<VisitorKey, EpochWindow>>,
+    local_visitors: Mutex<LocalVisitors>,
 }
 
 impl PgPublicQueryLimiter {
-    pub fn new(pool: PgPool) -> Self {
+    /// `visitor_key` keys the visitor bucket digests: pass
+    /// `services.tokens.derive_key(PUBLIC_QUERY_VISITOR_KEY_PURPOSE)` so every replica with the
+    /// same signing key computes the same buckets.
+    pub fn new(pool: PgPool, visitor_key: [u8; 32]) -> Self {
         Self {
             pool,
-            local_visitors: Mutex::new(HashMap::new()),
+            visitor_key,
+            local_visitors: Mutex::new(LocalVisitors::default()),
         }
     }
 
@@ -349,38 +417,10 @@ impl PgPublicQueryLimiter {
             return Ok(());
         }
         let (bucket, wait) = Self::current_epoch_bucket();
-        let mut map = self
-            .local_visitors
+        self.local_visitors
             .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        if map.len() >= PRUNE_AT {
-            map.retain(|_, w| w.bucket == bucket);
-        }
-        for k in &keys {
-            if let Some(w) = map.get(k)
-                && w.bucket == bucket
-                && w.count >= per_visitor
-            {
-                return Err(PublicRateLimitRefusal::visitor(wait));
-            }
-        }
-        for k in keys {
-            if map.len() >= PRUNE_AT
-                && !map.contains_key(&k)
-                && let Some(oldest) = map
-                    .iter()
-                    .min_by_key(|(_, w)| (w.bucket, w.count))
-                    .map(|(key, _)| *key)
-            {
-                map.remove(&oldest);
-            }
-            let entry = map.entry(k).or_insert(EpochWindow { bucket, count: 0 });
-            if entry.bucket != bucket {
-                *entry = EpochWindow { bucket, count: 0 };
-            }
-            entry.count = entry.count.saturating_add(1);
-        }
-        Ok(())
+            .unwrap_or_else(|e| e.into_inner())
+            .check(&keys, per_visitor, bucket, wait)
     }
 
     async fn try_increment(
@@ -466,7 +506,7 @@ impl PublicQueryLimiterStore for PgPublicQueryLimiter {
         // Sort visitor keys deterministically before acquiring row locks to prevent deadlocks.
         let mut vkeys: Vec<String> = visitor_keys(visitor_ip, visitor_user)
             .into_iter()
-            .map(|k| k.pg_bucket_key(tenant))
+            .map(|k| k.pg_bucket_key(&self.visitor_key, tenant))
             .collect();
         vkeys.sort();
         vkeys.dedup();
@@ -508,6 +548,13 @@ impl PublicQueryLimiterStore for PgPublicQueryLimiter {
             .map_err(|e| map_public_timeout(e.into()))?;
         Ok(Ok(()))
     }
+
+    fn new_process(&self) -> Option<std::sync::Arc<dyn PublicQueryLimiterStore>> {
+        Some(std::sync::Arc::new(Self::new(
+            self.pool.clone(),
+            self.visitor_key,
+        )))
+    }
 }
 
 #[cfg(test)]
@@ -515,6 +562,70 @@ mod tests {
     use super::*;
     use std::sync::Arc;
     use uuid::Uuid;
+
+    /// The visitor digest key of the Postgres tests (every "server" of a test shares it, as
+    /// replicas with one signing key do).
+    const TEST_VISITOR_KEY: [u8; 32] = [7; 32];
+
+    /// The visitor bucket digest is keyed (review of PUBQ-2): without the server key, the same
+    /// address does not give the same bucket, so enumerating IPv4 addresses does not reverse it.
+    #[test]
+    fn visitor_bucket_keys_depend_on_the_secret_key() {
+        let tenant = TenantId(Uuid::from_u128(1));
+        let other_tenant = TenantId(Uuid::from_u128(2));
+        let ip = VisitorKey::of_ip("203.0.113.7".parse().unwrap());
+        let user = VisitorKey::User(UserId(Uuid::from_u128(3)));
+        let k1 = [1u8; 32];
+        let k2 = [2u8; 32];
+        for v in [ip, user] {
+            let a = v.pg_bucket_key(&k1, tenant);
+            assert_eq!(a, v.pg_bucket_key(&k1, tenant), "stable under one key");
+            assert_ne!(
+                a,
+                v.pg_bucket_key(&k2, tenant),
+                "another key gives another bucket"
+            );
+            assert_ne!(a, v.pg_bucket_key(&k1, other_tenant), "tenant-scoped");
+            assert!(!a.contains("203.0.113.7"));
+        }
+        // The unkeyed digest of the address (what a reader without the key could compute) is
+        // not the stored bucket.
+        let mut unkeyed = blake3::Hasher::new();
+        unkeyed.update(b"ruum.pubq.ip.v1:");
+        unkeyed.update(tenant.0.as_bytes());
+        unkeyed.update(&[4]);
+        unkeyed.update(&[203, 0, 113, 7]);
+        let unkeyed = format!("ip:{}", hex::encode(&unkeyed.finalize().as_bytes()[..16]));
+        assert_ne!(ip.pg_bucket_key(&k1, tenant), unkeyed);
+    }
+
+    /// The local pre-filter of the Postgres store stays bounded and correct when full (Kimi
+    /// review of PUBQ-2, finding 3): a limited key is refused, a flood of new keys never grows
+    /// the map past its cap, and a new window starts empty.
+    #[test]
+    fn the_local_visitor_prefilter_is_bounded_and_resets_per_window() {
+        let ip = |n: u32| VisitorKey::of_ip(IpAddr::V6(((u128::from(n)) << 64).into()));
+        let mut l = LocalVisitors::default();
+        let me = [ip(0)];
+        assert!(l.check(&me, 2, 10, 5).is_ok());
+        assert!(l.check(&me, 2, 10, 5).is_ok());
+        assert_eq!(
+            l.check(&me, 2, 10, 5),
+            Err(PublicRateLimitRefusal::visitor(5))
+        );
+        // A flood of distinct /64 prefixes fills the map to its cap and no further.
+        for n in 1..(PRUNE_AT as u32 * 2) {
+            assert!(l.check(&[ip(n)], 2, 10, 5).is_ok());
+            assert!(l.counts.len() <= PRUNE_AT && l.order.len() <= PRUNE_AT);
+        }
+        // The newest keys keep their counts while the map is full.
+        let last = [ip(PRUNE_AT as u32 * 2 - 1)];
+        assert!(l.check(&last, 2, 10, 5).is_ok());
+        assert!(l.check(&last, 2, 10, 5).is_err());
+        // A new window starts empty.
+        assert!(l.check(&last, 2, 11, 60).is_ok());
+        assert_eq!(l.counts.len(), 1);
+    }
 
     // The in-memory tests of V-1b (moved from `ruum-api::limits` with the limiter, card PUBQ-2).
 
@@ -674,8 +785,8 @@ mod tests {
         let tenant = seed_tenant(&pool).await;
         let db1 = NodeId::new();
         let db2 = NodeId::new();
-        let server_a = PgPublicQueryLimiter::new(pool.clone());
-        let server_b = PgPublicQueryLimiter::new(pool.clone());
+        let server_a = PgPublicQueryLimiter::new(pool.clone(), TEST_VISITOR_KEY);
+        let server_b = PgPublicQueryLimiter::new(pool.clone(), TEST_VISITOR_KEY);
 
         let ip1: IpAddr = "203.0.113.10".parse().unwrap();
         let ip2: IpAddr = "203.0.113.11".parse().unwrap();
@@ -770,8 +881,8 @@ mod tests {
     async fn concurrent_requests_across_two_servers_never_exceed_limit(pool: PgPool) {
         let tenant = seed_tenant(&pool).await;
         let db = NodeId::new();
-        let server_a = Arc::new(PgPublicQueryLimiter::new(pool.clone()));
-        let server_b = Arc::new(PgPublicQueryLimiter::new(pool.clone()));
+        let server_a = Arc::new(PgPublicQueryLimiter::new(pool.clone(), TEST_VISITOR_KEY));
+        let server_b = Arc::new(PgPublicQueryLimiter::new(pool.clone(), TEST_VISITOR_KEY));
 
         let mut tasks = Vec::new();
         for i in 0..20u8 {
@@ -806,7 +917,7 @@ mod tests {
             .await
             .unwrap();
 
-        let limiter = PgPublicQueryLimiter::new(pool.clone());
+        let limiter = PgPublicQueryLimiter::new(pool.clone(), TEST_VISITOR_KEY);
         let db = NodeId::new();
         let ip: IpAddr = "203.0.113.50".parse().unwrap();
 
@@ -822,7 +933,7 @@ mod tests {
         );
 
         // Tenant B on a second replica (fresh local pre-filter) is completely unaffected by A.
-        let limiter_b = PgPublicQueryLimiter::new(pool.clone());
+        let limiter_b = PgPublicQueryLimiter::new(pool.clone(), TEST_VISITOR_KEY);
         assert!(
             run_call(&limiter_b, tenant_b, db, Some(ip), None, 1, 1)
                 .await

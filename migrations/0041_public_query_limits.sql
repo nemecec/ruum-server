@@ -5,9 +5,11 @@
 -- window together.
 --
 -- Privacy (design 21.2): `bucket_key` never stores a raw visitor IP address or user ID. Visitor
--- keys are domain-separated keyed/salted BLAKE3 digests (`ip:<32 hex>` over canonical IPv4 or
--- IPv6 /64 prefix, `u:<32 hex>` over user ID); database keys are `db:<node_id>`. Rows expire after
--- their 1-minute window and are deleted by `identity::sweep`.
+-- keys are domain-separated, tenant-scoped BLAKE3 digests keyed with a server secret derived from
+-- the signing key (`ip:<32 hex>` over canonical IPv4 or IPv6 /64 prefix, `u:<32 hex>` over user
+-- ID), so a reader of this table or of a backup cannot enumerate addresses back without that
+-- key; database keys are `db:<node_id>`. Rows expire after their 1-minute window and are deleted
+-- by `identity::sweep`.
 --
 -- Expand only (design 12.7, decision 42): one new tenant-scoped table with forced row-level
 -- security. The previous release does not read or write it.
