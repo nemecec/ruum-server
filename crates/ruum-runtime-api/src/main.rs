@@ -66,7 +66,21 @@ async fn run() -> Result<(), String> {
         "no caller network lookup: tokens are not checked against the network of the sandbox"
     );
     let core = HttpCore::new(&required("INTERNAL_URL")?).map_err(|e| e.to_string())?;
-    let rt = Arc::new(RuntimeApi::new(config, workload, user, Arc::new(core)));
+    let mut runtime = RuntimeApi::new(config, workload, user, Arc::new(core));
+    if let Some(key_path) = var("USER_TOKEN_KEY_FILE") {
+        let key = ruum_core::apps::workload_tokens::Ed25519Key::from_key_file(
+            &PathBuf::from(key_path),
+            "user token",
+        )
+        .map_err(|e| e.to_string())?;
+        runtime = runtime.with_user_signer(Arc::new(key));
+    } else {
+        tracing::warn!(
+            target: "ruum::runtime_api",
+            "no user token signing key configured: internal gateway app-to-app calls will return 503"
+        );
+    }
+    let rt = Arc::new(runtime);
     let listener = tokio::net::TcpListener::bind(&bind)
         .await
         .map_err(|e| format!("cannot listen on {bind}: {e}"))?;

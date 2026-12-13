@@ -218,12 +218,12 @@ pub mod gateway {
     use ruum_core::apps::store::{DeploymentState, Environment, GatewayMetricSlot};
     use ruum_core::authz::{ObjectRef, Role, SubjectRef};
     use ruum_core::identity::app_sign_in::wire::{
-        ActivateDomainAnswer, ActivateDomainQuery, AgentAnswer, AgentRequest, BrowserEventKind,
-        BrowserFieldValue, BrowserTelemetryRequest, BrowserTelemetryResponse, DeploymentInfo,
-        DeploymentQuery, EndSessionRequest, GatewayMetricsReport, LiveDeploymentInfo,
-        LiveDeploymentQuery, PREFIX, PartnerKeyInfo, PartnerKeyQuery, RedeemRequest,
-        RedeemResponse, STATIC_MISSING_HEADER, SessionInfo, SessionRequest, StaticFileLink,
-        StaticFileQuery, UpstreamAnswer, UpstreamQuery,
+        ActivateDomainAnswer, ActivateDomainQuery, AgentAnswer, AgentRequest, AppBindingQuery,
+        BrowserEventKind, BrowserFieldValue, BrowserTelemetryRequest, BrowserTelemetryResponse,
+        DeploymentInfo, DeploymentQuery, EndSessionRequest, GatewayMetricsReport,
+        LiveDeploymentInfo, LiveDeploymentQuery, PREFIX, PartnerKeyInfo, PartnerKeyQuery,
+        RedeemRequest, RedeemResponse, STATIC_MISSING_HEADER, SessionInfo, SessionRequest,
+        StaticFileLink, StaticFileQuery, UpstreamAnswer, UpstreamQuery,
     };
     use ruum_core::identity::app_sign_in::wire::{
         AppReportWire, ReportAppInfo, ReportAppQuery, ReportVisitWire,
@@ -267,6 +267,7 @@ pub mod gateway {
             .route(&format!("{PREFIX}/session/end"), post(end_session))
             .route(&format!("{PREFIX}/agent"), post(agent))
             .route(&format!("{PREFIX}/partner-key"), post(partner_key))
+            .route(&format!("{PREFIX}/app-binding"), post(app_binding))
             .route(&format!("{PREFIX}/upstream"), post(upstream))
             .route(&format!("{PREFIX}/static/file"), post(static_file))
             .route(&format!("{PREFIX}/telemetry"), post(telemetry))
@@ -1306,6 +1307,21 @@ pub mod gateway {
             Err(e) => failed("partner key", e),
         }
     }
+
+    /// `POST /internal/gateway/v1/app-binding` (card B-3b): verifies a short-lived `app_binding`
+    /// JWT presented at the gateway edge against the resolved tenant and target app, checks
+    /// revocation and SpiceDB `app_api_scope#call`, and logs the call in the target app's
+    /// telemetry.
+    async fn app_binding(State(s): State<AppState>, Json(q): Json<AppBindingQuery>) -> Response {
+        let svc = ruum_core::apps::runtime_api::RuntimeApiService::new(&s.services);
+        match svc
+            .verify_gateway_binding_token(q.tenant_id, q.app_id, &q.token)
+            .await
+        {
+            Ok(answer) => Json(answer).into_response(),
+            Err(e) => failed("app binding", e),
+        }
+    }
 }
 
 /// The internal API of the runtime API (card R-3; see the module docs). Every route checks the
@@ -1321,7 +1337,8 @@ pub mod runtime {
     use axum::routing::post;
     use futures::StreamExt;
     use ruum_core::apps::runtime_api::wire::{
-        Caller, Delegation, ExchangeQuery, HoldersQuery, PREFIX, ReadQuery, Refusal, TopicQuery,
+        ApiCallQuery, BindingTokenQuery, Caller, Delegation, ExchangeQuery, HoldersQuery, PREFIX,
+        ReadQuery, Refusal, TopicQuery,
     };
     use ruum_core::apps::runtime_api::{RuntimeApiService, internal_error, same_caller};
 
@@ -1378,6 +1395,8 @@ pub mod runtime {
             .route(&format!("{PREFIX}/content"), post(content))
             .route(&format!("{PREFIX}/children"), post(children))
             .route(&format!("{PREFIX}/topic"), post(topic))
+            .route(&format!("{PREFIX}/call"), post(call))
+            .route(&format!("{PREFIX}/binding-token"), post(binding_token))
             // Each request gets its own authz freshness floor (decision 0002-4), as the
             // gateway's routes do.
             .layer(axum::middleware::from_fn(request_freshness))
@@ -1516,6 +1535,43 @@ pub mod runtime {
         match s.topic(&q).await {
             Ok(a) => Json(a).into_response(),
             Err(e) => failed("runtime topic", &e),
+        }
+    }
+
+    /// `POST /internal/runtime/v1/call` (card B-3b + G-3): authorizes an app-to-app call
+    /// through the internal gateway. Caller and delegation come only from the token.
+    async fn call(
+        State(s): State<RuntimeApiService>,
+        headers: HeaderMap,
+        Json(mut q): Json<ApiCallQuery>,
+    ) -> Response {
+        let Some((c, d)) = authed(&s, &headers, &q.caller, true) else {
+            return unauthenticated();
+        };
+        q.caller = c;
+        q.delegation = d;
+        match s.call_api(&q).await {
+            Ok(a) => Json(a).into_response(),
+            Err(e) => failed("runtime call", &e),
+        }
+    }
+
+    /// `POST /internal/runtime/v1/binding-token` (card B-3b): mints a short-lived `app_binding`
+    /// JWT for calling an external HTTP API through the app gateway. Caller and delegation come
+    /// only from the token.
+    async fn binding_token(
+        State(s): State<RuntimeApiService>,
+        headers: HeaderMap,
+        Json(mut q): Json<BindingTokenQuery>,
+    ) -> Response {
+        let Some((c, d)) = authed(&s, &headers, &q.caller, true) else {
+            return unauthenticated();
+        };
+        q.caller = c;
+        q.delegation = d;
+        match s.issue_binding_token(&q).await {
+            Ok(a) => Json(a).into_response(),
+            Err(e) => failed("runtime binding token", &e),
         }
     }
 }

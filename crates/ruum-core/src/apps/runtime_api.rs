@@ -193,14 +193,16 @@ pub mod wire {
     #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
     pub struct ExchangeQuery {
         pub caller: Caller,
-        /// The user token's `sub` (a pairwise subject).
+        /// The user token's `sub` (a pairwise subject, or `app:<id>` when `actor == "app"`).
         pub sub: String,
-        /// `user` or `agent`: the runtime API refuses every other actor before it asks (the
-        /// actor rule is the runtime API's; an `agent` is mapped through `on_behalf_of`, any
-        /// other value as a person).
+        /// `user`, `agent`, or `app` (when the app has a `delegate: true` API binding and the
+        /// delegation chain has fewer than 3 hops; card B-3b + G-3).
         pub actor: String,
-        /// The user token's `on_behalf_of` (the user of an agent).
+        /// The user token's `on_behalf_of` (the user of an agent or calling app).
         pub on_behalf_of: Option<String>,
+        /// The user token's delegation `chain` (for `actor: app`; oldest first, at most 3).
+        #[serde(default)]
+        pub chain: Vec<String>,
         /// The user token's `jti`: the core grants one exchange per `jti` across every runtime
         /// API process and restart (Kimi review of run 14, R-3 finding 2).
         pub jti: String,
@@ -210,7 +212,7 @@ pub mod wire {
     #[serde(tag = "state", rename_all = "snake_case")]
     pub enum ExchangeAnswer {
         Granted {
-            /// The names of the bindings with `on_behalf_of_user`, sorted.
+            /// The names of the bindings with `on_behalf_of_user` or `delegate`, sorted.
             bindings: Vec<String>,
             /// The sealed user (see the module docs).
             user: Uuid,
@@ -219,7 +221,7 @@ pub mod wire {
             /// The delegated token, signed by the core with the workload key.
             access_token: String,
         },
-        /// No binding allows acting for the user.
+        /// No binding allows acting for the user (or delegation chain reached 3 hops).
         NoBinding,
         /// The token's subject is not a person (or agent) of the tenant.
         UnknownUser,
@@ -228,12 +230,76 @@ pub mod wire {
         Gone,
     }
 
-    /// What a delegated token allows: its bindings and its sealed user (and agent).
+    /// What a delegated token allows: its bindings, sealed user (and agent), and chain.
     #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
     pub struct Delegation {
         pub bindings: Vec<String>,
         pub user: Uuid,
         pub agent: Option<Uuid>,
+        #[serde(default)]
+        pub chain: Vec<String>,
+    }
+
+    /// `POST /call`: authorizes an internal gateway app-to-app call (card B-3b + G-3).
+    #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+    pub struct ApiCallQuery {
+        pub caller: Caller,
+        pub binding: String,
+        pub api: String,
+        #[serde(default)]
+        pub delegation: Option<Delegation>,
+    }
+
+    /// The answer of `POST /call`.
+    #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+    #[serde(tag = "state", rename_all = "snake_case")]
+    pub enum ApiCallAnswer {
+        Allowed {
+            target_app_id: NodeId,
+            target_deployment_id: Uuid,
+            tenant_slug: String,
+            api: String,
+            scopes: Vec<String>,
+            #[serde(default, skip_serializing_if = "Option::is_none")]
+            on_behalf_of: Option<String>,
+            #[serde(default, skip_serializing_if = "Vec::is_empty")]
+            chain: Vec<String>,
+            /// Sandbox upstream URL when resolved via `SandboxDirectory`; `None` when the
+            /// runtime API uses a fixed test upstream or no directory is configured.
+            #[serde(default, skip_serializing_if = "Option::is_none")]
+            upstream_url: Option<String>,
+            sandbox: bool,
+        },
+        Starting,
+        OverLimit,
+        NotRunning,
+        Denied,
+        Gone,
+    }
+
+    /// `POST /binding-token`: mints a short-lived `app_binding` token (card B-3b).
+    #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+    pub struct BindingTokenQuery {
+        pub caller: Caller,
+        pub binding: String,
+        #[serde(default)]
+        pub scopes: Option<Vec<String>>,
+        #[serde(default)]
+        pub delegation: Option<Delegation>,
+    }
+
+    /// The answer of `POST /binding-token`.
+    #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+    #[serde(tag = "state", rename_all = "snake_case")]
+    pub enum BindingTokenAnswer {
+        Issued {
+            access_token: String,
+            expires_in: i64,
+            api: String,
+            scopes: Vec<String>,
+        },
+        Denied,
+        Gone,
     }
 
     /// `POST /content` and `POST /children`.
@@ -479,6 +545,7 @@ pub fn admitted(cred: &Credential) -> (Caller, Option<Delegation>) {
                 bindings: d.bindings.clone(),
                 user: d.user,
                 agent: d.agent,
+                chain: d.chain.clone(),
             }),
         ),
     }
@@ -662,7 +729,13 @@ impl RuntimeApiService {
                 target_node_id: b.target_node_id,
                 // The manifest's names (`view`, `edit`), not the graph's relations.
                 role: b.role.map(|r| r.permission().to_string()),
-                address: None,
+                address: if b.kind == BindingKind::Api {
+                    b.api
+                        .as_deref()
+                        .map(|api| super::bindings::api_binding_address(&b.name, api))
+                } else {
+                    None
+                },
             })
             .collect();
         bindings.sort_by(|a, b| a.name.cmp(&b.name));
@@ -876,6 +949,7 @@ impl RuntimeApiService {
 
     /// `exchangeAppUserToken` (`POST /exchange`): see the module docs.
     pub async fn exchange(&self, q: &ExchangeQuery) -> Result<ExchangeAnswer> {
+        use crate::apps::runtime_tokens::{MAX_DELEGATION_HOPS, valid_chain_entry};
         let c = &q.caller;
         self.fresh(c.tenant_id).await?;
         let Some((_, dep)) = self.serving(c).await? else {
@@ -884,11 +958,35 @@ impl RuntimeApiService {
         if !self.first_exchange(c, &q.jti).await? {
             return Ok(ExchangeAnswer::Replayed);
         }
+        // Validate any incoming delegation chain (at most MAX_DELEGATION_HOPS entries).
+        if q.chain.len() > MAX_DELEGATION_HOPS || !q.chain.iter().all(|e| valid_chain_entry(e)) {
+            return Ok(ExchangeAnswer::NoBinding);
+        }
+        let is_app_actor = q.actor == "app";
+        if !matches!(q.actor.as_str(), "user" | "agent" | "app") {
+            return Ok(ExchangeAnswer::NoBinding);
+        }
+        // An `actor: app` token can only be exchanged for a `delegate: true` API binding and
+        // only when another hop will not exceed `MAX_DELEGATION_HOPS` (design 9.10; decision
+        // 0006-10; review R3).
+        let can_add_hop = q.chain.len() < MAX_DELEGATION_HOPS;
+        if is_app_actor && !can_add_hop {
+            return Ok(ExchangeAnswer::NoBinding);
+        }
         let mut bindings: Vec<String> = self
             .active_rows(c)
             .await?
             .into_iter()
-            .filter(|r| r.kind == BindingKind::Node && r.on_behalf_of_user)
+            .filter(|r| {
+                if !r.on_behalf_of_user {
+                    return false;
+                }
+                match r.kind {
+                    BindingKind::Node => !is_app_actor,
+                    BindingKind::Api => can_add_hop && !r.scopes.is_empty(),
+                    BindingKind::DatabaseBranch => false,
+                }
+            })
             .map(|r| r.name)
             .collect();
         bindings.sort();
@@ -905,6 +1003,13 @@ impl RuntimeApiService {
             match &q.on_behalf_of {
                 Some(u) => (u.as_str(), Some(q.sub.as_str())),
                 None => return Ok(ExchangeAnswer::UnknownUser),
+            }
+        } else if is_app_actor {
+            // Delegated app-to-app call: `on_behalf_of` carries the user's pairwise subject for
+            // this app (an app-actor call without `on_behalf_of` cannot be exchanged).
+            match &q.on_behalf_of {
+                Some(u) => (u.as_str(), None),
+                None => return Ok(ExchangeAnswer::NoBinding),
             }
         } else {
             (q.sub.as_str(), None)
@@ -923,8 +1028,13 @@ impl RuntimeApiService {
         let Some(issuer) = &self.s.workload_tokens else {
             return Err(Error::Internal("no workload token key".into()));
         };
+        let chain = if is_app_actor {
+            q.chain.clone()
+        } else {
+            Vec::new()
+        };
         let access_token = issuer
-            .sign_delegated(&workload_of(c), bindings.clone(), user, agent)?
+            .sign_delegated_with_chain(&workload_of(c), bindings.clone(), user, agent, chain)?
             .expose()
             .to_string();
         Ok(ExchangeAnswer::Granted {
@@ -1186,6 +1296,541 @@ impl RuntimeApiService {
             },
         )
     }
+
+    /// Checks whether `target` in `tenant` is a live, non-trashed, non-suspended web app and
+    /// returns its live deployment row and parsed live manifest.
+    async fn serving_target(
+        &self,
+        tenant: TenantId,
+        target: NodeId,
+    ) -> Result<Option<(AppRow, DeploymentRow, Value)>> {
+        let store = self.apps().store();
+        let Some(app) = store.get_app(tenant, target).await? else {
+            return Ok(None);
+        };
+        let Some(live_id) = app.live_deployment_id else {
+            return Ok(None);
+        };
+        let Some(dep) = store.get_deployment(tenant, target, live_id).await? else {
+            return Ok(None);
+        };
+        if dep.tenant_id != tenant
+            || dep.app_node_id != target
+            || dep.environment != RecordEnv::Live
+            || dep.state != DeploymentState::Live
+        {
+            return Ok(None);
+        }
+        let target_ctx = super::bindings::app_ctx(tenant, target);
+        match self.s.nodes.is_trashed(&target_ctx, target).await {
+            Ok(false) => {}
+            Ok(true) => return Ok(None),
+            Err(e) if is_not_found(&e) => return Ok(None),
+            Err(e) => return Err(e),
+        }
+        if let Some(t) = self.s.typed_nodes.get(tenant, target).await?
+            && matches!(
+                t.state,
+                ProviderState::Suspended | ProviderState::Deleted | ProviderState::Failed
+            )
+        {
+            return Ok(None);
+        }
+        let Some(manifest) = dep.manifest.clone() else {
+            return Ok(None);
+        };
+        Ok(Some((app, dep, manifest)))
+    }
+
+    /// Checks whether the delegated user (and agent, if any) may use `target`, and returns the
+    /// user's pairwise subject for `target`.
+    async fn delegated_target_subject(
+        &self,
+        tenant: TenantId,
+        caller_app: NodeId,
+        target: NodeId,
+        sealed_user: Uuid,
+        sealed_agent: Option<Uuid>,
+    ) -> Result<Option<String>> {
+        let key = self.s.tenant_keys.tenant_key(tenant).await?;
+        let user = UserId(open(&sealing_key(key.as_bytes(), caller_app, "user"), sealed_user));
+        // Design 9.10: the effective right is the user's right intersected with A's binding and
+        // B's API scopes. The user must hold `use` on the called app.
+        if !self
+            .s
+            .authz
+            .check(
+                &SubjectRef::user(user),
+                "use",
+                &ObjectRef::node(target),
+                None,
+            )
+            .await?
+        {
+            return Ok(None);
+        }
+        if let Some(sealed_agent) = sealed_agent {
+            let agent_id = AgentId(open(
+                &sealing_key(key.as_bytes(), caller_app, "agent"),
+                sealed_agent,
+            ));
+            let a = match self.s.agents.authenticate(tenant, agent_id).await {
+                Ok(a) if a.owner_id == user => a,
+                Ok(_) | Err(Error::Api(_)) => return Ok(None),
+                Err(e) => return Err(e),
+            };
+            let agent_ctx = Context {
+                tenant,
+                actor: Actor {
+                    actor: PrincipalRef {
+                        kind: PrincipalKind::Agent,
+                        id: PrincipalId(a.id.0),
+                    },
+                    on_behalf_of: Some(user),
+                },
+                scope: Some(a.scope.as_scope()),
+                idempotency_key: None,
+            };
+            if authz::require(
+                &*self.s.authz,
+                &*self.s.nodes,
+                &agent_ctx,
+                target,
+                Role::View,
+            )
+            .await
+            .is_err()
+            {
+                return Ok(None);
+            }
+        }
+        Ok(Some(pairwise(key.as_bytes(), target, user.0)))
+    }
+
+    /// Common authorization for an app-to-app API binding (`call_api` and `issue_binding_token`).
+    #[allow(clippy::too_many_arguments)]
+    async fn authorize_api_binding(
+        &self,
+        c: &Caller,
+        binding_name: &str,
+        expected_api: Option<&str>,
+        requested_scopes: Option<&[String]>,
+        delegation: Option<&Delegation>,
+        require_external: bool,
+    ) -> Result<std::result::Result<AuthorizedApiBinding, ApiAuthFailure>> {
+        use crate::apps::runtime_tokens::{MAX_DELEGATION_HOPS, valid_chain_entry};
+        self.fresh(c.tenant_id).await?;
+        if self.serving(c).await?.is_none() {
+            return Ok(Err(ApiAuthFailure::Gone));
+        }
+        let rows = self.active_rows(c).await?;
+        let Some(row) = rows.into_iter().find(|r| {
+            r.kind == BindingKind::Api
+                && r.name == binding_name
+                && expected_api.is_none_or(|a| r.api.as_deref() == Some(a))
+        }) else {
+            return Ok(Err(ApiAuthFailure::Denied));
+        };
+        let Some(api_name) = row.api.clone() else {
+            return Ok(Err(ApiAuthFailure::Denied));
+        };
+        if row.scopes.is_empty() {
+            return Ok(Err(ApiAuthFailure::Denied));
+        }
+        let target = row.target_node_id;
+        let Some((_, target_dep, manifest)) = self.serving_target(c.tenant_id, target).await? else {
+            return Ok(Err(ApiAuthFailure::Denied));
+        };
+        let Some(manifest_api) = super::apis::find_manifest_api(&manifest, &api_name) else {
+            return Ok(Err(ApiAuthFailure::Denied));
+        };
+        let api_ok = if require_external {
+            manifest_api.allows_external_binding_tokens()
+        } else {
+            manifest_api.allows_app_bindings()
+        };
+        if !api_ok {
+            return Ok(Err(ApiAuthFailure::Denied));
+        }
+        // Candidate scopes: intersection of the active binding row's scopes and the called app's
+        // live manifest scopes.
+        let live_scopes: std::collections::BTreeSet<&str> =
+            manifest_api.scopes.iter().map(String::as_str).collect();
+        let granted: Vec<String> = row
+            .scopes
+            .iter()
+            .filter(|s| live_scopes.contains(s.as_str()))
+            .cloned()
+            .collect();
+        let candidates: Vec<String> = match requested_scopes {
+            Some(req) => {
+                if req.is_empty() || req.len() > 50 {
+                    return Ok(Err(ApiAuthFailure::Denied));
+                }
+                let mut seen = std::collections::BTreeSet::new();
+                let mut narrowed = Vec::with_capacity(req.len());
+                for s in req {
+                    if !super::apis::valid_scope_name(s) || !granted.contains(s) {
+                        return Ok(Err(ApiAuthFailure::Denied));
+                    }
+                    if seen.insert(s.as_str()) {
+                        narrowed.push(s.clone());
+                    }
+                }
+                narrowed
+            }
+            None => granted,
+        };
+        if candidates.is_empty() {
+            return Ok(Err(ApiAuthFailure::Denied));
+        }
+        // Every scope must also pass SpiceDB `app_api_scope:<target>/<api>/<scope|>#call@app:<principal>`.
+        let mut effective = Vec::with_capacity(candidates.len());
+        for s in &candidates {
+            let allowed = self
+                .s
+                .authz
+                .check(
+                    &app_subject(c.principal),
+                    "call",
+                    &super::bindings::api_scope_object(target, &api_name, s),
+                    None,
+                )
+                .await?;
+            if allowed {
+                effective.push(s.clone());
+            } else if requested_scopes.is_some() {
+                // Explicit subset request: if any requested scope is revoked in the graph, refuse.
+                return Ok(Err(ApiAuthFailure::Denied));
+            }
+        }
+        if effective.is_empty() {
+            return Ok(Err(ApiAuthFailure::Denied));
+        }
+        // Delegation check (design 9.10, max 3 hops).
+        let (on_behalf_of, chain, sealed_user, sealed_agent) = match delegation {
+            None => (None, Vec::new(), None, None),
+            Some(d) => {
+                if !row.on_behalf_of_user
+                    || !d.bindings.iter().any(|b| b == &row.name)
+                    || d.chain.len() >= MAX_DELEGATION_HOPS
+                    || !d.chain.iter().all(|e| valid_chain_entry(e))
+                {
+                    return Ok(Err(ApiAuthFailure::Denied));
+                }
+                let Some(obo) = self
+                    .delegated_target_subject(c.tenant_id, c.app_id, target, d.user, d.agent)
+                    .await?
+                else {
+                    return Ok(Err(ApiAuthFailure::Denied));
+                };
+                let mut next_chain = d.chain.clone();
+                next_chain.push(format!("app:{}", c.app_id.0));
+                (Some(obo), next_chain, Some(d.user), d.agent)
+            }
+        };
+        let tenant_slug = self
+            .apps()
+            .store()
+            .tenant_settings(c.tenant_id)
+            .await?
+            .map(|t| t.slug)
+            .unwrap_or_default();
+        Ok(Ok(AuthorizedApiBinding {
+            binding_id: row.id,
+            target_app_id: target,
+            target_deployment_id: target_dep.id,
+            target_sandbox: super::sandboxes::is_sandbox(target_dep.manifest.as_ref()),
+            tenant_slug,
+            api: api_name,
+            scopes: effective,
+            on_behalf_of,
+            chain,
+            sealed_user,
+            sealed_agent,
+        }))
+    }
+
+    /// `POST /internal/runtime/v1/call` (card B-3b + G-3): authorizes an internal gateway call,
+    /// resolves the called app's sandbox upstream if configured, and logs the call as the calling
+    /// app in the called app's telemetry.
+    pub async fn call_api(&self, q: &ApiCallQuery) -> Result<ApiCallAnswer> {
+        use crate::identity::app_sign_in::wire::{UpstreamAnswer, UpstreamQuery};
+        use crate::runtime::Environment as RuntimeEnv;
+        use crate::telemetry::SourceIdentity;
+        let auth = match self
+            .authorize_api_binding(
+                &q.caller,
+                &q.binding,
+                Some(&q.api),
+                None,
+                q.delegation.as_ref(),
+                false,
+            )
+            .await?
+        {
+            Ok(a) => a,
+            Err(ApiAuthFailure::Gone) => return Ok(ApiCallAnswer::Gone),
+            Err(ApiAuthFailure::Denied) => return Ok(ApiCallAnswer::Denied),
+        };
+        let upstream_url = if auth.target_sandbox {
+            match &self.s.sandboxes {
+                Some(dir) => {
+                    match dir
+                        .upstream(&UpstreamQuery {
+                            tenant_id: q.caller.tenant_id,
+                            app_id: auth.target_app_id,
+                            deployment_id: auth.target_deployment_id,
+                            environment: AppEnv::Live,
+                        })
+                        .await?
+                    {
+                        UpstreamAnswer::Ready { url } => Some(url),
+                        UpstreamAnswer::Starting => return Ok(ApiCallAnswer::Starting),
+                        UpstreamAnswer::OverLimit => return Ok(ApiCallAnswer::OverLimit),
+                        UpstreamAnswer::NotRunning | UpstreamAnswer::Crashed => {
+                            return Ok(ApiCallAnswer::NotRunning);
+                        }
+                    }
+                }
+                None => None,
+            }
+        } else {
+            None
+        };
+        // Record the call in the called app's telemetry attributed to the calling app (actor).
+        let target_id = SourceIdentity {
+            tenant: q.caller.tenant_id,
+            app: auth.target_app_id,
+            deployment: auth.target_deployment_id,
+            environment: RuntimeEnv::Live,
+        };
+        if let Err(e) = self
+            .s
+            .telemetry
+            .record_app_api_call(
+                target_id,
+                q.caller.app_id,
+                q.caller.principal,
+                &auth.api,
+                &auth.scopes,
+                auth.on_behalf_of.as_deref(),
+                &auth.chain,
+                "internal_gateway",
+            )
+            .await
+        {
+            tracing::warn!(
+                target: "ruum::runtime_api",
+                tenant = %q.caller.tenant_id,
+                target_app = %auth.target_app_id,
+                error = %e,
+                "could not write app API call telemetry log"
+            );
+        }
+        Ok(ApiCallAnswer::Allowed {
+            target_app_id: auth.target_app_id,
+            target_deployment_id: auth.target_deployment_id,
+            tenant_slug: auth.tenant_slug,
+            api: auth.api,
+            scopes: auth.scopes,
+            on_behalf_of: auth.on_behalf_of,
+            chain: auth.chain,
+            upstream_url,
+            sandbox: auth.target_sandbox,
+        })
+    }
+
+    /// `POST /internal/runtime/v1/binding-token` (card B-3b): mints a short-lived (`60 s`)
+    /// `app_binding` JWT for calling a bound external HTTP API through the app gateway.
+    pub async fn issue_binding_token(&self, q: &BindingTokenQuery) -> Result<BindingTokenAnswer> {
+        use crate::apps::runtime_tokens::{BINDING_TOKEN_SECONDS, BindingTokenClaims};
+        let auth = match self
+            .authorize_api_binding(
+                &q.caller,
+                &q.binding,
+                None,
+                q.scopes.as_deref(),
+                q.delegation.as_ref(),
+                true,
+            )
+            .await?
+        {
+            Ok(a) => a,
+            Err(ApiAuthFailure::Gone) => return Ok(BindingTokenAnswer::Gone),
+            Err(ApiAuthFailure::Denied) => return Ok(BindingTokenAnswer::Denied),
+        };
+        let Some(issuer) = &self.s.workload_tokens else {
+            return Err(Error::Internal("no workload token key".into()));
+        };
+        let claims = BindingTokenClaims::new(
+            issuer.issuer(),
+            &workload_of(&q.caller),
+            auth.target_app_id,
+            auth.binding_id,
+            auth.api.clone(),
+            auth.scopes.clone(),
+            auth.sealed_user,
+            auth.sealed_agent,
+            auth.chain,
+        );
+        let token = issuer.sign_binding_token(&claims)?.expose().to_string();
+        Ok(BindingTokenAnswer::Issued {
+            access_token: token,
+            expires_in: BINDING_TOKEN_SECONDS,
+            api: auth.api,
+            scopes: auth.scopes,
+        })
+    }
+
+    /// `POST /internal/gateway/v1/app-binding` (card B-3b): verifies a short-lived `app_binding`
+    /// JWT at the gateway edge against `(tenant, target_app)` — checking signature, expiry,
+    /// tenant, target app, caller serving state, live binding revocation, target live API and
+    /// scopes (including SpiceDB `app_api_scope#call`), and delegation — and logs the call as the
+    /// calling app in the called app's telemetry.
+    pub async fn verify_gateway_binding_token(
+        &self,
+        tenant: TenantId,
+        target_app: NodeId,
+        token: &str,
+    ) -> Result<crate::identity::app_sign_in::wire::AppBindingAnswer> {
+        use crate::apps::runtime_tokens::MAX_DELEGATION_HOPS;
+        use crate::identity::app_sign_in::wire::{AppBindingAnswer, AppBindingInfo};
+        use crate::runtime::Environment as RuntimeEnv;
+        use crate::telemetry::SourceIdentity;
+        let Some(issuer) = &self.s.workload_tokens else {
+            return Ok(AppBindingAnswer::Unauthorized);
+        };
+        let Ok(bt) = issuer.verify_binding_token(token) else {
+            return Ok(AppBindingAnswer::Unauthorized);
+        };
+        // Tenant and target app isolation: cross-tenant or wrong-app tokens are refused 401.
+        if bt.caller.tenant != tenant || bt.target_app != target_app {
+            return Ok(AppBindingAnswer::Unauthorized);
+        }
+        self.fresh(tenant).await?;
+        let caller = caller_of(&bt.caller);
+        if self.serving(&caller).await?.is_none() {
+            return Ok(AppBindingAnswer::Unauthorized);
+        }
+        // Check that the binding row is still active (revocation check).
+        let rows = self.active_rows(&caller).await?;
+        let Some(row) = rows.into_iter().find(|r| {
+            r.id == bt.binding_id
+                && r.kind == BindingKind::Api
+                && r.target_node_id == target_app
+                && r.api.as_deref() == Some(bt.api.as_str())
+        }) else {
+            return Ok(AppBindingAnswer::Forbidden);
+        };
+        let Some((_, target_dep, manifest)) = self.serving_target(tenant, target_app).await? else {
+            return Ok(AppBindingAnswer::Forbidden);
+        };
+        let Some(manifest_api) = super::apis::find_manifest_api(&manifest, &bt.api) else {
+            return Ok(AppBindingAnswer::Forbidden);
+        };
+        if !manifest_api.allows_external_binding_tokens() {
+            return Ok(AppBindingAnswer::Forbidden);
+        }
+        let live_scopes: std::collections::BTreeSet<&str> =
+            manifest_api.scopes.iter().map(String::as_str).collect();
+        for scope in &bt.scopes {
+            if !row.scopes.contains(scope) || !live_scopes.contains(scope.as_str()) {
+                return Ok(AppBindingAnswer::Forbidden);
+            }
+            if !self
+                .s
+                .authz
+                .check(
+                    &app_subject(bt.caller.principal),
+                    "call",
+                    &super::bindings::api_scope_object(target_app, &bt.api, scope),
+                    None,
+                )
+                .await?
+            {
+                return Ok(AppBindingAnswer::Forbidden);
+            }
+        }
+        let on_behalf_of = match bt.user {
+            None => None,
+            Some(sealed_user) => {
+                if !row.on_behalf_of_user || bt.chain.len() > MAX_DELEGATION_HOPS {
+                    return Ok(AppBindingAnswer::Forbidden);
+                }
+                match self
+                    .delegated_target_subject(
+                        tenant,
+                        bt.caller.app,
+                        target_app,
+                        sealed_user,
+                        bt.agent,
+                    )
+                    .await?
+                {
+                    Some(obo) => Some(obo),
+                    None => return Ok(AppBindingAnswer::Forbidden),
+                }
+            }
+        };
+        let target_id = SourceIdentity {
+            tenant,
+            app: target_app,
+            deployment: target_dep.id,
+            environment: RuntimeEnv::Live,
+        };
+        if let Err(e) = self
+            .s
+            .telemetry
+            .record_app_api_call(
+                target_id,
+                bt.caller.app,
+                bt.caller.principal,
+                &bt.api,
+                &bt.scopes,
+                on_behalf_of.as_deref(),
+                &bt.chain,
+                "gateway",
+            )
+            .await
+        {
+            tracing::warn!(
+                target: "ruum::gateway_api",
+                tenant = %tenant,
+                target_app = %target_app,
+                error = %e,
+                "could not write gateway app API call telemetry log"
+            );
+        }
+        Ok(AppBindingAnswer::Allowed(AppBindingInfo {
+            caller_principal: bt.caller.principal,
+            caller_app_id: bt.caller.app,
+            api: bt.api,
+            scopes: bt.scopes,
+            on_behalf_of,
+            chain: bt.chain,
+            expires_at: bt.exp,
+        }))
+    }
+}
+
+enum ApiAuthFailure {
+    Gone,
+    Denied,
+}
+
+struct AuthorizedApiBinding {
+    binding_id: Uuid,
+    target_app_id: NodeId,
+    target_deployment_id: Uuid,
+    target_sandbox: bool,
+    tenant_slug: String,
+    api: String,
+    scopes: Vec<String>,
+    on_behalf_of: Option<String>,
+    chain: Vec<String>,
+    sealed_user: Option<Uuid>,
+    sealed_agent: Option<Uuid>,
 }
 
 /// `500` of an internal route: logged without values.

@@ -647,6 +647,60 @@ pub mod wire {
         pub receipt_token: Option<String>,
     }
 
+    /// `POST /app-binding`: checks a short-lived `app_binding` token (`typ: app_binding`, card
+    /// B-3b) presented at the gateway edge against the called app `(tenant_id, app_id)`.
+    #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+    pub struct AppBindingQuery {
+        pub tenant_id: TenantId,
+        pub app_id: NodeId,
+        /// The raw `Authorization: Bearer` JWT (`typ: app_binding`). Never logged.
+        pub token: String,
+    }
+
+    impl std::fmt::Debug for AppBindingQuery {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.debug_struct("AppBindingQuery")
+                .field("tenant_id", &self.tenant_id)
+                .field("app_id", &self.app_id)
+                .field("token", &"[redacted]")
+                .finish()
+        }
+    }
+
+    /// Verified metadata of an app-to-app API binding call at the gateway edge (card B-3b).
+    #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+    pub struct AppBindingInfo {
+        /// Calling principal UUID (live app node ID or preview deployment ID).
+        pub caller_principal: Uuid,
+        /// Calling app node ID.
+        pub caller_app_id: NodeId,
+        /// Declared API name on the called app.
+        pub api: String,
+        /// Verified effective scopes (non-empty).
+        pub scopes: Vec<String>,
+        /// Pairwise user subject for the called app, when delegated.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub on_behalf_of: Option<String>,
+        /// Delegation chain (oldest first, at most 3), when delegated.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        pub chain: Vec<String>,
+        /// Token expiry timestamp as Unix seconds (UTC).
+        pub expires_at: i64,
+    }
+
+    /// The answer of `POST /app-binding`.
+    #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+    #[serde(tag = "state", rename_all = "snake_case")]
+    pub enum AppBindingAnswer {
+        Allowed(AppBindingInfo),
+        /// Invalid signature, wrong `typ`/`iss`/`aud`/`tid`, expired token, or caller no longer
+        /// serving (`401`).
+        Unauthorized,
+        /// Binding revoked, scope revoked/dropped, delegation not allowed, chain full, or API no
+        /// longer external+http (`403`).
+        Forbidden,
+    }
+
     /// `POST /partner-key`: resolves the state of a partner API key that the gateway found through
     /// the narrow lookup `ruum_partner_key_lookup` (card B-3a).
     #[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]

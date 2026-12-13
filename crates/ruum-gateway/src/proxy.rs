@@ -444,7 +444,10 @@ pub fn is_websocket_upgrade(method: &Method, headers: &HeaderMap) -> bool {
 pub fn websocket_origin_ok(headers: &HeaderMap, host: &str, visitor: &Visitor) -> bool {
     let mut all = headers.get_all(header::ORIGIN).iter();
     match (all.next(), all.next()) {
-        (None, _) => matches!(visitor, Visitor::Agent { .. } | Visitor::Partner { .. }),
+        (None, _) => matches!(
+            visitor,
+            Visitor::Agent { .. } | Visitor::Partner { .. } | Visitor::App { .. }
+        ),
         (Some(v), None) => v
             .to_str()
             .map(|o| o.eq_ignore_ascii_case(&format!("https://{host}")))

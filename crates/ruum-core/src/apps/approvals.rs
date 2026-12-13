@@ -1050,6 +1050,36 @@ impl AppService {
                     return Err(needs_database_manage());
                 }
             }
+            // Card B-3b: an agent's publish that adds an API binding requires the human approver
+            // to be allowed to grant that API binding (`manage` on the called app, or an active
+            // holder of the called API's `granted_by` role).
+            if let Some(added) = a.changes.get("bindings_added").and_then(Value::as_array) {
+                for b in added {
+                    if b.get("kind").and_then(Value::as_str) != Some("api") {
+                        continue;
+                    }
+                    let Some(target) = b
+                        .get("target_node_id")
+                        .and_then(Value::as_str)
+                        .and_then(|s| Uuid::parse_str(s).ok())
+                        .map(NodeId)
+                    else {
+                        return Err(super::bindings::binding_not_allowed(
+                            b.get("name").and_then(Value::as_str).unwrap_or_default(),
+                        ));
+                    };
+                    let Some(api) = b.get("api").and_then(Value::as_str) else {
+                        return Err(super::bindings::binding_not_allowed(
+                            b.get("name").and_then(Value::as_str).unwrap_or_default(),
+                        ));
+                    };
+                    if !self.can_approve_api_binding(ctx, target, api).await? {
+                        return Err(super::bindings::binding_not_allowed(
+                            b.get("name").and_then(Value::as_str).unwrap_or_default(),
+                        ));
+                    }
+                }
+            }
         }
         if node.trashed_at.is_some() {
             return Err(Error::Api(

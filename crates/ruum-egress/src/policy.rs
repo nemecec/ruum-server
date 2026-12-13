@@ -168,6 +168,16 @@ impl EgressPolicy for MemoryPolicy {
         if !self.ports.contains(&port) {
             return Err(DenyReason::Port);
         }
+        // `ruum.internal` and `*.ruum.internal` belong strictly to the runtime API / internal
+        // gateway, never to the egress proxy (card B-3b + G-3).
+        if let Host::Name(name) = host {
+            let bare = name.trim_end_matches('.');
+            if bare.eq_ignore_ascii_case("ruum.internal")
+                || bare.to_ascii_lowercase().ends_with(".ruum.internal")
+            {
+                return Err(DenyReason::Address);
+            }
+        }
         // The registration as it is now: a DELETE or a new allow-list applies at once.
         let Some(entry) = self.current(&who.network) else {
             return Err(DenyReason::UnknownSource);
@@ -273,5 +283,84 @@ impl EgressPolicy for MemoryPolicy {
     fn unregister(&self, id: &str) {
         let mut g = self.entries.write().unwrap_or_else(|p| p.into_inner());
         g.retain(|e| &*e.id != id);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::api::Environment;
+    use std::net::Ipv4Addr;
+    use uuid::Uuid;
+
+    fn identity() -> WorkloadIdentity {
+        WorkloadIdentity {
+            tenant: Uuid::now_v7(),
+            app: Uuid::now_v7(),
+            deployment: Uuid::now_v7(),
+            environment: Environment::Live,
+        }
+    }
+
+    /// Card B-3b + G-3: a calling app cannot reach a called app's subnet or any
+    /// `ruum.internal` / `*.ruum.internal` name directly through `ruum-egress`.
+    #[test]
+    fn apps_cannot_reach_other_apps_or_internal_gateway_through_egress() {
+        let policy = MemoryPolicy::new(DenyList::default(), vec![80, 443], LimitConfig::default(), 16);
+        policy
+            .register(
+                "app-a",
+                &NetworkRegistration {
+                    subnet: "172.30.1.0/24".into(),
+                    identity: identity(),
+                    allow: None,
+                    limits: None,
+                },
+            )
+            .unwrap();
+        policy
+            .register(
+                "app-b",
+                &NetworkRegistration {
+                    subnet: "172.30.2.0/24".into(),
+                    identity: identity(),
+                    allow: None,
+                    limits: None,
+                },
+            )
+            .unwrap();
+
+        let caller = policy
+            .identify(IpAddr::V4(Ipv4Addr::new(172, 30, 1, 5)))
+            .expect("app-a identified");
+
+        // Direct IP of app-b is refused.
+        assert_eq!(
+            policy.decide(
+                &caller,
+                &Host::Ip(IpAddr::V4(Ipv4Addr::new(172, 30, 2, 10))),
+                80,
+                &[IpAddr::V4(Ipv4Addr::new(172, 30, 2, 10))],
+            ),
+            Decision::Deny(DenyReason::Address)
+        );
+        // `ruum.internal` and `<binding>.<api>.ruum.internal` are refused before DNS.
+        for host in [
+            "ruum.internal",
+            "orders.api.ruum.internal",
+            "ORDERS.API.RUUM.INTERNAL.",
+        ] {
+            assert_eq!(
+                policy.precheck(&caller, &Host::Name(host.into()), 80),
+                Err(DenyReason::Address),
+                "{host} must be refused by egress precheck"
+            );
+        }
+        // Positive control: a normal public host and IP pass.
+        let public = IpAddr::V4(Ipv4Addr::new(93, 184, 216, 34));
+        assert_eq!(
+            policy.decide(&caller, &Host::Name("example.com".into()), 443, &[public]),
+            Decision::Allow(public)
+        );
     }
 }

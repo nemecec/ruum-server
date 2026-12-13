@@ -10,10 +10,10 @@
 use async_trait::async_trait;
 use ruum_core::identity::app_sign_in::AppBinding;
 use ruum_core::identity::app_sign_in::wire::{
-    ActivateDomainAnswer, ActivateDomainQuery, AgentAnswer, AgentRequest, DeploymentInfo,
-    DeploymentQuery, EndSessionRequest, GatewayMetricsReport, LiveDeploymentInfo,
-    LiveDeploymentQuery, PREFIX, PartnerKeyInfo, PartnerKeyQuery, RedeemRequest, RedeemResponse,
-    SessionInfo, SessionRequest,
+    ActivateDomainAnswer, ActivateDomainQuery, AgentAnswer, AgentRequest, AppBindingAnswer,
+    AppBindingQuery, DeploymentInfo, DeploymentQuery, EndSessionRequest, GatewayMetricsReport,
+    LiveDeploymentInfo, LiveDeploymentQuery, PREFIX, PartnerKeyInfo, PartnerKeyQuery,
+    RedeemRequest, RedeemResponse, SessionInfo, SessionRequest,
 };
 use ruum_core::{NodeId, TenantId};
 use std::collections::HashMap;
@@ -48,6 +48,13 @@ pub trait CoreApi: Send + Sync {
     async fn end_session(&self, r: &EndSessionRequest) -> CoreResult<()>;
     async fn agent(&self, r: &AgentRequest) -> CoreResult<AgentAnswer>;
     async fn partner_key(&self, q: &PartnerKeyQuery) -> CoreResult<Option<PartnerKeyInfo>>;
+
+    /// Verifies a short-lived `app_binding` token against the resolved `(tenant_id, app_id)`
+    /// (card B-3b).
+    async fn app_binding(&self, q: &AppBindingQuery) -> CoreResult<AppBindingAnswer> {
+        let _ = q;
+        Ok(AppBindingAnswer::Unauthorized)
+    }
 
     /// The live serving deployment and tenant slug of an app resolved from a custom domain
     /// (card W-5).
@@ -179,6 +186,13 @@ impl CoreApi for HttpCore {
     async fn partner_key(&self, q: &PartnerKeyQuery) -> CoreResult<Option<PartnerKeyInfo>> {
         let r = self.post("/partner-key", q).await?;
         Self::json_or_none("/partner-key", r, reqwest::StatusCode::NOT_FOUND).await
+    }
+
+    async fn app_binding(&self, q: &AppBindingQuery) -> CoreResult<AppBindingAnswer> {
+        let r = self.post("/app-binding", q).await?;
+        Self::json_or_none("/app-binding", r, reqwest::StatusCode::NOT_FOUND)
+            .await?
+            .ok_or_else(|| CoreError("/app-binding: no answer".into()))
     }
 
     async fn live_deployment(
@@ -502,6 +516,12 @@ impl CoreCache {
     pub fn invalidate_app_partner_keys(&self, tenant: TenantId, app: NodeId) {
         self.partner_keys
             .invalidate(|(t, a, _)| *t == tenant && *a == app);
+    }
+
+    /// Verifies a short-lived `app_binding` token directly with the core (uncached so
+    /// revocations take effect immediately and every call is logged in telemetry; card B-3b).
+    pub async fn app_binding(&self, q: &AppBindingQuery) -> CoreResult<AppBindingAnswer> {
+        self.inner.app_binding(q).await
     }
 
     pub async fn redeem(&self, r: &RedeemRequest) -> CoreResult<Option<RedeemResponse>> {

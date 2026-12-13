@@ -104,6 +104,7 @@ pub struct World {
     pub state: AppState,
     pub issuer: Arc<WorkloadTokenIssuer>,
     pub users: Arc<UserTokenSigner>,
+    pub user_signer: Arc<ruum_core::apps::workload_tokens::Ed25519Key>,
     pub rt: Arc<RuntimeApi>,
     pub runtime: SocketAddr,
     pub platform: SocketAddr,
@@ -143,6 +144,12 @@ pub fn manifest(bindings: &[String], extra: &str) -> String {
         "runtime: static\nroles:\n  member:\n    description: Member\n    default: true\n  \
          approver:\n    description: Approver\n",
     );
+    if !extra.contains("apis:") {
+        m.push_str(
+            "apis:\n  api:\n    visibility: external\n    protocol: http\n    spec: events.yaml\n    \
+             scopes: [\"read\", \"write\"]\n    preview_scopes: [\"read\"]\n",
+        );
+    }
     if !bindings.is_empty() {
         m.push_str("bindings:\n");
         for b in bindings {
@@ -173,7 +180,14 @@ impl World {
             state.clone(),
             ruum_api::internal::TlsAskConfig::for_content_url("https://content.ruumapps.net", 20),
         );
-        let users = Arc::new(UserTokenSigner::generate(ISSUER));
+        let user_seed = ruum_core::identity::secret::random_bytes();
+        let users = Arc::new(
+            UserTokenSigner::from_seed(ISSUER, user_seed).map_err(|e| failed("user signer", e))?,
+        );
+        let user_signer = Arc::new(
+            ruum_core::apps::workload_tokens::Ed25519Key::from_seed(user_seed)
+                .map_err(|e| failed("user key", e))?,
+        );
         let mut config = Config::new(ISSUER, INTERNAL_HOST);
         if let Some(c) = opts.caps {
             config.caps = c;
@@ -184,7 +198,8 @@ impl World {
             KeySet::from_jwks(&issuer.jwks()).map_err(|e| failed("workload keys", e))?,
             KeySet::from_jwks(&users.jwks()).map_err(|e| failed("user keys", e))?,
             Arc::new(core),
-        );
+        )
+        .with_user_signer(user_signer.clone());
         if let Some(n) = opts.network {
             rt = rt.with_network(n);
         }
@@ -208,6 +223,7 @@ impl World {
             state,
             issuer,
             users,
+            user_signer,
             rt,
             runtime,
             platform,
@@ -562,7 +578,7 @@ impl World {
         }
     }
 
-    /// A guest of the app's tenant with `edit` on the app node.
+    /// A guest of the app's tenant with `edit` on every seeded app of that tenant.
     pub async fn visitor(&self, seed: &AppSeed) -> WorldResult<UserId> {
         let user = self.person("visitor").await?;
         self.state
@@ -571,7 +587,22 @@ impl World {
             .add_guest_from_email_grant(seed.tenant, user, serde_json::json!({ "via": "r3" }))
             .await
             .map_err(|e| failed("a guest", e))?;
-        self.grant(user, seed.app, Role::Edit).await?;
+        let tenant_apps: Vec<NodeId> = {
+            let s = self.seeds.lock().expect("seeds");
+            let mut ids: Vec<NodeId> = s
+                .apps
+                .values()
+                .filter(|a| a.tenant == seed.tenant)
+                .map(|a| a.app)
+                .collect();
+            if !ids.contains(&seed.app) {
+                ids.push(seed.app);
+            }
+            ids
+        };
+        for app_id in tenant_apps {
+            self.grant(user, app_id, Role::Edit).await?;
+        }
         Ok(user)
     }
 
@@ -659,6 +690,7 @@ impl World {
             actor,
             name: None,
             on_behalf_of: None,
+            chain: None,
             roles,
             api: None,
             scopes: None,
@@ -738,12 +770,15 @@ impl World {
     pub async fn second_runtime(&self) -> WorldResult<SocketAddr> {
         let core =
             HttpCore::new(&format!("http://{}", self.internal)).map_err(|e| failed("core", e))?;
-        let rt = Arc::new(RuntimeApi::new(
-            Config::new(ISSUER, INTERNAL_HOST),
-            KeySet::from_jwks(&self.issuer.jwks()).map_err(|e| failed("workload keys", e))?,
-            KeySet::from_jwks(&self.users.jwks()).map_err(|e| failed("user keys", e))?,
-            Arc::new(core),
-        ));
+        let rt = Arc::new(
+            RuntimeApi::new(
+                Config::new(ISSUER, INTERNAL_HOST),
+                KeySet::from_jwks(&self.issuer.jwks()).map_err(|e| failed("workload keys", e))?,
+                KeySet::from_jwks(&self.users.jwks()).map_err(|e| failed("user keys", e))?,
+                Arc::new(core),
+            )
+            .with_user_signer(self.user_signer.clone()),
+        );
         let l = listen().await;
         let addr = l.local_addr().map_err(|e| failed("addr", e))?;
         self.tasks
@@ -866,6 +901,10 @@ impl RuntimeApiWorld for World {
     }
 
     async fn set_upstream(&self, app: &RtApp, url: &str) -> WorldResult<()> {
+        let app_id = Uuid::parse_str(&app.id)
+            .map(NodeId)
+            .map_err(|e| failed("app id", e))?;
+        self.rt.upstreams.set(app_id, url);
         self.seeds
             .lock()
             .expect("seeds")

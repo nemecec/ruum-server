@@ -955,6 +955,7 @@ async fn the_exchange_rules() {
             actor: "user",
             name: None,
             on_behalf_of: None,
+            chain: None,
             roles: vec![],
             api: None,
             scopes: None,
@@ -979,6 +980,7 @@ async fn the_exchange_rules() {
             actor: "user",
             name: None,
             on_behalf_of: None,
+            chain: None,
             roles: vec![],
             api: None,
             scopes: None,
@@ -1073,6 +1075,7 @@ async fn the_exchange_rules() {
             actor: "user",
             name: None,
             on_behalf_of: None,
+            chain: None,
             roles: vec![],
             api: None,
             scopes: None,
@@ -1339,4 +1342,284 @@ async fn headers_never_choose_the_tenant() {
     // The headers do not stop globex's own reads either.
     assert_eq!(w.send(with_headers(&mine)).await.unwrap().status, 200);
     let _ = sg;
+}
+
+/// Cards B-3b + G-3: internal gateway strips `Authorization` and forged `Ruum-*`/`Ruum_*`
+/// headers, logs the call as the calling app in the called app's telemetry, refuses wrong API,
+/// unbound host, revoked binding, missing SpiceDB tuple, and expired workload token.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn internal_gateway_enforces_binding_revocation_headers_and_logs_telemetry() {
+    use ruum_core::telemetry::query::{LogOrigin, LogQuery};
+    use ruum_core::telemetry::{ATTR_ACTOR, ATTR_API, ATTR_CALLER_APP, StoredValue};
+    use ruum_testkit::gateway::Echo;
+
+    let w = World::new().await.unwrap();
+    let echo = Echo::start().await;
+    let b = w.seed_app("acme", "orchard", &[]).await.unwrap();
+    w.set_upstream(&b, &echo.url).await.unwrap();
+    let a = w
+        .seed_app(
+            "acme",
+            "garden",
+            &[Binding {
+                name: "orders".into(),
+                kind: BindingKind::App {
+                    app_slug: "orchard".into(),
+                    api: "api".into(),
+                    tenant_slug: None,
+                },
+                on_behalf_of_user: false,
+                delegate: false,
+            }],
+        )
+        .await
+        .unwrap();
+    let sa = w.seed(&a).unwrap();
+    let sb = w.seed(&b).unwrap();
+    let wt = w.workload_token(&a, Env::Live).await.unwrap();
+    let host = format!("orders.api.{INTERNAL_HOST}");
+
+    // Happy path with forged headers: all forged headers & Authorization stripped, Ruum-User added.
+    let resp = w
+        .send(
+            Req::get(&host, "/orders?limit=5")
+                .header("Authorization", &format!("Bearer {}", wt.expose()))
+                .header("Ruum-User", "forged-jwt")
+                .header("Ruum_User", "forged-underscore")
+                .header("X-Forwarded-For", "198.51.100.7")
+                .header("X-Custom", "kept"),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status, 200, "{}", resp.text());
+    let seen = echo.seen();
+    let last = seen.last().expect("called app received request");
+    assert!(last.header_all("authorization").is_empty());
+    assert!(last.header_all("ruum_user").is_empty());
+    assert!(last.header_all("x-forwarded-for").is_empty());
+    assert_eq!(last.header_all("x-custom"), vec!["kept"]);
+    let ru = last.header_all("ruum-user");
+    assert_eq!(ru.len(), 1);
+    let (_, claims) = decode_unverified(ru[0]).unwrap();
+    assert_eq!(claims["actor"], "app");
+    assert_eq!(claims["sub"], format!("app:{}", sa.app.0));
+    assert_eq!(claims["api"], "api");
+    assert_eq!(claims["scopes"], json!(["read"]));
+
+    // Called app's telemetry records the call attributed to the calling app.
+    let owner_ctx = World::ctx(sb.tenant, sb.owner);
+    let logs = w
+        .state
+        .services
+        .telemetry
+        .search_logs(&w.state.services, &owner_ctx, sb.app, LogQuery::default())
+        .await
+        .unwrap();
+    let entry = logs
+        .items
+        .iter()
+        .find(|l| {
+            l.origin == LogOrigin::Platform
+                && l.fields.get(ATTR_ACTOR) == Some(&StoredValue::Text(format!("app:{}", sa.app.0)))
+        })
+        .expect("expected platform telemetry log attributed to calling app");
+    assert_eq!(
+        entry.fields.get(ATTR_CALLER_APP),
+        Some(&StoredValue::Text(sa.app.0.to_string()))
+    );
+    assert_eq!(
+        entry.fields.get(ATTR_API),
+        Some(&StoredValue::Text("api".into()))
+    );
+
+    // Wrong API name or unknown binding -> 403, called app gets no hit.
+    let hits_before = echo.hits();
+    for bad_host in [
+        format!("orders.other.{INTERNAL_HOST}"),
+        format!("ghost.api.{INTERNAL_HOST}"),
+    ] {
+        let r = w
+            .send(
+                Req::get(&bad_host, "/items")
+                    .header("Authorization", &format!("Bearer {}", wt.expose())),
+            )
+            .await
+            .unwrap();
+        refused_with(&r, 403, "permission_denied", &bad_host);
+    }
+    assert_eq!(echo.hits(), hits_before);
+
+    // Deleting the SpiceDB app_api_scope#consumer tuple blocks calls immediately.
+    w.state
+        .services
+        .authz
+        .write(vec![ruum_core::authz::RelationshipUpdate::Delete(
+            ruum_core::apps::bindings::api_scope_consumer_tuple(sb.app, "api", "read", sa.app.0),
+        )])
+        .await
+        .unwrap();
+    let r = w
+        .send(
+            Req::get(&host, "/items")
+                .header("Authorization", &format!("Bearer {}", wt.expose())),
+        )
+        .await
+        .unwrap();
+    refused_with(&r, 403, "permission_denied", "missing app_api_scope tuple");
+    assert_eq!(echo.hits(), hits_before);
+
+    // Restoring tuple works again; dropping binding on live publish revokes permanently.
+    w.state
+        .services
+        .authz
+        .write(vec![ruum_core::authz::RelationshipUpdate::Touch(
+            ruum_core::apps::bindings::api_scope_consumer_tuple(sb.app, "api", "read", sa.app.0),
+        )])
+        .await
+        .unwrap();
+    let ok = w
+        .send(
+            Req::get(&host, "/items")
+                .header("Authorization", &format!("Bearer {}", wt.expose())),
+        )
+        .await
+        .unwrap();
+    assert_eq!(ok.status, 200);
+
+    let owner = World::ctx(sa.tenant, sa.owner);
+    let plain = w.deploy(&owner, sa.app, &manifest(&[], ""), None).await.unwrap();
+    let new_live = w.publish(&owner, sa.app, plain).await.unwrap();
+    let new_wt = w.token_for(&sa, new_live, Env::Live);
+    let hits_after_revoke = echo.hits();
+    let r = w
+        .send(
+            Req::get(&host, "/items")
+                .header("Authorization", &format!("Bearer {new_wt}")),
+        )
+        .await
+        .unwrap();
+    refused_with(&r, 403, "permission_denied", "revoked API binding");
+    assert_eq!(echo.hits(), hits_after_revoke);
+
+    // Expired workload token is refused 401.
+    let mut expired_claims = w.issuer.claims(&ruum_core::runtime::WorkloadIdentity {
+        tenant: sa.tenant,
+        app: sa.app,
+        deployment: new_live,
+        environment: ruum_core::runtime::Environment::Live,
+    });
+    expired_claims.iat -= 1800;
+    expired_claims.nbf -= 1800;
+    expired_claims.exp -= 1800;
+    let expired = w.issuer.sign(&expired_claims).unwrap();
+    let r = w
+        .send(
+            Req::get(&host, "/items")
+                .header("Authorization", &format!("Bearer {}", expired.expose())),
+        )
+        .await
+        .unwrap();
+    refused_with(&r, 401, "unauthenticated", "expired workload token");
+    assert_eq!(echo.hits(), hits_after_revoke);
+}
+
+/// Cards B-3b + G-3: internal gateway refuses a delegated call when the binding lacks
+/// `delegate: true` or when the user does not hold `use` on the called app.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn internal_gateway_enforces_delegation_flag_and_user_right() {
+    use ruum_testkit::gateway::Echo;
+
+    let w = World::new().await.unwrap();
+    let echo = Echo::start().await;
+    let b = w.seed_app("acme", "orchard", &[]).await.unwrap();
+    w.set_upstream(&b, &echo.url).await.unwrap();
+    let a = w
+        .seed_app(
+            "acme",
+            "garden",
+            &[
+                file("doc", true),
+                Binding {
+                    name: "orders".into(),
+                    kind: BindingKind::App {
+                        app_slug: "orchard".into(),
+                        api: "api".into(),
+                        tenant_slug: None,
+                    },
+                    on_behalf_of_user: false,
+                    delegate: false,
+                },
+                Binding {
+                    name: "delegated_orders".into(),
+                    kind: BindingKind::App {
+                        app_slug: "orchard".into(),
+                        api: "api".into(),
+                        tenant_slug: None,
+                    },
+                    on_behalf_of_user: false,
+                    delegate: true,
+                },
+            ],
+        )
+        .await
+        .unwrap();
+    let sa = w.seed(&a).unwrap();
+    let sb = w.seed(&b).unwrap();
+    let wt = w.workload_token(&a, Env::Live).await.unwrap();
+
+    // Create a guest who has Edit on A only (NO `use` on B).
+    let guest = w.person("a-only").await.unwrap();
+    w.state
+        .services
+        .tenants
+        .add_guest_from_email_grant(sa.tenant, guest, json!({ "via": "b3b" }))
+        .await
+        .unwrap();
+    w.grant(guest, sa.app, Role::Edit).await.unwrap();
+    let ut = w.user_token_of(&sa, Env::Live, guest, "user").await.unwrap();
+    let ex = w.exchange(wt.expose(), ut.expose()).await.unwrap();
+    assert_eq!(ex.status, 200, "{}", ex.text());
+    let dt = ex.json().unwrap()["access_token"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    // Non-delegated binding (`orders`) refuses delegated token (403).
+    let r = w
+        .send(
+            Req::get(&format!("orders.api.{INTERNAL_HOST}"), "/items")
+                .header("Authorization", &format!("Bearer {dt}")),
+        )
+        .await
+        .unwrap();
+    refused_with(&r, 403, "permission_denied", "non-delegate binding");
+    assert_eq!(echo.hits(), 0);
+
+    // Delegated binding (`delegated_orders`) refuses when user lacks `use` on B (403).
+    let r = w
+        .send(
+            Req::get(&format!("delegated_orders.api.{INTERNAL_HOST}"), "/items")
+                .header("Authorization", &format!("Bearer {dt}")),
+        )
+        .await
+        .unwrap();
+    refused_with(&r, 403, "permission_denied", "user lacks use on called app");
+    assert_eq!(echo.hits(), 0);
+
+    // Granting `view` (which gives `use`) on B allows the delegated call with pairwise on_behalf_of.
+    w.grant(guest, sb.app, Role::View).await.unwrap();
+    let ok = w
+        .send(
+            Req::get(&format!("delegated_orders.api.{INTERNAL_HOST}"), "/items")
+                .header("Authorization", &format!("Bearer {dt}")),
+        )
+        .await
+        .unwrap();
+    assert_eq!(ok.status, 200, "{}", ok.text());
+    let seen = echo.seen();
+    let ru = seen.last().unwrap().header_all("ruum-user");
+    let (_, claims) = decode_unverified(ru[0]).unwrap();
+    assert_eq!(claims["actor"], "app");
+    assert_eq!(claims["on_behalf_of"], w.subject(&sb, guest).await.unwrap());
+    assert_eq!(claims["chain"], json!([format!("app:{}", sa.app.0)]));
 }

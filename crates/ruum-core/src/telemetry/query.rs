@@ -1059,6 +1059,64 @@ impl TelemetryService {
             .load(std::sync::atomic::Ordering::Relaxed)
     }
 
+    /// Records an authenticated app-to-app API call in the called app's telemetry store with the
+    /// calling app as actor (card B-3b + G-3; design 9.10).
+    ///
+    /// Never carries any credential, secret, or raw platform user ID: `on_behalf_of` is already
+    /// the pairwise subject for the called app.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn record_app_api_call(
+        &self,
+        target: SourceIdentity,
+        caller_app: NodeId,
+        caller_principal: uuid::Uuid,
+        api: &str,
+        scopes: &[String],
+        on_behalf_of: Option<&str>,
+        chain: &[String],
+        via: &str,
+    ) -> Result<()> {
+        let attributes = vec![
+            StoredAttribute::text(super::ATTR_TENANT, target.tenant.to_string()),
+            StoredAttribute::text(super::ATTR_APP, target.app.to_string()),
+            StoredAttribute::text(super::ATTR_DEPLOYMENT, target.deployment.to_string()),
+            StoredAttribute::text(super::ATTR_ENVIRONMENT, target.environment.as_str()),
+            StoredAttribute::text(super::ATTR_ORIGIN, LogOrigin::Platform.as_str()),
+            StoredAttribute::text(super::ATTR_SOURCE, via),
+        ];
+        let mut fields = vec![
+            StoredAttribute::text(super::ATTR_ACTOR, format!("app:{caller_principal}")),
+            StoredAttribute::text(super::ATTR_CALLER_APP, caller_app.to_string()),
+            StoredAttribute::text(super::ATTR_API, api),
+            StoredAttribute::text(super::ATTR_SCOPES, scopes.join(",")),
+        ];
+        if let Some(obo) = on_behalf_of {
+            fields.push(StoredAttribute::text(super::ATTR_ON_BEHALF_OF, obo));
+        }
+        if !chain.is_empty() {
+            fields.push(StoredAttribute::text(super::ATTR_CHAIN, chain.join(",")));
+        }
+        let log = super::StoredLog {
+            source: target,
+            time: crate::now(),
+            severity: Severity::Info,
+            template: Some("app API call {ruum.api} by {ruum.actor}".to_owned()),
+            text: None,
+            fields,
+            attributes,
+        };
+        self.store
+            .write(
+                &target,
+                super::ClassifiedBatch {
+                    logs: vec![log],
+                    metrics: Vec::new(),
+                    spans: Vec::new(),
+                },
+            )
+            .await
+    }
+
     /// The store the reads go to.
     pub fn store(&self) -> &Arc<dyn TelemetryStore> {
         &self.store
