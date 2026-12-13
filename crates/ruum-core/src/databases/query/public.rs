@@ -53,6 +53,8 @@ pub const PUBLIC_MAX_RESULT_BYTES: u64 = 256 * 1024;
 pub const PUBLIC_MAX_SQL_CHARS: usize = 8_000;
 /// Maximum bound parameters for a public database query.
 pub const PUBLIC_MAX_PARAMS: usize = 64;
+/// Maximum different tables a public database query may name (a work budget for the checks).
+pub const PUBLIC_MAX_TABLES: usize = 8;
 /// Default short response cache TTL (5 seconds).
 pub const PUBLIC_CACHE_TTL: Duration = Duration::from_secs(5);
 /// Maximum cached responses across the whole process.
@@ -393,13 +395,28 @@ pub async fn query_public(
     let sql_for_fp = req.sql.clone();
     let map_for_fp = classes.clone();
     let public_map = classes.only(&allowed_tables, engine);
-    let (footprint, uses_hidden) = tokio::task::spawn_blocking(move || {
+    let (footprint, uses_hidden, too_many_tables) = tokio::task::spawn_blocking(move || {
         let fp = postgres_mask::Footprint::of(engine, &sql_for_fp, &map_for_fp);
+        // A work budget for the check (Kimi re-check 5 of V-1b): the class of each reference
+        // looks at every column of every named table, so the number of tables is capped first.
+        if fp.distinct_tables() > PUBLIC_MAX_TABLES {
+            return (fp, false, true);
+        }
         let hidden = fp.public_query_uses_hidden_column(engine, &sql_for_fp, &public_map);
-        (fp, hidden)
+        (fp, hidden, false)
     })
     .await
     .map_err(|e| Error::Internal(format!("the statement check stopped: {e}")))?;
+
+    if too_many_tables {
+        return Err(Error::Api(
+            ApiError::new(
+                ErrorCode::StatementNotAllowed,
+                format!("a public database query can name at most {PUBLIC_MAX_TABLES} tables"),
+            )
+            .with_hint(rules::HINT_PUBLIC_QUERY_NOT_ALLOWED),
+        ));
+    }
 
     if footprint.writes() {
         return Err(read_only_error().into());

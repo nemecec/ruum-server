@@ -1393,6 +1393,14 @@ fn check_public_query_here(
                 Some(HINT_PUBLIC_QUERY_NOT_ALLOWED),
             ));
         }
+        // Kimi re-check 5 of V-1b: `ROLLUP(1)`, `CUBE(1)` and `GROUPING SETS` take select-list
+        // ordinals inside parentheses.
+        if w.quote_style.is_none() && matches!(lower.as_str(), "rollup" | "cube" | "grouping") {
+            return Err(Refusal::not_allowed(
+                "ROLLUP, CUBE and GROUPING SETS are not allowed in a public database query",
+                Some(HINT_PUBLIC_QUERY_NOT_ALLOWED),
+            ));
+        }
         // Kimi review of V-1b, finding 3: a natural join compares columns that the query never
         // names, so the hidden-column check cannot see them.
         if w.quote_style.is_none() && lower == "natural" {
@@ -2619,6 +2627,9 @@ mod tests {
             "with plants as (select * from plants) select * from plants",
             "with recursive r(n) as (select 1) select n from r",
             "select * from plants natural join species",
+            "select id, count(*) from plants group by rollup(1)",
+            "select id, count(*) from plants group by cube(id)",
+            "select id, count(*) from plants group by grouping sets ((id), ())",
             "select * from Ä",
             "select ä from plants",
             "select * from pg_class",
