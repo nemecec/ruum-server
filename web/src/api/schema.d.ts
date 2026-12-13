@@ -3496,7 +3496,9 @@ export interface paths {
          *     and the public role are a person's choice (design 9.6, decision 0010). An agent may lower
          *     telemetry and raw-copy retention, and may change the report widget and the automatic
          *     rollback within its scope. The change takes effect at the gateway within a few seconds.
-         *     Writes `app.settings_changed`.
+         *     A change of `auto_rollback` waits for a publish or rollback of the app that runs (the live
+         *     switch); when it stays busy for 30 seconds the answer is `409 conflict` with
+         *     `retry_after` (card W-3c). Writes `app.settings_changed`.
          */
         patch: operations["updateAppSettings"];
         trace?: never;
@@ -3662,7 +3664,12 @@ export interface paths {
          *     crashes and failed health checks; never browser events, which anyone can send) rises
          *     clearly within 15 minutes after a publish (the rule is in `AppSettings.auto_rollback`),
          *     the platform publishes the previous live deployment and writes `app.rolled_back` (reason
-         *     `error_rate`, actor the app). Writes `version.created` and `app.deployed`.
+         *     `error_rate`, or `failed_check` for a failed health check; actor the app), stops the new
+         *     instance and opens an issue. It never undoes a database migration: when the new release
+         *     (or a release after the previous deployment) applied migrations, it does not switch back
+         *     and opens an issue instead. Only a forward publish of an app that already had a live
+         *     deployment is watched; first publishes and rollbacks are not. Writes `version.created`
+         *     and `app.deployed`.
          *
          *     A node22 deployment starts once before the switch, in a build slot of the workspace
          *     (card LIM-1): when the workspace runs its most builds at once, the publish does not wait
@@ -6766,12 +6773,23 @@ export interface components {
                  */
                 position: "bottom_right" | "bottom_left" | "top_right" | "top_left";
             };
-            /** @description The automatic rollback after a publish (design 9.6). On by default. */
+            /**
+             * @description The automatic rollback after a publish (design 9.6). On by default. Only server-side
+             *     signals count, never browser events: the gateway's `5xx` answers per visitor, crashes
+             *     the app caused (an exit with any code, or out of memory; never a stop by the
+             *     platform, such as a forced scale to zero or the run timeout) and failed health
+             *     checks (reason `failed_check`). A visitor is a person the workspace admitted or a
+             *     partner key; all anonymous visitors and signed-in outsiders of a public app together
+             *     count as one visitor, so a public app with only such visitors is rolled back only on
+             *     crashes and failed health checks. The `5xx` rule needs at least 5 visitors with a
+             *     server error in the 15 minutes after the publish (several gateway replicas do not
+             *     lower this number).
+             */
             auto_rollback?: {
                 /** @default true */
                 enabled: boolean;
                 /**
-                 * @description Roll back when the error rate in the 15 minutes after a publish is at least this many times the rate before it, and above 1 %.
+                 * @description Roll back when, in the 15 minutes after a publish, at least 5 visitors got a server error and the share of visitors with an error is above 1 % and at least this many times the share of the hour before.
                  * @default 3
                  */
                 error_rate_factor: number;
@@ -12374,6 +12392,7 @@ export interface operations {
             401: components["responses"]["Unauthenticated"];
             403: components["responses"]["PermissionDenied"];
             404: components["responses"]["NotFound"];
+            409: components["responses"]["Conflict"];
             412: components["responses"]["PreconditionFailed"];
             422: components["responses"]["ValidationFailed"];
         };

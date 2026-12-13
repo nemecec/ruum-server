@@ -1,6 +1,6 @@
 {
  "generated_by": "crates/ruum-mcp/scripts/gen-tools.mjs",
- "openapi_sha256": "14caafa120bde17e2c2a47f9a90a7643b4a3fd57eaefe61fe36d9b9b60500fcc",
+ "openapi_sha256": "54f0988ef771cddefcc55bbd53eb140613b4d3d819ec977e3f8c3c868f910d31",
  "tools_sha256": "4e716527014b12d7bc05fdbdfedc8fd33554d6e10ca4cd69f2191085d5936865",
  "tools": [
   {
@@ -4087,7 +4087,7 @@
          },
          "auto_rollback": {
           "type": "object",
-          "description": "The automatic rollback after a publish (design 9.6). On by default.",
+          "description": "The automatic rollback after a publish (design 9.6). On by default. Only server-side\nsignals count, never browser events: the gateway's `5xx` answers per visitor, crashes\nthe app caused (an exit with any code, or out of memory; never a stop by the\nplatform, such as a forced scale to zero or the run timeout) and failed health\nchecks (reason `failed_check`). A visitor is a person the workspace admitted or a\npartner key; all anonymous visitors and signed-in outsiders of a public app together\ncount as one visitor, so a public app with only such visitors is rolled back only on\ncrashes and failed health checks. The `5xx` rule needs at least 5 visitors with a\nserver error in the 15 minutes after the publish (several gateway replicas do not\nlower this number).\n",
           "properties": {
            "enabled": {
             "type": "boolean",
@@ -4095,7 +4095,7 @@
            },
            "error_rate_factor": {
             "type": "number",
-            "description": "Roll back when the error rate in the 15 minutes after a publish is at least this many times the rate before it, and above 1 %.",
+            "description": "Roll back when, in the 15 minutes after a publish, at least 5 visitors got a server error and the share of visitors with an error is above 1 % and at least this many times the share of the hour before.",
             "minimum": 1.5,
             "maximum": 20,
             "default": 3
