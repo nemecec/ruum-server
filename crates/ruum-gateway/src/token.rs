@@ -58,6 +58,8 @@ pub struct UserClaims {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub on_behalf_of: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub chain: Option<Vec<String>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub api: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub scopes: Option<Vec<String>>,
@@ -73,6 +75,7 @@ pub struct TokenSubject {
     pub actor: &'static str,
     pub name: Option<String>,
     pub on_behalf_of: Option<String>,
+    pub chain: Option<Vec<String>>,
     pub roles: Vec<String>,
     pub api: Option<String>,
     pub scopes: Option<Vec<String>>,
@@ -196,6 +199,7 @@ impl UserTokenSigner {
             node_roles: serde_json::Map::new(),
             actor: subject.actor.into(),
             on_behalf_of: subject.on_behalf_of.clone(),
+            chain: subject.chain.clone(),
             api: subject.api.clone(),
             scopes: subject.scopes.clone(),
             iat: now,
@@ -259,6 +263,7 @@ mod tests {
             actor: "user",
             name: None,
             on_behalf_of: None,
+            chain: None,
             roles: vec![],
             api: None,
             scopes: None,
@@ -301,6 +306,7 @@ mod tests {
             actor: "user",
             name: None,
             on_behalf_of: None,
+            chain: None,
             roles: vec![],
             api: None,
             scopes: None,

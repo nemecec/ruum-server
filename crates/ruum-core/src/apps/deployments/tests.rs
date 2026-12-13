@@ -3110,67 +3110,48 @@ mod node22_pipeline {
             )
             .is_ok()
         );
-        // Card B-3a: external + http APIs pass on node22; internal and events stay refused.
-        assert!(
-            n22::refuse_unbuilt(&serde_json::json!({
-                "runtime": "node22",
-                "start": "x",
-                "apis": {
-                    "orders": {
-                        "visibility": "external",
-                        "protocol": "http",
-                        "spec": "openapi/orders.yaml",
-                        "scopes": ["orders.read"],
-                        "audience": ["partners"]
-                    }
-                }
-            }))
-            .is_ok()
-        );
-        for (m, pointer) in [
-            (
-                serde_json::json!({
+        // Cards B-3a and B-3b: external and internal http APIs pass on node22; events stay refused.
+        for vis in ["external", "internal"] {
+            assert!(
+                n22::refuse_unbuilt(&serde_json::json!({
                     "runtime": "node22",
                     "start": "x",
                     "apis": {
                         "orders": {
-                            "visibility": "internal",
+                            "visibility": vis,
                             "protocol": "http",
                             "spec": "openapi/orders.yaml",
                             "scopes": ["orders.read"]
                         }
                     }
-                }),
-                "/apis/orders/visibility",
-            ),
-            (
-                serde_json::json!({
-                    "runtime": "node22",
-                    "start": "x",
-                    "apis": {
-                        "orders": {
-                            "visibility": "external",
-                            "protocol": "events",
-                            "spec": "asyncapi/orders.yaml",
-                            "scopes": ["orders.read"]
-                        }
-                    }
-                }),
-                "/apis/orders/protocol",
-            ),
-        ] {
-            let Err(Error::Api(a)) = n22::refuse_unbuilt(&m) else {
-                panic!("{m} is not refused");
-            };
-            assert_eq!(a.hint.as_deref(), Some("runtime_not_ready"));
-            assert_eq!(
-                a.details
-                    .as_deref()
-                    .and_then(|d| d.get("pointer"))
-                    .and_then(Value::as_str),
-                Some(pointer)
+                }))
+                .is_ok(),
+                "{vis} http API should pass on node22"
             );
         }
+        let m = serde_json::json!({
+            "runtime": "node22",
+            "start": "x",
+            "apis": {
+                "orders": {
+                    "visibility": "external",
+                    "protocol": "events",
+                    "spec": "asyncapi/orders.yaml",
+                    "scopes": ["orders.read"]
+                }
+            }
+        });
+        let Err(Error::Api(a)) = n22::refuse_unbuilt(&m) else {
+            panic!("{m} is not refused");
+        };
+        assert_eq!(a.hint.as_deref(), Some("runtime_not_ready"));
+        assert_eq!(
+            a.details
+                .as_deref()
+                .and_then(|d| d.get("pointer"))
+                .and_then(Value::as_str),
+            Some("/apis/orders/protocol")
+        );
     }
 
     #[test]

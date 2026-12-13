@@ -13,8 +13,9 @@ use bytes::Bytes;
 use futures::stream::BoxStream;
 use ruum_core::TenantId;
 use ruum_core::apps::runtime_api::wire::{
-    Caller, ChildPage, ExchangeAnswer, ExchangeQuery, HoldersAnswer, HoldersQuery, PREFIX,
-    PrincipalAnswer, ReadQuery, Refusal, TopicAnswer, TopicQuery,
+    ApiCallAnswer, ApiCallQuery, BindingTokenAnswer, BindingTokenQuery, Caller, ChildPage,
+    ExchangeAnswer, ExchangeQuery, HoldersAnswer, HoldersQuery, PREFIX, PrincipalAnswer, ReadQuery,
+    Refusal, TopicAnswer, TopicQuery,
 };
 use std::collections::HashMap;
 use std::sync::Mutex;
@@ -55,6 +56,12 @@ pub trait CoreApi: Send + Sync {
     -> CoreResult<Result<CoreContent, Refusal>>;
     async fn children(&self, token: &str, q: &ReadQuery) -> CoreResult<Result<ChildPage, Refusal>>;
     async fn topic(&self, token: &str, q: &TopicQuery) -> CoreResult<TopicAnswer>;
+    async fn call_api(&self, token: &str, q: &ApiCallQuery) -> CoreResult<ApiCallAnswer>;
+    async fn binding_token(
+        &self,
+        token: &str,
+        q: &BindingTokenQuery,
+    ) -> CoreResult<BindingTokenAnswer>;
 }
 
 /// The core's internal listener over HTTP.
@@ -179,6 +186,18 @@ impl CoreApi for HttpCore {
 
     async fn topic(&self, token: &str, q: &TopicQuery) -> CoreResult<TopicAnswer> {
         self.json("/topic", token, q).await
+    }
+
+    async fn call_api(&self, token: &str, q: &ApiCallQuery) -> CoreResult<ApiCallAnswer> {
+        self.json("/call", token, q).await
+    }
+
+    async fn binding_token(
+        &self,
+        token: &str,
+        q: &BindingTokenQuery,
+    ) -> CoreResult<BindingTokenAnswer> {
+        self.json("/binding-token", token, q).await
     }
 }
 

@@ -118,6 +118,8 @@ pub struct World {
     pub internal: SocketAddr,
     /// The in-memory telemetry store behind `state.services.telemetry` (for byte-level checks).
     pub telemetry_store: Arc<MemoryTelemetryStore>,
+    /// Workload / binding token issuer wired into `state.services.workload_tokens` (card B-3b).
+    pub workload_tokens: Arc<ruum_core::apps::workload_tokens::WorkloadTokenIssuer>,
 }
 
 /// The settings of a world.
@@ -542,6 +544,10 @@ impl World {
 
     pub async fn with(opts: Opts) -> WorldResult<World> {
         let mut state = AppState::in_memory();
+        let workload_tokens = Arc::new(
+            ruum_core::apps::workload_tokens::WorkloadTokenIssuer::generate(ISSUER),
+        );
+        state.services.workload_tokens = Some(workload_tokens.clone());
         // The sandbox runtime of card G-1b: the core's directory over the world's driver.
         let registry = MemoryRegistry::new();
         let driver = Arc::new(CountingDriver::new(registry.clone()));
@@ -679,6 +685,7 @@ impl World {
             instances,
             internal,
             telemetry_store,
+            workload_tokens,
         })
     }
 

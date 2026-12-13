@@ -33,7 +33,9 @@ use crate::proxy::gateway_cookie;
 use crate::session::APP_COOKIE;
 use axum::http::HeaderMap;
 use ruum_core::identity::app_sign_in::AppEnv;
-use ruum_core::identity::app_sign_in::wire::{AgentAnswer, PartnerKeyQuery, SessionInfo};
+use ruum_core::identity::app_sign_in::wire::{
+    AgentAnswer, AppBindingAnswer, AppBindingQuery, PartnerKeyQuery, SessionInfo,
+};
 use uuid::Uuid;
 
 /// Who passed the check.
@@ -55,6 +57,16 @@ pub enum Visitor {
         name: String,
         api: String,
         scopes: Vec<String>,
+    },
+    /// Another app of the same tenant calling an external API with a short-lived `app_binding`
+    /// token (live hosts only, card B-3b).
+    App {
+        caller_principal: Uuid,
+        caller_app_id: ruum_core::NodeId,
+        api: String,
+        scopes: Vec<String>,
+        on_behalf_of: Option<String>,
+        chain: Vec<String>,
     },
 }
 
@@ -228,6 +240,55 @@ async fn check_partner(gw: &Gateway, site: &Site, token: &str, count_rate: bool)
     }
 }
 
+async fn check_app_binding(gw: &Gateway, site: &Site, token: &str) -> Outcome {
+    // App binding tokens work on live apps-domain hosts only (never previews or custom domains),
+    // and only when the called deployment runs code (sandbox or fixed test upstream).
+    if site.info.environment != AppEnv::Live {
+        return Outcome::Forbidden;
+    }
+    if !on_apps_domain_host(&site.name, &site.host, &gw.config.apps_domain) {
+        return Outcome::Forbidden;
+    }
+    if !site.info.sandbox && gw.upstreams.get(site.resolved.deployment_id).is_none() {
+        return Outcome::Forbidden;
+    }
+    if token.len() > ruum_core::apps::runtime_tokens::MAX_TOKEN_BYTES {
+        return Outcome::Unauthorized;
+    }
+    match gw
+        .core
+        .app_binding(&AppBindingQuery {
+            tenant_id: site.resolved.tenant_id,
+            app_id: site.resolved.app_id,
+            token: token.to_string(),
+        })
+        .await
+    {
+        Ok(AppBindingAnswer::Allowed(info)) => {
+            if info.expires_at <= ruum_core::now().unix_timestamp() {
+                return Outcome::Unauthorized;
+            }
+            Outcome::Pass {
+                visitor: Visitor::App {
+                    caller_principal: info.caller_principal,
+                    caller_app_id: info.caller_app_id,
+                    api: info.api,
+                    scopes: info.scopes,
+                    on_behalf_of: info.on_behalf_of,
+                    chain: info.chain,
+                },
+                strip_authorization: true,
+            }
+        }
+        Ok(AppBindingAnswer::Unauthorized) => Outcome::Unauthorized,
+        Ok(AppBindingAnswer::Forbidden) => Outcome::Forbidden,
+        Err(e) => {
+            tracing::warn!(target: "ruum::gateway", error = %e, "the app binding check failed");
+            Outcome::Unavailable
+        }
+    }
+}
+
 async fn check_inner(gw: &Gateway, site: &Site, headers: &HeaderMap, count_rate: bool) -> Outcome {
     if !one_authorization(headers) {
         return Outcome::BadRequest;
@@ -235,6 +296,19 @@ async fn check_inner(gw: &Gateway, site: &Site, headers: &HeaderMap, count_rate:
     if let Some(token) = bearer(headers) {
         if token.starts_with(PARTNER_KEY_PREFIX) {
             return check_partner(gw, site, token, count_rate).await;
+        }
+        match ruum_core::apps::runtime_tokens::peek_typ(token).as_deref() {
+            Some(ruum_core::apps::workload_tokens::BINDING_TYP) => {
+                return check_app_binding(gw, site, token).await;
+            }
+            Some(
+                ruum_core::apps::workload_tokens::WORKLOAD_TYP
+                | ruum_core::apps::workload_tokens::DELEGATED_TYP,
+            ) => {
+                // Workload and delegated tokens are strictly for ruum.internal, never the gateway.
+                return Outcome::Unauthorized;
+            }
+            _ => {}
         }
         match gw.core.agent(&site.binding, token).await {
             Err(e) => {

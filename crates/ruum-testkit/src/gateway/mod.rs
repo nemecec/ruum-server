@@ -77,15 +77,6 @@ pub const PENDING: &[(&str, &str)] = &[
         "a_custom_domain_serves_only_when_verified",
         "W-5: custom domains",
     ),
-    // The internal gateway: G-3 (the runtime API cases of R-3 run with its world).
-    (
-        "the_internal_gateway_removes_the_workload_token",
-        "G-3: the internal gateway",
-    ),
-    (
-        "a_chain_longer_than_three_hops_is_refused",
-        "G-3: the internal gateway (B-3 delegate)",
-    ),
 ];
 
 /// The reason of a case in [`PENDING`].

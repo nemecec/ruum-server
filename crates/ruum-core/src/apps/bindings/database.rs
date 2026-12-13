@@ -803,9 +803,17 @@ impl AppService {
             .await?;
         let db = self.db();
         let mut env: BTreeMap<String, EnvValue> = BTreeMap::new();
-        for b in rows.iter().filter(|b| b.kind != BindingKind::Api) {
+        for b in &rows {
             let name = format!("RUUM_BINDING_{}", b.name.to_ascii_uppercase());
             if env.contains_key(&name) {
+                continue;
+            }
+            if b.kind == BindingKind::Api {
+                // Card B-3b: an API binding gets its internal gateway address only, never a
+                // long-lived secret in its environment (design 9.10, decision 0006-10).
+                if let Some(api) = b.api.as_deref() {
+                    env.insert(name, EnvValue::Plain(super::api_binding_address(&b.name, api)));
+                }
                 continue;
             }
             let database = match &db {

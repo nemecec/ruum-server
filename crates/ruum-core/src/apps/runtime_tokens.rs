@@ -21,7 +21,7 @@
 //! it is `sub`). The core serves a live token only while `dep` is the app's live deployment, so
 //! an instance of a replaced live deployment stops working when the new one is published.
 
-use crate::apps::workload_tokens::{DELEGATED_TYP, INTERNAL_AUDIENCE, WORKLOAD_TYP};
+use crate::apps::workload_tokens::{BINDING_TYP, DELEGATED_TYP, INTERNAL_AUDIENCE, WORKLOAD_TYP};
 use crate::identity::app_sign_in::AppEnv;
 use crate::ids::{NodeId, TenantId};
 use jsonwebtoken::jwk::JwkSet;
@@ -36,6 +36,12 @@ pub const SKEW_SECONDS: i64 = 60;
 pub const DELEGATED_SECONDS: i64 = 300;
 /// The longest life of a user token (`exp - iat`), in seconds (the contract: 60).
 pub const USER_TOKEN_SECONDS: i64 = 60;
+/// The longest life of a short-lived app-to-app API binding token (`exp - iat`), in seconds
+/// (card B-3b: 60 seconds, never a long-lived secret).
+pub const BINDING_TOKEN_SECONDS: i64 = 60;
+/// The longest delegation chain allowed across app-to-app calls (design 9.10;
+/// `contracts/apps/user-token.schema.json` `chain.maxItems: 3`).
+pub const MAX_DELEGATION_HOPS: usize = 3;
 /// `typ` of a user token.
 pub const USER_TYP: &str = "app_user";
 /// The longest token that is read at all.
@@ -252,6 +258,41 @@ pub fn verify_workload(token: &str, keys: &KeySet, issuer: &str) -> Result<Workl
     principal_claims(&c)
 }
 
+/// Whether `s` is a valid delegation chain entry (`app:<canonical-uuid>`, `user-token.schema.json`).
+pub fn valid_chain_entry(s: &str) -> bool {
+    s.strip_prefix("app:").is_some_and(|id| {
+        Uuid::parse_str(id).is_ok_and(|u| u.hyphenated().to_string() == id)
+    })
+}
+
+/// Parses an optional `chain` claim: must be an array of at most [`MAX_DELEGATION_HOPS`] valid
+/// `app:<uuid>` entries.
+fn parse_chain(c: &Value) -> Result<Vec<String>, TokenError> {
+    let Some(raw) = c.get("chain") else {
+        return Ok(Vec::new());
+    };
+    if raw.is_null() {
+        return Ok(Vec::new());
+    }
+    let arr = raw
+        .as_array()
+        .ok_or_else(|| bad("chain must be an array"))?;
+    if arr.len() > MAX_DELEGATION_HOPS {
+        return Err(bad("chain exceeds maximum delegation hops"));
+    }
+    let mut out = Vec::with_capacity(arr.len());
+    for item in arr {
+        let s = item
+            .as_str()
+            .ok_or_else(|| bad("chain entry must be a string"))?;
+        if !valid_chain_entry(s) {
+            return Err(bad("chain entry is not app:<uuid>"));
+        }
+        out.push(s.to_string());
+    }
+    Ok(out)
+}
+
 /// A verified user token (`contracts/apps/user-token.schema.json`), as the exchange needs it.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct UserToken {
@@ -262,6 +303,8 @@ pub struct UserToken {
     pub tenant: String,
     pub actor: String,
     pub on_behalf_of: Option<String>,
+    /// The delegation chain carried by an `actor: app` token (oldest first, at most 3).
+    pub chain: Vec<String>,
     pub jti: String,
     pub exp: i64,
 }
@@ -272,6 +315,7 @@ pub struct UserToken {
 pub fn verify_user(token: &str, keys: &KeySet, issuer: &str) -> Result<UserToken, TokenError> {
     let c = keys.verify(token)?;
     let (_, exp) = times_and_kind(&c, USER_TYP, issuer, USER_TOKEN_SECONDS)?;
+    let chain = parse_chain(&c)?;
     Ok(UserToken {
         aud: string(&c, "aud")?.to_string(),
         env: string(&c, "env")?.to_string(),
@@ -282,6 +326,7 @@ pub fn verify_user(token: &str, keys: &KeySet, issuer: &str) -> Result<UserToken
             .get("on_behalf_of")
             .and_then(Value::as_str)
             .map(str::to_string),
+        chain,
         jti: string(&c, "jti")?.to_string(),
         exp,
     })
@@ -305,6 +350,8 @@ pub struct Delegated {
     pub user: Uuid,
     /// The sealed agent (`agent`).
     pub agent: Option<Uuid>,
+    /// Apps already in the delegation chain before this caller (oldest first, at most 3).
+    pub chain: Vec<String>,
 }
 
 /// The claims of a delegated token (`contracts/apps/delegated-token.schema.json`; `app`, the
@@ -359,6 +406,158 @@ impl DelegatedClaims {
             jti: Uuid::now_v7().to_string(),
         }
     }
+
+    /// Sets the delegation chain carried by this delegated token.
+    pub fn with_chain(mut self, chain: Vec<String>) -> Self {
+        self.chain = chain;
+        self
+    }
+}
+
+/// A verified short-lived app-to-app API binding token (`typ: app_binding`, card B-3b).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct BindingToken {
+    pub caller: Workload,
+    pub target_app: NodeId,
+    pub binding_id: Uuid,
+    pub api: String,
+    pub scopes: Vec<String>,
+    /// Sealed user UUID when delegated.
+    pub user: Option<Uuid>,
+    /// Sealed agent UUID when delegated through an agent.
+    pub agent: Option<Uuid>,
+    /// Delegation chain (oldest first, at most [`MAX_DELEGATION_HOPS`]).
+    pub chain: Vec<String>,
+    pub exp: i64,
+    pub jti: String,
+}
+
+/// Claims of a short-lived app-to-app API binding token (`typ: app_binding`, card B-3b).
+#[derive(Clone, Debug, Serialize)]
+pub struct BindingTokenClaims {
+    pub iss: String,
+    pub aud: String,
+    pub typ: String,
+    pub sub: Uuid,
+    pub tid: TenantId,
+    pub app: NodeId,
+    pub dep: Uuid,
+    pub env: String,
+    pub bid: Uuid,
+    pub api: String,
+    pub scopes: Vec<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub on_behalf_of: Option<Uuid>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub agent: Option<Uuid>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub chain: Vec<String>,
+    pub iat: i64,
+    pub nbf: i64,
+    pub exp: i64,
+    pub jti: String,
+}
+
+impl BindingTokenClaims {
+    /// Builds claims for a short-lived binding token valid for [`BINDING_TOKEN_SECONDS`] (60 s).
+    #[allow(clippy::too_many_arguments)]
+    pub fn new(
+        issuer: &str,
+        caller: &Workload,
+        target_app: NodeId,
+        binding_id: Uuid,
+        api: String,
+        scopes: Vec<String>,
+        user: Option<Uuid>,
+        agent: Option<Uuid>,
+        chain: Vec<String>,
+    ) -> Self {
+        let t = now();
+        Self {
+            iss: issuer.trim_end_matches('/').to_string(),
+            aud: format!("app:{}", target_app.0),
+            typ: BINDING_TYP.into(),
+            sub: caller.principal,
+            tid: caller.tenant,
+            app: caller.app,
+            dep: caller.deployment,
+            env: caller.environment.as_str().into(),
+            bid: binding_id,
+            api,
+            scopes,
+            on_behalf_of: user,
+            agent,
+            chain,
+            iat: t,
+            nbf: t,
+            exp: t + BINDING_TOKEN_SECONDS,
+            jti: Uuid::now_v7().to_string(),
+        }
+    }
+}
+
+/// Checks a short-lived app-to-app API binding token (`typ: app_binding`, card B-3b).
+pub fn verify_binding_token(
+    token: &str,
+    keys: &KeySet,
+    issuer: &str,
+) -> Result<BindingToken, TokenError> {
+    let c = keys.verify(token)?;
+    let (_, exp) = times_and_kind(&c, BINDING_TYP, issuer, BINDING_TOKEN_SECONDS)?;
+    let aud = string(&c, "aud")?;
+    let target_app = aud
+        .strip_prefix("app:")
+        .and_then(|s| Uuid::parse_str(s).ok().filter(|u| u.hyphenated().to_string() == s))
+        .map(NodeId)
+        .ok_or_else(|| bad("aud is not app:<uuid>"))?;
+    let caller = principal_claims(&c)?;
+    let binding_id = uuid(&c, "bid")?;
+    let api = string(&c, "api")?.to_string();
+    if !valid_binding_name(&api) {
+        return Err(bad("api is not a valid API name"));
+    }
+    let raw_scopes = c
+        .get("scopes")
+        .and_then(Value::as_array)
+        .ok_or_else(|| bad("scopes is missing"))?;
+    if raw_scopes.is_empty() || raw_scopes.len() > 50 {
+        return Err(bad("scopes must have 1 to 50 items"));
+    }
+    let mut scopes = Vec::with_capacity(raw_scopes.len());
+    for s in raw_scopes {
+        let s = s
+            .as_str()
+            .filter(|v| crate::apps::apis::valid_scope_name(v))
+            .ok_or_else(|| bad("scopes holds an invalid scope"))?;
+        scopes.push(s.to_string());
+    }
+    let user = match c.get("on_behalf_of") {
+        None | Some(Value::Null) => None,
+        Some(_) => Some(uuid(&c, "on_behalf_of")?),
+    };
+    let agent = match c.get("agent") {
+        None | Some(Value::Null) => None,
+        Some(_) => Some(uuid(&c, "agent")?),
+    };
+    if agent.is_some() && user.is_none() {
+        return Err(bad("agent requires on_behalf_of"));
+    }
+    let chain = parse_chain(&c)?;
+    if !chain.is_empty() && user.is_none() {
+        return Err(bad("chain requires on_behalf_of"));
+    }
+    Ok(BindingToken {
+        caller,
+        target_app,
+        binding_id,
+        api,
+        scopes,
+        user,
+        agent,
+        chain,
+        exp,
+        jti: string(&c, "jti")?.to_string(),
+    })
 }
 
 /// A binding name of the schema (`^[a-z][a-z0-9_]{0,31}$`).
@@ -400,11 +599,13 @@ pub fn verify_delegated(token: &str, keys: &KeySet, issuer: &str) -> Result<Dele
         None | Some(Value::Null) => None,
         Some(_) => Some(uuid(&c, "agent")?),
     };
+    let chain = parse_chain(&c)?;
     Ok(Delegated {
         caller,
         bindings,
         user: uuid(&c, "on_behalf_of")?,
         agent,
+        chain,
     })
 }
 
@@ -599,5 +800,74 @@ mod tests {
             expected_audience(app, AppEnv::Preview, dep),
             format!("app:{}/preview/{dep}", app.0)
         );
+    }
+
+    #[test]
+    fn binding_token_round_trips_and_enforces_expiry_and_chain_rules() {
+        let i = WorkloadTokenIssuer::generate(ISS);
+        let ks = keys(&i);
+        let app = NodeId(Uuid::now_v7());
+        let target = NodeId(Uuid::now_v7());
+        let bid = Uuid::now_v7();
+        let caller = Workload {
+            tenant: TenantId(Uuid::now_v7()),
+            app,
+            principal: app.0,
+            deployment: Uuid::now_v7(),
+            environment: AppEnv::Live,
+        };
+        let claims = BindingTokenClaims::new(
+            ISS,
+            &caller,
+            target,
+            bid,
+            "orders".into(),
+            vec!["orders.read".into()],
+            None,
+            None,
+            Vec::new(),
+        );
+        let tok = i.sign_binding_token(&claims).unwrap();
+        let verified = verify_binding_token(tok.expose(), &ks, ISS).unwrap();
+        assert_eq!(verified.caller, caller);
+        assert_eq!(verified.target_app, target);
+        assert_eq!(verified.binding_id, bid);
+        assert_eq!(verified.api, "orders");
+        assert_eq!(verified.scopes, vec!["orders.read"]);
+        assert_eq!(peek_typ(tok.expose()).as_deref(), Some(BINDING_TYP));
+
+        // A binding token never passes as a workload or delegated token.
+        assert!(verify_workload(tok.expose(), &ks, ISS).is_err());
+        assert!(verify_delegated(tok.expose(), &ks, ISS).is_err());
+        assert!(verify_credential(tok.expose(), &ks, ISS, true).is_err());
+
+        // Expired token is refused.
+        let mut expired = claims.clone();
+        expired.iat -= 120;
+        expired.nbf -= 120;
+        expired.exp -= 120;
+        let expired_tok = i.sign_binding_token(&expired).unwrap();
+        assert!(verify_binding_token(expired_tok.expose(), &ks, ISS).is_err());
+
+        // Lifetime longer than BINDING_TOKEN_SECONDS (60 s) is refused.
+        let mut long = claims.clone();
+        long.exp = long.iat + BINDING_TOKEN_SECONDS + 1;
+        let long_tok = i.sign_binding_token(&long).unwrap();
+        assert!(verify_binding_token(long_tok.expose(), &ks, ISS).is_err());
+
+        // Chain longer than 3 hops is refused.
+        let mut too_deep = claims.clone();
+        too_deep.on_behalf_of = Some(Uuid::now_v7());
+        too_deep.chain = (0..4)
+            .map(|_| format!("app:{}", Uuid::now_v7()))
+            .collect();
+        let deep_tok = i.sign_binding_token(&too_deep).unwrap();
+        assert!(verify_binding_token(deep_tok.expose(), &ks, ISS).is_err());
+
+        // Chain without on_behalf_of is refused.
+        let mut orphan_chain = claims;
+        orphan_chain.chain = vec![format!("app:{}", Uuid::now_v7())];
+        let orphan_tok = i.sign_binding_token(&orphan_chain).unwrap();
+        assert!(verify_binding_token(orphan_tok.expose(), &ks, ISS).is_err());
     }
 }

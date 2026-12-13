@@ -1559,3 +1559,323 @@ async fn signed_in_outsiders_count_as_one_visitor_for_the_automatic_rollback() {
     assert_eq!(samples[0].sources, 2, "{samples:?}");
     assert!(samples[0].anonymous, "{samples:?}");
 }
+
+/// Card B-3b: external app-to-app API calls through `ruum-gateway` using short-lived `app_binding`
+/// tokens. Verifies: happy path with `Ruum-User` (`actor: app`, `sub`, `api`, `scopes`,
+/// `Authorization` stripped, no visit cookie), telemetry attributed to calling app, wrong target
+/// app (`401`), cross-tenant (`401`), `app_workload` token refused (`401`), expired binding token
+/// refused (`401`), preview host refused (`403`), and immediate refusal (`403`) after binding
+/// revocation.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn app_binding_token_calls_external_api_and_enforces_revocation_expiry_and_isolation() {
+    use ruum_core::apps::runtime_api::RuntimeApiService;
+    use ruum_core::apps::runtime_api::wire::{
+        BindingTokenAnswer, BindingTokenQuery, Caller,
+    };
+    use ruum_core::apps::runtime_tokens::{BindingTokenClaims, Workload};
+    use ruum_core::apps::store::{BindingKind, NewBinding, RevokeReason};
+    use ruum_core::identity::app_sign_in::AppEnv;
+    use ruum_core::telemetry::query::{LogOrigin, LogQuery};
+    use ruum_core::telemetry::{ATTR_ACTOR, ATTR_API, ATTR_CALLER_APP, StoredValue};
+    use ruum_testkit::gateway::token::{Expect, verify_user_token};
+
+    let w = World::new().await.unwrap();
+    let acme = w.seed_tenant("acme").await.unwrap();
+    let globex = w.seed_tenant("globex").await.unwrap();
+    let acme_tid = World::tenant_id(&acme).unwrap();
+    let acme_ctx = w.owner_ctx(acme_tid).unwrap();
+
+    // Called app `shop` in acme (gateway test deployments already declare external HTTP API
+    // `orders` with scopes `["orders.read", "orders.write"]`).
+    let shop = w.seed_app(&acme, "shop", Access::Platform).await.unwrap();
+    let shop_id = World::node_id(&shop.id).unwrap();
+    let shop_live = w
+        .seed_deployment(
+            &shop,
+            Env::Live,
+            &gateway::files(&[("index.html", b"shop")]),
+            None,
+        )
+        .await
+        .unwrap();
+    w.set_live(&shop, &shop_live).await.unwrap();
+    let shop_preview = w
+        .seed_deployment(
+            &shop,
+            Env::Preview,
+            &gateway::files(&[("index.html", b"shop preview")]),
+            Some("ab12cd34"),
+        )
+        .await
+        .unwrap();
+    let echo_shop = gateway::Echo::start().await;
+    w.set_upstream(&shop_live, &echo_shop.url).await.unwrap();
+    w.set_upstream(&shop_preview, &echo_shop.url).await.unwrap();
+
+    // Another app `billing` in acme (wrong target app) and `shop` in globex (cross-tenant).
+    let billing = w.seed_app(&acme, "billing", Access::Platform).await.unwrap();
+    let billing_live = w
+        .seed_deployment(&billing, Env::Live, &gateway::files(&[("index.html", b"b")]), None)
+        .await
+        .unwrap();
+    w.set_live(&billing, &billing_live).await.unwrap();
+    let echo_billing = gateway::Echo::start().await;
+    w.set_upstream(&billing_live, &echo_billing.url).await.unwrap();
+
+    let globex_shop = w.seed_app(&globex, "shop", Access::Platform).await.unwrap();
+    let globex_live = w
+        .seed_deployment(
+            &globex_shop,
+            Env::Live,
+            &gateway::files(&[("index.html", b"g")]),
+            None,
+        )
+        .await
+        .unwrap();
+    w.set_live(&globex_shop, &globex_live).await.unwrap();
+    let echo_globex = gateway::Echo::start().await;
+    w.set_upstream(&globex_live, &echo_globex.url).await.unwrap();
+
+    // Calling app `caller` in acme with an active API binding to `shop.orders` (`orders.read`).
+    let caller_app = w.seed_app(&acme, "caller", Access::Platform).await.unwrap();
+    let caller_id = World::node_id(&caller_app.id).unwrap();
+    let caller_live = w
+        .seed_deployment(
+            &caller_app,
+            Env::Live,
+            &gateway::files(&[("index.html", b"caller")]),
+            None,
+        )
+        .await
+        .unwrap();
+    let caller_live_uuid = Uuid::parse_str(&caller_live.id).unwrap();
+    w.set_live(&caller_app, &caller_live).await.unwrap();
+
+    let binding_rows = w
+        .state
+        .services
+        .apps
+        .store()
+        .grant_bindings(
+            &acme_ctx,
+            &*w.state.services.authz,
+            vec![NewBinding {
+                id: Uuid::now_v7(),
+                app_node_id: caller_id,
+                deployment_id: caller_live_uuid,
+                principal_id: caller_id.0,
+                name: "shop".into(),
+                kind: BindingKind::Api,
+                target_node_id: shop_id,
+                role: None,
+                api: Some("orders".into()),
+                scopes: vec!["orders.read".into()],
+                on_behalf_of_user: false,
+            }],
+        )
+        .await
+        .unwrap();
+    let binding_id = binding_rows[0].id;
+
+    // Mint a short-lived `app_binding` token through RuntimeApiService.
+    let rt_svc = RuntimeApiService::new(&w.state.services);
+    let caller = Caller {
+        tenant_id: acme_tid,
+        app_id: caller_id,
+        principal: caller_id.0,
+        deployment_id: caller_live_uuid,
+        environment: AppEnv::Live,
+    };
+    let issued = rt_svc
+        .issue_binding_token(&BindingTokenQuery {
+            caller: caller.clone(),
+            binding: "shop".into(),
+            scopes: Some(vec!["orders.read".into()]),
+            delegation: None,
+        })
+        .await
+        .unwrap();
+    let BindingTokenAnswer::Issued { access_token, .. } = issued else {
+        panic!("expected Issued, got {issued:?}");
+    };
+
+    // Wrong scope requested at issuance -> Denied.
+    let denied = rt_svc
+        .issue_binding_token(&BindingTokenQuery {
+            caller: caller.clone(),
+            binding: "shop".into(),
+            scopes: Some(vec!["orders.write".into()]),
+            delegation: None,
+        })
+        .await
+        .unwrap();
+    assert_eq!(denied, BindingTokenAnswer::Denied);
+
+    let shop_host = format!("shop.acme.{APPS_DOMAIN}");
+    let shop_preview_host = format!("ab12cd34--shop.acme.{APPS_DOMAIN}");
+    let billing_host = format!("billing.acme.{APPS_DOMAIN}");
+    let globex_host = format!("shop.globex.{APPS_DOMAIN}");
+
+    let send_bearer = |host: String, tok: String| {
+        let addr = w.gateway;
+        async move {
+            let req = Req::get(&host, "/api/orders")
+                .header("Authorization", &format!("Bearer {tok}"));
+            gateway::http::send(addr, &req, Duration::from_secs(20))
+                .await
+                .unwrap()
+        }
+    };
+
+    // 1. Happy path: reaches shop with stripped Authorization, no visit cookie, valid Ruum-User.
+    let ok = send_bearer(shop_host.clone(), access_token.clone()).await;
+    assert_eq!(ok.status, 200, "{}", ok.text());
+    assert!(
+        ok.header_all("set-cookie")
+            .iter()
+            .all(|c| !c.contains("__Host-ruum_visit")),
+        "app binding calls should not set a visit cookie"
+    );
+    let seen = echo_shop.seen();
+    let last = seen.last().expect("shop got the request");
+    assert!(last.header_all("authorization").is_empty());
+    let ru = last.header_all("ruum-user");
+    assert_eq!(ru.len(), 1);
+    let claims = verify_user_token(
+        ru[0],
+        &w.gw.tokens.jwks(),
+        &Expect::live(ISSUER, &shop.id),
+    )
+    .expect("Ruum-User must verify for shop");
+    assert_eq!(claims["actor"], "app");
+    assert_eq!(claims["sub"], format!("app:{}", caller_id.0));
+    assert_eq!(claims["api"], "orders");
+    assert_eq!(claims["scopes"], serde_json::json!(["orders.read"]));
+
+    // Called app's telemetry records the call as the calling app.
+    let logs = w
+        .state
+        .services
+        .telemetry
+        .search_logs(&w.state.services, &acme_ctx, shop_id, LogQuery::default())
+        .await
+        .unwrap();
+    assert!(
+        logs.items.iter().any(|l| {
+            l.origin == LogOrigin::Platform
+                && l.fields.get(ATTR_ACTOR)
+                    == Some(&StoredValue::Text(format!("app:{}", caller_id.0)))
+                && l.fields.get(ATTR_CALLER_APP)
+                    == Some(&StoredValue::Text(caller_id.0.to_string()))
+                && l.fields.get(ATTR_API) == Some(&StoredValue::Text("orders".into()))
+        }),
+        "expected gateway app-binding call in shop telemetry: {:?}",
+        logs.items
+    );
+
+    // 2. Wrong target app (same tenant) -> 401.
+    let wrong_app = send_bearer(billing_host, access_token.clone()).await;
+    assert_eq!(wrong_app.status, 401);
+    assert_eq!(echo_billing.hits(), 0);
+
+    // 3. Cross-tenant -> 401.
+    let cross_tenant = send_bearer(globex_host, access_token.clone()).await;
+    assert_eq!(cross_tenant.status, 401);
+    assert_eq!(echo_globex.hits(), 0);
+
+    // 4. Preview host -> 403.
+    let hits_before_refusals = echo_shop.hits();
+    let preview_r = send_bearer(shop_preview_host, access_token.clone()).await;
+    assert_eq!(preview_r.status, 403);
+    assert_eq!(echo_shop.hits(), hits_before_refusals);
+
+    // 5. Raw `app_workload` token presented to gateway -> 401.
+    let wt = w
+        .workload_tokens
+        .issue(&ruum_core::runtime::WorkloadIdentity {
+            tenant: acme_tid,
+            app: caller_id,
+            deployment: caller_live_uuid,
+            environment: ruum_core::runtime::Environment::Live,
+        })
+        .unwrap();
+    let wt_r = send_bearer(shop_host.clone(), wt.expose().to_string()).await;
+    assert_eq!(wt_r.status, 401);
+    assert_eq!(echo_shop.hits(), hits_before_refusals);
+
+    // 6. Expired `app_binding` token -> 401.
+    let mut exp_claims = BindingTokenClaims::new(
+        ISSUER,
+        &Workload {
+            tenant: acme_tid,
+            app: caller_id,
+            principal: caller_id.0,
+            deployment: caller_live_uuid,
+            environment: AppEnv::Live,
+        },
+        shop_id,
+        binding_id,
+        "orders".into(),
+        vec!["orders.read".into()],
+        None,
+        None,
+        Vec::new(),
+    );
+    exp_claims.iat -= 120;
+    exp_claims.nbf -= 120;
+    exp_claims.exp -= 120;
+    let exp_tok = w.workload_tokens.sign_binding_token(&exp_claims).unwrap();
+    let exp_r = send_bearer(shop_host.clone(), exp_tok.expose().to_string()).await;
+    assert_eq!(exp_r.status, 401);
+    assert_eq!(echo_shop.hits(), hits_before_refusals);
+
+    // 7. Deleting the SpiceDB `app_api_scope#consumer` tuple immediately rejects the token (403),
+    // even while the binding row is still active; restoring it allows calls again.
+    w.state
+        .services
+        .authz
+        .write(vec![ruum_core::authz::RelationshipUpdate::Delete(
+            ruum_core::apps::bindings::api_scope_consumer_tuple(
+                shop_id,
+                "orders",
+                "orders.read",
+                caller_id.0,
+            ),
+        )])
+        .await
+        .unwrap();
+    let no_tuple = send_bearer(shop_host.clone(), access_token.clone()).await;
+    assert_eq!(no_tuple.status, 403);
+    assert_eq!(echo_shop.hits(), hits_before_refusals);
+
+    w.state
+        .services
+        .authz
+        .write(vec![ruum_core::authz::RelationshipUpdate::Touch(
+            ruum_core::apps::bindings::api_scope_consumer_tuple(
+                shop_id,
+                "orders",
+                "orders.read",
+                caller_id.0,
+            ),
+        )])
+        .await
+        .unwrap();
+
+    // 8. Revoking the binding immediately rejects the still-unexpired token (403).
+    w.state
+        .services
+        .apps
+        .store()
+        .revoke_bindings(
+            &acme_ctx,
+            &*w.state.services.authz,
+            &[binding_id],
+            RevokeReason::Dropped,
+        )
+        .await
+        .unwrap();
+    let after_revoke = send_bearer(shop_host, access_token).await;
+    assert_eq!(after_revoke.status, 403);
+    assert_eq!(echo_shop.hits(), hits_before_refusals);
+}

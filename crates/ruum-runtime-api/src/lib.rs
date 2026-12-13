@@ -70,6 +70,13 @@ pub struct RuntimeApi {
     pub core: Arc<dyn CoreApi>,
     /// The caller's network identity; `None`: no network checks (see [`caller`]).
     pub network: Option<Arc<dyn CallerNetwork>>,
+    /// Signing key for `Ruum-User` tokens emitted by the internal gateway (`crate::internal`);
+    /// `None` fails closed (`503`) on internal gateway calls.
+    pub user_signer: Option<Arc<ruum_core::apps::workload_tokens::Ed25519Key>>,
+    /// Fixed test upstreams by target app ID (used by acceptance tests; never from request input).
+    pub upstreams: internal::TestUpstreams,
+    /// HTTP client for forwarding internal gateway calls to called apps (no redirects, no proxy).
+    pub upstream_http: reqwest::Client,
     pub principals: PrincipalCache,
     pub replay: api::ReplaySet,
     pub limiter: Arc<Limiter>,
@@ -89,6 +96,9 @@ impl RuntimeApi {
             user_keys,
             core,
             network: None,
+            user_signer: None,
+            upstreams: internal::TestUpstreams::default(),
+            upstream_http: internal::upstream_client(),
             principals: PrincipalCache::default(),
             replay: api::ReplaySet::default(),
             limiter,
@@ -100,14 +110,27 @@ impl RuntimeApi {
         self.network = Some(network);
         self
     }
+
+    /// Configures the Ed25519 key used by the internal gateway to sign `Ruum-User` tokens.
+    pub fn with_user_signer(
+        mut self,
+        signer: Arc<ruum_core::apps::workload_tokens::Ed25519Key>,
+    ) -> Self {
+        self.user_signer = Some(signer);
+        self
+    }
 }
 
-/// The router of the contract's operations.
+/// The router of the contract's operations and the internal gateway.
 pub fn router(rt: Arc<RuntimeApi>) -> Router {
     Router::new()
         .route("/v1/self", get(api::get_app_self))
         .route("/v1/self/users", get(api::list_app_self_users))
         .route("/v1/token/exchange", post(api::exchange))
+        .route(
+            "/v1/bindings/{binding}/token",
+            post(api::issue_binding_token),
+        )
         .route("/v1/nodes/{node_id}/content", get(api::read_bound_content))
         .route(
             "/v1/nodes/{node_id}/children",

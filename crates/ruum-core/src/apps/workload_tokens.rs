@@ -65,6 +65,8 @@ use uuid::Uuid;
 pub const WORKLOAD_TYP: &str = "app_workload";
 /// `typ` of a delegated token (`contracts/apps/delegated-token.schema.json`).
 pub const DELEGATED_TYP: &str = "app_delegated";
+/// `typ` of a short-lived app-to-app API binding token (card B-3b; `POST /v1/bindings/{b}/token`).
+pub const BINDING_TYP: &str = "app_binding";
 /// `aud` of workload and delegated tokens.
 pub const INTERNAL_AUDIENCE: &str = "ruum.internal";
 /// How long a workload token lives (the contract: 15 minutes).
@@ -298,14 +300,51 @@ impl WorkloadTokenIssuer {
         user: Uuid,
         agent: Option<Uuid>,
     ) -> Result<SecretValue> {
+        self.sign_delegated_with_chain(caller, bindings, user, agent, Vec::new())
+    }
+
+    /// [`Self::sign_delegated`] with an existing delegation `chain` (card B-3b + G-3).
+    pub fn sign_delegated_with_chain(
+        &self,
+        caller: &crate::apps::runtime_tokens::Workload,
+        bindings: Vec<String>,
+        user: Uuid,
+        agent: Option<Uuid>,
+        chain: Vec<String>,
+    ) -> Result<SecretValue> {
         let claims = crate::apps::runtime_tokens::DelegatedClaims::new(
             &self.issuer,
             caller,
             bindings,
             user,
             agent,
-        );
+        )
+        .with_chain(chain);
         self.key.sign(&claims).map(SecretValue::new)
+    }
+
+    /// Signs a short-lived app-to-app API binding token (`typ: app_binding`, card B-3b).
+    pub fn sign_binding_token(
+        &self,
+        claims: &crate::apps::runtime_tokens::BindingTokenClaims,
+    ) -> Result<SecretValue> {
+        self.key.sign(claims).map(SecretValue::new)
+    }
+
+    /// Verifies a short-lived app-to-app API binding token (`typ: app_binding`, card B-3b).
+    pub fn verify_binding_token(
+        &self,
+        token: &str,
+    ) -> std::result::Result<
+        crate::apps::runtime_tokens::BindingToken,
+        crate::apps::runtime_tokens::TokenError,
+    > {
+        let Some(keys) = &self.keys else {
+            return Err(crate::apps::runtime_tokens::TokenError(
+                "the issuer has no key set".into(),
+            ));
+        };
+        crate::apps::runtime_tokens::verify_binding_token(token, keys, &self.issuer)
     }
 
     /// Checks a workload token, or (when `delegated`) also a delegated token, of this issuer.

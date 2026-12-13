@@ -2885,7 +2885,7 @@ impl AppStore for PgAppStore {
             for t in
                 super::super::bindings::principal_tuples(ctx.tenant, b.app_node_id, b.principal_id)
                     .into_iter()
-                    .chain(super::super::bindings::binding_tuple(b))
+                    .chain(super::super::bindings::binding_tuples(b))
             {
                 let u = RelationshipUpdate::Touch(t);
                 if !touches.contains(&u) {
@@ -2937,6 +2937,35 @@ impl AppStore for PgAppStore {
                 },
             )
             .await?;
+            if b.kind == BindingKind::Api {
+                let Some(api) = b.api.as_deref() else {
+                    continue;
+                };
+                for scope in &b.scopes {
+                    let t = super::super::bindings::api_scope_consumer_tuple(
+                        b.target_node_id,
+                        api,
+                        scope,
+                        b.principal_id,
+                    );
+                    let kept: bool = sqlx::query_scalar(
+                        "select exists (select 1 from app_bindings where tenant_id = $1 \
+                         and principal_id = $2 and target_node_id = $3 and kind = 'api' \
+                         and api = $4 and $5 = any(scopes) and revoked_at is null)",
+                    )
+                    .bind(ctx.tenant)
+                    .bind(b.principal_id)
+                    .bind(b.target_node_id)
+                    .bind(api)
+                    .bind(scope)
+                    .fetch_one(&mut *tx)
+                    .await?;
+                    if !kept && seen.insert(t.clone()) {
+                        deletes.push(RelationshipUpdate::Delete(t));
+                    }
+                }
+                continue;
+            }
             let Some(t) = super::super::bindings::binding_tuple(b) else {
                 continue;
             };
@@ -3109,11 +3138,11 @@ impl AppStore for PgAppStore {
         for b in &gone {
             let tuples = super::super::bindings::principal_tuples(tenant, app, b.principal_id)
                 .into_iter()
-                .chain(
-                    b.is_active()
-                        .then(|| super::super::bindings::binding_tuple(b))
-                        .flatten(),
-                );
+                .chain(if b.is_active() {
+                    super::super::bindings::binding_consumer_tuples(b)
+                } else {
+                    Vec::new()
+                });
             for t in tuples {
                 if seen.insert(t.clone()) {
                     deletes.push(RelationshipUpdate::Delete(t));
