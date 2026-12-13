@@ -99,6 +99,11 @@ pub fn stricter(a: DataClass, b: DataClass) -> DataClass {
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct ClassMap {
     tables: HashMap<String, HashMap<String, DataClass>>,
+    /// Every column name, in ASCII lower case and as is: [`ClassMap::has_column`] answers
+    /// without a scan of every column (Kimi re-check 4 of V-1b: a statement of many reserved
+    /// words made millions of comparisons before the statement timeout).
+    folded_names: HashSet<String>,
+    exact_names: HashSet<String>,
 }
 
 impl ClassMap {
@@ -107,6 +112,17 @@ impl ClassMap {
         let cols = self.tables.entry(table.to_string()).or_default();
         let c = cols.entry(column.to_string()).or_insert(class);
         *c = stricter(*c, class);
+        self.folded_names.insert(column.to_ascii_lowercase());
+        self.exact_names.insert(column.to_string());
+    }
+
+    /// Whether a column of any table has `name` ([`Name::matches`]).
+    fn has_column(&self, name: &Name) -> bool {
+        if name.fold || !name.quoted {
+            self.folded_names.contains(&name.text.to_ascii_lowercase())
+        } else {
+            self.exact_names.contains(&name.text)
+        }
     }
 
     /// The class of a column, if the map has it.
@@ -150,8 +166,14 @@ impl ClassMap {
                 EngineKind::Sqlite => keep.iter().any(|k| k.eq_ignore_ascii_case(t)),
             })
             .map(|(t, c)| (t.clone(), c.clone()))
-            .collect();
-        ClassMap { tables }
+            .collect::<HashMap<_, _>>();
+        let mut map = ClassMap::default();
+        for (t, cols) in tables {
+            for (c, k) in cols {
+                map.add(&t, &c, k);
+            }
+        }
+        map
     }
 
     /// A deterministic fingerprint of the column classes of `tables` (used in the public query
@@ -861,12 +883,7 @@ impl Footprint {
             let name = t.name(self.fold).expect("a name");
             // A reserved word, unless a column of the database has that name (Postgres allows
             // non-reserved keywords such as `key` or `first` as column names).
-            if t.kw().is_some_and(|k| RESERVED.contains(&k))
-                && !tables
-                    .tables
-                    .values()
-                    .any(|cols| cols.keys().any(|c| name.matches(c)))
-            {
+            if t.kw().is_some_and(|k| RESERVED.contains(&k)) && !tables.has_column(&name) {
                 i += 1;
                 continue;
             }
@@ -908,11 +925,7 @@ impl Footprint {
                 continue;
             }
             // A table, an alias or a CTE name; else a column.
-            let is_table = tables.table_name(&name).is_some()
-                && !tables
-                    .tables
-                    .values()
-                    .any(|cols| cols.keys().any(|c| name.matches(c)));
+            let is_table = tables.table_name(&name).is_some() && !tables.has_column(&name);
             if is_table || self.alias(&name).is_some() {
                 // A table or alias in an expression is its whole row (`p::text`,
                 // `row_to_json(p)`, `select p`): every column of it (review-Q-2-2 P-3, P-4).
@@ -1226,30 +1239,17 @@ impl Footprint {
                 exact.get(name.text.as_str()).copied()
             }
         };
-        for k in 0..ts.len() {
+        for (k, t) in ts.iter().enumerate() {
             if plain.iter().any(|&(s, e)| k >= s && k < e) {
                 continue;
             }
-            let Some(name) = ts[k].name(self.fold) else {
+            let Some(name) = t.name(self.fold) else {
                 continue;
             };
-            let qualifier = (k >= 2 && ts[k - 1] == T::Period)
-                .then(|| ts[k - 2].name(self.fold))
-                .flatten();
-            let table = qualifier.and_then(|q| match self.alias(&q) {
-                Some(Some(t)) => tables.table_name(t),
-                Some(None) => None,
-                None => tables.table_name(&q),
-            });
-            let class = match table {
-                Some(t) => tables
-                    .column_names(&t)
-                    .find(|(c, _)| name.matches(c))
-                    .map(|(_, k)| k)
-                    .or_else(|| by_name(&name)),
-                None => by_name(&name),
-            };
-            if class.is_some_and(|c| c != DataClass::Normal) {
+            // By name over every public table, also for a qualified name: the qualifier's
+            // table is not trusted (unquoted names fold to lower case in Postgres, so `email`
+            // and a quoted `"EMAIL"` both match here; Kimi re-check 4 of V-1b, finding 1).
+            if by_name(&name).is_some_and(|c| c != DataClass::Normal) {
                 return true;
             }
         }
@@ -1362,16 +1362,10 @@ impl Footprint {
                     [col] if col.is_name() => {
                         let name = col.name(self.fold).expect("a name");
                         let reserved_only = col.kw().is_some_and(|k| RESERVED.contains(&k))
-                            && !tables
-                                .tables
-                                .values()
-                                .any(|cols| cols.keys().any(|c| name.matches(c)));
+                            && !tables.has_column(&name);
                         let table_only = (tables.table_name(&name).is_some()
                             || self.alias(&name).is_some())
-                            && !tables
-                                .tables
-                                .values()
-                                .any(|cols| cols.keys().any(|c| name.matches(c)));
+                            && !tables.has_column(&name);
                         !reserved_only && !table_only
                     }
                     [q, T::Period, col] if q.is_name() && col.is_name() => true,
@@ -1530,10 +1524,7 @@ impl Footprint {
                         // an ambiguous `GROUP BY` name to the input column: when the alias has
                         // the name of a real column, the stricter of the two counts (Kimi review
                         // of V-1b, finding 2; `select count(*) as email ... group by email`).
-                        let names_column = tables
-                            .tables
-                            .values()
-                            .any(|cols| cols.keys().any(|col| c.matches(col)));
+                        let names_column = tables.has_column(c);
                         if names_column {
                             stricter(*alias_cls, self.class_of(r, tables))
                         } else {
@@ -2641,6 +2632,18 @@ mod tests {
             "select people.email || '' as leaked, (select 1 from orders as people) from people"
         ));
         assert!(check("select people.id from orders as people"));
+        // Kimi re-check 4: a quoted upper-case normal column next to a personal one.
+        let mut m2 = map();
+        m2.add("people", "EMAIL", DataClass::Normal);
+        let sql =
+            "select a.id, b.id from people a join people b on a.id < b.id and a.email = b.email";
+        assert!(
+            Footprint::of(EngineKind::Postgres, sql, &m2).public_query_uses_hidden_column(
+                EngineKind::Postgres,
+                sql,
+                &m2
+            )
+        );
         assert!(check(
             "with x as (select id, email from people) select id from x"
         ));
