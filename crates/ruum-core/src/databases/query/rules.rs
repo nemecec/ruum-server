@@ -1367,6 +1367,40 @@ fn check_public_query_here(
     for (i, t) in sig.iter().enumerate() {
         let Token::Word(w) = t else { continue };
         let lower = w.value.to_ascii_lowercase();
+        // Kimi review of V-1b, finding 4: an unquoted name outside ASCII may fold differently in
+        // the database than here (`Ä` against a quoted table `"Ä"` and a private `ä`). Quoted
+        // names compare exactly and stay allowed.
+        if w.quote_style.is_none() && !w.value.is_ascii() {
+            return Err(Refusal::not_allowed(
+                "quote a name outside ASCII in a public database query",
+                Some(HINT_PUBLIC_QUERY_NOT_ALLOWED),
+            ));
+        }
+        // Kimi review of V-1b, finding 1: CTE names are scoped (a later, nested or self
+        // reference can reach the real table of the same name), so a public query takes no
+        // `WITH`; a derived table does the same job. `WITH TIME ZONE` in a type stays allowed.
+        if w.quote_style.is_none()
+            && (lower == "recursive"
+                || (lower == "with"
+                    && !matches!(
+                        sig.get(i + 1),
+                        Some(Token::Word(n))
+                            if n.quote_style.is_none() && n.value.eq_ignore_ascii_case("time")
+                    )))
+        {
+            return Err(Refusal::not_allowed(
+                "WITH is not allowed in a public database query; use a subquery in FROM",
+                Some(HINT_PUBLIC_QUERY_NOT_ALLOWED),
+            ));
+        }
+        // Kimi review of V-1b, finding 3: a natural join compares columns that the query never
+        // names, so the hidden-column check cannot see them.
+        if w.quote_style.is_none() && lower == "natural" {
+            return Err(Refusal::not_allowed(
+                "NATURAL JOIN is not allowed in a public database query; name the join columns",
+                Some(HINT_PUBLIC_QUERY_NOT_ALLOWED),
+            ));
+        }
         if w.quote_style.is_none() && lower == "lateral" {
             return Err(Refusal::not_allowed(
                 "LATERAL is not allowed in a public database query",
@@ -1395,75 +1429,11 @@ fn check_public_query_here(
         }
     }
 
-    let ctes = collect_public_ctes(&sig);
+    // No `WITH` gets here (refused above), so no name is a CTE.
+    let ctes: Vec<(String, bool)> = Vec::new();
     check_public_ast_query(engine, query, allowed_tables, &ctes)?;
     check_public_token_tables(engine, &sig, allowed_tables, &ctes)?;
     Ok(())
-}
-
-/// Collects CTE names declared in `WITH` clauses (`WITH [RECURSIVE] name [(cols)] AS (...)`).
-fn collect_public_ctes(sig: &[&Token]) -> Vec<(String, bool)> {
-    let mut ctes = Vec::new();
-    let mut i = 0;
-    while i < sig.len() {
-        let Some(Token::Word(w)) = sig.get(i) else {
-            i += 1;
-            continue;
-        };
-        let prev_allows = i > 0
-            && match sig[i - 1] {
-                Token::Comma => true,
-                Token::Word(p) if p.quote_style.is_none() => {
-                    p.value.eq_ignore_ascii_case("with")
-                        || p.value.eq_ignore_ascii_case("recursive")
-                }
-                _ => false,
-            };
-        if !prev_allows {
-            i += 1;
-            continue;
-        }
-        // Skip optional column list `(a, b)` after CTE name.
-        let mut after = i + 1;
-        if matches!(sig.get(after), Some(Token::LParen)) {
-            let mut d = 0i32;
-            while after < sig.len() {
-                match sig[after] {
-                    Token::LParen => d += 1,
-                    Token::RParen => {
-                        d -= 1;
-                        if d == 0 {
-                            after += 1;
-                            break;
-                        }
-                    }
-                    _ => {}
-                }
-                after += 1;
-            }
-        }
-        let is_as = matches!(
-            sig.get(after),
-            Some(Token::Word(a)) if a.quote_style.is_none() && a.value.eq_ignore_ascii_case("as")
-        );
-        if is_as {
-            let mut body = after + 1;
-            while matches!(
-                sig.get(body),
-                Some(Token::Word(m))
-                    if m.quote_style.is_none()
-                        && (m.value.eq_ignore_ascii_case("not")
-                            || m.value.eq_ignore_ascii_case("materialized"))
-            ) {
-                body += 1;
-            }
-            if matches!(sig.get(body), Some(Token::LParen)) {
-                ctes.push((w.value.clone(), w.quote_style.is_some()));
-            }
-        }
-        i += 1;
-    }
-    ctes
 }
 
 fn table_allowed(
@@ -2624,7 +2594,10 @@ mod tests {
             "select p.id, s.name from plants p join species s on p.species_id = s.id",
             "select extract(year from created_at) from plants",
             "select trim(both ' ' from latin_name) from plants",
-            "with p as (select id from plants) select id from p",
+            "select id from (select id from plants) p",
+            "select cast(created_at as timestamp with time zone) from plants",
+            "select \"Ä\" from plants",
+            "select p.id from plants p join species s using (id)",
             "select id from plants where id in (select id from species)",
             "select 1 + 1",
         ] {
@@ -2641,6 +2614,13 @@ mod tests {
             "select * from plants where id in (select id from secret_table)",
             "select (select count(*) from secret_table) from plants",
             "with s as (select id from secret_table) select * from s",
+            "with p as (select id from plants) select id from p",
+            "select * from (with secret_table as (select 1) select 1) as x, secret_table",
+            "with plants as (select * from plants) select * from plants",
+            "with recursive r(n) as (select 1) select n from r",
+            "select * from plants natural join species",
+            "select * from Ä",
+            "select ä from plants",
             "select * from pg_class",
             "select * from information_schema.tables",
             "select to_regclass('secret_table')",
