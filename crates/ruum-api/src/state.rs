@@ -1,6 +1,5 @@
 //! The shared state of all handlers.
 
-use crate::limits::PublicQueryLimiter;
 use crate::signup::EmailAllowList;
 use ruum_core::Services;
 use ruum_core::databases::query::{PublicQueryCache, PublicQueryConfig};
@@ -47,8 +46,6 @@ pub struct AppState {
     /// The (session, tenant) pairs whose first use is known to be recorded, or that need no
     /// record (the home tenant) (decision 0003-4).
     pub(crate) sessions_seen: Arc<SessionsSeen>,
-    /// Per-visitor and per-database rate limiter for `queryPublicDatabase` (card V-1b).
-    pub(crate) public_query_limiter: Arc<PublicQueryLimiter>,
     /// Short bounded response cache for `queryPublicDatabase` (card V-1b).
     pub(crate) public_query_cache: Arc<PublicQueryCache>,
 }
@@ -59,7 +56,6 @@ impl AppState {
             services,
             config,
             sessions_seen: Arc::default(),
-            public_query_limiter: PublicQueryLimiter::new(),
             public_query_cache: Arc::new(PublicQueryCache::new()),
         }
     }

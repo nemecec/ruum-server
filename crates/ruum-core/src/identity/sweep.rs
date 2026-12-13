@@ -8,6 +8,7 @@
 //! | `idempotency_keys` | expired keys |
 //! | `sessions` | sessions that ended or expired more than [`OLD_SESSION_DAYS`] days ago |
 //! | `session_tenants` | markers of sessions that ended or expired, or are gone (decision 0003-4) |
+//! | `public_query_limits` | expired 1-minute public query rate-limit windows older than 10 minutes (card PUBQ-2) |
 //!
 //! `ruum-server` runs [`run`] when it has a database.
 
@@ -28,6 +29,7 @@ pub struct Swept {
     pub idempotency_keys: u64,
     pub sessions: u64,
     pub session_tenants: u64,
+    pub public_query_limits: u64,
 }
 
 /// One sweep, in one system transaction.
@@ -67,6 +69,13 @@ pub async fn sweep(pool: &PgPool) -> Result<Swept> {
     .execute(&mut *tx)
     .await?
     .rows_affected();
+    // Expired 1-minute windows of shared public query limits (card PUBQ-2, migration 0041).
+    let public_query_limits = sqlx::query(
+        "delete from public_query_limits where window_start < now() - interval '10 minutes'",
+    )
+    .execute(&mut *tx)
+    .await?
+    .rows_affected();
     tx.commit().await?;
     Ok(Swept {
         oauth_clients,
@@ -74,6 +83,7 @@ pub async fn sweep(pool: &PgPool) -> Result<Swept> {
         idempotency_keys,
         sessions,
         session_tenants,
+        public_query_limits,
     })
 }
 
@@ -181,6 +191,19 @@ mod tests {
             .execute(&mut *tx)
             .await
             .unwrap();
+        // Public query limit windows: one expired (>10 min old), one current.
+        for (bucket, offset) in [("ip:old", "-15 minutes"), ("ip:new", "-1 minute")] {
+            sqlx::query(
+                "insert into public_query_limits (tenant_id, scope, bucket_key, window_start, count) \
+                 values ($1, 'visitor', $2, now() + $3::interval, 1)",
+            )
+            .bind(t)
+            .bind(bucket)
+            .bind(offset)
+            .execute(&mut *tx)
+            .await
+            .unwrap();
+        }
         tx.commit().await.unwrap();
 
         let swept = sweep(&pool).await.unwrap();
@@ -192,6 +215,7 @@ mod tests {
                 idempotency_keys: 1,
                 sessions: 2,
                 session_tenants: 4,
+                public_query_limits: 1,
             }
         );
         let mut tx = pool.begin().await.unwrap();

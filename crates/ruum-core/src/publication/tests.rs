@@ -3148,3 +3148,227 @@ async fn postgres_public_database_lifecycle_and_isolation_on(pool: sqlx::PgPool)
             .is_none()
     );
 }
+
+/// Card PUBQ-2 (T-247 + T-249): end-to-end SQLite public query hardening — scoped AST check
+/// blocks public-schema escapes and hidden-column oracles even without an engine lens, allows
+/// listed views, and kills slow public queries with `504 statement_timeout`.
+#[tokio::test]
+async fn pubq2_sqlite_ast_escapes_and_slow_query_timeout() {
+    use crate::databases::classes::{ConfirmItem, ConfirmRequest};
+    use crate::databases::query::{
+        PublicQueryCache, PublicQueryConfig, PublicQueryRequest, query_public,
+    };
+    use ruum_dbengine::DataClass;
+
+    let w = world().await;
+    let db = w.make_db(w.project, "garden-pubq2").await;
+    w.wait_db_ready(db).await;
+    w.exec_owner_sql(
+        db,
+        "create table plants (id integer primary key, latin_name text not null, email text)",
+    )
+    .await;
+    w.exec_owner_sql(
+        db,
+        "create table private_notes (id integer primary key, secret_body text)",
+    )
+    .await;
+    w.exec_owner_sql(
+        db,
+        "create view public_plants as select id, latin_name from plants",
+    )
+    .await;
+    let mut values = Vec::new();
+    for i in 1..=30 {
+        values.push(format!("({i}, 'Plant {i}', 'p{i}@example.test')"));
+    }
+    w.exec_owner_sql(
+        db,
+        &format!(
+            "insert into plants (id, latin_name, email) values {}",
+            values.join(", ")
+        ),
+    )
+    .await;
+    w.exec_owner_sql(
+        db,
+        "insert into private_notes (id, secret_body) values (1, 'top-secret')",
+    )
+    .await;
+    w.s.databases
+        .confirm_columns(
+            &w.owner_ctx(),
+            "https://ruum.test",
+            db,
+            ConfirmRequest {
+                columns: vec![
+                    ConfirmItem {
+                        schema: "main".into(),
+                        table: "plants".into(),
+                        column: "id".into(),
+                        class: DataClass::Normal,
+                    },
+                    ConfirmItem {
+                        schema: "main".into(),
+                        table: "plants".into(),
+                        column: "latin_name".into(),
+                        class: DataClass::Normal,
+                    },
+                    ConfirmItem {
+                        schema: "main".into(),
+                        table: "plants".into(),
+                        column: "email".into(),
+                        class: DataClass::Personal,
+                    },
+                    ConfirmItem {
+                        schema: "main".into(),
+                        table: "public_plants".into(),
+                        column: "id".into(),
+                        class: DataClass::Normal,
+                    },
+                    ConfirmItem {
+                        schema: "main".into(),
+                        table: "public_plants".into(),
+                        column: "latin_name".into(),
+                        class: DataClass::Normal,
+                    },
+                ],
+            },
+        )
+        .await
+        .unwrap();
+
+    w.s.publications
+        .update(
+            &w.owner_ctx(),
+            w.project,
+            UpdatePublication {
+                audience: Audience::Public,
+                items: vec![PublicationItem {
+                    node_id: db,
+                    kind: ItemKind::Database,
+                    public_schema: Some(vec![
+                        "main.plants".into(),
+                        "main.public_plants".into(),
+                    ]),
+                }],
+            },
+            None,
+        )
+        .await
+        .unwrap();
+
+    let cfg = PublicQueryConfig::default();
+    let cache = PublicQueryCache::new();
+
+    // Plain SELECT on public table and listed view succeeds; email is hidden.
+    let ans = query_public(
+        &w.s,
+        w.team.id,
+        db,
+        None,
+        PublicQueryRequest {
+            sql: "select id, email from plants order by id limit 2".into(),
+            params: vec![],
+            max_rows: None,
+            timeout_ms: None,
+        },
+        &cfg,
+        &cache,
+    )
+    .await
+    .unwrap();
+    assert_eq!(ans.result.row_count, 2);
+    assert_eq!(
+        ans.result.rows[0][1],
+        json!({ "$ruum": "hidden", "class": "personal" })
+    );
+
+    let view_ans = query_public(
+        &w.s,
+        w.team.id,
+        db,
+        None,
+        PublicQueryRequest {
+            sql: "select id, latin_name from public_plants order by id limit 2".into(),
+            params: vec![],
+            max_rows: None,
+            timeout_ms: None,
+        },
+        &cfg,
+        &cache,
+    )
+    .await
+    .unwrap();
+    assert_eq!(view_ans.result.row_count, 2);
+
+    // Public-schema escape attempts and SQLite hidden-column oracles are all refused.
+    for sql in [
+        "select * from private_notes",
+        "select id from plants union select id from private_notes",
+        "select id from plants where id in (select id from private_notes)",
+        "select id from plants where exists (select 1 from private_notes)",
+        "select (select count(*) from private_notes) from plants",
+        "select * from [private_notes]",
+        "select * from sqlite_master",
+        "select * from sqlite_schema",
+        "select * from main.plants",
+        "select * from temp.plants",
+        "pragma table_info('plants')",
+        "select rowid from plants",
+        "with x as (select id from plants) select id from x",
+        "select * from plants natural join public_plants",
+        "select id from plants where email = 'p1@example.test'",
+        "select id from plants order by email",
+        "select distinct email from plants",
+        "select id, count(*) over (partition by email) from plants",
+        "select count(*) filter (where email is not null) from plants",
+        "select id from (select * from plants) sub",
+    ] {
+        let err = query_public(
+            &w.s,
+            w.team.id,
+            db,
+            None,
+            PublicQueryRequest {
+                sql: sql.into(),
+                params: vec![],
+                max_rows: None,
+                timeout_ms: None,
+            },
+            &cfg,
+            &cache,
+        )
+        .await
+        .expect_err(&format!("expected refused on SQLite: {sql}"));
+        assert_eq!(
+            err.to_api().code,
+            ErrorCode::StatementNotAllowed,
+            "{sql}: {err}"
+        );
+    }
+
+    // Slow legitimate public query (30^6 = 729M cross-join combinations) is killed by timeout.
+    let err = query_public(
+        &w.s,
+        w.team.id,
+        db,
+        None,
+        PublicQueryRequest {
+            sql: "select count(*) from plants a, plants b, plants c, plants d, plants e, plants f"
+                .into(),
+            params: vec![],
+            max_rows: None,
+            timeout_ms: Some(100),
+        },
+        &cfg,
+        &cache,
+    )
+    .await
+    .expect_err("slow public query must be killed by timeout");
+    assert_eq!(
+        err.to_api().code,
+        ErrorCode::StatementTimeout,
+        "expected StatementTimeout, got {err}"
+    );
+}

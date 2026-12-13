@@ -424,7 +424,13 @@ impl PublicationStore for PgPublicationStore {
         database: NodeId,
         signed_in: bool,
     ) -> Result<Option<PublishedDatabase>> {
-        let mut tx = begin_tenant(&self.pool, tenant).await?;
+        let mut tx = crate::db_pool::begin_tenant_with_timeout(
+            &self.pool,
+            tenant,
+            crate::db_pool::PUBLIC_CORE_STATEMENT_TIMEOUT,
+            crate::db_pool::PUBLIC_CORE_LOCK_TIMEOUT,
+        )
+        .await?;
         let rows = sqlx::query(
             "select audience, items from project_publications \
              where tenant_id = $1 and (audience = 'public' or ($2 and audience = 'signed_in')) \

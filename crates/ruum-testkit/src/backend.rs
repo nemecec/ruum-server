@@ -427,11 +427,13 @@ impl Pg {
     }
 
     async fn pool(&self, database: &str, size: u32) -> PgPool {
-        PgPoolOptions::new()
-            .max_connections(size)
-            .connect_with(self.server.clone().database(database))
-            .await
-            .unwrap_or_else(|e| panic!("connect to {database}: {e}"))
+        ruum_core::db_pool::connect_core_pool_with(
+            self.server.clone().database(database),
+            size,
+            ruum_core::db_pool::CorePoolTimeouts::default(),
+        )
+        .await
+        .unwrap_or_else(|e| panic!("connect to {database}: {e}"))
     }
 
     /// The Postgres services of one world over `pool`, as `ruum-server` wires them, without
@@ -506,8 +508,11 @@ impl Pg {
         ruum_core::telemetry::query::install_postgres(&mut s, pool.clone());
         // The setups of `instantiateTemplate` (card L-2).
         s.template_setups = Arc::new(ruum_core::templates::setup::PgSetupStore::new(pool.clone()));
-        // Project publications (card V-1a).
+        // Project publications (card V-1a) and shared public query limits (card PUBQ-2).
         ruum_core::publication::install_postgres(&mut s, pool.clone());
+        s.public_query_limiter = Arc::new(
+            ruum_core::databases::query::PgPublicQueryLimiter::new(pool.clone()),
+        );
         s
     }
 

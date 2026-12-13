@@ -65,12 +65,18 @@
 //!    ([`crate::privacy::postgres::StrictSync`]); [`interim_catalog_sync`] stays for
 //!    [`run_schema_change`] alone.
 
+pub mod limits;
 pub mod log;
 pub mod postgres_mask;
 pub mod public;
+pub mod public_ast;
 pub mod rules;
 pub mod sqlite_mask;
 
+pub use limits::{
+    MemoryPublicQueryLimiter, PUBLIC_LIMIT_WINDOW, PUBLIC_LIMIT_WINDOW_SECS, PgPublicQueryLimiter,
+    PublicQueryLimiterStore, PublicRateLimitRefusal,
+};
 pub use log::{
     LogFilter, LogVisibility, MemoryQueryLog, PgQueryLog, QueryLogEntry, QueryLogStore,
     QueryOutcome,

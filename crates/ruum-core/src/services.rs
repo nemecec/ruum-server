@@ -96,6 +96,9 @@ pub struct Services {
     /// Public projects, limited to childless items (card V-1a): `project_publications` on a
     /// server, memory here.
     pub publications: Arc<crate::publication::PublicationService>,
+    /// Shared per-visitor and per-database rate limits for `queryPublicDatabase` (card PUBQ-2,
+    /// backlog T-250): `public_query_limits` in Postgres on a server, memory here.
+    pub public_query_limiter: Arc<dyn crate::databases::query::PublicQueryLimiterStore>,
 }
 
 /// The concrete in-memory stores behind a [`Services::in_memory_with_handles`] set, for tests
@@ -321,6 +324,9 @@ impl Services {
                 handles.journal.clone(),
             ))),
             publications,
+            public_query_limiter: Arc::new(
+                crate::databases::query::MemoryPublicQueryLimiter::new(),
+            ),
         };
         (services, handles)
     }

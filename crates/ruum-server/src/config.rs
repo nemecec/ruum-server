@@ -33,6 +33,10 @@ pub struct Config {
     pub database_url: Option<String>,
     /// `RUUM_DB_MAX_CONNECTIONS`
     pub db_max_connections: u32,
+    /// Database-level session timeouts on every connection of the core pool (card PUBQ-2, T-247):
+    /// `RUUM_DB_STATEMENT_TIMEOUT_MS` (default 30 000), `RUUM_DB_LOCK_TIMEOUT_MS` (default 10 000)
+    /// and `RUUM_DB_IDLE_IN_TRANSACTION_TIMEOUT_MS` (default 60 000).
+    pub db_timeouts: ruum_core::db_pool::CorePoolTimeouts,
     /// `RUUM_MIGRATE` (`true` or `false`): run migrations at start. A cluster turns it off and
     /// runs `ruum-server migrate` as its own step before the rollout (design 12.7); the server
     /// then only checks that the database has every migration of its release.
@@ -88,6 +92,42 @@ fn var(name: &str) -> Option<String> {
     std::env::var(name).ok().filter(|v| !v.is_empty())
 }
 
+/// Bounds for core Postgres pool timeout settings (100 ms to 5 minutes; card PUBQ-2, T-247).
+const DB_TIMEOUT_MS_BOUNDS: std::ops::RangeInclusive<u64> = 100..=300_000;
+
+/// Parses `RUUM_DB_STATEMENT_TIMEOUT_MS`, `RUUM_DB_LOCK_TIMEOUT_MS` and
+/// `RUUM_DB_IDLE_IN_TRANSACTION_TIMEOUT_MS`.
+fn db_pool_timeouts(
+    get: &impl Fn(&str) -> Option<String>,
+) -> anyhow::Result<ruum_core::db_pool::CorePoolTimeouts> {
+    let parse_ms = |name: &str, default: std::time::Duration| -> anyhow::Result<std::time::Duration> {
+        match get(name) {
+            None => Ok(default),
+            Some(v) => v
+                .parse::<u64>()
+                .ok()
+                .filter(|n| DB_TIMEOUT_MS_BOUNDS.contains(n))
+                .map(std::time::Duration::from_millis)
+                .with_context(|| {
+                    format!(
+                        "{name} must be a number from {} to {}",
+                        DB_TIMEOUT_MS_BOUNDS.start(),
+                        DB_TIMEOUT_MS_BOUNDS.end()
+                    )
+                }),
+        }
+    };
+    let d = ruum_core::db_pool::CorePoolTimeouts::default();
+    Ok(ruum_core::db_pool::CorePoolTimeouts {
+        statement_timeout: parse_ms("RUUM_DB_STATEMENT_TIMEOUT_MS", d.statement_timeout)?,
+        lock_timeout: parse_ms("RUUM_DB_LOCK_TIMEOUT_MS", d.lock_timeout)?,
+        idle_in_transaction_timeout: parse_ms(
+            "RUUM_DB_IDLE_IN_TRANSACTION_TIMEOUT_MS",
+            d.idle_in_transaction_timeout,
+        )?,
+    })
+}
+
 impl Config {
     pub fn from_env() -> anyhow::Result<Self> {
         let public_url = var("RUUM_PUBLIC_URL").unwrap_or_else(|| "https://ruum.localhost".into());
@@ -108,6 +148,7 @@ impl Config {
                 .transpose()
                 .context("RUUM_DB_MAX_CONNECTIONS must be a number")?
                 .unwrap_or(10),
+            db_timeouts: db_pool_timeouts(&var)?,
             migrate: var("RUUM_MIGRATE")
                 .map(|v| v.parse())
                 .transpose()
@@ -908,6 +949,42 @@ mod tests {
             let mut all = base.to_vec();
             all.extend_from_slice(bad);
             assert!(runtime(&all).is_err(), "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn db_pool_timeouts_parse_defaults_and_reject_out_of_bounds() {
+        let get_none = |_: &str| None;
+        let d = db_pool_timeouts(&get_none).unwrap();
+        assert_eq!(d, ruum_core::db_pool::CorePoolTimeouts::default());
+
+        let get_ok = |name: &str| match name {
+            "RUUM_DB_STATEMENT_TIMEOUT_MS" => Some("5000".into()),
+            "RUUM_DB_LOCK_TIMEOUT_MS" => Some("2000".into()),
+            "RUUM_DB_IDLE_IN_TRANSACTION_TIMEOUT_MS" => Some("15000".into()),
+            _ => None,
+        };
+        let custom = db_pool_timeouts(&get_ok).unwrap();
+        assert_eq!(
+            custom.statement_timeout,
+            std::time::Duration::from_millis(5000)
+        );
+        assert_eq!(custom.lock_timeout, std::time::Duration::from_millis(2000));
+        assert_eq!(
+            custom.idle_in_transaction_timeout,
+            std::time::Duration::from_millis(15000)
+        );
+
+        for (k, v) in [
+            ("RUUM_DB_STATEMENT_TIMEOUT_MS", "0"),
+            ("RUUM_DB_STATEMENT_TIMEOUT_MS", "99"),
+            ("RUUM_DB_STATEMENT_TIMEOUT_MS", "300001"),
+            ("RUUM_DB_LOCK_TIMEOUT_MS", "0"),
+            ("RUUM_DB_LOCK_TIMEOUT_MS", "abc"),
+            ("RUUM_DB_IDLE_IN_TRANSACTION_TIMEOUT_MS", "50"),
+        ] {
+            let get_bad = |name: &str| (name == k).then(|| v.to_string());
+            assert!(db_pool_timeouts(&get_bad).is_err(), "{k}={v}");
         }
     }
 }

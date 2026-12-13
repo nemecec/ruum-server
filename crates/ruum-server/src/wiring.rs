@@ -114,6 +114,9 @@ pub async fn services_with(
         services.template_setups =
             Arc::new(ruum_core::templates::setup::PgSetupStore::new(pool.clone()));
         ruum_core::publication::install_postgres(&mut services, pool.clone());
+        services.public_query_limiter = Arc::new(
+            ruum_core::databases::query::PgPublicQueryLimiter::new(pool.clone()),
+        );
     } else {
         ruum_core::publication::install_memory(&mut services, &handles);
     }

@@ -1208,5 +1208,173 @@ pub fn cases() -> Vec<Case> {
                 Ok(())
             }
         ),
+        case!(
+            "public_database_query_limits_shared_across_two_servers",
+            ["updateProjectPublication", "queryPublicDatabase"],
+            "queryPublicDatabase shares visitor and per-database rate limits across two independent API router/AppState instances (card PUBQ-2, T-250)",
+            |cx| {
+                use axum::body::Body;
+                use axum::extract::ConnectInfo;
+                use axum::http::{Request, header};
+                use ruum_core::databases::query::PublicQueryConfig;
+                use std::net::SocketAddr;
+                use tower::ServiceExt as _;
+
+                let tid = cx.a().id;
+                let projects = cx.a().projects;
+                let db = cx.a().database;
+                cx.ok(
+                    Who::Owner,
+                    put_pub(
+                        tid,
+                        projects,
+                        json!({
+                            "audience": "public",
+                            "items": [{
+                                "node_id": db,
+                                "kind": "database",
+                                "public_schema": ["main.plants"],
+                            }],
+                        }),
+                    ),
+                    &[200],
+                )
+                .await?;
+
+                let mut cfg = cx.state.config.clone();
+                cfg.public_query = PublicQueryConfig {
+                    per_visitor_per_minute: 2,
+                    per_database_per_minute: 3,
+                    ..PublicQueryConfig::default()
+                };
+                // Two distinct server router instances (separate AppState and caches), sharing
+                // the backing limiter store (Postgres `public_query_limits` on the Postgres suite).
+                let server_a =
+                    ruum_api::router(ruum_api::AppState::new(cx.state.services.clone(), cfg.clone()));
+                let server_b =
+                    ruum_api::router(ruum_api::AppState::new(cx.state.services.clone(), cfg));
+                let path = format!("/v1/public/tenants/{tid}/databases/{db}/query");
+                let send = |app: &axum::Router, peer: &str| {
+                    let app = app.clone();
+                    let path = path.clone();
+                    let peer: SocketAddr = peer.parse().unwrap();
+                    async move {
+                        let mut req = Request::builder()
+                            .method(Method::POST)
+                            .uri(&path)
+                            .header(header::CONTENT_TYPE, "application/json")
+                            .body(Body::from(r#"{"sql":"select count(*) from plants"}"#))
+                            .unwrap();
+                        req.extensions_mut().insert(ConnectInfo(peer));
+                        app.oneshot(req).await.unwrap()
+                    }
+                };
+
+                // IP 1 uses 1 slot on server A and 1 slot on server B -> 3rd on server A gets 429.
+                let r1 = send(&server_a, "198.51.100.10:5000").await;
+                check!(r1.status().as_u16() == 200, "server A #1 got {}", r1.status());
+                let r2 = send(&server_b, "198.51.100.10:5001").await;
+                check!(r2.status().as_u16() == 200, "server B #2 got {}", r2.status());
+                let r3 = send(&server_a, "198.51.100.10:5002").await;
+                check!(
+                    r3.status().as_u16() == 429 && r3.headers().contains_key(header::RETRY_AFTER),
+                    "expected shared visitor 429 on server A, got {}",
+                    r3.status()
+                );
+
+                // IP 2 takes the database's 3rd slot on server B.
+                let r4 = send(&server_b, "198.51.100.11:5000").await;
+                check!(r4.status().as_u16() == 200, "server B #3 got {}", r4.status());
+
+                // IP 3 hits the shared per-database limit on server A.
+                let r5 = send(&server_a, "198.51.100.12:5000").await;
+                check!(
+                    r5.status().as_u16() == 429 && r5.headers().contains_key(header::RETRY_AFTER),
+                    "expected shared database 429 on server A, got {}",
+                    r5.status()
+                );
+                Ok(())
+            }
+        ),
+        case!(
+            "public_database_query_blocks_escapes_and_kills_slow_query",
+            ["updateProjectPublication", "queryDatabase", "queryPublicDatabase"],
+            "queryPublicDatabase refuses public-schema escape queries via AST validation and kills a slow query with 504 statement_timeout (card PUBQ-2, T-247/T-249)",
+            |cx| {
+                let tid = cx.a().id;
+                let projects = cx.a().projects;
+                let db = cx.a().database;
+
+                // Seed 25 extra rows into `plants` so a 6-way cross join exceeds 100 ms.
+                let mut rows = Vec::new();
+                for i in 3..=27 {
+                    rows.push(format!("({i}, 'Species {i}', 'plant {i}')"));
+                }
+                cx.ok(
+                    Who::Owner,
+                    RequestSpec::post(format!("/v1/databases/{db}/query"))
+                        .tenant(tid)
+                        .json(json!({
+                            "mode": "write",
+                            "sql": format!(
+                                "insert into plants (id, latin_name, common_name) values {}",
+                                rows.join(", ")
+                            ),
+                        })),
+                    &[200],
+                )
+                .await?;
+
+                cx.ok(
+                    Who::Owner,
+                    put_pub(
+                        tid,
+                        projects,
+                        json!({
+                            "audience": "public",
+                            "items": [{
+                                "node_id": db,
+                                "kind": "database",
+                                "public_schema": ["main.plants"],
+                            }],
+                        }),
+                    ),
+                    &[200],
+                )
+                .await?;
+
+                let pub_query_url = format!("/v1/public/tenants/{tid}/databases/{db}/query");
+                for bad_sql in [
+                    "select * from sqlite_master",
+                    "select * from pg_class",
+                    "with x as (select id from plants) select id from x",
+                    "select * from plants natural join plants",
+                    "select rowid from plants",
+                    "select * from main.plants",
+                    "select * from (select id from hidden_tbl) sub",
+                ] {
+                    cx.refused(
+                        Who::Anonymous,
+                        RequestSpec::post(&pub_query_url).json(json!({ "sql": bad_sql })),
+                        422,
+                        &["statement_not_allowed"],
+                    )
+                    .await?;
+                }
+
+                // A slow cross-join public query is killed by the timeout (504 statement_timeout).
+                cx.refused(
+                    Who::Anonymous,
+                    RequestSpec::post(&pub_query_url).json(json!({
+                        "sql": "select count(*) from plants a, plants b, plants c, plants d, plants e, plants f",
+                        "timeout_ms": 100,
+                    })),
+                    504,
+                    &["statement_timeout"],
+                )
+                .await?;
+                Ok(())
+            }
+        ),
     ]
 }

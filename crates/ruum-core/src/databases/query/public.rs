@@ -29,7 +29,7 @@
 
 use super::{
     QueryResult, Shape, class_map_of, engine_problem, not_ready_error, own_schema, param_value,
-    postgres_mask, read_only_error, refusal_error, rules, shape, validation_error,
+    postgres_mask, public_ast, read_only_error, refusal_error, rules, shape, validation_error,
 };
 use crate::authz::{ObjectRef, SubjectRef};
 use crate::databases::DatabaseStatus;
@@ -265,18 +265,21 @@ pub async fn authorize_public(
         .apps
         .store()
         .tenant_settings(tenant)
-        .await?
+        .await
+        .map_err(crate::db_pool::map_public_timeout)?
         .is_some_and(|t| t.public_apps_approved);
     if !approved {
         return Err(Error::not_found("database"));
     }
 
-    // 2. Committed publication lookup for this database and audience.
+    // 2. Committed publication lookup for this database and audience (runs with tight
+    //    per-transaction statement_timeout and lock_timeout on the core pool, card PUBQ-2).
     let Some(pub_db) = services
         .publications
         .store()
         .published_database(tenant, id, caller_user.is_some())
-        .await?
+        .await
+        .map_err(crate::db_pool::map_public_timeout)?
     else {
         return Err(Error::not_found("database"));
     };
@@ -443,20 +446,36 @@ pub async fn query_public_authorized(
     }
     public_verdict.map_err(refusal_error)?;
 
-    // 8. Column classes and hidden-column oracle/linking check.
-    let classes = class_map_of(&services.databases, tenant, id, engine, &manifest).await?;
+    // 8. Column classes and scoped AST hidden-column / oracle check (card PUBQ-2, T-249).
+    let classes = class_map_of(&services.databases, tenant, id, engine, &manifest)
+        .await
+        .map_err(crate::db_pool::map_public_timeout)?;
     let sql_for_fp = req.sql.clone();
     let map_for_fp = classes.clone();
+    let allowed_for_ast = allowed_tables.clone();
     let public_map = classes.only(&allowed_tables, engine);
-    let (footprint, uses_hidden, too_many_tables) = tokio::task::spawn_blocking(move || {
+    let (footprint, ast_outcome, too_many_tables) = tokio::task::spawn_blocking(move || {
         let fp = postgres_mask::Footprint::of(engine, &sql_for_fp, &map_for_fp);
-        // A work budget for the check (Kimi re-check 5 of V-1b): the class of each reference
-        // looks at every column of every named table, so the number of tables is capped first.
+        // A work budget for the check (Kimi re-check 5 of V-1b): cap the number of tables first.
         if fp.distinct_tables() > PUBLIC_MAX_TABLES {
-            return (fp, false, true);
+            return (
+                fp,
+                public_ast::PublicAstOutcome {
+                    uses_hidden: false,
+                    referenced_tables: BTreeSet::new(),
+                },
+                true,
+            );
         }
-        let hidden = fp.public_query_uses_hidden_column(engine, &sql_for_fp, &public_map);
-        (fp, hidden, false)
+        let outcome = public_ast::check_public_hidden_columns(
+            engine,
+            &sql_for_fp,
+            &allowed_for_ast,
+            &public_map,
+            &map_for_fp,
+        );
+        let over = outcome.referenced_tables.len() > PUBLIC_MAX_TABLES;
+        (fp, outcome, over)
     })
     .await
     .map_err(|e| Error::Internal(format!("the statement check stopped: {e}")))?;
@@ -474,6 +493,7 @@ pub async fn query_public_authorized(
     if footprint.writes() {
         return Err(read_only_error().into());
     }
+    let uses_hidden = ast_outcome.uses_hidden;
     if uses_hidden {
         return Err(Error::Api(
             ApiError::new(
@@ -552,13 +572,16 @@ pub async fn query_public_authorized(
         ));
     }
 
-    // Defence in depth (review of V-1b, required change 2): a result column read from a table
-    // outside `public_schema` is refused, so a name that the SQL checks and the database read
-    // differently fails closed. On Postgres every relation (a view too) has its own lens view, so
-    // the source is the listed relation itself. SQLite names the base table of a view column, so
-    // an outside table there is accepted only when a listed entry is a view.
+    // Defence in depth (review of V-1b, required change 2; tightened in PUBQ-2 / T-249): a result
+    // column read from a table outside `public_schema` is refused, so a name that the SQL checks
+    // and the database read differently fails closed. On Postgres every relation (a view too) has
+    // its own lens view, so the source is the listed relation itself. SQLite names the base table
+    // of a view column, so an outside table there is accepted ONLY when this query actually
+    // referenced a listed view in the AST (not merely because some unrelated view exists in
+    // `public_schema`).
     if let Some(outside) = outside_source_table(&out.columns, own, engine, &allowed_tables) {
         let through_view = engine == EngineKind::Sqlite
+            && !ast_outcome.referenced_tables.is_empty()
             && engine_impl
                 .catalog(&row.database_ref())
                 .await
@@ -568,9 +591,10 @@ pub async fn query_public_authorized(
                 .any(|t| {
                     t.schema == own
                         && t.kind == RelationKind::View
-                        && allowed_tables
+                        && ast_outcome
+                            .referenced_tables
                             .iter()
-                            .any(|a| a.eq_ignore_ascii_case(&t.name))
+                            .any(|r| r.eq_ignore_ascii_case(&t.name))
                 });
         if !through_view {
             tracing::warn!(

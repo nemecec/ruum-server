@@ -59,6 +59,7 @@ pub(crate) fn untrusted(e: sqlx::Error) -> EngineError {
         .is_some_and(|pg| pg.r#where().is_some());
     match code.as_str() {
         "57014" if message.contains("statement timeout") => EngineError::Timeout,
+        "55P03" if message.contains("lock timeout") => EngineError::Timeout,
         // Cancelled by the drain of a copy ("canceling statement due to user request").
         "57014" => EngineError::NotReady,
         "25006" => EngineError::ReadOnly,

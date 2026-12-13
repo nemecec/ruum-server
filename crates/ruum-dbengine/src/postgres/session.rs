@@ -59,7 +59,8 @@ async fn begin(
     let ms = timeout.as_millis().clamp(1, i32::MAX as u128);
     let mode = if read_only { " read only" } else { "" };
     sqlx::raw_sql(sqlx::AssertSqlSafe(format!(
-        "begin isolation level read committed{mode}; set local statement_timeout = {ms}; {LEXING}"
+        "begin isolation level read committed{mode}; set local statement_timeout = {ms}; \
+         set local lock_timeout = {ms}; {LEXING}"
     )))
     .execute(&mut *conn)
     .await

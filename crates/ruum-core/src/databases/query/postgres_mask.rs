@@ -145,6 +145,83 @@ impl ClassMap {
         self.tables.get(table).and_then(|t| t.get(column)).copied()
     }
 
+    /// Names of all tables stored in the map (for scoped AST resolution, card PUBQ-2).
+    pub(super) fn table_names(&self) -> impl Iterator<Item = &str> {
+        self.tables.keys().map(String::as_str)
+    }
+
+    /// Resolves a table name under `engine` identifier folding rules, returning the canonical
+    /// table key in the map.
+    pub(super) fn resolve_table(
+        &self,
+        engine: EngineKind,
+        name: &str,
+        quoted: bool,
+    ) -> Option<&str> {
+        match engine {
+            EngineKind::Sqlite => self
+                .tables
+                .keys()
+                .find(|t| t.eq_ignore_ascii_case(name))
+                .map(String::as_str),
+            EngineKind::Postgres => {
+                if quoted {
+                    self.tables.get_key_value(name).map(|(k, _)| k.as_str())
+                } else {
+                    let lower = name.to_ascii_lowercase();
+                    self.tables.get_key_value(&lower).map(|(k, _)| k.as_str())
+                }
+            }
+        }
+    }
+
+    /// Resolves a column name inside `table` under `engine` identifier folding rules. On SQLite
+    /// (case-insensitive), folds all matching case variants with `stricter`.
+    pub(super) fn resolve_column(
+        &self,
+        engine: EngineKind,
+        table: &str,
+        column: &str,
+        quoted: bool,
+    ) -> Option<DataClass> {
+        let cols = self.tables.get(table)?;
+        match engine {
+            EngineKind::Sqlite => cols
+                .iter()
+                .filter(|(k, _)| k.eq_ignore_ascii_case(column))
+                .map(|(_, c)| *c)
+                .reduce(stricter),
+            EngineKind::Postgres => {
+                if quoted {
+                    cols.get(column).copied()
+                } else {
+                    let lower = column.to_ascii_lowercase();
+                    cols.get(&lower).copied()
+                }
+            }
+        }
+    }
+
+    /// The strictest class across all columns of `table` (`Personal` if unknown).
+    pub(super) fn strictest_table_class(&self, table: &str) -> DataClass {
+        self.whole_table(table)
+    }
+
+    /// The strictest class of any column matching `column` across all tables in the map under
+    /// `engine` folding rules.
+    pub(super) fn strictest_column_by_name(
+        &self,
+        engine: EngineKind,
+        column: &str,
+        quoted: bool,
+    ) -> Option<DataClass> {
+        if engine == EngineKind::Sqlite || !quoted {
+            self.folded_names.get(&column.to_ascii_lowercase()).copied()
+        } else {
+            self.exact_names.get(column).copied()
+        }
+    }
+
     /// The table of `name` as written (an unquoted name folds to lower case on Postgres; SQLite
     /// compares names without case).
     fn table_name(&self, name: &Name) -> Option<String> {
@@ -1210,497 +1287,20 @@ impl Footprint {
             .len()
     }
 
-    /// Whether a public-schema read query (card V-1b, design 9.9) references any `personal`,
-    /// `secret` or unconfirmed column outside a plain top-level `SELECT` column projection
-    /// (`col`, `t.col`, `col AS alias`, `*`, `t.*`).
+    /// Whether a public-schema read query (card V-1b, hardened in PUBQ-2 / T-249) references any
+    /// `personal`, `secret` or unconfirmed column outside a plain top-level `SELECT` column
+    /// projection (`col`, `t.col`, `col AS alias`, `*`, `t.*`).
     ///
-    /// Refusing hidden columns in `WHERE`, `JOIN ON`, `USING`, `GROUP BY`, `HAVING`, `ORDER BY`,
-    /// `DISTINCT`, `UNION`/`INTERSECT`/`EXCEPT`, CTEs, subqueries and expressions (`lower(email)`,
-    /// `count(distinct email)`, `case when email = ... then null ...`) prevents outsiders from
-    /// linking records through consistent pseudonyms or probing hidden values on any engine.
-    ///
-    /// On top of the clause walk, every name outside the plain top-level projections is checked
-    /// against the hidden columns of `tables` by name (fail closed: a qualifier that does not
-    /// name one table counts every table), and an alias defined twice refuses the statement (Kimi
-    /// re-check of V-1b: a `FROM` inside `trim(... from x)` and an inner alias reused outside
-    /// hid references from the walk). Pass only the tables of the public schema in `tables`.
+    /// Delegates to the scoped `sqlparser` AST validator ([`super::public_ast`]), which works
+    /// identically on Postgres and SQLite.
     pub fn public_query_uses_hidden_column(
         &self,
         engine: EngineKind,
         sql: &str,
         tables: &ClassMap,
     ) -> bool {
-        let mut plain = Vec::new();
-        if self.public_hidden_in_clauses(engine, sql, tables, &mut plain) {
-            return true;
-        }
-        self.public_hidden_name_outside(engine, sql, tables, &plain)
+        super::public_ast::uses_hidden_column_ast(engine, sql, tables)
     }
-
-    /// Whether a name outside the token ranges `plain` (the plain top-level projections) can be
-    /// a hidden column of `tables`, or an alias is defined twice.
-    fn public_hidden_name_outside(
-        &self,
-        engine: EngineKind,
-        sql: &str,
-        tables: &ClassMap,
-        plain: &[(usize, usize)],
-    ) -> bool {
-        let Some(ts) = tokens(engine, sql) else {
-            return true;
-        };
-        // Aliases resolve without scopes here, so an alias defined twice, or one with the name
-        // of a table, could stand for another relation in another scope (Kimi re-checks of
-        // V-1b: `(select 1 from plants as people)` next to the real `people`). Both refuse.
-        let mut seen: HashSet<String> = HashSet::new();
-        for (a, _) in &self.aliases {
-            if tables.table_name(a).is_some() || !seen.insert(a.text.to_ascii_lowercase()) {
-                return true;
-            }
-        }
-        // The strictest class of each column name over every table, from the index of the map
-        // (a scan of every column per token is too much work before the statement timeout:
-        // Kimi re-check of V-1b, finding 2).
-        let by_name = |name: &Name| tables.strictest_named(name);
-        for (k, t) in ts.iter().enumerate() {
-            if plain.iter().any(|&(s, e)| k >= s && k < e) {
-                continue;
-            }
-            let Some(name) = t.name(self.fold) else {
-                continue;
-            };
-            // By name over every public table, also for a qualified name: the qualifier's
-            // table is not trusted (unquoted names fold to lower case in Postgres, so `email`
-            // and a quoted `"EMAIL"` both match here; Kimi re-check 4 of V-1b, finding 1).
-            if by_name(&name).is_some_and(|c| c != DataClass::Normal) {
-                return true;
-            }
-        }
-        false
-    }
-
-    /// The clause walk of [`Footprint::public_query_uses_hidden_column`]; pushes the token
-    /// ranges of the plain top-level projections to `plain`.
-    fn public_hidden_in_clauses(
-        &self,
-        engine: EngineKind,
-        sql: &str,
-        tables: &ClassMap,
-        plain: &mut Vec<(usize, usize)>,
-    ) -> bool {
-        let Some(ts) = tokens(engine, sql) else {
-            return true;
-        };
-        let depth = depths(&ts);
-        let mut i = 0;
-
-        // CTEs (`WITH [RECURSIVE] name [(cols)] AS [NOT] [MATERIALIZED] (...)`): every CTE body
-        // may reference only `normal` columns so hidden columns cannot be smuggled through CTEs.
-        if ts.first().is_some_and(|t| t.is_kw("WITH")) {
-            i = 1;
-            loop {
-                while i < ts.len() && ts[i] != T::LParen {
-                    i += 1;
-                }
-                if i >= ts.len() {
-                    return true;
-                }
-                let after = skip_group(&ts, i);
-                if ts.get(after).is_some_and(|t| t.is_kw("AS")) {
-                    // Column list `cte (a, b) AS (...)`: advance to the body group.
-                    i = after;
-                    continue;
-                }
-                let body = &ts[i + 1..after.saturating_sub(1).max(i + 1)];
-                if self.class_of_refs(&self.refs_in(body, tables), tables) != DataClass::Normal {
-                    return true;
-                }
-                i = after;
-                if matches!(ts.get(i), Some(T::Comma)) {
-                    i += 1;
-                    continue;
-                }
-                break;
-            }
-        }
-
-        // Only a plain top-level `SELECT` can project hidden columns (which `Lens::Public` then
-        // masks to the hidden marker). Any `VALUES` or set operation (`UNION`, `INTERSECT`,
-        // `EXCEPT`) requires every referenced column to be `normal`.
-        if !ts.get(i).is_some_and(|t| t.is_kw("SELECT")) || depth.get(i).copied() != Some(0) {
-            return self.class_of_refs(&self.all, tables) != DataClass::Normal;
-        }
-        if ts[i..].iter().zip(&depth[i..]).any(|(t, d)| {
-            *d == 0 && (t.is_kw("UNION") || t.is_kw("INTERSECT") || t.is_kw("EXCEPT"))
-        }) {
-            return self.class_of_refs(&self.all, tables) != DataClass::Normal;
-        }
-
-        i += 1;
-        if ts.get(i).is_some_and(|t| t.is_kw("ALL")) {
-            i += 1;
-        } else if ts.get(i).is_some_and(|t| t.is_kw("DISTINCT")) {
-            // `SELECT DISTINCT email` deduplicates hidden values and leaks record linkage.
-            return self.class_of_refs(&self.all, tables) != DataClass::Normal;
-        }
-
-        let start = i;
-        let mut end = ts.len();
-        for j in start..ts.len() {
-            if depth[j] == 0
-                && (ts[j].kw().is_some_and(|k| AFTER_SELECT_LIST.contains(&k))
-                    || ts[j] == T::SemiColon)
-            {
-                end = j;
-                break;
-            }
-        }
-
-        // Inspect each item in the top-level select list.
-        let mut has_wildcard = false;
-        let mut item_classes: Vec<DataClass> = Vec::new();
-        let mut select_aliases: Vec<(Name, DataClass)> = Vec::new();
-        let mut item_start = start;
-        for j in start..=end {
-            if j == end || (ts[j] == T::Comma && depth[j] == 0) {
-                let part = &ts[item_start..j];
-                let part_start = item_start;
-                item_start = j + 1;
-                match part {
-                    [T::Star] => {
-                        has_wildcard = true;
-                        item_classes.push(DataClass::Personal);
-                        continue;
-                    }
-                    [q, T::Period, T::Star] if q.is_name() => {
-                        has_wildcard = true;
-                        item_classes.push(DataClass::Personal);
-                        plain.push((part_start, j));
-                        continue;
-                    }
-                    _ => {}
-                }
-                let (body, alias) = split_select_alias(part, self.fold);
-                let is_plain_column = match body {
-                    [col] if col.is_name() => {
-                        let name = col.name(self.fold).expect("a name");
-                        let reserved_only = col.kw().is_some_and(|k| RESERVED.contains(&k))
-                            && !tables.has_column(&name);
-                        let table_only = (tables.table_name(&name).is_some()
-                            || self.alias(&name).is_some())
-                            && !tables.has_column(&name);
-                        !reserved_only && !table_only
-                    }
-                    [q, T::Period, col] if q.is_name() && col.is_name() => true,
-                    _ => false,
-                };
-                let mut cls = self.class_of_refs(&self.refs_in(body, tables), tables);
-                // A plain projection takes the strictest class of its column name too: the
-                // resolution above picks one column when `email` and a quoted `"EMAIL"` both
-                // match, Postgres reads the lower-case one (Kimi re-check 6 of V-1b, finding 2).
-                for t in body {
-                    if let Some(n) = t.name(self.fold)
-                        && let Some(c) = tables.strictest_named(&n)
-                    {
-                        cls = stricter(cls, c);
-                    }
-                }
-                if is_plain_column {
-                    plain.push((part_start, j));
-                    item_classes.push(cls);
-                    if let Some(a) = alias {
-                        select_aliases.push((a, cls));
-                    }
-                } else {
-                    if cls != DataClass::Normal {
-                        return true;
-                    }
-                    item_classes.push(DataClass::Normal);
-                    if let Some(a) = alias {
-                        select_aliases.push((a, DataClass::Normal));
-                    }
-                }
-            }
-        }
-
-        // Inspect clauses after the select list (`FROM`, `JOIN ... ON`, `USING`, `WHERE`,
-        // `GROUP BY`, `HAVING`, `WINDOW`, `ORDER BY`, `LIMIT`, `OFFSET`).
-        let tail = &ts[end..];
-        let tail_depth = depths(tail);
-        if self.tail_uses_hidden_column(tail, &tail_depth, tables, &select_aliases) {
-            return true;
-        }
-
-        // Check numeric ordinals in `ORDER BY` / `GROUP BY` (e.g. `ORDER BY 2`).
-        if order_or_group_ordinal_hits_hidden(engine, sql, has_wildcard, &item_classes) {
-            return true;
-        }
-
-        // A projected hidden column next to any `GROUP BY`: grouping can reach it in ways the
-        // ordinal check does not see (`group by rollup(1)`: Kimi re-check 5 of V-1b), and the
-        // group sizes link records.
-        if (has_wildcard || item_classes.iter().any(|c| *c != DataClass::Normal))
-            && ts
-                .iter()
-                .zip(&depth)
-                .any(|(t, d)| *d == 0 && t.is_kw("GROUP"))
-        {
-            return true;
-        }
-
-        false
-    }
-
-    /// Walks the clauses after a top-level `SELECT` list, skipping table names and alias
-    /// definitions in `FROM`/`JOIN` table positions and verifying that every expression span
-    /// (`ON`, `USING`, `WHERE`, `GROUP BY`, `HAVING`, `WINDOW`, `ORDER BY`, `LIMIT`, `OFFSET`,
-    /// derived subqueries) touches only `normal` columns.
-    fn tail_uses_hidden_column(
-        &self,
-        tail: &[T],
-        depth: &[i32],
-        tables: &ClassMap,
-        select_aliases: &[(Name, DataClass)],
-    ) -> bool {
-        let mut expr_tokens: Vec<T> = Vec::new();
-        let mut i = 0;
-        let mut in_table_spec = false;
-        let mut table_spec_depth = 0;
-        // Whether each token sits in a query (the top level, or a group that starts with
-        // `SELECT`): a `FROM` in `trim(both ' ' from x)` or `extract(year from x)` is not a table
-        // list (Kimi re-check of V-1b, finding 1).
-        let mut in_query: Vec<bool> = Vec::with_capacity(tail.len());
-        let mut scopes = vec![true];
-        for (k, t) in tail.iter().enumerate() {
-            in_query.push(*scopes.last().unwrap_or(&false));
-            match t {
-                T::LParen => {
-                    let mut probe = k + 1;
-                    while matches!(tail.get(probe), Some(T::LParen)) {
-                        probe += 1;
-                    }
-                    scopes.push(tail.get(probe).is_some_and(|n| n.is_kw("SELECT")));
-                }
-                T::RParen if scopes.len() > 1 => {
-                    scopes.pop();
-                }
-                _ => {}
-            }
-        }
-
-        while i < tail.len() {
-            let t = &tail[i];
-            let d = depth[i];
-
-            // The group of the table list closed: back to expressions.
-            if in_table_spec && d < table_spec_depth {
-                in_table_spec = false;
-            }
-
-            if !in_table_spec {
-                if (t.is_kw("FROM") || t.is_kw("JOIN")) && in_query[i] {
-                    in_table_spec = true;
-                    table_spec_depth = d;
-                    i += 1;
-                    continue;
-                }
-                expr_tokens.push(t.clone());
-                i += 1;
-                continue;
-            }
-
-            // Inside a `FROM` / `JOIN` table list at `table_spec_depth`.
-            if d == table_spec_depth {
-                if *t == T::LParen {
-                    // Derived table `(SELECT ...)` or parenthesized join: check its whole body
-                    // strictly (derived tables in public queries may only touch `normal` columns).
-                    let after = skip_group(tail, i);
-                    let inner = &tail[i + 1..after.saturating_sub(1).max(i + 1)];
-                    if self.class_of_refs(&self.refs_in(inner, tables), tables) != DataClass::Normal
-                    {
-                        return true;
-                    }
-                    i = after;
-                    continue;
-                }
-                if t.kw().is_some_and(|k| {
-                    matches!(
-                        k,
-                        "ON" | "USING"
-                            | "WHERE"
-                            | "GROUP"
-                            | "HAVING"
-                            | "WINDOW"
-                            | "ORDER"
-                            | "LIMIT"
-                            | "OFFSET"
-                            | "FETCH"
-                            | "FOR"
-                    )
-                }) || *t == T::SemiColon
-                {
-                    in_table_spec = false;
-                    // Keep `ON`/`USING`/`WHERE`/... delimiter so expression tokens don't merge.
-                    expr_tokens.push(t.clone());
-                    i += 1;
-                    continue;
-                }
-                // Table name, comma, `AS`, alias, join modifier (`LEFT`, `OUTER`, `JOIN`, ...):
-                // not a column expression.
-                i += 1;
-                continue;
-            }
-            // Tokens nested inside something in table_spec (handled by LParen above, defensive).
-            expr_tokens.push(t.clone());
-            i += 1;
-        }
-
-        if expr_tokens.is_empty() {
-            return false;
-        }
-        let refs = self.refs_in(&expr_tokens, tables);
-        for r in &refs.refs {
-            let cls = match r {
-                Ref::Column(None, c) => {
-                    if let Some((_, alias_cls)) = select_aliases.iter().find(|(a, _)| {
-                        a.text.eq_ignore_ascii_case(&c.text) && (a.quoted == c.quoted || self.fold)
-                    }) {
-                        // A select alias is not visible in `WHERE` or `ON`, and Postgres resolves
-                        // an ambiguous `GROUP BY` name to the input column: when the alias has
-                        // the name of a real column, the stricter of the two counts (Kimi review
-                        // of V-1b, finding 2; `select count(*) as email ... group by email`).
-                        let names_column = tables.has_column(c);
-                        if names_column {
-                            stricter(*alias_cls, self.class_of(r, tables))
-                        } else {
-                            *alias_cls
-                        }
-                    } else {
-                        self.class_of(r, tables)
-                    }
-                }
-                _ => self.class_of(r, tables),
-            };
-            if cls != DataClass::Normal {
-                return true;
-            }
-        }
-        false
-    }
-}
-
-/// Splits an optional trailing select-list alias (`expr AS a` or `expr a`), returning `(body,
-/// Option<alias>)`.
-fn split_select_alias(part: &[T], fold: bool) -> (&[T], Option<Name>) {
-    if let [rest @ .., last] = part
-        && last.is_name()
-        && !last.kw().is_some_and(|k| RESERVED.contains(&k))
-        && let [.., before] = rest
-        && (before.is_name() || matches!(before, T::RParen | T::Lit))
-        && !before
-            .kw()
-            .is_some_and(|k| RESERVED.contains(&k) && k != "AS")
-    {
-        let alias = last.name(fold);
-        let body = if before.is_kw("AS") {
-            &rest[..rest.len() - 1]
-        } else {
-            rest
-        };
-        (body, alias)
-    } else {
-        (part, None)
-    }
-}
-
-/// Checks whether a top-level `ORDER BY` or `GROUP BY` uses a positional integer ordinal
-/// (e.g. `ORDER BY 2`) that points to a hidden column, a wildcard or an out-of-range item.
-fn order_or_group_ordinal_hits_hidden(
-    engine: EngineKind,
-    sql: &str,
-    has_wildcard: bool,
-    item_classes: &[DataClass],
-) -> bool {
-    let dialect = dialect(engine);
-    let Ok(raw) = Tokenizer::new(&*dialect, sql).tokenize() else {
-        return true;
-    };
-    let sig: Vec<&Token> = raw
-        .iter()
-        .filter(|t| !matches!(t, Token::Whitespace(_) | Token::EOF))
-        .collect();
-    let mut depth = 0i32;
-    let mut in_by = false;
-    let mut expect_item = false;
-    let mut i = 0;
-    while i < sig.len() {
-        let t = sig[i];
-        match t {
-            Token::LParen => {
-                depth += 1;
-                expect_item = false;
-            }
-            Token::RParen => {
-                depth -= 1;
-                expect_item = false;
-            }
-            Token::Word(w) if depth == 0 && w.quote_style.is_none() => {
-                let up = w.value.to_ascii_uppercase();
-                if matches!(up.as_str(), "ORDER" | "GROUP")
-                    && matches!(
-                        sig.get(i + 1),
-                        Some(Token::Word(b))
-                            if b.quote_style.is_none() && b.value.eq_ignore_ascii_case("by")
-                    )
-                {
-                    in_by = true;
-                    expect_item = true;
-                    i += 2;
-                    continue;
-                }
-                if in_by
-                    && matches!(
-                        up.as_str(),
-                        "HAVING"
-                            | "WINDOW"
-                            | "LIMIT"
-                            | "OFFSET"
-                            | "FETCH"
-                            | "FOR"
-                            | "UNION"
-                            | "INTERSECT"
-                            | "EXCEPT"
-                    )
-                {
-                    in_by = false;
-                    expect_item = false;
-                } else if in_by {
-                    expect_item = false;
-                }
-            }
-            Token::Comma if depth == 0 && in_by => {
-                expect_item = true;
-            }
-            Token::Number(n, _) if depth == 0 && in_by && expect_item => {
-                expect_item = false;
-                let ok = !has_wildcard
-                    && n.parse::<usize>()
-                        .ok()
-                        .and_then(|pos| pos.checked_sub(1))
-                        .and_then(|idx| item_classes.get(idx))
-                        .is_some_and(|c| *c == DataClass::Normal);
-                if !ok {
-                    return true;
-                }
-            }
-            _ if depth == 0 && in_by => {
-                expect_item = false;
-            }
-            _ => {}
-        }
-        i += 1;
-    }
-    false
 }
 
 trait MaxPersonal {

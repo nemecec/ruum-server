@@ -9,6 +9,7 @@
 
 pub mod actor;
 pub mod admin;
+pub mod db_pool;
 pub mod error;
 pub mod ids;
 pub mod paging;

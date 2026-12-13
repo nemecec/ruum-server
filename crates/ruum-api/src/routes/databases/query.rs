@@ -30,7 +30,6 @@ use serde::Deserialize;
 use serde_json::json;
 use std::convert::Infallible;
 use std::net::SocketAddr;
-use std::time::Instant;
 use uuid::Uuid;
 
 pub fn router() -> Router<AppState> {
@@ -139,31 +138,39 @@ pub async fn query_public_database(
     });
     let visitor_ip = peer.map(|p| client_ip(p.ip(), &headers));
 
-    // The visitor's budget first, for every request; the database's budget only once the
-    // publication lookup found a published database (review of V-1b, required change 1), so
-    // requests for unknown databases make no window and cannot push a live one out.
+    // The visitor's pre-check first, for every request (local anti-probing guard so random
+    // tenant/node pairs never write to Postgres); then `authorize_public`; then the authoritative
+    // shared check (`public_query_limits` in Postgres across all server replicas, card PUBQ-2 /
+    // T-250) enforcing both visitor and per-database windows atomically.
     let cfg = &state.config.public_query;
-    let limiter = &state.public_query_limiter;
-    if let Err((wait, msg)) = limiter.check_visitor(
-        visitor_ip,
-        caller_user,
-        cfg.per_visitor_per_minute,
-        Instant::now(),
-    ) {
-        return Ok(rate_limited_response(wait, msg));
+    let limiter = &state.services.public_query_limiter;
+    match limiter
+        .check_visitor_pre(visitor_ip, caller_user, cfg.per_visitor_per_minute)
+        .await
+    {
+        Ok(Ok(())) => {}
+        Ok(Err(refused)) => return Ok(rate_limited_response(refused.wait_seconds, refused.message)),
+        Err(e) => return Ok(answer(e)),
     }
     let access = match query::authorize_public(&state.services, tenant, node_id, caller_user).await
     {
         Ok(a) => a,
         Err(e) => return Ok(answer(e)),
     };
-    if let Err((wait, msg)) = limiter.check_database(
-        access.tenant(),
-        access.database(),
-        cfg.per_database_per_minute,
-        Instant::now(),
-    ) {
-        return Ok(rate_limited_response(wait, msg));
+    match limiter
+        .check_authorized(
+            access.tenant(),
+            access.database(),
+            visitor_ip,
+            caller_user,
+            cfg.per_visitor_per_minute,
+            cfg.per_database_per_minute,
+        )
+        .await
+    {
+        Ok(Ok(())) => {}
+        Ok(Err(refused)) => return Ok(rate_limited_response(refused.wait_seconds, refused.message)),
+        Err(e) => return Ok(answer(e)),
     }
 
     Ok(
