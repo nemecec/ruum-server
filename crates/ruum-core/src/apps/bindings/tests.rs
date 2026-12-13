@@ -998,19 +998,71 @@ async fn api_bindings_are_checked_then_wait_for_b3() {
     let p = w.ready(&w.m(), shop, API_MANIFEST, w.projects).await;
     w.publish(&w.m(), shop, p).await;
     let caller = w.app_in(&w.m(), w.projects, "Caller").await;
-    // The member manages the shop: the check passes, and a preview gets only preview_scopes.
-    let e = w
-        .deploy(
+
+    let can_call = |principal: Uuid, target: NodeId, api: &str, scope: &str| {
+        let authz = w.s.authz.clone();
+        let api = api.to_string();
+        let scope = scope.to_string();
+        async move {
+            authz
+                .check(
+                    &SubjectRef::object(ObjectRef::new("app", principal)),
+                    "call",
+                    &api_scope_object(target, &api, &scope),
+                    None,
+                )
+                .await
+                .unwrap()
+        }
+    };
+
+    // The member manages the shop: a preview succeeds with ONLY preview_scopes (`orders.read`),
+    // never `orders.write` (kills `apps-binding-preview-cap-off.sh`).
+    let dep = w
+        .ready(
             &w.m(),
             caller,
             &api_binding(shop, "orders", "[orders.read, orders.write]"),
             w.projects,
         )
-        .await
-        .unwrap_err();
-    let details = not_ready(&e);
-    assert_eq!(details["scopes"], json!(["orders.read"]), "{details}");
-    assert_eq!(details["binding"], "shop");
+        .await;
+    let preview_rows = w
+        .rows(BindingQuery {
+            app: Some(caller),
+            principal: Some(dep),
+            active_only: true,
+            ..Default::default()
+        })
+        .await;
+    assert_eq!(preview_rows.len(), 1);
+    assert_eq!(preview_rows[0].kind, BindingKind::Api);
+    assert_eq!(preview_rows[0].api.as_deref(), Some("orders"));
+    assert_eq!(preview_rows[0].scopes, vec!["orders.read"]);
+    assert!(can_call(dep, shop, "orders", "orders.read").await);
+    assert!(!can_call(dep, shop, "orders", "orders.write").await);
+
+    // Publishing to live grants the full requested scopes (`orders.read` and `orders.write`)
+    // on the live app principal.
+    w.publish(&w.m(), caller, dep).await;
+    let live_rows = w
+        .rows(BindingQuery {
+            app: Some(caller),
+            principal: Some(caller.0),
+            active_only: true,
+            ..Default::default()
+        })
+        .await;
+    assert_eq!(live_rows.len(), 1);
+    assert_eq!(live_rows[0].scopes, vec!["orders.read", "orders.write"]);
+    assert!(can_call(caller.0, shop, "orders", "orders.read").await);
+    assert!(can_call(caller.0, shop, "orders", "orders.write").await);
+
+    // Dropping the API binding on the next live publish revokes the row and deletes its tuples.
+    let plain = w.ready(&w.m(), caller, "runtime: static\n", w.projects).await;
+    w.publish(&w.m(), caller, plain).await;
+    assert!(!can_call(caller.0, shop, "orders", "orders.read").await);
+    assert!(!can_call(caller.0, shop, "orders", "orders.write").await);
+
     // An unknown scope or API is a 422 with a pointer.
     let e = w
         .deploy(
@@ -1043,7 +1095,8 @@ async fn api_bindings_are_checked_then_wait_for_b3() {
         .await
         .unwrap_err();
     assert_eq!(e.to_api().hint.as_deref(), Some("/bindings/shop/node"));
-    // The guest may view the shop but neither manages it nor holds `ops`.
+
+    // The guest may view the shop but neither manages it nor holds `ops`: refused.
     let guest_app = w.app_in(&w.o(), w.guest_work, "Guest caller").await;
     let e = w
         .deploy(
@@ -1056,9 +1109,68 @@ async fn api_bindings_are_checked_then_wait_for_b3() {
         .unwrap_err();
     not_allowed(&e, "shop");
     assert!(
-        w.rows(BindingQuery::default()).await.is_empty(),
-        "no row is written"
+        w.rows(BindingQuery {
+            app: Some(guest_app),
+            ..Default::default()
+        })
+        .await
+        .is_empty(),
+        "no row is written for refused guest"
     );
+
+    // Granting the `ops` (`granted_by`) role lets the guest grant the API binding,
+    // while an agent of the guest with max_role < Manage MUST NOT escalate via `granted_by`.
+    w.s.apps
+        .add_app_role_grant(
+            &w.m(),
+            shop,
+            crate::apps::roles::AddRoleGrant {
+                role: "ops".into(),
+                grantee: Grantee::User { id: w.guest },
+                notify: false,
+            },
+        )
+        .await
+        .unwrap();
+    let weak_agent = w.agent(w.guest, None, Role::Edit).await;
+    let e = w
+        .deploy(
+            &weak_agent,
+            guest_app,
+            &api_binding(shop, "orders", "[orders.read]"),
+            w.guest_work,
+        )
+        .await
+        .unwrap_err();
+    not_allowed(&e, "shop");
+    let guest_dep = w
+        .ready(
+            &w.g(),
+            guest_app,
+            &api_binding(shop, "orders", "[orders.read]"),
+            w.guest_work,
+        )
+        .await;
+    assert!(can_call(guest_dep, shop, "orders", "orders.read").await);
+
+    // Repair cleans up planted `app_api_scope` tuples and restores missing ones.
+    let planted = api_scope_consumer_tuple(shop, "orders", "orders.write", caller.0);
+    let lost = api_scope_consumer_tuple(shop, "orders", "orders.read", guest_dep);
+    w.s.authz
+        .write(vec![
+            RelationshipUpdate::Touch(planted),
+            RelationshipUpdate::Delete(lost),
+        ])
+        .await
+        .unwrap();
+    assert!(can_call(caller.0, shop, "orders", "orders.write").await);
+    assert!(!can_call(guest_dep, shop, "orders", "orders.read").await);
+    w.s.apps
+        .repair_bindings(w.team.id, None, REPAIR_TARGETS_PER_TENANT)
+        .await
+        .unwrap();
+    assert!(!can_call(caller.0, shop, "orders", "orders.write").await);
+    assert!(can_call(guest_dep, shop, "orders", "orders.read").await);
 }
 
 // ------------------------------------------------------------------ trash, purge, repair

@@ -739,8 +739,8 @@ pub async fn handoff(
     let (session, subject) = match visitor {
         Visitor::User { session, info } => (Some(session), Some(info.sub)),
         Visitor::Anonymous { .. } => (None, None),
-        // Agents and partners file no reports of the people who use the app.
-        Visitor::Agent { .. } | Visitor::Partner { .. } => {
+        // Agents, partners, and calling apps file no reports of the people who use the app.
+        Visitor::Agent { .. } | Visitor::Partner { .. } | Visitor::App { .. } => {
             return pages::forbidden(site.look());
         }
     };

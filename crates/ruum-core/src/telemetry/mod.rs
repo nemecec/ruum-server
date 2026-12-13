@@ -123,6 +123,18 @@ pub const ATTR_USER: &str = "ruum.user";
 /// The browser event kind (`error`, `unhandled_rejection`, `console_error`, `failed_request`,
 /// `breadcrumb`; card G-2).
 pub const ATTR_BROWSER_KIND: &str = "ruum.browser.kind";
+/// The calling actor of an app-to-app API call (`app:<principal>`; card B-3b + G-3).
+pub const ATTR_ACTOR: &str = "ruum.actor";
+/// The calling app node ID of an app-to-app API call (card B-3b + G-3).
+pub const ATTR_CALLER_APP: &str = "ruum.caller_app";
+/// The called API name of an app-to-app API call (card B-3b + G-3).
+pub const ATTR_API: &str = "ruum.api";
+/// The granted scopes of an app-to-app API call, comma-separated (card B-3b + G-3).
+pub const ATTR_SCOPES: &str = "ruum.scopes";
+/// The pairwise user subject for the called app when delegated (card B-3b + G-3).
+pub const ATTR_ON_BEHALF_OF: &str = "ruum.on_behalf_of";
+/// The delegation chain of apps, comma-separated (card B-3b + G-3).
+pub const ATTR_CHAIN: &str = "ruum.chain";
 
 // ---------------------------------------------------------------------------- classes
 

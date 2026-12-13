@@ -158,6 +158,10 @@ pub struct ManifestApi {
     pub visibility: String,
     pub protocol: String,
     pub scopes: Vec<String>,
+    /// Scopes granted to a preview of a calling app (`app.schema.json`: empty when omitted).
+    pub preview_scopes: Vec<String>,
+    /// Optional app role whose active holders may grant scopes besides `manage`.
+    pub granted_by: Option<String>,
     /// Audience of an `external` API (`app.schema.json`: defaults to `["users"]`).
     pub audience: Vec<String>,
 }
@@ -168,6 +172,16 @@ impl ManifestApi {
         self.visibility == "external"
             && self.protocol == "http"
             && self.audience.iter().any(|a| a == "partners")
+    }
+
+    /// Whether bound apps of the same tenant may call this API over HTTP (internal gateway).
+    pub fn allows_app_bindings(&self) -> bool {
+        self.protocol == "http" && matches!(self.visibility.as_str(), "internal" | "external")
+    }
+
+    /// Whether bound apps may mint a short-lived `app_binding` token for this API at the gateway.
+    pub fn allows_external_binding_tokens(&self) -> bool {
+        self.visibility == "external" && self.protocol == "http"
     }
 }
 
@@ -220,6 +234,20 @@ pub fn manifest_apis(manifest: &Value) -> Vec<ManifestApi> {
                         .collect()
                 })
                 .unwrap_or_default();
+            let preview_scopes = a
+                .get("preview_scopes")
+                .and_then(Value::as_array)
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(Value::as_str)
+                        .map(str::to_string)
+                        .collect()
+                })
+                .unwrap_or_default();
+            let granted_by = a
+                .get("granted_by")
+                .and_then(Value::as_str)
+                .map(str::to_string);
             let audience = a
                 .get("audience")
                 .and_then(Value::as_array)
@@ -235,6 +263,8 @@ pub fn manifest_apis(manifest: &Value) -> Vec<ManifestApi> {
                 visibility,
                 protocol,
                 scopes,
+                preview_scopes,
+                granted_by,
                 audience,
             }
         })

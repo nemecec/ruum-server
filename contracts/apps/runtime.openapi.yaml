@@ -199,6 +199,52 @@ paths:
           description: Not inside a binding.
         '404':
           description: No such folder (or not visible).
+  /v1/bindings/{binding}/token:
+    parameters:
+      - name: binding
+        in: path
+        required: true
+        schema:
+          type: string
+          pattern: '^[a-z][a-z0-9_]{0,31}$'
+    post:
+      operationId: issueBindingToken
+      summary: Mint a short-lived credential for a bound app API
+      description: |
+        Design 9.10 (card B-3b): returns a short-lived EdDSA bearer token (`typ` `app_binding`,
+        valid for 60 seconds, bound to the target app and tenant) for calling a bound external
+        HTTP API through the app gateway. Never a long-lived secret in the app's environment.
+        Optionally narrows the token's scopes to a non-empty subset of the binding's granted
+        scopes; requesting any scope not granted to the binding answers `403`. With a delegated
+        token, carries the delegation (`on_behalf_of` and `chain`, at most 3 hops) when the
+        binding has `delegate: true`.
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              properties:
+                scopes:
+                  type: array
+                  minItems: 1
+                  maxItems: 50
+                  uniqueItems: true
+                  items:
+                    type: string
+                    pattern: '^[a-z][a-z0-9_.]{0,63}$'
+      responses:
+        '200':
+          description: The short-lived binding token.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/BindingToken'
+        '401':
+          description: A missing, expired or non-serving workload or delegated token.
+        '403':
+          description: No active external HTTP API binding of this name, a requested scope is not granted, delegation is not allowed, or the delegation chain is full.
   /v1/events/{topic}:
     parameters:
       - name: topic
@@ -332,3 +378,21 @@ components:
                 type: string
         next_cursor:
           type: [string, 'null']
+    BindingToken:
+      type: object
+      required: [access_token, expires_in, api, scopes]
+      properties:
+        access_token:
+          type: string
+          description: Short-lived EdDSA JWT (`typ` `app_binding`, `aud` `app:<target-app-id>`) for `Authorization: Bearer` against the called app's gateway host.
+        expires_in:
+          type: integer
+          description: Lifetime in seconds (at most 60).
+        api:
+          type: string
+          pattern: '^[a-z][a-z0-9_]{0,31}$'
+        scopes:
+          type: array
+          items:
+            type: string
+            pattern: '^[a-z][a-z0-9_.]{0,63}$'

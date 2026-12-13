@@ -1354,6 +1354,69 @@ pub(crate) async fn bindings_stay_in_their_tenant(h: &dyn Harness) {
     assert_eq!(s.delete_app_bindings(b, &authz, n, 10).await.unwrap(), 0);
     assert!(app_sees(&authz, p.id, n).await);
     assert_eq!(s.list_bindings(a, &all).await.unwrap().len(), 1);
+
+    // Card B-3b: API binding rows write `app_api_scope` tuples, allow 0 preview_scopes on
+    // preview rows (migration 0041), stay isolated by tenant on revoke, and remove their
+    // consumer tuples when revoked by their own tenant.
+    let api_row = NewBinding {
+        id: Uuid::now_v7(),
+        app_node_id: n,
+        deployment_id: p.id,
+        principal_id: p.id,
+        name: "shop".into(),
+        kind: BindingKind::Api,
+        target_node_id: n,
+        role: None,
+        api: Some("orders".into()),
+        scopes: vec!["orders.read".into()],
+        on_behalf_of_user: false,
+    };
+    let empty_preview_api = NewBinding {
+        id: Uuid::now_v7(),
+        app_node_id: n,
+        deployment_id: p.id,
+        principal_id: p.id,
+        name: "empty_shop".into(),
+        kind: BindingKind::Api,
+        target_node_id: n,
+        role: None,
+        api: Some("orders".into()),
+        scopes: Vec::new(),
+        on_behalf_of_user: false,
+    };
+    let granted_api = s
+        .grant_bindings(&ca, &authz, vec![api_row, empty_preview_api])
+        .await
+        .unwrap();
+    assert_eq!(granted_api.len(), 2);
+    let can_call = |authz: &crate::authz::memory::MemoryAuthz| async move {
+        use crate::authz::Authz as _;
+        authz
+            .check(
+                &crate::authz::SubjectRef::object(crate::authz::ObjectRef::new("app", p.id)),
+                "call",
+                &crate::apps::bindings::api_scope_object(n, "orders", "orders.read"),
+                None,
+            )
+            .await
+            .unwrap()
+    };
+    assert!(can_call(&authz).await);
+    // Tenant B cannot revoke tenant A's API binding.
+    assert!(
+        s.revoke_bindings(&cb, &authz, &[granted_api[0].id], RevokeReason::Dropped)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    assert!(can_call(&authz).await);
+    // Tenant A revoking removes the consumer tuple.
+    let revoked = s
+        .revoke_bindings(&ca, &authz, &[granted_api[0].id], RevokeReason::Dropped)
+        .await
+        .unwrap();
+    assert_eq!(revoked.len(), 1);
+    assert!(!can_call(&authz).await);
 }
 
 /// Card B-1d: the active `database_branch` rows of an app's binding by the draft label of

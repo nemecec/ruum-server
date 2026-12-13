@@ -40,8 +40,8 @@ use axum::response::{IntoResponse, Response};
 use futures::StreamExt;
 use ruum_core::TenantId;
 use ruum_core::apps::runtime_api::wire::{
-    AppSelf, Caller, ExchangeAnswer, ExchangeQuery, HoldersAnswer, HoldersQuery, PrincipalAnswer,
-    ReadQuery, Refusal, TopicAnswer, TopicQuery,
+    AppSelf, BindingTokenAnswer, BindingTokenQuery, Caller, ExchangeAnswer, ExchangeQuery,
+    HoldersAnswer, HoldersQuery, PrincipalAnswer, ReadQuery, Refusal, TopicAnswer, TopicQuery,
 };
 use ruum_core::identity::app_sign_in::AppEnv;
 use serde::Deserialize;
@@ -72,7 +72,7 @@ pub struct ApiError {
 }
 
 impl ApiError {
-    fn new(status: StatusCode, code: &'static str, message: impl Into<String>) -> Self {
+    pub(crate) fn new(status: StatusCode, code: &'static str, message: impl Into<String>) -> Self {
         Self {
             status,
             code,
@@ -82,7 +82,7 @@ impl ApiError {
         }
     }
 
-    fn hint(mut self, hint: &'static str) -> Self {
+    pub(crate) fn hint(mut self, hint: &'static str) -> Self {
         self.hint = Some(hint);
         self
     }
@@ -113,7 +113,7 @@ fn unauthenticated(message: &str) -> ApiError {
         .hint("send the app's workload token as Authorization: Bearer")
 }
 
-fn denied(message: &str) -> ApiError {
+pub(crate) fn denied(message: &str) -> ApiError {
     ApiError::new(StatusCode::FORBIDDEN, "permission_denied", message)
 }
 
@@ -121,11 +121,11 @@ fn not_found(message: &str) -> ApiError {
     ApiError::new(StatusCode::NOT_FOUND, "not_found", message)
 }
 
-fn bad_request(message: &str) -> ApiError {
+pub(crate) fn bad_request(message: &str) -> ApiError {
     ApiError::new(StatusCode::BAD_REQUEST, "bad_request", message)
 }
 
-fn unavailable() -> ApiError {
+pub(crate) fn unavailable() -> ApiError {
     ApiError::new(
         StatusCode::SERVICE_UNAVAILABLE,
         "unavailable",
@@ -133,7 +133,7 @@ fn unavailable() -> ApiError {
     )
 }
 
-fn core_failed(e: crate::core_api::CoreError) -> ApiError {
+pub(crate) fn core_failed(e: crate::core_api::CoreError) -> ApiError {
     tracing::error!(target: "ruum::runtime_api", error = %e, "a core call failed");
     unavailable()
 }
@@ -143,27 +143,31 @@ pub async fn fallback() -> ApiError {
     not_found("no such operation")
 }
 
-/// Only the configured host (`ruum.internal`) reaches the operations; the internal gateway's
-/// hosts come with card G-3.
+/// Dispatches by `Host` header: `ruum.internal` reaches the runtime API operations,
+/// `<binding>.<api>.ruum.internal` reaches the internal gateway (card G-3 + B-3b), and every
+/// other host gets `404`. Multiple `Host` headers are rejected `400`.
 pub async fn host_only(State(rt): State<Arc<RuntimeApi>>, req: Request, next: Next) -> Response {
-    let host = req
-        .headers()
-        .get(header::HOST)
-        .and_then(|v| v.to_str().ok())
-        .map(|h| {
-            h.rsplit_once(':').map_or(h, |(n, p)| {
-                if p.bytes().all(|b| b.is_ascii_digit()) {
-                    n
-                } else {
-                    h
-                }
-            })
-        })
-        .map(|h| h.trim_end_matches('.').to_ascii_lowercase());
-    if host.as_deref() != Some(rt.config.internal_host.as_str()) {
+    let mut hosts = req.headers().get_all(header::HOST).iter();
+    let raw = match (hosts.next(), hosts.next()) {
+        (Some(v), None) => v.to_str().ok(),
+        (None, _) => None,
+        (Some(_), Some(_)) => {
+            return bad_request("multiple Host headers are not allowed").into_response();
+        }
+    };
+    let Some(raw) = raw else {
         return not_found("no such host").into_response();
+    };
+    let host = crate::internal::normalize_host(raw);
+    if host == rt.config.internal_host {
+        return next.run(req).await;
     }
-    next.run(req).await
+    if let Some((binding, api)) =
+        crate::internal::parse_internal_host(&host, &rt.config.internal_host)
+    {
+        return crate::internal::handle(rt, binding, api, req).await;
+    }
+    not_found("no such host").into_response()
 }
 
 // ------------------------------------------------------------------------------ the caller
@@ -180,7 +184,7 @@ pub struct Authed {
 
 impl Authed {
     /// The delegation of a delegated token (the core takes it from the token, not from this).
-    fn delegation(&self) -> Option<ruum_core::apps::runtime_api::wire::Delegation> {
+    pub(crate) fn delegation(&self) -> Option<ruum_core::apps::runtime_api::wire::Delegation> {
         ruum_core::apps::runtime_api::admitted(&self.credential).1
     }
 }
@@ -215,7 +219,7 @@ fn bearer(headers: &HeaderMap) -> Result<&str, ApiError> {
     Ok(token)
 }
 
-fn refused(reason: &str) -> ApiError {
+pub(crate) fn refused(reason: &str) -> ApiError {
     tracing::info!(target: "ruum::runtime_api", status = 401, reason, "a credential was refused");
     unauthenticated("the token is not a valid workload token for this call")
 }
@@ -447,7 +451,7 @@ pub async fn list_app_self_users(
     }
 }
 
-fn too_large(max: usize) -> ApiError {
+pub(crate) fn too_large(max: usize) -> ApiError {
     ApiError::new(
         StatusCode::PAYLOAD_TOO_LARGE,
         "payload_too_large",
@@ -458,7 +462,7 @@ fn too_large(max: usize) -> ApiError {
 /// Reads a body with a cap, while reading: `413` past `max` bytes, and `408` when the whole
 /// body has not arrived within `deadline` (a peer that trickles bytes holds its permit and its
 /// connection only that long; backlog S-71, M-59).
-async fn capped_body(body: Body, max: usize, deadline: Duration) -> Result<Bytes, ApiError> {
+pub(crate) async fn capped_body(body: Body, max: usize, deadline: Duration) -> Result<Bytes, ApiError> {
     match tokio::time::timeout(deadline, axum::body::to_bytes(body, max)).await {
         Ok(r) => r.map_err(|_| too_large(max)),
         Err(_) => {
@@ -472,7 +476,7 @@ async fn capped_body(body: Body, max: usize, deadline: Duration) -> Result<Bytes
     }
 }
 
-fn content_length_over(headers: &HeaderMap, max: usize) -> bool {
+pub(crate) fn content_length_over(headers: &HeaderMap, max: usize) -> bool {
     headers
         .get(header::CONTENT_LENGTH)
         .and_then(|v| v.to_str().ok())
@@ -533,9 +537,10 @@ pub async fn exchange(
             return Err(e);
         }
     }
-    // `user` and `agent` act for a person; every other actor needs `delegate` (B-3, G-3).
-    if user.actor != "user" && user.actor != "agent" {
-        return Err(denied("this actor cannot be exchanged").hint("delegate_not_ready"));
+    // `user`, `agent`, and `app` (with `on_behalf_of` and chain < 3 hops; cards B-3b + G-3) may
+    // be exchanged; `partner`, `anonymous`, and unknown actors are always refused.
+    if user.actor != "user" && user.actor != "agent" && user.actor != "app" {
+        return Err(denied("this actor cannot be exchanged"));
     }
     let answer = rt
         .core
@@ -546,6 +551,7 @@ pub async fn exchange(
                 sub: user.sub.clone(),
                 actor: user.actor.clone(),
                 on_behalf_of: user.on_behalf_of.clone(),
+                chain: user.chain.clone(),
                 jti: user.jti.clone(),
             },
         )
@@ -571,6 +577,81 @@ pub async fn exchange(
         "access_token": t,
         "expires_in": token::DELEGATED_SECONDS,
     })))
+}
+
+#[derive(Deserialize)]
+struct BindingTokenBody {
+    #[serde(default)]
+    scopes: Option<Vec<String>>,
+}
+
+/// `POST /v1/bindings/{binding}/token` (`issueBindingToken`, card B-3b).
+///
+/// Mints a short-lived (`60 s`) `app_binding` token for calling an external HTTP API through
+/// the app gateway. Accepts a workload token or (for a `delegate: true` binding) a delegated
+/// token.
+pub async fn issue_binding_token(
+    State(rt): State<Arc<RuntimeApi>>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    Path(binding): Path<String>,
+    req: Request,
+) -> Result<Json<Value>, ApiError> {
+    let (parts, body) = req.into_parts();
+    let a = authenticate(&rt, &parts.headers, peer, true).await?;
+    if !token::valid_binding_name(&binding) {
+        return Err(bad_request("binding must be a valid binding name"));
+    }
+    if content_length_over(&parts.headers, MAX_EXCHANGE_BYTES) {
+        return Err(too_large(MAX_EXCHANGE_BYTES));
+    }
+    let bytes = capped_body(body, MAX_EXCHANGE_BYTES, rt.config.caps.body_timeout).await?;
+    let scopes = if bytes.is_empty() {
+        None
+    } else {
+        let parsed: BindingTokenBody =
+            serde_json::from_slice(&bytes).map_err(|_| bad_request("the body is not JSON"))?;
+        parsed.scopes
+    };
+    let answer = rt
+        .core
+        .binding_token(
+            &a.token,
+            &BindingTokenQuery {
+                caller: a.caller.clone(),
+                binding: binding.clone(),
+                scopes,
+                delegation: a.delegation(),
+            },
+        )
+        .await
+        .map_err(core_failed)?;
+    match answer {
+        BindingTokenAnswer::Issued {
+            access_token,
+            expires_in,
+            api,
+            scopes,
+        } => {
+            tracing::info!(
+                target: "ruum::runtime_api",
+                tenant = %a.caller.tenant_id,
+                app = %a.caller.app_id,
+                binding = %binding,
+                api = %api,
+                "issued short-lived API binding token"
+            );
+            Ok(Json(json!({
+                "access_token": access_token,
+                "expires_in": expires_in,
+                "api": api,
+                "scopes": scopes,
+            })))
+        }
+        BindingTokenAnswer::Denied => Err(denied(
+            "the binding is not an active external API binding or does not grant the requested scopes",
+        )),
+        BindingTokenAnswer::Gone => Err(refused("the principal no longer serves")),
+    }
 }
 
 fn read_refused(r: Refusal) -> ApiError {
@@ -886,6 +967,20 @@ mod tests {
             Err(crate::core_api::CoreError("unused".into()))
         }
         async fn topic(&self, _: &str, _: &TopicQuery) -> crate::core_api::CoreResult<TopicAnswer> {
+            Err(crate::core_api::CoreError("unused".into()))
+        }
+        async fn call_api(
+            &self,
+            _: &str,
+            _: &ruum_core::apps::runtime_api::wire::ApiCallQuery,
+        ) -> crate::core_api::CoreResult<ruum_core::apps::runtime_api::wire::ApiCallAnswer> {
+            Err(crate::core_api::CoreError("unused".into()))
+        }
+        async fn binding_token(
+            &self,
+            _: &str,
+            _: &BindingTokenQuery,
+        ) -> crate::core_api::CoreResult<BindingTokenAnswer> {
             Err(crate::core_api::CoreError("unused".into()))
         }
     }

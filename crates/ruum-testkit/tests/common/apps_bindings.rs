@@ -628,12 +628,13 @@ pub fn cases() -> Vec<Case> {
                 "createNode",
                 "putContent",
                 "createAppDeployment",
+                "publishAppDeployment",
                 "listAppDeployments"
             ],
             "member (manage on the fixture app W) deploys an app with the binding shop to W's \
-             API orders, scope orders.read: the grant check passes, and the answer is 409 \
-             conflict, hint bindings_not_ready, error.details.binding = shop, with no deployment \
-             left (API bindings come with card B-3)",
+             API orders, scope orders.read: the preview succeeds with an active api binding row \
+             and app_api_scope#call tuple; publishing grants live access; dropping the binding \
+             revokes the row and removes the tuple (card B-3b)",
             |cx| {
                 let app = app_id(&new_app(&cx, Who::Member, cx.a().projects, "caller").await?)?;
                 let s = site(
@@ -644,21 +645,95 @@ pub fn cases() -> Vec<Case> {
                     &api_bound(&cx, "[orders.read]"),
                 )
                 .await?;
-                let err = cx
-                    .refused(
-                        Who::Member,
-                        create_deployment(&cx, &app, from_folder(&s.folder, None)),
-                        409,
-                        &["conflict"],
-                    )
-                    .await?;
-                super::api::hint_has(&err, "bindings_not_ready")?;
+                let p = preview(&cx, Who::Member, &app, from_folder(&s.folder, None)).await?;
+                let pid = str_at(&p, "/id")?;
                 check!(
-                    err["details"]["binding"] == "shop"
-                        && err["details"]["scopes"] == serde_json::json!(["orders.read"]),
-                    "error.details: {err}"
+                    stage_state(&p, "bindings") == "done",
+                    "stage bindings: {}",
+                    p["stages"]
                 );
-                no_new_deployment(&cx, &app, &[], "an API binding").await
+                let target_id = cx.a().app;
+                let preview_can_call = cx
+                    .state
+                    .services
+                    .authz
+                    .check(
+                        &ruum_core::authz::SubjectRef::object(ruum_core::authz::ObjectRef::new(
+                            "app",
+                            uuid_of(&pid)?,
+                        )),
+                        "call",
+                        &ruum_core::apps::bindings::api_scope_object(
+                            target_id,
+                            "orders",
+                            "orders.read",
+                        ),
+                        None,
+                    )
+                    .await
+                    .map_err(|e| Fail::Failed(format!("authz check: {e}")))?;
+                check!(
+                    preview_can_call,
+                    "preview principal does not hold app_api_scope#call"
+                );
+                go_live(&cx, Who::Member, &app, &pid).await?;
+                let live_can_call = cx
+                    .state
+                    .services
+                    .authz
+                    .check(
+                        &ruum_core::authz::SubjectRef::object(ruum_core::authz::ObjectRef::new(
+                            "app",
+                            uuid_of(&app)?,
+                        )),
+                        "call",
+                        &ruum_core::apps::bindings::api_scope_object(
+                            target_id,
+                            "orders",
+                            "orders.read",
+                        ),
+                        None,
+                    )
+                    .await
+                    .map_err(|e| Fail::Failed(format!("authz check: {e}")))?;
+                check!(
+                    live_can_call,
+                    "live principal does not hold app_api_scope#call after publish"
+                );
+                let none = site(
+                    &cx,
+                    Who::Member,
+                    cx.a().projects,
+                    "caller site without",
+                    "runtime: static\n",
+                )
+                .await?;
+                let p2 = preview(&cx, Who::Member, &app, from_folder(&none.folder, None)).await?;
+                go_live(&cx, Who::Member, &app, &str_at(&p2, "/id")?).await?;
+                let after_drop = cx
+                    .state
+                    .services
+                    .authz
+                    .check(
+                        &ruum_core::authz::SubjectRef::object(ruum_core::authz::ObjectRef::new(
+                            "app",
+                            uuid_of(&app)?,
+                        )),
+                        "call",
+                        &ruum_core::apps::bindings::api_scope_object(
+                            target_id,
+                            "orders",
+                            "orders.read",
+                        ),
+                        None,
+                    )
+                    .await
+                    .map_err(|e| Fail::Failed(format!("authz check: {e}")))?;
+                check!(
+                    !after_drop,
+                    "live principal kept app_api_scope#call after dropping the binding"
+                );
+                Ok(())
             }
         ),
         case!(
@@ -668,12 +743,12 @@ pub fn cases() -> Vec<Case> {
                 "createNode",
                 "putContent",
                 "createAppDeployment",
+                "publishAppDeployment",
                 "listAppDeployments"
             ],
             "a preview's API binding to W's orders with the scopes orders.read and orders.write \
              gets only orders.read, the API's preview_scopes (capped, not refused; decision \
-             0006-5): the 409 bindings_not_ready names the granted scopes in \
-             error.details.scopes",
+             0006-5); publishing to live grants both scopes",
             |cx| {
                 let app = app_id(&new_app(&cx, Who::Member, cx.a().projects, "wide").await?)?;
                 let s = site(
@@ -684,20 +759,73 @@ pub fn cases() -> Vec<Case> {
                     &api_bound(&cx, "[orders.read, orders.write]"),
                 )
                 .await?;
-                let err = cx
-                    .refused(
-                        Who::Member,
-                        create_deployment(&cx, &app, from_folder(&s.folder, None)),
-                        409,
-                        &["conflict"],
+                let p = preview(&cx, Who::Member, &app, from_folder(&s.folder, None)).await?;
+                let pid = str_at(&p, "/id")?;
+                let rows = cx
+                    .state
+                    .services
+                    .apps
+                    .store()
+                    .list_bindings(
+                        cx.a().id,
+                        &ruum_core::apps::store::BindingQuery {
+                            principal: Some(uuid_of(&pid)?),
+                            active_only: true,
+                            limit: 10,
+                            ..Default::default()
+                        },
                     )
-                    .await?;
-                super::api::hint_has(&err, "bindings_not_ready")?;
+                    .await
+                    .map_err(|e| Fail::Failed(format!("binding rows: {e}")))?;
+                check!(rows.len() == 1, "expected 1 preview api binding row: {rows:?}");
                 check!(
-                    err["details"]["scopes"] == serde_json::json!(["orders.read"]),
-                    "a preview got more than the preview_scopes: {err}"
+                    rows[0].scopes == vec!["orders.read".to_string()],
+                    "a preview got more than preview_scopes: {:?}",
+                    rows[0].scopes
                 );
-                no_new_deployment(&cx, &app, &[], "a wide API binding").await
+                let target_id = cx.a().app;
+                let preview_write = cx
+                    .state
+                    .services
+                    .authz
+                    .check(
+                        &ruum_core::authz::SubjectRef::object(ruum_core::authz::ObjectRef::new(
+                            "app",
+                            uuid_of(&pid)?,
+                        )),
+                        "call",
+                        &ruum_core::apps::bindings::api_scope_object(
+                            target_id,
+                            "orders",
+                            "orders.write",
+                        ),
+                        None,
+                    )
+                    .await
+                    .map_err(|e| Fail::Failed(format!("authz check: {e}")))?;
+                check!(!preview_write, "preview should not have orders.write");
+                go_live(&cx, Who::Member, &app, &pid).await?;
+                let live_write = cx
+                    .state
+                    .services
+                    .authz
+                    .check(
+                        &ruum_core::authz::SubjectRef::object(ruum_core::authz::ObjectRef::new(
+                            "app",
+                            uuid_of(&app)?,
+                        )),
+                        "call",
+                        &ruum_core::apps::bindings::api_scope_object(
+                            target_id,
+                            "orders",
+                            "orders.write",
+                        ),
+                        None,
+                    )
+                    .await
+                    .map_err(|e| Fail::Failed(format!("authz check: {e}")))?;
+                check!(live_write, "live principal should have orders.write");
+                Ok(())
             }
         ),
     ]

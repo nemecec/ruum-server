@@ -599,7 +599,10 @@ pub async fn handle(State(gw): State<Arc<Gateway>>, req: Request) -> Response {
         check::Outcome::Unavailable => return pages::unavailable(site.look()),
         check::Outcome::BadRequest => return pages::bad_request(site.look()),
     };
-    let (visit, new_visit) = if matches!(visitor, check::Visitor::Partner { .. }) {
+    let (visit, new_visit) = if matches!(
+        visitor,
+        check::Visitor::Partner { .. } | check::Visitor::App { .. }
+    ) {
         (String::new(), false)
     } else {
         session::visit_of(req.headers())
@@ -633,6 +636,7 @@ pub(crate) fn subject_of(visitor: &check::Visitor, visit: &str) -> TokenSubject 
             actor: "anonymous",
             name: None,
             on_behalf_of: None,
+            chain: None,
             roles: roles.clone(),
             api: None,
             scopes: None,
@@ -642,6 +646,7 @@ pub(crate) fn subject_of(visitor: &check::Visitor, visit: &str) -> TokenSubject 
             actor: "user",
             name: None,
             on_behalf_of: None,
+            chain: None,
             roles: info.roles.clone(),
             api: None,
             scopes: None,
@@ -651,6 +656,7 @@ pub(crate) fn subject_of(visitor: &check::Visitor, visit: &str) -> TokenSubject 
             actor: "agent",
             name: None,
             on_behalf_of: Some(on_behalf_of.clone()),
+            chain: None,
             roles: Vec::new(),
             api: None,
             scopes: None,
@@ -665,6 +671,24 @@ pub(crate) fn subject_of(visitor: &check::Visitor, visit: &str) -> TokenSubject 
             actor: "partner",
             name: Some(name.clone()),
             on_behalf_of: None,
+            chain: None,
+            roles: Vec::new(),
+            api: Some(api.clone()),
+            scopes: Some(scopes.clone()),
+        },
+        check::Visitor::App {
+            caller_principal,
+            api,
+            scopes,
+            on_behalf_of,
+            chain,
+            ..
+        } => TokenSubject {
+            sub: format!("app:{caller_principal}"),
+            actor: "app",
+            name: None,
+            on_behalf_of: on_behalf_of.clone(),
+            chain: (!chain.is_empty()).then(|| chain.clone()),
             roles: Vec::new(),
             api: Some(api.clone()),
             scopes: Some(scopes.clone()),
@@ -760,7 +784,7 @@ async fn forward_sandbox(
 /// again. These are the values of the handshake's `Ruum-User` token ([`subject_of`]), which the
 /// app keeps acting on while the WebSocket is open.
 pub(crate) fn same_visitor(then: &check::Visitor, now: &check::Visitor) -> bool {
-    use check::Visitor::{Agent, Anonymous, Partner, User};
+    use check::Visitor::{Agent, Anonymous, App, Partner, User};
     let sorted = |r: &[String]| {
         let mut v = r.to_vec();
         v.sort();
@@ -796,6 +820,24 @@ pub(crate) fn same_visitor(then: &check::Visitor, now: &check::Visitor) -> bool 
                 ..
             },
         ) => ka == kb && aa == ab && sorted(sa) == sorted(sb),
+        (
+            App {
+                caller_principal: pa,
+                api: aa,
+                scopes: sa,
+                on_behalf_of: oa,
+                chain: ca,
+                ..
+            },
+            App {
+                caller_principal: pb,
+                api: ab,
+                scopes: sb,
+                on_behalf_of: ob,
+                chain: cb,
+                ..
+            },
+        ) => pa == pb && aa == ab && sorted(sa) == sorted(sb) && oa == ob && ca == cb,
         _ => false,
     }
 }

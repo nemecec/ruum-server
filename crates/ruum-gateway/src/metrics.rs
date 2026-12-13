@@ -301,6 +301,9 @@ impl DeploymentMetrics {
             Visitor::User { .. } => Source::Anonymous,
             Visitor::Agent { sub, .. } => named("agent", sub),
             Visitor::Partner { key_id, .. } => named("partner", &key_id.to_string()),
+            Visitor::App {
+                caller_principal, ..
+            } => named("app", &caller_principal.to_string()),
         }
     }
 

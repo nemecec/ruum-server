@@ -151,8 +151,44 @@ fn app_subject(principal: Uuid) -> SubjectRef {
     SubjectRef::object(ObjectRef::new("app", principal))
 }
 
-/// The tuple a binding row implies: `node:<target>#viewer|editor@app:<principal>` for a node
-/// or a database branch; `None` for an API binding (its scope tuples are card B-3's).
+/// `app_api_scope:<target>/<api>/<scope_pipe>` (`schema.zed`: `.` becomes `|`, reversible
+/// because neither API names nor scopes contain `|` or `/`; decision 0006 open question 22).
+pub fn api_scope_object(target: NodeId, api: &str, scope: &str) -> ObjectRef {
+    ObjectRef::new("app_api_scope", format!("{target}/{api}/{}", scope.replace('.', "|")))
+}
+
+/// `app_api_scope:<target>/<api>/<scope_pipe>#app@node:<target>`.
+pub fn api_scope_app_tuple(target: NodeId, api: &str, scope: &str) -> Relationship {
+    Relationship {
+        object: api_scope_object(target, api, scope),
+        relation: "app".into(),
+        subject: SubjectRef::object(ObjectRef::node(target)),
+    }
+}
+
+/// `app_api_scope:<target>/<api>/<scope_pipe>#consumer@app:<principal>`.
+pub fn api_scope_consumer_tuple(
+    target: NodeId,
+    api: &str,
+    scope: &str,
+    principal: Uuid,
+) -> Relationship {
+    Relationship {
+        object: api_scope_object(target, api, scope),
+        relation: "consumer".into(),
+        subject: app_subject(principal),
+    }
+}
+
+/// The internal gateway URL for an API binding (`http://<binding>.<api>.ruum.internal`).
+/// Never carries a secret (design 9.10, decision 0006-10).
+pub fn api_binding_address(binding_name: &str, api: &str) -> String {
+    format!("http://{binding_name}.{api}.ruum.internal")
+}
+
+/// The tuple a node/database binding row implies: `node:<target>#viewer|editor@app:<principal>`;
+/// `None` for an API binding (which may imply multiple `app_api_scope` tuples: see
+/// [`binding_tuples`] and [`binding_consumer_tuples`]).
 pub fn binding_tuple(b: &BindingRow) -> Option<Relationship> {
     match b.kind {
         BindingKind::Api => None,
@@ -163,6 +199,54 @@ pub fn binding_tuple(b: &BindingRow) -> Option<Relationship> {
                 relation: role.relation().to_string(),
                 subject: app_subject(b.principal_id),
             })
+        }
+    }
+}
+
+/// Every tuple written when a binding row is granted:
+/// - Node / database branch: `node:<target>#viewer|editor@app:<principal>`.
+/// - API binding (card B-3b): for each scope, `app_api_scope:<target>/<api>/<scope|>#app@node:<target>`
+///   and `app_api_scope:<target>/<api>/<scope|>#consumer@app:<principal>`.
+pub fn binding_tuples(b: &BindingRow) -> Vec<Relationship> {
+    match b.kind {
+        BindingKind::Node | BindingKind::DatabaseBranch => binding_tuple(b).into_iter().collect(),
+        BindingKind::Api => {
+            let Some(api) = b.api.as_deref() else {
+                return Vec::new();
+            };
+            let mut out = Vec::with_capacity(b.scopes.len() * 2);
+            for scope in &b.scopes {
+                out.push(api_scope_app_tuple(b.target_node_id, api, scope));
+                out.push(api_scope_consumer_tuple(
+                    b.target_node_id,
+                    api,
+                    scope,
+                    b.principal_id,
+                ));
+            }
+            out
+        }
+    }
+}
+
+/// The principal-owned tuples of a binding row (the ones deleted when the row is revoked or
+/// dropped, once no other active row of the same principal implies them):
+/// - Node / database branch: `node:<target>#viewer|editor@app:<principal>`.
+/// - API binding: `app_api_scope:<target>/<api>/<scope|>#consumer@app:<principal>` (never the
+///   shared `#app@node:<target>` tuple).
+pub fn binding_consumer_tuples(b: &BindingRow) -> Vec<Relationship> {
+    match b.kind {
+        BindingKind::Node | BindingKind::DatabaseBranch => binding_tuple(b).into_iter().collect(),
+        BindingKind::Api => {
+            let Some(api) = b.api.as_deref() else {
+                return Vec::new();
+            };
+            b.scopes
+                .iter()
+                .map(|scope| {
+                    api_scope_consumer_tuple(b.target_node_id, api, scope, b.principal_id)
+                })
+                .collect()
         }
     }
 }
@@ -185,19 +269,26 @@ pub fn principal_tuples(tenant: TenantId, app: NodeId, principal: Uuid) -> Vec<R
     ]
 }
 
-/// The environment variables of the granted bindings (`RUUM_BINDING_<NAME>`, the manifest text
-/// of `bindings`): for a file or folder, the node ID for the runtime API. Database and API
-/// bindings get theirs with cards B-1d and B-3. A pure function for the start stage of the
-/// node runtime (a later W-2 card); static apps have no environment.
+/// The plain environment variables of the granted bindings (`RUUM_BINDING_<NAME>`, the manifest
+/// text of `bindings`): for a file or folder, the node ID for the runtime API; for an API binding
+/// (card B-3b), its internal gateway address `http://<binding>.<api>.ruum.internal` (never a
+/// secret). Database bindings get their short-lived URLs in [`database`].
 pub fn binding_env(rows: &[BindingRow]) -> Vec<(String, String)> {
     let mut env: Vec<(String, String)> = rows
         .iter()
-        .filter(|b| b.is_active() && b.kind == BindingKind::Node)
-        .map(|b| {
-            (
+        .filter(|b| b.is_active())
+        .filter_map(|b| match b.kind {
+            BindingKind::Node => Some((
                 format!("RUUM_BINDING_{}", b.name.to_ascii_uppercase()),
                 b.target_node_id.to_string(),
-            )
+            )),
+            BindingKind::Api => b.api.as_deref().map(|api| {
+                (
+                    format!("RUUM_BINDING_{}", b.name.to_ascii_uppercase()),
+                    api_binding_address(&b.name, api),
+                )
+            }),
+            BindingKind::DatabaseBranch => None,
         })
         .collect();
     env.sort();
@@ -235,23 +326,74 @@ pub struct Resolved {
     pub pending: bool,
 }
 
-impl Resolved {
-    /// The same grant as the row `b` (the row of the same principal stays at a publish). A
-    /// live database binding is a `node` row on the database (card B-1d).
-    fn same_as(&self, b: &BindingRow) -> bool {
-        self.grants_role()
-            && b.kind == BindingKind::Node
-            && b.name == self.name
-            && b.target_node_id == self.target
-            && b.role == self.role
-            && b.on_behalf_of_user == self.on_behalf_of_user
-    }
+fn same_scopes(a: &[String], b: &[String]) -> bool {
+    let sa: std::collections::BTreeSet<&str> = a.iter().map(String::as_str).collect();
+    let sb: std::collections::BTreeSet<&str> = b.iter().map(String::as_str).collect();
+    sa == sb
 }
 
 impl Resolved {
+    /// The same grant as the row `b` (the row of the same principal stays at a publish). A
+    /// live database binding is a `node` row on the database (card B-1d); an API binding is an
+    /// `api` row with the same target, API, scopes and `delegate` flag (card B-3b).
+    fn same_as(&self, b: &BindingRow) -> bool {
+        if self.pending {
+            return false;
+        }
+        match self.kind {
+            ResolvedKind::Node | ResolvedKind::Database => {
+                b.kind == BindingKind::Node
+                    && b.name == self.name
+                    && b.target_node_id == self.target
+                    && b.role == self.role
+                    && b.on_behalf_of_user == self.on_behalf_of_user
+            }
+            ResolvedKind::Api => {
+                b.kind == BindingKind::Api
+                    && b.name == self.name
+                    && b.target_node_id == self.target
+                    && b.api == self.api
+                    && same_scopes(&b.scopes, &self.scopes)
+                    && b.on_behalf_of_user == self.on_behalf_of_user
+            }
+        }
+    }
+
+    /// Whether this resolved binding grants active rows and tuples (node, database, or HTTP API).
+    pub fn grants_active(&self) -> bool {
+        !self.pending
+    }
+
     /// A node or a database binding: a role on its target, a row of the principal.
     pub fn grants_role(&self) -> bool {
         matches!(self.kind, ResolvedKind::Node | ResolvedKind::Database) && !self.pending
+    }
+
+    /// The principal-owned SpiceDB tuples implied for `principal` by this planned binding.
+    fn consumer_tuples(&self, principal: Uuid) -> Vec<Relationship> {
+        if self.pending {
+            return Vec::new();
+        }
+        match self.kind {
+            ResolvedKind::Node | ResolvedKind::Database => self
+                .role
+                .map(|role| Relationship {
+                    object: ObjectRef::node(self.target),
+                    relation: role.relation().to_string(),
+                    subject: app_subject(principal),
+                })
+                .into_iter()
+                .collect(),
+            ResolvedKind::Api => {
+                let Some(api) = self.api.as_deref() else {
+                    return Vec::new();
+                };
+                self.scopes
+                    .iter()
+                    .map(|scope| api_scope_consumer_tuple(self.target, api, scope, principal))
+                    .collect()
+            }
+        }
     }
 }
 
@@ -433,30 +575,66 @@ fn binding_names(m: Option<&Value>) -> Vec<String> {
         .unwrap_or_default()
 }
 
-/// The role and `on_behalf_of_user` of each node binding of a live manifest, by name.
-type Shapes = BTreeMap<String, (Option<Role>, bool)>;
+/// What a live manifest plans for one binding (without target resolution).
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum BindingShape {
+    Node {
+        role: Option<Role>,
+        obo: bool,
+    },
+    Api {
+        api: String,
+        scopes: std::collections::BTreeSet<String>,
+        delegate: bool,
+    },
+}
 
-/// What a live manifest gives each node binding (`role`, `on_behalf_of_user`), by name: the
-/// shape that an active row of the live principal must have. A live row has the manifest's
-/// role (no cap) and flag ([`AppService::check_bindings`]); an API binding (no `role`) gets no
-/// row. The target is not here: it needs the deployer's right to resolve.
+/// The shape of each binding of a live manifest, by name.
+type Shapes = BTreeMap<String, BindingShape>;
+
+/// What a live manifest gives each binding, by name: the shape that an active row of the live
+/// principal must have. The target is not here: it needs the deployer's right to resolve.
 fn live_shapes(m: &Value) -> Shapes {
     m.get("bindings")
         .and_then(Value::as_object)
         .map(|o| {
             o.iter()
-                .filter(|(_, b)| b.get("api").is_none())
                 .map(|(name, b)| {
-                    let role = match b.get("role").and_then(Value::as_str) {
-                        Some("view") => Some(Role::View),
-                        Some("edit") => Some(Role::Edit),
-                        _ => None,
-                    };
-                    let obo = b
-                        .get("on_behalf_of_user")
-                        .and_then(Value::as_bool)
-                        .unwrap_or(false);
-                    (name.clone(), (role, obo))
+                    if let Some(api) = b.get("api").and_then(Value::as_str) {
+                        let scopes: std::collections::BTreeSet<String> = b
+                            .get("scopes")
+                            .and_then(Value::as_array)
+                            .map(|a| {
+                                a.iter()
+                                    .filter_map(Value::as_str)
+                                    .map(str::to_string)
+                                    .collect()
+                            })
+                            .unwrap_or_default();
+                        let delegate = b
+                            .get("delegate")
+                            .and_then(Value::as_bool)
+                            .unwrap_or(false);
+                        (
+                            name.clone(),
+                            BindingShape::Api {
+                                api: api.to_string(),
+                                scopes,
+                                delegate,
+                            },
+                        )
+                    } else {
+                        let role = match b.get("role").and_then(Value::as_str) {
+                            Some("view") => Some(Role::View),
+                            Some("edit") => Some(Role::Edit),
+                            _ => None,
+                        };
+                        let obo = b
+                            .get("on_behalf_of_user")
+                            .and_then(Value::as_bool)
+                            .unwrap_or(false);
+                        (name.clone(), BindingShape::Node { role, obo })
+                    }
                 })
                 .collect()
         })
@@ -464,9 +642,28 @@ fn live_shapes(m: &Value) -> Shapes {
 }
 
 /// Whether an active row of the live principal is one that `shapes` (of the live manifest)
-/// still plans: its name is a node binding there with the same role and flag.
+/// still plans.
 fn planned_by(shapes: &Shapes, b: &BindingRow) -> bool {
-    b.kind == BindingKind::Node && shapes.get(&b.name) == Some(&(b.role, b.on_behalf_of_user))
+    match shapes.get(&b.name) {
+        Some(BindingShape::Node { role, obo }) => {
+            b.kind == BindingKind::Node && b.role == *role && b.on_behalf_of_user == *obo
+        }
+        Some(BindingShape::Api {
+            api,
+            scopes,
+            delegate,
+        }) => {
+            let row_scopes: std::collections::BTreeSet<&str> =
+                b.scopes.iter().map(String::as_str).collect();
+            let want_scopes: std::collections::BTreeSet<&str> =
+                scopes.iter().map(String::as_str).collect();
+            b.kind == BindingKind::Api
+                && b.api.as_deref() == Some(api.as_str())
+                && row_scopes == want_scopes
+                && b.on_behalf_of_user == *delegate
+        }
+        None => false,
+    }
 }
 
 /// Whether a manifest has bindings.
@@ -746,6 +943,67 @@ impl AppService {
         })
     }
 
+    /// Whether `ctx` may grant scopes on `target`'s API `api` (with its manifest spec `spec` and
+    /// precomputed `deployer` role on `target`): `manage` on `target` (after any agent scope), or
+    /// an active holder of the role that `spec.granted_by` names (for an agent, only while its
+    /// scope covers `target` and allows `manage`, so a narrower agent scope cannot escalate via
+    /// its user's app role; decision 0006-3).
+    pub(crate) async fn can_grant_api_spec(
+        &self,
+        ctx: &Context,
+        target: NodeId,
+        spec: &Value,
+        deployer: Option<Role>,
+    ) -> Result<bool> {
+        if deployer >= Some(Role::Manage) {
+            return Ok(true);
+        }
+        // An agent whose scope cannot reach `Manage` on `target` cannot grant API scopes via its
+        // user's `granted_by` role (decision 0006-3: user right intersected with agent scope).
+        if ctx
+            .scope
+            .as_ref()
+            .is_some_and(|s| s.max_role < Role::Manage)
+        {
+            return Ok(false);
+        }
+        if deployer.is_none() {
+            return Ok(false);
+        }
+        match spec.get("granted_by").and_then(Value::as_str) {
+            Some(role) => {
+                self.deps()
+                    .authz
+                    .check(
+                        &authz::subject_of(ctx),
+                        "has",
+                        &super::roles::role_object(target, role),
+                        None,
+                    )
+                    .await
+            }
+            None => Ok(false),
+        }
+    }
+
+    /// Checks whether a human approver (`decideAppApproval`) may grant an API binding on `target`
+    /// for `api`.
+    pub(crate) async fn can_approve_api_binding(
+        &self,
+        ctx: &Context,
+        target: NodeId,
+        api: &str,
+    ) -> Result<bool> {
+        let deployer = self.deployer_role(ctx, target).await?;
+        let Some(live) = self.live_manifest_of(ctx.tenant, target).await? else {
+            return Ok(false);
+        };
+        let Some(spec) = live.pointer(&format!("/apis/{}", token(api))) else {
+            return Ok(false);
+        };
+        self.can_grant_api_spec(ctx, target, spec, deployer).await
+    }
+
     #[allow(clippy::too_many_arguments)]
     async fn check_api(
         &self,
@@ -805,22 +1063,7 @@ impl AppService {
         }
         // `app_api_scope#grant`: `manage` on the called app (after the scope), or an active
         // holder of the role that the API names in `granted_by`.
-        let grants = deployer >= Some(Role::Manage)
-            || match spec.get("granted_by").and_then(Value::as_str) {
-                Some(role) => {
-                    self.deps()
-                        .authz
-                        .check(
-                            &authz::subject_of(ctx),
-                            "has",
-                            &super::roles::role_object(node.id, role),
-                            None,
-                        )
-                        .await?
-                }
-                None => false,
-            };
-        if !grants {
+        if !self.can_grant_api_spec(ctx, node.id, spec, deployer).await? {
             return Err(binding_not_allowed(name));
         }
         let scopes = match env {
@@ -830,6 +1073,10 @@ impl AppService {
             ),
             Environment::Live => requested,
         };
+        // HTTP API bindings (internal and external) are built in card B-3b + G-3; event APIs wait
+        // for card R-6 (`pending: true` -> `409 bindings_not_ready`).
+        let protocol = spec.get("protocol").and_then(Value::as_str).unwrap_or_default();
+        let delegate = b.get("delegate").and_then(Value::as_bool).unwrap_or(false);
         Ok(Resolved {
             name: name.to_string(),
             kind: ResolvedKind::Api,
@@ -837,12 +1084,12 @@ impl AppService {
             role: None,
             api: Some(api.to_string()),
             scopes,
-            on_behalf_of_user: false,
-            pending: true,
+            on_behalf_of_user: delegate,
+            pending: protocol != "http",
         })
     }
 
-    /// Writes the rows and tuples of a preview's node bindings: the principal is the
+    /// Writes the rows and tuples of a preview's node and API bindings: the principal is the
     /// deployment (a preview's tuples are its own).
     async fn grant_preview(
         &self,
@@ -853,18 +1100,21 @@ impl AppService {
     ) -> Result<Vec<BindingRow>> {
         let rows: Vec<NewBinding> = resolved
             .iter()
-            .filter(|r| r.kind == ResolvedKind::Node)
+            .filter(|r| matches!(r.kind, ResolvedKind::Node | ResolvedKind::Api) && !r.pending)
             .map(|r| NewBinding {
                 id: Uuid::now_v7(),
                 app_node_id: app,
                 deployment_id: deployment,
                 principal_id: deployment,
                 name: r.name.clone(),
-                kind: BindingKind::Node,
+                kind: match r.kind {
+                    ResolvedKind::Api => BindingKind::Api,
+                    _ => BindingKind::Node,
+                },
                 target_node_id: r.target,
                 role: r.role,
-                api: None,
-                scopes: Vec::new(),
+                api: r.api.clone(),
+                scopes: r.scopes.clone(),
                 on_behalf_of_user: r.on_behalf_of_user,
             })
             .collect();
@@ -987,7 +1237,7 @@ impl AppService {
         let sources = self.branch_sources(ctx.tenant, &rows).await?;
         let known: BTreeMap<String, NodeId> = rows
             .into_iter()
-            .filter(|b| b.kind == BindingKind::Node)
+            .filter(|b| matches!(b.kind, BindingKind::Node | BindingKind::Api))
             .map(|b| (b.name, b.target_node_id))
             .chain(sources)
             .collect();
@@ -1034,8 +1284,73 @@ impl AppService {
         let mut out = Vec::with_capacity(names.len());
         for name in names {
             let b = &map[name.as_str()];
-            if b.get("api").and_then(Value::as_str).is_some() {
-                return Err(binding_not_allowed(name));
+            if let Some(api) = b.get("api").and_then(Value::as_str) {
+                let delegate = b
+                    .get("delegate")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false);
+                let requested: Vec<String> = b
+                    .get("scopes")
+                    .and_then(Value::as_array)
+                    .map(|a| {
+                        a.iter()
+                            .filter_map(Value::as_str)
+                            .map(str::to_string)
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                if requested.is_empty() {
+                    return Err(binding_not_allowed(name));
+                }
+                // Automatic rollback keeps an API binding only when the live principal holds an
+                // active API binding with the same name, API, delegate flag and a superset of
+                // scopes, on a non-trashed target app whose live manifest still offers them.
+                let Some(a) = active.iter().find(|a| {
+                    a.kind == BindingKind::Api
+                        && a.name == *name
+                        && a.api.as_deref() == Some(api)
+                        && a.on_behalf_of_user == delegate
+                        && requested.iter().all(|s| a.scopes.contains(s))
+                }) else {
+                    return Err(binding_not_allowed(name));
+                };
+                match self.deps().nodes.get(app_ctx, a.target_node_id).await {
+                    Ok(n) if n.trashed_at.is_none() && typed_type(&n).as_deref() == Some(NODE_TYPE) => {}
+                    Ok(_) => return Err(binding_not_allowed(name)),
+                    Err(Error::Api(e))
+                        if matches!(e.code, ErrorCode::NotFound | ErrorCode::PermissionDenied) =>
+                    {
+                        return Err(binding_not_allowed(name));
+                    }
+                    Err(e) => return Err(e),
+                }
+                let live = self.live_manifest_of(app_ctx.tenant, a.target_node_id).await?;
+                let Some(spec) = live
+                    .as_ref()
+                    .and_then(|m| m.pointer(&format!("/apis/{}", token(api))))
+                else {
+                    return Err(binding_not_allowed(name));
+                };
+                let protocol = spec.get("protocol").and_then(Value::as_str).unwrap_or_default();
+                let offered: Vec<&str> = spec
+                    .get("scopes")
+                    .and_then(Value::as_array)
+                    .map(|arr| arr.iter().filter_map(Value::as_str).collect())
+                    .unwrap_or_default();
+                if protocol != "http" || !requested.iter().all(|s| offered.contains(&s.as_str())) {
+                    return Err(binding_not_allowed(name));
+                }
+                out.push(Resolved {
+                    name: name.to_string(),
+                    kind: ResolvedKind::Api,
+                    target: a.target_node_id,
+                    role: None,
+                    api: Some(api.to_string()),
+                    scopes: requested,
+                    on_behalf_of_user: delegate,
+                    pending: false,
+                });
+                continue;
             }
             let role = match b.get("role").and_then(Value::as_str) {
                 Some("view") => Role::View,
@@ -1152,14 +1467,8 @@ impl AppService {
     ) -> Result<()> {
         let implied: std::collections::HashSet<Relationship> = planned
             .iter()
-            .filter(|r| r.grants_role())
-            .filter_map(|r| {
-                Some(Relationship {
-                    object: ObjectRef::node(r.target),
-                    relation: r.role?.relation().to_string(),
-                    subject: app_subject(app.0),
-                })
-            })
+            .filter(|r| r.grants_active())
+            .flat_map(|r| r.consumer_tuples(app.0))
             .collect();
         let databases: std::collections::HashSet<NodeId> = planned
             .iter()
@@ -1171,7 +1480,9 @@ impl AppService {
             .await?
             .into_iter()
             .filter(|a| {
-                binding_tuple(a).is_none_or(|t| !implied.contains(&t))
+                let tuples = binding_consumer_tuples(a);
+                tuples.is_empty()
+                    || tuples.iter().any(|t| !implied.contains(t))
                     || (databases.contains(&a.target_node_id)
                         && !planned.iter().any(|r| r.same_as(a)))
             })
@@ -1201,7 +1512,7 @@ impl AppService {
         let active = self.active_live_rows(ctx.tenant, app).await?;
         let mut kept: Vec<Uuid> = Vec::new();
         let mut new = Vec::new();
-        for r in planned.iter().filter(|r| r.grants_role()) {
+        for r in planned.iter().filter(|r| r.grants_active()) {
             match active
                 .iter()
                 .find(|a| r.same_as(a) && !kept.contains(&a.id))
@@ -1213,11 +1524,14 @@ impl AppService {
                     deployment_id: live,
                     principal_id: app.0,
                     name: r.name.clone(),
-                    kind: BindingKind::Node,
+                    kind: match r.kind {
+                        ResolvedKind::Api => BindingKind::Api,
+                        _ => BindingKind::Node,
+                    },
                     target_node_id: r.target,
                     role: r.role,
-                    api: None,
-                    scopes: Vec::new(),
+                    api: r.api.clone(),
+                    scopes: r.scopes.clone(),
                     on_behalf_of_user: r.on_behalf_of_user,
                 }),
             }
@@ -1517,12 +1831,118 @@ impl AppService {
                 d.authz.write(undo).await?;
             }
         }
+        // Repair `app_api_scope` consumer tuples on `target` (card B-3b): collect every
+        // `(api, scope)` mentioned by active rows on `target` or declared by `target`'s live
+        // manifest, read their tuples in the engine, delete any `#consumer@app:*` not implied by
+        // `again_api`, and touch any `#app` + `#consumer` implied by both `first_api` and
+        // `again_api` that is missing (same three-read race protection as node tuples above).
+        let api_fixes = self.repair_api_scopes(tenant, target, &rows).await?;
         // The app roles of a database target follow its active rows (card B-1d, D5-8).
         let roles = match self.db() {
             Some(db) => db.repair_target(&*d.store, tenant, target).await?,
             None => 0,
         };
-        Ok(fixed + n + roles)
+        Ok(fixed + n + api_fixes + roles)
+    }
+
+    /// Repairs `app_api_scope` tuples of `target` (card B-3b).
+    async fn repair_api_scopes(
+        &self,
+        tenant: TenantId,
+        target: NodeId,
+        first_rows: &[BindingRow],
+    ) -> Result<usize> {
+        use std::collections::{BTreeSet, HashSet};
+        let d = self.deps();
+        let mut scope_keys: BTreeSet<(String, String)> = BTreeSet::new();
+        for b in first_rows.iter().filter(|b| b.kind == BindingKind::Api) {
+            if let Some(api) = b.api.as_deref() {
+                for s in &b.scopes {
+                    scope_keys.insert((api.to_string(), s.clone()));
+                }
+            }
+        }
+        if let Some(live) = self.live_manifest_of(tenant, target).await? {
+            for a in super::apis::manifest_apis(&live) {
+                for s in a.scopes {
+                    scope_keys.insert((a.name.clone(), s));
+                }
+            }
+        }
+        if scope_keys.is_empty() {
+            return Ok(0);
+        }
+        let mut have: Vec<Relationship> = Vec::new();
+        for (api, scope) in &scope_keys {
+            have.extend(d.authz.read(&api_scope_object(target, api, scope)).await?);
+        }
+        let again = self.active_on(tenant, target).await?;
+        let first_implied: HashSet<Relationship> = first_rows
+            .iter()
+            .filter(|b| b.kind == BindingKind::Api)
+            .flat_map(binding_consumer_tuples)
+            .collect();
+        let again_consumers: Vec<Relationship> = again
+            .iter()
+            .filter(|b| b.kind == BindingKind::Api)
+            .flat_map(binding_consumer_tuples)
+            .collect();
+        let again_set: HashSet<&Relationship> = again_consumers.iter().collect();
+        let have_set: HashSet<&Relationship> = have.iter().collect();
+        let mut updates = Vec::new();
+        let mut deleted = HashSet::new();
+        for rel in &have {
+            let is_consumer = rel.object.object_type == "app_api_scope"
+                && rel.relation == "consumer"
+                && rel.subject.object.object_type == "app"
+                && rel.subject.relation.is_none();
+            if is_consumer && !again_set.contains(rel) && deleted.insert(rel.clone()) {
+                updates.push(RelationshipUpdate::Delete(rel.clone()));
+            }
+        }
+        let mut touched = Vec::new();
+        let mut touched_set = HashSet::new();
+        for b in again.iter().filter(|b| b.kind == BindingKind::Api) {
+            let Some(api) = b.api.as_deref() else {
+                continue;
+            };
+            for scope in &b.scopes {
+                let consumer = api_scope_consumer_tuple(target, api, scope, b.principal_id);
+                if first_implied.contains(&consumer)
+                    && !have_set.contains(&consumer)
+                    && touched_set.insert(consumer.clone())
+                {
+                    let app_rel = api_scope_app_tuple(target, api, scope);
+                    if !have_set.contains(&app_rel) {
+                        updates.push(RelationshipUpdate::Touch(app_rel));
+                    }
+                    updates.push(RelationshipUpdate::Touch(consumer.clone()));
+                    touched.push(consumer);
+                }
+            }
+        }
+        let n = updates.len();
+        if n > 0 {
+            tracing::warn!(%tenant, %target, fixes = n, "the binding repair fixed API scope tuples");
+            d.authz.write(updates).await?;
+        }
+        if !touched.is_empty() {
+            let last = self.active_on(tenant, target).await?;
+            let implied: HashSet<Relationship> = last
+                .iter()
+                .filter(|b| b.kind == BindingKind::Api)
+                .flat_map(binding_consumer_tuples)
+                .collect();
+            let undo: Vec<RelationshipUpdate> = touched
+                .into_iter()
+                .filter(|r| !implied.contains(r))
+                .map(RelationshipUpdate::Delete)
+                .collect();
+            if !undo.is_empty() {
+                d.authz.write(undo).await?;
+            }
+        }
+        Ok(n)
     }
 
     /// Ends the rows of `stale` (found by [`Self::unplanned_live_rows`] without a lock) that

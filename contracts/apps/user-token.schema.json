@@ -110,7 +110,7 @@
     "api": {
       "type": "string",
       "pattern": "^[a-z][a-z0-9_]{0,31}$",
-      "description": "For `partner` actors: the declared API name that the partner API key belongs to."
+      "description": "For `app` and `partner` actors: the declared API name that the binding or partner API key belongs to."
     },
     "scopes": {
       "type": "array",

@@ -160,15 +160,19 @@ pub(crate) fn refuse_unbuilt(m: &Value) -> Result<()> {
             return Err(not_ready(what, "runtime_not_ready", &format!("/{key}")));
         }
     }
-    // Card B-3a accepts `external` + `http` APIs; `internal` waits for B-3b and `events` for R-6.
+    // Card B-3a accepts `external` + `http` APIs; card B-3b + G-3 accepts `internal` + `http`
+    // APIs too. Only `events` APIs still wait for card R-6.
     if let Some(apis) = m.get("apis").and_then(Value::as_object) {
         let mut names: Vec<&String> = apis.keys().collect();
         names.sort();
         for name in names {
             let api = &apis[name];
-            if api.get("visibility").and_then(Value::as_str) != Some("external") {
+            if !matches!(
+                api.get("visibility").and_then(Value::as_str),
+                Some("external" | "internal")
+            ) {
                 return Err(not_ready(
-                    "internal app APIs",
+                    "unknown app API visibility",
                     "runtime_not_ready",
                     &format!("/apis/{name}/visibility"),
                 ));
@@ -291,6 +295,12 @@ pub fn workload_spec(
     let digest = image_digest.ok_or("the deployment has no image yet")?;
     let digest = OciDigest::parse(digest).map_err(|e| format!("the image digest: {e}"))?;
     let mut routes = vec![Route::EgressProxy];
+    if extra.iter().any(|e| {
+        e.name.starts_with("RUUM_BINDING_")
+            && matches!(&e.value, EnvValue::Plain(v) if v.ends_with(".ruum.internal"))
+    }) {
+        routes.push(Route::InternalGateway);
+    }
     if extra.iter().any(|e| matches!(e.value, EnvValue::Secret(_))) {
         routes.push(Route::Pooler);
     }

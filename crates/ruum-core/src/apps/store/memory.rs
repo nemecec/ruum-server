@@ -1907,7 +1907,7 @@ impl AppStore for MemoryAppStore {
         for b in &made {
             for t in super::super::bindings::principal_tuples(tenant, b.app_node_id, b.principal_id)
                 .into_iter()
-                .chain(super::super::bindings::binding_tuple(b))
+                .chain(super::super::bindings::binding_tuples(b))
             {
                 let u = RelationshipUpdate::Touch(t);
                 if !touches.contains(&u) {
@@ -1976,17 +1976,16 @@ impl AppStore for MemoryAppStore {
             let mut deletes = Vec::new();
             let mut seen = std::collections::HashSet::new();
             for b in &ended {
-                let Some(t) = super::super::bindings::binding_tuple(b) else {
-                    continue;
-                };
-                let kept = st.bindings.values().any(|o| {
-                    o.tenant_id == tenant
-                        && o.is_active()
-                        && o.principal_id == b.principal_id
-                        && super::super::bindings::binding_tuple(o).as_ref() == Some(&t)
-                });
-                if !kept && seen.insert(t.clone()) {
-                    deletes.push(RelationshipUpdate::Delete(t));
+                for t in super::super::bindings::binding_consumer_tuples(b) {
+                    let kept = st.bindings.values().any(|o| {
+                        o.tenant_id == tenant
+                            && o.is_active()
+                            && o.principal_id == b.principal_id
+                            && super::super::bindings::binding_consumer_tuples(o).contains(&t)
+                    });
+                    if !kept && seen.insert(t.clone()) {
+                        deletes.push(RelationshipUpdate::Delete(t));
+                    }
                 }
             }
             (ended, deletes)
@@ -2138,11 +2137,11 @@ impl AppStore for MemoryAppStore {
         for b in &gone {
             let tuples = super::super::bindings::principal_tuples(tenant, app, b.principal_id)
                 .into_iter()
-                .chain(
-                    b.is_active()
-                        .then(|| super::super::bindings::binding_tuple(b))
-                        .flatten(),
-                );
+                .chain(if b.is_active() {
+                    super::super::bindings::binding_consumer_tuples(b)
+                } else {
+                    Vec::new()
+                });
             for t in tuples {
                 if seen.insert(t.clone()) {
                     deletes.push(RelationshipUpdate::Delete(t));

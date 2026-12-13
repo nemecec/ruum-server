@@ -494,13 +494,231 @@ pub fn cases() -> Vec<RuntimeCase> {
             "contracts/apps/user-token.schema.json chain (maxItems 3); design 9.10; \
              contracts/apps/runtime.openapi.yaml /v1/token/exchange",
             ["exchangeAppUserToken"],
-            |_cx| {
-                Err(Fail::Failed(
-                    "planned case body: G-3 writes it when it removes the PENDING line. Steps: \
-                     four apps bound in a row with delegate; each exchanges and calls the next; \
-                     the fourth hop is refused (403)"
-                        .into(),
-                ))
+            |cx| {
+                let echo_b = Echo::start().await;
+                let echo_c = Echo::start().await;
+                let echo_d = Echo::start().await;
+                let echo_e = Echo::start().await;
+
+                let link = |slug: &str| Binding {
+                    name: "next".into(),
+                    kind: BindingKind::App {
+                        app_slug: slug.into(),
+                        api: "api".into(),
+                        tenant_slug: None,
+                    },
+                    on_behalf_of_user: false,
+                    delegate: true,
+                };
+
+                let e = cx.world.seed_app("acme", "hop-e", &[]).await?;
+                cx.world.set_upstream(&e, &echo_e.url).await?;
+                let d = cx.world.seed_app("acme", "hop-d", &[link("hop-e")]).await?;
+                cx.world.set_upstream(&d, &echo_d.url).await?;
+                let c = cx.world.seed_app("acme", "hop-c", &[link("hop-d")]).await?;
+                cx.world.set_upstream(&c, &echo_c.url).await?;
+                let b = cx.world.seed_app("acme", "hop-b", &[link("hop-c")]).await?;
+                cx.world.set_upstream(&b, &echo_b.url).await?;
+                let a = cx.world.seed_app("acme", "hop-a", &[link("hop-b")]).await?;
+
+                let wa = cx.workload_token(&a, Env::Live).await?;
+                let wb = cx.workload_token(&b, Env::Live).await?;
+                let wc = cx.workload_token(&c, Env::Live).await?;
+                let wd = cx.workload_token(&d, Env::Live).await?;
+                let ua = cx.user_token(&a, Env::Live, "user").await?;
+
+                let host = format!("next.api.{}", cx.rt.internal_host);
+                let mut prev_ru = ua.expose().to_string();
+                let mut expected_chain: Vec<String> = Vec::new();
+                let mut seen_obo: Vec<String> = Vec::new();
+
+                for (caller_app, caller_w, target_app, target_echo) in [
+                    (&a, &wa, &b, &echo_b),
+                    (&b, &wb, &c, &echo_c),
+                    (&c, &wc, &d, &echo_d),
+                ] {
+                    let ex = exchange(&cx, caller_w.expose(), &prev_ru).await?;
+                    gw_check!(
+                        ex.status == 200,
+                        "hop from {} exchange failed: {}",
+                        caller_app.slug,
+                        ex.status
+                    );
+                    let ex_json = ex.json().unwrap_or_default();
+                    let Some(dt) = ex_json["access_token"].as_str() else {
+                        gw_fail!("hop exchange returned no access_token");
+                    };
+                    cx.secret(dt);
+
+                    let call = cx.send(bearer(Req::get(&host, "/step"), dt)).await?;
+                    gw_check!(
+                        call.status == 200,
+                        "hop {} -> {} failed: {}",
+                        caller_app.slug,
+                        target_app.slug,
+                        call.status
+                    );
+                    let seen = target_echo.seen();
+                    let Some(last) = seen.last() else {
+                        gw_fail!("{} got no request", target_app.slug);
+                    };
+                    let ru = last.header_all("ruum-user");
+                    gw_check!(ru.len() == 1, "{} got {} Ruum-User headers", target_app.slug, ru.len());
+                    cx.secret(ru[0]);
+                    let claims = verify_user_token(
+                        ru[0],
+                        &cx.rt.user_token_jwks,
+                        &Expect::live(&cx.rt.issuer, &target_app.id),
+                    )
+                    .map_err(|e| Fail::Failed(format!("{} Ruum-User invalid: {e}", target_app.slug)))?;
+                    expected_chain.push(format!("app:{}", caller_app.id));
+                    gw_check!(
+                        claims["actor"] == "app",
+                        "{} expected actor app, got {}",
+                        target_app.slug,
+                        claims["actor"]
+                    );
+                    gw_check!(
+                        claims["chain"] == json!(expected_chain),
+                        "{} expected chain {:?}, got {}",
+                        target_app.slug,
+                        expected_chain,
+                        claims["chain"]
+                    );
+                    let obo = claims["on_behalf_of"].as_str().unwrap_or("");
+                    gw_check!(
+                        obo.starts_with("pairwise:"),
+                        "{} expected pairwise on_behalf_of, got {obo}",
+                        target_app.slug
+                    );
+                    seen_obo.push(obo.to_string());
+                    prev_ru = ru[0].to_string();
+                }
+
+                // Pairwise on_behalf_of differs between apps B and C.
+                gw_check!(
+                    seen_obo[0] != seen_obo[1],
+                    "on_behalf_of must be pairwise per called app"
+                );
+
+                // Fourth hop (d -> e): chain already has 3 entries, so exchange MUST be refused 403.
+                let ex4 = exchange(&cx, wd.expose(), &prev_ru).await?;
+                gw_check!(
+                    ex4.status == 403,
+                    "4th hop exchange should be 403, got {}",
+                    ex4.status
+                );
+                gw_check!(
+                    echo_e.hits() == 0,
+                    "app E should never be reached on the 4th hop"
+                );
+                Ok(())
+            }
+        ),
+        case!(
+            "issue_binding_token_mints_short_lived_external_token",
+            "POST /v1/bindings/{binding}/token mints a 60 s app_binding JWT scoped to the bound \
+             external API; wrong scopes or unbound names are refused 403; the minted token is \
+             refused by the runtime API and REST API (401)",
+            "contracts/apps/runtime.openapi.yaml /v1/bindings/{binding}/token; STEP3 card B-3b",
+            ["issueBindingToken"],
+            |cx| {
+                let b = cx.world.seed_app("acme", "orchard", &[]).await?;
+                let a = cx
+                    .world
+                    .seed_app(
+                        "acme",
+                        "garden",
+                        &[Binding {
+                            name: "orders".into(),
+                            kind: BindingKind::App {
+                                app_slug: "orchard".into(),
+                                api: "api".into(),
+                                tenant_slug: None,
+                            },
+                            on_behalf_of_user: false,
+                            delegate: false,
+                        }],
+                    )
+                    .await?;
+                let w = cx.workload_token(&a, Env::Live).await?;
+                let h = cx.rt.internal_host.clone();
+
+                // Missing credential -> 401.
+                let no_auth = cx.send(Req::post(&h, "/v1/bindings/orders/token")).await?;
+                gw_check!(
+                    no_auth.status == 401,
+                    "missing auth should be 401, got {}",
+                    no_auth.status
+                );
+
+                // Valid binding -> 200 with 60 s app_binding JWT.
+                let ok = cx
+                    .send(bearer(
+                        Req::post(&h, "/v1/bindings/orders/token")
+                            .json(&json!({ "scopes": ["read"] })),
+                        w.expose(),
+                    ))
+                    .await?;
+                gw_check!(ok.status == 200, "issueBindingToken failed: {}", ok.status);
+                let v = ok.json().unwrap_or_default();
+                let Some(bt) = v["access_token"].as_str() else {
+                    gw_fail!("issueBindingToken returned no access_token");
+                };
+                cx.secret(bt);
+                gw_check!(v["expires_in"] == 60, "expires_in: {}", v["expires_in"]);
+                gw_check!(v["api"] == "api", "api: {}", v["api"]);
+                gw_check!(v["scopes"] == json!(["read"]), "scopes: {}", v["scopes"]);
+
+                let (_, claims) = decode_unverified(bt)
+                    .map_err(|e| Fail::Failed(format!("invalid binding JWT: {e}")))?;
+                gw_check!(claims["typ"] == "app_binding", "typ: {}", claims["typ"]);
+                gw_check!(
+                    claims["aud"] == format!("app:{}", b.id),
+                    "aud: {}",
+                    claims["aud"]
+                );
+                let iat = claims["iat"].as_i64().unwrap_or(0);
+                let exp = claims["exp"].as_i64().unwrap_or(0);
+                gw_check!(exp > iat && exp - iat <= 60, "binding token ttl > 60s");
+
+                // A binding token must not work as a workload token or REST API token.
+                let self_r = cx.send(bearer(Req::get(&h, "/v1/self"), bt)).await?;
+                gw_check!(
+                    self_r.status == 401,
+                    "GET /v1/self with binding token: {}",
+                    self_r.status
+                );
+                let rest = cx.world.rest_api_status(bt).await?;
+                gw_check!(rest == 401, "REST API with binding token: {rest}");
+
+                // Ungranted scope -> 403.
+                let bad_scope = cx
+                    .send(bearer(
+                        Req::post(&h, "/v1/bindings/orders/token")
+                            .json(&json!({ "scopes": ["write"] })),
+                        w.expose(),
+                    ))
+                    .await?;
+                gw_check!(
+                    bad_scope.status == 403,
+                    "ungranted scope should be 403, got {}",
+                    bad_scope.status
+                );
+
+                // Unbound name -> 403.
+                let unbound = cx
+                    .send(bearer(
+                        Req::post(&h, "/v1/bindings/missing/token"),
+                        w.expose(),
+                    ))
+                    .await?;
+                gw_check!(
+                    unbound.status == 403,
+                    "unbound binding should be 403, got {}",
+                    unbound.status
+                );
+                Ok(())
             }
         ),
         case!(

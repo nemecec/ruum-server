@@ -1084,10 +1084,10 @@ pub async fn ingest(gw: &Gateway, site: &Site, req: Request) -> Response {
     }
     // 1. Access check before reading the body (`access: platform` refuses without a session: 401).
     let visitor = match check::check(gw, site, req.headers()).await {
-        // A partner API key calls an external API, never the browser telemetry of the app
-        // (card B-3a).
+        // Partner API keys and app-to-app binding tokens call external APIs, never browser
+        // telemetry (cards B-3a, B-3b).
         check::Outcome::Pass {
-            visitor: Visitor::Partner { .. },
+            visitor: Visitor::Partner { .. } | Visitor::App { .. },
             ..
         } => return pages::forbidden(site.look()),
         check::Outcome::Pass { visitor, .. } => visitor,
@@ -1134,7 +1134,7 @@ pub async fn ingest(gw: &Gateway, site: &Site, req: Request) -> Response {
         ),
         Visitor::Anonymous { .. } => (session::anonymous_subject(&visit_cookie), None, None),
         Visitor::Agent { sub, .. } => (sub.clone(), None, Some(credential_key(sub))),
-        Visitor::Partner { .. } => return pages::forbidden(site.look()),
+        Visitor::Partner { .. } | Visitor::App { .. } => return pages::forbidden(site.look()),
     };
 
     let (_, body) = req.into_parts();
