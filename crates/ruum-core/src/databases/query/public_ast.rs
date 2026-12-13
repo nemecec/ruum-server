@@ -30,7 +30,8 @@ use sqlparser::ast::{
     Distinct, Expr, FunctionArg, FunctionArgExpr, FunctionArgumentClause, FunctionArguments,
     GroupByExpr, Ident, JoinConstraint, JoinOperator, JsonPathElem, LimitClause, ObjectName,
     OrderByKind, Query, Select, SelectItem, SelectItemQualifiedWildcardKind, SetExpr, Statement,
-    TableAlias, TableFactor, TableWithJoins, Value, WildcardAdditionalOptions, WindowType,
+    TableAlias, TableFactor, TableWithJoins, Value, WildcardAdditionalOptions, WindowFrameBound,
+    WindowType,
 };
 use sqlparser::dialect::{Dialect, PostgreSqlDialect, SQLiteDialect};
 use sqlparser::parser::Parser;
@@ -1571,6 +1572,18 @@ impl<'a> Validator<'a> {
                     for oe in &spec.order_by {
                         cls = stricter(cls, self.validate_expr(&oe.expr, scopes, output_aliases)?);
                     }
+                    // The frame bounds are expressions too (Kimi re-check of PUBQ-2):
+                    // `rows between (select count(*) from private_notes) preceding ...` would
+                    // read an unpublished table, and a bound over a hidden column is an oracle.
+                    if let Some(frame) = &spec.window_frame {
+                        for bound in std::iter::once(&frame.start_bound).chain(&frame.end_bound) {
+                            if let WindowFrameBound::Preceding(Some(e))
+                            | WindowFrameBound::Following(Some(e)) = bound
+                            {
+                                cls = stricter(cls, self.validate_expr(e, scopes, output_aliases)?);
+                            }
+                        }
+                    }
                 }
                 WindowType::NamedWindow(_) => {
                     return Err(query_not_allowed(
@@ -1834,6 +1847,10 @@ mod tests {
             "select * from plants for share",
             "select * from plants cross join lateral (select id from species) s",
             "select * from plants natural join species",
+            // Window frame bounds (Kimi re-check of PUBQ-2).
+            "select count(*) over (rows between (select count(*) from private_notes) preceding and current row) from plants",
+            "select count(*) over (order by id rows between current row and (select max(id) from private_notes) following) from plants",
+            "select count(*) over (rows (select count(*) from private_notes) preceding) from plants",
             "select id, count(*) from plants group by rollup(id)",
             "select id, count(*) from plants group by cube(id)",
             "select id, count(*) from plants group by grouping sets ((id), ())",
@@ -1960,6 +1977,8 @@ mod tests {
             "select id, count(*) filter (where score > 1) from people group by id",
             "select id from plants union select id from species",
             "select id from orders where label like 'a!%' escape '!'",
+            "select id, count(*) over (order by id rows between 2 preceding and current row) from people",
+            "select id, count(*) over (order by id rows between unbounded preceding and 1 following) from people",
         ];
         let must_refuse = [
             "select id from people where email = 'a@b.c'",
@@ -2013,6 +2032,9 @@ mod tests {
             "select id from people where 'a' like 'aa' escape substr(token, 1, 1)",
             "select id from people where score = 1 or 'a' like 'aa' escape email",
             "select 'a' like 'aa' escape substr(email, 1, 1) from people",
+            // A window frame bound over a hidden column (Kimi re-check of PUBQ-2).
+            "select id, count(*) over (order by id rows between length(email) preceding and current row) from people",
+            "select id, count(*) over (order by id rows between current row and length(token) following) from people",
         ];
 
         for engine in [EngineKind::Postgres, EngineKind::Sqlite] {
