@@ -84,7 +84,8 @@ pub struct Services {
     /// The private key of the platform user tokens (the app gateway's key, decision 0006-1):
     /// the core signs the `Ruum-User` of an internal gateway call with it (cards B-3b and G-3;
     /// `RUUM_APP_USER_TOKEN_KEY_FILE`). The runtime API holds no private key. `None`: the core
-    /// answers every internal gateway call `unavailable` (fail closed).
+    /// refuses every internal gateway call with an internal error (`500`; the runtime API maps it
+    /// to `503 core_failed`), so no call passes (fail closed).
     pub app_user_tokens: Option<Arc<crate::apps::workload_tokens::Ed25519Key>>,
     /// The rate limit of app-to-app API checks per calling principal (card B-3b,
     /// `apps::call_rates`).

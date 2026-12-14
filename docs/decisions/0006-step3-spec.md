@@ -24,6 +24,11 @@ app-to-app calls, the job scheduler, event delivery) is the second new binary,
 reviewer 2's "one binary" is taken for the internal listeners, reviewer 1's condition keeps the
 internet-facing part apart.)
 
+Note (integration of run 32, card B-3b with G-3): the core (`ruum-server`) is the second holder
+of the user-token signing key (`RUUM_APP_USER_TOKEN_KEY_FILE`). It signs the `Ruum-User` of
+internal app-to-app calls, so the runtime API holds no private key. The gateway and the core must
+use the same key and the same `iss` value.
+
 ### 2. A version of a web app is one live deployment
 
 Design 9.1: "Each version is one deployment. Rollback is restore version 12." A version is
