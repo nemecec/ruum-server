@@ -1171,19 +1171,24 @@ fn secret_values_have_a_length_cap() {
 // ------------------------------------------------------------------------------ binding hosts
 
 /// The `/etc/hosts` names of API binding addresses (Kimi review of B-3b, finding 4): only exact
-/// `http://<binding>.<api>.<alias>` values with valid names, sorted, without repeats.
+/// `http://<binding>.<api>.<alias>` values with valid names in their DNS form (no `_`, which
+/// Kubernetes refuses in `hostAliases`), sorted, without repeats. The address of a binding with
+/// `_` in its names is in that form.
 #[test]
 fn internal_binding_hosts_take_only_exact_binding_addresses() {
     let values = [
         "http://orders.api.ruum.internal",
+        "http://billing-v2.v1-api.ruum.internal",
         "http://billing_v2.v1_api.ruum.internal",
+        "http://-x.api.ruum.internal",
         "http://orders.api.ruum.internal",
         "https://orders.api.ruum.internal",
         "http://ruum.internal",
         "http://orders.ruum.internal",
         "http://a.b.c.ruum.internal",
         "http://Orders.api.ruum.internal",
-        "http://orders.api-x.ruum.internal",
+        "http://orders.api-.ruum.internal",
+        "http://orders.9api.ruum.internal",
         "http://orders.api.ruum.internal/path",
         "http://orders.api.evil.internal",
         "postgres://x",
@@ -1191,9 +1196,13 @@ fn internal_binding_hosts_take_only_exact_binding_addresses() {
     assert_eq!(
         internal_binding_hosts("ruum.internal", values),
         vec![
-            "billing_v2.v1_api.ruum.internal".to_owned(),
+            "billing-v2.v1-api.ruum.internal".to_owned(),
             "orders.api.ruum.internal".to_owned(),
         ]
+    );
+    assert_eq!(
+        crate::apps::bindings::api_binding_address("billing_v2", "v1_api"),
+        "http://billing-v2.v1-api.ruum.internal"
     );
     let many: Vec<String> = (0..40)
         .map(|i| format!("http://b{i}.api.ruum.internal"))

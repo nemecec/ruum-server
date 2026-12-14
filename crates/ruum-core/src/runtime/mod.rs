@@ -248,9 +248,10 @@ impl Route {
 pub const MAX_BINDING_HOSTS: usize = 30;
 
 /// The host names of the API binding addresses among `values` (the plain environment values of
-/// a spec): each value exactly `http://<binding>.<api>.<alias>` with two valid binding names,
-/// where `alias` is the internal gateway's name (`ruum.internal`). Sorted, without repeats, at
-/// most [`MAX_BINDING_HOSTS`].
+/// a spec): each value exactly `http://<binding>.<api>.<alias>` with two DNS labels of valid
+/// binding names (`apps::bindings::dns_label`: `-` for `_`, never `_`, so Kubernetes takes
+/// them), where `alias` is the internal gateway's name (`ruum.internal`). Sorted, without
+/// repeats, at most [`MAX_BINDING_HOSTS`].
 ///
 /// A sandbox has no DNS: a driver writes these names into its `/etc/hosts` with the internal
 /// gateway's address, as it does for `alias` (Kimi review of B-3b, finding 4). A name that an
@@ -266,7 +267,12 @@ pub fn internal_binding_hosts<'a>(
             let host = v.strip_prefix("http://")?;
             let rest = host.strip_suffix(alias)?.strip_suffix('.')?;
             let (binding, api) = rest.split_once('.')?;
-            (valid_binding_name(binding) && valid_binding_name(api)).then(|| host.to_owned())
+            // A name that ends in `_` has no valid DNS label (it would end in `-`): it gets no
+            // host name, so a pod with it is still valid (backlog: refuse such names).
+            let label_ok = |l: &str| {
+                !l.contains('_') && !l.ends_with('-') && valid_binding_name(&l.replace('-', "_"))
+            };
+            (label_ok(binding) && label_ok(api)).then(|| host.to_owned())
         })
         .collect();
     out.sort();

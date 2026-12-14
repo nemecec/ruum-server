@@ -110,9 +110,10 @@ pub(crate) fn normalize_host(raw: &str) -> String {
 
 /// Parses `<binding>.<api>.<internal_host>` into `(binding, api)`.
 ///
-/// Accepts exactly two valid binding/API labels before `.<internal_host>`. Everything else
-/// (including `ruum.internal`, single-label subdomains, extra labels, or invalid characters)
-/// returns `None`.
+/// Accepts exactly two valid binding/API labels before `.<internal_host>`; a label's `-` stands
+/// for the name's `_` (`ruum_core::apps::bindings::dns_label`, the form of the binding's
+/// address). Everything else (including `ruum.internal`, single-label subdomains, extra labels,
+/// or invalid characters) returns `None`.
 pub fn parse_internal_host(host: &str, internal_host: &str) -> Option<(String, String)> {
     let normalized = normalize_host(host);
     let prefix = normalized.strip_suffix(internal_host)?.strip_suffix('.')?;
@@ -120,6 +121,8 @@ pub fn parse_internal_host(host: &str, internal_host: &str) -> Option<(String, S
     if api.contains('.') {
         return None;
     }
+    let (binding, api) = (binding.replace('-', "_"), api.replace('-', "_"));
+    let (binding, api) = (binding.as_str(), api.as_str());
     if !crate::token::valid_binding_name(binding) || !crate::token::valid_binding_name(api) {
         return None;
     }
@@ -455,13 +458,18 @@ mod tests {
             parse_internal_host("billing_v2.v1_api.ruum.internal.", "ruum.internal"),
             Some(("billing_v2".into(), "v1_api".into()))
         );
+        // The DNS form of the binding's address (`dns_label`: `-` for `_`).
+        assert_eq!(
+            parse_internal_host("billing-v2.v1-api.ruum.internal", "ruum.internal"),
+            Some(("billing_v2".into(), "v1_api".into()))
+        );
         for bad in [
             "ruum.internal",
             "orders.ruum.internal",
             "a.b.c.ruum.internal",
             "orders.api.other.internal",
             "1orders.api.ruum.internal",
-            "orders.api-bad.ruum.internal",
+            "orders.-api.ruum.internal",
             ".api.ruum.internal",
             "orders..ruum.internal",
         ] {
