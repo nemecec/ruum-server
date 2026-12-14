@@ -991,6 +991,42 @@ fn api_binding(app: NodeId, api: &str, scopes: &str) -> String {
     )
 }
 
+/// An API binding's address is a DNS name (`dns_label`): a binding or API name that ends in `_`
+/// has no DNS label and is refused with its pointer (Kimi re-checks of B-3b).
+#[tokio::test]
+async fn api_binding_names_without_a_dns_label_are_refused() {
+    let w = world().await;
+    let shop = w.app_in(&w.m(), w.projects, "Shop").await;
+    let p = w.ready(&w.m(), shop, API_MANIFEST, w.projects).await;
+    w.publish(&w.m(), shop, p).await;
+    let caller = w.app_in(&w.m(), w.projects, "Caller").await;
+    for (manifest, pointer) in [
+        (
+            format!(
+                "runtime: static\nbindings:\n  shop_:\n    node: node:{shop}\n    api: orders\n    \
+                 scopes: [orders.read]\n"
+            ),
+            "/bindings/shop_",
+        ),
+        (
+            format!(
+                "runtime: static\nbindings:\n  shop:\n    node: node:{shop}\n    api: orders_\n    \
+                 scopes: [orders.read]\n"
+            ),
+            "/bindings/shop/api",
+        ),
+    ] {
+        let e = w
+            .deploy(&w.m(), caller, &manifest, w.projects)
+            .await
+            .unwrap_err();
+        let (status, code, _, details) = refusal(&e);
+        assert_eq!((status, code.as_str()), (422, "validation_failed"), "{e:?}");
+        assert_eq!(details["code"], "name_not_dns", "{details}");
+        assert_eq!(details["pointer"], pointer, "{details}");
+    }
+}
+
 #[tokio::test]
 async fn api_bindings_are_checked_then_wait_for_b3() {
     let w = world().await;
