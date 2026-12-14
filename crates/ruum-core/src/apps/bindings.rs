@@ -186,10 +186,22 @@ pub fn api_scope_consumer_tuple(
     }
 }
 
-/// The internal gateway URL for an API binding (`http://<binding>.<api>.ruum.internal`).
-/// Never carries a secret (design 9.10, decision 0006-10).
+/// The internal gateway URL for an API binding (`http://<binding>.<api>.ruum.internal`), with
+/// each name as its DNS label ([`dns_label`]). Never carries a secret (design 9.10, decision
+/// 0006-10).
 pub fn api_binding_address(binding_name: &str, api: &str) -> String {
-    format!("http://{binding_name}.{api}.ruum.internal")
+    format!(
+        "http://{}.{}.ruum.internal",
+        dns_label(binding_name),
+        dns_label(api)
+    )
+}
+
+/// The DNS label of a binding or API name: `_` becomes `-`. Names never hold `-`
+/// (`^[a-z][a-z0-9_]{0,31}$`), so the map is one to one, and the label is a valid host name
+/// label: Kubernetes takes only DNS-1123 names in `hostAliases` (Kimi re-check of B-3b).
+pub fn dns_label(name: &str) -> String {
+    name.replace('_', "-")
 }
 
 /// The tuple a node/database binding row implies: `node:<target>#viewer|editor@app:<principal>`;

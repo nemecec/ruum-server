@@ -1687,7 +1687,8 @@ async fn a_delegation_that_carries_an_agent_never_calls_another_app() {
     // acme's owner (manage on every app of acme: `use` on orchard). An owner, not a guest: a
     // tenant may refuse guests' agents.
     let v = sa.owner;
-    let host = format!("delegated_orders.api.{INTERNAL_HOST}");
+    // The DNS form of the address (`-` for `_`), as the app's variable names it.
+    let host = format!("delegated-orders.api.{INTERNAL_HOST}");
     let delegated = |ut: String| {
         let w = &w;
         let wt = wt.expose().to_string();
@@ -1896,7 +1897,12 @@ async fn narrowed_preview_scopes_stop_running_previews_at_once() {
     };
     let r = call(pt.expose().to_string()).await;
     assert_eq!(r.status, 200, "the preview before: {}", r.text());
-    assert_eq!(token(pt.expose().to_string()).await.status, 200);
+    let issued = token(pt.expose().to_string()).await;
+    assert_eq!(issued.status, 200, "{}", issued.text());
+    let preview_bt = issued.json().unwrap()["access_token"]
+        .as_str()
+        .unwrap()
+        .to_string();
 
     // orchard keeps `read` in `scopes` but allows previews only `write`.
     let owner = World::ctx(sb.tenant, sb.owner);
@@ -1919,6 +1925,16 @@ async fn narrowed_preview_scopes_stop_running_previews_at_once() {
     let r = token(pt.expose().to_string()).await;
     refused_with(&r, 403, "permission_denied", "a preview binding token");
     assert_eq!(echo.hits(), hits, "orchard got a preview call");
+    // A token issued to the preview before the narrowing stops at the app gateway's check too.
+    let checked = ruum_core::apps::runtime_api::RuntimeApiService::new(&w.state.services)
+        .verify_gateway_binding_token(sb.tenant, sb.app, &preview_bt, false)
+        .await
+        .unwrap();
+    assert_eq!(
+        checked,
+        ruum_core::identity::app_sign_in::wire::AppBindingAnswer::Forbidden,
+        "a preview token issued before the narrowing"
+    );
     let r = call(wt.expose().to_string()).await;
     assert_eq!(r.status, 200, "the live app after: {}", r.text());
     assert_eq!(token(wt.expose().to_string()).await.status, 200);

@@ -2100,4 +2100,32 @@ async fn app_binding_checks_are_rate_limited() {
         "Retry-After: {retry:?}"
     );
     assert_eq!(s.echo.hits(), hits, "a call over the rate reached shop");
+    // A WebSocket recheck neither counts against the rate nor writes a telemetry row.
+    let rows = || async {
+        w.state
+            .services
+            .telemetry
+            .store()
+            .read(s.tid, &ruum_core::telemetry::TelemetryFilter::app(s.shop))
+            .await
+            .unwrap()
+            .logs
+            .len()
+    };
+    let before = rows().await;
+    let svc = RuntimeApiService::new(&w.state.services);
+    for _ in 0..3 {
+        let a = svc
+            .verify_gateway_binding_token(s.tid, s.shop, &access_token, true)
+            .await
+            .unwrap();
+        assert!(
+            matches!(
+                a,
+                ruum_core::identity::app_sign_in::wire::AppBindingAnswer::Allowed(_)
+            ),
+            "a recheck over the rate: {a:?}"
+        );
+    }
+    assert_eq!(rows().await, before, "a recheck wrote telemetry");
 }
