@@ -1029,6 +1029,24 @@ impl AppService {
         env: Environment,
     ) -> Result<Resolved> {
         let t = token(name);
+        // The binding's address names the binding and the API as DNS labels (`dns_label`: `-`
+        // for `_`); a name that ends in `_` has none, so the sandbox could not resolve it (Kimi
+        // re-checks of B-3b). API bindings are new with B-3b, so no earlier manifest binds such
+        // a name.
+        for (n, pointer) in [
+            (name, format!("/bindings/{t}")),
+            (api, format!("/bindings/{t}/api")),
+        ] {
+            if n.ends_with('_') {
+                return Err(binding_invalid(
+                    name,
+                    pointer,
+                    "name_not_dns",
+                    "an API binding's name and its API's name cannot end in _ (the binding's \
+                     address is a DNS name)",
+                ));
+            }
+        }
         if typed_type(node).as_deref() != Some(NODE_TYPE) {
             return Err(binding_invalid(
                 name,
