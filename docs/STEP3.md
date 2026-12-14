@@ -939,6 +939,14 @@ never inherit access and tenant guests gain no `Role::View`) and the additive re
 `queryPublicDatabase` (`POST /v1/public/tenants/{tenant_id}/databases/{node_id}/query`) with
 personal/secret columns always shown as hidden markers, non-public tables/catalogs refused, short
 timeout (2 s), row cap (100), per-visitor and per-database rate limits, and a short cache (5 s).
+Card PUBQ-2 (run 32, migration 0041) hardens it: a `sqlparser` AST check with real scopes on both
+dialects replaces the token heuristic (fail closed: every AST form not allowed is refused, and so
+is every call written without parentheses except the date and time keywords); the limits are
+one-minute windows in `public_query_limits` (forced row-level security, visitor keys as keyed
+BLAKE3 digests of the tenant and the visitor, never a raw address or user ID), shared by every
+server, with a per-process pre-check before the publication lookup; every core-database read of
+the public path (also the optional sign-in) runs with a 2 s `statement_timeout` and a 1 s
+`lock_timeout` (`504 statement_timeout`); the cache stays per process.
 
 ## Apps calling apps (design 9.10)
 
@@ -2163,6 +2171,32 @@ M-2b and a person, P-173). **M4 reports**: **8 of 8 parts built** (unchanged sin
 end-to-end run with a real gateway is open (T-241) and the report widget stays off (P-204). Not
 in a milestone: **W-3c** (the automatic rollback of "Deploy, publish, roll back", layer 1 of
 design 19.1) and **V-1b** (public databases, the database part of V-1) are merged.
+
+Choices of run 32 (PUBQ-2, B-3b with G-3; provisional, `docs/digests/2026-12-16-run32.md`):
+
+- **Migrations 0041 and 0042**: `0041_public_query_limits.sql` (PUBQ-2: a new tenant-scoped
+  table with forced row-level security) and `0042_app_api_bindings.sql` (B-3b: relaxes the scope
+  check of `app_bindings` for preview API rows). Both expand only; the previous release neither
+  reads the new table nor writes `api` rows. B-3b's draft took 0041 too; the integration renamed
+  it.
+- **PUBQ-2**: the visitor limit in Postgres counts per workspace (P-212); the timeouts cover the
+  public path only, the rest of the core pool waits for measured values (T-259); the outside
+  draft's pool-wide timeouts were removed. Closes T-249 and T-250; the SQLite public path now has
+  the AST check (P-209 stays open for a function allow-list, T-258).
+- **B-3b with G-3**: the core signs the `Ruum-User` of internal calls and is the second holder of
+  the user-token key (note under decision 0006-1, P-213); `issueBindingToken` is a new additive
+  runtime operation; previews call the live called app with its live `preview_scopes`; a
+  delegation that carries an agent is refused; at most 3 hops; 1200 checks a minute per calling
+  principal and core process (P-211, T-256); API binding and API names that end in `_` are
+  refused (`422 name_not_dns`, now in the manifest contract text); staging wiring and the gate of
+  `CallerNetwork` are open (T-252, T-253). See "API bindings as built (B-3b with G-3, run 32)".
+- **Not accepted**: none.
+
+Milestones after run 32: M1 and M2 are done. **M3**: unchanged (the M3 benchmark over MCP needs
+M-2b and a person, P-173). **M4 reports**: **8 of 8 parts built** (unchanged since run 30); the
+end-to-end run with a real gateway is open (T-241) and the report widget stays off (P-204). Not
+in a milestone: **B-3b with G-3** (apps calling apps, design 9.10) and **PUBQ-2** (the V-1b
+follow-ups) are merged; the runtime API that B-3b needs is still deployed nowhere (T-252, T-253).
 
 Migrations go through the queue: 0011 is the only migration of the step; a change during step 3
 is made in place by a migration task (it is not released), as in step 2.

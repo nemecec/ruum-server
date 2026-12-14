@@ -1217,12 +1217,18 @@ hidden-value marker, never plain text and never pseudonyms, and hidden columns c
 filters, joins, grouping, ordering or expressions), because consistent pseudonyms would still let
 outsiders link records. Guests of the tenant gain no `view` or `query_read` rights from a
 publication. Public queries have a short timeout, a row cap, per-visitor and per-database rate
-limits, and short caching. A visitor counts by client address (an IPv6 address by its /64 prefix)
+limits, and short caching. The limits are shared by every server: one-minute windows in a table of
+the core database (card PUBQ-2), where a visitor counts per workspace (a table without
+`tenant_id` is not allowed), with a per-process pre-check across workspaces before any lookup. The
+core-database reads of a public request run with their own short `statement_timeout` and
+`lock_timeout`, so a slow core database cannot hold a public request. A visitor counts by client address (an IPv6 address by its /64 prefix)
 and, when signed in, by user. The per-database window counts only after the publication lookup
 found the database, and a live window is never dropped to make room (a full table answers `429`),
 so requests for unknown databases cannot reset the limit of a real one. A listed table includes the
 rows of its partitions and inheritance children, as a query on it does in Postgres. The public
-path takes plain `SELECT` statements only: no `WITH`, `NATURAL JOIN`, `ROLLUP`/`CUBE`/`GROUPING
+path checks each statement on its parsed syntax tree (the `sqlparser` parser of the query API, in
+the Postgres or the SQLite dialect, with real scopes; card PUBQ-2), and refuses every form it does
+not know. It takes plain `SELECT` statements only: no `WITH`, `NATURAL JOIN`, `ROLLUP`/`CUBE`/`GROUPING
 SETS`, at most 8 tables, no name longer than 63 bytes on Postgres (Postgres cuts longer names, so
 a longer alias could name a hidden column), and a hidden column only as a plain item of the select
 list. As defence in depth, an answer with a column read from a table outside the public schema is
