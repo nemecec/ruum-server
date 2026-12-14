@@ -1369,7 +1369,7 @@ pub(crate) async fn bindings_stay_in_their_tenant(h: &dyn Harness) {
     assert_eq!(s.list_bindings(a, &all).await.unwrap().len(), 1);
 
     // Card B-3b: API binding rows write `app_api_scope` tuples, allow 0 preview_scopes on
-    // preview rows (migration 0041), stay isolated by tenant on revoke, and remove their
+    // preview rows (migration 0042), stay isolated by tenant on revoke, and remove their
     // consumer tuples when revoked by their own tenant.
     let api_row = NewBinding {
         id: Uuid::now_v7(),
