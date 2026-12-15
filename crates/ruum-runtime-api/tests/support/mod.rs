@@ -852,6 +852,13 @@ impl World {
         self.send_to(self.runtime, req).await
     }
 
+    /// Sends a request to the runtime API from the local address `from`.
+    pub async fn send_from(&self, from: IpAddr, req: Req) -> WorldResult<Resp> {
+        ruum_testkit::gateway::http::send_from(self.runtime, from, &req, Duration::from_secs(20))
+            .await
+            .map_err(|e| failed("a request to the runtime API", e))
+    }
+
     async fn send_to(&self, addr: SocketAddr, req: Req) -> WorldResult<Resp> {
         let from = req
             .headers

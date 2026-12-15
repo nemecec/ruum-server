@@ -54,6 +54,10 @@ fn spec(h: &Harness, identity: WorkloadIdentity, idle: Option<Duration>) -> Work
     }
 }
 
+/// The harness removes every test container at its start and end, so the tests of this file run
+/// one at a time (held for the whole test; the harness drops before the guard).
+static SERIAL: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
 async fn wait_state(d: &DockerDriver, tenant: TenantId, id: InstanceId, want: InstanceState) {
     let deadline = Instant::now() + Duration::from_secs(60);
     loop {
@@ -146,6 +150,7 @@ async fn each_sandbox_answers_with_its_own_identity_and_leaves_before_its_addres
     if !engine_or_skip("peers") {
         return;
     }
+    let _serial = SERIAL.lock().await;
     let h = Harness::start();
     let d = h.driver(new_usage()).await;
     let (ia, ib) = (identity(), identity());
@@ -192,6 +197,7 @@ async fn a_sandbox_that_scales_to_zero_leaves_the_record_first() {
     if !engine_or_skip("peers") {
         return;
     }
+    let _serial = SERIAL.lock().await;
     let h = Harness::start();
     let d = h.driver(new_usage()).await;
     let id = identity();

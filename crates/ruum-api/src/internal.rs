@@ -1595,11 +1595,12 @@ pub mod runtime {
         headers: HeaderMap,
         Json(mut q): Json<PeerQuery>,
     ) -> Response {
-        let Some((c, _)) = authed(&s, &headers, &q.caller, true) else {
+        let Some((c, d)) = authed(&s, &headers, &q.caller, true) else {
             return unauthenticated();
         };
         q.caller = c;
-        match s.check_peer(&q).await {
+        // A delegated token bound to an instance (claim `ins`) works only from that instance.
+        match s.check_peer_bound(&q, d.and_then(|d| d.instance)).await {
             Ok(a) => Json(a).into_response(),
             Err(e) => failed("runtime peer", &e),
         }

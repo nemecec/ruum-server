@@ -206,6 +206,11 @@ pub mod wire {
         /// The user token's `jti`: the core grants one exchange per `jti` across every runtime
         /// API process and restart (Kimi review of run 14, R-3 finding 2).
         pub jti: String,
+        /// The TCP peer address of the exchange request (card RT-GATE): the delegated token is
+        /// bound to the sandbox instance at that address (its claim `ins`), so it works only
+        /// from that instance, not from another replica of the same deployment.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub peer: Option<std::net::IpAddr>,
     }
 
     #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -238,6 +243,10 @@ pub mod wire {
         pub agent: Option<Uuid>,
         #[serde(default)]
         pub chain: Vec<String>,
+        /// The sandbox instance the token is bound to (its claim `ins`, card RT-GATE); `None`
+        /// for a token made before the binding.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub instance: Option<Uuid>,
     }
 
     /// `POST /call`: authorizes an internal gateway app-to-app call (card B-3b + G-3).
@@ -619,6 +628,7 @@ pub fn admitted(cred: &Credential) -> (Caller, Option<Delegation>) {
                 user: d.user,
                 agent: d.agent,
                 chain: d.chain.clone(),
+                instance: d.instance,
             }),
         ),
     }
@@ -730,6 +740,12 @@ impl RuntimeApiService {
     /// reason and the peer address, never the token. An error of the book is an error (the
     /// runtime API answers `503`).
     pub async fn check_peer(&self, q: &PeerQuery) -> Result<PeerAnswer> {
+        self.check_peer_bound(q, None).await
+    }
+
+    /// [`Self::check_peer`] for a token bound to the sandbox instance `bound` (a delegated
+    /// token's `ins`): the sandbox at the address must also be that instance.
+    pub async fn check_peer_bound(&self, q: &PeerQuery, bound: Option<Uuid>) -> Result<PeerAnswer> {
         use crate::runtime::{Environment, PeerLookup};
         let c = &q.caller;
         let refuse = |reason: &str| {
@@ -768,6 +784,9 @@ impl RuntimeApiService {
             || id.environment != env
         {
             return refuse("another_sandbox");
+        }
+        if bound.is_some_and(|b| b != p.instance.0) {
+            return refuse("another_instance");
         }
         Ok(PeerAnswer::Admitted)
     }
@@ -1096,6 +1115,48 @@ impl RuntimeApiService {
         let Some((_, dep)) = self.serving(c).await? else {
             return Ok(ExchangeAnswer::Gone);
         };
+        // The instance the delegated token is bound to (card RT-GATE): with the runtime
+        // driver's record, the sandbox at the request's address must be the caller's, else no
+        // token (and the user token's one exchange is not used up).
+        let instance = match &self.s.runtime_peers {
+            None => None,
+            Some(book) => {
+                let found = match q.peer {
+                    Some(peer) => book.peer(peer).await.map_err(|e| {
+                        crate::Error::Internal(format!(
+                            "the runtime driver's peer record: {}",
+                            e.code()
+                        ))
+                    })?,
+                    None => crate::runtime::PeerLookup::Unknown,
+                };
+                match found {
+                    crate::runtime::PeerLookup::Sandbox(p)
+                        if p.identity.tenant == c.tenant_id
+                            && p.identity.app == c.app_id
+                            && p.identity.deployment == c.deployment_id
+                            && matches!(
+                                (p.identity.environment, c.environment),
+                                (crate::runtime::Environment::Live, AppEnv::Live)
+                                    | (crate::runtime::Environment::Preview, AppEnv::Preview)
+                            ) =>
+                    {
+                        Some(p.instance.0)
+                    }
+                    _ => {
+                        tracing::warn!(
+                            target: "ruum::security",
+                            event = "runtime_peer_refused",
+                            reason = "exchange_from_another_sandbox",
+                            tenant = %c.tenant_id,
+                            app = %c.app_id,
+                            "an exchange came from an address that is not the caller's sandbox"
+                        );
+                        return Ok(ExchangeAnswer::Gone);
+                    }
+                }
+            }
+        };
         if !self.first_exchange(c, &q.jti).await? {
             return Ok(ExchangeAnswer::Replayed);
         }
@@ -1175,7 +1236,14 @@ impl RuntimeApiService {
             Vec::new()
         };
         let access_token = issuer
-            .sign_delegated_with_chain(&workload_of(c), bindings.clone(), user, agent, chain)?
+            .sign_delegated_bound(
+                &workload_of(c),
+                bindings.clone(),
+                user,
+                agent,
+                chain,
+                instance,
+            )?
             .expose()
             .to_string();
         Ok(ExchangeAnswer::Granted {

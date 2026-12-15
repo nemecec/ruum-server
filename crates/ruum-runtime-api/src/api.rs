@@ -579,6 +579,9 @@ pub async fn exchange(
                 on_behalf_of: user.on_behalf_of.clone(),
                 chain: user.chain.clone(),
                 jti: user.jti.clone(),
+                // The delegated token is bound to the sandbox instance at this address (card
+                // RT-GATE; Kimi re-check of RT-GATE, finding 1).
+                peer: Some(ruum_core::runtime::peers::canonical(peer.ip())),
             },
         )
         .await

@@ -1034,10 +1034,13 @@ gateway) takes a request only from the sandbox its token was issued to (backlog 
 - **Kubernetes record.** A pod answers only when its instance record's seal names its uid for
   its run and lists it as launched: a pod made again under a sandbox's name and labels (by a
   holder of the runtime token) never answers.
-- **Not yet.** A token is bound to its deployment, not to one instance: replicas of one
-  deployment are one identity (the same code and rights). The Kubernetes lookup is one API
-  server list and one ConfigMap read per runtime API request (no cache, not measured).
-  Deploying the runtime API is T-253.
+- **Replicas.** A workload token is checked against its deployment (replicas of one deployment
+  hold the same rights). A delegated token is bound to the sandbox instance that exchanged it
+  (claim `ins`, `contracts/apps/delegated-token.schema.json`): the exchange needs the caller's
+  own sandbox at the request's address, and the token works only from that instance, never
+  from another replica that never held the user's token.
+- **Not yet.** The Kubernetes lookup is one API server list and one ConfigMap read per runtime
+  API request (no cache, not measured). Deploying the runtime API is T-253.
 
 ## Agents and data (8.5), workspaces (11.1, 11.2)
 

@@ -312,7 +312,21 @@ impl WorkloadTokenIssuer {
         agent: Option<Uuid>,
         chain: Vec<String>,
     ) -> Result<SecretValue> {
-        let claims = crate::apps::runtime_tokens::DelegatedClaims::new(
+        self.sign_delegated_bound(caller, bindings, user, agent, chain, None)
+    }
+
+    /// [`Self::sign_delegated_with_chain`] bound to the sandbox instance `instance` (claim
+    /// `ins`, card RT-GATE).
+    pub fn sign_delegated_bound(
+        &self,
+        caller: &crate::apps::runtime_tokens::Workload,
+        bindings: Vec<String>,
+        user: Uuid,
+        agent: Option<Uuid>,
+        chain: Vec<String>,
+        instance: Option<Uuid>,
+    ) -> Result<SecretValue> {
+        let mut claims = crate::apps::runtime_tokens::DelegatedClaims::new(
             &self.issuer,
             caller,
             bindings,
@@ -320,6 +334,7 @@ impl WorkloadTokenIssuer {
             agent,
         )
         .with_chain(chain);
+        claims.ins = instance;
         self.key.sign(&claims).map(SecretValue::new)
     }
 

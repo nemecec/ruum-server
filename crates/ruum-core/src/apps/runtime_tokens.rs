@@ -351,6 +351,9 @@ pub struct Delegated {
     pub agent: Option<Uuid>,
     /// Apps already in the delegation chain before this caller (oldest first, at most 3).
     pub chain: Vec<String>,
+    /// The sandbox instance the token is bound to (`ins`, card RT-GATE): the runtime API takes
+    /// it only from that instance's address. `None` for a token made before the binding.
+    pub instance: Option<Uuid>,
 }
 
 /// The claims of a delegated token (`contracts/apps/delegated-token.schema.json`; `app`, the
@@ -370,6 +373,9 @@ pub struct DelegatedClaims {
     pub agent: Option<Uuid>,
     pub chain: Vec<String>,
     pub bindings: Vec<String>,
+    /// The sandbox instance that exchanged the token (card RT-GATE).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub ins: Option<Uuid>,
     pub iat: i64,
     pub exp: i64,
     pub jti: String,
@@ -400,6 +406,7 @@ impl DelegatedClaims {
             agent,
             chain: Vec::new(),
             bindings,
+            ins: None,
             iat: t,
             exp: t + DELEGATED_SECONDS,
             jti: Uuid::now_v7().to_string(),
@@ -603,12 +610,17 @@ pub fn verify_delegated(token: &str, keys: &KeySet, issuer: &str) -> Result<Dele
         Some(_) => Some(uuid(&c, "agent")?),
     };
     let chain = parse_chain(&c)?;
+    let instance = match c.get("ins") {
+        None | Some(Value::Null) => None,
+        Some(_) => Some(uuid(&c, "ins")?),
+    };
     Ok(Delegated {
         caller,
         bindings,
         user: uuid(&c, "on_behalf_of")?,
         agent,
         chain,
+        instance,
     })
 }
 
