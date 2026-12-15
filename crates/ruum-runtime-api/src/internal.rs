@@ -19,11 +19,14 @@
 //! 5. Forwards the request directly to the called app's resolved upstream (no redirects, no
 //!    proxy from the environment) and returns the cleaned response: without `Set-Cookie`,
 //!    `ruum-*`/`ruum_*` and hop-by-hop headers (card G-3c). The whole call, from the request to
-//!    the called app to the end of its answer, has a deadline (`504`), and the answer a size
-//!    cap (`502`); the answer is read whole before the caller gets it, so either error reaches
-//!    the caller as a clear error, and the connection to the called app is dropped (closed).
+//!    the called app to the end of its answer, has a deadline (`504 unavailable`, hint
+//!    `upstream_timeout`), and the answer a size cap (`502 unavailable`, hint
+//!    `response_too_large`); the answer is read whole before the caller gets it, so either error
+//!    reaches the caller as a clear error, and the connection to the called app is dropped
+//!    (closed).
 //! 6. Sends the call's final status with its ticket to the core (`POST .../call-done`), which
-//!    writes the called app's one telemetry row of the call (card G-3c).
+//!    writes the called app's one telemetry row of the call (card G-3c). Steps 5 and 6 run in a
+//!    task of their own, so a caller that goes away mid-call cannot skip the row.
 
 use crate::RuntimeApi;
 use crate::api::{self, ApiError};
@@ -34,7 +37,7 @@ use axum::response::{IntoResponse, Response};
 use futures::StreamExt;
 use ruum_core::NodeId;
 use ruum_core::apps::runtime_api::wire::{
-    ApiCallAnswer, ApiCallDone, ApiCallDoneAnswer, ApiCallQuery, SignedUserToken,
+    ApiCallAnswer, ApiCallDone, ApiCallDoneAnswer, ApiCallQuery, SignedCallTicket, SignedUserToken,
 };
 use std::collections::HashMap;
 use std::net::SocketAddr;
@@ -383,6 +386,39 @@ async fn handle_inner(
         upstream_url,
         user_token,
     };
+    // The call runs to its end in a task of its own: when the caller goes away mid-call, hyper
+    // drops this handler, but the called app may already act on the request, so the call still
+    // ends and its row is still written (review of G-3c, required change 2). The task is
+    // bounded: the body timeout, the call's deadline and at most `CALL_DONE_TRIES` core calls.
+    let tenant = a.caller.tenant_id;
+    let task = tokio::spawn(finish_call(rt, a, parts, body, call, ticket, resolved_api));
+    match task.await {
+        Ok(result) => result,
+        Err(e) => {
+            tracing::error!(
+                target: "ruum::runtime_api",
+                tenant = %tenant,
+                target_app = %target_app_id,
+                error = %e,
+                "an internal gateway call failed in its task"
+            );
+            Err(api::unavailable())
+        }
+    }
+}
+
+/// Forwards an allowed call and records its final status with its ticket (card G-3c). Runs in
+/// a task of its own, so it ends also when the caller went away.
+async fn finish_call(
+    rt: Arc<RuntimeApi>,
+    a: api::Authed,
+    parts: axum::http::request::Parts,
+    body: Body,
+    call: Allowed,
+    ticket: Option<SignedCallTicket>,
+    resolved_api: String,
+) -> Result<Response, ApiError> {
+    let target_app_id = call.target_app_id;
     let result = forward(&rt, &a, parts, body, call).await;
     let status = match &result {
         Ok(r) => r.status(),
@@ -648,11 +684,14 @@ async fn forward(
                 cap,
                 "internal gateway refused an answer over the size cap"
             );
+            // An existing code with a hint: the error codes are a closed enum (review of
+            // G-3c, required change 1).
             return Err(ApiError::new(
                 StatusCode::BAD_GATEWAY,
-                "response_too_large",
+                "unavailable",
                 format!("the called app's answer is larger than {cap} bytes"),
-            ));
+            )
+            .hint("response_too_large"));
         }
         Ok(Err(Upstream::Failed(e))) => {
             let timed_out = e.is_timeout();
@@ -723,12 +762,13 @@ async fn forward(
 fn call_timed_out(deadline: Duration) -> ApiError {
     ApiError::new(
         StatusCode::GATEWAY_TIMEOUT,
-        "upstream_timeout",
+        "unavailable",
         format!(
             "the called app did not answer within {} ms",
             deadline.as_millis()
         ),
     )
+    .hint("upstream_timeout")
 }
 
 #[cfg(test)]

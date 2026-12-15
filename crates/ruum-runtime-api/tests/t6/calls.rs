@@ -34,6 +34,17 @@ fn refused_with(r: &Resp, status: u16, error: &str, what: &str) {
     assert_eq!(code(r), error, "{what}");
 }
 
+/// As [`refused_with`], and the error's `hint` is `hint` (the codes are a closed enum; review
+/// of G-3c, required change 1).
+fn refused_with_hint(r: &Resp, status: u16, error: &str, hint: &str, what: &str) {
+    refused_with(r, status, error, what);
+    let got = r
+        .json()
+        .and_then(|v| v["error"]["hint"].as_str().map(str::to_string))
+        .unwrap_or_default();
+    assert_eq!(got, hint, "{what}: {}", r.text());
+}
+
 /// The binding `name` to `orchard`'s API `api`, with `delegate`.
 fn api_binding(name: &str, delegate: bool) -> Binding {
     Binding {
@@ -270,9 +281,9 @@ async fn internal_gateway_answers_lose_cookies_and_platform_headers_and_record_e
     assert_eq!(hops(&w, &sa, Some(sa.app.0)).await.len(), 2);
 }
 
-/// Card G-3c, item 1: an answer over the size cap is `502 response_too_large` for the caller,
-/// and the called app's connection is closed, for a streamed answer and for one whose
-/// `Content-Length` is over the cap. The telemetry row has the status `502`.
+/// Card G-3c, item 1: an answer over the size cap is `502 unavailable`, hint
+/// `response_too_large`, for the caller, and the called app's connection is closed, for a
+/// streamed answer and for one whose `Content-Length` is over the cap. The telemetry row has the status `502`.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn an_answer_over_the_size_cap_is_refused_and_its_connection_closed() {
     let (closed_tx, mut closed_rx) = tokio::sync::mpsc::unbounded_channel::<(usize, bool)>();
@@ -324,7 +335,13 @@ async fn an_answer_over_the_size_cap_is_refused_and_its_connection_closed() {
             .send(Req::get(&host, "/big").header("Authorization", &format!("Bearer {wt}")))
             .await
             .unwrap();
-        refused_with(&r, 502, "response_too_large", "an answer over the cap");
+        refused_with_hint(
+            &r,
+            502,
+            "unavailable",
+            "response_too_large",
+            "an answer over the cap",
+        );
         assert!(r.text().contains("4096"), "{}", r.text());
         assert!(started.elapsed() < Duration::from_secs(10));
         let (i, gone) = tokio::time::timeout(Duration::from_secs(20), closed_rx.recv())
@@ -340,9 +357,9 @@ async fn an_answer_over_the_size_cap_is_refused_and_its_connection_closed() {
     assert_eq!(call_rows(&w, &sb, &sa).await, vec![Some(502), Some(502)]);
 }
 
-/// Card G-3c, item 1: a call past its total deadline is `504 upstream_timeout` for the caller,
-/// whether the called app sends nothing or stops in the middle of its body, and the called
-/// app's connection is closed. The telemetry row has the status `504`.
+/// Card G-3c, item 1: a call past its total deadline is `504 unavailable`, hint
+/// `upstream_timeout`, for the caller, whether the called app sends nothing or stops in the
+/// middle of its body, and the called app's connection is closed. The telemetry row has the status `504`.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_call_past_its_deadline_is_refused_and_its_connection_closed() {
     let (closed_tx, mut closed_rx) = tokio::sync::mpsc::unbounded_channel::<(usize, bool)>();
@@ -379,7 +396,13 @@ async fn a_call_past_its_deadline_is_refused_and_its_connection_closed() {
             .send(Req::get(&host, "/slow").header("Authorization", &format!("Bearer {wt}")))
             .await
             .unwrap();
-        refused_with(&r, 504, "upstream_timeout", "a call past its deadline");
+        refused_with_hint(
+            &r,
+            504,
+            "unavailable",
+            "upstream_timeout",
+            "a call past its deadline",
+        );
         let took = started.elapsed();
         assert!(
             took >= Duration::from_millis(700) && took < Duration::from_secs(8),
@@ -396,6 +419,62 @@ async fn a_call_past_its_deadline_is_refused_and_its_connection_closed() {
         );
     }
     assert_eq!(call_rows(&w, &sb, &sa).await, vec![Some(504), Some(504)]);
+}
+
+/// Review of G-3c, required change 2: a caller that closes its connection while the called app
+/// works still gets its call recorded. The called app gets the request and answers; the call
+/// runs to its end without the caller, and its one telemetry row is written with the called
+/// app's status. Without this, sandbox code could make every call unmetered.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_caller_that_goes_away_mid_call_still_has_its_call_recorded() {
+    let (head_tx, mut head_rx) = tokio::sync::mpsc::unbounded_channel::<()>();
+    let (answered_tx, mut answered_rx) = tokio::sync::mpsc::unbounded_channel::<bool>();
+    let url = upstream(move |_, mut s| {
+        let head = head_tx.clone();
+        let answered = answered_tx.clone();
+        async move {
+            read_head(&mut s).await;
+            let _ = head.send(());
+            // The called app works on the request; the caller goes away meanwhile.
+            tokio::time::sleep(Duration::from_millis(1500)).await;
+            let sent = s
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok")
+                .await
+                .is_ok();
+            let _ = answered.send(sent);
+        }
+    })
+    .await;
+    let w = World::new().await.unwrap();
+    let (sa, sb) = apps(&w, &url).await;
+    let wt = w.token_for(&sa, sa.live, Env::Live);
+
+    let mut c = TcpStream::connect(w.runtime).await.unwrap();
+    let head = format!(
+        "GET /orders HTTP/1.1\r\nHost: orders.api.{INTERNAL_HOST}\r\n\
+         Authorization: Bearer {wt}\r\n\r\n"
+    );
+    c.write_all(head.as_bytes()).await.unwrap();
+    tokio::time::timeout(Duration::from_secs(10), head_rx.recv())
+        .await
+        .expect("the called app gets the request")
+        .unwrap();
+    // The caller closes its socket before the answer.
+    drop(c);
+
+    let sent = tokio::time::timeout(Duration::from_secs(10), answered_rx.recv())
+        .await
+        .expect("the called app answers")
+        .unwrap();
+    assert!(sent, "the gateway closed the called app's connection");
+    let end = Instant::now() + Duration::from_secs(10);
+    let mut rows = call_rows(&w, &sb, &sa).await;
+    while rows.is_empty() && Instant::now() < end {
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        rows = call_rows(&w, &sb, &sa).await;
+    }
+    assert_eq!(rows, vec![Some(200)], "the call is recorded once");
+    assert_eq!(hops(&w, &sa, Some(sa.app.0)).await.len(), 1);
 }
 
 /// Card G-3c, item 3: the ticket of a call writes one row, for its own caller, with an HTTP
