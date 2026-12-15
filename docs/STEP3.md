@@ -989,6 +989,27 @@ the public path (also the optional sign-in) runs with a 2 s `statement_timeout` 
   token from `issueBindingToken`, checked uncached at the app gateway on live apps-domain hosts.
   Not built: staging wiring (the key, DNS, the Cilium path per binding), WebSockets and
   streaming through the internal gateway, retries and circuit breaking, calls between tenants.
+- **Internal gateway follow-ups as built (G-3c, run 33; the safe subset of backlog T-255)**: one
+  total deadline per call (30 s, at most 60 s) covers the request, the answer's head and its
+  whole body; the answer is read whole and may be at most 10 MiB. Over the cap the caller gets
+  `502 unavailable` with hint `response_too_large`, past the deadline `504 unavailable` with hint
+  `upstream_timeout` (no new error code), and the called app's connection is closed. Request and
+  answer bytes count against a held-bytes budget (64 MiB per tenant, 512 MiB in all; over it
+  `503` with `Retry-After: 1`). `Set-Cookie`, `Set-Cookie2`, every `ruum-*` and `ruum_*` header and
+  hop-by-hop headers of the called app's answer are removed. Every hop is one audit record
+  (`app.api_call`: actor the calling app, `on_behalf_of` the user when delegated, target the
+  called app, no body, header or token), written before the call: no record, no call. The
+  telemetry row can carry the final status: the core's `/call` returns a signed call ticket
+  (120 s), and after the answer the runtime API posts `/internal/runtime/v1/call-done`; the core
+  claims the ticket once in the shared idempotency store and writes the row from the ticket
+  (fail closed: a row that cannot be written gives the caller `503`, never a second row). The
+  call runs in its own task, so a caller that disconnects still has its call recorded. This
+  status mode is **off by default in this release** (`Config.call_status_after`, expand then
+  contract: mixed core replicas would lose rows); until it is on, the core writes the row before
+  the call without a status, as before (T-264). The `app_binding` token has its schema
+  (`contracts/apps/binding-token.schema.json`, checked against issued tokens). All limits are
+  provisional until measured (P-215). Still open in T-255: WebSockets and streaming, retries and
+  circuit breaking, calls between tenants.
 - **Events**: an app publishes declared topics through the runtime API; subscribers get them at
   least once at a path, with retries, a dead-letter queue and replay (NATS JetStream; card R-6).
   Ruum's own events for nodes in a binding's scope come the same way.
@@ -2246,6 +2267,31 @@ M-2b and a person, P-173). **M4 reports**: **8 of 8 parts built** (unchanged sin
 end-to-end run with a real gateway is open (T-241) and the report widget stays off (P-204). Not
 in a milestone: **B-3b with G-3** (apps calling apps, design 9.10) and **PUBQ-2** (the V-1b
 follow-ups) are merged; the runtime API that B-3b needs is still deployed nowhere (T-252, T-253).
+
+Choices of run 33 (TEST-6, RT-GATE, G-3c; provisional, `docs/digests/2026-12-17-run33.md`):
+
+- **No migration in run 33**: the highest migration stays 0042.
+- **TEST-6**: a mutation pattern must match its file exactly once (`/g` patterns at least once);
+  the CI job `rust-lint` checks every pattern without a build. Shards take the longest name
+  prefix (`apps`, `apps-binding`, `apps-roles`). The visual test waits until no API call has run
+  for 400 ms. The integration fixed the 320 px reflow defect of the members page that this wait
+  showed (the table wrap is the containing block of its absolutely placed parts).
+- **RT-GATE**: closes T-252. The route `peer/tenant` takes no token; workload tokens are checked
+  against the deployment, delegated tokens against the instance (claim `ins`); a refused peer is
+  `401 unauthenticated`; Docker is not wired in `ruum-server` (I-4); the Kubernetes lookup is not
+  cached and not measured (P-217, T-271). See "The caller network gate (RT-GATE, run 33)".
+- **G-3c**: the limits of P-215; the order "no audit record, no call" and, in status mode, "no
+  telemetry row, no answer" (P-216); status rows off by default until the next release (T-264);
+  the cap and the deadline use the code `unavailable` with hints. See "Internal gateway
+  follow-ups as built (G-3c, run 33)".
+- **Not accepted**: none.
+
+Milestones after run 33: M1 and M2 are done. **M3**: unchanged (the M3 benchmark over MCP needs
+M-2b and a person, P-173). **M4 reports**: **8 of 8 parts built** (unchanged since run 30); the
+end-to-end run with a real gateway is open (T-241) and the report widget stays off (P-204); run
+33 adds nothing to M4. Not in a milestone: apps calling apps (design 9.10) now has its gate
+(RT-GATE) and the safe subset of the internal gateway follow-ups (G-3c); the runtime API can be
+deployed once T-253 (with T-272) is done.
 
 Migrations go through the queue: 0011 is the only migration of the step; a change during step 3
 is made in place by a migration task (it is not released), as in step 2.
