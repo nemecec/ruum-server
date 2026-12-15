@@ -449,7 +449,8 @@ async fn a_caller_that_goes_away_mid_call_still_has_its_call_recorded() {
     let (sa, sb) = apps(&w, &url).await;
     let wt = w.token_for(&sa, sa.live, Env::Live);
 
-    let mut c = TcpStream::connect(w.runtime).await.unwrap();
+    // From the caller's own sandbox (the caller network gate of RT-GATE).
+    let mut c = w.connect_as(&wt).await;
     let head = format!(
         "GET /orders HTTP/1.1\r\nHost: orders.api.{INTERNAL_HOST}\r\n\
          Authorization: Bearer {wt}\r\n\r\n"
@@ -880,8 +881,10 @@ async fn an_earlier_runtime_api_gets_its_row_before_the_call() {
     // earlier release may run; Kimi re-check of G-3c, finding 3): a whole call through it has
     // the row before the call, and the caller gets the called app's answer.
     let other = w.second_runtime().await.unwrap();
-    let r = ruum_testkit::gateway::http::send(
+    // From the caller's own sandbox (the caller network gate of RT-GATE).
+    let r = ruum_testkit::gateway::http::send_from(
         other,
+        w.source_for(&wt).expect("the caller's sandbox"),
         &Req::get(&format!("orders.api.{INTERNAL_HOST}"), "/orders")
             .header("Authorization", &format!("Bearer {wt}")),
         Duration::from_secs(20),
@@ -1008,7 +1011,7 @@ async fn call_bodies_over_the_held_budget_are_refused_and_given_back() {
 
     // A request body counts while it arrives (Kimi re-check of G-3c, finding 2): 2000 bytes of
     // a body still on its way are held, so a second request of 3000 bytes is refused.
-    let mut slow = TcpStream::connect(w.runtime).await.unwrap();
+    let mut slow = w.connect_as(&wt).await;
     slow.write_all(
         format!(
             "POST /orders HTTP/1.1\r\nHost: {host}\r\nAuthorization: {auth}\r\n\
