@@ -135,6 +135,9 @@ pub const ATTR_SCOPES: &str = "ruum.scopes";
 pub const ATTR_ON_BEHALF_OF: &str = "ruum.on_behalf_of";
 /// The delegation chain of apps, comma-separated (card B-3b + G-3).
 pub const ATTR_CHAIN: &str = "ruum.chain";
+/// The final HTTP status of an app-to-app call through the internal gateway (card G-3c): the
+/// called app's, or the gateway's own `502`/`504`.
+pub const ATTR_STATUS: &str = "ruum.status";
 
 // ---------------------------------------------------------------------------- classes
 

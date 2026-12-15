@@ -1,0 +1,638 @@
+//! Card G-3c (backlog T-255): the follow-ups of the internal gateway. The answer of a called app
+//! loses its cookies and platform headers; a call has a total deadline and its answer a size
+//! cap, both a clear error for the caller with the called app's connection closed; the called
+//! app's telemetry row of a call holds its final status (one row per call, written after the
+//! answer or the failure); every hop is in the tenant's audit log once (no body, no token), and
+//! a hop that cannot be recorded does not happen; `binding-token.schema.json` describes the
+//! tokens `issueBindingToken` returns.
+
+use super::support::*;
+use ruum_core::NodeId;
+use ruum_core::audit::{AuditEntry, AuditLog, AuditQuery, NewAuditEntry};
+use ruum_core::authz::Role;
+use ruum_core::telemetry::query::LogQuery;
+use ruum_core::telemetry::{ATTR_ACTOR, ATTR_STATUS, LogOrigin, StoredValue};
+use ruum_runtime_api::limits::Caps;
+use ruum_testkit::gateway::token::decode_unverified;
+use ruum_testkit::gateway::{Binding, BindingKind, Env, Req, Resp, RuntimeApiWorld};
+use serde_json::{Value, json};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::{Duration, Instant};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::TcpStream;
+use uuid::Uuid;
+
+fn code(r: &Resp) -> String {
+    r.json()
+        .and_then(|v| v["error"]["code"].as_str().map(str::to_string))
+        .unwrap_or_default()
+}
+
+fn refused_with(r: &Resp, status: u16, error: &str, what: &str) {
+    assert_eq!(r.status, status, "{what}: {}", r.text());
+    assert_eq!(code(r), error, "{what}");
+}
+
+/// The binding `name` to `orchard`'s API `api`, with `delegate`.
+fn api_binding(name: &str, delegate: bool) -> Binding {
+    Binding {
+        name: name.into(),
+        kind: BindingKind::App {
+            app_slug: "orchard".into(),
+            api: "api".into(),
+            tenant_slug: None,
+        },
+        on_behalf_of_user: false,
+        delegate,
+    }
+}
+
+/// Reads one request head (the calls of these tests have no body).
+async fn read_head(s: &mut TcpStream) {
+    let mut buf = Vec::new();
+    let mut b = [0u8; 1024];
+    while !buf.windows(4).any(|w| w == b"\r\n\r\n") {
+        match s.read(&mut b).await {
+            Ok(0) | Err(_) => return,
+            Ok(n) => buf.extend_from_slice(&b[..n]),
+        }
+    }
+}
+
+/// An upstream on 127.0.0.1 that runs `serve` for each connection, with the connection's
+/// number (from 0). Its URL.
+async fn upstream<F, Fut>(serve: F) -> String
+where
+    F: Fn(usize, TcpStream) -> Fut + Send + Sync + 'static,
+    Fut: std::future::Future<Output = ()> + Send + 'static,
+{
+    let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = l.local_addr().unwrap();
+    let serve = Arc::new(serve);
+    tokio::spawn(async move {
+        let n = AtomicUsize::new(0);
+        while let Ok((s, _)) = l.accept().await {
+            let i = n.fetch_add(1, Ordering::SeqCst);
+            tokio::spawn(serve(i, s));
+        }
+    });
+    format!("http://{addr}")
+}
+
+/// Waits until the peer closed `s` (a read gives end of file or an error), at most `max`.
+async fn closed_within(s: &mut TcpStream, max: Duration) -> bool {
+    let mut b = [0u8; 256];
+    let end = Instant::now() + max;
+    loop {
+        let left = end.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            return false;
+        }
+        match tokio::time::timeout(left, s.read(&mut b)).await {
+            Ok(Ok(0)) | Ok(Err(_)) => return true,
+            Ok(Ok(_)) => continue,
+            Err(_) => return false,
+        }
+    }
+}
+
+/// The calling app `garden` with the API bindings `orders` and `delegated_orders` to `orchard`.
+async fn apps(w: &World, upstream_url: &str) -> (AppSeed, AppSeed) {
+    let b = w.seed_app("acme", "orchard", &[]).await.unwrap();
+    w.set_upstream(&b, upstream_url).await.unwrap();
+    let a = w
+        .seed_app(
+            "acme",
+            "garden",
+            &[
+                api_binding("orders", false),
+                api_binding("delegated_orders", true),
+            ],
+        )
+        .await
+        .unwrap();
+    (w.seed(&a).unwrap(), w.seed(&b).unwrap())
+}
+
+/// The statuses of the called app's telemetry rows of calls by `caller`, sorted (`None`: a row
+/// without a status, as the app gateway's).
+async fn call_rows(w: &World, called: &AppSeed, caller: &AppSeed) -> Vec<Option<i64>> {
+    let logs = w
+        .state
+        .services
+        .telemetry
+        .search_logs(
+            &w.state.services,
+            &World::ctx(called.tenant, called.owner),
+            called.app,
+            LogQuery::default(),
+        )
+        .await
+        .unwrap();
+    let mut rows = logs
+        .items
+        .iter()
+        .filter(|l| {
+            l.origin == LogOrigin::Platform
+                && l.fields.get(ATTR_ACTOR)
+                    == Some(&StoredValue::Text(format!("app:{}", caller.app.0)))
+        })
+        .map(|l| match l.fields.get(ATTR_STATUS) {
+            Some(StoredValue::Int(s)) => Some(*s),
+            None => None,
+            other => panic!("ruum.status is not a number: {other:?}"),
+        })
+        .collect::<Vec<_>>();
+    rows.sort();
+    rows
+}
+
+/// The audit records of app-to-app hops in the tenant of `seed`, newest first. `actor`: only
+/// those of this principal (the caller's view).
+async fn hops(w: &World, seed: &AppSeed, actor: Option<Uuid>) -> Vec<AuditEntry> {
+    w.state
+        .services
+        .audit
+        .list(
+            &World::ctx(seed.tenant, seed.owner),
+            AuditQuery {
+                actor,
+                action: Some("app.api_call".into()),
+                ..AuditQuery::default()
+            },
+        )
+        .await
+        .unwrap()
+        .items
+}
+
+/// The view of the called app: the records whose target is the app.
+fn targeting(all: &[AuditEntry], app: NodeId) -> Vec<&AuditEntry> {
+    all.iter()
+        .filter(|e| e.target_type.as_deref() == Some("app") && e.target_id == Some(app.to_string()))
+        .collect()
+}
+
+/// A record holds no token, body or header of the call.
+fn no_secrets(e: &AuditEntry, secrets: &[&str]) {
+    let text = serde_json::to_string(e).unwrap();
+    for s in secrets {
+        assert!(!text.contains(s), "the audit record holds a secret: {text}");
+    }
+    for word in [
+        "Bearer",
+        "authorization",
+        "cookie",
+        "body",
+        "ticket",
+        "user_token",
+    ] {
+        assert!(
+            !text.contains(word),
+            "the audit record names {word}: {text}"
+        );
+    }
+}
+
+/// Card G-3c, items 2 to 4: the caller gets the called app's status, body and own headers,
+/// never its `Set-Cookie` or `ruum-*`/`ruum_*` headers. The called app's telemetry has one row
+/// per call with the final status, and the tenant's audit log one record per hop, seen from
+/// the caller (actor) and from the called app (target). A refused call writes neither.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn internal_gateway_answers_lose_cookies_and_platform_headers_and_record_each_call() {
+    let url = upstream(|_, mut s| async move {
+        read_head(&mut s).await;
+        let _ = s
+            .write_all(
+                b"HTTP/1.1 201 Created\r\nContent-Length: 5\r\nContent-Type: text/plain\r\n\
+                  Set-Cookie: session=abc; Path=/\r\nSet-Cookie: other=1\r\n\
+                  Ruum-User: forged-by-the-called-app\r\nRuum-Request-Id: x\r\nruum_x: y\r\n\
+                  X-App: kept\r\nConnection: close\r\n\r\nhello",
+            )
+            .await;
+    })
+    .await;
+    let w = World::new().await.unwrap();
+    let (sa, sb) = apps(&w, &url).await;
+    let wt = w.token_for(&sa, sa.live, Env::Live);
+    let host = format!("orders.api.{INTERNAL_HOST}");
+    let call = || Req::get(&host, "/orders").header("Authorization", &format!("Bearer {wt}"));
+
+    let r = w.send(call()).await.unwrap();
+    assert_eq!(r.status, 201, "{}", r.text());
+    assert_eq!(r.text(), "hello");
+    assert_eq!(r.header("x-app"), Some("kept"));
+    assert_eq!(r.header("content-type"), Some("text/plain"));
+    for gone in ["set-cookie", "ruum-user", "ruum-request-id", "ruum_x"] {
+        assert!(r.headers_all(gone).is_empty(), "{gone} reached the caller");
+    }
+    assert!(r.set_cookies().is_empty());
+    assert_eq!(call_rows(&w, &sb, &sa).await, vec![Some(201)]);
+
+    // The caller's view (actor) and the called app's view (target) show the one hop.
+    let mine = hops(&w, &sa, Some(sa.app.0)).await;
+    assert_eq!(mine.len(), 1, "{mine:?}");
+    let e = &mine[0];
+    assert_eq!(e.actor.actor.kind, ruum_core::actor::PrincipalKind::App);
+    assert_eq!(e.actor.actor.id.0, sa.app.0);
+    assert_eq!(e.actor.on_behalf_of, None);
+    assert_eq!(targeting(&mine, sb.app).len(), 1);
+    assert_eq!(e.data["via"], "internal_gateway");
+    assert_eq!(e.data["api"], "api");
+    assert_eq!(e.data["caller_app"], sa.app.0.to_string());
+    assert_eq!(e.data["caller_environment"], "live");
+    assert!(
+        e.data["call"]
+            .as_str()
+            .is_some_and(|c| Uuid::parse_str(c).is_ok())
+    );
+    no_secrets(e, &[&wt, "hello", "session=abc"]);
+    let all = hops(&w, &sb, None).await;
+    assert_eq!(targeting(&all, sb.app).len(), 1);
+
+    // One more call: one more row and one more record.
+    assert_eq!(w.send(call()).await.unwrap().status, 201);
+    assert_eq!(call_rows(&w, &sb, &sa).await, vec![Some(201), Some(201)]);
+    assert_eq!(targeting(&hops(&w, &sb, None).await, sb.app).len(), 2);
+    assert_eq!(hops(&w, &sa, Some(sa.app.0)).await.len(), 2);
+
+    // A refused call (no such binding) writes no row and no record.
+    let r = w
+        .send(
+            Req::get(&format!("ghost.api.{INTERNAL_HOST}"), "/orders")
+                .header("Authorization", &format!("Bearer {wt}")),
+        )
+        .await
+        .unwrap();
+    refused_with(&r, 403, "permission_denied", "an unknown binding");
+    assert_eq!(call_rows(&w, &sb, &sa).await.len(), 2);
+    assert_eq!(hops(&w, &sa, Some(sa.app.0)).await.len(), 2);
+}
+
+/// Card G-3c, item 1: an answer over the size cap is `502 response_too_large` for the caller,
+/// and the called app's connection is closed, for a streamed answer and for one whose
+/// `Content-Length` is over the cap. The telemetry row has the status `502`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_answer_over_the_size_cap_is_refused_and_its_connection_closed() {
+    let (closed_tx, mut closed_rx) = tokio::sync::mpsc::unbounded_channel::<(usize, bool)>();
+    let url = upstream(move |i, mut s| {
+        let closed = closed_tx.clone();
+        async move {
+            read_head(&mut s).await;
+            if i == 0 {
+                // A streamed answer without end: the writes fail once the gateway closes.
+                let _ = s
+                    .write_all(b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n")
+                    .await;
+                let chunk = format!("400\r\n{}\r\n", "x".repeat(1024));
+                let end = Instant::now() + Duration::from_secs(15);
+                let mut gone = false;
+                while Instant::now() < end {
+                    if s.write_all(chunk.as_bytes()).await.is_err() {
+                        gone = true;
+                        break;
+                    }
+                    tokio::time::sleep(Duration::from_millis(2)).await;
+                }
+                let _ = closed.send((i, gone));
+            } else {
+                let _ = s
+                    .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 1000000\r\n\r\nxx")
+                    .await;
+                let gone = closed_within(&mut s, Duration::from_secs(10)).await;
+                let _ = closed.send((i, gone));
+            }
+        }
+    })
+    .await;
+    let w = World::with(Opts {
+        caps: Some(Caps {
+            call_response_bytes: 4096,
+            ..Caps::default()
+        }),
+        ..Opts::default()
+    })
+    .await
+    .unwrap();
+    let (sa, sb) = apps(&w, &url).await;
+    let wt = w.token_for(&sa, sa.live, Env::Live);
+    let host = format!("orders.api.{INTERNAL_HOST}");
+    for round in 0..2 {
+        let started = Instant::now();
+        let r = w
+            .send(Req::get(&host, "/big").header("Authorization", &format!("Bearer {wt}")))
+            .await
+            .unwrap();
+        refused_with(&r, 502, "response_too_large", "an answer over the cap");
+        assert!(r.text().contains("4096"), "{}", r.text());
+        assert!(started.elapsed() < Duration::from_secs(10));
+        let (i, gone) = tokio::time::timeout(Duration::from_secs(20), closed_rx.recv())
+            .await
+            .expect("the upstream reports")
+            .unwrap();
+        assert_eq!(i, round);
+        assert!(
+            gone,
+            "round {round}: the called app's connection stayed open"
+        );
+    }
+    assert_eq!(call_rows(&w, &sb, &sa).await, vec![Some(502), Some(502)]);
+}
+
+/// Card G-3c, item 1: a call past its total deadline is `504 upstream_timeout` for the caller,
+/// whether the called app sends nothing or stops in the middle of its body, and the called
+/// app's connection is closed. The telemetry row has the status `504`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_call_past_its_deadline_is_refused_and_its_connection_closed() {
+    let (closed_tx, mut closed_rx) = tokio::sync::mpsc::unbounded_channel::<(usize, bool)>();
+    let url = upstream(move |i, mut s| {
+        let closed = closed_tx.clone();
+        async move {
+            read_head(&mut s).await;
+            if i == 1 {
+                // The head and a part of the body, then nothing: the deadline covers the body.
+                let _ = s
+                    .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 10\r\n\r\nab")
+                    .await;
+            }
+            let gone = closed_within(&mut s, Duration::from_secs(15)).await;
+            let _ = closed.send((i, gone));
+        }
+    })
+    .await;
+    let w = World::with(Opts {
+        caps: Some(Caps {
+            call_deadline: Duration::from_millis(800),
+            ..Caps::default()
+        }),
+        ..Opts::default()
+    })
+    .await
+    .unwrap();
+    let (sa, sb) = apps(&w, &url).await;
+    let wt = w.token_for(&sa, sa.live, Env::Live);
+    let host = format!("orders.api.{INTERNAL_HOST}");
+    for round in 0..2 {
+        let started = Instant::now();
+        let r = w
+            .send(Req::get(&host, "/slow").header("Authorization", &format!("Bearer {wt}")))
+            .await
+            .unwrap();
+        refused_with(&r, 504, "upstream_timeout", "a call past its deadline");
+        let took = started.elapsed();
+        assert!(
+            took >= Duration::from_millis(700) && took < Duration::from_secs(8),
+            "round {round}: {took:?}"
+        );
+        let (i, gone) = tokio::time::timeout(Duration::from_secs(20), closed_rx.recv())
+            .await
+            .expect("the upstream reports")
+            .unwrap();
+        assert_eq!(i, round);
+        assert!(
+            gone,
+            "round {round}: the called app's connection stayed open"
+        );
+    }
+    assert_eq!(call_rows(&w, &sb, &sa).await, vec![Some(504), Some(504)]);
+}
+
+/// Card G-3c, item 3: the ticket of a call writes one row, for its own caller, with an HTTP
+/// status, once. Another app with its own valid token, a status that is not an HTTP status, a
+/// changed ticket and a second use are refused and write nothing.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_call_ticket_writes_one_row_for_its_own_caller_once() {
+    let echo = ruum_testkit::gateway::Echo::start().await;
+    let w = World::new().await.unwrap();
+    let (sa, sb) = apps(&w, &echo.url).await;
+    let wt = w.token_for(&sa, sa.live, Env::Live);
+    let caller = json!({
+        "tenant_id": sa.tenant,
+        "app_id": sa.app,
+        "principal": sa.app.0,
+        "deployment_id": sa.live,
+        "environment": "live",
+    });
+    let (status, body) = w
+        .core_route(
+            "/call",
+            Some(&wt),
+            &json!({ "caller": caller, "binding": "orders", "api": "api" }),
+        )
+        .await;
+    assert_eq!(status, 200, "{body}");
+    let answer: Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(answer["state"], "allowed", "{body}");
+    let ticket = answer["ticket"].as_str().expect("a ticket").to_string();
+    // The ticket is not a credential of the runtime API.
+    let r = w.get("/v1/self", &ticket).await.unwrap();
+    assert_eq!(r.status, 401, "{}", r.text());
+    let (_, claims) = decode_unverified(&ticket).unwrap();
+    assert_eq!(claims["typ"], "app_call_ticket");
+    assert_eq!(claims["aud"], "ruum.core");
+
+    let done = |token: &str, caller: &Value, ticket: &str, status: u16| {
+        let body = json!({ "caller": caller, "ticket": ticket, "status": status });
+        let token = token.to_string();
+        let w = &w;
+        async move { w.core_route("/call-done", Some(&token), &body).await }
+    };
+    let state = |r: (u16, String)| -> String {
+        assert_eq!(r.0, 200, "{}", r.1);
+        serde_json::from_str::<Value>(&r.1).unwrap()["state"]
+            .as_str()
+            .unwrap()
+            .to_string()
+    };
+
+    // The called app itself, with its own valid token, cannot use the caller's ticket.
+    let ot = w.token_for(&sb, sb.live, Env::Live);
+    let orchard = json!({
+        "tenant_id": sb.tenant,
+        "app_id": sb.app,
+        "principal": sb.app.0,
+        "deployment_id": sb.live,
+        "environment": "live",
+    });
+    assert_eq!(state(done(&ot, &orchard, &ticket, 200).await), "refused");
+    // The caller's body cannot name another caller than its token.
+    assert_eq!(done(&wt, &orchard, &ticket, 200).await.0, 401);
+    // Not an HTTP status.
+    assert_eq!(state(done(&wt, &caller, &ticket, 42).await), "refused");
+    assert_eq!(state(done(&wt, &caller, &ticket, 600).await), "refused");
+    // A changed ticket (one character of the payload, under the same signature).
+    let mut parts: Vec<String> = ticket.split('.').map(str::to_string).collect();
+    let mid = parts[1].len() / 2;
+    let flipped = if &parts[1][mid..=mid] == "A" {
+        "B"
+    } else {
+        "A"
+    };
+    parts[1].replace_range(mid..=mid, flipped);
+    assert_eq!(
+        state(done(&wt, &caller, &parts.join("."), 200).await),
+        "refused"
+    );
+    assert!(call_rows(&w, &sb, &sa).await.is_empty());
+
+    // The caller's own ticket writes its row once.
+    assert_eq!(state(done(&wt, &caller, &ticket, 418).await), "recorded");
+    assert_eq!(state(done(&wt, &caller, &ticket, 200).await), "refused");
+    assert_eq!(call_rows(&w, &sb, &sa).await, vec![Some(418)]);
+    assert_eq!(echo.hits(), 0, "the core routes never call the called app");
+}
+
+/// Card G-3c, item 4: a delegated hop records the user it acts for and the chain; the app
+/// gateway's hop (an `app_binding` token) is recorded too, once per call and not per WebSocket
+/// recheck; its telemetry row has no status (the app gateway sends none back).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn delegated_and_app_gateway_hops_are_recorded_once() {
+    use ruum_core::identity::app_sign_in::wire::AppBindingAnswer;
+    let echo = ruum_testkit::gateway::Echo::start().await;
+    let w = World::new().await.unwrap();
+    let (sa, sb) = apps(&w, &echo.url).await;
+    let wt = w.token_for(&sa, sa.live, Env::Live);
+    let guest = w.person("g3c").await.unwrap();
+    w.state
+        .services
+        .tenants
+        .add_guest_from_email_grant(sa.tenant, guest, json!({ "via": "g3c" }))
+        .await
+        .unwrap();
+    w.grant(guest, sa.app, Role::Edit).await.unwrap();
+    w.grant(guest, sb.app, Role::View).await.unwrap();
+    let ut = w
+        .user_token_of(&sa, Env::Live, guest, "user")
+        .await
+        .unwrap();
+    let ex = w.exchange(&wt, ut.expose()).await.unwrap();
+    assert_eq!(ex.status, 200, "{}", ex.text());
+    let dt = ex.json().unwrap()["access_token"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let r = w
+        .send(
+            Req::get(&format!("delegated-orders.api.{INTERNAL_HOST}"), "/items")
+                .header("Authorization", &format!("Bearer {dt}")),
+        )
+        .await
+        .unwrap();
+    assert_eq!(r.status, 200, "{}", r.text());
+    let mine = hops(&w, &sa, Some(sa.app.0)).await;
+    assert_eq!(mine.len(), 1, "{mine:?}");
+    assert_eq!(mine[0].actor.on_behalf_of, Some(guest));
+    assert_eq!(mine[0].data["chain"], json!([format!("app:{}", sa.app.0)]));
+    assert_eq!(targeting(&mine, sb.app).len(), 1);
+    no_secrets(&mine[0], &[&wt, &dt, ut.expose()]);
+
+    // The app gateway's hop: an `app_binding` token, checked as the app gateway checks it.
+    let r = w
+        .send(
+            Req::post(INTERNAL_HOST, "/v1/bindings/orders/token")
+                .header("Authorization", &format!("Bearer {wt}")),
+        )
+        .await
+        .unwrap();
+    assert_eq!(r.status, 200, "{}", r.text());
+    let bt = r.json().unwrap()["access_token"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let svc = ruum_core::apps::runtime_api::RuntimeApiService::new(&w.state.services);
+    let a = svc
+        .verify_gateway_binding_token(sb.tenant, sb.app, &bt, false)
+        .await
+        .unwrap();
+    assert!(matches!(a, AppBindingAnswer::Allowed(_)), "{a:?}");
+    for _ in 0..2 {
+        let a = svc
+            .verify_gateway_binding_token(sb.tenant, sb.app, &bt, true)
+            .await
+            .unwrap();
+        assert!(matches!(a, AppBindingAnswer::Allowed(_)), "{a:?}");
+    }
+    let mine = hops(&w, &sa, Some(sa.app.0)).await;
+    assert_eq!(mine.len(), 2, "{mine:?}");
+    let gw = &mine[0];
+    assert_eq!(gw.data["via"], "gateway");
+    assert_eq!(gw.actor.on_behalf_of, None);
+    assert!(gw.data.get("call").is_none());
+    no_secrets(gw, &[&wt, &bt]);
+    assert_eq!(targeting(&hops(&w, &sb, None).await, sb.app).len(), 2);
+    // The delegated call's row has its status; the app gateway's has none.
+    assert_eq!(call_rows(&w, &sb, &sa).await, vec![None, Some(200)]);
+}
+
+/// An audit log that refuses the records of app-to-app hops and keeps every other entry.
+struct NoHopRecords(Arc<dyn AuditLog>);
+
+#[async_trait::async_trait]
+impl AuditLog for NoHopRecords {
+    async fn record(
+        &self,
+        ctx: &ruum_core::actor::Context,
+        entry: NewAuditEntry,
+    ) -> ruum_core::error::Result<()> {
+        if entry.action == "app.api_call" {
+            return Err(ruum_core::Error::Internal("the audit store is down".into()));
+        }
+        self.0.record(ctx, entry).await
+    }
+    async fn record_first_use(
+        &self,
+        ctx: &ruum_core::actor::Context,
+        session: Uuid,
+        entry: NewAuditEntry,
+    ) -> ruum_core::error::Result<bool> {
+        self.0.record_first_use(ctx, session, entry).await
+    }
+    async fn list(
+        &self,
+        ctx: &ruum_core::actor::Context,
+        query: AuditQuery,
+    ) -> ruum_core::error::Result<ruum_core::paging::Page<AuditEntry>> {
+        self.0.list(ctx, query).await
+    }
+}
+
+/// Card G-3c, item 4: a hop that cannot be recorded does not happen: the caller gets `503`,
+/// the called app no request, and no row is written. The same world without the failure is
+/// the control.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_hop_that_cannot_be_recorded_does_not_happen() {
+    let echo = ruum_testkit::gateway::Echo::start().await;
+    let w = World::with_audit(
+        Opts::default(),
+        Some(Arc::new(|inner| Arc::new(NoHopRecords(inner)))),
+    )
+    .await
+    .unwrap();
+    let (sa, sb) = apps(&w, &echo.url).await;
+    let wt = w.token_for(&sa, sa.live, Env::Live);
+    let r = w
+        .send(
+            Req::get(&format!("orders.api.{INTERNAL_HOST}"), "/items")
+                .header("Authorization", &format!("Bearer {wt}")),
+        )
+        .await
+        .unwrap();
+    refused_with(&r, 503, "unavailable", "an unrecorded hop");
+    assert_eq!(echo.hits(), 0, "the called app got an unrecorded call");
+    assert!(call_rows(&w, &sb, &sa).await.is_empty());
+
+    let control = World::new().await.unwrap();
+    let echo2 = ruum_testkit::gateway::Echo::start().await;
+    let (ca, _) = apps(&control, &echo2.url).await;
+    let ct = control.token_for(&ca, ca.live, Env::Live);
+    let r = control
+        .send(
+            Req::get(&format!("orders.api.{INTERNAL_HOST}"), "/items")
+                .header("Authorization", &format!("Bearer {ct}")),
+        )
+        .await
+        .unwrap();
+    assert_eq!(r.status, 200, "{}", r.text());
+    assert_eq!(echo2.hits(), 1);
+}

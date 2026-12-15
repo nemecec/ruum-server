@@ -250,7 +250,9 @@ pub mod wire {
         pub delegation: Option<Delegation>,
     }
 
-    /// The answer of `POST /call`.
+    /// The answer of `POST /call`. A wire type, made once per call: the size of `Allowed` is
+    /// no concern.
+    #[allow(clippy::large_enum_variant)]
     #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
     #[serde(tag = "state", rename_all = "snake_case")]
     pub enum ApiCallAnswer {
@@ -275,6 +277,11 @@ pub mod wire {
             /// `503`.
             #[serde(default, skip_serializing_if = "Option::is_none")]
             user_token: Option<SignedUserToken>,
+            /// The call's ticket (card G-3c): the runtime API sends it back with the call's
+            /// final status (`POST /call-done`), and the core writes the called app's telemetry
+            /// row then. `None` from a core before G-3c.
+            #[serde(default, skip_serializing_if = "Option::is_none")]
+            ticket: Option<SignedCallTicket>,
         },
         Starting,
         OverLimit,
@@ -304,6 +311,46 @@ pub mod wire {
         fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
             f.write_str("SignedUserToken([redacted])")
         }
+    }
+
+    /// The signed ticket of one internal gateway call (card G-3c): serialized as the plain
+    /// token, never printed by `Debug`. Only the core and the runtime API see it.
+    #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+    #[serde(transparent)]
+    pub struct SignedCallTicket(pub String);
+
+    impl SignedCallTicket {
+        pub fn expose(&self) -> &str {
+            &self.0
+        }
+    }
+
+    impl std::fmt::Debug for SignedCallTicket {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str("SignedCallTicket([redacted])")
+        }
+    }
+
+    /// `POST /call-done` (card G-3c): the final status of an allowed internal gateway call, sent
+    /// by the runtime API after the called app's answer or its failure. The core writes the
+    /// call's one telemetry row from the ticket and this status.
+    #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+    pub struct ApiCallDone {
+        pub caller: Caller,
+        pub ticket: SignedCallTicket,
+        /// The status the caller got: the called app's, or the internal gateway's own (`502`
+        /// for an answer over the size cap or no answer, `504` past the deadline).
+        pub status: u16,
+    }
+
+    /// The answer of `POST /call-done`.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+    #[serde(tag = "state", rename_all = "snake_case")]
+    pub enum ApiCallDoneAnswer {
+        Recorded,
+        /// The ticket is not valid, not the caller's, already used, or the status is not an
+        /// HTTP status: nothing is written.
+        Refused,
     }
 
     /// `POST /binding-token`: mints a short-lived `app_binding` token (card B-3b).
@@ -501,6 +548,80 @@ impl Subjects {
     }
 }
 
+/// The call tickets of one tenant already used, by call ID, each until its `exp` (card G-3c).
+/// Provisional bounds, not measured (the person's rule: limits come from measurement; the
+/// implementation notes of G-3c list them).
+pub const DONE_CALLS_PER_TENANT: usize = 50_000;
+/// The used call tickets of all tenants together, at most (provisional, as above).
+pub const DONE_CALLS_MAX: usize = 200_000;
+
+/// Whether a call ticket may write its row now.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TicketUse {
+    First,
+    Again,
+    /// The set is full of live tickets: the row is not written (fail closed, logged).
+    Full,
+}
+
+/// The call tickets already used in this core process (card G-3c): so the runtime API (or
+/// whoever holds a ticket) writes at most one telemetry row per call and process. Ended
+/// tickets are dropped when a tenant or the whole set is full; a live entry is never dropped to
+/// make room.
+#[derive(Default)]
+pub struct DoneCalls {
+    by_tenant: HashMap<TenantId, HashMap<Uuid, i64>>,
+    total: usize,
+}
+
+impl DoneCalls {
+    /// Marks ticket `id` of `tenant` (valid until `exp`, Unix seconds) as used at `now`.
+    pub fn use_ticket(&mut self, tenant: TenantId, id: Uuid, exp: i64, now: i64) -> TicketUse {
+        if self
+            .by_tenant
+            .get(&tenant)
+            .is_some_and(|m| m.contains_key(&id))
+        {
+            return TicketUse::Again;
+        }
+        if self.by_tenant.get(&tenant).map_or(0, HashMap::len) >= DONE_CALLS_PER_TENANT {
+            self.drop_ended(Some(tenant), now);
+        }
+        if self.total >= DONE_CALLS_MAX {
+            self.drop_ended(None, now);
+        }
+        if self.by_tenant.get(&tenant).map_or(0, HashMap::len) >= DONE_CALLS_PER_TENANT
+            || self.total >= DONE_CALLS_MAX
+        {
+            return TicketUse::Full;
+        }
+        self.by_tenant.entry(tenant).or_default().insert(id, exp);
+        self.total += 1;
+        TicketUse::First
+    }
+
+    fn drop_ended(&mut self, only: Option<TenantId>, now: i64) {
+        let mut gone = 0;
+        self.by_tenant.retain(|t, m| {
+            if only.is_none_or(|o| o == *t) {
+                let before = m.len();
+                m.retain(|_, exp| *exp > now);
+                gone += before - m.len();
+            }
+            !m.is_empty()
+        });
+        self.total -= gone;
+    }
+
+    pub fn len(&self) -> usize {
+        self.total
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.total == 0
+    }
+}
+
 // ------------------------------------------------------------------------------- the service
 
 /// What a read found: the node, read as the app principal.
@@ -514,6 +635,7 @@ pub struct BoundNode {
 pub struct RuntimeApiService {
     s: Services,
     subjects: Arc<Mutex<Subjects>>,
+    done_calls: Arc<Mutex<DoneCalls>>,
 }
 
 /// The longest `jti` of a user token that an exchange takes (the gateway's are UUIDs).
@@ -646,6 +768,7 @@ impl RuntimeApiService {
         Self {
             s: s.clone(),
             subjects: Arc::default(),
+            done_calls: Arc::default(),
         }
     }
 
@@ -1376,7 +1499,7 @@ impl RuntimeApiService {
     }
 
     /// Checks whether the delegated user (and agent, if any) may use `target`, and returns the
-    /// user's pairwise subject for `target`.
+    /// user and the user's pairwise subject for `target`.
     async fn delegated_target_subject(
         &self,
         tenant: TenantId,
@@ -1384,7 +1507,7 @@ impl RuntimeApiService {
         target: NodeId,
         sealed_user: Uuid,
         sealed_agent: Option<Uuid>,
-    ) -> Result<Option<String>> {
+    ) -> Result<Option<(UserId, String)>> {
         let key = self.s.tenant_keys.tenant_key(tenant).await?;
         let user = UserId(open(
             &sealing_key(key.as_bytes(), caller_app, "user"),
@@ -1440,7 +1563,7 @@ impl RuntimeApiService {
                 return Ok(None);
             }
         }
-        Ok(Some(pairwise(key.as_bytes(), target, user.0)))
+        Ok(Some((user, pairwise(key.as_bytes(), target, user.0))))
     }
 
     /// Common authorization for an app-to-app API binding (`call_api` and `issue_binding_token`).
@@ -1550,8 +1673,8 @@ impl RuntimeApiService {
             return Ok(Err(ApiAuthFailure::Denied));
         }
         // Delegation check (design 9.10, max 3 hops).
-        let (on_behalf_of, chain, sealed_user, sealed_agent) = match delegation {
-            None => (None, Vec::new(), None, None),
+        let (user, on_behalf_of, chain, sealed_user, sealed_agent) = match delegation {
+            None => (None, None, Vec::new(), None, None),
             Some(d) => {
                 // A delegation that carries an agent is refused: the next app's `Ruum-User` has
                 // no place for the agent, so its scope would not reach the later hops (review of
@@ -1564,7 +1687,7 @@ impl RuntimeApiService {
                 {
                     return Ok(Err(ApiAuthFailure::Denied));
                 }
-                let Some(obo) = self
+                let Some((user, obo)) = self
                     .delegated_target_subject(c.tenant_id, c.app_id, target, d.user, d.agent)
                     .await?
                 else {
@@ -1572,7 +1695,7 @@ impl RuntimeApiService {
                 };
                 let mut next_chain = d.chain.clone();
                 next_chain.push(format!("app:{}", c.app_id.0));
-                (Some(obo), next_chain, Some(d.user), d.agent)
+                (Some(user), Some(obo), next_chain, Some(d.user), d.agent)
             }
         };
         // The `tenant` claim of the called app's `Ruum-User`: never empty (review of B-3b).
@@ -1594,6 +1717,7 @@ impl RuntimeApiService {
             tenant_slug,
             api: api_name,
             scopes: effective,
+            user,
             on_behalf_of,
             chain,
             sealed_user,
@@ -1602,12 +1726,13 @@ impl RuntimeApiService {
     }
 
     /// `POST /internal/runtime/v1/call` (card B-3b + G-3): authorizes an internal gateway call,
-    /// resolves the called app's sandbox upstream if configured, and logs the call as the calling
-    /// app in the called app's telemetry.
+    /// resolves the called app's sandbox upstream if configured, records the hop in the tenant's
+    /// audit log (no record, no call; card G-3c), and gives the runtime API the call's ticket.
+    /// The called app's telemetry row is written when the runtime API sends the ticket back with
+    /// the call's final status ([`Self::call_done`]).
     pub async fn call_api(&self, q: &ApiCallQuery) -> Result<ApiCallAnswer> {
+        use crate::apps::runtime_tokens::CallTicketClaims;
         use crate::identity::app_sign_in::wire::{UpstreamAnswer, UpstreamQuery};
-        use crate::runtime::Environment as RuntimeEnv;
-        use crate::telemetry::SourceIdentity;
         let auth = match self
             .authorize_api_binding(
                 &q.caller,
@@ -1662,28 +1787,32 @@ impl RuntimeApiService {
             return Err(Error::Internal("no user token key".into()));
         };
         let user_token = sign_app_call_user_token(key, issuer.issuer(), &q.caller, &auth)?;
-        // Record the call in the called app's telemetry attributed to the calling app (actor):
-        // metered, and the call does not pass when the record fails (review of B-3b, required
-        // change 1; Kimi review, finding 5).
-        let target_id = SourceIdentity {
-            tenant: q.caller.tenant_id,
-            app: auth.target_app_id,
-            deployment: auth.target_deployment_id,
-            environment: RuntimeEnv::Live,
-        };
-        self.s
-            .telemetry
-            .record_app_api_call(
-                target_id,
-                q.caller.app_id,
-                q.caller.principal,
-                &auth.api,
-                &auth.scopes,
-                auth.on_behalf_of.as_deref(),
-                &auth.chain,
-                "internal_gateway",
-            )
-            .await?;
+        let claims = CallTicketClaims::new(
+            issuer.issuer(),
+            &workload_of(&q.caller),
+            auth.target_app_id,
+            auth.target_deployment_id,
+            auth.api.clone(),
+            auth.scopes.clone(),
+            auth.on_behalf_of.clone(),
+            auth.chain.clone(),
+        );
+        // The hop in the tenant's audit log (design 9.10: "every hop is in the audit log"; card
+        // G-3c): one record per hop, before the call, and the call does not pass when the
+        // record fails.
+        self.audit_hop(
+            &q.caller,
+            auth.user,
+            auth.target_app_id,
+            auth.target_deployment_id,
+            &auth.api,
+            &auth.scopes,
+            &auth.chain,
+            VIA_INTERNAL_GATEWAY,
+            Some(claims.jti),
+        )
+        .await?;
+        let ticket = issuer.sign_call_ticket(&claims)?.expose().to_string();
         Ok(ApiCallAnswer::Allowed {
             target_app_id: auth.target_app_id,
             target_deployment_id: auth.target_deployment_id,
@@ -1695,7 +1824,132 @@ impl RuntimeApiService {
             upstream_url,
             sandbox: auth.target_sandbox,
             user_token: Some(SignedUserToken(user_token)),
+            ticket: Some(SignedCallTicket(ticket)),
         })
+    }
+
+    /// `POST /internal/runtime/v1/call-done` (card G-3c): writes the called app's telemetry row
+    /// of an internal gateway call with the call's final status, after the called app answered
+    /// or failed. One row per call: the values come from the ticket the core signed in
+    /// [`Self::call_api`] (only the status from the runtime API), the ticket must be the
+    /// caller's own and live, and each ticket writes once in this process. The row is metered
+    /// as before (review of B-3b, required change 1): a refused meter or a failed write is an
+    /// error.
+    pub async fn call_done(&self, q: &ApiCallDone) -> Result<ApiCallDoneAnswer> {
+        use crate::runtime::Environment as RuntimeEnv;
+        use crate::telemetry::SourceIdentity;
+        let Some(issuer) = &self.s.workload_tokens else {
+            return Ok(ApiCallDoneAnswer::Refused);
+        };
+        let t = match issuer.verify_call_ticket(q.ticket.expose()) {
+            Ok(t) => t,
+            Err(e) => {
+                tracing::warn!(target: "ruum::runtime_api", reason = %e, "a call ticket was refused");
+                return Ok(ApiCallDoneAnswer::Refused);
+            }
+        };
+        if !same_caller(&caller_of(&t.caller), &q.caller) || !(100..=599).contains(&q.status) {
+            tracing::warn!(
+                target: "ruum::runtime_api",
+                "a call ticket was refused: another caller, or not an HTTP status"
+            );
+            return Ok(ApiCallDoneAnswer::Refused);
+        }
+        let first = self
+            .done_calls
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .use_ticket(
+                q.caller.tenant_id,
+                t.id,
+                t.exp,
+                crate::now().unix_timestamp(),
+            );
+        match first {
+            TicketUse::First => {}
+            TicketUse::Again => {
+                tracing::warn!(target: "ruum::runtime_api", "a call ticket was used again");
+                return Ok(ApiCallDoneAnswer::Refused);
+            }
+            TicketUse::Full => {
+                tracing::error!(
+                    target: "ruum::runtime_api",
+                    tenant = %q.caller.tenant_id,
+                    "a call's telemetry row was not written: the used-ticket set is full"
+                );
+                return Ok(ApiCallDoneAnswer::Refused);
+            }
+        }
+        let target_id = SourceIdentity {
+            tenant: q.caller.tenant_id,
+            app: t.target_app,
+            deployment: t.target_deployment,
+            environment: RuntimeEnv::Live,
+        };
+        self.s
+            .telemetry
+            .record_app_api_call(
+                target_id,
+                q.caller.app_id,
+                q.caller.principal,
+                &t.api,
+                &t.scopes,
+                t.on_behalf_of.as_deref(),
+                &t.chain,
+                VIA_INTERNAL_GATEWAY,
+                Some(q.status),
+            )
+            .await?;
+        Ok(ApiCallDoneAnswer::Recorded)
+    }
+
+    /// Records one app-to-app hop in the tenant's audit log (design 9.10, card G-3c): the
+    /// calling app principal is the actor (with the user it acts for, when delegated), the
+    /// called app the target. `data` names the calling app, its deployment and environment,
+    /// the called deployment, the API and scopes, the chain, the path (`via`) and the call ID.
+    /// No request or answer body, no header and no token.
+    #[allow(clippy::too_many_arguments)]
+    async fn audit_hop(
+        &self,
+        caller: &Caller,
+        user: Option<UserId>,
+        target_app: NodeId,
+        target_deployment: Uuid,
+        api: &str,
+        scopes: &[String],
+        chain: &[String],
+        via: &str,
+        call: Option<Uuid>,
+    ) -> Result<()> {
+        let ctx = Context {
+            tenant: caller.tenant_id,
+            actor: Actor {
+                actor: PrincipalRef {
+                    kind: PrincipalKind::App,
+                    id: PrincipalId(caller.principal),
+                },
+                on_behalf_of: user,
+            },
+            scope: None,
+            idempotency_key: None,
+        };
+        let mut data = serde_json::json!({
+            "caller_app": caller.app_id.to_string(),
+            "caller_deployment": caller.deployment_id.to_string(),
+            "caller_environment": caller.environment.as_str(),
+            "target_deployment": target_deployment.to_string(),
+            "api": api,
+            "scopes": scopes,
+            "chain": chain,
+            "via": via,
+        });
+        if let Some(call) = call {
+            data["call"] = serde_json::Value::String(call.to_string());
+        }
+        let entry = crate::audit::NewAuditEntry::new(crate::audit::events::actions::APP_API_CALL)
+            .target("app", target_app)
+            .data(data);
+        self.s.audit.record(&ctx, entry).await
     }
 
     /// `POST /internal/runtime/v1/binding-token` (card B-3b): mints a short-lived (`60 s`)
@@ -1838,14 +2092,33 @@ impl RuntimeApiService {
                     )
                     .await?
                 {
-                    Some(obo) => Some(obo),
+                    Some(found) => Some(found),
                     None => return Ok(AppBindingAnswer::Forbidden),
                 }
             }
         };
-        // Metered, and the call does not pass when the record fails (review of B-3b, required
-        // change 1; Kimi review, finding 5). A WebSocket recheck is the same call: no new row.
+        let (user, on_behalf_of) = match on_behalf_of {
+            Some((user, obo)) => (Some(user), Some(obo)),
+            None => (None, None),
+        };
+        // The hop in the tenant's audit log (design 9.10, card G-3c), then the called app's
+        // telemetry row: metered, and the call does not pass when either record fails (review
+        // of B-3b, required change 1; Kimi review, finding 5). A WebSocket recheck is the same
+        // call: no new record or row. The app gateway sends no final status back, so this row
+        // has none (backlog T-255).
         if !recheck {
+            self.audit_hop(
+                &caller,
+                user,
+                target_app,
+                target_dep.id,
+                &bt.api,
+                &bt.scopes,
+                &bt.chain,
+                VIA_GATEWAY,
+                None,
+            )
+            .await?;
             let target_id = SourceIdentity {
                 tenant,
                 app: target_app,
@@ -1862,7 +2135,8 @@ impl RuntimeApiService {
                     &bt.scopes,
                     on_behalf_of.as_deref(),
                     &bt.chain,
-                    "gateway",
+                    VIA_GATEWAY,
+                    None,
                 )
                 .await?;
         }
@@ -1877,6 +2151,11 @@ impl RuntimeApiService {
         }))
     }
 }
+
+/// The path of an app-to-app call (`ruum.source` of its telemetry row, `data.via` of its audit
+/// record): the internal gateway, or the app gateway with an `app_binding` token.
+pub const VIA_INTERNAL_GATEWAY: &str = "internal_gateway";
+pub const VIA_GATEWAY: &str = "gateway";
 
 enum ApiAuthFailure {
     Gone,
@@ -1969,6 +2248,8 @@ struct AuthorizedApiBinding {
     tenant_slug: String,
     api: String,
     scopes: Vec<String>,
+    /// The delegated user (platform ID), for the audit log only; never sent to an app.
+    user: Option<UserId>,
     on_behalf_of: Option<String>,
     chain: Vec<String>,
     sealed_user: Option<Uuid>,

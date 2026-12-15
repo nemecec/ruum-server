@@ -93,6 +93,13 @@ pub struct Seeds {
     count: u64,
 }
 
+/// Wraps the core's audit log (a world whose audit log fails for some entries; card G-3c).
+pub type WrapAudit = Arc<
+    dyn Fn(Arc<dyn ruum_core::audit::AuditLog>) -> Arc<dyn ruum_core::audit::AuditLog>
+        + Send
+        + Sync,
+>;
+
 /// Options of a world.
 #[derive(Clone, Default)]
 pub struct Opts {
@@ -166,9 +173,17 @@ impl World {
     }
 
     pub async fn with(opts: Opts) -> WorldResult<World> {
+        Self::with_audit(opts, None).await
+    }
+
+    /// A world whose core's audit log is `audit` around the in-memory one (card G-3c).
+    pub async fn with_audit(opts: Opts, audit: Option<WrapAudit>) -> WorldResult<World> {
         let issuer = Arc::new(WorkloadTokenIssuer::generate(ISSUER));
         let mut state = AppState::in_memory();
         state.services.workload_tokens = Some(issuer.clone());
+        if let Some(wrap) = &audit {
+            state.services.audit = wrap(state.services.audit.clone());
+        }
         // The gateway's user-token key, held by the core: it signs the `Ruum-User` of internal
         // gateway calls (review of B-3b, required change 3).
         let user_seed = ruum_core::identity::secret::random_bytes();

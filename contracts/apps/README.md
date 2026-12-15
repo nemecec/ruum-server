@@ -13,6 +13,7 @@ sides of an app:
 | `runtime.openapi.yaml` | A **running app** and the platform, at `http://ruum.internal` inside the sandbox: who the app is, the holders of an app role, the token exchange to act for the signed-in user, reads of bound files, publishing events. |
 | `user-token.schema.json` | The claims of the `Ruum-User` token that the gateway adds to every request (design 9.4: the design calls the header `Platform-User`). The same token format identifies calls from other apps and partners. |
 | `delegated-token.schema.json` | The claims of the token that `exchangeAppUserToken` returns: the app acts for the signed-in user at `ruum.internal` for 5 minutes (design 9.4). |
+| `binding-token.schema.json` | The claims of the token that `issueBindingToken` returns: the app calls an external API of another app of its tenant through the app gateway, for 60 seconds (design 9.10). |
 | `../manifests/app.schema.json` | `app.yaml`, the manifest in the deployment archive. |
 
 ## The three origins

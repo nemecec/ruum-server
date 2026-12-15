@@ -57,6 +57,11 @@ pub struct Caps {
     pub header_timeout: Duration,
     /// How long a client may take to send a whole request body.
     pub body_timeout: Duration,
+    /// The total deadline of one internal gateway call, from the request to the called app to
+    /// the end of its answer (card G-3c; at most [`crate::internal::MAX_CALL_DEADLINE`]).
+    pub call_deadline: Duration,
+    /// The largest answer body of a called app that the internal gateway passes on (card G-3c).
+    pub call_response_bytes: usize,
 }
 
 impl Default for Caps {
@@ -73,6 +78,8 @@ impl Default for Caps {
             connections_per_tenant: 512,
             header_timeout: Duration::from_secs(10),
             body_timeout: Duration::from_secs(10),
+            call_deadline: crate::internal::CALL_DEADLINE,
+            call_response_bytes: crate::internal::MAX_CALL_RESPONSE_BYTES,
         }
     }
 }

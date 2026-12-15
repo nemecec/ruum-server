@@ -7,8 +7,8 @@
 //! 2. Asks the core (`POST /internal/runtime/v1/call`) to verify the active API binding, the
 //!    called app's live manifest and SpiceDB `app_api_scope#call` tuples, any delegation chain
 //!    (at most 3 hops), the caller's rate (`429`), and the called app's sandbox upstream, to
-//!    record the call in the called app's telemetry attributed to the calling app (metered; no
-//!    record, no call), and to sign the call's `Ruum-User`.
+//!    record the hop in the tenant's audit log (no record, no call; card G-3c), to sign the
+//!    call's `Ruum-User`, and to give the call's ticket.
 //! 3. Strips `Authorization`, every `ruum-*`/`ruum_*` header, `X-Forwarded-*`, `Forwarded`,
 //!    `X-Real-IP`, `Cookie`, `Host`, hop-by-hop headers and headers named in `Connection`.
 //! 4. Attaches the core's short-lived (`60 s`) `Ruum-User` JWT (`actor: app`,
@@ -17,7 +17,13 @@
 //!    this binary, which takes requests from sandbox code, holds no private key (review of
 //!    B-3b, required change 3; decision 0006-1).
 //! 5. Forwards the request directly to the called app's resolved upstream (no redirects, no
-//!    proxy from the environment) and returns the cleaned response.
+//!    proxy from the environment) and returns the cleaned response: without `Set-Cookie`,
+//!    `ruum-*`/`ruum_*` and hop-by-hop headers (card G-3c). The whole call, from the request to
+//!    the called app to the end of its answer, has a deadline (`504`), and the answer a size
+//!    cap (`502`); the answer is read whole before the caller gets it, so either error reaches
+//!    the caller as a clear error, and the connection to the called app is dropped (closed).
+//! 6. Sends the call's final status with its ticket to the core (`POST .../call-done`), which
+//!    writes the called app's one telemetry row of the call (card G-3c).
 
 use crate::RuntimeApi;
 use crate::api::{self, ApiError};
@@ -27,7 +33,9 @@ use axum::http::{HeaderMap, HeaderName, HeaderValue, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use futures::StreamExt;
 use ruum_core::NodeId;
-use ruum_core::apps::runtime_api::wire::{ApiCallAnswer, ApiCallQuery};
+use ruum_core::apps::runtime_api::wire::{
+    ApiCallAnswer, ApiCallDone, ApiCallDoneAnswer, ApiCallQuery, SignedUserToken,
+};
 use std::collections::HashMap;
 use std::net::SocketAddr;
 use std::sync::{Arc, RwLock};
@@ -36,8 +44,16 @@ use uuid::Uuid;
 
 /// Maximum request body size forwarded through the internal gateway (10 MiB).
 pub const MAX_CALL_BODY_BYTES: usize = 10 * 1024 * 1024;
-/// Timeout waiting for the called app's response headers.
-const UPSTREAM_FIRST_BYTE_TIMEOUT: Duration = Duration::from_secs(30);
+/// The largest answer body of a called app (card G-3c): 10 MiB, as the request. PROVISIONAL,
+/// not measured (the person's rule: limits come from measurement); `Caps::call_response_bytes`.
+pub const MAX_CALL_RESPONSE_BYTES: usize = 10 * 1024 * 1024;
+/// The total deadline of one call (card G-3c): 30 s from the request to the called app to the
+/// end of its answer (before G-3c: 30 s to the first byte only). PROVISIONAL, not measured;
+/// `Caps::call_deadline`.
+pub const CALL_DEADLINE: Duration = Duration::from_secs(30);
+/// The longest deadline a setting can give: the call's ticket must still be live when the
+/// status goes back to the core (`CALL_TICKET_SECONDS`, 120 s, also covers the request body).
+pub const MAX_CALL_DEADLINE: Duration = Duration::from_secs(60);
 
 /// Hop-by-hop headers (RFC 9110 section 7.6.1 plus legacy `Proxy-Connection`).
 pub const HOP_BY_HOP: &[&str] = &[
@@ -170,7 +186,18 @@ pub fn clean_request_headers(headers: &HeaderMap) -> HeaderMap {
     out
 }
 
-fn clean_response_headers(headers: &HeaderMap) -> HeaderMap {
+/// Whether a header of the called app's answer never reaches the caller (card G-3c): cookies
+/// (the caller is another app, never a browser), the platform's `ruum-*`/`ruum_*` names,
+/// `Content-Length` (set again from the body) and hop-by-hop headers.
+fn dropped_response_header(name: &str) -> bool {
+    name.starts_with("ruum-")
+        || name.starts_with("ruum_")
+        || matches!(name, "set-cookie" | "set-cookie2" | "content-length")
+        || HOP_BY_HOP.contains(&name)
+}
+
+/// Removes cookies, platform headers and hop-by-hop headers from the called app's answer.
+pub fn clean_response_headers(headers: &HeaderMap) -> HeaderMap {
     let listed: Vec<String> = headers
         .get_all(header::CONNECTION)
         .iter()
@@ -182,7 +209,7 @@ fn clean_response_headers(headers: &HeaderMap) -> HeaderMap {
     let mut out = HeaderMap::new();
     for (name, value) in headers {
         let n = name.as_str();
-        if HOP_BY_HOP.contains(&n) || listed.iter().any(|l| l == n) || n == "content-length" {
+        if dropped_response_header(n) || listed.iter().any(|l| l == n) {
             continue;
         }
         out.append(name.clone(), value.clone());
@@ -292,14 +319,15 @@ async fn handle_inner(
         .await
         .map_err(api::core_failed)?;
 
-    let (target_app_id, resolved_api, upstream_url, user_token) = match answer {
+    let (target_app_id, resolved_api, upstream_url, user_token, ticket) = match answer {
         ApiCallAnswer::Allowed {
             target_app_id,
             api,
             upstream_url,
             user_token,
+            ticket,
             ..
-        } => (target_app_id, api, upstream_url, user_token),
+        } => (target_app_id, api, upstream_url, user_token, ticket),
         ApiCallAnswer::RateLimited { retry_after } => {
             let mut e = ApiError::new(
                 StatusCode::TOO_MANY_REQUESTS,
@@ -342,7 +370,89 @@ async fn handle_inner(
         }
     };
 
-    let Some(base_upstream) = rt.upstreams.get(target_app_id).or(upstream_url) else {
+    let call = Allowed {
+        target_app_id,
+        upstream_url,
+        user_token,
+    };
+    let result = forward(&rt, &a, parts, body, call).await;
+    let status = match &result {
+        Ok(r) => r.status(),
+        Err(e) => e.status,
+    };
+    // The call's one telemetry row, with its final status (card G-3c). The caller's answer is
+    // already decided: a failure here is logged, never sent to the caller.
+    match ticket {
+        Some(ticket) => {
+            let done = ApiCallDone {
+                caller: a.caller.clone(),
+                ticket,
+                status: status.as_u16(),
+            };
+            match rt.core.call_done(&a.token, &done).await {
+                Ok(ApiCallDoneAnswer::Recorded) => {}
+                Ok(ApiCallDoneAnswer::Refused) => tracing::warn!(
+                    target: "ruum::runtime_api",
+                    tenant = %a.caller.tenant_id,
+                    target_app = %target_app_id,
+                    "the core refused the status of an internal gateway call"
+                ),
+                Err(e) => tracing::warn!(
+                    target: "ruum::runtime_api",
+                    tenant = %a.caller.tenant_id,
+                    target_app = %target_app_id,
+                    error = %e,
+                    "the status of an internal gateway call was not recorded"
+                ),
+            }
+        }
+        None => tracing::warn!(
+            target: "ruum::runtime_api",
+            tenant = %a.caller.tenant_id,
+            target_app = %target_app_id,
+            "the core sent no call ticket: the call's status is not recorded"
+        ),
+    }
+    tracing::info!(
+        target: "ruum::runtime_api",
+        tenant = %a.caller.tenant_id,
+        caller_app = %a.caller.app_id,
+        caller_principal = %a.caller.principal,
+        target_app = %target_app_id,
+        api = %resolved_api,
+        status = status.as_u16(),
+        "internal gateway app API call ended"
+    );
+    result
+}
+
+/// What the core allowed for one call.
+struct Allowed {
+    target_app_id: NodeId,
+    upstream_url: Option<String>,
+    user_token: Option<SignedUserToken>,
+}
+
+/// Why the called app's answer did not reach the caller (card G-3c).
+enum Upstream {
+    /// No answer: the connection or the request failed.
+    Failed(reqwest::Error),
+    /// The answer body is over the cap.
+    TooLarge,
+    /// The answer broke off while it was read.
+    Broken,
+}
+
+/// Reads the caller's body, sends the call to the called app and reads its whole answer within
+/// the call's deadline and size cap (card G-3c).
+async fn forward(
+    rt: &Arc<RuntimeApi>,
+    a: &api::Authed,
+    parts: axum::http::request::Parts,
+    body: Body,
+    call: Allowed,
+) -> Result<Response, ApiError> {
+    let Some(base_upstream) = rt.upstreams.get(call.target_app_id).or(call.upstream_url) else {
         return Err(ApiError::new(
             StatusCode::BAD_GATEWAY,
             "unavailable",
@@ -351,7 +461,7 @@ async fn handle_inner(
     };
 
     // The core signs the `Ruum-User`; a core without the key answers no token (fail closed).
-    let Some(user_token) = user_token else {
+    let Some(user_token) = call.user_token else {
         tracing::error!(
             target: "ruum::runtime_api",
             "internal gateway refused call: the core sent no Ruum-User"
@@ -361,6 +471,11 @@ async fn handle_inner(
 
     let req_bytes =
         api::capped_body(body, MAX_CALL_BODY_BYTES, rt.config.caps.body_timeout).await?;
+    let path_and_query = parts
+        .uri
+        .path_and_query()
+        .map(|pq| pq.as_str())
+        .unwrap_or("/");
     let traceparent = next_traceparent(&parts.headers);
     let request_id = Uuid::now_v7();
 
@@ -384,60 +499,105 @@ async fn handle_inner(
         upstream_req = upstream_req.body(req_bytes);
     }
 
-    let up = match tokio::time::timeout(UPSTREAM_FIRST_BYTE_TIMEOUT, upstream_req.send()).await {
-        Ok(Ok(r)) => r,
-        Ok(Err(e)) if e.is_timeout() => {
-            return Err(ApiError::new(
-                StatusCode::GATEWAY_TIMEOUT,
-                "unavailable",
-                "the called app timed out",
-            ));
+    let deadline = rt.config.caps.call_deadline.min(MAX_CALL_DEADLINE);
+    let cap = rt.config.caps.call_response_bytes;
+    // The request, the answer's head and its whole body, within one deadline. When the future
+    // ends early (over the cap, past the deadline), the answer is dropped before its end, so
+    // the connection to the called app is closed and never reused.
+    let exchange = async {
+        let up = upstream_req.send().await.map_err(Upstream::Failed)?;
+        if up.content_length().is_some_and(|n| n > cap as u64) {
+            return Err(Upstream::TooLarge);
         }
-        Ok(Err(e)) => {
+        let status = up.status();
+        let headers = clean_response_headers(up.headers());
+        let mut body = Vec::new();
+        let mut stream = up.bytes_stream();
+        while let Some(chunk) = stream.next().await {
+            let chunk = chunk.map_err(|_| Upstream::Broken)?;
+            if body.len() + chunk.len() > cap {
+                return Err(Upstream::TooLarge);
+            }
+            body.extend_from_slice(&chunk);
+        }
+        Ok((status, headers, body))
+    };
+    let (status, resp_headers, resp_body) = match tokio::time::timeout(deadline, exchange).await {
+        Ok(Ok(answer)) => answer,
+        Ok(Err(Upstream::TooLarge)) => {
             tracing::warn!(
                 target: "ruum::runtime_api",
                 tenant = %a.caller.tenant_id,
                 caller_app = %a.caller.app_id,
-                target_app = %target_app_id,
+                target_app = %call.target_app_id,
+                cap,
+                "internal gateway refused an answer over the size cap"
+            );
+            return Err(ApiError::new(
+                StatusCode::BAD_GATEWAY,
+                "response_too_large",
+                format!("the called app's answer is larger than {cap} bytes"),
+            ));
+        }
+        Ok(Err(Upstream::Failed(e))) => {
+            let timed_out = e.is_timeout();
+            tracing::warn!(
+                target: "ruum::runtime_api",
+                tenant = %a.caller.tenant_id,
+                caller_app = %a.caller.app_id,
+                target_app = %call.target_app_id,
                 error = %e.without_url(),
                 "internal gateway upstream call failed"
             );
+            if timed_out {
+                return Err(call_timed_out(deadline));
+            }
             return Err(ApiError::new(
                 StatusCode::BAD_GATEWAY,
                 "unavailable",
                 "the called app did not answer",
             ));
         }
-        Err(_) => {
+        Ok(Err(Upstream::Broken)) => {
             return Err(ApiError::new(
-                StatusCode::GATEWAY_TIMEOUT,
+                StatusCode::BAD_GATEWAY,
                 "unavailable",
-                "the called app timed out",
+                "the called app's answer broke off",
             ));
+        }
+        Err(_) => {
+            tracing::warn!(
+                target: "ruum::runtime_api",
+                tenant = %a.caller.tenant_id,
+                caller_app = %a.caller.app_id,
+                target_app = %call.target_app_id,
+                deadline_ms = deadline.as_millis() as u64,
+                "internal gateway call passed its deadline"
+            );
+            return Err(call_timed_out(deadline));
         }
     };
 
-    let status = up.status();
-    let resp_headers = clean_response_headers(up.headers());
-    let stream = up
-        .bytes_stream()
-        .map(|chunk| chunk.map_err(|e| std::io::Error::other(e.without_url())));
-    let mut resp = Response::new(Body::from_stream(stream));
+    let mut resp = Response::new(Body::from(resp_body));
     *resp.status_mut() = status;
     *resp.headers_mut() = resp_headers;
-
-    tracing::info!(
+    tracing::debug!(
         target: "ruum::runtime_api",
-        tenant = %a.caller.tenant_id,
-        caller_app = %a.caller.app_id,
-        caller_principal = %a.caller.principal,
-        target_app = %target_app_id,
-        api = %resolved_api,
-        status = status.as_u16(),
         request_id = %request_id,
         "internal gateway forwarded app API call"
     );
     Ok(resp)
+}
+
+fn call_timed_out(deadline: Duration) -> ApiError {
+    ApiError::new(
+        StatusCode::GATEWAY_TIMEOUT,
+        "upstream_timeout",
+        format!(
+            "the called app did not answer within {} ms",
+            deadline.as_millis()
+        ),
+    )
 }
 
 #[cfg(test)]
@@ -525,6 +685,63 @@ mod tests {
         assert_eq!(
             cleaned.get("x-app-header").and_then(|v| v.to_str().ok()),
             Some("kept")
+        );
+    }
+
+    /// Card G-3c: the called app's cookies and `ruum-*`/`ruum_*` headers never reach the
+    /// caller; its own headers do.
+    #[test]
+    fn clean_response_strips_cookies_and_platform_headers() {
+        let mut h = HeaderMap::new();
+        h.append(header::SET_COOKIE, HeaderValue::from_static("session=abc"));
+        h.append(header::SET_COOKIE, HeaderValue::from_static("other=def"));
+        h.insert(
+            HeaderName::from_static("set-cookie2"),
+            HeaderValue::from_static("legacy=1"),
+        );
+        h.insert(
+            HeaderName::from_static("ruum-user"),
+            HeaderValue::from_static("a-token"),
+        );
+        h.insert(
+            HeaderName::from_static("ruum-request-id"),
+            HeaderValue::from_static("x"),
+        );
+        h.insert(
+            HeaderName::from_static("ruum_user"),
+            HeaderValue::from_static("underscore"),
+        );
+        h.insert(header::CONTENT_LENGTH, HeaderValue::from_static("5"));
+        h.insert(header::CONNECTION, HeaderValue::from_static("x-hop"));
+        h.insert(
+            HeaderName::from_static("x-hop"),
+            HeaderValue::from_static("gone"),
+        );
+        h.insert(
+            header::CONTENT_TYPE,
+            HeaderValue::from_static("application/json"),
+        );
+        h.insert(
+            HeaderName::from_static("x-app"),
+            HeaderValue::from_static("kept"),
+        );
+        let cleaned = clean_response_headers(&h);
+        for gone in [
+            "set-cookie",
+            "set-cookie2",
+            "ruum-user",
+            "ruum-request-id",
+            "ruum_user",
+            "content-length",
+            "connection",
+            "x-hop",
+        ] {
+            assert!(cleaned.get(gone).is_none(), "{gone} passed");
+        }
+        assert_eq!(cleaned.get("x-app").unwrap(), "kept");
+        assert_eq!(
+            cleaned.get(header::CONTENT_TYPE).unwrap(),
+            "application/json"
         );
     }
 

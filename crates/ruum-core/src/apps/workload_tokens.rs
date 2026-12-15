@@ -67,6 +67,12 @@ pub const WORKLOAD_TYP: &str = "app_workload";
 pub const DELEGATED_TYP: &str = "app_delegated";
 /// `typ` of a short-lived app-to-app API binding token (card B-3b; `POST /v1/bindings/{b}/token`).
 pub const BINDING_TYP: &str = "app_binding";
+/// `typ` of the ticket of one internal gateway call (card G-3c): the core gives it to the
+/// runtime API with an allowed call and takes it back with the call's final status. Never a
+/// credential (its own `typ` and `aud`), and never given to app code.
+pub const CALL_TICKET_TYP: &str = "app_call_ticket";
+/// `aud` of a call ticket: only the core reads it.
+pub const CALL_TICKET_AUDIENCE: &str = "ruum.core";
 /// `aud` of workload and delegated tokens.
 pub const INTERNAL_AUDIENCE: &str = "ruum.internal";
 /// How long a workload token lives (the contract: 15 minutes).
@@ -345,6 +351,30 @@ impl WorkloadTokenIssuer {
             ));
         };
         crate::apps::runtime_tokens::verify_binding_token(token, keys, &self.issuer)
+    }
+
+    /// Signs the ticket of one internal gateway call (`typ: app_call_ticket`, card G-3c).
+    pub fn sign_call_ticket(
+        &self,
+        claims: &crate::apps::runtime_tokens::CallTicketClaims,
+    ) -> Result<SecretValue> {
+        self.key.sign(claims).map(SecretValue::new)
+    }
+
+    /// Verifies the ticket of one internal gateway call (`typ: app_call_ticket`, card G-3c).
+    pub fn verify_call_ticket(
+        &self,
+        token: &str,
+    ) -> std::result::Result<
+        crate::apps::runtime_tokens::CallTicket,
+        crate::apps::runtime_tokens::TokenError,
+    > {
+        let Some(keys) = &self.keys else {
+            return Err(crate::apps::runtime_tokens::TokenError(
+                "the issuer has no key set".into(),
+            ));
+        };
+        crate::apps::runtime_tokens::verify_call_ticket(token, keys, &self.issuer)
     }
 
     /// Checks a workload token, or (when `delegated`) also a delegated token, of this issuer.

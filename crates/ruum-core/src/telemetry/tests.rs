@@ -1274,6 +1274,7 @@ async fn app_call_records_are_metered_and_fail_closed() {
         None,
         &[],
         "internal_gateway",
+        Some(200),
     )
     .await
     .unwrap();
@@ -1312,6 +1313,7 @@ async fn app_call_records_are_metered_and_fail_closed() {
             None,
             &[],
             "gateway",
+            None,
         )
         .await;
     assert!(r.is_err(), "a failing meter must refuse the call");
