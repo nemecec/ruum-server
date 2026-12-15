@@ -54,6 +54,13 @@ pub const CALL_DEADLINE: Duration = Duration::from_secs(30);
 /// The longest deadline a setting can give: the call's ticket must still be live when the
 /// status goes back to the core (`CALL_TICKET_SECONDS`, 120 s, also covers the request body).
 pub const MAX_CALL_DEADLINE: Duration = Duration::from_secs(60);
+/// The call body bytes (requests and answers) the internal gateway holds for one tenant at a
+/// time (review of G-3c finding 4): 64 MiB, three calls at both caps. PROVISIONAL, not measured;
+/// `Caps::held_bytes_per_tenant`.
+pub const HELD_BYTES_PER_TENANT: usize = 64 * 1024 * 1024;
+/// The call body bytes the internal gateway holds in all at a time: 512 MiB, eight tenants at
+/// their budget. PROVISIONAL, not measured; `Caps::held_bytes_global`.
+pub const HELD_BYTES_GLOBAL: usize = 512 * 1024 * 1024;
 
 /// Hop-by-hop headers (RFC 9110 section 7.6.1 plus legacy `Proxy-Connection`).
 pub const HOP_BY_HOP: &[&str] = &[
@@ -314,6 +321,7 @@ async fn handle_inner(
                 binding: binding.clone(),
                 api: api.clone(),
                 delegation: a.delegation(),
+                status_after: true,
             },
         )
         .await
@@ -380,39 +388,42 @@ async fn handle_inner(
         Ok(r) => r.status(),
         Err(e) => e.status,
     };
-    // The call's one telemetry row, with its final status (card G-3c). The caller's answer is
-    // already decided: a failure here is logged, never sent to the caller.
-    match ticket {
+    // The call's one telemetry row, with its final status (card G-3c). The answer is held
+    // until the row is written: when it cannot be written, the caller gets `503` in place of
+    // the answer (fail closed, as the row before the call was; review of G-3c finding 2).
+    let result = match ticket {
         Some(ticket) => {
             let done = ApiCallDone {
                 caller: a.caller.clone(),
                 ticket,
                 status: status.as_u16(),
             };
-            match rt.core.call_done(&a.token, &done).await {
-                Ok(ApiCallDoneAnswer::Recorded) => {}
-                Ok(ApiCallDoneAnswer::Refused) => tracing::warn!(
-                    target: "ruum::runtime_api",
-                    tenant = %a.caller.tenant_id,
-                    target_app = %target_app_id,
-                    "the core refused the status of an internal gateway call"
-                ),
-                Err(e) => tracing::warn!(
-                    target: "ruum::runtime_api",
-                    tenant = %a.caller.tenant_id,
-                    target_app = %target_app_id,
-                    error = %e,
-                    "the status of an internal gateway call was not recorded"
-                ),
+            if record_status(&rt, &a, &done, target_app_id).await {
+                result
+            } else {
+                Err(ApiError::new(
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    "unavailable",
+                    "the called app answered, but the platform could not record the call; \
+                     its effect in the called app is unknown",
+                ))
             }
         }
-        None => tracing::warn!(
-            target: "ruum::runtime_api",
-            tenant = %a.caller.tenant_id,
-            target_app = %target_app_id,
-            "the core sent no call ticket: the call's status is not recorded"
-        ),
-    }
+        None => {
+            // A core of an earlier release wrote the row before the call (rolling deploy).
+            tracing::warn!(
+                target: "ruum::runtime_api",
+                tenant = %a.caller.tenant_id,
+                target_app = %target_app_id,
+                "the core sent no call ticket: the call's status is not recorded"
+            );
+            result
+        }
+    };
+    let status = match &result {
+        Ok(r) => r.status(),
+        Err(e) => e.status,
+    };
     tracing::info!(
         target: "ruum::runtime_api",
         tenant = %a.caller.tenant_id,
@@ -424,6 +435,41 @@ async fn handle_inner(
         "internal gateway app API call ended"
     );
     result
+}
+
+/// How often the runtime API sends a call's status to the core before it gives up.
+const CALL_DONE_TRIES: usize = 2;
+
+/// Sends the call's final status with its ticket to the core; whether the core wrote the row.
+/// A failed write is tried again (the core gives the ticket's claim up when its write fails).
+async fn record_status(
+    rt: &Arc<RuntimeApi>,
+    a: &api::Authed,
+    done: &ApiCallDone,
+    target_app_id: NodeId,
+) -> bool {
+    for _ in 0..CALL_DONE_TRIES {
+        match rt.core.call_done(&a.token, done).await {
+            Ok(ApiCallDoneAnswer::Recorded) => return true,
+            Ok(ApiCallDoneAnswer::Refused) => {
+                tracing::error!(
+                    target: "ruum::runtime_api",
+                    tenant = %a.caller.tenant_id,
+                    target_app = %target_app_id,
+                    "the core refused the status of an internal gateway call"
+                );
+                return false;
+            }
+            Err(e) => tracing::warn!(
+                target: "ruum::runtime_api",
+                tenant = %a.caller.tenant_id,
+                target_app = %target_app_id,
+                error = %e,
+                "the status of an internal gateway call was not recorded"
+            ),
+        }
+    }
+    false
 }
 
 /// What the core allowed for one call.
@@ -441,6 +487,26 @@ enum Upstream {
     TooLarge,
     /// The answer broke off while it was read.
     Broken,
+    /// The tenant's or the global budget of held call bodies is spent.
+    Busy(crate::limits::Refused),
+}
+
+/// The tenant's or the global budget of held call bodies is spent (`503`, try again).
+fn bodies_busy(a: &api::Authed, which: crate::limits::Refused) -> ApiError {
+    tracing::warn!(
+        target: "ruum::runtime_api",
+        tenant = %a.caller.tenant_id,
+        caller_app = %a.caller.app_id,
+        budget = which.as_str(),
+        "internal gateway refused a call: the budget of held call bodies is spent"
+    );
+    let mut e = ApiError::new(
+        StatusCode::SERVICE_UNAVAILABLE,
+        "unavailable",
+        "too many app calls carry large bodies at this time; try again",
+    );
+    e.retry_after = Some(1);
+    e
 }
 
 /// Reads the caller's body, sends the call to the called app and reads its whole answer within
@@ -471,6 +537,10 @@ async fn forward(
 
     let req_bytes =
         api::capped_body(body, MAX_CALL_BODY_BYTES, rt.config.caps.body_timeout).await?;
+    // The call's bodies count against the budgets of held bytes until its answer has gone out.
+    let mut held = rt.limiter.hold(a.caller.tenant_id);
+    held.grow(req_bytes.len())
+        .map_err(|which| bodies_busy(a, which))?;
     let path_and_query = parts
         .uri
         .path_and_query()
@@ -509,6 +579,7 @@ async fn forward(
         if up.content_length().is_some_and(|n| n > cap as u64) {
             return Err(Upstream::TooLarge);
         }
+        let held = &mut held;
         let status = up.status();
         let headers = clean_response_headers(up.headers());
         let mut body = Vec::new();
@@ -518,6 +589,7 @@ async fn forward(
             if body.len() + chunk.len() > cap {
                 return Err(Upstream::TooLarge);
             }
+            held.grow(chunk.len()).map_err(Upstream::Busy)?;
             body.extend_from_slice(&chunk);
         }
         Ok((status, headers, body))
@@ -558,6 +630,7 @@ async fn forward(
                 "the called app did not answer",
             ));
         }
+        Ok(Err(Upstream::Busy(which))) => return Err(bodies_busy(a, which)),
         Ok(Err(Upstream::Broken)) => {
             return Err(ApiError::new(
                 StatusCode::BAD_GATEWAY,
@@ -578,9 +651,24 @@ async fn forward(
         }
     };
 
-    let mut resp = Response::new(Body::from(resp_body));
+    // The held bytes are given back when the answer's body is dropped: after it went out, or
+    // when the caller went away.
+    let len = resp_body.len();
+    let chunk = bytes::Bytes::from(resp_body);
+    let out = futures::stream::iter([Ok::<_, std::convert::Infallible>(chunk)]).map(move |c| {
+        let _held = &held;
+        c
+    });
+    let mut resp = Response::new(Body::from_stream(out));
     *resp.status_mut() = status;
     *resp.headers_mut() = resp_headers;
+    if !(status.is_informational()
+        || status == StatusCode::NO_CONTENT
+        || status == StatusCode::NOT_MODIFIED)
+    {
+        resp.headers_mut()
+            .insert(header::CONTENT_LENGTH, HeaderValue::from(len));
+    }
     tracing::debug!(
         target: "ruum::runtime_api",
         request_id = %request_id,

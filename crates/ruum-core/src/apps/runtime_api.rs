@@ -248,6 +248,12 @@ pub mod wire {
         pub api: String,
         #[serde(default)]
         pub delegation: Option<Delegation>,
+        /// The runtime API sends the call's final status back with the call's ticket
+        /// (`POST /call-done`, card G-3c). A runtime API of an earlier release does not send
+        /// it: the core then writes the call's telemetry row before the call, without a status,
+        /// as before (rolling deploy, review of G-3c finding 3).
+        #[serde(default)]
+        pub status_after: bool,
     }
 
     /// The answer of `POST /call`. A wire type, made once per call: the size of `Allowed` is
@@ -548,80 +554,6 @@ impl Subjects {
     }
 }
 
-/// The call tickets of one tenant already used, by call ID, each until its `exp` (card G-3c).
-/// Provisional bounds, not measured (the person's rule: limits come from measurement; the
-/// implementation notes of G-3c list them).
-pub const DONE_CALLS_PER_TENANT: usize = 50_000;
-/// The used call tickets of all tenants together, at most (provisional, as above).
-pub const DONE_CALLS_MAX: usize = 200_000;
-
-/// Whether a call ticket may write its row now.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum TicketUse {
-    First,
-    Again,
-    /// The set is full of live tickets: the row is not written (fail closed, logged).
-    Full,
-}
-
-/// The call tickets already used in this core process (card G-3c): so the runtime API (or
-/// whoever holds a ticket) writes at most one telemetry row per call and process. Ended
-/// tickets are dropped when a tenant or the whole set is full; a live entry is never dropped to
-/// make room.
-#[derive(Default)]
-pub struct DoneCalls {
-    by_tenant: HashMap<TenantId, HashMap<Uuid, i64>>,
-    total: usize,
-}
-
-impl DoneCalls {
-    /// Marks ticket `id` of `tenant` (valid until `exp`, Unix seconds) as used at `now`.
-    pub fn use_ticket(&mut self, tenant: TenantId, id: Uuid, exp: i64, now: i64) -> TicketUse {
-        if self
-            .by_tenant
-            .get(&tenant)
-            .is_some_and(|m| m.contains_key(&id))
-        {
-            return TicketUse::Again;
-        }
-        if self.by_tenant.get(&tenant).map_or(0, HashMap::len) >= DONE_CALLS_PER_TENANT {
-            self.drop_ended(Some(tenant), now);
-        }
-        if self.total >= DONE_CALLS_MAX {
-            self.drop_ended(None, now);
-        }
-        if self.by_tenant.get(&tenant).map_or(0, HashMap::len) >= DONE_CALLS_PER_TENANT
-            || self.total >= DONE_CALLS_MAX
-        {
-            return TicketUse::Full;
-        }
-        self.by_tenant.entry(tenant).or_default().insert(id, exp);
-        self.total += 1;
-        TicketUse::First
-    }
-
-    fn drop_ended(&mut self, only: Option<TenantId>, now: i64) {
-        let mut gone = 0;
-        self.by_tenant.retain(|t, m| {
-            if only.is_none_or(|o| o == *t) {
-                let before = m.len();
-                m.retain(|_, exp| *exp > now);
-                gone += before - m.len();
-            }
-            !m.is_empty()
-        });
-        self.total -= gone;
-    }
-
-    pub fn len(&self) -> usize {
-        self.total
-    }
-
-    pub fn is_empty(&self) -> bool {
-        self.total == 0
-    }
-}
-
 // ------------------------------------------------------------------------------- the service
 
 /// What a read found: the node, read as the app principal.
@@ -635,7 +567,6 @@ pub struct BoundNode {
 pub struct RuntimeApiService {
     s: Services,
     subjects: Arc<Mutex<Subjects>>,
-    done_calls: Arc<Mutex<DoneCalls>>,
 }
 
 /// The longest `jti` of a user token that an exchange takes (the gateway's are UUIDs).
@@ -768,7 +699,6 @@ impl RuntimeApiService {
         Self {
             s: s.clone(),
             subjects: Arc::default(),
-            done_calls: Arc::default(),
         }
     }
 
@@ -1733,6 +1663,8 @@ impl RuntimeApiService {
     pub async fn call_api(&self, q: &ApiCallQuery) -> Result<ApiCallAnswer> {
         use crate::apps::runtime_tokens::CallTicketClaims;
         use crate::identity::app_sign_in::wire::{UpstreamAnswer, UpstreamQuery};
+        use crate::runtime::Environment as RuntimeEnv;
+        use crate::telemetry::SourceIdentity;
         let auth = match self
             .authorize_api_binding(
                 &q.caller,
@@ -1812,7 +1744,34 @@ impl RuntimeApiService {
             Some(claims.jti),
         )
         .await?;
-        let ticket = issuer.sign_call_ticket(&claims)?.expose().to_string();
+        let ticket = if q.status_after {
+            Some(SignedCallTicket(
+                issuer.sign_call_ticket(&claims)?.expose().to_string(),
+            ))
+        } else {
+            // A runtime API of an earlier release: the row before the call, without a status,
+            // metered, and no record, no call (review of B-3b, required change 1).
+            self.s
+                .telemetry
+                .record_app_api_call(
+                    SourceIdentity {
+                        tenant: q.caller.tenant_id,
+                        app: auth.target_app_id,
+                        deployment: auth.target_deployment_id,
+                        environment: RuntimeEnv::Live,
+                    },
+                    q.caller.app_id,
+                    q.caller.principal,
+                    &auth.api,
+                    &auth.scopes,
+                    auth.on_behalf_of.as_deref(),
+                    &auth.chain,
+                    VIA_INTERNAL_GATEWAY,
+                    None,
+                )
+                .await?;
+            None
+        };
         Ok(ApiCallAnswer::Allowed {
             target_app_id: auth.target_app_id,
             target_deployment_id: auth.target_deployment_id,
@@ -1824,7 +1783,7 @@ impl RuntimeApiService {
             upstream_url,
             sandbox: auth.target_sandbox,
             user_token: Some(SignedUserToken(user_token)),
-            ticket: Some(SignedCallTicket(ticket)),
+            ticket,
         })
     }
 
@@ -1855,38 +1814,20 @@ impl RuntimeApiService {
             );
             return Ok(ApiCallDoneAnswer::Refused);
         }
-        let first = self
-            .done_calls
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .use_ticket(
-                q.caller.tenant_id,
-                t.id,
-                t.exp,
-                crate::now().unix_timestamp(),
-            );
-        match first {
-            TicketUse::First => {}
-            TicketUse::Again => {
-                tracing::warn!(target: "ruum::runtime_api", "a call ticket was used again");
-                return Ok(ApiCallDoneAnswer::Refused);
-            }
-            TicketUse::Full => {
-                tracing::error!(
-                    target: "ruum::runtime_api",
-                    tenant = %q.caller.tenant_id,
-                    "a call's telemetry row was not written: the used-ticket set is full"
-                );
-                return Ok(ApiCallDoneAnswer::Refused);
-            }
-        }
+        // Each ticket writes once, in every core process and after a restart: the claim is a row
+        // of the shared idempotency store (review of G-3c finding 1).
+        let Some(claim) = self.first_call_done(&q.caller, t.id).await? else {
+            tracing::warn!(target: "ruum::runtime_api", "a call ticket was used again");
+            return Ok(ApiCallDoneAnswer::Refused);
+        };
         let target_id = SourceIdentity {
             tenant: q.caller.tenant_id,
             app: t.target_app,
             deployment: t.target_deployment,
             environment: RuntimeEnv::Live,
         };
-        self.s
+        let written = self
+            .s
             .telemetry
             .record_app_api_call(
                 target_id,
@@ -1899,8 +1840,45 @@ impl RuntimeApiService {
                 VIA_INTERNAL_GATEWAY,
                 Some(q.status),
             )
-            .await?;
+            .await;
+        if let Err(e) = written {
+            // The claim is given up, so the runtime API's retry writes the row (review of G-3c
+            // finding 2); the error goes back to it.
+            if let Err(a) = self.s.idempotency.abandon(&claim).await {
+                tracing::error!(
+                    target: "ruum::runtime_api",
+                    error = %a,
+                    "the claim of a call ticket was not given up after a failed write"
+                );
+            }
+            return Err(e);
+        }
         Ok(ApiCallDoneAnswer::Recorded)
+    }
+
+    /// Claims call ticket `id` of `caller` in the shared idempotency store (as
+    /// [`Self::first_exchange`] claims an exchange): the key, or `None` when the ticket was
+    /// claimed before or its first use still runs. The key stays for
+    /// [`crate::identity::idempotency::KEY_HOURS`], far longer than a ticket lives.
+    async fn first_call_done(
+        &self,
+        c: &Caller,
+        id: Uuid,
+    ) -> Result<Option<crate::identity::idempotency::KeyRef>> {
+        use crate::identity::idempotency::{Begin, KeyRef, request_hash};
+        let key = KeyRef {
+            tenant: c.tenant_id,
+            actor: c.app_id.0,
+            key: format!("runtime-call-done:{id}"),
+        };
+        let path = format!("{}/call-done", wire::PREFIX);
+        let hash = request_hash("POST", &path, None, id.as_bytes());
+        match self.s.idempotency.begin(&key, "POST", &path, hash).await {
+            Ok(Begin::Fresh) => Ok(Some(key)),
+            // Used before, or its first use still runs.
+            Ok(Begin::Replay(_)) | Err(Error::Api(_)) => Ok(None),
+            Err(e) => Err(e),
+        }
     }
 
     /// Records one app-to-app hop in the tenant's audit log (design 9.10, card G-3c): the
