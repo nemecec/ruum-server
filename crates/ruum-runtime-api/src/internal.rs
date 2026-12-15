@@ -321,7 +321,7 @@ async fn handle_inner(
                 binding: binding.clone(),
                 api: api.clone(),
                 delegation: a.delegation(),
-                status_after: true,
+                status_after: rt.config.call_status_after,
             },
         )
         .await
@@ -410,13 +410,16 @@ async fn handle_inner(
             }
         }
         None => {
-            // A core of an earlier release wrote the row before the call (rolling deploy).
-            tracing::warn!(
-                target: "ruum::runtime_api",
-                tenant = %a.caller.tenant_id,
-                target_app = %target_app_id,
-                "the core sent no call ticket: the call's status is not recorded"
-            );
+            // The core wrote the row before the call: this runtime API does not send the status
+            // afterwards, or a core of an earlier release answered (rolling deploy).
+            if rt.config.call_status_after {
+                tracing::warn!(
+                    target: "ruum::runtime_api",
+                    tenant = %a.caller.tenant_id,
+                    target_app = %target_app_id,
+                    "the core sent no call ticket: the call's status is not recorded"
+                );
+            }
             result
         }
     };
@@ -441,7 +444,8 @@ async fn handle_inner(
 const CALL_DONE_TRIES: usize = 2;
 
 /// Sends the call's final status with its ticket to the core; whether the core wrote the row.
-/// A failed write is tried again (the core gives the ticket's claim up when its write fails).
+/// A request that failed is sent again: when the core had claimed the ticket, it refuses the
+/// second one, so a row is never written twice.
 async fn record_status(
     rt: &Arc<RuntimeApi>,
     a: &api::Authed,
@@ -491,6 +495,47 @@ enum Upstream {
     Busy(crate::limits::Refused),
 }
 
+/// Reads the caller's request body (at most [`MAX_CALL_BODY_BYTES`], within `deadline`), each
+/// chunk held in `held` before it is kept.
+async fn read_call_body(
+    body: Body,
+    deadline: Duration,
+    held: &mut crate::limits::BytesHeld,
+    a: &api::Authed,
+) -> Result<bytes::Bytes, ApiError> {
+    let read = async {
+        let mut out = Vec::new();
+        let mut stream = body.into_data_stream();
+        while let Some(chunk) = stream.next().await {
+            let chunk = chunk.map_err(|_| {
+                ApiError::new(
+                    StatusCode::BAD_REQUEST,
+                    "bad_request",
+                    "the request body broke off",
+                )
+            })?;
+            if out.len() + chunk.len() > MAX_CALL_BODY_BYTES {
+                return Err(api::too_large(MAX_CALL_BODY_BYTES));
+            }
+            held.grow(chunk.len())
+                .map_err(|which| bodies_busy(a, which))?;
+            out.extend_from_slice(&chunk);
+        }
+        Ok(bytes::Bytes::from(out))
+    };
+    match tokio::time::timeout(deadline, read).await {
+        Ok(r) => r,
+        Err(_) => {
+            tracing::info!(target: "ruum::runtime_api", status = 408, "a request body was too slow");
+            Err(ApiError::new(
+                StatusCode::REQUEST_TIMEOUT,
+                "bad_request",
+                "the request body did not arrive in time",
+            ))
+        }
+    }
+}
+
 /// The tenant's or the global budget of held call bodies is spent (`503`, try again).
 fn bodies_busy(a: &api::Authed, which: crate::limits::Refused) -> ApiError {
     tracing::warn!(
@@ -535,12 +580,10 @@ async fn forward(
         return Err(api::unavailable());
     };
 
-    let req_bytes =
-        api::capped_body(body, MAX_CALL_BODY_BYTES, rt.config.caps.body_timeout).await?;
-    // The call's bodies count against the budgets of held bytes until its answer has gone out.
+    // The call's bodies count against the budgets of held bytes, chunk by chunk as they
+    // arrive, until its answer has gone out (Kimi re-check of G-3c, finding 2).
     let mut held = rt.limiter.hold(a.caller.tenant_id);
-    held.grow(req_bytes.len())
-        .map_err(|which| bodies_busy(a, which))?;
+    let req_bytes = read_call_body(body, rt.config.caps.body_timeout, &mut held, a).await?;
     let path_and_query = parts
         .uri
         .path_and_query()

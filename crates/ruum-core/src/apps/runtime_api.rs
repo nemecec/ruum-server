@@ -1816,18 +1816,20 @@ impl RuntimeApiService {
         }
         // Each ticket writes once, in every core process and after a restart: the claim is a row
         // of the shared idempotency store (review of G-3c finding 1).
-        let Some(claim) = self.first_call_done(&q.caller, t.id).await? else {
+        if !self.first_call_done(&q.caller, t.id).await? {
             tracing::warn!(target: "ruum::runtime_api", "a call ticket was used again");
             return Ok(ApiCallDoneAnswer::Refused);
-        };
+        }
         let target_id = SourceIdentity {
             tenant: q.caller.tenant_id,
             app: t.target_app,
             deployment: t.target_deployment,
             environment: RuntimeEnv::Live,
         };
-        let written = self
-            .s
+        // A failed write keeps the claim: the meter or the store may have taken the row before
+        // the error, so a second write could count the call twice (Kimi re-check of G-3c,
+        // finding 1). The runtime API then answers the caller `503` (fail closed).
+        self.s
             .telemetry
             .record_app_api_call(
                 target_id,
@@ -1840,31 +1842,15 @@ impl RuntimeApiService {
                 VIA_INTERNAL_GATEWAY,
                 Some(q.status),
             )
-            .await;
-        if let Err(e) = written {
-            // The claim is given up, so the runtime API's retry writes the row (review of G-3c
-            // finding 2); the error goes back to it.
-            if let Err(a) = self.s.idempotency.abandon(&claim).await {
-                tracing::error!(
-                    target: "ruum::runtime_api",
-                    error = %a,
-                    "the claim of a call ticket was not given up after a failed write"
-                );
-            }
-            return Err(e);
-        }
+            .await?;
         Ok(ApiCallDoneAnswer::Recorded)
     }
 
     /// Claims call ticket `id` of `caller` in the shared idempotency store (as
-    /// [`Self::first_exchange`] claims an exchange): the key, or `None` when the ticket was
-    /// claimed before or its first use still runs. The key stays for
-    /// [`crate::identity::idempotency::KEY_HOURS`], far longer than a ticket lives.
-    async fn first_call_done(
-        &self,
-        c: &Caller,
-        id: Uuid,
-    ) -> Result<Option<crate::identity::idempotency::KeyRef>> {
+    /// [`Self::first_exchange`] claims an exchange): whether this is its first use. The claim
+    /// stays for [`crate::identity::idempotency::KEY_HOURS`], far longer than a ticket lives,
+    /// and is never given up.
+    async fn first_call_done(&self, c: &Caller, id: Uuid) -> Result<bool> {
         use crate::identity::idempotency::{Begin, KeyRef, request_hash};
         let key = KeyRef {
             tenant: c.tenant_id,
@@ -1874,9 +1860,9 @@ impl RuntimeApiService {
         let path = format!("{}/call-done", wire::PREFIX);
         let hash = request_hash("POST", &path, None, id.as_bytes());
         match self.s.idempotency.begin(&key, "POST", &path, hash).await {
-            Ok(Begin::Fresh) => Ok(Some(key)),
+            Ok(Begin::Fresh) => Ok(true),
             // Used before, or its first use still runs.
-            Ok(Begin::Replay(_)) | Err(Error::Api(_)) => Ok(None),
+            Ok(Begin::Replay(_)) | Err(Error::Api(_)) => Ok(false),
             Err(e) => Err(e),
         }
     }

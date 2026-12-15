@@ -204,6 +204,8 @@ impl World {
             UserTokenSigner::from_seed(ISSUER, user_seed).map_err(|e| failed("user signer", e))?,
         );
         let mut config = Config::new(ISSUER, INTERNAL_HOST);
+        // Every core of a world runs this release (card G-3c).
+        config.call_status_after = true;
         if let Some(c) = opts.caps {
             config.caps = c;
         }
@@ -779,8 +781,9 @@ impl World {
         .map_err(|e| failed("the deliveries", e))
     }
 
-    /// A second runtime API process of this world: the same keys and the same core, but its
-    /// own replay set and caps (a rolling deploy, or a restart). Its address.
+    /// A second runtime API process of this world: the same keys, the same core and the same
+    /// test upstreams, but its own replay set, caps and settings (`Config::new`: a rolling
+    /// deploy, or a restart). Its address.
     pub async fn second_runtime(&self) -> WorldResult<SocketAddr> {
         let core =
             HttpCore::new(&format!("http://{}", self.internal)).map_err(|e| failed("core", e))?;
@@ -790,6 +793,11 @@ impl World {
             KeySet::from_jwks(&self.users.jwks()).map_err(|e| failed("user keys", e))?,
             Arc::new(core),
         ));
+        for (app, url) in &self.seeds.lock().expect("seeds").upstreams {
+            if let Ok(id) = Uuid::parse_str(app) {
+                rt.upstreams.set(NodeId(id), url);
+            }
+        }
         let l = listen().await;
         let addr = l.local_addr().map_err(|e| failed("addr", e))?;
         self.tasks

@@ -50,6 +50,13 @@ pub struct Config {
     /// The host name of the API (`ruum.internal`), lower case.
     pub internal_host: String,
     pub caps: Caps,
+    /// Internal gateway calls send their final status to the core after the call
+    /// (`POST /call-done`, card G-3c), and the core writes the call's telemetry row then.
+    /// Off (the default of this release): the core writes the row before the call, without a
+    /// status, as before G-3c. Turn it on only when every core process runs a release with
+    /// `/call-done` (expand, then contract: a core of the earlier release has no such route;
+    /// Kimi re-check of G-3c, finding 3). The next release makes it the default.
+    pub call_status_after: bool,
 }
 
 impl Config {
@@ -58,6 +65,7 @@ impl Config {
             issuer: issuer.trim_end_matches('/').to_string(),
             internal_host: internal_host.trim_end_matches('.').to_ascii_lowercase(),
             caps: Caps::default(),
+            call_status_after: false,
         }
     }
 }

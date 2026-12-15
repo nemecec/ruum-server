@@ -670,11 +670,12 @@ fn switched_telemetry(
     ))
 }
 
-/// Review of G-3c, findings 1 and 2: a ticket's claim is in the shared idempotency store, so
-/// another core process (or the same one after a restart) refuses a used ticket; a failed write
-/// gives the claim up, so the retry writes the row, once.
+/// Review of G-3c, finding 1, and its re-check, finding 1: a ticket's claim is in the shared
+/// idempotency store, so another core process (or the same one after a restart) refuses a used
+/// ticket. A failed write keeps the claim: the meter or the store may have taken the row before
+/// the error, so no process writes it again (no call is counted twice).
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_ticket_writes_once_across_core_processes_and_a_failed_write_can_be_retried() {
+async fn a_ticket_is_used_once_across_core_processes_even_when_its_write_failed() {
     use ruum_core::apps::runtime_api::RuntimeApiService;
     use ruum_core::apps::runtime_api::wire::{ApiCallDone, ApiCallDoneAnswer};
     let echo = ruum_testkit::gateway::Echo::start().await;
@@ -688,33 +689,29 @@ async fn a_ticket_writes_once_across_core_processes_and_a_failed_write_can_be_re
         "deployment_id": sa.live,
         "environment": "live",
     });
-    let (status, body) = w
-        .core_route(
-            "/call",
-            Some(&wt),
-            &json!({ "caller": caller, "binding": "orders", "api": "api", "status_after": true }),
-        )
-        .await;
-    assert_eq!(status, 200, "{body}");
-    let ticket = serde_json::from_str::<Value>(&body).unwrap()["ticket"]
-        .as_str()
-        .expect("a ticket")
-        .to_string();
-    let done: ApiCallDone =
-        serde_json::from_value(json!({ "caller": caller, "ticket": ticket, "status": 201 }))
-            .unwrap();
+    let ticket_of = || async {
+        let (status, body) = w
+            .core_route(
+                "/call",
+                Some(&wt),
+                &json!({ "caller": caller, "binding": "orders", "api": "api", "status_after": true }),
+            )
+            .await;
+        assert_eq!(status, 200, "{body}");
+        serde_json::from_str::<Value>(&body).unwrap()["ticket"]
+            .as_str()
+            .expect("a ticket")
+            .to_string()
+    };
+    let done_of = |ticket: &str, status: u16| -> ApiCallDone {
+        serde_json::from_value(json!({ "caller": caller, "ticket": ticket, "status": status }))
+            .unwrap()
+    };
 
-    // A core process whose meter is down: the write fails, the error comes back.
-    let down = Arc::new(std::sync::atomic::AtomicBool::new(true));
-    let mut broken = w.state.services.clone();
-    broken.telemetry = switched_telemetry(&broken, &down);
-    assert!(
-        RuntimeApiService::new(&broken)
-            .call_done(&done)
-            .await
-            .is_err()
-    );
-    // Another core process takes the retry and writes the row.
+    // One core process writes the row; another process, the listener's own and a restarted
+    // one refuse the ticket.
+    let ticket = ticket_of().await;
+    let done = done_of(&ticket, 201);
     assert_eq!(
         RuntimeApiService::new(&w.state.services)
             .call_done(&done)
@@ -722,7 +719,6 @@ async fn a_ticket_writes_once_across_core_processes_and_a_failed_write_can_be_re
             .unwrap(),
         ApiCallDoneAnswer::Recorded
     );
-    // A third process, the listener's own and the first one (back up) refuse it.
     assert_eq!(
         RuntimeApiService::new(&w.state.services)
             .call_done(&done)
@@ -739,6 +735,27 @@ async fn a_ticket_writes_once_across_core_processes_and_a_failed_write_can_be_re
         .await;
     assert_eq!(status, 200, "{body}");
     assert!(body.contains("refused"), "{body}");
+    assert_eq!(call_rows(&w, &sb, &sa).await, vec![Some(201)]);
+
+    // A second call: a core process whose meter is down fails the write; the retry in another
+    // process is refused, and so is the first process once its meter is back.
+    let done = done_of(&ticket_of().await, 202);
+    let down = Arc::new(std::sync::atomic::AtomicBool::new(true));
+    let mut broken = w.state.services.clone();
+    broken.telemetry = switched_telemetry(&broken, &down);
+    assert!(
+        RuntimeApiService::new(&broken)
+            .call_done(&done)
+            .await
+            .is_err()
+    );
+    assert_eq!(
+        RuntimeApiService::new(&w.state.services)
+            .call_done(&done)
+            .await
+            .unwrap(),
+        ApiCallDoneAnswer::Refused
+    );
     down.store(false, Ordering::SeqCst);
     assert_eq!(
         RuntimeApiService::new(&broken)
@@ -779,6 +796,23 @@ async fn an_earlier_runtime_api_gets_its_row_before_the_call() {
     assert!(answer.get("ticket").is_none(), "{body}");
     assert_eq!(call_rows(&w, &sb, &sa).await, vec![None]);
     assert_eq!(hops(&w, &sa, Some(sa.app.0)).await.len(), 1);
+
+    // A runtime API with the setting off (the default of this release, while cores of the
+    // earlier release may run; Kimi re-check of G-3c, finding 3): a whole call through it has
+    // the row before the call, and the caller gets the called app's answer.
+    let other = w.second_runtime().await.unwrap();
+    let r = ruum_testkit::gateway::http::send(
+        other,
+        &Req::get(&format!("orders.api.{INTERNAL_HOST}"), "/orders")
+            .header("Authorization", &format!("Bearer {wt}")),
+        Duration::from_secs(20),
+    )
+    .await
+    .unwrap();
+    assert_eq!(r.status, 200, "{}", r.text());
+    assert_eq!(echo.hits(), 1);
+    assert_eq!(call_rows(&w, &sb, &sa).await, vec![None, None]);
+    assert_eq!(hops(&w, &sa, Some(sa.app.0)).await.len(), 2);
 }
 
 /// Review of G-3c, finding 2: when the call's row cannot be written, the caller gets `503`
@@ -893,6 +927,47 @@ async fn call_bodies_over_the_held_budget_are_refused_and_given_back() {
     assert_eq!(hits.load(Ordering::SeqCst), before);
     assert_eq!(w.rt.limiter.held_bytes(), 0);
 
+    // A request body counts while it arrives (Kimi re-check of G-3c, finding 2): 2000 bytes of
+    // a body still on its way are held, so a second request of 3000 bytes is refused.
+    let mut slow = TcpStream::connect(w.runtime).await.unwrap();
+    slow.write_all(
+        format!(
+            "POST /orders HTTP/1.1\r\nHost: {host}\r\nAuthorization: {auth}\r\n\
+             Content-Type: application/octet-stream\r\nContent-Length: 3000\r\n\r\n"
+        )
+        .as_bytes(),
+    )
+    .await
+    .unwrap();
+    slow.write_all(&[b'z'; 2000]).await.unwrap();
+    let end = Instant::now() + Duration::from_secs(5);
+    while w.rt.limiter.held_bytes() < 2000 && Instant::now() < end {
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert_eq!(w.rt.limiter.held_bytes(), 2000);
+    let r = w
+        .send(
+            Req::post(&host, "/orders")
+                .header("Authorization", &auth)
+                .header("Content-Type", "application/octet-stream")
+                .body(vec![b'y'; 3000]),
+        )
+        .await
+        .unwrap();
+    refused_with(
+        &r,
+        503,
+        "unavailable",
+        "a request next to one still arriving",
+    );
+    assert_eq!(hits.load(Ordering::SeqCst), before);
+    drop(slow);
+    let end = Instant::now() + Duration::from_secs(5);
+    while w.rt.limiter.held_bytes() != 0 && Instant::now() < end {
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert_eq!(w.rt.limiter.held_bytes(), 0);
+
     // Control: a call within the budget passes, and its bytes are given back once it went out.
     let r = w
         .send(Req::get(&host, "/small").header("Authorization", &auth))
@@ -908,6 +983,7 @@ async fn call_bodies_over_the_held_budget_are_refused_and_given_back() {
     assert_eq!(w.rt.limiter.held_bytes(), 0);
     assert_eq!(
         call_rows(&w, &sb, &sa).await,
-        vec![Some(200), Some(503), Some(503)]
+        // The slow request broke off when its connection closed: 400.
+        vec![Some(200), Some(400), Some(503), Some(503), Some(503)]
     );
 }

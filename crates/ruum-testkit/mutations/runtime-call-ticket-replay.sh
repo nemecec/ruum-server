@@ -3,6 +3,6 @@
 # call; whoever holds a ticket cannot write more rows into the called app's telemetry.
 DESCRIPTION="a call ticket can be used again"
 FILE="crates/ruum-core/src/apps/runtime_api.rs"
-PERL='s/Ok\(Begin::Replay\(_\)\) \| Err\(Error::Api\(_\)\) => Ok\(None\),/Ok(Begin::Replay(_)) | Err(Error::Api(_)) => Ok(Some(key)),/'
-TESTS="-p ruum-runtime-api --test t6_world calls::a_ticket_writes_once_across_core_processes_and_a_failed_write_can_be_retried -- --exact"
+PERL='s/if !self\.first_call_done\(&q\.caller, t\.id\)\.await\? \{/if !self.first_call_done(\&q.caller, t.id).await? \&\& false {/'
+TESTS="-p ruum-runtime-api --test t6_world calls::a_ticket_is_used_once_across_core_processes_even_when_its_write_failed -- --exact"
 PLACEHOLDER=0
