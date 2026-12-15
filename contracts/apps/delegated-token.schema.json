@@ -86,6 +86,11 @@
         "pattern": "^app:[0-9a-f-]{36}$"
       }
     },
+    "ins": {
+      "type": "string",
+      "format": "uuid",
+      "description": "The sandbox instance that exchanged the token (card RT-GATE). The runtime API takes the token only from that instance's network address, not from another replica of the same deployment. Absent in tokens made before the binding."
+    },
     "bindings": {
       "type": "array",
       "minItems": 1,

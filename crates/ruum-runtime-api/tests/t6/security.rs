@@ -299,9 +299,13 @@ impl Book {
 
     /// The sandbox of `seed`'s `env` deployment (a new instance) at `ip`, alone there.
     fn place(&self, ip: IpAddr, seed: &AppSeed, env: Env) -> InstanceId {
+        self.place_as(ip, seed, env, InstanceId(Uuid::now_v7()))
+    }
+
+    /// [`Book::place`] as the instance `inst`.
+    fn place_as(&self, ip: IpAddr, seed: &AppSeed, env: Env, inst: InstanceId) -> InstanceId {
         self.clear(ip);
         let id = World::identity(seed, env);
-        let inst = InstanceId(Uuid::now_v7());
         match self {
             Book::Docker(b) => b.record(ip, id, inst),
             Book::Kube(p) => p.0.lock().unwrap().push(pod(ip, &id, inst, false)),
@@ -457,8 +461,8 @@ async fn the_driver_record_decides(book: Book) {
         "unauthenticated",
         "A's live token from A's preview sandbox",
     );
-    // Back on A's live sandbox, both of A's live tokens work again.
-    book.place(local, &sa, Env::Live);
+    // Back on A's live sandbox (the same instance), both of A's live tokens work again.
+    book.place_as(local, &sa, Env::Live, ia);
     assert_eq!(w.get("/v1/self", ta.expose()).await.unwrap().status, 200);
     assert_eq!(content(&w, &doc, &d).await.status, 200);
 }
@@ -515,6 +519,67 @@ async fn a_reused_pod_address_never_admits_the_old_sandbox() {
         "A's token from the address that B's pod has now",
     );
     assert_eq!(w.get("/v1/self", tb.expose()).await.unwrap().status, 200);
+}
+
+/// Kimi re-check of RT-GATE, finding 1: two replicas (instances) of one deployment. Each one's
+/// workload token works from it; a delegated token works only from the instance that
+/// exchanged it, never from the other replica (which never held the user's token).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_delegated_token_stays_with_the_instance_that_exchanged_it() {
+    let book = Arc::new(MemoryPeerBook::new());
+    let w = World::with(Opts {
+        peers: Some(book.clone()),
+        ..Opts::default()
+    })
+    .await
+    .unwrap();
+    let a = w
+        .seed_app("acme", "garden", &[file("doc", true)])
+        .await
+        .unwrap();
+    let sa = w.seed(&a).unwrap();
+    let one: IpAddr = "127.0.0.1".parse().unwrap();
+    let two: IpAddr = "127.0.0.3".parse().unwrap();
+    book.record(
+        one,
+        World::identity(&sa, Env::Live),
+        InstanceId(Uuid::now_v7()),
+    );
+    book.record(
+        two,
+        World::identity(&sa, Env::Live),
+        InstanceId(Uuid::now_v7()),
+    );
+    let ta = w.workload_token(&a, Env::Live).await.unwrap();
+    let self_req = || {
+        Req::get(INTERNAL_HOST, "/v1/self")
+            .header("Authorization", &format!("Bearer {}", ta.expose()))
+    };
+    for ip in [one, two] {
+        assert_eq!(
+            w.send_from(ip, self_req()).await.unwrap().status,
+            200,
+            "{ip}"
+        );
+    }
+    let doc = node(&a, "doc");
+    let v = w.visitor(&sa).await.unwrap();
+    w.grant(v, NodeId(doc.parse().unwrap()), Role::View)
+        .await
+        .unwrap();
+    // Exchanged on replica one (`w.exchange` sends from 127.0.0.1).
+    let d = delegated(&w, &a, v).await;
+    let read = || {
+        Req::get(INTERNAL_HOST, &format!("/v1/nodes/{doc}/content"))
+            .header("Authorization", &format!("Bearer {d}"))
+    };
+    assert_eq!(w.send_from(one, read()).await.unwrap().status, 200);
+    refused_with(
+        &w.send_from(two, read()).await.unwrap(),
+        401,
+        "unauthenticated",
+        "the delegated token from the other replica",
+    );
 }
 
 /// Without a record (a core whose runtime driver keeps none), the production lookup refuses
