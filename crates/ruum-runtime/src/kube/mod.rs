@@ -821,13 +821,16 @@ impl KubeDriver {
 }
 
 /// The Kubernetes driver's record of its sandboxes' addresses (card RT-GATE;
-/// [`ruum_core::runtime::peers`]): the sandbox pods that the driver made (its labels, which an
-/// app cannot write) at the peer's address, read from the API server at each lookup (no cache,
-/// so every server replica answers the same, and a pod that another replica deleted is gone at
-/// once). See [`peer_of_pods`] for the rules.
+/// [`ruum_core::runtime::peers`]): the sandbox pod at the peer's address, read from the API
+/// server at each lookup (no cache, so every server replica answers the same, and a pod that
+/// another replica deleted is gone at once). See [`peer_of_pods`] for the rules on the pods;
+/// then the pod must be the one its instance record's seal names and launched
+/// ([`Inner::launched_pod`]), so a pod that a writer of pods made with a sandbox's name and
+/// labels never answers (Kimi review of RT-GATE, finding 1).
 #[async_trait]
 impl ruum_core::runtime::PeerBook for KubeDriver {
     async fn peer(&self, peer: IpAddr) -> Result<ruum_core::runtime::PeerLookup, RuntimeError> {
+        use ruum_core::runtime::PeerLookup;
         let peer = canonical(peer);
         let inner = &self.inner;
         let mut sel: Vec<(&str, &str)> = vec![(LABEL_MANAGED, MANAGED)];
@@ -840,7 +843,79 @@ impl ruum_core::runtime::PeerBook for KubeDriver {
             .api
             .list_where(Kind::Pod, &sel, Some(&format!("status.podIP={peer}")))
             .await?;
-        Ok(peer_of_pods(&pods, peer))
+        match sandbox_pod_at(&pods, peer) {
+            PodAt::One(sandbox, pod) => {
+                if let Err(why) = inner.launched_pod(&sandbox, pod).await? {
+                    tracing::warn!(
+                        target: "ruum::security",
+                        event = "runtime_peer_pod_refused",
+                        instance = %sandbox.instance.0,
+                        %peer,
+                        reason = why,
+                        "a sandbox pod at a caller's address is not the one its record launched"
+                    );
+                    return Ok(PeerLookup::Unknown);
+                }
+                Ok(PeerLookup::Sandbox(sandbox))
+            }
+            PodAt::None => Ok(PeerLookup::Unknown),
+            PodAt::Many => Ok(PeerLookup::Ambiguous),
+        }
+    }
+}
+
+impl Inner {
+    /// Whether `pod` is the pod its instance record launched (card RT-GATE): the record (not
+    /// being deleted) is of that instance and identity, runs, and its seal (which only the
+    /// driver can write) names this pod's uid for this pod's run and lists the uid as launched.
+    /// `Ok(Err(why))`: not that pod; `Err`: the record cannot be read now (the check fails
+    /// closed).
+    async fn launched_pod(
+        &self,
+        sandbox: &ruum_core::runtime::SandboxPeer,
+        pod: &Value,
+    ) -> Result<Result<(), &'static str>, RuntimeError> {
+        let Some((id, run)) = pod
+            .pointer("/metadata/name")
+            .and_then(Value::as_str)
+            .and_then(sandbox_pod)
+        else {
+            return Ok(Err("not a sandbox pod name"));
+        };
+        let Some(pod_uid) = pod.pointer("/metadata/uid").and_then(Value::as_str) else {
+            return Ok(Err("the pod has no uid"));
+        };
+        let cm = match self.reload(id).await {
+            Ok(cm) => cm,
+            Err(RuntimeError::NotFound { .. }) => return Ok(Err("the instance has no record")),
+            Err(e) => return Err(e),
+        };
+        if cm
+            .pointer("/metadata/deletionTimestamp")
+            .is_some_and(|t| !t.is_null())
+        {
+            return Ok(Err("the instance record is being deleted"));
+        }
+        let Ok((rec, _, rec_uid)) = record_parts(&cm) else {
+            return Ok(Err("the record does not read"));
+        };
+        if rec.instance != id || rec.identity != sandbox.identity {
+            return Ok(Err("the record is of another instance or identity"));
+        }
+        if !matches!(rec.state, InstanceState::Starting | InstanceState::Running) || rec.run != run
+        {
+            return Ok(Err("the record does not run this pod's run"));
+        }
+        let Some(s) = self.unsealed(&rec, &rec_uid) else {
+            return Ok(Err("the seal does not open or does not match the record"));
+        };
+        if s.run != run || s.pod_uid.as_deref() != Some(pod_uid) {
+            return Ok(Err("the seal names another pod"));
+        }
+        if !s.launched.iter().any(|u| u == pod_uid) {
+            return Ok(Err("the pod was never launched"));
+        }
+        Ok(Ok(()))
     }
 }
 
@@ -853,10 +928,27 @@ impl ruum_core::runtime::PeerBook for KubeDriver {
 /// `unknown`. More than one, or one beside another pod at that address that has not ended
 /// (`Pending`, `Unknown`, or being deleted): `ambiguous`, never a guess.
 pub fn peer_of_pods(pods: &[Value], peer: IpAddr) -> ruum_core::runtime::PeerLookup {
+    use ruum_core::runtime::PeerLookup;
+    match sandbox_pod_at(pods, peer) {
+        PodAt::One(s, _) => PeerLookup::Sandbox(s),
+        PodAt::None => PeerLookup::Unknown,
+        PodAt::Many => PeerLookup::Ambiguous,
+    }
+}
+
+/// What [`sandbox_pod_at`] found.
+enum PodAt<'a> {
+    One(ruum_core::runtime::SandboxPeer, &'a Value),
+    None,
+    Many,
+}
+
+/// The rules of [`peer_of_pods`], with the pod.
+fn sandbox_pod_at(pods: &[Value], peer: IpAddr) -> PodAt<'_> {
     use crate::driver::{LABEL_APP, LABEL_DEPLOYMENT, LABEL_ENV, LABEL_INSTANCE, LABEL_TENANT};
-    use ruum_core::runtime::{Environment, PeerLookup, SandboxPeer};
+    use ruum_core::runtime::{Environment, SandboxPeer};
     let peer = canonical(peer);
-    let mut found: Vec<SandboxPeer> = Vec::new();
+    let mut found: Vec<(SandboxPeer, &Value)> = Vec::new();
     let mut others = 0usize;
     for p in pods {
         if !pod_ips(p).into_iter().any(|ip| canonical(ip) == peer) {
@@ -904,14 +996,14 @@ pub fn peer_of_pods(pods: &[Value], peer: IpAddr) -> ruum_core::runtime::PeerLoo
             _ => None,
         };
         match sandbox {
-            Some(s) if !deleting && phase == Some("Running") => found.push(s),
+            Some(s) if !deleting && phase == Some("Running") => found.push((s, p)),
             _ => others += 1,
         }
     }
     match (found.as_slice(), others) {
-        ([], _) => PeerLookup::Unknown,
-        ([one], 0) => PeerLookup::Sandbox(*one),
-        _ => PeerLookup::Ambiguous,
+        ([], _) => PodAt::None,
+        ([(one, p)], 0) => PodAt::One(*one, p),
+        _ => PodAt::Many,
     }
 }
 

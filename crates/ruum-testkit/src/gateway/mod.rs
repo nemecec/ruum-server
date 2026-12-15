@@ -609,6 +609,13 @@ pub trait RuntimeApiWorld: Send + Sync {
     /// world records it in the runtime driver's record that the runtime API's caller network
     /// check reads, so a request sent from it ([`RtCtx::send_from`]) comes from that sandbox.
     /// Each sandbox gets its own address. Without a caller network: `Missing`.
+    /// The source address of a request with `bearer` ([`RtCtx::send`]): a world whose runtime
+    /// API checks the caller network sends each request from the sandbox of its token's own
+    /// identity (card RT-GATE). `None`: from the default local address.
+    async fn source_for(&self, bearer: &str) -> Option<std::net::IpAddr> {
+        let _ = bearer;
+        None
+    }
     async fn sandbox_address(&self, app: &RtApp, env: Env) -> WorldResult<std::net::IpAddr> {
         let _ = (app, env);
         Err(WorldError::Missing(
@@ -937,8 +944,22 @@ impl RtCtx {
         }
     }
 
-    /// Sends a request to the runtime API listener (a connection error fails the case).
+    /// Sends a request to the runtime API listener (a connection error fails the case), from
+    /// the source address the world gives its bearer ([`RuntimeApiWorld::source_for`]).
     pub async fn send(&self, req: Req) -> Result<Resp, Fail> {
+        let bearer = req
+            .headers
+            .iter()
+            .find(|(n, _)| n.eq_ignore_ascii_case("authorization"))
+            .and_then(|(_, v)| v.strip_prefix("Bearer "))
+            .map(str::to_owned);
+        let from = match bearer {
+            Some(b) => self.world.source_for(&b).await,
+            None => None,
+        };
+        if let Some(ip) = from {
+            return self.send_from(ip, req).await;
+        }
         let label = req.label();
         http::send(self.rt.addr, &req, REQUEST_TIMEOUT)
             .await

@@ -36,7 +36,9 @@
 //!   bindings a user may use through the app and a delegated token (`exchange`), a read inside
 //!   a binding (`content`, `children`) and whether the live manifest declares a topic
 //!   (`topic`), and whether the driver's record has the token's own sandbox at the peer
-//!   address of a request (`peer`, card RT-GATE). **These routes do not trust whoever reaches this listener**: each one takes the
+//!   address of a request (`peer`, card RT-GATE). One route takes no token: `peer/tenant`,
+//!   the tenant of the sandbox at a peer address for the runtime API's per-tenant connection
+//!   share (it decides no access; at most 16 lookups at a time). **These routes do not trust whoever reaches this listener**: each one (but `peer/tenant`) takes the
 //!   app's own workload token (or delegated token) as `Authorization: Bearer`, the core checks
 //!   it with the workload key, and the caller comes only from that token (`401` without one, or
 //!   when the body names another caller). So the gateway, the edge or another pod that reaches
@@ -1339,7 +1341,7 @@ pub mod runtime {
     use futures::StreamExt;
     use ruum_core::apps::runtime_api::wire::{
         ApiCallQuery, BindingTokenQuery, Caller, Delegation, ExchangeQuery, HoldersQuery, PREFIX,
-        PeerQuery, ReadQuery, Refusal, TopicQuery,
+        PeerQuery, PeerTenantQuery, ReadQuery, Refusal, TopicQuery,
     };
     use ruum_core::apps::runtime_api::{RuntimeApiService, internal_error, same_caller};
 
@@ -1399,6 +1401,7 @@ pub mod runtime {
             .route(&format!("{PREFIX}/call"), post(call))
             .route(&format!("{PREFIX}/binding-token"), post(binding_token))
             .route(&format!("{PREFIX}/peer"), post(peer))
+            .route(&format!("{PREFIX}/peer/tenant"), post(peer_tenant))
             // Each request gets its own authz freshness floor (decision 0002-4), as the
             // gateway's routes do.
             .layer(axum::middleware::from_fn(request_freshness))
@@ -1562,6 +1565,31 @@ pub mod runtime {
     /// the token's own sandbox at the peer address the runtime API saw. The caller comes only
     /// from the token (a workload or a delegated token); the answer never names another
     /// sandbox.
+    /// At most this many `peer/tenant` lookups at a time (each one may be a list at the
+    /// Kubernetes API server); more answer `503`, and the runtime API counts the connection in
+    /// the share of unknown peers.
+    const PEER_TENANT_LOOKUPS: usize = 16;
+    static PEER_TENANT_SLOTS: tokio::sync::Semaphore =
+        tokio::sync::Semaphore::const_new(PEER_TENANT_LOOKUPS);
+
+    /// `POST /peer/tenant` (card RT-GATE; Kimi review of RT-GATE, finding 4): the tenant of the
+    /// sandbox at a peer address, for the runtime API's per-tenant connection share before the
+    /// first request. The only route here without a token: it decides nothing (a connection
+    /// share) and answers a tenant ID only, to whoever the network policy lets reach this
+    /// listener.
+    async fn peer_tenant(
+        State(s): State<RuntimeApiService>,
+        Json(q): Json<PeerTenantQuery>,
+    ) -> Response {
+        let Ok(_slot) = PEER_TENANT_SLOTS.try_acquire() else {
+            return StatusCode::SERVICE_UNAVAILABLE.into_response();
+        };
+        match s.peer_tenant(&q).await {
+            Ok(a) => Json(a).into_response(),
+            Err(e) => failed("runtime peer tenant", &e),
+        }
+    }
+
     async fn peer(
         State(s): State<RuntimeApiService>,
         headers: HeaderMap,

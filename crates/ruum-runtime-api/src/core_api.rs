@@ -15,7 +15,8 @@ use ruum_core::TenantId;
 use ruum_core::apps::runtime_api::wire::{
     ApiCallAnswer, ApiCallQuery, BindingTokenAnswer, BindingTokenQuery, Caller, ChildPage,
     ExchangeAnswer, ExchangeQuery, HoldersAnswer, HoldersQuery, PREFIX, PeerAnswer, PeerQuery,
-    PrincipalAnswer, ReadQuery, Refusal, TopicAnswer, TopicQuery,
+    PeerTenantAnswer, PeerTenantQuery, PrincipalAnswer, ReadQuery, Refusal, TopicAnswer,
+    TopicQuery,
 };
 use std::collections::HashMap;
 use std::sync::Mutex;
@@ -67,6 +68,14 @@ pub trait CoreApi: Send + Sync {
     async fn peer(&self, token: &str, q: &PeerQuery) -> CoreResult<PeerAnswer> {
         let _ = (token, q);
         Err(CoreError("this core client has no peer route".into()))
+    }
+    /// The tenant of the sandbox at `q.peer`, for the per-tenant connection share (card
+    /// RT-GATE; no token). A core client without the route knows no tenant.
+    async fn peer_tenant(&self, q: &PeerTenantQuery) -> CoreResult<PeerTenantAnswer> {
+        let _ = q;
+        Err(CoreError(
+            "this core client has no peer tenant route".into(),
+        ))
     }
 }
 
@@ -208,6 +217,23 @@ impl CoreApi for HttpCore {
 
     async fn peer(&self, token: &str, q: &PeerQuery) -> CoreResult<PeerAnswer> {
         self.json("/peer", token, q).await
+    }
+
+    async fn peer_tenant(&self, q: &PeerTenantQuery) -> CoreResult<PeerTenantAnswer> {
+        let path = "/peer/tenant";
+        let r = self
+            .client
+            .post(format!("{}{PREFIX}{path}", self.base))
+            .json(q)
+            .send()
+            .await
+            .map_err(|e| CoreError(format!("{path}: {}", e.without_url())))?;
+        if !r.status().is_success() {
+            return Err(CoreError(format!("{path}: status {}", r.status())));
+        }
+        r.json::<PeerTenantAnswer>()
+            .await
+            .map_err(|e| CoreError(format!("{path}: {}", e.without_url())))
     }
 }
 
