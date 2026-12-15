@@ -72,6 +72,7 @@
 pub mod builder;
 pub mod conformance;
 pub mod memory;
+pub mod peers;
 pub mod program;
 pub mod redact;
 
@@ -80,6 +81,7 @@ mod tests;
 
 pub use builder::{BUILD_ROUTES, BuildInput, BuildLogLine, BuildOutput, Builder};
 pub use memory::{MemoryBuilder, MemoryDriver, MemoryRegistry};
+pub use peers::{MemoryPeerBook, PeerBook, PeerLookup, SandboxPeer};
 
 /// Where the driver mounts the workload token inside the sandbox
 /// (`contracts/apps/runtime.openapi.yaml`).

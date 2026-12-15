@@ -8,11 +8,13 @@ use ruum_core::actor::Context;
 use ruum_core::apps::store::DeploymentState;
 use ruum_core::authz::Role;
 use ruum_core::nodes::NodeKind;
+use ruum_core::runtime::{InstanceId, MemoryPeerBook, PeerBook, PeerLookup, WorkloadIdentity};
 use ruum_runtime_api::caller::{MemoryCallerNetwork, NetworkIdentity};
 use ruum_runtime_api::limits::Caps;
 use ruum_testkit::gateway::token::{TestSigner, decode_unverified};
 use ruum_testkit::gateway::{Binding, BindingKind, Env, Req, Resp, RuntimeApiWorld};
 use serde_json::{Value, json};
+use std::net::IpAddr;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use uuid::Uuid;
@@ -204,6 +206,7 @@ async fn the_network_identity_decides_never_a_header() {
         tenant: s.tenant,
         app: s.app,
         environment: None,
+        deployment: None,
     };
     // Unknown peer.
     refused_with(
@@ -260,6 +263,308 @@ async fn the_network_identity_decides_never_a_header() {
         401,
         "unauthenticated",
         "a preview on the live network",
+    );
+}
+
+/// Where a test places the sandboxes of the card RT-GATE tests: the core's record of
+/// addresses, as the Docker driver keeps it ([`MemoryPeerBook`]) or as the Kubernetes driver
+/// reads it (the pods at an address, [`ruum_runtime::kube::peer_of_pods`] over a fake pod list).
+enum Book {
+    Docker(Arc<MemoryPeerBook>),
+    Kube(Arc<FakePods>),
+}
+
+/// A fake pod list of the Kubernetes API server: the Kubernetes driver's peer rules answer
+/// over it.
+#[derive(Default)]
+struct FakePods(std::sync::Mutex<Vec<Value>>);
+
+#[async_trait::async_trait]
+impl PeerBook for FakePods {
+    async fn peer(&self, peer: IpAddr) -> Result<PeerLookup, ruum_core::runtime::RuntimeError> {
+        Ok(ruum_runtime::kube::peer_of_pods(
+            &self.0.lock().unwrap(),
+            peer,
+        ))
+    }
+}
+
+impl Book {
+    fn peers(&self) -> Arc<dyn PeerBook> {
+        match self {
+            Book::Docker(b) => b.clone(),
+            Book::Kube(p) => p.clone(),
+        }
+    }
+
+    /// The sandbox of `seed`'s `env` deployment (a new instance) at `ip`, alone there.
+    fn place(&self, ip: IpAddr, seed: &AppSeed, env: Env) -> InstanceId {
+        self.clear(ip);
+        let id = World::identity(seed, env);
+        let inst = InstanceId(Uuid::now_v7());
+        match self {
+            Book::Docker(b) => b.record(ip, id, inst),
+            Book::Kube(p) => p.0.lock().unwrap().push(pod(ip, &id, inst, false)),
+        }
+        inst
+    }
+
+    /// The sandbox `inst` stops: Docker forgets it, Kubernetes marks its pod deleted.
+    fn stop(&self, inst: InstanceId) {
+        match self {
+            Book::Docker(b) => {
+                b.forget(inst);
+            }
+            Book::Kube(p) => {
+                for v in p.0.lock().unwrap().iter_mut() {
+                    if v["metadata"]["labels"]["ruum.instance"] == json!(inst.0.to_string()) {
+                        v["metadata"]["deletionTimestamp"] = json!("2026-12-15T10:00:00Z");
+                    }
+                }
+            }
+        }
+    }
+
+    fn clear(&self, ip: IpAddr) {
+        match self {
+            Book::Docker(b) => {
+                if let PeerLookup::Sandbox(p) = b.lookup(ip) {
+                    b.forget(p.instance);
+                }
+            }
+            Book::Kube(p) => {
+                p.0.lock()
+                    .unwrap()
+                    .retain(|v| v["status"]["podIP"] != json!(ip.to_string()))
+            }
+        }
+    }
+}
+
+/// A sandbox pod as the Kubernetes driver makes it.
+fn pod(ip: IpAddr, id: &WorkloadIdentity, inst: InstanceId, deleting: bool) -> Value {
+    let mut v = json!({
+        "metadata": {
+            "name": ruum_runtime::kube::pod_name(inst, 1),
+            "labels": {
+                "ruum.managed": "ruum-runtime",
+                "ruum.tenant": id.tenant.0.to_string(),
+                "ruum.app": id.app.0.to_string(),
+                "ruum.deployment": id.deployment.to_string(),
+                "ruum.env": id.environment.as_str(),
+                "ruum.instance": inst.0.to_string(),
+            },
+        },
+        "status": { "phase": "Running", "podIP": ip.to_string() },
+    });
+    if deleting {
+        v["metadata"]["deletionTimestamp"] = json!("2026-12-15T10:00:00Z");
+    }
+    v
+}
+
+/// [`the_network_identity_decides_never_a_header`] with the production caller network (card
+/// RT-GATE): the core's route `peer` over each driver's record. App A's valid token from app
+/// B's sandbox (same tenant), from a sandbox of another tenant, from an unknown or a stopped
+/// sandbox's address, or from A's own preview, is `401`; headers change nothing; delegated
+/// tokens the same. Every refusal next to the same token's `200` from its own sandbox.
+async fn the_driver_record_decides(book: Book) {
+    let w = World::with(Opts {
+        peers: Some(book.peers()),
+        ..Opts::default()
+    })
+    .await
+    .unwrap();
+    let a = w
+        .seed_app("acme", "garden", &[file("doc", true)])
+        .await
+        .unwrap();
+    let b = w.seed_app("acme", "orchard", &[]).await.unwrap();
+    let c = w.seed_app("globex", "garden", &[]).await.unwrap();
+    let (sa, sb, sc) = (
+        w.seed(&a).unwrap(),
+        w.seed(&b).unwrap(),
+        w.seed(&c).unwrap(),
+    );
+    let ta = w.workload_token(&a, Env::Live).await.unwrap();
+    let tp = w.workload_token(&a, Env::Preview).await.unwrap();
+    let local: IpAddr = "127.0.0.1".parse().unwrap();
+    let self_from = |t: &str| {
+        Req::get(INTERNAL_HOST, "/v1/self")
+            .header("Authorization", &format!("Bearer {t}"))
+            .header("X-Forwarded-For", "10.0.0.7")
+            .header("Forwarded", "for=10.0.0.7")
+            .header("X-Real-IP", "10.0.0.7")
+            .header("Ruum-App", &sa.app.to_string())
+            .header("Ruum-Tenant", &sa.tenant.to_string())
+    };
+    // Nothing at the address.
+    refused_with(
+        &w.send(self_from(ta.expose())).await.unwrap(),
+        401,
+        "unauthenticated",
+        "unknown peer",
+    );
+    let ia = book.place(local, &sa, Env::Live);
+    assert_eq!(w.send(self_from(ta.expose())).await.unwrap().status, 200);
+    // The preview token of A on A's live sandbox: another deployment.
+    refused_with(
+        &w.get("/v1/self", tp.expose()).await.unwrap(),
+        401,
+        "unauthenticated",
+        "A's preview token from A's live sandbox",
+    );
+    // A's delegated token works from A's sandbox only.
+    let doc = node(&a, "doc");
+    let v = w.visitor(&sa).await.unwrap();
+    w.grant(v, NodeId(doc.parse().unwrap()), Role::View)
+        .await
+        .unwrap();
+    let d = delegated(&w, &a, v).await;
+    assert_eq!(content(&w, &doc, &d).await.status, 200);
+    // A stopped sandbox: its address no longer answers.
+    book.stop(ia);
+    refused_with(
+        &w.send(self_from(ta.expose())).await.unwrap(),
+        401,
+        "unauthenticated",
+        "A's token after A's sandbox stopped",
+    );
+    for (what, seed) in [
+        ("app B of the same tenant", &sb),
+        ("an app of another tenant", &sc),
+    ] {
+        book.place(local, seed, Env::Live);
+        refused_with(
+            &w.send(self_from(ta.expose())).await.unwrap(),
+            401,
+            "unauthenticated",
+            &format!("A's token from the sandbox of {what}"),
+        );
+        refused_with(
+            &content(&w, &doc, &d).await,
+            401,
+            "unauthenticated",
+            &format!("A's delegated token from the sandbox of {what}"),
+        );
+    }
+    // A's preview sandbox takes the token of A's preview only.
+    book.place(local, &sa, Env::Preview);
+    assert_eq!(w.get("/v1/self", tp.expose()).await.unwrap().status, 200);
+    refused_with(
+        &w.get("/v1/self", ta.expose()).await.unwrap(),
+        401,
+        "unauthenticated",
+        "A's live token from A's preview sandbox",
+    );
+    // Back on A's live sandbox, both of A's live tokens work again.
+    book.place(local, &sa, Env::Live);
+    assert_eq!(w.get("/v1/self", ta.expose()).await.unwrap().status, 200);
+    assert_eq!(content(&w, &doc, &d).await.status, 200);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_docker_driver_record_decides_never_a_header() {
+    the_driver_record_decides(Book::Docker(Arc::new(MemoryPeerBook::new()))).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_kubernetes_driver_record_decides_never_a_header() {
+    the_driver_record_decides(Book::Kube(Arc::new(FakePods::default()))).await;
+}
+
+/// The Kubernetes driver's record when a pod's address moves to a new pod (card RT-GATE 3):
+/// while the old pod is being deleted and the new one already has its address, nobody is
+/// admitted from it; once the old pod is gone, only the new pod's app is.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_reused_pod_address_never_admits_the_old_sandbox() {
+    let pods = Arc::new(FakePods::default());
+    let w = World::with(Opts {
+        peers: Some(pods.clone()),
+        ..Opts::default()
+    })
+    .await
+    .unwrap();
+    let a = w.seed_app("acme", "garden", &[]).await.unwrap();
+    let b = w.seed_app("globex", "garden", &[]).await.unwrap();
+    let (sa, sb) = (w.seed(&a).unwrap(), w.seed(&b).unwrap());
+    let ta = w.workload_token(&a, Env::Live).await.unwrap();
+    let tb = w.workload_token(&b, Env::Live).await.unwrap();
+    let local: IpAddr = "127.0.0.1".parse().unwrap();
+    let (ia, ib) = (InstanceId(Uuid::now_v7()), InstanceId(Uuid::now_v7()));
+    let ida = World::identity(&sa, Env::Live);
+    let idb = World::identity(&sb, Env::Live);
+    *pods.0.lock().unwrap() = vec![pod(local, &ida, ia, false)];
+    assert_eq!(w.get("/v1/self", ta.expose()).await.unwrap().status, 200);
+    // A's pod is being deleted, and B's new pod already has the address.
+    *pods.0.lock().unwrap() = vec![pod(local, &ida, ia, true), pod(local, &idb, ib, false)];
+    for (what, t) in [("A", &ta), ("B", &tb)] {
+        refused_with(
+            &w.get("/v1/self", t.expose()).await.unwrap(),
+            401,
+            "unauthenticated",
+            &format!("{what}'s token while two pods hold the address"),
+        );
+    }
+    // A's pod is gone.
+    *pods.0.lock().unwrap() = vec![pod(local, &idb, ib, false)];
+    refused_with(
+        &w.get("/v1/self", ta.expose()).await.unwrap(),
+        401,
+        "unauthenticated",
+        "A's token from the address that B's pod has now",
+    );
+    assert_eq!(w.get("/v1/self", tb.expose()).await.unwrap().status, 200);
+}
+
+/// Without a record (a core whose runtime driver keeps none), the production lookup refuses
+/// every request (fail closed), and a core that cannot be asked is `503`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn no_driver_record_refuses_every_peer() {
+    struct Broken;
+    #[async_trait::async_trait]
+    impl PeerBook for Broken {
+        async fn peer(&self, _: IpAddr) -> Result<PeerLookup, ruum_core::runtime::RuntimeError> {
+            Err(ruum_core::runtime::RuntimeError::Unavailable {
+                reason: "the API server".into(),
+            })
+        }
+    }
+    let w = World::with(Opts {
+        peers: Some(Arc::new(Broken)),
+        ..Opts::default()
+    })
+    .await
+    .unwrap();
+    let a = w.seed_app("acme", "garden", &[]).await.unwrap();
+    let ta = w.workload_token(&a, Env::Live).await.unwrap();
+    refused_with(
+        &w.get("/v1/self", ta.expose()).await.unwrap(),
+        503,
+        "unavailable",
+        "a record that cannot answer",
+    );
+    let w = World::new().await.unwrap();
+    w.state.services.runtime_peers.as_ref().expect("a book");
+    let mut services = w.state.services.clone();
+    services.runtime_peers = None;
+    let svc = ruum_core::apps::runtime_api::RuntimeApiService::new(&services);
+    let a = w.seed_app("acme", "garden", &[]).await.unwrap();
+    let seed = w.seed(&a).unwrap();
+    let q = ruum_core::apps::runtime_api::wire::PeerQuery {
+        caller: ruum_core::apps::runtime_api::wire::Caller {
+            tenant_id: seed.tenant,
+            app_id: seed.app,
+            principal: seed.app.0,
+            deployment_id: seed.live,
+            environment: ruum_core::identity::app_sign_in::AppEnv::Live,
+        },
+        peer: "127.0.0.1".parse().unwrap(),
+    };
+    assert_eq!(
+        svc.check_peer(&q).await.unwrap(),
+        ruum_core::apps::runtime_api::wire::PeerAnswer::Refused,
+        "a core without a record refuses every peer"
     );
 }
 
@@ -800,6 +1105,7 @@ async fn one_tenant_cannot_hold_every_connection() {
             ..Caps::default()
         }),
         network: Some(net.clone()),
+        peers: None,
     })
     .await
     .unwrap();
@@ -810,6 +1116,7 @@ async fn one_tenant_cannot_hold_every_connection() {
         tenant: s.tenant,
         app: s.app,
         environment: None,
+        deployment: None,
     };
     net.set("127.0.0.1".parse().unwrap(), ident(&sa));
     net.set("127.0.0.2".parse().unwrap(), ident(&sb));

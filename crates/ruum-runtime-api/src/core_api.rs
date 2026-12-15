@@ -14,8 +14,8 @@ use futures::stream::BoxStream;
 use ruum_core::TenantId;
 use ruum_core::apps::runtime_api::wire::{
     ApiCallAnswer, ApiCallQuery, BindingTokenAnswer, BindingTokenQuery, Caller, ChildPage,
-    ExchangeAnswer, ExchangeQuery, HoldersAnswer, HoldersQuery, PREFIX, PrincipalAnswer, ReadQuery,
-    Refusal, TopicAnswer, TopicQuery,
+    ExchangeAnswer, ExchangeQuery, HoldersAnswer, HoldersQuery, PREFIX, PeerAnswer, PeerQuery,
+    PrincipalAnswer, ReadQuery, Refusal, TopicAnswer, TopicQuery,
 };
 use std::collections::HashMap;
 use std::sync::Mutex;
@@ -62,6 +62,12 @@ pub trait CoreApi: Send + Sync {
         token: &str,
         q: &BindingTokenQuery,
     ) -> CoreResult<BindingTokenAnswer>;
+    /// Whether the driver's record has the token's own sandbox at `q.peer` (card RT-GATE,
+    /// [`crate::caller::CoreCallerNetwork`]). A core client without the route fails closed.
+    async fn peer(&self, token: &str, q: &PeerQuery) -> CoreResult<PeerAnswer> {
+        let _ = (token, q);
+        Err(CoreError("this core client has no peer route".into()))
+    }
 }
 
 /// The core's internal listener over HTTP.
@@ -198,6 +204,10 @@ impl CoreApi for HttpCore {
         q: &BindingTokenQuery,
     ) -> CoreResult<BindingTokenAnswer> {
         self.json("/binding-token", token, q).await
+    }
+
+    async fn peer(&self, token: &str, q: &PeerQuery) -> CoreResult<PeerAnswer> {
+        self.json("/peer", token, q).await
     }
 }
 

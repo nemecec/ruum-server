@@ -17,6 +17,7 @@ use bollard::query_parameters::{
 };
 use futures::StreamExt;
 use ruum_core::ids::TenantId;
+use ruum_core::runtime::peers::{MemoryPeerBook, PeerBook, PeerLookup};
 use ruum_core::runtime::redact::{MAX_KEPT_TOKENS, check_secret_set, check_secret_value, redact};
 use ruum_core::runtime::{
     Applied, EnvValue, ExitReason, ExitStatus, Health, ImageRef, InstanceId, InstanceState,
@@ -243,6 +244,10 @@ struct Inner {
     /// new network gets an overlapping one) and tried again at the next network creation.
     /// Taken only while `networks` is held.
     stale: Mutex<Vec<StaleNet>>,
+    /// The address each running instance has on its app network, as the engine gave it (card
+    /// RT-GATE; [`ruum_core::runtime::peers`]): recorded when a run starts, removed before the
+    /// container is asked to stop and before its network can go.
+    peers: MemoryPeerBook,
 }
 
 struct StaleNet {
@@ -382,6 +387,7 @@ impl DockerDriver {
                 live,
                 networks: tokio::sync::Mutex::new(HashMap::new()),
                 stale: Mutex::new(Vec::new()),
+                peers: MemoryPeerBook::new(),
             }),
         })
     }
@@ -416,6 +422,13 @@ impl DockerDriver {
     /// The container name of an instance (for tests and operations; never for an app).
     pub fn container_of(&self, instance: InstanceId) -> Option<String> {
         self.inner.get(instance).and_then(|i| i.container.clone())
+    }
+
+    /// The driver's record of `peer` as it is, without the engine check of
+    /// [`PeerBook::peer`] (the tests of card RT-GATE: an ended run leaves it first).
+    #[doc(hidden)]
+    pub fn recorded_peer(&self, peer: std::net::IpAddr) -> PeerLookup {
+        self.inner.peers.lookup(peer)
     }
 }
 
@@ -1278,9 +1291,75 @@ impl Inner {
         }
     }
 
+    /// Records the address of the running container of `inst` on its app network (card
+    /// RT-GATE): what the engine reports for that network, nothing the app could set.
+    async fn record_peer(&self, inst: &Instance) {
+        let (Some(name), Some(net)) = (&inst.container, &inst.network) else {
+            return;
+        };
+        match self.address_on(name, net).await {
+            Ok(Some(ip)) => self.peers.record(ip, inst.identity, inst.id),
+            Ok(None) => {
+                tracing::warn!(container = %name, "a running container has no address on its app network")
+            }
+            Err(e) => {
+                tracing::warn!(container = %name, code = e.code(), "the address of a container could not be read")
+            }
+        }
+    }
+
+    /// Removes every address of an instance from the peer record (card RT-GATE). Called before
+    /// the container is asked to stop, scale to zero or end by a timeout, when its process ended
+    /// by itself, and before its sandbox is freed.
+    fn end_peer(&self, id: InstanceId) {
+        self.peers.forget(id);
+    }
+
+    /// The address of the running container `name` on the network `net`, as the engine reports
+    /// it now; `None` when the container does not run or has no address there.
+    async fn address_on(
+        &self,
+        name: &str,
+        net: &str,
+    ) -> Result<Option<std::net::IpAddr>, RuntimeError> {
+        let c = match self
+            .docker
+            .inspect_container(
+                name,
+                None::<bollard::query_parameters::InspectContainerOptions>,
+            )
+            .await
+        {
+            Ok(c) => c,
+            Err(e) if status_of(&e) == Some(404) => return Ok(None),
+            Err(e) => {
+                return Err(RuntimeError::Unavailable {
+                    reason: format!("inspecting a container: {}", status_of(&e).unwrap_or(0)),
+                });
+            }
+        };
+        if c.state.and_then(|s| s.running) != Some(true) {
+            return Ok(None);
+        }
+        let Some(ep) = c
+            .network_settings
+            .and_then(|n| n.networks)
+            .and_then(|mut n| n.remove(net))
+        else {
+            return Ok(None);
+        };
+        Ok([ep.ip_address, ep.global_ipv6_address]
+            .into_iter()
+            .flatten()
+            .filter(|a| !a.is_empty())
+            .find_map(|a| a.parse::<std::net::IpAddr>().ok()))
+    }
+
     /// Frees the sandbox of an instance: the container, the token folder and its place on the
     /// network (the last one removes the network).
     async fn teardown(&self, inst: &Instance) {
+        // The address goes before the container and its place on the network (card RT-GATE).
+        self.end_peer(inst.id);
         {
             let mut st = inst.lock();
             if st.torn_down {
@@ -1361,6 +1440,10 @@ impl Inner {
             st.last_touch = Instant::now();
             st.redactors = Some(redactors);
         }
+        // The address the engine gave this run (card RT-GATE). Recorded before the supervisor
+        // starts, so every end of the run (its supervisor, `stop`) removes it again; a run whose
+        // address cannot be read has none, and the runtime API refuses its requests.
+        self.record_peer(inst).await;
         let sup = tokio::spawn(supervise(self.clone(), inst.clone(), pump));
         inst.lock().supervisor = Some(sup);
         Ok(())
@@ -1811,6 +1894,10 @@ async fn supervise(inner: Arc<Inner>, inst: Arc<Instance>, pump: JoinHandle<()>)
                         }
                     }
                 };
+                // The address goes before the container stops (card RT-GATE).
+                if action.is_some() {
+                    inner.end_peer(inst.id);
+                }
                 match action {
                     Some(Intent::Timeout) => {
                         inner.kill(&name).await;
@@ -1846,6 +1933,8 @@ async fn supervise(inner: Arc<Inner>, inst: Arc<Instance>, pump: JoinHandle<()>)
             }
         }
     }
+    // The run ended (also by itself): its address is no longer this sandbox's (card RT-GATE).
+    inner.end_peer(inst.id);
     // Every line of the run is in the ring before the state says the run ended.
     let _ = tokio::time::timeout(Duration::from_secs(5), pump).await;
     // The engine can report the exit before it handles the out-of-memory event, so a SIGKILL
@@ -1906,6 +1995,45 @@ async fn supervise(inner: Arc<Inner>, inst: Arc<Instance>, pump: JoinHandle<()>)
         }
     }
     inner.sweep_now();
+}
+
+/// The Docker driver's record of its sandboxes' addresses (card RT-GATE;
+/// [`ruum_core::runtime::peers`]): the address the engine gave each running container on its
+/// app network, recorded when its run starts and removed before it stops. A lookup answers a
+/// sandbox only while the driver has that instance running with no end in progress, and the
+/// engine still reports that container running at that address on its network; else
+/// `unknown`. Two instances at one address are `ambiguous`.
+#[async_trait]
+impl PeerBook for DockerDriver {
+    async fn peer(&self, peer: std::net::IpAddr) -> Result<PeerLookup, RuntimeError> {
+        let peer = ruum_core::runtime::peers::canonical(peer);
+        let p = match self.inner.peers.lookup(peer) {
+            PeerLookup::Sandbox(p) => p,
+            other => return Ok(other),
+        };
+        let Some(inst) = self.inner.get(p.instance) else {
+            return Ok(PeerLookup::Unknown);
+        };
+        {
+            let st = inst.lock();
+            if st.state != InstanceState::Running || st.intent != Intent::None || st.torn_down {
+                return Ok(PeerLookup::Unknown);
+            }
+        }
+        let (Some(name), Some(net)) = (&inst.container, &inst.network) else {
+            return Ok(PeerLookup::Unknown);
+        };
+        match self.inner.address_on(name, net).await? {
+            Some(ip) if ruum_core::runtime::peers::canonical(ip) == peer => {
+                // Read again: a stop that began meanwhile removed the entry first.
+                Ok(match self.inner.peers.lookup(peer) {
+                    PeerLookup::Sandbox(q) if q == p => PeerLookup::Sandbox(p),
+                    _ => PeerLookup::Unknown,
+                })
+            }
+            _ => Ok(PeerLookup::Unknown),
+        }
+    }
 }
 
 #[async_trait]
@@ -2128,6 +2256,8 @@ impl RuntimeDriver for DockerDriver {
             }
             (s, st.supervisor.take())
         };
+        // The address goes before the container is asked to stop (card RT-GATE).
+        inner.end_peer(inst.id);
         let bound = inner.end_bound();
         match state {
             InstanceState::Stopped | InstanceState::Exited(_) => {
@@ -2352,6 +2482,7 @@ mod tests {
                 live: LogBudget::new(cfg_live.0, cfg_live.1),
                 networks: tokio::sync::Mutex::new(HashMap::new()),
                 stale: Mutex::new(Vec::new()),
+                peers: MemoryPeerBook::new(),
             }),
         }
     }
@@ -2393,6 +2524,35 @@ mod tests {
             },
             routes: Vec::new(),
         }
+    }
+
+    /// Card RT-GATE, the Docker driver's peer record with a fake address book: an address
+    /// answers only for an instance the driver runs; a record of an instance it does not keep,
+    /// of one that ended or that has no container, is unknown; two holders are ambiguous; a
+    /// stop removes the record before anything else.
+    #[tokio::test]
+    async fn the_peer_record_answers_only_for_a_running_container() {
+        let d = offline(config());
+        let ip: std::net::IpAddr = "172.30.5.7".parse().unwrap();
+        assert_eq!(d.peer(ip).await.unwrap(), PeerLookup::Unknown);
+        // A record of an instance the driver does not keep.
+        let ghost = InstanceId(uuid::Uuid::now_v7());
+        d.inner
+            .peers
+            .record(ip, spec(TenantId::new()).identity, ghost);
+        assert_eq!(d.peer(ip).await.unwrap(), PeerLookup::Unknown);
+        // Two holders of one address: refused, before any other check.
+        let s = spec(TenantId::new());
+        let st = d.start(s.clone()).await.expect("a static instance");
+        d.inner.peers.record(ip, s.identity, st.id);
+        assert_eq!(d.peer(ip).await.unwrap(), PeerLookup::Ambiguous);
+        d.inner.peers.forget(ghost);
+        // A static instance runs no container: no sandbox answers for it.
+        assert_eq!(d.peer(ip).await.unwrap(), PeerLookup::Unknown);
+        // A stop removes the record (the address goes before the container would stop).
+        assert!(matches!(d.recorded_peer(ip), PeerLookup::Sandbox(_)));
+        d.stop(s.identity.tenant, st.id).await.expect("stop");
+        assert_eq!(d.recorded_peer(ip), PeerLookup::Unknown);
     }
 
     /// Fills the ring of an instance with `lines` lines of 1 KiB, as the pump would.

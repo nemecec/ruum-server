@@ -50,7 +50,7 @@ create calls carry the label in their body; `images/create` names only
 | `POST /networks/{id}/disconnect` | last instance gone; on adoption, a shared container of a route the spec does not have |
 | `DELETE /networks/{id}` | last instance gone (after the egress unregistration passed) |
 | `POST /containers/create?name=ruum-i-{instance}` | start |
-| `GET /containers/{name}/json` | after create (read back every flag, limit and mount), health, exit, an error on the wait stream (does it still run) |
+| `GET /containers/{name}/json` | after create (read back every flag, limit and mount), health, exit, an error on the wait stream (does it still run); after each start (the address on the app network, for the peer record) and at each caller network lookup of the runtime API (does it still run at that address; card RT-GATE) |
 | `POST /containers/{name}/attach?stream=1&stdout=1&stderr=1` (and `stdin=1` with the supervisor) | before each start (logs; with the supervisor the launch data goes in on standard input right after the start, then standard input is closed) |
 | `POST /containers/{name}/start` | start, wake |
 | `POST /containers/{name}/wait` | each run (its end; again after an error while the container runs) |
@@ -167,6 +167,20 @@ they run with plain Docker; without an engine they fail when `CI` is set.
   passes the allow step; the address rules still apply). In R-2e's API an empty list
   (`Some(vec![])`) would let no host pass. A network holds one app and environment; its
   registration carries the deployment of its first instance.
+
+### The peer record (card RT-GATE)
+
+The driver is the core's `PeerBook`: which sandbox has a given address, for the runtime API's
+caller network check (the core's internal route `peer`). Docker keeps an in-memory record of the
+address the engine gave each running container on its app network. The record is written after
+the start and removed before the stop, scale-to-zero or timeout request, when the container ends
+by itself, and before the instance's place (and its network) is freed. So an address is out of
+the record before the engine can give it to another container. A lookup also needs the instance to
+be running with no stop asked, and the engine to report that container running at that address.
+The record of one server process covers only the containers it started. Tests: the unit test
+`the_peer_record_answers_only_for_a_running_container` and `tests/peers.rs` (a real engine:
+each sandbox answers with its own identity; the address leaves the record before the engine
+lets the container go).
 
 ## Kubernetes driver
 
@@ -329,7 +343,7 @@ for the followers to read the end. A broken stream of a running pod reconnects f
 | `POST /api/v1/namespaces/{ns}/pods` | start, wake |
 | `GET /api/v1/namespaces/{ns}/pods/{n}-{run}` | status, the sweep, the log followers, each supervisor request |
 | `POST /apis/authentication.k8s.io/v1/tokenreviews` (ClusterRole) | each supervisor request (a positive answer is kept at most 60 s and never past the token's `exp`) |
-| `GET /api/v1/namespaces/{ns}/pods?labelSelector=...` | the sweep (pods without a running record) |
+| `GET /api/v1/namespaces/{ns}/pods?labelSelector=...` | the sweep (pods without a running record); with `fieldSelector=status.podIP={ip}`, each caller network lookup of the runtime API (card RT-GATE) |
 | `DELETE /api/v1/namespaces/{ns}/pods/{n}-{run}` (grace = the stop timeout) | stop, scale to zero, the sweep, a refused read-back |
 | `GET /api/v1/namespaces/{ns}/pods/{n}-{run}/log?container=app&follow=true` | the log followers |
 
@@ -373,6 +387,11 @@ network policies or the kubelet's behaviour: on staging `ops/gvisor-check.sh`,
 `status.sh --netpol` and `ops/rbac-check.sh live` do.
 
 ### Known limits of the Kubernetes driver
+
+- The peer record (card RT-GATE) has no cache: each runtime API request lists the sandbox pods at
+  the peer address (a field selector on `status.podIP`), one API server call. Only a running pod
+  without a deletion time answers; a pod being deleted at the same address makes the address
+  answer nobody. The load on the API server is not measured.
 
 - The pids limit per pod is the kubelet's `podPidsLimit` (4096 on staging, backlog I6-19): under
   gVisor it bounds the host side of a sandbox; the app's own processes and threads are bounded by

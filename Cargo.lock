@@ -3227,6 +3227,7 @@ dependencies = [
  "ruum-api",
  "ruum-core",
  "ruum-gateway",
+ "ruum-runtime",
  "ruum-testkit",
  "serde",
  "serde_json",

@@ -306,6 +306,29 @@ pub mod wire {
         }
     }
 
+    /// `POST /peer` (card RT-GATE): may the caller of the token send from `peer`, the TCP
+    /// peer address that the runtime API saw? The caller comes only from the token.
+    #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+    pub struct PeerQuery {
+        pub caller: Caller,
+        /// The peer address (`10.0.3.7`, `fd00::7`), never a header value.
+        pub peer: std::net::IpAddr,
+    }
+
+    /// The answer of `POST /peer`. It names no other sandbox: a refusal never tells whose
+    /// address the peer is.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+    #[serde(tag = "state", rename_all = "snake_case")]
+    pub enum PeerAnswer {
+        /// The driver's record has exactly the caller's sandbox at the address: the same
+        /// tenant, app, deployment and environment.
+        Admitted,
+        /// Refused: an address of no running sandbox (also a stopped or replaced one), of
+        /// another sandbox, of more than one sandbox, or no record at all (a core without a
+        /// runtime driver that keeps one).
+        Refused,
+    }
+
     /// `POST /binding-token`: mints a short-lived `app_binding` token (card B-3b).
     #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
     pub struct BindingTokenQuery {
@@ -680,6 +703,56 @@ impl RuntimeApiService {
                 None
             }
         }
+    }
+
+    /// `POST /peer` (card RT-GATE; `crate::runtime::peers`): whether the driver's record has
+    /// the caller's own sandbox at `q.peer`. The sandbox must have the token's tenant, app,
+    /// deployment (`dep`) and environment; an unknown, ambiguous or other sandbox's address is
+    /// refused, and so is every peer when the core has no [`Services::runtime_peers`] (fail
+    /// closed). A refusal is a security event in the log (`ruum::security`), with IDs, the
+    /// reason and the peer address, never the token. An error of the book is an error (the
+    /// runtime API answers `503`).
+    pub async fn check_peer(&self, q: &PeerQuery) -> Result<PeerAnswer> {
+        use crate::runtime::{Environment, PeerLookup};
+        let c = &q.caller;
+        let refuse = |reason: &str| {
+            tracing::warn!(
+                target: "ruum::security",
+                event = "runtime_peer_refused",
+                reason,
+                tenant = %c.tenant_id,
+                app = %c.app_id,
+                deployment = %c.deployment_id,
+                environment = c.environment.as_str(),
+                peer = %q.peer,
+                "a runtime API request came from an address that is not its sandbox"
+            );
+            Ok(PeerAnswer::Refused)
+        };
+        let Some(book) = &self.s.runtime_peers else {
+            return refuse("no_peer_book");
+        };
+        let found = book.peer(q.peer).await.map_err(|e| {
+            crate::Error::Internal(format!("the runtime driver's peer record: {}", e.code()))
+        })?;
+        let p = match found {
+            PeerLookup::Sandbox(p) => p,
+            PeerLookup::Unknown => return refuse("unknown_peer"),
+            PeerLookup::Ambiguous => return refuse("ambiguous_peer"),
+        };
+        let env = match c.environment {
+            AppEnv::Live => Environment::Live,
+            AppEnv::Preview => Environment::Preview,
+        };
+        let id = p.identity;
+        if id.tenant != c.tenant_id
+            || id.app != c.app_id
+            || id.deployment != c.deployment_id
+            || id.environment != env
+        {
+            return refuse("another_sandbox");
+        }
+        Ok(PeerAnswer::Admitted)
     }
 
     /// The app row and the deployment of a principal that still serves (see the module docs).

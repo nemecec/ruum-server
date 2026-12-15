@@ -424,6 +424,9 @@ pub fn install_apps(
             || ruum_core::apps::deployments::node22::Node22Settings::default().idle_timeout,
             |b| b.node22.idle_timeout,
         );
+        // The runtime API's caller network check asks the driver's record of its pods'
+        // addresses (card RT-GATE, the core's internal route `peer`).
+        services.runtime_peers = Some(k.clone() as Arc<dyn ruum_core::runtime::PeerBook>);
         let directory = sandbox_directory(services, k)
             .with_spec_maker(services.apps.spec_maker())
             // Instances that started before a change of their app's secrets stop (card W-4).

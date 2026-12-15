@@ -1269,6 +1269,12 @@ bindings:
   records `granted_by`.
 - **Default deny on the network:** app sandboxes reach each other only along a binding (Cilium
   policies). Internal APIs are never reachable from the internet.
+- **A token works only from its own sandbox:** the runtime API (`ruum.internal`, with the internal
+  gateway) checks every request's workload or delegated token against the network identity of
+  the sandbox it comes from: the runtime driver's own record of the address it gave each sandbox
+  (the container's address on its app network, the pod's address), never a header. A token
+  copied out of one sandbox is refused from any other, and the runtime API does not start
+  without this check (card RT-GATE).
 - **Identity on every call:** the platform adds a signed header with the calling app and, when
   delegated, the user it acts for: the same token format as for users (9.4), checked with the same
   SDK.

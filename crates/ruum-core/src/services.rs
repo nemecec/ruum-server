@@ -87,6 +87,11 @@ pub struct Services {
     /// refuses every internal gateway call with an internal error (`500`; the runtime API maps it
     /// to `503 core_failed`), so no call passes (fail closed).
     pub app_user_tokens: Option<Arc<crate::apps::workload_tokens::Ed25519Key>>,
+    /// The runtime driver's record of which sandbox has which address (card RT-GATE,
+    /// `crate::runtime::peers`): the runtime API's caller network check asks it through the
+    /// internal route `peer`. `None` (the memory driver, a server without sandboxes): that
+    /// route refuses every peer, so the runtime API refuses every request (fail closed).
+    pub runtime_peers: Option<Arc<dyn crate::runtime::PeerBook>>,
     /// The rate limit of app-to-app API checks per calling principal (card B-3b,
     /// `apps::call_rates`).
     pub app_calls: Arc<crate::apps::call_rates::AppCallLimiter>,
@@ -327,6 +332,7 @@ impl Services {
             sandboxes: None,
             workload_tokens: None,
             app_user_tokens: None,
+            runtime_peers: None,
             app_calls: Arc::default(),
             telemetry,
             templates: Arc::new(crate::templates::TemplateService::empty()),

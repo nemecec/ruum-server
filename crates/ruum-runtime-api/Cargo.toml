@@ -38,3 +38,6 @@ ruum-api.workspace = true
 ruum-testkit.workspace = true
 # The T-6 world signs user tokens with the gateway's own signer (read only; card R-3).
 ruum-gateway = { path = "../ruum-gateway" }
+# The Kubernetes driver's peer rules (`ruum_runtime::kube::peer_of_pods`) behind the core's
+# caller network check in the T-6 security tests (card RT-GATE).
+ruum-runtime.workspace = true

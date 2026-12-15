@@ -33,19 +33,21 @@ use ruum_core::identity::VerifiedLogin;
 use ruum_core::identity::app_sign_in::pairwise;
 use ruum_core::nodes::{NewNode, NodeKind, OnConflict};
 use ruum_core::runtime::{Environment, WorkloadIdentity};
+use ruum_core::runtime::{InstanceId, MemoryPeerBook, PeerBook};
 use ruum_core::{NodeId, TenantId, UserId};
 use ruum_gateway::token::{TokenSubject, UserTokenSigner, live_aud, preview_aud};
-use ruum_runtime_api::caller::CallerNetwork;
+use ruum_runtime_api::caller::{CallerNetwork, CoreCallerNetwork, NetworkIdentity, PeerCheck};
 use ruum_runtime_api::core_api::HttpCore;
 use ruum_runtime_api::limits::Caps;
 use ruum_runtime_api::token::KeySet;
+use ruum_runtime_api::token::Workload;
 use ruum_runtime_api::{Config, RuntimeApi};
 use ruum_testkit::gateway::{
     Binding, BindingKind, Env, MakeRuntimeWorld, Req, Resp, RtApp, RuntimeApiWorld, RuntimeHandle,
     Secret, WorldError, WorldResult,
 };
 use std::collections::HashMap;
-use std::net::SocketAddr;
+use std::net::{IpAddr, SocketAddr};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use uuid::Uuid;
@@ -97,11 +99,52 @@ pub struct Seeds {
 #[derive(Clone, Default)]
 pub struct Opts {
     pub caps: Option<Caps>,
+    /// The runtime API's caller network, as given. `None`: the production lookup
+    /// ([`CoreCallerNetwork`], the core's route `peer`), see [`Opts::peers`].
     pub network: Option<Arc<dyn CallerNetwork>>,
+    /// The core's record of the sandboxes' addresses (card RT-GATE). `None`: the world's own
+    /// [`MemoryPeerBook`] (the Docker driver's kind of record), which
+    /// [`RuntimeApiWorld::sandbox_address`] fills. With `peers` and without `network`, every
+    /// peer goes through the core (no harness address).
+    pub peers: Option<Arc<dyn PeerBook>>,
+}
+
+/// The address the world's own requests come from (`127.0.0.1`).
+pub const HARNESS: IpAddr = IpAddr::V4(std::net::Ipv4Addr::LOCALHOST);
+
+/// The caller network of the default world (card RT-GATE): the production lookup through the
+/// core for every peer but the harness address `127.0.0.1`, from which the T-6 cases and the
+/// security tests send most requests as any app (the cases that test the network check send
+/// from a sandbox address, [`RuntimeApiWorld::sandbox_address`], which the core checks).
+pub struct HarnessOrCore {
+    pub core: CoreCallerNetwork,
+}
+
+#[async_trait]
+impl CallerNetwork for HarnessOrCore {
+    async fn identify(&self, _peer: IpAddr) -> Option<NetworkIdentity> {
+        None
+    }
+
+    fn identifies_before_token(&self) -> bool {
+        false
+    }
+
+    async fn check(&self, peer: IpAddr, token: &str, w: &Workload) -> PeerCheck {
+        if peer == HARNESS {
+            return PeerCheck::Admitted;
+        }
+        self.core.check(peer, token, w).await
+    }
 }
 
 pub struct World {
     pub state: AppState,
+    /// The world's own record of sandbox addresses (when [`Opts::peers`] was not given).
+    pub book: Arc<MemoryPeerBook>,
+    /// The sandbox addresses [`RuntimeApiWorld::sandbox_address`] gave: (app ID, env) ->
+    /// address.
+    pub addresses: Mutex<HashMap<(String, bool), IpAddr>>,
     pub issuer: Arc<WorkloadTokenIssuer>,
     pub users: Arc<UserTokenSigner>,
     pub user_signer: Arc<ruum_core::apps::workload_tokens::Ed25519Key>,
@@ -177,6 +220,13 @@ impl World {
                 .map_err(|e| failed("user key", e))?,
         );
         state.services.app_user_tokens = Some(user_signer.clone());
+        // The runtime driver's record of sandbox addresses (card RT-GATE).
+        let book = Arc::new(MemoryPeerBook::new());
+        let own_book = opts.peers.is_none();
+        state.services.runtime_peers = Some(match &opts.peers {
+            Some(p) => p.clone(),
+            None => book.clone() as Arc<dyn PeerBook>,
+        });
         let platform_l = listen().await;
         let internal_l = listen().await;
         let runtime_l = listen().await;
@@ -195,16 +245,24 @@ impl World {
         if let Some(c) = opts.caps {
             config.caps = c;
         }
-        let core = HttpCore::new(&format!("http://{internal}")).map_err(|e| failed("core", e))?;
-        let mut rt = RuntimeApi::new(
+        let core: Arc<dyn ruum_runtime_api::core_api::CoreApi> =
+            Arc::new(HttpCore::new(&format!("http://{internal}")).map_err(|e| failed("core", e))?);
+        let rt = RuntimeApi::new(
             config,
             KeySet::from_jwks(&issuer.jwks()).map_err(|e| failed("workload keys", e))?,
             KeySet::from_jwks(&users.jwks()).map_err(|e| failed("user keys", e))?,
-            Arc::new(core),
+            core.clone(),
         );
-        if let Some(n) = opts.network {
-            rt = rt.with_network(n);
-        }
+        // Every world checks the caller network (card RT-GATE): as given, else the production
+        // lookup through the core (with the harness address for the default world).
+        let network: Arc<dyn CallerNetwork> = match opts.network {
+            Some(n) => n,
+            None if own_book => Arc::new(HarnessOrCore {
+                core: CoreCallerNetwork::new(core.clone()),
+            }),
+            None => Arc::new(CoreCallerNetwork::new(core.clone())),
+        };
+        let rt = rt.with_network(network);
         let rt = Arc::new(rt);
         let mut tasks = Vec::new();
         tasks.push(tokio::spawn(async move {
@@ -223,6 +281,8 @@ impl World {
         }));
         Ok(World {
             state,
+            book,
+            addresses: Mutex::new(HashMap::new()),
             issuer,
             users,
             user_signer,
@@ -921,6 +981,27 @@ impl RuntimeApiWorld for World {
             .file(&c, root, &format!("unbound {n}"), b"T6-UNBOUND")
             .await?;
         Ok(id.to_string())
+    }
+
+    async fn sandbox_address(&self, app: &RtApp, env: Env) -> WorldResult<IpAddr> {
+        let key = (app.id.clone(), matches!(env, Env::Live));
+        if let Some(ip) = self.addresses.lock().expect("addresses").get(&key) {
+            return Ok(*ip);
+        }
+        let seed = self.seed(app)?;
+        let n = self.next();
+        // 127.0.1.x: never the harness address, one per sandbox (Linux routes 127.0.0.0/8 to
+        // the loopback interface).
+        let ip = IpAddr::V4(std::net::Ipv4Addr::new(
+            127,
+            1,
+            (n / 250) as u8,
+            (n % 250 + 2) as u8,
+        ));
+        self.book
+            .record(ip, Self::identity(&seed, env), InstanceId(Uuid::now_v7()));
+        self.addresses.lock().expect("addresses").insert(key, ip);
+        Ok(ip)
     }
 
     async fn rest_api_status(&self, bearer: &str) -> WorldResult<u16> {

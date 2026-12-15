@@ -605,6 +605,16 @@ pub trait RuntimeApiWorld: Send + Sync {
     async fn seed_unbound_node(&self, tenant_slug: &str) -> WorldResult<String>;
     /// The status of `GET /v1/me` at the REST API with this bearer.
     async fn rest_api_status(&self, bearer: &str) -> WorldResult<u16>;
+    /// The source address of the sandbox of `app`'s `env` deployment (card RT-GATE): the
+    /// world records it in the runtime driver's record that the runtime API's caller network
+    /// check reads, so a request sent from it ([`RtCtx::send_from`]) comes from that sandbox.
+    /// Each sandbox gets its own address. Without a caller network: `Missing`.
+    async fn sandbox_address(&self, app: &RtApp, env: Env) -> WorldResult<std::net::IpAddr> {
+        let _ = (app, env);
+        Err(WorldError::Missing(
+            "the world has no caller network (card RT-GATE)".into(),
+        ))
+    }
 }
 
 pub type MakeRuntimeWorld =
@@ -933,6 +943,19 @@ impl RtCtx {
         http::send(self.rt.addr, &req, REQUEST_TIMEOUT)
             .await
             .map_err(|e| Fail::Failed(format!("{label}: no answer from the runtime API ({e})")))
+    }
+
+    /// Sends a request to the runtime API from the source address `from` (card RT-GATE; see
+    /// [`RuntimeApiWorld::sandbox_address`]).
+    pub async fn send_from(&self, from: std::net::IpAddr, req: Req) -> Result<Resp, Fail> {
+        let label = req.label();
+        http::send_from(self.rt.addr, from, &req, REQUEST_TIMEOUT)
+            .await
+            .map_err(|e| {
+                Fail::Failed(format!(
+                    "{label} from {from}: no answer from the runtime API ({e})"
+                ))
+            })
     }
 
     pub async fn workload_token(&self, app: &RtApp, env: Env) -> Result<Secret, Fail> {
