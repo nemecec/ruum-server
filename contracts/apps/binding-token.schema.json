@@ -1,0 +1,149 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://ruum.space/contracts/apps/binding-token.schema.json",
+  "title": "App binding token claims",
+  "description": "The claims of the short-lived token that `issueBindingToken` (runtime API, `POST /v1/bindings/{binding}/token`) returns: the calling app (the subject) calls an external HTTP API of another app of the same tenant through the app gateway, along one of its API bindings (docs/DESIGN.md section 9.10, card B-3b). A JWT (EdDSA, the workload-token keys). The app gateway checks it again with the core at every request (active binding, the called app's live API and scopes, `app_api_scope#call`, the delegation), removes it from `Authorization` and sends the called app a `Ruum-User` with `actor: app` instead. Valid for 60 seconds, not renewable. Apps never parse it: they send it as `Authorization: Bearer` to the called app's address. Unknown claims are ignored by the platform (contracts/apps/README.md).",
+  "type": "object",
+  "required": [
+    "iss",
+    "aud",
+    "typ",
+    "sub",
+    "tid",
+    "app",
+    "dep",
+    "env",
+    "bid",
+    "api",
+    "scopes",
+    "iat",
+    "nbf",
+    "exp",
+    "jti"
+  ],
+  "additionalProperties": true,
+  "properties": {
+    "iss": {
+      "type": "string",
+      "format": "uri",
+      "description": "The origin of the Ruum instance."
+    },
+    "aud": {
+      "type": "string",
+      "pattern": "^app:[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$",
+      "description": "The called app: `app:<app node ID>`. The app gateway refuses the token on any other app."
+    },
+    "typ": {
+      "const": "app_binding"
+    },
+    "sub": {
+      "type": "string",
+      "format": "uuid",
+      "description": "The calling app principal: the app node ID (live) or the deployment ID (preview)."
+    },
+    "tid": {
+      "type": "string",
+      "format": "uuid",
+      "description": "The tenant of both apps. The app gateway refuses the token on a host of another tenant."
+    },
+    "app": {
+      "type": "string",
+      "format": "uuid",
+      "description": "The calling app node."
+    },
+    "dep": {
+      "type": "string",
+      "format": "uuid",
+      "description": "The calling deployment (for a preview, the same as `sub`)."
+    },
+    "env": {
+      "enum": [
+        "live",
+        "preview"
+      ],
+      "description": "The environment of the calling principal."
+    },
+    "bid": {
+      "type": "string",
+      "format": "uuid",
+      "description": "The API binding row of the calling principal. A revoked or replaced binding stops the token at once."
+    },
+    "api": {
+      "type": "string",
+      "pattern": "^[a-z][a-z0-9_]{0,31}$",
+      "description": "The called API (a name of `apis` in the called app's `app.yaml`)."
+    },
+    "scopes": {
+      "type": "array",
+      "minItems": 1,
+      "maxItems": 50,
+      "description": "The scopes the token carries: within the binding's scopes and the called API's live scopes (for a preview caller, its `preview_scopes`).",
+      "items": {
+        "type": "string",
+        "pattern": "^[a-z][a-z0-9_.]{0,63}$"
+      }
+    },
+    "on_behalf_of": {
+      "type": "string",
+      "format": "uuid",
+      "description": "When the app acts for a user (a delegated token and an API binding with `delegate`): the user, sealed for the core (never the platform user ID and never the called app's pairwise subject). The called app gets the pairwise subject in `Ruum-User`."
+    },
+    "agent": {
+      "type": "string",
+      "format": "uuid",
+      "description": "A sealed agent. The platform refuses a token that carries one (an agent's delegation never reaches another app); listed so the shape is known."
+    },
+    "chain": {
+      "type": "array",
+      "maxItems": 3,
+      "description": "The apps of a delegation chain (design 9.10), oldest first. Only with `on_behalf_of`.",
+      "items": {
+        "type": "string",
+        "pattern": "^app:[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$"
+      }
+    },
+    "iat": {
+      "type": "integer"
+    },
+    "nbf": {
+      "type": "integer"
+    },
+    "exp": {
+      "type": "integer",
+      "description": "At most 60 seconds after `iat`."
+    },
+    "jti": {
+      "type": "string",
+      "minLength": 1
+    }
+  },
+  "dependentRequired": {
+    "agent": [
+      "on_behalf_of"
+    ],
+    "chain": [
+      "on_behalf_of"
+    ]
+  },
+  "examples": [
+    {
+      "iss": "https://ruum.space",
+      "aud": "app:0190b6c4-a00d-7cc1-9a4b-1f2e3d4c5b8e",
+      "typ": "app_binding",
+      "sub": "0190b6c4-a00d-7cc1-9a4b-1f2e3d4c5b7d",
+      "tid": "0190b6c4-5f3e-7cc1-9a4b-1f2e3d4c5b6a",
+      "app": "0190b6c4-a00d-7cc1-9a4b-1f2e3d4c5b7d",
+      "dep": "0190b6c4-b111-7cc1-9a4b-1f2e3d4c5b7f",
+      "env": "live",
+      "bid": "0190b6c4-c222-7cc1-9a4b-1f2e3d4c5b80",
+      "api": "orders",
+      "scopes": [
+        "orders.read"
+      ],
+      "iat": 1762379940,
+      "nbf": 1762379940,
+      "exp": 1762380000,
+      "jti": "0190b6c4-d333-7cc1-9a4b-1f2e3d4c5b81"
+    }
+  ]
+}

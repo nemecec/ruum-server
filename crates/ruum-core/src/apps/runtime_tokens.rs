@@ -570,6 +570,150 @@ pub fn verify_binding_token(
     })
 }
 
+/// The longest life of a call ticket (`exp - iat`), in seconds (card G-3c). It covers the
+/// caller's body, the internal gateway's total deadline of the call and the way back to the
+/// core; the runtime API keeps its deadline well below it.
+pub const CALL_TICKET_SECONDS: i64 = 120;
+
+/// The claims of the ticket of one internal gateway call (card G-3c). The core signs what it
+/// decided when it allowed the call; the runtime API sends the ticket back with the call's
+/// final status, so the called app's telemetry row holds only values the core decided (the
+/// runtime API adds the status alone).
+#[derive(Clone, Debug, Serialize)]
+pub struct CallTicketClaims {
+    pub iss: String,
+    pub aud: String,
+    pub typ: String,
+    /// The calling principal and its app, deployment, tenant and environment.
+    pub sub: Uuid,
+    pub tid: TenantId,
+    pub app: NodeId,
+    pub dep: Uuid,
+    pub env: String,
+    /// The called app and its live deployment.
+    pub target: NodeId,
+    pub tdep: Uuid,
+    pub api: String,
+    pub scopes: Vec<String>,
+    /// The pairwise subject of the user for the called app, when delegated.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub on_behalf_of: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub chain: Vec<String>,
+    pub iat: i64,
+    pub nbf: i64,
+    pub exp: i64,
+    /// The call's ID (a UUIDv7): one telemetry row per ID.
+    pub jti: Uuid,
+}
+
+impl CallTicketClaims {
+    /// The ticket of a call of `caller` to `target`, valid for [`CALL_TICKET_SECONDS`].
+    #[allow(clippy::too_many_arguments)]
+    pub fn new(
+        issuer: &str,
+        caller: &Workload,
+        target: NodeId,
+        target_deployment: Uuid,
+        api: String,
+        scopes: Vec<String>,
+        on_behalf_of: Option<String>,
+        chain: Vec<String>,
+    ) -> Self {
+        let t = now();
+        Self {
+            iss: issuer.trim_end_matches('/').to_string(),
+            aud: crate::apps::workload_tokens::CALL_TICKET_AUDIENCE.into(),
+            typ: crate::apps::workload_tokens::CALL_TICKET_TYP.into(),
+            sub: caller.principal,
+            tid: caller.tenant,
+            app: caller.app,
+            dep: caller.deployment,
+            env: caller.environment.as_str().into(),
+            target,
+            tdep: target_deployment,
+            api,
+            scopes,
+            on_behalf_of,
+            chain,
+            iat: t,
+            nbf: t,
+            exp: t + CALL_TICKET_SECONDS,
+            jti: Uuid::now_v7(),
+        }
+    }
+}
+
+/// A verified call ticket (card G-3c).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CallTicket {
+    pub caller: Workload,
+    pub target_app: NodeId,
+    pub target_deployment: Uuid,
+    pub api: String,
+    pub scopes: Vec<String>,
+    pub on_behalf_of: Option<String>,
+    pub chain: Vec<String>,
+    pub exp: i64,
+    pub id: Uuid,
+}
+
+/// Checks a call ticket (card G-3c): signature, `typ`, `aud`, `iss`, times, and the claims.
+pub fn verify_call_ticket(
+    token: &str,
+    keys: &KeySet,
+    issuer: &str,
+) -> Result<CallTicket, TokenError> {
+    let c = keys.verify(token)?;
+    if c.get("aud").and_then(Value::as_str)
+        != Some(crate::apps::workload_tokens::CALL_TICKET_AUDIENCE)
+    {
+        return Err(bad("aud is not ruum.core"));
+    }
+    let (_, exp) = times_and_kind(
+        &c,
+        crate::apps::workload_tokens::CALL_TICKET_TYP,
+        issuer,
+        CALL_TICKET_SECONDS,
+    )?;
+    let caller = principal_claims(&c)?;
+    let api = string(&c, "api")?.to_string();
+    if !valid_binding_name(&api) {
+        return Err(bad("api is not a valid API name"));
+    }
+    let raw_scopes = c
+        .get("scopes")
+        .and_then(Value::as_array)
+        .ok_or_else(|| bad("scopes is missing"))?;
+    if raw_scopes.is_empty() || raw_scopes.len() > 50 {
+        return Err(bad("scopes must have 1 to 50 items"));
+    }
+    let mut scopes = Vec::with_capacity(raw_scopes.len());
+    for s in raw_scopes {
+        let s = s
+            .as_str()
+            .filter(|v| crate::apps::apis::valid_scope_name(v))
+            .ok_or_else(|| bad("scopes holds an invalid scope"))?;
+        scopes.push(s.to_string());
+    }
+    let on_behalf_of = match c.get("on_behalf_of") {
+        None | Some(Value::Null) => None,
+        Some(_) => Some(string(&c, "on_behalf_of")?.to_string()),
+    };
+    let chain = parse_chain(&c)?;
+    Ok(CallTicket {
+        caller,
+        target_app: NodeId(uuid(&c, "target")?),
+        target_deployment: uuid(&c, "tdep")?,
+        api,
+        scopes,
+        on_behalf_of,
+        chain,
+        exp,
+        id: uuid(&c, "jti")?,
+    })
+}
+
 /// A binding name of the schema (`^[a-z][a-z0-9_]{0,31}$`).
 pub fn valid_binding_name(s: &str) -> bool {
     let b = s.as_bytes();
@@ -882,5 +1026,190 @@ mod tests {
         orphan_chain.chain = vec![format!("app:{}", Uuid::now_v7())];
         let orphan_tok = i.sign_binding_token(&orphan_chain).unwrap();
         assert!(verify_binding_token(orphan_tok.expose(), &ks, ISS).is_err());
+    }
+
+    /// The claims of a signed token, without any check (tests).
+    fn payload(token: &str) -> Value {
+        use base64::Engine as _;
+        let part = token.split('.').nth(1).unwrap();
+        serde_json::from_slice(
+            &base64::engine::general_purpose::URL_SAFE_NO_PAD
+                .decode(part)
+                .unwrap(),
+        )
+        .unwrap()
+    }
+
+    /// Card G-3c (backlog T-255): `contracts/apps/binding-token.schema.json` describes the
+    /// tokens the core issues: a plain one, and a delegated one with a chain. The schema's own
+    /// example passes, and a token with another `typ`, no scope or a chain of four is refused,
+    /// so the check is not empty.
+    #[test]
+    fn issued_binding_tokens_match_their_schema() {
+        const SCHEMA: &str = include_str!("../../../../contracts/apps/binding-token.schema.json");
+        let schema: Value = serde_json::from_str(SCHEMA).unwrap();
+        jsonschema::draft202012::meta::validate(&schema).unwrap();
+        let v = jsonschema::draft202012::options()
+            .should_validate_formats(true)
+            .build(&schema)
+            .unwrap();
+        let i = WorkloadTokenIssuer::generate(ISS);
+        let app = NodeId(Uuid::now_v7());
+        let preview = Uuid::now_v7();
+        let callers = [
+            Workload {
+                tenant: TenantId(Uuid::now_v7()),
+                app,
+                principal: app.0,
+                deployment: Uuid::now_v7(),
+                environment: AppEnv::Live,
+            },
+            Workload {
+                tenant: TenantId(Uuid::now_v7()),
+                app,
+                principal: preview,
+                deployment: preview,
+                environment: AppEnv::Preview,
+            },
+        ];
+        let mut issued = Vec::new();
+        for caller in &callers {
+            issued.push(BindingTokenClaims::new(
+                ISS,
+                caller,
+                NodeId(Uuid::now_v7()),
+                Uuid::now_v7(),
+                "orders".into(),
+                vec!["orders.read".into(), "orders.write".into()],
+                None,
+                None,
+                Vec::new(),
+            ));
+            issued.push(BindingTokenClaims::new(
+                ISS,
+                caller,
+                NodeId(Uuid::now_v7()),
+                Uuid::now_v7(),
+                "v1_api".into(),
+                vec!["read".into()],
+                Some(Uuid::now_v7()),
+                None,
+                vec![format!("app:{}", Uuid::now_v7()), format!("app:{}", app.0)],
+            ));
+        }
+        for claims in &issued {
+            let tok = i.sign_binding_token(claims).unwrap();
+            // An issued token: it passes the platform's own check, and the schema.
+            verify_binding_token(tok.expose(), &keys(&i), ISS).unwrap();
+            let c = payload(tok.expose());
+            let errors: Vec<String> = v.iter_errors(&c).map(|e| e.to_string()).collect();
+            assert!(errors.is_empty(), "{c}: {errors:?}");
+        }
+        for example in schema["examples"].as_array().unwrap() {
+            assert!(v.is_valid(example), "{example}");
+        }
+        let good = payload(i.sign_binding_token(&issued[1]).unwrap().expose());
+        let mut bad = good.clone();
+        bad["typ"] = json!("app_delegated");
+        assert!(!v.is_valid(&bad), "another typ");
+        let mut bad = good.clone();
+        bad["scopes"] = json!([]);
+        assert!(!v.is_valid(&bad), "no scope");
+        let mut bad = good.clone();
+        bad["chain"] = json!(
+            (0..4)
+                .map(|_| format!("app:{}", Uuid::now_v7()))
+                .collect::<Vec<_>>()
+        );
+        assert!(!v.is_valid(&bad), "a chain of four");
+        let mut bad = good;
+        bad.as_object_mut().unwrap().remove("on_behalf_of");
+        assert!(!v.is_valid(&bad), "a chain without on_behalf_of");
+    }
+
+    /// Card G-3c: a call ticket verifies with its key and names what the core decided; it never
+    /// passes as a workload, delegated or binding token, and a token of those kinds, an expired
+    /// ticket, a ticket of another key or with another `aud` never passes as a ticket.
+    #[test]
+    fn call_tickets_verify_and_never_pass_as_another_kind() {
+        let i = WorkloadTokenIssuer::generate(ISS);
+        let ks = keys(&i);
+        let app = NodeId(Uuid::now_v7());
+        let caller = Workload {
+            tenant: TenantId(Uuid::now_v7()),
+            app,
+            principal: app.0,
+            deployment: Uuid::now_v7(),
+            environment: AppEnv::Live,
+        };
+        let target = NodeId(Uuid::now_v7());
+        let tdep = Uuid::now_v7();
+        let claims = CallTicketClaims::new(
+            ISS,
+            &caller,
+            target,
+            tdep,
+            "orders".into(),
+            vec!["orders.read".into()],
+            Some("pairwise-subject".into()),
+            vec![format!("app:{}", Uuid::now_v7())],
+        );
+        let tok = i.sign_call_ticket(&claims).unwrap();
+        let t = verify_call_ticket(tok.expose(), &ks, ISS).unwrap();
+        assert_eq!(t.caller, caller);
+        assert_eq!((t.target_app, t.target_deployment), (target, tdep));
+        assert_eq!(t.api, "orders");
+        assert_eq!(t.scopes, vec!["orders.read"]);
+        assert_eq!(t.on_behalf_of.as_deref(), Some("pairwise-subject"));
+        assert_eq!(t.chain.len(), 1);
+        assert_eq!(t.id, claims.jti);
+        assert_eq!(i.verify_call_ticket(tok.expose()).unwrap(), t);
+
+        assert!(verify_workload(tok.expose(), &ks, ISS).is_err());
+        assert!(verify_delegated(tok.expose(), &ks, ISS).is_err());
+        assert!(verify_credential(tok.expose(), &ks, ISS, true).is_err());
+        assert!(verify_binding_token(tok.expose(), &ks, ISS).is_err());
+
+        let workload = i
+            .issue(&WorkloadIdentity {
+                tenant: caller.tenant,
+                app,
+                deployment: caller.deployment,
+                environment: Environment::Live,
+            })
+            .unwrap();
+        assert!(verify_call_ticket(workload.expose(), &ks, ISS).is_err());
+        let binding = i
+            .sign_binding_token(&BindingTokenClaims::new(
+                ISS,
+                &caller,
+                target,
+                Uuid::now_v7(),
+                "orders".into(),
+                vec!["orders.read".into()],
+                None,
+                None,
+                Vec::new(),
+            ))
+            .unwrap();
+        assert!(verify_call_ticket(binding.expose(), &ks, ISS).is_err());
+
+        let mut expired = claims.clone();
+        expired.iat -= CALL_TICKET_SECONDS + 10;
+        expired.nbf -= CALL_TICKET_SECONDS + 10;
+        expired.exp -= CALL_TICKET_SECONDS + 10;
+        let expired = i.sign_call_ticket(&expired).unwrap();
+        assert!(verify_call_ticket(expired.expose(), &ks, ISS).is_err());
+        let mut long = claims.clone();
+        long.exp = long.iat + CALL_TICKET_SECONDS + 1;
+        let long = i.sign_call_ticket(&long).unwrap();
+        assert!(verify_call_ticket(long.expose(), &ks, ISS).is_err());
+        let mut aud = claims.clone();
+        aud.aud = INTERNAL_AUDIENCE.into();
+        let aud = i.sign_call_ticket(&aud).unwrap();
+        assert!(verify_call_ticket(aud.expose(), &ks, ISS).is_err());
+        let other = WorkloadTokenIssuer::generate(ISS);
+        let foreign = other.sign_call_ticket(&claims).unwrap();
+        assert!(verify_call_ticket(foreign.expose(), &ks, ISS).is_err());
     }
 }

@@ -73,6 +73,45 @@ fn the_subject_cache_is_bounded_per_tenant() {
     assert!(s.get(b, app, "pairwise:b", now + SUBJECT_TTL).is_none());
 }
 
+/// Card G-3c: a call ticket writes once; another tenant's flood never blocks a tenant; a full
+/// tenant drops only its ended tickets, never a live one (then it refuses: `Full`).
+#[test]
+fn a_call_ticket_writes_once_and_the_set_is_bounded_per_tenant() {
+    let mut d = DoneCalls::default();
+    let a = TenantId(Uuid::now_v7());
+    let b = TenantId(Uuid::now_v7());
+    let now = 1_000_000;
+    let id = Uuid::now_v7();
+    assert_eq!(d.use_ticket(a, id, now + 60, now), TicketUse::First);
+    assert_eq!(d.use_ticket(a, id, now + 60, now + 1), TicketUse::Again);
+    // The same ID in another tenant is another ticket.
+    assert_eq!(d.use_ticket(b, id, now + 60, now), TicketUse::First);
+    for _ in 1..DONE_CALLS_PER_TENANT {
+        assert_eq!(
+            d.use_ticket(a, Uuid::now_v7(), now + 60, now),
+            TicketUse::First
+        );
+    }
+    // Tenant a is full of live tickets: a new one is refused, the old one still counts.
+    assert_eq!(
+        d.use_ticket(a, Uuid::now_v7(), now + 60, now),
+        TicketUse::Full
+    );
+    assert_eq!(d.use_ticket(a, id, now + 60, now), TicketUse::Again);
+    // Tenant b is not blocked by a.
+    assert_eq!(
+        d.use_ticket(b, Uuid::now_v7(), now + 60, now),
+        TicketUse::First
+    );
+    assert_eq!(d.len(), DONE_CALLS_PER_TENANT + 2);
+    // After the tickets ended, a gets room again and the ended entries are gone.
+    assert_eq!(
+        d.use_ticket(a, Uuid::now_v7(), now + 200, now + 61),
+        TicketUse::First
+    );
+    assert_eq!(d.len(), 3);
+}
+
 // ------------------------------------------------------------------------------- Postgres
 
 mod postgres {

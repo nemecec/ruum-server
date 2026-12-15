@@ -1030,6 +1030,14 @@ mod tests {
         {
             Err(crate::core_api::CoreError("unused".into()))
         }
+        async fn call_done(
+            &self,
+            _: &str,
+            _: &ruum_core::apps::runtime_api::wire::ApiCallDone,
+        ) -> crate::core_api::CoreResult<ruum_core::apps::runtime_api::wire::ApiCallDoneAnswer>
+        {
+            Err(crate::core_api::CoreError("unused".into()))
+        }
         async fn binding_token(
             &self,
             _: &str,

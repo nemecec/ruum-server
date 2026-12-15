@@ -1340,8 +1340,8 @@ pub mod runtime {
     use axum::routing::post;
     use futures::StreamExt;
     use ruum_core::apps::runtime_api::wire::{
-        ApiCallQuery, BindingTokenQuery, Caller, Delegation, ExchangeQuery, HoldersQuery, PREFIX,
-        PeerQuery, PeerTenantQuery, ReadQuery, Refusal, TopicQuery,
+        ApiCallDone, ApiCallQuery, BindingTokenQuery, Caller, Delegation, ExchangeQuery,
+        HoldersQuery, PREFIX, PeerQuery, PeerTenantQuery, ReadQuery, Refusal, TopicQuery,
     };
     use ruum_core::apps::runtime_api::{RuntimeApiService, internal_error, same_caller};
 
@@ -1399,6 +1399,7 @@ pub mod runtime {
             .route(&format!("{PREFIX}/children"), post(children))
             .route(&format!("{PREFIX}/topic"), post(topic))
             .route(&format!("{PREFIX}/call"), post(call))
+            .route(&format!("{PREFIX}/call-done"), post(call_done))
             .route(&format!("{PREFIX}/binding-token"), post(binding_token))
             .route(&format!("{PREFIX}/peer"), post(peer))
             .route(&format!("{PREFIX}/peer/tenant"), post(peer_tenant))
@@ -1603,6 +1604,25 @@ pub mod runtime {
         match s.check_peer_bound(&q, d.and_then(|d| d.instance)).await {
             Ok(a) => Json(a).into_response(),
             Err(e) => failed("runtime peer", &e),
+        }
+    }
+
+    /// `POST /internal/runtime/v1/call-done` (card G-3c): the final status of an allowed
+    /// internal gateway call; the core writes the call's telemetry row from its ticket. The
+    /// caller comes only from the token (the same token as the call's), and the ticket must be
+    /// that caller's.
+    async fn call_done(
+        State(s): State<RuntimeApiService>,
+        headers: HeaderMap,
+        Json(mut q): Json<ApiCallDone>,
+    ) -> Response {
+        let Some((c, _)) = authed(&s, &headers, &q.caller, true) else {
+            return unauthenticated();
+        };
+        q.caller = c;
+        match s.call_done(&q).await {
+            Ok(a) => Json(a).into_response(),
+            Err(e) => failed("runtime call done", &e),
         }
     }
 

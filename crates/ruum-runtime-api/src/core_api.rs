@@ -13,10 +13,10 @@ use bytes::Bytes;
 use futures::stream::BoxStream;
 use ruum_core::TenantId;
 use ruum_core::apps::runtime_api::wire::{
-    ApiCallAnswer, ApiCallQuery, BindingTokenAnswer, BindingTokenQuery, Caller, ChildPage,
-    ExchangeAnswer, ExchangeQuery, HoldersAnswer, HoldersQuery, PREFIX, PeerAnswer, PeerQuery,
-    PeerTenantAnswer, PeerTenantQuery, PrincipalAnswer, ReadQuery, Refusal, TopicAnswer,
-    TopicQuery,
+    ApiCallAnswer, ApiCallDone, ApiCallDoneAnswer, ApiCallQuery, BindingTokenAnswer,
+    BindingTokenQuery, Caller, ChildPage, ExchangeAnswer, ExchangeQuery, HoldersAnswer,
+    HoldersQuery, PREFIX, PeerAnswer, PeerQuery, PeerTenantAnswer, PeerTenantQuery,
+    PrincipalAnswer, ReadQuery, Refusal, TopicAnswer, TopicQuery,
 };
 use std::collections::HashMap;
 use std::sync::Mutex;
@@ -58,6 +58,8 @@ pub trait CoreApi: Send + Sync {
     async fn children(&self, token: &str, q: &ReadQuery) -> CoreResult<Result<ChildPage, Refusal>>;
     async fn topic(&self, token: &str, q: &TopicQuery) -> CoreResult<TopicAnswer>;
     async fn call_api(&self, token: &str, q: &ApiCallQuery) -> CoreResult<ApiCallAnswer>;
+    /// The final status of an allowed internal gateway call (card G-3c).
+    async fn call_done(&self, token: &str, q: &ApiCallDone) -> CoreResult<ApiCallDoneAnswer>;
     async fn binding_token(
         &self,
         token: &str,
@@ -205,6 +207,10 @@ impl CoreApi for HttpCore {
 
     async fn call_api(&self, token: &str, q: &ApiCallQuery) -> CoreResult<ApiCallAnswer> {
         self.json("/call", token, q).await
+    }
+
+    async fn call_done(&self, token: &str, q: &ApiCallDone) -> CoreResult<ApiCallDoneAnswer> {
+        self.json("/call-done", token, q).await
     }
 
     async fn binding_token(

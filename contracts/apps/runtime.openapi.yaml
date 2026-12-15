@@ -398,7 +398,7 @@ components:
       properties:
         access_token:
           type: string
-          description: Short-lived EdDSA JWT (`typ` `app_binding`, `aud` `app:<target-app-id>`) for `Authorization: Bearer` against the called app's gateway host.
+          description: Short-lived EdDSA JWT (`typ` `app_binding`, `aud` `app:<target-app-id>`) for `Authorization: Bearer` against the called app's gateway host. Its claims are in `binding-token.schema.json`; apps never parse it.
         expires_in:
           type: integer
           description: Lifetime in seconds (at most 60).

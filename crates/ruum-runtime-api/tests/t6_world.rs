@@ -34,3 +34,6 @@ async fn t6_runtime_cases_pass_with_the_r3_world() {
 
 #[path = "t6/security.rs"]
 mod security;
+
+#[path = "t6/calls.rs"]
+mod calls;

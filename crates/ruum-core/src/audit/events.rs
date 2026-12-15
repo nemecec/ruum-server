@@ -61,6 +61,12 @@ pub mod actions {
     /// request named, not only the rows that changed: an add of a page that was already there
     /// is recorded too.
     pub const APP_ADDRESS_MOVED: &str = "app.address_moved";
+    /// One hop of an app-to-app call (design 9.10, card G-3c): the actor is the calling app
+    /// principal (with `on_behalf_of` when it acts for a user), the target the called app.
+    /// `data` names the calling app, its deployment and environment, the called deployment,
+    /// `api`, `scopes`, `chain`, `via` (`internal_gateway` or `gateway`) and, for the internal
+    /// gateway, the call ID (`call`). Never a body, a header or a token.
+    pub const APP_API_CALL: &str = "app.api_call";
 }
 
 /// The client of the request: IP address and user agent. Fill it from the connection (or the
