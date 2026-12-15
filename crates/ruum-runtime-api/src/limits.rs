@@ -19,6 +19,13 @@
 //!   away) gives its bytes back, so cancelled streams leave no debt that other tenants wait for.
 //!   One tenant's streams spend only its own and the global bucket; the per-tenant rate (1/8 of
 //!   the global one by default) keeps the global bucket for at least 8 tenants at full speed.
+//! - **Held call bodies** of the internal gateway (card G-3c, review of G-3c finding 4): the
+//!   caller's request body and the called app's whole answer are held in memory, each up to
+//!   10 MiB. Their bytes count against [`Caps::held_bytes_per_tenant`] and
+//!   [`Caps::held_bytes_global`] while the call runs and its answer goes out
+//!   ([`Limiter::hold`]); a call that would go over gets `503 unavailable` with
+//!   `Retry-After: 1`, and the called app's connection is dropped. One tenant holds at most 1/8
+//!   of the global budget by default.
 //! - **Request bodies** (exchange, event) must arrive in full within [`Caps::body_timeout`],
 //!   else `408`: a peer that trickles bytes holds its permit and connection no longer.
 //! - **Connections** (see `crate::serve`; backlog S-71): a header read timeout (hyper also
@@ -64,6 +71,10 @@ pub struct Caps {
     pub call_deadline: Duration,
     /// The largest answer body of a called app that the internal gateway passes on (card G-3c).
     pub call_response_bytes: usize,
+    /// The bytes of call bodies the internal gateway holds for one tenant at a time (card G-3c).
+    pub held_bytes_per_tenant: usize,
+    /// The bytes of call bodies the internal gateway holds in all at a time (card G-3c).
+    pub held_bytes_global: usize,
 }
 
 impl Default for Caps {
@@ -82,6 +93,8 @@ impl Default for Caps {
             body_timeout: Duration::from_secs(10),
             call_deadline: crate::internal::CALL_DEADLINE,
             call_response_bytes: crate::internal::MAX_CALL_RESPONSE_BYTES,
+            held_bytes_per_tenant: crate::internal::HELD_BYTES_PER_TENANT,
+            held_bytes_global: crate::internal::HELD_BYTES_GLOBAL,
         }
     }
 }
@@ -102,6 +115,13 @@ impl Refused {
             Refused::Global => "global",
         }
     }
+}
+
+/// The call body bytes held per tenant and in all.
+#[derive(Default)]
+struct Held {
+    global: usize,
+    tenant: HashMap<TenantId, usize>,
 }
 
 #[derive(Default)]
@@ -162,6 +182,58 @@ pub struct Limiter {
     pub caps: Caps,
     counts: Mutex<Counts>,
     buckets: Mutex<Buckets>,
+    held: Mutex<Held>,
+}
+
+/// Call body bytes of one tenant held in memory; dropping it gives them back.
+pub struct BytesHeld {
+    limiter: Arc<Limiter>,
+    tenant: TenantId,
+    n: usize,
+}
+
+impl BytesHeld {
+    /// Holds `n` more bytes, or names the budget that refused them (nothing is held then).
+    pub fn grow(&mut self, n: usize) -> Result<(), Refused> {
+        let caps = self.limiter.caps;
+        let mut h = self.limiter.lock_held();
+        let tenant = h.tenant.get(&self.tenant).copied().unwrap_or(0);
+        if tenant.saturating_add(n) > caps.held_bytes_per_tenant {
+            return Err(Refused::Tenant);
+        }
+        if h.global.saturating_add(n) > caps.held_bytes_global {
+            return Err(Refused::Global);
+        }
+        h.global += n;
+        *h.tenant.entry(self.tenant).or_default() += n;
+        self.n += n;
+        Ok(())
+    }
+
+    /// The bytes held.
+    pub fn len(&self) -> usize {
+        self.n
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.n == 0
+    }
+}
+
+impl Drop for BytesHeld {
+    fn drop(&mut self) {
+        if self.n == 0 {
+            return;
+        }
+        let mut h = self.limiter.lock_held();
+        h.global = h.global.saturating_sub(self.n);
+        if let Some(t) = h.tenant.get_mut(&self.tenant) {
+            *t = t.saturating_sub(self.n);
+            if *t == 0 {
+                h.tenant.remove(&self.tenant);
+            }
+        }
+    }
 }
 
 /// A request in flight; dropping it frees its place.
@@ -201,7 +273,26 @@ impl Limiter {
             caps,
             counts: Mutex::default(),
             buckets: Mutex::default(),
+            held: Mutex::default(),
         })
+    }
+
+    fn lock_held(&self) -> std::sync::MutexGuard<'_, Held> {
+        self.held.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// An empty hold of call body bytes of `tenant` (see [`BytesHeld::grow`]).
+    pub fn hold(self: &Arc<Self>, tenant: TenantId) -> BytesHeld {
+        BytesHeld {
+            limiter: self.clone(),
+            tenant,
+            n: 0,
+        }
+    }
+
+    /// The call body bytes held in all (tests).
+    pub fn held_bytes(&self) -> usize {
+        self.lock_held().global
     }
 
     /// A place for one request of `app` in `tenant`, or the cap that refused it.
@@ -451,5 +542,32 @@ mod tests {
         // Positive control: bytes that went stay spent.
         l.reserve_own(t, a, 1000, now).commit();
         assert!(l.reserve_own(t, a, 1, now).delay() > Duration::ZERO);
+    }
+
+    #[test]
+    fn held_bytes_stop_at_the_tenant_then_the_global_budget() {
+        let l = Limiter::new(Caps {
+            held_bytes_per_tenant: 100,
+            held_bytes_global: 150,
+            ..Caps::default()
+        });
+        let (t, _) = ids();
+        let (u, _) = ids();
+        let mut a = l.hold(t);
+        a.grow(60).unwrap();
+        let mut b = l.hold(t);
+        assert_eq!(b.grow(41), Err(Refused::Tenant));
+        b.grow(40).unwrap();
+        // Another tenant is held by the global budget only.
+        let mut c = l.hold(u);
+        assert_eq!(c.grow(51), Err(Refused::Global));
+        c.grow(50).unwrap();
+        assert_eq!(l.held_bytes(), 150);
+        // A refused grow holds nothing; a dropped hold gives its bytes back.
+        drop(a);
+        assert_eq!(l.held_bytes(), 90);
+        assert!(l.hold(t).grow(60).is_ok());
+        drop((b, c));
+        assert_eq!(l.held_bytes(), 0);
     }
 }

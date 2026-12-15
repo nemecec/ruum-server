@@ -94,12 +94,9 @@ pub struct Seeds {
     count: u64,
 }
 
-/// Wraps the core's audit log (a world whose audit log fails for some entries; card G-3c).
-pub type WrapAudit = Arc<
-    dyn Fn(Arc<dyn ruum_core::audit::AuditLog>) -> Arc<dyn ruum_core::audit::AuditLog>
-        + Send
-        + Sync,
->;
+/// Changes the core's services before the world starts (a world whose audit log or telemetry
+/// fails; card G-3c).
+pub type Tweak = Arc<dyn Fn(&mut ruum_core::Services) + Send + Sync>;
 
 /// Options of a world.
 #[derive(Clone, Default)]
@@ -196,16 +193,16 @@ impl World {
     }
 
     pub async fn with(opts: Opts) -> WorldResult<World> {
-        Self::with_audit(opts, None).await
+        Self::with_services(opts, None).await
     }
 
-    /// A world whose core's audit log is `audit` around the in-memory one (card G-3c).
-    pub async fn with_audit(opts: Opts, audit: Option<WrapAudit>) -> WorldResult<World> {
+    /// A world whose core's in-memory services are changed by `tweak` first (card G-3c).
+    pub async fn with_services(opts: Opts, tweak: Option<Tweak>) -> WorldResult<World> {
         let issuer = Arc::new(WorkloadTokenIssuer::generate(ISSUER));
         let mut state = AppState::in_memory();
         state.services.workload_tokens = Some(issuer.clone());
-        if let Some(wrap) = &audit {
-            state.services.audit = wrap(state.services.audit.clone());
+        if let Some(tweak) = &tweak {
+            tweak(&mut state.services);
         }
         // The gateway's user-token key, held by the core: it signs the `Ruum-User` of internal
         // gateway calls (review of B-3b, required change 3).

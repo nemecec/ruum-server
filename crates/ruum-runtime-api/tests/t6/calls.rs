@@ -418,7 +418,7 @@ async fn a_call_ticket_writes_one_row_for_its_own_caller_once() {
         .core_route(
             "/call",
             Some(&wt),
-            &json!({ "caller": caller, "binding": "orders", "api": "api" }),
+            &json!({ "caller": caller, "binding": "orders", "api": "api", "status_after": true }),
         )
         .await;
     assert_eq!(status, 200, "{body}");
@@ -603,9 +603,11 @@ impl AuditLog for NoHopRecords {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_hop_that_cannot_be_recorded_does_not_happen() {
     let echo = ruum_testkit::gateway::Echo::start().await;
-    let w = World::with_audit(
+    let w = World::with_services(
         Opts::default(),
-        Some(Arc::new(|inner| Arc::new(NoHopRecords(inner)))),
+        Some(Arc::new(|s: &mut ruum_core::Services| {
+            s.audit = Arc::new(NoHopRecords(s.audit.clone()));
+        })),
     )
     .await
     .unwrap();
@@ -635,4 +637,277 @@ async fn a_hop_that_cannot_be_recorded_does_not_happen() {
         .unwrap();
     assert_eq!(r.status, 200, "{}", r.text());
     assert_eq!(echo2.hits(), 1);
+}
+
+/// A meter that fails while `down` is set (a world whose telemetry rows cannot be written).
+struct SwitchedMeter {
+    down: Arc<std::sync::atomic::AtomicBool>,
+    inner: ruum_core::usage::MemoryUsageSink,
+}
+
+#[async_trait::async_trait]
+impl ruum_core::usage::UsageSink for SwitchedMeter {
+    async fn record(&self, event: ruum_core::usage::UsageEvent) -> ruum_core::error::Result<()> {
+        if self.down.load(Ordering::SeqCst) {
+            return Err(ruum_core::Error::Internal("metering is down".into()));
+        }
+        self.inner.record(event).await
+    }
+}
+
+/// Telemetry of `s` whose meter fails while `down` is set.
+fn switched_telemetry(
+    s: &ruum_core::Services,
+    down: &Arc<std::sync::atomic::AtomicBool>,
+) -> Arc<ruum_core::telemetry::query::TelemetryService> {
+    Arc::new(ruum_core::telemetry::query::TelemetryService::memory(
+        (*s.tenant_keys).clone(),
+        Arc::new(SwitchedMeter {
+            down: down.clone(),
+            inner: ruum_core::usage::MemoryUsageSink::new(),
+        }),
+        None,
+    ))
+}
+
+/// Review of G-3c, findings 1 and 2: a ticket's claim is in the shared idempotency store, so
+/// another core process (or the same one after a restart) refuses a used ticket; a failed write
+/// gives the claim up, so the retry writes the row, once.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_ticket_writes_once_across_core_processes_and_a_failed_write_can_be_retried() {
+    use ruum_core::apps::runtime_api::RuntimeApiService;
+    use ruum_core::apps::runtime_api::wire::{ApiCallDone, ApiCallDoneAnswer};
+    let echo = ruum_testkit::gateway::Echo::start().await;
+    let w = World::new().await.unwrap();
+    let (sa, sb) = apps(&w, &echo.url).await;
+    let wt = w.token_for(&sa, sa.live, Env::Live);
+    let caller = json!({
+        "tenant_id": sa.tenant,
+        "app_id": sa.app,
+        "principal": sa.app.0,
+        "deployment_id": sa.live,
+        "environment": "live",
+    });
+    let (status, body) = w
+        .core_route(
+            "/call",
+            Some(&wt),
+            &json!({ "caller": caller, "binding": "orders", "api": "api", "status_after": true }),
+        )
+        .await;
+    assert_eq!(status, 200, "{body}");
+    let ticket = serde_json::from_str::<Value>(&body).unwrap()["ticket"]
+        .as_str()
+        .expect("a ticket")
+        .to_string();
+    let done: ApiCallDone =
+        serde_json::from_value(json!({ "caller": caller, "ticket": ticket, "status": 201 }))
+            .unwrap();
+
+    // A core process whose meter is down: the write fails, the error comes back.
+    let down = Arc::new(std::sync::atomic::AtomicBool::new(true));
+    let mut broken = w.state.services.clone();
+    broken.telemetry = switched_telemetry(&broken, &down);
+    assert!(
+        RuntimeApiService::new(&broken)
+            .call_done(&done)
+            .await
+            .is_err()
+    );
+    // Another core process takes the retry and writes the row.
+    assert_eq!(
+        RuntimeApiService::new(&w.state.services)
+            .call_done(&done)
+            .await
+            .unwrap(),
+        ApiCallDoneAnswer::Recorded
+    );
+    // A third process, the listener's own and the first one (back up) refuse it.
+    assert_eq!(
+        RuntimeApiService::new(&w.state.services)
+            .call_done(&done)
+            .await
+            .unwrap(),
+        ApiCallDoneAnswer::Refused
+    );
+    let (status, body) = w
+        .core_route(
+            "/call-done",
+            Some(&wt),
+            &json!({ "caller": caller, "ticket": ticket, "status": 200 }),
+        )
+        .await;
+    assert_eq!(status, 200, "{body}");
+    assert!(body.contains("refused"), "{body}");
+    down.store(false, Ordering::SeqCst);
+    assert_eq!(
+        RuntimeApiService::new(&broken)
+            .call_done(&done)
+            .await
+            .unwrap(),
+        ApiCallDoneAnswer::Refused
+    );
+    assert_eq!(call_rows(&w, &sb, &sa).await, vec![Some(201)]);
+}
+
+/// Review of G-3c, finding 3 (rolling deploy): a runtime API of the earlier release sends no
+/// `status_after`; the core then writes the row before the call, without a status, and gives
+/// no ticket, as before G-3c. The hop is in the audit log either way.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_earlier_runtime_api_gets_its_row_before_the_call() {
+    let echo = ruum_testkit::gateway::Echo::start().await;
+    let w = World::new().await.unwrap();
+    let (sa, sb) = apps(&w, &echo.url).await;
+    let wt = w.token_for(&sa, sa.live, Env::Live);
+    let caller = json!({
+        "tenant_id": sa.tenant,
+        "app_id": sa.app,
+        "principal": sa.app.0,
+        "deployment_id": sa.live,
+        "environment": "live",
+    });
+    let (status, body) = w
+        .core_route(
+            "/call",
+            Some(&wt),
+            &json!({ "caller": caller, "binding": "orders", "api": "api" }),
+        )
+        .await;
+    assert_eq!(status, 200, "{body}");
+    let answer: Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(answer["state"], "allowed", "{body}");
+    assert!(answer.get("ticket").is_none(), "{body}");
+    assert_eq!(call_rows(&w, &sb, &sa).await, vec![None]);
+    assert_eq!(hops(&w, &sa, Some(sa.app.0)).await.len(), 1);
+}
+
+/// Review of G-3c, finding 2: when the call's row cannot be written, the caller gets `503`
+/// in place of the called app's answer (fail closed); with the meter back, calls pass again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_call_whose_row_cannot_be_written_is_not_answered() {
+    let echo = ruum_testkit::gateway::Echo::start().await;
+    let down = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let switch = down.clone();
+    let w = World::with_services(
+        Opts::default(),
+        Some(Arc::new(move |s: &mut ruum_core::Services| {
+            s.telemetry = switched_telemetry(s, &switch);
+        })),
+    )
+    .await
+    .unwrap();
+    let (sa, sb) = apps(&w, &echo.url).await;
+    let wt = w.token_for(&sa, sa.live, Env::Live);
+    let host = format!("orders.api.{INTERNAL_HOST}");
+    let call =
+        || w.send(Req::get(&host, "/orders").header("Authorization", &format!("Bearer {wt}")));
+    down.store(true, Ordering::SeqCst);
+    let r = call().await.unwrap();
+    refused_with(&r, 503, "unavailable", "a call without its row");
+    assert!(r.text().contains("could not record"), "{}", r.text());
+    assert_eq!(echo.hits(), 1, "the called app answered");
+    assert!(call_rows(&w, &sb, &sa).await.is_empty());
+    // Control: with the meter back, the call passes and has its row.
+    down.store(false, Ordering::SeqCst);
+    let r = call().await.unwrap();
+    assert_eq!(r.status, 200, "{}", r.text());
+    assert_eq!(call_rows(&w, &sb, &sa).await, vec![Some(200)]);
+}
+
+/// Review of G-3c, finding 4: the bodies a call holds count against the tenant's budget of
+/// held bytes. An answer or a request over it is `503 unavailable` with `Retry-After`, the
+/// called app's connection is closed, and every held byte is given back.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn call_bodies_over_the_held_budget_are_refused_and_given_back() {
+    let (closed_tx, mut closed_rx) = tokio::sync::mpsc::unbounded_channel::<bool>();
+    let hits = Arc::new(AtomicUsize::new(0));
+    let seen = hits.clone();
+    let url = upstream(move |_, mut s| {
+        let closed = closed_tx.clone();
+        let seen = seen.clone();
+        async move {
+            let mut head = Vec::new();
+            let mut b = [0u8; 1024];
+            while !head.windows(4).any(|w| w == b"\r\n\r\n") {
+                match s.read(&mut b).await {
+                    Ok(0) | Err(_) => return,
+                    Ok(n) => head.extend_from_slice(&b[..n]),
+                }
+            }
+            seen.fetch_add(1, Ordering::SeqCst);
+            if String::from_utf8_lossy(&head).starts_with("GET /big") {
+                let _ = s
+                    .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 8192\r\n\r\n")
+                    .await;
+                // More than the budget, and not the whole answer: the gateway stops reading it.
+                let _ = s.write_all(&[b'x'; 6000]).await;
+                let _ = closed.send(closed_within(&mut s, Duration::from_secs(10)).await);
+            } else {
+                let _ = s
+                    .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 1024\r\n\r\n")
+                    .await;
+                let _ = s.write_all(&[b'x'; 1024]).await;
+            }
+        }
+    })
+    .await;
+    let w = World::with(Opts {
+        caps: Some(Caps {
+            held_bytes_per_tenant: 4096,
+            ..Caps::default()
+        }),
+        ..Opts::default()
+    })
+    .await
+    .unwrap();
+    let (sa, sb) = apps(&w, &url).await;
+    let wt = w.token_for(&sa, sa.live, Env::Live);
+    let host = format!("orders.api.{INTERNAL_HOST}");
+    let auth = format!("Bearer {wt}");
+
+    let r = w
+        .send(Req::get(&host, "/big").header("Authorization", &auth))
+        .await
+        .unwrap();
+    refused_with(&r, 503, "unavailable", "an answer over the held budget");
+    assert_eq!(r.header("retry-after"), Some("1"));
+    let gone = tokio::time::timeout(Duration::from_secs(20), closed_rx.recv())
+        .await
+        .expect("the upstream reports")
+        .unwrap();
+    assert!(gone, "the called app's connection stayed open");
+    assert_eq!(w.rt.limiter.held_bytes(), 0);
+
+    // A request body over the budget never reaches the called app.
+    let before = hits.load(Ordering::SeqCst);
+    let r = w
+        .send(
+            Req::post(&host, "/orders")
+                .header("Authorization", &auth)
+                .header("Content-Type", "application/octet-stream")
+                .body(vec![b'y'; 5000]),
+        )
+        .await
+        .unwrap();
+    refused_with(&r, 503, "unavailable", "a request over the held budget");
+    assert_eq!(hits.load(Ordering::SeqCst), before);
+    assert_eq!(w.rt.limiter.held_bytes(), 0);
+
+    // Control: a call within the budget passes, and its bytes are given back once it went out.
+    let r = w
+        .send(Req::get(&host, "/small").header("Authorization", &auth))
+        .await
+        .unwrap();
+    assert_eq!(r.status, 200, "{}", r.text());
+    assert_eq!(r.body.len(), 1024);
+    assert_eq!(r.header("content-length"), Some("1024"));
+    let end = Instant::now() + Duration::from_secs(5);
+    while w.rt.limiter.held_bytes() != 0 && Instant::now() < end {
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert_eq!(w.rt.limiter.held_bytes(), 0);
+    assert_eq!(
+        call_rows(&w, &sb, &sa).await,
+        vec![Some(200), Some(503), Some(503)]
+    );
 }
