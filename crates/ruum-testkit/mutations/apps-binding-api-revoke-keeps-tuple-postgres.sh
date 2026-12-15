@@ -3,6 +3,6 @@
 # check, not the row).
 DESCRIPTION="Postgres API binding revoke does not delete its consumer tuple"
 FILE="crates/ruum-core/src/apps/store/postgres.rs"
-PERL='s/if !kept && seen\.insert\(t\.clone\(\)\) \{/if false \&\& !kept \&\& seen.insert(t.clone()) {/'
+PERL='s/(\.bind\(scope\)\n\s*\.fetch_one\(&mut \*tx\)\n\s*\.await\?;\n\s*)if !kept && seen\.insert\(t\.clone\(\)\) \{/${1}if false \&\& !kept \&\& seen.insert(t.clone()) {/'
 TESTS="-p ruum-core --lib apps::store::conformance::tests::postgres_store_filters_by_tenant_without_rls -- --exact"
 PLACEHOLDER=0

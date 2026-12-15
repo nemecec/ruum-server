@@ -46,7 +46,9 @@ jobs:
     name: mutation check of the security suites (${{ matrix.shard }})
     needs: mutation-shards
     runs-on: ubuntu-24.04
-    # The largest shard takes about 3 hours; a stuck shard fails here, before GitHub's 6 hours.
+    # Each shard should take under 3 hours (the shard list is in mutation_check.sh; card TEST-6
+    # split apps, which took 3 h 56 min, into apps, apps-binding and apps-roles: backlog T-263).
+    # A stuck shard fails here, before GitHub's 6 hours.
     timeout-minutes: 300
     strategy:
       fail-fast: false

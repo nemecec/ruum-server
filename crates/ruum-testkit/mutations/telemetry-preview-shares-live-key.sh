@@ -3,6 +3,6 @@
 # that an agent deploys logs guesses and its stored pseudonyms find live records with q=p_...
 DESCRIPTION="a preview deployment pseudonymises with the live app key"
 FILE="crates/ruum-core/src/telemetry/mod.rs"
-PERL='s/HmacPseudonymizer::new\(source_telemetry_key\(&tenant_key, identity\)\)/HmacPseudonymizer::new(app_telemetry_key(&tenant_key, identity.app))/'
+PERL='s/(\/\/ The storage tenant comes only from the identity, never from a record\.\n(?:[^\n]*\n){3}\s*let pseudonymizer = )HmacPseudonymizer::new\(source_telemetry_key\(&tenant_key, identity\)\)/${1}HmacPseudonymizer::new(app_telemetry_key(&tenant_key, identity.app))/'
 TESTS="-p ruum-core --lib telemetry::tests"
 PLACEHOLDER=0

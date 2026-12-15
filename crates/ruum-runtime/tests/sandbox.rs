@@ -1023,6 +1023,24 @@ async fn network(c: &Ctx, r: &mut Report) {
         ))
         .await;
     let a_net = ruum_runtime::network_name(&identity(tenant, app_a));
+    // The engine's own record of app A's network: internal, inhibit_ipv4, no IPv6 (backlog
+    // T-261). The probes below cannot always tell an internal network from one that only has
+    // inhibit_ipv4: that bridge has no route out either, so only the DNS rows differ (Docker's
+    // embedded DNS forwards outside names on a network that is not internal). A DNS lookup that
+    // fails for another reason (a slow or failed forward) passes those rows too, so they cannot
+    // prove the flag. This row reads it, and a failed read fails the run.
+    let a_settings = docker(&[
+        "network",
+        "inspect",
+        "-f",
+        "{{.Internal}} {{index .Options \"com.docker.network.bridge.inhibit_ipv4\"}} {{.EnableIPv6}}",
+        &a_net,
+    ]);
+    r.check(
+        "network: the app network is internal, with inhibit_ipv4 and without IPv6 (the engine's record)",
+        a_settings.as_deref() == Ok("true true false"),
+        format!("internal, inhibit_ipv4, ipv6: {a_settings:?}"),
+    );
     // Another app of the tenant and an app of another tenant, each with a TCP and a UDP echo.
     let app_b = NodeId::new();
     let b = c

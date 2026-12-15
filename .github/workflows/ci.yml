@@ -25,6 +25,10 @@ jobs:
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v5
+      # Card TEST-6 (backlog T-262): every mutation pattern matches its file exactly once, so a
+      # card sees a drifted pattern here and not first in the nightly. Reads files only (seconds).
+      - name: Mutation patterns match once (card TEST-6)
+        run: crates/ruum-testkit/scripts/mutation_check.sh --check-patterns
       - uses: dtolnay/rust-toolchain@master
         with:
           toolchain: ${{ env.RUST_TOOLCHAIN }}

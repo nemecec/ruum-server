@@ -35,11 +35,69 @@ const gardenPreview = '0190a000-0000-7000-8000-000000000613'
 // The error issue of the mock API (src/mocks/issues.ts).
 const gardenError = '0190a000-0000-7000-8000-000000000f11'
 
-/** Waits until no region says "Loading..." and the mock API's latency has passed. */
+/** The page's fetch calls so far and the ones still running (countCalls). */
+type Calls = { started: number; running: number }
+
+/**
+ * Counts the page's fetch calls, before any page script runs. The mock API (src/mocks/browser.ts)
+ * puts its own fetch on window when the UI starts; the setter here wraps that one too, so every
+ * call of the API client is counted.
+ */
+async function countCalls(page: Page) {
+  await page.addInitScript(() => {
+    const calls = { started: 0, running: 0 }
+    const wrap =
+      (f: typeof fetch): typeof fetch =>
+      async (...args) => {
+        calls.started++
+        calls.running++
+        try {
+          return await f(...args)
+        } finally {
+          calls.running--
+        }
+      }
+    let current = wrap(window.fetch.bind(window))
+    Object.defineProperty(window, 'fetch', {
+      configurable: true,
+      get: () => current,
+      set: (f: typeof fetch) => {
+        current = wrap(f)
+      },
+    })
+    Object.defineProperty(window, '__ruumCalls', { value: calls })
+  })
+}
+
+async function calls(page: Page): Promise<Calls> {
+  const c = await page.evaluate(() => (window as unknown as { __ruumCalls?: Calls }).__ruumCalls)
+  if (!c) throw new Error('the fetch calls are not counted: call countCalls(page) before the page loads')
+  return c
+}
+
+/**
+ * Waits until no region says "Loading..." and no API call has run for 400 ms. A screen can load
+ * more data after its first answer without a loading text: the issue page loads its breadcrumbs
+ * (a chain of mock calls of 150 ms each), app name, assignees and templates after the issue. The
+ * earlier fixed wait of 400 ms took the screenshot of `phone-light > issue` before that chain
+ * ended on a slow CI run (7 % of the pixels differed), so this waits for the calls themselves.
+ */
 async function settle(page: Page) {
-  await expect(page.getByRole('status').filter({ hasText: /\.\.\.\]?$/ })).toHaveCount(0)
-  await page.waitForTimeout(400)
-  await expect(page.getByRole('status').filter({ hasText: /\.\.\.\]?$/ })).toHaveCount(0)
+  const loading = page.getByRole('status').filter({ hasText: /\.\.\.\]?$/ })
+  await expect(loading).toHaveCount(0)
+  await expect
+    .poll(
+      async () => {
+        const before = await calls(page)
+        if (before.running > 0) return 'calls running'
+        await page.waitForTimeout(400)
+        const after = await calls(page)
+        return after.running === 0 && after.started === before.started ? 'quiet' : 'calls running'
+      },
+      { message: 'the API calls of the screen end', timeout: 15_000, intervals: [50] },
+    )
+    .toBe('quiet')
+  await expect(loading).toHaveCount(0)
 }
 
 /** No serious or critical axe violations (WCAG 2.2 A and AA rules). */
@@ -134,6 +192,7 @@ for (const v of variants) {
 
     test.beforeEach(async ({ page }) => {
       await page.clock.setFixedTime(NOW)
+      await countCalls(page)
     })
 
     test('sign-in', async ({ page }) => {
@@ -164,6 +223,7 @@ test.describe('pseudo-locale', () => {
 
   test.beforeEach(async ({ page }) => {
     await page.clock.setFixedTime(NOW)
+    await countCalls(page)
   })
 
   test('sign-in', async ({ page }) => {
@@ -202,6 +262,7 @@ test.describe('pseudo-locale phone', () => {
 
   test.beforeEach(async ({ page }) => {
     await page.clock.setFixedTime(NOW)
+    await countCalls(page)
   })
 
   for (const s of screens) {
@@ -225,6 +286,7 @@ test.describe('reflow 320', () => {
 
   test.beforeEach(async ({ page }) => {
     await page.clock.setFixedTime(NOW)
+    await countCalls(page)
   })
 
   for (const s of screens.filter((x) => ['files', 'shared', 'trash', 'members', 'connect', 'account', 'agent', 'activity-log', 'app', 'app-preview', 'issues', 'issue'].includes(x.name))) {

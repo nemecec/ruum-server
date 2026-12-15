@@ -113,7 +113,16 @@ mod tests {
     fn a_sealed_cursor_opens_only_with_its_key_and_aad() {
         let key = [7u8; 32];
         let c = seal_cursor(&key, "listIssues:t1:u1", "u.123.abc");
-        assert!(!c.contains("123") && !c.contains("abc"), "{c}");
+        // The plain text is not in the cursor, neither as text nor as bytes. Random output can
+        // hold a short string like "123" (backlog T-260); it cannot hold "u.123.abc" as text
+        // ('.' is not in the base64url alphabet), and nine given bytes at one place have odds
+        // of 2^-72.
+        assert!(!c.contains("u.123.abc"), "{c}");
+        let raw = URL_SAFE_NO_PAD.decode(&c).unwrap();
+        assert!(
+            !raw.windows(b"u.123.abc".len()).any(|w| w == b"u.123.abc"),
+            "{c}"
+        );
         assert_eq!(
             open_cursor(&key, "listIssues:t1:u1", &c).as_deref(),
             Some("u.123.abc")

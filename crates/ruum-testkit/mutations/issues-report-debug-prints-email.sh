@@ -3,6 +3,6 @@
 # messages).
 DESCRIPTION="Debug of FullReportRow prints the e-mail"
 FILE="crates/ruum-core/src/issues/store.rs"
-PERL='s/                &format_args!\("\{\}", redacted_email\(&self\.reporter_email\)\),/                &self.reporter_email,/'
+PERL='s/(debug_struct\("FullReportRow"\)[^;]*?\n)                &format_args!\("\{\}", redacted_email\(&self\.reporter_email\)\),/${1}                &self.reporter_email,/'
 TESTS="-p ruum-core --lib issues::tests::debug_of_report_types_never_prints_an_address_or_a_value -- --exact"
 PLACEHOLDER=0

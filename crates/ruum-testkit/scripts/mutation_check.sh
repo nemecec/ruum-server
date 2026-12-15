@@ -11,6 +11,8 @@
 #   crates/ruum-testkit/scripts/mutation_check.sh NAME...    # some, by file name without .sh
 #   crates/ruum-testkit/scripts/mutation_check.sh --shards   # print the shard names as JSON
 #   crates/ruum-testkit/scripts/mutation_check.sh --list     # print the names of MUTATION_SHARD
+#   crates/ruum-testkit/scripts/mutation_check.sh --check-patterns
+#                                    # only check that every pattern matches its file once (T-262)
 #
 # Environment:
 #   MUTATION_STRICT=1      survived and skipped mutations fail the run (use when step 1 is built)
@@ -31,8 +33,10 @@
 # ENV="RUUM_SUITE_BACKEND=postgres RUUM_SUITE_RLS=off".
 #
 # Results: KILLED (good), SURVIVED, SKIP (placeholder: the file or pattern does not exist yet),
-# BROKEN (the mutated code does not compile: fix the mutation). Exit status 0 when no mutation
-# fails under the current mode.
+# BROKEN (the mutated code does not compile, or PERL is not a list of s///: fix the mutation),
+# AMBIGUOUS (a substitution without the flag g matches its file more than once: perl changes the
+# first match only, so the mutation may hit the wrong place; make the pattern match one place).
+# Exit status 0 when no mutation fails under the current mode.
 set -euo pipefail
 
 here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -44,7 +48,6 @@ export CARGO_TARGET_DIR="${MUTATION_TARGET_DIR:-$repo/target/mutation}"
 # The copy has a fixed path next to its target dir, so cargo can reuse earlier builds of it.
 work="$CARGO_TARGET_DIR.work"
 copy="$work/repo"
-mkdir -p "$work"
 
 # Without -t and with --checksum, rsync rewrites only files whose content differs, and they get
 # a new mtime. So cargo rebuilds exactly what a mutation (or a change in the repo) touched.
@@ -59,15 +62,22 @@ sync_copy() {
 # server's strict check, the laptop).
 ci_refused_filters="RUUM_BUILD_CASES RUUM_SANDBOX_CASES"
 
-# The shards of the nightly check (backlog T-82). A mutation belongs to the first shard whose list
-# holds the part of its name before the first "-"; the shard "rest" takes every other mutation, so
-# a mutation with a new prefix still runs. Each shard runs its own baselines, so a prefix whose
-# mutations share test runs stays in one shard. Times of one GitHub runner (run 45703034717):
-# databases about 2 h, apps 1.5 h, dbengine 1 h; each shard should stay under 3 hours.
+# The shards of the nightly check (backlog T-82). A list holds name prefixes: "apps" takes every
+# mutation whose name starts with "apps-", "apps-binding" every one that starts with
+# "apps-binding-". A mutation belongs to the shard of its longest matching prefix; the shard
+# "rest" takes every other mutation, so a mutation with a new prefix still runs. Each shard runs
+# its own baselines, so a prefix whose mutations share test runs stays in one shard. Each shard
+# should stay under 3 hours on one GitHub runner. Times of run 49211278910 (2026-12-14): apps
+# 3 h 56 min with 97 mutations (backlog T-263), databases 2 h 48 min, rest 2 h 39 min. So apps
+# is split in three (T-263; minutes of that run, without the baselines): apps-binding 74,
+# apps-roles (roles and static sites) 60, apps (the others) 90. Of their test runs, only
+# the Postgres apps store conformance test is shared, and its baseline is short.
 # "runtime" holds the Docker driver, build and sandbox mutations, alone in their shard.
 shards="
 databases=databases
 apps=apps
+apps-binding=apps-binding
+apps-roles=apps-roles apps-static
 dbengine=dbengine gateway egress
 runtime=runtime
 telemetry=telemetry
@@ -76,23 +86,29 @@ rest=
 "
 
 shard_of() {
-  # $1: a mutation name. Prints its shard.
-  local prefix="${1%%-*}" line name list
+  # $1: a mutation name. Prints its shard: the one with the longest prefix of the name.
+  local line name list item best="rest" best_len=0
   while IFS= read -r line; do
     [ -z "$line" ] && continue
     name="${line%%=*}"
     list="${line#*=}"
-    case " $list " in
-      *" $prefix "*) printf '%s' "$name"; return ;;
-    esac
+    for item in $list; do
+      case "$1" in
+        "$item"-*)
+          if [ "${#item}" -gt "$best_len" ]; then
+            best="$name"
+            best_len="${#item}"
+          fi ;;
+      esac
+    done
   done <<<"$shards"
-  printf 'rest'
+  printf '%s' "$best"
 }
 
 shard_names() {
   local line
   while IFS= read -r line; do
-    [ -n "$line" ] && printf '%s\n' "${line%%=*}"
+    if [ -n "$line" ]; then printf '%s\n' "${line%%=*}"; fi
   done <<<"$shards"
 }
 
@@ -114,6 +130,65 @@ effective_env() {
   printf '%s' "$out"
 }
 
+# Counts the matches of each substitution of a mutation's PERL in a file (backlog T-262). `perl
+# -0pi` changes the first match only: a pattern that matches twice changes whichever comes first,
+# which after a later change of the file can be the wrong place, and the mutation then survives.
+# So every substitution must match exactly once, in the file as the substitutions before it left
+# it; one with the flag g changes every match on purpose and must match at least once. PERL must
+# be a list of s/// (any delimiters and flags) separated by ";" or "&&".
+# $1: the file, $2: the PERL. Prints the counts, one per substitution, separated by spaces, with
+# "/g" after the count of a substitution with the flag g (for example "1 40/g"); exits non-zero
+# (with the reason on standard error) when PERL is not such a list.
+pattern_counts() {
+  MUTATION_PERL="$2" perl -MText::Balanced=extract_quotelike -e '
+    my $code = $ENV{MUTATION_PERL};
+    local $/;
+    open(my $fh, "<", $ARGV[0]) or die "cannot read $ARGV[0]: $!\n";
+    $_ = <$fh>;
+    my @counts;
+    my $rest = $code;
+    while (1) {
+      $rest =~ s/\A(?:\s|;|&&)+//;
+      last if $rest eq "";
+      my @q = extract_quotelike($rest);
+      die "PERL is not a list of s///: near <$rest>\n"
+        unless defined $q[0] && length $q[0] && defined $q[3] && $q[3] eq "s";
+      $rest = $q[1];
+      my ($l, $pat, $r, $mods) = ($q[4], $q[5], $q[6], $q[10] // "");
+      (my $m = $mods) =~ s/[gre]//g;
+      # A while loop counts the matches; a list assignment would count the capture groups.
+      my $n = 0;
+      eval "\$n++ while m$l$pat$r" . "g$m; 1"
+        or die "the pattern of <$q[0]> does not compile: $@";
+      push @counts, $n . ($mods =~ /g/ ? "/g" : "");
+      eval $q[0];
+      die "<$q[0]> fails: $@" if $@;
+    }
+    die "PERL holds no substitution\n" unless @counts;
+    print join(" ", @counts), "\n";
+  ' "$1"
+}
+
+# $1: the file, $2: the PERL. Prints a verdict, a tab and the counts (or the reason of an error):
+# "one" when every substitution matches as it must (once; with the flag g, at least once), "many"
+# when one without g matches more than once, "none" when one matches nowhere, "error" when PERL
+# is not a list of s/// or does not compile.
+pattern_verdict() {
+  local counts c verdict=one
+  if ! counts="$(pattern_counts "$1" "$2" 2>&1)"; then
+    printf 'error\t%s' "$(printf '%s' "$counts" | tr '\n' ' ')"
+    return
+  fi
+  for c in $counts; do
+    case "$c" in
+      0 | 0/g) [ "$verdict" = one ] && verdict=none ;;
+      1 | */g) ;;
+      *) verdict=many ;;
+    esac
+  done
+  printf '%s\t%s' "$verdict" "$counts"
+}
+
 run_tests() {
   # $1: cargo test arguments, $2: extra environment (NAME=value ...). Output goes to $work/log.
   # shellcheck disable=SC2086
@@ -125,6 +200,54 @@ if [ "${1:-}" = "--shards" ]; then
   # One JSON array, for a job matrix.
   shard_names | awk 'BEGIN { printf "[" } { printf "%s\"%s\"", (NR > 1 ? "," : ""), $0 } END { print "]" }'
   exit 0
+fi
+if [ "${1:-}" = "--check-patterns" ]; then
+  # Backlog T-262: every pattern of every mutation matches its file exactly once (at least once
+  # with the flag g), so a card sees a drifted pattern in its own CI and not first in the nightly.
+  # No copy, no build and no test: this reads the repository only. A placeholder may wait for its
+  # file or code (no match); a pattern that matches more than once is never right.
+  bad=0
+  n=0
+  for f in "$mutations_dir"/*.sh; do
+    name="$(basename "$f" .sh)"
+    DESCRIPTION="" FILE="" PERL="" TESTS="" PLACEHOLDER=0 ENV=""
+    # shellcheck disable=SC1090
+    source "$f"
+    n=$((n + 1))
+    if [ -z "$FILE" ] || [ -z "$PERL" ]; then
+      verdict="error"
+      counts="FILE or PERL is not set"
+    elif [ ! -f "$repo/$FILE" ]; then
+      verdict="none"
+      counts="$FILE does not exist"
+    else
+      out="$(pattern_verdict "$repo/$FILE" "$PERL")"
+      verdict="${out%%$'\t'*}"
+      counts="${out#*$'\t'}"
+    fi
+    case "$verdict" in
+      one) ;;
+      none)
+        if [ "$PLACEHOLDER" = "1" ]; then
+          echo "WAIT  $name (placeholder: $counts)"
+        else
+          echo "FAIL  $name: a pattern does not match $FILE (matches: $counts)"
+          bad=1
+        fi ;;
+      many)
+        echo "FAIL  $name: a pattern matches $FILE more than once (matches: $counts); perl changes the first match only"
+        bad=1 ;;
+      *)
+        echo "FAIL  $name: $counts"
+        bad=1 ;;
+    esac
+  done
+  if [ "$bad" = "0" ]; then
+    echo "mutation patterns: all $n mutations match their files as they must (T-262)"
+  else
+    echo "mutation patterns: fix the patterns above; each must match one place only (backlog T-262)" >&2
+  fi
+  exit "$bad"
 fi
 # No grep -q here: it ends early, and under pipefail the closed pipe would fail the test.
 if [ -n "$shard" ] && ! printf '%s\n' "$(shard_names)" | grep -x -- "$shard" >/dev/null; then
@@ -152,6 +275,8 @@ if [ "${#files[@]}" -eq 0 ]; then
   exit 2
 fi
 
+# Made only here: the modes above read the repository and write nothing.
+mkdir -p "$work"
 echo "mutation check: ${#files[@]} mutations${shard:+ of shard $shard}, strict=$strict, copy in $copy"
 # A fresh copy: every file gets a new mtime, so no build of an earlier run is taken as fresh.
 rm -rf "$copy"
@@ -198,9 +323,23 @@ for f in "${files[@]}"; do
     result="SKIP"
     why="$FILE does not exist yet"
   else
+    out="$(pattern_verdict "$target" "$PERL")"
+    verdict="${out%%$'\t'*}"
+    counts="${out#*$'\t'}"
     cp "$target" "$work/before"
-    perl -0pi -e "$PERL" "$target"
-    if cmp -s "$target" "$work/before"; then
+    if [ "$verdict" = "error" ]; then
+      result="BROKEN"
+      why="PERL: $counts"
+    elif [ "$verdict" = "many" ]; then
+      # perl changes the first match only, which may not be the place the mutation means (T-262).
+      result="AMBIGUOUS"
+      why="a pattern matches $FILE more than once (matches: $counts)"
+    elif [ "$verdict" = "none" ]; then
+      result="SKIP"
+      why="a pattern does not match $FILE (matches: $counts)"
+    elif ! perl -0pi -e "$PERL" "$target" || cmp -s "$target" "$work/before"; then
+      result="SKIP"
+      why="the pattern does not match $FILE"
       result="SKIP"
       why="the pattern does not match $FILE"
     elif ! (cd "$copy" && cargo test --no-run $TESTS >"$work/log" 2>&1); then
@@ -210,6 +349,8 @@ for f in "${files[@]}"; do
     elif run_tests "$TESTS" "$ENV"; then
       result="SURVIVED"
       why="${ENV:+$ENV }cargo test $TESTS passed with the mutation"
+      # The end of the passing run, so the nightly log shows which checks ran (T-261).
+      tail -60 "$work/log"
     else
       result="KILLED"
       why="${ENV:+$ENV }cargo test $TESTS failed, as it must"
@@ -217,7 +358,7 @@ for f in "${files[@]}"; do
   fi
   case "$result" in
     KILLED) ;;
-    BROKEN) failed=1 ;;
+    BROKEN | AMBIGUOUS) failed=1 ;;
     SKIP)
       # A placeholder may wait for its code; a real mutation whose target is gone is stale.
       if [ "$strict" = "1" ] || [ "$PLACEHOLDER" != "1" ]; then failed=1; fi ;;
