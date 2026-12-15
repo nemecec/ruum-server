@@ -1,4 +1,8 @@
 .ui-table-wrap {
+  /* The containing block of the table's absolutely placed parts (the visually hidden text of a
+     header cell): without it they escape this scroll container and the page scrolls sideways at
+     320 px (reflow 320 > members, run 33). */
+  position: relative;
   min-width: 0;
   overflow-x: auto;
   border: var(--border-width-thin) solid var(--color-border);
