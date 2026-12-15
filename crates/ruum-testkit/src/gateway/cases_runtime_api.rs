@@ -820,5 +820,132 @@ pub fn cases() -> Vec<RuntimeCase> {
                 Ok(())
             }
         ),
+        case!(
+            "a_workload_token_works_only_from_its_own_sandbox",
+            "App A's valid workload token is refused (401) from the sandbox of app B of the same \
+             tenant, from a sandbox of another tenant and from A's own preview sandbox; it works \
+             from A's own live sandbox. Only the TCP peer counts, never a header",
+            "contracts/apps/runtime.openapi.yaml (the network identity of the sandbox); card \
+             RT-GATE (backlog T-252)",
+            ["getAppSelf"],
+            |cx| {
+                let a = cx.world.seed_app("acme", "garden", &[]).await?;
+                let b = cx.world.seed_app("acme", "orchard", &[]).await?;
+                let c = cx.world.seed_app("globex", "garden", &[]).await?;
+                let ta = cx.workload_token(&a, Env::Live).await?;
+                let h = cx.rt.internal_host.clone();
+                let from_a = cx.world.sandbox_address(&a, Env::Live).await?;
+                let r = cx
+                    .send_from(from_a, bearer(Req::get(&h, "/v1/self"), ta.expose()))
+                    .await?;
+                gw_check!(
+                    r.status == 200,
+                    "A's token from A's own sandbox: {}",
+                    r.status
+                );
+                for (what, app, env) in [
+                    ("app B of the same tenant", &b, Env::Live),
+                    ("an app of another tenant", &c, Env::Live),
+                    ("A's own preview", &a, Env::Preview),
+                ] {
+                    let from = cx.world.sandbox_address(app, env).await?;
+                    let req = bearer(Req::get(&h, "/v1/self"), ta.expose())
+                        .header("X-Forwarded-For", &from_a.to_string())
+                        .header("Forwarded", &format!("for={from_a}"))
+                        .header("X-Real-IP", &from_a.to_string());
+                    let r = cx.send_from(from, req).await?;
+                    gw_check!(
+                        r.status == 401,
+                        "A's live token from the sandbox of {what}: {}",
+                        r.status
+                    );
+                }
+                Ok(())
+            }
+        ),
+        case!(
+            "a_delegated_token_works_only_from_its_own_sandbox",
+            "A delegated token of app A calls A's bound app API only from A's own sandbox: from \
+             the sandbox of app B of the same tenant and from a sandbox of another tenant it is \
+             401 and the called app gets nothing; the exchange is refused the same way",
+            "contracts/apps/runtime.openapi.yaml /v1/token/exchange and the internal gateway \
+             (the network identity of the sandbox); card RT-GATE (backlog T-252)",
+            ["exchangeAppUserToken"],
+            |cx| {
+                let echo = Echo::start().await;
+                let called = cx.world.seed_app("acme", "orders", &[]).await?;
+                cx.world.set_upstream(&called, &echo.url).await?;
+                let link = Binding {
+                    name: "next".into(),
+                    kind: BindingKind::App {
+                        app_slug: "orders".into(),
+                        api: "api".into(),
+                        tenant_slug: None,
+                    },
+                    on_behalf_of_user: false,
+                    delegate: true,
+                };
+                let a = cx.world.seed_app("acme", "garden", &[link]).await?;
+                let b = cx.world.seed_app("acme", "orchard", &[]).await?;
+                let c = cx.world.seed_app("globex", "garden", &[]).await?;
+                let wa = cx.workload_token(&a, Env::Live).await?;
+                let ua = cx.user_token(&a, Env::Live, "user").await?;
+                let from_a = cx.world.sandbox_address(&a, Env::Live).await?;
+                let from_b = cx.world.sandbox_address(&b, Env::Live).await?;
+                let from_c = cx.world.sandbox_address(&c, Env::Live).await?;
+                let h = cx.rt.internal_host.clone();
+                let exchange_req = || {
+                    bearer(
+                        Req::post(&h, "/v1/token/exchange")
+                            .json(&json!({ "user_token": ua.expose() })),
+                        wa.expose(),
+                    )
+                };
+                for (what, from) in [
+                    ("app B of the same tenant", from_b),
+                    ("another tenant", from_c),
+                ] {
+                    let r = cx.send_from(from, exchange_req()).await?;
+                    gw_check!(
+                        r.status == 401,
+                        "A's exchange from the sandbox of {what}: {}",
+                        r.status
+                    );
+                }
+                let r = cx.send_from(from_a, exchange_req()).await?;
+                gw_check!(
+                    r.status == 200,
+                    "the exchange from A's sandbox: {}",
+                    r.status
+                );
+                let v = r.json().unwrap_or_default();
+                let Some(delegated) = v["access_token"].as_str().map(str::to_owned) else {
+                    gw_fail!("the exchange gave no access_token");
+                };
+                cx.secret(&delegated);
+                let host = format!("next.api.{h}");
+                let call = || bearer(Req::get(&host, "/items"), &delegated);
+                for (what, from) in [
+                    ("app B of the same tenant", from_b),
+                    ("another tenant", from_c),
+                ] {
+                    let r = cx.send_from(from, call()).await?;
+                    gw_check!(
+                        r.status == 401 && echo.hits() == 0,
+                        "A's delegated token from the sandbox of {what}: {} ({} calls reached \
+                         the called app)",
+                        r.status,
+                        echo.hits()
+                    );
+                }
+                let r = cx.send_from(from_a, call()).await?;
+                gw_check!(
+                    r.status == 200 && echo.hits() == 1,
+                    "the delegated call from A's own sandbox: {}",
+                    r.status
+                );
+                Ok(())
+            }
+        ),
     ]
 }

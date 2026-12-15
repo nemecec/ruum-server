@@ -807,6 +807,18 @@ async fn collection_get(
     }
     let o = f.objs.lock().unwrap();
     let sel = q.get("labelSelector");
+    // A field selector: only `status.podIP=<ip>` on pods (the peer lookup, card RT-GATE), as
+    // the API server answers it; any other is refused, so a driver change that needs another
+    // field fails the tests.
+    let field = match q.get("fieldSelector").map(String::as_str) {
+        None => None,
+        Some(f) => match f.strip_prefix("status.podIP=") {
+            Some(ip) if kind == "pods" && !ip.is_empty() && !ip.contains(',') => {
+                Some(ip.to_string())
+            }
+            _ => return status(StatusCode::BAD_REQUEST, "field selector not supported"),
+        },
+    };
     let items: Vec<Value> = match kind.as_str() {
         "pods" => o
             .pods
@@ -831,6 +843,11 @@ async fn collection_get(
     let items: Vec<Value> = items
         .into_iter()
         .filter(|i| !hide && matches_selector(i, sel))
+        .filter(|i| {
+            field
+                .as_ref()
+                .is_none_or(|ip| i.pointer("/status/podIP") == Some(&json!(ip)))
+        })
         .collect();
     axum::Json(json!({ "kind": "List", "items": items })).into_response()
 }

@@ -820,6 +820,101 @@ impl KubeDriver {
     }
 }
 
+/// The Kubernetes driver's record of its sandboxes' addresses (card RT-GATE;
+/// [`ruum_core::runtime::peers`]): the sandbox pods that the driver made (its labels, which an
+/// app cannot write) at the peer's address, read from the API server at each lookup (no cache,
+/// so every server replica answers the same, and a pod that another replica deleted is gone at
+/// once). See [`peer_of_pods`] for the rules.
+#[async_trait]
+impl ruum_core::runtime::PeerBook for KubeDriver {
+    async fn peer(&self, peer: IpAddr) -> Result<ruum_core::runtime::PeerLookup, RuntimeError> {
+        let peer = canonical(peer);
+        let inner = &self.inner;
+        let mut sel: Vec<(&str, &str)> = vec![(LABEL_MANAGED, MANAGED)];
+        for (k, v) in &inner.cfg.extra_labels {
+            sel.push((k.as_str(), v.as_str()));
+        }
+        // The field selector narrows the list on the server; the rules below check the
+        // addresses of each pod again.
+        let pods = inner
+            .api
+            .list_where(Kind::Pod, &sel, Some(&format!("status.podIP={peer}")))
+            .await?;
+        Ok(peer_of_pods(&pods, peer))
+    }
+}
+
+/// The sandbox at `peer` among `pods` (card RT-GATE). A pod counts only when it is one of the
+/// driver's sandbox pods (its name is `ruum-i-<instance>-<run>` and its labels name that
+/// instance, a tenant, an app, a deployment and an environment), lists `peer` among its status
+/// addresses, runs (`phase: Running`) and is not being deleted (no `deletionTimestamp`: a pod
+/// the driver stopped, scaled to zero or replaced has one from the moment of the delete, before
+/// its address can be given to another pod). Exactly one such pod: its sandbox. None:
+/// `unknown`. More than one, or one beside another pod at that address that has not ended
+/// (`Pending`, `Unknown`, or being deleted): `ambiguous`, never a guess.
+pub fn peer_of_pods(pods: &[Value], peer: IpAddr) -> ruum_core::runtime::PeerLookup {
+    use crate::driver::{LABEL_APP, LABEL_DEPLOYMENT, LABEL_ENV, LABEL_INSTANCE, LABEL_TENANT};
+    use ruum_core::runtime::{Environment, PeerLookup, SandboxPeer};
+    let peer = canonical(peer);
+    let mut found: Vec<SandboxPeer> = Vec::new();
+    let mut others = 0usize;
+    for p in pods {
+        if !pod_ips(p).into_iter().any(|ip| canonical(ip) == peer) {
+            continue;
+        }
+        let phase = p.pointer("/status/phase").and_then(Value::as_str);
+        if matches!(phase, Some("Succeeded" | "Failed")) {
+            // Ended: its containers are gone and so is its hold on the address.
+            continue;
+        }
+        let deleting = p.pointer("/metadata/deletionTimestamp").is_some();
+        let label = |k: &str| {
+            p.pointer(&format!("/metadata/labels/{}", k.replace('/', "~1")))
+                .and_then(Value::as_str)
+        };
+        let uuid_of = |k: &str| label(k).and_then(|v| uuid::Uuid::parse_str(v).ok());
+        let named = p
+            .pointer("/metadata/name")
+            .and_then(Value::as_str)
+            .and_then(sandbox_pod);
+        let env = match label(LABEL_ENV) {
+            Some("live") => Some(Environment::Live),
+            Some("preview") => Some(Environment::Preview),
+            _ => None,
+        };
+        let sandbox = match (
+            named,
+            uuid_of(LABEL_INSTANCE),
+            uuid_of(LABEL_TENANT),
+            uuid_of(LABEL_APP),
+            uuid_of(LABEL_DEPLOYMENT),
+            env,
+        ) {
+            (Some((id, _)), Some(inst), Some(t), Some(a), Some(d), Some(e)) if id.0 == inst => {
+                Some(SandboxPeer {
+                    identity: WorkloadIdentity {
+                        tenant: TenantId(t),
+                        app: ruum_core::ids::NodeId(a),
+                        deployment: d,
+                        environment: e,
+                    },
+                    instance: id,
+                })
+            }
+            _ => None,
+        };
+        match sandbox {
+            Some(s) if !deleting && phase == Some("Running") => found.push(s),
+            _ => others += 1,
+        }
+    }
+    match (found.as_slice(), others) {
+        ([], _) => PeerLookup::Unknown,
+        ([one], 0) => PeerLookup::Sandbox(*one),
+        _ => PeerLookup::Ambiguous,
+    }
+}
+
 /// Why the supervisor listener refuses a request. The server answers `403`, `503` or `429`
 /// without a detail; the driver logs the reason (never a value).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -4109,5 +4204,174 @@ mod tests {
         );
         assert!(l.redact.contains(&"t0".to_owned()));
         assert_eq!(l.check(), Ok(()));
+    }
+
+    /// Card RT-GATE: the Kubernetes driver's peer record, on a fake pod list (the address
+    /// book). Only one running, undeleted sandbox pod of the driver at the address answers;
+    /// a deleted, ended or foreign pod never does, and two holders are refused.
+    mod peers {
+        use super::super::{peer_of_pods, pod_name};
+        use ruum_core::runtime::{Environment, InstanceId, PeerLookup};
+        use serde_json::{Value, json};
+        use std::net::IpAddr;
+        use uuid::Uuid;
+
+        struct Pod {
+            tenant: Uuid,
+            app: Uuid,
+            deployment: Uuid,
+            env: &'static str,
+            instance: InstanceId,
+            run: u32,
+        }
+
+        fn sandbox(env: &'static str) -> Pod {
+            Pod {
+                tenant: Uuid::now_v7(),
+                app: Uuid::now_v7(),
+                deployment: Uuid::now_v7(),
+                env,
+                instance: InstanceId(Uuid::now_v7()),
+                run: 1,
+            }
+        }
+
+        fn json_of(p: &Pod, ip: &str, phase: &str, deleting: bool) -> Value {
+            let mut v = json!({
+                "metadata": {
+                    "name": pod_name(p.instance, p.run),
+                    "uid": Uuid::now_v7().to_string(),
+                    "labels": {
+                        "ruum.managed": "ruum-runtime",
+                        "ruum.tenant": p.tenant.to_string(),
+                        "ruum.app": p.app.to_string(),
+                        "ruum.deployment": p.deployment.to_string(),
+                        "ruum.env": p.env,
+                        "ruum.instance": p.instance.0.to_string(),
+                    },
+                },
+                "status": { "phase": phase, "podIP": ip, "podIPs": [{ "ip": ip }] },
+            });
+            if deleting {
+                v["metadata"]["deletionTimestamp"] = json!("2026-12-15T10:00:00Z");
+            }
+            v
+        }
+
+        fn ip(s: &str) -> IpAddr {
+            s.parse().unwrap()
+        }
+
+        #[test]
+        fn one_running_sandbox_pod_answers_with_its_labels() {
+            let a = sandbox("live");
+            let pods = vec![json_of(&a, "10.0.0.9", "Running", false)];
+            match peer_of_pods(&pods, ip("10.0.0.9")) {
+                PeerLookup::Sandbox(s) => {
+                    assert_eq!(s.instance, a.instance);
+                    assert_eq!(s.identity.tenant.0, a.tenant);
+                    assert_eq!(s.identity.app.0, a.app);
+                    assert_eq!(s.identity.deployment, a.deployment);
+                    assert_eq!(s.identity.environment, Environment::Live);
+                }
+                other => panic!("{other:?}"),
+            }
+            // The mapped IPv6 form of the address is the same address.
+            assert!(matches!(
+                peer_of_pods(&pods, ip("::ffff:10.0.0.9")),
+                PeerLookup::Sandbox(_)
+            ));
+            // Another address: unknown, also when the list (a field selector the server did
+            // not apply) holds the pod.
+            assert_eq!(peer_of_pods(&pods, ip("10.0.0.10")), PeerLookup::Unknown);
+            assert_eq!(peer_of_pods(&[], ip("10.0.0.9")), PeerLookup::Unknown);
+            let preview = sandbox("preview");
+            match peer_of_pods(
+                &[json_of(&preview, "10.0.0.11", "Running", false)],
+                ip("10.0.0.11"),
+            ) {
+                PeerLookup::Sandbox(s) => {
+                    assert_eq!(s.identity.environment, Environment::Preview)
+                }
+                other => panic!("{other:?}"),
+            }
+        }
+
+        /// The address reuse race (card RT-GATE 3): the stopped pod has a deletion time from
+        /// the moment of the delete, so it never answers; when its address is already another
+        /// pod's, only the new pod could answer, and while both hold it nobody does.
+        #[test]
+        fn a_stopped_or_ended_pod_never_answers() {
+            let old = sandbox("live");
+            let new = sandbox("live");
+            let deleting = json_of(&old, "10.0.0.9", "Running", true);
+            assert_eq!(
+                peer_of_pods(std::slice::from_ref(&deleting), ip("10.0.0.9")),
+                PeerLookup::Unknown
+            );
+            // The address of a pod being deleted, given to a new pod: refused, never the old
+            // pod's tenant.
+            let fresh = json_of(&new, "10.0.0.9", "Running", false);
+            assert_eq!(
+                peer_of_pods(&[deleting.clone(), fresh.clone()], ip("10.0.0.9")),
+                PeerLookup::Ambiguous
+            );
+            // Once the old pod ended (or is gone), the new one answers.
+            let ended = json_of(&old, "10.0.0.9", "Failed", false);
+            match peer_of_pods(&[ended, fresh.clone()], ip("10.0.0.9")) {
+                PeerLookup::Sandbox(s) => assert_eq!(s.instance, new.instance),
+                other => panic!("{other:?}"),
+            }
+            for phase in ["Succeeded", "Failed", "Pending", "Unknown"] {
+                assert_eq!(
+                    peer_of_pods(&[json_of(&old, "10.0.0.9", phase, false)], ip("10.0.0.9")),
+                    PeerLookup::Unknown,
+                    "{phase}"
+                );
+            }
+            // Two running pods at one address: refused.
+            assert_eq!(
+                peer_of_pods(
+                    &[json_of(&old, "10.0.0.9", "Running", false), fresh.clone()],
+                    ip("10.0.0.9")
+                ),
+                PeerLookup::Ambiguous
+            );
+        }
+
+        /// Labels the driver did not write the way it writes them: no answer.
+        #[test]
+        fn a_pod_that_is_not_the_drivers_sandbox_never_answers() {
+            let a = sandbox("live");
+            let good = json_of(&a, "10.0.0.9", "Running", false);
+            let mut variants = Vec::new();
+            let mut v = good.clone();
+            v["metadata"]["name"] = json!("ruum-build-x");
+            variants.push(("a pod of another name", v));
+            let mut v = good.clone();
+            v["metadata"]["labels"]["ruum.instance"] = json!(Uuid::now_v7().to_string());
+            variants.push(("an instance label of another instance", v));
+            let mut v = good.clone();
+            v["metadata"]["labels"]["ruum.env"] = json!("staging");
+            variants.push(("an unknown environment", v));
+            for k in ["ruum.tenant", "ruum.app", "ruum.deployment", "ruum.env"] {
+                let mut v = good.clone();
+                v["metadata"]["labels"].as_object_mut().unwrap().remove(k);
+                variants.push((k, v));
+            }
+            for (what, v) in variants {
+                assert_eq!(
+                    peer_of_pods(std::slice::from_ref(&v), ip("10.0.0.9")),
+                    PeerLookup::Unknown,
+                    "{what}"
+                );
+                // Beside the right pod it makes the address ambiguous.
+                assert_eq!(
+                    peer_of_pods(&[v, good.clone()], ip("10.0.0.9")),
+                    PeerLookup::Ambiguous,
+                    "{what} beside the sandbox"
+                );
+            }
+        }
     }
 }

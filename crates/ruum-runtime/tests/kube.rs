@@ -748,6 +748,47 @@ async fn a_stop_succeeds_only_once_its_pod_is_deleted() {
     d.stop(id.tenant, s.id).await.unwrap();
 }
 
+/// The driver's peer record (card RT-GATE): the running sandbox pod at an address answers with
+/// its own tenant, app, deployment and environment; another address answers nobody; after the
+/// stop (the pod deleted) the address answers nobody before it can go to another pod.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_pod_at_an_address_is_the_caller() {
+    use ruum_core::runtime::{PeerBook, PeerLookup};
+    let w = world(false).await;
+    let d = w.quiet_driver();
+    let id = identity();
+    let s = d.start(w.spec(id, &[Step::Serve])).await.unwrap();
+    wait_state(d.as_ref(), id.tenant, s.id, |x| {
+        *x == InstanceState::Running
+    })
+    .await;
+    let pod = ruum_runtime::kube::pod_name(s.id, 1);
+    let ip: std::net::IpAddr = w
+        .fake
+        .pod(NS, &pod)
+        .and_then(|p| {
+            p.pointer("/status/podIP")
+                .and_then(|v| v.as_str())
+                .map(str::to_owned)
+        })
+        .expect("the pod's address")
+        .parse()
+        .unwrap();
+    match d.peer(ip).await.unwrap() {
+        PeerLookup::Sandbox(p) => {
+            assert_eq!(p.identity, id);
+            assert_eq!(p.instance, s.id);
+        }
+        other => panic!("the pod's address answered {other:?}"),
+    }
+    assert_eq!(
+        d.peer("10.244.9.9".parse().unwrap()).await.unwrap(),
+        PeerLookup::Unknown
+    );
+    d.stop(id.tenant, s.id).await.unwrap();
+    assert_eq!(d.peer(ip).await.unwrap(), PeerLookup::Unknown);
+}
+
 /// A pod that disappears (a node loss, an eviction) ends its instance as killed; the run is
 /// charged once, however many processes look.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

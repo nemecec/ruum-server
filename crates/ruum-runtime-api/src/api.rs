@@ -238,8 +238,28 @@ pub async fn authenticate(
             .map_err(|e| refused(&e.0))?;
     let w = credential.workload().clone();
     if let Some(net) = &rt.network {
-        match net.identify(peer.ip()).await {
-            Some(n) if n.admits(w.tenant, w.app, w.environment) => {}
+        let verdict = net.check(peer.ip(), token, &w).await;
+        if let crate::caller::PeerCheck::Refused(reason) = verdict {
+            // A security event (card RT-GATE): IDs, the reason and the peer, never the token.
+            tracing::warn!(
+                target: "ruum::security",
+                event = "runtime_peer_refused",
+                reason,
+                tenant = %w.tenant,
+                app = %w.app,
+                deployment = %w.deployment,
+                environment = w.environment.as_str(),
+                peer = %peer.ip(),
+                "a runtime API token came from an address that is not its sandbox"
+            );
+        }
+        match verdict {
+            crate::caller::PeerCheck::Admitted => {}
+            crate::caller::PeerCheck::Failed => {
+                return Err(core_failed(crate::core_api::CoreError(
+                    "the caller network check failed".into(),
+                )));
+            }
             _ => return Err(refused("the token does not belong to the caller's network")),
         }
     }

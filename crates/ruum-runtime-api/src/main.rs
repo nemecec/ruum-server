@@ -17,14 +17,18 @@
 //!   binary checks them with the workload key set. It holds no private key: the core also signs
 //!   the `Ruum-User` of internal gateway calls (cards B-3b and G-3; the core's
 //!   `RUUM_APP_USER_TOKEN_KEY_FILE`; without it every internal gateway call answers `503`).
-//! - `RUUM_RUNTIME_REQUIRE_NETWORK=1`: refuse to start without a caller network lookup. This
-//!   card has no lookup for a real network (Docker: I-4, Cilium: I-6), so with it set the binary
-//!   does not start; without it, it logs once that it runs without network checks.
+//! - `RUUM_RUNTIME_CALLER_NETWORK` (required; card RT-GATE): `core`, the caller network check
+//!   by the runtime driver's record of its sandboxes' addresses, asked through the core's
+//!   internal route `peer` (`ruum_runtime_api::caller::CoreCallerNetwork`). Without the
+//!   setting, or with any other value, the binary does not start. The value `none-test-only`
+//!   runs without network checks, for tests only: the staging deploy refuses it
+//!   (`deploy/staging/tests/runtime-network.sh`).
 //!
 //! Key rotation: the key sets are read at start; a new key means a restart (a later card may
 //! reload them).
 
-use ruum_runtime_api::core_api::HttpCore;
+use ruum_runtime_api::caller;
+use ruum_runtime_api::core_api::{CoreApi, HttpCore};
 use ruum_runtime_api::token::KeySet;
 use ruum_runtime_api::{Config, RuntimeApi};
 use std::path::PathBuf;
@@ -56,19 +60,26 @@ async fn run() -> Result<(), String> {
     let config = Config::new(&issuer, &host);
     let workload = KeySet::from_file(&PathBuf::from(required("WORKLOAD_JWKS_FILE")?))?;
     let user = KeySet::from_file(&PathBuf::from(required("USER_JWKS_FILE")?))?;
-    if var("REQUIRE_NETWORK").as_deref() == Some("1") {
-        return Err(
-            "RUUM_RUNTIME_REQUIRE_NETWORK=1, but this build has no caller network lookup (cards \
-             I-4 and I-6)"
-                .into(),
-        );
+    // Fail closed (card RT-GATE): no start without a caller network check.
+    let network = caller::network_setting(var("CALLER_NETWORK").as_deref())?;
+    let core: Arc<dyn CoreApi> =
+        Arc::new(HttpCore::new(&required("INTERNAL_URL")?).map_err(|e| e.to_string())?);
+    let mut rt = RuntimeApi::new(config, workload, user, core.clone());
+    match network {
+        caller::NetworkSetting::Core => {
+            rt = rt.with_network(Arc::new(caller::CoreCallerNetwork::new(core)));
+            tracing::info!(
+                target: "ruum::runtime_api",
+                "caller network check: the runtime driver's record, through the core"
+            );
+        }
+        caller::NetworkSetting::TestOnlyNone => tracing::error!(
+            target: "ruum::security",
+            "TEST ONLY: no caller network check; a token copied out of one sandbox works from \
+             any other. Never deploy this setting"
+        ),
     }
-    tracing::warn!(
-        target: "ruum::runtime_api",
-        "no caller network lookup: tokens are not checked against the network of the sandbox"
-    );
-    let core = HttpCore::new(&required("INTERNAL_URL")?).map_err(|e| e.to_string())?;
-    let rt = Arc::new(RuntimeApi::new(config, workload, user, Arc::new(core)));
+    let rt = Arc::new(rt);
     let listener = tokio::net::TcpListener::bind(&bind)
         .await
         .map_err(|e| format!("cannot listen on {bind}: {e}"))?;

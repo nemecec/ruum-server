@@ -144,15 +144,49 @@ impl Resp {
 /// Sends `req` to `addr` and reads the whole answer. A connection error, a malformed answer, a
 /// body shorter than its `Content-Length` or a timeout is an error.
 pub async fn send(addr: SocketAddr, req: &Req, timeout: Duration) -> Result<Resp, String> {
-    tokio::time::timeout(timeout, send_inner(addr, req))
+    tokio::time::timeout(timeout, send_inner(addr, None, req))
         .await
         .map_err(|_| format!("timeout after {} s", timeout.as_secs()))?
 }
 
-async fn send_inner(addr: SocketAddr, req: &Req) -> Result<Resp, String> {
-    let mut stream = TcpStream::connect(addr)
+/// [`send`] from the local address `from` (a loopback address such as `127.0.0.5`, which stands
+/// for a sandbox's address in the runtime API's caller network check; card RT-GATE).
+pub async fn send_from(
+    addr: SocketAddr,
+    from: std::net::IpAddr,
+    req: &Req,
+    timeout: Duration,
+) -> Result<Resp, String> {
+    tokio::time::timeout(timeout, send_inner(addr, Some(from), req))
         .await
-        .map_err(|e| format!("connect {addr}: {e}"))?;
+        .map_err(|_| format!("timeout after {} s", timeout.as_secs()))?
+}
+
+async fn send_inner(
+    addr: SocketAddr,
+    from: Option<std::net::IpAddr>,
+    req: &Req,
+) -> Result<Resp, String> {
+    let mut stream = match from {
+        None => TcpStream::connect(addr)
+            .await
+            .map_err(|e| format!("connect {addr}: {e}"))?,
+        Some(ip) => {
+            let socket = if ip.is_ipv4() {
+                tokio::net::TcpSocket::new_v4()
+            } else {
+                tokio::net::TcpSocket::new_v6()
+            }
+            .map_err(|e| format!("socket: {e}"))?;
+            socket
+                .bind(SocketAddr::new(ip, 0))
+                .map_err(|e| format!("bind {ip}: {e}"))?;
+            socket
+                .connect(addr)
+                .await
+                .map_err(|e| format!("connect {addr} from {ip}: {e}"))?
+        }
+    };
     let mut head = format!(
         "{} {} HTTP/1.1\r\nHost: {}\r\n",
         req.method, req.target, req.host

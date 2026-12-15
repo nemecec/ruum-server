@@ -77,6 +77,9 @@
 #   (tests/first-sandbox.sh);
 # - (card I6-15) ops/one-pod-check.sh: one pod per app deployment and environment, ending pods
 #   not counted, a failed read fails closed, with a fake kubectl (tests/one-pod.sh);
+# - (card RT-GATE) no file of the staging deploy turns the runtime API's caller network check off
+#   (RUUM_RUNTIME_CALLER_NETWORK other than core, its test-only value, the old
+#   setting of R-3 that only refused to start; tests/runtime-network.sh with its self-test);
 # helm and tofu come from PATH (CI: setup.sh) or, when they are not there and Docker is, from the
 # tools image (tools-image.sh, the same pins).
 set -uo pipefail
@@ -2974,6 +2977,11 @@ bash "$HERE/first-sandbox.sh" || bad "first-sandbox: tests/first-sandbox.sh fail
 # Card I6-15: one pod per app deployment across the server replicas (ops/one-pod-check.sh).
 echo "== one-pod check (card I6-15)"
 bash "$HERE/one-pod.sh" || bad "one-pod: tests/one-pod.sh failed (above)"
+# Card RT-GATE: the runtime API's caller network check stays on in the deploy: no file of the
+# staging deploy names the test-only value (tests/runtime-network.sh, and its own self-test).
+echo "== runtime API caller network (card RT-GATE)"
+bash "$HERE/runtime-network.sh" --self-test || bad "runtime-network: the self-test of tests/runtime-network.sh failed (above)"
+bash "$HERE/runtime-network.sh" "$STG" || bad "runtime-network: the staging deploy turns the runtime API's caller network check off (above)"
 
 if [[ $failed == 0 ]]; then echo "staging tests: all passed"; else echo "staging tests: FAILED"; fi
 exit "$failed"

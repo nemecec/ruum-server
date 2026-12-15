@@ -68,7 +68,8 @@ pub struct RuntimeApi {
     pub workload_keys: KeySet,
     pub user_keys: KeySet,
     pub core: Arc<dyn CoreApi>,
-    /// The caller's network identity; `None`: no network checks (see [`caller`]).
+    /// The caller's network identity; `None`: no network checks (tests only; the binary does
+    /// not start without one, see [`caller`]).
     pub network: Option<Arc<dyn CallerNetwork>>,
     /// Fixed test upstreams by target app ID (used by acceptance tests; never from request input).
     pub upstreams: internal::TestUpstreams,
@@ -217,6 +218,9 @@ pub async fn serve(listener: tokio::net::TcpListener, rt: Arc<RuntimeApi>) -> st
             // in the accept loop, so a slow lookup never stops other peers' accepts).
             // Peers the lookup does not know share one such share (their requests get `401`).
             let _tenant_slot = match &network {
+                // A lookup that needs the token (the core's, card RT-GATE) gives no share
+                // before the first request: the caps per app and tenant still hold.
+                Some(net) if !net.identifies_before_token() => None,
                 None => None,
                 Some(net) => {
                     let tenant = net.identify(peer.ip()).await.map(|id| id.tenant);

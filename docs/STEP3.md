@@ -955,7 +955,8 @@ the public path (also the optional sign-in) runs with a 2 s `statement_timeout` 
   (`manage` on the called app, or the app role named in `granted_by`). A preview gets only the
   scopes that the called API lists in `preview_scopes`.
 - **Internal** calls go to `http://<binding>.<api>.ruum.internal` through the internal gateway,
-  which authenticates the caller by its workload token and network identity, removes
+  which authenticates the caller by its workload token and network identity (the caller network
+  gate, below), removes
   `Authorization`, and adds `Ruum-User` with `actor: app`, the scopes, and for a delegated call
   `on_behalf_of` and the `chain` (at most 3 hops). Cilium allows a sandbox to reach another only
   along a binding.
@@ -994,6 +995,39 @@ the public path (also the optional sign-in) runs with a 2 s `statement_timeout` 
 - **Contracts between apps**: the OpenAPI or AsyncAPI file is in the archive; the deploy warns when
   a change breaks a bound consumer (the blocking check is part of step 5's pipeline, 11.2).
 - Calls between tenants only through external APIs.
+
+### The caller network gate (RT-GATE, run 33)
+
+The runtime API (`ruum-runtime-api`: the six operations, `issueBindingToken` and the internal
+gateway) takes a request only from the sandbox its token was issued to (backlog T-252):
+
+- **The check.** After the token passes, the runtime API asks the core's internal route
+  `POST /internal/runtime/v1/peer` with the app's token and the TCP peer address
+  (`ruum_runtime_api::caller::CoreCallerNetwork`). The core answers from the runtime driver's own
+  record of its sandboxes' addresses (`ruum_core::runtime::PeerBook`, `Services::runtime_peers`):
+  the sandbox at that address must have the token's tenant, app, deployment and environment.
+  Delegated tokens are checked the same way, as the app that holds them. Never a header
+  (`X-Forwarded-For`, `Forwarded`, `Ruum-*`).
+- **The records.** Docker: the address the engine gave the container on its app network,
+  recorded when a run starts and removed before the container is asked to stop, scale to zero or
+  end by a timeout, when it ended by itself, and before its sandbox (and network) is freed; a
+  lookup also needs the engine to report that container running at that address. Kubernetes:
+  the sandbox pods the driver made at that address, read from the API server at each lookup (a
+  field selector on `status.podIP`; no cache); only a running pod without a deletion time
+  answers, and a pod being deleted at the same address makes it ambiguous.
+- **Refusals.** An unknown address, a stopped or replaced sandbox, another sandbox or more than
+  one sandbox: `401 unauthenticated` (the error of every bad credential), and a security event in
+  the log (`ruum::security`, event `runtime_peer_refused`, with IDs, the reason and the peer
+  address, never the token). A record that cannot answer: `503`. A core without a record (the
+  memory driver) refuses every peer.
+- **Fail closed at start.** The binary needs `RUUM_RUNTIME_CALLER_NETWORK=core`; without it, or
+  with any other value, it does not start. The test-only value `none-test-only` turns the check
+  off; `deploy/staging/tests/runtime-network.sh` refuses it (and the old
+  `RUUM_RUNTIME_REQUIRE_NETWORK`) anywhere in the staging deploy.
+- **Not yet.** The per-tenant connection share of the listener needs a lookup before the first
+  request; the core's lookup needs the token, so with it the listener has no per-tenant share
+  (the caps per app and tenant still hold). The Kubernetes lookup is one API server list per
+  runtime API request (no cache, not measured). Deploying the runtime API is T-253.
 
 ## Agents and data (8.5), workspaces (11.1, 11.2)
 
@@ -2188,8 +2222,10 @@ Choices of run 32 (PUBQ-2, B-3b with G-3; provisional, `docs/digests/2026-12-16-
   runtime operation; previews call the live called app with its live `preview_scopes`; a
   delegation that carries an agent is refused; at most 3 hops; 1200 checks a minute per calling
   principal and core process (P-211, T-256); API binding and API names that end in `_` are
-  refused (`422 name_not_dns`, now in the manifest contract text); staging wiring and the gate of
-  `CallerNetwork` are open (T-252, T-253). See "API bindings as built (B-3b with G-3, run 32)".
+  refused (`422 name_not_dns`, now in the manifest contract text); staging wiring is open
+  (T-253). The gate of `CallerNetwork` is in place since card RT-GATE (run 33, T-252): see
+  "The caller network gate (RT-GATE, run 33)". See "API bindings as built (B-3b with G-3, run
+  32)".
 - **Not accepted**: none.
 
 Milestones after run 32: M1 and M2 are done. **M3**: unchanged (the M3 benchmark over MCP needs

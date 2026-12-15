@@ -35,7 +35,8 @@
 //!   still serves and who it is (`principal`), one page of a role's holders (`holders`), the
 //!   bindings a user may use through the app and a delegated token (`exchange`), a read inside
 //!   a binding (`content`, `children`) and whether the live manifest declares a topic
-//!   (`topic`). **These routes do not trust whoever reaches this listener**: each one takes the
+//!   (`topic`), and whether the driver's record has the token's own sandbox at the peer
+//!   address of a request (`peer`, card RT-GATE). **These routes do not trust whoever reaches this listener**: each one takes the
 //!   app's own workload token (or delegated token) as `Authorization: Bearer`, the core checks
 //!   it with the workload key, and the caller comes only from that token (`401` without one, or
 //!   when the body names another caller). So the gateway, the edge or another pod that reaches
@@ -1338,7 +1339,7 @@ pub mod runtime {
     use futures::StreamExt;
     use ruum_core::apps::runtime_api::wire::{
         ApiCallQuery, BindingTokenQuery, Caller, Delegation, ExchangeQuery, HoldersQuery, PREFIX,
-        ReadQuery, Refusal, TopicQuery,
+        PeerQuery, ReadQuery, Refusal, TopicQuery,
     };
     use ruum_core::apps::runtime_api::{RuntimeApiService, internal_error, same_caller};
 
@@ -1397,6 +1398,7 @@ pub mod runtime {
             .route(&format!("{PREFIX}/topic"), post(topic))
             .route(&format!("{PREFIX}/call"), post(call))
             .route(&format!("{PREFIX}/binding-token"), post(binding_token))
+            .route(&format!("{PREFIX}/peer"), post(peer))
             // Each request gets its own authz freshness floor (decision 0002-4), as the
             // gateway's routes do.
             .layer(axum::middleware::from_fn(request_freshness))
@@ -1553,6 +1555,25 @@ pub mod runtime {
         match s.call_api(&q).await {
             Ok(a) => Json(a).into_response(),
             Err(e) => failed("runtime call", &e),
+        }
+    }
+
+    /// `POST /internal/runtime/v1/peer` (card RT-GATE): whether the runtime driver's record has
+    /// the token's own sandbox at the peer address the runtime API saw. The caller comes only
+    /// from the token (a workload or a delegated token); the answer never names another
+    /// sandbox.
+    async fn peer(
+        State(s): State<RuntimeApiService>,
+        headers: HeaderMap,
+        Json(mut q): Json<PeerQuery>,
+    ) -> Response {
+        let Some((c, _)) = authed(&s, &headers, &q.caller, true) else {
+            return unauthenticated();
+        };
+        q.caller = c;
+        match s.check_peer(&q).await {
+            Ok(a) => Json(a).into_response(),
+            Err(e) => failed("runtime peer", &e),
         }
     }
 

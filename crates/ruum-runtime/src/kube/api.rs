@@ -198,15 +198,26 @@ impl Api {
         kind: Kind,
         labels: &[(&str, &str)],
     ) -> Result<Vec<Value>, RuntimeError> {
+        self.list_where(kind, labels, None).await
+    }
+
+    /// `GET` the objects with all of `labels` and, with `fields`, that field selector too
+    /// (`status.podIP=10.0.0.9`). Read from the API server's current state (no
+    /// `resourceVersion`), never from an older cache.
+    pub(crate) async fn list_where(
+        &self,
+        kind: Kind,
+        labels: &[(&str, &str)],
+        fields: Option<&str>,
+    ) -> Result<Vec<Value>, RuntimeError> {
         let what = format!("list {}", kind.plural());
         let selector: Vec<String> = labels.iter().map(|(k, v)| format!("{k}={v}")).collect();
+        let mut query = vec![("labelSelector", selector.join(","))];
+        if let Some(f) = fields {
+            query.push(("fieldSelector", f.to_owned()));
+        }
         let r = self
-            .send(
-                &what,
-                self.client
-                    .get(self.url(kind, None))
-                    .query(&[("labelSelector", selector.join(","))]),
-            )
+            .send(&what, self.client.get(self.url(kind, None)).query(&query))
             .await?;
         if r.status().as_u16() != 200 {
             return Err(self.refused(&what, r).await);
