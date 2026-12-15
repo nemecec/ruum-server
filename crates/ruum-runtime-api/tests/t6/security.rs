@@ -1029,8 +1029,8 @@ async fn a_slow_body_is_cut_off() {
         .unwrap();
     let r = w.exchange(wt.expose(), ut.expose()).await.unwrap();
     assert_eq!(r.status, 200, "a normal exchange: {}", r.text());
-    // A body that never arrives in full.
-    let mut s = tokio::net::TcpStream::connect(w.runtime).await.unwrap();
+    // A body that never arrives in full (from the app's own sandbox).
+    let mut s = w.connect_as(wt.expose()).await;
     let head = format!(
         "POST /v1/token/exchange HTTP/1.1\r\nHost: ruum.internal\r\nAuthorization: Bearer {}\r\n\
          Content-Type: application/json\r\nContent-Length: 100\r\n\r\n{{",
@@ -1098,14 +1098,27 @@ async fn still_open(s: &mut tokio::net::TcpStream) -> bool {
 /// and another tenant still gets in; when the first tenant's connections end, it gets in again.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn one_tenant_cannot_hold_every_connection() {
+    one_tenant_share(false).await;
+}
+
+/// [`one_tenant_cannot_hold_every_connection`] with the production lookup (card RT-GATE; Kimi
+/// review of RT-GATE, finding 4): the core's `peer/tenant` over the driver's record gives the
+/// share before the first request.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn one_tenant_cannot_hold_every_connection_with_the_core_lookup() {
+    one_tenant_share(true).await;
+}
+
+async fn one_tenant_share(core: bool) {
     let net = Arc::new(MemoryCallerNetwork::new());
+    let book = Arc::new(MemoryPeerBook::new());
     let w = World::with(Opts {
         caps: Some(Caps {
             connections_per_tenant: 2,
             ..Caps::default()
         }),
-        network: Some(net.clone()),
-        peers: None,
+        network: (!core).then(|| net.clone() as Arc<dyn ruum_runtime_api::caller::CallerNetwork>),
+        peers: core.then(|| book.clone() as Arc<dyn PeerBook>),
     })
     .await
     .unwrap();
@@ -1120,6 +1133,16 @@ async fn one_tenant_cannot_hold_every_connection() {
     };
     net.set("127.0.0.1".parse().unwrap(), ident(&sa));
     net.set("127.0.0.2".parse().unwrap(), ident(&sb));
+    book.record(
+        "127.0.0.1".parse().unwrap(),
+        World::identity(&sa, Env::Live),
+        InstanceId(Uuid::now_v7()),
+    );
+    book.record(
+        "127.0.0.2".parse().unwrap(),
+        World::identity(&sb, Env::Live),
+        InstanceId(Uuid::now_v7()),
+    );
     let ta = w.workload_token(&a, Env::Live).await.unwrap();
     let tb = w.workload_token(&b, Env::Live).await.unwrap();
     assert_eq!(

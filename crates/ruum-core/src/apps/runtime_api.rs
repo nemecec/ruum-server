@@ -329,6 +329,23 @@ pub mod wire {
         Refused,
     }
 
+    /// `POST /peer/tenant` (card RT-GATE; Kimi review of RT-GATE, finding 4): the tenant of the
+    /// one sandbox at `peer`, for the per-tenant connection share of the runtime API's listener,
+    /// which must know it before the first request (an idle connection carries no token). It
+    /// takes no token and decides nothing: the answer only sorts connections into shares.
+    #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+    pub struct PeerTenantQuery {
+        /// The peer address, never a header value.
+        pub peer: std::net::IpAddr,
+    }
+
+    /// The answer of `POST /peer/tenant`: the tenant ID only (no app, deployment or
+    /// environment). `None`: no sandbox, more than one, or no record.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+    pub struct PeerTenantAnswer {
+        pub tenant: Option<TenantId>,
+    }
+
     /// `POST /binding-token`: mints a short-lived `app_binding` token (card B-3b).
     #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
     pub struct BindingTokenQuery {
@@ -753,6 +770,24 @@ impl RuntimeApiService {
             return refuse("another_sandbox");
         }
         Ok(PeerAnswer::Admitted)
+    }
+
+    /// The tenant of the one sandbox at `q.peer` (see [`wire::PeerTenantQuery`]). A record that
+    /// cannot answer is an error.
+    pub async fn peer_tenant(&self, q: &PeerTenantQuery) -> Result<PeerTenantAnswer> {
+        use crate::runtime::PeerLookup;
+        let Some(book) = &self.s.runtime_peers else {
+            return Ok(PeerTenantAnswer { tenant: None });
+        };
+        let found = book.peer(q.peer).await.map_err(|e| {
+            crate::Error::Internal(format!("the runtime driver's peer record: {}", e.code()))
+        })?;
+        Ok(PeerTenantAnswer {
+            tenant: match found {
+                PeerLookup::Sandbox(p) => Some(p.identity.tenant),
+                PeerLookup::Unknown | PeerLookup::Ambiguous => None,
+            },
+        })
     }
 
     /// The app row and the deployment of a principal that still serves (see the module docs).

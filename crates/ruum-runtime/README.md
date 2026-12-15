@@ -336,7 +336,7 @@ for the followers to read the end. A broken stream of a running pod reconnects f
 | Method and path (namespace of the setting) | When |
 |---|---|
 | `POST /api/v1/namespaces/{ns}/configmaps` | start (the record first) |
-| `GET /api/v1/namespaces/{ns}/configmaps/{n}` | status, stop, touch, wake, rotate_token, logs of another process |
+| `GET /api/v1/namespaces/{ns}/configmaps/{n}` | status, stop, touch, wake, rotate_token, logs of another process, each caller network lookup of the runtime API (card RT-GATE) |
 | `PUT /api/v1/namespaces/{ns}/configmaps/{n}` | every state change, with `resourceVersion` |
 | `GET /api/v1/namespaces/{ns}/configmaps?labelSelector=ruum.managed=ruum-runtime,...` | the sweep |
 | `DELETE /api/v1/namespaces/{ns}/configmaps/{n}` (`propagationPolicy: Background`) | the record: after the retention, a failed start |
@@ -389,9 +389,10 @@ network policies or the kubelet's behaviour: on staging `ops/gvisor-check.sh`,
 ### Known limits of the Kubernetes driver
 
 - The peer record (card RT-GATE) has no cache: each runtime API request lists the sandbox pods at
-  the peer address (a field selector on `status.podIP`), one API server call. Only a running pod
-  without a deletion time answers; a pod being deleted at the same address makes the address
-  answer nobody. The load on the API server is not measured.
+  the peer address (a field selector on `status.podIP`) and reads the instance record of the one
+  found. Only a running pod without a deletion time, whose record runs its run and whose seal
+  names its uid and lists it as launched, answers; a pod being deleted at the same address makes
+  the address answer nobody. The load on the API server is not measured.
 
 - The pids limit per pod is the kubelet's `podPidsLimit` (4096 on staging, backlog I6-19): under
   gVisor it bounds the host side of a sandbox; the app's own processes and threads are bounded by

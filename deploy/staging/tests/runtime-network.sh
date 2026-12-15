@@ -22,20 +22,45 @@ check() {
     printf 'the test-only caller network value: %s\n' "$line"
     found=1
   done < <(grep -rnI --exclude=runtime-network.sh -e 'none-test-only' "$@" 2>/dev/null)
-  # The setting with a value other than core (NAME=value, NAME: value, name: NAME + value: ...).
+  # Every mention of the setting must give it the literal value core, in one of these forms:
+  # NAME=core (env file), NAME: core (map key), { name: NAME, value: core } (flow map), or
+  # name: NAME with value: core on the next line (block). Any other form is refused, also an
+  # indirection such as valueFrom (a Secret or ConfigMap could hold another value; Kimi review
+  # of RT-GATE, finding 5).
   while IFS= read -r line; do
     [[ -n "$line" ]] || continue
-    printf 'RUUM_RUNTIME_CALLER_NETWORK is not core: %s\n' "$line"
+    printf 'RUUM_RUNTIME_CALLER_NETWORK is not the literal core: %s\n' "$line"
     found=1
-  done < <(grep -rnIE --exclude=runtime-network.sh \
-    -e 'RUUM_RUNTIME_CALLER_NETWORK[[:space:]]*[:=][[:space:]]*["'"'"']?[^"'"'"'[:space:]]' "$@" 2>/dev/null |
-    grep -vE 'RUUM_RUNTIME_CALLER_NETWORK[[:space:]]*[:=][[:space:]]*["'"'"']?core(["'"'"'[:space:]]|$)')
-  while IFS= read -r line; do
-    [[ -n "$line" ]] || continue
-    printf 'RUUM_RUNTIME_CALLER_NETWORK is not core: %s\n' "$line"
-    found=1
-  done < <(grep -rnIA2 --exclude=runtime-network.sh -e 'name:[[:space:]]*["'"'"']\{0,1\}RUUM_RUNTIME_CALLER_NETWORK' "$@" 2>/dev/null |
-    grep -E 'value:' | grep -vE 'value:[[:space:]]*["'"'"']?core(["'"'"'[:space:]},]|$)')
+  done < <(grep -rlI --exclude=runtime-network.sh -e 'RUUM_RUNTIME_CALLER_NETWORK' "$@" 2>/dev/null |
+    while IFS= read -r f; do
+      awk -v F="$f" '
+        function core(v) { return v ~ /^["'"'"']?core["'"'"']?[[:space:]]*(#.*)?$/ }
+        pending {
+          if ($0 ~ /^[[:space:]]*$/) next
+          v = $0
+          if (sub(/^[[:space:]]*value:[[:space:]]*/, "", v) && core(v)) { pending = 0; next }
+          print F ":" pline ": " ptext " (then: " $0 ")"; pending = 0
+        }
+        /RUUM_RUNTIME_CALLER_NETWORK/ {
+          t = $0
+          if (t ~ /^[[:space:]]*(export[[:space:]]+)?RUUM_RUNTIME_CALLER_NETWORK=/) {
+            v = t; sub(/^[[:space:]]*(export[[:space:]]+)?RUUM_RUNTIME_CALLER_NETWORK=/, "", v)
+            if (core(v)) next
+          } else if (t ~ /^[[:space:]]*(-[[:space:]]*)?\{[[:space:]]*name:[[:space:]]*["'"'"']?RUUM_RUNTIME_CALLER_NETWORK["'"'"']?[[:space:]]*,[[:space:]]*value:[[:space:]]*["'"'"']?core["'"'"']?[[:space:]]*\}[[:space:]]*(#.*)?$/) {
+            next
+          } else if (t ~ /^[[:space:]]*(-[[:space:]]*)?name:[[:space:]]*["'"'"']?RUUM_RUNTIME_CALLER_NETWORK["'"'"']?[[:space:]]*(#.*)?$/) {
+            pending = 1; pline = NR; ptext = $0; next
+          } else if (t ~ /^[[:space:]]*["'"'"']?RUUM_RUNTIME_CALLER_NETWORK["'"'"']?:[[:space:]]/) {
+            v = t; sub(/^[[:space:]]*["'"'"']?RUUM_RUNTIME_CALLER_NETWORK["'"'"']?:[[:space:]]*/, "", v)
+            if (core(v)) next
+          } else if (t ~ /^[[:space:]]*#/) {
+            next
+          }
+          print F ":" NR ": " t
+        }
+        END { if (pending) print F ":" pline ": " ptext " (no value: core after it)" }
+      ' "$f"
+    done)
   # The setting of R-3 that only refused to start; RT-GATE replaced it.
   while IFS= read -r line; do
     [[ -n "$line" ]] || continue
@@ -70,6 +95,13 @@ if [[ "${1:-}" == --self-test ]]; then
   expect 1 "refuses another value (flow map)" '- { name: RUUM_RUNTIME_CALLER_NETWORK, value: none }'
   expect 1 "refuses another value (block)" $'- name: RUUM_RUNTIME_CALLER_NETWORK\n  value: "memory"'
   expect 1 "refuses the old setting of R-3" 'RUUM_RUNTIME_REQUIRE_NETWORK=0'
+  expect 1 "refuses a value from a Secret" $'- name: RUUM_RUNTIME_CALLER_NETWORK\n  valueFrom:\n    secretKeyRef: { name: runtime-settings, key: caller-network }'
+  expect 1 "refuses a value from a ConfigMap (flow map)" '- { name: RUUM_RUNTIME_CALLER_NETWORK, valueFrom: { configMapKeyRef: { name: x, key: y } } }'
+  expect 1 "refuses a template value" '- { name: RUUM_RUNTIME_CALLER_NETWORK, value: {{ .Values.net }} }'
+  expect 1 "refuses a shell default" 'RUUM_RUNTIME_CALLER_NETWORK=${NET:-core}'
+  expect 1 "refuses the name with no value after it" '- name: RUUM_RUNTIME_CALLER_NETWORK'
+  expect 1 "refuses core with more after it" 'RUUM_RUNTIME_CALLER_NETWORK=core-but-not'
+  expect 0 "a comment that names the setting passes" '# RUUM_RUNTIME_CALLER_NETWORK must be core'
   exit "$failed"
 fi
 

@@ -4,6 +4,6 @@
 # address can be given to another pod.
 DESCRIPTION="the Kubernetes driver's peer record admits a pod that is being deleted or not running"
 FILE="crates/ruum-runtime/src/kube/mod.rs"
-PERL='s/Some\(s\) if !deleting && phase == Some\("Running"\) => found\.push\(s\),/Some(s) => found.push(s),/'
+PERL='s/Some\(s\) if !deleting && phase == Some\("Running"\) => found\.push\(\(s, p\)\),/Some(s) => found.push((s, p)),/'
 TESTS="-p ruum-runtime --lib"
 PLACEHOLDER=0

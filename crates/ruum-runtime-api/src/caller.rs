@@ -22,14 +22,15 @@
 //! **Fail closed at start.** The `ruum-runtime-api` binary does not start without a caller
 //! network: `RUUM_RUNTIME_CALLER_NETWORK` must be `core` ([`NetworkSetting::Core`]). The only
 //! other value, [`TEST_ONLY_NO_NETWORK`], runs without network checks and exists for tests on
-//! a laptop; `deploy/staging/tests/runtime-network.sh` refuses it anywhere in the staging
-//! deploy, and every other value, or none, stops the binary with an error
-//! ([`network_setting`]).
+//! a laptop: only a debug build takes it (a release build, the one of every image, refuses it
+//! like any other value; Kimi review of RT-GATE, finding 5), and
+//! `deploy/staging/tests/runtime-network.sh` refuses it anywhere in the staging deploy. Every
+//! other value, or none, stops the binary with an error ([`network_setting`]).
 
 use crate::core_api::CoreApi;
 use crate::token::Workload;
 use async_trait::async_trait;
-use ruum_core::apps::runtime_api::wire::{PeerAnswer, PeerQuery};
+use ruum_core::apps::runtime_api::wire::{PeerAnswer, PeerQuery, PeerTenantQuery};
 use ruum_core::identity::app_sign_in::AppEnv;
 use ruum_core::{NodeId, TenantId};
 use std::collections::HashMap;
@@ -51,11 +52,21 @@ pub enum NetworkSetting {
 }
 
 /// Reads the value of `RUUM_RUNTIME_CALLER_NETWORK` (`None`: not set). Not set, empty or any
-/// other value is an error: the binary refuses to start rather than run without the check.
+/// other value is an error: the binary refuses to start rather than run without the check. The
+/// test-only value works only in a debug build.
 pub fn network_setting(value: Option<&str>) -> Result<NetworkSetting, String> {
+    network_setting_of(value, cfg!(debug_assertions))
+}
+
+/// [`network_setting`] for a debug build (`debug`) or a release build.
+pub fn network_setting_of(value: Option<&str>, debug: bool) -> Result<NetworkSetting, String> {
     match value.map(str::trim) {
         Some("core") => Ok(NetworkSetting::Core),
-        Some(v) if v == TEST_ONLY_NO_NETWORK => Ok(NetworkSetting::TestOnlyNone),
+        Some(v) if v == TEST_ONLY_NO_NETWORK && debug => Ok(NetworkSetting::TestOnlyNone),
+        Some(v) if v == TEST_ONLY_NO_NETWORK => Err(format!(
+            "RUUM_RUNTIME_CALLER_NETWORK={TEST_ONLY_NO_NETWORK} is for tests of a debug build \
+             only; a release build of the runtime API always checks the caller network"
+        )),
         None | Some("") => Err(
             "RUUM_RUNTIME_CALLER_NETWORK is not set: the runtime API does not start without a \
              caller network check (set it to `core`; card RT-GATE)"
@@ -111,15 +122,15 @@ pub enum PeerCheck {
 /// The network identity of a peer address (see the module docs).
 #[async_trait]
 pub trait CallerNetwork: Send + Sync {
-    /// The network of `peer` before any token is read (the per-tenant connection share of
-    /// [`crate::serve`]). `None`: unknown, or a lookup that needs the token (see
-    /// [`CallerNetwork::identifies_before_token`]).
+    /// The network of `peer` before any token is read. `None`: unknown, or a lookup that needs
+    /// the token (the core's, which overrides [`CallerNetwork::check`] and
+    /// [`CallerNetwork::tenant_of`]).
     async fn identify(&self, peer: IpAddr) -> Option<NetworkIdentity>;
 
-    /// Whether [`CallerNetwork::identify`] can tell a peer's tenant before a token. A lookup
-    /// that cannot (the core's) gives no per-tenant connection share.
-    fn identifies_before_token(&self) -> bool {
-        true
+    /// The tenant of `peer` before any token is read: the per-tenant connection share of
+    /// [`crate::serve`]. `None`: unknown (the share of unknown peers).
+    async fn tenant_of(&self, peer: IpAddr) -> Option<TenantId> {
+        self.identify(peer).await.map(|n| n.tenant)
     }
 
     /// Whether the verified token `token` of `w` may come from `peer`.
@@ -142,11 +153,25 @@ pub trait CallerNetwork: Send + Sync {
 /// older lookup.
 pub struct CoreCallerNetwork {
     core: Arc<dyn CoreApi>,
+    /// The core's answers of [`CallerNetwork::tenant_of`], each for [`TENANT_TTL`] (only the
+    /// connection share uses them; the check of a request always asks the core).
+    tenants: std::sync::Mutex<HashMap<IpAddr, (Option<TenantId>, std::time::Instant)>>,
 }
+
+/// How long [`CoreCallerNetwork`] keeps the tenant of a peer address for the connection share.
+/// An address that moves to another tenant counts in the old tenant's share at most this long;
+/// the access check of every request never uses it.
+pub const TENANT_TTL: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// At most this many peer addresses in the tenant cache (full: it starts again empty).
+const TENANTS_MAX: usize = 65_536;
 
 impl CoreCallerNetwork {
     pub fn new(core: Arc<dyn CoreApi>) -> Self {
-        Self { core }
+        Self {
+            core,
+            tenants: std::sync::Mutex::new(HashMap::new()),
+        }
     }
 }
 
@@ -156,8 +181,33 @@ impl CallerNetwork for CoreCallerNetwork {
         None
     }
 
-    fn identifies_before_token(&self) -> bool {
-        false
+    /// The core's `peer/tenant` (Kimi review of RT-GATE, finding 4), kept for [`TENANT_TTL`].
+    /// A core that cannot answer: unknown (the share of unknown peers), kept as long.
+    async fn tenant_of(&self, peer: IpAddr) -> Option<TenantId> {
+        let peer = ruum_core::runtime::peers::canonical(peer);
+        let now = std::time::Instant::now();
+        if let Some((t, at)) = self
+            .tenants
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&peer)
+            && now.duration_since(*at) < TENANT_TTL
+        {
+            return *t;
+        }
+        let tenant = match self.core.peer_tenant(&PeerTenantQuery { peer }).await {
+            Ok(a) => a.tenant,
+            Err(e) => {
+                tracing::warn!(target: "ruum::runtime_api", error = %e, "the tenant of a peer is not known");
+                None
+            }
+        };
+        let mut m = self.tenants.lock().unwrap_or_else(|e| e.into_inner());
+        if m.len() >= TENANTS_MAX {
+            m.clear();
+        }
+        m.insert(peer, (tenant, now));
+        tenant
     }
 
     async fn check(&self, peer: IpAddr, token: &str, w: &Workload) -> PeerCheck {
@@ -253,8 +303,14 @@ mod tests {
         assert_eq!(network_setting(Some("core")), Ok(NetworkSetting::Core));
         assert_eq!(network_setting(Some(" core ")), Ok(NetworkSetting::Core));
         assert_eq!(
-            network_setting(Some(TEST_ONLY_NO_NETWORK)),
+            network_setting_of(Some(TEST_ONLY_NO_NETWORK), true),
             Ok(NetworkSetting::TestOnlyNone)
+        );
+        // A release build (every image) never runs without the check.
+        assert!(network_setting_of(Some(TEST_ONLY_NO_NETWORK), false).is_err());
+        assert_eq!(
+            network_setting_of(Some("core"), false),
+            Ok(NetworkSetting::Core)
         );
         for bad in [
             None,

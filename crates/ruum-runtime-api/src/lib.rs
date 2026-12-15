@@ -217,13 +217,12 @@ pub async fn serve(listener: tokio::net::TcpListener, rt: Arc<RuntimeApi>) -> st
             // With a lookup, the tenant's share of the connections (the lookup runs here, not
             // in the accept loop, so a slow lookup never stops other peers' accepts).
             // Peers the lookup does not know share one such share (their requests get `401`).
+            // The core's lookup answers the tenant without a token (`peer/tenant`, Kimi review
+            // of RT-GATE, finding 4).
             let _tenant_slot = match &network {
-                // A lookup that needs the token (the core's, card RT-GATE) gives no share
-                // before the first request: the caps per app and tenant still hold.
-                Some(net) if !net.identifies_before_token() => None,
                 None => None,
                 Some(net) => {
-                    let tenant = net.identify(peer.ip()).await.map(|id| id.tenant);
+                    let tenant = net.tenant_of(peer.ip()).await;
                     match tenants.take(tenant, caps.connections_per_tenant) {
                         Some(s) => Some(s),
                         None => {

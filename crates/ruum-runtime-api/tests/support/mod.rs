@@ -36,11 +36,10 @@ use ruum_core::runtime::{Environment, WorkloadIdentity};
 use ruum_core::runtime::{InstanceId, MemoryPeerBook, PeerBook};
 use ruum_core::{NodeId, TenantId, UserId};
 use ruum_gateway::token::{TokenSubject, UserTokenSigner, live_aud, preview_aud};
-use ruum_runtime_api::caller::{CallerNetwork, CoreCallerNetwork, NetworkIdentity, PeerCheck};
+use ruum_runtime_api::caller::{CallerNetwork, CoreCallerNetwork};
 use ruum_runtime_api::core_api::HttpCore;
 use ruum_runtime_api::limits::Caps;
 use ruum_runtime_api::token::KeySet;
-use ruum_runtime_api::token::Workload;
 use ruum_runtime_api::{Config, RuntimeApi};
 use ruum_testkit::gateway::{
     Binding, BindingKind, Env, MakeRuntimeWorld, Req, Resp, RtApp, RuntimeApiWorld, RuntimeHandle,
@@ -104,40 +103,17 @@ pub struct Opts {
     pub network: Option<Arc<dyn CallerNetwork>>,
     /// The core's record of the sandboxes' addresses (card RT-GATE). `None`: the world's own
     /// [`MemoryPeerBook`] (the Docker driver's kind of record), which
-    /// [`RuntimeApiWorld::sandbox_address`] fills. With `peers` and without `network`, every
-    /// peer goes through the core (no harness address).
+    /// [`RuntimeApiWorld::sandbox_address`] and [`World::source_for`] fill. With `peers`, the
+    /// test places the sandboxes itself and requests go from `127.0.0.1`.
     pub peers: Option<Arc<dyn PeerBook>>,
 }
 
-/// The address the world's own requests come from (`127.0.0.1`).
-pub const HARNESS: IpAddr = IpAddr::V4(std::net::Ipv4Addr::LOCALHOST);
-
-/// The caller network of the default world (card RT-GATE): the production lookup through the
-/// core for every peer but the harness address `127.0.0.1`, from which the T-6 cases and the
-/// security tests send most requests as any app (the cases that test the network check send
-/// from a sandbox address, [`RuntimeApiWorld::sandbox_address`], which the core checks).
-pub struct HarnessOrCore {
-    pub core: CoreCallerNetwork,
-}
-
-#[async_trait]
-impl CallerNetwork for HarnessOrCore {
-    async fn identify(&self, _peer: IpAddr) -> Option<NetworkIdentity> {
-        None
-    }
-
-    fn identifies_before_token(&self) -> bool {
-        false
-    }
-
-    async fn check(&self, peer: IpAddr, token: &str, w: &Workload) -> PeerCheck {
-        if peer == HARNESS {
-            return PeerCheck::Admitted;
-        }
-        self.core.check(peer, token, w).await
-    }
-}
-
+/// The default world (no [`Opts::network`], no [`Opts::peers`]) checks every request with the
+/// production lookup ([`CoreCallerNetwork`], card RT-GATE; Kimi review of RT-GATE, finding 6):
+/// a request with a bearer goes from the address of a sandbox of the token's own identity
+/// ([`World::source_for`], recorded in the world's [`MemoryPeerBook`]), so every T-6 case and
+/// security test passes through the core's route `peer`; a request without a bearer goes from
+/// `127.0.0.1`, an address of no sandbox.
 pub struct World {
     pub state: AppState,
     /// The world's own record of sandbox addresses (when [`Opts::peers`] was not given).
@@ -145,6 +121,10 @@ pub struct World {
     /// The sandbox addresses [`RuntimeApiWorld::sandbox_address`] gave: (app ID, env) ->
     /// address.
     pub addresses: Mutex<HashMap<(String, bool), IpAddr>>,
+    /// Whether requests go from their token's own sandbox ([`World::source_for`]).
+    pub auto_source: bool,
+    /// The addresses [`World::source_for`] gave, per identity of a token.
+    pub sources: Mutex<HashMap<String, IpAddr>>,
     pub issuer: Arc<WorkloadTokenIssuer>,
     pub users: Arc<UserTokenSigner>,
     pub user_signer: Arc<ruum_core::apps::workload_tokens::Ed25519Key>,
@@ -254,12 +234,10 @@ impl World {
             core.clone(),
         );
         // Every world checks the caller network (card RT-GATE): as given, else the production
-        // lookup through the core (with the harness address for the default world).
+        // lookup through the core.
+        let auto_source = own_book && opts.network.is_none();
         let network: Arc<dyn CallerNetwork> = match opts.network {
             Some(n) => n,
-            None if own_book => Arc::new(HarnessOrCore {
-                core: CoreCallerNetwork::new(core.clone()),
-            }),
             None => Arc::new(CoreCallerNetwork::new(core.clone())),
         };
         let rt = rt.with_network(network);
@@ -283,6 +261,8 @@ impl World {
             state,
             book,
             addresses: Mutex::new(HashMap::new()),
+            auto_source,
+            sources: Mutex::new(HashMap::new()),
             issuer,
             users,
             user_signer,
@@ -830,14 +810,18 @@ impl World {
     /// A second runtime API process of this world: the same keys and the same core, but its
     /// own replay set and caps (a rolling deploy, or a restart). Its address.
     pub async fn second_runtime(&self) -> WorldResult<SocketAddr> {
-        let core =
-            HttpCore::new(&format!("http://{}", self.internal)).map_err(|e| failed("core", e))?;
-        let rt = Arc::new(RuntimeApi::new(
-            Config::new(ISSUER, INTERNAL_HOST),
-            KeySet::from_jwks(&self.issuer.jwks()).map_err(|e| failed("workload keys", e))?,
-            KeySet::from_jwks(&self.users.jwks()).map_err(|e| failed("user keys", e))?,
-            Arc::new(core),
-        ));
+        let core: Arc<dyn ruum_runtime_api::core_api::CoreApi> = Arc::new(
+            HttpCore::new(&format!("http://{}", self.internal)).map_err(|e| failed("core", e))?,
+        );
+        let rt = Arc::new(
+            RuntimeApi::new(
+                Config::new(ISSUER, INTERNAL_HOST),
+                KeySet::from_jwks(&self.issuer.jwks()).map_err(|e| failed("workload keys", e))?,
+                KeySet::from_jwks(&self.users.jwks()).map_err(|e| failed("user keys", e))?,
+                core.clone(),
+            )
+            .with_network(Arc::new(CoreCallerNetwork::new(core))),
+        );
         let l = listen().await;
         let addr = l.local_addr().map_err(|e| failed("addr", e))?;
         self.tasks
@@ -859,16 +843,82 @@ impl World {
         let req = Req::post(INTERNAL_HOST, "/v1/token/exchange")
             .header("Authorization", &format!("Bearer {workload}"))
             .json(&serde_json::json!({ "user_token": user_token }));
-        ruum_testkit::gateway::http::send(addr, &req, Duration::from_secs(20))
-            .await
-            .map_err(|e| failed("a request to the runtime API", e))
+        self.send_to(addr, req).await
     }
 
-    /// Sends a request to the runtime API.
+    /// Sends a request to the runtime API (from its token's own sandbox, see
+    /// [`World::source_for`]).
     pub async fn send(&self, req: Req) -> WorldResult<Resp> {
-        ruum_testkit::gateway::http::send(self.runtime, &req, Duration::from_secs(20))
-            .await
-            .map_err(|e| failed("a request to the runtime API", e))
+        self.send_to(self.runtime, req).await
+    }
+
+    async fn send_to(&self, addr: SocketAddr, req: Req) -> WorldResult<Resp> {
+        let from = req
+            .headers
+            .iter()
+            .find(|(n, _)| n.eq_ignore_ascii_case("authorization"))
+            .and_then(|(_, v)| v.strip_prefix("Bearer "))
+            .and_then(|t| self.source_for(t));
+        let t = Duration::from_secs(20);
+        match from {
+            Some(ip) => ruum_testkit::gateway::http::send_from(addr, ip, &req, t).await,
+            None => ruum_testkit::gateway::http::send(addr, &req, t).await,
+        }
+        .map_err(|e| failed("a request to the runtime API", e))
+    }
+
+    /// The address of a sandbox of `bearer`'s own identity (its unverified claims `tid`, `app`,
+    /// `dep` and `env`), recorded in the world's book once per identity (card RT-GATE). `None`
+    /// when the world does not send from sandboxes ([`World::auto_source`]) or the bearer
+    /// names no identity.
+    pub fn source_for(&self, bearer: &str) -> Option<IpAddr> {
+        if !self.auto_source {
+            return None;
+        }
+        let (_, c) = ruum_testkit::gateway::token::decode_unverified(bearer).ok()?;
+        let uuid = |k: &str| c[k].as_str().and_then(|v| Uuid::parse_str(v).ok());
+        let id = WorkloadIdentity {
+            tenant: TenantId(uuid("tid")?),
+            app: NodeId(uuid("app")?),
+            deployment: uuid("dep")?,
+            environment: match c["env"].as_str()? {
+                "live" => Environment::Live,
+                "preview" => Environment::Preview,
+                _ => return None,
+            },
+        };
+        let key = format!(
+            "{}/{}/{}/{}",
+            id.tenant,
+            id.app,
+            id.deployment,
+            id.environment.as_str()
+        );
+        let mut sources = self.sources.lock().expect("sources");
+        if let Some(ip) = sources.get(&key) {
+            return Some(*ip);
+        }
+        let n = self.next();
+        let ip = IpAddr::V4(std::net::Ipv4Addr::new(
+            127,
+            2,
+            (n / 250) as u8,
+            (n % 250 + 2) as u8,
+        ));
+        self.book.record(ip, id, InstanceId(Uuid::now_v7()));
+        sources.insert(key, ip);
+        Some(ip)
+    }
+
+    /// A raw connection to the runtime API from `bearer`'s own sandbox (see
+    /// [`World::source_for`]; `127.0.0.1` without one).
+    pub async fn connect_as(&self, bearer: &str) -> tokio::net::TcpStream {
+        let Some(ip) = self.source_for(bearer) else {
+            return tokio::net::TcpStream::connect(self.runtime).await.unwrap();
+        };
+        let socket = tokio::net::TcpSocket::new_v4().unwrap();
+        socket.bind(SocketAddr::new(ip, 0)).unwrap();
+        socket.connect(self.runtime).await.unwrap()
     }
 
     /// A workload token of `app` in `tenant` for `deployment` (live or preview).
@@ -1002,6 +1052,10 @@ impl RuntimeApiWorld for World {
             .record(ip, Self::identity(&seed, env), InstanceId(Uuid::now_v7()));
         self.addresses.lock().expect("addresses").insert(key, ip);
         Ok(ip)
+    }
+
+    async fn source_for(&self, bearer: &str) -> Option<IpAddr> {
+        World::source_for(self, bearer)
     }
 
     async fn rest_api_status(&self, bearer: &str) -> WorldResult<u16> {

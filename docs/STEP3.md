@@ -1023,11 +1023,21 @@ gateway) takes a request only from the sandbox its token was issued to (backlog 
 - **Fail closed at start.** The binary needs `RUUM_RUNTIME_CALLER_NETWORK=core`; without it, or
   with any other value, it does not start. The test-only value `none-test-only` turns the check
   off; `deploy/staging/tests/runtime-network.sh` refuses it (and the old
-  `RUUM_RUNTIME_REQUIRE_NETWORK`) anywhere in the staging deploy.
-- **Not yet.** The per-tenant connection share of the listener needs a lookup before the first
-  request; the core's lookup needs the token, so with it the listener has no per-tenant share
-  (the caps per app and tenant still hold). The Kubernetes lookup is one API server list per
-  runtime API request (no cache, not measured). Deploying the runtime API is T-253.
+  `RUUM_RUNTIME_REQUIRE_NETWORK`) anywhere in the staging deploy, and every mention of the
+  setting must be the literal `core` (no `valueFrom`). A release build refuses the test-only
+  value too.
+- **Before the first request.** The per-tenant connection share of the listener asks the core's
+  `POST /internal/runtime/v1/peer/tenant`, the only route there without a token: it answers the
+  tenant ID of the sandbox at an address and decides no access (at most 16 lookups at a time,
+  kept 5 s per address in the runtime API). The caps per app and tenant come before the core's
+  `peer`, so a request over a cap reaches neither the core nor the API server.
+- **Kubernetes record.** A pod answers only when its instance record's seal names its uid for
+  its run and lists it as launched: a pod made again under a sandbox's name and labels (by a
+  holder of the runtime token) never answers.
+- **Not yet.** A token is bound to its deployment, not to one instance: replicas of one
+  deployment are one identity (the same code and rights). The Kubernetes lookup is one API
+  server list and one ConfigMap read per runtime API request (no cache, not measured).
+  Deploying the runtime API is T-253.
 
 ## Agents and data (8.5), workspaces (11.1, 11.2)
 

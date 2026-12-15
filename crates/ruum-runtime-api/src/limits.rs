@@ -25,7 +25,9 @@
 //!   runs it while a keep-alive connection waits for its next request, so an idle connection
 //!   closes after it), at most [`Caps::connections`] open connections in all and
 //!   [`Caps::connections_per_peer`] per peer address. With a caller network lookup
-//!   (`crate::caller`) also at most [`Caps::connections_per_tenant`] per tenant; the peers the
+//!   (`crate::caller`; in production the core's `peer/tenant` over the runtime driver's record,
+//!   kept 5 s per address, card RT-GATE) also at most [`Caps::connections_per_tenant`] per
+//!   tenant; the peers the
 //!   lookup does not know share one such share. Who is refused first: a peer at its own cap, then
 //!   a tenant at its cap (1/8 of the total by default), before any other tenant feels anything;
 //!   at the total cap every new connection is closed, across tenants, until one ends, and no

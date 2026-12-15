@@ -237,6 +237,25 @@ pub async fn authenticate(
         token::verify_credential(token, &rt.workload_keys, &rt.config.issuer, delegated)
             .map_err(|e| refused(&e.0))?;
     let w = credential.workload().clone();
+    // The caps come before the first core call, the caller network check included (Kimi
+    // review of RT-GATE, finding 3): a request over a cap never reaches the core or, through
+    // it, the Kubernetes API server.
+    let permit = rt.limiter.acquire(w.tenant, w.app).map_err(|which| {
+        tracing::warn!(
+            target: "ruum::runtime_api",
+            tenant = %w.tenant,
+            app = %w.app,
+            cap = which.as_str(),
+            "a request was refused at a cap"
+        );
+        let mut e = ApiError::new(
+            StatusCode::TOO_MANY_REQUESTS,
+            "rate_limited",
+            "too many requests at once; try again",
+        );
+        e.retry_after = Some(1);
+        e
+    })?;
     if let Some(net) = &rt.network {
         let verdict = net.check(peer.ip(), token, &w).await;
         if let crate::caller::PeerCheck::Refused(reason) = verdict {
@@ -264,23 +283,6 @@ pub async fn authenticate(
         }
     }
     let caller = caller_of(&w);
-    // The caps come before the first core call: a request over a cap never reaches the core.
-    let permit = rt.limiter.acquire(w.tenant, w.app).map_err(|which| {
-        tracing::warn!(
-            target: "ruum::runtime_api",
-            tenant = %w.tenant,
-            app = %w.app,
-            cap = which.as_str(),
-            "a request was refused at a cap"
-        );
-        let mut e = ApiError::new(
-            StatusCode::TOO_MANY_REQUESTS,
-            "rate_limited",
-            "too many requests at once; try again",
-        );
-        e.retry_after = Some(1);
-        e
-    })?;
     let app = match principal(rt, token, &caller).await? {
         PrincipalAnswer::Serving { app } => app,
         PrincipalAnswer::Gone => return Err(refused("the principal no longer serves")),
@@ -951,7 +953,8 @@ mod tests {
         assert!(bearer(&h).is_err());
     }
 
-    /// A core whose `principal` is slow and counts the calls in flight.
+    /// A core whose `principal` and `peer` are slow and count the calls in flight (both: a
+    /// request over a cap reaches neither; Kimi review of RT-GATE, finding 3).
     struct SlowCore {
         now: std::sync::atomic::AtomicUsize,
         max: std::sync::atomic::AtomicUsize,
@@ -970,6 +973,18 @@ mod tests {
             tokio::time::sleep(Duration::from_millis(200)).await;
             self.now.fetch_sub(1, SeqCst);
             Ok(PrincipalAnswer::Gone)
+        }
+        async fn peer(
+            &self,
+            _token: &str,
+            _q: &ruum_core::apps::runtime_api::wire::PeerQuery,
+        ) -> crate::core_api::CoreResult<ruum_core::apps::runtime_api::wire::PeerAnswer> {
+            use std::sync::atomic::Ordering::SeqCst;
+            let n = self.now.fetch_add(1, SeqCst) + 1;
+            self.max.fetch_max(n, SeqCst);
+            tokio::time::sleep(Duration::from_millis(200)).await;
+            self.now.fetch_sub(1, SeqCst);
+            Ok(ruum_core::apps::runtime_api::wire::PeerAnswer::Admitted)
         }
         async fn holders(
             &self,
@@ -1021,8 +1036,9 @@ mod tests {
         }
     }
 
-    /// The most `principal` calls in flight when 20 requests of one app arrive at once on an
-    /// empty principal cache, and how many were refused `429`.
+    /// The most core calls (`peer`, then `principal`) in flight when 20 requests of one app
+    /// arrive at once on an empty principal cache, with the production caller network, and
+    /// how many were refused `429`.
     async fn burst(per_app: usize) -> (usize, usize) {
         use ruum_core::apps::workload_tokens::WorkloadTokenIssuer;
         use ruum_core::runtime::{Environment, WorkloadIdentity};
@@ -1035,12 +1051,11 @@ mod tests {
         });
         let mut config = crate::Config::new(ISS, "ruum.internal");
         config.caps.per_app = per_app;
-        let rt = Arc::new(crate::RuntimeApi::new(
-            config,
-            keys.clone(),
-            keys,
-            core.clone(),
-        ));
+        let rt = Arc::new(
+            crate::RuntimeApi::new(config, keys.clone(), keys, core.clone()).with_network(
+                Arc::new(crate::caller::CoreCallerNetwork::new(core.clone())),
+            ),
+        );
         let id = WorkloadIdentity {
             tenant: TenantId(Uuid::now_v7()),
             app: ruum_core::NodeId(Uuid::now_v7()),
@@ -1079,7 +1094,7 @@ mod tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn requests_over_a_cap_never_reach_the_core() {
         let (max, limited) = burst(2).await;
-        assert!(max <= 2, "{max} principal calls at once");
+        assert!(max <= 2, "{max} core calls at once");
         assert!(limited >= 1, "nothing was refused");
         let (max, limited) = burst(32).await;
         assert!(

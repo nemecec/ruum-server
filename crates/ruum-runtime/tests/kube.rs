@@ -763,6 +763,7 @@ async fn the_pod_at_an_address_is_the_caller() {
     })
     .await;
     let pod = ruum_runtime::kube::pod_name(s.id, 1);
+    assert_eq!(wait_launched(&w, &pod).await, 200);
     let ip: std::net::IpAddr = w
         .fake
         .pod(NS, &pod)
@@ -787,6 +788,59 @@ async fn the_pod_at_an_address_is_the_caller() {
     );
     d.stop(id.tenant, s.id).await.unwrap();
     assert_eq!(d.peer(ip).await.unwrap(), PeerLookup::Unknown);
+}
+
+/// Kimi review of RT-GATE, finding 1: a pod that a holder of the runtime token makes again
+/// under a sandbox's name and labels (another uid, never launched), and a run whose pod was
+/// never launched, answer nobody at their addresses; the honest launched pod answers.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_pod_made_again_is_never_the_caller() {
+    use ruum_core::runtime::{PeerBook, PeerLookup};
+    let w = world(false).await;
+    let d = w.quiet_driver();
+    let ip_of = |pod: &str| -> std::net::IpAddr {
+        w.fake
+            .pod(NS, pod)
+            .and_then(|p| {
+                p.pointer("/status/podIP")
+                    .and_then(|v| v.as_str())
+                    .map(str::to_owned)
+            })
+            .expect("the pod's address")
+            .parse()
+            .unwrap()
+    };
+    // The pod made again.
+    let again_id = identity();
+    let again = d.start(w.service(again_id, None)).await.unwrap();
+    let again_pod = ruum_runtime::kube::pod_name(again.id, 1);
+    assert_eq!(wait_launched(&w, &again_pod).await, 200);
+    wait_pod_ip(&w, &again_pod).await;
+    assert!(
+        matches!(d.peer(ip_of(&again_pod)).await.unwrap(), PeerLookup::Sandbox(p) if p.identity == again_id),
+        "the launched pod answers"
+    );
+    let copy = w.fake.pod(NS, &again_pod).unwrap();
+    w.fake.remove_pod(NS, &again_pod);
+    w.fake.skip_launch_once.store(true, Ordering::SeqCst);
+    assert_eq!(w.create_pod(&copy).await, 201);
+    wait_pod_ip(&w, &again_pod).await;
+    assert_eq!(
+        d.peer(ip_of(&again_pod)).await.unwrap(),
+        PeerLookup::Unknown,
+        "a pod made again answered as the sandbox"
+    );
+    // A run whose pod never got its launch.
+    let unlaunched_id = identity();
+    w.fake.skip_launch_once.store(true, Ordering::SeqCst);
+    let unlaunched = d.start(w.service(unlaunched_id, None)).await.unwrap();
+    let unlaunched_pod = ruum_runtime::kube::pod_name(unlaunched.id, 1);
+    wait_pod_ip(&w, &unlaunched_pod).await;
+    assert_eq!(
+        d.peer(ip_of(&unlaunched_pod)).await.unwrap(),
+        PeerLookup::Unknown,
+        "a pod that was never launched answered as the sandbox"
+    );
 }
 
 /// A pod that disappears (a node loss, an eviction) ends its instance as killed; the run is

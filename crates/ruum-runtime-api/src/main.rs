@@ -21,8 +21,8 @@
 //!   by the runtime driver's record of its sandboxes' addresses, asked through the core's
 //!   internal route `peer` (`ruum_runtime_api::caller::CoreCallerNetwork`). Without the
 //!   setting, or with any other value, the binary does not start. The value `none-test-only`
-//!   runs without network checks, for tests only: the staging deploy refuses it
-//!   (`deploy/staging/tests/runtime-network.sh`).
+//!   runs without network checks, for tests of a debug build only: a release build refuses it,
+//!   and so does the staging deploy (`deploy/staging/tests/runtime-network.sh`).
 //!
 //! Key rotation: the key sets are read at start; a new key means a restart (a later card may
 //! reload them).
