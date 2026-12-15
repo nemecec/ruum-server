@@ -21,9 +21,11 @@ const catalogue = path.join(path.dirname(fileURLToPath(import.meta.url)), '..', 
 /**
  * Product names and example values of the catalogue, which test data may also hold ("Claude
  * Desktop" is an agent of the mock API, "laptop" the name of a key, "Sortable plant list" the label
- * of the mock's preview).
+ * of the mock's preview, "member" the name of an app role of the mock (src/mocks/apps.ts) that the
+ * app settings list once their data has loaded: card TEST-6).
  */
-const sameAsData = /(^|\.)placeholder$|Placeholder$|^connect\.(claudeDesktop|claudeCode|chatgpt)$|^account\.provider\.|^app\.name$/
+const sameAsData =
+  /(^|\.)placeholder$|Placeholder$|^connect\.(claudeDesktop|claudeCode|chatgpt)$|^account\.provider\.|^app\.name$|^memberRole\.member\.inline$/
 
 /** The messages of the source catalogue that have no arguments: the text a screen shows as is. */
 function sourceTexts(): string[] {
