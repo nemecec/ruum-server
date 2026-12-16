@@ -73,8 +73,15 @@ ci_refused_filters="RUUM_BUILD_CASES RUUM_SANDBOX_CASES"
 # apps-roles (roles and static sites) 60, apps (the others) 90. Of their test runs, only
 # the Postgres apps store conformance test is shared, and its baseline is short.
 # "runtime" holds the Docker driver, build and sandbox mutations, alone in their shard.
+# Times of run 49613241589 (2026-12-15, mutations only): databases 2 h 52 min, of which
+# databases-query (27 mutations) took 80 min, and rest 2 h 45 min, of which issues, templates,
+# publication and providers took 59 min. So both are split in two (backlog T-270). The query
+# mutations share the long runs of `databases::query`; the other databases mutations share only
+# two single tests of `postgres_mask::engine_tests` with them. Issues, templates, publication and
+# providers share no test run with the rest of "rest" (that shard keeps the testkit suites).
 shards="
 databases=databases
+databases-query=databases-query
 apps=apps
 apps-binding=apps-binding
 apps-roles=apps-roles apps-static
@@ -82,6 +89,7 @@ dbengine=dbengine gateway egress
 runtime=runtime
 telemetry=telemetry
 core=privacy feed authz agents email csrf
+issues=issues templates publication providers
 rest=
 "
 
@@ -337,9 +345,11 @@ for f in "${files[@]}"; do
     elif [ "$verdict" = "none" ]; then
       result="SKIP"
       why="a pattern does not match $FILE (matches: $counts)"
-    elif ! perl -0pi -e "$PERL" "$target" || cmp -s "$target" "$work/before"; then
-      result="SKIP"
-      why="the pattern does not match $FILE"
+    elif ! perl -0pi -e "$PERL" "$target"; then
+      # pattern_verdict accepted PERL, so perl itself failed (backlog T-268).
+      result="BROKEN"
+      why="perl -0pi failed on $FILE"
+    elif cmp -s "$target" "$work/before"; then
       result="SKIP"
       why="the pattern does not match $FILE"
     elif ! (cd "$copy" && cargo test --no-run $TESTS >"$work/log" 2>&1); then

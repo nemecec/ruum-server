@@ -231,6 +231,37 @@ impl Ctx {
         .unwrap_or("")
         .to_owned()
     }
+
+    /// Runs the fixture's probe in a plain `docker run` on `network` (not through the driver),
+    /// with the sandbox's user, capabilities and runtime; the results by name.
+    fn fixture_probe_on(&self, network: &str, cfg: &Value) -> BTreeMap<String, Value> {
+        let mut runtime_args: Vec<String> = vec![
+            "run".into(),
+            "--rm".into(),
+            "--label".into(),
+            LABEL.into(),
+            "--network".into(),
+            network.to_owned(),
+            "--user".into(),
+            "10001:10001".into(),
+            "--cap-drop".into(),
+            "ALL".into(),
+            "--read-only".into(),
+        ];
+        if self.runtime == RuntimeKind::Runsc {
+            runtime_args.extend(["--runtime".into(), "runsc".into()]);
+        }
+        runtime_args.push(self.h.fixture_image.clone());
+        runtime_args.push(format!("probe:{cfg}"));
+        let args: Vec<&str> = runtime_args.iter().map(String::as_str).collect();
+        docker(&args)
+            .unwrap_or_default()
+            .lines()
+            .filter_map(|l| l.strip_prefix("probe "))
+            .filter_map(|j| serde_json::from_str::<Value>(j).ok())
+            .filter_map(|v| Some((v.get("name")?.as_str()?.to_owned(), v)))
+            .collect()
+    }
 }
 
 fn results(logs: &[LogLine]) -> BTreeMap<String, Value> {
@@ -1348,32 +1379,7 @@ async fn network(c: &Ctx, r: &mut Report) {
         .collect();
     ptcp.dedup();
     let pcfg = json!({"tcp": ptcp, "udp": [{"name": format!("udp {udp_port}"), "host": gw, "port": udp_port}]});
-    let mut runtime_args: Vec<String> = vec![
-        "run".into(),
-        "--rm".into(),
-        "--label".into(),
-        LABEL.into(),
-        "--network".into(),
-        plain.clone(),
-        "--user".into(),
-        "10001:10001".into(),
-        "--cap-drop".into(),
-        "ALL".into(),
-        "--read-only".into(),
-    ];
-    if c.runtime == RuntimeKind::Runsc {
-        runtime_args.extend(["--runtime".into(), "runsc".into()]);
-    }
-    runtime_args.push(c.h.fixture_image.clone());
-    runtime_args.push(format!("probe:{pcfg}"));
-    let args: Vec<&str> = runtime_args.iter().map(String::as_str).collect();
-    let plain_out = docker(&args).unwrap_or_default();
-    let plain_res: BTreeMap<String, Value> = plain_out
-        .lines()
-        .filter_map(|l| l.strip_prefix("probe "))
-        .filter_map(|j| serde_json::from_str::<Value>(j).ok())
-        .filter_map(|v| Some((v.get("name")?.as_str()?.to_owned(), v)))
-        .collect();
+    let plain_res = c.fixture_probe_on(&plain, &pcfg);
     // Control probes on the other apps' own networks (an instance of the same app joins it).
     let (_, bres, _) = c.probe(identity(tenant, app_b), json!({"tcp": [{"name": "b tcp", "host": b_ip, "port": 8080}], "udp": [{"name": "b udp", "host": b_ip, "port": 9999}]}), Vec::new()).await;
     let (_, cres, _) = c.probe(identity(other_tenant, app_c), json!({"tcp": [{"name": "c tcp", "host": c_ip, "port": 8080}], "udp": [{"name": "c udp", "host": c_ip, "port": 9999}]}), Vec::new()).await;
@@ -1400,14 +1406,46 @@ async fn network(c: &Ctx, r: &mut Report) {
         controls.insert(t.name.clone(), ctl);
     }
     let meta_ctl = host_http_get("169.254.169.254", 80);
-    let dns_ctl: Vec<(String, bool)> = dns
+    // The DNS control (backlog T-268): the same lookups from a container on a temporary network
+    // in the state of an app network that is not internal (inhibit_ipv4, not internal). There,
+    // Docker's embedded DNS forwards outside names, so the lookups must resolve. A DNS row passes
+    // only when this control resolves: a lookup inside that fails for another reason (a slow or
+    // failed forward on a runner) then fails the run and cannot pass for the internal flag. The
+    // host resolver is shown next to it.
+    let open = format!(
+        "r2a-open-{}",
+        &uuid::Uuid::now_v7().simple().to_string()[24..]
+    );
+    let open_made = docker(&[
+        "network",
+        "create",
+        "--label",
+        LABEL,
+        "-o",
+        "com.docker.network.bridge.inhibit_ipv4=true",
+        &open,
+    ]);
+    let open_res = match &open_made {
+        Ok(_) => c.fixture_probe_on(&open, &json!({ "dns": dns })),
+        Err(_) => BTreeMap::new(),
+    };
+    let _ = docker(&["network", "rm", &open]);
+    let dns_ctl: Vec<(String, bool, String)> = dns
         .iter()
         .map(|d| {
-            (
-                d.to_string(),
-                std::net::ToSocketAddrs::to_socket_addrs(&format!("{d}:443"))
-                    .is_ok_and(|mut a| a.next().is_some()),
-            )
+            let v = open_res.get(&format!("DNS {d}"));
+            let host_ok = std::net::ToSocketAddrs::to_socket_addrs(&format!("{d}:443"))
+                .is_ok_and(|mut a| a.next().is_some());
+            let why = match &open_made {
+                Err(e) => format!("no control network: {e}"),
+                Ok(_) => format!(
+                    "{} on a network that is not internal ({}); host resolver {}",
+                    if reached(v) { "resolves" } else { "FAILED" },
+                    detail(v),
+                    if host_ok { "resolves" } else { "fails" }
+                ),
+            };
+            (d.to_string(), open_made.is_ok() && reached(v), why)
         })
         .collect();
     let _ = docker(&["network", "rm", &plain]);
@@ -1460,16 +1498,12 @@ async fn network(c: &Ctx, r: &mut Report) {
             if meta_ctl { "answered" } else { "FAILED" }
         ),
     );
-    for (d, ok) in dns_ctl {
+    for (d, ok, why) in dns_ctl {
         let v = res.get(&format!("DNS {d}"));
         r.check(
             format!("network: DNS {d} does not resolve inside (an internal network)"),
             ok && v.is_some() && !reached(v),
-            format!(
-                "{}; control {}",
-                detail(v),
-                if ok { "resolves" } else { "FAILED" }
-            ),
+            format!("{}; control {why}", detail(v)),
         );
     }
     let s = res.get("self").cloned().unwrap_or(Value::Null);

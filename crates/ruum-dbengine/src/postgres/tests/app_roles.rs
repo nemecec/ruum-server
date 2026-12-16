@@ -889,6 +889,20 @@ async fn a_restore_in_place_keeps_the_app_roles_of_now() {
         assert_eq!(ok(&mut s, "SELECT count(*) FROM notes").await, "2");
         close(s).await;
     }
+    // The restore makes the database again and grants CONNECT to its app roles only (backlog
+    // T-269): an app role of another database logs in to its own database (the positive
+    // control) and is refused on the restored one with 42501.
+    let other = Fixture::new(&engine).await;
+    let outsider = app_role(&other, RoleKind::AppRead, Uuid::now_v7()).await;
+    let oc = creds(&engine, &outsider, Duration::from_secs(300)).await;
+    let own = login(&engine, &oc, None)
+        .await
+        .expect("the other app role logs in to its own database");
+    close(own).await;
+    match login(&engine, &oc, Some(f.db().engine_name.as_str())).await {
+        Ok(_) => panic!("an app role of another database logged in to the restored database"),
+        Err(e) => assert_eq!(code(&e), "42501", "{e}"),
+    }
 }
 
 /// `drop_database` leaves no app role of the database in the cluster; the seven roles of step 2

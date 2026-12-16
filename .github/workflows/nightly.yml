@@ -47,7 +47,9 @@ jobs:
     needs: mutation-shards
     runs-on: ubuntu-24.04
     # Each shard should take under 3 hours (the shard list is in mutation_check.sh; card TEST-6
-    # split apps, which took 3 h 56 min, into apps, apps-binding and apps-roles: backlog T-263).
+    # split apps, which took 3 h 56 min, into apps, apps-binding and apps-roles: backlog T-263;
+    # card TEST-7 split databases (2 h 52 min) and rest (2 h 45 min): databases-query and issues
+    # are new, backlog T-270).
     # A stuck shard fails here, before GitHub's 6 hours.
     timeout-minutes: 300
     strategy:
