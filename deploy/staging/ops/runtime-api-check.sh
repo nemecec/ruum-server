@@ -6,7 +6,8 @@
 #   deploy/staging/tool.sh env RUUM_RTAPI_HOST=<host of a public node22 app> \
 #     [RUUM_RTAPI_CALLER_HOST=<host of testapps/node22-caller>] bash deploy/staging/ops/runtime-api-check.sh
 #
-# Without the runtime API's Service (runtimeApi.enabled false) it prints SKIP and passes. With it:
+# Without the runtime API's Service: FAIL when the app runtime runs (ruum-gateway), SKIP and pass
+# only on a cluster without the app runtime. With it:
 # 1. One issuer: ruum-server's RUUM_PUBLIC_URL, the gateway's RUUM_GATEWAY_ISSUER and the runtime
 #    API's RUUM_RUNTIME_ISSUER are the same origin (without a trailing /), or called apps refuse
 #    the core's Ruum-User and the runtime API refuses the core's tokens. The runtime API runs with
@@ -175,7 +176,7 @@ if [[ "$listen" != open ]]; then
 elif [[ "$tcp" == closed || "$tcp" == refused ]]; then
   pass "another pod in ruum-apps cannot open the sandbox's port ($pod_ip:8080, $tcp; the sandbox itself answers there): no path between sandboxes"
 else
-  fail "another pod in ruum-apps got '${tcp:-no answer}' for the sandbox's port $pod_ip:8080, want closed"
+  fail "another pod in ruum-apps got '${tcp:-no answer}' for the sandbox's port $pod_ip:8080, want closed or refused"
 fi
 
 # 5. An app that calls a bound API (DNS by hostAliases, the binding path).

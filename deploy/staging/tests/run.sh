@@ -3082,10 +3082,45 @@ llk="$(grep -nF 'ruum_lock_acquire "$holder"' "$dc" | head -1 | cut -d: -f1)"
   ok "deploy-chart.sh rolls out the core (with the live runtime API) before the new runtime API, under the lock" || bad "deploy-chart.sh does not roll out the core first ($llk $lrd $l3a $l3a2 $l3b)"
 grep -qF 'lost the deploy lock after the core' "$dc" && ok "deploy-chart.sh renews the lock between the two steps" || bad "deploy-chart.sh does not renew the lock between the core and the runtime API"
 # A failed step 3b goes back to the release before this deploy, not to step 3a's pair (Kimi review 1).
-lrs="$(grep -nF 'restore="$(helm history ruum --namespace ruum --max 1 -o json' "$dc" | cut -d: -f1)"
+lrs="$(grep -nF 'if hist="$(helm history ruum --namespace ruum --max 1 -o json 2>"$tmp/history.err")"; then' "$dc" | cut -d: -f1)"
 [[ -n "$lrs" && -n "$l3a2" && "$lrs" -lt "$l3a2" ]] && grep -qF 'rollout "$tmp/values.json" "the release" "$restore"' "$dc" &&
   grep -qF 'helm rollback ruum "$3" --namespace ruum --wait --timeout 10m' "$dc" &&
   ok "deploy-chart.sh records the revision before step 3a and goes back to it when step 3b fails" || bad "deploy-chart.sh leaves the new core next to the old runtime API after a failed step 3b"
+# The same as behaviour: the restore part of deploy-chart.sh with a fake helm (a failed step 3b,
+# a history that cannot be read, a first install).
+rb="$TMP/rtapi-rollback"; mkdir -p "$rb/bin"
+cat >"$rb/bin/helm" <<'EOF'
+#!/usr/bin/env bash
+echo "helm $*" >>"$RB/calls"
+case "$1" in
+  history) case "$(cat "$RB/history")" in ok) echo '[{"revision":41}]' ;; notfound) echo 'Error: release: not found' >&2; exit 1 ;; *) echo 'Error: the server is down' >&2; exit 1 ;; esac ;;
+  upgrade) [[ "$*" == *values.json* ]] && exit 1; exit 0 ;;
+  rollback) exit "$(cat "$RB/rollback-rc")" ;;
+esac
+EOF
+printf '#!/usr/bin/env bash\nexit 0\n' >"$rb/bin/kubectl"; chmod +x "$rb/bin/helm" "$rb/bin/kubectl"
+# The part of step 3 from the rollout function to the end, with stubs for the rest.
+awk '/^# rollout <values file> <what>/ {on=1} on && /^kubectl -n ruum get configmap ruum-release -o jsonpath=.\{\.data\.commit\}/ {exit} on' "$dc" |
+  grep -vE '^live_rtapi=|^\[\[ -z "\$live_rtapi"|^  die "the live release records' >"$rb/part.sh"
+rbrun() { # rbrun <history> <rollback rc> [<lock renew rc>]
+  echo "$1" >"$rb/history"; echo "$2" >"$rb/rollback-rc"; : >"$rb/calls"; mkdir -p "$rb/tmp"
+  RB="$rb" LOCK_RC="${3:-0}" PATH="$rb/bin:$PATH" bash -c 'die() { echo "DIE $*"; exit 1; }; values() { echo x >"$1"; }; ruum_lock_renew() { return "$LOCK_RC"; }
+    STG=/x; tmp="$1"; holder=h; gateway=new; live_rtapi=old; source "$2"' _ "$rb/tmp" "$rb/part.sh" >"$rb/out" 2>&1
+}
+rbrun ok 0
+grep -qF 'helm rollback ruum 41 --namespace ruum' "$rb/calls" && grep -qF 'went back to revision 41' "$rb/out" &&
+  ok "a failed step 3b goes back to the revision before the deploy (fake helm)" || bad "a failed step 3b does not go back: $(cat "$rb/out" "$rb/calls")"
+rbrun ok 1
+grep -qF 'the state of ruum is unknown' "$rb/out" && ok "a failed rollback after step 3b says the state is unknown" || bad "a failed rollback after step 3b: $(cat "$rb/out")"
+rbrun down 0
+grep -qF 'cannot read helm history ruum' "$rb/out" && ! grep -q 'helm upgrade' "$rb/calls" &&
+  ok "a helm history that cannot be read stops before step 3a" || bad "an unreadable helm history: $(cat "$rb/out" "$rb/calls")"
+rbrun notfound 0
+grep -qF 'on this first install helm went back to step 3a' "$rb/out" && ! grep -q 'helm rollback' "$rb/calls" &&
+  ok "a failed step 3b of a first install says the core runs alone" || bad "a failed first install: $(cat "$rb/out" "$rb/calls")"
+rbrun ok 0 1
+grep -qF 'lost the deploy lock after the core' "$rb/out" && [[ "$(grep -c 'helm upgrade' "$rb/calls")" == 1 ]] && ! grep -q 'helm rollback' "$rb/calls" &&
+  ok "a lost lock after step 3a changes nothing more and says the core runs next to the old runtime API" || bad "a lost lock after step 3a: $(cat "$rb/out" "$rb/calls")"
 # The check fails when the app runtime runs without the runtime API, and the binding path's
 # BLOCKED has its own last line.
 grep -qF "the app runtime runs but the runtime API's Service ruum/ruum-runtime-api is missing" "$STG/ops/runtime-api-check.sh" &&
@@ -3093,7 +3128,7 @@ grep -qF "the app runtime runs but the runtime API's Service ruum/ruum-runtime-a
   ok "runtime-api-check.sh: no success line without the runtime API, a BLOCKED binding path says so" || bad "runtime-api-check.sh passes without the runtime API or hides a BLOCKED binding path"
 # The real-cluster checks: syntax, and the release needs their success line (fail closed).
 expect 0 "ops/runtime-api-check.sh parses" bash -n "$STG/ops/runtime-api-check.sh"
-grep -qF 'ops/runtime-api-check.sh' "$STG/status.sh" && grep -qF "'^runtime-api-check: all checks passed\$'" "$STG/release.sh" &&
+grep -qF 'ops/runtime-api-check.sh' "$STG/status.sh" && grep -qF "'^runtime-api-check: all checks passed( \\(binding path BLOCKED\\))?$'" "$STG/release.sh" &&
   ok "status.sh --checks runs ops/runtime-api-check.sh and release.sh needs its success line" || bad "the release does not run or require the runtime API check"
 grep -qF 'check runtime-api "$out" "$T_SERVER_INT" open' "$STG/ops/netpol-probe.sh" && grep -qF 'for t in "$S_INT" "$S_SRV_POD" "$S_GW"; do check sandbox "$out" "$t" closed; done' "$STG/ops/netpol-probe.sh" &&
   ok "the netpol probe checks that sandboxes never reach 8493 and that the runtime API does" || bad "the netpol probe misses the runtime API paths"
