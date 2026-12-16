@@ -354,6 +354,110 @@ spec:
       ports:
         - { protocol: TCP, port: 8091 }
 ---
+# ------------------------------------------------------------------ the runtime API (card RT-DEPLOY)
+# Backlog T-253, T-272. The core's internal routes trust the token and the `peer` they get, and
+# POST /internal/runtime/v1/peer/tenant takes no token (card RT-GATE): so the runtime API is the
+# only new source of the core's internal listener (8493), and sandboxes never reach it (they
+# reach only the runtime API's port, below). ops/netpol-probe.sh proves both paths.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: ruum-server-internal-from-runtime-api
+  namespace: ruum
+spec:
+  podSelector:
+    matchLabels: { app: ruum-server }
+  policyTypes: [Ingress]
+  ingress:
+    - from:
+        - podSelector:
+            matchLabels: { app: ruum-runtime-api }
+      ports:
+        - { protocol: TCP, port: 8493 }
+---
+# Only the sandboxes reach the runtime API, on its one port (the Service ruum.internal:80 goes to
+# 8495; the policy sees the pod's port after the Service's address translation).
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: runtime-api-from-sandboxes
+  namespace: ruum
+spec:
+  podSelector:
+    matchLabels: { app: ruum-runtime-api }
+  policyTypes: [Ingress]
+  ingress:
+    - from:
+        - namespaceSelector:
+            matchLabels: { kubernetes.io/metadata.name: ruum-apps }
+      ports:
+        - { protocol: TCP, port: 8495 }
+---
+# The runtime API reaches the core's internal listener, the sandboxes (the called app of an
+# internal call, on whatever port it listens on) and DNS, nothing else.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: runtime-api-egress
+  namespace: ruum
+spec:
+  podSelector:
+    matchLabels: { app: ruum-runtime-api }
+  policyTypes: [Egress]
+  egress:
+    - to:
+        - podSelector:
+            matchLabels: { app: ruum-server }
+      ports:
+        - { protocol: TCP, port: 8493 }
+    - to:
+        - namespaceSelector:
+            matchLabels: { kubernetes.io/metadata.name: ruum-apps }
+    - to:
+        - namespaceSelector:
+            matchLabels: { kubernetes.io/metadata.name: kube-system }
+          podSelector:
+            matchLabels: { k8s-app: kube-dns }
+      ports:
+        - { protocol: UDP, port: 53 }
+        - { protocol: TCP, port: 53 }
+---
+# Sandboxes reach the runtime API on its port (ruum.internal), next to sandboxes-only-to-egress.
+# Not each other: an app calls another only through the runtime API, which checks the binding
+# (the core: an active binding row, the scope tuple, the called app's live manifest).
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: sandboxes-to-runtime-api
+  namespace: ruum-apps
+spec:
+  podSelector: {}
+  policyTypes: [Egress]
+  egress:
+    - to:
+        - namespaceSelector:
+            matchLabels: { kubernetes.io/metadata.name: ruum }
+          podSelector:
+            matchLabels: { app: ruum-runtime-api }
+      ports:
+        - { protocol: TCP, port: 8495 }
+---
+# The runtime API reaches the sandboxes (the called app of an internal call), next to the gateway.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: sandboxes-from-runtime-api
+  namespace: ruum-apps
+spec:
+  podSelector: {}
+  policyTypes: [Ingress]
+  ingress:
+    - from:
+        - namespaceSelector:
+            matchLabels: { kubernetes.io/metadata.name: ruum }
+          podSelector:
+            matchLabels: { app: ruum-runtime-api }
+---
 # The edge: from the load balancer over the private network (proxy protocol from 10.20.1.5).
 apiVersion: networking.k8s.io/v1
 kind: NetworkPolicy

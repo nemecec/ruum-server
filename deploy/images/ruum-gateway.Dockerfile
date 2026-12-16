@@ -5,6 +5,10 @@
 # digest (the same pins as deploy/images/ruum-egress/Dockerfile). Runtime: distroless, non-root,
 # no shell; it writes nothing at run time (the user-token key is a mounted file), so a read-only
 # root works.
+# The image also holds ruum-runtime-api (card RT-DEPLOY): the runtime API and internal gateway at
+# ruum.internal. The chart runs it from this image with its own command, so it is published,
+# scanned and attested with the app gateway (no package of its own); it holds no private key
+# either (the public key sets are a mounted ConfigMap).
 FROM rust:1.99-bookworm@sha256:e6f2cff35d0f309acf8433b4f05878ed77092602c5065cc81801177da0bb3a9c AS build
 WORKDIR /src
 COPY Cargo.toml Cargo.lock ./
@@ -16,11 +20,13 @@ COPY gallery gallery
 ENV CARGO_INCREMENTAL=0 CARGO_TERM_COLOR=always
 RUN --mount=type=cache,target=/usr/local/cargo/registry \
     --mount=type=cache,target=/src/target \
-    cargo build --release --locked -p ruum-gateway && \
-    install -D -m 0755 target/release/ruum-gateway /out/ruum-gateway
+    cargo build --release --locked -p ruum-gateway -p ruum-runtime-api && \
+    install -D -m 0755 target/release/ruum-gateway /out/ruum-gateway && \
+    install -D -m 0755 target/release/ruum-runtime-api /out/ruum-runtime-api
 
 FROM gcr.io/distroless/cc-debian12:nonroot@sha256:9dac0a79194e45a7da0158a9c6da57b217585af0786db3845d1f0ec1a0dd182f
 COPY --from=build /out/ruum-gateway /app/ruum-gateway
+COPY --from=build /out/ruum-runtime-api /app/ruum-runtime-api
 ENV RUUM_GATEWAY_BIND=0.0.0.0:8494
 USER 65532:65532
 EXPOSE 8494

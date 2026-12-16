@@ -66,7 +66,7 @@ for n in SCW_BACKUP_ACCESS_KEY SCW_BACKUP_SECRET_KEY HETZNER_S3_ACCESS_KEY HETZN
   STG_SPICEDB_PRESHARED_KEY STG_RUUM_TOKEN_SIGNING_KEY STG_RUUM_CONTENT_SIGNING_KEY \
   STG_RCLONE_CRYPT_PASSWORD STG_RCLONE_CRYPT_SALT STG_NATS_RUUM_PASSWORD STG_ALLOWED_EMAILS \
   SCW_DEFAULT_PROJECT_ID SCW_SMTP_SECRET_KEY \
-  STG_PG_RUUM_GATEWAY_PASSWORD STG_GATEWAY_TOKEN_KEY STG_EGRESS_CONTROL_TOKEN STG_EGRESS_DENY; do
+  STG_PG_RUUM_GATEWAY_PASSWORD STG_GATEWAY_TOKEN_KEY STG_EGRESS_CONTROL_TOKEN STG_EGRESS_DENY STG_RUUM_WORKLOAD_TOKEN_KEY; do
   [[ -n "${!n:-}" ]] || die "$n is missing (secrets-push.sh sends it; steps.sh platform computes STG_EGRESS_DENY)"
 done
 # EGRESS_DENY of the egress proxy: comma-separated addresses or CIDR prefixes, nothing else.
@@ -253,6 +253,22 @@ if [[ -n "${STG_RUUM_RUNTIME_RECORD_KEY:-}" ]]; then
   [[ "$STG_RUUM_RUNTIME_RECORD_KEY" =~ ^[0-9a-f]{64}$ ]] || die "STG_RUUM_RUNTIME_RECORD_KEY is not 64 lowercase hexadecimal characters"
   printf 'record-key=%s\n' "$STG_RUUM_RUNTIME_RECORD_KEY" | secret ruum ruum-runtime-record-key
 fi
+# The runtime API (card RT-DEPLOY, backlog T-253): the workload token key of ruum-server (an
+# Ed25519 seed, base64url; a file in the server pods only, RUUM_WORKLOAD_TOKEN_KEY_FILE), and the
+# public key sets the runtime API checks tokens with (ConfigMap ruum/ruum-runtime-api-jwks: the
+# workload key's and the gateway's user-token key's; public values only, made here by
+# k8s/ed25519-jwks.sh from the seeds on its stdin). The core signs the Ruum-User of internal calls
+# with the gateway's key (RUUM_APP_USER_TOKEN_KEY_FILE: the token-key of Secret ruum/ruum-gateway).
+# Required: secrets-push.sh refuses to run without STG_RUUM_WORKLOAD_TOKEN_KEY.
+[[ -n "${STG_RUUM_WORKLOAD_TOKEN_KEY:-}" ]] || die "STG_RUUM_WORKLOAD_TOKEN_KEY is missing (deploy/staging/secrets-init.sh makes it, then secrets-push.sh platform)"
+[[ "$STG_RUUM_WORKLOAD_TOKEN_KEY" =~ ^[A-Za-z0-9_-]{43}$ ]] || die "STG_RUUM_WORKLOAD_TOKEN_KEY is not the base64url of 32 bytes"
+printf 'token-key=%s\n' "$STG_RUUM_WORKLOAD_TOKEN_KEY" | secret ruum ruum-workload-token-key
+workload_jwks="$(printf '%s' "$STG_RUUM_WORKLOAD_TOKEN_KEY" | bash "$HERE/ed25519-jwks.sh")" || die "cannot derive the workload key set"
+user_jwks="$(printf '%s' "$STG_GATEWAY_TOKEN_KEY" | bash "$HERE/ed25519-jwks.sh")" || die "cannot derive the gateway's user key set"
+k -n ruum create configmap ruum-runtime-api-jwks --from-literal="workload.json=$workload_jwks" --from-literal="user.json=$user_jwks" \
+  --dry-run=client -o yaml | k apply -f - >/dev/null
+log "configmap ruum/ruum-runtime-api-jwks (public keys only)"
+unset workload_jwks user_jwks
 # The KEK of the tenant keys (a file in the server pods: RUUM_LOCAL_KEK_FILE). Required: the
 # server does not start with Postgres but without one. kek_in (base64 of 32 bytes) came on fd 3;
 # it is in no environment, argument list or log line. The Secret is created once, immutable, and

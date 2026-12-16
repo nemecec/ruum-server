@@ -1,0 +1,13 @@
+# The calling app of the runtime API check (card RT-DEPLOY, ops/runtime-api-check.sh; README
+# "The runtime API on staging"). Public, so the check needs no sign-in: GET /rtdeploy calls the
+# runtime API (http://ruum.internal/v1/self) and the bound API (RUUM_BINDING_HELLO, which is
+# http://hello.hello.ruum.internal) with its own workload token and answers the status codes.
+# It also tries an address that no binding gives (nobinding.hello.ruum.internal): the sandbox
+# has no DNS and no /etc/hosts line for it, so that call fails before it leaves the sandbox.
+runtime: node22
+start: node server.js
+health:
+  path: /healthz
+access: public
+bindings:
+  hello: { node: ../rtdeploy-api, api: hello, scopes: [hello.read] }

@@ -243,24 +243,47 @@ kubectl -n ruum logs "job/$job" --tail 100 2>&1 | sed 's/^/migrate| /' >&2 || tr
 echo "==> migrations are up to date; rolling update" >&2
 ruum_lock_renew "$holder" || die "lost the deploy lock after the migration step; not rolling out (run deploy.sh again)"
 
-# 3. The values as JSON (valid YAML), built by jq from validated strings.
-values="$tmp/values.json"
-jq -n --arg server "$server" --arg edge "$edge" --arg gateway "$gateway" --arg egress "$egress" --arg supervisor "$supervisor" --arg commit "$commit" --arg previous "$previous_value" --arg acme "$acme" --arg email "$acme_email" '
-  { images: { server: $server, edge: $edge, gateway: $gateway, egress: $egress }, runtime: { supervisorImage: $supervisor }, commit: $commit, previousCommit: $previous }
-  + (if $acme != "" then { acme: ({ issuer: $acme } + (if $email != "" then { email: $email } else {} end)) } else {} end)
-' >"$values"
+# 3. The values as JSON (valid YAML), built by jq from validated strings. values <file> <runtime API
+# image>: the runtime API's image is a step of its own (below).
+values() {
+  jq -n --arg server "$server" --arg edge "$edge" --arg gateway "$gateway" --arg egress "$egress" --arg rtapi "$2" --arg supervisor "$supervisor" --arg commit "$commit" --arg previous "$previous_value" --arg acme "$acme" --arg email "$acme_email" '
+    { images: { server: $server, edge: $edge, gateway: $gateway, egress: $egress, runtimeApi: $rtapi }, runtime: { supervisorImage: $supervisor }, commit: $commit, previousCommit: $previous }
+    + (if $acme != "" then { acme: ({ issuer: $acme } + (if $email != "" then { email: $email } else {} end)) } else {} end)
+  ' >"$1"
+}
 
 # --rollback-on-failure is Helm 4's name for --atomic (review 2 U-4): a failed rollout rolls
 # the release back by itself (DESIGN 19.1 layer 1). The schema stays: the previous release
 # runs on it (design 12.7). --wait waits for the rolling update of ruum-server and the edge.
 # On a failure the warning events of ruum go into the output, so the request (which the deployer
 # reads; it reads no pod log, backlog O-50) says why the rollout failed, next to helm's error.
-helm upgrade --install ruum "$STG/charts/ruum" --namespace ruum \
-  --reset-then-reuse-values \
-  --values "$values" \
-  --rollback-on-failure --wait --timeout 10m || {
-  echo "==> warning events in ruum (the last 30):" >&2
-  kubectl -n ruum get events --field-selector type=Warning --sort-by=.lastTimestamp 2>&1 | tail -n 30 >&2 || true
-  die "helm upgrade failed (above); the release was rolled back, the old release keeps serving"
+rollout() { # rollout <values file> <what>
+  helm upgrade --install ruum "$STG/charts/ruum" --namespace ruum \
+    --reset-then-reuse-values \
+    --values "$1" \
+    --rollback-on-failure --wait --timeout 10m || {
+    echo "==> warning events in ruum (the last 30):" >&2
+    kubectl -n ruum get events --field-selector type=Warning --sort-by=.lastTimestamp 2>&1 | tail -n 30 >&2 || true
+    die "helm upgrade ($2) failed (above); the release was rolled back, the old release keeps serving"
+  }
 }
+
+# The runtime API after the core (card RT-DEPLOY, backlog T-272): a new core with a peer book
+# refuses the exchanges of an older runtime API, and a new runtime API needs the core's new
+# internal routes. So step 3a rolls out the release with the live runtime API's image (none on the
+# first deploy: then only its Service), and step 3b with this commit's (the ruum-gateway image,
+# which holds both binaries). Both images were checked: the live one when it was deployed, this
+# one above. An odd live record stops here.
+live_rtapi="$(kubectl -n ruum get configmap ruum-release -o jsonpath='{.data.runtimeApi}' 2>/dev/null || true)"
+[[ -z "$live_rtapi" || "$live_rtapi" =~ $RUUM_APP_IMAGE_RE && "$live_rtapi" == ghcr.io/nemecec/ruum-gateway@* ]] ||
+  die "the live release records an odd runtime API image ($live_rtapi); not deploying"
+if [[ -n "$gateway" && "$live_rtapi" != "$gateway" ]]; then
+  echo "==> step 3a: the core first, next to the live runtime API (${live_rtapi:-none yet})" >&2
+  values "$tmp/values-core.json" "$live_rtapi"
+  rollout "$tmp/values-core.json" "the core"
+  ruum_lock_renew "$holder" || die "lost the deploy lock after the core's rollout; the runtime API was not updated (run deploy.sh again)"
+  echo "==> step 3b: the runtime API ($gateway)" >&2
+fi
+values "$tmp/values.json" "$gateway"
+rollout "$tmp/values.json" "the release"
 kubectl -n ruum get configmap ruum-release -o jsonpath='{.data.commit}{"\n"}'

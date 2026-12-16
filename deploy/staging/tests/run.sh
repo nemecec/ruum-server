@@ -1116,7 +1116,7 @@ FK
   grep -qE 'resources: \[secrets\]' "$TMP/controller.yaml" && bad "the deploy controller has a rule on Secrets" || ok "the deploy controller has no rule on Secrets"
   grep -qE '^ +- \{.*resources: \[[^]]*secrets' "$TMP/deployer-rbac.yaml" && bad "the deployer has a rule on Secrets" || ok "the deployer has no rule on Secrets"
   jl="$(grep -nF -- '--show-only templates/migrate-job.yaml' "$dc" | head -1 | cut -d: -f1)"
-  hl="$(grep -nE '^helm upgrade' "$dc" | head -1 | cut -d: -f1)"
+  hl="$(grep -nE '^[[:space:]]*helm upgrade' "$dc" | head -1 | cut -d: -f1)"
   [[ -n "$jl" && -n "$hl" && "$jl" -lt "$hl" ]] && ok "deploy-chart.sh runs the migration Job before the rollout" || bad "deploy-chart.sh: the migration Job is not before helm upgrade"
   grep -qF 'not rolling out, the old release keeps serving' "$dc" && ok "deploy-chart.sh stops when the migration step fails" || bad "deploy-chart.sh rolls out after a failed migration step"
   # The deploy controller (backlog O-34, decision 0008-2): the deployer may only write release
@@ -1496,6 +1496,78 @@ YAML
   doc_of "$P" NetworkPolicy pg-clients | grep -F 'matchLabels: { app: ruum-gateway }' >/dev/null && ok "the gateway reaches Postgres (pg-clients)" || bad "pg-clients does not let the gateway in"
   doc_of "$P" NetworkPolicy ruum-server-internal-from-gateway | grep -F '{ protocol: TCP, port: 8493 }' >/dev/null && ok "the gateway reaches ruum-server's internal listener only (8493)" || bad "no policy lets the gateway reach the internal listener"
   doc_of "$P" Cluster pg | grep -A6 'name: ruum_gateway' | grep -F 'passwordSecret: { name: pg-role-ruum-gateway }' >/dev/null && ok "CNPG makes the role ruum_gateway" || bad "CNPG does not make ruum_gateway"
+  # Card RT-DEPLOY (backlog T-253, T-272): the runtime API on staging.
+  echo "== the runtime API (card RT-DEPLOY): charts and network policies"
+  R=("${AD[@]}" --set "images.runtimeApi=$g")
+  expect 0 "render charts/ruum with the runtime API" helm template ruum "$STG/charts/ruum" "${R[@]}"
+  cp "$TMP/out" "$TMP/ruum-rt.yaml"
+  doc_of "$TMP/ruum-rt.yaml" Deployment ruum-runtime-api >"$TMP/rt.yaml"
+  doc_of "$TMP/ruum-rt.yaml" Deployment ruum-server >"$TMP/rt-srv.yaml"
+  doc_of "$TMP/ruum-rt.yaml" Deployment ruum-gateway >"$TMP/rt-gw.yaml"
+  grep -qF "image: $g" "$TMP/rt.yaml" && grep -qF 'command: ["/app/ruum-runtime-api"]' "$TMP/rt.yaml" &&
+    ok "the runtime API runs ruum-runtime-api from the ruum-gateway image by digest" || bad "the runtime API's image or command is wrong"
+  # (The setting's name is matched by its end: tests/runtime-network.sh allows its full name only with core.)
+  grep -qF '_CALLER_NETWORK, value: core }' "$TMP/rt.yaml" && ok "the runtime API checks the caller network (the literal core)" || bad "the runtime API runs without the caller network check"
+  grep -qF '{ name: RUUM_RUNTIME_INTERNAL_URL, value: "http://ruum-server-internal.ruum.svc.cluster.local:8493" }' "$TMP/rt.yaml" &&
+    grep -qF '{ name: RUUM_RUNTIME_BIND, value: "0.0.0.0:8495" }' "$TMP/rt.yaml" && grep -qF '{ name: runtime, containerPort: 8495 }' "$TMP/rt.yaml" &&
+    ok "the runtime API listens on 8495 and asks the core's internal listener" || bad "the runtime API's listener or core address is wrong"
+  # One issuer (T-253 point 2): the core's iss (RUUM_PUBLIC_URL without a trailing /), the
+  # gateway's RUUM_GATEWAY_ISSUER and the runtime API's RUUM_RUNTIME_ISSUER.
+  iss_core="$(grep -oE 'name: RUUM_PUBLIC_URL, value: "[^"]*"' "$TMP/rt-srv.yaml" | sed -E 's/.*value: "([^"]*)"/\1/; s:/$::')"
+  iss_gw="$(grep -oE 'name: RUUM_GATEWAY_ISSUER, value: "[^"]*"' "$TMP/rt-gw.yaml" | sed -E 's/.*value: "([^"]*)"/\1/; s:/$::')"
+  iss_rt="$(grep -oE 'name: RUUM_RUNTIME_ISSUER, value: "[^"]*"' "$TMP/rt.yaml" | sed -E 's/.*value: "([^"]*)"/\1/; s:/$::')"
+  [[ -n "$iss_core" && "$iss_core" == "$iss_gw" && "$iss_core" == "$iss_rt" ]] &&
+    ok "one issuer: the core's iss, RUUM_GATEWAY_ISSUER and RUUM_RUNTIME_ISSUER are $iss_core" || bad "the issuers differ: core '$iss_core', gateway '$iss_gw', runtime API '$iss_rt'"
+  ! grep -qE 'secretName:|secretKeyRef:|envFrom:' "$TMP/rt.yaml" && grep -qF 'configMap: { name: ruum-runtime-api-jwks' "$TMP/rt.yaml" && grep -qF 'automountServiceAccountToken: false' "$TMP/rt.yaml" &&
+    ok "the runtime API holds no Secret and no service account token (public key sets from a ConfigMap only)" || bad "the runtime API mounts a Secret or a token"
+  grep -qF 'replicas: 2' "$TMP/rt.yaml" && grep -qF 'maxUnavailable: 0' "$TMP/rt.yaml" && doc_of "$TMP/ruum-rt.yaml" PodDisruptionBudget ruum-runtime-api | grep -q . &&
+    ok "the runtime API: two replicas, maxUnavailable 0, a disruption budget (design 12.7)" || bad "the runtime API can go below its replicas in a rollout"
+  expect 1 "charts/ruum refuses one runtime API replica" helm template ruum "$STG/charts/ruum" "${R[@]}" --set runtimeApi.replicas=1
+  expect 1 "charts/ruum refuses a runtime API image that is not ruum-gateway by digest" helm template ruum "$STG/charts/ruum" "${AD[@]}" --set "images.runtimeApi=$d"
+  doc_of "$TMP/ruum-rt.yaml" Service ruum-runtime-api | grep -qF '{ name: runtime, port: 80, targetPort: runtime }' && ok "the Service ruum-runtime-api answers on port 80 (ruum.internal)" || bad "no Service ruum-runtime-api on port 80"
+  grep -qF '{ name: RUUM_WORKLOAD_TOKEN_KEY_FILE, value: /var/run/secrets/ruum-workload/token-key }' "$TMP/rt-srv.yaml" &&
+    grep -qF '{ name: RUUM_APP_USER_TOKEN_KEY_FILE, value: /var/run/secrets/ruum-app-user/token-key }' "$TMP/rt-srv.yaml" &&
+    grep -qF '{ name: RUUM_KUBE_INTERNAL_GATEWAY, value: "ruum-runtime-api.ruum.svc.cluster.local:80" }' "$TMP/rt-srv.yaml" &&
+    grep -qF 'secret: { secretName: ruum-workload-token-key, items: [{ key: token-key, path: token-key }], defaultMode: 0440 }' "$TMP/rt-srv.yaml" &&
+    grep -qF 'secret: { secretName: ruum-gateway, items: [{ key: token-key, path: token-key }], defaultMode: 0440 }' "$TMP/rt-srv.yaml" &&
+    ok "ruum-server gets the workload key, the gateway's user-token key (files) and the runtime API as ruum.internal" || bad "ruum-server misses a key or RUUM_KUBE_INTERNAL_GATEWAY"
+  doc_of "$TMP/ruum-rt.yaml" ConfigMap ruum-release | grep -E "^  runtimeApi: \"$g\"$" >/dev/null && ok "ruum-release records the runtime API's image" || bad "ruum-release does not record the runtime API's image"
+  # Step 3a of ops/deploy-chart.sh on a first deploy: no runtime API image yet, only its Service.
+  expect 0 "render charts/ruum with the runtime API's Service but no image (the core first)" helm template ruum "$STG/charts/ruum" "${AD[@]}"
+  ! grep -q 'name: ruum-runtime-api$' <(doc_of "$TMP/out" Deployment ruum-runtime-api) && doc_of "$TMP/out" Service ruum-runtime-api | grep -q . &&
+    ok "without images.runtimeApi: the Service, no Deployment" || bad "without images.runtimeApi the runtime API still runs, or its Service is missing"
+  expect 0 "render charts/ruum with runtimeApi.enabled false" helm template ruum "$STG/charts/ruum" "${R[@]}" --set runtimeApi.enabled=false
+  ! grep -qE 'ruum-runtime-api|RUUM_WORKLOAD_TOKEN_KEY_FILE|RUUM_APP_USER_TOKEN_KEY_FILE|RUUM_KUBE_INTERNAL_GATEWAY' "$TMP/out" &&
+    ok "runtimeApi.enabled false: no runtime API and no keys in ruum-server" || bad "runtimeApi.enabled false still renders the runtime API or its keys"
+  # The network policies (T-272 point 1).
+  doc_of "$P" NetworkPolicy ruum-server-internal-from-runtime-api >"$TMP/np-rt-int.yaml"
+  grep -qF 'matchLabels: { app: ruum-runtime-api }' "$TMP/np-rt-int.yaml" && [[ "$(grep -c 'port:' "$TMP/np-rt-int.yaml")" == 1 ]] && grep -qF '{ protocol: TCP, port: 8493 }' "$TMP/np-rt-int.yaml" &&
+    ok "the runtime API reaches the core's internal listener (8493 only)" || bad "no policy, or more than 8493, from the runtime API to ruum-server"
+  # No policy lets ruum-apps reach ruum-server on 8493: the policies that select ruum-server
+  # and name ruum-apps open 8091 only.
+  # Each policy of namespace ruum whose own podSelector is ruum-server, with ingress from ruum-apps.
+  awk 'function out() { if (doc ~ /\nkind: NetworkPolicy\n/ && doc ~ /\n  namespace: ruum\n/ && doc ~ /\nspec:\n  podSelector:\n    matchLabels: \{ app: ruum-server \}\n/ && doc ~ /Ingress/ && doc ~ /ruum-apps/) printf "%s", doc; doc = "\n" }
+    BEGIN { doc = "\n" } /^---/ { out(); next } { doc = doc $0 "\n" } END { out() }' "$P" | grep -oE 'port: [0-9]+' | sort -u | tr '\n' ' ' >"$TMP/np-apps-srv"
+  [[ "$(cat "$TMP/np-apps-srv")" == "port: 8091 " ]] && ok "sandboxes reach ruum-server only on 8091, never the internal listener 8493" || bad "a policy lets ruum-apps reach ruum-server on: $(cat "$TMP/np-apps-srv")"
+  doc_of "$P" NetworkPolicy runtime-api-from-sandboxes >"$TMP/np-rt-in.yaml"
+  grep -qF 'kubernetes.io/metadata.name: ruum-apps' "$TMP/np-rt-in.yaml" && [[ "$(grep -c 'from:' "$TMP/np-rt-in.yaml")" == 1 ]] && [[ "$(grep -c 'port:' "$TMP/np-rt-in.yaml")" == 1 ]] && grep -qF '{ protocol: TCP, port: 8495 }' "$TMP/np-rt-in.yaml" &&
+    ok "only ruum-apps reaches the runtime API, on 8495 only" || bad "the runtime API's ingress allows more than ruum-apps on 8495"
+  doc_of "$P" NetworkPolicy runtime-api-egress >"$TMP/np-rt-out.yaml"
+  grep -qF 'policyTypes: [Egress]' "$TMP/np-rt-out.yaml" && ! grep -q 'ipBlock' "$TMP/np-rt-out.yaml" && [[ "$(grep -c -- '- to:' "$TMP/np-rt-out.yaml")" == 3 ]] &&
+    grep -qF '{ protocol: TCP, port: 8493 }' "$TMP/np-rt-out.yaml" && grep -qF 'k8s-app: kube-dns' "$TMP/np-rt-out.yaml" && grep -qF 'kubernetes.io/metadata.name: ruum-apps' "$TMP/np-rt-out.yaml" &&
+    ok "the runtime API reaches only the core's internal listener, the sandboxes and DNS" || bad "the runtime API's egress allows more"
+  doc_of "$P" NetworkPolicy sandboxes-to-runtime-api >"$TMP/np-sb-rt.yaml"
+  grep -qF 'namespace: ruum-apps' "$TMP/np-sb-rt.yaml" && [[ "$(grep -c 'port:' "$TMP/np-sb-rt.yaml")" == 1 ]] && grep -qF '{ protocol: TCP, port: 8495 }' "$TMP/np-sb-rt.yaml" && grep -qF 'matchLabels: { app: ruum-runtime-api }' "$TMP/np-sb-rt.yaml" &&
+    ok "sandboxes reach the runtime API on 8495 only" || bad "the sandboxes' policy to the runtime API allows more"
+  # Every egress rule of ruum-apps, all policies together: the egress proxy 3128, the supervisor
+  # listener 8091 and the runtime API 8495, nothing else (no DNS, no address block, no sandbox).
+  awk 'function out() { if (doc ~ /\nkind: NetworkPolicy\n/ && doc ~ /\n  namespace: ruum-apps\n/ && doc ~ /policyTypes: \[Egress\]/) printf "%s", doc; doc = "\n" }
+    BEGIN { doc = "\n" } /^---/ { out(); next } { doc = doc $0 "\n" } END { out() }' "$P" >"$TMP/np-apps-egress.yaml"
+  [[ "$(grep -oE 'port: [0-9]+' "$TMP/np-apps-egress.yaml" | sort -u | tr '\n' ' ')" == "port: 3128 port: 8091 port: 8495 " ]] && ! grep -qE 'ipBlock|kube-dns|podSelector: \{\}$' <(grep -v '^  podSelector: {}$' "$TMP/np-apps-egress.yaml") &&
+    ok "all egress policies of ruum-apps together: 3128, 8091 and 8495 only" || bad "an egress policy of ruum-apps allows more than the egress proxy, the supervisor listener and the runtime API"
+  doc_of "$P" NetworkPolicy sandboxes-from-runtime-api >"$TMP/np-sb-rt-in.yaml"
+  grep -qF 'matchLabels: { app: ruum-runtime-api }' "$TMP/np-sb-rt-in.yaml" && [[ "$(grep -c 'podSelector:' "$TMP/np-sb-rt-in.yaml")" == 2 ]] &&
+    ok "the runtime API reaches the sandboxes (the called app of an internal call)" || bad "no policy lets the runtime API reach the sandboxes"
   if [[ $have_docker == 1 ]]; then
     echo "== Caddyfile with the apps site of card I-6 (caddy adapt --validate)"
     awk '/^  Caddyfile: \|/ {on=1; next} on && /^[^ ]/ {on=0} on && /^---/ {on=0} on {sub(/^    /, ""); print}' "$TMP/ruum-apps.yaml" >"$TMP/Caddyfile"
@@ -1753,7 +1825,7 @@ expect 0 "C takes over an expired lock" lk ruum_lock_acquire deploy-c
 expect 1 "B, whose lock expired, cannot renew it" lk ruum_lock_renew deploy-b
 dcl() { grep -nF -- "$1" "$dc" | head -1 | cut -d: -f1; }
 la="$(dcl 'ruum_lock_acquire "$holder"')" lr="$(dcl 'configmap ruum-release -o jsonpath='"'"'{.data.commit}'"'"' 2>/dev/null')"
-lb="$(dcl 'if [[ $backup == 1 ]]')" lj="$(dcl 'kubectl -n ruum create -f "$tmp/job.yaml"')" lh="$(grep -nE '^helm upgrade' "$dc" | head -1 | cut -d: -f1)"
+lb="$(dcl 'if [[ $backup == 1 ]]')" lj="$(dcl 'kubectl -n ruum create -f "$tmp/job.yaml"')" lh="$(grep -nE '^[[:space:]]*helm upgrade' "$dc" | head -1 | cut -d: -f1)"
 [[ -n "$la" && -n "$lr" && -n "$lb" && -n "$lj" && -n "$lh" && "$la" -lt "$lr" && "$lr" -lt "$lb" && "$lb" -lt "$lj" && "$lj" -lt "$lh" ]] &&
   ok "deploy-chart.sh takes the lock before it reads the live release, the backup, the migration step and helm upgrade" ||
   bad "deploy-chart.sh: the lock does not cover read, backup, migration and rollout ($la $lr $lb $lj $lh)"
@@ -2613,7 +2685,7 @@ grep -qF 'cargo build --release --locked -p ruum-gateway' "$ROOT/deploy/images/r
   exit 0 ) && ok "RUUM_APP_IMAGE_RE takes the gateway and egress images by digest, nothing else (and the server pattern never takes them)" || bad "RUUM_APP_IMAGE_RE"
 dc="$STG/ops/deploy-chart.sh"
 grep -qF 'ghcr_tag_lookup "nemecec/ruum-$kind" "$commit"' "$dc" && grep -qF 'cosign_verify_provenance "$ref" || die "no valid provenance attestation for $ref"' "$dc" &&
-  grep -qF 'images: { server: $server, edge: $edge, gateway: $gateway, egress: $egress }' "$dc" &&
+  grep -qF 'images: { server: $server, edge: $edge, gateway: $gateway, egress: $egress, runtimeApi: $rtapi }' "$dc" &&
   ok "deploy-chart.sh takes the gateway and egress images from the tag <commit>, checks their provenance and passes them to helm" || bad "deploy-chart.sh does not resolve or check the app runtime images"
 grep -qF 'only one of ruum-gateway and ruum-egress has the tag' "$dc" && ok "deploy-chart.sh stops when only one of the two images exists" || bad "deploy-chart.sh deploys half the app runtime"
 # Review of I-6, 2 and Kimi 5: a lookup error stops the deploy, a release without the app runtime
@@ -2622,7 +2694,7 @@ grep -qF 'not deploying, so a failed lookup never removes the app runtime' "$dc"
   ok "deploy-chart.sh stops on a registry error of the app runtime images (never treats it as 'no image')" || bad "deploy-chart.sh treats a registry error as a commit without the app runtime"
 la="$(grep -nF 'live="$(kubectl -n ruum get configmap ruum-release' "$dc" | head -1 | cut -d: -f1)"
 lg="$(grep -nF 'live_gateway="$(kubectl -n ruum get configmap ruum-release -o jsonpath='"'"'{.data.gateway}'"'"'' "$dc" | head -1 | cut -d: -f1)"
-lh="$(grep -n '^helm upgrade --install' "$dc" | head -1 | cut -d: -f1)"
+lh="$(grep -nE '^[[:space:]]*helm upgrade --install' "$dc" | head -1 | cut -d: -f1)"
 [[ -n "$la" && -n "$lg" && -n "$lh" && "$lg" -gt "$la" && "$lg" -lt "$lh" ]] && grep -qF 'this deploy would delete the gateway and the egress proxy' "$dc" && grep -qF '[[ $rollback != 0 ]] ||' "$dc" &&
   ok "deploy-chart.sh refuses to drop a live app runtime unless it is a rollback (under the lock, before helm)" || bad "deploy-chart.sh can drop the live app runtime ($la $lg $lh)"
 grep -qF 'rev="$(ghcr_revision "$ref")"' "$dc" && grep -qF '[[ "$rev" == "$commit" ]] || die' "$dc" &&
@@ -2982,6 +3054,39 @@ bash "$HERE/one-pod.sh" || bad "one-pod: tests/one-pod.sh failed (above)"
 echo "== runtime API caller network (card RT-GATE)"
 bash "$HERE/runtime-network.sh" --self-test || bad "runtime-network: the self-test of tests/runtime-network.sh failed (above)"
 bash "$HERE/runtime-network.sh" "$STG" || bad "runtime-network: the staging deploy turns the runtime API's caller network check off (above)"
+
+# Card RT-DEPLOY (backlog T-253, T-271, T-272): the runtime API on staging.
+echo "== the runtime API on staging (card RT-DEPLOY)"
+# The key set script: the test vector of RFC 8037 appendix A (x and the RFC 7638 thumbprint),
+# the same values as the server's test the_staging_key_set_script_matches_the_servers_kid.
+jw="$(printf 'nWGxne_9WmC6hEr0kuwsxERJxWl7MmkZcDusAxyuf2A' | bash "$STG/k8s/ed25519-jwks.sh" 2>&1)"
+[[ "$(jq -r '.keys[0].x' <<<"$jw" 2>/dev/null)" == 11qYAYKxCrfVS_7TyWQHOg7hcvPapiMlrwIaaPcHURo &&
+  "$(jq -r '.keys[0].kid' <<<"$jw" 2>/dev/null)" == kPrK_qmxVWaYVA9wwBF6Iuo3vVzz7TxHCTwXBygrS4k &&
+  "$(jq -r '.keys | length' <<<"$jw" 2>/dev/null)" == 1 && "$jw" != *nWGxne* ]] &&
+  ok "k8s/ed25519-jwks.sh: the RFC 8037 vector's x and kid, and no seed in the output" || bad "k8s/ed25519-jwks.sh: wrong key set for the RFC 8037 vector: $jw"
+expect 1 "k8s/ed25519-jwks.sh refuses a seed that is not 32 bytes" bash -c "printf 'c2hvcnQ' | bash '$STG/k8s/ed25519-jwks.sh'"
+grep -qF 'add STG_RUUM_WORKLOAD_TOKEN_KEY "$(rand_b64url 32)"' "$STG/secrets-init.sh" && ok "secrets-init.sh makes the workload token key (no console step)" || bad "secrets-init.sh does not make STG_RUUM_WORKLOAD_TOKEN_KEY"
+grep -qxF 'STG_RUUM_WORKLOAD_TOKEN_KEY' <(bash "$STG/secrets-push.sh" --list) && grep -qE 'required=\(.*' "$STG/secrets-push.sh" &&
+  sed -n '/^required=(/,/)$/p' "$STG/secrets-push.sh" | grep -qF STG_RUUM_WORKLOAD_TOKEN_KEY && ok "secrets-push.sh sends and requires the workload token key" || bad "secrets-push.sh does not require STG_RUUM_WORKLOAD_TOKEN_KEY"
+grep -qF 'secret ruum ruum-workload-token-key' "$STG/k8s/apply.sh" && grep -qF 'create configmap ruum-runtime-api-jwks' "$STG/k8s/apply.sh" &&
+  ok "k8s/apply.sh makes the workload key Secret and the runtime API's public key sets" || bad "k8s/apply.sh misses the workload key Secret or the key set ConfigMap"
+# The core before the runtime API (T-272 point 2): step 3a with the live runtime API's image, then
+# step 3b with this commit's; the live record is read under the lock.
+dc="$STG/ops/deploy-chart.sh"
+l3a="$(grep -nF 'values "$tmp/values-core.json" "$live_rtapi"' "$dc" | cut -d: -f1)"
+l3a2="$(grep -nF 'rollout "$tmp/values-core.json" "the core"' "$dc" | cut -d: -f1)"
+l3b="$(grep -nF 'values "$tmp/values.json" "$gateway"' "$dc" | cut -d: -f1)"
+lrd="$(grep -nF "live_rtapi=\"\$(kubectl -n ruum get configmap ruum-release -o jsonpath='{.data.runtimeApi}'" "$dc" | cut -d: -f1)"
+llk="$(grep -nF 'ruum_lock_acquire "$holder"' "$dc" | head -1 | cut -d: -f1)"
+[[ -n "$l3a" && -n "$l3a2" && -n "$l3b" && -n "$lrd" && -n "$llk" && "$llk" -lt "$lrd" && "$lrd" -lt "$l3a" && "$l3a" -lt "$l3a2" && "$l3a2" -lt "$l3b" ]] &&
+  ok "deploy-chart.sh rolls out the core (with the live runtime API) before the new runtime API, under the lock" || bad "deploy-chart.sh does not roll out the core first ($llk $lrd $l3a $l3a2 $l3b)"
+grep -qF 'lost the deploy lock after the core' "$dc" && ok "deploy-chart.sh renews the lock between the two steps" || bad "deploy-chart.sh does not renew the lock between the core and the runtime API"
+# The real-cluster checks: syntax, and the release needs their success line (fail closed).
+expect 0 "ops/runtime-api-check.sh parses" bash -n "$STG/ops/runtime-api-check.sh"
+grep -qF 'ops/runtime-api-check.sh' "$STG/status.sh" && grep -qF "'^runtime-api-check: all checks passed\$'" "$STG/release.sh" &&
+  ok "status.sh --checks runs ops/runtime-api-check.sh and release.sh needs its success line" || bad "the release does not run or require the runtime API check"
+grep -qF 'check runtime-api "$out" "$T_SERVER_INT" open' "$STG/ops/netpol-probe.sh" && grep -qF 'for t in "$S_INT" "$S_SRV_POD" "$S_GW"; do check sandbox "$out" "$t" closed; done' "$STG/ops/netpol-probe.sh" &&
+  ok "the netpol probe checks that sandboxes never reach 8493 and that the runtime API does" || bad "the netpol probe misses the runtime API paths"
 
 if [[ $failed == 0 ]]; then echo "staging tests: all passed"; else echo "staging tests: FAILED"; fi
 exit "$failed"

@@ -512,6 +512,18 @@ pub fn kube_driver(
             },
         );
     }
+    // The internal gateway at `ruum.internal` (card RT-DEPLOY, backlog T-253): the runtime API's
+    // Service. Sandboxes have no DNS, so the driver writes its address into their /etc/hosts.
+    if let Some((host, port)) = &k.internal_gateway {
+        cfg.routes.insert(
+            Route::InternalGateway,
+            SharedService {
+                address: host.clone(),
+                alias: "ruum.internal".to_owned(),
+                port: *port,
+            },
+        );
+    }
     let egress: Arc<dyn EgressRegistry> = match (&k.egress_control, &k.egress_control_token_file) {
         (Some(control), Some(file)) => {
             let token = std::fs::read_to_string(file)
@@ -1482,6 +1494,36 @@ mod workload_token_tests {
         assert_eq!(written, issuer.jwks());
         std::fs::write(&key, "short").unwrap();
         assert!(workload_tokens("https://ruum.localhost", &settings).is_err());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The staging deploy derives the runtime API's key sets from the seeds in a shell script
+    /// (`deploy/staging/k8s/ed25519-jwks.sh`, card RT-DEPLOY). Its `x` and `kid` for the test
+    /// vector of RFC 8037 appendix A must be the server's, or the runtime API never finds the
+    /// key a token names. `deploy/staging/tests/run.sh` checks the script with the same vector.
+    #[test]
+    fn the_staging_key_set_script_matches_the_servers_kid() {
+        let dir = std::env::temp_dir().join(format!(
+            "ruum-rtdeploy-{}-{}",
+            std::process::id(),
+            ruum_core::TenantId::new()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let key = dir.join("workload.key");
+        std::fs::write(&key, "nWGxne_9WmC6hEr0kuwsxERJxWl7MmkZcDusAxyuf2A\n").unwrap();
+        let settings = WorkloadTokenSettings {
+            key_file: Some(key),
+            jwks_file: None,
+            app_user_key_file: None,
+        };
+        let issuer = workload_tokens("https://ruum.localhost", &settings)
+            .unwrap()
+            .unwrap();
+        assert_eq!(issuer.kid(), "kPrK_qmxVWaYVA9wwBF6Iuo3vVzz7TxHCTwXBygrS4k");
+        assert_eq!(
+            issuer.jwks()["keys"][0]["x"],
+            "11qYAYKxCrfVS_7TyWQHOg7hcvPapiMlrwIaaPcHURo"
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

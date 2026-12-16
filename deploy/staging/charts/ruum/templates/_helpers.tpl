@@ -24,6 +24,14 @@ securityContext:
 {{- end -}}
 {{ $ref }}
 {{- end }}
+{{- /* ruum.runtimeApi: "true" when the runtime API renders (card RT-DEPLOY, backlog T-253): the
+       app runtime, the Kubernetes runtime driver and runtimeApi.enabled. Then ruum-server gets
+       the workload key and the gateway's user-token key and writes the runtime API's Service
+       into the sandboxes' /etc/hosts as ruum.internal. The Deployment itself renders only with
+       images.runtimeApi (ops/deploy-chart.sh: the core first, then the runtime API). */ -}}
+{{- define "ruum.runtimeApi" -}}
+{{- if and (include "ruum.apps" .) .Values.runtime.kubernetes .Values.runtimeApi.enabled }}true{{- end }}
+{{- end }}
 {{- /* ruum.apps: "true" when the app runtime renders (both images set); fails when only one is. */ -}}
 {{- define "ruum.apps" -}}
 {{- $g := .Values.images.gateway }}{{- $e := .Values.images.egress }}

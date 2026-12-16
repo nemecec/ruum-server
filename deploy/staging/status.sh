@@ -3,7 +3,8 @@
 #
 #   deploy/staging/status.sh            resources by label and their monthly price, nodes, pods,
 #                                       backups, deployed commit
-#   deploy/staging/status.sh --checks   also the smoke checks (ops/smoke.sh, ops/smoke-apps.sh),
+#   deploy/staging/status.sh --checks   also the smoke checks (ops/smoke.sh, ops/smoke-apps.sh,
+#                                       ops/runtime-api-check.sh of card RT-DEPLOY),
 #                                       Zitadel drift, the object storage check (ruum-server
 #                                       storage-check in the server pod: writes, reads back and
 #                                       deletes one blob and one static file of a random tenant)
@@ -34,4 +35,11 @@ if [[ "${1:-}" == --checks ]]; then
   # deploy, per message kind, read with the observer's kubeconfig through the admin tunnel.
   bash "$STG_HERE/tool.sh" env RUUM_STAGING_ERRORS_MAX="${RUUM_STAGING_ERRORS_MAX:-10}" \
     bash "$STG_HERE/ops/error-log-check.sh" || true
+  # The runtime API on the real cluster (card RT-DEPLOY): one issuer, a sandbox's own request
+  # passes, a copied token from another pod is refused, no path between sandboxes, and (with
+  # the two test apps) an app calls a bound API through ruum.internal. Host names only.
+  rtapi_setting() { grep -E "^$1=" "${RUUM_SECRETS_FILE:-$HOME/.config/ruum/secrets.env}" 2>/dev/null | tail -n 1 | cut -d= -f2- || true; }
+  bash "$STG_HERE/tool.sh" env RUUM_RTAPI_HOST="$(rtapi_setting STG_SMOKE_NODE22_HOST)" \
+    RUUM_RTAPI_CALLER_HOST="$(rtapi_setting STG_SMOKE_RTAPI_CALLER_HOST)" \
+    bash "$STG_HERE/ops/runtime-api-check.sh" || true
 fi
