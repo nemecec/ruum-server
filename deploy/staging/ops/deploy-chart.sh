@@ -276,10 +276,13 @@ echo "==> migrations are up to date; rolling update" >&2
 ruum_lock_renew "$holder" || die "lost the deploy lock after the migration step; not rolling out (run deploy.sh again)"
 
 # 3. The values as JSON (valid YAML), built by jq from validated strings. values <file> <runtime API
-# image>: the runtime API's image is a step of its own (below).
+# image> [<step>]: the runtime API's image is a step of its own (below). deployStep marks the
+# revision of a step 3a (a half-changed pair, never a target of restore_revision); a full
+# release sets it empty (--reset-then-reuse-values would keep it otherwise). The chart reads no
+# such value.
 values() {
-  jq -n --arg server "$server" --arg edge "$edge" --arg gateway "$gateway" --arg egress "$egress" --arg rtapi "$2" --arg supervisor "$supervisor" --arg commit "$commit" --arg previous "$previous_value" --arg acme "$acme" --arg email "$acme_email" '
-    { images: { server: $server, edge: $edge, gateway: $gateway, egress: $egress, runtimeApi: $rtapi }, runtime: { supervisorImage: $supervisor }, commit: $commit, previousCommit: $previous }
+  jq -n --arg server "$server" --arg edge "$edge" --arg gateway "$gateway" --arg egress "$egress" --arg rtapi "$2" --arg step "${3:-}" --arg supervisor "$supervisor" --arg commit "$commit" --arg previous "$previous_value" --arg acme "$acme" --arg email "$acme_email" '
+    { images: { server: $server, edge: $edge, gateway: $gateway, egress: $egress, runtimeApi: $rtapi }, runtime: { supervisorImage: $supervisor }, commit: $commit, previousCommit: $previous, deployStep: $step }
     + (if $acme != "" then { acme: ({ issuer: $acme } + (if $email != "" then { email: $email } else {} end)) } else {} end)
   ' >"$1"
 }
@@ -312,15 +315,17 @@ rollout() {
   }
 }
 
-# restore_revision: the revision a failed step 3b goes back to. The newest deployed or superseded
-# revision whose commit is not this one: the release before this deploy, also when an earlier
-# try of this deploy stopped after its step 3a (a lost lock, a crash), whose revision then holds
-# the half-changed pair (Kimi review of RT-DEPLOY, 7). "first" when the release does not exist
-# yet, or its last 20 revisions are all this commit (a first install that stopped after step 3a).
-# Any read error stops before step 3a (Kimi review 2): the caller exits on status 1.
+# restore_revision: the revision a failed step 3b goes back to: the newest deployed or superseded
+# revision that is a full release, not the revision of a step 3a (its values have deployStep
+# set; helm's own rollback to it copies the mark). So an earlier try that stopped after step 3a
+# (a lost lock, a crash), of this commit or another one, is never the target (Kimi review of
+# RT-DEPLOY 7, and its re-check 1). "first" only when the release does not exist, or when its
+# whole history from revision 1 holds step 3a revisions only (a first install that stopped
+# after step 3a). Anything else without a full release, and any read error, stops before step
+# 3a (Kimi review 2): the caller exits on status 1.
 restore_revision() {
-  local hist revs rev c
-  if ! hist="$(helm history ruum --namespace ruum --max 20 -o json 2>"$tmp/history.err")"; then
+  local hist revs rev step
+  if ! hist="$(helm history ruum --namespace ruum --max 256 -o json 2>"$tmp/history.err")"; then
     grep -qF 'release: not found' "$tmp/history.err" && { echo first; return 0; }
     die "cannot read helm history ruum ($(head -c 300 "$tmp/history.err")); not deploying"
   fi
@@ -329,11 +334,12 @@ restore_revision() {
   [[ -n "$revs" ]] || die "helm history ruum gave no deployed revision; not deploying"
   for rev in $revs; do
     [[ "$rev" =~ ^[0-9]+$ ]] || die "helm history ruum gave an odd revision; not deploying"
-    c="$(helm get values ruum --namespace ruum --revision "$rev" -o json 2>/dev/null | jq -r '.commit // empty')" ||
+    step="$(helm get values ruum --namespace ruum --revision "$rev" -o json 2>/dev/null | jq -r 'if type == "object" then (.deployStep // "") else error end')" ||
       die "cannot read the values of revision $rev of ruum; not deploying"
-    [[ "$c" == "$commit" ]] || { echo "$rev"; return 0; }
+    [[ -n "$step" ]] || { echo "$rev"; return 0; }
   done
-  echo first
+  [[ "$(jq -r '[.[].revision] | min' <<<"$hist" 2>/dev/null)" == 1 ]] && { echo first; return 0; }
+  die "no full release in the helm history of ruum (only step 3a revisions, and the history does not reach revision 1); look at helm history ruum; not deploying"
 }
 
 # The runtime API and the core in two steps (card RT-DEPLOY, backlog T-272): a new runtime API
@@ -352,7 +358,7 @@ if [[ "$live_rtapi" != "$rtapi" ]]; then
   restore="$(restore_revision)" || exit 1
   if [[ $rollback == 0 ]]; then
     echo "==> step 3a: the core first, next to the live runtime API (${live_rtapi:-none yet})" >&2
-    values "$tmp/values-core.json" "$live_rtapi"
+    values "$tmp/values-core.json" "$live_rtapi" core-first
     rollout "$tmp/values-core.json" "the core"
     between="the new core runs next to the old runtime API (${live_rtapi:-none}), ruum-release names this commit with runtimeApi still the old image"
   else
@@ -360,7 +366,7 @@ if [[ "$live_rtapi" != "$rtapi" ]]; then
     helm get values ruum --namespace ruum -o json >"$tmp/values-live.json" 2>/dev/null &&
       jq -e '.images.server | type == "string" and . != ""' "$tmp/values-live.json" >/dev/null 2>&1 ||
       die "cannot read the live release's values (helm get values ruum); not rolling back"
-    jq --arg rtapi "$rtapi" '.images.runtimeApi = $rtapi' "$tmp/values-live.json" >"$tmp/values-rtapi.json"
+    jq --arg rtapi "$rtapi" '.images.runtimeApi = $rtapi | .deployStep = "runtime-api-first"' "$tmp/values-live.json" >"$tmp/values-rtapi.json"
     rollout "$tmp/values-rtapi.json" "the runtime API of $commit"
     between="the live core runs next to the runtime API of $commit (${rtapi:-none}), ruum-release still names the live commit"
   fi

@@ -1103,8 +1103,9 @@ driver writes the address of the Service `ruum-runtime-api` (port 80, the pod's 
 the Kubernetes driver; `runtimeApi.enabled: false` and a deploy turn it off (calls then fail
 closed in the sandboxes), but then the release checks fail (`ops/runtime-api-check.sh` and the
 netpol probe want the runtime API whenever the app runtime runs). A failed step 3b of the deploy
-goes back to the newest deployed helm revision of another commit: the release before the deploy,
-also when an earlier try stopped after step 3a. The `ruum-gateway` image says that it holds the
+goes back to the newest deployed helm revision of a full release: the values of a step 3a carry
+`deployStep`, so a revision of an earlier try that stopped after step 3a (of any commit) is never
+the target. The `ruum-gateway` image says that it holds the
 runtime API in its label `space.ruum.runtime-api`; an image without it (a commit from before
 RT-DEPLOY) runs none, and `ops/deploy-chart.sh` lets such a commit replace a live runtime API only
 on a rollback. After a rollback to such a release the checks say so (no runtime API image in

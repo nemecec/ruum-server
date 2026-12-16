@@ -139,7 +139,9 @@ NOPROXY='unset HTTP_PROXY HTTPS_PROXY http_proxy https_proxy NODE_USE_ENV_PROXY'
 
 # The app of a host, from the platform database (review of RT-DEPLOY, 3): the only trust anchor
 # for which sandbox this check touches. app_of <host>: "<tenant> <app>" (two UUIDs) of the live
-# app the gateway routes the host to, or empty. Only validated slugs go into SQL.
+# app the gateway routes the host to, or empty: the gateway's own lookup function
+# ruum_app_host_lookup (migration 0013), so the rule cannot drift (Kimi re-check 3). Only
+# validated slugs go into SQL.
 UUID_RE='[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}'
 SLUG_RE='^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$'
 APPS_DOMAIN="$(envof ruum-server server RUUM_APPS_DOMAIN)"
@@ -151,7 +153,7 @@ app_of() {
   a="${rest%%.*}" t="${rest#*.}"
   [[ "$a" =~ $SLUG_RE && "$t" =~ $SLUG_RE ]] || return 0
   out="$(kubectl -n "$DATA_NS" exec "$primary" -c postgres -- psql -U postgres -d ruum -tAX -c \
-    "select a.tenant_id || ' ' || a.node_id from tenant_app_settings s join apps a on a.tenant_id = s.tenant_id and a.slug = '$a' join nodes n on n.tenant_id = a.tenant_id and n.id = a.node_id and n.trashed_at is null where s.slug = '$t' and a.live_deployment_id is not null" 2>/dev/null)"
+    "select tenant_id || ' ' || app_id from ruum_app_host_lookup('$t', '$a')" 2>/dev/null)"
   [[ "$out" =~ ^$UUID_RE\ $UUID_RE$ ]] && echo "$out"
 }
 # pod_of <tenant> <app>: the name of the one running, ready live pod with exactly those driver
@@ -236,12 +238,14 @@ else
   fail "the copied token from another pod answered '${answer:-nothing}', want 'status 401' (the stand-in's output had $(wc -l <<<"$out" | tr -d ' ') lines)"
 fi
 # The 401 must be the peer check's: the runtime API logs runtime_peer_refused with the address.
+# The last grep reads the whole stream (no -q): with pipefail, an early exit would break the
+# pipe of kubectl logs and turn a found line into a failure (Kimi re-check 2).
 peer_logged=0
 if [[ "$standin_ip" =~ ^[0-9]{1,3}(\.[0-9]{1,3}){3}$ ]]; then
   ip_re="${standin_ip//./\\.}"
   for _ in 1 2 3 4 5 6; do
     if kubectl -n ruum logs -l app=ruum-runtime-api --since-time="$since" --tail=-1 --prefix=false 2>/dev/null |
-      grep -F 'runtime_peer_refused' | grep -qE "peer[\":= ]+$ip_re([^0-9.]|\$)"; then
+      grep -F 'runtime_peer_refused' | grep -E "peer[\":= ]+$ip_re([^0-9.]|\$)" >/dev/null; then
       peer_logged=1; break
     fi
     sleep 2

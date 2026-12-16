@@ -56,8 +56,8 @@ case "$a" in
   "-n ruum get service ruum-runtime-api -o jsonpath={.spec.clusterIP}") echo 10.96.0.50 ;;
   "-n data get cluster pg -o jsonpath={.status.currentPrimary}") echo pg-1 ;;
   "-n data exec pg-1 -c postgres -- psql "*)
-    [[ "$a" == *"a.slug = 'node22'"*"s.slug = 'team'"* ]] && echo "$FAKE_T $FAKE_A"
-    [[ "$a" == *"a.slug = 'rtdeploy-caller'"*"s.slug = 'team'"* ]] && echo "$FAKE_T $FAKE_C"
+    [[ "$a" == *"from ruum_app_host_lookup('team', 'node22')"* ]] && echo "$FAKE_T $FAKE_A"
+    [[ "$a" == *"from ruum_app_host_lookup('team', 'rtdeploy-caller')"* ]] && echo "$FAKE_T $FAKE_C"
     exit 0 ;;
   "-n ruum-apps get pods -l ruum.managed=ruum-runtime,ruum.tenant=$FAKE_T,ruum.app=$FAKE_C,"*) printf '{"items":[%s]}' "$(cat "$F/caller-pod")" ;;
   "-n ruum-apps get pods -l ruum.managed=ruum-runtime,ruum.tenant="*) cat "$F/pods" ;;
@@ -126,6 +126,9 @@ reset; rc=0
 out="$(PATH="$TMP/bin:$PATH" FAKE_STATE="$F" FAKE_T="$T" FAKE_A="$A" FAKE_C="$C" FAKE_TOKEN="$TOKEN" FAKE_IMG="$IMG" RUUM_RTAPI_HOST="x';drop.team.apps.ruum.test" RUUM_RTAPI_WAKE_WAIT=5 bash "$CHECK" 2>&1)" || rc=$?
 [[ $rc == 1 ]] && ! grep -q "psql" "$F/calls" && ok "rtapi-check: a host that is not two slugs never reaches SQL" || bad "rtapi-check odd host: $rc $(cat "$F/calls")"
 
+# A long log after the match (Kimi re-check 2): the line still counts under pipefail.
+reset; { cat "$F/rt-log"; for _ in $(seq 1 20000); do echo "2026-12-16T10:00:02Z WARN ruum::security: event=\"runtime_peer_refused\" reason=\"peer\" peer=10.2.0.9 (another refused request, after the match)"; done; } >"$F/rt-log.big"; mv "$F/rt-log.big" "$F/rt-log"; run
+[[ $rc == 0 && "$out" == *"logged runtime_peer_refused for the stand-in's address 10.1.0.77"* ]] && ok "rtapi-check: the peer-refused line is found in a long log (no broken pipe under pipefail)" || bad "rtapi-check long log: $rc $out"
 reset; touch "$F/token-fail"; run
 [[ $rc == 1 && "$out" == *"the token copy to the stand-in failed"* ]] && ok "rtapi-check: a failed token read fails (never the 401 of an empty token)" || bad "rtapi-check token fail: $rc $out"
 reset; touch "$F/token-empty"; run
