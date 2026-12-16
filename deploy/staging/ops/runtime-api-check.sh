@@ -167,7 +167,14 @@ pod_of() {
     | if length == 0 then "" elif length > 1 then "MANY" else .[0].metadata.name end' <<<"$json" 2>/dev/null || echo ERR
 }
 
-# 2. The sandbox's own address.
+# 2. The sandbox's own address. It needs a running node22 sandbox, so it waits for the same switch
+#    as ops/smoke-apps.sh: while node22 apps are off on staging (decision 0008-5) there is no
+#    sandbox to prove the gate with, and the rest is BLOCKED, not failed.
+if [[ "${RUUM_STAGING_SMOKE_NODE22_READY:-}" != 1 ]]; then
+  blocked "sandbox checks: node22 apps are off on staging (decision 0008-5; README \"node22 apps on staging\", then RUUM_STAGING_SMOKE_NODE22_READY=1): the runtime API is deployed but its sandbox gate is unproven on the cluster"
+  binding=blocked
+  finish
+fi
 if [[ -z "$HOST" ]]; then
   fail "no public node22 app to test with (RUUM_RTAPI_HOST; status.sh takes STG_SMOKE_NODE22_HOST): the runtime API is deployed but unproven"
   finish

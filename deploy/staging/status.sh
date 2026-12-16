@@ -39,7 +39,7 @@ if [[ "${1:-}" == --checks ]]; then
   # passes, a copied token from another pod is refused, no path between sandboxes, and (with
   # the two test apps) an app calls a bound API through ruum.internal. Host names only.
   rtapi_setting() { grep -E "^$1=" "${RUUM_SECRETS_FILE:-$HOME/.config/ruum/secrets.env}" 2>/dev/null | tail -n 1 | cut -d= -f2- || true; }
-  bash "$STG_HERE/tool.sh" env RUUM_RTAPI_HOST="$(rtapi_setting STG_SMOKE_NODE22_HOST)" \
+  bash "$STG_HERE/tool.sh" env RUUM_STAGING_SMOKE_NODE22_READY="${RUUM_STAGING_SMOKE_NODE22_READY:-}" RUUM_RTAPI_HOST="$(rtapi_setting STG_SMOKE_NODE22_HOST)" \
     RUUM_RTAPI_CALLER_HOST="$(rtapi_setting STG_SMOKE_RTAPI_CALLER_HOST)" \
     bash "$STG_HERE/ops/runtime-api-check.sh" || true
 fi

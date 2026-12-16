@@ -104,9 +104,18 @@ reset() {
 run() { # [caller host]
   rc=0
   out="$(PATH="$TMP/bin:$PATH" FAKE_STATE="$F" FAKE_T="$T" FAKE_A="$A" FAKE_C="$C" FAKE_TOKEN="$TOKEN" FAKE_IMG="$IMG" \
-    RUUM_RTAPI_HOST=node22.team.apps.ruum.test RUUM_RTAPI_CALLER_HOST="${1:-}" RUUM_RTAPI_WAKE_WAIT=5 bash "$CHECK" 2>&1)" || rc=$?
+    RUUM_RTAPI_HOST=node22.team.apps.ruum.test RUUM_RTAPI_CALLER_HOST="${1:-}" RUUM_RTAPI_WAKE_WAIT=5 RUUM_STAGING_SMOKE_NODE22_READY=1 bash "$CHECK" 2>&1)" || rc=$?
   [[ "$out" != *"$TOKEN"* ]] || bad "rtapi-check: the token is in the output"
 }
+
+# node22 apps off on staging (decision 0008-5): the sandbox part is BLOCKED, not failed, and it
+# reads no token and lists no app pod.
+reset; rc=0
+out="$(PATH="$TMP/bin:$PATH" FAKE_STATE="$F" FAKE_T="$T" FAKE_A="$A" FAKE_C="$C" FAKE_TOKEN="$TOKEN" FAKE_IMG="$IMG" \
+  RUUM_RTAPI_HOST=node22.team.apps.ruum.test RUUM_RTAPI_WAKE_WAIT=5 RUUM_STAGING_SMOKE_NODE22_READY= bash "$CHECK" 2>&1)" || rc=$?
+[[ $rc == 0 && "$out" == *"BLOCKED sandbox checks: node22 apps are off on staging"* && "$out" == *"runtime-api-check: all checks passed (binding path BLOCKED)"* ]] &&
+  ! grep -q "ruum.managed=ruum-runtime" "$F/calls" && [[ ! -s "$F/token-read" ]] &&
+  ok "rtapi-check: with node22 apps off the sandbox part is BLOCKED and touches no app pod" || bad "rtapi-check node22 off: $rc $out"
 
 reset; run
 [[ $rc == 0 && "$out" == *"runtime-api-check: all checks passed (binding path BLOCKED)"* ]] && ok "rtapi-check: the good case passes (binding path BLOCKED without a caller)" || bad "rtapi-check good: $rc $out"
@@ -120,10 +129,10 @@ reset; printf '{"items":[%s]}' "$(pod ruum-i-other-1 "$O" "$O")" >"$F/pods"; run
 reset; printf '{"items":[%s,%s]}' "$(pod ruum-i-smoke-1 "$T" "$A")" "$(pod ruum-i-smoke-2 "$T" "$A")" >"$F/pods"; run
 [[ $rc == 1 && "$out" == *"more than one running sandbox pod"* ]] && ok "rtapi-check: two pods of the app: FAIL" || bad "rtapi-check two pods: $rc $out"
 reset; rc=0
-out="$(PATH="$TMP/bin:$PATH" FAKE_STATE="$F" FAKE_T="$T" FAKE_A="$A" FAKE_C="$C" FAKE_TOKEN="$TOKEN" FAKE_IMG="$IMG" RUUM_RTAPI_HOST=unknown.team.apps.ruum.test RUUM_RTAPI_WAKE_WAIT=5 bash "$CHECK" 2>&1)" || rc=$?
+out="$(PATH="$TMP/bin:$PATH" FAKE_STATE="$F" FAKE_T="$T" FAKE_A="$A" FAKE_C="$C" FAKE_TOKEN="$TOKEN" FAKE_IMG="$IMG" RUUM_RTAPI_HOST=unknown.team.apps.ruum.test RUUM_RTAPI_WAKE_WAIT=5 RUUM_STAGING_SMOKE_NODE22_READY=1 bash "$CHECK" 2>&1)" || rc=$?
 [[ $rc == 1 && "$out" == *"the platform database names no live app for unknown.team.apps.ruum.test"* ]] && ok "rtapi-check: a host the database does not know: FAIL" || bad "rtapi-check unknown host: $rc $out"
 reset; rc=0
-out="$(PATH="$TMP/bin:$PATH" FAKE_STATE="$F" FAKE_T="$T" FAKE_A="$A" FAKE_C="$C" FAKE_TOKEN="$TOKEN" FAKE_IMG="$IMG" RUUM_RTAPI_HOST="x';drop.team.apps.ruum.test" RUUM_RTAPI_WAKE_WAIT=5 bash "$CHECK" 2>&1)" || rc=$?
+out="$(PATH="$TMP/bin:$PATH" FAKE_STATE="$F" FAKE_T="$T" FAKE_A="$A" FAKE_C="$C" FAKE_TOKEN="$TOKEN" FAKE_IMG="$IMG" RUUM_RTAPI_HOST="x';drop.team.apps.ruum.test" RUUM_RTAPI_WAKE_WAIT=5 RUUM_STAGING_SMOKE_NODE22_READY=1 bash "$CHECK" 2>&1)" || rc=$?
 [[ $rc == 1 ]] && ! grep -q "psql" "$F/calls" && ok "rtapi-check: a host that is not two slugs never reaches SQL" || bad "rtapi-check odd host: $rc $(cat "$F/calls")"
 
 # A long log after the match (Kimi re-check 2): the line still counts under pipefail.
