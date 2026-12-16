@@ -31,8 +31,10 @@
 #      error);
 #   8. deploy.sh <sha> --acme zerossl;
 #   9. status.sh --checks (it exits 0 also when a check fails, so a FAIL line in its output fails
-#      this step, and so does a missing success line of ops/smoke.sh, ops/smoke-apps.sh or
-#      ops/error-log-check.sh: a check that crashed prints no FAIL line); status.sh --netpol;
+#      this step, and so does a missing success line of ops/smoke.sh, ops/smoke-apps.sh,
+#      ops/error-log-check.sh or ops/runtime-api-check.sh (card RT-DEPLOY: the runtime API on
+#      the real cluster; a probe that fails fails the release): a check that crashed prints no
+#      FAIL line); status.sh --netpol;
 #      tool.sh bash deploy/staging/ops/rbac-check.sh live. The netpol probe's exit 2 (paths
 #      without an answer after its retries: the admin tunnel or the API) is named as an
 #      infrastructure error, not a policy failure; it stops the release too (card REL-2).
@@ -604,7 +606,7 @@ fails="$(grep -E '(^|[[:space:]])FAIL' "$out")" || rc=$?
 # A check that crashed (an unbound variable, a missing tool, error-log-check's exit 2, tool.sh
 # without its container) prints no FAIL line: each check must also print its success line.
 for want in '^smoke: all checks passed$' '^smoke-apps: all checks passed$' \
-  '^[[:space:]]*PASS: [0-9]+ ERROR lines since the last deploy'; do
+  '^[[:space:]]*PASS: [0-9]+ ERROR lines since the last deploy' '^runtime-api-check: all checks passed$'; do
   rc=0
   grep -Eq -- "$want" < <(tr -d '\r' <"$out") || rc=$?
   [[ $rc == 0 || $rc == 1 ]] || die "cannot read the output of status.sh --checks: $out"

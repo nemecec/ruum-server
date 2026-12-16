@@ -64,4 +64,7 @@ add STG_RUUM_LOCAL_KEK "$(openssl rand -base64 32 | tr -d '\n')"
 # The cluster registry (card I6-13): the nodes' pull and the builder's push password.
 add STG_REGISTRY_PULL_PASSWORD "$(rand_alnum 40)"
 add STG_REGISTRY_PUSH_PASSWORD "$(rand_alnum 40)"
+# The workload token key of ruum-server (card RT-DEPLOY): an Ed25519 seed, 32 bytes, base64url.
+# The runtime API checks workload and delegated tokens with its public key (k8s/apply.sh).
+add STG_RUUM_WORKLOAD_TOKEN_KEY "$(rand_b64url 32)"
 echo "secrets-init: done (names only above; keep a copy of TOFU_STATE_PASSPHRASE in the password manager)"

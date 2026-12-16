@@ -1,0 +1,121 @@
+{{- if include "ruum.runtimeApi" . }}
+# The runtime API (card RT-DEPLOY, backlog T-253 with T-272; crates/ruum-runtime-api, card R-3,
+# the caller network gate RT-GATE): the runtime operations, issueBindingToken and the internal
+# gateway of app-to-app calls, at ruum.internal (and <binding>.<api>.ruum.internal) inside the
+# sandboxes. The runtime driver writes this Service's address into each sandbox's /etc/hosts
+# (RUUM_KUBE_INTERNAL_GATEWAY of ruum-server; sandboxes have no DNS).
+# - The binary comes from the ruum-gateway image (deploy/images/ruum-gateway.Dockerfile).
+# - It holds no private key: the public key sets of workload tokens and of the gateway's user
+#   tokens are the ConfigMap ruum-runtime-api-jwks (k8s/apply.sh, from the seeds).
+# - The caller network check is on (RUUM_RUNTIME_CALLER_NETWORK, the literal core; checked by
+#   tests/runtime-network.sh): a token works only from the sandbox it was issued to, by the
+#   TCP peer address. Kube-proxy DNATs a ClusterIP connection from a pod without SNAT, so the
+#   runtime API sees the sandbox's own pod address (ops/runtime-api-check.sh proves it on the
+#   cluster).
+# - Network policy (charts/platform networkpolicies.yaml): only ruum-apps reaches it, on 8495;
+#   it reaches the core's internal listener (8493), the sandboxes and DNS, nothing else.
+# - The Deployment renders only with images.runtimeApi: ops/deploy-chart.sh rolls out the core
+#   first, then this (backlog T-272).
+{{- $pause := int .Values.runtimeApi.preStopSeconds }}
+{{- if lt (int .Values.runtimeApi.replicas) 2 }}
+{{- fail "runtimeApi.replicas must be at least 2 (design 12.7)" }}
+{{- end }}
+apiVersion: v1
+kind: Service
+metadata:
+  name: ruum-runtime-api
+  namespace: ruum
+spec:
+  selector: { app: ruum-runtime-api }
+  ports:
+    - { name: runtime, port: 80, targetPort: runtime }
+{{- if .Values.images.runtimeApi }}
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: ruum-runtime-api
+  namespace: ruum
+  labels: { app: ruum-runtime-api }
+  annotations:
+    ruum.space/commit: {{ .Values.commit | quote }}
+spec:
+  replicas: {{ .Values.runtimeApi.replicas }}
+  strategy:
+    type: RollingUpdate
+    rollingUpdate:
+      maxSurge: 1
+      maxUnavailable: 0
+  minReadySeconds: 5
+  selector:
+    matchLabels: { app: ruum-runtime-api }
+  template:
+    metadata:
+      labels: { app: ruum-runtime-api }
+      annotations:
+        ruum.space/commit: {{ .Values.commit | quote }}
+    spec:
+      automountServiceAccountToken: false
+      serviceAccountName: default
+      enableServiceLinks: false
+      terminationGracePeriodSeconds: {{ add $pause 30 }}
+      topologySpreadConstraints:
+        - maxSkew: 1
+          topologyKey: kubernetes.io/hostname
+          whenUnsatisfiable: ScheduleAnyway
+          labelSelector:
+            matchLabels: { app: ruum-runtime-api }
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 65532
+        runAsGroup: 65532
+        fsGroup: 65532
+        seccompProfile: { type: RuntimeDefault }
+      containers:
+        - name: runtime-api
+          image: {{ include "ruum.appImage" (list "gateway" .Values.images.runtimeApi) }}
+          command: ["/app/ruum-runtime-api"]
+          env:
+            - { name: RUST_LOG, value: "info" }
+            - { name: RUUM_RUNTIME_BIND, value: "0.0.0.0:8495" }
+            # The iss of every token: the core's RUUM_PUBLIC_URL, the gateway's RUUM_GATEWAY_ISSUER.
+            - { name: RUUM_RUNTIME_ISSUER, value: "https://{{ .Values.hosts.public }}" }
+            - { name: RUUM_RUNTIME_INTERNAL_HOST, value: ruum.internal }
+            - { name: RUUM_RUNTIME_INTERNAL_URL, value: "http://ruum-server-internal.ruum.svc.cluster.local:8493" }
+            - { name: RUUM_RUNTIME_WORKLOAD_JWKS_FILE, value: /keys/workload.json }
+            - { name: RUUM_RUNTIME_USER_JWKS_FILE, value: /keys/user.json }
+            # Card RT-GATE: never another value here (tests/runtime-network.sh).
+            - { name: RUUM_RUNTIME_CALLER_NETWORK, value: core }
+          ports:
+            - { name: runtime, containerPort: 8495 }
+          readinessProbe:
+            tcpSocket: { port: runtime }
+            periodSeconds: 5
+            failureThreshold: 2
+          livenessProbe:
+            tcpSocket: { port: runtime }
+            periodSeconds: 30
+            failureThreshold: 5
+          lifecycle:
+            preStop:
+              sleep: { seconds: {{ $pause }} }
+          resources:
+            {{- toYaml .Values.runtimeApi.resources | nindent 12 }}
+          {{- include "ruum.restricted" . | nindent 10 }}
+          volumeMounts:
+            - { name: keys, mountPath: /keys, readOnly: true }
+      volumes:
+        - name: keys
+          configMap: { name: ruum-runtime-api-jwks, items: [{ key: workload.json, path: workload.json }, { key: user.json, path: user.json }] }
+---
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata:
+  name: ruum-runtime-api
+  namespace: ruum
+spec:
+  minAvailable: 1
+  selector:
+    matchLabels: { app: ruum-runtime-api }
+{{- end }}
+{{- end }}

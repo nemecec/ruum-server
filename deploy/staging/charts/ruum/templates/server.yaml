@@ -28,6 +28,8 @@
        without the app runtime has neither); with the app runtime and the driver off it is
        refused. */}}
 {{- $builder := and $kube .Values.runtime.builder }}
+{{- /* The runtime API (card RT-DEPLOY). */}}
+{{- $rtapi := include "ruum.runtimeApi" . }}
 {{- if and .Values.runtime.builder (include "ruum.apps" .) (not .Values.runtime.kubernetes) }}
 {{- fail "runtime.builder needs runtime.kubernetes (the images it builds run there)" }}
 {{- end }}
@@ -215,6 +217,18 @@ spec:
             # TLS with the certificate derived from the record key, pinned by each supervisor
             # (backlog I620-2), or plain HTTP over encrypted node traffic.
             - { name: RUUM_KUBE_SUPERVISOR_NETWORK, value: {{ .Values.runtime.supervisorNetwork | quote }} }
+            {{- if $rtapi }}
+            # The runtime API (card RT-DEPLOY, backlog T-253): the workload token key (Secret
+            # ruum-workload-token-key, k8s/apply.sh) and the gateway's user-token key (the core
+            # signs the Ruum-User of internal calls with it; Secret ruum-gateway, key token-key
+            # only), both files. The issuer of both is RUUM_PUBLIC_URL, which must equal the
+            # gateway's RUUM_GATEWAY_ISSUER and the runtime API's RUUM_RUNTIME_ISSUER
+            # (tests/run.sh and ops/runtime-api-check.sh). The runtime API's Service is the
+            # sandboxes' ruum.internal.
+            - { name: RUUM_WORKLOAD_TOKEN_KEY_FILE, value: /var/run/secrets/ruum-workload/token-key }
+            - { name: RUUM_APP_USER_TOKEN_KEY_FILE, value: /var/run/secrets/ruum-app-user/token-key }
+            - { name: RUUM_KUBE_INTERNAL_GATEWAY, value: "ruum-runtime-api.ruum.svc.cluster.local:80" }
+            {{- end }}
             {{- if $builder }}
             # The node22 builder (card I6-13): build pods in ruum-builds, the build channel on
             # its own port (TLS with the supervisor listener's pinned key), the push credential
@@ -280,6 +294,10 @@ spec:
             - { name: kube-api, mountPath: /var/run/secrets/ruum-kube, readOnly: true }
             - { name: record-key, mountPath: /var/run/secrets/ruum-runtime, readOnly: true }
             {{- end }}
+            {{- if $rtapi }}
+            - { name: workload-key, mountPath: /var/run/secrets/ruum-workload, readOnly: true }
+            - { name: app-user-key, mountPath: /var/run/secrets/ruum-app-user, readOnly: true }
+            {{- end }}
             {{- if $builder }}
             - { name: registry-push, mountPath: /var/run/secrets/ruum-registry, readOnly: true }
             {{- end }}
@@ -305,6 +323,15 @@ spec:
         # The record key (backlog S-89): only the server pods hold it; ruum-apps has no right in ruum.
         - name: record-key
           secret: { secretName: ruum-runtime-record-key, items: [{ key: record-key, path: record-key }], defaultMode: 0440 }
+        {{- end }}
+        {{- if $rtapi }}
+        # The workload token key and the gateway's user-token key (card RT-DEPLOY): only the
+        # server pods (and the gateway, its own key) hold them; the runtime API gets public key
+        # sets only. No `optional`: without the Secrets the pod does not start.
+        - name: workload-key
+          secret: { secretName: ruum-workload-token-key, items: [{ key: token-key, path: token-key }], defaultMode: 0440 }
+        - name: app-user-key
+          secret: { secretName: ruum-gateway, items: [{ key: token-key, path: token-key }], defaultMode: 0440 }
         {{- end }}
         {{- if $builder }}
         # The builder's push password (card I6-13): only the server pods hold it; no build sees it.
@@ -374,3 +401,6 @@ data:
   # Empty for a release without the app runtime (card I-6).
   gateway: {{ .Values.images.gateway | quote }}
   egress: {{ .Values.images.egress | quote }}
+  # The runtime API's image (card RT-DEPLOY; empty without it). ops/deploy-chart.sh reads it for
+  # its first step (the new core next to the live runtime API).
+  runtimeApi: {{ ternary .Values.images.runtimeApi "" (eq (include "ruum.runtimeApi" .) "true") | quote }}

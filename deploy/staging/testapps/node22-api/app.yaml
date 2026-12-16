@@ -1,0 +1,16 @@
+# The called app of the runtime API check (card RT-DEPLOY, ops/runtime-api-check.sh; README
+# "The runtime API on staging"). It offers one internal API, `hello`, to apps of the same tenant
+# that bind to it; testapps/node22-caller binds to it. Deploy it as the folder rtdeploy-api, next
+# to rtdeploy-caller (the caller's binding names ../rtdeploy-api).
+runtime: node22
+start: node server.js
+health:
+  path: /healthz
+access: platform
+apis:
+  hello:
+    visibility: internal
+    protocol: http
+    spec: openapi.yaml
+    scopes: [hello.read]
+    preview_scopes: [hello.read]

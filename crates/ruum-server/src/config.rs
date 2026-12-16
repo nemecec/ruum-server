@@ -225,6 +225,11 @@ impl GallerySettings {
 ///   refused until backlog S-86 is fixed (a registration can outlive its pod without a record,
 ///   and after an address is reused the proxy names the wrong app; Kimi run 15, I6-1 finding
 ///   3). Without them no pod is registered and the proxy refuses every sandbox (fails closed);
+/// - `RUUM_KUBE_INTERNAL_GATEWAY` (card RT-DEPLOY, backlog T-253): the runtime API's Service as
+///   `host:port` (the internal gateway at `ruum.internal`). The driver writes its address into
+///   the `/etc/hosts` of a sandbox that calls or serves a bound API, under `ruum.internal` and
+///   each binding name (`<binding>.<api>.ruum.internal`). Without it a spec with that route is
+///   refused (fails closed);
 /// - `RUUM_KUBE_SPLIT_LOG_STREAMS` (`on` or `off`, default `off`): read standard output and
 ///   standard error apart (the API server's feature gate `PodLogsQuerySplitStreams`).
 /// - The sandbox supervisor (backlog I6-20, S-89; `docs/STEP3.md` "The sandbox supervisor"), all
@@ -260,6 +265,8 @@ pub struct KubeSettings {
     pub runtime_class: String,
     pub registry: Option<String>,
     pub egress_proxy: Option<(String, u16)>,
+    /// `RUUM_KUBE_INTERNAL_GATEWAY` (card RT-DEPLOY): the runtime API's Service.
+    pub internal_gateway: Option<(String, u16)>,
     pub egress_control: Option<String>,
     pub egress_control_token_file: Option<PathBuf>,
     pub split_log_streams: bool,
@@ -475,22 +482,21 @@ impl RuntimeSettings {
                 "RUUM_RUNTIME_DRIVER must be memory or kubernetes, not {other:?} (the Docker driver is wired by card I-4)"
             ),
         }
-        let egress_proxy = match get("RUUM_KUBE_EGRESS_PROXY") {
-            None => None,
-            Some(v) => {
-                let (host, port) = v
-                    .rsplit_once(':')
-                    .context("RUUM_KUBE_EGRESS_PROXY must be host:port")?;
-                let port: u16 = port
-                    .parse()
-                    .context("RUUM_KUBE_EGRESS_PROXY must be host:port")?;
-                anyhow::ensure!(
-                    !host.is_empty() && port != 0,
-                    "RUUM_KUBE_EGRESS_PROXY must be host:port"
-                );
-                Some((host.to_owned(), port))
-            }
+        let service_at = |name: &str| -> anyhow::Result<Option<(String, u16)>> {
+            let Some(v) = get(name) else {
+                return Ok(None);
+            };
+            let (host, port) = v
+                .rsplit_once(':')
+                .with_context(|| format!("{name} must be host:port"))?;
+            let port: u16 = port
+                .parse()
+                .with_context(|| format!("{name} must be host:port"))?;
+            anyhow::ensure!(!host.is_empty() && port != 0, "{name} must be host:port");
+            Ok(Some((host.to_owned(), port)))
         };
+        let egress_proxy = service_at("RUUM_KUBE_EGRESS_PROXY")?;
+        let internal_gateway = service_at("RUUM_KUBE_INTERNAL_GATEWAY")?;
         let egress_control = get("RUUM_KUBE_EGRESS_CONTROL");
         // The control token never crosses a network in clear: a Unix socket only, until the
         // listener has authenticated TLS (backlog I6-2).
@@ -596,6 +602,7 @@ impl RuntimeSettings {
             runtime_class: get("RUUM_KUBE_RUNTIME_CLASS").unwrap_or_else(|| "gvisor".into()),
             registry,
             egress_proxy,
+            internal_gateway,
             egress_control,
             egress_control_token_file,
             split_log_streams,
@@ -821,6 +828,25 @@ mod tests {
             k.egress_proxy,
             Some(("ruum-egress.ruum.svc.cluster.local".to_owned(), 3128))
         );
+        assert_eq!(k.internal_gateway, None);
+        // The runtime API's Service (card RT-DEPLOY).
+        let mut gw = ok.clone();
+        gw.push((
+            "RUUM_KUBE_INTERNAL_GATEWAY",
+            "ruum-runtime-api.ruum.svc.cluster.local:80",
+        ));
+        let RuntimeSettings::Kubernetes(kg) = runtime(&gw).unwrap() else {
+            panic!("not kubernetes");
+        };
+        assert_eq!(
+            kg.internal_gateway,
+            Some(("ruum-runtime-api.ruum.svc.cluster.local".to_owned(), 80))
+        );
+        for v in ["no-port", ":80", "host:0", "host:x"] {
+            let mut bad = ok.clone();
+            bad.push(("RUUM_KUBE_INTERNAL_GATEWAY", v));
+            assert!(runtime(&bad).is_err(), "RUUM_KUBE_INTERNAL_GATEWAY={v}");
+        }
         assert!(!k.split_log_streams);
         assert_eq!(k.supervisor_listen.port(), 8091);
         assert!(!k.supervisor_tls);

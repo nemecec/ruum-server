@@ -98,7 +98,7 @@ cat >"$TMP/steps/status.sh" <<'EOF'
 printf 'status.sh %s token=%s\n' "$*" "${GH_TOKEN:+set}" >>"$FAKE_STATE/calls"
 case "$1" in
   --checks) cat "$FAKE_STATE/checks-out" 2>/dev/null ||
-    printf 'smoke: all checks passed\nsmoke-apps: all checks passed\n  PASS: 0 ERROR lines since the last deploy (threshold 10)\n'
+    printf 'smoke: all checks passed\nsmoke-apps: all checks passed\n  PASS: 0 ERROR lines since the last deploy (threshold 10)\nruntime-api-check: all checks passed\n'
     exit 0 ;;
   --netpol) exit "$(cat "$FAKE_STATE/netpol-rc" 2>/dev/null || echo 0)" ;;
 esac
@@ -761,6 +761,17 @@ printf 'smoke: all checks passed\nsmoke-apps: all checks passed\nerror-log-check
 release ops/x
 code 1 "an error log check that stopped with exit 2 (no PASS line) stops the release (review 2)"
 has "PASS: [0-9]+ ERROR lines" "names the missing error log PASS line"
+setup checksnortapi
+printf 'smoke: all checks passed\nsmoke-apps: all checks passed\n  PASS: 0 ERROR lines since the last deploy (threshold 10)\nPASS one issuer\n' >"$S/checks-out"
+release ops/x
+code 1 "a runtime API check that did not finish (no success line) stops the release (card RT-DEPLOY)"
+has "no line matching ^runtime-api-check: all checks passed" "names the missing runtime API success line"
+not_called "status.sh --netpol" "no netpol probe after an unfinished runtime API check"
+setup rtapifail
+printf 'smoke: all checks passed\nsmoke-apps: all checks passed\n  PASS: 0 ERROR lines since the last deploy (threshold 10)\nFAIL the copied token from another pod answered status 200, want status 401\nruntime-api-check: FAILED\n' >"$S/checks-out"
+release ops/x
+code 1 "a failed runtime API probe stops the release (card RT-DEPLOY: fail closed)"
+has "FAIL the copied token from another pod" "shows the failed runtime API probe"
 setup errlog
 printf '  ruum-server: FAIL the pods could not be listed\n' >"$S/checks-out"
 release ops/x

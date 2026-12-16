@@ -9,6 +9,10 @@ images:
   edge: ""
   gateway: ""
   egress: ""
+  # The runtime API (card RT-DEPLOY): a ghcr.io/nemecec/ruum-gateway digest (the image holds both
+  # binaries). ops/deploy-chart.sh sets it in a second step, after the core rolled out (backlog
+  # T-272: a new core first); empty renders the runtime API's Service but no pods.
+  runtimeApi: ""
 # The commit of the images, recorded in the release (and in the ConfigMap ruum-release).
 commit: ""
 # The commit that was live before this deploy (deploy-chart.sh reads it from ruum-release under
@@ -160,6 +164,23 @@ runtime:
   # RUUM_KUBE_SPLIT_LOG_STREAMS: read stdout and stderr apart (the API server's feature gate
   # PodLogsQuerySplitStreams). Off: one stream, reported as stdout.
   splitLogStreams: false
+
+# The runtime API (card RT-DEPLOY, backlog T-253; crates/ruum-runtime-api): the six runtime
+# operations, issueBindingToken and the internal gateway of app-to-app calls at ruum.internal
+# (Service ruum-runtime-api, port 80; the sandboxes reach it by the /etc/hosts lines the driver
+# writes). It takes a request only from the sandbox its token was issued to: the core's peer
+# check (RUUM_RUNTIME_CALLER_NETWORK=core, card RT-GATE). Network policy (charts/platform): only
+# ruum-apps reaches it, on 8495; it reaches the core's internal listener (8493), the sandboxes
+# and DNS. Renders with the app runtime and runtime.kubernetes. Going back: enabled false and a
+# deploy (internal calls and the runtime API then fail closed in the sandboxes).
+runtimeApi:
+  enabled: true
+  # Two, spread over the nodes, never fewer in a rollout (design 12.7).
+  replicas: 2
+  preStopSeconds: 5
+  resources:
+    requests: { cpu: 50m, memory: 64Mi }
+    limits: { memory: 256Mi }
 
 # The egress proxy (card R-2e, crates/ruum-egress): the only way from a sandbox to the internet.
 # Only pods of ruum-apps reach it (charts/platform networkpolicies.yaml).

@@ -213,6 +213,7 @@ check the files).
 | `ruum/ruum-oidc` | OIDC client ID (`client-id`) and the Zitadel IdP IDs of Google and Microsoft (`idp-google`, `idp-microsoft`, for `RUUM_OIDC_IDP_*`), made by `ops/zitadel-bootstrap.sh` | ruum-server |
 | `ops/blob-copy` | Hetzner S3 key, backup writer key, rclone crypt password and salt | the nightly copy |
 | `nats/nats-auth` | the ruum user's password | NATS |
+| `ruum/ruum-workload-token-key` | the workload token key (`token-key`: an Ed25519 seed, base64url, `STG_RUUM_WORKLOAD_TOKEN_KEY` of `secrets-init.sh`; card RT-DEPLOY) | ruum-server (a read-only file, `RUUM_WORKLOAD_TOKEN_KEY_FILE`). ruum-server also mounts `token-key` of `ruum/ruum-gateway` as `RUUM_APP_USER_TOKEN_KEY_FILE` |
 
 **Who can read the server Secrets (a documented gap, KEK-5).** The chart mounts
 `ruum/ruum-server-env` (the `ruum_app` DSN, the token and content signing keys, the SpiceDB key) and
@@ -1090,6 +1091,54 @@ proxy with the chart (the controller's chart renders them only with both images;
 commit has none); the older ruum-server ignores `RUUM_APPS_DOMAIN` and gives no certificate to
 app hosts. The runtime class, `ruum-apps`, the policies and the Secrets stay (the platform step of an
 older checkout removes the policies; the rest is harmless). The nodes keep gVisor.
+
+## The runtime API on staging (card RT-DEPLOY)
+
+The runtime API (`crates/ruum-runtime-api`: the runtime operations, `issueBindingToken` and the
+internal gateway of app-to-app calls) runs as the Deployment `ruum/ruum-runtime-api`
+(`charts/ruum` `runtime-api.yaml`), two replicas, from the `ruum-gateway` image (it holds both
+binaries). Sandboxes reach it as `ruum.internal` and `<binding>.<api>.ruum.internal`: the runtime
+driver writes the address of the Service `ruum-runtime-api` (port 80, the pod's 8495) into their
+`/etc/hosts` (`RUUM_KUBE_INTERNAL_GATEWAY` of ruum-server). It renders with the app runtime and
+the Kubernetes driver; `runtimeApi.enabled: false` and a deploy turn it off (calls then fail
+closed in the sandboxes).
+
+- **Keys.** `secrets-init.sh` makes `STG_RUUM_WORKLOAD_TOKEN_KEY` (no console step); the platform
+  step makes the Secret `ruum/ruum-workload-token-key` (ruum-server only) and the ConfigMap
+  `ruum/ruum-runtime-api-jwks` with the public key sets of that key and of the gateway's user-token
+  key (`k8s/ed25519-jwks.sh`; the `kid` is the RFC 7638 thumbprint, as the server computes it).
+  The runtime API holds no private key and no service account token. A new key: run the platform
+  step, then restart `ruum-server` and `ruum-runtime-api` (both read the keys at start).
+- **One issuer.** ruum-server's `RUUM_PUBLIC_URL`, the gateway's `RUUM_GATEWAY_ISSUER` and the
+  runtime API's `RUUM_RUNTIME_ISSUER` are the same origin (`tests/run.sh` on the chart,
+  `ops/runtime-api-check.sh` on the cluster).
+- **Network policy.** Only the runtime API is a new source of the core's internal listener (8493);
+  sandboxes reach only the runtime API's port 8495 (with the egress proxy and the supervisor
+  listener); the runtime API reaches 8493, the sandboxes and DNS. `ops/netpol-probe.sh` proves the
+  paths, also that a sandbox cannot reach 8493 by the Service or a server pod's own address.
+- **Order.** `ops/deploy-chart.sh` rolls out the core first, next to the live runtime API (step
+  3a; none on the first deploy, only its Service), then the new runtime API (step 3b). The live
+  runtime API image is in `ruum-release` (`runtimeApi`).
+- **On the cluster.** `ops/runtime-api-check.sh` (`status.sh --checks`; the release needs its
+  line `runtime-api-check: all checks passed`): it wakes the public node22 smoke app
+  (`STG_SMOKE_NODE22_HOST`), sends a request with the sandbox's own token from its own pod (200:
+  the runtime API sees the pod's own address; staging runs Flannel with kube-proxy, which
+  translates the Service address without SNAT for pod traffic), the same token copied through a
+  pipe to a stand-in pod of the sandbox shape (401, and a `runtime_peer_refused` log line), and
+  checks that the stand-in cannot open the sandbox's port.
+- **The binding path (the person, once).** Deploy `testapps/node22-api` as the folder
+  `rtdeploy-api` and `testapps/node22-caller` as `rtdeploy-caller` next to it in one space, approve
+  the binding's scope `hello.read` when asked, and put the caller's host in `secrets.env` as
+  `STG_SMOKE_RTAPI_CALLER_HOST=rtdeploy-caller.<tenant slug>.apps.staging.ruumapps.net`. Until
+  then the check prints BLOCKED for this part. With it, the check wants `GET /v1/self` 200 and the
+  bound API 200 with a `Ruum-User` from inside the caller, an unbound name that does not resolve,
+  and the caller pod's `hostAliases` at the runtime API's Service.
+- **Measured (backlog T-271, 2026-12-16).** The peer lookup is one pod list (label and field
+  selector `status.podIP`) and one ConfigMap read. From a pod in the cluster, with a new TLS
+  connection per call (curl; the driver keeps its connection): 32 ms per lookup at the median
+  (p95 43 ms, p99 86 ms) one at a time, and 48 lookups a second with 8 workers (p50 100 ms, p95
+  140 ms; the 100m client pod was the limit). The same in kube-system (20 pods). No cache was
+  added (impl notes of RT-DEPLOY).
 
 ## Recreate
 

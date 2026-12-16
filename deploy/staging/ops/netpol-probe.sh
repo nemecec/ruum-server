@@ -234,6 +234,35 @@ else
   out="$(probe sandbox_probe sandbox-probe -- "${SB[@]}")"
   check sandbox "$out" "$S_EG" open
   for t in "$S_GW" "$S_SRV" "$S_INT" "$S_PG" "$S_SPICE" "$S_DNS" "$S_META" "$S_NET"; do check sandbox "$out" "$t" closed; done
+  # 4b. The runtime API (card RT-DEPLOY, backlog T-272), when the release has its Service: the
+  # sandboxes reach it (ruum.internal, the Service's port 80 to the pod's 8495) and never the
+  # core's internal listener (8493: its Service and a server pod's own address); the runtime API
+  # reaches that listener and nothing else of the platform; nobody else reaches the runtime API.
+  if ! rsvc="$(kubectl -n ruum get service ruum-runtime-api --ignore-not-found -o name 2>&1)"; then
+    echo "FAIL the runtime API: cannot read the Service ruum/ruum-runtime-api: $rsvc"; fail=1
+  elif [[ -z "$rsvc" ]]; then
+    echo "SKIP the runtime API: no Service ruum/ruum-runtime-api (runtimeApi.enabled false)"
+  elif [[ -z "$(kubectl -n ruum get pods -l app=ruum-runtime-api --field-selector=status.phase=Running -o name 2>/dev/null)" ]]; then
+    echo "FAIL the runtime API: its Service has no running pod"; fail=1
+  else
+    T_RT=ruum-runtime-api.ruum.svc.cluster.local:80
+    S_RT="$(ip ruum ruum-runtime-api):80"
+    S_SRV_POD="$(kubectl -n ruum get pods -l app=ruum-server -o jsonpath='{.items[0].status.podIP}'):8493"
+    S_RT_POD="$(kubectl -n ruum get pods -l app=ruum-runtime-api -o jsonpath='{.items[0].status.podIP}'):8495"
+    out="$(probe sandbox_probe sandbox-probe-rt -- "$S_RT" "$S_RT_POD" "$S_INT" "$S_SRV_POD" "$S_GW")"
+    check sandbox "$out" "$S_RT" open
+    check sandbox "$out" "$S_RT_POD" open
+    for t in "$S_INT" "$S_SRV_POD" "$S_GW"; do check sandbox "$out" "$t" closed; done
+    out="$(probe pod_probe probe3 - -- "$T_RT")"
+    check unknown-pod "$out" "$T_RT" closed
+    out="$(probe inside edge app=ruum-edge -- "$T_RT")"
+    check edge "$out" "$T_RT" closed
+    out="$(probe inside ruum app=ruum-gateway -- "$T_RT")"
+    check gateway "$out" "$T_RT" closed
+    out="$(probe inside ruum app=ruum-runtime-api -- "$T_SERVER_INT" "$T_PG" "$T_SERVER" "$T_SPICE_HTTP" "$T_NATS" "$T_MAIL" "$T_ZITADEL" "$T_EG" "$T_GW" "$S_NET")"
+    check runtime-api "$out" "$T_SERVER_INT" open
+    for t in "$T_PG" "$T_SERVER" "$T_SPICE_HTTP" "$T_NATS" "$T_MAIL" "$T_ZITADEL" "$T_EG" "$T_GW" "$S_NET"; do check runtime-api "$out" "$t" closed; done
+  fi
 fi
 
 # 5. The cluster registry (card I6-13), when the platform has it: only ruum-server and the nodes
