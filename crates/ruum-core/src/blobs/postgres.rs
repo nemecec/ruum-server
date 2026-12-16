@@ -553,35 +553,45 @@ impl PgContentStore {
                 held: r.try_get("held")?,
             });
         }
-        let gone = policy::prunable(&metas, policy, now);
-        if gone.is_empty() {
-            return Ok(gone);
-        }
         // A version that another row still names is held too (card APPS-STG): deleting it would
         // break that row's foreign key, and the error rolled back the whole maintenance pass of
         // a tenant with a live app on staging every hour. Every foreign key to `versions` is in
         // `VERSION_REFERENCES` (a Postgres test compares it with the catalog); the head is never
-        // in `gone` and `restored_from` is cleared below. Only the candidates are probed, so the
-        // cost is that of the foreign key checks of the delete itself (the referencing columns
-        // have no index of their own; each probe stays inside the tenant).
+        // pruned and `restored_from` is cleared below. Only the policy's candidates are probed
+        // (the referencing columns have no index of their own; each probe stays inside the
+        // tenant, as the foreign key checks of the delete itself do). A referenced candidate is
+        // marked held and the policy runs again, so a held version neither takes a thinning
+        // bucket nor counts against `keep_count` (review of Kimi); each round holds one more
+        // version at least, so the loop ends.
+        let gone = loop {
+            let gone = policy::prunable(&metas, policy, now);
+            if gone.is_empty() {
+                return Ok(gone);
+            }
+            let ids: Vec<Uuid> = gone.iter().map(|v| v.0).collect();
+            let referenced: HashSet<Uuid> = sqlx::query_scalar::<_, Uuid>(
+                "select v.id from versions v where v.tenant_id = $1 and v.id = any($2) \
+                 and (exists (select 1 from app_deployments d \
+                              where d.tenant_id = v.tenant_id and d.version_id = v.id) \
+                   or exists (select 1 from typed_nodes t where t.tenant_id = v.tenant_id \
+                              and (t.desired_version = v.id or t.observed_version = v.id)) \
+                   or exists (select 1 from database_columns c \
+                              where c.tenant_id = v.tenant_id and c.confirmed_version = v.id))",
+            )
+            .bind(tenant.0)
+            .bind(&ids)
+            .fetch_all(&mut *conn)
+            .await?
+            .into_iter()
+            .collect();
+            if referenced.is_empty() {
+                break gone;
+            }
+            for m in metas.iter_mut().filter(|m| referenced.contains(&m.id.0)) {
+                m.held = true;
+            }
+        };
         let ids: Vec<Uuid> = gone.iter().map(|v| v.0).collect();
-        let ids: Vec<Uuid> = sqlx::query_scalar(
-            "select v.id from versions v where v.tenant_id = $1 and v.id = any($2) \
-             and not exists (select 1 from app_deployments d \
-                             where d.tenant_id = v.tenant_id and d.version_id = v.id) \
-             and not exists (select 1 from typed_nodes t where t.tenant_id = v.tenant_id \
-                             and (t.desired_version = v.id or t.observed_version = v.id)) \
-             and not exists (select 1 from database_columns c \
-                             where c.tenant_id = v.tenant_id and c.confirmed_version = v.id)",
-        )
-        .bind(tenant.0)
-        .bind(&ids)
-        .fetch_all(&mut *conn)
-        .await?;
-        let gone: Vec<VersionId> = ids.iter().copied().map(VersionId).collect();
-        if gone.is_empty() {
-            return Ok(gone);
-        }
         sqlx::query(
             "update versions set restored_from = null where tenant_id = $1 and restored_from = any($2)",
         )
