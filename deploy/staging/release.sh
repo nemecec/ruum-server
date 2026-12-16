@@ -606,12 +606,17 @@ fails="$(grep -E '(^|[[:space:]])FAIL' "$out")" || rc=$?
 # A check that crashed (an unbound variable, a missing tool, error-log-check's exit 2, tool.sh
 # without its container) prints no FAIL line: each check must also print its success line.
 for want in '^smoke: all checks passed$' '^smoke-apps: all checks passed$' \
-  '^[[:space:]]*PASS: [0-9]+ ERROR lines since the last deploy' '^runtime-api-check: all checks passed$'; do
+  '^[[:space:]]*PASS: [0-9]+ ERROR lines since the last deploy' '^runtime-api-check: all checks passed( \(binding path BLOCKED\))?$'; do
   rc=0
   grep -Eq -- "$want" < <(tr -d '\r' <"$out") || rc=$?
   [[ $rc == 0 || $rc == 1 ]] || die "cannot read the output of status.sh --checks: $out"
   [[ $rc == 0 ]] || die "status.sh --checks has no line matching $want (a check did not finish); its output: $out"
 done
+# The binding path of the runtime API needs the person's test apps once (README "The runtime API
+# on staging"): until then the release says so; with STG_SMOKE_RTAPI_CALLER_HOST it is required.
+if grep -qx 'runtime-api-check: all checks passed (binding path BLOCKED)' < <(tr -d '\r' <"$out"); then
+  echo "WARNING: the runtime API's binding path was not tested (no STG_SMOKE_RTAPI_CALLER_HOST; the person's step in README \"The runtime API on staging\")" >&2
+fi
 rc=0
 run_logged netpol bash "$HERE/status.sh" --netpol || rc=$?
 if [[ $rc == 2 ]]; then

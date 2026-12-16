@@ -772,6 +772,15 @@ printf 'smoke: all checks passed\nsmoke-apps: all checks passed\n  PASS: 0 ERROR
 release ops/x
 code 1 "a failed runtime API probe stops the release (card RT-DEPLOY: fail closed)"
 has "FAIL the copied token from another pod" "shows the failed runtime API probe"
+setup rtapiblocked
+printf 'smoke: all checks passed\nsmoke-apps: all checks passed\n  PASS: 0 ERROR lines since the last deploy (threshold 10)\nBLOCKED the binding path\nruntime-api-check: all checks passed (binding path BLOCKED)\n' >"$S/checks-out"
+release ops/x
+code 0 "a runtime API check with the binding path BLOCKED (before the person's step) lets the release go on"
+has "the runtime API's binding path was not tested" "warns that the binding path was not tested"
+setup rtapiskip
+printf 'smoke: all checks passed\nsmoke-apps: all checks passed\n  PASS: 0 ERROR lines since the last deploy (threshold 10)\nruntime-api-check: all checks passed (binding BLOCKED)\n' >"$S/checks-out"
+release ops/x
+code 1 "a runtime API success line of another shape stops the release"
 setup errlog
 printf '  ruum-server: FAIL the pods could not be listed\n' >"$S/checks-out"
 release ops/x

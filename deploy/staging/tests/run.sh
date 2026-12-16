@@ -3081,6 +3081,16 @@ llk="$(grep -nF 'ruum_lock_acquire "$holder"' "$dc" | head -1 | cut -d: -f1)"
 [[ -n "$l3a" && -n "$l3a2" && -n "$l3b" && -n "$lrd" && -n "$llk" && "$llk" -lt "$lrd" && "$lrd" -lt "$l3a" && "$l3a" -lt "$l3a2" && "$l3a2" -lt "$l3b" ]] &&
   ok "deploy-chart.sh rolls out the core (with the live runtime API) before the new runtime API, under the lock" || bad "deploy-chart.sh does not roll out the core first ($llk $lrd $l3a $l3a2 $l3b)"
 grep -qF 'lost the deploy lock after the core' "$dc" && ok "deploy-chart.sh renews the lock between the two steps" || bad "deploy-chart.sh does not renew the lock between the core and the runtime API"
+# A failed step 3b goes back to the release before this deploy, not to step 3a's pair (Kimi review 1).
+lrs="$(grep -nF 'restore="$(helm history ruum --namespace ruum --max 1 -o json' "$dc" | cut -d: -f1)"
+[[ -n "$lrs" && -n "$l3a2" && "$lrs" -lt "$l3a2" ]] && grep -qF 'rollout "$tmp/values.json" "the release" "$restore"' "$dc" &&
+  grep -qF 'helm rollback ruum "$3" --namespace ruum --wait --timeout 10m' "$dc" &&
+  ok "deploy-chart.sh records the revision before step 3a and goes back to it when step 3b fails" || bad "deploy-chart.sh leaves the new core next to the old runtime API after a failed step 3b"
+# The check fails when the app runtime runs without the runtime API, and the binding path's
+# BLOCKED has its own last line.
+grep -qF "the app runtime runs but the runtime API's Service ruum/ruum-runtime-api is missing" "$STG/ops/runtime-api-check.sh" &&
+  grep -qF 'runtime-api-check: all checks passed (binding path BLOCKED)' "$STG/ops/runtime-api-check.sh" &&
+  ok "runtime-api-check.sh: no success line without the runtime API, a BLOCKED binding path says so" || bad "runtime-api-check.sh passes without the runtime API or hides a BLOCKED binding path"
 # The real-cluster checks: syntax, and the release needs their success line (fail closed).
 expect 0 "ops/runtime-api-check.sh parses" bash -n "$STG/ops/runtime-api-check.sh"
 grep -qF 'ops/runtime-api-check.sh' "$STG/status.sh" && grep -qF "'^runtime-api-check: all checks passed\$'" "$STG/release.sh" &&

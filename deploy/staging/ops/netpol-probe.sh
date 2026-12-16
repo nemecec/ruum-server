@@ -234,14 +234,15 @@ else
   out="$(probe sandbox_probe sandbox-probe -- "${SB[@]}")"
   check sandbox "$out" "$S_EG" open
   for t in "$S_GW" "$S_SRV" "$S_INT" "$S_PG" "$S_SPICE" "$S_DNS" "$S_META" "$S_NET"; do check sandbox "$out" "$t" closed; done
-  # 4b. The runtime API (card RT-DEPLOY, backlog T-272), when the release has its Service: the
+  # 4b. The runtime API (card RT-DEPLOY, backlog T-272), required with the app runtime: the
   # sandboxes reach it (ruum.internal, the Service's port 80 to the pod's 8495) and never the
   # core's internal listener (8493: its Service and a server pod's own address); the runtime API
   # reaches that listener and nothing else of the platform; nobody else reaches the runtime API.
   if ! rsvc="$(kubectl -n ruum get service ruum-runtime-api --ignore-not-found -o name 2>&1)"; then
     echo "FAIL the runtime API: cannot read the Service ruum/ruum-runtime-api: $rsvc"; fail=1
   elif [[ -z "$rsvc" ]]; then
-    echo "SKIP the runtime API: no Service ruum/ruum-runtime-api (runtimeApi.enabled false)"
+    # The app runtime runs (this branch): its runtime API must too (Kimi review 1 of RT-DEPLOY).
+    echo "FAIL the runtime API: no Service ruum/ruum-runtime-api while the app runtime runs (runtimeApi.enabled false or a broken deploy)"; fail=1
   elif [[ -z "$(kubectl -n ruum get pods -l app=ruum-runtime-api --field-selector=status.phase=Running -o name 2>/dev/null)" ]]; then
     echo "FAIL the runtime API: its Service has no running pod"; fail=1
   else

@@ -1101,7 +1101,9 @@ binaries). Sandboxes reach it as `ruum.internal` and `<binding>.<api>.ruum.inter
 driver writes the address of the Service `ruum-runtime-api` (port 80, the pod's 8495) into their
 `/etc/hosts` (`RUUM_KUBE_INTERNAL_GATEWAY` of ruum-server). It renders with the app runtime and
 the Kubernetes driver; `runtimeApi.enabled: false` and a deploy turn it off (calls then fail
-closed in the sandboxes).
+closed in the sandboxes), but then the release checks fail (`ops/runtime-api-check.sh` and the
+netpol probe want the runtime API whenever the app runtime runs). A failed step 3b of the deploy
+goes back to the helm revision before the deploy.
 
 - **Keys.** `secrets-init.sh` makes `STG_RUUM_WORKLOAD_TOKEN_KEY` (no console step); the platform
   step makes the Secret `ruum/ruum-workload-token-key` (ruum-server only) and the ConfigMap
@@ -1130,7 +1132,8 @@ closed in the sandboxes).
   `rtdeploy-api` and `testapps/node22-caller` as `rtdeploy-caller` next to it in one space, approve
   the binding's scope `hello.read` when asked, and put the caller's host in `secrets.env` as
   `STG_SMOKE_RTAPI_CALLER_HOST=rtdeploy-caller.<tenant slug>.apps.staging.ruumapps.net`. Until
-  then the check prints BLOCKED for this part. With it, the check wants `GET /v1/self` 200 and the
+  then the check prints BLOCKED for this part, its last line says `(binding path BLOCKED)` and
+  `release.sh` prints a warning. With it, the check wants `GET /v1/self` 200 and the
   bound API 200 with a `Ruum-User` from inside the caller, an unbound name that does not resolve,
   and the caller pod's `hostAliases` at the runtime API's Service.
 - **Measured (backlog T-271, 2026-12-16).** The peer lookup is one pod list (label and field
