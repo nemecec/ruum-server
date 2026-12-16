@@ -206,6 +206,30 @@ mod tests {
     }
 
     #[test]
+    fn a_held_version_takes_no_keep_count_slot() {
+        // Only the count decides: no keep_days, and every version is inside KEEP_ALL, so no
+        // thinning. The head takes one slot of two; the held version takes none, so the older
+        // unnamed version takes the second slot and stays.
+        let now = OffsetDateTime::from_unix_timestamp(1_800_000_000).unwrap();
+        let p = VersionPolicy {
+            keep_days: None,
+            keep_count: Some(2),
+            ..VersionPolicy::default()
+        };
+        let head = meta(now, false, true);
+        let mut held = meta(now - Duration::minutes(10), false, false);
+        held.held = true;
+        let older = meta(now - Duration::minutes(20), false, false);
+        let oldest = meta(now - Duration::minutes(30), false, false);
+        let gone = prunable(&[head, held, older, oldest.clone()], &p, now);
+        assert_eq!(
+            gone,
+            vec![oldest.id],
+            "the held version does not count; the third unnamed version goes"
+        );
+    }
+
+    #[test]
     fn thinning_keeps_a_day_then_hourly_then_daily() {
         let now = OffsetDateTime::from_unix_timestamp(1_800_000_000).unwrap();
         let p = VersionPolicy {

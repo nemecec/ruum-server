@@ -5857,22 +5857,60 @@ pub(crate) mod tests {
         );
     }
 
-    /// Every foreign key to `versions` is one that content maintenance knows
-    /// (`blobs::postgres::VERSION_REFERENCES`, card APPS-STG): a new reference must be added to
-    /// the held versions of `prune`, or maintenance would stop on it again.
+    /// Every foreign key to `versions` is one that content maintenance knows, column by
+    /// column (card APPS-STG): a column in `blobs::postgres::VERSION_REFERENCES` is probed by
+    /// the candidate guard of `prune`, which is built from that list, and the columns of
+    /// `VERSION_REFERENCES_HANDLED_BY_PRUNE` are handled by `prune` itself. A new foreign key to
+    /// `versions` fails here until it is in one of the two lists, or maintenance would stop on
+    /// it again. Every foreign key must pair its column with `tenant_id`, as the guard's arms
+    /// do.
     #[sqlx::test(migrations = "../../migrations")]
     async fn postgres_maintenance_knows_every_reference_to_a_version(pool: sqlx::PgPool) {
-        let mut got: Vec<String> = sqlx::query_scalar(
-            "select conrelid::regclass::text || '.' || conname from pg_constraint \
-             where contype = 'f' and confrelid = 'versions'::regclass",
+        let fks: Vec<(String, Vec<String>, Vec<String>)> = sqlx::query_as(
+            "select c.conrelid::regclass::text, \
+               array(select a.attname::text from unnest(c.conkey) with ordinality k(n, o) \
+                     join pg_attribute a on a.attrelid = c.conrelid and a.attnum = k.n \
+                     order by k.o), \
+               array(select a.attname::text from unnest(c.confkey) with ordinality k(n, o) \
+                     join pg_attribute a on a.attrelid = c.confrelid and a.attnum = k.n \
+                     order by k.o) \
+             from pg_constraint c where c.contype = 'f' and c.confrelid = 'versions'::regclass",
         )
         .fetch_all(&pool)
         .await
         .unwrap();
+        let mut got: Vec<(String, String)> = Vec::new();
+        for (table, from, to) in fks {
+            let pairs: Vec<(&str, &str)> = from
+                .iter()
+                .map(String::as_str)
+                .zip(to.iter().map(String::as_str))
+                .collect();
+            assert_eq!(
+                pairs.len(),
+                2,
+                "{table} {from:?}: one column next to tenant_id"
+            );
+            assert!(
+                pairs.contains(&("tenant_id", "tenant_id")),
+                "{table} {from:?}: the foreign key stays inside the tenant"
+            );
+            let (column, _) = pairs
+                .iter()
+                .find(|(f, _)| *f != "tenant_id")
+                .copied()
+                .unwrap();
+            assert!(
+                pairs.contains(&(column, "id")),
+                "{table} {from:?}: the column names versions.id"
+            );
+            got.push((table, column.to_owned()));
+        }
         got.sort();
-        let mut want: Vec<String> = crate::blobs::postgres::VERSION_REFERENCES
+        let mut want: Vec<(String, String)> = crate::blobs::postgres::VERSION_REFERENCES
             .iter()
-            .map(|s| (*s).to_owned())
+            .chain(crate::blobs::postgres::VERSION_REFERENCES_HANDLED_BY_PRUNE)
+            .map(|(t, c)| ((*t).to_owned(), (*c).to_owned()))
             .collect();
         want.sort();
         assert_eq!(got, want);

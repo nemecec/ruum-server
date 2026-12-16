@@ -337,19 +337,48 @@ fn change_of(e: &crate::journal::JournalEntry) -> ChangeInfo {
     }
 }
 
-/// The foreign keys to `versions` (`table.constraint`) whose rows hold a version from
-/// thinning and retention in `PgContentStore::prune`, and the two it handles itself
-/// (`nodes.head_version`: the head is never pruned; `versions.restored_from`: cleared). A test
-/// compares it with the catalog.
-#[cfg(test)]
-pub(crate) const VERSION_REFERENCES: &[&str] = &[
-    "app_deployments.app_deployments_tenant_id_version_id_fkey",
-    "typed_nodes.typed_nodes_tenant_id_desired_version_fkey",
-    "typed_nodes.typed_nodes_tenant_id_observed_version_fkey",
-    "database_columns.database_columns_tenant_id_confirmed_version_fkey",
-    "nodes.nodes_tenant_id_head_version_fkey",
-    "versions.versions_tenant_id_restored_from_fkey",
+/// The columns that name a version of the same tenant through a foreign key to `versions`
+/// (`(table, column)`, each next to `tenant_id`), and that hold a version from thinning and
+/// retention in `PgContentStore::prune` (card APPS-STG). The candidate guard of `prune` is built
+/// from this list, so a column added here is probed with no other change. A Postgres test
+/// compares the list, with [`VERSION_REFERENCES_HANDLED_BY_PRUNE`], with the foreign key columns
+/// of the catalog: a new foreign key to `versions` fails that test until it is listed here or
+/// handled by `prune`. Static names only: they go into SQL text.
+pub(crate) const VERSION_REFERENCES: &[(&str, &str)] = &[
+    ("app_deployments", "version_id"),
+    ("typed_nodes", "desired_version"),
+    ("typed_nodes", "observed_version"),
+    ("database_columns", "confirmed_version"),
 ];
+
+/// The foreign key columns to `versions` that `prune` handles itself: the head
+/// (`nodes.head_version`) is never pruned, and `versions.restored_from` is cleared before the
+/// delete.
+#[cfg(test)]
+pub(crate) const VERSION_REFERENCES_HANDLED_BY_PRUNE: &[(&str, &str)] =
+    &[("nodes", "head_version"), ("versions", "restored_from")];
+
+/// The candidate guard of `prune`: the ids in `$2` that a row of the tenant `$1` names through
+/// one of [`VERSION_REFERENCES`]. Each arm stays inside the tenant, as the foreign key checks
+/// of the delete itself do.
+fn referenced_versions_sql() -> &'static str {
+    static SQL: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| {
+        let arms: Vec<String> = VERSION_REFERENCES
+            .iter()
+            .map(|(table, column)| {
+                format!(
+                    "exists (select 1 from {table} x where x.tenant_id = v.tenant_id \
+                     and x.{column} = v.id)"
+                )
+            })
+            .collect();
+        format!(
+            "select v.id from versions v where v.tenant_id = $1 and v.id = any($2) and ({})",
+            arms.join(" or ")
+        )
+    });
+    &SQL
+}
 
 impl PgContentStore {
     pub fn new(
@@ -571,33 +600,26 @@ impl PgContentStore {
         }
         // A guard for a row about another node that names a version of this one (no such row
         // is written today): the policy's candidates are probed against every foreign key to
-        // `versions` (`VERSION_REFERENCES`, which a Postgres test compares with the catalog; the
-        // head is never pruned and `restored_from` is cleared below). A referenced candidate is
-        // marked held and the policy runs again; each round holds one more version at least, so
-        // the loop ends. Only candidates are probed: the referencing columns have no index of
-        // their own, and each probe stays inside the tenant, as the foreign key checks of the
-        // delete itself do.
+        // `versions` (`referenced_versions_sql`, built from `VERSION_REFERENCES`, which a
+        // Postgres test compares with the catalog; the head is never pruned and `restored_from`
+        // is cleared below). A referenced candidate is marked held and the policy runs again;
+        // each round holds one more version at least, so the loop ends. Only candidates are
+        // probed: the referencing columns have no index of their own.
         let gone = loop {
             let gone = policy::prunable(&metas, policy, now);
             if gone.is_empty() {
                 return Ok(gone);
             }
             let ids: Vec<Uuid> = gone.iter().map(|v| v.0).collect();
-            let referenced: HashSet<Uuid> = sqlx::query_scalar::<_, Uuid>(
-                "select v.id from versions v where v.tenant_id = $1 and v.id = any($2) \
-                 and (exists (select 1 from app_deployments d \
-                              where d.tenant_id = v.tenant_id and d.version_id = v.id) \
-                   or exists (select 1 from typed_nodes t where t.tenant_id = v.tenant_id \
-                              and (t.desired_version = v.id or t.observed_version = v.id)) \
-                   or exists (select 1 from database_columns c \
-                              where c.tenant_id = v.tenant_id and c.confirmed_version = v.id))",
-            )
-            .bind(tenant.0)
-            .bind(&ids)
-            .fetch_all(&mut *conn)
-            .await?
-            .into_iter()
-            .collect();
+            // A static string: the names come from `VERSION_REFERENCES`, never from input.
+            let referenced: HashSet<Uuid> =
+                sqlx::query_scalar::<_, Uuid>(referenced_versions_sql())
+                    .bind(tenant.0)
+                    .bind(&ids)
+                    .fetch_all(&mut *conn)
+                    .await?
+                    .into_iter()
+                    .collect();
             if referenced.is_empty() {
                 break gone;
             }
