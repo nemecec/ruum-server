@@ -5588,13 +5588,27 @@ pub(crate) mod tests {
         encoding: &str,
         manifest: &[u8],
     ) -> VersionId {
+        let at = time::OffsetDateTime::now_utc() - time::Duration::days(3 * 365);
+        pg_version_at(pool, t, u, node, encoding, manifest, at).await
+    }
+
+    /// An unnamed version of `node` made at `at`.
+    async fn pg_version_at(
+        pool: &sqlx::PgPool,
+        t: TenantId,
+        u: UserId,
+        node: NodeId,
+        encoding: &str,
+        manifest: &[u8],
+        at: time::OffsetDateTime,
+    ) -> VersionId {
         let v = VersionId::new();
         let hash = crate::blobs::Hash::of(manifest);
         let mut tx = pg_system(pool).await;
         sqlx::query(
             "insert into versions (id, tenant_id, node_id, manifest, encoding, size_bytes, \
              content_hash, actor_kind, actor, created_at) values ($1, $2, $3, $4, $5, $6, $7, \
-             'user', $8, now() - interval '3 years')",
+             'user', $8, $9)",
         )
         .bind(v)
         .bind(t)
@@ -5604,6 +5618,7 @@ pub(crate) mod tests {
         .bind(manifest.len() as i64)
         .bind(hash.0.to_vec())
         .bind(u.0)
+        .bind(at)
         .execute(&mut *tx)
         .await
         .unwrap();
@@ -5742,15 +5757,40 @@ pub(crate) mod tests {
 
     /// Content maintenance keeps the versions that a typed node (desired, observed) and a
     /// confirmed database column name (card APPS-STG, review of Kimi): each would break its
-    /// foreign key and stop the tenant's pass. An unnamed old version of the same node goes.
-    /// The mutation `blobs-maintenance-prunes-referenced-versions`.
+    /// foreign key and stop the tenant's pass. An unnamed old version of the same node goes. A
+    /// held version does not take a thinning bucket: an unnamed version of the same day, inside
+    /// retention, stays (second review of Kimi). The mutation
+    /// `blobs-maintenance-prunes-referenced-versions`.
     #[sqlx::test(migrations = "../../migrations")]
     async fn postgres_maintenance_keeps_referenced_versions(pool: sqlx::PgPool) {
         let (t, u) = pg_tenant(&pool).await;
         let n = pg_app_node(&pool, t, u).await;
         let manifest = |k: &str| crate::nodes::typed_manifest_bytes(&serde_json::json!({ k: 1 })).0;
         let desired = pg_old_version(&pool, t, u, n, "typed_manifest_v1", &manifest("d")).await;
-        let observed = pg_old_version(&pool, t, u, n, "typed_manifest_v1", &manifest("o")).await;
+        // The observed version and an unnamed one, 20 days old, in the same day (one thinning
+        // bucket), the observed one newer.
+        let day = time::OffsetDateTime::now_utc().replace_time(time::Time::MIDNIGHT)
+            - time::Duration::days(20);
+        let same_day = pg_version_at(
+            &pool,
+            t,
+            u,
+            n,
+            "typed_manifest_v1",
+            &manifest("s"),
+            day + time::Duration::hours(1),
+        )
+        .await;
+        let observed = pg_version_at(
+            &pool,
+            t,
+            u,
+            n,
+            "typed_manifest_v1",
+            &manifest("o"),
+            day + time::Duration::hours(2),
+        )
+        .await;
         let confirmed = pg_old_version(&pool, t, u, n, "typed_manifest_v1", &manifest("c")).await;
         let loose = pg_old_version(&pool, t, u, n, "typed_manifest_v1", &manifest("l")).await;
         let mut tx = pg_system(&pool).await;
@@ -5793,9 +5833,9 @@ pub(crate) mod tests {
         pg_maintain(&pool, t).await;
 
         assert_eq!(
-            pg_versions_left(&pool, t, &[desired, observed, confirmed, loose]).await,
-            sorted(&[desired, observed, confirmed]),
-            "the named versions stay, the loose one goes"
+            pg_versions_left(&pool, t, &[desired, observed, confirmed, loose, same_day]).await,
+            sorted(&[desired, observed, confirmed, same_day]),
+            "the named versions and the unnamed one of the held one's day stay, the old loose one goes"
         );
     }
 
