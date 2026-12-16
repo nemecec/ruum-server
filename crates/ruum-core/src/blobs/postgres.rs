@@ -531,12 +531,28 @@ impl PgContentStore {
             .flatten()
             .map(VersionId),
         };
-        // An app release (`app_release_v1`) is held: it is the rollback list (card W-2s), also
-        // without its deployment row, and it does not count against `keep_count`.
+        // A version is held when it is an app release (`app_release_v1`: the rollback list, card
+        // W-2s, also without its deployment row) or when a row about this node names it: a
+        // deployment of this app, this typed node's desired or observed manifest, a confirmed
+        // column of this database (card APPS-STG). Deleting a named version would break that
+        // row's foreign key, and the error rolled back the whole maintenance pass of a tenant
+        // with a live app on staging every hour. A held version is never pruned, takes no
+        // thinning bucket and does not count against `keep_count`. The node's own rows are read
+        // by the indexes of those tables (`app_deployments_app_idx`, the primary keys of
+        // `typed_nodes` and `database_columns`), once per node.
         let rows = sqlx::query(
-            "select id, created_at, label is not null as labeled, \
-             encoding = 'app_release_v1' as held from versions \
-             where tenant_id = $1 and node_id = $2",
+            "select v.id, v.created_at, v.label is not null as labeled, \
+             (v.encoding = 'app_release_v1' or v.id in ( \
+                select d.version_id from app_deployments d where d.tenant_id = $1 \
+                  and d.app_node_id = $2 and d.version_id is not null \
+                union all select t.desired_version from typed_nodes t \
+                  where t.tenant_id = $1 and t.node_id = $2 \
+                union all select t.observed_version from typed_nodes t \
+                  where t.tenant_id = $1 and t.node_id = $2 and t.observed_version is not null \
+                union all select c.confirmed_version from database_columns c \
+                  where c.tenant_id = $1 and c.node_id = $2 and c.confirmed_version is not null \
+             )) is true as held \
+             from versions v where v.tenant_id = $1 and v.node_id = $2",
         )
         .bind(tenant.0)
         .bind(node.0)
@@ -553,16 +569,14 @@ impl PgContentStore {
                 held: r.try_get("held")?,
             });
         }
-        // A version that another row still names is held too (card APPS-STG): deleting it would
-        // break that row's foreign key, and the error rolled back the whole maintenance pass of
-        // a tenant with a live app on staging every hour. Every foreign key to `versions` is in
-        // `VERSION_REFERENCES` (a Postgres test compares it with the catalog); the head is never
-        // pruned and `restored_from` is cleared below. Only the policy's candidates are probed
-        // (the referencing columns have no index of their own; each probe stays inside the
-        // tenant, as the foreign key checks of the delete itself do). A referenced candidate is
-        // marked held and the policy runs again, so a held version neither takes a thinning
-        // bucket nor counts against `keep_count` (review of Kimi); each round holds one more
-        // version at least, so the loop ends.
+        // A guard for a row about another node that names a version of this one (no such row
+        // is written today): the policy's candidates are probed against every foreign key to
+        // `versions` (`VERSION_REFERENCES`, which a Postgres test compares with the catalog; the
+        // head is never pruned and `restored_from` is cleared below). A referenced candidate is
+        // marked held and the policy runs again; each round holds one more version at least, so
+        // the loop ends. Only candidates are probed: the referencing columns have no index of
+        // their own, and each probe stays inside the tenant, as the foreign key checks of the
+        // delete itself do.
         let gone = loop {
             let gone = policy::prunable(&metas, policy, now);
             if gone.is_empty() {
