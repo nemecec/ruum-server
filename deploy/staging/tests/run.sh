@@ -3116,7 +3116,7 @@ rbrun down 0
 grep -qF 'cannot read helm history ruum' "$rb/out" && ! grep -q 'helm upgrade' "$rb/calls" &&
   ok "a helm history that cannot be read stops before step 3a" || bad "an unreadable helm history: $(cat "$rb/out" "$rb/calls")"
 rbrun notfound 0
-grep -qF 'on this first install helm went back to step 3a' "$rb/out" && ! grep -q 'helm rollback' "$rb/calls" &&
+grep -qF 'on this first install helm goes back to step 3a when its own rollback works' "$rb/out" && ! grep -q 'helm rollback' "$rb/calls" &&
   ok "a failed step 3b of a first install says the core runs alone" || bad "a failed first install: $(cat "$rb/out" "$rb/calls")"
 rbrun ok 0 1
 grep -qF 'lost the deploy lock after the core' "$rb/out" && [[ "$(grep -c 'helm upgrade' "$rb/calls")" == 1 ]] && ! grep -q 'helm rollback' "$rb/calls" &&

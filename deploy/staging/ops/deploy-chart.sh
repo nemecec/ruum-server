@@ -269,7 +269,7 @@ rollout() {
     echo "==> warning events in ruum (the last 30):" >&2
     kubectl -n ruum get events --field-selector type=Warning --sort-by=.lastTimestamp 2>&1 | tail -n 30 >&2 || true
     if [[ "${3:-}" == first ]]; then
-      die "helm upgrade ($2) failed (above); on this first install helm went back to step 3a: the core runs, the runtime API does not (calls to ruum.internal fail closed); run deploy.sh again"
+      die "helm upgrade ($2) failed (above); on this first install helm goes back to step 3a when its own rollback works: then the core runs and the runtime API does not (calls to ruum.internal fail closed); if helm says its rollback failed, look at helm history ruum and the pods; run deploy.sh again"
     elif [[ -n "${3:-}" ]]; then
       echo "==> back to revision $3 (the release before this deploy)" >&2
       helm rollback ruum "$3" --namespace ruum --wait --timeout 10m ||
