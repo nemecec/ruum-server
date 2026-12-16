@@ -5759,8 +5759,9 @@ pub(crate) mod tests {
     /// confirmed database column name (card APPS-STG, review of Kimi): each would break its
     /// foreign key and stop the tenant's pass. An unnamed old version of the same node goes. A
     /// held version does not take a thinning bucket: an unnamed version of the same day, inside
-    /// retention, stays (second review of Kimi). The mutation
-    /// `blobs-maintenance-prunes-referenced-versions`.
+    /// retention, stays (second review of Kimi). A version named by a row about another node
+    /// stays too (the candidate guard). The mutations `blobs-maintenance-holds-no-node-references`
+    /// and `blobs-maintenance-prunes-referenced-versions`.
     #[sqlx::test(migrations = "../../migrations")]
     async fn postgres_maintenance_keeps_referenced_versions(pool: sqlx::PgPool) {
         let (t, u) = pg_tenant(&pool).await;
@@ -5793,7 +5794,19 @@ pub(crate) mod tests {
         .await;
         let confirmed = pg_old_version(&pool, t, u, n, "typed_manifest_v1", &manifest("c")).await;
         let loose = pg_old_version(&pool, t, u, n, "typed_manifest_v1", &manifest("l")).await;
+        // A version of this node that a row about another node names (the candidate guard).
+        let cross = pg_old_version(&pool, t, u, n, "typed_manifest_v1", &manifest("x")).await;
+        let other = pg_app_node(&pool, t, u).await;
         let mut tx = pg_system(&pool).await;
+        sqlx::query(
+            "update typed_nodes set observed_version = $3 where tenant_id = $1 and node_id = $2",
+        )
+        .bind(t)
+        .bind(other)
+        .bind(cross)
+        .execute(&mut *tx)
+        .await
+        .unwrap();
         sqlx::query(
             "update typed_nodes set desired_version = $3, observed_version = $4 \
              where tenant_id = $1 and node_id = $2",
@@ -5833,8 +5846,13 @@ pub(crate) mod tests {
         pg_maintain(&pool, t).await;
 
         assert_eq!(
-            pg_versions_left(&pool, t, &[desired, observed, confirmed, loose, same_day]).await,
-            sorted(&[desired, observed, confirmed, same_day]),
+            pg_versions_left(
+                &pool,
+                t,
+                &[desired, observed, confirmed, loose, same_day, cross]
+            )
+            .await,
+            sorted(&[desired, observed, confirmed, same_day, cross]),
             "the named versions and the unnamed one of the held one's day stay, the old loose one goes"
         );
     }

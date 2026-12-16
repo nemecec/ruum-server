@@ -5,6 +5,6 @@
 # Needs DATABASE_URL (eval "$(scripts/dev.sh env)").
 DESCRIPTION="maintenance does not hold app releases"
 FILE="crates/ruum-core/src/blobs/postgres.rs"
-PERL="s/encoding = 'app_release_v1' as held from versions/false as held from versions/"
+PERL="s/\\(v.encoding = 'app_release_v1' or v.id in/(false or v.id in/"
 TESTS="-p ruum-core --lib apps::store::conformance::tests::postgres_maintenance_keeps_a_deployed_release_past_retention -- --exact"
 PLACEHOLDER=0
