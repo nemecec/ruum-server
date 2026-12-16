@@ -27,9 +27,11 @@
 #    ruum.internal/v1/self 200, the bound API 200 with the called app's text and a Ruum-User,
 #    and the unbound name failing inside the sandbox (no DNS, no hosts line); the caller's pod
 #    must have hostAliases for ruum.internal and hello.hello.ruum.internal at the runtime API's
-#    Service address. Without the setting: BLOCKED (not a failure).
+#    Service address. Without the setting: BLOCKED, and the last line says so (release.sh shows
+#    it as a warning; once the setting is in secrets.env the binding path is required).
 # Prints PASS/FAIL/BLOCKED/NOTE lines and "runtime-api-check: all checks passed" when nothing
-# failed. Exit 1 on a FAIL. Writes nothing but the stand-in pod (deleted at once) and one
+# failed (with " (binding path BLOCKED)" before the person's step). Without the runtime API's
+# Service but with the app runtime: FAIL. Exit 1 on a FAIL. Writes nothing but the stand-in pod (deleted at once) and one
 # request to each app. No token or app value is printed.
 set -uo pipefail
 NS=ruum-apps
@@ -41,8 +43,12 @@ pass() { printf 'PASS %s\n' "$*"; }
 fail() { printf 'FAIL %s\n' "$*"; failed=1; }
 blocked() { printf 'BLOCKED %s\n' "$*"; }
 note() { printf 'NOTE %s\n' "$*"; }
+binding=tested
 finish() {
-  [[ $failed == 0 ]] && echo "runtime-api-check: all checks passed" || echo "runtime-api-check: FAILED"
+  if [[ $failed != 0 ]]; then echo "runtime-api-check: FAILED"
+  elif [[ $binding == blocked ]]; then echo "runtime-api-check: all checks passed (binding path BLOCKED)"
+  else echo "runtime-api-check: all checks passed"
+  fi
   exit "$failed"
 }
 
@@ -50,7 +56,16 @@ if ! svc="$(kubectl -n ruum get service ruum-runtime-api --ignore-not-found -o n
   fail "cannot read the Service ruum/ruum-runtime-api: $svc"; finish
 fi
 if [[ -z "$svc" ]]; then
-  echo "SKIP the runtime API is not deployed (runtimeApi.enabled false)"; finish
+  # Without the app runtime there is nothing to call; with it, a missing runtime API fails the
+  # release (Kimi review 1: a SKIP must not give the success line while apps run).
+  if ! gw="$(kubectl -n ruum get deployment ruum-gateway --ignore-not-found -o name 2>&1)"; then
+    fail "cannot read the Deployment ruum/ruum-gateway: $gw"
+  elif [[ -n "$gw" ]]; then
+    fail "the app runtime runs but the runtime API's Service ruum/ruum-runtime-api is missing (runtimeApi.enabled false or a broken deploy)"
+  else
+    echo "SKIP no app runtime on this cluster (no ruum-gateway): no runtime API to check"
+  fi
+  finish
 fi
 
 # 1. One issuer, the caller network setting, running pods.
@@ -89,9 +104,10 @@ const t=(process.argv[3]==="-"?fs.readFileSync(0,"utf8"):fs.readFileSync(process
 const r=http.request({host:process.argv[1],port:Number(process.argv[2]),path:"/v1/self",headers:{host:"ruum.internal",authorization:"Bearer "+t},agent:false,timeout:10000},res=>{console.log("status "+res.statusCode);res.resume()});
 r.on("timeout",()=>r.destroy(Object.assign(new Error("timeout"),{code:"ETIMEDOUT"})));
 r.on("error",e=>console.log("error "+(e.code||"error")));r.end();'
-# Whether a TCP port opens from the pod: prints "open" or "closed".
+# Whether a TCP port opens from the pod: prints "open", "closed" (no answer: a policy drops it)
+# or "refused" (a reset).
 JS_TCP='const s=require("net").connect({host:process.argv[1],port:Number(process.argv[2]),timeout:3000});
-s.on("connect",()=>{console.log("open");s.destroy()});s.on("timeout",()=>{console.log("closed");s.destroy()});s.on("error",()=>console.log("closed"));'
+s.on("connect",()=>{console.log("open");s.destroy()});s.on("timeout",()=>{console.log("closed");s.destroy()});s.on("error",e=>console.log(e.code==="ECONNREFUSED"?"refused":"closed"));'
 NOPROXY='unset HTTP_PROXY HTTPS_PROXY http_proxy https_proxy NODE_USE_ENV_PROXY'
 
 # 2. The sandbox's own address.
@@ -115,6 +131,8 @@ age=$(( $(date +%s) - $(date -d "$(kubectl -n $NS get pod "$pod" -o jsonpath='{.
 (( age < 840 )) || note "the sandbox $pod started ${age}s ago: its workload token may have run out (15 minutes, no renewal yet)"
 image="$(kubectl -n $NS get pod "$pod" -o jsonpath='{.spec.containers[?(@.name=="app")].image}')"
 got="$(kubectl -n $NS exec "$pod" -c app -- sh -c "$NOPROXY; exec node -e \"\$0\" \"\$1\" \"\$2\" file" "$JS" "$RT_IP" 80 2>&1 | tail -n 1)"
+# The sandbox listens on its port (a control for step 4: a closed port there is the policy's).
+listen="$(kubectl -n $NS exec "$pod" -c app -- node -e "$JS_TCP" "$pod_ip" 8080 2>&1 | tail -n 1)"
 [[ "$got" == "status 200" ]] &&
   pass "a sandbox's own token from its own pod passes the runtime API ($pod: the runtime API sees the pod's address)" ||
   fail "a sandbox's own request to the runtime API answered '$got', want 'status 200' ($pod; a SNAT, proxy or key mismatch refuses every request)"
@@ -142,7 +160,7 @@ out="$(kubectl -n $NS exec "$pod" -c app -- cat /var/run/ruum/token 2>/dev/null 
 kubectl -n $NS delete pod rtapi-standin --ignore-not-found --wait=false >/dev/null 2>&1
 standin_ip="$(awk '$1 == "addr" {print $2}' <<<"$out" | head -n 1)"
 answer="$(grep -E '^(status|error) ' <<<"$out" | head -n 1)"
-tcp="$(grep -Ex 'open|closed' <<<"$out" | head -n 1)"
+tcp="$(grep -Ex 'open|closed|refused' <<<"$out" | head -n 1)"
 [[ "$answer" == "status 401" ]] &&
   pass "the same token copied to another pod in ruum-apps is refused (401)" ||
   fail "the copied token from another pod answered '${answer:-nothing}', want 'status 401' (the stand-in's output had $(wc -l <<<"$out" | tr -d ' ') lines)"
@@ -152,12 +170,18 @@ if [[ -n "$standin_ip" ]] && kubectl -n ruum logs -l app=ruum-runtime-api --sinc
 else
   note "no runtime_peer_refused line of the runtime API names the stand-in's address '${standin_ip:-unknown}' (the 401 above decides)"
 fi
-[[ "$tcp" == closed ]] && pass "another pod in ruum-apps cannot open the sandbox's port ($pod_ip:8080): no path between sandboxes" ||
+if [[ "$listen" != open ]]; then
+  fail "the sandbox $pod does not answer on its own port $pod_ip:8080 ('${listen:-no answer}'): the path between sandboxes is unproven"
+elif [[ "$tcp" == closed || "$tcp" == refused ]]; then
+  pass "another pod in ruum-apps cannot open the sandbox's port ($pod_ip:8080, $tcp; the sandbox itself answers there): no path between sandboxes"
+else
   fail "another pod in ruum-apps got '${tcp:-no answer}' for the sandbox's port $pod_ip:8080, want closed"
+fi
 
 # 5. An app that calls a bound API (DNS by hostAliases, the binding path).
 if [[ -z "$CALLER" ]]; then
   blocked "the binding path: no caller app (RUUM_RTAPI_CALLER_HOST; status.sh takes STG_SMOKE_RTAPI_CALLER_HOST): the person deploys testapps/node22-api and node22-caller once (README \"The runtime API on staging\")"
+  binding=blocked
   finish
 fi
 body="$(curl -s --max-time 60 "https://$CALLER/rtdeploy" || true)"

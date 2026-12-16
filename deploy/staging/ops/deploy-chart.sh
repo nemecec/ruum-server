@@ -257,13 +257,22 @@ values() {
 # runs on it (design 12.7). --wait waits for the rolling update of ruum-server and the edge.
 # On a failure the warning events of ruum go into the output, so the request (which the deployer
 # reads; it reads no pod log, backlog O-50) says why the rollout failed, next to helm's error.
-rollout() { # rollout <values file> <what>
+# rollout <values file> <what> [<revision>]: with a revision (step 3b), a failure also goes back
+# from step 3a's revision (where helm's own rollback lands) to that one, the release before this
+# deploy, so no new core stays next to the old runtime API after a failed deploy (Kimi review 1).
+rollout() {
   helm upgrade --install ruum "$STG/charts/ruum" --namespace ruum \
     --reset-then-reuse-values \
     --values "$1" \
     --rollback-on-failure --wait --timeout 10m || {
     echo "==> warning events in ruum (the last 30):" >&2
     kubectl -n ruum get events --field-selector type=Warning --sort-by=.lastTimestamp 2>&1 | tail -n 30 >&2 || true
+    if [[ -n "${3:-}" ]]; then
+      echo "==> back to revision $3 (the release before this deploy)" >&2
+      helm rollback ruum "$3" --namespace ruum --wait --timeout 10m ||
+        die "helm upgrade ($2) failed (above), and going back to revision $3 failed: the new core runs next to the old runtime API (step 3a); run deploy.sh --rollback"
+      die "helm upgrade ($2) failed (above); the release went back to revision $3, the old release keeps serving"
+    fi
     die "helm upgrade ($2) failed (above); the release was rolled back, the old release keeps serving"
   }
 }
@@ -277,13 +286,19 @@ rollout() { # rollout <values file> <what>
 live_rtapi="$(kubectl -n ruum get configmap ruum-release -o jsonpath='{.data.runtimeApi}' 2>/dev/null || true)"
 [[ -z "$live_rtapi" || "$live_rtapi" =~ $RUUM_APP_IMAGE_RE && "$live_rtapi" == ghcr.io/nemecec/ruum-gateway@* ]] ||
   die "the live release records an odd runtime API image ($live_rtapi); not deploying"
+restore=""
 if [[ -n "$gateway" && "$live_rtapi" != "$gateway" ]]; then
+  # The revision before this deploy (none on a first install: helm removes a failed first install).
+  restore="$(helm history ruum --namespace ruum --max 1 -o json 2>/dev/null | jq -r '.[-1].revision // empty' 2>/dev/null || true)"
+  [[ -z "$restore" || "$restore" =~ ^[0-9]+$ ]] || die "helm history gave an odd revision; not deploying"
   echo "==> step 3a: the core first, next to the live runtime API (${live_rtapi:-none yet})" >&2
   values "$tmp/values-core.json" "$live_rtapi"
   rollout "$tmp/values-core.json" "the core"
-  ruum_lock_renew "$holder" || die "lost the deploy lock after the core's rollout; the runtime API was not updated (run deploy.sh again)"
+  # Without the lock another deploy may run: this one changes nothing more. The core of this
+  # commit then runs next to the live runtime API (the pair of step 3a, which the release served).
+  ruum_lock_renew "$holder" || die "lost the deploy lock after the core's rollout (step 3a): the new core runs next to the old runtime API ($live_rtapi), ruum-release names this commit with runtimeApi still the old image; run deploy.sh again"
   echo "==> step 3b: the runtime API ($gateway)" >&2
 fi
 values "$tmp/values.json" "$gateway"
-rollout "$tmp/values.json" "the release"
+rollout "$tmp/values.json" "the release" "$restore"
 kubectl -n ruum get configmap ruum-release -o jsonpath='{.data.commit}{"\n"}'
