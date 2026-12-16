@@ -54,28 +54,37 @@ pub const MAX_CALL_RESPONSE_BYTES: usize = 10 * 1024 * 1024;
 /// end of its answer (before G-3c: 30 s to the first byte only). PROVISIONAL, not measured;
 /// `Caps::call_deadline`.
 pub const CALL_DEADLINE: Duration = Duration::from_secs(30);
-/// The longest deadline a setting can give: the call's ticket must still be live when the
-/// status goes back to the core (`CALL_TICKET_SECONDS`, 120 s, also covers the request body).
-pub const MAX_CALL_DEADLINE: Duration = Duration::from_secs(60);
+/// The longest deadline a setting can give (card G-3d: 30 s, was 60 s): the call's ticket must
+/// still be live when the status goes back to the core, also at a core whose clock is ahead
+/// (see [`call_ticket_outlives_the_call`]). The default ([`CALL_DEADLINE`]) is the same.
+pub const MAX_CALL_DEADLINE: Duration = Duration::from_secs(30);
 /// The longest time the caller's request body of a call may take (card G-3d, backlog T-266):
 /// `Caps::body_timeout` is clamped to it on the call path, because the body is read after the
-/// core gave the call's ticket.
-pub const MAX_CALL_BODY_TIMEOUT: Duration = Duration::from_secs(20);
-/// What the call's ticket must still have left after the body and the call (card G-3d): the
-/// call-done requests ([`CALL_DONE_TRIES`] of at most [`crate::core_api::CORE_TIMEOUT`]) and
-/// the clock difference between the runtime API's host and the core's.
-pub const CALL_TICKET_MARGIN: Duration = Duration::from_secs(30);
+/// core gave the call's ticket. The same as the default `Caps::body_timeout`.
+pub const MAX_CALL_BODY_TIMEOUT: Duration = Duration::from_secs(10);
+/// Time for the work between the steps of a call (the runtime API's own handling).
+pub const CALL_SLACK: Duration = Duration::from_secs(5);
+/// What the call's ticket must still have left after the body and the call (card G-3d; Kimi
+/// review of G-3d): the call-done requests ([`CALL_DONE_TRIES`] of at most
+/// [`crate::core_api::CORE_TIMEOUT`]), the clock difference between the core that gave the
+/// ticket and the core that checks it (`SKEW_SECONDS`, 60 s; `exp` has no leeway), and
+/// [`CALL_SLACK`].
+pub const CALL_TICKET_MARGIN: Duration = Duration::from_secs(
+    CALL_DONE_TRIES as u64 * crate::core_api::CORE_TIMEOUT.as_secs()
+        + ruum_core::apps::runtime_tokens::SKEW_SECONDS as u64
+        + CALL_SLACK.as_secs(),
+);
 
-/// Whether the longest call still ends with a live ticket: the clamped body time plus the
-/// clamped deadline is less than the ticket's life less [`CALL_TICKET_MARGIN`], and the margin
-/// holds every call-done request (card G-3d, backlog T-266; review of G-3c, note 4).
+/// Whether the longest call still ends with a live ticket (card G-3d, backlog T-266; review
+/// of G-3c, note 4; Kimi review of G-3d): the clamped body time plus the clamped deadline plus
+/// [`CALL_TICKET_MARGIN`] is less than the ticket's life. The ticket's life itself stays 120 s:
+/// a core of the earlier release refuses a longer one (`exp - iat`), so a longer ticket would
+/// need its own expand step.
 pub const fn call_ticket_outlives_the_call() -> bool {
     let ticket = ruum_core::apps::runtime_tokens::CALL_TICKET_SECONDS as u64;
-    let call = MAX_CALL_BODY_TIMEOUT.as_secs() + MAX_CALL_DEADLINE.as_secs();
-    let done = CALL_DONE_TRIES as u64 * crate::core_api::CORE_TIMEOUT.as_secs();
-    CALL_TICKET_MARGIN.as_secs() < ticket
-        && call < ticket - CALL_TICKET_MARGIN.as_secs()
-        && done <= CALL_TICKET_MARGIN.as_secs()
+    MAX_CALL_BODY_TIMEOUT.as_secs() + MAX_CALL_DEADLINE.as_secs() + CALL_TICKET_MARGIN.as_secs()
+        < ticket
+        && MAX_CALL_DEADLINE.as_secs() >= CALL_DEADLINE.as_secs()
 }
 
 // Checked when the crate builds: a change of one of these limits that lets a slow call outlive
@@ -1001,7 +1010,9 @@ mod tests {
     #[test]
     fn the_call_ticket_outlives_the_longest_call() {
         assert!(call_ticket_outlives_the_call());
+        // Body 10 s + deadline 30 s + call-done 10 s + clock skew 60 s + slack 5 s = 115 s.
         let longest = MAX_CALL_BODY_TIMEOUT + MAX_CALL_DEADLINE + CALL_TICKET_MARGIN;
+        assert_eq!(longest, Duration::from_secs(115));
         assert!(longest.as_secs() < ruum_core::apps::runtime_tokens::CALL_TICKET_SECONDS as u64);
     }
 
