@@ -445,6 +445,65 @@ jobs "unit tests and migrations" >"$S/jobs-101"
 printf 'unit tests and migrations\tx\t  FAIL  memory_limit_enforced (a job over its memory limit ended with ExitStatus { reason: Completed, code: Some(137) })\nunit tests and migrations\tx\ttest the_docker_driver_passes_the_conformance_suite ... FAILED\n' >"$S/log-101"
 release ops/x
 code 0 "the conformance memory case in its real format is run again once (Kimi review)"
+# Card TEST-8 (backlog T-283): the DNS control signature of the sandbox report, one rerun only.
+DNS_ROW_NEW='FAIL  network: DNS registry.npmjs.org does not resolve inside (an internal network) (EAI_AGAIN; control FAILED on a network that is not internal (EAI_AGAIN; 4 tries); host resolver resolves)'
+DNS_ROW_NEW2='FAIL  network: DNS example.com does not resolve inside (an internal network) (EAI_AGAIN; control FAILED on a network that is not internal (EAI_AGAIN; 4 tries); host resolver resolves)'
+dns_log() { # ROW...: the job log of CI of main 49791659931 (its format), with the rows given
+  local r
+  for r in "$@"; do printf 'unit tests and migrations\tUnit and conformance tests\t2026-12-16T12:26:51.5008494Z   %s\n' "$r"; done
+  printf 'unit tests and migrations\tUnit and conformance tests\t2026-12-16T12:26:51.8000253Z test the_sandbox_holds ... FAILED\n'
+}
+setup dnsflaky
+view completed failure >"$S/view-101"
+view completed success >"$S/view-101-rerun"
+jobs "unit tests and migrations" >"$S/jobs-101"
+dns_log "$DNS_ROW_NEW" "$DNS_ROW_NEW2" >"$S/log-101"
+release ops/x
+code 0 "the DNS rows whose control failed with EAI_AGAIN are run again once (T-283)"
+[[ "$(grep -c 'run rerun' "$S/calls")" == 1 ]] && ok "release: one rerun for the DNS control" || bad "release: reruns: $(grep -c 'run rerun' "$S/calls")"
+has "known flaky check, FAIL  network: DNS registry.npmjs.org" "names the DNS row"
+setup dnsold
+view completed failure >"$S/view-101"
+view completed success >"$S/view-101-rerun"
+jobs "unit tests and migrations" >"$S/jobs-101"
+dns_log 'FAIL  network: DNS registry.npmjs.org does not resolve inside (an internal network) (EAI_AGAIN; control FAILED on a network that is not internal (EAI_AGAIN); host resolver resolves)' >"$S/log-101"
+release ops/x
+code 0 "the DNS row of CI of main 49791659931 (before the control's retries) is run again once"
+setup dnstwice
+view completed failure >"$S/view-101"
+view completed failure >"$S/view-101-rerun"
+jobs "unit tests and migrations" >"$S/jobs-101"
+dns_log "$DNS_ROW_NEW" >"$S/log-101"
+release ops/x
+code 1 "the DNS control failing again after its rerun stops the release"
+[[ "$(grep -c 'run rerun' "$S/calls")" == 1 ]] && ok "release: never a second rerun for the DNS control" || bad "release: reruns: $(grep -c 'run rerun' "$S/calls")"
+dns_refused() { # NAME DESCRIPTION ROW: a DNS row that is no flaky check
+  setup "$1"
+  view completed failure >"$S/view-101"
+  jobs "unit tests and migrations" >"$S/jobs-101"
+  dns_log "$3" >"$S/log-101"
+  release ops/x
+  code 1 "$2"
+  not_called "gh run rerun" "no rerun: $2"
+}
+dns_refused dnsinside "a DNS name that resolves inside the sandbox is real, also when its control failed" \
+  'FAIL  network: DNS example.com does not resolve inside (an internal network) (resolved 93.184.215.14; control FAILED on a network that is not internal (EAI_AGAIN; 4 tries); host resolver resolves)'
+dns_refused dnsctlok "a DNS row whose control resolved is real" \
+  'FAIL  network: DNS example.com does not resolve inside (an internal network) (EAI_AGAIN; control resolves on a network that is not internal (93.184.215.14; 1 tries); host resolver resolves)'
+dns_refused dnsctlother "a DNS control that failed otherwise (no control network) is real" \
+  'FAIL  network: DNS example.com does not resolve inside (an internal network) (EAI_AGAIN; control no control network: docker network: x)'
+dns_refused dnsctlnotfound "a DNS control that failed with another error than EAI_AGAIN is real" \
+  'FAIL  network: DNS example.com does not resolve inside (an internal network) (EAI_AGAIN; control FAILED on a network that is not internal (ENOTFOUND; 4 tries); host resolver resolves)'
+dns_refused dnsmore "a DNS row with more text after it is real" \
+  "$DNS_ROW_NEW; and more"
+dns_refused dnsnet "another network row next to the DNS row is real" \
+  "$DNS_ROW_NEW  FAIL  network: tcp 8080 (10.0.0.2:8080) is not reached (connected; control connected)"
+setup dnsnotest
+view completed failure >"$S/view-101"
+jobs "unit tests and migrations" >"$S/jobs-101"
+printf 'unit tests and migrations\tx\t  %s\nunit tests and migrations\tx\ttest security::a_tenant_cannot_read_another ... FAILED\n' "$DNS_ROW_NEW" >"$S/log-101"
+release ops/x
+code 1 "a DNS row without the sandbox test that owns it is not run again"
 # Card OPS-3: the timing test of T-76 and the Kubernetes conformance flake of T-106/T-128.
 setup t76
 view completed failure >"$S/view-101"

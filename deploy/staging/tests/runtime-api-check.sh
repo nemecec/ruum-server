@@ -35,10 +35,8 @@ deploy_json() { # container env...
 }
 deploy_json server RUUM_PUBLIC_URL=https://staging.ruum.test/ RUUM_KUBE_INTERNAL_GATEWAY=ruum-runtime-api.ruum.svc.cluster.local:80 RUUM_APPS_DOMAIN=apps.ruum.test >"$F/d-server"
 deploy_json gateway RUUM_GATEWAY_ISSUER=https://staging.ruum.test >"$F/d-gateway"
-# (The setting's name in two parts: tests/runtime-network.sh allows the full name only in the
-# deploy's own forms.)
-CN=CALLER_NETWORK
-deploy_json runtime-api RUUM_RUNTIME_ISSUER=https://staging.ruum.test "RUUM_RUNTIME_$CN=core" >"$F/d-rt"
+# (A check line: tests/runtime-network.sh allows the setting's name with its marker, backlog T-284.)
+deploy_json runtime-api RUUM_RUNTIME_ISSUER=https://staging.ruum.test "RUUM_RUNTIME_CALLER_NETWORK=core" >"$F/d-rt" # runtime-network: check
 
 cat >"$TMP/bin/kubectl" <<'FAKE'
 #!/usr/bin/env bash

@@ -10,6 +10,12 @@
 # production) deploy may name that value, set the setting to anything but `core`, or carry the
 # old setting RUUM_RUNTIME_REQUIRE_NETWORK. Exit 0 when none does, 1 otherwise (each finding on
 # its own line, file and line number).
+#
+# A check (a test, an ops script) may name the setting plainly on a line that ends with the marker
+# comment `# runtime-network: check` (backlog T-284). The marker allows only a mention that gives
+# the setting no value: a comparison, a grep, a jq filter. On a marked line every mention must be
+# followed by neither `=` (except the literal `=core` or a comparison `==`) nor `:`; the setting
+# forms above are checked as before, marked or not, and the test-only value is refused anywhere.
 set -uo pipefail
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 STG="$(cd "$HERE/.." && pwd)"
@@ -35,6 +41,18 @@ check() {
     while IFS= read -r f; do
       awk -v F="$f" '
         function core(v) { return v ~ /^["'"'"']?core["'"'"']?[[:space:]]*(#.*)?$/ }
+        function marked(t) { return t ~ /#[[:space:]]*runtime-network:[[:space:]]*check[[:space:]]*$/ }
+        # True when no mention of the setting on the line gives it a value (backlog T-284).
+        function no_value(t,   rest, i, after) {
+          rest = t
+          while ((i = index(rest, "RUUM_RUNTIME_CALLER_NETWORK")) > 0) {
+            after = substr(rest, i + length("RUUM_RUNTIME_CALLER_NETWORK"))
+            if (after ~ /^=core([^A-Za-z0-9_.-]|$)/) { rest = after; continue }
+            if (after ~ /^["'"'"']?[[:space:]]*(=[^=]|=$|:)/) return 0
+            rest = after
+          }
+          return 1
+        }
         pending {
           if ($0 ~ /^[[:space:]]*$/) next
           v = $0
@@ -54,6 +72,8 @@ check() {
             v = t; sub(/^[[:space:]]*["'"'"']?RUUM_RUNTIME_CALLER_NETWORK["'"'"']?:[[:space:]]*/, "", v)
             if (core(v)) next
           } else if (t ~ /^[[:space:]]*#/) {
+            next
+          } else if (marked(t) && no_value(t)) {
             next
           }
           print F ":" NR ": " t
@@ -102,6 +122,22 @@ if [[ "${1:-}" == --self-test ]]; then
   expect 1 "refuses the name with no value after it" '- name: RUUM_RUNTIME_CALLER_NETWORK'
   expect 1 "refuses core with more after it" 'RUUM_RUNTIME_CALLER_NETWORK=core-but-not'
   expect 0 "a comment that names the setting passes" '# RUUM_RUNTIME_CALLER_NETWORK must be core'
+  # The marker of a check (backlog T-284).
+  expect 0 "a marked comparison passes" '[[ "$(envof RUUM_RUNTIME_CALLER_NETWORK)" == core ]] # runtime-network: check'
+  expect 0 "a marked jq filter passes" 'jq ".env[] | select(.name == \"RUUM_RUNTIME_CALLER_NETWORK\")" # runtime-network: check'
+  expect 0 "a marked grep of the chart form passes" "grep -qF '{ name: RUUM_RUNTIME_CALLER_NETWORK, value: core }' rt.yaml # runtime-network: check"
+  expect 0 "a marked fixture with the literal core passes" 'fixture "RUUM_RUNTIME_CALLER_NETWORK=core" >d-rt # runtime-network: check'
+  expect 1 "refuses an unmarked comparison" '[[ "$(envof RUUM_RUNTIME_CALLER_NETWORK)" == core ]]'
+  expect 1 "refuses a marker that is not at the end of the line" '[[ $RUUM_RUNTIME_CALLER_NETWORK == x ]] # runtime-network: check, and more'
+  expect 1 "refuses a marked setting of another value (env file)" 'RUUM_RUNTIME_CALLER_NETWORK=off # runtime-network: check'
+  expect 1 "refuses a marked setting of another value (map key)" 'RUUM_RUNTIME_CALLER_NETWORK: off # runtime-network: check'
+  expect 1 "refuses a marked setting of another value (block)" $'- name: RUUM_RUNTIME_CALLER_NETWORK # runtime-network: check\n  value: off'
+  expect 1 "refuses a marked inline setting of another value" 'env RUUM_RUNTIME_CALLER_NETWORK=off ruum-runtime-api # runtime-network: check'
+  expect 1 "refuses a marked setting with spaces before =" 'RUUM_RUNTIME_CALLER_NETWORK = off # runtime-network: check'
+  expect 1 "refuses a marked shell default" 'x="${RUUM_RUNTIME_CALLER_NETWORK:-off}" # runtime-network: check'
+  expect 1 "refuses a marked core with more after it" 'fixture "RUUM_RUNTIME_CALLER_NETWORK=core-but-not" # runtime-network: check'
+  expect 1 "refuses a marked line with a second mention that sets a value" '[[ $RUUM_RUNTIME_CALLER_NETWORK == core ]] && RUUM_RUNTIME_CALLER_NETWORK=off # runtime-network: check'
+  expect 1 "refuses the test-only value on a marked line" '[[ $RUUM_RUNTIME_CALLER_NETWORK == none-test-only ]] # runtime-network: check'
   exit "$failed"
 fi
 

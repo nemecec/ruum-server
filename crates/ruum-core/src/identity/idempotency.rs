@@ -222,6 +222,18 @@ pub struct MemoryIdempotencyStore {
     rows: Mutex<HashMap<KeyRef, Row>>,
 }
 
+#[cfg(test)]
+impl MemoryIdempotencyStore {
+    /// Test clock (backlog T-282): moves every row's expiry `by` into the past, the same as the
+    /// clock moving `by` forward, so a test of a short claim needs no wall-clock sleep.
+    pub(crate) fn advance(&self, by: time::Duration) {
+        let mut rows = self.rows.lock().unwrap_or_else(|e| e.into_inner());
+        for r in rows.values_mut() {
+            r.expires_at -= by;
+        }
+    }
+}
+
 #[async_trait]
 impl IdempotencyStore for MemoryIdempotencyStore {
     async fn begin_kept(

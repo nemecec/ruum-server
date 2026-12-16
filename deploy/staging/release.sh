@@ -100,7 +100,12 @@ INFRA_RE='Temporary failure in name resolution|Could not resolve host|Failed to 
 # needs at least one such row (function only_flaky).
 # 1. Backlog T-75, T-78, T-109: the Docker sandbox memory checks, the row of the sandbox report
 #    and the case of the Docker conformance suite (tests FLAKY_TESTS_RE, rows FLAKY_RE).
-FLAKY_RE='^FAIL  (memory: a memory hog ends as out of memory|memory_limit_enforced)( |$)'
+#    Also backlog T-283 (card TEST-8): a DNS row of the sandbox report whose own lookup did not
+#    resolve (EAI_AGAIN, the expected answer inside) and whose control, on a network that is not
+#    internal, failed with EAI_AGAIN after its retries while the host resolver resolves: the
+#    runner's Docker embedded DNS could not forward. Only that whole row; an inside lookup that
+#    resolves, or another control answer, is real.
+FLAKY_RE='^FAIL  ((memory: a memory hog ends as out of memory|memory_limit_enforced)( |$)|network: DNS [A-Za-z0-9.-]+ does not resolve inside \(an internal network\) \(EAI_AGAIN; control FAILED on a network that is not internal \(EAI_AGAIN(; [0-9]+ tries)?\); host resolver resolves\)[[:space:]]*$)'
 # A row of the memory check that says the engine reported the kill and the driver missed it is a
 # driver bug, never flaky.
 NOT_FLAKY_RE='the driver missed it'

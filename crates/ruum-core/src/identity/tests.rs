@@ -902,23 +902,39 @@ mod idempotency_tests {
     }
 
     /// Card G-3d (backlog T-267 item 1): a key claimed with `begin_kept` is kept for the time
-    /// given, not 24 hours; once it expires, the key is free again.
+    /// given, not 24 hours; once it expires, the key is free again. The store's test clock moves
+    /// the time (backlog T-282), so the test does not depend on the wall clock.
     #[tokio::test]
     async fn memory_store_keeps_a_short_claim_short() {
         let store = MemoryIdempotencyStore::default();
         let k = key(TenantId::new());
+        let plain = key(k.tenant);
         let h = request_hash("POST", "/x", None, b"t");
-        let keep = time::Duration::milliseconds(200);
+        let keep = time::Duration::seconds(300);
         assert_eq!(
             store.begin_kept(&k, "POST", "/x", h, keep).await.unwrap(),
+            Begin::Fresh
+        );
+        assert_eq!(
+            store.begin(&plain, "POST", "/x", h).await.unwrap(),
             Begin::Fresh
         );
         assert!(store.begin_kept(&k, "POST", "/x", h, keep).await.is_err());
-        tokio::time::sleep(std::time::Duration::from_millis(400)).await;
+        // Just before the end of its time the short claim is still taken.
+        store.advance(time::Duration::seconds(299));
+        assert!(store.begin_kept(&k, "POST", "/x", h, keep).await.is_err());
+        // After it, the key is free again, also for another request.
+        store.advance(time::Duration::seconds(2));
+        let other = request_hash("POST", "/x", None, b"other");
         assert_eq!(
-            store.begin_kept(&k, "POST", "/x", h, keep).await.unwrap(),
+            store
+                .begin_kept(&k, "POST", "/x", other, keep)
+                .await
+                .unwrap(),
             Begin::Fresh
         );
+        // A plain claim keeps its key for KEY_HOURS, far past the short claim's time.
+        assert!(store.begin(&plain, "POST", "/x", other).await.is_err());
     }
 
     /// Card G-3d (backlog T-267 item 1): the row of a short claim expires after the time
@@ -979,6 +995,49 @@ mod idempotency_tests {
                 .await
                 .is_err()
         );
+        // The delete (backlog T-282): both rows move into the past (the test clock), then a new
+        // claim of the short key deletes its expired row and claims the key again, also for
+        // another request; the delete takes only that key's row.
+        sqlx::query(
+            "update idempotency_keys set expires_at = now() - interval '1 second' \
+             where key = any($1)",
+        )
+        .bind(vec!["runtime-call-done:short", "a-plain-key-0001"])
+        .execute(&mut *conn)
+        .await
+        .unwrap();
+        let other = request_hash("POST", "/x", None, b"other");
+        assert_eq!(
+            store
+                .begin_kept(&short, "POST", "/x", other, time::Duration::seconds(300))
+                .await
+                .unwrap(),
+            Begin::Fresh
+        );
+        let rows = |key: &'static str| {
+            sqlx::query_as::<_, (Vec<u8>, f64)>(
+                "select request_hash, extract(epoch from expires_at - now())::float8 \
+                 from idempotency_keys where key = $1",
+            )
+            .bind(key)
+        };
+        let short_rows = rows("runtime-call-done:short")
+            .fetch_all(&mut *conn)
+            .await
+            .unwrap();
+        assert_eq!(short_rows.len(), 1, "{short_rows:?}");
+        assert_eq!(
+            short_rows[0].0,
+            other.to_vec(),
+            "the old row was not deleted"
+        );
+        assert!((290.0..=300.0).contains(&short_rows[0].1), "{short_rows:?}");
+        let long_rows = rows("a-plain-key-0001")
+            .fetch_all(&mut *conn)
+            .await
+            .unwrap();
+        assert_eq!(long_rows.len(), 1, "another key's expired row was deleted");
+        assert_eq!(long_rows[0].0, h.to_vec());
     }
 
     #[sqlx::test(migrations = "../../migrations")]

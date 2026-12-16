@@ -1425,10 +1425,30 @@ async fn network(c: &Ctx, r: &mut Report) {
         "com.docker.network.bridge.inhibit_ipv4=true",
         &open,
     ]);
-    let open_res = match &open_made {
-        Ok(_) => c.fixture_probe_on(&open, &json!({ "dns": dns })),
-        Err(_) => BTreeMap::new(),
-    };
+    // A runner's embedded DNS can fail one forward (EAI_AGAIN, CI of main 7c4658b0, backlog
+    // T-283), so the control asks again, up to DNS_CONTROL_TRIES times with a short wait, for
+    // the names that did not resolve. It still fails closed: a name that never resolves fails its
+    // row. The retry touches only the control, never the lookups inside the sandbox.
+    const DNS_CONTROL_TRIES: u32 = 4;
+    let mut open_res: BTreeMap<String, Value> = BTreeMap::new();
+    let mut dns_tries = 0;
+    if open_made.is_ok() {
+        while dns_tries < DNS_CONTROL_TRIES {
+            let left: Vec<&str> = dns
+                .iter()
+                .copied()
+                .filter(|d| !reached(open_res.get(&format!("DNS {d}"))))
+                .collect();
+            if left.is_empty() {
+                break;
+            }
+            if dns_tries > 0 {
+                tokio::time::sleep(Duration::from_secs(2)).await;
+            }
+            dns_tries += 1;
+            open_res.extend(c.fixture_probe_on(&open, &json!({ "dns": left })));
+        }
+    }
     let _ = docker(&["network", "rm", &open]);
     let dns_ctl: Vec<(String, bool, String)> = dns
         .iter()
@@ -1439,7 +1459,7 @@ async fn network(c: &Ctx, r: &mut Report) {
             let why = match &open_made {
                 Err(e) => format!("no control network: {e}"),
                 Ok(_) => format!(
-                    "{} on a network that is not internal ({}); host resolver {}",
+                    "{} on a network that is not internal ({}; {dns_tries} tries); host resolver {}",
                     if reached(v) { "resolves" } else { "FAILED" },
                     detail(v),
                     if host_ok { "resolves" } else { "fails" }
