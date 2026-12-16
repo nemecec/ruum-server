@@ -112,7 +112,7 @@ run() { # [caller host]
 # reads no token and lists no app pod.
 reset; rc=0
 out="$(PATH="$TMP/bin:$PATH" FAKE_STATE="$F" FAKE_T="$T" FAKE_A="$A" FAKE_C="$C" FAKE_TOKEN="$TOKEN" FAKE_IMG="$IMG" \
-  RUUM_RTAPI_HOST=node22.team.apps.ruum.test RUUM_RTAPI_WAKE_WAIT=5 RUUM_STAGING_SMOKE_NODE22_READY= bash "$CHECK" 2>&1)" || rc=$?
+  RUUM_RTAPI_HOST=node22.team.apps.ruum.test RUUM_RTAPI_WAKE_WAIT=5 RUUM_STAGING_SMOKE_NODE22_READY='' bash "$CHECK" 2>&1)" || rc=$?
 [[ $rc == 0 && "$out" == *"BLOCKED sandbox checks: node22 apps are off on staging"* && "$out" == *"runtime-api-check: all checks passed (binding path BLOCKED)"* ]] &&
   ! grep -q "ruum.managed=ruum-runtime" "$F/calls" && [[ ! -s "$F/token-read" ]] &&
   ok "rtapi-check: with node22 apps off the sandbox part is BLOCKED and touches no app pod" || bad "rtapi-check node22 off: $rc $out"
