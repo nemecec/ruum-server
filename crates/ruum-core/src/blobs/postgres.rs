@@ -337,6 +337,20 @@ fn change_of(e: &crate::journal::JournalEntry) -> ChangeInfo {
     }
 }
 
+/// The foreign keys to `versions` (`table.constraint`) whose rows hold a version from
+/// thinning and retention in `PgContentStore::prune`, and the two it handles itself
+/// (`nodes.head_version`: the head is never pruned; `versions.restored_from`: cleared). A test
+/// compares it with the catalog.
+#[cfg(test)]
+pub(crate) const VERSION_REFERENCES: &[&str] = &[
+    "app_deployments.app_deployments_tenant_id_version_id_fkey",
+    "typed_nodes.typed_nodes_tenant_id_desired_version_fkey",
+    "typed_nodes.typed_nodes_tenant_id_observed_version_fkey",
+    "database_columns.database_columns_tenant_id_confirmed_version_fkey",
+    "nodes.nodes_tenant_id_head_version_fkey",
+    "versions.versions_tenant_id_restored_from_fkey",
+];
+
 impl PgContentStore {
     pub fn new(
         pool: PgPool,
@@ -517,9 +531,22 @@ impl PgContentStore {
             .flatten()
             .map(VersionId),
         };
+        // A version that another row still names is held (card APPS-STG): deleting it would
+        // break that row's foreign key, which rolled back the whole maintenance pass of a tenant
+        // with a live app on staging. Every foreign key to `versions` is in
+        // `VERSION_REFERENCES`, and a Postgres test compares that list with the catalog, so a
+        // new reference cannot be missed. An app release (`app_release_v1`) is held also
+        // without its deployment row: it is the rollback list (card W-2s).
         let rows = sqlx::query(
-            "select id, created_at, label is not null as labeled from versions \
-             where tenant_id = $1 and node_id = $2",
+            "select v.id, v.created_at, v.label is not null as labeled, \
+             (v.encoding = 'app_release_v1' \
+              or exists (select 1 from app_deployments d \
+                         where d.tenant_id = v.tenant_id and d.version_id = v.id) \
+              or exists (select 1 from typed_nodes t where t.tenant_id = v.tenant_id \
+                         and (t.desired_version = v.id or t.observed_version = v.id)) \
+              or exists (select 1 from database_columns c \
+                         where c.tenant_id = v.tenant_id and c.confirmed_version = v.id)) as held \
+             from versions v where v.tenant_id = $1 and v.node_id = $2",
         )
         .bind(tenant.0)
         .bind(node.0)
@@ -533,6 +560,7 @@ impl PgContentStore {
                 created_at: r.try_get("created_at")?,
                 labeled: r.try_get("labeled")?,
                 is_head: Some(id) == head,
+                held: r.try_get("held")?,
             });
         }
         let gone = policy::prunable(&metas, policy, now);

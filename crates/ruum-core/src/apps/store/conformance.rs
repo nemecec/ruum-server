@@ -5569,6 +5569,158 @@ pub(crate) mod tests {
         assert_eq!(have, [true, true, false]);
     }
 
+    /// Content maintenance keeps the versions that other rows still name (card APPS-STG): on
+    /// staging, the pass of a tenant with a live node22 app stopped every hour on the foreign
+    /// key `app_deployments_tenant_id_version_id_fkey`, because an app node also has a typed
+    /// manifest version and the release of an earlier publish was past retention. An old
+    /// version that nothing names is still removed.
+    #[sqlx::test(migrations = "../../migrations")]
+    async fn postgres_maintenance_keeps_a_deployed_release_past_retention(pool: sqlx::PgPool) {
+        let (t, u) = pg_tenant(&pool).await;
+        let n = pg_app_node(&pool, t, u).await;
+        let store = PgAppStore::new(pool.clone());
+        let c = ctx(t, u);
+        store
+            .insert_app(&c, app(n, &unique("keep")))
+            .await
+            .unwrap()
+            .unwrap();
+        let release = |expected_live| Release {
+            kind: ReleaseKind::Publish,
+            expected_live,
+            restored_from: None,
+            rollback_of: None,
+            approval_id: None,
+            migrations_applied: 0,
+            rollback: None,
+        };
+        // Unnamed releases (a label would keep them anyway), with an empty archive list (no
+        // chunk to collect).
+        let live = || {
+            let mut d = deployment(n, Environment::Live, DeploymentState::Live);
+            d.label = None;
+            d.archive.chunks = Vec::new();
+            d
+        };
+        let r1 = store.release(&c, live(), release(None)).await.unwrap();
+        let r2 = store
+            .release(&c, live(), release(Some(r1.deployment.id)))
+            .await
+            .unwrap();
+        assert!(r1.version.label.is_none() && r2.version.label.is_none());
+        // An old typed manifest version of the app node that nothing names.
+        let loose = VersionId::new();
+        let (bytes, hash) = crate::nodes::typed_manifest_bytes(&serde_json::json!({"old": 1}));
+        let system = |pool: sqlx::PgPool| async move {
+            let mut tx = pool.begin().await.unwrap();
+            sqlx::query("set local ruum.system = 'on'")
+                .execute(&mut *tx)
+                .await
+                .unwrap();
+            tx
+        };
+        let mut tx = system(pool.clone()).await;
+        sqlx::query(
+            "insert into versions (id, tenant_id, node_id, manifest, encoding, size_bytes, \
+             content_hash, actor_kind, actor) values ($1, $2, $3, $4, 'typed_manifest_v1', $5, \
+             $6, 'user', $7)",
+        )
+        .bind(loose)
+        .bind(t)
+        .bind(n)
+        .bind(&bytes)
+        .bind(bytes.len() as i64)
+        .bind(hash.to_vec())
+        .bind(u.0)
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+        // Both releases and the loose version are far past any plan's retention.
+        sqlx::query(
+            "update versions set created_at = now() - interval '3 years' \
+             where tenant_id = $1 and id = any($2)",
+        )
+        .bind(t)
+        .bind(vec![r1.version.id.0, r2.version.id.0, loose.0])
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+        // The precondition of the staging failure: the releases are not the node's head.
+        let head: Option<Uuid> =
+            sqlx::query_scalar("select head_version from nodes where tenant_id = $1 and id = $2")
+                .bind(t)
+                .bind(n)
+                .fetch_one(&mut *tx)
+                .await
+                .unwrap();
+        assert!(head.is_some());
+        assert_ne!(head, Some(r1.version.id.0));
+        assert_ne!(head, Some(r2.version.id.0));
+        tx.commit().await.unwrap();
+
+        let authz: Arc<dyn crate::authz::Authz> =
+            Arc::new(crate::authz::memory::MemoryAuthz::default());
+        let nodes = Arc::new(crate::nodes::memory::MemoryNodeStore::new(
+            authz.clone(),
+            Arc::new(MemoryJournal::default()),
+        ));
+        let content = crate::blobs::postgres::PgContentStore::new(
+            pool.clone(),
+            authz,
+            nodes,
+            Arc::new(crate::blobs::memory::MemoryBlobStore::default()),
+            crate::blobs::ContentSigner::random(),
+        );
+        content
+            .maintain(t, crate::blobs::gc::DEFAULT_GRACE)
+            .await
+            .expect("maintenance must not stop on a version that a deployment names");
+
+        let mut tx = system(pool.clone()).await;
+        let left: Vec<Uuid> = sqlx::query_scalar(
+            "select id from versions where tenant_id = $1 and id = any($2) order by id",
+        )
+        .bind(t)
+        .bind(vec![r1.version.id.0, r2.version.id.0, loose.0])
+        .fetch_all(&mut *tx)
+        .await
+        .unwrap();
+        let held: i64 = sqlx::query_scalar(
+            "select count(*) from app_deployments where tenant_id = $1 and version_id = any($2)",
+        )
+        .bind(t)
+        .bind(vec![r1.version.id.0, r2.version.id.0])
+        .fetch_one(&mut *tx)
+        .await
+        .unwrap();
+        tx.commit().await.unwrap();
+        let mut want = vec![r1.version.id.0, r2.version.id.0];
+        want.sort();
+        assert_eq!(left, want, "both releases stay, the loose old version goes");
+        assert_eq!(held, 2, "both deployments still name their release");
+    }
+
+    /// Every foreign key to `versions` is one that content maintenance knows
+    /// (`blobs::postgres::VERSION_REFERENCES`, card APPS-STG): a new reference must be added to
+    /// the held versions of `prune`, or maintenance would stop on it again.
+    #[sqlx::test(migrations = "../../migrations")]
+    async fn postgres_maintenance_knows_every_reference_to_a_version(pool: sqlx::PgPool) {
+        let mut got: Vec<String> = sqlx::query_scalar(
+            "select conrelid::regclass::text || '.' || conname from pg_constraint \
+             where contype = 'f' and confrelid = 'versions'::regclass",
+        )
+        .fetch_all(&pool)
+        .await
+        .unwrap();
+        got.sort();
+        let mut want: Vec<String> = crate::blobs::postgres::VERSION_REFERENCES
+            .iter()
+            .map(|s| (*s).to_owned())
+            .collect();
+        want.sort();
+        assert_eq!(got, want);
+    }
+
     /// The Postgres store keeps every row in its tenant with row-level security off, so only
     /// the tenant filters of its statements hold (the mutation `apps-tenant-filter-postgres`
     /// drops one).

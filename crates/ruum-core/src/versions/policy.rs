@@ -65,6 +65,10 @@ pub struct VersionMeta {
     pub created_at: OffsetDateTime,
     pub labeled: bool,
     pub is_head: bool,
+    /// Another row still points at this version (an app deployment's release, a typed node's
+    /// desired or observed manifest, a confirmed database column): thinning and retention never
+    /// remove it, and it does not count against `keep_count` (card APPS-STG).
+    pub held: bool,
 }
 
 /// The versions that thinning and retention remove, in no special order.
@@ -85,7 +89,7 @@ pub fn prunable(
         seen_buckets.insert(bucket(v.created_at, now));
     }
     for v in sorted {
-        if v.labeled || v.is_head {
+        if v.labeled || v.is_head || v.held {
             continue;
         }
         let age = now - v.created_at;
@@ -177,7 +181,28 @@ mod tests {
             created_at: at,
             labeled,
             is_head,
+            held: false,
         }
+    }
+
+    #[test]
+    fn a_held_version_is_never_pruned_and_not_counted() {
+        let now = OffsetDateTime::from_unix_timestamp(1_800_000_000).unwrap();
+        let p = VersionPolicy {
+            keep_days: Some(30),
+            keep_count: Some(1),
+            ..VersionPolicy::default()
+        };
+        let head = meta(now, false, true);
+        let mut held = meta(now - Duration::days(400), false, false);
+        held.held = true;
+        let old = meta(now - Duration::days(400), false, false);
+        let gone = prunable(&[head, held.clone(), old.clone()], &p, now);
+        assert_eq!(
+            gone,
+            vec![old.id],
+            "the held version stays, past retention too"
+        );
     }
 
     #[test]

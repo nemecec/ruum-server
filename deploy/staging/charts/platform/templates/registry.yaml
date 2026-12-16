@@ -1,3 +1,38 @@
+{{- define "platform.registryConfig" -}}
+{
+  "distSpecVersion": "1.1.0",
+  "storage": {
+    "rootDirectory": "/var/lib/registry",
+    "dedupe": false,
+    "gc": true,
+    "gcDelay": "24h",
+    "gcInterval": "6h",
+    "retention": {
+      "delay": "24h",
+      "policies": [
+        { "repositories": ["**"], "deleteReferrers": false, "deleteUntagged": false }
+      ]
+    }
+  },
+  "http": {
+    "address": "0.0.0.0",
+    "port": "5000",
+    "auth": { "htpasswd": { "path": "/etc/zot/auth/htpasswd" }, "failDelay": 1 },
+    "accessControl": {
+      "repositories": {
+        "**": {
+          "anonymousPolicy": [],
+          "policies": [
+            { "users": ["ruum-pull"], "actions": ["read"] },
+            { "users": ["ruum-push"], "actions": ["read", "create"] }
+          ]
+        }
+      }
+    }
+  },
+  "log": { "level": "info" }
+}
+{{- end }}
 {{- if .Values.registry.enabled }}
 {{- /* The nodes' flannel addresses (k8s/apply.sh): at least one, each one IPv4 /32. */}}
 {{- if not .Values.registry.nodeSources }}
@@ -14,7 +49,12 @@
 # builder in ruum-server; it pushes the manifest by digest once and never deletes). No anonymous
 # access. Garbage collection deletes blobs no manifest names (failed pushes, P-84) after a day.
 # Manifests stay (backlog I613-4: a platform sweep that knows which deployments can still serve
-# or roll back).
+# or roll back). zot's garbage collection also deletes every manifest without a tag after
+# retention.delay unless a retention policy says deleteUntagged: false (zot pkg/retention,
+# HasDeleteUntagged: true without a policy). The builder pushes by digest only, so without the
+# policy below zot deleted every app image and the node22 base image a day after its push, and
+# each start of a sandbox failed with image_not_found (card APPS-STG, 2026-12-16). The one policy
+# matches every repository ("**"); keepTags is empty, so no tag is deleted either.
 apiVersion: v1
 kind: ConfigMap
 metadata:
@@ -22,33 +62,7 @@ metadata:
   namespace: ruum-registry
 data:
   config.json: |
-    {
-      "distSpecVersion": "1.1.0",
-      "storage": {
-        "rootDirectory": "/var/lib/registry",
-        "dedupe": false,
-        "gc": true,
-        "gcDelay": "24h",
-        "gcInterval": "6h"
-      },
-      "http": {
-        "address": "0.0.0.0",
-        "port": "5000",
-        "auth": { "htpasswd": { "path": "/etc/zot/auth/htpasswd" }, "failDelay": 1 },
-        "accessControl": {
-          "repositories": {
-            "**": {
-              "anonymousPolicy": [],
-              "policies": [
-                { "users": ["ruum-pull"], "actions": ["read"] },
-                { "users": ["ruum-push"], "actions": ["read", "create"] }
-              ]
-            }
-          }
-        }
-      },
-      "log": { "level": "info" }
-    }
+{{ include "platform.registryConfig" . | indent 4 }}
 ---
 apiVersion: v1
 kind: PersistentVolumeClaim
@@ -76,8 +90,9 @@ spec:
     metadata:
       labels: { app: ruum-registry }
       annotations:
-        # A new pod when the settings change (the config file is part of this template).
-        ruum.space/config: {{ .Values.registry | toJson | sha256sum | trunc 16 }}
+        # A new pod when the settings or the config file change: the file is mounted by subPath,
+        # which a running pod never sees change (card APPS-STG: the retention policy).
+        ruum.space/config: {{ printf "%s\n%s" (.Values.registry | toJson) (include "platform.registryConfig" .) | sha256sum | trunc 16 }}
     spec:
       automountServiceAccountToken: false
       enableServiceLinks: false

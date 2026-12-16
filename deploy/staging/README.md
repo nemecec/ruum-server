@@ -933,7 +933,12 @@ chart values `registry.enabled`, `runtime.builder` and `runtime.registry`):
   digest in `ruum-registry`, a local-path volume, the fixed Service address `10.96.0.50:5000`.
   Users from the Secret `ruum-registry/ruum-registry-auth` (`k8s/apply.sh`, bcrypt): `ruum-pull`
   reads (the nodes), `ruum-push` reads and creates (the builder); no anonymous access. Garbage
-  collection removes blobs that no manifest names after a day; manifests stay (backlog I613-4).
+  collection removes blobs that no manifest names after a day; manifests stay (backlog I613-4):
+  the retention policy `deleteUntagged: false` for every repository keeps them. Without it zot
+  deletes every manifest without a tag a day after its push, and app images are pushed by digest
+  only: from 2026-12-02 to card APPS-STG staging lost every app image and, again and again, the
+  node22 base image, and each sandbox start failed with `image_not_found` (gateway 502). A
+  change of the registry's config file rolls its pod (the file's hash is in the pod template).
   Only ruum-server, the node subnet and each node's flannel.1 address (one /32 per node, the
   network address of its `spec.podCIDR`; `k8s/apply.sh` derives them with
   `k8s/registry-node-sources.jq` at every platform step: a pull from another node arrives from
@@ -1030,10 +1035,23 @@ serving). The driver's steps 4 to 9 above come first, or with step 5 below.
    `check` done), then publish it. Put its host into `secrets.env`:
    `STG_SMOKE_NODE22_HOST=<app>.<tenant slug>.apps.staging.ruumapps.net`,
    `STG_SMOKE_NODE22_PUBLIC=1`, `STG_SMOKE_NODE22_BODY=ruum-node22-smoke`.
-7. **The smoke check**: `RUUM_STAGING_SMOKE_NODE22_READY=1 deploy/staging/status.sh --checks`:
+7. **The smoke check**: `deploy/staging/status.sh --checks` (it sets
+   `RUUM_STAGING_SMOKE_NODE22_READY=1` since card APPS-STG; `RUUM_STAGING_SMOKE_NODE22_READY=`
+   prints the node22 checks as BLOCKED):
    for that host its own certificate, no HSTS, no Server header, `200` and the text
    `ruum-node22-smoke` (from the instance in its gVisor pod). The page says `postinstall: yes`
    (the build ran the install script). Then the first-sandbox checks of step 10 above.
+
+**An app image is gone** (`a sandbox start failed code="image_not_found"` in the ruum-server log
+for every request, the app's host answers 502): the deployment's `image_digest` is not in the
+app's repository `ruum/<tenant id>/<app id>` of the cluster registry. Read-only checks: the
+digest (`select image_digest from app_deployments where id = <apps.live_deployment_id>` on the
+data cluster, in a `begin read only` transaction) and the registry's log
+(`deploy/staging/tool.sh kubectl -n ruum-registry logs deploy/ruum-registry | grep -E 'removed
+untagged|removing repo'`). The image cannot be pushed again by hand: the archive is built again
+only by a new deployment. The app's owner deploys the same folder again and publishes it (step
+6; the host and `secrets.env` stay); an agent has no sign-in for that (card APPS-STG, 2026-12-16,
+`panel/run35-person-steps.md`).
 
 Going back: `runtime.builder: false` and a deploy (node22 manifests are `runtime_not_ready`
 again; running node22 apps keep their images); `registry.enabled: false` removes the registry

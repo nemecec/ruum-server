@@ -62,10 +62,10 @@ case "$a" in
   "-n ruum-apps get pods -l ruum.managed=ruum-runtime,ruum.tenant=$FAKE_T,ruum.app=$FAKE_C,"*) printf '{"items":[%s]}' "$(cat "$F/caller-pod")" ;;
   "-n ruum-apps get pods -l ruum.managed=ruum-runtime,ruum.tenant="*) cat "$F/pods" ;;
   "-n ruum-apps get pod "*" -o jsonpath={.status.podIP}") echo 10.1.0.5 ;;
-  "-n ruum-apps get pod "*" -o jsonpath={.status.startTime}") echo 2026-12-16T10:00:00Z ;;
+  "-n ruum-apps get pod "*" -o jsonpath={.status.startTime}") echo "${FAKE_START:-2026-12-16T10:00:00Z}" ;;
   "-n ruum-apps get pod "*" -o jsonpath="*image*) echo "$FAKE_IMG" ;;
   "-n ruum-apps get pod "*" -o json") cat "$F/caller-pod" ;;
-  "-n ruum-apps exec "*" -c app -- sh -c "*) echo "status 200" ;;
+  "-n ruum-apps exec "*" -c app -- sh -c "*) if [[ -f "$F/self-401" ]]; then echo "status 401"; else echo "status 200"; fi ;;
   "-n ruum-apps exec "*" -c app -- node -e "*) echo open ;;
   "-n ruum-apps exec "*" -c app -- cat /var/run/ruum/token")
     echo "$a" >>"$F/token-read"
@@ -93,7 +93,7 @@ chmod +x "$TMP/bin/kubectl" "$TMP/bin/curl" "$TMP/bin/sleep"
 GOOD_BODY='{"self":{"status":200},"binding_address":"http://hello.hello.ruum.internal","bound":{"status":200,"body":"{\"app\":\"ruum-rtdeploy-api\",\"ruum_user\":true}"},"unbound":{"error":"ENOTFOUND"},"forged_binding":{"status":403},"forged_api":{"status":403}}'
 ALIASES='[{"ip":"10.96.0.50","hostnames":["ruum.internal"]},{"ip":"10.96.0.50","hostnames":["hello.hello.ruum.internal"]}]'
 reset() {
-  rm -rf "$F/calls" "$F/token-read" "$F/token-fail" "$F/token-empty" "$F/standin-rc" "$F/no-rt-deploy"
+  rm -rf "$F/calls" "$F/token-read" "$F/token-fail" "$F/token-empty" "$F/standin-rc" "$F/no-rt-deploy" "$F/self-401"
   echo "$IMG" >"$F/release-rtapi"
   # The smoke app's pod and a newer pod of another tenant (listed last, as the newest).
   printf '{"items":[%s,%s]}' "$(pod ruum-i-smoke-1 "$T" "$A")" "$(pod ruum-i-other-1 "$O" "$O")" >"$F/pods"
@@ -157,6 +157,19 @@ reset; jq -c '.forged_binding.status = 200' <<<"$GOOD_BODY" >"$F/rtdeploy"; run 
 [[ $rc == 1 && "$out" == *"with a Host it has no binding for (forged_binding)"* ]] && ok "rtapi-check: a forged Host that gets 200 fails" || bad "rtapi-check forged 200: $rc $out"
 reset; jq -c '.forged_api.status = 401' <<<"$GOOD_BODY" >"$F/rtdeploy"; run rtdeploy-caller.team.apps.ruum.test
 [[ $rc == 1 && "$out" == *"(forged_api)"* ]] && ok "rtapi-check: a forged Host refused by the token check (401), not the binding check, fails" || bad "rtapi-check forged 401: $rc $out"
+
+# Backlog T-277 (card APPS-STG): a workload token lives 15 minutes and is not renewed, so the
+# checks need a young sandbox; a FAIL with an old one says so, a young one's FAIL does not.
+if date -d 2026-12-16T10:00:00Z +%s >/dev/null 2>&1; then
+  reset; touch "$F/self-401"; FAKE_START=2026-12-16T10:00:00Z run
+  [[ $rc == 1 && "$out" == *"want 'status 200'"*"backlog T-277"* ]] &&
+    ok "rtapi-check: a 401 of an old sandbox's own request names the token's 15 minutes (T-277)" || bad "rtapi-check old sandbox: $rc $out"
+  reset; touch "$F/self-401"; FAKE_START="$(date -u +%Y-%m-%dT%H:%M:%SZ)" run
+  [[ $rc == 1 && "$out" == *"want 'status 200'"* && "$out" != *"T-277"* ]] &&
+    ok "rtapi-check: a 401 of a young sandbox's own request fails without the T-277 hint" || bad "rtapi-check young sandbox: $rc $out"
+else
+  echo "skip rtapi-check T-277 cases: date -d is not GNU date here"
+fi
 
 reset; touch "$F/no-rt-deploy"; : >"$F/release-rtapi"; run
 [[ $rc == 1 && "$out" == *"from before card RT-DEPLOY: expected after a rollback to it, not a broken deploy"* && "$out" != *"all checks passed"* ]] &&
