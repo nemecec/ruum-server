@@ -1267,8 +1267,10 @@ bindings:
 - **No privilege escalation:** the person (or agent) who deploys the calling app must be allowed to
   grant those scopes (`manage` on the called app, or an API role that may grant them). The grant
   records `granted_by`.
-- **Default deny on the network:** app sandboxes reach each other only along a binding (Cilium
-  policies). Internal APIs are never reachable from the internet.
+- **Default deny on the network:** app sandboxes never reach each other directly; a call goes
+  through the internal gateway, which lets it through only along a binding (network policies;
+  the runtime API's binding check is the boundary, `docs/STEP3.md` "The runtime API on staging",
+  run 34). Internal APIs are never reachable from the internet.
 - **A token works only from its own sandbox:** the runtime API (`ruum.internal`, with the internal
   gateway) checks every request's workload or delegated token against the network identity of
   the sandbox it comes from: the runtime driver's own record of the address it gave each sandbox

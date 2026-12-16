@@ -958,8 +958,11 @@ the public path (also the optional sign-in) runs with a 2 s `statement_timeout` 
   which authenticates the caller by its workload token and network identity (the caller network
   gate, below), removes
   `Authorization`, and adds `Ruum-User` with `actor: app`, the scopes, and for a delegated call
-  `on_behalf_of` and the `chain` (at most 3 hops). Cilium allows a sandbox to reach another only
-  along a binding.
+  `on_behalf_of` and the `chain` (at most 3 hops). A sandbox never reaches another sandbox
+  directly: the network policy lets it reach only the runtime API (and the egress proxy), and the
+  runtime API's binding check is the boundary between apps (RT-DEPLOY, run 34: staging runs
+  Flannel with kube-network-policies, not Cilium, and a per-binding network rule cannot express
+  "this caller to that app" because the runtime API makes every connection).
 - **External** APIs are published through the app gateway for users with app roles, partners
   with API keys (`createAppApiKey`, at least 128 random bits, a gitleaks rule for
   `ruum_appkey_`), or the public (with platform approval). Agents use external APIs of live apps
@@ -987,10 +990,11 @@ the public path (also the optional sign-in) runs with a 2 s `statement_timeout` 
   call), and signs the `Ruum-User` (`RUUM_APP_USER_TOKEN_KEY_FILE`: the gateway's user-token
   key; the runtime API holds no private key). External APIs take a 60-second `app_binding`
   token from `issueBindingToken`, checked uncached at the app gateway on live apps-domain hosts.
-  Not built: staging wiring (the key, DNS, the Cilium path per binding), WebSockets and
-  streaming through the internal gateway, retries and circuit breaking, calls between tenants.
+  Staging wiring (the keys, DNS, the network path) is built by RT-DEPLOY (run 34, below). Not
+  built: WebSockets and streaming through the internal gateway, retries and circuit breaking,
+  calls between tenants.
 - **Internal gateway follow-ups as built (G-3c, run 33; the safe subset of backlog T-255)**: one
-  total deadline per call (30 s, at most 60 s) covers the request, the answer's head and its
+  total deadline per call (30 s, at most 30 s since G-3d; at most 60 s before) covers the request, the answer's head and its
   whole body; the answer is read whole and may be at most 10 MiB. Over the cap the caller gets
   `502 unavailable` with hint `response_too_large`, past the deadline `504 unavailable` with hint
   `upstream_timeout` (no new error code), and the called app's connection is closed. Request and
@@ -1004,12 +1008,29 @@ the public path (also the optional sign-in) runs with a 2 s `statement_timeout` 
   claims the ticket once in the shared idempotency store and writes the row from the ticket
   (fail closed: a row that cannot be written gives the caller `503`, never a second row). The
   call runs in its own task, so a caller that disconnects still has its call recorded. This
-  status mode is **off by default in this release** (`Config.call_status_after`, expand then
-  contract: mixed core replicas would lose rows); until it is on, the core writes the row before
-  the call without a status, as before (T-264). The `app_binding` token has its schema
+  status mode was **off by default in run 33** (`Config.call_status_after`, expand then
+  contract: mixed core replicas would lose rows); since G-3d (run 34) it is **on by default**
+  (below). With it off, the core writes the row before the call without a status, as before. The `app_binding` token has its schema
   (`contracts/apps/binding-token.schema.json`, checked against issued tokens). All limits are
   provisional until measured (P-215). Still open in T-255: WebSockets and streaming, retries and
   circuit breaking, calls between tenants.
+- **Internal gateway follow-ups as built (G-3d, run 34; T-264, T-266, T-267 items 1 to 3, T-273
+  items 3 and 4, T-274)**: the status mode is on by default; `RUUM_RUNTIME_CALL_STATUS_AFTER`
+  (`true` or unset: on; `false`: off, with a warning; any other value stops the start) turns it
+  off for a runtime API next to cores older than G-3c. The core keeps the path of an earlier
+  runtime API (row before the call). The call ticket outlives every call: the request body read
+  is clamped to 10 s (`MAX_CALL_BODY_TIMEOUT`), the total deadline to 30 s
+  (`MAX_CALL_DEADLINE`), and the margin counts two `call-done` tries of 5 s, 60 s of clock skew
+  between cores (`SKEW_SECONDS`; `exp` has no leeway) and 5 s of slack: 10 + 30 + 75 = 115 s <
+  120 s, checked at build time. The ticket stays 120 s, because a core of the earlier release
+  refuses `exp - iat > 120`. The ticket claim in the idempotency store is kept 300 s (ticket plus
+  three times the skew), not 24 h. A `HEAD` answer keeps the called app's `Content-Length` (one
+  plain decimal value, else none). The telemetry row of an internal call carries `ruum.call`, the
+  ticket's `jti`, which the audit record has as `data.call`. The exchange's `runtime_peer_refused`
+  event has the `deployment`, `environment` and `peer` fields; a mutation guards the exchange's
+  binding to the caller's own sandbox. `contracts/apps/README.md` says that a `503` after the
+  called app acted means the effect is unknown (retry only idempotent calls, or with an
+  idempotency key) and that the hints are reason tokens.
 - **Events**: an app publishes declared topics through the runtime API; subscribers get them at
   least once at a path, with retries, a dead-letter queue and replay (NATS JetStream; card R-6).
   Ruum's own events for nodes in a binding's scope come the same way.
@@ -1060,8 +1081,52 @@ gateway) takes a request only from the sandbox its token was issued to (backlog 
   (claim `ins`, `contracts/apps/delegated-token.schema.json`): the exchange needs the caller's
   own sandbox at the request's address, and the token works only from that instance, never
   from another replica that never held the user's token.
-- **Not yet.** The Kubernetes lookup is one API server list and one ConfigMap read per runtime
-  API request (no cache, not measured). Deploying the runtime API is T-253.
+- **Measured (T-271, run 34).** The Kubernetes lookup is one API server list and one ConfigMap
+  read per runtime API request, with no cache. On staging, from a pod in the cluster with a new
+  TLS connection per request: p50 32 ms, p95 43 ms, p99 86 ms (300 sequential lookups; list and
+  get about 16 ms each); 8 workers at 48 lookups a second: p50 100 ms, p95 140 ms (the client pod
+  was the limit). The API server's own latency was not obtained. No cache for now; a per-address
+  cache invalidated by a pod watch comes before production load (backlog).
+
+### The runtime API on staging (RT-DEPLOY, run 34)
+
+Backlog T-253 with T-272 and T-271. Nothing of it has run on the real cluster yet: images come
+only from `main`, so the first release after run 34 is the first run.
+
+- **Deployment.** `charts/ruum/templates/runtime-api.yaml`: Service `ruum-runtime-api` (port 80
+  to 8495) whenever the app runtime and the Kubernetes driver are on; the Deployment (2 replicas,
+  `maxUnavailable: 0`, a PodDisruptionBudget, memory limit 768 MiB for the 512 MiB held-bytes
+  budget) only with `images.runtimeApi`. The binary is built into the `ruum-gateway` image (no
+  new image package); the image's label `space.ruum.runtime-api` says it has it.
+  `RUUM_RUNTIME_CALLER_NETWORK=core` is a literal in the template. The runtime API has no Secret
+  and no service account token: its public key sets come from a ConfigMap.
+- **Keys.** `secrets-init.sh` makes `STG_RUUM_WORKLOAD_TOKEN_KEY`; the platform step makes the
+  Secret `ruum-workload-token-key` and derives the key sets (kid = RFC 7638 thumbprint) of the
+  workload key and of the gateway's user-token key (`k8s/ed25519-jwks.sh`; the seed goes to
+  openssl only through a pipe). `ruum-server` reads `RUUM_WORKLOAD_TOKEN_KEY_FILE` and
+  `RUUM_APP_USER_TOKEN_KEY_FILE` (the gateway's seed) as read-only files. One issuer,
+  `https://<public host>`, for the core, the gateway and the runtime API (a staging test checks
+  it).
+- **DNS in sandboxes.** The new optional setting `RUUM_KUBE_INTERNAL_GATEWAY=host:port` makes the
+  Kubernetes driver write `hostAliases` for `ruum.internal` and `<binding>.<api>.ruum.internal`
+  at the runtime API Service's address; both drivers put `ruum.internal` and `.ruum.internal` in
+  `NO_PROXY`, so binding calls never go to the egress proxy.
+- **Network policy.** The core's internal listener (8493) takes traffic from the runtime API
+  only among the new sources; sandboxes reach the runtime API on 8495 and never 8493; the
+  runtime API reaches 8493, the sandboxes and DNS only. `ops/netpol-probe.sh` proves it.
+- **Order.** `ops/deploy-chart.sh` deploys the new core next to the live runtime API (step 3a,
+  marked `deployStep`), then the new runtime API (step 3b). A rollback takes the steps the other
+  way, so the pair between the steps is always the newer core with the older runtime API. A
+  failed step 3b goes back to the newest full release; a deploy that would remove a live runtime
+  API stops unless it is a rollback.
+- **Release check.** `ops/runtime-api-check.sh` (run by `status.sh --checks`; the release fails
+  closed): one issuer, the caller-network setting, the gateway setting, running pods; a request
+  from the smoke app's own sandbox (found by the platform's own host lookup, never another pod)
+  must pass, the same token from a stand-in pod must be refused (`401` and a
+  `runtime_peer_refused` line for its address). With the person's two test apps
+  (`STG_SMOKE_RTAPI_CALLER_HOST`): `/v1/self`, the bound API with `Ruum-User`, two forged `Host`
+  headers refused (`403` or `404`), an unbound name that does not resolve. Without them the
+  binding path is `BLOCKED` and the release only warns (T-253 stays open until it passes once).
 
 ## Agents and data (8.5), workspaces (11.1, 11.2)
 
@@ -2292,6 +2357,32 @@ end-to-end run with a real gateway is open (T-241) and the report widget stays o
 33 adds nothing to M4. Not in a milestone: apps calling apps (design 9.10) now has its gate
 (RT-GATE) and the safe subset of the internal gateway follow-ups (G-3c); the runtime API can be
 deployed once T-253 (with T-272) is done.
+
+Choices of run 34 (TEST-7, G-3d, RT-DEPLOY; provisional, `docs/digests/2026-12-18-run34.md`):
+
+- **No migration in run 34**: the highest migration stays 0042.
+- **TEST-7**: closes T-268, T-269 and T-270. The DNS rows of the sandbox network test take their
+  control from a container on a network in the mutated state (fail closed). Two tenant filters
+  that look up by a globally unique node ID get a "wrong tenant" mutation (`tenant_id <> $1`), not
+  a "no filter" one, which no test could kill. New shards `databases-query` and `issues`.
+- **G-3d**: closes T-264, T-266, T-274 and items 1 to 3 of T-267 and 3 and 4 of T-273. Status
+  rows on by default; the largest call deadline is now 30 s (was 60 s) and the body read at most
+  10 s; 60 s of clock skew between cores is assumed (not measured); the ticket claim is kept
+  300 s. See "Internal gateway follow-ups as built (G-3d, run 34)".
+- **RT-DEPLOY**: closes T-271 and T-272; T-253 stays open until the binding path has passed once
+  on staging. The runtime API binary ships in the `ruum-gateway` image; staging has Flannel, not
+  Cilium, so the boundary between apps is "never directly, only through the runtime API's
+  binding check" (a per-binding network rule was rejected); the release passes with the binding
+  path `BLOCKED` until the person deploys the two test apps; no cache for the Kubernetes peer
+  lookup yet. See "The runtime API on staging (RT-DEPLOY, run 34)".
+- **Not accepted**: none.
+
+Milestones after run 34: M1 and M2 are done. **M3**: unchanged (the M3 benchmark over MCP needs
+M-2b and a person, P-173). **M4 reports**: **8 of 8 parts built** (unchanged since run 30); the
+end-to-end run with a real gateway is open (T-241) and the report widget stays off (P-204); run
+34 adds nothing to M4. Not in a milestone: apps calling apps (design 9.10) is complete in code
+for HTTP within one tenant and is deployed to staging by the first release after run 34; the end
+to end proof waits for the person's test apps (T-253).
 
 Migrations go through the queue: 0011 is the only migration of the step; a change during step 3
 is made in place by a migration task (it is not released), as in step 2.
