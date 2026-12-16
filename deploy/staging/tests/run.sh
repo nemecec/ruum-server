@@ -3082,7 +3082,7 @@ grep -qF 'secret ruum ruum-workload-token-key' "$STG/k8s/apply.sh" && grep -qF '
 # step 3b with this commit's; on a rollback the other way round (review of RT-DEPLOY, 1); the live
 # record is read under the lock.
 dc="$STG/ops/deploy-chart.sh"
-l3a="$(grep -nF 'values "$tmp/values-core.json" "$live_rtapi"' "$dc" | cut -d: -f1)"
+l3a="$(grep -nF 'values "$tmp/values-core.json" "$live_rtapi" core-first' "$dc" | cut -d: -f1)"
 l3a2="$(grep -nF 'rollout "$tmp/values-core.json" "the core"' "$dc" | cut -d: -f1)"
 l3b="$(grep -nF 'values "$tmp/values.json" "$rtapi"' "$dc" | cut -d: -f1)"
 lrd="$(grep -nF "live_rtapi=\"\$(kubectl -n ruum get configmap ruum-release -o jsonpath='{.data.runtimeApi}'" "$dc" | cut -d: -f1)"
@@ -3115,7 +3115,7 @@ case "$1" in
   history) echo "helm history" >>"$RB/calls"
     case "$(cat "$RB/history")" in notfound) echo 'Error: release: not found' >&2; exit 1 ;; down) echo 'Error: the server is down' >&2; exit 1 ;; *) cat "$RB/history" ;; esac ;;
   get) if [[ -n "$rev" ]]; then cat "$RB/values-$rev"; else cat "$RB/values-live"; fi ;;
-  upgrade) echo "helm upgrade $(basename "$f") $(jq -c '{s: .images.server, r: .images.runtimeApi}' "$f")" >>"$RB/calls"
+  upgrade) echo "helm upgrade $(basename "$f") $(jq -c '{s: .images.server, r: .images.runtimeApi, st: .deployStep}' "$f")" >>"$RB/calls"
     [[ "$f" == */values.json ]] && exit "$(cat "$RB/fail3b")"; exit 0 ;;
   rollback) echo "helm rollback $3" >>"$RB/calls"; exit "$(cat "$RB/rollback-rc")" ;;
 esac
@@ -3123,28 +3123,41 @@ EOF
 printf '#!/usr/bin/env bash\nexit 0\n' >"$rb/bin/kubectl"; chmod +x "$rb/bin/helm" "$rb/bin/kubectl"
 awk '/^# rollout <values file> <what>/ {on=1} on && /^kubectl -n ruum get configmap ruum-release -o jsonpath=.\{\.data\.commit\}/ {exit} on' "$dc" >"$rb/part.sh"
 H2='[{"revision":40,"status":"superseded"},{"revision":41,"status":"failed"},{"revision":42,"status":"deployed"}]'
-echo '{"commit":"c-older"}' >"$rb/values-40"; echo '{"commit":"c-live"}' >"$rb/values-42"
+echo '{"commit":"c-older","deployStep":""}' >"$rb/values-40"; echo '{"commit":"c-live"}' >"$rb/values-42"
 echo '{"commit":"c-live","images":{"server":"live-server","runtimeApi":"old-rt"}}' >"$rb/values-live"
 rbn=0
 rbrun() { # rbrun <history> <fail3b> <rollback rc> [<lock rc> [<rollback mode> [<live rt> [<this rt>]]]]
   rbn=$((rbn + 1))
   printf '%s' "$1" >"$rb/history"; echo "$2" >"$rb/fail3b"; echo "$3" >"$rb/rollback-rc"; : >"$rb/calls"; mkdir -p "$rb/tmp$rbn"
   RB="$rb" LOCK_RC="${4:-0}" RBK="${5:-0}" LRT="${6-old-rt}" TRT="${7-new-rt}" PATH="$rb/bin:$PATH" bash -c 'set -euo pipefail
-    die() { echo "DIE $*" >&2; exit 1; }; values() { jq -n --arg r "$2" "{images: {server: \"this-server\", runtimeApi: \$r}}" >"$1"; }
+    die() { echo "DIE $*" >&2; exit 1; }; values() { jq -n --arg r "$2" --arg st "${3:-}" "{images: {server: \"this-server\", runtimeApi: \$r}, deployStep: \$st}" >"$1"; }
     ruum_lock_renew() { return "$LOCK_RC"; }
     STG=/x; tmp="$1"; holder=h; commit=c-this; rollback=$RBK; live_rtapi=$LRT; rtapi=$TRT; source "$2"' _ "$rb/tmp$rbn" "$rb/part.sh" >"$rb/out" 2>&1
 }
 rbcalls() { tr '\n' '|' <"$rb/calls"; }
 rbrun "$H2" 0 0
-[[ "$(rbcalls)" == 'helm history|helm upgrade values-core.json {"s":"this-server","r":"old-rt"}|helm upgrade values.json {"s":"this-server","r":"new-rt"}|' ]] &&
+[[ "$(rbcalls)" == 'helm history|helm upgrade values-core.json {"s":"this-server","r":"old-rt","st":"core-first"}|helm upgrade values.json {"s":"this-server","r":"new-rt","st":""}|' ]] &&
   ok "a deploy: step 3a is this core with the live runtime API, step 3b this runtime API (fake helm)" || bad "the deploy order: $(rbcalls) $(cat "$rb/out")"
 rbrun "$H2" 1 0
 grep -qF 'helm rollback 42' "$rb/calls" && grep -qF 'went back to revision 42' "$rb/out" &&
   ok "a failed step 3b goes back to the revision before the deploy, skipping a failed one (fake helm)" || bad "a failed step 3b does not go back: $(rbcalls) $(cat "$rb/out")"
-echo '{"commit":"c-this"}' >"$rb/values-42"
+echo '{"commit":"c-this","deployStep":"core-first"}' >"$rb/values-42"
 rbrun "$H2" 1 0
 grep -qF 'helm rollback 40' "$rb/calls" &&
   ok "a retry after step 3a (the newest revision is this commit's half-changed pair) goes back to the release before it (Kimi 7)" || bad "a retry after step 3a goes back to: $(rbcalls) $(cat "$rb/out")"
+echo '{"commit":"c-other","deployStep":"core-first"}' >"$rb/values-42"
+rbrun "$H2" 1 0
+grep -qF 'helm rollback 40' "$rb/calls" &&
+  ok "a deploy after another commit's step 3a stopped goes back to the full release before it (Kimi re-check 1)" || bad "after another commit's step 3a: $(rbcalls) $(cat "$rb/out")"
+echo '{"commit":"c-other","deployStep":"core-first"}' >"$rb/values-40"
+rbrun "$H2" 0 0
+grep -qF 'no full release in the helm history' "$rb/out" && ! grep -q 'helm upgrade' "$rb/calls" &&
+  ok "a history without a full release that does not reach revision 1 stops before step 3a (never 'first')" || bad "a truncated history: $(rbcalls) $(cat "$rb/out")"
+echo '{"commit":"c-this","deployStep":"core-first"}' >"$rb/values-1"; echo '{"commit":"c-this","deployStep":"core-first"}' >"$rb/values-2"
+rbrun '[{"revision":1,"status":"superseded"},{"revision":2,"status":"deployed"}]' 1 0
+grep -qF 'on this first install' "$rb/out" &&
+  ok "a first install that stopped after step 3a (history from revision 1, step 3a only) is still a first install" || bad "an interrupted first install: $(rbcalls) $(cat "$rb/out")"
+echo '{"commit":"c-older","deployStep":""}' >"$rb/values-40"
 echo '{"commit":"c-live"}' >"$rb/values-42"
 rbrun "$H2" 1 1
 grep -qF 'the state of ruum is unknown' "$rb/out" && ok "a failed rollback after step 3b says the state is unknown" || bad "a failed rollback after step 3b: $(cat "$rb/out")"
@@ -3163,13 +3176,13 @@ grep -qF 'lost the deploy lock after step 3a: the new core runs next to the old 
 # A rollback to a commit from before RT-DEPLOY: first the live core without the runtime API (the
 # live release's own values), then this commit's core (review of RT-DEPLOY, 1).
 rbrun "$H2" 0 0 0 1 old-rt ''
-[[ "$(rbcalls)" == 'helm history|helm upgrade values-rtapi.json {"s":"live-server","r":""}|helm upgrade values.json {"s":"this-server","r":""}|' ]] &&
+[[ "$(rbcalls)" == 'helm history|helm upgrade values-rtapi.json {"s":"live-server","r":"","st":"runtime-api-first"}|helm upgrade values.json {"s":"this-server","r":"","st":""}|' ]] &&
   ok "a rollback: step 3a is the live core with this commit's runtime API (none before RT-DEPLOY), step 3b this core (fake helm)" || bad "the rollback order: $(rbcalls) $(cat "$rb/out")"
 rbrun "$H2" 0 0 1 1 new-rt old-rt
 grep -qF 'lost the deploy lock after step 3a: the live core runs next to the runtime API of c-this (old-rt)' "$rb/out" &&
   ok "a lost lock in a rollback after step 3a says which pair runs" || bad "a lost lock in a rollback: $(cat "$rb/out")"
 rbrun "$H2" 0 0 0 0 new-rt new-rt
-[[ "$(rbcalls)" == 'helm upgrade values.json {"s":"this-server","r":"new-rt"}|' ]] &&
+[[ "$(rbcalls)" == 'helm upgrade values.json {"s":"this-server","r":"new-rt","st":""}|' ]] &&
   ok "a redeploy whose runtime API is live takes one step (fake helm)" || bad "a redeploy: $(rbcalls) $(cat "$rb/out")"
 # The runtime API's memory limit covers the call bodies the internal gateway may hold (Kimi
 # review of RT-DEPLOY, 6): HELD_BYTES_GLOBAL plus at least 128 MiB for the process.
