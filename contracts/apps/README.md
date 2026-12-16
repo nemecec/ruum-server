@@ -52,5 +52,16 @@ other reserved slugs of `docs/STEP3.md`) is never given to a tenant.
 - **An app reaches only what its bindings allow.** Network policy (Cilium in production, a Docker
   network and the egress proxy on the laptop) allows the internal gateway, the bound databases,
   the bound apps and the egress proxy; nothing else.
+- **A call to another app can fail after the called app acted.** The internal gateway
+  (`http://<binding>.<api>.ruum.internal`) records every call. When the called app answered but
+  the platform could not record the call, the caller gets `503 unavailable` in place of the
+  answer, with the message "its effect in the called app is unknown". The called app may have
+  done the work. Retry such a call only when it is idempotent (a read, or a write that gives
+  the same result again), or when the called API takes an idempotency key and the retry sends
+  the same key. Two other errors come from the gateway, not from the called app: an answer
+  over the size cap is `502 unavailable` with `hint: response_too_large`, and a call past its
+  deadline is `504 unavailable` with `hint: upstream_timeout`. For these two, `hint` is a
+  token that names the reason; it is not a next step as in other errors. The called app may
+  also have acted in these two cases.
 - **App tokens never work against the REST API** (another `aud` and `typ`), and API tokens never
   work against the runtime API.

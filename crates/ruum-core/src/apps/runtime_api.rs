@@ -1197,12 +1197,17 @@ impl RuntimeApiService {
                         Some(p.instance.0)
                     }
                     _ => {
+                        // The same fields as the `peer` route's event (card G-3d, backlog
+                        // T-273 item 3): IDs and the address, never the token.
                         tracing::warn!(
                             target: "ruum::security",
                             event = "runtime_peer_refused",
                             reason = "exchange_from_another_sandbox",
                             tenant = %c.tenant_id,
                             app = %c.app_id,
+                            deployment = %c.deployment_id,
+                            environment = c.environment.as_str(),
+                            peer = %PeerField(q.peer),
                             "an exchange came from an address that is not the caller's sandbox"
                         );
                         return Ok(ExchangeAnswer::Gone);
@@ -1926,7 +1931,9 @@ impl RuntimeApiService {
             ))
         } else {
             // A runtime API of an earlier release: the row before the call, without a status,
-            // metered, and no record, no call (review of B-3b, required change 1).
+            // metered, and no record, no call (review of B-3b, required change 1). The row
+            // names the call of the hop's audit record (card G-3d).
+            let call = claims.jti;
             self.s
                 .telemetry
                 .record_app_api_call(
@@ -1944,6 +1951,7 @@ impl RuntimeApiService {
                     &auth.chain,
                     VIA_INTERNAL_GATEWAY,
                     None,
+                    Some(call),
                 )
                 .await?;
             None
@@ -2017,6 +2025,7 @@ impl RuntimeApiService {
                 &t.chain,
                 VIA_INTERNAL_GATEWAY,
                 Some(q.status),
+                Some(t.id),
             )
             .await?;
         Ok(ApiCallDoneAnswer::Recorded)
@@ -2024,9 +2033,12 @@ impl RuntimeApiService {
 
     /// Claims call ticket `id` of `caller` in the shared idempotency store (as
     /// [`Self::first_exchange`] claims an exchange): whether this is its first use. The claim
-    /// stays for [`crate::identity::idempotency::KEY_HOURS`], far longer than a ticket lives,
-    /// and is never given up.
+    /// is never given up. It stays for
+    /// [`crate::apps::runtime_tokens::CALL_TICKET_CLAIM_SECONDS`], a little longer than a ticket
+    /// lives (card G-3d, backlog T-267 item 1): one row per call, so 24 hours would keep up to
+    /// about 1.7 million rows a day per calling principal at the allowed rate.
     async fn first_call_done(&self, c: &Caller, id: Uuid) -> Result<bool> {
+        use crate::apps::runtime_tokens::CALL_TICKET_CLAIM_SECONDS;
         use crate::identity::idempotency::{Begin, KeyRef, request_hash};
         let key = KeyRef {
             tenant: c.tenant_id,
@@ -2035,7 +2047,13 @@ impl RuntimeApiService {
         };
         let path = format!("{}/call-done", wire::PREFIX);
         let hash = request_hash("POST", &path, None, id.as_bytes());
-        match self.s.idempotency.begin(&key, "POST", &path, hash).await {
+        let keep = ::time::Duration::seconds(CALL_TICKET_CLAIM_SECONDS);
+        match self
+            .s
+            .idempotency
+            .begin_kept(&key, "POST", &path, hash, keep)
+            .await
+        {
             Ok(Begin::Fresh) => Ok(true),
             // Used before, or its first use still runs.
             Ok(Begin::Replay(_)) | Err(Error::Api(_)) => Ok(false),
@@ -2277,6 +2295,7 @@ impl RuntimeApiService {
                     &bt.chain,
                     VIA_GATEWAY,
                     None,
+                    None,
                 )
                 .await?;
         }
@@ -2289,6 +2308,18 @@ impl RuntimeApiService {
             chain: bt.chain,
             expires_at: bt.exp,
         }))
+    }
+}
+
+/// The peer address of a log line: the address, or `none` when the request named none.
+struct PeerField(Option<std::net::IpAddr>);
+
+impl std::fmt::Display for PeerField {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self.0 {
+            Some(ip) => ip.fmt(f),
+            None => f.write_str("none"),
+        }
     }
 }
 

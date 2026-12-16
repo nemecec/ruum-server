@@ -234,7 +234,7 @@ impl World {
             UserTokenSigner::from_seed(ISSUER, user_seed).map_err(|e| failed("user signer", e))?,
         );
         let mut config = Config::new(ISSUER, INTERNAL_HOST);
-        // Every core of a world runs this release (card G-3c).
+        // Every core of a world runs this release (card G-3c); on by default since card G-3d.
         config.call_status_after = true;
         if let Some(c) = opts.caps {
             config.caps = c;
@@ -825,12 +825,18 @@ impl World {
     /// test upstreams, but its own replay set, caps and settings (`Config::new`: a rolling
     /// deploy, or a restart). Its address.
     pub async fn second_runtime(&self) -> WorldResult<SocketAddr> {
+        self.second_runtime_with(Config::new(ISSUER, INTERNAL_HOST))
+            .await
+    }
+
+    /// As [`Self::second_runtime`], with the settings `config`.
+    pub async fn second_runtime_with(&self, config: Config) -> WorldResult<SocketAddr> {
         let core: Arc<dyn ruum_runtime_api::core_api::CoreApi> = Arc::new(
             HttpCore::new(&format!("http://{}", self.internal)).map_err(|e| failed("core", e))?,
         );
         let rt = Arc::new(
             RuntimeApi::new(
-                Config::new(ISSUER, INTERNAL_HOST),
+                config,
                 KeySet::from_jwks(&self.issuer.jwks()).map_err(|e| failed("workload keys", e))?,
                 KeySet::from_jwks(&self.users.jwks()).map_err(|e| failed("user keys", e))?,
                 core.clone(),

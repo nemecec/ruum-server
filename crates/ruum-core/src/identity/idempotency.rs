@@ -182,6 +182,26 @@ pub trait IdempotencyStore: Send + Sync {
         method: &str,
         path: &str,
         request_hash: [u8; 32],
+    ) -> Result<Begin> {
+        self.begin_kept(
+            key,
+            method,
+            path,
+            request_hash,
+            time::Duration::hours(KEY_HOURS),
+        )
+        .await
+    }
+    /// As [`Self::begin`], but a new key is kept for `keep`, not [`KEY_HOURS`] (card G-3d): a
+    /// claim of a short-lived token only needs to outlive the token, whose `exp` refuses every
+    /// later use. An expired key is free again.
+    async fn begin_kept(
+        &self,
+        key: &KeyRef,
+        method: &str,
+        path: &str,
+        request_hash: [u8; 32],
+        keep: time::Duration,
     ) -> Result<Begin>;
     /// Stores the response of the request that claimed the key, as [`storable`] gives it (never
     /// a secret).
@@ -204,12 +224,13 @@ pub struct MemoryIdempotencyStore {
 
 #[async_trait]
 impl IdempotencyStore for MemoryIdempotencyStore {
-    async fn begin(
+    async fn begin_kept(
         &self,
         key: &KeyRef,
         _method: &str,
         _path: &str,
         request_hash: [u8; 32],
+        keep: time::Duration,
     ) -> Result<Begin> {
         let now = crate::now();
         let mut rows = self.rows.lock().unwrap_or_else(|e| e.into_inner());
@@ -227,7 +248,7 @@ impl IdempotencyStore for MemoryIdempotencyStore {
                     Row {
                         hash: request_hash,
                         response: None,
-                        expires_at: now + time::Duration::hours(KEY_HOURS),
+                        expires_at: now + keep,
                     },
                 );
                 Ok(Begin::Fresh)

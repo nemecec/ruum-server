@@ -138,6 +138,9 @@ pub const ATTR_CHAIN: &str = "ruum.chain";
 /// The final HTTP status of an app-to-app call through the internal gateway (card G-3c): the
 /// called app's, or the gateway's own `502`/`504`.
 pub const ATTR_STATUS: &str = "ruum.status";
+/// The call ID of an app-to-app call through the internal gateway (card G-3d): the `jti` of
+/// the call's ticket, also `data.call` of the hop's audit record, so the two link.
+pub const ATTR_CALL: &str = "ruum.call";
 
 // ---------------------------------------------------------------------------- classes
 

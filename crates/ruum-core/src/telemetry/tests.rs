@@ -1275,6 +1275,7 @@ async fn app_call_records_are_metered_and_fail_closed() {
         &[],
         "internal_gateway",
         Some(200),
+        Some(caller.0),
     )
     .await
     .unwrap();
@@ -1313,6 +1314,7 @@ async fn app_call_records_are_metered_and_fail_closed() {
             None,
             &[],
             "gateway",
+            None,
             None,
         )
         .await;

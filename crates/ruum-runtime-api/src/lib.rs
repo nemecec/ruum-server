@@ -52,10 +52,11 @@ pub struct Config {
     pub caps: Caps,
     /// Internal gateway calls send their final status to the core after the call
     /// (`POST /call-done`, card G-3c), and the core writes the call's telemetry row then.
-    /// Off (the default of this release): the core writes the row before the call, without a
-    /// status, as before G-3c. Turn it on only when every core process runs a release with
-    /// `/call-done` (expand, then contract: a core of the earlier release has no such route;
-    /// Kimi re-check of G-3c, finding 3). The next release makes it the default.
+    /// On by default since card G-3d (backlog T-264): the release of G-3c, which has
+    /// `/call-done`, runs on every core (expand, then contract; Kimi re-check of G-3c, finding
+    /// 3). Off (`RUUM_RUNTIME_CALL_STATUS_AFTER=false`, see [`call_status_after_setting`]): the
+    /// core writes the row before the call, without a status, as before G-3c. The core keeps
+    /// that path for a runtime API of an earlier release.
     pub call_status_after: bool,
 }
 
@@ -65,8 +66,21 @@ impl Config {
             issuer: issuer.trim_end_matches('/').to_string(),
             internal_host: internal_host.trim_end_matches('.').to_ascii_lowercase(),
             caps: Caps::default(),
-            call_status_after: false,
+            call_status_after: true,
         }
+    }
+}
+
+/// The value of the setting `RUUM_RUNTIME_CALL_STATUS_AFTER` (card G-3d, backlog T-264):
+/// unset is the default ([`Config::call_status_after`], on); `true` or `false` sets it. Any
+/// other value is an error, and the binary does not start (fail closed: a typo never turns the
+/// status rows off without notice).
+pub fn call_status_after_setting(value: Option<&str>) -> Result<bool, String> {
+    match value.map(str::trim) {
+        None | Some("") => Ok(true),
+        Some(v) if v.eq_ignore_ascii_case("true") => Ok(true),
+        Some(v) if v.eq_ignore_ascii_case("false") => Ok(false),
+        Some(_) => Err("the call status setting must be true or false".into()),
     }
 }
 
@@ -257,5 +271,25 @@ pub async fn serve(listener: tokio::net::TcpListener, rt: Arc<RuntimeApi>) -> st
                 .header_read_timeout(caps.header_timeout);
             let _ = b.serve_connection(TokioIo::new(stream), service).await;
         });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Card G-3d (backlog T-264): status rows are on by default; the setting turns them off,
+    /// and a value that is not `true` or `false` stops the start.
+    #[test]
+    fn call_status_after_is_on_by_default_and_its_setting_is_strict() {
+        assert!(Config::new("https://ruum.example", "ruum.internal").call_status_after);
+        assert_eq!(call_status_after_setting(None), Ok(true));
+        assert_eq!(call_status_after_setting(Some(" ")), Ok(true));
+        assert_eq!(call_status_after_setting(Some("true")), Ok(true));
+        assert_eq!(call_status_after_setting(Some("FALSE")), Ok(false));
+        assert_eq!(call_status_after_setting(Some(" false ")), Ok(false));
+        for bad in ["0", "off", "no", "yes", "1", "flase"] {
+            assert!(call_status_after_setting(Some(bad)).is_err(), "{bad}");
+        }
     }
 }

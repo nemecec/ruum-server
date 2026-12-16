@@ -1074,7 +1074,9 @@ impl TelemetryService {
     ///
     /// `status` is the call's final status (card G-3c: the internal gateway writes the row after
     /// the called app's answer or its failure); `None` where the path sends no status back (the
-    /// app gateway). A status of `500` and above is a warning.
+    /// app gateway). A status of `500` and above is a warning. `call` is the call's ID (the
+    /// ticket's `jti`, card G-3d), the `data.call` of the hop's audit record; `None` where the
+    /// path has none (the app gateway).
     #[allow(clippy::too_many_arguments)]
     pub async fn record_app_api_call(
         &self,
@@ -1087,6 +1089,7 @@ impl TelemetryService {
         chain: &[String],
         via: &str,
         status: Option<u16>,
+        call: Option<uuid::Uuid>,
     ) -> Result<()> {
         let attributes = vec![
             StoredAttribute::text(super::ATTR_TENANT, target.tenant.to_string()),
@@ -1113,6 +1116,9 @@ impl TelemetryService {
                 key: super::ATTR_STATUS.to_owned(),
                 value: super::StoredValue::Int(i64::from(status)),
             });
+        }
+        if let Some(call) = call {
+            fields.push(StoredAttribute::text(super::ATTR_CALL, call.to_string()));
         }
         let log = super::StoredLog {
             source: target,

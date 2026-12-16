@@ -81,6 +81,10 @@ pub trait CoreApi: Send + Sync {
     }
 }
 
+/// The longest one request to the core's internal listener may take (all but content reads).
+/// The ticket of an internal gateway call must outlive the call-done requests (card G-3d).
+pub const CORE_TIMEOUT: Duration = Duration::from_secs(5);
+
 /// The core's internal listener over HTTP.
 pub struct HttpCore {
     base: String,
@@ -96,7 +100,7 @@ impl HttpCore {
         // carries the app's token, and the answers carry delegated tokens and bound content
         // (Kimi review of run 14, R-3 finding 1).
         let client = reqwest::Client::builder()
-            .timeout(Duration::from_secs(5))
+            .timeout(CORE_TIMEOUT)
             .redirect(reqwest::redirect::Policy::none())
             .no_proxy()
             .build()
