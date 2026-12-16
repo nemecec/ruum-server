@@ -1498,8 +1498,8 @@ YAML
   doc_of "$P" Cluster pg | grep -A6 'name: ruum_gateway' | grep -F 'passwordSecret: { name: pg-role-ruum-gateway }' >/dev/null && ok "CNPG makes the role ruum_gateway" || bad "CNPG does not make ruum_gateway"
   # Card RT-DEPLOY (backlog T-253, T-272): the runtime API on staging.
   echo "== the runtime API (card RT-DEPLOY): charts and network policies"
-  R=("${AD[@]}" --set "images.runtimeApi=$g")
-  expect 0 "render charts/ruum with the runtime API" helm template ruum "$STG/charts/ruum" "${R[@]}"
+  RTA=("${AD[@]}" --set "images.runtimeApi=$g")
+  expect 0 "render charts/ruum with the runtime API" helm template ruum "$STG/charts/ruum" "${RTA[@]}"
   cp "$TMP/out" "$TMP/ruum-rt.yaml"
   doc_of "$TMP/ruum-rt.yaml" Deployment ruum-runtime-api >"$TMP/rt.yaml"
   doc_of "$TMP/ruum-rt.yaml" Deployment ruum-server >"$TMP/rt-srv.yaml"
@@ -1522,7 +1522,7 @@ YAML
     ok "the runtime API holds no Secret and no service account token (public key sets from a ConfigMap only)" || bad "the runtime API mounts a Secret or a token"
   grep -qF 'replicas: 2' "$TMP/rt.yaml" && grep -qF 'maxUnavailable: 0' "$TMP/rt.yaml" && doc_of "$TMP/ruum-rt.yaml" PodDisruptionBudget ruum-runtime-api | grep -q . &&
     ok "the runtime API: two replicas, maxUnavailable 0, a disruption budget (design 12.7)" || bad "the runtime API can go below its replicas in a rollout"
-  expect 1 "charts/ruum refuses one runtime API replica" helm template ruum "$STG/charts/ruum" "${R[@]}" --set runtimeApi.replicas=1
+  expect 1 "charts/ruum refuses one runtime API replica" helm template ruum "$STG/charts/ruum" "${RTA[@]}" --set runtimeApi.replicas=1
   expect 1 "charts/ruum refuses a runtime API image that is not ruum-gateway by digest" helm template ruum "$STG/charts/ruum" "${AD[@]}" --set "images.runtimeApi=$d"
   doc_of "$TMP/ruum-rt.yaml" Service ruum-runtime-api | grep -qF '{ name: runtime, port: 80, targetPort: runtime }' && ok "the Service ruum-runtime-api answers on port 80 (ruum.internal)" || bad "no Service ruum-runtime-api on port 80"
   grep -qF '{ name: RUUM_WORKLOAD_TOKEN_KEY_FILE, value: /var/run/secrets/ruum-workload/token-key }' "$TMP/rt-srv.yaml" &&
@@ -1536,7 +1536,7 @@ YAML
   expect 0 "render charts/ruum with the runtime API's Service but no image (the core first)" helm template ruum "$STG/charts/ruum" "${AD[@]}"
   ! grep -q 'name: ruum-runtime-api$' <(doc_of "$TMP/out" Deployment ruum-runtime-api) && doc_of "$TMP/out" Service ruum-runtime-api | grep -q . &&
     ok "without images.runtimeApi: the Service, no Deployment" || bad "without images.runtimeApi the runtime API still runs, or its Service is missing"
-  expect 0 "render charts/ruum with runtimeApi.enabled false" helm template ruum "$STG/charts/ruum" "${R[@]}" --set runtimeApi.enabled=false
+  expect 0 "render charts/ruum with runtimeApi.enabled false" helm template ruum "$STG/charts/ruum" "${RTA[@]}" --set runtimeApi.enabled=false
   ! grep -qE 'ruum-runtime-api|RUUM_WORKLOAD_TOKEN_KEY_FILE|RUUM_APP_USER_TOKEN_KEY_FILE|RUUM_KUBE_INTERNAL_GATEWAY' "$TMP/out" &&
     ok "runtimeApi.enabled false: no runtime API and no keys in ruum-server" || bad "runtimeApi.enabled false still renders the runtime API or its keys"
   # The network policies (T-272 point 1).
