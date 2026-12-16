@@ -17,6 +17,9 @@
 #     review of I-6, 2). A commit without both images (before I-6) deploys without the app
 #     runtime only when the live release has none, or on a stated rollback (--rollback,
 #     --rollback-older); otherwise helm would delete the running gateway and egress proxy;
+#   - the runtime API (card RT-DEPLOY): from the same ruum-gateway image when its label
+#     space.ruum.runtime-api names the binary; without the label (before RT-DEPLOY) none, which
+#     may replace a live runtime API only on a stated rollback;
 #   - the sandbox supervisor (backlog I620-1): ghcr.io/nemecec/ruum-supervisor of the tag
 #     <commit>, with the same provenance and revision checks, goes into runtime.supervisorImage
 #     (always set, empty without the image, so no earlier release's supervisor runs with this
@@ -35,7 +38,8 @@
 #      schema: expand, then contract). Its log lines start with "migrate| ": the controller
 #      keeps them in its own log (admin only) and out of the request that the deployer reads;
 #   3. the rolling update (helm upgrade --wait): new pods next to the old ones, never fewer
-#      ready than before.
+#      ready than before. When the runtime API's image changes, in two steps: on a deploy the
+#      core first, on a rollback the runtime API first (card RT-DEPLOY, backlog T-272).
 #
 #   deploy-chart.sh <commit> <server-ref@sha256:...> <edge-ref@sha256:...> --expect-deployed <commit|none>
 #                   [--rollback | --rollback-older] [--backup] [--acme ISSUER] [--acme-email EMAIL] [--validate-only]
@@ -129,6 +133,24 @@ else
   echo "==> no ruum-gateway or ruum-egress image of $commit (a commit from before card I-6, or the packages are not public): allowed only when the live release has no app runtime, or on a rollback (checked under the deploy lock)" >&2
 fi
 
+# The runtime API (card RT-DEPLOY): since that card the ruum-gateway image holds its binary too
+# and says so in its label space.ruum.runtime-api (deploy/images/ruum-gateway.Dockerfile). An
+# image without the label (a commit from before RT-DEPLOY) runs no runtime API, so a rollback to
+# such a commit never starts a command that is not in the image (review of RT-DEPLOY, 1). A
+# lookup error stops the deploy; a missing runtime API over a live one is checked under the lock.
+rtapi=""
+if [[ -n "$gateway" ]]; then
+  label="$(ghcr_label "$gateway" space.ruum.runtime-api)" || die "cannot read the labels of $gateway (a registry or network error); not deploying"
+  if [[ "$label" == /app/ruum-runtime-api ]]; then
+    rtapi="$gateway"
+    echo "==> runtime API: $gateway (its label names the binary)" >&2
+  elif [[ -n "$label" ]]; then
+    die "$gateway has an odd space.ruum.runtime-api label; not deploying"
+  else
+    echo "==> $gateway holds no runtime API (a commit from before card RT-DEPLOY): allowed only when the live release runs none, or on a rollback (checked under the deploy lock)" >&2
+  fi
+fi
+
 # The sandbox supervisor of the same commit (backlog I620-1), by digest, for
 # runtime.supervisorImage. Missing (a commit from before I620-1, or the package is private):
 # empty, and the chart then refuses runtime.kubernetes (the driver stays off).
@@ -183,6 +205,16 @@ if [[ $rollback != 0 ]]; then
   ruum_rollback_target_ok "$commit" "$previous" "$([[ $rollback == 2 ]] && echo 1 || echo 0)" ||
     die "$commit is not the previous release (${previous:-none recorded}); a plain --rollback goes back one release only (design 12.7). Use --rollback-older on purpose"
   [[ $rollback != 2 || "$commit" == "$previous" ]] || echo "deploy-chart: $RUUM_ROLLBACK_OLDER_WARNING" >&2
+fi
+# The same for the runtime API (review of RT-DEPLOY, 1): only a stated rollback removes a live one.
+# An odd live record stops here.
+live_rtapi="$(kubectl -n ruum get configmap ruum-release -o jsonpath='{.data.runtimeApi}' 2>/dev/null || true)"
+[[ -z "$live_rtapi" || "$live_rtapi" =~ $RUUM_APP_IMAGE_RE && "$live_rtapi" == ghcr.io/nemecec/ruum-gateway@* ]] ||
+  die "the live release records an odd runtime API image ($live_rtapi); not deploying"
+if [[ -z "$rtapi" && -n "$live_rtapi" ]]; then
+  [[ $rollback != 0 ]] ||
+    die "the live release runs the runtime API ($live_rtapi), but the ruum-gateway image of $commit holds none: this deploy would remove it (calls to ruum.internal would fail). Deploy a commit whose image has it; only a rollback (--rollback) to a commit from before card RT-DEPLOY removes the runtime API"
+  echo "deploy-chart: rollback to $commit, a release without the runtime API: it will be removed, and ops/runtime-api-check.sh and the netpol probe report it missing (expected for a release from before card RT-DEPLOY, not a broken deploy)" >&2
 fi
 # The release before this one, recorded in ruum-release (a redeploy of the live commit keeps it).
 if [[ -n "$live" && "$live" != "$commit" ]]; then previous_value="$live"; else previous_value="$previous"; fi
@@ -259,8 +291,8 @@ values() {
 # reads; it reads no pod log, backlog O-50) says why the rollout failed, next to helm's error.
 # rollout <values file> <what> [<revision>|first]: with a revision (step 3b), a failure also goes
 # back from step 3a's revision (where helm's own rollback lands) to that one, the release before
-# this deploy, so no new core stays next to the old runtime API after a failed deploy (Kimi review
-# 1). "first": a first install, where step 3a is the only earlier revision (the core alone).
+# this deploy, so no half-changed pair stays after a failed deploy (Kimi review 1). "first": a
+# first install, where step 3a is the only earlier revision (the core alone).
 rollout() {
   helm upgrade --install ruum "$STG/charts/ruum" --namespace ruum \
     --reset-then-reuse-values \
@@ -273,42 +305,70 @@ rollout() {
     elif [[ -n "${3:-}" ]]; then
       echo "==> back to revision $3 (the release before this deploy)" >&2
       helm rollback ruum "$3" --namespace ruum --wait --timeout 10m ||
-        die "helm upgrade ($2) failed (above), and going back to revision $3 failed: the state of ruum is unknown (possibly a mix of the new core, the old runtime API and a partial rollback); look at helm history ruum and the pods, then run deploy.sh --rollback"
+        die "helm upgrade ($2) failed (above), and going back to revision $3 failed: the state of ruum is unknown (possibly a mix of two releases' core and runtime API and a partial rollback); look at helm history ruum and the pods, then run deploy.sh --rollback"
       die "helm upgrade ($2) failed (above); the release went back to revision $3, the old release keeps serving"
     fi
     die "helm upgrade ($2) failed (above); the release was rolled back, the old release keeps serving"
   }
 }
 
-# The runtime API after the core (card RT-DEPLOY, backlog T-272): a new core with a peer book
-# refuses the exchanges of an older runtime API, and a new runtime API needs the core's new
-# internal routes. So step 3a rolls out the release with the live runtime API's image (none on the
-# first deploy: then only its Service), and step 3b with this commit's (the ruum-gateway image,
-# which holds both binaries). Both images were checked: the live one when it was deployed, this
-# one above. An odd live record stops here.
-live_rtapi="$(kubectl -n ruum get configmap ruum-release -o jsonpath='{.data.runtimeApi}' 2>/dev/null || true)"
-[[ -z "$live_rtapi" || "$live_rtapi" =~ $RUUM_APP_IMAGE_RE && "$live_rtapi" == ghcr.io/nemecec/ruum-gateway@* ]] ||
-  die "the live release records an odd runtime API image ($live_rtapi); not deploying"
-restore=""
-if [[ -n "$gateway" && "$live_rtapi" != "$gateway" ]]; then
-  # The revision before this deploy: a step 3b that fails goes back to it. Only a release that
-  # does not exist yet has none ("first"); any other error stops before step 3a (Kimi review 2).
-  if hist="$(helm history ruum --namespace ruum --max 1 -o json 2>"$tmp/history.err")"; then
-    restore="$(jq -r '.[-1].revision // empty' <<<"$hist" 2>/dev/null || true)"
-    [[ "$restore" =~ ^[0-9]+$ ]] || die "helm history ruum gave no revision; not deploying"
-  elif grep -qF 'release: not found' "$tmp/history.err"; then
-    restore=first
-  else
+# restore_revision: the revision a failed step 3b goes back to. The newest deployed or superseded
+# revision whose commit is not this one: the release before this deploy, also when an earlier
+# try of this deploy stopped after its step 3a (a lost lock, a crash), whose revision then holds
+# the half-changed pair (Kimi review of RT-DEPLOY, 7). "first" when the release does not exist
+# yet, or its last 20 revisions are all this commit (a first install that stopped after step 3a).
+# Any read error stops before step 3a (Kimi review 2): the caller exits on status 1.
+restore_revision() {
+  local hist revs rev c
+  if ! hist="$(helm history ruum --namespace ruum --max 20 -o json 2>"$tmp/history.err")"; then
+    grep -qF 'release: not found' "$tmp/history.err" && { echo first; return 0; }
     die "cannot read helm history ruum ($(head -c 300 "$tmp/history.err")); not deploying"
   fi
-  echo "==> step 3a: the core first, next to the live runtime API (${live_rtapi:-none yet})" >&2
-  values "$tmp/values-core.json" "$live_rtapi"
-  rollout "$tmp/values-core.json" "the core"
-  # Without the lock another deploy may run: this one changes nothing more. The core of this
-  # commit then runs next to the live runtime API (the pair of step 3a, which the release served).
-  ruum_lock_renew "$holder" || die "lost the deploy lock after the core's rollout (step 3a): the new core runs next to the old runtime API ($live_rtapi), ruum-release names this commit with runtimeApi still the old image; run deploy.sh again"
-  echo "==> step 3b: the runtime API ($gateway)" >&2
+  revs="$(jq -r '[.[] | select(.status == "deployed" or .status == "superseded") | .revision] | reverse | .[]' <<<"$hist" 2>/dev/null)" ||
+    die "helm history ruum is not readable JSON; not deploying"
+  [[ -n "$revs" ]] || die "helm history ruum gave no deployed revision; not deploying"
+  for rev in $revs; do
+    [[ "$rev" =~ ^[0-9]+$ ]] || die "helm history ruum gave an odd revision; not deploying"
+    c="$(helm get values ruum --namespace ruum --revision "$rev" -o json 2>/dev/null | jq -r '.commit // empty')" ||
+      die "cannot read the values of revision $rev of ruum; not deploying"
+    [[ "$c" == "$commit" ]] || { echo "$rev"; return 0; }
+  done
+  echo first
+}
+
+# The runtime API and the core in two steps (card RT-DEPLOY, backlog T-272): a new runtime API
+# needs the core's new internal routes, and a new core keeps serving the runtime API of the
+# release before it (expand, then contract: design 12.7). So the pair between the steps is
+# always the newer core with the older runtime API, the pair the forward deploy ran:
+# - a deploy: step 3a rolls out this commit's core next to the live runtime API (none on the
+#   first deploy: then only its Service), step 3b this commit's runtime API;
+# - a rollback (review of RT-DEPLOY, 1): step 3a puts this commit's (older) runtime API, or none
+#   for a commit from before RT-DEPLOY, next to the live core (the live release's own values,
+#   only images.runtimeApi changed), step 3b this commit's core.
+# Both images were checked: the live one when it was deployed, this one above. A redeploy whose
+# runtime API is already live takes one step.
+restore=""
+if [[ "$live_rtapi" != "$rtapi" ]]; then
+  restore="$(restore_revision)" || exit 1
+  if [[ $rollback == 0 ]]; then
+    echo "==> step 3a: the core first, next to the live runtime API (${live_rtapi:-none yet})" >&2
+    values "$tmp/values-core.json" "$live_rtapi"
+    rollout "$tmp/values-core.json" "the core"
+    between="the new core runs next to the old runtime API (${live_rtapi:-none}), ruum-release names this commit with runtimeApi still the old image"
+  else
+    echo "==> step 3a (rollback): the runtime API of $commit (${rtapi:-none: a commit from before card RT-DEPLOY}) next to the live core" >&2
+    helm get values ruum --namespace ruum -o json >"$tmp/values-live.json" 2>/dev/null &&
+      jq -e '.images.server | type == "string" and . != ""' "$tmp/values-live.json" >/dev/null 2>&1 ||
+      die "cannot read the live release's values (helm get values ruum); not rolling back"
+    jq --arg rtapi "$rtapi" '.images.runtimeApi = $rtapi' "$tmp/values-live.json" >"$tmp/values-rtapi.json"
+    rollout "$tmp/values-rtapi.json" "the runtime API of $commit"
+    between="the live core runs next to the runtime API of $commit (${rtapi:-none}), ruum-release still names the live commit"
+  fi
+  # Without the lock another deploy may run: this one changes nothing more. The pair between
+  # the steps keeps serving.
+  ruum_lock_renew "$holder" || die "lost the deploy lock after step 3a: $between; run deploy.sh again"
+  echo "==> step 3b: the release of $commit" >&2
 fi
-values "$tmp/values.json" "$gateway"
+values "$tmp/values.json" "$rtapi"
 rollout "$tmp/values.json" "the release" "$restore"
 kubectl -n ruum get configmap ruum-release -o jsonpath='{.data.commit}{"\n"}'

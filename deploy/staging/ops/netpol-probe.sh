@@ -243,6 +243,10 @@ else
   elif [[ -z "$rsvc" ]]; then
     # The app runtime runs (this branch): its runtime API must too (Kimi review 1 of RT-DEPLOY).
     echo "FAIL the runtime API: no Service ruum/ruum-runtime-api while the app runtime runs (runtimeApi.enabled false or a broken deploy)"; fail=1
+  elif [[ -z "$(kubectl -n ruum get configmap ruum-release -o jsonpath='{.data.runtimeApi}' 2>/dev/null)" ]]; then
+    # Review of RT-DEPLOY, 1: a release whose ruum-gateway image holds no runtime API (from
+    # before card RT-DEPLOY, after a rollback to it) runs only its Service.
+    echo "FAIL the runtime API: the live release runs none (ruum-release records no runtime API image: a release from before card RT-DEPLOY, expected after a rollback to it, not a broken deploy)"; fail=1
   elif [[ -z "$(kubectl -n ruum get pods -l app=ruum-runtime-api --field-selector=status.phase=Running -o name 2>/dev/null)" ]]; then
     echo "FAIL the runtime API: its Service has no running pod"; fail=1
   else

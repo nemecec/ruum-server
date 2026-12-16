@@ -27,6 +27,9 @@ RUN --mount=type=cache,target=/usr/local/cargo/registry \
 FROM gcr.io/distroless/cc-debian12:nonroot@sha256:9dac0a79194e45a7da0158a9c6da57b217585af0786db3845d1f0ec1a0dd182f
 COPY --from=build /out/ruum-gateway /app/ruum-gateway
 COPY --from=build /out/ruum-runtime-api /app/ruum-runtime-api
+# ops/deploy-chart.sh reads this label: an image without it (a commit from before card
+# RT-DEPLOY) has no runtime API, so a rollback to it runs none (review of RT-DEPLOY, 1).
+LABEL space.ruum.runtime-api="/app/ruum-runtime-api"
 ENV RUUM_GATEWAY_BIND=0.0.0.0:8494
 USER 65532:65532
 EXPOSE 8494

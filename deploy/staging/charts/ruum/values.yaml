@@ -178,9 +178,13 @@ runtimeApi:
   # Two, spread over the nodes, never fewer in a rollout (design 12.7).
   replicas: 2
   preStopSeconds: 5
+  # The limit covers the call bodies the internal gateway may hold at once (HELD_BYTES_GLOBAL in
+  # crates/ruum-runtime-api/src/internal.rs: 512 MiB, 64 MiB a tenant; provisional) plus the
+  # process: below that, a few tenants at their budget would get the pod killed for memory and
+  # break every tenant's calls (Kimi review of RT-DEPLOY, 6). Change both together.
   resources:
     requests: { cpu: 50m, memory: 64Mi }
-    limits: { memory: 256Mi }
+    limits: { memory: 768Mi }
 
 # The egress proxy (card R-2e, crates/ruum-egress): the only way from a sandbox to the internet.
 # Only pods of ruum-apps reach it (charts/platform networkpolicies.yaml).

@@ -1039,14 +1039,13 @@ impl Inner {
             for name in ["HTTPS_PROXY", "HTTP_PROXY", "https_proxy", "http_proxy"] {
                 env.push(format!("{name}={proxy}"));
             }
-            let mut no: Vec<String> = vec!["localhost".to_owned(), "127.0.0.1".to_owned()];
-            for r in &spec.routes {
-                if *r != Route::EgressProxy {
-                    no.push(self.cfg.routes[r].alias.clone());
-                }
-            }
-            env.push(format!("NO_PROXY={}", no.join(",")));
-            env.push(format!("no_proxy={}", no.join(",")));
+            let no = no_proxy_value(
+                spec.routes
+                    .iter()
+                    .map(|r| (*r, self.cfg.routes[r].alias.as_str())),
+            );
+            env.push(format!("NO_PROXY={no}"));
+            env.push(format!("no_proxy={no}"));
             env.push("NODE_USE_ENV_PROXY=1".to_owned());
         }
         let healthcheck = match &spec.kind {
@@ -2454,6 +2453,49 @@ pub fn label_keys() -> BTreeMap<&'static str, &'static str> {
         (LABEL_INSTANCE, "the instance ID (containers)"),
         (LABEL_MANAGED, "ruum-runtime (networks and containers)"),
     ])
+}
+
+/// The `NO_PROXY` value of a sandbox with the egress route: the loopback names and the alias of
+/// each other shared service. The internal gateway's alias comes twice, as `ruum.internal` and
+/// as `.ruum.internal`: the API binding addresses `<binding>.<api>.ruum.internal` must go
+/// straight to the internal gateway by their `/etc/hosts` lines, never to the egress proxy,
+/// whose resolver does not know them (Kimi review of RT-DEPLOY, finding 3). Node
+/// (`NODE_USE_ENV_PROXY`), curl, Python and Go read a leading dot as "any subdomain".
+pub(crate) fn no_proxy_value<'a>(routes: impl IntoIterator<Item = (Route, &'a str)>) -> String {
+    let mut no: Vec<String> = vec!["localhost".to_owned(), "127.0.0.1".to_owned()];
+    for (route, alias) in routes {
+        if route == Route::EgressProxy {
+            continue;
+        }
+        no.push(alias.to_owned());
+        if route == Route::InternalGateway {
+            no.push(format!(".{alias}"));
+        }
+    }
+    no.join(",")
+}
+
+#[cfg(test)]
+mod no_proxy_tests {
+    use super::*;
+
+    /// Kimi review of RT-DEPLOY, finding 3: the binding addresses under the internal gateway's
+    /// name skip the egress proxy; the proxy itself is never in the list.
+    #[test]
+    fn binding_addresses_skip_the_egress_proxy() {
+        assert_eq!(
+            no_proxy_value([
+                (Route::InternalGateway, "ruum.internal"),
+                (Route::EgressProxy, "ruum-egress"),
+                (Route::Pooler, "ruum-pooler"),
+            ]),
+            "localhost,127.0.0.1,ruum.internal,.ruum.internal,ruum-pooler"
+        );
+        assert_eq!(
+            no_proxy_value([(Route::EgressProxy, "ruum-egress")]),
+            "localhost,127.0.0.1"
+        );
+    }
 }
 
 #[cfg(test)]
