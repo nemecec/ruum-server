@@ -531,22 +531,12 @@ impl PgContentStore {
             .flatten()
             .map(VersionId),
         };
-        // A version that another row still names is held (card APPS-STG): deleting it would
-        // break that row's foreign key, which rolled back the whole maintenance pass of a tenant
-        // with a live app on staging. Every foreign key to `versions` is in
-        // `VERSION_REFERENCES`, and a Postgres test compares that list with the catalog, so a
-        // new reference cannot be missed. An app release (`app_release_v1`) is held also
-        // without its deployment row: it is the rollback list (card W-2s).
+        // An app release (`app_release_v1`) is held: it is the rollback list (card W-2s), also
+        // without its deployment row, and it does not count against `keep_count`.
         let rows = sqlx::query(
-            "select v.id, v.created_at, v.label is not null as labeled, \
-             (v.encoding = 'app_release_v1' \
-              or exists (select 1 from app_deployments d \
-                         where d.tenant_id = v.tenant_id and d.version_id = v.id) \
-              or exists (select 1 from typed_nodes t where t.tenant_id = v.tenant_id \
-                         and (t.desired_version = v.id or t.observed_version = v.id)) \
-              or exists (select 1 from database_columns c \
-                         where c.tenant_id = v.tenant_id and c.confirmed_version = v.id)) as held \
-             from versions v where v.tenant_id = $1 and v.node_id = $2",
+            "select id, created_at, label is not null as labeled, \
+             encoding = 'app_release_v1' as held from versions \
+             where tenant_id = $1 and node_id = $2",
         )
         .bind(tenant.0)
         .bind(node.0)
@@ -567,7 +557,31 @@ impl PgContentStore {
         if gone.is_empty() {
             return Ok(gone);
         }
+        // A version that another row still names is held too (card APPS-STG): deleting it would
+        // break that row's foreign key, and the error rolled back the whole maintenance pass of
+        // a tenant with a live app on staging every hour. Every foreign key to `versions` is in
+        // `VERSION_REFERENCES` (a Postgres test compares it with the catalog); the head is never
+        // in `gone` and `restored_from` is cleared below. Only the candidates are probed, so the
+        // cost is that of the foreign key checks of the delete itself (the referencing columns
+        // have no index of their own; each probe stays inside the tenant).
         let ids: Vec<Uuid> = gone.iter().map(|v| v.0).collect();
+        let ids: Vec<Uuid> = sqlx::query_scalar(
+            "select v.id from versions v where v.tenant_id = $1 and v.id = any($2) \
+             and not exists (select 1 from app_deployments d \
+                             where d.tenant_id = v.tenant_id and d.version_id = v.id) \
+             and not exists (select 1 from typed_nodes t where t.tenant_id = v.tenant_id \
+                             and (t.desired_version = v.id or t.observed_version = v.id)) \
+             and not exists (select 1 from database_columns c \
+                             where c.tenant_id = v.tenant_id and c.confirmed_version = v.id)",
+        )
+        .bind(tenant.0)
+        .bind(&ids)
+        .fetch_all(&mut *conn)
+        .await?;
+        let gone: Vec<VersionId> = ids.iter().copied().map(VersionId).collect();
+        if gone.is_empty() {
+            return Ok(gone);
+        }
         sqlx::query(
             "update versions set restored_from = null where tenant_id = $1 and restored_from = any($2)",
         )

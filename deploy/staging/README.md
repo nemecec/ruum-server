@@ -1050,8 +1050,9 @@ data cluster, in a `begin read only` transaction) and the registry's log
 (`deploy/staging/tool.sh kubectl -n ruum-registry logs deploy/ruum-registry | grep -E 'removed
 untagged|removing repo'`). The image cannot be pushed again by hand: the archive is built again
 only by a new deployment. The app's owner deploys the same folder again and publishes it (step
-6; the host and `secrets.env` stay); an agent has no sign-in for that (card APPS-STG, 2026-12-16,
-`panel/run35-person-steps.md`).
+6; the host and `secrets.env` stay); an agent has no sign-in for that (card APPS-STG, 2026-12-16).
+Do it after the platform step of a release with the retention policy (the cluster registry
+above), or zot deletes the new image again a day later.
 
 Going back: `runtime.builder: false` and a deploy (node22 manifests are `runtime_not_ready`
 again; running node22 apps keep their images); `registry.enabled: false` removes the registry

@@ -5569,11 +5569,97 @@ pub(crate) mod tests {
         assert_eq!(have, [true, true, false]);
     }
 
-    /// Content maintenance keeps the versions that other rows still name (card APPS-STG): on
-    /// staging, the pass of a tenant with a live node22 app stopped every hour on the foreign
-    /// key `app_deployments_tenant_id_version_id_fkey`, because an app node also has a typed
-    /// manifest version and the release of an earlier publish was past retention. An old
-    /// version that nothing names is still removed.
+    /// A transaction as the system (no tenant filter of row-level security).
+    async fn pg_system(pool: &sqlx::PgPool) -> sqlx::Transaction<'static, sqlx::Postgres> {
+        let mut tx = pool.begin().await.unwrap();
+        sqlx::query("set local ruum.system = 'on'")
+            .execute(&mut *tx)
+            .await
+            .unwrap();
+        tx
+    }
+
+    /// A version of `node` made 3 years ago (past every plan's retention), unnamed.
+    async fn pg_old_version(
+        pool: &sqlx::PgPool,
+        t: TenantId,
+        u: UserId,
+        node: NodeId,
+        encoding: &str,
+        manifest: &[u8],
+    ) -> VersionId {
+        let v = VersionId::new();
+        let hash = crate::blobs::Hash::of(manifest);
+        let mut tx = pg_system(pool).await;
+        sqlx::query(
+            "insert into versions (id, tenant_id, node_id, manifest, encoding, size_bytes, \
+             content_hash, actor_kind, actor, created_at) values ($1, $2, $3, $4, $5, $6, $7, \
+             'user', $8, now() - interval '3 years')",
+        )
+        .bind(v)
+        .bind(t)
+        .bind(node)
+        .bind(manifest)
+        .bind(encoding)
+        .bind(manifest.len() as i64)
+        .bind(hash.0.to_vec())
+        .bind(u.0)
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+        tx.commit().await.unwrap();
+        v
+    }
+
+    /// Runs content maintenance of the tenant once; it must not fail.
+    async fn pg_maintain(pool: &sqlx::PgPool, t: TenantId) {
+        let authz: Arc<dyn crate::authz::Authz> =
+            Arc::new(crate::authz::memory::MemoryAuthz::default());
+        let nodes = Arc::new(crate::nodes::memory::MemoryNodeStore::new(
+            authz.clone(),
+            Arc::new(MemoryJournal::default()),
+        ));
+        let content = crate::blobs::postgres::PgContentStore::new(
+            pool.clone(),
+            authz,
+            nodes,
+            Arc::new(crate::blobs::memory::MemoryBlobStore::default()),
+            crate::blobs::ContentSigner::random(),
+        );
+        content
+            .maintain(t, crate::blobs::gc::DEFAULT_GRACE)
+            .await
+            .expect("maintenance must not stop on a version that another row names");
+    }
+
+    /// Which of `ids` still exist, sorted.
+    async fn pg_versions_left(pool: &sqlx::PgPool, t: TenantId, ids: &[VersionId]) -> Vec<Uuid> {
+        let mut tx = pg_system(pool).await;
+        let left: Vec<Uuid> = sqlx::query_scalar(
+            "select id from versions where tenant_id = $1 and id = any($2) order by id",
+        )
+        .bind(t)
+        .bind(ids.iter().map(|v| v.0).collect::<Vec<_>>())
+        .fetch_all(&mut *tx)
+        .await
+        .unwrap();
+        tx.commit().await.unwrap();
+        left
+    }
+
+    fn sorted(ids: &[VersionId]) -> Vec<Uuid> {
+        let mut v: Vec<Uuid> = ids.iter().map(|v| v.0).collect();
+        v.sort();
+        v
+    }
+
+    /// Content maintenance keeps app releases (card APPS-STG): on staging, the pass of a tenant
+    /// with a live node22 app stopped every hour on the foreign key
+    /// `app_deployments_tenant_id_version_id_fkey`, because an app node also has a typed
+    /// manifest version and the release of an earlier publish was past retention. A release
+    /// that no deployment names any more stays too (the rollback list, card W-2s); an old
+    /// version that nothing names is still removed. The mutations
+    /// `blobs-maintenance-prunes-app-releases` and `blobs-maintenance-prunes-referenced-versions`.
     #[sqlx::test(migrations = "../../migrations")]
     async fn postgres_maintenance_keeps_a_deployed_release_past_retention(pool: sqlx::PgPool) {
         let (t, u) = pg_tenant(&pool).await;
@@ -5608,40 +5694,26 @@ pub(crate) mod tests {
             .await
             .unwrap();
         assert!(r1.version.label.is_none() && r2.version.label.is_none());
-        // An old typed manifest version of the app node that nothing names.
-        let loose = VersionId::new();
-        let (bytes, hash) = crate::nodes::typed_manifest_bytes(&serde_json::json!({"old": 1}));
-        let system = |pool: sqlx::PgPool| async move {
-            let mut tx = pool.begin().await.unwrap();
-            sqlx::query("set local ruum.system = 'on'")
-                .execute(&mut *tx)
-                .await
-                .unwrap();
-            tx
-        };
-        let mut tx = system(pool.clone()).await;
-        sqlx::query(
-            "insert into versions (id, tenant_id, node_id, manifest, encoding, size_bytes, \
-             content_hash, actor_kind, actor) values ($1, $2, $3, $4, 'typed_manifest_v1', $5, \
-             $6, 'user', $7)",
+        // A release that no deployment names, and a typed manifest version that nothing names.
+        let orphan = pg_old_version(
+            &pool,
+            t,
+            u,
+            n,
+            "app_release_v1",
+            br#"{"archive":{"chunks":""}}"#,
         )
-        .bind(loose)
-        .bind(t)
-        .bind(n)
-        .bind(&bytes)
-        .bind(bytes.len() as i64)
-        .bind(hash.to_vec())
-        .bind(u.0)
-        .execute(&mut *tx)
-        .await
-        .unwrap();
-        // Both releases and the loose version are far past any plan's retention.
+        .await;
+        let (bytes, _) = crate::nodes::typed_manifest_bytes(&serde_json::json!({"old": 1}));
+        let loose = pg_old_version(&pool, t, u, n, "typed_manifest_v1", &bytes).await;
+        let mut tx = pg_system(&pool).await;
+        // Both releases are far past any plan's retention.
         sqlx::query(
             "update versions set created_at = now() - interval '3 years' \
              where tenant_id = $1 and id = any($2)",
         )
         .bind(t)
-        .bind(vec![r1.version.id.0, r2.version.id.0, loose.0])
+        .bind(vec![r1.version.id.0, r2.version.id.0])
         .execute(&mut *tx)
         .await
         .unwrap();
@@ -5653,51 +5725,78 @@ pub(crate) mod tests {
                 .fetch_one(&mut *tx)
                 .await
                 .unwrap();
+        tx.commit().await.unwrap();
         assert!(head.is_some());
         assert_ne!(head, Some(r1.version.id.0));
         assert_ne!(head, Some(r2.version.id.0));
-        tx.commit().await.unwrap();
 
-        let authz: Arc<dyn crate::authz::Authz> =
-            Arc::new(crate::authz::memory::MemoryAuthz::default());
-        let nodes = Arc::new(crate::nodes::memory::MemoryNodeStore::new(
-            authz.clone(),
-            Arc::new(MemoryJournal::default()),
-        ));
-        let content = crate::blobs::postgres::PgContentStore::new(
-            pool.clone(),
-            authz,
-            nodes,
-            Arc::new(crate::blobs::memory::MemoryBlobStore::default()),
-            crate::blobs::ContentSigner::random(),
+        pg_maintain(&pool, t).await;
+
+        let all = [r1.version.id, r2.version.id, orphan, loose];
+        assert_eq!(
+            pg_versions_left(&pool, t, &all).await,
+            sorted(&[r1.version.id, r2.version.id, orphan]),
+            "the releases stay, the loose old version goes"
         );
-        content
-            .maintain(t, crate::blobs::gc::DEFAULT_GRACE)
-            .await
-            .expect("maintenance must not stop on a version that a deployment names");
+    }
 
-        let mut tx = system(pool.clone()).await;
-        let left: Vec<Uuid> = sqlx::query_scalar(
-            "select id from versions where tenant_id = $1 and id = any($2) order by id",
+    /// Content maintenance keeps the versions that a typed node (desired, observed) and a
+    /// confirmed database column name (card APPS-STG, review of Kimi): each would break its
+    /// foreign key and stop the tenant's pass. An unnamed old version of the same node goes.
+    /// The mutation `blobs-maintenance-prunes-referenced-versions`.
+    #[sqlx::test(migrations = "../../migrations")]
+    async fn postgres_maintenance_keeps_referenced_versions(pool: sqlx::PgPool) {
+        let (t, u) = pg_tenant(&pool).await;
+        let n = pg_app_node(&pool, t, u).await;
+        let manifest = |k: &str| crate::nodes::typed_manifest_bytes(&serde_json::json!({ k: 1 })).0;
+        let desired = pg_old_version(&pool, t, u, n, "typed_manifest_v1", &manifest("d")).await;
+        let observed = pg_old_version(&pool, t, u, n, "typed_manifest_v1", &manifest("o")).await;
+        let confirmed = pg_old_version(&pool, t, u, n, "typed_manifest_v1", &manifest("c")).await;
+        let loose = pg_old_version(&pool, t, u, n, "typed_manifest_v1", &manifest("l")).await;
+        let mut tx = pg_system(&pool).await;
+        sqlx::query(
+            "update typed_nodes set desired_version = $3, observed_version = $4 \
+             where tenant_id = $1 and node_id = $2",
         )
         .bind(t)
-        .bind(vec![r1.version.id.0, r2.version.id.0, loose.0])
-        .fetch_all(&mut *tx)
+        .bind(n)
+        .bind(desired)
+        .bind(observed)
+        .execute(&mut *tx)
         .await
         .unwrap();
-        let held: i64 = sqlx::query_scalar(
-            "select count(*) from app_deployments where tenant_id = $1 and version_id = any($2)",
+        // The node is reused as a database here: database_columns needs a databases row.
+        sqlx::query(
+            "insert into databases (tenant_id, node_id, engine, engine_version, cluster, \
+             engine_name, extensions, size_bytes) values ($1, $2, 'postgres', '17', 'dev', $3, \
+             '{}', 0)",
         )
         .bind(t)
-        .bind(vec![r1.version.id.0, r2.version.id.0])
-        .fetch_one(&mut *tx)
+        .bind(n)
+        .bind(format!("d_{}", &Uuid::now_v7().simple().to_string()[16..]))
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+        sqlx::query(
+            "insert into database_columns (tenant_id, node_id, schema_name, table_name, \
+             column_name, data_type, unconfirmed_reason, confirmed_version) \
+             values ($1, $2, 'public', 'plants', 'name', 'text', 'new', $3)",
+        )
+        .bind(t)
+        .bind(n)
+        .bind(confirmed)
+        .execute(&mut *tx)
         .await
         .unwrap();
         tx.commit().await.unwrap();
-        let mut want = vec![r1.version.id.0, r2.version.id.0];
-        want.sort();
-        assert_eq!(left, want, "both releases stay, the loose old version goes");
-        assert_eq!(held, 2, "both deployments still name their release");
+
+        pg_maintain(&pool, t).await;
+
+        assert_eq!(
+            pg_versions_left(&pool, t, &[desired, observed, confirmed, loose]).await,
+            sorted(&[desired, observed, confirmed]),
+            "the named versions stay, the loose one goes"
+        );
     }
 
     /// Every foreign key to `versions` is one that content maintenance knows
