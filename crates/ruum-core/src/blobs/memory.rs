@@ -368,6 +368,9 @@ impl MemoryContentStore {
                 created_at: s.version.created_at,
                 labeled: s.version.label.is_some(),
                 is_head: Some(s.version.id) == head,
+                // The memory store has no app deployments, typed nodes or database columns
+                // that point at a version.
+                held: false,
             })
             .collect();
         let gone = policy::prunable(&metas, policy, now);

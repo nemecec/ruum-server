@@ -22,10 +22,10 @@
 #    issuer, so with the staging CA it still sends a year; a browser ignores HSTS over a
 #    certificate it does not trust (RFC 6797 section 8.1), and the check prints a NOTE.
 # 4. A node22 app (RUUM_STAGING_SMOKE_NODE22, or STG_SMOKE_NODE22_HOST): the same checks. Only with
-#    RUUM_STAGING_SMOKE_NODE22_READY=1, after README "node22 apps on staging" (card I6-13): the
-#    deploy pipeline builds node22 apps when the server has the Kubernetes builder, but the
-#    Kubernetes runtime driver, the builder and the cluster registry stay off on staging until the
-#    person turns them on (decision 0008-5). Until then the check prints BLOCKED. A public test
+#    RUUM_STAGING_SMOKE_NODE22_READY=1, which status.sh --checks sets (card APPS-STG: the
+#    Kubernetes runtime driver, the builder and the cluster registry are on since 2026-11-29,
+#    decision 0008-5, README "node22 apps on staging"). Set and empty, the check prints BLOCKED
+#    (a cluster with node22 apps off). A public test
 #    app (STG_SMOKE_NODE22_PUBLIC=1) must answer 200, and with STG_SMOKE_NODE22_BODY its page must
 #    hold that text: that proves the instance runs in its sandbox behind the gateway (a gateway
 #    502 or a sign-in redirect fails). A private app gets the sign-in checks only.
@@ -165,14 +165,14 @@ node="${RUUM_STAGING_SMOKE_NODE22:-$(secret STG_SMOKE_NODE22_HOST)}"
 public="${RUUM_STAGING_SMOKE_NODE22_PUBLIC:-$(secret STG_SMOKE_NODE22_PUBLIC)}"
 body="${RUUM_STAGING_SMOKE_NODE22_BODY:-$(secret STG_SMOKE_NODE22_BODY)}"
 if [[ "${RUUM_STAGING_SMOKE_NODE22_READY:-}" != 1 ]]; then
-  echo "BLOCKED node22 app: the Kubernetes runtime driver, the builder and the cluster registry are off on staging (decision 0008-5); README \"node22 apps on staging\" turns them on, then RUUM_STAGING_SMOKE_NODE22_READY=1"
+  echo "BLOCKED node22 app: RUUM_STAGING_SMOKE_NODE22_READY is not 1 (status.sh --checks sets it; empty only where node22 apps are off, README \"node22 apps on staging\")"
 elif [[ -n "$node" && "$node" == *".$APPS" ]]; then
   app_checks node22 "$node"
   if [[ "$public" == 1 ]]; then
     page="$(c -o - -w '\n%{http_code}' "https://$node/" 2>/dev/null || true)"
     code="${page##*$'\n'}"
     if [[ "$code" != 200 ]]; then
-      fail "node22: the public app $node answers ${code:-nothing}, not 200 (502: the gateway has no running instance; see the deployment's stages and the server log)"
+      fail "node22: the public app $node answers ${code:-nothing}, not 200 (502: the gateway has no running instance; see the deployment's stages and the server log; 'a sandbox start failed code=\"image_not_found\"' there: the app's image is not in the cluster registry, deploy and publish the app again, README \"node22 apps on staging\" step 6)"
     elif [[ -n "$body" && "$page" != *"$body"* ]]; then
       fail "node22: the page of $node does not hold STG_SMOKE_NODE22_BODY"
     else

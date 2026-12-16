@@ -1098,6 +1098,24 @@ FK
     ok "the registry: a fixed address, no anonymous access, pull reads, push reads and creates" || bad "the registry's address or access rules differ"
   grep -qE 'image: [a-z0-9./:-]+@sha256:[0-9a-f]{64}$' "$TMP/registry.yaml" && grep -qF 'readOnlyRootFilesystem: true' "$TMP/registry.yaml" &&
     ok "the registry runs its image by digest with a read-only root" || bad "the registry image is not by digest or its root is writable"
+  # Card APPS-STG: zot's garbage collection deletes every manifest without a tag unless a
+  # retention policy says deleteUntagged: false; the builder pushes by digest only, so on staging
+  # every app image and the base image went a day after its push (image_not_found).
+  sed -n '/^  config.json: |$/,/^---$/p' "$TMP/registry.yaml" | sed '1d;$d' | sed 's/^    //' >"$TMP/zot.json"
+  jq -e '.storage.gc == true and .storage.retention.policies == [{"repositories": ["**"], "deleteReferrers": false, "deleteUntagged": false}]' "$TMP/zot.json" >/dev/null 2>&1 &&
+    ok "the registry keeps manifests without a tag (one retention policy for every repository, deleteUntagged false; the blob GC stays on)" ||
+    bad "the registry's config is not JSON or its garbage collection may delete untagged manifests (app images by digest)"
+  # The config file is mounted by subPath, which a running pod never sees change: its hash is in
+  # the pod template, so a change of the file rolls the registry.
+  h1="$(grep -E '^ +ruum.space/config: ' "$TMP/registry.yaml")"
+  helm template platform "$STG/charts/platform" "${PNS[@]}" --set generation=202611111200 --set "deployController.image=$PCI" --set-string "deployController.commit=$PCC" --set registry.enabled=true >"$TMP/reg-a.yaml" 2>/dev/null
+  sed 's/"gcInterval": "6h"/"gcInterval": "5h"/' "$STG/charts/platform/templates/registry.yaml" >"$TMP/registry-tpl-changed.yaml"
+  mkdir -p "$TMP/chart-changed" && cp -R "$STG/charts/platform/." "$TMP/chart-changed/" && cp "$TMP/registry-tpl-changed.yaml" "$TMP/chart-changed/templates/registry.yaml"
+  helm template platform "$TMP/chart-changed" "${PNS[@]}" --set generation=202611111200 --set "deployController.image=$PCI" --set-string "deployController.commit=$PCC" --set registry.enabled=true >"$TMP/reg-b.yaml" 2>/dev/null
+  h2="$(grep -E '^ +ruum.space/config: ' "$TMP/reg-b.yaml")"
+  [[ -n "$h1" && "$h1" == "$(grep -E '^ +ruum.space/config: ' "$TMP/reg-a.yaml")" && "$h1" != "$h2" ]] &&
+    ok "a change of the registry's config file changes the pod template (the subPath mount never updates)" ||
+    bad "the registry pod's config hash does not follow its config file"
   awk '/^  name: pg-clients$/ {on=1} on && /^---/ {exit} on' "$TMP/platform.yaml" | grep -qF "matchLabels: { app: ruum-migrate }" &&
     ok "the network policy lets the migration Job reach Postgres" || bad "the migration Job cannot reach Postgres (pg-clients)"
   # Backlog O-34: the deploy controller runs the migration Job, the deployer does not.
@@ -3201,6 +3219,10 @@ grep -qF "the app runtime runs but the runtime API's Service ruum/ruum-runtime-a
 expect 0 "ops/runtime-api-check.sh parses" bash -n "$STG/ops/runtime-api-check.sh"
 grep -qF 'ops/runtime-api-check.sh' "$STG/status.sh" && grep -qF "'^runtime-api-check: all checks passed( \\(binding path BLOCKED\\))?$'" "$STG/release.sh" &&
   ok "status.sh --checks runs ops/runtime-api-check.sh and release.sh needs its success line" || bad "the release does not run or require the runtime API check"
+# Card APPS-STG: node22 apps run on staging, so the release's checks run the node22 smoke check and
+# the runtime API's sandbox checks for real (T-280); empty turns them back to BLOCKED.
+grep -qxF '  export RUUM_STAGING_SMOKE_NODE22_READY="${RUUM_STAGING_SMOKE_NODE22_READY-1}"' "$STG/status.sh" &&
+  ok "status.sh --checks runs the node22 smoke and sandbox checks by default (RUUM_STAGING_SMOKE_NODE22_READY=1)" || bad "status.sh does not turn on the node22 checks"
 grep -qF 'check runtime-api "$out" "$T_SERVER_INT" open' "$STG/ops/netpol-probe.sh" && grep -qF 'for t in "$S_INT" "$S_SRV_POD" "$S_GW"; do check sandbox "$out" "$t" closed; done' "$STG/ops/netpol-probe.sh" &&
   ok "the netpol probe checks that sandboxes never reach 8493 and that the runtime API does" || bad "the netpol probe misses the runtime API paths"
 

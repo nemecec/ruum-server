@@ -28,6 +28,12 @@ if [[ "${1:-}" == --netpol ]]; then
 fi
 stg_secret_stream "${STG_NAMES_TOFU[@]}" | stg_run ro status "$@"
 if [[ "${1:-}" == --checks ]]; then
+  # node22 apps run on staging (decision 0008-5, on since 2026-11-29), and the cluster registry
+  # keeps app images by digest since card APPS-STG: the node22 smoke check (ops/smoke-apps.sh)
+  # and the sandbox checks of ops/runtime-api-check.sh run for real (backlog T-280); release.sh
+  # reads them through this script. RUUM_STAGING_SMOKE_NODE22_READY= (set and empty) prints them
+  # as BLOCKED again, for a cluster where node22 apps are off.
+  export RUUM_STAGING_SMOKE_NODE22_READY="${RUUM_STAGING_SMOKE_NODE22_READY-1}"
   bash "$STG_HERE/ops/smoke.sh" || true
   # The app runtime (card I-6): DNS, on-demand TLS of app hosts, the smoke apps.
   bash "$STG_HERE/ops/smoke-apps.sh" || true
