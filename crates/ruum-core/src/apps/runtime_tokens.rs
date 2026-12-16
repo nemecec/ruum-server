@@ -575,6 +575,12 @@ pub fn verify_binding_token(
 /// core; the runtime API keeps its deadline well below it.
 pub const CALL_TICKET_SECONDS: i64 = 120;
 
+/// How long the core keeps the claim of a used call ticket (card G-3d, backlog T-267 item 1):
+/// a little longer than the ticket lives, not the 24 hours of other idempotency keys. The
+/// ticket's `exp` refuses every later use; the extra time covers clock differences between
+/// the core processes and the database (three times [`SKEW_SECONDS`]).
+pub const CALL_TICKET_CLAIM_SECONDS: i64 = CALL_TICKET_SECONDS + 3 * SKEW_SECONDS;
+
 /// The claims of the ticket of one internal gateway call (card G-3c). The core signs what it
 /// decided when it allowed the call; the runtime API sends the ticket back with the call's
 /// final status, so the called app's telemetry row holds only values the core decided (the

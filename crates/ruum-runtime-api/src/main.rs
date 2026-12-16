@@ -23,6 +23,11 @@
 //!   setting, or with any other value, the binary does not start. The value `none-test-only`
 //!   runs without network checks, for tests of a debug build only: a release build refuses it,
 //!   and so does the staging deploy (`deploy/staging/tests/runtime-network.sh`).
+//! - `RUUM_RUNTIME_CALL_STATUS_AFTER` (card G-3d, backlog T-264): `true` (the default) or
+//!   `false`. With `true`, an internal gateway call sends its final status to the core after
+//!   the call, and the core writes the call's telemetry row then (card G-3c). Set `false` only
+//!   while a core of a release before G-3c still runs (that core has no `call-done` route). Any
+//!   other value stops the start.
 //!
 //! Key rotation: the key sets are read at start; a new key means a restart (a later card may
 //! reload them).
@@ -57,7 +62,16 @@ async fn run() -> Result<(), String> {
     let bind = required("BIND")?;
     let issuer = required("ISSUER")?;
     let host = var("INTERNAL_HOST").unwrap_or_else(|| "ruum.internal".into());
-    let config = Config::new(&issuer, &host);
+    let mut config = Config::new(&issuer, &host);
+    config.call_status_after =
+        ruum_runtime_api::call_status_after_setting(var("CALL_STATUS_AFTER").as_deref())
+            .map_err(|e| format!("{}: {e}", setting("CALL_STATUS_AFTER")))?;
+    if !config.call_status_after {
+        tracing::warn!(
+            target: "ruum::runtime_api",
+            "internal gateway calls write their telemetry row before the call, without a status"
+        );
+    }
     let workload = KeySet::from_file(&PathBuf::from(required("WORKLOAD_JWKS_FILE")?))?;
     let user = KeySet::from_file(&PathBuf::from(required("USER_JWKS_FILE")?))?;
     // Fail closed (card RT-GATE): no start without a caller network check.

@@ -1105,12 +1105,13 @@ impl PgIdempotencyStore {
 
 #[async_trait]
 impl IdempotencyStore for PgIdempotencyStore {
-    async fn begin(
+    async fn begin_kept(
         &self,
         key: &KeyRef,
         method: &str,
         path: &str,
         request_hash: [u8; 32],
+        keep: ::time::Duration,
     ) -> Result<Begin> {
         let mut tx = self.tx(key.tenant).await?;
         sqlx::query(
@@ -1124,7 +1125,7 @@ impl IdempotencyStore for PgIdempotencyStore {
         .await?;
         let inserted = sqlx::query(
             "insert into idempotency_keys (tenant_id, actor, key, method, path, request_hash, \
-             expires_at) values ($1, $2, $3, $4, $5, $6, now() + make_interval(hours => $7)) \
+             expires_at) values ($1, $2, $3, $4, $5, $6, now() + make_interval(secs => $7)) \
              on conflict (tenant_id, actor, key) do nothing",
         )
         .bind(key.tenant)
@@ -1133,7 +1134,7 @@ impl IdempotencyStore for PgIdempotencyStore {
         .bind(method)
         .bind(path)
         .bind(&request_hash[..])
-        .bind(crate::identity::idempotency::KEY_HOURS as i32)
+        .bind(keep.as_seconds_f64())
         .execute(&mut *tx)
         .await?
         .rows_affected();

@@ -582,6 +582,87 @@ async fn a_delegated_token_stays_with_the_instance_that_exchanged_it() {
     );
 }
 
+/// Card G-3d (backlog T-273 item 4; review of RT-GATE, note 3): the core's exchange binds the
+/// delegated token to the sandbox instance at the request's address. An exchange from an
+/// address that is not the caller's sandbox (another app's sandbox, or an address the record
+/// does not know) gets no token and does not use up the user token. The test asks the core's
+/// internal route, below the runtime API's own network check, so it checks the core alone.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_core_binds_an_exchange_to_the_callers_own_sandbox() {
+    let book = Arc::new(MemoryPeerBook::new());
+    let w = World::with(Opts {
+        peers: Some(book.clone()),
+        ..Opts::default()
+    })
+    .await
+    .unwrap();
+    let a = w
+        .seed_app("acme", "garden", &[file("doc", true)])
+        .await
+        .unwrap();
+    let sa = w.seed(&a).unwrap();
+    let b = w.seed_app("acme", "orchard", &[]).await.unwrap();
+    let sb = w.seed(&b).unwrap();
+    let own: IpAddr = "127.0.0.1".parse().unwrap();
+    let other: IpAddr = "127.0.0.5".parse().unwrap();
+    let unknown: IpAddr = "127.0.0.9".parse().unwrap();
+    let instance = Uuid::now_v7();
+    book.record(own, World::identity(&sa, Env::Live), InstanceId(instance));
+    book.record(
+        other,
+        World::identity(&sb, Env::Live),
+        InstanceId(Uuid::now_v7()),
+    );
+    let doc = node(&a, "doc");
+    let v = w.visitor(&sa).await.unwrap();
+    w.grant(v, NodeId(doc.parse().unwrap()), Role::View)
+        .await
+        .unwrap();
+    let wt = w.workload_token(&a, Env::Live).await.unwrap();
+    let ut = w.user_token_of(&sa, Env::Live, v, "user").await.unwrap();
+    let (_, uc) = decode_unverified(ut.expose()).unwrap();
+    let caller = json!({
+        "tenant_id": sa.tenant,
+        "app_id": sa.app,
+        "principal": sa.app.0,
+        "deployment_id": sa.live,
+        "environment": "live",
+    });
+    let query = |peer: IpAddr| {
+        json!({
+            "caller": caller,
+            "sub": uc["sub"],
+            "actor": "user",
+            "on_behalf_of": null,
+            "chain": [],
+            "jti": uc["jti"],
+            "peer": peer,
+        })
+    };
+    for (peer, what) in [
+        (other, "another app's sandbox"),
+        (unknown, "an address the record does not know"),
+    ] {
+        let (status, body) = w
+            .core_route("/exchange", Some(wt.expose()), &query(peer))
+            .await;
+        assert_eq!(status, 200, "{what}: {body}");
+        let answer: Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(answer["state"], "gone", "{what}: {body}");
+        assert!(answer.get("access_token").is_none(), "{what}: {body}");
+    }
+    // From the caller's own sandbox: a token (the refusals used nothing up), bound to the
+    // instance at that address.
+    let (status, body) = w
+        .core_route("/exchange", Some(wt.expose()), &query(own))
+        .await;
+    assert_eq!(status, 200, "{body}");
+    let answer: Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(answer["state"], "granted", "{body}");
+    let (_, dc) = decode_unverified(answer["access_token"].as_str().unwrap()).unwrap();
+    assert_eq!(dc["ins"], json!(instance.to_string()), "{dc}");
+}
+
 /// Without a record (a core whose runtime driver keeps none), the production lookup refuses
 /// every request (fail closed), and a core that cannot be asked is `503`.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

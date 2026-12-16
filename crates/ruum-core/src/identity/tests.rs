@@ -901,6 +901,86 @@ mod idempotency_tests {
         replay_and_reuse(&MemoryIdempotencyStore::default(), TenantId::new()).await;
     }
 
+    /// Card G-3d (backlog T-267 item 1): a key claimed with `begin_kept` is kept for the time
+    /// given, not 24 hours; once it expires, the key is free again.
+    #[tokio::test]
+    async fn memory_store_keeps_a_short_claim_short() {
+        let store = MemoryIdempotencyStore::default();
+        let k = key(TenantId::new());
+        let h = request_hash("POST", "/x", None, b"t");
+        let keep = time::Duration::milliseconds(200);
+        assert_eq!(
+            store.begin_kept(&k, "POST", "/x", h, keep).await.unwrap(),
+            Begin::Fresh
+        );
+        assert!(store.begin_kept(&k, "POST", "/x", h, keep).await.is_err());
+        tokio::time::sleep(std::time::Duration::from_millis(400)).await;
+        assert_eq!(
+            store.begin_kept(&k, "POST", "/x", h, keep).await.unwrap(),
+            Begin::Fresh
+        );
+    }
+
+    /// Card G-3d (backlog T-267 item 1): the row of a short claim expires after the time
+    /// given; a plain `begin` still keeps its key for `KEY_HOURS`.
+    #[sqlx::test(migrations = "../../migrations")]
+    async fn postgres_store_keeps_a_short_claim_short(pool: sqlx::PgPool) {
+        let a = super::postgres(pool.clone());
+        let u = super::user(&a, "idem-short").await;
+        let store = super::super::postgres::PgIdempotencyStore::new(pool.clone());
+        let short = KeyRef {
+            tenant: u.home_tenant_id,
+            actor: u.id.0,
+            key: "runtime-call-done:short".into(),
+        };
+        let long = KeyRef {
+            key: "a-plain-key-0001".into(),
+            ..short.clone()
+        };
+        let h = request_hash("POST", "/x", None, b"t");
+        assert_eq!(
+            store
+                .begin_kept(&short, "POST", "/x", h, time::Duration::seconds(300))
+                .await
+                .unwrap(),
+            Begin::Fresh
+        );
+        assert_eq!(
+            store.begin(&long, "POST", "/x", h).await.unwrap(),
+            Begin::Fresh
+        );
+        let mut conn = pool.acquire().await.unwrap();
+        sqlx::query("select set_config('ruum.system', 'on', false)")
+            .execute(&mut *conn)
+            .await
+            .unwrap();
+        let left = |key: &'static str| {
+            sqlx::query_scalar::<_, f64>(
+                "select extract(epoch from expires_at - now())::float8 from idempotency_keys \
+                 where key = $1",
+            )
+            .bind(key)
+        };
+        let short_left = left("runtime-call-done:short")
+            .fetch_one(&mut *conn)
+            .await
+            .unwrap();
+        assert!((290.0..=300.0).contains(&short_left), "{short_left}");
+        let long_left = left("a-plain-key-0001")
+            .fetch_one(&mut *conn)
+            .await
+            .unwrap();
+        let day = (KEY_HOURS * 3600) as f64;
+        assert!((day - 10.0..=day).contains(&long_left), "{long_left}");
+        // The short claim is still taken while it lives.
+        assert!(
+            store
+                .begin_kept(&short, "POST", "/x", h, time::Duration::seconds(300))
+                .await
+                .is_err()
+        );
+    }
+
     #[sqlx::test(migrations = "../../migrations")]
     async fn postgres_store(pool: sqlx::PgPool) {
         let a = super::postgres(pool.clone());

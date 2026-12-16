@@ -11,7 +11,7 @@ use ruum_core::NodeId;
 use ruum_core::audit::{AuditEntry, AuditLog, AuditQuery, NewAuditEntry};
 use ruum_core::authz::Role;
 use ruum_core::telemetry::query::LogQuery;
-use ruum_core::telemetry::{ATTR_ACTOR, ATTR_STATUS, LogOrigin, StoredValue};
+use ruum_core::telemetry::{ATTR_ACTOR, ATTR_CALL, ATTR_STATUS, LogOrigin, StoredValue};
 use ruum_runtime_api::limits::Caps;
 use ruum_testkit::gateway::token::decode_unverified;
 use ruum_testkit::gateway::{Binding, BindingKind, Env, Req, Resp, RuntimeApiWorld};
@@ -159,6 +159,49 @@ async fn call_rows(w: &World, called: &AppSeed, caller: &AppSeed) -> Vec<Option<
     rows
 }
 
+/// The call IDs (`ruum.call`) of the called app's telemetry rows of calls by `caller`, sorted
+/// (card G-3d; `None`: a row without one).
+async fn call_ids(w: &World, called: &AppSeed, caller: &AppSeed) -> Vec<Option<String>> {
+    let logs = w
+        .state
+        .services
+        .telemetry
+        .search_logs(
+            &w.state.services,
+            &World::ctx(called.tenant, called.owner),
+            called.app,
+            LogQuery::default(),
+        )
+        .await
+        .unwrap();
+    let mut ids = logs
+        .items
+        .iter()
+        .filter(|l| {
+            l.origin == LogOrigin::Platform
+                && l.fields.get(ATTR_ACTOR)
+                    == Some(&StoredValue::Text(format!("app:{}", caller.app.0)))
+        })
+        .map(|l| match l.fields.get(ATTR_CALL) {
+            Some(StoredValue::Text(s)) => Some(s.clone()),
+            None => None,
+            other => panic!("ruum.call is not text: {other:?}"),
+        })
+        .collect::<Vec<_>>();
+    ids.sort();
+    ids
+}
+
+/// The call IDs (`data.call`) of audit records, sorted.
+fn audit_calls(all: &[AuditEntry]) -> Vec<Option<String>> {
+    let mut ids = all
+        .iter()
+        .map(|e| e.data["call"].as_str().map(str::to_string))
+        .collect::<Vec<_>>();
+    ids.sort();
+    ids
+}
+
 /// The audit records of app-to-app hops in the tenant of `seed`, newest first. `actor`: only
 /// those of this principal (the caller's view).
 async fn hops(w: &World, seed: &AppSeed, actor: Option<Uuid>) -> Vec<AuditEntry> {
@@ -261,12 +304,20 @@ async fn internal_gateway_answers_lose_cookies_and_platform_headers_and_record_e
     no_secrets(e, &[&wt, "hello", "session=abc"]);
     let all = hops(&w, &sb, None).await;
     assert_eq!(targeting(&all, sb.app).len(), 1);
+    // The row and the record name the same call (card G-3d, backlog T-267 item 3).
+    assert_eq!(
+        call_ids(&w, &sb, &sa).await,
+        vec![e.data["call"].as_str().map(str::to_string)]
+    );
 
     // One more call: one more row and one more record.
     assert_eq!(w.send(call()).await.unwrap().status, 201);
     assert_eq!(call_rows(&w, &sb, &sa).await, vec![Some(201), Some(201)]);
     assert_eq!(targeting(&hops(&w, &sb, None).await, sb.app).len(), 2);
     assert_eq!(hops(&w, &sa, Some(sa.app.0)).await.len(), 2);
+    let ids = call_ids(&w, &sb, &sa).await;
+    assert_eq!(ids, audit_calls(&hops(&w, &sa, Some(sa.app.0)).await));
+    assert_ne!(ids[0], ids[1], "two calls share an ID");
 
     // A refused call (no such binding) writes no row and no record.
     let r = w
@@ -876,11 +927,19 @@ async fn an_earlier_runtime_api_gets_its_row_before_the_call() {
     assert!(answer.get("ticket").is_none(), "{body}");
     assert_eq!(call_rows(&w, &sb, &sa).await, vec![None]);
     assert_eq!(hops(&w, &sa, Some(sa.app.0)).await.len(), 1);
+    // The row before the call also names the call of the hop's record (card G-3d).
+    assert_eq!(
+        call_ids(&w, &sb, &sa).await,
+        audit_calls(&hops(&w, &sa, Some(sa.app.0)).await)
+    );
 
-    // A runtime API with the setting off (the default of this release, while cores of the
-    // earlier release may run; Kimi re-check of G-3c, finding 3): a whole call through it has
-    // the row before the call, and the caller gets the called app's answer.
-    let other = w.second_runtime().await.unwrap();
+    // A runtime API with the setting off (`RUUM_RUNTIME_CALL_STATUS_AFTER=false`, while cores
+    // of the earlier release may run; the default until card G-3d; Kimi re-check of G-3c,
+    // finding 3): a whole call through it has the row before the call, and the caller gets the
+    // called app's answer.
+    let mut off = ruum_runtime_api::Config::new(ISSUER, INTERNAL_HOST);
+    off.call_status_after = false;
+    let other = w.second_runtime_with(off).await.unwrap();
     // From the caller's own sandbox (the caller network gate of RT-GATE).
     let r = ruum_testkit::gateway::http::send_from(
         other,
@@ -895,6 +954,68 @@ async fn an_earlier_runtime_api_gets_its_row_before_the_call() {
     assert_eq!(echo.hits(), 1);
     assert_eq!(call_rows(&w, &sb, &sa).await, vec![None, None]);
     assert_eq!(hops(&w, &sa, Some(sa.app.0)).await.len(), 2);
+
+    // A runtime API with the default settings (card G-3d, backlog T-264): the status row,
+    // written after the call.
+    let default = w.second_runtime().await.unwrap();
+    let r = ruum_testkit::gateway::http::send_from(
+        default,
+        w.source_for(&wt).expect("the caller's sandbox"),
+        &Req::get(&format!("orders.api.{INTERNAL_HOST}"), "/orders")
+            .header("Authorization", &format!("Bearer {wt}")),
+        Duration::from_secs(20),
+    )
+    .await
+    .unwrap();
+    assert_eq!(r.status, 200, "{}", r.text());
+    assert_eq!(echo.hits(), 2);
+    assert_eq!(call_rows(&w, &sb, &sa).await, vec![None, None, Some(200)]);
+    assert_eq!(hops(&w, &sa, Some(sa.app.0)).await.len(), 3);
+}
+
+/// Card G-3d (backlog T-267 item 2; review of G-3c, note 6): the answer to a `HEAD` call keeps
+/// the called app's `Content-Length`, not the length of the empty body the gateway holds; a
+/// `GET` answer still gets the length of its body.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_head_answer_keeps_the_called_apps_length() {
+    let url = upstream(|_, mut s| async move {
+        let mut buf = Vec::new();
+        let mut b = [0u8; 1024];
+        while !buf.windows(4).any(|w| w == b"\r\n\r\n") {
+            match s.read(&mut b).await {
+                Ok(0) | Err(_) => return,
+                Ok(n) => buf.extend_from_slice(&b[..n]),
+            }
+        }
+        let answer: &[u8] = if buf.starts_with(b"HEAD ") {
+            b"HTTP/1.1 200 OK\r\nContent-Length: 1234\r\nContent-Type: text/plain\r\n\
+              Connection: close\r\n\r\n"
+        } else {
+            b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\nConnection: close\r\n\r\nhello"
+        };
+        let _ = s.write_all(answer).await;
+    })
+    .await;
+    let w = World::new().await.unwrap();
+    let (sa, sb) = apps(&w, &url).await;
+    let wt = w.token_for(&sa, sa.live, Env::Live);
+    let host = format!("orders.api.{INTERNAL_HOST}");
+    let r = w
+        .send(Req::new("HEAD", &host, "/orders").header("Authorization", &format!("Bearer {wt}")))
+        .await
+        .unwrap();
+    assert_eq!(r.status, 200, "{}", r.text());
+    assert_eq!(r.header("content-length"), Some("1234"));
+    assert_eq!(r.header("content-type"), Some("text/plain"));
+    assert!(r.text().is_empty());
+    let r = w
+        .send(Req::get(&host, "/orders").header("Authorization", &format!("Bearer {wt}")))
+        .await
+        .unwrap();
+    assert_eq!(r.status, 200, "{}", r.text());
+    assert_eq!(r.header("content-length"), Some("5"));
+    assert_eq!(r.text(), "hello");
+    assert_eq!(call_rows(&w, &sb, &sa).await, vec![Some(200), Some(200)]);
 }
 
 /// Review of G-3c, finding 2: when the call's row cannot be written, the caller gets `503`

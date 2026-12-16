@@ -57,6 +57,33 @@ pub const CALL_DEADLINE: Duration = Duration::from_secs(30);
 /// The longest deadline a setting can give: the call's ticket must still be live when the
 /// status goes back to the core (`CALL_TICKET_SECONDS`, 120 s, also covers the request body).
 pub const MAX_CALL_DEADLINE: Duration = Duration::from_secs(60);
+/// The longest time the caller's request body of a call may take (card G-3d, backlog T-266):
+/// `Caps::body_timeout` is clamped to it on the call path, because the body is read after the
+/// core gave the call's ticket.
+pub const MAX_CALL_BODY_TIMEOUT: Duration = Duration::from_secs(20);
+/// What the call's ticket must still have left after the body and the call (card G-3d): the
+/// call-done requests ([`CALL_DONE_TRIES`] of at most [`crate::core_api::CORE_TIMEOUT`]) and
+/// the clock difference between the runtime API's host and the core's.
+pub const CALL_TICKET_MARGIN: Duration = Duration::from_secs(30);
+
+/// Whether the longest call still ends with a live ticket: the clamped body time plus the
+/// clamped deadline is less than the ticket's life less [`CALL_TICKET_MARGIN`], and the margin
+/// holds every call-done request (card G-3d, backlog T-266; review of G-3c, note 4).
+pub const fn call_ticket_outlives_the_call() -> bool {
+    let ticket = ruum_core::apps::runtime_tokens::CALL_TICKET_SECONDS as u64;
+    let call = MAX_CALL_BODY_TIMEOUT.as_secs() + MAX_CALL_DEADLINE.as_secs();
+    let done = CALL_DONE_TRIES as u64 * crate::core_api::CORE_TIMEOUT.as_secs();
+    CALL_TICKET_MARGIN.as_secs() < ticket
+        && call < ticket - CALL_TICKET_MARGIN.as_secs()
+        && done <= CALL_TICKET_MARGIN.as_secs()
+}
+
+// Checked when the crate builds: a change of one of these limits that lets a slow call outlive
+// its ticket does not compile (no `503` after the called app acted, for every call).
+const _: () = assert!(
+    call_ticket_outlives_the_call(),
+    "a call ticket must outlive the longest internal gateway call"
+);
 /// The call body bytes (requests and answers) the internal gateway holds for one tenant at a
 /// time (review of G-3c finding 4): 64 MiB, three calls at both caps. PROVISIONAL, not measured;
 /// `Caps::held_bytes_per_tenant`.
@@ -619,7 +646,9 @@ async fn forward(
     // The call's bodies count against the budgets of held bytes, chunk by chunk as they
     // arrive, until its answer has gone out (Kimi re-check of G-3c, finding 2).
     let mut held = rt.limiter.hold(a.caller.tenant_id);
-    let req_bytes = read_call_body(body, rt.config.caps.body_timeout, &mut held, a).await?;
+    // Clamped, so the ticket outlives the call (card G-3d, backlog T-266).
+    let body_timeout = rt.config.caps.body_timeout.min(MAX_CALL_BODY_TIMEOUT);
+    let req_bytes = read_call_body(body, body_timeout, &mut held, a).await?;
     let path_and_query = parts
         .uri
         .path_and_query()
@@ -640,6 +669,8 @@ async fn forward(
     }
 
     let target_url = format!("{}{}", base_upstream.trim_end_matches('/'), path_and_query);
+    // A `HEAD` answer has no body: its `Content-Length` is the called app's (card G-3d).
+    let is_head = parts.method == axum::http::Method::HEAD;
     let mut upstream_req = rt
         .upstream_http
         .request(parts.method, target_url)
@@ -653,13 +684,18 @@ async fn forward(
     // The request, the answer's head and its whole body, within one deadline. When the future
     // ends early (over the cap, past the deadline), the answer is dropped before its end, so
     // the connection to the called app is closed and never reused.
+    // The called app's `Content-Length` of a `HEAD` answer (card G-3d).
+    let mut head_length: Option<u64> = None;
     let exchange = async {
         let up = upstream_req.send().await.map_err(Upstream::Failed)?;
-        if up.content_length().is_some_and(|n| n > cap as u64) {
+        if !is_head && up.content_length().is_some_and(|n| n > cap as u64) {
             return Err(Upstream::TooLarge);
         }
         let held = &mut held;
         let status = up.status();
+        if is_head {
+            head_length = head_content_length(up.headers());
+        }
         let headers = clean_response_headers(up.headers());
         let mut body = Vec::new();
         let mut stream = up.bytes_stream();
@@ -744,10 +780,18 @@ async fn forward(
     let mut resp = Response::new(Body::from_stream(out));
     *resp.status_mut() = status;
     *resp.headers_mut() = resp_headers;
-    if !(status.is_informational()
+    if status.is_informational()
         || status == StatusCode::NO_CONTENT
-        || status == StatusCode::NOT_MODIFIED)
+        || status == StatusCode::NOT_MODIFIED
     {
+        // These answers have no length.
+    } else if is_head {
+        // The length the body would have; none when the called app gave none.
+        if let Some(n) = head_length {
+            resp.headers_mut()
+                .insert(header::CONTENT_LENGTH, HeaderValue::from(n));
+        }
+    } else {
         resp.headers_mut()
             .insert(header::CONTENT_LENGTH, HeaderValue::from(len));
     }
@@ -757,6 +801,25 @@ async fn forward(
         "internal gateway forwarded app API call"
     );
     Ok(resp)
+}
+
+/// The called app's `Content-Length` of a `HEAD` answer (card G-3d; review of G-3c, note 6):
+/// one decimal number, or the same number in every field. Anything else gives no length, so
+/// the caller never gets a value the gateway did not check.
+fn head_content_length(headers: &HeaderMap) -> Option<u64> {
+    let mut found: Option<u64> = None;
+    for v in headers.get_all(header::CONTENT_LENGTH) {
+        let v = v.to_str().ok()?.trim();
+        if v.is_empty() || v.len() > 19 || !v.bytes().all(|b| b.is_ascii_digit()) {
+            return None;
+        }
+        let n: u64 = v.parse().ok()?;
+        match found {
+            Some(m) if m != n => return None,
+            _ => found = Some(n),
+        }
+    }
+    found
 }
 
 fn call_timed_out(deadline: Duration) -> ApiError {
@@ -914,6 +977,32 @@ mod tests {
             cleaned.get(header::CONTENT_TYPE).unwrap(),
             "application/json"
         );
+    }
+
+    /// Card G-3d: a `HEAD` answer keeps the called app's length when it is one plain number.
+    #[test]
+    fn head_answers_keep_one_plain_content_length() {
+        let mut h = HeaderMap::new();
+        assert_eq!(head_content_length(&h), None);
+        h.insert(header::CONTENT_LENGTH, HeaderValue::from_static("1234"));
+        assert_eq!(head_content_length(&h), Some(1234));
+        h.append(header::CONTENT_LENGTH, HeaderValue::from_static("1234"));
+        assert_eq!(head_content_length(&h), Some(1234));
+        h.append(header::CONTENT_LENGTH, HeaderValue::from_static("99"));
+        assert_eq!(head_content_length(&h), None);
+        for bad in ["-1", "+5", "1 2", "0x10", "", "99999999999999999999"] {
+            let mut h = HeaderMap::new();
+            h.insert(header::CONTENT_LENGTH, HeaderValue::from_str(bad).unwrap());
+            assert_eq!(head_content_length(&h), None, "{bad}");
+        }
+    }
+
+    /// Card G-3d (backlog T-266): the longest call ends with a live ticket.
+    #[test]
+    fn the_call_ticket_outlives_the_longest_call() {
+        assert!(call_ticket_outlives_the_call());
+        let longest = MAX_CALL_BODY_TIMEOUT + MAX_CALL_DEADLINE + CALL_TICKET_MARGIN;
+        assert!(longest.as_secs() < ruum_core::apps::runtime_tokens::CALL_TICKET_SECONDS as u64);
     }
 
     #[test]
