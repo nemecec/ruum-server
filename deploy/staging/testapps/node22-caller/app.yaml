@@ -4,6 +4,8 @@
 # http://hello.hello.ruum.internal) with its own workload token and answers the status codes.
 # It also tries an address that no binding gives (nobinding.hello.ruum.internal): the sandbox
 # has no DNS and no /etc/hosts line for it, so that call fails before it leaves the sandbox.
+# Then the same name, and the binding name on an API it is not bound to, as the Host header of a
+# request to ruum.internal's address: the runtime API's binding check must refuse both.
 runtime: node22
 start: node server.js
 health:

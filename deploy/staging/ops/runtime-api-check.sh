@@ -13,29 +13,43 @@
 #    the core's Ruum-User and the runtime API refuses the core's tokens. The runtime API runs with
 #    the caller network check of card RT-GATE on and has running pods.
 # 2. The sandbox's own address (no SNAT or proxy between): the check wakes the app at
-#    RUUM_RTAPI_HOST (a request to https://<host>/healthz) and takes its running sandbox pod. Inside
-#    that pod (kubectl exec) a request with the pod's own workload token to the runtime API's
-#    Service (Host ruum.internal, GET /v1/self) must answer 200.
+#    RUUM_RTAPI_HOST (a request to https://<host>/healthz) and takes its running sandbox pod. The
+#    pod is found by the app's identity only (review of RT-DEPLOY, 3; decisions 0004/0005: an
+#    operator tool touches only the test owner's sandbox): the platform database names the
+#    tenant and app of the host (<app slug>.<tenant slug>.<apps domain>, the app's live
+#    deployment, as the gateway routes it), and the pod must carry exactly those labels of the
+#    runtime driver (ruum.tenant, ruum.app, ruum.env=live; an app cannot write its pod). No pod,
+#    or more than one: FAIL, never another pod. Inside that pod (kubectl exec) a request with the
+#    pod's own workload token to the runtime API's Service (Host ruum.internal, GET /v1/self)
+#    must answer 200.
 # 3. A copied token: the same token, copied from the sandbox through a pipe (never printed or
 #    stored), sent from another pod of the sandbox shape in ruum-apps (a stand-in that the
-#    driver never started, from the app's own image) must answer 401, and the runtime API logs
-#    runtime_peer_refused for the stand-in's address (a NOTE when the log line is not found:
-#    the 401 decides).
+#    driver never started, from the app's own image) must answer 401, and the runtime API must
+#    log runtime_peer_refused for the stand-in's address (Kimi review of RT-DEPLOY, 1: without
+#    that line the 401 may have another cause). A failed copy (either side of the pipe) or an
+#    empty token is a FAIL of its own, never the 401.
 # 4. No path between sandboxes: the stand-in cannot open the sandbox's own port (8080); an app
 #    reaches another only through the runtime API, which checks the binding.
 # 5. With RUUM_RTAPI_CALLER_HOST (testapps/node22-caller and node22-api, deployed once by the
 #    person; README "The runtime API on staging"): GET https://<caller host>/rtdeploy must show
 #    ruum.internal/v1/self 200, the bound API 200 with the called app's text and a Ruum-User,
-#    and the unbound name failing inside the sandbox (no DNS, no hosts line); the caller's pod
-#    must have hostAliases for ruum.internal and hello.hello.ruum.internal at the runtime API's
-#    Service address. Without the setting: BLOCKED, and the last line says so (release.sh shows
-#    it as a warning; once the setting is in secrets.env the binding path is required).
+#    the unbound name failing inside the sandbox (no DNS, no hosts line), and the binding check
+#    of the runtime API (review of RT-DEPLOY, 2): a request to ruum.internal's address with the
+#    Host of a binding the caller does not have (nobinding.hello.ruum.internal), and with its
+#    binding name on an API it is not bound to (hello.nosuchapi.ruum.internal), answers 403 or
+#    404, never 200 (an app chooses its own Host header). The caller's pod (found by its
+#    identity, as in step 2) must have hostAliases for ruum.internal and
+#    hello.hello.ruum.internal at the runtime API's Service address. Without the setting:
+#    BLOCKED, and the last line says so (release.sh shows it as a warning; once the setting is
+#    in secrets.env the binding path is required).
 # Prints PASS/FAIL/BLOCKED/NOTE lines and "runtime-api-check: all checks passed" when nothing
 # failed (with " (binding path BLOCKED)" before the person's step). Without the runtime API's
-# Service but with the app runtime: FAIL. Exit 1 on a FAIL. Writes nothing but the stand-in pod (deleted at once) and one
-# request to each app. No token or app value is printed.
+# Service but with the app runtime: FAIL. Exit 1 on a FAIL. Writes nothing but the stand-in pod
+# (deleted at once) and one request to each app; reads two rows of the platform database. No
+# token or app value is printed.
 set -uo pipefail
 NS=ruum-apps
+DATA_NS=data
 HOST="${RUUM_RTAPI_HOST:-}"
 CALLER="${RUUM_RTAPI_CALLER_HOST:-}"
 WAKE_WAIT="${RUUM_RTAPI_WAKE_WAIT:-240}"
@@ -69,6 +83,16 @@ if [[ -z "$svc" ]]; then
   finish
 fi
 
+# A live release from before card RT-DEPLOY (after a rollback to it): the chart renders the
+# Service, but ruum-release records no runtime API image, because that release's ruum-gateway
+# image holds none (ops/deploy-chart.sh reads its label). Say so, not "a broken deploy" (review
+# of RT-DEPLOY, 1); it is still no runtime API, so no success line.
+if ! kubectl -n ruum get deployment ruum-runtime-api -o name >/dev/null 2>&1 &&
+  [[ -z "$(kubectl -n ruum get configmap ruum-release -o jsonpath='{.data.runtimeApi}' 2>/dev/null)" ]]; then
+  fail "the live release runs no runtime API: ruum-release records no runtime API image (a release whose ruum-gateway image holds none, from before card RT-DEPLOY: expected after a rollback to it, not a broken deploy; the next release brings it back)"
+  finish
+fi
+
 # 1. One issuer, the caller network setting, running pods.
 envof() { # envof <deployment> <container> <name>
   kubectl -n ruum get deployment "$1" -o json 2>/dev/null |
@@ -98,10 +122,12 @@ RT_IP="$(kubectl -n ruum get service ruum-runtime-api -o jsonpath='{.spec.cluste
 [[ "$RT_IP" =~ ^[0-9.]+$ ]] || { fail "the runtime API's Service has no cluster address"; finish; }
 
 # The request a pod sends: GET /v1/self (or a path) with Host ruum.internal and the token from a
-# file or stdin; prints "status <code>" or "error <code>". Without the egress proxy's settings,
+# file or stdin; prints "status <code>" or "error <code>" ("error notoken" for an empty token: a
+# request without one would get the 401 too). Without the egress proxy's settings,
 # so the request goes straight to the address (as an app's request to ruum.internal does).
 JS='const http=require("http"),fs=require("fs");
 const t=(process.argv[3]==="-"?fs.readFileSync(0,"utf8"):fs.readFileSync(process.env.RUUM_TOKEN_FILE||"/var/run/ruum/token","utf8")).trim();
+if(!t){console.log("error notoken");process.exit(0)}
 const r=http.request({host:process.argv[1],port:Number(process.argv[2]),path:"/v1/self",headers:{host:"ruum.internal",authorization:"Bearer "+t},agent:false,timeout:10000},res=>{console.log("status "+res.statusCode);res.resume()});
 r.on("timeout",()=>r.destroy(Object.assign(new Error("timeout"),{code:"ETIMEDOUT"})));
 r.on("error",e=>console.log("error "+(e.code||"error")));r.end();'
@@ -111,20 +137,54 @@ JS_TCP='const s=require("net").connect({host:process.argv[1],port:Number(process
 s.on("connect",()=>{console.log("open");s.destroy()});s.on("timeout",()=>{console.log("closed");s.destroy()});s.on("error",e=>console.log(e.code==="ECONNREFUSED"?"refused":"closed"));'
 NOPROXY='unset HTTP_PROXY HTTPS_PROXY http_proxy https_proxy NODE_USE_ENV_PROXY'
 
+# The app of a host, from the platform database (review of RT-DEPLOY, 3): the only trust anchor
+# for which sandbox this check touches. app_of <host>: "<tenant> <app>" (two UUIDs) of the live
+# app the gateway routes the host to, or empty. Only validated slugs go into SQL.
+UUID_RE='[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}'
+SLUG_RE='^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$'
+APPS_DOMAIN="$(envof ruum-server server RUUM_APPS_DOMAIN)"
+primary="$(kubectl -n "$DATA_NS" get cluster pg -o jsonpath='{.status.currentPrimary}' 2>/dev/null)"
+app_of() {
+  local h="$1" rest a t out
+  [[ -n "$APPS_DOMAIN" && "$h" == *".$APPS_DOMAIN" && "$primary" =~ ^pg-[0-9]+$ ]] || return 0
+  rest="${h%".$APPS_DOMAIN"}"
+  a="${rest%%.*}" t="${rest#*.}"
+  [[ "$a" =~ $SLUG_RE && "$t" =~ $SLUG_RE ]] || return 0
+  out="$(kubectl -n "$DATA_NS" exec "$primary" -c postgres -- psql -U postgres -d ruum -tAX -c \
+    "select a.tenant_id || ' ' || a.node_id from tenant_app_settings s join apps a on a.tenant_id = s.tenant_id and a.slug = '$a' join nodes n on n.tenant_id = a.tenant_id and n.id = a.node_id and n.trashed_at is null where s.slug = '$t' and a.live_deployment_id is not null" 2>/dev/null)"
+  [[ "$out" =~ ^$UUID_RE\ $UUID_RE$ ]] && echo "$out"
+}
+# pod_of <tenant> <app>: the name of the one running, ready live pod with exactly those driver
+# labels; empty when there is none, MANY when more than one, ERR when the list cannot be read.
+pod_of() {
+  local json
+  json="$(kubectl -n $NS get pods -l "ruum.managed=ruum-runtime,ruum.tenant=$1,ruum.app=$2,ruum.env=live" -o json 2>/dev/null)" || { echo ERR; return; }
+  jq -r --arg t "$1" --arg a "$2" '[.items[] | select(.status.phase == "Running" and .metadata.deletionTimestamp == null
+      and .metadata.labels["ruum.tenant"] == $t and .metadata.labels["ruum.app"] == $a and .metadata.labels["ruum.env"] == "live")
+      | select(any(.status.containerStatuses[]?; .name == "app" and .ready == true))]
+    | if length == 0 then "" elif length > 1 then "MANY" else .[0].metadata.name end' <<<"$json" 2>/dev/null || echo ERR
+}
+
 # 2. The sandbox's own address.
 if [[ -z "$HOST" ]]; then
   fail "no public node22 app to test with (RUUM_RTAPI_HOST; status.sh takes STG_SMOKE_NODE22_HOST): the runtime API is deployed but unproven"
   finish
 fi
+ids="$(app_of "$HOST")"
+[[ -n "$ids" ]] || { fail "the platform database names no live app for $HOST (apps domain '${APPS_DOMAIN}', data cluster primary '${primary}'): no sandbox to test with"; finish; }
 pod=""
 deadline=$(( $(date +%s) + WAKE_WAIT ))
 while [[ -z "$pod" && $(date +%s) -lt $deadline ]]; do
   curl -s -o /dev/null --max-time 20 "https://$HOST/healthz" || true
-  pod="$(kubectl -n $NS get pods -l ruum.env=live --field-selector=status.phase=Running -o json 2>/dev/null |
-    jq -r '[.items[] | select(.metadata.deletionTimestamp == null) | select(any(.status.containerStatuses[]?; .name == "app" and .ready == true))] | sort_by(.status.startTime) | last | .metadata.name // empty')"
+  # shellcheck disable=SC2086 # two UUIDs
+  pod="$(pod_of $ids)"
   [[ -n "$pod" ]] || sleep 5
 done
-[[ -n "$pod" ]] || { fail "no running sandbox pod in $WAKE_WAIT s after a request to https://$HOST/healthz"; finish; }
+case "$pod" in
+  "") fail "no running sandbox pod of the app at $HOST in $WAKE_WAIT s after a request to https://$HOST/healthz"; finish ;;
+  MANY) fail "more than one running sandbox pod of the app at $HOST: the check takes exactly one"; finish ;;
+  ERR) fail "cannot list the sandbox pods of the app at $HOST"; finish ;;
+esac
 pod_ip="$(kubectl -n $NS get pod "$pod" -o jsonpath='{.status.podIP}')"
 # A workload token lives 15 minutes and ruum-server renews none yet (wiring.rs, card I-4): an
 # older pod's token may have run out, and its 401 would not be about the address.
@@ -156,21 +216,40 @@ spec="$(jq -cn --arg img "$image" --arg cmd "$standin_cmd" '{spec: {
     volumeMounts: [{name: "ruum-bin", mountPath: "/ruum/bin", readOnly: true}, {name: "ruum-id", mountPath: "/ruum/id", readOnly: true}] }]
 }} | .spec.initContainers = [.spec.containers[0] | .name = "ruum-supervisor" | .command = ["true"] | del(.stdin, .stdinOnce) | .volumeMounts = [{name: "ruum-bin", mountPath: "/ruum/bin"}]]')"
 kubectl -n $NS delete pod rtapi-standin --ignore-not-found --wait=true >/dev/null 2>&1
+# The exit status of both sides of the pipe comes back as the last line (Kimi review of
+# RT-DEPLOY, 1): a copy that failed must never pass as the 401 of an empty token.
 out="$(kubectl -n $NS exec "$pod" -c app -- cat /var/run/ruum/token 2>/dev/null |
-  kubectl -n $NS run rtapi-standin --image="$image" --restart=Never --rm -i --quiet --overrides="$spec" 2>&1)"
+  kubectl -n $NS run rtapi-standin --image="$image" --restart=Never --rm -i --quiet --overrides="$spec" 2>&1
+  echo "pipe ${PIPESTATUS[0]} ${PIPESTATUS[1]}")"
 kubectl -n $NS delete pod rtapi-standin --ignore-not-found --wait=false >/dev/null 2>&1
+pipe="$(awk '$1 == "pipe" {print $2 " " $3}' <<<"$out" | tail -n 1)"
 standin_ip="$(awk '$1 == "addr" {print $2}' <<<"$out" | head -n 1)"
 answer="$(grep -E '^(status|error) ' <<<"$out" | head -n 1)"
 tcp="$(grep -Ex 'open|closed|refused' <<<"$out" | head -n 1)"
-[[ "$answer" == "status 401" ]] &&
-  pass "the same token copied to another pod in ruum-apps is refused (401)" ||
-  fail "the copied token from another pod answered '${answer:-nothing}', want 'status 401' (the stand-in's output had $(wc -l <<<"$out" | tr -d ' ') lines)"
-if [[ -n "$standin_ip" ]] && kubectl -n ruum logs -l app=ruum-runtime-api --since-time="$since" --tail=-1 --prefix=false 2>/dev/null |
-  grep -F 'runtime_peer_refused' | grep -qF "$standin_ip"; then
-  pass "the runtime API logged runtime_peer_refused for the stand-in's address $standin_ip"
+if [[ "$pipe" != "0 0" ]]; then
+  fail "the token copy to the stand-in failed (exit status of the copy and the stand-in: '${pipe:-none}'): the copied-token check is unproven"
+elif [[ "$answer" == "error notoken" ]]; then
+  fail "the stand-in got an empty token from the sandbox $pod: the copied-token check is unproven"
+elif [[ "$answer" == "status 401" ]]; then
+  pass "the same token copied to another pod in ruum-apps is refused (401)"
 else
-  note "no runtime_peer_refused line of the runtime API names the stand-in's address '${standin_ip:-unknown}' (the 401 above decides)"
+  fail "the copied token from another pod answered '${answer:-nothing}', want 'status 401' (the stand-in's output had $(wc -l <<<"$out" | tr -d ' ') lines)"
 fi
+# The 401 must be the peer check's: the runtime API logs runtime_peer_refused with the address.
+peer_logged=0
+if [[ "$standin_ip" =~ ^[0-9]{1,3}(\.[0-9]{1,3}){3}$ ]]; then
+  ip_re="${standin_ip//./\\.}"
+  for _ in 1 2 3 4 5 6; do
+    if kubectl -n ruum logs -l app=ruum-runtime-api --since-time="$since" --tail=-1 --prefix=false 2>/dev/null |
+      grep -F 'runtime_peer_refused' | grep -qE "peer[\":= ]+$ip_re([^0-9.]|\$)"; then
+      peer_logged=1; break
+    fi
+    sleep 2
+  done
+fi
+[[ $peer_logged == 1 ]] &&
+  pass "the runtime API logged runtime_peer_refused for the stand-in's address $standin_ip (the peer check refused it)" ||
+  fail "no runtime_peer_refused line of the runtime API names the stand-in's address '${standin_ip:-unknown}': the 401 is not shown to be the peer check's"
 if [[ "$listen" != open ]]; then
   fail "the sandbox $pod does not answer on its own port $pod_ip:8080 ('${listen:-no answer}'): the path between sandboxes is unproven"
 elif [[ "$tcp" == closed || "$tcp" == refused ]]; then
@@ -198,10 +277,20 @@ jq -e '.bound.status == 200 and (.bound.body | fromjson? | .app == "ruum-rtdeplo
 [[ "$(jq -r '.unbound.error // empty' <<<"$body")" =~ ^(ENOTFOUND|EAI_AGAIN|ECONNREFUSED|ETIMEDOUT)$ ]] &&
   pass "a name that no binding gives does not resolve in the sandbox ($(jq -r .unbound.error <<<"$body"))" ||
   fail "the caller's call of an unbound name: $(jq -c .unbound <<<"$body") (want a resolution error)"
-cpod="$(kubectl -n $NS get pods -l ruum.env=live --field-selector=status.phase=Running -o json 2>/dev/null |
-  jq -r --arg ip "$RT_IP" '[.items[] | select(.metadata.deletionTimestamp == null) | select(any(.spec.hostAliases[]?; .hostnames | index("hello.hello.ruum.internal")))][0].metadata.name // empty')"
-if [[ -z "$cpod" ]]; then
-  fail "no running sandbox pod has a hosts line for hello.hello.ruum.internal"
+# The binding check itself (review of RT-DEPLOY, 2): the caller reaches ruum.internal's address
+# anyway and chooses its Host, so the runtime API must refuse a binding the caller does not have.
+for k in forged_binding forged_api; do
+  [[ "$(jq -r --arg k "$k" '.[$k].status // empty' <<<"$body")" =~ ^(403|404)$ ]] &&
+    pass "the runtime API refuses a Host that no binding of the caller gives ($k: $(jq -r --arg k "$k" '.[$k].status' <<<"$body"))" ||
+    fail "the caller's request to ruum.internal's address with a Host it has no binding for ($k): $(jq -c --arg k "$k" '.[$k]' <<<"$body") (want 403 or 404)"
+done
+cids="$(app_of "$CALLER")"
+# shellcheck disable=SC2086 # two UUIDs
+if [[ -z "$cids" ]]; then cpod=""; else cpod="$(pod_of $cids)"; fi
+if [[ -z "$cids" ]]; then
+  fail "the platform database names no live app for $CALLER"
+elif [[ -z "$cpod" || "$cpod" == MANY || "$cpod" == ERR ]]; then
+  fail "the caller app at $CALLER has no single running sandbox pod ('${cpod:-none}')"
 else
   aliases="$(kubectl -n $NS get pod "$cpod" -o json | jq -c '[.spec.hostAliases[]? | {ip, hostnames}]')"
   jq -e --arg ip "$RT_IP" '(map(select(.hostnames | index("ruum.internal"))) | length == 1 and .[0].ip == $ip) and (map(select(.hostnames | index("hello.hello.ruum.internal"))) | .[0].ip == $ip)' >/dev/null <<<"$aliases" &&

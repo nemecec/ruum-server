@@ -363,16 +363,15 @@ pub(crate) fn pod_body(
         for name in ["HTTPS_PROXY", "HTTP_PROXY", "https_proxy", "http_proxy"] {
             env.push(json!({ "name": name, "value": proxy }));
         }
-        let mut no: Vec<String> = vec!["localhost".to_owned(), "127.0.0.1".to_owned()];
-        for r in &rec.routes {
-            if *r != Route::EgressProxy
-                && let Some(s) = cfg.routes.get(r)
-            {
-                no.push(s.alias.clone());
-            }
-        }
-        env.push(json!({ "name": "NO_PROXY", "value": no.join(",") }));
-        env.push(json!({ "name": "no_proxy", "value": no.join(",") }));
+        // The binding addresses under ruum.internal skip the proxy too (Kimi review of
+        // RT-DEPLOY, finding 3).
+        let no = crate::driver::no_proxy_value(
+            rec.routes
+                .iter()
+                .filter_map(|r| cfg.routes.get(r).map(|s| (*r, s.alias.as_str()))),
+        );
+        env.push(json!({ "name": "NO_PROXY", "value": no }));
+        env.push(json!({ "name": "no_proxy", "value": no }));
         env.push(json!({ "name": "NODE_USE_ENV_PROXY", "value": "1" }));
     }
     let mut labels = labels(cfg, &rec.identity, id);

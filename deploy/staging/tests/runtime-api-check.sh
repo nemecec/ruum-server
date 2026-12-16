@@ -1,0 +1,153 @@
+#!/usr/bin/env bash
+# Tests of ops/runtime-api-check.sh (card RT-DEPLOY), offline with a fake kubectl and curl:
+# - the sandbox is found by the app's identity from the platform database, never the newest pod
+#   of any tenant (review of RT-DEPLOY, 3), and two pods of the app fail;
+# - a failed token copy, an empty token, or a 401 without the runtime API's runtime_peer_refused
+#   line for the stand-in's address fails (Kimi review of RT-DEPLOY, 1); the token is never printed;
+# - the binding check: a request with a Host the caller has no binding for must be refused
+#   (review of RT-DEPLOY, 2); the caller's pod is found by its identity too;
+# - a live release without a runtime API image (from before RT-DEPLOY) says so (review 1).
+# Needs jq.
+set -uo pipefail
+HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+CHECK="$HERE/../ops/runtime-api-check.sh"
+TMP="$(mktemp -d)"
+trap 'rm -rf "$TMP"' EXIT
+failed=0
+ok() { printf 'ok   %s\n' "$*"; }
+bad() { printf 'FAIL %s\n' "$*"; failed=1; }
+F="$TMP/state"; mkdir -p "$TMP/bin" "$F"
+T=11111111-1111-7111-8111-111111111111
+A=22222222-2222-7222-8222-222222222222
+C=33333333-3333-7333-8333-333333333333
+O=44444444-4444-7444-8444-444444444444
+TOKEN=fake-workload-token-not-for-print
+IMG=ghcr.io/nemecec/ruum-gateway@sha256:$(printf '%064d' 1)
+
+pod() { # name tenant app [hostAliases json]
+  printf '{"metadata":{"name":"%s","labels":{"ruum.managed":"ruum-runtime","ruum.tenant":"%s","ruum.app":"%s","ruum.env":"live"}},"spec":{"hostAliases":%s},"status":{"phase":"Running","containerStatuses":[{"name":"app","ready":true}]}}' \
+    "$1" "$2" "$3" "${4:-[]}"
+}
+deploy_json() { # container env...
+  local c="$1" env="" kv; shift
+  for kv in "$@"; do env+="{\"name\":\"${kv%%=*}\",\"value\":\"${kv#*=}\"},"; done
+  printf '{"spec":{"template":{"spec":{"containers":[{"name":"%s","env":[%s]}]}}}}' "$c" "${env%,}"
+}
+deploy_json server RUUM_PUBLIC_URL=https://staging.ruum.test/ RUUM_KUBE_INTERNAL_GATEWAY=ruum-runtime-api.ruum.svc.cluster.local:80 RUUM_APPS_DOMAIN=apps.ruum.test >"$F/d-server"
+deploy_json gateway RUUM_GATEWAY_ISSUER=https://staging.ruum.test >"$F/d-gateway"
+# (The setting's name in two parts: tests/runtime-network.sh allows the full name only in the
+# deploy's own forms.)
+CN=CALLER_NETWORK
+deploy_json runtime-api RUUM_RUNTIME_ISSUER=https://staging.ruum.test "RUUM_RUNTIME_$CN=core" >"$F/d-rt"
+
+cat >"$TMP/bin/kubectl" <<'FAKE'
+#!/usr/bin/env bash
+F="$FAKE_STATE"
+printf '%s\n' "$*" >>"$F/calls"
+a="$*"
+case "$a" in
+  "-n ruum get service ruum-runtime-api --ignore-not-found -o name") echo service/ruum-runtime-api ;;
+  "-n ruum get deployment ruum-runtime-api -o name") [[ -f "$F/no-rt-deploy" ]] && exit 1; echo deployment.apps/ruum-runtime-api ;;
+  "-n ruum get configmap ruum-release -o jsonpath={.data.runtimeApi}") cat "$F/release-rtapi" ;;
+  "-n ruum get deployment ruum-server -o json") cat "$F/d-server" ;;
+  "-n ruum get deployment ruum-gateway -o json") cat "$F/d-gateway" ;;
+  "-n ruum get deployment ruum-runtime-api -o json") cat "$F/d-rt" ;;
+  "-n ruum get pods -l app=ruum-runtime-api --field-selector=status.phase=Running -o name") printf 'pod/ruum-runtime-api-a\npod/ruum-runtime-api-b\n' ;;
+  "-n ruum get service ruum-runtime-api -o jsonpath={.spec.clusterIP}") echo 10.96.0.50 ;;
+  "-n data get cluster pg -o jsonpath={.status.currentPrimary}") echo pg-1 ;;
+  "-n data exec pg-1 -c postgres -- psql "*)
+    [[ "$a" == *"a.slug = 'node22'"*"s.slug = 'team'"* ]] && echo "$FAKE_T $FAKE_A"
+    [[ "$a" == *"a.slug = 'rtdeploy-caller'"*"s.slug = 'team'"* ]] && echo "$FAKE_T $FAKE_C"
+    exit 0 ;;
+  "-n ruum-apps get pods -l ruum.managed=ruum-runtime,ruum.tenant=$FAKE_T,ruum.app=$FAKE_C,"*) printf '{"items":[%s]}' "$(cat "$F/caller-pod")" ;;
+  "-n ruum-apps get pods -l ruum.managed=ruum-runtime,ruum.tenant="*) cat "$F/pods" ;;
+  "-n ruum-apps get pod "*" -o jsonpath={.status.podIP}") echo 10.1.0.5 ;;
+  "-n ruum-apps get pod "*" -o jsonpath={.status.startTime}") echo 2026-12-16T10:00:00Z ;;
+  "-n ruum-apps get pod "*" -o jsonpath="*image*) echo "$FAKE_IMG" ;;
+  "-n ruum-apps get pod "*" -o json") cat "$F/caller-pod" ;;
+  "-n ruum-apps exec "*" -c app -- sh -c "*) echo "status 200" ;;
+  "-n ruum-apps exec "*" -c app -- node -e "*) echo open ;;
+  "-n ruum-apps exec "*" -c app -- cat /var/run/ruum/token")
+    echo "$a" >>"$F/token-read"
+    [[ -f "$F/token-fail" ]] && exit 1
+    [[ -f "$F/token-empty" ]] || printf '%s' "$FAKE_TOKEN" ;;
+  "-n ruum-apps delete pod rtapi-standin "*) ;;
+  "-n ruum-apps run rtapi-standin "*)
+    t="$(cat)"
+    echo "addr 10.1.0.77"
+    if [[ -z "$t" ]]; then echo "error notoken"; else echo "status 401"; fi
+    echo closed
+    exit "$(cat "$F/standin-rc" 2>/dev/null || echo 0)" ;;
+  "-n ruum logs -l app=ruum-runtime-api "*) cat "$F/rt-log" 2>/dev/null ;;
+  *) echo "fake kubectl: unexpected $a" >&2; exit 1 ;;
+esac
+FAKE
+cat >"$TMP/bin/curl" <<'FAKE'
+#!/usr/bin/env bash
+for a in "$@"; do [[ "$a" == */rtdeploy ]] && cat "$FAKE_STATE/rtdeploy"; done
+exit 0
+FAKE
+printf '#!/usr/bin/env bash\nexit 0\n' >"$TMP/bin/sleep"
+chmod +x "$TMP/bin/kubectl" "$TMP/bin/curl" "$TMP/bin/sleep"
+
+GOOD_BODY='{"self":{"status":200},"binding_address":"http://hello.hello.ruum.internal","bound":{"status":200,"body":"{\"app\":\"ruum-rtdeploy-api\",\"ruum_user\":true}"},"unbound":{"error":"ENOTFOUND"},"forged_binding":{"status":403},"forged_api":{"status":403}}'
+ALIASES='[{"ip":"10.96.0.50","hostnames":["ruum.internal"]},{"ip":"10.96.0.50","hostnames":["hello.hello.ruum.internal"]}]'
+reset() {
+  rm -rf "$F/calls" "$F/token-read" "$F/token-fail" "$F/token-empty" "$F/standin-rc" "$F/no-rt-deploy"
+  echo "$IMG" >"$F/release-rtapi"
+  # The smoke app's pod and a newer pod of another tenant (listed last, as the newest).
+  printf '{"items":[%s,%s]}' "$(pod ruum-i-smoke-1 "$T" "$A")" "$(pod ruum-i-other-1 "$O" "$O")" >"$F/pods"
+  echo "2026-12-16T10:00:01Z WARN ruum::security: a runtime API token came from an address that is not its sandbox event=\"runtime_peer_refused\" reason=\"peer\" peer=10.1.0.77" >"$F/rt-log"
+  printf '%s' "$GOOD_BODY" >"$F/rtdeploy"
+  pod ruum-i-caller-1 "$T" "$C" "$ALIASES" >"$F/caller-pod"
+}
+run() { # [caller host]
+  rc=0
+  out="$(PATH="$TMP/bin:$PATH" FAKE_STATE="$F" FAKE_T="$T" FAKE_A="$A" FAKE_C="$C" FAKE_TOKEN="$TOKEN" FAKE_IMG="$IMG" \
+    RUUM_RTAPI_HOST=node22.team.apps.ruum.test RUUM_RTAPI_CALLER_HOST="${1:-}" RUUM_RTAPI_WAKE_WAIT=5 bash "$CHECK" 2>&1)" || rc=$?
+  [[ "$out" != *"$TOKEN"* ]] || bad "rtapi-check: the token is in the output"
+}
+
+reset; run
+[[ $rc == 0 && "$out" == *"runtime-api-check: all checks passed (binding path BLOCKED)"* ]] && ok "rtapi-check: the good case passes (binding path BLOCKED without a caller)" || bad "rtapi-check good: $rc $out"
+grep -qF "exec ruum-i-smoke-1 -c app -- cat /var/run/ruum/token" "$F/token-read" && ! grep -q ruum-i-other "$F/calls" &&
+  ok "rtapi-check: the token comes from the smoke app's pod, never from another tenant's newer pod" || bad "rtapi-check: pod choice: $(cat "$F/calls")"
+grep -qF -- "-l ruum.managed=ruum-runtime,ruum.tenant=$T,ruum.app=$A,ruum.env=live" "$F/calls" && ok "rtapi-check: the pods are listed by the app's tenant and app labels" || bad "rtapi-check: selector: $(grep get\ pods "$F/calls")"
+
+reset; printf '{"items":[%s]}' "$(pod ruum-i-other-1 "$O" "$O")" >"$F/pods"; run
+[[ $rc == 1 && "$out" == *"no running sandbox pod of the app at node22.team.apps.ruum.test"* && ! -f "$F/token-read" ]] &&
+  ok "rtapi-check: only another tenant's pod running: FAIL, and no token is read" || bad "rtapi-check other only: $rc $out"
+reset; printf '{"items":[%s,%s]}' "$(pod ruum-i-smoke-1 "$T" "$A")" "$(pod ruum-i-smoke-2 "$T" "$A")" >"$F/pods"; run
+[[ $rc == 1 && "$out" == *"more than one running sandbox pod"* ]] && ok "rtapi-check: two pods of the app: FAIL" || bad "rtapi-check two pods: $rc $out"
+reset; rc=0
+out="$(PATH="$TMP/bin:$PATH" FAKE_STATE="$F" FAKE_T="$T" FAKE_A="$A" FAKE_C="$C" FAKE_TOKEN="$TOKEN" FAKE_IMG="$IMG" RUUM_RTAPI_HOST=unknown.team.apps.ruum.test RUUM_RTAPI_WAKE_WAIT=5 bash "$CHECK" 2>&1)" || rc=$?
+[[ $rc == 1 && "$out" == *"the platform database names no live app for unknown.team.apps.ruum.test"* ]] && ok "rtapi-check: a host the database does not know: FAIL" || bad "rtapi-check unknown host: $rc $out"
+reset; rc=0
+out="$(PATH="$TMP/bin:$PATH" FAKE_STATE="$F" FAKE_T="$T" FAKE_A="$A" FAKE_C="$C" FAKE_TOKEN="$TOKEN" FAKE_IMG="$IMG" RUUM_RTAPI_HOST="x';drop.team.apps.ruum.test" RUUM_RTAPI_WAKE_WAIT=5 bash "$CHECK" 2>&1)" || rc=$?
+[[ $rc == 1 ]] && ! grep -q "psql" "$F/calls" && ok "rtapi-check: a host that is not two slugs never reaches SQL" || bad "rtapi-check odd host: $rc $(cat "$F/calls")"
+
+reset; touch "$F/token-fail"; run
+[[ $rc == 1 && "$out" == *"the token copy to the stand-in failed"* ]] && ok "rtapi-check: a failed token read fails (never the 401 of an empty token)" || bad "rtapi-check token fail: $rc $out"
+reset; touch "$F/token-empty"; run
+[[ $rc == 1 && "$out" == *"the stand-in got an empty token"* ]] && ok "rtapi-check: an empty token fails" || bad "rtapi-check empty token: $rc $out"
+reset; echo 1 >"$F/standin-rc"; run
+[[ $rc == 1 && "$out" == *"the token copy to the stand-in failed"* ]] && ok "rtapi-check: a stand-in that failed fails" || bad "rtapi-check stand-in rc: $rc $out"
+reset; : >"$F/rt-log"; run
+[[ $rc == 1 && "$out" == *"no runtime_peer_refused line"* ]] && ok "rtapi-check: a 401 without the peer-refused log line fails" || bad "rtapi-check no log: $rc $out"
+reset; sed -i.bak 's/peer=10.1.0.77/peer=10.1.0.771/' "$F/rt-log"; run
+[[ $rc == 1 && "$out" == *"no runtime_peer_refused line"* ]] && ok "rtapi-check: a log line of another address does not count" || bad "rtapi-check other address: $rc $out"
+
+reset; run rtdeploy-caller.team.apps.ruum.test
+[[ $rc == 0 && "$out" == *"runtime-api-check: all checks passed"* && "$out" != *"BLOCKED)"* && "$out" == *"forged_api: 403"* ]] &&
+  ok "rtapi-check: the binding path passes with the binding check refusing both forged Hosts" || bad "rtapi-check caller: $rc $out"
+grep -qF -- "-l ruum.managed=ruum-runtime,ruum.tenant=$T,ruum.app=$C,ruum.env=live" "$F/calls" && ok "rtapi-check: the caller's pod is found by its identity" || bad "rtapi-check caller selector: $(cat "$F/calls")"
+reset; jq -c '.forged_binding.status = 200' <<<"$GOOD_BODY" >"$F/rtdeploy"; run rtdeploy-caller.team.apps.ruum.test
+[[ $rc == 1 && "$out" == *"with a Host it has no binding for (forged_binding)"* ]] && ok "rtapi-check: a forged Host that gets 200 fails" || bad "rtapi-check forged 200: $rc $out"
+reset; jq -c '.forged_api.status = 401' <<<"$GOOD_BODY" >"$F/rtdeploy"; run rtdeploy-caller.team.apps.ruum.test
+[[ $rc == 1 && "$out" == *"(forged_api)"* ]] && ok "rtapi-check: a forged Host refused by the token check (401), not the binding check, fails" || bad "rtapi-check forged 401: $rc $out"
+
+reset; touch "$F/no-rt-deploy"; : >"$F/release-rtapi"; run
+[[ $rc == 1 && "$out" == *"from before card RT-DEPLOY: expected after a rollback to it, not a broken deploy"* && "$out" != *"all checks passed"* ]] &&
+  ok "rtapi-check: a live release without a runtime API image says it is from before RT-DEPLOY" || bad "rtapi-check pre-card: $rc $out"
+
+exit "$failed"

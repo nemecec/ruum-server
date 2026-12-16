@@ -77,6 +77,9 @@
 #   (tests/first-sandbox.sh);
 # - (card I6-15) ops/one-pod-check.sh: one pod per app deployment and environment, ending pods
 #   not counted, a failed read fails closed, with a fake kubectl (tests/one-pod.sh);
+# - (card RT-DEPLOY) ops/runtime-api-check.sh: the sandbox found by the app's identity only, the
+#   copied-token check with its pipe status and log line, the binding check with forged Hosts,
+#   with a fake kubectl and curl (tests/runtime-api-check.sh);
 # - (card RT-GATE) no file of the staging deploy turns the runtime API's caller network check off
 #   (RUUM_RUNTIME_CALLER_NETWORK other than core, its test-only value, the old
 #   setting of R-3 that only refused to start; tests/runtime-network.sh with its self-test);
@@ -2737,7 +2740,7 @@ srv="$FG2/srv"
 gimg="nemecec/ruum-gateway"
 gc="$(printf '%040d' 7)"
 echo '{"token":"fake-token"}' >"$srv/token_${gimg//\//_}"
-printf '{"config":{"Labels":{"org.opencontainers.image.revision":"%s"}}}' "$gc" >"$TMP/cfg.json"
+printf '{"config":{"Labels":{"org.opencontainers.image.revision":"%s","space.ruum.runtime-api":"/app/ruum-runtime-api"}}}' "$gc" >"$TMP/cfg.json"
 cfgd="sha256:$(sha "$TMP/cfg.json")"
 cp "$TMP/cfg.json" "$srv/v2_${gimg//\//_}_blobs_$cfgd"
 printf '{"schemaVersion":2,"config":{"digest":"%s"}}' "$cfgd" >"$TMP/man.json"
@@ -2765,6 +2768,10 @@ got="$(ghcr_try ghcr_revision "ghcr.io/$gimg@$idxd")" && [[ "$got" == "$gc" ]] &
   ok "ghcr_revision reads the revision label through the index, the linux/amd64 manifest and the config" || bad "ghcr_revision: got '$got', want $gc"
 got="$(ghcr_try ghcr_revision "ghcr.io/$gimg@$mand")" && [[ "$got" == "$gc" ]] &&
   ok "ghcr_revision also reads a plain image manifest" || bad "ghcr_revision of a manifest: got '$got'"
+got="$(ghcr_try ghcr_label "ghcr.io/$gimg@$idxd" space.ruum.runtime-api)" && [[ "$got" == /app/ruum-runtime-api ]] &&
+  ok "ghcr_label reads another label the same way (the runtime API's, card RT-DEPLOY)" || bad "ghcr_label: got '$got'"
+got="$(ghcr_try ghcr_label "ghcr.io/$gimg@$idxd" space.ruum.nothing)" && [[ -z "$got" ]] &&
+  ok "ghcr_label prints nothing for a label the image does not have" || bad "ghcr_label of a missing label: got '$got'"
 printf '{"config":{"Labels":{"org.opencontainers.image.revision":"%040d"}}}' 9 >"$srv/v2_${gimg//\//_}_blobs_$cfgd"
 expect 1 "ghcr_revision refuses a config that does not match its digest" ghcr_try ghcr_revision "ghcr.io/$gimg@$idxd"
 cp "$TMP/cfg.json" "$srv/v2_${gimg//\//_}_blobs_$cfgd"
@@ -3049,6 +3056,7 @@ bash "$HERE/first-sandbox.sh" || bad "first-sandbox: tests/first-sandbox.sh fail
 # Card I6-15: one pod per app deployment across the server replicas (ops/one-pod-check.sh).
 echo "== one-pod check (card I6-15)"
 bash "$HERE/one-pod.sh" || bad "one-pod: tests/one-pod.sh failed (above)"
+bash "$HERE/runtime-api-check.sh" || bad "runtime-api-check: tests/runtime-api-check.sh failed (above)"
 # Card RT-GATE: the runtime API's caller network check stays on in the deploy: no file of the
 # staging deploy names the test-only value (tests/runtime-network.sh, and its own self-test).
 echo "== runtime API caller network (card RT-GATE)"
@@ -3071,56 +3079,106 @@ grep -qxF 'STG_RUUM_WORKLOAD_TOKEN_KEY' <(bash "$STG/secrets-push.sh" --list) &&
 grep -qF 'secret ruum ruum-workload-token-key' "$STG/k8s/apply.sh" && grep -qF 'create configmap ruum-runtime-api-jwks' "$STG/k8s/apply.sh" &&
   ok "k8s/apply.sh makes the workload key Secret and the runtime API's public key sets" || bad "k8s/apply.sh misses the workload key Secret or the key set ConfigMap"
 # The core before the runtime API (T-272 point 2): step 3a with the live runtime API's image, then
-# step 3b with this commit's; the live record is read under the lock.
+# step 3b with this commit's; on a rollback the other way round (review of RT-DEPLOY, 1); the live
+# record is read under the lock.
 dc="$STG/ops/deploy-chart.sh"
 l3a="$(grep -nF 'values "$tmp/values-core.json" "$live_rtapi"' "$dc" | cut -d: -f1)"
 l3a2="$(grep -nF 'rollout "$tmp/values-core.json" "the core"' "$dc" | cut -d: -f1)"
-l3b="$(grep -nF 'values "$tmp/values.json" "$gateway"' "$dc" | cut -d: -f1)"
+l3b="$(grep -nF 'values "$tmp/values.json" "$rtapi"' "$dc" | cut -d: -f1)"
 lrd="$(grep -nF "live_rtapi=\"\$(kubectl -n ruum get configmap ruum-release -o jsonpath='{.data.runtimeApi}'" "$dc" | cut -d: -f1)"
 llk="$(grep -nF 'ruum_lock_acquire "$holder"' "$dc" | head -1 | cut -d: -f1)"
 [[ -n "$l3a" && -n "$l3a2" && -n "$l3b" && -n "$lrd" && -n "$llk" && "$llk" -lt "$lrd" && "$lrd" -lt "$l3a" && "$l3a" -lt "$l3a2" && "$l3a2" -lt "$l3b" ]] &&
   ok "deploy-chart.sh rolls out the core (with the live runtime API) before the new runtime API, under the lock" || bad "deploy-chart.sh does not roll out the core first ($llk $lrd $l3a $l3a2 $l3b)"
-grep -qF 'lost the deploy lock after the core' "$dc" && ok "deploy-chart.sh renews the lock between the two steps" || bad "deploy-chart.sh does not renew the lock between the core and the runtime API"
-# A failed step 3b goes back to the release before this deploy, not to step 3a's pair (Kimi review 1).
-lrs="$(grep -nF 'if hist="$(helm history ruum --namespace ruum --max 1 -o json 2>"$tmp/history.err")"; then' "$dc" | cut -d: -f1)"
-[[ -n "$lrs" && -n "$l3a2" && "$lrs" -lt "$l3a2" ]] && grep -qF 'rollout "$tmp/values.json" "the release" "$restore"' "$dc" &&
-  grep -qF 'helm rollback ruum "$3" --namespace ruum --wait --timeout 10m' "$dc" &&
-  ok "deploy-chart.sh records the revision before step 3a and goes back to it when step 3b fails" || bad "deploy-chart.sh leaves the new core next to the old runtime API after a failed step 3b"
-# The same as behaviour: the restore part of deploy-chart.sh with a fake helm (a failed step 3b,
-# a history that cannot be read, a first install).
+grep -qF 'lost the deploy lock after step 3a' "$dc" && ok "deploy-chart.sh renews the lock between the two steps" || bad "deploy-chart.sh does not renew the lock between the two steps"
+# The runtime API only from an image that holds it (its label), and a live one is removed only
+# on a stated rollback (review of RT-DEPLOY, 1).
+grep -qF 'label="$(ghcr_label "$gateway" space.ruum.runtime-api)" || die' "$dc" && grep -qF '[[ "$label" == /app/ruum-runtime-api ]]' "$dc" &&
+  grep -qxF 'LABEL space.ruum.runtime-api="/app/ruum-runtime-api"' "$ROOT/deploy/images/ruum-gateway.Dockerfile" &&
+  ok "deploy-chart.sh runs the runtime API only from a ruum-gateway image whose label names its binary (the Dockerfile sets it)" || bad "deploy-chart.sh does not check that the image holds the runtime API"
+lrg="$(grep -nF 'if [[ -z "$rtapi" && -n "$live_rtapi" ]]; then' "$dc" | cut -d: -f1)"
+[[ -n "$lrg" && "$lrg" -gt "$lrd" && "$lrg" -lt "$l3a" ]] && grep -qF 'only a rollback (--rollback) to a commit from before card RT-DEPLOY removes the runtime API' "$dc" &&
+  ok "deploy-chart.sh removes a live runtime API only on a rollback (under the lock, before helm)" || bad "deploy-chart.sh can remove a live runtime API on a deploy"
+# The same as behaviour: step 3 of deploy-chart.sh (from the rollout function to the end) with a
+# fake helm: the order of the two steps both ways, the revision a failed step 3b goes back to
+# (also on a retry after step 3a: Kimi review of RT-DEPLOY, 7), a history that cannot be read, a
+# first install, a lost lock.
 rb="$TMP/rtapi-rollback"; mkdir -p "$rb/bin"
 cat >"$rb/bin/helm" <<'EOF'
 #!/usr/bin/env bash
-echo "helm $*" >>"$RB/calls"
+prev="" rev="" f=""
+for a in "$@"; do
+  [[ "$prev" == --revision ]] && rev="$a"
+  [[ "$prev" == --values ]] && f="$a"
+  prev="$a"
+done
 case "$1" in
-  history) case "$(cat "$RB/history")" in ok) echo '[{"revision":41}]' ;; notfound) echo 'Error: release: not found' >&2; exit 1 ;; *) echo 'Error: the server is down' >&2; exit 1 ;; esac ;;
-  upgrade) [[ "$*" == *values.json* ]] && exit 1; exit 0 ;;
-  rollback) exit "$(cat "$RB/rollback-rc")" ;;
+  history) echo "helm history" >>"$RB/calls"
+    case "$(cat "$RB/history")" in notfound) echo 'Error: release: not found' >&2; exit 1 ;; down) echo 'Error: the server is down' >&2; exit 1 ;; *) cat "$RB/history" ;; esac ;;
+  get) if [[ -n "$rev" ]]; then cat "$RB/values-$rev"; else cat "$RB/values-live"; fi ;;
+  upgrade) echo "helm upgrade $(basename "$f") $(jq -c '{s: .images.server, r: .images.runtimeApi}' "$f")" >>"$RB/calls"
+    [[ "$f" == */values.json ]] && exit "$(cat "$RB/fail3b")"; exit 0 ;;
+  rollback) echo "helm rollback $3" >>"$RB/calls"; exit "$(cat "$RB/rollback-rc")" ;;
 esac
 EOF
 printf '#!/usr/bin/env bash\nexit 0\n' >"$rb/bin/kubectl"; chmod +x "$rb/bin/helm" "$rb/bin/kubectl"
-# The part of step 3 from the rollout function to the end, with stubs for the rest.
-awk '/^# rollout <values file> <what>/ {on=1} on && /^kubectl -n ruum get configmap ruum-release -o jsonpath=.\{\.data\.commit\}/ {exit} on' "$dc" |
-  grep -vE '^live_rtapi=|^\[\[ -z "\$live_rtapi"|^  die "the live release records' >"$rb/part.sh"
-rbrun() { # rbrun <history> <rollback rc> [<lock renew rc>]
-  echo "$1" >"$rb/history"; echo "$2" >"$rb/rollback-rc"; : >"$rb/calls"; mkdir -p "$rb/tmp"
-  RB="$rb" LOCK_RC="${3:-0}" PATH="$rb/bin:$PATH" bash -c 'die() { echo "DIE $*"; exit 1; }; values() { echo x >"$1"; }; ruum_lock_renew() { return "$LOCK_RC"; }
-    STG=/x; tmp="$1"; holder=h; gateway=new; live_rtapi=old; source "$2"' _ "$rb/tmp" "$rb/part.sh" >"$rb/out" 2>&1
+awk '/^# rollout <values file> <what>/ {on=1} on && /^kubectl -n ruum get configmap ruum-release -o jsonpath=.\{\.data\.commit\}/ {exit} on' "$dc" >"$rb/part.sh"
+H2='[{"revision":40,"status":"superseded"},{"revision":41,"status":"failed"},{"revision":42,"status":"deployed"}]'
+echo '{"commit":"c-older"}' >"$rb/values-40"; echo '{"commit":"c-live"}' >"$rb/values-42"
+echo '{"commit":"c-live","images":{"server":"live-server","runtimeApi":"old-rt"}}' >"$rb/values-live"
+rbn=0
+rbrun() { # rbrun <history> <fail3b> <rollback rc> [<lock rc> [<rollback mode> [<live rt> [<this rt>]]]]
+  rbn=$((rbn + 1))
+  printf '%s' "$1" >"$rb/history"; echo "$2" >"$rb/fail3b"; echo "$3" >"$rb/rollback-rc"; : >"$rb/calls"; mkdir -p "$rb/tmp$rbn"
+  RB="$rb" LOCK_RC="${4:-0}" RBK="${5:-0}" LRT="${6-old-rt}" TRT="${7-new-rt}" PATH="$rb/bin:$PATH" bash -c 'set -euo pipefail
+    die() { echo "DIE $*" >&2; exit 1; }; values() { jq -n --arg r "$2" "{images: {server: \"this-server\", runtimeApi: \$r}}" >"$1"; }
+    ruum_lock_renew() { return "$LOCK_RC"; }
+    STG=/x; tmp="$1"; holder=h; commit=c-this; rollback=$RBK; live_rtapi=$LRT; rtapi=$TRT; source "$2"' _ "$rb/tmp$rbn" "$rb/part.sh" >"$rb/out" 2>&1
 }
-rbrun ok 0
-grep -qF 'helm rollback ruum 41 --namespace ruum' "$rb/calls" && grep -qF 'went back to revision 41' "$rb/out" &&
-  ok "a failed step 3b goes back to the revision before the deploy (fake helm)" || bad "a failed step 3b does not go back: $(cat "$rb/out" "$rb/calls")"
-rbrun ok 1
+rbcalls() { tr '\n' '|' <"$rb/calls"; }
+rbrun "$H2" 0 0
+[[ "$(rbcalls)" == 'helm history|helm upgrade values-core.json {"s":"this-server","r":"old-rt"}|helm upgrade values.json {"s":"this-server","r":"new-rt"}|' ]] &&
+  ok "a deploy: step 3a is this core with the live runtime API, step 3b this runtime API (fake helm)" || bad "the deploy order: $(rbcalls) $(cat "$rb/out")"
+rbrun "$H2" 1 0
+grep -qF 'helm rollback 42' "$rb/calls" && grep -qF 'went back to revision 42' "$rb/out" &&
+  ok "a failed step 3b goes back to the revision before the deploy, skipping a failed one (fake helm)" || bad "a failed step 3b does not go back: $(rbcalls) $(cat "$rb/out")"
+echo '{"commit":"c-this"}' >"$rb/values-42"
+rbrun "$H2" 1 0
+grep -qF 'helm rollback 40' "$rb/calls" &&
+  ok "a retry after step 3a (the newest revision is this commit's half-changed pair) goes back to the release before it (Kimi 7)" || bad "a retry after step 3a goes back to: $(rbcalls) $(cat "$rb/out")"
+echo '{"commit":"c-live"}' >"$rb/values-42"
+rbrun "$H2" 1 1
 grep -qF 'the state of ruum is unknown' "$rb/out" && ok "a failed rollback after step 3b says the state is unknown" || bad "a failed rollback after step 3b: $(cat "$rb/out")"
-rbrun down 0
+rbrun down 0 0
 grep -qF 'cannot read helm history ruum' "$rb/out" && ! grep -q 'helm upgrade' "$rb/calls" &&
-  ok "a helm history that cannot be read stops before step 3a" || bad "an unreadable helm history: $(cat "$rb/out" "$rb/calls")"
-rbrun notfound 0
+  ok "a helm history that cannot be read stops before step 3a" || bad "an unreadable helm history: $(rbcalls) $(cat "$rb/out")"
+rbrun '[{"revision":3,"status":"failed"}]' 0 0
+grep -qF 'gave no deployed revision' "$rb/out" && ! grep -q 'helm upgrade' "$rb/calls" &&
+  ok "a helm history without a deployed revision stops before step 3a" || bad "a history without a deployed revision: $(rbcalls) $(cat "$rb/out")"
+rbrun notfound 1 0
 grep -qF 'on this first install helm goes back to step 3a when its own rollback works' "$rb/out" && ! grep -q 'helm rollback' "$rb/calls" &&
-  ok "a failed step 3b of a first install says the core runs alone" || bad "a failed first install: $(cat "$rb/out" "$rb/calls")"
-rbrun ok 0 1
-grep -qF 'lost the deploy lock after the core' "$rb/out" && [[ "$(grep -c 'helm upgrade' "$rb/calls")" == 1 ]] && ! grep -q 'helm rollback' "$rb/calls" &&
-  ok "a lost lock after step 3a changes nothing more and says the core runs next to the old runtime API" || bad "a lost lock after step 3a: $(cat "$rb/out" "$rb/calls")"
+  ok "a failed step 3b of a first install says the core runs alone" || bad "a failed first install: $(rbcalls) $(cat "$rb/out")"
+rbrun "$H2" 0 0 1
+grep -qF 'lost the deploy lock after step 3a: the new core runs next to the old runtime API' "$rb/out" && [[ "$(grep -c 'helm upgrade' "$rb/calls")" == 1 ]] && ! grep -q 'helm rollback' "$rb/calls" &&
+  ok "a lost lock after step 3a changes nothing more and says the core runs next to the old runtime API" || bad "a lost lock after step 3a: $(rbcalls) $(cat "$rb/out")"
+# A rollback to a commit from before RT-DEPLOY: first the live core without the runtime API (the
+# live release's own values), then this commit's core (review of RT-DEPLOY, 1).
+rbrun "$H2" 0 0 0 1 old-rt ''
+[[ "$(rbcalls)" == 'helm history|helm upgrade values-rtapi.json {"s":"live-server","r":""}|helm upgrade values.json {"s":"this-server","r":""}|' ]] &&
+  ok "a rollback: step 3a is the live core with this commit's runtime API (none before RT-DEPLOY), step 3b this core (fake helm)" || bad "the rollback order: $(rbcalls) $(cat "$rb/out")"
+rbrun "$H2" 0 0 1 1 new-rt old-rt
+grep -qF 'lost the deploy lock after step 3a: the live core runs next to the runtime API of c-this (old-rt)' "$rb/out" &&
+  ok "a lost lock in a rollback after step 3a says which pair runs" || bad "a lost lock in a rollback: $(cat "$rb/out")"
+rbrun "$H2" 0 0 0 0 new-rt new-rt
+[[ "$(rbcalls)" == 'helm upgrade values.json {"s":"this-server","r":"new-rt"}|' ]] &&
+  ok "a redeploy whose runtime API is live takes one step (fake helm)" || bad "a redeploy: $(rbcalls) $(cat "$rb/out")"
+# The runtime API's memory limit covers the call bodies the internal gateway may hold (Kimi
+# review of RT-DEPLOY, 6): HELD_BYTES_GLOBAL plus at least 128 MiB for the process.
+held="$(grep -oE 'pub const HELD_BYTES_GLOBAL: usize = [0-9]+ \* 1024 \* 1024;' "$ROOT/crates/ruum-runtime-api/src/internal.rs" | grep -oE '= [0-9]+' | tr -dc '0-9')"
+lim="$(sed -n '/^runtimeApi:/,/^[a-z]/p' "$STG/charts/ruum/values.yaml" | grep -oE 'limits: \{ memory: [0-9]+Mi \}' | tr -dc '0-9')"
+[[ -n "$held" && -n "$lim" && "$lim" -ge $(( held + 128 )) ]] &&
+  ok "the runtime API's memory limit (${lim} MiB) covers HELD_BYTES_GLOBAL (${held} MiB) and the process" || bad "the runtime API's memory limit '${lim}' is below HELD_BYTES_GLOBAL '${held}' MiB plus 128"
+# The key set script keeps the seed out of files (review of RT-DEPLOY, 4).
+! grep -qE 'mktemp|>"\$|<<<' "$STG/k8s/ed25519-jwks.sh" && ok "k8s/ed25519-jwks.sh writes no file and uses no here-string" || bad "k8s/ed25519-jwks.sh writes the seed to a file"
 # The check fails when the app runtime runs without the runtime API, and the binding path's
 # BLOCKED has its own last line.
 grep -qF "the app runtime runs but the runtime API's Service ruum/ruum-runtime-api is missing" "$STG/ops/runtime-api-check.sh" &&

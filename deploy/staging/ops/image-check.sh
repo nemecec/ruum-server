@@ -104,8 +104,13 @@ _ghcr_fetch_verified() {
 # ghcr_revision REF: the label org.opencontainers.image.revision of the linux/amd64 image of REF
 # (ghcr.io/<image>@sha256:<digest>; images.yml sets it to the commit it built). Status 1 when any
 # step fails or any content does not match its digest.
-ghcr_revision() {
-  local ref="$1" image digest token tmp want rc=1
+ghcr_revision() { ghcr_label "$1" org.opencontainers.image.revision; }
+
+# ghcr_label REF NAME: the label NAME of the linux/amd64 image of REF (empty when the image has
+# none), read and verified as ghcr_revision reads its label. Card RT-DEPLOY: the label
+# space.ruum.runtime-api of a ruum-gateway image says it holds the runtime API's binary.
+ghcr_label() {
+  local ref="$1" label="$2" image digest token tmp want rc=1
   image="${ref#ghcr.io/}"
   image="${image%%@*}"
   digest="${ref#*@}"
@@ -120,7 +125,7 @@ ghcr_revision() {
     fi
     if [[ "$want" != fail ]] && jq -e '.config.digest | type == "string"' "$tmp/m" >/dev/null 2>&1 &&
       _ghcr_fetch_verified "$image" "$token" blobs "$(jq -r '.config.digest' "$tmp/m")" "$tmp/c"; then
-      jq -r '.config.Labels["org.opencontainers.image.revision"] // empty' "$tmp/c" && rc=0
+      jq -r --arg l "$label" '.config.Labels[$l] // empty' "$tmp/c" && rc=0
     fi
   fi
   rm -rf "$tmp"
