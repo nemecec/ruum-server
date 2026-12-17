@@ -63,8 +63,18 @@
 #    with --supervisor-image before the switch. A release that cannot be read FAILS.
 # Not read-only in steps 2 and 7: they create short pods (two per node in ruum-apps and ops, and
 # one in ruum-apps) and delete them. Steps 3, 4, 5 and 6 create nothing (dry runs and reads).
-# Exit 1 on any failure.
+# The pods have fixed names: a pod of the same name that an earlier run left behind (its cleanup
+# lost with the admin tunnel) is deleted, and read as gone, before the pod is made (card OPS-8).
+# A flaky admin tunnel (card OPS-8, ops/kube-read.sh): the reads that decide a check (the nodes,
+# the extensions, a pod's phase, its log and exit code, the kubelet's configuration, the answer of
+# a dry run) are tried again a few times. A read that keeps failing prints an ERROR line "could
+# not read ... (a cluster read, not a check result)" with kubectl's last error, never a FAIL
+# about the system.
+# Exit 1 on any FAIL; else 2 on any ERROR line (a cluster read failed: run it again); else 0.
 set -uo pipefail
+# shellcheck source=kube-read.sh
+. "$(dirname "${BASH_SOURCE[0]}")/kube-read.sh"
+trap kread_cleanup EXIT
 WORK="${RUUM_STAGING_WORK:-$HOME/.config/ruum/staging}"
 export TALOSCONFIG="${TALOSCONFIG:-$WORK/talosconfig}"
 IMG=busybox:1.37.0
@@ -84,28 +94,45 @@ fi
 # The control pod without gVisor: not in ruum-apps, whose admission rule refuses it (S-83).
 CONTROL_NS=ops
 fail=0
+readerr=0
 pass() { printf 'PASS %s\n' "$*"; }
 bad() { printf 'FAIL %s\n' "$*"; fail=1; }
+# unread WHAT: a cluster read that kept failing (card OPS-8): not a result about the system.
+unread() { printf 'ERROR %s (a cluster read, not a check result)\n' "$*"; readerr=1; }
+# finish [WHAT]: the summary line and the exit status (1 FAIL, 2 only read errors, 0 passed).
+finish() {
+  if [[ $fail != 0 ]]; then echo "gvisor check${1:+ ($1)}: FAILED"; exit 1
+  elif [[ $readerr != 0 ]]; then echo "gvisor check${1:+ ($1)}: INCOMPLETE (a cluster read failed, not a check result: run it again)"; exit 2
+  fi
+  echo "gvisor check${1:+ ($1)}: passed"
+  exit 0
+}
 
-nodes="$(kubectl get nodes -o jsonpath='{range .items[*]}{.metadata.name}={.status.addresses[?(@.type=="InternalIP")].address}={.status.nodeInfo.kernelVersion}{"\n"}{end}')"
-[[ -n "$nodes" ]] || { bad "no nodes"; exit 1; }
+if ! nodes="$(kread --nonempty kubectl get nodes -o jsonpath='{range .items[*]}{.metadata.name}={.status.addresses[?(@.type=="InternalIP")].address}={.status.nodeInfo.kernelVersion}{"\n"}{end}')"; then
+  unread "could not read the nodes: $(kread_err)"
+  finish
+fi
 
 # 1. The extension on every node.
 while IFS='=' read -r name ip _; do
   [[ -n "$name" ]] || continue
-  if talosctl -n "$ip" get extensions -o json 2>/dev/null |
-    jq -es 'any(.[]; (.spec.metadata.name // "" | sub("^siderolabs/"; "")) == "gvisor")' >/dev/null 2>&1; then
+  if ! ext="$(kread talosctl -n "$ip" get extensions -o json </dev/null)"; then
+    unread "could not read the Talos extensions of $name (talosctl through the admin tunnel): $(kread_err)"
+  elif jq -es 'any(.[]; (.spec.metadata.name // "" | sub("^siderolabs/"; "")) == "gvisor")' >/dev/null 2>&1 <<<"$ext"; then
     pass "$name runs the Talos extension gvisor"
   else
     bad "$name does not run the Talos extension gvisor (ops/upgrade-talos.sh with the schematic of versions.env)"
   fi
 done <<<"$nodes"
 if [[ "${1:-}" == --class-only ]]; then
-  [[ $fail == 0 ]] && echo "gvisor check (extensions): passed" || echo "gvisor check (extensions): FAILED"
-  exit "$fail"
+  finish extensions
 fi
 
-kubectl get runtimeclass gvisor >/dev/null 2>&1 || { bad "no runtime class gvisor (k8s/apply.sh applies k8s/manifests/runtimeclass.yaml)"; exit 1; }
+if ! rclass="$(kread kubectl get runtimeclass gvisor --ignore-not-found -o name)"; then
+  unread "could not read the runtime class gvisor: $(kread_err)"
+  finish
+fi
+[[ -n "$rclass" ]] || { bad "no runtime class gvisor (k8s/apply.sh applies k8s/manifests/runtimeclass.yaml)"; finish; }
 
 # pod_spec NODE IMAGE CLASS: the restricted pod of the checks (CLASS empty: no runtime class).
 pod_spec() {
@@ -134,34 +161,54 @@ pod_spec() {
     else . end'
 }
 
+# drop_pod NS NAME: the cleanup delete of a check pod, not waited for; a lost one is removed by
+# pod_gone at the start of the next run.
+drop_pod() { kread kubectl -n "$1" delete pod "$2" --ignore-not-found --wait=false >/dev/null || true; }
+
 # run_on NODE NAME [RUNTIMECLASS]: the kernel release that a restricted pod on NODE sees. Without a
-# runtime class the pod runs in CONTROL_NS.
+# runtime class the pod runs in CONTROL_NS. Exit 1 when the pod was refused or did not end
+# Succeeded in 120 s (a result about the node), 2 when a leftover pod could not be removed or a
+# read of the cluster kept failing (kread_err says why).
 run_on() {
-  local node="$1" pod="$2" class="${3:-}" spec ns="$NS"
+  local node="$1" pod="$2" class="${3:-}" spec ns="$NS" phase rc=0 out
   [[ -n "$class" ]] || ns="$CONTROL_NS"
   spec="$(pod_spec "$node" "$IMG" "$class")"
-  kubectl -n "$ns" delete pod "$pod" --ignore-not-found --wait=true >/dev/null 2>&1
-  kubectl -n "$ns" run "$pod" --image="$IMG" --restart=Never --overrides="$spec" >/dev/null 2>&1 || return 1
-  kubectl -n "$ns" wait --for=jsonpath='{.status.phase}'=Succeeded "pod/$pod" --timeout=120s >/dev/null 2>&1 || {
-    kubectl -n "$ns" delete pod "$pod" --wait=false >/dev/null 2>&1
+  pod_gone "$ns" "$pod" || return 2
+  if ! out="$(kubectl -n "$ns" run "$pod" --image="$IMG" --restart=Never --overrides="$spec" 2>&1 >/dev/null)"; then
+    printf '%s\n' "$out" >"$KREAD_ERR"
+    net_error "$out" && return 2
     return 1
-  }
-  kubectl -n "$ns" logs "$pod" 2>/dev/null | tr -d '\r' | head -n 1
-  kubectl -n "$ns" delete pod "$pod" --wait=false >/dev/null 2>&1
+  fi
+  phase="$(pod_end "$ns" "$pod" 60)" || rc=$?
+  if [[ $rc == 0 && "$phase" == Succeeded ]]; then
+    out="$(kread --nonempty kubectl -n "$ns" logs "$pod")" || rc=2
+  elif [[ $rc == 0 ]]; then
+    rc=1
+  fi
+  drop_pod "$ns" "$pod"
+  [[ $rc == 0 ]] || return "$rc"
+  printf '%s\n' "$out" | tr -d '\r' | head -n 1
 }
 
 # 2. A gVisor pod and a control pod on each node.
 while IFS='=' read -r name _ kernel; do
   [[ -n "$name" ]] || continue
-  control="$(run_on "$name" "gvisor-check-control-$name")" || control=""
-  if [[ -n "$kernel" && "$control" == "$kernel" ]]; then
+  rc=0
+  control="$(run_on "$name" "gvisor-check-control-$name" </dev/null)" || rc=$?
+  if [[ $rc == 2 ]]; then
+    unread "$name: could not run or read the control pod gvisor-check-control-$name: $(kread_err)"
+    continue
+  elif [[ $rc == 0 && -n "$kernel" && "$control" == "$kernel" ]]; then
     pass "$name: a pod without the runtime class sees the node's kernel ($kernel)"
   else
     bad "$name: the control pod saw '${control:-nothing}', not the node's kernel '$kernel'; the check proves nothing on this node"
     continue
   fi
-  sandboxed="$(run_on "$name" "gvisor-check-runsc-$name" gvisor)" || sandboxed=""
-  if [[ -z "$sandboxed" ]]; then
+  rc=0
+  sandboxed="$(run_on "$name" "gvisor-check-runsc-$name" gvisor </dev/null)" || rc=$?
+  if [[ $rc == 2 ]]; then
+    unread "$name: could not run or read the gVisor pod gvisor-check-runsc-$name: $(kread_err)"
+  elif [[ $rc != 0 || -z "$sandboxed" ]]; then
     bad "$name: a pod of the runtime class gvisor did not run (kubectl -n $NS get events)"
   elif [[ "$sandboxed" == "$kernel" ]]; then
     bad "$name: a pod of the runtime class gvisor sees the node's kernel $kernel: it is not in gVisor"
@@ -178,7 +225,7 @@ OTHER_SECRET=ruum-i-0190f0f0000070008000000000000002
 # dry_run CLASS [JQ]: the API server's answer to a pod in ruum-apps, changed by the jq filter JQ.
 dry_run() {
   local node spec
-  node="$(kubectl get nodes -o jsonpath='{.items[0].metadata.name}')"
+  node="$(head -n 1 <<<"$nodes" | cut -d= -f1)"
   spec="$(pod_spec "$node" "$IMG" "$1" | jq -c --arg id "$OWN_ID" --arg own "$OWN_SECRET" --arg other "$OTHER_SECRET" "
     {apiVersion: \"v1\", kind: \"Pod\", metadata: {name: \"gvisor-check-admission\", namespace: \"ruum-apps\", labels: {\"ruum.instance\": \$id}}} + .
     | ${2:-.}")"
@@ -187,8 +234,10 @@ dry_run() {
 # refused WHAT NEEDLE CLASS [JQ]: the dry run must be refused by the policy with NEEDLE.
 refused() {
   local out
-  out="$(dry_run "$3" "${4:-.}" || true)"
-  if [[ "$out" == *"ruum-apps-gvisor"* && "$out" == *"$2"* ]]; then
+  out="$(knet dry_run "$3" "${4:-.}" || true)"
+  if net_error "$out"; then
+    unread "could not dry-run a pod $1 in ruum-apps: $(tail -n 1 <<<"$out")"
+  elif [[ "$out" == *"ruum-apps-gvisor"* && "$out" == *"$2"* ]]; then
     pass "ruum-apps refuses a pod $1 (the admission rule)"
   else
     bad "ruum-apps did not refuse a pod $1 with its admission rule: ${out:-no answer} (k8s/manifests/apps-admission.yaml)"
@@ -218,8 +267,10 @@ refused "without the supervisor volume in the app" "read-only in every app conta
 refused "with the termination message from the logs" "termination message path" gvisor \
   '.spec.containers[0].terminationMessagePolicy = "FallbackToLogsOnError"'
 # The positive control: the shape of a sandbox with its supervisor (the driver's pod, pod.rs).
-out="$(dry_run gvisor '.' || true)"
-if [[ "$out" == "pod/gvisor-check-admission"* ]]; then
+out="$(knet dry_run gvisor '.' || true)"
+if net_error "$out"; then
+  unread "could not dry-run the positive control in ruum-apps: $(tail -n 1 <<<"$out")"
+elif [[ "$out" == "pod/gvisor-check-admission"* ]]; then
   pass "a restricted gVisor pod in the shape of the sandbox supervisor passes the admission rules (the positive control)"
 else
   bad "a restricted gVisor pod in the supervisor's shape did not pass the dry run, so the refusals above prove nothing: ${out:-no answer}"
@@ -235,8 +286,10 @@ secret_dry_run() {
 # refused_secret WHAT JQ: the dry run must be refused by the Secret policy.
 refused_secret() {
   local out
-  out="$(secret_dry_run "$2" || true)"
-  if [[ "$out" == *"ruum-apps-secrets"* && "$out" == *"no Secret in ruum-apps"* ]]; then
+  out="$(knet secret_dry_run "$2" || true)"
+  if net_error "$out"; then
+    unread "could not dry-run a Secret $1 in ruum-apps: $(tail -n 1 <<<"$out")"
+  elif [[ "$out" == *"ruum-apps-secrets"* && "$out" == *"no Secret in ruum-apps"* ]]; then
     pass "ruum-apps refuses a Secret $1 (the Secret rule)"
   else
     bad "ruum-apps did not refuse a Secret $1 with its Secret rule: ${out:-no answer} (k8s/manifests/apps-admission.yaml)"
@@ -253,13 +306,15 @@ COMMITTED="$K8S/sandbox-sample-pod.stored.json"
 mkdir -p "$WORK"
 LIVE="$WORK/sandbox-sample-pod.stored.json"
 NORM='{metadata: ({name: .metadata.name, labels: .metadata.labels} + (if (.metadata.annotations // {}) == {} then {} else {annotations: .metadata.annotations} end)), spec: .spec}'
-if answer="$(kubectl -n "$NS" create --dry-run=server -o json -f "$SAMPLE" 2>&1)" &&
+if answer="$(knet kubectl -n "$NS" create --dry-run=server -o json -f "$SAMPLE")" &&
   jq -S "$NORM" <<<"$answer" >"$LIVE" 2>/dev/null; then
   if [[ -f "$COMMITTED" ]] && [[ "$(jq -S . "$COMMITTED")" == "$(cat "$LIVE")" ]]; then
     pass "the API server stores the driver's sample pod as committed, and CI holds that answer to the driver's read-back"
   else
     bad "the API server's answer to the sample pod is not the committed one: copy $LIVE to deploy/staging/k8s/sandbox-sample-pod.stored.json, commit it, and let CI run the read-back test (the driver stays off until then)"
   fi
+elif net_error "$answer"; then
+  unread "could not dry-run the driver's sample pod: $(tail -n 1 <<<"$answer")"
 else
   bad "the sample pod did not pass the dry run: ${answer:-no answer}"
 fi
@@ -267,7 +322,11 @@ fi
 # 6. The kubelet's PID limit of every pod (backlog I6-19).
 while IFS='=' read -r name _ _; do
   [[ -n "$name" ]] || continue
-  limit="$(kubectl get --raw "/api/v1/nodes/$name/proxy/configz" 2>/dev/null | jq -r '.kubeletconfig.podPidsLimit // empty' 2>/dev/null)"
+  if ! configz="$(kread --nonempty kubectl get --raw "/api/v1/nodes/$name/proxy/configz")"; then
+    unread "$name: could not read the kubelet's configuration (configz): $(kread_err)"
+    continue
+  fi
+  limit="$(jq -r '.kubeletconfig.podPidsLimit // empty' 2>/dev/null <<<"$configz")"
   if [[ "$limit" == 4096 ]]; then
     pass "$name: the kubelet limits every pod to 4096 PIDs (I6-19)"
   else
@@ -351,12 +410,15 @@ sup_pod() {
         | .stdin = true | .stdinOnce = true
         | del(.readinessProbe, .ports))' "$SAMPLE"
 }
+# sup_dry_run: the API server's answer to a server-side dry run of the check pod.
+sup_dry_run() { sup_pod | kubectl create --dry-run=server -f - -o name 2>&1; }
 # --from-release: the live release's supervisor, or SKIP when it has the driver off.
 sup_skip=""
 if [[ $FROM_RELEASE == 1 ]]; then
-  if ! release="$(kubectl -n ruum get deployment ruum-server --ignore-not-found -o json 2>&1)"; then
+  if ! release="$(kread kubectl -n ruum get deployment ruum-server --ignore-not-found -o json)"; then
     SUPERVISOR_IMAGE=""
-    bad "cannot read the live release (deployment ruum/ruum-server): $release"
+    sup_skip="unread"
+    unread "could not read the live release (deployment ruum/ruum-server), so the supervisor under gVisor (step 7) was not checked: $(kread_err)"
   else
     live_env() { jq -r --arg n "$1" '[.spec.template.spec.containers[].env[]? | select(.name == $n) | .value] | first // empty' <<<"$release"; }
     if [[ -n "$release" && "$(live_env RUUM_RUNTIME_DRIVER)" == kubernetes ]]; then
@@ -366,35 +428,62 @@ if [[ $FROM_RELEASE == 1 ]]; then
     fi
   fi
 fi
-if [[ -n "$sup_skip" ]]; then
+if [[ "$sup_skip" == unread ]]; then
+  :
+elif [[ -n "$sup_skip" ]]; then
   printf 'SKIP %s\n' "the supervisor under gVisor (step 7): $sup_skip; README \"Turning the Kubernetes runtime driver on\" step 7 runs it with --supervisor-image before the switch"
 elif [[ ! "$SUPERVISOR_IMAGE" =~ ^ghcr\.io/nemecec/ruum-supervisor@sha256:[0-9a-f]{64}$ ]]; then
   bad "the supervisor protections under gVisor were not checked: give --supervisor-image ghcr.io/nemecec/ruum-supervisor@sha256:<digest> (images.yml, the deployed commit)"
-elif ! out="$(sup_pod | kubectl create --dry-run=server -f - -o name 2>&1)"; then
-  bad "the supervisor check pod did not pass the admission rules: $out"
+elif ! out="$(knet sup_dry_run)"; then
+  if net_error "$out"; then unread "could not dry-run the supervisor check pod: $(tail -n 1 <<<"$out")"
+  else bad "the supervisor check pod did not pass the admission rules: $out"; fi
 else
   pass "the supervisor check pod in the driver's shape passes the admission rules (dry run)"
   secret="gvisor-check-secret-$RANDOM$RANDOM$RANDOM"
   launch="$(jq -cn --arg script "$SUP_SCRIPT" --arg s "$secret" --argjson pids "$SUP_PIDS" \
     '{v: 1, argv: ["/bin/sh", "-c", $script], env: [["S", $s]], redact: [], pids_limit: $pids}')"
-  kubectl -n "$NS" delete pod "$SUP_POD" --ignore-not-found --wait=true >/dev/null 2>&1
-  logs="" code=""
+  logs="" code="" phase=""
   # The pod ends Succeeded (Linux semantics: PID 1 ignores the app's SIGKILL) or Failed with 137
-  # (gVisor's: the app's SIGKILL ends the sandbox, backlog I620-15).
-  if sup_pod | kubectl create -f - >/dev/null 2>&1 &&
-    kubectl -n "$NS" wait --for=condition=Ready "pod/$SUP_POD" --timeout=180s >/dev/null 2>&1 &&
-    kubectl -n "$NS" attach -i -c app "$SUP_POD" <<<"$launch" >/dev/null 2>&1; then
-    for _ in $(seq 1 120); do
-      phase="$(kubectl -n "$NS" get pod "$SUP_POD" -o jsonpath='{.status.phase}' 2>/dev/null || true)"
-      [[ "$phase" == Succeeded || "$phase" == Failed ]] && break
-      sleep 2
-    done
-    logs="$(kubectl -n "$NS" logs "$SUP_POD" -c app 2>/dev/null | tr -d '\r')"
-    code="$(kubectl -n "$NS" get pod "$SUP_POD" -o jsonpath='{.status.containerStatuses[0].state.terminated.exitCode}' 2>/dev/null || true)"
+  # (gVisor's: the app's SIGKILL ends the sandbox, backlog I620-15). A leftover pod of the same
+  # name goes first; the reads of its phase, log and exit code are tried again on a flaky tunnel,
+  # and a read that keeps failing is an ERROR line, not a FAIL (card OPS-8).
+  if ! pod_gone "$NS" "$SUP_POD"; then
+    unread "could not remove a leftover supervisor check pod $NS/$SUP_POD (the cleanup of an earlier run was lost), so the check did not run: $(kread_err)"
+  elif ! out="$(sup_pod | kubectl create -f - 2>&1 >/dev/null)"; then
+    if net_error "$out"; then unread "could not create the supervisor check pod: $(tail -n 1 <<<"$out")"
+    else bad "the supervisor check pod was not created: $out"; fi
+  else
+    rc=0
+    pod_ready "$NS" "$SUP_POD" 90 || rc=$?
+    if [[ $rc == 2 ]]; then
+      unread "could not read whether the supervisor check pod started: $(kread_err)"
+    elif [[ $rc != 0 ]]; then
+      bad "the supervisor check pod did not start under gVisor in 180 s (kubectl -n $NS get events)"
+    elif ! out="$(kubectl -n "$NS" attach -i -c app "$SUP_POD" <<<"$launch" 2>&1 >/dev/null)"; then
+      if net_error "$out"; then unread "could not attach to the supervisor check pod to send the launch data: $(tail -n 1 <<<"$out")"
+      else bad "the supervisor check pod took no launch data: $out"; fi
+    else
+      rc=0
+      phase="$(pod_end "$NS" "$SUP_POD" 120)" || rc=$?
+      if [[ $rc == 2 ]]; then
+        unread "could not read the phase of the supervisor check pod: $(kread_err)"
+      elif [[ $rc != 0 ]]; then
+        bad "the supervisor check pod did not run to its end under gVisor in 240 s (phase ${phase:-unknown}; kubectl -n $NS get events)"
+      elif ! logs="$(kread --nonempty kubectl -n "$NS" logs "$SUP_POD" -c app)"; then
+        logs=""
+        unread "could not read the log of the supervisor check pod, which ended $phase: $(kread_err)"
+      elif ! code="$(kread --nonempty kubectl -n "$NS" get pod "$SUP_POD" -o jsonpath='{.status.containerStatuses[0].state.terminated.exitCode}')"; then
+        logs="" code=""
+        unread "could not read the exit code of the supervisor check pod, which ended $phase: $(kread_err)"
+      else
+        logs="$(tr -d '\r' <<<"$logs")"
+        code="$(tr -d '[:space:]' <<<"$code")"
+      fi
+    fi
   fi
-  kubectl -n "$NS" delete pod "$SUP_POD" --wait=false >/dev/null 2>&1
+  drop_pod "$NS" "$SUP_POD"
   if [[ -z "$logs" ]]; then
-    bad "the supervisor check pod did not run to its end under gVisor (kubectl -n $NS get events)"
+    : # said above: not created, not started, not ended, or not read
   else
     [[ "$logs" != *"$secret"* && "$logs" == *"canary-out-<hidden secret>"* && "$logs" == *"canary-err-<hidden secret>"* ]] &&
       pass "the supervisor redacts the app's output before the kubelet's log (the CRI canary)" ||
@@ -438,5 +527,4 @@ else
   fi
 fi
 
-[[ $fail == 0 ]] && echo "gvisor check: passed" || echo "gvisor check: FAILED"
-exit "$fail"
+finish

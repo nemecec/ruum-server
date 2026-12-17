@@ -2960,7 +2960,7 @@ grep -qF "jq -r '.kubeletconfig.podPidsLimit // empty'" "$gc" && grep -qF 'sup_p
 # its own /proc/self/mem as the control) and passes no thread check where Node.js did not run.
 grep -qF 'ops/gvisor-check.sh" --from-release' "$STG/k8s/apply.sh" && ! grep -qE 'ops/gvisor-check\.sh" >&2' "$STG/k8s/apply.sh" &&
   grep -qF 'elif [[ "${1:-}" == --from-release ]]; then' "$gc" && grep -qF 'kubectl -n ruum get deployment ruum-server --ignore-not-found -o json' "$gc" &&
-  grep -qF "printf 'SKIP %s\\n'" "$gc" && grep -qF 'cannot read the live release' "$gc" &&
+  grep -qF "printf 'SKIP %s\\n'" "$gc" && grep -qF 'could not read the live release' "$gc" &&
   ok "the platform step's gVisor check uses the live release's supervisor, or SKIP while the driver is off" ||
   bad "the platform step's gVisor check fails without --supervisor-image, or passes without the live release's supervisor"
 grep -qF '2. The platform step from a checkout of the switch commit' "$STG/README.md" &&
@@ -3075,6 +3075,9 @@ bash "$HERE/first-sandbox.sh" || bad "first-sandbox: tests/first-sandbox.sh fail
 echo "== one-pod check (card I6-15)"
 bash "$HERE/one-pod.sh" || bad "one-pod: tests/one-pod.sh failed (above)"
 bash "$HERE/runtime-api-check.sh" || bad "runtime-api-check: tests/runtime-api-check.sh failed (above)"
+# Card OPS-8: the gVisor check on a flaky admin tunnel (leftover pods, retried reads, read errors).
+echo "== gvisor check on a flaky tunnel (card OPS-8)"
+bash "$HERE/gvisor-check.sh" || bad "gvisor-check: tests/gvisor-check.sh failed (above)"
 # Card RT-GATE: the runtime API's caller network check stays on in the deploy: no file of the
 # staging deploy names the test-only value (tests/runtime-network.sh, and its own self-test).
 echo "== runtime API caller network (card RT-GATE)"

@@ -45,12 +45,22 @@
 # Steps 2, 3 and 5 need sandboxes younger than 15 minutes (backlog T-277: workload tokens are not
 # renewed yet); a FAIL with an older sandbox says so. status.sh --checks runs steps 2 to 5 (it
 # sets RUUM_STAGING_SMOKE_NODE22_READY=1, card APPS-STG; their first real run is backlog T-280).
-# Prints PASS/FAIL/BLOCKED/NOTE lines and "runtime-api-check: all checks passed" when nothing
-# failed (with " (binding path BLOCKED)" before the person's step). Without the runtime API's
-# Service but with the app runtime: FAIL. Exit 1 on a FAIL. Writes nothing but the stand-in pod
-# (deleted at once) and one request to each app; reads two rows of the platform database. No
-# token or app value is printed.
+# A 401 of the sandbox's own request names the reason the runtime API logged for it (for example
+# "exp has passed"), when its log can be read (card OPS-8).
+# A flaky admin tunnel (card OPS-8, ops/kube-read.sh): the stand-in pod has a fixed name, so a
+# leftover of an earlier run is deleted, and read as gone, before it is made; a kubectl exec whose
+# answer is a network error runs again; a read that keeps failing (the runtime API's log, the
+# leftover stand-in) prints an ERROR line "(a cluster read, not a check result)", never a FAIL,
+# and no success line.
+# Prints PASS/FAIL/BLOCKED/NOTE/ERROR lines and "runtime-api-check: all checks passed" when
+# nothing failed (with " (binding path BLOCKED)" before the person's step). Without the runtime
+# API's Service but with the app runtime: FAIL. Exit 1 on a FAIL, else 2 on an ERROR line. Writes
+# nothing but the stand-in pod (deleted at once) and one request to each app; reads two rows of
+# the platform database. No token or app value is printed.
 set -uo pipefail
+# shellcheck source=kube-read.sh
+. "$(dirname "${BASH_SOURCE[0]}")/kube-read.sh"
+trap kread_cleanup EXIT
 NS=ruum-apps
 DATA_NS=data
 HOST="${RUUM_RTAPI_HOST:-}"
@@ -61,9 +71,13 @@ pass() { printf 'PASS %s\n' "$*"; }
 fail() { printf 'FAIL %s\n' "$*"; failed=1; }
 blocked() { printf 'BLOCKED %s\n' "$*"; }
 note() { printf 'NOTE %s\n' "$*"; }
+readerr=0
+# unread WHAT: a cluster read that kept failing (card OPS-8): not a result about the system.
+unread() { printf 'ERROR %s (a cluster read, not a check result)\n' "$*"; readerr=1; }
 binding=tested
 finish() {
   if [[ $failed != 0 ]]; then echo "runtime-api-check: FAILED"
+  elif [[ $readerr != 0 ]]; then echo "runtime-api-check: INCOMPLETE (a cluster read failed, not a check result: run it again)"; exit 2
   elif [[ $binding == blocked ]]; then echo "runtime-api-check: all checks passed (binding path BLOCKED)"
   else echo "runtime-api-check: all checks passed"
   fi
@@ -212,12 +226,45 @@ if (( age >= 840 )); then
   note "the sandbox $pod started ${age}s ago: its workload token may have run out (15 minutes, no renewal yet, backlog T-277)"
 fi
 image="$(kubectl -n $NS get pod "$pod" -o jsonpath='{.spec.containers[?(@.name=="app")].image}')"
-got="$(kubectl -n $NS exec "$pod" -c app -- sh -c "$NOPROXY; exec node -e \"\$0\" \"\$1\" \"\$2\" file" "$JS" "$RT_IP" 80 2>&1 | tail -n 1)"
+# refusal_reasons SINCE PEER: the reasons the runtime API logged since SINCE for a refused
+# credential ("a credential was refused", status 401) and for a runtime_peer_refused of the
+# address PEER, distinct, joined by "; " (card OPS-8). Its log is JSON (tracing's json format);
+# a text line counts too. Exit 1 when the log could not be read.
+refusal_reasons() {
+  local log
+  log="$(kread kubectl -n ruum logs -l app=ruum-runtime-api --since-time="$1" --tail=-1 --prefix=false)" || return 1
+  {
+    jq -Rr --arg peer "$2" 'fromjson? | select(type == "object") | (.fields // {}) as $f
+      | if $f.message == "a credential was refused" then $f.reason
+        elif $f.event == "runtime_peer_refused" and (($f.peer // "") | tostring) == $peer then "the caller network check: \($f.reason)"
+        else empty end | select(. != null) | tostring' <<<"$log" 2>/dev/null || true
+    { grep -F 'a credential was refused' <<<"$log" | grep -v '^[[:space:]]*{' | sed -nE 's/.*reason="([^"]*)".*/\1/p'; } || true
+  } | awk 'NF && !seen[$0]++ { printf "%s%s", (n++ ? "; " : ""), $0 }'
+}
+# in_sandbox COMMAND...: kubectl exec in the sandbox's app container, its last output line; run
+# again while that line is a network error of the admin tunnel (card OPS-8).
+in_sandbox() { knet kubectl -n $NS exec "$pod" -c app -- "$@" | tail -n 1; }
+since_self="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+got="$(in_sandbox sh -c "$NOPROXY; exec node -e \"\$0\" \"\$1\" \"\$2\" file" "$JS" "$RT_IP" 80)"
 # The sandbox listens on its port (a control for step 4: a closed port there is the policy's).
-listen="$(kubectl -n $NS exec "$pod" -c app -- node -e "$JS_TCP" "$pod_ip" 8080 2>&1 | tail -n 1)"
-[[ "$got" == "status 200" ]] &&
-  pass "a sandbox's own token from its own pod passes the runtime API ($pod: the runtime API sees the pod's address)" ||
-  fail "a sandbox's own request to the runtime API answered '$got', want 'status 200' ($pod; a SNAT, proxy or key mismatch refuses every request)$([[ "$got" == "status 401" ]] && printf '%s' "$t277")"
+listen="$(in_sandbox node -e "$JS_TCP" "$pod_ip" 8080)"
+if [[ "$got" == "status 200" ]]; then
+  pass "a sandbox's own token from its own pod passes the runtime API ($pod: the runtime API sees the pod's address)"
+elif net_error "$got"; then
+  unread "could not send the sandbox's own request through kubectl exec in $pod: $got"
+else
+  why=""
+  if [[ "$got" == "status 401" ]]; then
+    # The runtime API's logged reason (card OPS-8), for example "exp has passed" (T-277).
+    sleep 2
+    if reasons="$(refusal_reasons "$since_self" "$pod_ip")"; then
+      [[ -z "$reasons" ]] && why=" (the runtime API logged no reason for it)" || why=" (the runtime API logged: $reasons)"
+    else
+      why=" (the runtime API's log could not be read for its reason: $(kread_err))"
+    fi
+  fi
+  fail "a sandbox's own request to the runtime API answered '$got', want 'status 200' ($pod; a SNAT, proxy or key mismatch refuses every request)$why$([[ "$got" == "status 401" ]] && printf '%s' "$t277")"
+fi
 
 # 3./4. The copied token from a stand-in of the sandbox shape (the admission rules of ruum-apps:
 # gVisor, ruum-sandbox, the supervisor init container that mounts only ruum-bin, the one
@@ -236,13 +283,16 @@ spec="$(jq -cn --arg img "$image" --arg cmd "$standin_cmd" '{spec: {
     securityContext: { allowPrivilegeEscalation: false, readOnlyRootFilesystem: true, capabilities: { drop: ["ALL"] } },
     volumeMounts: [{name: "ruum-bin", mountPath: "/ruum/bin", readOnly: true}, {name: "ruum-id", mountPath: "/ruum/id", readOnly: true}] }]
 }} | .spec.initContainers = [.spec.containers[0] | .name = "ruum-supervisor" | .command = ["true"] | del(.stdin, .stdinOnce) | .volumeMounts = [{name: "ruum-bin", mountPath: "/ruum/bin"}]]')"
-kubectl -n $NS delete pod rtapi-standin --ignore-not-found --wait=true >/dev/null 2>&1
+if ! pod_gone $NS rtapi-standin; then
+  unread "could not remove a leftover stand-in pod $NS/rtapi-standin (the cleanup of an earlier run was lost), so the copied-token and sandbox path checks did not run: $(kread_err)"
+  finish
+fi
 # The exit status of both sides of the pipe comes back as the last line (Kimi review of
 # RT-DEPLOY, 1): a copy that failed must never pass as the 401 of an empty token.
 out="$(kubectl -n $NS exec "$pod" -c app -- cat /var/run/ruum/token 2>/dev/null |
   kubectl -n $NS run rtapi-standin --image="$image" --restart=Never --rm -i --quiet --overrides="$spec" 2>&1
   echo "pipe ${PIPESTATUS[0]} ${PIPESTATUS[1]}")"
-kubectl -n $NS delete pod rtapi-standin --ignore-not-found --wait=false >/dev/null 2>&1
+kread kubectl -n $NS delete pod rtapi-standin --ignore-not-found --wait=false >/dev/null || true
 pipe="$(awk '$1 == "pipe" {print $2 " " $3}' <<<"$out" | tail -n 1)"
 standin_ip="$(awk '$1 == "addr" {print $2}' <<<"$out" | head -n 1)"
 answer="$(grep -E '^(status|error) ' <<<"$out" | head -n 1)"
@@ -259,21 +309,33 @@ fi
 # The 401 must be the peer check's: the runtime API logs runtime_peer_refused with the address.
 # The last grep reads the whole stream (no -q): with pipefail, an early exit would break the
 # pipe of kubectl logs and turn a found line into a failure (Kimi re-check 2).
-peer_logged=0
+# A log read that failed is not a missing line: only when no read of the six succeeded is it an
+# ERROR line (card OPS-8).
+peer_logged=0 log_read=0
 if [[ "$standin_ip" =~ ^[0-9]{1,3}(\.[0-9]{1,3}){3}$ ]]; then
   ip_re="${standin_ip//./\\.}"
   for _ in 1 2 3 4 5 6; do
-    if kubectl -n ruum logs -l app=ruum-runtime-api --since-time="$since" --tail=-1 --prefix=false 2>/dev/null |
-      grep -F 'runtime_peer_refused' | grep -E "peer[\":= ]+$ip_re([^0-9.]|\$)" >/dev/null; then
-      peer_logged=1; break
+    if rtlog="$(kubectl -n ruum logs -l app=ruum-runtime-api --since-time="$since" --tail=-1 --prefix=false 2>"$KREAD_ERR")"; then
+      log_read=1
+      if grep -F 'runtime_peer_refused' <<<"$rtlog" | grep -E "peer[\":= ]+$ip_re([^0-9.]|\$)" >/dev/null; then
+        peer_logged=1; break
+      fi
     fi
     sleep 2
   done
+else
+  log_read=1
 fi
-[[ $peer_logged == 1 ]] &&
-  pass "the runtime API logged runtime_peer_refused for the stand-in's address $standin_ip (the peer check refused it)" ||
+if [[ $peer_logged == 1 ]]; then
+  pass "the runtime API logged runtime_peer_refused for the stand-in's address $standin_ip (the peer check refused it)"
+elif [[ $log_read == 0 ]]; then
+  unread "could not read the runtime API's log for the runtime_peer_refused line of the stand-in's address $standin_ip: $(kread_err)"
+else
   fail "no runtime_peer_refused line of the runtime API names the stand-in's address '${standin_ip:-unknown}': the 401 is not shown to be the peer check's$([[ "$answer" == "status 401" ]] && printf '%s' "$t277")"
-if [[ "$listen" != open ]]; then
+fi
+if net_error "$listen"; then
+  unread "could not open the sandbox's own port through kubectl exec in $pod: $listen"
+elif [[ "$listen" != open ]]; then
   fail "the sandbox $pod does not answer on its own port $pod_ip:8080 ('${listen:-no answer}'): the path between sandboxes is unproven"
 elif [[ "$tcp" == closed || "$tcp" == refused ]]; then
   pass "another pod in ruum-apps cannot open the sandbox's port ($pod_ip:8080, $tcp; the sandbox itself answers there): no path between sandboxes"

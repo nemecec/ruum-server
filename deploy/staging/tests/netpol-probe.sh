@@ -57,7 +57,13 @@ case "$1 $2" in
       *) echo "fake kubectl: unexpected $*" >&2; exit 9 ;;
     esac ;;
   "get service") ;; # no registry Service (--ignore-not-found prints nothing)
-  "get pod") echo -n Completed ;;
+  "get pod")
+    # pod_gone's read-back of a fixed-name probe pod (card OPS-8): FAKE_LEFTOVER stays.
+    if [[ "$*" == *"--ignore-not-found -o name"* ]]; then
+      [[ "$3" == "${FAKE_LEFTOVER:-}" ]] && echo "pod/$3"
+      exit 0
+    fi
+    echo -n Completed ;;
   run\ *)
     overrides="$(sed -n 's/^--overrides=//p' < <(printf '%s\n' "$@"))"
     answer unknown "$(jq -r '.spec.containers[0].command[2]' <<<"$overrides")" ;;
@@ -95,7 +101,7 @@ probe() {
   printf '%s\n' "$OPEN_PATHS" >"$S/open"
   [[ -z "$extra" ]] || printf '%s\n' "$extra" >>"$S/open"
   RC=0
-  OUT="$(env PATH="$TMP/bin:$PATH" FAKE_STATE="$S" NETPOL_PROBE_PAUSE=0 ${envs[@]+"${envs[@]}"} bash "$PROBE" 2>&1)" || RC=$?
+  OUT="$(env PATH="$TMP/bin:$PATH" FAKE_STATE="$S" NETPOL_PROBE_PAUSE=0 KUBE_READ_PAUSE=0 ${envs[@]+"${envs[@]}"} bash "$PROBE" 2>&1)" || RC=$?
 }
 code() { [[ $RC == "$1" ]] && ok "netpol-probe: $2" || { bad "netpol-probe: $2 (exit $RC, want $1)"; sed 's/^/     /' <<<"$OUT" | tail -15; }; }
 has() { [[ "$OUT" == *"$1"* ]] && ok "netpol-probe: $2" || { bad "netpol-probe: $2 (no '$1')"; sed 's/^/     /' <<<"$OUT" | tail -15; }; }
@@ -159,6 +165,17 @@ code 0 "a broken try with right answers and a complete retry pass"
 [[ "$(count '^PASS ')" == 23 ]] && ok "netpol-probe: every path passes" || bad "netpol-probe: $(count '^PASS ') PASS lines, want 23"
 probe partiallast FAKE_PARTIAL_WHO=unknown FAKE_PARTIAL_LINES=1 FAKE_PARTIAL_OPEN='unknown pg-rw.data.svc.cluster.local:5432' NETPOL_PROBE_TRIES=2
 code 1 "a wrong answer in try 1 of 2 fails, though the last try answers right"
+
+echo "== netpol-probe.sh: a leftover probe pod (card OPS-8)"
+probe leftover
+grep -qE '^kubectl -n netpol-probe delete pod probe --ignore-not-found --wait=true' "$S/calls" &&
+  grep -qE '^kubectl -n netpol-probe get pod probe --ignore-not-found -o name' "$S/calls" &&
+  ok "netpol-probe: the fixed-name probe pod is deleted, waited for and read as gone before it runs" || bad "netpol-probe: no delete and read-back of the probe pod"
+probe stuck FAKE_LEFTOVER=probe NETPOL_PROBE_TRIES=2 KUBE_READ_TRIES=2
+code 2 "a leftover probe pod that stays is an infrastructure error (exit 2), not a policy result"
+has "INFRA unknown-pod -> pg-rw.data.svc.cluster.local:5432: no answer after 2 tries (not a policy result): could not remove a leftover probe pod netpol-probe/probe: the pod netpol-probe/probe is still there after its delete" "names the leftover pod"
+hasnt "FAIL" "no FAIL line"
+[[ "$(cat "$S/answered" 2>/dev/null | grep -cx unknown)" == 0 ]] && ok "netpol-probe: the probe does not run over the leftover" || bad "netpol-probe: the probe ran over the leftover"
 
 echo "== netpol-probe.sh: settings"
 probe badtries NETPOL_PROBE_TRIES=0

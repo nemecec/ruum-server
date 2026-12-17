@@ -15,6 +15,9 @@
 # way is still a FAIL, also when a later try answers right (the nc in the cluster ran; the tunnel
 # only carries its output). Exit 1 on any FAIL (a wrong answer), else 2 on any INFRA line, else 0.
 # A bad NETPOL_PROBE_* setting exits 64 (a usage error, not the infrastructure).
+# The probe pods have fixed names: a pod of the same name that a dropped tunnel left behind is
+# deleted, and read as gone, before each try makes it again (card OPS-8, ops/kube-read.sh
+# pod_gone); a leftover that cannot be removed leaves that try without an answer.
 # Not read-only: it creates the namespace netpol-probe (deleted on exit), a short sandbox pod in
 # ruum-apps, and adds an ephemeral container to one ruum-server pod, one edge pod and one gateway
 # pod (Kubernetes keeps finished ephemeral
@@ -28,6 +31,9 @@ TRIES="${NETPOL_PROBE_TRIES:-3}"
 PAUSE="${NETPOL_PROBE_PAUSE:-5}"
 [[ "$TRIES" =~ ^[1-9][0-9]?$ ]] || { echo "netpol probe: NETPOL_PROBE_TRIES must be 1-99"; exit 64; }
 [[ "$PAUSE" =~ ^[0-9]+$ ]] || { echo "netpol probe: NETPOL_PROBE_PAUSE must be a number"; exit 64; }
+# shellcheck source=kube-read.sh
+. "$(dirname "${BASH_SOURCE[0]}")/kube-read.sh"
+trap kread_cleanup EXIT
 T_PG=pg-rw.data.svc.cluster.local:5432
 T_SPICE_HTTP=spicedb.authz.svc.cluster.local:8443
 T_SPICE_GRPC=spicedb.authz.svc.cluster.local:50051
@@ -111,7 +117,7 @@ check() {
 pod_probe() {
   local name="$1" node="$2" spec
   shift 2
-  kubectl -n netpol-probe delete pod "$name" --ignore-not-found --wait=true >/dev/null 2>&1
+  pod_gone netpol-probe "$name" || { echo "could not remove a leftover probe pod netpol-probe/$name: $(kread_err)"; return 1; }
   spec='{"spec":{'
   [[ "$node" == - ]] || spec+='"nodeName":"'"$node"'",'
   spec+='"securityContext":{"runAsNonRoot":true,"runAsUser":65534,"seccompProfile":{"type":"RuntimeDefault"}},"containers":[{"name":"'"$name"'","image":"'$IMG'","command":["sh","-c","'"$(probe_cmd "$@")"'"],"securityContext":{"allowPrivilegeEscalation":false,"capabilities":{"drop":["ALL"]}}}]}}'
@@ -123,7 +129,7 @@ pod_probe() {
 sandbox_probe() {
   local name="$1" sb_spec
   shift
-  kubectl -n ruum-apps delete pod "$name" --ignore-not-found --wait=true >/dev/null 2>&1
+  pod_gone ruum-apps "$name" || { echo "could not remove a leftover probe pod ruum-apps/$name: $(kread_err)"; return 1; }
   sb_spec="$(sandbox_spec "$(probe_cmd "$@")")"
   kubectl -n ruum-apps run "$name" --image=$IMG --restart=Never --rm -i --quiet --overrides="$sb_spec" 2>&1
 }
@@ -159,7 +165,7 @@ ALL=("$T_PG" "$T_SPICE_HTTP" "$T_SPICE_GRPC" "$T_ZITADEL" "$T_NATS" "$T_MAIL" "$
 # 1. An unknown pod: every platform port is closed to it.
 kubectl create namespace netpol-probe >/dev/null
 kubectl label namespace netpol-probe pod-security.kubernetes.io/enforce=restricted >/dev/null
-trap 'kubectl delete namespace netpol-probe --wait=false >/dev/null 2>&1' EXIT
+trap 'kubectl delete namespace netpol-probe --wait=false >/dev/null 2>&1; kread_cleanup' EXIT
 out="$(probe pod_probe probe - -- "${ALL[@]}")"
 for t in "${ALL[@]}"; do check unknown-pod "$out" "$t" closed; done
 

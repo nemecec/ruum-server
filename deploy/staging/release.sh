@@ -65,7 +65,8 @@
 #   RUUM_RELEASE_AUTHOR          the only allowed author and committer email (neeme@praks.net)
 #   RUUM_RELEASE_LOG_DIR         where the logs of failed runs go (~/.cache/ruum/release)
 #   RUUM_RELEASE_POLL            seconds between two looks at a run (30)
-#   RUUM_RELEASE_VIEW_TRIES      tries of one read of a run's state (gh run view) before it fails (5)
+#   RUUM_RELEASE_VIEW_TRIES      tries of one read of GitHub (gh api user, gh run list, a run's state
+#                                with gh run view) before it fails (5)
 #   RUUM_RELEASE_VIEW_BACKOFF    seconds before the second try of that read; doubled for each next one (2)
 #   RUUM_RELEASE_APPEAR_TIMEOUT  seconds for a ci run to appear (900)
 #   RUUM_RELEASE_RUN_TIMEOUT     seconds for a run to end (7200)
@@ -140,8 +141,9 @@ POOL_SETUP_MAX=3
 # The outage of the Sigstore transparency log (card OPS-6): the only error line of a failed job of
 # images.yml, from actions/attest-build-provenance. Its own rerun count (see the header).
 SIGSTORE_RE='^##\[error\]InternalError: error creating tlog entry - \(500\) unexpected result from transparency log[[:space:]]*$'
-# Network errors of the platform step that a repeat may fix.
-NET_RE='connection reset|connection refused|i/o timeout|TLS handshake timeout|Unable to connect to the server|no route to host|unexpected EOF|Connection timed out|Could not resolve|ssh: connect to host|broken pipe|http2: client connection lost'
+# Network errors of the platform step that a repeat may fix. The last one is the ERROR line of a
+# check in ops/ whose cluster read kept failing (card OPS-8, ops/kube-read.sh).
+NET_RE='connection reset|connection refused|i/o timeout|TLS handshake timeout|Unable to connect to the server|no route to host|unexpected EOF|Connection timed out|Could not resolve|ssh: connect to host|broken pipe|http2: client connection lost|a cluster read, not a check result'
 
 STEP=""
 say() { printf '\033[1;34mrelease:\033[0m %s\n' "$*" >&2; }
@@ -180,8 +182,39 @@ if [[ -z "$token" ]]; then
   [[ -n "$token" ]] || die "gh has no token of the user $GH_USER (gh auth login)"
 fi
 gh() { GH_TOKEN="$token" command gh "$@"; }
+# gh_read WHAT ARGS...: the standard output of gh ARGS, a read of GitHub. A failed read (a short
+# network drop, an API hiccup: releases run35b to run35f failed on one gh api user and one gh run
+# list) is tried again up to VIEW_TRIES times, with the backoff of run_state (card OPS-8, as card
+# OPS-4 did for gh run view). A refused token (HTTP 401, Bad credentials) is not tried again.
+# Exit 1 when no try succeeded; gh's last error line was said.
+gh_read() {
+  local what="$1" out err try=1 pause="$VIEW_BACKOFF"
+  shift
+  err="$(mktemp)" || die "cannot make a temporary file"
+  while :; do
+    if out="$(gh "$@" 2>"$err")"; then
+      rm -f "$err"
+      printf '%s\n' "$out"
+      return 0
+    fi
+    if grep -Eq 'HTTP 401|Bad credentials' "$err"; then
+      say "$what: GitHub refused the token: $(tail -n 1 "$err")"
+      rm -f "$err"
+      return 1
+    fi
+    if ((try >= VIEW_TRIES)); then
+      say "$what failed $VIEW_TRIES times; the last error: $(tail -n 1 "$err")"
+      rm -f "$err"
+      return 1
+    fi
+    say "$what failed (try $try of $VIEW_TRIES): $(tail -n 1 "$err"); again in $pause s"
+    sleep "$pause"
+    try=$((try + 1))
+    pause=$((pause * 2))
+  done
+}
 # The pushes use the token of $GH_USER from gh's store: the API token must be of the same user.
-login="$(gh api user --jq .login 2>/dev/null)" || die "gh api user failed: is the token valid?"
+login="$(gh_read "gh api user" api user --jq .login)" || die "gh api user failed: is the token valid? (tried $VIEW_TRIES times unless GitHub refused the token)"
 [[ "$login" == "$GH_USER" ]] || die "the GitHub token belongs to ${login:-nobody}, not to $GH_USER (unset GH_TOKEN or set RUUM_RELEASE_GH_USER)"
 
 # git push with the credential helper of the gh user (pushes only; the helper prints the token to
@@ -216,9 +249,9 @@ new_log() { ( umask 077 && : >"$1" ) 2>/dev/null || die "cannot write $1"; }
 find_run() {
   local json noskip=false
   [[ $# -lt 4 ]] || noskip=true
-  json="$(gh run list --repo "$REPO" --workflow "$1" --branch "$2" --commit "$sha" \
+  json="$(gh_read "gh run list for $1 on $2" run list --repo "$REPO" --workflow "$1" --branch "$2" --commit "$sha" \
     --json databaseId,headSha,event,status,conclusion,createdAt --limit 20)" ||
-    die "gh run list failed for $1 on $2"
+    die "gh run list failed for $1 on $2 ($VIEW_TRIES tries)"
   jq -r --arg sha "$sha" --arg ev "$3" --argjson noskip "$noskip" --arg skip " ${4:-} " \
     '[.[] | select(.headSha == $sha and (.event | test("^(" + $ev + ")$")))
        | .databaseId as $id
@@ -608,6 +641,11 @@ rc=0
 fails="$(grep -E '(^|[[:space:]])FAIL' "$out")" || rc=$?
 [[ $rc == 0 || $rc == 1 ]] || die "cannot read the output of status.sh --checks: $out"
 [[ -z "$fails" ]] || die "status.sh --checks reported failures:"$'\n'"$fails"
+# A check whose cluster read kept failing (card OPS-8) prints an ERROR line and no success line:
+# name it as a read error of the admin tunnel, not a check result.
+unread="$(grep -F '(a cluster read, not a check result)' "$out" || true)"
+[[ -z "$unread" ]] ||
+  die "status.sh --checks could not read the cluster (a flaky admin tunnel or API, not a check result): run deploy/staging/status.sh --checks again:"$'\n'"$unread"
 # A check that crashed (an unbound variable, a missing tool, error-log-check's exit 2, tool.sh
 # without its container) prints no FAIL line: each check must also print its success line.
 for want in '^smoke: all checks passed$' '^smoke-apps: all checks passed$' \

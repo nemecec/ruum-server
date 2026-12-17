@@ -63,20 +63,28 @@ case "$a" in
   "-n ruum-apps get pod "*" -o jsonpath={.status.startTime}") echo "${FAKE_START:-2026-12-16T10:00:00Z}" ;;
   "-n ruum-apps get pod "*" -o jsonpath="*image*) echo "$FAKE_IMG" ;;
   "-n ruum-apps get pod "*" -o json") cat "$F/caller-pod" ;;
-  "-n ruum-apps exec "*" -c app -- sh -c "*) if [[ -f "$F/self-401" ]]; then echo "status 401"; else echo "status 200"; fi ;;
+  "-n ruum-apps exec "*" -c app -- sh -c "*)
+    # self-net: how many of the next own requests lose the tunnel (card OPS-8).
+    if [[ -s "$F/self-net" ]] && (( $(cat "$F/self-net") > 0 )); then
+      echo $(($(cat "$F/self-net") - 1)) >"$F/self-net"; echo "error: unexpected EOF" >&2; exit 1
+    fi
+    if [[ -f "$F/self-401" ]]; then echo "status 401"; else echo "status 200"; fi ;;
   "-n ruum-apps exec "*" -c app -- node -e "*) echo open ;;
   "-n ruum-apps exec "*" -c app -- cat /var/run/ruum/token")
     echo "$a" >>"$F/token-read"
     [[ -f "$F/token-fail" ]] && exit 1
     [[ -f "$F/token-empty" ]] || printf '%s' "$FAKE_TOKEN" ;;
-  "-n ruum-apps delete pod rtapi-standin "*) ;;
+  "-n ruum-apps delete pod rtapi-standin "*) [[ "$a" == *--wait=true* && -f "$F/standin-stuck" ]] && { echo "Unable to connect to the server: net/http: TLS handshake timeout" >&2; exit 1; }; exit 0 ;;
+  "-n ruum-apps get pod rtapi-standin --ignore-not-found -o name") [[ -f "$F/standin-stuck" ]] && echo pod/rtapi-standin; exit 0 ;;
   "-n ruum-apps run rtapi-standin "*)
     t="$(cat)"
     echo "addr 10.1.0.77"
     if [[ -z "$t" ]]; then echo "error notoken"; else echo "status 401"; fi
     echo closed
     exit "$(cat "$F/standin-rc" 2>/dev/null || echo 0)" ;;
-  "-n ruum logs -l app=ruum-runtime-api "*) cat "$F/rt-log" 2>/dev/null ;;
+  "-n ruum logs -l app=ruum-runtime-api "*)
+    [[ -f "$F/rt-log-fail" ]] && { echo "Unable to connect to the server: net/http: TLS handshake timeout" >&2; exit 1; }
+    cat "$F/rt-log" 2>/dev/null ;;
   *) echo "fake kubectl: unexpected $a" >&2; exit 1 ;;
 esac
 FAKE
@@ -91,7 +99,8 @@ chmod +x "$TMP/bin/kubectl" "$TMP/bin/curl" "$TMP/bin/sleep"
 GOOD_BODY='{"self":{"status":200},"binding_address":"http://hello.hello.ruum.internal","bound":{"status":200,"body":"{\"app\":\"ruum-rtdeploy-api\",\"ruum_user\":true}"},"unbound":{"error":"ENOTFOUND"},"forged_binding":{"status":403},"forged_api":{"status":403}}'
 ALIASES='[{"ip":"10.96.0.50","hostnames":["ruum.internal"]},{"ip":"10.96.0.50","hostnames":["hello.hello.ruum.internal"]}]'
 reset() {
-  rm -rf "$F/calls" "$F/token-read" "$F/token-fail" "$F/token-empty" "$F/standin-rc" "$F/no-rt-deploy" "$F/self-401"
+  rm -rf "$F/calls" "$F/token-read" "$F/token-fail" "$F/token-empty" "$F/standin-rc" "$F/no-rt-deploy" "$F/self-401" \
+    "$F/standin-stuck" "$F/rt-log-fail" "$F/self-net"
   echo "$IMG" >"$F/release-rtapi"
   # The smoke app's pod and a newer pod of another tenant (listed last, as the newest).
   printf '{"items":[%s,%s]}' "$(pod ruum-i-smoke-1 "$T" "$A")" "$(pod ruum-i-other-1 "$O" "$O")" >"$F/pods"
@@ -102,7 +111,7 @@ reset() {
 run() { # [caller host]
   rc=0
   out="$(PATH="$TMP/bin:$PATH" FAKE_STATE="$F" FAKE_T="$T" FAKE_A="$A" FAKE_C="$C" FAKE_TOKEN="$TOKEN" FAKE_IMG="$IMG" \
-    RUUM_RTAPI_HOST=node22.team.apps.ruum.test RUUM_RTAPI_CALLER_HOST="${1:-}" RUUM_RTAPI_WAKE_WAIT=5 RUUM_STAGING_SMOKE_NODE22_READY=1 bash "$CHECK" 2>&1)" || rc=$?
+    RUUM_RTAPI_HOST=node22.team.apps.ruum.test RUUM_RTAPI_CALLER_HOST="${1:-}" RUUM_RTAPI_WAKE_WAIT=5 RUUM_STAGING_SMOKE_NODE22_READY=1 KUBE_READ_PAUSE=0 bash "$CHECK" 2>&1)" || rc=$?
   [[ "$out" != *"$TOKEN"* ]] || bad "rtapi-check: the token is in the output"
 }
 
@@ -168,6 +177,32 @@ if date -d 2026-12-16T10:00:00Z +%s >/dev/null 2>&1; then
 else
   echo "skip rtapi-check T-277 cases: date -d is not GNU date here"
 fi
+
+# Card OPS-8: the runtime API's logged reason of a 401, a leftover stand-in, a lost log read.
+reset; touch "$F/self-401"
+printf '%s\n' '{"timestamp":"2026-12-17T10:00:01Z","level":"INFO","fields":{"message":"a credential was refused","status":401,"reason":"exp has passed"},"target":"ruum::runtime_api"}' \
+  '{"timestamp":"2026-12-17T10:00:01Z","level":"INFO","fields":{"message":"a credential was refused","status":401,"reason":"exp has passed"},"target":"ruum::runtime_api"}' >>"$F/rt-log"
+run
+[[ $rc == 1 && "$out" == *"want 'status 200'"*"(the runtime API logged: exp has passed)"* ]] &&
+  ok "rtapi-check: a 401 of the sandbox's own request names the runtime API's logged reason (exp has passed), once" || bad "rtapi-check 401 reason: $rc $out"
+reset; touch "$F/self-401"; : >"$F/rt-log"; run
+[[ $rc == 1 && "$out" == *"(the runtime API logged no reason for it)"* ]] && ok "rtapi-check: a 401 without a logged reason says so" || bad "rtapi-check 401 no reason: $rc $out"
+reset; touch "$F/self-401" "$F/rt-log-fail"; run
+[[ "$out" == *"want 'status 200'"*"(the runtime API's log could not be read for its reason: Unable to connect to the server: net/http: TLS handshake timeout)"* ]] &&
+  ok "rtapi-check: a 401 whose reason cannot be read says the log could not be read" || bad "rtapi-check 401 log down: $rc $out"
+reset; touch "$F/standin-stuck"; run
+[[ $rc == 2 && "$out" == *"ERROR could not remove a leftover stand-in pod ruum-apps/rtapi-standin"*"TLS handshake timeout (a cluster read, not a check result)"* &&
+  "$out" == *"runtime-api-check: INCOMPLETE"* && "$out" != *"FAIL"* && "$out" != *"all checks passed"* ]] &&
+  ! grep -q "run rtapi-standin" "$F/calls" && [[ ! -s "$F/token-read" ]] &&
+  ok "rtapi-check: a leftover stand-in that cannot be removed is a read error (exit 2, no success line), and no token is copied" || bad "rtapi-check stuck stand-in: $rc $out"
+reset; touch "$F/rt-log-fail"; run
+[[ $rc == 2 && "$out" == *"ERROR could not read the runtime API's log for the runtime_peer_refused line"* && "$out" != *"FAIL"* && "$out" != *"all checks passed"* ]] &&
+  ok "rtapi-check: a runtime API log that cannot be read is a read error, not a missing line" || bad "rtapi-check log down: $rc $out"
+reset; echo 2 >"$F/self-net"; run
+[[ $rc == 0 && "$out" == *"runtime-api-check: all checks passed"* ]] && ok "rtapi-check: an own request that lost the tunnel twice is sent again and passes" || bad "rtapi-check self net: $rc $out"
+reset; echo 99 >"$F/self-net"; run
+[[ $rc == 2 && "$out" == *"ERROR could not send the sandbox's own request through kubectl exec"*"unexpected EOF"* && "$out" != *"FAIL"* ]] &&
+  ok "rtapi-check: an own request that keeps losing the tunnel is a read error, not a FAIL" || bad "rtapi-check self net down: $rc $out"
 
 reset; touch "$F/no-rt-deploy"; : >"$F/release-rtapi"; run
 [[ $rc == 1 && "$out" == *"from before card RT-DEPLOY: expected after a rollback to it, not a broken deploy"* && "$out" != *"all checks passed"* ]] &&

@@ -34,10 +34,20 @@ EOF
 # view-<id> (gh run view --json status; view-<id>-rerun after a rerun, with attempt 2 unless the
 # answer has one), jobs-<id> (jobs-<id>.N for the Nth read, card OPS-7), log-<id>. gh api user prints the file login (default nemecec).
 # view-<id>-fails: how many of the next state reads of run <id> fail (an API hiccup, card OPS-4).
+# user-fails, list-fails: how many of the next gh api user and gh run list calls fail (a network
+# drop, card OPS-8); user-401: gh api user answers HTTP 401 (a refused token).
 cat >"$TMP/bin/gh" <<EOF
 #!/usr/bin/env bash
 S="\$FAKE_STATE"
 printf 'gh %s\n' "\$*" >>"\$S/calls"
+# fails FILE MESSAGE: fails the call with MESSAGE while the counter in FILE is above 0.
+fails() {
+  local f="\$S/\$1"
+  if [[ -s "\$f" ]] && (( \$(cat "\$f") > 0 )); then
+    echo \$((\$(cat "\$f") - 1)) >"\$f"
+    echo "\$2" >&2; exit 1
+  fi
+}
 answer() {
   local k="\$1" n
   n=\$((\$(cat "\$S/n-\$k" 2>/dev/null || echo 0) + 1))
@@ -48,8 +58,12 @@ answer() {
 }
 case "\$1 \$2" in
   "auth token") echo "$TOKEN" ;;
-  "api user") cat "\$S/login" 2>/dev/null || echo nemecec ;;
+  "api user")
+    fails "user-fails" "error connecting to api.github.com"
+    [[ -f "\$S/user-401" ]] && { echo "HTTP 401: Bad credentials (https://api.github.com/user)" >&2; exit 1; }
+    cat "\$S/login" 2>/dev/null || echo nemecec ;;
   "run list")
+    fails "list-fails" "Get \"https://api.github.com/repos/x/actions/runs\": dial tcp: lookup api.github.com: i/o timeout"
     wf="" br=""
     while [[ \$# -gt 0 ]]; do
       case "\$1" in --workflow) wf="\$2"; shift ;; --branch) br="\$2"; shift ;; esac
@@ -932,6 +946,50 @@ has "gh run view 101 failed or gave an unreadable answer 5 times" "names the run
 [[ "$(grep -c '^gh run view 101 ' "$S/calls")" == 5 ]] && ok "release: no more than 5 reads of the run" ||
   bad "release: reads of run 101: $(grep -c '^gh run view 101 ' "$S/calls")"
 not_called "push origin $SHA:refs/heads/main" "main does not move when the branch's ci cannot be read"
+
+echo "== release.sh: short network drops of gh api user and gh run list (card OPS-8)"
+setup userblip
+echo 2 >"$S/user-fails"
+release ops/x "$SHA"
+code 0 "two failed gh api user calls do not stop the release"
+has "gh api user failed (try 1 of 5): error connecting to api.github.com; again in 0 s" "says the token check is tried again, with gh's error"
+[[ "$(grep -c '^gh api user' "$S/calls")" == 3 ]] && ok "release: gh api user ran three times" || bad "release: gh api user calls: $(grep -c '^gh api user' "$S/calls")"
+setup userdown
+echo 5 >"$S/user-fails"
+release ops/x "$SHA"
+code 1 "five failed gh api user calls stop the release"
+has "gh api user failed: is the token valid?" "the old message after the last try"
+[[ "$(grep -c '^gh api user' "$S/calls")" == 5 ]] && ok "release: no more than 5 gh api user calls" || bad "release: gh api user calls: $(grep -c '^gh api user' "$S/calls")"
+not_called "push" "nothing is pushed without the token check"
+setup user401
+touch "$S/user-401"
+release ops/x "$SHA"
+code 1 "a refused token stops the release at once"
+has "GitHub refused the token: HTTP 401: Bad credentials" "names the refused token"
+[[ "$(grep -c '^gh api user' "$S/calls")" == 1 ]] && ok "release: a refused token is not tried again" || bad "release: gh api user calls: $(grep -c '^gh api user' "$S/calls")"
+[[ "$OUT" != *"$TOKEN"* ]] && ok "release: the token is not printed" || bad "release: the token was printed"
+setup listblip
+echo 3 >"$S/list-fails"
+release ops/x "$SHA"
+code 0 "three failed gh run list calls do not stop the release"
+has "gh run list for ci.yml on ops/x failed (try 1 of 5): Get" "says the run list is read again, with gh's error"
+[[ "$(origin_at listblip main)" == "$SHA" ]] && ok "release: main is released after the retried run list" || bad "release: main not released after a retried run list"
+setup listdown
+echo 5 >"$S/list-fails"
+release ops/x "$SHA"
+code 1 "five failed gh run list calls stop the release"
+has "gh run list failed for ci.yml on ops/x (5 tries)" "names the workflow, the branch and the tries"
+not_called "push origin $SHA:refs/heads/main" "main does not move when the runs cannot be listed"
+setup checksunread
+printf 'smoke: all checks passed\nsmoke-apps: all checks passed\n  PASS: 0 ERROR lines since the last deploy (threshold 10)\nERROR could not read the runtime API'"'"'s log: x (a cluster read, not a check result)\nruntime-api-check: INCOMPLETE (a cluster read failed, not a check result: run it again)\n' >"$S/checks-out"
+release ops/x "$SHA"
+code 1 "a check that could not read the cluster stops the release"
+has "status.sh --checks could not read the cluster (a flaky admin tunnel or API, not a check result)" "names it as a read error, not a check result"
+setup platformunread
+printf 'ERROR could not read the log of the supervisor check pod, which ended Failed: kubectl answered nothing (a cluster read, not a check result)\n' >"$S/platform-fail.1"
+release ops/x "$SHA"
+code 0 "a platform step whose gVisor check could not read the cluster is repeated"
+has "the platform step failed with a network error (exit 1); again (2 of 3)" "says the platform step is repeated"
 
 echo "== release.sh: PoolTimedOut at test pool setup (T-220) and the Sigstore outage (card OPS-6)"
 FIX="$HERE/fixtures/release"
