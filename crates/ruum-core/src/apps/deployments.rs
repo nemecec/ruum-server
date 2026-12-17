@@ -801,6 +801,12 @@ impl AppService {
         if let Some(need) = &need {
             self.check_static_quota(ctx.tenant, need).await?;
         }
+        // The registry of app images (card REG-CAP): a node22 build needs room in the
+        // tenant's image quota and in the registry (`403 quota_exceeded`, `409 conflict`); the
+        // stage `build` checks again once it holds a build slot.
+        if server {
+            self.check_image_room(ctx.tenant).await?;
+        }
         // Card O-2: the privacy file's suggestions go to the app's fields (per app, also from a
         // preview) before the deployment exists, so its code never runs with classes less
         // strict than its file asks (review O-2, Kimi 2). A write that fails, or a file with
@@ -1776,6 +1782,8 @@ impl AppService {
     /// collection never holds up the expiry of previews.
     pub async fn run_sweeper(self: Arc<Self>, every: std::time::Duration) {
         tokio::spawn(self.clone().run_static_gc());
+        // The sweep of app images (card REG-CAP) lists the registry: a task of its own too.
+        tokio::spawn(self.clone().run_image_sweep());
         // The custom domain verifier (card W-5) asks DNS with timeouts: a task of its own, so a
         // slow DNS server never holds up the expiry of previews.
         tokio::spawn(self.clone().run_domain_verifier());

@@ -61,9 +61,11 @@ add STG_RUUM_RUNTIME_RECORD_KEY "$(openssl rand -hex 32)"
 # RUUM_LOCAL_KEK_FILE), mounted read-only into the server pods only. Never change it: every
 # tenant key it wraps would be lost. Backlog KEK-1 moves it to OpenBao.
 add STG_RUUM_LOCAL_KEK "$(openssl rand -base64 32 | tr -d '\n')"
-# The cluster registry (card I6-13): the nodes' pull and the builder's push password.
+# The cluster registry (card I6-13): the nodes' pull and the builder's push password, and the
+# password of the platform's sweep of app images (card REG-CAP; read and delete of app images).
 add STG_REGISTRY_PULL_PASSWORD "$(rand_alnum 40)"
 add STG_REGISTRY_PUSH_PASSWORD "$(rand_alnum 40)"
+add STG_REGISTRY_SWEEP_PASSWORD "$(rand_alnum 40)"
 # The workload token key of ruum-server (card RT-DEPLOY): an Ed25519 seed, 32 bytes, base64url.
 # The runtime API checks workload and delegated tokens with its public key (k8s/apply.sh).
 add STG_RUUM_WORKLOAD_TOKEN_KEY "$(rand_b64url 32)"

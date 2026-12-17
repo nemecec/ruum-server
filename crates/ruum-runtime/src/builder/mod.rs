@@ -797,13 +797,17 @@ pub(crate) async fn assemble(
             ));
         }
     }
+    // Tagged with the deployment (card REG-CAP), so the platform's sweep can list the image.
     let push = registry::RepositoryPush::new(
         a.registry_url,
         repository(&input.identity),
         a.base_repository.to_owned(),
         a.credential.clone(),
         a.token_realm,
-    )?;
+    )?
+    .with_tag(ruum_core::runtime::images::image_tag(
+        input.identity.deployment,
+    ))?;
     let (_, base_manifest) = push.base_manifest(a.base_manifest).await?;
     let base = oci::parse_manifest(&base_manifest)?;
     let base_config = push

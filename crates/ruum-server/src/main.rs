@@ -14,6 +14,10 @@
 //!
 //! `ruum-server storage-check` writes and reads back one blob chunk and one static file with
 //! the server's object storage settings and exits (card S3-EP, see `wiring::storage_check`).
+//!
+//! `ruum-server registry-sweep [<tenant>]` sweeps the app images of one tenant (or of every
+//! tenant) now and exits: the step of an erasure request that cannot wait for the next sweep
+//! (card REG-CAP, see `ruum_core::apps::image_gc`).
 
 mod app;
 mod build_channel;
@@ -57,6 +61,7 @@ async fn main() -> anyhow::Result<()> {
     let mut telemetry_only = false;
     let mut storage_check = false;
     let mut erasure = None;
+    let mut registry_sweep: Option<Option<ruum_core::TenantId>> = None;
     match args.as_slice() {
         [] => {}
         [cmd, out] if cmd == "seed-dev" => seed_out = Some(out.clone()),
@@ -71,8 +76,13 @@ async fn main() -> anyhow::Result<()> {
         }
         [cmd] if cmd == "telemetry" => telemetry_only = true,
         [cmd] if cmd == "storage-check" => storage_check = true,
+        // The sweep of app images now (card REG-CAP; the runbook of an erasure request).
+        [cmd] if cmd == "registry-sweep" => registry_sweep = Some(None),
+        [cmd, tenant] if cmd == "registry-sweep" => {
+            registry_sweep = Some(Some(tenant.parse::<ruum_core::TenantId>()?));
+        }
         _ => anyhow::bail!(
-            "usage: ruum-server [seed-dev <file> | migrate | telemetry | telemetry-shred <tenant> <app> <manager> <pairwise-subject> | storage-check]"
+            "usage: ruum-server [seed-dev <file> | migrate | telemetry | telemetry-shred <tenant> <app> <manager> <pairwise-subject> | storage-check | registry-sweep [<tenant>]]"
         ),
     }
     if storage_check {
@@ -128,6 +138,29 @@ async fn main() -> anyhow::Result<()> {
             .erase_for_manager(&services, &ctx, app, subject)
             .await?;
         println!("{count} raw-copy keys removed");
+        return Ok(());
+    }
+    if let Some(tenant) = registry_sweep {
+        anyhow::ensure!(
+            sweep_pool.is_some(),
+            "registry-sweep needs persistent storage"
+        );
+        anyhow::ensure!(
+            services.apps.has_image_registry(),
+            "registry-sweep needs the node22 builder with RUUM_BUILD_SWEEP_USER and RUUM_BUILD_SWEEP_PASSWORD_FILE"
+        );
+        let r = match tenant {
+            Some(t) => services.apps.sweep_images(t).await?,
+            None => services.apps.sweep_images_all().await?,
+        };
+        println!(
+            "{} images deleted ({} bytes), {} repositories erased, {} deployments marked, {} tenants failed",
+            r.deleted, r.bytes, r.erased, r.marked, r.failed
+        );
+        anyhow::ensure!(
+            r.failed == 0,
+            "the sweep of some tenants failed (see the log)"
+        );
         return Ok(());
     }
     if let Some(out) = seed_out {

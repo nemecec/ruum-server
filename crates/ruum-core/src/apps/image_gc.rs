@@ -1,0 +1,605 @@
+//! The app images in the cluster registry: their sweep, their quota and their erasure (card
+//! REG-CAP; backlog T-287 and I613-4; `docs/STEP3.md` "App images: sweep, quota, erasure").
+//!
+//! The registry keeps every manifest (its retention policy never deletes one, card APPS-STG):
+//! only the platform knows which images can still run, so only the platform deletes them,
+//! through [`ImageRegistry`] with a registry user of its own that may read and delete app
+//! images and nothing else (no push, no base images).
+//!
+//! # What stays
+//!
+//! An image stays while a deployment of its app that names it (by its digest, or by the tag of
+//! its build) is kept ([`ImageDeployment::keep`]): a live deployment of the release history (the
+//! versions that a rollback offers, `listVersions`, and a publish in progress), a preview that
+//! has not ended (`pending`, `running`, `ready`), or a deployment whose sandbox slot still runs
+//! (so a live sandbox never loses its image, also after its preview ended). A trashed app keeps
+//! its images (it can be restored); a purge deletes them.
+//!
+//! # The sweep
+//!
+//! [`AppService::sweep_images`] works on one tenant: it lists the tenant's repositories and their
+//! tagged images **first**, then reads the tenant's deployment rows. A build pushes only after its
+//! row exists, so a listed tag whose row is missing belongs to no deployment that can come back
+//! (a purged app's, or a row that is gone). An image goes when no kept row names it: the tagged
+//! image of a failed, expired, superseded or rolled back preview, the image a build pushed after
+//! its preview ended (it was never recorded), and the recorded digest of an ended row (also an
+//! untagged image pushed before this card). Each ended row is marked once
+//! ([`AppStore::mark_images_swept`]) so later sweeps skip it. A row can only stop being kept,
+//! never start again (a preview that ended never comes back; a release stays while its app
+//! exists), so a row read after the registry list never needs an image the sweep deletes.
+//!
+//! [`AppService::sweep_images_all`] runs the sweep for every tenant that has a repository, each
+//! tenant on its own. The repositories of a tenant whose row is gone (a deleted tenant) are
+//! erased whole. It runs every [`IMAGE_SWEEP_EVERY`] in a task of the preview sweeper, and on
+//! demand (`ruum-server registry-sweep`, the runbook of an erasure request).
+//!
+//! # Quota and headroom
+//!
+//! Before a node22 build is admitted (before the `202` of `createAppDeployment`, and again in the
+//! stage `build` once a build slot is held), [`AppService::check_image_room`] measures:
+//!
+//! - the tenant's app images: the bytes of its repositories, each blob once per repository
+//!   ([`super::super::runtime::images::repo_bytes`]). With the room for one more build
+//!   ([`ImageRoom::reserve`]) it must stay within [`ImageRoom::tenant_quota`], else
+//!   `403 quota_exceeded`;
+//! - every tenant's app images together (measured at most every [`TOTAL_MAX_AGE`] per process):
+//!   with the reserve within [`ImageRoom::budget`], else `409 conflict` (`registry_full`), so a
+//!   full registry stops new builds before pushes fail for every tenant.
+//!
+//! A registry that does not answer is `409 conflict` (`registry_unavailable`): fail closed. The
+//! numbers are provisional ([`TENANT_IMAGE_QUOTA`], [`REGISTRY_BUDGET`], [`BUILD_RESERVE`]) until
+//! they are measured. Two builds of one tenant that run at the same time can each pass the check,
+//! so a tenant can pass its quota by at most one build per build slot it holds (one by default).
+//!
+//! # Erasure
+//!
+//! The purge of an app deletes every image of its repository ([`ImagePurge`], a purge hook of the
+//! provider; a registry error keeps the app rows, and the platform delivers the hook again). The
+//! registry's garbage collection then removes the blobs and the empty repository. A deleted
+//! tenant's repositories go at the next sweep.
+
+use super::AppService;
+use super::store::ImageDeployment;
+use crate::error::{ApiError, Error, ErrorCode, Result};
+use crate::ids::{NodeId, TenantId};
+use crate::runtime::images::{ImageRegistry, ImageRepo, StoredImage, repo_bytes};
+use crate::runtime::{OciDigest, RuntimeError};
+use async_trait::async_trait;
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::sync::{Arc, Weak};
+use std::time::{Duration, Instant};
+use uuid::Uuid;
+
+/// The registry bytes a tenant's app images may use (provisional: 2 GiB, a tenth of the staging
+/// volume; to be measured).
+pub const TENANT_IMAGE_QUOTA: u64 = 2 * 1024 * 1024 * 1024;
+
+/// The registry bytes that the app images of all tenants may use together (provisional: 14 GiB
+/// of the 20 GiB staging volume; the rest holds the base images, the blobs of deleted manifests
+/// until the registry's garbage collection runs, and failed pushes).
+pub const REGISTRY_BUDGET: u64 = 14 * 1024 * 1024 * 1024;
+
+/// The room a new build needs: the largest output a build may push (`RUUM_BUILD_OUTPUT_MAX`,
+/// default 64 MiB) and the base layers it brings into a new repository (provisional: 64 MiB).
+pub const BUILD_RESERVE: u64 = 128 * 1024 * 1024;
+
+/// How often the server sweeps the app images of every tenant.
+pub const IMAGE_SWEEP_EVERY: Duration = Duration::from_secs(15 * 60);
+
+/// How long a server waits after its start before its first sweep.
+pub const IMAGE_SWEEP_FIRST_DELAY: Duration = Duration::from_secs(5 * 60);
+
+/// How old the measure of all tenants' images may be when a build is admitted.
+pub const TOTAL_MAX_AGE: Duration = Duration::from_secs(60);
+
+/// The limits of the app images (see the module docs).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ImageRoom {
+    pub tenant_quota: u64,
+    pub budget: u64,
+    pub reserve: u64,
+}
+
+impl Default for ImageRoom {
+    fn default() -> Self {
+        Self {
+            tenant_quota: TENANT_IMAGE_QUOTA,
+            budget: REGISTRY_BUDGET,
+            reserve: BUILD_RESERVE,
+        }
+    }
+}
+
+/// The app images of the server: the registry, the limits and the last measure of all tenants.
+pub(crate) struct Images {
+    registry: Arc<dyn ImageRegistry>,
+    room: ImageRoom,
+    total: std::sync::Mutex<Option<(u64, Instant)>>,
+}
+
+/// What one sweep did.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ImageSweepReport {
+    /// Manifests deleted.
+    pub deleted: u64,
+    /// The bytes of the deleted images, as their repositories counted them (blobs that another
+    /// image of the repository still names stay).
+    pub bytes: u64,
+    /// Deployments marked as swept.
+    pub marked: u64,
+    /// Repositories erased whole (a purged app's or a deleted tenant's).
+    pub erased: u64,
+    /// Tenants whose sweep failed (left for the next run).
+    pub failed: u64,
+}
+
+impl std::ops::AddAssign for ImageSweepReport {
+    fn add_assign(&mut self, o: Self) {
+        self.deleted += o.deleted;
+        self.bytes += o.bytes;
+        self.marked += o.marked;
+        self.erased += o.erased;
+        self.failed += o.failed;
+    }
+}
+
+fn registry_unavailable(e: &RuntimeError) -> Error {
+    tracing::warn!(error = %e, "the registry of app images did not answer");
+    Error::Api(
+        ApiError::new(
+            ErrorCode::Conflict,
+            "the registry of app images did not answer, so no build was started",
+        )
+        .with_hint("try again in a minute")
+        .with_retry_after(30)
+        .with_details(serde_json::json!({ "reason": "registry_unavailable" })),
+    )
+}
+
+/// Why a measure failed: the registry (the build is refused, fail closed) or the store.
+enum Measure {
+    Registry(RuntimeError),
+    Store(Error),
+}
+
+fn registry_error(e: RuntimeError) -> Error {
+    Error::Internal(format!("the registry of app images: {e}"))
+}
+
+/// `403 quota_exceeded`: the tenant's app images use their quota.
+pub(crate) fn image_quota_exceeded(used: u64, room: &ImageRoom) -> Error {
+    Error::Api(
+        ApiError::new(
+            ErrorCode::QuotaExceeded,
+            format!(
+                "the app images of this space use {used} of {} bytes, and a new build needs room \
+                 for {} more",
+                room.tenant_quota, room.reserve
+            ),
+        )
+        .with_hint(
+            "delete previews or apps you do not need: the image of an ended preview goes at the \
+             next sweep (within 15 minutes); published versions stay for a rollback",
+        )
+        .with_details(serde_json::json!({
+            "scope": "app_images",
+            "used_bytes": used,
+            "quota_bytes": room.tenant_quota,
+            "needed_bytes": room.reserve,
+        })),
+    )
+}
+
+/// `409 conflict`: the registry of app images is nearly full for every tenant.
+pub(crate) fn registry_full() -> Error {
+    Error::Api(
+        ApiError::new(
+            ErrorCode::Conflict,
+            "the platform's storage for app images is nearly full, so new builds wait until it \
+             has room",
+        )
+        .with_hint(
+            "try again later; the platform deletes the images of ended previews every 15 minutes",
+        )
+        .with_retry_after(600)
+        .with_details(serde_json::json!({ "reason": "registry_full" })),
+    )
+}
+
+impl AppService {
+    /// Turns on the sweep, the quota and the erasure of app images (card REG-CAP) with the
+    /// registry of the node22 builder. Without it (the laptop, tests) no quota is checked and
+    /// nothing is swept; the server turns node22 deployments on only together with it.
+    pub fn set_image_registry(&self, registry: Arc<dyn ImageRegistry>, room: ImageRoom) {
+        *self.images.write().unwrap_or_else(|e| e.into_inner()) = Some(Arc::new(Images {
+            registry,
+            room,
+            total: std::sync::Mutex::new(None),
+        }));
+    }
+
+    /// Whether the app images have a registry ([`AppService::set_image_registry`]).
+    pub fn has_image_registry(&self) -> bool {
+        self.images().is_some()
+    }
+
+    pub(crate) fn images(&self) -> Option<Arc<Images>> {
+        self.images
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
+
+    /// The repositories of `tenant`.
+    async fn tenant_repos(images: &Images, tenant: TenantId) -> Result<Vec<ImageRepo>> {
+        let mut repos: Vec<ImageRepo> = images
+            .registry
+            .repositories()
+            .await
+            .map_err(registry_error)?
+            .into_iter()
+            .filter(|r| r.tenant == tenant)
+            .collect();
+        repos.sort();
+        repos.dedup();
+        Ok(repos)
+    }
+
+    /// The images of one repository: its tagged images, and the recorded digests of `rows`
+    /// (of its app) that no tag lists (images pushed without a tag, before card REG-CAP).
+    async fn repo_images(
+        images: &Images,
+        repo: ImageRepo,
+        rows: &[ImageDeployment],
+    ) -> std::result::Result<Vec<StoredImage>, RuntimeError> {
+        let mut found = images.registry.tagged(repo).await?;
+        let mut seen: HashSet<String> = found.iter().map(|i| i.digest.to_string()).collect();
+        for row in rows
+            .iter()
+            .filter(|r| r.app_node_id == repo.app && !r.swept)
+        {
+            let Some(d) = row.image_digest.as_deref() else {
+                continue;
+            };
+            if !seen.insert(d.to_owned()) {
+                continue;
+            }
+            let Ok(digest) = OciDigest::parse(d) else {
+                continue;
+            };
+            if let Some(i) = images.registry.image(repo, &digest).await? {
+                found.push(i);
+            }
+        }
+        Ok(found)
+    }
+
+    /// The registry bytes of the tenant's app images.
+    pub async fn image_bytes(&self, tenant: TenantId) -> Result<u64> {
+        let Some(images) = self.images() else {
+            return Ok(0);
+        };
+        match Self::tenant_bytes(&images, &*self.deps.store, tenant).await {
+            Ok(n) => Ok(n),
+            Err(Measure::Registry(e)) => Err(registry_error(e)),
+            Err(Measure::Store(e)) => Err(e),
+        }
+    }
+
+    async fn tenant_bytes(
+        images: &Images,
+        store: &dyn super::store::AppStore,
+        tenant: TenantId,
+    ) -> std::result::Result<u64, Measure> {
+        let mut repos: Vec<ImageRepo> = images
+            .registry
+            .repositories()
+            .await
+            .map_err(Measure::Registry)?
+            .into_iter()
+            .filter(|r| r.tenant == tenant)
+            .collect();
+        repos.sort();
+        repos.dedup();
+        if repos.is_empty() {
+            return Ok(0);
+        }
+        let rows = store
+            .image_deployments(tenant)
+            .await
+            .map_err(Measure::Store)?;
+        let mut total = 0u64;
+        for repo in repos {
+            let found = Self::repo_images(images, repo, &rows)
+                .await
+                .map_err(Measure::Registry)?;
+            total = total.saturating_add(repo_bytes(&found));
+        }
+        Ok(total)
+    }
+
+    /// The registry bytes of every tenant's tagged app images, measured at most every
+    /// [`TOTAL_MAX_AGE`] by this process.
+    async fn registry_bytes(images: &Images) -> std::result::Result<u64, RuntimeError> {
+        if let Some((bytes, at)) = *images.total.lock().unwrap_or_else(|e| e.into_inner())
+            && at.elapsed() < TOTAL_MAX_AGE
+        {
+            return Ok(bytes);
+        }
+        let mut total = 0u64;
+        for repo in images.registry.repositories().await? {
+            let found = images.registry.tagged(repo).await?;
+            total = total.saturating_add(repo_bytes(&found));
+        }
+        *images.total.lock().unwrap_or_else(|e| e.into_inner()) = Some((total, Instant::now()));
+        Ok(total)
+    }
+
+    /// Refuses a new node22 build when the tenant's app images or the registry have no room
+    /// for it (see the module docs). Nothing is checked without an image registry.
+    pub(crate) async fn check_image_room(&self, tenant: TenantId) -> Result<()> {
+        let Some(images) = self.images() else {
+            return Ok(());
+        };
+        let room = images.room;
+        let used = match Self::tenant_bytes(&images, &*self.deps.store, tenant).await {
+            Ok(n) => n,
+            Err(Measure::Registry(e)) => return Err(registry_unavailable(&e)),
+            Err(Measure::Store(e)) => return Err(e),
+        };
+        if used.saturating_add(room.reserve) > room.tenant_quota {
+            return Err(image_quota_exceeded(used, &room));
+        }
+        let total = Self::registry_bytes(&images)
+            .await
+            .map_err(|e| registry_unavailable(&e))?;
+        if total.saturating_add(room.reserve) > room.budget {
+            tracing::warn!(
+                total,
+                budget = room.budget,
+                "the registry of app images is nearly full: builds are refused"
+            );
+            return Err(registry_full());
+        }
+        Ok(())
+    }
+
+    /// The sweep of one tenant's app images (see the module docs).
+    pub async fn sweep_images(&self, tenant: TenantId) -> Result<ImageSweepReport> {
+        let Some(images) = self.images() else {
+            return Ok(ImageSweepReport::default());
+        };
+        let repos = Self::tenant_repos(&images, tenant).await?;
+        match self.deps.tenants.find(tenant).await {
+            Ok(_) => self.sweep_tenant(&images, tenant, repos).await,
+            // A deleted tenant: its repositories go whole.
+            Err(e) if crate::nodes::rules::is_not_found(&e) => {
+                self.erase_repos(&images, tenant, &repos, &[]).await
+            }
+            Err(e) => Err(e),
+        }
+    }
+
+    async fn sweep_tenant(
+        &self,
+        images: &Images,
+        tenant: TenantId,
+        repos: Vec<ImageRepo>,
+    ) -> Result<ImageSweepReport> {
+        let reg = &images.registry;
+        let store = &self.deps.store;
+        let mut report = ImageSweepReport::default();
+        // The registry first, then the rows (see the module docs).
+        let mut listed: Vec<(ImageRepo, Vec<StoredImage>)> = Vec::new();
+        for repo in repos {
+            listed.push((repo, reg.tagged(repo).await.map_err(registry_error)?));
+        }
+        let rows = store.image_deployments(tenant).await?;
+        let by_id: HashMap<Uuid, &ImageDeployment> = rows.iter().map(|r| (r.id, r)).collect();
+        let kept: HashSet<(NodeId, &str)> = rows
+            .iter()
+            .filter(|r| r.keep)
+            .filter_map(|r| r.image_digest.as_deref().map(|d| (r.app_node_id, d)))
+            .collect();
+        let mut alive: HashMap<NodeId, bool> = HashMap::new();
+        for (repo, found) in &listed {
+            if !alive.contains_key(&repo.app) {
+                let exists = store.get_app(tenant, repo.app).await?.is_some();
+                alive.insert(repo.app, exists);
+            }
+            let app_alive = alive[&repo.app];
+            // A digest stays when any of its tags (or a recorded row) is kept.
+            let keep_digest: HashSet<&OciDigest> = found
+                .iter()
+                .filter(|image| {
+                    app_alive
+                        && (kept.contains(&(repo.app, image.digest.as_str()))
+                            || image
+                                .deployment()
+                                .and_then(|d| by_id.get(&d))
+                                .is_some_and(|r| r.keep))
+                })
+                .map(|image| &image.digest)
+                .collect();
+            let gone: HashSet<&OciDigest> = found
+                .iter()
+                .map(|image| &image.digest)
+                .filter(|d| !keep_digest.contains(d))
+                .collect();
+            if gone.is_empty() {
+                continue;
+            }
+            let before = repo_bytes(found.iter());
+            let after = repo_bytes(found.iter().filter(|i| !gone.contains(&i.digest)));
+            for digest in &gone {
+                if reg.delete(*repo, digest).await.map_err(registry_error)? {
+                    report.deleted += 1;
+                }
+            }
+            report.bytes += before.saturating_sub(after);
+            if !app_alive {
+                report.erased += 1;
+            }
+            tracing::info!(%tenant, app = %repo.app, images = gone.len(), app_alive,
+                "deleted app images that no deployment needs");
+        }
+        // The recorded images of ended rows that no tag listed (an untagged image pushed
+        // before card REG-CAP), then each ended row once.
+        let mut marked: Vec<Uuid> = Vec::new();
+        for row in rows.iter().filter(|r| !r.keep && !r.swept) {
+            if let Some(d) = row.image_digest.as_deref()
+                && !kept.contains(&(row.app_node_id, d))
+                && let Ok(digest) = OciDigest::parse(d)
+            {
+                let repo = ImageRepo {
+                    tenant,
+                    app: row.app_node_id,
+                };
+                if reg.delete(repo, &digest).await.map_err(registry_error)? {
+                    report.deleted += 1;
+                }
+            }
+            marked.push(row.id);
+        }
+        store.mark_images_swept(tenant, &marked).await?;
+        report.marked = marked.len() as u64;
+        Ok(report)
+    }
+
+    /// The sweep of every tenant that has a repository (see the module docs). A tenant whose
+    /// sweep fails is left for the next run (logged).
+    pub async fn sweep_images_all(&self) -> Result<ImageSweepReport> {
+        let Some(images) = self.images() else {
+            return Ok(ImageSweepReport::default());
+        };
+        let mut by_tenant: BTreeMap<TenantId, Vec<ImageRepo>> = BTreeMap::new();
+        for repo in images
+            .registry
+            .repositories()
+            .await
+            .map_err(registry_error)?
+        {
+            by_tenant.entry(repo.tenant).or_default().push(repo);
+        }
+        let mut total = ImageSweepReport::default();
+        for (tenant, repos) in by_tenant {
+            let done = match self.deps.tenants.find(tenant).await {
+                Ok(_) => self.sweep_tenant(&images, tenant, repos).await,
+                Err(e) if crate::nodes::rules::is_not_found(&e) => {
+                    self.erase_repos(&images, tenant, &repos, &[]).await
+                }
+                Err(e) => Err(e),
+            };
+            match done {
+                Ok(r) => total += r,
+                Err(e) => {
+                    total.failed += 1;
+                    tracing::warn!(%tenant, error = %e, "the sweep of a tenant's app images failed");
+                }
+            }
+        }
+        if total.deleted > 0 || total.erased > 0 {
+            tracing::info!(
+                deleted = total.deleted,
+                bytes = total.bytes,
+                erased = total.erased,
+                "swept app images"
+            );
+        }
+        Ok(total)
+    }
+
+    /// Deletes every image of `repos` (all of one tenant): their tagged images and the
+    /// recorded digests of `rows`.
+    async fn erase_repos(
+        &self,
+        images: &Images,
+        tenant: TenantId,
+        repos: &[ImageRepo],
+        rows: &[ImageDeployment],
+    ) -> Result<ImageSweepReport> {
+        let mut report = ImageSweepReport::default();
+        for repo in repos {
+            debug_assert_eq!(repo.tenant, tenant);
+            let found = Self::repo_images(images, *repo, rows)
+                .await
+                .map_err(registry_error)?;
+            let mut seen: HashSet<&OciDigest> = HashSet::new();
+            for image in &found {
+                if seen.insert(&image.digest)
+                    && images
+                        .registry
+                        .delete(*repo, &image.digest)
+                        .await
+                        .map_err(registry_error)?
+                {
+                    report.deleted += 1;
+                }
+            }
+            report.bytes += repo_bytes(&found);
+            report.erased += 1;
+            tracing::info!(%tenant, app = %repo.app, images = seen.len(),
+                "erased the app images of a repository");
+        }
+        Ok(report)
+    }
+
+    /// Deletes every image of `app` (the purge of the app): its tagged images and every image
+    /// its deployment rows recorded. Nothing without an image registry.
+    pub async fn erase_app_images(&self, tenant: TenantId, app: NodeId) -> Result<u64> {
+        let Some(images) = self.images() else {
+            return Ok(0);
+        };
+        let rows: Vec<ImageDeployment> = self
+            .deps
+            .store
+            .image_deployments(tenant)
+            .await?
+            .into_iter()
+            .filter(|r| r.app_node_id == app)
+            .collect();
+        let repo = ImageRepo { tenant, app };
+        Ok(self
+            .erase_repos(&images, tenant, &[repo], &rows)
+            .await?
+            .deleted)
+    }
+
+    /// Runs [`AppService::sweep_images_all`] after [`IMAGE_SWEEP_FIRST_DELAY`] and then every
+    /// [`IMAGE_SWEEP_EVERY`] (a task of the preview sweeper). Without an image registry it
+    /// only waits.
+    pub async fn run_image_sweep(self: Arc<Self>) {
+        tokio::time::sleep(IMAGE_SWEEP_FIRST_DELAY).await;
+        loop {
+            if let Err(e) = self.sweep_images_all().await {
+                tracing::warn!(error = %e, "the sweep of app images failed");
+            }
+            tokio::time::sleep(IMAGE_SWEEP_EVERY).await;
+        }
+    }
+
+    /// The purge hook of app images (register it with the provider's purge hooks).
+    pub fn image_purge(self: &Arc<Self>) -> ImagePurge {
+        ImagePurge {
+            service: Arc::downgrade(self),
+        }
+    }
+}
+
+/// The purge of an app (`super::provider::PurgeHook`): deletes every image of its repository
+/// before its rows go. An error keeps the app rows, and the platform delivers the hook again.
+pub struct ImagePurge {
+    service: Weak<AppService>,
+}
+
+#[async_trait]
+impl super::provider::PurgeHook for ImagePurge {
+    async fn app_purged(&self, tenant: TenantId, app: NodeId) -> Result<()> {
+        let Some(service) = self.service.upgrade() else {
+            return Ok(());
+        };
+        let n = service.erase_app_images(tenant, app).await?;
+        tracing::debug!(%tenant, %app, images = n, "deleted the images of a purged app");
+        Ok(())
+    }
+}

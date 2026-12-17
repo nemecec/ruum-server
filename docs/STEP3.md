@@ -1166,6 +1166,58 @@ only. The registry volume was not lost and the digests on the deployments were r
   turns them off. The sandbox check needs a sandbox younger than 15 minutes (workload tokens are
   not renewed, T-277) and names T-277 on a `401`.
 
+### App images: sweep, quota, erasure (REG-CAP, run 36)
+
+The registry keeps every manifest (APPS-STG). Card REG-CAP adds what deletes them, and what
+bounds them (backlog T-287, I613-4; design 6, 18). The code is
+`crates/ruum-core/src/apps/image_gc.rs`; the registry client is
+`crates/ruum-runtime/src/images.rs`.
+
+- **Tags.** The builder now pushes each manifest under the tag of its deployment (the
+  deployment's UUID). So the sweep can list every image, also one that a build pushed after its
+  preview ended (its digest was never recorded). The push user may create, not update: a tag is
+  never moved. Images pushed before the card have no tag; the sweep finds them by the digests on
+  the deployment rows.
+- **What stays.** An image stays while a deployment of its app names it (by digest or by tag) and
+  that deployment is kept: a live deployment of the release history (every version that a
+  rollback offers, and a publish in progress), a preview that has not ended (`pending`,
+  `running`, `ready`), or a deployment whose sandbox slot still counts as running (its time or
+  its start lease). So a live sandbox never loses its image, also after its preview ended. A
+  trashed app keeps its images, because it can be restored.
+- **The sweep.** Every 15 minutes (first after 5 minutes) each server replica sweeps every tenant
+  that has a repository. Per tenant it lists the registry first, then reads the deployment rows
+  (`AppStore::image_deployments`). A row can only stop being kept, never start again, so a row
+  read after the list never needs an image the sweep deletes. It deletes by digest (a delete by
+  tag only untags). Ended rows are marked once (`app_deployments.image_swept_at`, migration
+  0043, expand only). A repository of an app that is gone, or of a tenant that is gone, is
+  erased whole. The registry user `ruum-sweep` may read and delete app images (`ruum/**`) and
+  nothing else: no push, no base images. zot's garbage collection then frees the blobs.
+- **Quota and headroom.** Before a node22 build is admitted (before the `202`, and again in the
+  stage `build` once a build slot is held) the server measures the tenant's app images (each blob
+  once per repository) and all tenants' images (cached for 60 s per process):
+  - the tenant's bytes plus the room for one build over the tenant quota: `403 quota_exceeded`
+    (details `scope: app_images`, `used_bytes`, `quota_bytes`, `needed_bytes`);
+  - all images plus that room over the registry budget: `409 conflict`, reason `registry_full`,
+    `retry_after` 600;
+  - a registry that does not answer: `409 conflict`, reason `registry_unavailable`,
+    `retry_after` 30 (fail closed).
+
+  In the stage `build` the same checks fail the deployment with the reason in the stage's
+  error. Static deployments never ask the registry. Two builds of one tenant at the same time
+  can each pass the check, so a tenant can pass its quota by at most one build per build slot.
+- **Provisional limits** (constants in `image_gc.rs`, to be measured): the tenant quota 2 GiB,
+  the registry budget 14 GiB (of the 20 GiB staging volume), the room for one build 128 MiB
+  (the largest build output and the base layers), the sweep every 15 minutes.
+- **Erasure.** The purge of an app deletes every image of its repository before the app rows go
+  (a purge hook; a registry error keeps the rows, and the platform delivers the hook again). The
+  repositories of a deleted tenant go at the next sweep. For an erasure request (GDPR) that
+  cannot wait 15 minutes: `ruum-server registry-sweep <tenant>` (or without a tenant: all of
+  them) in a server pod; it prints what it deleted and exits non-zero when a tenant failed.
+- **Off without the sweep.** ruum-server turns node22 deployments on only together with the sweep
+  user (`RUUM_BUILD_SWEEP_USER` and `RUUM_BUILD_SWEEP_PASSWORD_FILE`). Without them, or with the
+  password file missing, it logs an error and keeps node22 off: unbounded images would fill the
+  registry for every tenant.
+
 ## Agents and data (8.5), workspaces (11.1, 11.2)
 
 - An app's database bindings use the app role kinds that step 2 reserved (decision 0004-32),

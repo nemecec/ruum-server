@@ -20,6 +20,14 @@
     "auth": { "htpasswd": { "path": "/etc/zot/auth/htpasswd" }, "failDelay": 1 },
     "accessControl": {
       "repositories": {
+        "ruum/**": {
+          "anonymousPolicy": [],
+          "policies": [
+            { "users": ["ruum-pull"], "actions": ["read"] },
+            { "users": ["ruum-push"], "actions": ["read", "create"] },
+            { "users": ["ruum-sweep"], "actions": ["read", "delete"] }
+          ]
+        },
         "**": {
           "anonymousPolicy": [],
           "policies": [
@@ -43,18 +51,27 @@
 {{- fail (printf "registry.nodeSources: %v is not one IPv4 address as a /32" .) }}
 {{- end }}
 {{- end }}
-# The cluster registry of app images (card I6-13): zot by digest, one replica on a local-path
-# volume. Two users from the Secret ruum-registry-auth (k8s/apply.sh, bcrypt): ruum-pull may
-# read (the nodes' containerd, Talos RegistryAuthConfig), ruum-push may read and create (the
-# builder in ruum-server; it pushes the manifest by digest once and never deletes). No anonymous
-# access. Garbage collection deletes blobs no manifest names (failed pushes, P-84) after a day.
-# Manifests stay (backlog I613-4: a platform sweep that knows which deployments can still serve
-# or roll back). zot's garbage collection also deletes every manifest without a tag after
-# retention.delay unless a retention policy says deleteUntagged: false (zot pkg/retention,
-# HasDeleteUntagged: true without a policy). The builder pushes by digest only, so without the
-# policy below zot deleted every app image and the node22 base image a day after its push, and
-# each start of a sandbox failed with image_not_found (card APPS-STG, 2026-12-16). The one policy
-# matches every repository ("**"); keepTags is empty, so no tag is deleted either.
+# The cluster registry of app images (card I6-13): zot, one replica on a local-path volume.
+# Three users from the Secret ruum-registry-auth (k8s/apply.sh, bcrypt):
+# - ruum-pull may read (the nodes' containerd, Talos RegistryAuthConfig);
+# - ruum-push may read and create (the builder in ruum-server; it pushes each manifest once,
+#   under the tag of its deployment, and never deletes; it has no update right, so a tag is
+#   never moved);
+# - ruum-sweep may read and delete app images (ruum/**) and nothing else: the platform's sweep
+#   of app images in ruum-server (card REG-CAP, crates/ruum-core/src/apps/image_gc.rs). It
+#   deletes the manifests that no deployment can still run or roll back to, and every image of
+#   a purged app or a deleted tenant. It cannot push, and it cannot see or delete base images.
+# zot picks the longest matching pattern, so "ruum/**" alone decides for app images and "**"
+# (only pull and push) for the rest, such as ruum-base/node22. No anonymous access.
+# Garbage collection deletes blobs no manifest names (failed pushes, P-84; images the sweep
+# deleted) after gcDelay. zot itself never deletes a manifest: its garbage collection deletes
+# every manifest without a tag after retention.delay unless a retention policy says
+# deleteUntagged: false (zot pkg/retention, HasDeleteUntagged: true without a policy). Without
+# the policy below zot deleted every app image and the node22 base image a day after its push
+# (they were pushed by digest), and each start of a sandbox failed with image_not_found (card
+# APPS-STG, 2026-12-16). The policy stays: images pushed before card REG-CAP have no tag, and
+# only the platform knows which images can still run. The one policy matches every repository
+# ("**"); keepTags is empty, so no tag is deleted either.
 apiVersion: v1
 kind: ConfigMap
 metadata:

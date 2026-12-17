@@ -687,6 +687,26 @@ pub struct StaticDeployment {
     pub in_flight_since: Option<OffsetDateTime>,
 }
 
+/// A deployment as the sweep of app images sees it ([`AppStore::image_deployments`], card
+/// REG-CAP).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ImageDeployment {
+    pub id: Uuid,
+    pub app_node_id: NodeId,
+    /// The digest of its image (`sha256:...`), once its stage `image` stored it (a release
+    /// copies the digest of the preview it publishes).
+    pub image_digest: Option<String>,
+    /// Its image may still run or run again: a live deployment of the release history (the
+    /// versions a rollback offers, and a publish in progress), a preview that has not ended
+    /// (`pending`, `running`, `ready`), or a deployment whose sandbox slot still counts as
+    /// running (its time or its start lease runs). A failed, expired, superseded or rolled
+    /// back preview never comes back.
+    pub keep: bool,
+    /// The sweep deleted its image (or found it gone) already
+    /// ([`AppStore::mark_images_swept`]).
+    pub swept: bool,
+}
+
 /// The storage a tenant uses outside the apps area, for the quota of static sites
 /// ([`AppStore::storage_usage`]).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -1610,6 +1630,17 @@ pub trait AppStore: Send + Sync {
     /// [`StaticDeployment::reachable`]). For the garbage collection of static sites (backlog
     /// W2S-1). No permission check.
     async fn static_deployments(&self, tenant: TenantId) -> Result<Vec<StaticDeployment>>;
+
+    /// Every deployment of the tenant that has an image, or that may still push one (it runs,
+    /// or its image was never recorded), for the sweep of app images (card REG-CAP; see
+    /// [`ImageDeployment`]). Rows whose image the sweep deleted already and that are not kept
+    /// are left out. No permission check.
+    async fn image_deployments(&self, tenant: TenantId) -> Result<Vec<ImageDeployment>>;
+
+    /// Records that the images of these deployments of the tenant are gone from the registry
+    /// (the sweep deleted them or found them gone), so later sweeps skip them. Rows of other
+    /// tenants are never touched. No permission check.
+    async fn mark_images_swept(&self, tenant: TenantId, ids: &[Uuid]) -> Result<()>;
 
     /// The IDs of the deployments of `app` (only that app's), in ID order, after `after`
     /// (`None`: from the first), at most `limit`. A keyset page for the purge of the app's

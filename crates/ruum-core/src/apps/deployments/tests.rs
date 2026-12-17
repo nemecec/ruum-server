@@ -2161,6 +2161,9 @@ async fn the_static_quota_counts_files_members_and_static_objects() {
 
 // ---------------------------------------------------------------------------- node22 (I6-13)
 
+#[path = "image_tests.rs"]
+mod image_tests;
+
 mod node22_pipeline {
     use super::*;
     use crate::apps::deployments::node22::{self as n22, Node22, Node22Settings};

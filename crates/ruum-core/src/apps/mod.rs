@@ -51,6 +51,7 @@ pub mod call_rates;
 pub mod check;
 pub mod deployments;
 pub mod domains;
+pub mod image_gc;
 pub mod limits;
 pub mod roles;
 pub mod rollback;
@@ -511,6 +512,11 @@ pub fn build(
         .deps
         .provider
         .add_purge_hook(Arc::new(service.static_purge()));
+    // A purge deletes the app's images from the registry (card REG-CAP).
+    service
+        .deps
+        .provider
+        .add_purge_hook(Arc::new(service.image_purge()));
     // A trash ends the app's bindings, a purge deletes their rows and tuples (card B-1).
     let bindings = Arc::new(service.binding_hooks());
     service.deps.provider.add_purge_hook(bindings.clone());
@@ -552,6 +558,10 @@ pub struct AppService {
     /// The builder and the settings of node22 deployments (card I6-13), once
     /// [`AppService::set_node22`] ran; without them a node22 manifest is `runtime_not_ready`.
     node22: std::sync::RwLock<Option<Arc<deployments::node22::Node22>>>,
+    /// The registry of app images with its limits (card REG-CAP), once
+    /// [`AppService::set_image_registry`] ran; without it no image quota is checked and no
+    /// image is swept.
+    images: std::sync::RwLock<Option<Arc<image_gc::Images>>>,
     /// The secret store and the tenant keys (card W-4), once [`AppService::set_secrets`] ran;
     /// without them a manifest with `secrets` is `secrets_not_ready`.
     secrets: std::sync::RwLock<Option<Arc<secrets::AppSecrets>>>,
@@ -666,6 +676,7 @@ impl AppService {
             site_locks: static_gc::SiteLocks::default(),
             db_bindings: Default::default(),
             node22: std::sync::RwLock::new(None),
+            images: std::sync::RwLock::new(None),
             secrets: std::sync::RwLock::new(None),
             api_key_touches: apis::LastUsedThrottle::default(),
             custom_domains_enabled,

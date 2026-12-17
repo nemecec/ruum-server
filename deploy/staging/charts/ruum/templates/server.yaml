@@ -237,6 +237,11 @@ spec:
             - { name: RUUM_BUILD_REGISTRY_URL, value: {{ .Values.runtime.registryPushUrl | quote }} }
             - { name: RUUM_BUILD_PUSH_USER, value: ruum-push }
             - { name: RUUM_BUILD_PUSH_PASSWORD_FILE, value: /var/run/secrets/ruum-registry/push-password }
+            # The platform's sweep of app images (card REG-CAP): a registry user that may read
+            # and delete app images only (Secret ruum-registry-sweep, k8s/apply.sh). Without the
+            # file the server keeps node22 deployments off.
+            - { name: RUUM_BUILD_SWEEP_USER, value: ruum-sweep }
+            - { name: RUUM_BUILD_SWEEP_PASSWORD_FILE, value: /var/run/secrets/ruum-registry-sweep/sweep-password }
             # This pod's own address: a build's channel entry lives in the server process that
             # started it, so its build pod must reach that replica, not the Service (Kimi I6-13, 5).
             - name: POD_IP
@@ -300,6 +305,7 @@ spec:
             {{- end }}
             {{- if $builder }}
             - { name: registry-push, mountPath: /var/run/secrets/ruum-registry, readOnly: true }
+            - { name: registry-sweep, mountPath: /var/run/secrets/ruum-registry-sweep, readOnly: true }
             {{- end }}
       volumes:
         - name: pg-ca
@@ -337,6 +343,11 @@ spec:
         # The builder's push password (card I6-13): only the server pods hold it; no build sees it.
         - name: registry-push
           secret: { secretName: ruum-registry-push, items: [{ key: push-password, path: push-password }], defaultMode: 0440 }
+        # The sweep's password (card REG-CAP): only the server pods hold it. Optional: a cluster
+        # whose secrets predate the card starts, with node22 deployments off, until
+        # secrets-init.sh and secrets-push.sh made it.
+        - name: registry-sweep
+          secret: { secretName: ruum-registry-sweep, items: [{ key: sweep-password, path: sweep-password }], defaultMode: 0440, optional: true }
         {{- end }}
 ---
 # Voluntary disruptions (a node drain, a Kubernetes upgrade) leave at least one server.

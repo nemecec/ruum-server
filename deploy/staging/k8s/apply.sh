@@ -292,23 +292,45 @@ case "$kek_now" in
   *) die "the Secret ruum/ruum-local-kek holds another KEK than STG_RUUM_LOCAL_KEK; refusing to replace it (the stored tenant keys would become unreadable)" ;;
 esac
 unset kek_now kek_in
-# The cluster registry (card I6-13): two users, pull for the nodes (Talos RegistryAuthConfig) and
-# push for the builder; no anonymous access. The registry reads bcrypt hashes (htpasswd of the
-# tools image); the builder reads its password from a file in the server pods. Optional until
-# the registry is turned on (secrets-init.sh makes both).
+# The cluster registry (card I6-13): three users, pull for the nodes (Talos RegistryAuthConfig),
+# push for the builder and sweep for the platform's sweep of app images (card REG-CAP: read and
+# delete of app images only); no anonymous access. The registry reads bcrypt hashes (htpasswd of
+# the tools image); the builder and the sweep read their passwords from files in the server
+# pods. Optional until the registry is turned on (secrets-init.sh makes all three). Without the
+# sweep password the server keeps node22 deployments off (the quota and the sweep need it).
 if [[ -n "${STG_REGISTRY_PULL_PASSWORD:-}" && -n "${STG_REGISTRY_PUSH_PASSWORD:-}" ]]; then
   [[ "$STG_REGISTRY_PULL_PASSWORD" =~ ^[A-Za-z0-9]{32,}$ && "$STG_REGISTRY_PUSH_PASSWORD" =~ ^[A-Za-z0-9]{32,}$ ]] ||
     die "STG_REGISTRY_PULL_PASSWORD and STG_REGISTRY_PUSH_PASSWORD must be 32 or more letters and digits"
-  # bcrypt salts are random: the Secret is made once (delete it to rotate the passwords).
-  if ! k -n ruum-registry get secret ruum-registry-auth >/dev/null 2>&1; then
+  [[ -z "${STG_REGISTRY_SWEEP_PASSWORD:-}" || "$STG_REGISTRY_SWEEP_PASSWORD" =~ ^[A-Za-z0-9]{32,}$ ]] ||
+    die "STG_REGISTRY_SWEEP_PASSWORD must be 32 or more letters and digits"
+  # bcrypt salts are random: the Secret is made once (delete it to rotate the passwords), and
+  # made again when it lacks the sweep user (card REG-CAP) and its password is given.
+  htpasswd_now="$(k -n ruum-registry get secret ruum-registry-auth -o jsonpath='{.data.htpasswd}' 2>/dev/null |
+    base64 -d 2>/dev/null || true)"
+  if [[ -z "$htpasswd_now" ]] ||
+    { [[ -n "${STG_REGISTRY_SWEEP_PASSWORD:-}" ]] && ! grep -q '^ruum-sweep:' <<<"$htpasswd_now"; }; then
     {
       htpasswd -nbB -C 10 ruum-pull "$STG_REGISTRY_PULL_PASSWORD" | head -1
       htpasswd -nbB -C 10 ruum-push "$STG_REGISTRY_PUSH_PASSWORD" | head -1
+      if [[ -n "${STG_REGISTRY_SWEEP_PASSWORD:-}" ]]; then
+        htpasswd -nbB -C 10 ruum-sweep "$STG_REGISTRY_SWEEP_PASSWORD" | head -1
+      fi
     } | k create secret generic ruum-registry-auth -n ruum-registry --from-file=htpasswd=/dev/stdin \
       --dry-run=client -o yaml | k apply -f - >/dev/null
     log "secret ruum-registry/ruum-registry-auth"
+    # zot reads the htpasswd file at its start: a running registry needs a new pod.
+    if [[ -n "$htpasswd_now" ]] && k -n ruum-registry get deployment ruum-registry >/dev/null 2>&1; then
+      log "registry users changed: restarting the registry"
+      k -n ruum-registry rollout restart deployment/ruum-registry >/dev/null
+    fi
   fi
+  unset htpasswd_now
   printf 'push-password=%s\n' "$STG_REGISTRY_PUSH_PASSWORD" | secret ruum ruum-registry-push
+  if [[ -n "${STG_REGISTRY_SWEEP_PASSWORD:-}" ]]; then
+    printf 'sweep-password=%s\n' "$STG_REGISTRY_SWEEP_PASSWORD" | secret ruum ruum-registry-sweep
+  else
+    log "STG_REGISTRY_SWEEP_PASSWORD is missing: node22 deployments stay off (run deploy/staging/secrets-init.sh and secrets-push.sh, card REG-CAP)"
+  fi
 fi
 deny_before="$(k -n ruum get configmap ruum-egress-deny -o jsonpath='{.data.deny}' 2>/dev/null || true)"
 k -n ruum create configmap ruum-egress-deny --from-literal="deny=$STG_EGRESS_DENY" --dry-run=client -o yaml |

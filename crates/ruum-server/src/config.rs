@@ -303,6 +303,10 @@ pub struct KubeSettings {
 ///   64 MiB), `RUUM_BUILD_MAX_PARALLEL` (default 1) and `RUUM_BUILD_TENANT_MAX` (default 1,
 ///   at most the former). The defaults are those of `KubeBuilderConfig::new`: an output is in
 ///   the server's memory until its push;
+/// - `RUUM_BUILD_SWEEP_USER` and `RUUM_BUILD_SWEEP_PASSWORD_FILE` (card REG-CAP; both or
+///   neither): the registry user of the platform's sweep of app images, which may read and
+///   delete app images and nothing else. Without them node22 deployments stay off (the quota
+///   and the sweep of app images need it; fail closed);
 /// - `RUUM_BUILD_CPU_MILLIS` (default 1000, [`BUILD_CPU_MILLIS`]) and `RUUM_BUILD_MEMORY_MIB`
 ///   (default 1024, [`BUILD_MEMORY_MIB`]): the CPU and memory of a build pod, its requests and
 ///   its limits (equal: a build has Guaranteed QoS). The scheduler places the pod only on a node
@@ -322,6 +326,8 @@ pub struct BuildSettings {
     pub cpu_millis: u32,
     /// `RUUM_BUILD_MEMORY_MIB`: the memory of a build pod in MiB.
     pub memory_mib: u32,
+    /// `RUUM_BUILD_SWEEP_USER` and `RUUM_BUILD_SWEEP_PASSWORD_FILE` (card REG-CAP).
+    pub sweep: Option<(String, PathBuf)>,
 }
 
 impl BuildSettings {
@@ -427,6 +433,18 @@ fn build_settings(
         tenant_max,
         cpu_millis,
         memory_mib,
+        sweep: match (
+            get("RUUM_BUILD_SWEEP_USER"),
+            get("RUUM_BUILD_SWEEP_PASSWORD_FILE"),
+        ) {
+            (None, None) => None,
+            (Some(user), Some(file)) if !user.is_empty() && !file.is_empty() => {
+                Some((user, PathBuf::from(file)))
+            }
+            _ => anyhow::bail!(
+                "RUUM_BUILD_SWEEP_USER and RUUM_BUILD_SWEEP_PASSWORD_FILE go together (card REG-CAP)"
+            ),
+        },
     }))
 }
 
@@ -732,6 +750,34 @@ mod tests {
         assert_eq!(b.output_max, None);
         // The build pod's CPU and memory: 1 core and 1 GiB unless set.
         assert_eq!((b.cpu_millis, b.memory_mib), (1000, 1024));
+        // The sweep's registry user (card REG-CAP): both settings or neither.
+        assert_eq!(b.sweep, None);
+        let mut swept = full.clone();
+        swept.extend([
+            ("RUUM_BUILD_SWEEP_USER", "ruum-sweep"),
+            (
+                "RUUM_BUILD_SWEEP_PASSWORD_FILE",
+                "/run/ruum-registry-sweep/sweep-password",
+            ),
+        ]);
+        let RuntimeSettings::Kubernetes(k) = runtime(&swept).unwrap() else {
+            panic!("not kubernetes");
+        };
+        assert_eq!(
+            k.builder.unwrap().sweep,
+            Some((
+                "ruum-sweep".to_owned(),
+                PathBuf::from("/run/ruum-registry-sweep/sweep-password")
+            ))
+        );
+        for half in [
+            ("RUUM_BUILD_SWEEP_USER", "ruum-sweep"),
+            ("RUUM_BUILD_SWEEP_PASSWORD_FILE", "/run/x"),
+        ] {
+            let mut one = full.clone();
+            one.push(half);
+            assert!(runtime(&one).is_err(), "{} alone", half.0);
+        }
         let mut small = full.clone();
         small.extend([
             ("RUUM_BUILD_CPU_MILLIS", "500"),

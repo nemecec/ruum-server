@@ -3964,6 +3964,110 @@ pub(crate) async fn rollback_watches_are_taken_fairly(h: &dyn Harness) {
     assert_eq!(later.len(), 4, "{later:?}");
 }
 
+/// The sweep of app images (card REG-CAP) reads which deployments of a tenant have an image
+/// and whether it must stay: the live release history (rollback targets), previews that have
+/// not ended, and deployments whose sandbox slot still counts as running. Ended rows that the
+/// sweep marked are left out; marks and reads stay in their tenant.
+pub(crate) async fn image_deployments_say_what_must_stay(h: &dyn Harness) {
+    let s = h.store();
+    let (a, ua) = h.tenant().await;
+    let (b, ub) = h.tenant().await;
+    let n = h.app_node(a, ua).await;
+    let c = ctx(a, ua);
+    s.insert_app(&c, app(n, &unique("images")))
+        .await
+        .unwrap()
+        .unwrap();
+    let digest = |i: u8| format!("sha256:{}", format!("{i:x}").repeat(64));
+    // A node22 deployment that takes `state` after it got the image `i`.
+    let made = |env: Environment, state: DeploymentState, i: Option<u8>| {
+        let c = c.clone();
+        async move {
+            let mut d = deployment(n, env, DeploymentState::Running);
+            d.manifest = Some(serde_json::json!({ "runtime": "node22" }));
+            let d = s.insert_deployment(&c, d).await.unwrap();
+            if let Some(i) = i {
+                assert!(s.set_image_digest(a, d.id, &digest(i)).await.unwrap());
+            }
+            if state != DeploymentState::Running {
+                assert!(s.set_deployment_state(a, d.id, state).await.unwrap());
+            }
+            d.id
+        }
+    };
+    let mut want = std::collections::HashMap::new();
+    for (env, state, keep) in [
+        (Environment::Preview, DeploymentState::Pending, true),
+        (Environment::Preview, DeploymentState::Running, true),
+        (Environment::Preview, DeploymentState::Ready, true),
+        (Environment::Preview, DeploymentState::Failed, false),
+        (Environment::Preview, DeploymentState::Expired, false),
+        (Environment::Preview, DeploymentState::Superseded, false),
+        (Environment::Live, DeploymentState::Running, true),
+    ] {
+        let i = want.len() as u8 + 1;
+        let id = made(env, state, Some(i)).await;
+        want.insert(id, (Some(digest(i)), keep, false));
+    }
+    // A node22 deployment that has no image yet is listed (it may still push one).
+    let bare = made(Environment::Preview, DeploymentState::Running, None).await;
+    want.insert(bare, (None, true, false));
+    // A static deployment without an image is not.
+    s.insert_deployment(
+        &c,
+        deployment(n, Environment::Preview, DeploymentState::Ready),
+    )
+    .await
+    .unwrap();
+    // An expired preview whose sandbox slot has a live start lease stays.
+    let slotted = made(Environment::Preview, DeploymentState::Expired, Some(9)).await;
+    let claim = SlotClaim {
+        pending: Uuid::now_v7(),
+        token: Uuid::now_v7(),
+        lease: std::time::Duration::from_secs(60),
+        replaces: None,
+        abandoned: None,
+    };
+    assert_eq!(
+        s.claim_sandbox_slot(a, slotted, Environment::Preview, claim)
+            .await
+            .unwrap(),
+        None
+    );
+    want.insert(slotted, (Some(digest(9)), true, false));
+    let read = |t: TenantId| async move {
+        s.image_deployments(t)
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|d| {
+                assert_eq!(d.app_node_id, n);
+                (d.id, (d.image_digest, d.keep, d.swept))
+            })
+            .collect::<std::collections::HashMap<_, _>>()
+    };
+    assert_eq!(read(a).await, want);
+    // Another tenant sees none of them and cannot mark them.
+    let other = h.app_node(b, ub).await;
+    s.insert_app(&ctx(b, ub), app(other, &unique("images")))
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(s.image_deployments(b).await.unwrap().is_empty());
+    let all: Vec<Uuid> = want.keys().copied().collect();
+    s.mark_images_swept(b, &all).await.unwrap();
+    assert_eq!(read(a).await, want);
+    // Marked rows that are not kept are left out; kept ones stay, marked.
+    s.mark_images_swept(a, &all).await.unwrap();
+    s.mark_images_swept(a, &[]).await.unwrap();
+    let kept: std::collections::HashMap<_, _> = want
+        .into_iter()
+        .filter(|(_, (_, keep, _))| *keep)
+        .map(|(id, (d, keep, _))| (id, (d, keep, true)))
+        .collect();
+    assert_eq!(read(a).await, kept);
+}
+
 pub(crate) async fn run_all(h: &dyn Harness) {
     tenant_slugs_span_tenants(h).await;
     apps_stay_in_their_tenant(h).await;
@@ -3981,6 +4085,7 @@ pub(crate) async fn run_all(h: &dyn Harness) {
     approvals_follow_their_rules(h).await;
     approvals_stay_in_their_tenant(h).await;
     image_digests_are_set_once_by_their_tenant(h).await;
+    image_deployments_say_what_must_stay(h).await;
     sandbox_slots_follow_their_rules(h).await;
     workspace_limits_count_only_their_tenant(h).await;
     sandbox_claims_take_their_place_with_the_claim(h).await;
