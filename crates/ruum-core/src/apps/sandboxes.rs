@@ -1244,6 +1244,73 @@ impl Inner {
     }
 }
 
+// ------------------------------------------------------------------- the tokens of runs
+
+/// The [`crate::runtime::RunTokens`] of the server (card RT-TOKEN): a new workload token of
+/// the issuer for a run of a deployment that serves, read from the store with the identity's
+/// tenant, app and deployment (the same rule as [`SandboxDirectory`]'s record: the
+/// deployment's environment is the identity's, it serves, and it runs in a sandbox). For any
+/// other identity (a retired or expired deployment, a deployment of another app, an unknown
+/// one) the answer is `Ok(None)`: no token. A store error is an error, so the driver decides
+/// nothing on it.
+pub struct ServingRunTokens {
+    store: Arc<dyn AppStore>,
+    issuer: Arc<crate::apps::workload_tokens::WorkloadTokenIssuer>,
+}
+
+impl ServingRunTokens {
+    pub fn new(
+        store: Arc<dyn AppStore>,
+        issuer: Arc<crate::apps::workload_tokens::WorkloadTokenIssuer>,
+    ) -> Self {
+        Self { store, issuer }
+    }
+
+    /// Whether the deployment of `identity` serves now (see the type docs).
+    async fn serves(&self, identity: &crate::runtime::WorkloadIdentity) -> Result<bool> {
+        let Some(app) = self.store.get_app(identity.tenant, identity.app).await? else {
+            return Ok(false);
+        };
+        let Some(dep) = self
+            .store
+            .get_deployment(identity.tenant, identity.app, identity.deployment)
+            .await?
+        else {
+            return Ok(false);
+        };
+        Ok(dep.tenant_id == identity.tenant
+            && dep.app_node_id == identity.app
+            && dep.environment == record_env_of(identity.environment)
+            && serving(&app, &dep, crate::now())
+            && is_sandbox(dep.manifest.as_ref()))
+    }
+}
+
+#[async_trait::async_trait]
+impl crate::runtime::RunTokens for ServingRunTokens {
+    async fn mint(
+        &self,
+        identity: &crate::runtime::WorkloadIdentity,
+    ) -> std::result::Result<Option<crate::runtime::SecretValue>, RuntimeError> {
+        let serves = self
+            .serves(identity)
+            .await
+            .map_err(|e| RuntimeError::Unavailable {
+                reason: format!("the deployment record cannot be read: {e}"),
+            })?;
+        if !serves {
+            tracing::info!(target: "ruum::runtime", tenant = %identity.tenant, deployment = %identity.deployment, "a run of a deployment that does not serve gets no new workload token");
+            return Ok(None);
+        }
+        self.issuer
+            .issue(identity)
+            .map(Some)
+            .map_err(|e| RuntimeError::Internal {
+                reason: format!("a workload token could not be made: {e}"),
+            })
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2767,5 +2834,98 @@ mod tests {
         ];
         let r = Replicas::new(stores, t, u, n).await;
         one_instance_across_replicas(r).await;
+    }
+
+    /// Card RT-TOKEN: the server's run tokens are fresh workload tokens of the issuer for a
+    /// deployment that serves, and nothing for any other identity (the renewal bound).
+    #[tokio::test]
+    async fn run_tokens_only_for_a_deployment_that_serves() {
+        use crate::apps::workload_tokens::WorkloadTokenIssuer;
+        use crate::runtime::RunTokens;
+        let w = world().await;
+        let (a, owner) = w.tenant_app("acme").await;
+        let (b, _) = w.tenant_app("beta").await;
+        let issuer = Arc::new(WorkloadTokenIssuer::generate("https://ruum.test"));
+        let tokens = ServingRunTokens::new(w.s.apps.store().clone(), issuer.clone());
+        let ready = w
+            .deployment(
+                &a,
+                owner,
+                RecordEnv::Preview,
+                DeploymentState::Ready,
+                "node22",
+            )
+            .await;
+        let id = identity_of(&ready);
+        let first = tokens
+            .mint(&id)
+            .await
+            .unwrap()
+            .expect("a serving preview gets a token");
+        let second = tokens
+            .mint(&id)
+            .await
+            .unwrap()
+            .expect("and a new one each time");
+        assert_ne!(first.expose(), second.expose(), "every mint is a new token");
+        let cred = issuer
+            .verify(first.expose(), false)
+            .expect("a valid workload token");
+        let wl = cred.workload();
+        assert_eq!(
+            (wl.tenant, wl.app, wl.deployment),
+            (id.tenant, id.app, id.deployment)
+        );
+        assert_eq!(wl.environment, AppEnv::Preview);
+        // Not for the other environment of the same deployment.
+        let live = WorkloadIdentity {
+            environment: Environment::Live,
+            ..id
+        };
+        assert!(tokens.mint(&live).await.unwrap().is_none());
+        // Not under another tenant or another app (the store reads filter by both).
+        let other_tenant = WorkloadIdentity {
+            tenant: b.tenant,
+            ..id
+        };
+        assert!(tokens.mint(&other_tenant).await.unwrap().is_none());
+        let other_app = WorkloadIdentity { app: b.app, ..id };
+        assert!(tokens.mint(&other_app).await.unwrap().is_none());
+        // Not for an unknown deployment.
+        let unknown = WorkloadIdentity {
+            deployment: Uuid::now_v7(),
+            ..id
+        };
+        assert!(tokens.mint(&unknown).await.unwrap().is_none());
+        // Not for a deployment that does not serve, nor for a static one.
+        for (state, runtime) in [
+            (DeploymentState::Expired, "node22"),
+            (DeploymentState::Failed, "node22"),
+            (DeploymentState::Ready, "static"),
+        ] {
+            let row = w
+                .deployment(&a, owner, RecordEnv::Preview, state, runtime)
+                .await;
+            assert!(
+                tokens.mint(&identity_of(&row)).await.unwrap().is_none(),
+                "{state:?} {runtime}"
+            );
+        }
+        // The app's live deployment gets a token; once another one is live, it gets none.
+        let old_live = w
+            .deployment(&a, owner, RecordEnv::Live, DeploymentState::Live, "node22")
+            .await;
+        let live_token = tokens.mint(&identity_of(&old_live)).await.unwrap();
+        assert!(live_token.is_some(), "the app's live deployment");
+        let new_live = w
+            .deployment(&a, owner, RecordEnv::Live, DeploymentState::Live, "node22")
+            .await;
+        let new_token = tokens.mint(&identity_of(&new_live)).await.unwrap();
+        assert!(new_token.is_some(), "the app's new live deployment");
+        let old_token = tokens.mint(&identity_of(&old_live)).await.unwrap();
+        assert!(
+            old_token.is_none(),
+            "a live deployment that the app no longer names"
+        );
     }
 }

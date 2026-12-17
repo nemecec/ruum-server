@@ -54,6 +54,8 @@
 //! [`TOKEN_FILE_ENV`] to that path (`contracts/apps/runtime.openapi.yaml`, "The app's
 //! credential"). The token is never an environment variable: [`RuntimeDriver::rotate_token`]
 //! rewrites the file in place, so a running process reads the new token at its next read.
+//! A driver with a [`RunTokens`] source gives each run a token made at its start and renews it
+//! while the run lives ([`run_tokens`], card RT-TOKEN).
 //!
 //! # Logs and privacy
 //!
@@ -75,6 +77,7 @@ pub mod memory;
 pub mod peers;
 pub mod program;
 pub mod redact;
+pub mod run_tokens;
 
 #[cfg(test)]
 mod tests;
@@ -82,6 +85,7 @@ mod tests;
 pub use builder::{BUILD_ROUTES, BuildInput, BuildLogLine, BuildOutput, Builder};
 pub use memory::{MemoryBuilder, MemoryDriver, MemoryRegistry};
 pub use peers::{MemoryPeerBook, PeerBook, PeerLookup, SandboxPeer};
+pub use run_tokens::{RunTokens, renewal_due};
 
 /// Where the driver mounts the workload token inside the sandbox
 /// (`contracts/apps/runtime.openapi.yaml`).

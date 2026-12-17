@@ -128,6 +128,10 @@ pub struct DockerConfig {
     /// supervisor redacts the app's output inside the sandbox. `None`: the app runs directly
     /// with its secret values in its environment (the laptop without the binary).
     pub supervisor: Option<PathBuf>,
+    /// How old a run's workload token is when the driver asks its token source for a new one
+    /// (card RT-TOKEN; `DockerDriver::set_run_tokens`). The default is
+    /// `ruum_core::runtime::run_tokens::RENEW_AFTER` (5 minutes); tests set less.
+    pub token_renew_after: Duration,
 }
 
 /// The default health check: busybox `wget` without a proxy, quiet, output discarded, a 2 s
@@ -181,6 +185,7 @@ impl DockerConfig {
             max_live_log_bytes: 64 * 1024 * 1024,
             max_tenant_live_log_bytes: 16 * 1024 * 1024,
             supervisor: None,
+            token_renew_after: ruum_core::runtime::run_tokens::RENEW_AFTER,
         }
     }
 

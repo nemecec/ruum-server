@@ -42,8 +42,11 @@
 //! last round started, and renews at most [`RENEW_PER_TENANT`] due instances of each tenant from
 //! a rotating cursor of that tenant (backlog S-61). So a tenant with many instances never delays
 //! another tenant's renewals beyond one round; only its own instances wait for a later round.
-//! Until I-4 wires a driver with real sandboxes, the server runs no renewal (the tests run it
-//! over the memory driver).
+//! The server does not run [`TokenRenewal`]: its Kubernetes driver gets each run's token from
+//! a [`crate::runtime::RunTokens`] source instead (card RT-TOKEN,
+//! [`crate::apps::sandboxes::ServingRunTokens`]), fresh at every launch and renewed through
+//! the sandbox supervisor's token requests, on whichever server process answers them. A list
+//! per process, as here, loses its instances when that process ends (a release).
 
 use crate::error::{Error, Result};
 use crate::ids::{NodeId, TenantId};

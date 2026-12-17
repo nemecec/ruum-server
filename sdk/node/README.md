@@ -175,6 +175,13 @@ const self = await (await runtimeFetch("/v1/self")).json(); // http://ruum.inter
 `ruum.internal` and its sub-domains, and refuse any other host before anything is sent.
 `runtimeFetch` does not follow redirects.
 
+**Read the token file at each use.** A workload token is valid for 15 minutes. The runtime
+writes a new token into the same file every 5 minutes while the app runs, and each start of
+the app (also after a scale to zero) gets a new token. So the token in the file is normally
+valid for 9 more minutes or longer. Never keep the token in a variable from the start of the
+app: after 15 minutes the runtime API refuses it with `401`. Without the SDK, read the file
+(`RUUM_TOKEN_FILE`) for each request, as `readWorkloadToken()` does.
+
 ## Logs (`@ruum/log`)
 
 ```js

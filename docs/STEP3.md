@@ -379,7 +379,10 @@ secret.
      refuses a second launch for that `uid` (the app, which can read the projected token, starts
      only after the supervisor's launch). `/v1/token` answers only the current workload token; the
      supervisor asks every 30 s, adds a new token to its redactors, then writes the token file
-     (`TOKEN_FILE`, a memory `emptyDir`, readable by the app).
+     (`TOKEN_FILE`, a memory `emptyDir`, readable by the app). The server makes the token of each
+     run at its launch, and a new one at a token request once the current one is 5 minutes old,
+     only for the launched pod of the live run of a deployment that serves (card RT-TOKEN,
+     backlog T-277: before it, a run woken after 15 minutes got the instance's expired token).
    - **The checks of the server**, for each request, all of them, before any value is read.
      Every request (a token renewal with a cached review too) is within the request bounds:
      per tenant 40 a second with a burst of 120, and all tenants together 400 a second with a
