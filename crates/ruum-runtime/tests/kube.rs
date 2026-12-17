@@ -3765,3 +3765,133 @@ async fn a_launch_waits_for_its_fresh_token() {
     assert_eq!(vec![token_of(&answer)], tokens.minted());
     d.stop(id.tenant, s.id).await.unwrap();
 }
+
+/// Gives `d` the same token source and clock as another driver (another server process).
+fn share_run_tokens(
+    d: &KubeDriver,
+    clock: &Arc<std::sync::atomic::AtomicI64>,
+    tokens: &Arc<ruum_core::runtime::run_tokens::TestRunTokens>,
+) {
+    assert!(d.set_run_tokens(tokens.clone()));
+    let c = clock.clone();
+    d.set_token_clock(Arc::new(move || c.load(Ordering::SeqCst)));
+}
+
+/// Card RT-TOKEN, Kimi review findings 1 and 2: the process that follows the run's log renews
+/// (it redacts the new token before the answer); another process renews only once the token is
+/// two intervals old (no follower renewed it). Requests at the same time renew once: every
+/// answer is the old token or the one that won, and the seal keeps the winner.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_follower_renews_and_another_process_only_late() {
+    let w = world(false).await;
+    let a = w.quiet_driver();
+    let (clock, tokens) = run_tokens(&a);
+    let id = identity();
+    let s = a.start(w.service(id, None)).await.unwrap();
+    let pod_n = ruum_runtime::kube::pod_name(s.id, 1);
+    assert_eq!(wait_launched(&w, &pod_n).await, 200);
+    // Another server process (the listener's driver from now on).
+    let b = w.quiet_driver();
+    share_run_tokens(&b, &clock, &tokens);
+    let (tok, ip) = w.pod_token(&pod_n);
+    let launched = token_of(&a.supervisor_token(&tok, ip).await.unwrap());
+    // Due (6 minutes): the other process answers the sealed token, the follower renews.
+    clock.fetch_add(6 * 60 * 1000, Ordering::SeqCst);
+    assert_eq!(
+        token_of(&b.supervisor_token(&tok, ip).await.unwrap()),
+        launched
+    );
+    assert_eq!(tokens.minted().len(), 1);
+    let renewed = token_of(&a.supervisor_token(&tok, ip).await.unwrap());
+    assert_ne!(renewed, launched);
+    assert_eq!(
+        token_of(&b.supervisor_token(&tok, ip).await.unwrap()),
+        renewed
+    );
+    // Two intervals old (the follower missed it, or there is none): the other process renews.
+    clock.fetch_add(11 * 60 * 1000, Ordering::SeqCst);
+    let late = token_of(&b.supervisor_token(&tok, ip).await.unwrap());
+    assert_ne!(late, renewed);
+    assert_eq!(tokens.minted().len(), 3);
+    // Eight requests at once on each process: one renewal wins.
+    clock.fetch_add(11 * 60 * 1000, Ordering::SeqCst);
+    for d in [a.clone(), b.clone()] {
+        let n = tokens.minted().len();
+        let mut tasks = Vec::new();
+        for _ in 0..8 {
+            let (d, tok) = (d.clone(), tok.clone());
+            tasks.push(tokio::spawn(async move {
+                token_of(&d.supervisor_token(&tok, ip).await.unwrap())
+            }));
+        }
+        let mut answers = Vec::new();
+        for t in tasks {
+            answers.push(t.await.unwrap());
+        }
+        let current = token_of(&a.supervisor_token(&tok, ip).await.unwrap());
+        let minted = tokens.minted();
+        assert!(minted.len() > n, "nothing renewed");
+        assert!(
+            answers
+                .iter()
+                .all(|t| *t == current || minted[..n].contains(t)),
+            "an answer that the seal does not keep"
+        );
+        assert_ne!(current, minted[n - 1], "the token did not change");
+        clock.fetch_add(11 * 60 * 1000, Ordering::SeqCst);
+    }
+    a.stop(id.tenant, s.id).await.unwrap();
+}
+
+/// The server's tokens over the real issuer and clock (card RT-TOKEN, Kimi finding 5): with a
+/// 3 s token life and a 1 s renewal, a sandbox several token lives old still holds a token that
+/// passes the runtime API's check (`WorkloadTokenIssuer::verify`, as the core's internal routes
+/// for the runtime API), at every supervisor ask.
+struct IssuerTokens(Arc<ruum_core::apps::workload_tokens::WorkloadTokenIssuer>);
+
+#[async_trait]
+impl ruum_core::runtime::RunTokens for IssuerTokens {
+    async fn mint(&self, identity: &WorkloadIdentity) -> Result<Option<SecretValue>, RuntimeError> {
+        self.0
+            .issue(identity)
+            .map(Some)
+            .map_err(|e| RuntimeError::Internal {
+                reason: e.to_string(),
+            })
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_sandbox_older_than_the_token_life_passes_the_runtime_api_check() {
+    let w = world(false).await;
+    let mut cfg = w.cfg.clone();
+    cfg.sweep_every = Duration::from_secs(3600);
+    cfg.token_renew_after = Duration::from_secs(1);
+    let d = Arc::new(KubeDriver::new(cfg, w.egress.clone(), Arc::new(MemoryUsage::new())).unwrap());
+    *w.listener.lock().unwrap() = Some(d.clone());
+    let issuer = Arc::new(
+        ruum_core::apps::workload_tokens::WorkloadTokenIssuer::generate("https://ruum.test")
+            .with_lifetime(Duration::from_secs(3)),
+    );
+    assert!(d.set_run_tokens(Arc::new(IssuerTokens(issuer.clone()))));
+    let id = identity();
+    let s = d.start(w.service(id, None)).await.unwrap();
+    let pod_n = ruum_runtime::kube::pod_name(s.id, 1);
+    assert_eq!(wait_launched(&w, &pod_n).await, 200);
+    let (tok, ip) = w.pod_token(&pod_n);
+    let until = Instant::now() + Duration::from_secs(8);
+    let mut distinct: Vec<String> = Vec::new();
+    while Instant::now() < until {
+        let token = token_of(&d.supervisor_token(&tok, ip).await.expect("the token"));
+        let cred = issuer
+            .verify(&token, false)
+            .unwrap_or_else(|e| panic!("the runtime API refuses the token: {e:?}"));
+        assert_eq!(cred.workload().deployment, id.deployment);
+        if distinct.last() != Some(&token) {
+            distinct.push(token);
+        }
+        tokio::time::sleep(Duration::from_millis(500)).await;
+    }
+    assert!(distinct.len() >= 4, "renewed {} times", distinct.len());
+    d.stop(id.tenant, s.id).await.unwrap();
+}
