@@ -45,8 +45,10 @@
 //! The server does not run [`TokenRenewal`]: its Kubernetes driver gets each run's token from
 //! a [`crate::runtime::RunTokens`] source instead (card RT-TOKEN,
 //! [`crate::apps::sandboxes::ServingRunTokens`]), fresh at every launch and renewed through
-//! the sandbox supervisor's token requests, on whichever server process answers them. A list
-//! per process, as here, loses its instances when that process ends (a release).
+//! the sandbox supervisor's token requests: by the process that follows the run's log after one
+//! interval, by any other process only after two (when no follower renewed it; the follower
+//! learns that token at its next sweep). A list per process, as here, loses its instances when
+//! that process ends (a release).
 
 use crate::error::{Error, Result};
 use crate::ids::{NodeId, TenantId};

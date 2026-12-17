@@ -3813,33 +3813,33 @@ async fn the_follower_renews_and_another_process_only_late() {
     let late = token_of(&b.supervisor_token(&tok, ip).await.unwrap());
     assert_ne!(late, renewed);
     assert_eq!(tokens.minted().len(), 3);
-    // Eight requests at once on each process: one renewal wins.
+    // Eight requests at once on each process, both processes together (two intervals old, so
+    // both may renew): one renewal wins.
     clock.fetch_add(11 * 60 * 1000, Ordering::SeqCst);
+    let n = tokens.minted().len();
+    let start = Arc::new(tokio::sync::Barrier::new(16));
+    let mut tasks = Vec::new();
     for d in [a.clone(), b.clone()] {
-        let n = tokens.minted().len();
-        let mut tasks = Vec::new();
         for _ in 0..8 {
-            let (d, tok) = (d.clone(), tok.clone());
+            let (d, tok, start) = (d.clone(), tok.clone(), start.clone());
             tasks.push(tokio::spawn(async move {
+                start.wait().await;
                 token_of(&d.supervisor_token(&tok, ip).await.unwrap())
             }));
         }
-        let mut answers = Vec::new();
-        for t in tasks {
-            answers.push(t.await.unwrap());
-        }
-        let current = token_of(&a.supervisor_token(&tok, ip).await.unwrap());
-        let minted = tokens.minted();
-        assert!(minted.len() > n, "nothing renewed");
-        assert!(
-            answers
-                .iter()
-                .all(|t| *t == current || minted[..n].contains(t)),
-            "an answer that the seal does not keep"
-        );
-        assert_ne!(current, minted[n - 1], "the token did not change");
-        clock.fetch_add(11 * 60 * 1000, Ordering::SeqCst);
     }
+    let mut answers = Vec::new();
+    for t in tasks {
+        answers.push(t.await.unwrap());
+    }
+    let current = token_of(&a.supervisor_token(&tok, ip).await.unwrap());
+    let minted = tokens.minted();
+    assert!(minted.len() > n, "nothing renewed");
+    assert!(minted[n..].contains(&current), "the seal keeps a new token");
+    assert!(
+        answers.iter().all(|t| *t == current || *t == minted[n - 1]),
+        "an answer that is neither the old token nor the winner"
+    );
     a.stop(id.tenant, s.id).await.unwrap();
 }
 

@@ -822,7 +822,9 @@ impl KubeDriver {
 
     /// Sets where runs get their workload tokens (card RT-TOKEN; `ruum_core::runtime::run_tokens`):
     /// each launch answers a freshly minted token, and a token request a new one once the
-    /// current one is [`RENEW_AFTER`] old. Once per driver: `false` when it was set before.
+    /// current one is [`KubeConfig::token_renew_after`] old, on the process that follows the
+    /// run's log (on another process only once it is twice that old). Once per driver: `false`
+    /// when it was set before.
     pub fn set_run_tokens(&self, tokens: Arc<dyn RunTokens>) -> bool {
         self.inner.run_tokens.set(tokens).is_ok()
     }

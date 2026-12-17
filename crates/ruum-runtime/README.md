@@ -163,8 +163,11 @@ they run with plain Docker; without an engine they fail when `CI` is set.
   at the wake before the container starts again, and a running service gets a new token once its
   token is `token_renew_after` old (5 minutes). A run that scaled to zero, ended or is being
   stopped gets none, and the source gives none for a deployment that no longer serves. The
-  Kubernetes driver (`KubeDriver::set_run_tokens`) makes the token at each launch and renews it
-  when the sandbox supervisor asks for the current token (every 30 s), on any server process.
+  Kubernetes driver (`KubeDriver::set_run_tokens`) makes the token at each launch (on any server
+  process) and renews it when the sandbox supervisor asks for the current token (every 30 s): the
+  process that follows the run's log renews once the token is `token_renew_after` old (it redacts
+  the new token first); another process only once it is twice that old (no follower renewed it,
+  for example after a release), and the follower, if any, learns that token at its next sweep.
 - The sandbox finds the shared containers by `/etc/hosts` (`ExtraHosts`: alias and the address
   the engine gave on the app network), not by Docker's embedded DNS: under runsc the sandbox
   cannot reach 127.0.0.11, so there an app resolves no other name (under runc the embedded DNS
