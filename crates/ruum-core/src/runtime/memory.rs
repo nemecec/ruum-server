@@ -28,10 +28,18 @@ use tokio::task::JoinHandle;
 pub const MAX_LOG_LINES: usize = 10_000;
 
 /// The images the in-memory builder made, one repository per tenant and app; the in-memory
-/// driver starts only these, and only for the same tenant and app.
+/// driver starts only these, and only for the same tenant and app. Each image keeps the tags it
+/// was pushed with (the deployments of its builds) and a size, so it also serves as the
+/// in-memory [`super::images::ImageRegistry`] (card REG-CAP).
 #[derive(Default)]
 pub struct MemoryRegistry {
-    images: Mutex<HashSet<(TenantId, NodeId, OciDigest)>>,
+    images: Mutex<HashMap<(TenantId, NodeId, OciDigest), MemImage>>,
+}
+
+#[derive(Clone, Default)]
+struct MemImage {
+    tags: std::collections::BTreeSet<String>,
+    size: u64,
 }
 
 impl MemoryRegistry {
@@ -39,18 +47,27 @@ impl MemoryRegistry {
         Arc::new(Self::default())
     }
 
-    /// Pushes the image to the repository of the identity's tenant and app.
+    /// Pushes the image to the repository of the identity's tenant and app, tagged with the
+    /// identity's deployment (as a builder does), with a size of zero.
     pub fn push(&self, identity: &WorkloadIdentity, digest: &OciDigest) {
-        self.images.lock().expect("registry lock").insert((
-            identity.tenant,
-            identity.app,
-            digest.clone(),
-        ));
+        self.push_sized(identity, digest, 0);
+    }
+
+    /// [`MemoryRegistry::push`] with the size of the image.
+    pub fn push_sized(&self, identity: &WorkloadIdentity, digest: &OciDigest, size: u64) {
+        let mut images = self.images.lock().expect("registry lock");
+        let image = images
+            .entry((identity.tenant, identity.app, digest.clone()))
+            .or_default();
+        image
+            .tags
+            .insert(super::images::image_tag(identity.deployment));
+        image.size = image.size.max(size);
     }
 
     /// True when the repository of the identity's tenant and app holds the image.
     pub fn contains(&self, identity: &WorkloadIdentity, digest: &OciDigest) -> bool {
-        self.images.lock().expect("registry lock").contains(&(
+        self.images.lock().expect("registry lock").contains_key(&(
             identity.tenant,
             identity.app,
             digest.clone(),
@@ -62,8 +79,117 @@ impl MemoryRegistry {
         self.images
             .lock()
             .expect("registry lock")
-            .iter()
+            .keys()
             .any(|(_, _, d)| d == digest)
+    }
+
+    /// Removes every tag of an image and keeps the image (an image pushed by digest only, as
+    /// builds did before card REG-CAP; tests).
+    pub fn untag(&self, repo: &super::images::ImageRepo, digest: &OciDigest) {
+        if let Some(image) = self.images.lock().expect("registry lock").get_mut(&(
+            repo.tenant,
+            repo.app,
+            digest.clone(),
+        )) {
+            image.tags.clear();
+        }
+    }
+
+    /// The images of every repository: `(repository, digest)` (tests).
+    pub fn all_images(&self) -> Vec<(super::images::ImageRepo, OciDigest)> {
+        self.images
+            .lock()
+            .expect("registry lock")
+            .keys()
+            .map(|(tenant, app, d)| {
+                (
+                    super::images::ImageRepo {
+                        tenant: *tenant,
+                        app: *app,
+                    },
+                    d.clone(),
+                )
+            })
+            .collect()
+    }
+
+    fn stored(
+        digest: &OciDigest,
+        tag: Option<String>,
+        image: &MemImage,
+    ) -> super::images::StoredImage {
+        // One blob of the image's size, named after the manifest (an in-memory image has no
+        // layers of its own).
+        super::images::StoredImage {
+            digest: digest.clone(),
+            tag,
+            manifest_size: 0,
+            blobs: vec![super::images::ImageBlob {
+                digest: digest.clone(),
+                size: image.size.max(1),
+            }],
+        }
+    }
+}
+
+#[async_trait]
+impl super::images::ImageRegistry for MemoryRegistry {
+    fn name(&self) -> &str {
+        "memory"
+    }
+
+    async fn repositories(&self) -> Result<Vec<super::images::ImageRepo>, RuntimeError> {
+        let images = self.images.lock().expect("registry lock");
+        let repos: HashSet<super::images::ImageRepo> = images
+            .keys()
+            .map(|(tenant, app, _)| super::images::ImageRepo {
+                tenant: *tenant,
+                app: *app,
+            })
+            .collect();
+        Ok(repos.into_iter().collect())
+    }
+
+    async fn tagged(
+        &self,
+        repo: super::images::ImageRepo,
+    ) -> Result<Vec<super::images::StoredImage>, RuntimeError> {
+        let images = self.images.lock().expect("registry lock");
+        Ok(images
+            .iter()
+            .filter(|((t, a, _), _)| *t == repo.tenant && *a == repo.app)
+            .flat_map(|((_, _, d), image)| {
+                image
+                    .tags
+                    .iter()
+                    .map(|tag| Self::stored(d, Some(tag.clone()), image))
+                    .collect::<Vec<_>>()
+            })
+            .collect())
+    }
+
+    async fn image(
+        &self,
+        repo: super::images::ImageRepo,
+        digest: &OciDigest,
+    ) -> Result<Option<super::images::StoredImage>, RuntimeError> {
+        let images = self.images.lock().expect("registry lock");
+        Ok(images
+            .get(&(repo.tenant, repo.app, digest.clone()))
+            .map(|image| Self::stored(digest, None, image)))
+    }
+
+    async fn delete(
+        &self,
+        repo: super::images::ImageRepo,
+        digest: &OciDigest,
+    ) -> Result<bool, RuntimeError> {
+        Ok(self
+            .images
+            .lock()
+            .expect("registry lock")
+            .remove(&(repo.tenant, repo.app, digest.clone()))
+            .is_some())
     }
 }
 
@@ -209,7 +335,8 @@ impl Builder for MemoryBuilder {
             });
         }
         let digest = OciDigest::of(&input.archive);
-        self.registry.push(&input.identity, &digest);
+        self.registry
+            .push_sized(&input.identity, &digest, input.archive.len() as u64);
         logs.push(line(format!("image {digest}")));
         Ok(BuildOutput {
             image: ImageRef::Oci(digest),

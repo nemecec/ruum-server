@@ -932,9 +932,12 @@ chart values `registry.enabled`, `runtime.builder` and `runtime.registry`):
 - **The cluster registry** (`charts/platform` `registry.yaml`, value `registry.enabled`): zot by
   digest in `ruum-registry`, a local-path volume, the fixed Service address `10.96.0.50:5000`.
   Users from the Secret `ruum-registry/ruum-registry-auth` (`k8s/apply.sh`, bcrypt): `ruum-pull`
-  reads (the nodes), `ruum-push` reads and creates (the builder); no anonymous access. Garbage
-  collection removes blobs that no manifest names after a day; manifests stay (backlog I613-4):
-  the retention policy `deleteUntagged: false` for every repository keeps them. Without it zot
+  reads (the nodes), `ruum-push` reads and creates (the builder), `ruum-sweep` reads and deletes
+  app images (`ruum/**`) and nothing else (the platform's sweep, card REG-CAP, `docs/STEP3.md`
+  "App images: sweep, quota, erasure"); no anonymous access. Garbage collection removes blobs
+  that no manifest names after a day. zot itself never deletes a manifest: the retention policy
+  `deleteUntagged: false` for every repository keeps them, and only the platform's sweep deletes
+  the images that no deployment can still run or roll back to. Without it zot
   deletes every manifest without a tag a day after its push, and app images are pushed by digest
   only: from 2026-12-02 to card APPS-STG staging lost every app image and, again and again, the
   node22 base image, and each sandbox start failed with `image_not_found` (gateway 502). A
@@ -948,6 +951,15 @@ chart values `registry.enabled`, `runtime.builder` and `runtime.registry`):
   enforces restricted. `ops/netpol-probe.sh` checks that an unknown pod on every node, the edge
   and a sandbox cannot reach it, that ruum-server and every node's containerd can, that a
   host-network pod is refused and that no other namespace enforces less than restricted.
+- **The sweep and the quota of app images** (card REG-CAP): ruum-server turns node22
+  deployments on only with the sweep user (`RUUM_BUILD_SWEEP_USER`, the password file from the
+  Secret `ruum/ruum-registry-sweep`, mounted as optional). **The person, once, before the first
+  release with REG-CAP:** run `deploy/staging/secrets-init.sh` (it adds
+  `STG_REGISTRY_SWEEP_PASSWORD`) and `deploy/staging/secrets-push.sh platform`; the platform step
+  then adds the user to the registry's htpasswd and restarts the registry. Until then the server
+  starts with node22 deployments off and logs an error that names the two settings. An erasure
+  request: `ruum-server registry-sweep [<tenant>]` in a server pod deletes the images now
+  (`docs/STEP3.md`).
 - **The containerd mirror** (`talos/registry-mirror.yaml.tmpl`, in `config_patches` of
   `tofu/cluster/talos.tf` with the sensitive variable `registry_pull_password` from
   `STG_REGISTRY_PULL_PASSWORD`): the image name `registry.ruum.internal:5000` goes to

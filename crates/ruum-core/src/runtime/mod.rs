@@ -71,6 +71,7 @@
 
 pub mod builder;
 pub mod conformance;
+pub mod images;
 pub mod memory;
 pub mod peers;
 pub mod program;
@@ -80,6 +81,7 @@ pub mod redact;
 mod tests;
 
 pub use builder::{BUILD_ROUTES, BuildInput, BuildLogLine, BuildOutput, Builder};
+pub use images::{ImageRegistry, ImageRepo, StoredImage};
 pub use memory::{MemoryBuilder, MemoryDriver, MemoryRegistry};
 pub use peers::{MemoryPeerBook, PeerBook, PeerLookup, SandboxPeer};
 

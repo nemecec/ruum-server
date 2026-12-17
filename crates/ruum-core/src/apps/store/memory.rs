@@ -22,6 +22,8 @@ struct Inner {
     approvals: HashMap<(TenantId, Uuid), ApprovalRow>,
     /// What [`MemoryAppStore::set_storage_usage`] stored (tests).
     storage: HashMap<TenantId, StorageUsage>,
+    /// The deployments whose images the sweep deleted (`app_deployments.image_swept_at`).
+    images_swept: std::collections::HashSet<(TenantId, Uuid)>,
     /// The cursors of the purges of static sites (`app_purge_progress`).
     purge_cursors: HashMap<(TenantId, NodeId), Uuid>,
     /// The binding rows (card B-1), in ID order per tenant.
@@ -1810,6 +1812,62 @@ impl AppStore for MemoryAppStore {
             .collect();
         self.read_rows(rows.len()).await;
         Ok(rows)
+    }
+
+    async fn image_deployments(&self, tenant: TenantId) -> Result<Vec<ImageDeployment>> {
+        let now = std::time::Instant::now();
+        let rows: Vec<ImageDeployment> = {
+            let st = self.st();
+            st.deployments
+                .values()
+                .filter(|d| d.tenant_id == tenant)
+                .filter(|d| {
+                    d.image_digest.is_some()
+                        || d.manifest
+                            .as_ref()
+                            .is_some_and(crate::apps::deployments::node22::is_server)
+                })
+                .map(|d| {
+                    let running_slot = st
+                        .sandbox_slots
+                        .iter()
+                        .any(|((t, id, _), slot)| *t == tenant && *id == d.id && slot.running(now));
+                    let keep = (d.environment == Environment::Live
+                        && (d.version_id.is_some()
+                            || matches!(
+                                d.state,
+                                DeploymentState::Pending | DeploymentState::Running
+                            )))
+                        || matches!(
+                            d.state,
+                            DeploymentState::Pending
+                                | DeploymentState::Running
+                                | DeploymentState::Ready
+                        )
+                        || running_slot;
+                    ImageDeployment {
+                        id: d.id,
+                        app_node_id: d.app_node_id,
+                        image_digest: d.image_digest.clone(),
+                        keep,
+                        swept: st.images_swept.contains(&(tenant, d.id)),
+                    }
+                })
+                .filter(|d| d.keep || !d.swept)
+                .collect()
+        };
+        self.read_rows(rows.len()).await;
+        Ok(rows)
+    }
+
+    async fn mark_images_swept(&self, tenant: TenantId, ids: &[Uuid]) -> Result<()> {
+        let mut st = self.st();
+        for id in ids {
+            if st.deployments.contains_key(&(tenant, *id)) {
+                st.images_swept.insert((tenant, *id));
+            }
+        }
+        Ok(())
     }
 
     async fn app_deployment_ids_after(

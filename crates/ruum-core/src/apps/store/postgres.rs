@@ -2706,6 +2706,58 @@ impl AppStore for PgAppStore {
             .collect()
     }
 
+    async fn image_deployments(&self, tenant: TenantId) -> Result<Vec<ImageDeployment>> {
+        // Card REG-CAP. One read of the tenant's rows (`app_deployments` by its primary key's
+        // tenant prefix) with the slot of each row (primary key of `sandbox_slots`). The
+        // database clock decides whether a slot still runs, as for the workspace limit.
+        let mut tx = begin_tenant(&self.pool, tenant).await?;
+        let rows = sqlx::query(
+            "select id, app_node_id, image_digest, keep, image_swept_at is not null as swept \
+             from (select d.id, d.app_node_id, d.image_digest, d.image_swept_at, \
+              ((d.environment = 'live' and (d.version_id is not null \
+                 or d.state in ('pending', 'running'))) \
+               or d.state in ('pending', 'running', 'ready') \
+               or exists (select 1 from sandbox_slots s where s.tenant_id = d.tenant_id \
+                 and s.deployment_id = d.id and (s.active_until > now() \
+                 or (s.pending_id is not null and s.lease_until > now())))) as keep \
+              from app_deployments d where d.tenant_id = $1 \
+              and (d.image_digest is not null or d.manifest->>'runtime' = 'node22')) r \
+             where keep or image_swept_at is null",
+        )
+        .bind(tenant)
+        .fetch_all(&mut *tx)
+        .await?;
+        tx.commit().await?;
+        rows.iter()
+            .map(|r| {
+                Ok(ImageDeployment {
+                    id: r.try_get("id")?,
+                    app_node_id: r.try_get("app_node_id")?,
+                    image_digest: r.try_get("image_digest")?,
+                    keep: r.try_get("keep")?,
+                    swept: r.try_get("swept")?,
+                })
+            })
+            .collect()
+    }
+
+    async fn mark_images_swept(&self, tenant: TenantId, ids: &[Uuid]) -> Result<()> {
+        if ids.is_empty() {
+            return Ok(());
+        }
+        let mut tx = begin_tenant(&self.pool, tenant).await?;
+        sqlx::query(
+            "update app_deployments set image_swept_at = now() \
+             where tenant_id = $1 and id = any($2) and image_swept_at is null",
+        )
+        .bind(tenant)
+        .bind(ids)
+        .execute(&mut *tx)
+        .await?;
+        tx.commit().await?;
+        Ok(())
+    }
+
     async fn app_deployment_ids_after(
         &self,
         tenant: TenantId,

@@ -57,6 +57,7 @@ pub mod builder;
 mod config;
 mod driver;
 mod egress;
+pub mod images;
 pub mod kube;
 mod logs;
 

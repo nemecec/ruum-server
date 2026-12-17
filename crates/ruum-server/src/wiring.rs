@@ -400,7 +400,24 @@ pub fn install_apps(
     if let Some(k) = kube {
         // node22 deployments (card I6-13): only with the Kubernetes builder, whose images the
         // driver runs from the same registry.
-        if let Some(b) = BUILDER.get() {
+        // The quota, the sweep and the erasure of app images (card REG-CAP) come first:
+        // without them node22 deployments stay off (fail closed: unbounded images would fill
+        // the registry for every tenant).
+        let builder = BUILDER.get().filter(|b| {
+            if b.images.is_none() {
+                tracing::error!(
+                    "node22 deployments stay off: RUUM_BUILD_SWEEP_USER and RUUM_BUILD_SWEEP_PASSWORD_FILE are not set (card REG-CAP, the sweep and the quota of app images)"
+                );
+            }
+            b.images.is_some()
+        });
+        if let Some(b) = builder {
+            if let Some(images) = &b.images {
+                services.apps.set_image_registry(
+                    images.clone(),
+                    ruum_core::apps::image_gc::ImageRoom::default(),
+                );
+            }
             services
                 .apps
                 .set_node22(ruum_core::apps::deployments::node22::Node22 {
@@ -627,11 +644,41 @@ pub fn kube_driver(
             )
             .map_err(|e| anyhow::anyhow!("the Kubernetes builder: {e}"))?,
         );
+        // The registry user of the sweep of app images (card REG-CAP): read and delete of app
+        // images only. Without it node22 deployments stay off (see `install_apps`).
+        // A missing password file (the chart mounts its Secret as optional) keeps node22 off
+        // too; any other read error stops the start.
+        let images = match &b.sweep {
+            Some((user, file)) => match std::fs::read_to_string(file) {
+                Ok(password) => {
+                    let password =
+                        SecretValue::new(password.trim_end_matches(['\r', '\n']).to_owned());
+                    Some(Arc::new(
+                        ruum_runtime::images::RegistryImages::new(&b.registry_url, user, password)
+                            .map_err(|e| anyhow::anyhow!("the registry of app images: {e}"))?,
+                    ))
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                    tracing::error!(
+                        file = %file.display(),
+                        "the password file of the sweep of app images is missing"
+                    );
+                    None
+                }
+                Err(e) => {
+                    return Err(
+                        anyhow::Error::new(e).context(format!("cannot read {}", file.display()))
+                    );
+                }
+            },
+            None => None,
+        };
         let _ = BUILDER.set(BuildChannel {
             builder,
             listen: b.channel_listen,
             tls: crate::supervisor::tls_acceptor(&identity)?,
             node22: b.node22(),
+            images,
         });
     }
     // The supervisor listener of this process serves this driver (main.rs starts it).
@@ -662,6 +709,9 @@ pub struct BuildChannel {
     pub tls: tokio_rustls::TlsAcceptor,
     /// The settings of node22 deployments with this builder (the build pod's CPU and memory).
     pub node22: ruum_core::apps::deployments::node22::Node22Settings,
+    /// The app images of the registry for their sweep, quota and erasure (card REG-CAP);
+    /// `None` without `RUUM_BUILD_SWEEP_USER`.
+    pub images: Option<Arc<ruum_runtime::images::RegistryImages>>,
 }
 
 /// Set once by [`kube_driver`] with `RUUM_BUILDER=kubernetes`; `main` serves

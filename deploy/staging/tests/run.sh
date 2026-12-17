@@ -1091,6 +1091,14 @@ FK
   [[ "$(grep -c 'while read -r node .* <&3; do' "$np")" == 2 && "$(grep -c 'done 3<<<"$nodes_snap"' "$np")" == 2 ]] && grep -qF 'probed $probed of' "$np" &&
     ok "netpol-probe.sh reads the node list on fd 3 and checks that every node was probed" || bad "netpol-probe.sh may stop after the first node (kubectl run -i reads stdin)"
   grep -qF "$(sed -n 's/^NODE22_BASE=//p' "$np")" "$STG/README.md" && ok "the netpol probe pulls the base image of README node22 step 5" || bad "NODE22_BASE of netpol-probe.sh differs from the README's base image"
+  # Card REG-CAP: apply.sh adds the sweep user to the registry's htpasswd (also to a Secret made
+  # before the card), restarts a running registry then, and gives only the server its password.
+  grep -qF 'htpasswd -nbB -C 10 ruum-sweep "$STG_REGISTRY_SWEEP_PASSWORD"' "$STG/k8s/apply.sh" &&
+    grep -qF "! grep -q '^ruum-sweep:' <<<\"\$htpasswd_now\"" "$STG/k8s/apply.sh" &&
+    grep -qF 'rollout restart deployment/ruum-registry' "$STG/k8s/apply.sh" &&
+    grep -qF "printf 'sweep-password=%s\\n' \"\$STG_REGISTRY_SWEEP_PASSWORD\" | secret ruum ruum-registry-sweep" "$STG/k8s/apply.sh" &&
+    ok "apply.sh makes the sweep user of the registry and its Secret ruum/ruum-registry-sweep (REG-CAP)" ||
+    bad "apply.sh does not make the sweep user of the registry (REG-CAP)"
   grep -qF 'jq -ce -f "$HERE/registry-node-sources.jq"' "$STG/k8s/apply.sh" && grep -qF 'nodeSources: {{ requiredEnv "REGISTRY_NODE_SOURCES" }}' "$STG/k8s/helmfile.yaml.gotmpl" &&
     ok "the platform step derives the node sources (apply.sh) and the platform release requires them (helmfile)" || bad "the node sources are not derived in apply.sh or not required in the helmfile"
   grep -qF 'clusterIP: 10.96.0.50' "$TMP/registry.yaml" && grep -qF '"anonymousPolicy": []' "$TMP/registry.yaml" &&
@@ -1105,6 +1113,26 @@ FK
   jq -e '.storage.gc == true and .storage.retention.policies == [{"repositories": ["**"], "deleteReferrers": false, "deleteUntagged": false}]' "$TMP/zot.json" >/dev/null 2>&1 &&
     ok "the registry keeps manifests without a tag (one retention policy for every repository, deleteUntagged false; the blob GC stays on)" ||
     bad "the registry's config is not JSON or its garbage collection may delete untagged manifests (app images by digest)"
+  # Card REG-CAP: app images (ruum/**) have their own rules (zot takes the longest pattern): the
+  # sweep user may read and delete them and nothing else; it has no right on other repositories
+  # (base images), and no user but the sweep may delete or update anything.
+  jq -e '.http.accessControl.repositories as $r
+    | ($r | keys | sort) == ["**", "ruum/**"]
+    and $r["ruum/**"].anonymousPolicy == [] and $r["**"].anonymousPolicy == []
+    and $r["ruum/**"].policies == [
+      {"users": ["ruum-pull"], "actions": ["read"]},
+      {"users": ["ruum-push"], "actions": ["read", "create"]},
+      {"users": ["ruum-sweep"], "actions": ["read", "delete"]}]
+    and $r["**"].policies == [
+      {"users": ["ruum-pull"], "actions": ["read"]},
+      {"users": ["ruum-push"], "actions": ["read", "create"]}]
+    and ([.. | objects | select(has("defaultPolicy") or has("adminPolicy"))] == [])' "$TMP/zot.json" >/dev/null 2>&1 &&
+    ok "the registry: the sweep user reads and deletes app images (ruum/**) only; pull and push keep their rights; no default or admin policy (REG-CAP)" ||
+    bad "the registry's access rules for the sweep of app images differ (REG-CAP)"
+  # The same config against a real zot (tests/registry-e2e.sh, run by hand or on the build server:
+  # it needs cargo) reads the config from the chart the same way.
+  bash -n "$HERE/registry-e2e.sh" && grep -qF "sed -n '/^  config.json: |\$/,/^---\$/p'" "$HERE/registry-e2e.sh" &&
+    ok "registry-e2e.sh parses and reads the chart's registry config (REG-CAP)" || bad "registry-e2e.sh (REG-CAP)"
   # The config file is mounted by subPath, which a running pod never sees change: its hash is in
   # the pod template, so a change of the file rolls the registry.
   h1="$(grep -E '^ +ruum.space/config: ' "$TMP/registry.yaml")"
@@ -1386,12 +1414,25 @@ YAML
   grep -qF '{ name: RUUM_BUILDER, value: kubernetes }' "$TMP/srv-builder.yaml" && grep -qF 'secretName: ruum-registry-push' "$TMP/srv-builder.yaml" &&
     grep -qF '{ name: RUUM_BUILD_CHANNEL_LISTEN, value: "0.0.0.0:8092" }' "$TMP/srv-builder.yaml" &&
     ok "with the builder the server gets RUUM_BUILDER, the channel and the push password file" || bad "the builder settings do not reach the server"
+  # Card REG-CAP: the sweep of app images: its own user and password file (an optional Secret:
+  # without it the server keeps node22 off instead of failing to start).
+  grep -qF '{ name: RUUM_BUILD_SWEEP_USER, value: ruum-sweep }' "$TMP/srv-builder.yaml" &&
+    grep -qF '{ name: RUUM_BUILD_SWEEP_PASSWORD_FILE, value: /var/run/secrets/ruum-registry-sweep/sweep-password }' "$TMP/srv-builder.yaml" &&
+    grep -qF '{ name: registry-sweep, mountPath: /var/run/secrets/ruum-registry-sweep, readOnly: true }' "$TMP/srv-builder.yaml" &&
+    grep -qF 'secret: { secretName: ruum-registry-sweep, items: [{ key: sweep-password, path: sweep-password }], defaultMode: 0440, optional: true }' "$TMP/srv-builder.yaml" &&
+    ok "with the builder the server gets the sweep user and its password file (REG-CAP)" || bad "the sweep settings of app images do not reach the server (REG-CAP)"
+  # Only the server holds the sweep password: no other workload mounts it.
+  [[ "$(grep -c 'ruum-registry-sweep' "$TMP/ruum-builder.yaml")" == "$(grep -c 'ruum-registry-sweep' "$TMP/srv-builder.yaml")" ]] &&
+    ok "only the server mounts the sweep password (REG-CAP)" || bad "another workload of charts/ruum names ruum-registry-sweep (REG-CAP)"
   # The build pod's CPU and memory (requests = limits) fit staging's nodes (2026-12-01: a 1000m
   # build never fit a cx23 node); out of the server's bounds the chart refuses them.
   grep -qF '{ name: RUUM_BUILD_CPU_MILLIS, value: "500" }' "$TMP/srv-builder.yaml" && grep -qF '{ name: RUUM_BUILD_MEMORY_MIB, value: "768" }' "$TMP/srv-builder.yaml" &&
     ok "the build pod's CPU and memory reach the server (500m, 768 MiB)" || bad "RUUM_BUILD_CPU_MILLIS or RUUM_BUILD_MEMORY_MIB do not reach the server"
   expect 0 "render charts/ruum with a larger build pod" helm template ruum "$STG/charts/ruum" "${A[@]}" "${KD[@]}" --set runtime.buildCpuMillis=1500 --set runtime.buildMemoryMib=2048
-  doc_of "$TMP/out" Deployment ruum-server | grep -qF '{ name: RUUM_BUILD_CPU_MILLIS, value: "1500" }' && ok "runtime.buildCpuMillis sets RUUM_BUILD_CPU_MILLIS" || bad "runtime.buildCpuMillis does not reach the server"
+  # Through a file: grep -q stops reading early, and the SIGPIPE of doc_of fails the pipe under
+  # pipefail once the Deployment is larger than the pipe buffer.
+  doc_of "$TMP/out" Deployment ruum-server >"$TMP/srv-large-build.yaml"
+  grep -qF '{ name: RUUM_BUILD_CPU_MILLIS, value: "1500" }' "$TMP/srv-large-build.yaml" && ok "runtime.buildCpuMillis sets RUUM_BUILD_CPU_MILLIS" || bad "runtime.buildCpuMillis does not reach the server"
   expect 1 "charts/ruum refuses a build pod under 100m" helm template ruum "$STG/charts/ruum" "${A[@]}" "${KD[@]}" --set runtime.buildCpuMillis=50
   expect 1 "charts/ruum refuses a build pod over 16000m" helm template ruum "$STG/charts/ruum" "${A[@]}" "${KD[@]}" --set runtime.buildCpuMillis=16001
   expect 1 "charts/ruum refuses a build pod under 256 MiB" helm template ruum "$STG/charts/ruum" "${A[@]}" "${KD[@]}" --set runtime.buildMemoryMib=128
@@ -1399,7 +1440,8 @@ YAML
   # Decision 0008-5: the builder is on by default with the driver; runtime.builder=false turns it off.
   grep -qF '{ name: RUUM_BUILDER, value: kubernetes }' "$TMP/srv-apps.yaml" && ok "the builder is on by default with the driver (decision 0008-5)" || bad "the builder is not on by default"
   expect 0 "render charts/ruum with the builder off" helm template ruum "$STG/charts/ruum" "${A[@]}" "${KD[@]}" --set runtime.builder=false
-  doc_of "$TMP/out" Deployment ruum-server | grep -qE 'RUUM_BUILDER|ruum-registry-push|RUUM_BUILD_CHANNEL' && bad "runtime.builder=false still renders the builder" || ok "runtime.builder=false renders no builder, channel or push password (going back)"
+  doc_of "$TMP/out" Deployment ruum-server >"$TMP/srv-no-builder.yaml"
+  grep -qE 'RUUM_BUILDER|ruum-registry-push|ruum-registry-sweep|RUUM_BUILD_CHANNEL' "$TMP/srv-no-builder.yaml" && bad "runtime.builder=false still renders the builder" || ok "runtime.builder=false renders no builder, channel or push password (going back)"
   expect 0 "the server env with the builder is what the server reads" bash "$HERE/server-env.sh" "$TMP/ruum-builder.yaml"
   expect 1 "charts/ruum refuses the driver off with the default builder on (going back turns off both)" helm template ruum "$STG/charts/ruum" "${A[@]}" --set runtime.kubernetes=false
   expect 0 "render charts/ruum with the driver off" helm template ruum "$STG/charts/ruum" "${A[@]}" --set runtime.kubernetes=false --set runtime.builder=false
@@ -2795,7 +2837,7 @@ expect 1 "ghcr_revision refuses a config that does not match its digest" ghcr_tr
 cp "$TMP/cfg.json" "$srv/v2_${gimg//\//_}_blobs_$cfgd"
 cp "$TMP/man.json" "$srv/v2_${gimg//\//_}_manifests_$idxd"
 expect 1 "ghcr_revision refuses a manifest that does not match its digest" ghcr_try ghcr_revision "ghcr.io/$gimg@$idxd"
-for n in STG_PG_RUUM_GATEWAY_PASSWORD STG_GATEWAY_TOKEN_KEY STG_EGRESS_CONTROL_TOKEN; do
+for n in STG_PG_RUUM_GATEWAY_PASSWORD STG_GATEWAY_TOKEN_KEY STG_EGRESS_CONTROL_TOKEN STG_REGISTRY_SWEEP_PASSWORD; do
   grep -qF "add $n " "$STG/secrets-init.sh" && grep -qx "$n" <<<"$(bash "$STG/secrets-push.sh" --list)" || bad "$n is not generated by secrets-init.sh and sent by secrets-push.sh"
 done
 # The KEK of the tenant keys (staging 2026-12-02): generated once, sent, required, and written by

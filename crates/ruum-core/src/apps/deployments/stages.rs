@@ -174,6 +174,33 @@ fn build_slots_busy(limit: u32, waiting: bool) -> StageError {
 
 /// The error of a stage whose build slot was lost (its lease ran out: the store was out of
 /// reach, card LIM-1).
+/// The stage error of a refused image room (card REG-CAP): the code, hint and details of the
+/// direct answer.
+fn image_room_error(err: crate::error::Error) -> StageError {
+    match err {
+        crate::error::Error::Api(a) => {
+            let reason = match (a.code, a.details.as_deref().and_then(|d| d.get("reason"))) {
+                (ErrorCode::QuotaExceeded, _) => "quota_exceeded",
+                (_, Some(r)) if r == "registry_full" => "registry_full",
+                _ => "registry_unavailable",
+            };
+            let mut e = StageError::new("build", reason, a.message.clone());
+            e.code = a.code;
+            e.hint = a.hint.clone();
+            e.details = a.details.as_deref().cloned().unwrap_or(Value::Null);
+            e
+        }
+        other => {
+            tracing::warn!(error = %other, "the room for an app image could not be checked");
+            StageError::new(
+                "build",
+                "registry_unavailable",
+                "the room for the app image could not be checked",
+            )
+        }
+    }
+}
+
 fn build_slot_lost(stage: &'static str) -> StageError {
     StageError::new(
         stage,
@@ -686,6 +713,11 @@ impl AppService {
             .wait_build_slot(ctx, run)
             .await
             .map_err(|e| Box::new((e, None)))?;
+        // The room for its image (card REG-CAP), checked again now that the build holds a
+        // slot: the check before the `202` may be minutes old.
+        self.check_image_room(tenant)
+            .await
+            .map_err(|err| Box::new((image_room_error(err), None)))?;
         // build: the archive as uploaded, no secret and no binding (the builder's input has
         // no field for them).
         set(&mut run.stages, "build", "running", None);

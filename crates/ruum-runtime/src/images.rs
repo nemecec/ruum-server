@@ -1,0 +1,378 @@
+//! The app images of the cluster registry for the platform's sweep (card REG-CAP): the real
+//! [`ImageRegistry`] over the OCI distribution API.
+//!
+//! It talks to one registry (the configured URL; no redirect is followed, no proxy) as a user
+//! of its own, which the registry lets read and delete app images (`ruum/**`) and nothing else:
+//! no push, no base images (`charts/platform/templates/registry.yaml`). The credential goes as
+//! HTTP basic auth (the zot registry's htpasswd) to that registry only.
+//!
+//! - [`ImageRegistry::repositories`] pages through `/v2/_catalog` and keeps the names of app
+//!   repositories ([`ImageRepo::parse`]); other names are skipped.
+//! - [`ImageRegistry::tagged`] pages through `/v2/<repo>/tags/list` and reads each tag's
+//!   manifest. A tag outside the OCI grammar is skipped (it never reaches a URL).
+//! - [`ImageRegistry::image`] reads a manifest by digest and checks the body against it.
+//! - [`ImageRegistry::delete`] deletes a manifest by digest (`DELETE` by tag would only untag).
+//!
+//! Every answer is read under a cap. A manifest is immutable under its digest, and a tag is
+//! never moved (the push user may create, not update), so the parsed manifests are cached
+//! ([`CACHE_ENTRIES`], cleared when full): a measure of all tenants reads each manifest once.
+
+use crate::builder::registry::{DOCKER_LIST, DOCKER_MANIFEST, OCI_INDEX, OCI_MANIFEST};
+use async_trait::async_trait;
+use bytes::Bytes;
+use ruum_core::runtime::images::{ImageBlob, ImageRegistry, ImageRepo, StoredImage};
+use ruum_core::runtime::{OciDigest, RuntimeError, SecretValue};
+use std::collections::HashMap;
+use std::sync::Mutex;
+use std::time::Duration;
+
+/// The page size of the catalog and of tag lists.
+pub const PAGE: usize = 1000;
+
+/// The most pages one listing reads (a million names).
+pub const MAX_PAGES: usize = 1000;
+
+/// The largest list page the client reads.
+pub const MAX_LIST_BYTES: usize = 2 * 1024 * 1024;
+
+/// The largest manifest the client reads.
+pub const MAX_MANIFEST_BYTES: usize = 4 * 1024 * 1024;
+
+/// The most parsed manifests the client keeps.
+pub const CACHE_ENTRIES: usize = 16 * 1024;
+
+fn unavailable(what: &str, e: impl std::fmt::Display) -> RuntimeError {
+    RuntimeError::Unavailable {
+        reason: format!("the registry of app images ({what}): {e}"),
+    }
+}
+
+/// Whether `tag` is an OCI tag (`[A-Za-z0-9_][A-Za-z0-9._-]{0,127}`).
+fn valid_tag(tag: &str) -> bool {
+    tag.len() <= 128
+        && tag
+            .bytes()
+            .next()
+            .is_some_and(|b| b.is_ascii_alphanumeric() || b == b'_')
+        && tag
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.' | b'-'))
+}
+
+/// The app images of one registry (see the module docs).
+pub struct RegistryImages {
+    http: reqwest::Client,
+    origin: reqwest::Url,
+    user: String,
+    password: SecretValue,
+    cache: Mutex<HashMap<(String, String), StoredImage>>,
+    /// The page size of lists ([`PAGE`]; smaller in tests).
+    page: usize,
+}
+
+impl std::fmt::Debug for RegistryImages {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("RegistryImages")
+            .field("origin", &self.origin.as_str())
+            .field("user", &self.user)
+            .field("password", &"<hidden>")
+            .finish()
+    }
+}
+
+impl RegistryImages {
+    /// A client of the registry at `registry_url` (`http(s)://host[:port]`, no path) as `user`.
+    pub fn new(
+        registry_url: &str,
+        user: &str,
+        password: SecretValue,
+    ) -> Result<Self, RuntimeError> {
+        let bad = |what: &str| RuntimeError::Internal {
+            reason: format!("the registry of app images: {what}"),
+        };
+        let origin = reqwest::Url::parse(registry_url.trim_end_matches('/'))
+            .map_err(|_| bad("the registry URL"))?;
+        if !matches!(origin.scheme(), "http" | "https")
+            || origin.host_str().is_none()
+            || !matches!(origin.path(), "" | "/")
+            || origin.query().is_some()
+            || !origin.username().is_empty()
+            || origin.password().is_some()
+        {
+            return Err(bad("the registry URL must be http(s)://host[:port]"));
+        }
+        if user.is_empty() {
+            return Err(bad("no user"));
+        }
+        let http = reqwest::Client::builder()
+            .timeout(Duration::from_secs(60))
+            .connect_timeout(Duration::from_secs(10))
+            .no_proxy()
+            .redirect(reqwest::redirect::Policy::none())
+            .build()
+            .map_err(|e| bad(&e.to_string()))?;
+        Ok(Self {
+            http,
+            origin,
+            user: user.to_owned(),
+            password,
+            cache: Mutex::new(HashMap::new()),
+            page: PAGE,
+        })
+    }
+
+    /// The same client with lists paged by `n` (tests of the paging).
+    #[cfg(test)]
+    pub(crate) fn with_page(mut self, n: usize) -> Self {
+        self.page = n.max(1);
+        self
+    }
+
+    /// The URL of `path` (which starts with `/v2/`) on the registry, with `query`.
+    fn url(&self, path: &str, query: &[(&str, &str)]) -> reqwest::Url {
+        let mut u = self.origin.clone();
+        u.set_path(path);
+        if !query.is_empty() {
+            u.query_pairs_mut().extend_pairs(query.iter().copied());
+        }
+        u
+    }
+
+    async fn send(
+        &self,
+        what: &str,
+        b: reqwest::RequestBuilder,
+    ) -> Result<reqwest::Response, RuntimeError> {
+        b.basic_auth(&self.user, Some(self.password.expose()))
+            .send()
+            .await
+            .map_err(|e| unavailable(what, e.without_url()))
+    }
+
+    /// One page of a list: the names under `key` (`repositories` or `tags`), or `None` for a
+    /// `404` (a repository that does not exist).
+    async fn page(
+        &self,
+        what: &str,
+        path: &str,
+        key: &str,
+        last: Option<&str>,
+    ) -> Result<Option<Vec<String>>, RuntimeError> {
+        let n = self.page.to_string();
+        let mut query = vec![("n", n.as_str())];
+        if let Some(l) = last {
+            query.push(("last", l));
+        }
+        let r = self
+            .send(what, self.http.get(self.url(path, &query)))
+            .await?;
+        if r.status() == reqwest::StatusCode::NOT_FOUND {
+            return Ok(None);
+        }
+        if !r.status().is_success() {
+            return Err(unavailable(what, r.status()));
+        }
+        let body = read_capped(r, MAX_LIST_BYTES).await?;
+        let v: serde_json::Value =
+            serde_json::from_slice(&body).map_err(|_| unavailable(what, "not a list"))?;
+        let names = match v.get(key) {
+            None | Some(serde_json::Value::Null) => Vec::new(),
+            Some(serde_json::Value::Array(a)) => a
+                .iter()
+                .map(|n| {
+                    n.as_str()
+                        .map(str::to_owned)
+                        .ok_or_else(|| unavailable(what, "a name is not a string"))
+                })
+                .collect::<Result<_, _>>()?,
+            Some(_) => return Err(unavailable(what, "not a list")),
+        };
+        Ok(Some(names))
+    }
+
+    /// Every name of a paged list (`None` for a `404`).
+    async fn list(
+        &self,
+        what: &str,
+        path: &str,
+        key: &str,
+    ) -> Result<Option<Vec<String>>, RuntimeError> {
+        let mut all: Vec<String> = Vec::new();
+        let mut last: Option<String> = None;
+        for _ in 0..MAX_PAGES {
+            let Some(page) = self.page(what, path, key, last.as_deref()).await? else {
+                return Ok(if all.is_empty() { None } else { Some(all) });
+            };
+            let full = page.len() >= self.page;
+            let next = page.last().cloned();
+            all.extend(page);
+            match next {
+                // A page must move on: a registry that answers the same page again is cut.
+                Some(n) if full && last.as_deref() != Some(n.as_str()) => {
+                    last = Some(n);
+                }
+                _ => return Ok(Some(all)),
+            }
+        }
+        Err(unavailable(what, "too many pages"))
+    }
+
+    /// The manifest `reference` (a tag or a digest) of `repo`, parsed; `None` when absent.
+    async fn manifest(
+        &self,
+        repo: ImageRepo,
+        reference: &str,
+        tag: Option<&str>,
+    ) -> Result<Option<StoredImage>, RuntimeError> {
+        let name = repo.name();
+        let key = (name.clone(), reference.to_owned());
+        if let Some(i) = self
+            .cache
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .get(&key)
+        {
+            return Ok(Some(i.clone()));
+        }
+        let accept = format!("{OCI_MANIFEST}, {DOCKER_MANIFEST}, {OCI_INDEX}, {DOCKER_LIST}");
+        let url = self.url(&format!("/v2/{name}/manifests/{reference}"), &[]);
+        let r = self
+            .send(
+                "manifest",
+                self.http.get(url).header(reqwest::header::ACCEPT, accept),
+            )
+            .await?;
+        if r.status() == reqwest::StatusCode::NOT_FOUND {
+            return Ok(None);
+        }
+        if !r.status().is_success() {
+            return Err(unavailable("manifest", r.status()));
+        }
+        let body = read_capped(r, MAX_MANIFEST_BYTES).await?;
+        let digest = OciDigest::of(&body);
+        if reference.starts_with("sha256:") && digest.as_str() != reference {
+            return Err(unavailable("manifest", "the digest does not match"));
+        }
+        let image = parse_manifest(&body, digest, tag.map(str::to_owned))?;
+        let mut cache = self.cache.lock().unwrap_or_else(|p| p.into_inner());
+        if cache.len() >= CACHE_ENTRIES {
+            cache.clear();
+        }
+        cache.insert(key, image.clone());
+        Ok(Some(image))
+    }
+}
+
+/// The blobs of a manifest: its config and layers (an index names no blob of its own).
+fn parse_manifest(
+    body: &Bytes,
+    digest: OciDigest,
+    tag: Option<String>,
+) -> Result<StoredImage, RuntimeError> {
+    #[derive(serde::Deserialize)]
+    struct Desc {
+        digest: String,
+        size: u64,
+    }
+    #[derive(serde::Deserialize)]
+    struct Manifest {
+        config: Option<Desc>,
+        #[serde(default)]
+        layers: Vec<Desc>,
+    }
+    let m: Manifest =
+        serde_json::from_slice(body).map_err(|_| unavailable("manifest", "not a manifest"))?;
+    let blobs = m
+        .config
+        .into_iter()
+        .chain(m.layers)
+        .map(|d| {
+            Ok(ImageBlob {
+                digest: OciDigest::parse(&d.digest)
+                    .map_err(|_| unavailable("manifest", "a blob digest is not sha256"))?,
+                size: d.size,
+            })
+        })
+        .collect::<Result<Vec<_>, RuntimeError>>()?;
+    Ok(StoredImage {
+        digest,
+        tag,
+        manifest_size: body.len() as u64,
+        blobs,
+    })
+}
+
+async fn read_capped(r: reqwest::Response, cap: usize) -> Result<Bytes, RuntimeError> {
+    use futures::StreamExt;
+    if r.content_length().is_some_and(|n| n > cap as u64) {
+        return Err(unavailable("read", "the answer is too large"));
+    }
+    let mut out = Vec::new();
+    let mut s = r.bytes_stream();
+    while let Some(chunk) = s.next().await {
+        let chunk = chunk.map_err(|e| unavailable("read", e.without_url()))?;
+        if out.len() + chunk.len() > cap {
+            return Err(unavailable("read", "the answer is too large"));
+        }
+        out.extend_from_slice(&chunk);
+    }
+    Ok(Bytes::from(out))
+}
+
+#[async_trait]
+impl ImageRegistry for RegistryImages {
+    fn name(&self) -> &str {
+        "registry"
+    }
+
+    async fn repositories(&self) -> Result<Vec<ImageRepo>, RuntimeError> {
+        let names = self
+            .list("catalog", "/v2/_catalog", "repositories")
+            .await?
+            .unwrap_or_default();
+        Ok(names.iter().filter_map(|n| ImageRepo::parse(n)).collect())
+    }
+
+    async fn tagged(&self, repo: ImageRepo) -> Result<Vec<StoredImage>, RuntimeError> {
+        let path = format!("/v2/{}/tags/list", repo.name());
+        let Some(tags) = self.list("tags", &path, "tags").await? else {
+            return Ok(Vec::new());
+        };
+        let mut out = Vec::new();
+        for tag in tags.iter().filter(|t| valid_tag(t)) {
+            // A tag deleted between the list and the read is skipped.
+            if let Some(i) = self.manifest(repo, tag, Some(tag)).await? {
+                out.push(i);
+            }
+        }
+        Ok(out)
+    }
+
+    async fn image(
+        &self,
+        repo: ImageRepo,
+        digest: &OciDigest,
+    ) -> Result<Option<StoredImage>, RuntimeError> {
+        self.manifest(repo, digest.as_str(), None).await
+    }
+
+    async fn delete(&self, repo: ImageRepo, digest: &OciDigest) -> Result<bool, RuntimeError> {
+        let name = repo.name();
+        let url = self.url(&format!("/v2/{name}/manifests/{digest}"), &[]);
+        let r = self.send("delete", self.http.delete(url)).await?;
+        let found = match r.status() {
+            reqwest::StatusCode::ACCEPTED | reqwest::StatusCode::OK => true,
+            reqwest::StatusCode::NOT_FOUND => false,
+            s => return Err(unavailable("delete", s)),
+        };
+        self.cache
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .retain(|(r, _), i| !(r == &name && &i.digest == digest));
+        Ok(found)
+    }
+}
+
+#[cfg(test)]
+#[path = "images_tests.rs"]
+mod tests;

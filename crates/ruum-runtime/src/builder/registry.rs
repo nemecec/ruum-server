@@ -3,8 +3,12 @@
 //!
 //! A [`RepositoryPush`] is made for one build and one repository: its methods take no
 //! repository, so no caller can name another one. It writes blobs (a cross-repository mount of
-//! the base layers first, an upload when the registry refuses the mount), then the manifest **by
-//! digest**, and it refuses a second manifest (push once). An upload address (`Location`) that
+//! the base layers first, an upload when the registry refuses the mount), then the manifest, and
+//! it refuses a second manifest (push once). The manifest goes under the tag of the build's
+//! deployment ([`RepositoryPush::with_tag`], card REG-CAP: only tagged manifests can be listed,
+//! so the platform's sweep finds every image a build pushed), or by its digest without a tag.
+//! Images still run by digest only, and the push credential cannot move a tag (create, no
+//! update). An upload address (`Location`) that
 //! the registry gives must stay on the registry and under the build's own repository, or the
 //! push stops: it is parsed first (as the request will be), its scheme, host and port must be
 //! the registry's and its *normalized* path must be under `/v2/<repo>/blobs/uploads/`; an
@@ -88,6 +92,8 @@ pub struct RepositoryPush {
     credential: Option<RegistryCredential>,
     auth: Mutex<Auth>,
     manifest_pushed: AtomicBool,
+    /// The tag of the manifest (the build's deployment), when set.
+    tag: Option<String>,
 }
 
 impl RepositoryPush {
@@ -137,7 +143,30 @@ impl RepositoryPush {
             credential,
             auth: Mutex::new(Auth::None),
             manifest_pushed: AtomicBool::new(false),
+            tag: None,
         })
+    }
+
+    /// Pushes the manifest under `tag` (the ID of the build's deployment,
+    /// `ruum_core::runtime::images::image_tag`) instead of by its digest. A tag outside the
+    /// OCI grammar (`[A-Za-z0-9_][A-Za-z0-9._-]{0,127}`) is refused.
+    pub fn with_tag(mut self, tag: String) -> Result<Self, RuntimeError> {
+        let ok = !tag.is_empty()
+            && tag.len() <= 128
+            && tag
+                .bytes()
+                .next()
+                .is_some_and(|b| b.is_ascii_alphanumeric() || b == b'_')
+            && tag
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.' | b'-'));
+        if !ok {
+            return Err(RuntimeError::Internal {
+                reason: "the registry client: an image tag outside the OCI grammar".to_owned(),
+            });
+        }
+        self.tag = Some(tag);
+        Ok(self)
     }
 
     /// The repository this push writes to.
@@ -437,7 +466,8 @@ impl RepositoryPush {
         }
     }
 
-    /// Writes the image manifest by its digest. Once per build: a second call is refused.
+    /// Writes the image manifest under the build's tag, or by its digest without one. Once per
+    /// build: a second call is refused. The digest is the SHA-256 of the manifest as sent.
     pub async fn push_manifest(
         &self,
         media_type: &str,
@@ -449,7 +479,8 @@ impl RepositoryPush {
             });
         }
         let digest = OciDigest::of(&manifest);
-        let url = self.url(&self.repo, &format!("manifests/{digest}"));
+        let reference = self.tag.clone().unwrap_or_else(|| digest.to_string());
+        let url = self.url(&self.repo, &format!("manifests/{reference}"));
         let r = self
             .send("manifest", || {
                 self.http
@@ -590,6 +621,28 @@ mod tests {
                 p.starts_with(&format!("/v2/{REPO}/")) || p.starts_with("/v2/ruum-base/node22/"),
                 "{p}"
             );
+        }
+    }
+
+    #[tokio::test]
+    async fn the_manifest_goes_under_the_tag_of_the_deployment() {
+        let s = registry(&format!("/v2/{REPO}/blobs/uploads/abc")).await;
+        let tag = "0190a1b2-0000-7000-8000-000000000001";
+        let p = push(&s).with_tag(tag.to_owned()).expect("a valid tag");
+        let digest = p
+            .push_manifest(OCI_MANIFEST, Bytes::from_static(b"{}"))
+            .await
+            .expect("manifest");
+        assert_eq!(digest, OciDigest::of(b"{}"));
+        let reqs = s.received_requests().await.expect("recorded");
+        let paths: Vec<String> = reqs
+            .iter()
+            .filter(|r| r.method.as_str() == "PUT")
+            .map(|r| r.url.path().to_owned())
+            .collect();
+        assert_eq!(paths, vec![format!("/v2/{REPO}/manifests/{tag}")]);
+        for bad in ["", "-x", "a/b", "a b", "../x", &"x".repeat(129)] {
+            assert!(push(&s).with_tag(bad.to_owned()).is_err(), "{bad:?}");
         }
     }
 
