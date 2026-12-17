@@ -62,6 +62,8 @@ const INHIBIT_IPV4: &str = "com.docker.network.bridge.inhibit_ipv4";
 const TICK: Duration = Duration::from_millis(100);
 /// How soon a failed renewal of a run's workload token is tried again (card RT-TOKEN).
 const RENEW_RETRY: Duration = Duration::from_secs(30);
+/// How long the driver waits for its token source (card RT-TOKEN) before it gives up.
+const MINT_TIMEOUT: Duration = Duration::from_secs(10);
 const MAX_LOG_BYTES: usize = 4 * 1024 * 1024;
 /// How often the supervisor sends SIGKILL again while a container does not end.
 const KILL_RETRY: Duration = Duration::from_secs(1);
@@ -115,8 +117,9 @@ struct St {
     /// When the run's token is due for renewal (card RT-TOKEN): [`DockerConfig::token_renew_after`]
     /// after the token was made, sooner after a failed try.
     renew_at: Instant,
-    /// A renewal of the run's token is in progress.
-    renewing: bool,
+    /// The run (its start) whose token renewal is in progress: a later run is not held up by
+    /// a renewal of an earlier one.
+    renewing: Option<Instant>,
     redactors: Option<Arc<Mutex<Redactors>>>,
     supervisor: Option<JoinHandle<()>>,
     torn_down: bool,
@@ -1432,7 +1435,12 @@ impl Inner {
         let Some(source) = self.run_tokens.get() else {
             return Ok(None);
         };
-        let Some(t) = source.mint(&inst.identity).await? else {
+        let minted = tokio::time::timeout(MINT_TIMEOUT, source.mint(&inst.identity))
+            .await
+            .map_err(|_| RuntimeError::Unavailable {
+                reason: "the workload token source did not answer in time".to_owned(),
+            })?;
+        let Some(t) = minted? else {
             return Ok(None);
         };
         let t = t.expose().to_owned();
@@ -1445,36 +1453,49 @@ impl Inner {
 
     /// Renews the token of the run that started at `run`, if it still runs (card RT-TOKEN; the
     /// run's supervision task calls it once the token is due). Bounded: a run that ended,
-    /// scaled to zero, is being stopped or was replaced by a later run gets no token, and the
-    /// source gives none for a deployment that no longer serves.
+    /// scaled to zero, is being stopped or was replaced by a later run gets no token (checked
+    /// before the source is asked and again under the operation lock before the token is
+    /// written), and the source gives none for a deployment that no longer serves. Every
+    /// update of the renewal state names its run, so a late answer for an earlier run never
+    /// changes the schedule of a later one.
     async fn renew_token(&self, inst: &Arc<Instance>, run: Instant) {
         let live = |st: &St| {
             st.state == InstanceState::Running && st.intent == Intent::None && st.run_started == run
         };
+        // The end of this renewal: due again after `next`, if this run is still the current one.
+        let done = |next: Option<Duration>| {
+            let mut st = inst.lock();
+            if st.run_started == run {
+                st.renewing = None;
+                if let Some(next) = next {
+                    st.renew_at = Instant::now() + next;
+                }
+            }
+        };
+        if !live(&inst.lock()) {
+            done(None);
+            return;
+        }
         let minted = self.mint_token(inst).await;
         let _op = inst.op.lock().await;
-        let done = |next: Duration| {
-            let mut st = inst.lock();
-            st.renewing = false;
-            st.renew_at = Instant::now() + next;
-        };
         match minted {
             Ok(Some(t)) => {
                 if !live(&inst.lock()) {
-                    done(self.cfg.token_renew_after);
+                    done(None);
                     return;
                 }
-                if let Err(e) = self.install_token(inst, &t) {
-                    tracing::warn!(target: "ruum::runtime", instance = %inst.id, code = e.code(), "a renewed workload token was not written; trying again");
-                    done(RENEW_RETRY);
-                } else {
-                    inst.lock().renewing = false;
+                match self.install_token(inst, &t) {
+                    Ok(()) => done(None),
+                    Err(e) => {
+                        tracing::warn!(target: "ruum::runtime", instance = %inst.id, code = e.code(), "a renewed workload token was not written; trying again");
+                        done(Some(RENEW_RETRY));
+                    }
                 }
             }
-            Ok(None) => done(self.cfg.token_renew_after),
+            Ok(None) => done(Some(self.cfg.token_renew_after)),
             Err(e) => {
                 tracing::warn!(target: "ruum::runtime", instance = %inst.id, code = e.code(), "a workload token could not be renewed; trying again");
-                done(RENEW_RETRY);
+                done(Some(RENEW_RETRY));
             }
         }
     }
@@ -1998,14 +2019,15 @@ async fn supervise(inner: Arc<Inner>, inst: Arc<Instance>, pump: JoinHandle<()>)
                 if action.is_none() && inner.run_tokens.get().is_some() {
                     let due = {
                         let mut st = inst.lock();
+                        let run = st.run_started;
                         let due = st.state == InstanceState::Running
                             && st.intent == Intent::None
-                            && !st.renewing
+                            && st.renewing != Some(run)
                             && Instant::now() >= st.renew_at;
                         if due {
-                            st.renewing = true;
+                            st.renewing = Some(run);
                         }
-                        due.then_some(st.run_started)
+                        due.then_some(run)
                     };
                     if let Some(run) = due {
                         let (inner, inst) = (inner.clone(), inst.clone());
@@ -2185,7 +2207,7 @@ impl RuntimeDriver for DockerDriver {
             base: base.clone(),
             tokens: VecDeque::from([token.clone()]),
             renew_at: Instant::now() + inner.cfg.token_renew_after,
-            renewing: false,
+            renewing: None,
             redactors: None,
             supervisor: None,
             torn_down: false,

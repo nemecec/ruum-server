@@ -12,7 +12,8 @@
 //! - **A live run gets a new token before the old one ends.** Once the run's token is
 //!   [`RENEW_AFTER`] old ([`renewal_due`]), the driver asks for a new one (Docker: from the run's
 //!   own supervision task; Kubernetes: when the sandbox supervisor asks the supervisor listener
-//!   for the current token, every 30 s). The app reads the token file at each use.
+//!   for the current token, every 30 s, on the process that follows the run's log). The app
+//!   reads the token file at each use.
 //!
 //! The renewal is bounded: only a live run asks (a stopped run, a run that scaled to zero and a
 //! replaced run have no supervision task or pod that could ask), and the source answers
@@ -42,25 +43,29 @@ pub trait RunTokens: Send + Sync {
 
 /// Whether a run's token made at `made_ms` (milliseconds since the Unix epoch; `None`: not
 /// known, for example a seal of an earlier release) is due for renewal at `now_ms`: when it is
-/// `after` old or older, or made in the future (a clock that went back).
+/// `after` old or older. A time in the future (another server process's clock is ahead) counts
+/// as made now: it is never due, so two processes whose clocks differ do not renew in turn.
 pub fn renewal_due(made_ms: Option<i64>, now_ms: i64, after: Duration) -> bool {
     match made_ms {
         None => true,
         Some(m) => {
             let after = after.as_millis().min(i64::MAX as u128) as i64;
-            now_ms < m || now_ms.saturating_sub(m) >= after
+            now_ms.saturating_sub(m) >= after
         }
     }
 }
 
 /// A [`RunTokens`] for the driver tests: tokens `rt-<made ms>-<n>` made at the time of a clock
-/// the test moves, a switch for "the deployment serves", and a switch that makes every mint
-/// fail. It keeps every token it made.
+/// the test moves, a switch for "the deployment serves", a switch that makes every mint fail,
+/// and a switch that holds the next mint until [`TestRunTokens::release`] (its token is
+/// `rt-<made ms>-held-...`). It keeps every token it made.
 #[doc(hidden)]
 pub struct TestRunTokens {
     pub clock: std::sync::Arc<std::sync::atomic::AtomicI64>,
     pub serving: std::sync::atomic::AtomicBool,
     pub failing: std::sync::atomic::AtomicBool,
+    pub hold_next: std::sync::atomic::AtomicBool,
+    pub release: tokio::sync::Notify,
     minted: std::sync::Mutex<Vec<(WorkloadIdentity, String)>>,
 }
 
@@ -71,6 +76,8 @@ impl TestRunTokens {
             clock,
             serving: std::sync::atomic::AtomicBool::new(true),
             failing: std::sync::atomic::AtomicBool::new(false),
+            hold_next: std::sync::atomic::AtomicBool::new(false),
+            release: tokio::sync::Notify::new(),
             minted: std::sync::Mutex::new(Vec::new()),
         }
     }
@@ -95,6 +102,10 @@ impl TestRunTokens {
 impl RunTokens for TestRunTokens {
     async fn mint(&self, identity: &WorkloadIdentity) -> Result<Option<SecretValue>, RuntimeError> {
         use std::sync::atomic::Ordering;
+        let held = self.hold_next.swap(false, Ordering::SeqCst);
+        if held {
+            self.release.notified().await;
+        }
         if self.failing.load(Ordering::SeqCst) {
             return Err(RuntimeError::Unavailable {
                 reason: "the test source fails".to_owned(),
@@ -105,8 +116,9 @@ impl RunTokens for TestRunTokens {
         }
         let mut m = self.minted.lock().unwrap_or_else(|e| e.into_inner());
         let token = format!(
-            "rt-{}-{}-{}",
+            "rt-{}-{}{}-{}",
             self.clock.load(Ordering::SeqCst),
+            if held { "held-" } else { "" },
             m.len(),
             uuid::Uuid::now_v7().simple()
         );
@@ -126,7 +138,14 @@ mod tests {
         assert!(!renewal_due(Some(1_000), 1_000, after));
         assert!(!renewal_due(Some(1_000), 300_999, after));
         assert!(renewal_due(Some(1_000), 301_000, after));
-        assert!(renewal_due(Some(5_000), 1_000, after), "made in the future");
+        assert!(
+            !renewal_due(Some(61_000), 1_000, after),
+            "made a minute ahead (another server's clock)"
+        );
+        assert!(
+            !renewal_due(Some(10_000_000), 1_000, after),
+            "made far ahead: never due, so two clocks do not renew in turn"
+        );
     }
 
     #[test]
