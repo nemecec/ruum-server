@@ -419,7 +419,9 @@ saving is small anyway: a 20 KB file with 500 versions is 10 MB before compressi
   the same actor within a window (for example 10 minutes) merge into one version. Named versions
   never merge.
 - *Thinning*: keep all versions for a day, then one per hour for a week, then one per day, up to the
-  plan limit (like Time Machine). Named versions are kept.
+  plan limit (like Time Machine). Named versions are kept. A version that something else names
+  (an app release, a deployment, a typed node's desired or observed manifest, a confirmed column)
+  is held: it is never thinned and takes no place in the count.
 - *Retention and legal hold* from the tenant policy.
 
 **Part 3: version semantics (plugins by type).** This is where the real value of "Git-like" is.

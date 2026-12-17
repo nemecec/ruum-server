@@ -1128,6 +1128,33 @@ only from `main`, so the first release after run 34 is the first run.
   headers refused (`403` or `404`), an unbound name that does not resolve. Without them the
   binding path is `BLOCKED` and the release only warns (T-253 stays open until it passes once).
 
+### node22 apps on staging again (APPS-STG, run 35)
+
+From 2026-12-02 every node22 app on staging answered 502 (`a sandbox start failed
+code="image_not_found"`). The cause: zot deletes every manifest without a tag a day after its push
+unless a retention policy says `deleteUntagged: false`, and the builder pushes app images by digest
+only. The registry volume was not lost and the digests on the deployments were right.
+
+- **Registry.** `charts/platform/templates/registry.yaml` has one retention policy for every
+  repository (`"**"`, `deleteUntagged: false`, `deleteReferrers: false`, no `keepTags`): no manifest
+  and no tag is deleted; garbage collection of blobs that no manifest names stays on. The config
+  file's hash is in the pod template, so a config change rolls the registry pod. Every manifest is
+  now kept for ever: the sweep and the per-tenant quota of I613-4 (T-287) are the next card.
+- **Lost images.** A deleted image comes back only with a new deployment of the app (its owner;
+  an agent has no sign-in). A rebuild from the stored archive is T-288.
+- **Content maintenance.** A separate bug: `prune` thinned all versions of an app node, also a
+  release that a deployment names, and the foreign key stopped the pass of that tenant each time
+  (one transaction, rolled back: no data lost, but no expiry, pruning or chunk GC for that tenant).
+  Now a version is held before the version policy runs when it is an `app_release_v1` version or a
+  row about the node names it (a deployment, the desired or observed manifest of a typed node, a
+  confirmed column). A held version is never pruned, takes no thinning bucket and no `keep_count`
+  slot. A guard built from `VERSION_REFERENCES` (every foreign key to `versions`) probes the rest
+  of the candidates; a catalog test fails when a new foreign key is not in the list.
+- **Checks.** `status.sh --checks` sets `RUUM_STAGING_SMOKE_NODE22_READY=1`, so the node22 smoke
+  check and the sandbox part of `ops/runtime-api-check.sh` run for real (T-280); set and empty
+  turns them off. The sandbox check needs a sandbox younger than 15 minutes (workload tokens are
+  not renewed, T-277) and names T-277 on a `401`.
+
 ## Agents and data (8.5), workspaces (11.1, 11.2)
 
 - An app's database bindings use the app role kinds that step 2 reserved (decision 0004-32),
@@ -2383,6 +2410,28 @@ end-to-end run with a real gateway is open (T-241) and the report widget stays o
 34 adds nothing to M4. Not in a milestone: apps calling apps (design 9.10) is complete in code
 for HTTP within one tenant and is deployed to staging by the first release after run 34; the end
 to end proof waits for the person's test apps (T-253).
+
+Choices of run 35 (TEST-8, APPS-STG; provisional, `docs/digests/2026-12-19-run35.md`):
+
+- **No migration in run 35**: the highest migration stays 0042.
+- **TEST-8**: closes T-281 and T-284, the short-claim items of T-282 and the DNS part of T-283.
+  The Docker memory case reruns a lost OOM report (at most 3 runs) instead of a driver change;
+  `release.sh` reruns a DNS row once when the runner's Docker DNS could not forward; the marker
+  `# runtime-network: check` lets a test or ops script name the caller network setting in a check
+  (an allowlist, only in `tests/` and `ops/` shell scripts).
+- **APPS-STG**: the registry keeps every manifest until T-287 (sweep, quota, erasure: the next
+  card); the content store keeps every app release for ever (accepted growth risk); held versions
+  take no bucket and no count slot (DESIGN "version policy"); the node22 checks are on by default;
+  the person, not an agent, deploys a lost app again. See "node22 apps on staging again (APPS-STG,
+  run 35)".
+- **Not accepted**: none.
+
+Milestones after run 35: M1 and M2 are done. **M3**: unchanged (the M3 benchmark over MCP needs
+M-2b and a person, P-173). **M4 reports**: **8 of 8 parts built** (unchanged since run 30); the
+end-to-end run with a real gateway is open (T-241) and the report widget stays off (P-204); run
+35 adds nothing to M4. M2 on staging works again once the person deploys the smoke app after the
+release (node22 apps had no image from 2026-12-02). Apps calling apps: unchanged; the release's
+sandbox checks run for real from this release (T-280).
 
 Migrations go through the queue: 0011 is the only migration of the step; a change during step 3
 is made in place by a migration task (it is not released), as in step 2.
