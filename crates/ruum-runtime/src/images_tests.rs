@@ -506,7 +506,10 @@ async fn a_real_registry_passes_the_images_suite_and_keeps_its_rules() {
     let push = std::env::var("RUUM_IMAGES_E2E_PUSH_PASSWORD").expect("push password");
     let sweep = std::env::var("RUUM_IMAGES_E2E_SWEEP_PASSWORD").expect("sweep password");
     let http = reqwest::Client::new();
-    let client = RegistryImages::new(&url, "ruum-sweep", SecretValue::new(sweep.clone())).unwrap();
+    // Pages of two: zot's paging (its Link header) is part of the test.
+    let client = RegistryImages::new(&url, "ruum-sweep", SecretValue::new(sweep.clone()))
+        .unwrap()
+        .with_page(2);
     let fixture = RealFixture {
         http: http.clone(),
         url: url.clone(),
