@@ -211,7 +211,12 @@ case "$pod" in
   MANY) fail "more than one running sandbox pod of the app at $HOST: the check takes exactly one"; finish ;;
   ERR) fail "cannot list the sandbox pods of the app at $HOST"; finish ;;
 esac
-pod_ip="$(kubectl -n $NS get pod "$pod" -o jsonpath='{.status.podIP}')"
+# The pod's address and image decide steps 2 to 4: a read that keeps failing (or answers nothing)
+# is an ERROR line, never the FAIL of a stand-in without an image (review of card OPS-8).
+if ! pod_ip="$(kread --nonempty kubectl -n $NS get pod "$pod" -o jsonpath='{.status.podIP}')"; then
+  unread "could not read the address of the sandbox $pod, so the runtime API checks of steps 2 to 4 did not run: $(kread_err)"
+  finish
+fi
 # These checks need a young sandbox (backlog T-277, card APPS-STG): a workload token lives 15
 # minutes and ruum-server renews none yet (card I-4), so the token of a pod older than that has
 # run out. Then the pod's own request gets 401 and the copied token gets 401 without the peer
@@ -225,7 +230,10 @@ if (( age >= 840 )); then
   t277=" (the sandbox $pod started ${age}s ago: its workload token may have run out or be about to, 15 minutes and no renewal yet, backlog T-277; the check needs a sandbox younger than 14 minutes: let the app idle for 15 minutes so it scales to zero, then run it again)"
   note "the sandbox $pod started ${age}s ago: its workload token may have run out (15 minutes, no renewal yet, backlog T-277)"
 fi
-image="$(kubectl -n $NS get pod "$pod" -o jsonpath='{.spec.containers[?(@.name=="app")].image}')"
+if ! image="$(kread --nonempty kubectl -n $NS get pod "$pod" -o jsonpath='{.spec.containers[?(@.name=="app")].image}')"; then
+  unread "could not read the image of the sandbox $pod, so the runtime API checks of steps 2 to 4 did not run: $(kread_err)"
+  finish
+fi
 # refusal_reasons SINCE PEER: the reasons the runtime API logged since SINCE for a refused
 # credential ("a credential was refused", status 401) and for a runtime_peer_refused of the
 # address PEER, distinct, joined by "; " (card OPS-8). Its log is JSON (tracing's json format);
@@ -297,7 +305,17 @@ pipe="$(awk '$1 == "pipe" {print $2 " " $3}' <<<"$out" | tail -n 1)"
 standin_ip="$(awk '$1 == "addr" {print $2}' <<<"$out" | head -n 1)"
 answer="$(grep -E '^(status|error) ' <<<"$out" | head -n 1)"
 tcp="$(grep -Ex 'open|closed|refused' <<<"$out" | head -n 1)"
-if [[ "$pipe" != "0 0" ]]; then
+# The pipe is not run again (it carries a token and is not idempotent). When it failed with a
+# network error of the admin tunnel, what it did not answer is an ERROR line, not a FAIL (review
+# of card OPS-8). An answer it did give still counts: a copied token that is not refused is a
+# FAIL also then, and an ERROR never passes.
+pipe_net=0
+[[ "$pipe" == "0 0" ]] || ! net_error "$out" || pipe_net=1
+if [[ "$pipe" != "0 0" && "$answer" == "status "* && "$answer" != "status 401" ]]; then
+  fail "the copied token from another pod answered '$answer', want 'status 401' (the token copy also failed: exit status of the copy and the stand-in '$pipe')"
+elif [[ $pipe_net == 1 ]]; then
+  unread "the token copy to the stand-in lost the admin tunnel (exit status of the copy and the stand-in: '$pipe'), so the copied-token check is unproven: $(grep -Ei -- "$KUBE_NET_RE" <<<"$out" | tail -n 1)"
+elif [[ "$pipe" != "0 0" ]]; then
   fail "the token copy to the stand-in failed (exit status of the copy and the stand-in: '${pipe:-none}'): the copied-token check is unproven"
 elif [[ "$answer" == "error notoken" ]]; then
   fail "the stand-in got an empty token from the sandbox $pod: the copied-token check is unproven"
@@ -328,6 +346,8 @@ else
 fi
 if [[ $peer_logged == 1 ]]; then
   pass "the runtime API logged runtime_peer_refused for the stand-in's address $standin_ip (the peer check refused it)"
+elif [[ $pipe_net == 1 ]]; then
+  unread "the stand-in lost the admin tunnel, so the runtime_peer_refused line of its address '${standin_ip:-unknown}' is unproven"
 elif [[ $log_read == 0 ]]; then
   unread "could not read the runtime API's log for the runtime_peer_refused line of the stand-in's address $standin_ip: $(kread_err)"
 else
@@ -339,6 +359,8 @@ elif [[ "$listen" != open ]]; then
   fail "the sandbox $pod does not answer on its own port $pod_ip:8080 ('${listen:-no answer}'): the path between sandboxes is unproven"
 elif [[ "$tcp" == closed || "$tcp" == refused ]]; then
   pass "another pod in ruum-apps cannot open the sandbox's port ($pod_ip:8080, $tcp; the sandbox itself answers there): no path between sandboxes"
+elif [[ -z "$tcp" && $pipe_net == 1 ]]; then
+  unread "the stand-in lost the admin tunnel before it tried the sandbox's port $pod_ip:8080, so the path between sandboxes is unproven"
 else
   fail "another pod in ruum-apps got '${tcp:-no answer}' for the sandbox's port $pod_ip:8080, want closed or refused"
 fi

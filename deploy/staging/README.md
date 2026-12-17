@@ -156,7 +156,7 @@ admin tunnel open while it runs (`--no-tunnel` skips it). The command gets no va
 | `deploy/staging/deploy.sh <sha>` | Deploys a green commit of main by digest: checks it on the Mac (`gh`), then writes a release request that the deploy controller checks again by itself (`cosign`, GitHub) and runs ("The deploy controller"); `--rollback` to go back to the previous release on purpose, `--rollback-older` stops with the admin path to go back further ("Going back past the previous release"); one deploy at a time (Lease `ruum/ruum-deploy`); `--acme zerossl` to switch the CA. |
 | `deploy/staging/status.sh [--checks]` | What exists, its price, orphans, nodes, pods, backups, deployed commit; with `--checks` also the smoke checks, Zitadel drift and the object storage check (`ruum-server storage-check` in the server pod: one blob and one static file written, read back, the file also through a signed link, and deleted; card S3-EP). |
 | `deploy/staging/status.sh --netpol` | The network policy probe (`ops/netpol-probe.sh`): an unknown pod reaches no platform port; ruum-server reaches only Postgres, SpiceDB HTTP, NATS and Mailpit; the edge reaches only ruum-server, Zitadel and the app gateway; the gateway reaches only the internal listener and Postgres among the platform ports; a sandbox (runtime class gvisor, `ruum-apps`) reaches only the egress proxy. A probe without an answer runs again (`NETPOL_PROBE_TRIES`, default 3); a path still without one is an `INFRA` line (the admin tunnel or the API, not a policy result). Every answer of every try counts: a wrong answer in a try that lost the tunnel is a `FAIL` even when a later try answers right. Exit 1 on a wrong answer (`FAIL`), else 2 on an `INFRA` line; 64 on a bad `NETPOL_PROBE_*` setting. Not read-only (a temporary namespace, ephemeral containers, a sandbox pod). |
-| `tool.sh bash deploy/staging/ops/gvisor-check.sh [--class-only \| --supervisor-image <image@digest> \| --from-release]` | The gVisor extension on every node; without `--class-only` also a pod of the runtime class gvisor and a control pod on each node (card I-6), the admission rules, the pod read-back, the kubelet PID limit and the sandbox supervisor under gVisor (I620-3: with `--supervisor-image`; with `--from-release`, the platform step's form, the live release's supervisor image, or `SKIP` while the release has the driver off; with neither it fails). Not read-only (short pods in `ruum-apps`). |
+| `tool.sh bash deploy/staging/ops/gvisor-check.sh [--class-only \| --supervisor-image <image@digest> \| --from-release]` | The gVisor extension on every node; without `--class-only` also a pod of the runtime class gvisor and a control pod on each node (card I-6), the admission rules, the pod read-back, the kubelet PID limit and the sandbox supervisor under gVisor (I620-3: with `--supervisor-image`; with `--from-release`, the platform step's form, the live release's supervisor image, or `SKIP` while the release has the driver off; with neither it fails). A fixed-name probe pod left by an earlier run (its cleanup was lost) is deleted first; when it cannot be removed, the check does not make it. A cluster read (nodes, pod phase, logs, exit code, configz, the live release, a dry run) that fails or answers nothing runs again (`KUBE_READ_TRIES`, default 4; `KUBE_READ_PAUSE`, default 2 s before the second try, doubled for each next one; `KUBE_POLL`, default 2 s between two polls of a pod, `ops/kube-read.sh`, card OPS-8); a read that keeps failing is an `ERROR ... (a cluster read, not a check result)` line with kubectl's last error, never a `FAIL`, and the summary is `INCOMPLETE`. Exit 1 on a `FAIL` (the summary `FAILED`), else 2 on an `ERROR` line; 64 on a bad `KUBE_*` setting. Not read-only (short pods in `ruum-apps`). |
 | `deploy/staging/ops/smoke-apps.sh` | The smoke checks of the app runtime (card I-6), on the Mac; also in `status.sh --checks`. |
 | `deploy/staging/destroy.sh --plan` | Three lists (removed, kept on purpose, never touched) and the state compared with the labelled resources. Read-only. |
 | `deploy/staging/destroy.sh` | The same, then asks you to type `destroy ruum-staging`. |
@@ -305,11 +305,16 @@ the platform step installs the manifests and the deploy controller of this check
    skipped. If no other run appears within 15 minutes of the ci success, start `images.yml` by `workflow_dispatch` with the full sha (GitHub did not fire the
    `workflow_run` on 2026-12-02) and wait for that run.
 7. `RUUM_STAGING_APPLY=yes secrets-push.sh platform`. After a network error the step runs again,
-   at most two more times.
+   at most two more times. The `ERROR ... (a cluster read, not a check result)` line of a check
+   in `ops/` counts as a network error too (card OPS-8). A `FAIL` line of a check (or the summary
+   `gvisor check: FAILED`) is a check result: the step is never repeated then, also when the
+   output has a network error next to it.
 8. `deploy.sh <sha> --acme zerossl`.
 9. `status.sh --checks` (it exits 0 also when a check fails, so a `FAIL` line in its output
    stops the release, and so does a missing success line of `ops/smoke.sh`, `ops/smoke-apps.sh`
-   or `ops/error-log-check.sh`: a check that crashed prints no `FAIL` line), `status.sh --netpol` and `tool.sh bash deploy/staging/ops/rbac-check.sh live`.
+   or `ops/error-log-check.sh`: a check that crashed prints no `FAIL` line; an `ERROR ... (a cluster
+   read, not a check result)` line stops it as a read error of the admin tunnel: run
+   `status.sh --checks` again), `status.sh --netpol` and `tool.sh bash deploy/staging/ops/rbac-check.sh live`.
 
 When a run of ci or images fails, the script saves the log of the failed jobs
 (`RUUM_RELEASE_LOG_DIR`, default `~/.cache/ruum/release`). It runs the failed jobs again once
@@ -321,6 +326,10 @@ Any other failure stops the release with the failed jobs and the link to
 the run. The patterns are `INFRA_RE`, `FLAKY_RE` and `NET_RE` at the top of the script.
 The log files are readable by their owner only. The GitHub token goes only to `gh` and to
 `deploy.sh`, and it must belong to `RUUM_RELEASE_GH_USER`, the account of the pushes.
+A read of GitHub (`gh api user`, `gh run list`, a run's state) that fails is tried again, at
+most `RUUM_RELEASE_VIEW_TRIES` times (default 5), after `RUUM_RELEASE_VIEW_BACKOFF` seconds
+(default 2, doubled for each next try; card OPS-8). An `HTTP 401` or `Bad credentials` answer is
+not tried again.
 
 The script is safe to run again after a failure: a step that is done finds its state (the pushed
 branch, a green run, main already at `<sha>`) and the script goes on. It never prints a secret:
@@ -1160,8 +1169,17 @@ bodies the internal gateway may hold at once (`HELD_BYTES_GLOBAL`, 512 MiB); cha
   translates the Service address without SNAT for pod traffic), the same token copied through a
   pipe to a stand-in pod of the sandbox shape (401, and the runtime API's `runtime_peer_refused`
   log line for the stand-in's address; a failed copy or an empty token is a FAIL of its own), and
-  checks that the stand-in cannot open the sandbox's port. `tests/runtime-api-check.sh` tests
-  these rules offline with a fake kubectl.
+  checks that the stand-in cannot open the sandbox's port. A 401 of the sandbox's own request
+  names the reason that the runtime API logged since the request (for example `exp has passed`,
+  backlog T-277). The leftover stand-in pod of an earlier run is deleted first. A cluster read
+  that keeps failing (the sandbox's address or image, the runtime API's log, the own request or
+  the port check through `kubectl exec` that keep losing the admin tunnel, a token copy that lost
+  it) is an `ERROR ... (a cluster read, not a check result)` line, never a FAIL: the summary is
+  `INCOMPLETE`, there is no success line, and the exit status is 2 (a FAIL stays exit 1; the
+  settings `KUBE_READ_TRIES`, `KUBE_READ_PAUSE` and `KUBE_POLL` are those of `gvisor-check.sh`).
+  The token copy is never run again (it carries the token), and an answer it did give still
+  counts: a copied token that is not refused is a FAIL also when the copy then lost the tunnel.
+  `tests/runtime-api-check.sh` tests these rules offline with a fake kubectl.
 - **The binding path (the person, once).** Deploy `testapps/node22-api` as the folder
   `rtdeploy-api` and `testapps/node22-caller` as `rtdeploy-caller` next to it in one space, approve
   the binding's scope `hello.read` when asked, and put the caller's host in `secrets.env` as

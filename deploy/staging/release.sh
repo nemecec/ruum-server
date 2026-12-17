@@ -28,7 +28,7 @@
 #      not fire the workflow_run, 2026-12-02), start images.yml by workflow_dispatch with the full
 #      sha and wait for that run;
 #   7. RUUM_STAGING_APPLY=yes secrets-push.sh platform (repeated up to two times after a network
-#      error);
+#      error, but never when its output has a FAIL line of a check: a check result is final);
 #   8. deploy.sh <sha> --acme zerossl;
 #   9. status.sh --checks (it exits 0 also when a check fails, so a FAIL line in its output fails
 #      this step, and so does a missing success line of ops/smoke.sh, ops/smoke-apps.sh,
@@ -143,6 +143,9 @@ POOL_SETUP_MAX=3
 SIGSTORE_RE='^##\[error\]InternalError: error creating tlog entry - \(500\) unexpected result from transparency log[[:space:]]*$'
 # Network errors of the platform step that a repeat may fix. The last one is the ERROR line of a
 # check in ops/ whose cluster read kept failing (card OPS-8, ops/kube-read.sh).
+# A check result in the output of the platform step (ops/gvisor-check.sh, called by k8s/apply.sh):
+# a FAIL line or the FAILED summary. Never repeated, also next to a network error (card OPS-8).
+CHECK_FAIL_RE='(^|[[:space:]])FAIL |^gvisor check( \([^)]*\))?: FAILED'
 NET_RE='connection reset|connection refused|i/o timeout|TLS handshake timeout|Unable to connect to the server|no route to host|unexpected EOF|Connection timed out|Could not resolve|ssh: connect to host|broken pipe|http2: client connection lost|a cluster read, not a check result'
 
 STEP=""
@@ -622,6 +625,12 @@ for attempt in 1 2 3; do
   rc=0
   run_logged platform env RUUM_STAGING_APPLY=yes bash "$HERE/secrets-push.sh" platform || rc=$?
   [[ $rc != 0 ]] || break
+  # A check result is final, also next to a network error (the rule of ops/netpol-probe.sh: every
+  # answer of every try counts). A FAIL of ops/gvisor-check.sh that a repeat could turn into a pass
+  # must stop the release here, so a FAIL line is never repeated (review of card OPS-8).
+  fails="$(grep -E -- "$CHECK_FAIL_RE" "$out" || true)"
+  [[ -z "$fails" ]] ||
+    die "secrets-push.sh platform failed with a check result (exit $rc, attempt $attempt of 3, not repeated):"$'\n'"$fails"$'\n'"its output: $out"
   if [[ $attempt -lt 3 ]] && grep -Eiq -- "$NET_RE" "$out"; then
     say "the platform step failed with a network error (exit $rc); again ($((attempt + 1)) of 3)"
     sleep "$POLL"

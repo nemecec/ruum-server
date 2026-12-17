@@ -59,9 +59,15 @@ case "$a" in
     exit 0 ;;
   "-n ruum-apps get pods -l ruum.managed=ruum-runtime,ruum.tenant=$FAKE_T,ruum.app=$FAKE_C,"*) printf '{"items":[%s]}' "$(cat "$F/caller-pod")" ;;
   "-n ruum-apps get pods -l ruum.managed=ruum-runtime,ruum.tenant="*) cat "$F/pods" ;;
-  "-n ruum-apps get pod "*" -o jsonpath={.status.podIP}") echo 10.1.0.5 ;;
+  "-n ruum-apps get pod "*" -o jsonpath={.status.podIP}")
+    [[ -f "$F/ip-fail" ]] && { echo "Unable to connect to the server: net/http: TLS handshake timeout" >&2; exit 1; }
+    echo 10.1.0.5 ;;
   "-n ruum-apps get pod "*" -o jsonpath={.status.startTime}") echo "${FAKE_START:-2026-12-16T10:00:00Z}" ;;
-  "-n ruum-apps get pod "*" -o jsonpath="*image*) echo "$FAKE_IMG" ;;
+  "-n ruum-apps get pod "*" -o jsonpath="*image*)
+    [[ -f "$F/img-fail" ]] && { echo "Unable to connect to the server: net/http: TLS handshake timeout" >&2; exit 1; }
+    # img-empty: how many of the next image reads answer nothing (card OPS-8, review).
+    if [[ -s "$F/img-empty" ]] && (( $(cat "$F/img-empty") > 0 )); then echo $(($(cat "$F/img-empty") - 1)) >"$F/img-empty"; exit 0; fi
+    echo "$FAKE_IMG" ;;
   "-n ruum-apps get pod "*" -o json") cat "$F/caller-pod" ;;
   "-n ruum-apps exec "*" -c app -- sh -c "*)
     # self-net: how many of the next own requests lose the tunnel (card OPS-8).
@@ -79,6 +85,11 @@ case "$a" in
   "-n ruum-apps run rtapi-standin "*)
     t="$(cat)"
     echo "addr 10.1.0.77"
+    # standin-net: the attach loses the admin tunnel; standin-net-200 after a 200 answer.
+    if [[ -f "$F/standin-net" || -f "$F/standin-net-200" ]]; then
+      [[ -f "$F/standin-net-200" ]] && echo "status 200"
+      echo "error: Unable to connect to the server: http2: client connection lost"; exit 1
+    fi
     if [[ -z "$t" ]]; then echo "error notoken"; else echo "status 401"; fi
     echo closed
     exit "$(cat "$F/standin-rc" 2>/dev/null || echo 0)" ;;
@@ -100,7 +111,7 @@ GOOD_BODY='{"self":{"status":200},"binding_address":"http://hello.hello.ruum.int
 ALIASES='[{"ip":"10.96.0.50","hostnames":["ruum.internal"]},{"ip":"10.96.0.50","hostnames":["hello.hello.ruum.internal"]}]'
 reset() {
   rm -rf "$F/calls" "$F/token-read" "$F/token-fail" "$F/token-empty" "$F/standin-rc" "$F/no-rt-deploy" "$F/self-401" \
-    "$F/standin-stuck" "$F/rt-log-fail" "$F/self-net"
+    "$F/standin-stuck" "$F/rt-log-fail" "$F/self-net" "$F/ip-fail" "$F/img-fail" "$F/img-empty" "$F/standin-net" "$F/standin-net-200"
   echo "$IMG" >"$F/release-rtapi"
   # The smoke app's pod and a newer pod of another tenant (listed last, as the newest).
   printf '{"items":[%s,%s]}' "$(pod ruum-i-smoke-1 "$T" "$A")" "$(pod ruum-i-other-1 "$O" "$O")" >"$F/pods"
@@ -203,6 +214,33 @@ reset; echo 2 >"$F/self-net"; run
 reset; echo 99 >"$F/self-net"; run
 [[ $rc == 2 && "$out" == *"ERROR could not send the sandbox's own request through kubectl exec"*"unexpected EOF"* && "$out" != *"FAIL"* ]] &&
   ok "rtapi-check: an own request that keeps losing the tunnel is a read error, not a FAIL" || bad "rtapi-check self net down: $rc $out"
+
+# Review of card OPS-8: the token-copy pipe and the reads of the sandbox's address and image.
+reset; touch "$F/standin-net"; run
+[[ $rc == 2 && "$out" == *"ERROR the token copy to the stand-in lost the admin tunnel (exit status of the copy and the stand-in: '0 1')"*"http2: client connection lost (a cluster read, not a check result)"* &&
+  "$out" == *"runtime-api-check: INCOMPLETE"* && "$out" != *"FAIL"* && "$out" != *"all checks passed"* ]] &&
+  [[ "$(grep -c "run rtapi-standin" "$F/calls")" == 1 ]] &&
+  ok "rtapi-check: a token copy that loses the tunnel is a read error (exit 2, no success line), and it is not run again" || bad "rtapi-check pipe net: $rc $out"
+reset; touch "$F/standin-net-200"; run
+[[ $rc == 1 && "$out" == *"FAIL the copied token from another pod answered 'status 200', want 'status 401' (the token copy also failed"* ]] &&
+  ok "rtapi-check: a copied token that got 200 is a FAIL also when the copy then lost the tunnel" || bad "rtapi-check pipe net 200: $rc $out"
+reset; touch "$F/img-fail"; run
+[[ $rc == 2 && "$out" == *"ERROR could not read the image of the sandbox ruum-i-smoke-1"*"TLS handshake timeout (a cluster read, not a check result)"* &&
+  "$out" != *"FAIL"* && "$out" != *"all checks passed"* ]] && ! grep -q "run rtapi-standin" "$F/calls" && [[ ! -s "$F/token-read" ]] &&
+  [[ "$(grep -c 'jsonpath=.*image' "$F/calls")" == 4 ]] &&
+  ok "rtapi-check: an image read that keeps failing is a read error after 4 tries, and no stand-in is made" || bad "rtapi-check image down: $rc $out $(grep -c 'jsonpath=.*image' "$F/calls")"
+reset; echo 2 >"$F/img-empty"; run
+[[ $rc == 0 && "$out" == *"runtime-api-check: all checks passed"* ]] && ok "rtapi-check: an image read that answers nothing twice is read again and passes" || bad "rtapi-check image empty: $rc $out"
+reset; touch "$F/ip-fail"; run
+[[ $rc == 2 && "$out" == *"ERROR could not read the address of the sandbox ruum-i-smoke-1"* && "$out" != *"FAIL"* && "$out" != *"all checks passed"* ]] &&
+  [[ ! -s "$F/token-read" ]] && ok "rtapi-check: an address read that keeps failing is a read error" || bad "rtapi-check ip down: $rc $out"
+# The runtime_peer_refused reason of the 401 counts only for the sandbox's own address.
+reset; touch "$F/self-401"
+printf '%s\n' '{"timestamp":"2026-12-17T10:00:01Z","level":"WARN","fields":{"event":"runtime_peer_refused","reason":"peer","peer":"10.1.0.5"},"target":"ruum::security"}' \
+  '{"timestamp":"2026-12-17T10:00:01Z","level":"WARN","fields":{"event":"runtime_peer_refused","reason":"other-peer","peer":"10.1.0.9"},"target":"ruum::security"}' >>"$F/rt-log"
+run
+[[ $rc == 1 && "$out" == *"(the runtime API logged: the caller network check: peer)"* && "$out" != *"other-peer"* ]] &&
+  ok "rtapi-check: a 401 names the runtime_peer_refused reason of the sandbox's own address only" || bad "rtapi-check 401 peer reason: $rc $out"
 
 reset; touch "$F/no-rt-deploy"; : >"$F/release-rtapi"; run
 [[ $rc == 1 && "$out" == *"from before card RT-DEPLOY: expected after a rollback to it, not a broken deploy"* && "$out" != *"all checks passed"* ]] &&

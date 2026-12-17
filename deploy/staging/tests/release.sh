@@ -990,6 +990,19 @@ printf 'ERROR could not read the log of the supervisor check pod, which ended Fa
 release ops/x "$SHA"
 code 0 "a platform step whose gVisor check could not read the cluster is repeated"
 has "the platform step failed with a network error (exit 1); again (2 of 3)" "says the platform step is repeated"
+setup platformfailunread
+printf 'FAIL the supervisor check pod: fd 1 is open in the sandbox\nERROR could not read the exit code of the runsc pod: Unable to connect to the server: net/http: TLS handshake timeout (a cluster read, not a check result)\ngvisor check (from the release): FAILED\n' >"$S/platform-fail.1"
+release ops/x "$SHA"
+code 1 "a gVisor FAIL next to a read error stops the release (a check result is final)"
+[[ "$(grep -c '^secrets-push.sh' "$S/calls")" == 1 ]] && ok "release: one platform attempt after a FAIL" || bad "release: platform attempts after a FAIL: $(grep -c '^secrets-push.sh' "$S/calls")"
+has "FAIL the supervisor check pod: fd 1 is open in the sandbox" "names the FAIL line"
+has "failed with a check result" "says it is a check result, not a network error"
+not_called "deploy.sh" "no deploy after a gVisor FAIL"
+setup platformfailonly
+printf 'gvisor check (from the release): FAILED\nread tcp: connection reset by peer\n' >"$S/platform-fail.1"
+release ops/x "$SHA"
+code 1 "a FAILED summary next to a network error is not repeated"
+[[ "$(grep -c '^secrets-push.sh' "$S/calls")" == 1 ]] && ok "release: one platform attempt after a FAILED summary" || bad "release: platform attempts after a FAILED summary: $(grep -c '^secrets-push.sh' "$S/calls")"
 
 echo "== release.sh: PoolTimedOut at test pool setup (T-220) and the Sigstore outage (card OPS-6)"
 FIX="$HERE/fixtures/release"
