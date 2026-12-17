@@ -424,6 +424,15 @@ pub fn install_apps(
             || ruum_core::apps::deployments::node22::Node22Settings::default().idle_timeout,
             |b| b.node22.idle_timeout,
         );
+        // Each run's workload token (card RT-TOKEN): a fresh one at every launch, and a new one
+        // when the sandbox supervisor asks once the current one is 5 minutes old, only while the
+        // deployment serves. Without a workload key the runs keep the spec's random token.
+        if let Some(issuer) = &services.workload_tokens {
+            k.set_run_tokens(Arc::new(ruum_core::apps::sandboxes::ServingRunTokens::new(
+                services.apps.store().clone(),
+                issuer.clone(),
+            )));
+        }
         // The runtime API's caller network check asks the driver's record of its pods'
         // addresses (card RT-GATE, the core's internal route `peer`).
         services.runtime_peers = Some(k.clone() as Arc<dyn ruum_core::runtime::PeerBook>);
@@ -833,10 +842,9 @@ pub async fn storage_check() -> anyhow::Result<()> {
 
 /// The workload token issuer (card R-3; `ruum_core::apps::workload_tokens`), with the key of
 /// `RUUM_WORKLOAD_TOKEN_KEY_FILE`; its public key set goes to `RUUM_WORKLOAD_JWKS_FILE` for the
-/// runtime API. `None` without a key file. The renewal (`TokenRenewal`) needs the runtime
-/// driver of the sandboxes, which card I-4 wires: until then the server starts no instance
-/// and runs no renewal; I-4 builds `TokenRenewal::new(issuer, driver)`, calls `register` after
-/// each start and runs it every `RENEW_ROUND_EVERY`.
+/// runtime API. `None` without a key file. The runs of the Kubernetes driver get their tokens
+/// from it through `ServingRunTokens` (card RT-TOKEN, in `apps`): fresh at each launch and
+/// renewed through the sandbox supervisor's token requests.
 pub fn workload_tokens(
     public_url: &str,
     settings: &crate::config::WorkloadTokenSettings,
@@ -851,10 +859,7 @@ pub fn workload_tokens(
         let jwks = serde_json::to_vec_pretty(&issuer.jwks())?;
         std::fs::write(out, jwks).with_context(|| format!("cannot write {}", out.display()))?;
     }
-    tracing::info!(
-        kid = issuer.kid(),
-        "workload tokens: the issuer is ready (no renewal runs until a runtime driver is wired)"
-    );
+    tracing::info!(kid = issuer.kid(), "workload tokens: the issuer is ready");
     Ok(Some(Arc::new(issuer)))
 }
 

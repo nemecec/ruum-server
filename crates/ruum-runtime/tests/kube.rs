@@ -3563,3 +3563,205 @@ fn the_api_servers_answer_to_the_sample_pod_passes_the_read_back() {
         Ok(())
     );
 }
+
+// ------------------------------------------------------------------- RT-TOKEN
+
+/// The token source of the tests on `d`, with a clock the test moves (milliseconds since the
+/// Unix epoch, starting at a fixed time); the driver's token ages read the same clock.
+fn run_tokens(
+    d: &KubeDriver,
+) -> (
+    Arc<std::sync::atomic::AtomicI64>,
+    Arc<ruum_core::runtime::run_tokens::TestRunTokens>,
+) {
+    let clock = Arc::new(std::sync::atomic::AtomicI64::new(1_800_000_000_000));
+    let tokens = Arc::new(ruum_core::runtime::run_tokens::TestRunTokens::new(
+        clock.clone(),
+    ));
+    assert!(d.set_run_tokens(tokens.clone()));
+    assert!(!d.set_run_tokens(tokens.clone()), "set once");
+    let c = clock.clone();
+    d.set_token_clock(Arc::new(move || c.load(Ordering::SeqCst)));
+    (clock, tokens)
+}
+
+fn token_of(answer: &[u8]) -> String {
+    let v: serde_json::Value = serde_json::from_slice(answer).unwrap();
+    v["token"].as_str().expect("a token").to_owned()
+}
+
+const LIFETIME_MS: i64 = 15 * 60 * 1000;
+
+/// Card RT-TOKEN (backlog T-277, found on staging): a run that starts long after its instance
+/// was made (a wake 16 minutes later) gets a token made at its launch, not the token stored
+/// with the instance, and the launch redacts the tokens it replaced. The first run's launch
+/// gets a fresh token too.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_run_woken_long_after_the_start_gets_a_fresh_token() {
+    let w = world(false).await;
+    let d = w.driver(Arc::new(MemoryUsage::new()));
+    let (clock, tokens) = run_tokens(&d);
+    let id = identity();
+    let spec = w.service(id, Some(Duration::from_secs(1)));
+    let stored = spec.workload_token.expose().to_owned();
+    let s = d.start(spec).await.unwrap();
+    assert_eq!(
+        wait_launched(&w, &ruum_runtime::kube::pod_name(s.id, 1)).await,
+        200
+    );
+    let first = tokens.minted();
+    assert_eq!(
+        first.len(),
+        1,
+        "the first launch takes a token of the source"
+    );
+    let st = wait_state(&d, id.tenant, s.id, |x| {
+        matches!(x, InstanceState::ScaledToZero | InstanceState::Exited(_))
+    })
+    .await;
+    assert_eq!(st, InstanceState::ScaledToZero);
+    // 16 minutes later: every token made so far has expired.
+    let now = clock.fetch_add(16 * 60 * 1000, Ordering::SeqCst) + 16 * 60 * 1000;
+    w.fake.skip_launch_once.store(true, Ordering::SeqCst);
+    d.wake(id.tenant, s.id).await.unwrap();
+    let pod_n = ruum_runtime::kube::pod_name(s.id, 2);
+    wait_pod_ip(&w, &pod_n).await;
+    let (tok, ip) = w.pod_token(&pod_n);
+    let answer = launch_when_ready(&d, &tok, ip).await.expect("the launch");
+    let token = token_of(&answer);
+    let minted = tokens.minted();
+    assert_eq!(minted.len(), 2, "one fresh token per run");
+    assert_eq!(token, minted[1]);
+    assert_ne!(token, stored);
+    assert_eq!(
+        ruum_core::runtime::run_tokens::TestRunTokens::made_ms(&token),
+        Some(now),
+        "the woken run's token is made at its launch"
+    );
+    let v: serde_json::Value = serde_json::from_slice(&answer).unwrap();
+    let redact: Vec<String> = serde_json::from_value(v["redact"].clone()).unwrap();
+    assert!(
+        redact.contains(&stored) && redact.contains(&first[0]),
+        "the replaced tokens are redacted"
+    );
+    // The seal holds it: the run's token request answers the same token (not due).
+    let again = d.supervisor_token(&tok, ip).await.expect("the token");
+    assert_eq!(token_of(&again), token);
+    assert_eq!(tokens.minted().len(), 2);
+    d.stop(id.tenant, s.id).await.unwrap();
+}
+
+/// Card RT-TOKEN: a sandbox older than the token's life keeps a valid token. The supervisor
+/// asks every 30 s (here at the asks around each renewal over 20 minutes of the test clock);
+/// each answer is valid at that time, and the token changes only when it is due (every 5
+/// minutes).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_sandbox_older_than_the_token_life_keeps_a_valid_token() {
+    let w = world(false).await;
+    let d = w.quiet_driver();
+    let (clock, tokens) = run_tokens(&d);
+    let id = identity();
+    let s = d.start(w.service(id, None)).await.unwrap();
+    let pod_n = ruum_runtime::kube::pod_name(s.id, 1);
+    assert_eq!(wait_launched(&w, &pod_n).await, 200);
+    let (tok, ip) = w.pod_token(&pod_n);
+    let start = clock.load(Ordering::SeqCst);
+    let mut distinct: Vec<String> = Vec::new();
+    // The steps around each renewal (the listener allows 30 requests per address in 10 s).
+    for step in [0i64, 1, 9, 10, 11, 19, 20, 21, 29, 30, 31, 39, 40] {
+        let now = start + step * 30_000;
+        clock.store(now, Ordering::SeqCst);
+        let answer = d.supervisor_token(&tok, ip).await.expect("the token");
+        let token = token_of(&answer);
+        let made = ruum_core::runtime::run_tokens::TestRunTokens::made_ms(&token)
+            .expect("a token of the source");
+        assert!(
+            now - made < LIFETIME_MS && made <= now,
+            "at {} s the token was made at {} s",
+            (now - start) / 1000,
+            (made - start) / 1000
+        );
+        if distinct.last() != Some(&token) {
+            distinct.push(token);
+        }
+    }
+    // The launch's token and a renewal at 5, 10, 15 and 20 minutes.
+    assert_eq!(distinct.len(), 5, "{distinct:?}");
+    assert_eq!(tokens.minted(), distinct);
+    d.stop(id.tenant, s.id).await.unwrap();
+}
+
+/// Card RT-TOKEN, the bound: a run of a deployment that no longer serves gets no new token (it
+/// keeps the old one until it expires), a failing source answers the sealed token, and a
+/// stopped run gets no token at all.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_stopped_run_or_a_retired_deployment_gets_no_new_token() {
+    let w = world(false).await;
+    let d = w.quiet_driver();
+    let (clock, tokens) = run_tokens(&d);
+    let id = identity();
+    let s = d.start(w.service(id, None)).await.unwrap();
+    let pod_n = ruum_runtime::kube::pod_name(s.id, 1);
+    assert_eq!(wait_launched(&w, &pod_n).await, 200);
+    let (tok, ip) = w.pod_token(&pod_n);
+    let launched = token_of(&d.supervisor_token(&tok, ip).await.unwrap());
+    assert_eq!(tokens.minted(), vec![launched.clone()]);
+    // Due, but the source fails: the sealed token, and the next request tries again.
+    clock.fetch_add(6 * 60 * 1000, Ordering::SeqCst);
+    tokens.failing.store(true, Ordering::SeqCst);
+    assert_eq!(
+        token_of(&d.supervisor_token(&tok, ip).await.unwrap()),
+        launched
+    );
+    tokens.failing.store(false, Ordering::SeqCst);
+    // Due, but the deployment no longer serves: no new token.
+    tokens.serving.store(false, Ordering::SeqCst);
+    assert_eq!(
+        token_of(&d.supervisor_token(&tok, ip).await.unwrap()),
+        launched
+    );
+    assert_eq!(tokens.minted().len(), 1);
+    // Serving again: renewed.
+    tokens.serving.store(true, Ordering::SeqCst);
+    let renewed = token_of(&d.supervisor_token(&tok, ip).await.unwrap());
+    assert_ne!(renewed, launched);
+    assert_eq!(tokens.minted().len(), 2);
+    // Stopped: its pod asks no more, and is refused.
+    d.stop(id.tenant, s.id).await.unwrap();
+    clock.fetch_add(6 * 60 * 1000, Ordering::SeqCst);
+    assert_eq!(
+        d.supervisor_token(&tok, ip).await.unwrap_err(),
+        LaunchRefusal::Forbidden
+    );
+    assert_eq!(tokens.minted().len(), 2, "a stopped run renews nothing");
+}
+
+/// Card RT-TOKEN: a launch whose token cannot be made waits (`503`, the supervisor asks
+/// again) and claims nothing; the next ask launches with a fresh token.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_launch_waits_for_its_fresh_token() {
+    let w = world(false).await;
+    let d = w.quiet_driver();
+    let (_clock, tokens) = run_tokens(&d);
+    let id = identity();
+    w.fake.skip_launch_once.store(true, Ordering::SeqCst);
+    let s = d.start(w.service(id, None)).await.unwrap();
+    let pod_n = ruum_runtime::kube::pod_name(s.id, 1);
+    wait_pod_ip(&w, &pod_n).await;
+    let (tok, ip) = w.pod_token(&pod_n);
+    tokens.failing.store(true, Ordering::SeqCst);
+    // The run is sealed once the start returned and the pod has its address: each ask reaches
+    // the source and waits.
+    for _ in 0..5 {
+        assert_eq!(
+            d.supervisor_launch(&tok, ip).await.unwrap_err(),
+            LaunchRefusal::NotReady
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert!(tokens.minted().is_empty());
+    tokens.failing.store(false, Ordering::SeqCst);
+    let answer = launch_when_ready(&d, &tok, ip).await.expect("the launch");
+    assert_eq!(vec![token_of(&answer)], tokens.minted());
+    d.stop(id.tenant, s.id).await.unwrap();
+}

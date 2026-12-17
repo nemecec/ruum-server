@@ -19,6 +19,7 @@ use futures::StreamExt;
 use ruum_core::ids::TenantId;
 use ruum_core::runtime::peers::{MemoryPeerBook, PeerBook, PeerLookup};
 use ruum_core::runtime::redact::{MAX_KEPT_TOKENS, check_secret_set, check_secret_value, redact};
+use ruum_core::runtime::run_tokens::RunTokens;
 use ruum_core::runtime::{
     Applied, EnvValue, ExitReason, ExitStatus, Health, ImageRef, InstanceId, InstanceState,
     InstanceStatus, Limits, LogLine, LogStream, NetworkId, OciDigest, Route, RuntimeDriver,
@@ -59,6 +60,8 @@ pub const RESERVED_ENV: &[&str] = &[
 
 const INHIBIT_IPV4: &str = "com.docker.network.bridge.inhibit_ipv4";
 const TICK: Duration = Duration::from_millis(100);
+/// How soon a failed renewal of a run's workload token is tried again (card RT-TOKEN).
+const RENEW_RETRY: Duration = Duration::from_secs(30);
 const MAX_LOG_BYTES: usize = 4 * 1024 * 1024;
 /// How often the supervisor sends SIGKILL again while a container does not end.
 const KILL_RETRY: Duration = Duration::from_secs(1);
@@ -109,6 +112,11 @@ struct St {
     /// The workload tokens, oldest first: the spec's and each rotation's, at most
     /// [`MAX_KEPT_TOKENS`] (an older token is no longer redacted).
     tokens: VecDeque<String>,
+    /// When the run's token is due for renewal (card RT-TOKEN): [`DockerConfig::token_renew_after`]
+    /// after the token was made, sooner after a failed try.
+    renew_at: Instant,
+    /// A renewal of the run's token is in progress.
+    renewing: bool,
     redactors: Option<Arc<Mutex<Redactors>>>,
     supervisor: Option<JoinHandle<()>>,
     torn_down: bool,
@@ -248,6 +256,8 @@ struct Inner {
     /// RT-GATE; [`ruum_core::runtime::peers`]): recorded when a run starts, removed before the
     /// container is asked to stop and before its network can go.
     peers: MemoryPeerBook,
+    /// Where runs get their workload tokens (card RT-TOKEN, [`DockerDriver::set_run_tokens`]).
+    run_tokens: std::sync::OnceLock<Arc<dyn RunTokens>>,
 }
 
 struct StaleNet {
@@ -297,6 +307,14 @@ fn is_attached(
 }
 
 impl DockerDriver {
+    /// Sets where runs get their workload tokens (card RT-TOKEN;
+    /// `ruum_core::runtime::run_tokens`): a wake writes a freshly minted token before the
+    /// container starts again, and a running service gets a new one once its token is
+    /// [`DockerConfig::token_renew_after`] old. Once per driver: `false` when it was set before.
+    pub fn set_run_tokens(&self, tokens: Arc<dyn RunTokens>) -> bool {
+        self.inner.run_tokens.set(tokens).is_ok()
+    }
+
     /// Connects to the engine of `cfg.docker_host`, checks the configuration, and (for runsc)
     /// that the engine has the runtime `runsc`: without it the driver refuses to start.
     pub async fn connect(
@@ -388,6 +406,7 @@ impl DockerDriver {
                 networks: tokio::sync::Mutex::new(HashMap::new()),
                 stale: Mutex::new(Vec::new()),
                 peers: MemoryPeerBook::new(),
+                run_tokens: std::sync::OnceLock::new(),
             }),
         })
     }
@@ -1378,6 +1397,88 @@ impl Inner {
     }
 
     /// One run of the container: attach, start, then the supervisor.
+    /// Makes `token` the instance's workload token (a rotation, or a run's fresh or renewed
+    /// token, card RT-TOKEN): redacted first, before the process can read it (the oldest kept
+    /// token goes when there are more than `MAX_KEPT_TOKENS`: it expired long before), then the
+    /// token file rewritten in place. The next renewal is due `token_renew_after` from now.
+    /// The caller holds the instance's operation lock.
+    fn install_token(&self, inst: &Instance, token: &str) -> Result<(), RuntimeError> {
+        {
+            let mut st = inst.lock();
+            st.tokens.push_back(token.to_owned());
+            while st.tokens.len() > MAX_KEPT_TOKENS {
+                st.tokens.pop_front();
+            }
+            let all = st.secrets();
+            if let Some(r) = &st.redactors {
+                r.lock().unwrap_or_else(|p| p.into_inner()).set(&all);
+            }
+            st.renew_at = Instant::now() + self.cfg.token_renew_after;
+        }
+        if let Some(dir) = &inst.token_dir {
+            Inner::write_token(&dir.join("token"), token, false).map_err(|e| {
+                RuntimeError::Internal {
+                    reason: format!("rewriting the token file: {e}"),
+                }
+            })?;
+        }
+        Ok(())
+    }
+
+    /// A new workload token of a run of `inst` from the token source (card RT-TOKEN):
+    /// `Ok(None)` without a source, or when the source gives none (the deployment no longer
+    /// serves). A token that fails the driver's checks is an error.
+    async fn mint_token(&self, inst: &Instance) -> Result<Option<String>, RuntimeError> {
+        let Some(source) = self.run_tokens.get() else {
+            return Ok(None);
+        };
+        let Some(t) = source.mint(&inst.identity).await? else {
+            return Ok(None);
+        };
+        let t = t.expose().to_owned();
+        if t.is_empty() {
+            return Err(RuntimeError::invalid("workload_token", "must not be empty"));
+        }
+        check_secret_value("workload_token", &t)?;
+        Ok(Some(t))
+    }
+
+    /// Renews the token of the run that started at `run`, if it still runs (card RT-TOKEN; the
+    /// run's supervision task calls it once the token is due). Bounded: a run that ended,
+    /// scaled to zero, is being stopped or was replaced by a later run gets no token, and the
+    /// source gives none for a deployment that no longer serves.
+    async fn renew_token(&self, inst: &Arc<Instance>, run: Instant) {
+        let live = |st: &St| {
+            st.state == InstanceState::Running && st.intent == Intent::None && st.run_started == run
+        };
+        let minted = self.mint_token(inst).await;
+        let _op = inst.op.lock().await;
+        let done = |next: Duration| {
+            let mut st = inst.lock();
+            st.renewing = false;
+            st.renew_at = Instant::now() + next;
+        };
+        match minted {
+            Ok(Some(t)) => {
+                if !live(&inst.lock()) {
+                    done(self.cfg.token_renew_after);
+                    return;
+                }
+                if let Err(e) = self.install_token(inst, &t) {
+                    tracing::warn!(target: "ruum::runtime", instance = %inst.id, code = e.code(), "a renewed workload token was not written; trying again");
+                    done(RENEW_RETRY);
+                } else {
+                    inst.lock().renewing = false;
+                }
+            }
+            Ok(None) => done(self.cfg.token_renew_after),
+            Err(e) => {
+                tracing::warn!(target: "ruum::runtime", instance = %inst.id, code = e.code(), "a workload token could not be renewed; trying again");
+                done(RENEW_RETRY);
+            }
+        }
+    }
+
     async fn begin_run(self: &Arc<Self>, inst: &Arc<Instance>) -> Result<(), RuntimeError> {
         let name = inst
             .container
@@ -1893,6 +1994,24 @@ async fn supervise(inner: Arc<Inner>, inst: Arc<Instance>, pump: JoinHandle<()>)
                         }
                     }
                 };
+                // The run's token before it ends (card RT-TOKEN): only while this run serves.
+                if action.is_none() && inner.run_tokens.get().is_some() {
+                    let due = {
+                        let mut st = inst.lock();
+                        let due = st.state == InstanceState::Running
+                            && st.intent == Intent::None
+                            && !st.renewing
+                            && Instant::now() >= st.renew_at;
+                        if due {
+                            st.renewing = true;
+                        }
+                        due.then_some(st.run_started)
+                    };
+                    if let Some(run) = due {
+                        let (inner, inst) = (inner.clone(), inst.clone());
+                        tokio::spawn(async move { inner.renew_token(&inst, run).await });
+                    }
+                }
                 // The address goes before the container stops (card RT-GATE).
                 if action.is_some() {
                     inner.end_peer(inst.id);
@@ -2065,6 +2184,8 @@ impl RuntimeDriver for DockerDriver {
                 .with_budget(inner.live.clone(), spec.identity.tenant),
             base: base.clone(),
             tokens: VecDeque::from([token.clone()]),
+            renew_at: Instant::now() + inner.cfg.token_renew_after,
+            renewing: false,
             redactors: None,
             supervisor: None,
             torn_down: false,
@@ -2363,6 +2484,12 @@ impl RuntimeDriver for DockerDriver {
                 reason: "the last run did not end in time".to_owned(),
             });
         }
+        // The new run starts with a token made now, never only the one of an earlier run
+        // (card RT-TOKEN): a wake can come long after that token expired.
+        match inner.mint_token(&inst).await? {
+            Some(t) => inner.install_token(&inst, &t)?,
+            None => inst.lock().renew_at = Instant::now() + inner.cfg.token_renew_after,
+        }
         inner.begin_run(&inst).await?;
         // The run started: its logs count to the live budget again (backlog I620-11). A failed
         // wake leaves the ring parked (Kimi review of I620-R, finding 2).
@@ -2419,27 +2546,7 @@ impl RuntimeDriver for DockerDriver {
         ) {
             return Err(state_err("rotate the token of", &state));
         }
-        // Redact the new value before the process can read it. The oldest kept token goes
-        // when there are more than MAX_KEPT_TOKENS (it expired long before).
-        {
-            let mut st = inst.lock();
-            st.tokens.push_back(token.expose().to_owned());
-            while st.tokens.len() > MAX_KEPT_TOKENS {
-                st.tokens.pop_front();
-            }
-            let all = st.secrets();
-            if let Some(r) = &st.redactors {
-                r.lock().unwrap_or_else(|p| p.into_inner()).set(&all);
-            }
-        }
-        if let Some(dir) = &inst.token_dir {
-            Inner::write_token(&dir.join("token"), token.expose(), false).map_err(|e| {
-                RuntimeError::Internal {
-                    reason: format!("rewriting the token file: {e}"),
-                }
-            })?;
-        }
-        Ok(())
+        self.inner.install_token(&inst, token.expose())
     }
 }
 
@@ -2525,6 +2632,7 @@ mod tests {
                 networks: tokio::sync::Mutex::new(HashMap::new()),
                 stale: Mutex::new(Vec::new()),
                 peers: MemoryPeerBook::new(),
+                run_tokens: std::sync::OnceLock::new(),
             }),
         }
     }

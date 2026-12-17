@@ -40,6 +40,7 @@ use ledger::{MemoryLedger, RecordRef, SealLedger};
 use pod::{HostAlias, KindRec, PodView, Record};
 use ruum_core::ids::TenantId;
 use ruum_core::runtime::redact::{MAX_KEPT_TOKENS, check_secret_set, check_secret_value};
+use ruum_core::runtime::run_tokens::{RENEW_AFTER, RunTokens, renewal_due};
 use ruum_core::runtime::{
     Applied, EnvValue, ExitReason, ExitStatus, Health, ImageRef, InstanceId, InstanceState,
     InstanceStatus, Limits, LogLine, LogStream, NetworkId, OciDigest, Route, RuntimeDriver,
@@ -630,7 +631,16 @@ struct Inner {
     /// The seal checks this process found true, per live instance (backlog I620-8): the seal
     /// is opened once per run, not at every observation.
     sealed_runs: Mutex<HashMap<InstanceId, SealedRun>>,
+    /// Where runs get their workload tokens (card RT-TOKEN, [`KubeDriver::set_run_tokens`]):
+    /// a fresh token at each launch, a new one at a token request once the current one is
+    /// [`RENEW_AFTER`] old. Unset: the token of the spec and of rotations only.
+    run_tokens: std::sync::OnceLock<Arc<dyn RunTokens>>,
+    /// The clock of the tokens' ages (milliseconds since the Unix epoch); the tests move it.
+    token_clock: Mutex<Option<TokenClock>>,
 }
+
+/// A clock of milliseconds since the Unix epoch.
+type TokenClock = Arc<dyn Fn() -> i64 + Send + Sync>;
 
 /// A seal check found true (backlog I620-8): the record (its uid and the digest of its fixed
 /// fields) whose seal names the pod of `uid` for `run`. A hit needs all four to match the record
@@ -752,6 +762,8 @@ impl KubeDriver {
             peer_tenants: Mutex::new(HashMap::new()),
             refused_peers: Mutex::new(HashMap::new()),
             sealed_runs: Mutex::new(HashMap::new()),
+            run_tokens: std::sync::OnceLock::new(),
+            token_clock: Mutex::new(None),
         });
         let sweeper = tokio::runtime::Handle::try_current()
             .ok()
@@ -796,6 +808,20 @@ impl KubeDriver {
             .lock()
             .expect("sealed runs lock")
             .len()
+    }
+
+    /// Sets where runs get their workload tokens (card RT-TOKEN; `ruum_core::runtime::run_tokens`):
+    /// each launch answers a freshly minted token, and a token request a new one once the
+    /// current one is [`RENEW_AFTER`] old. Once per driver: `false` when it was set before.
+    pub fn set_run_tokens(&self, tokens: Arc<dyn RunTokens>) -> bool {
+        self.inner.run_tokens.set(tokens).is_ok()
+    }
+
+    /// Replaces the clock of the tokens' ages (milliseconds since the Unix epoch), for the
+    /// tests of the renewal.
+    #[doc(hidden)]
+    pub fn set_token_clock(&self, clock: Arc<dyn Fn() -> i64 + Send + Sync>) {
+        *self.inner.token_clock.lock().expect("token clock lock") = Some(clock);
     }
 
     /// `POST /v1/launch` of the supervisor listener (backlog S-89; `docs/STEP3.md` "The sandbox
@@ -1023,6 +1049,62 @@ pub enum LaunchRefusal {
 impl Inner {
     fn local(&self, id: InstanceId) -> Option<Arc<Local>> {
         self.locals.lock().expect("locals lock").get(&id).cloned()
+    }
+
+    /// The time of the tokens' ages: milliseconds since the Unix epoch.
+    fn token_now(&self) -> i64 {
+        let clock = self.token_clock.lock().expect("token clock lock").clone();
+        clock.map_or_else(pod::now_ms, |c| c())
+    }
+
+    /// Adds workload tokens to the values that `local`'s log followers redact (the current
+    /// run's redactors too), each once; the oldest kept token goes past [`MAX_KEPT_TOKENS`].
+    /// A token of a launch or a renewal of another server process, or of a wake there, reaches
+    /// the process that follows the log this way (card RT-TOKEN): at once in this process, at
+    /// its next sweep in another one. The sandbox supervisor redacts it before the app reads it.
+    fn learn_tokens<'a>(&self, local: &Local, tokens: impl IntoIterator<Item = &'a str>) {
+        let all = {
+            let mut st = local.st.lock().expect("local lock");
+            let mut changed = false;
+            for t in tokens {
+                if t.is_empty() || st.tokens.iter().any(|k| k == t) {
+                    continue;
+                }
+                st.tokens.push_back(t.to_owned());
+                changed = true;
+            }
+            if !changed {
+                return;
+            }
+            while st.tokens.len() > MAX_KEPT_TOKENS {
+                st.tokens.pop_front();
+            }
+            st.values()
+        };
+        if let Some(r) = local.redactors.lock().expect("redactors lock").as_ref() {
+            r.lock().unwrap_or_else(|p| p.into_inner()).set(&all);
+        }
+    }
+
+    /// A new workload token of a run of `identity` (card RT-TOKEN): `Ok(None)` without a
+    /// source, or when the source gives none (the deployment no longer serves). A token that
+    /// fails the driver's checks is an error.
+    async fn mint_token(
+        &self,
+        identity: &WorkloadIdentity,
+    ) -> Result<Option<String>, RuntimeError> {
+        let Some(source) = self.run_tokens.get() else {
+            return Ok(None);
+        };
+        let Some(t) = source.mint(identity).await? else {
+            return Ok(None);
+        };
+        let t = t.expose().to_owned();
+        if t.is_empty() {
+            return Err(RuntimeError::invalid("workload_token", "must not be empty"));
+        }
+        check_secret_value("workload_token", &t)?;
+        Ok(Some(t))
     }
 
     fn check_spec(&self, spec: &WorkloadSpec) -> Result<(), RuntimeError> {
@@ -2203,6 +2285,21 @@ impl Inner {
             match rec.state {
                 InstanceState::Starting | InstanceState::Running => {
                     live_pods.insert(pod_name(id, rec.run), true);
+                    // The tokens that a launch, a renewal or a wake of another server process
+                    // sealed: this process follows the log, so it redacts them too (card
+                    // RT-TOKEN). Before a new run's followers start below.
+                    if let Some(l) = self.local(id)
+                        && let Ok((r, _, uid)) = record_parts(&cm)
+                        && let Some(s) = self.unsealed(&r, &uid)
+                    {
+                        self.learn_tokens(
+                            &l,
+                            s.earlier_tokens
+                                .iter()
+                                .map(String::as_str)
+                                .chain(std::iter::once(s.token.as_str())),
+                        );
+                    }
                     match self.observe(cm).await {
                         Ok(st) => {
                             if let Some(l) = self.local(id)
@@ -2929,6 +3026,59 @@ impl Inner {
         out
     }
 
+    /// The answer of a token request (card RT-TOKEN): the sealed token, or a new one when runs
+    /// get their tokens from a source ([`KubeDriver::set_run_tokens`]) and the sealed one is
+    /// [`RENEW_AFTER`] old. Only the launched pod of the record's live run gets here (the
+    /// checks of [`Inner::authorize`], again in the reseal); the source gives no token for a
+    /// deployment that no longer serves. A renewal that fails answers the sealed token, which
+    /// stays valid for two more renewal intervals; the supervisor asks again in 30 s.
+    async fn current_token(&self, pod_n: &str, pod_uid: &str, s: Sealed, rec: &Record) -> String {
+        if self.run_tokens.get().is_none() {
+            return s.token;
+        }
+        let now = self.token_now();
+        if !renewal_due(s.token_made_ms, now, RENEW_AFTER) {
+            return s.token;
+        }
+        let new = match self.mint_token(&rec.identity).await {
+            Ok(Some(t)) => t,
+            Ok(None) => return s.token,
+            Err(e) => {
+                tracing::warn!(target: "ruum::runtime", pod = %pod_n, code = e.code(), "a workload token could not be renewed; the supervisor asks again");
+                return s.token;
+            }
+        };
+        // Redacted here before the answer can carry it.
+        if let Some(l) = self.local(rec.instance) {
+            self.learn_tokens(&l, [new.as_str()]);
+        }
+        let run = s.run;
+        let written = self
+            .reseal(rec.instance, None, |now_rec, sealed| {
+                if now_rec.run != run
+                    || sealed.run != run
+                    || sealed.pod_uid.as_deref() != Some(pod_uid)
+                    || !sealed.launched.iter().any(|u| u == pod_uid)
+                    || !matches!(
+                        now_rec.state,
+                        InstanceState::Starting | InstanceState::Running
+                    )
+                {
+                    return false;
+                }
+                swap_token(sealed, &new, now);
+                true
+            })
+            .await;
+        match written {
+            Ok(()) => new,
+            Err(e) => {
+                tracing::warn!(target: "ruum::runtime", pod = %pod_n, code = e.code(), "a renewed workload token was not sealed; the supervisor asks again");
+                s.token
+            }
+        }
+    }
+
     /// The body of [`Inner::supervisor`] after the review: `claim` is set once this request
     /// claimed the launch in the ledger, `maybe_written` once a seal that lists it may be stored.
     async fn launch_once(
@@ -2940,6 +3090,9 @@ impl Inner {
         claim: &mut Option<RecordRef>,
         maybe_written: &mut bool,
     ) -> Result<Vec<u8>, LaunchRefusal> {
+        // The fresh token of this run (card RT-TOKEN), made once for all tries: `Some(None)`
+        // when there is no source or the source gives none.
+        let mut fresh: Option<(Option<String>, i64)> = None;
         for _ in 0..SEAL_TRIES {
             let (s, mut rec, rv, rec_uid) = self.authorize(pod_n, pod_uid, peer, launch).await?;
             let launched = s.launched.iter().any(|u| u == pod_uid);
@@ -2948,15 +3101,28 @@ impl Inner {
                     tracing::warn!(target: "ruum::runtime", pod = %pod_n, "a token request before the launch was refused");
                     return Err(LaunchRefusal::Forbidden);
                 }
+                let token = self.current_token(pod_n, pod_uid, s, &rec).await;
                 return serde_json::to_vec(&TokenAnswer {
                     v: LAUNCH_VERSION,
-                    token: s.token,
+                    token,
                 })
                 .map_err(|_| LaunchRefusal::NotReady);
             }
             if launched {
                 tracing::warn!(target: "ruum::runtime", pod = %pod_n, "a second launch of a pod was refused");
                 return Err(LaunchRefusal::Forbidden);
+            }
+            // Every run starts with a token made now, never only the one stored with the
+            // instance (card RT-TOKEN): a wake can come long after the spec's token expired.
+            // Made before the ledger claim, so a source that fails claims nothing.
+            if fresh.is_none() {
+                match self.mint_token(&rec.identity).await {
+                    Ok(t) => fresh = Some((t, self.token_now())),
+                    Err(e) => {
+                        tracing::warn!(target: "ruum::runtime", pod = %pod_n, code = e.code(), "the workload token of a launch could not be made; the supervisor asks again");
+                        return Err(LaunchRefusal::NotReady);
+                    }
+                }
             }
             // The shared claim first (backlog I620-9): whatever seal a replica reads (also one
             // put back that hides an earlier launch), the ledger answers each pod once. A ledger
@@ -2985,6 +3151,14 @@ impl Inner {
             // Once per pod in the record too (the cache): the pod's uid is sealed into the
             // launched list before the answer.
             let mut next = s.clone();
+            if let Some((Some(t), made)) = &fresh {
+                // Redacted here before the answer can carry it (another process that follows
+                // the log learns it at its next sweep).
+                if let Some(l) = self.local(rec.instance) {
+                    self.learn_tokens(&l, [t.as_str()]);
+                }
+                swap_token(&mut next, t, *made);
+            }
             next.launched.push(pod_uid.to_owned());
             while next.launched.len() > MAX_LAUNCHED {
                 next.launched.remove(0);
@@ -3012,13 +3186,13 @@ impl Inner {
                     if let Err(e) = self.fresh_gen(&rec, &rec_uid, next.generation).await {
                         tracing::warn!(target: "ruum::runtime", code = e.code(), "the seal ledger did not take a new generation");
                     }
-                    let redact = launch_redact(&s);
+                    let redact = launch_redact(&next);
                     let answer = Launch {
                         v: LAUNCH_VERSION,
-                        argv: s.argv,
-                        env: s.env,
+                        argv: next.argv,
+                        env: next.env,
                         redact,
-                        token: Some(s.token),
+                        token: Some(next.token),
                         pids_limit: self.cfg.pids_limit,
                         token_poll_secs: Some(TOKEN_POLL_SECS),
                     };
@@ -3463,6 +3637,7 @@ impl RuntimeDriver for KubeDriver {
                 .collect(),
             token: token.clone(),
             earlier_tokens: Vec::new(),
+            token_made_ms: Some(inner.token_now()),
             run: rec.run,
             pod_uid: None,
             launched: Vec::new(),
@@ -3905,6 +4080,7 @@ impl RuntimeDriver for KubeDriver {
         }
         // The new token into the seal; the supervisor fetches it at its next token request.
         let new = token.expose().to_owned();
+        let made = inner.token_now();
         inner
             .reseal(instance, None, |now, s| {
                 if !matches!(
@@ -3913,17 +4089,25 @@ impl RuntimeDriver for KubeDriver {
                 ) {
                     return false;
                 }
-                if s.token != new {
-                    let old = std::mem::replace(&mut s.token, new.clone());
-                    s.earlier_tokens.retain(|t| t != &old && t != &new);
-                    s.earlier_tokens.push(old);
-                    let over = s.earlier_tokens.len().saturating_sub(MAX_KEPT_TOKENS - 1);
-                    s.earlier_tokens.drain(..over);
-                }
+                swap_token(s, &new, made);
                 true
             })
             .await
     }
+}
+
+/// Makes `new` (made at `made_ms`) the current token of a seal; the token it replaces joins the
+/// earlier tokens (newest last, at most `MAX_KEPT_TOKENS - 1`), which a new pod's supervisor
+/// redacts too.
+fn swap_token(s: &mut Sealed, new: &str, made_ms: i64) {
+    if s.token != new {
+        let old = std::mem::replace(&mut s.token, new.to_owned());
+        s.earlier_tokens.retain(|t| *t != old && t != new);
+        s.earlier_tokens.push(old);
+        let over = s.earlier_tokens.len().saturating_sub(MAX_KEPT_TOKENS - 1);
+        s.earlier_tokens.drain(..over);
+    }
+    s.token_made_ms = Some(made_ms);
 }
 
 /// The values a launch answer redacts besides the secret values and the current token: the
@@ -4229,6 +4413,7 @@ mod tests {
                 .collect(),
             token: token.into(),
             earlier_tokens: earlier.iter().map(|t| (*t).to_owned()).collect(),
+            token_made_ms: None,
             run: 1,
             pod_uid: None,
             launched: Vec::new(),

@@ -86,6 +86,11 @@ pub(crate) struct Sealed {
     /// 3). Absent in seals of the release before (expand: an older release ignores it).
     #[serde(default)]
     pub earlier_tokens: Vec<String>,
+    /// When the current token was made (milliseconds since the Unix epoch), for its renewal
+    /// (card RT-TOKEN). Absent in seals of the release before (expand: an older release ignores
+    /// it, and an unknown time counts as due).
+    #[serde(default)]
+    pub token_made_ms: Option<i64>,
     /// The run whose pod may take the launch data, and that pod's uid (written after the driver
     /// created the pod; `None` until then).
     pub run: u32,
@@ -193,6 +198,7 @@ mod tests {
             pod_uid: Some("uid-a".into()),
             launched: Vec::new(),
             earlier_tokens: vec!["tok-0".into()],
+            token_made_ms: Some(1),
         }
     }
 
@@ -249,5 +255,26 @@ mod tests {
         assert!(RecordKey::from_hex(&"00".repeat(32)).is_err());
         assert!(RecordKey::from_hex(&"zz".repeat(32)).is_err());
         assert!(!format!("{:?}", sealed()).contains("s3cr3t"));
+    }
+
+    /// Expand (card RT-TOKEN): a seal of the release before, without the token's time, still
+    /// opens (an unknown time counts as due), and the release before reads a new seal (it
+    /// ignores the field).
+    #[test]
+    fn a_seal_without_the_token_time_opens() {
+        let mut v = serde_json::to_value(sealed()).unwrap();
+        v.as_object_mut().unwrap().remove("token_made_ms");
+        let old: Sealed = serde_json::from_value(v).unwrap();
+        assert_eq!(old.token_made_ms, None);
+        #[derive(Deserialize)]
+        #[allow(dead_code)]
+        struct Before {
+            token: String,
+            earlier_tokens: Vec<String>,
+            run: u32,
+        }
+        let before: Before =
+            serde_json::from_slice(&serde_json::to_vec(&sealed()).unwrap()).unwrap();
+        assert_eq!(before.token, "tok");
     }
 }
