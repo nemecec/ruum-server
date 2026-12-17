@@ -617,10 +617,17 @@ async fn a_publish_checks_its_image_before_it_commits() {
         "{e:?}"
     );
     assert_eq!(w.live(app).await, live, "the live release changed");
-    // A registry that does not answer does not stop a publish (the grace time protects it).
+    // A registry that does not answer stops the release too: it never commits an image it
+    // could not see.
     let r = w.server_preview(app, "third").await;
     w.s.apps.set_image_registry(Arc::new(Down), roomy());
-    w.publish(&w.m(), app, r.id).await.unwrap();
+    let e = w.publish(&w.m(), app, r.id).await.unwrap_err().to_api();
+    assert_eq!(
+        e.details.as_ref().unwrap()["reason"],
+        "registry_unavailable",
+        "{e:?}"
+    );
+    assert_eq!(w.live(app).await, live, "the live release changed");
 }
 
 /// The purge of an app waits for its builds in flight (Kimi review of REG-CAP, finding 5), and
@@ -744,4 +751,26 @@ fn the_room_of_a_build_follows_its_output() {
         (256 << 20) + BASE_ALLOWANCE
     );
     assert_eq!(ImageRoom::for_output(u64::MAX).reserve, u64::MAX);
+}
+
+/// The sweep deletes the images of an app only under the app's live switch, and with the rows
+/// read again under it (Kimi re-check of REG-CAP, finding 1): while a publish or rollback holds
+/// it, the app's images wait for the next sweep.
+#[tokio::test]
+async fn the_sweep_waits_for_a_publish_of_the_app() {
+    let (w, registry) = image_world(roomy()).await;
+    let t = w.team.id;
+    let app = w.app("Greeter").await;
+    let p = w.server_preview(app, "ended").await;
+    let d = w.digest(app, p.id).await;
+    w.end_preview(p.id, DeploymentState::Expired).await;
+    w.s.apps.sweep_images(t).await.unwrap();
+    let switch = w.s.apps.lock_live_switch(t, app).await.unwrap();
+    // The sweep waits SWEEP_SWITCH_WAIT for the switch, then leaves the app.
+    let r = w.s.apps.sweep_images(t).await.unwrap();
+    assert_eq!((r.deleted, r.marked), (0, 0), "{r:?}");
+    assert!(has(&registry, t, app, &d));
+    drop(switch);
+    let r = w.s.apps.sweep_images(t).await.unwrap();
+    assert_eq!((r.deleted, r.marked), (1, 1), "{r:?}");
 }

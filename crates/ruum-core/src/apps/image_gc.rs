@@ -17,7 +17,8 @@
 //! protects its image for the grace time ([`IMAGE_GRACE`]) after a sweep first saw it so: a
 //! publish or a sandbox wake that read it just before it ended finishes in that time (Kimi
 //! review of REG-CAP, findings 1 and 2), and a publish checks its image again right before the
-//! release commits.
+//! release commits. The sweep deletes the images of an app under the app's live switch, with
+//! the rows read again under it, so it never runs between that check and the release.
 //!
 //! # The sweep
 //!
@@ -69,7 +70,7 @@ use crate::ids::{NodeId, TenantId};
 use crate::runtime::images::{ImageRegistry, ImageRepo, StoredImage, repo_bytes};
 use crate::runtime::{OciDigest, RuntimeError};
 use async_trait::async_trait;
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, HashSet};
 use std::sync::{Arc, Weak};
 use std::time::{Duration, Instant};
 use uuid::Uuid;
@@ -103,6 +104,9 @@ pub const BASE_ALLOWANCE: u64 = 64 * 1024 * 1024;
 /// How long a deployment must not have been kept before the sweep deletes its image: longer
 /// than a publish or a sandbox wake that read the deployment just before it ended needs
 /// (provisional: 1 hour; a publish checks the image again before it commits).
+/// How long the sweep waits for the live switch of an app; a busy app waits for the next sweep.
+pub const SWEEP_SWITCH_WAIT: Duration = Duration::from_secs(2);
+
 pub const IMAGE_GRACE: Duration = Duration::from_secs(60 * 60);
 
 /// How long a `pending` or `running` deployment counts as a build that may still push (the
@@ -446,9 +450,9 @@ impl AppService {
     }
 
     /// Refuses a release whose image is gone from the registry (`409 conflict`, reason
-    /// `image_gone`). A registry that does not answer does not stop the release: the grace
-    /// time of the sweep protects the image of a release in progress, and the start of its
-    /// sandbox fails anyway when the image is gone. Nothing without an image registry.
+    /// `image_gone`) or cannot be seen (`registry_unavailable`). The caller holds the app's
+    /// live switch, which the sweep takes before it deletes images of the app, so the image
+    /// cannot go between this check and the release. Nothing without an image registry.
     pub(crate) async fn check_image_present(
         &self,
         tenant: TenantId,
@@ -475,11 +479,9 @@ impl AppService {
                 .with_hint("deploy a new preview and publish it")
                 .with_details(serde_json::json!({ "reason": "image_gone" })),
             )),
-            Err(e) => {
-                tracing::warn!(%tenant, %app, error = %e,
-                    "the image of a release could not be checked");
-                Ok(())
-            }
+            // Fail closed: a release never commits an image it could not see (Kimi re-check of
+            // REG-CAP, finding 1).
+            Err(e) => Err(registry_unavailable(&e)),
         }
     }
 
@@ -514,63 +516,8 @@ impl AppService {
             listed.push((repo, reg.tagged(repo).await.map_err(registry_error)?));
         }
         let rows = store.image_deployments(tenant, images.room.clock()).await?;
-        // A row protects its image while it is kept, and for the grace time after a sweep first
-        // saw it not kept (a publish or a wake that read it just before it ended).
-        let protects = |r: &ImageDeployment| r.keep || !r.ripe;
-        let by_id: HashMap<Uuid, &ImageDeployment> = rows.iter().map(|r| (r.id, r)).collect();
-        let kept: HashSet<(NodeId, &str)> = rows
-            .iter()
-            .filter(|r| protects(r))
-            .filter_map(|r| r.image_digest.as_deref().map(|d| (r.app_node_id, d)))
-            .collect();
-        let mut alive: HashMap<NodeId, bool> = HashMap::new();
-        for (repo, found) in &listed {
-            let app_alive = match alive.get(&repo.app) {
-                Some(a) => *a,
-                None => {
-                    let exists = store.get_app(tenant, repo.app).await?.is_some();
-                    alive.insert(repo.app, exists);
-                    exists
-                }
-            };
-            // A digest stays when any of its tags (or a recorded row) is protected.
-            let keep_digest: HashSet<&OciDigest> = found
-                .iter()
-                .filter(|image| {
-                    app_alive
-                        && (kept.contains(&(repo.app, image.digest.as_str()))
-                            || image
-                                .deployment()
-                                .and_then(|d| by_id.get(&d))
-                                .is_some_and(|r| protects(r)))
-                })
-                .map(|image| &image.digest)
-                .collect();
-            let gone: HashSet<&OciDigest> = found
-                .iter()
-                .map(|image| &image.digest)
-                .filter(|d| !keep_digest.contains(d))
-                .collect();
-            if gone.is_empty() {
-                continue;
-            }
-            let before = repo_bytes(found.iter());
-            let after = repo_bytes(found.iter().filter(|i| !gone.contains(&i.digest)));
-            for digest in &gone {
-                if reg.delete(*repo, digest).await.map_err(registry_error)? {
-                    report.deleted += 1;
-                }
-            }
-            report.bytes += before.saturating_sub(after);
-            if !app_alive {
-                report.erased += 1;
-            }
-            tracing::info!(%tenant, app = %repo.app, images = gone.len(), app_alive,
-                "deleted app images that no deployment needs");
-        }
         // The rows: a row seen not kept for the first time starts its grace time; a row kept
-        // again ends it; a row whose grace time passed has its recorded image deleted (also an
-        // untagged image pushed before card REG-CAP) and is marked once.
+        // again ends it.
         let first_unkept: Vec<Uuid> = rows
             .iter()
             .filter(|r| !r.keep && !r.unkept && !r.swept)
@@ -585,24 +532,82 @@ impl AppService {
             .map(|r| r.id)
             .collect();
         store.mark_images_unkept(tenant, &kept_again, false).await?;
-        let mut marked: Vec<Uuid> = Vec::new();
-        for row in rows.iter().filter(|r| !protects(r) && !r.swept) {
-            if let Some(d) = row.image_digest.as_deref()
-                && !kept.contains(&(row.app_node_id, d))
-                && let Ok(digest) = OciDigest::parse(d)
-            {
-                let repo = ImageRepo {
-                    tenant,
-                    app: row.app_node_id,
+        // The candidates per app, from this read: tagged images that no protecting row names,
+        // and the recorded images of rows whose grace time passed (also an untagged image
+        // pushed before card REG-CAP).
+        let plan = deletion_plan(&listed, &rows);
+        for (app, (repo_found, candidates, ripe_rows)) in plan {
+            let repo = ImageRepo { tenant, app };
+            let app_alive = store.get_app(tenant, app).await?.is_some();
+            // An app that exists: under its live switch, so no publish or rollback of it runs
+            // meanwhile (Kimi re-check of REG-CAP, finding 1), and with its rows read again
+            // under it: a release that committed since the first read keeps its image.
+            let _switch;
+            let (gone, marked): (Vec<OciDigest>, Vec<Uuid>) = if app_alive {
+                _switch = match self
+                    .lock_live_switch_within(tenant, app, SWEEP_SWITCH_WAIT)
+                    .await
+                {
+                    Ok(l) => l,
+                    Err(Error::Api(e)) if e.code == ErrorCode::Conflict => {
+                        tracing::info!(%tenant, %app,
+                            "a publish of the app runs: its images wait for the next sweep");
+                        continue;
+                    }
+                    Err(e) => return Err(e),
                 };
-                if reg.delete(repo, &digest).await.map_err(registry_error)? {
-                    report.deleted += 1;
+                let fresh: Vec<ImageDeployment> = store
+                    .image_deployments(tenant, images.room.clock())
+                    .await?
+                    .into_iter()
+                    .filter(|r| r.app_node_id == app)
+                    .collect();
+                let protected = protected_digests(&fresh, repo_found.as_deref().unwrap_or(&[]));
+                let gone = candidates
+                    .into_iter()
+                    .filter(|d| !protected.contains(d))
+                    .collect();
+                let still: HashSet<Uuid> = fresh
+                    .iter()
+                    .filter(|r| !protects(r) && !r.swept)
+                    .map(|r| r.id)
+                    .collect();
+                let marked = ripe_rows
+                    .into_iter()
+                    .filter(|id| still.contains(id))
+                    .collect();
+                (gone, marked)
+            } else {
+                // A purged app: every image of its repository goes.
+                let mut all = candidates;
+                if let Some(found) = &repo_found {
+                    all.extend(found.iter().map(|i| i.digest.clone()));
+                }
+                (all, ripe_rows)
+            };
+            let mut seen: HashSet<&OciDigest> = HashSet::new();
+            let mut deleted = 0u64;
+            for digest in &gone {
+                if seen.insert(digest) && reg.delete(repo, digest).await.map_err(registry_error)? {
+                    deleted += 1;
                 }
             }
-            marked.push(row.id);
+            if let Some(found) = &repo_found {
+                let before = repo_bytes(found.iter());
+                let after = repo_bytes(found.iter().filter(|i| !seen.contains(&i.digest)));
+                report.bytes += before.saturating_sub(after);
+            }
+            report.deleted += deleted;
+            if !app_alive && repo_found.is_some() {
+                report.erased += 1;
+            }
+            if deleted > 0 {
+                tracing::info!(%tenant, %app, images = deleted, app_alive,
+                    "deleted app images that no deployment needs");
+            }
+            store.mark_images_swept(tenant, &marked).await?;
+            report.marked += marked.len() as u64;
         }
-        store.mark_images_swept(tenant, &marked).await?;
-        report.marked = marked.len() as u64;
         Ok(report)
     }
 
@@ -758,6 +763,81 @@ impl AppService {
             service: Arc::downgrade(self),
         }
     }
+}
+
+/// A row protects its image while it is kept, and for the grace time after a sweep first saw
+/// it not kept (a publish or a wake that read it just before it ended).
+fn protects(r: &ImageDeployment) -> bool {
+    r.keep || !r.ripe
+}
+
+/// The digests that the protecting rows of one app name: by the digest they recorded, or by
+/// the tag of their build among `found` (the app's tagged images).
+fn protected_digests(rows: &[ImageDeployment], found: &[StoredImage]) -> HashSet<OciDigest> {
+    let protecting: HashSet<Uuid> = rows.iter().filter(|r| protects(r)).map(|r| r.id).collect();
+    let mut out: HashSet<OciDigest> = rows
+        .iter()
+        .filter(|r| protects(r))
+        .filter_map(|r| r.image_digest.as_deref())
+        .filter_map(|d| OciDigest::parse(d).ok())
+        .collect();
+    out.extend(
+        found
+            .iter()
+            .filter(|i| i.deployment().is_some_and(|d| protecting.contains(&d)))
+            .map(|i| i.digest.clone()),
+    );
+    out
+}
+
+/// What one sweep of a tenant may delete, per app: the app's listed tagged images (if its
+/// repository was listed), the candidate digests (tagged images no protecting row names, and
+/// the recorded digests of rows whose grace time passed) and those rows.
+type Plan = BTreeMap<NodeId, (Option<Vec<StoredImage>>, Vec<OciDigest>, Vec<Uuid>)>;
+
+fn deletion_plan(listed: &[(ImageRepo, Vec<StoredImage>)], rows: &[ImageDeployment]) -> Plan {
+    let mut plan: Plan = BTreeMap::new();
+    for (repo, found) in listed {
+        let app_rows: Vec<ImageDeployment> = rows
+            .iter()
+            .filter(|r| r.app_node_id == repo.app)
+            .cloned()
+            .collect();
+        let protected = protected_digests(&app_rows, found);
+        let candidates: Vec<OciDigest> = found
+            .iter()
+            .map(|i| i.digest.clone())
+            .filter(|d| !protected.contains(d))
+            .collect();
+        let entry = plan.entry(repo.app).or_default();
+        entry.0 = Some(found.clone());
+        entry.1.extend(candidates);
+    }
+    for row in rows.iter().filter(|r| !protects(r) && !r.swept) {
+        let app_rows: Vec<ImageDeployment> = rows
+            .iter()
+            .filter(|r| r.app_node_id == row.app_node_id)
+            .cloned()
+            .collect();
+        let found = listed
+            .iter()
+            .find(|(r, _)| r.app == row.app_node_id)
+            .map(|(_, f)| f.as_slice())
+            .unwrap_or(&[]);
+        let protected = protected_digests(&app_rows, found);
+        let entry = plan.entry(row.app_node_id).or_default();
+        if let Some(d) = row
+            .image_digest
+            .as_deref()
+            .and_then(|d| OciDigest::parse(d).ok())
+            && !protected.contains(&d)
+        {
+            entry.1.push(d);
+        }
+        entry.2.push(row.id);
+    }
+    plan.retain(|_, (_, candidates, rows)| !candidates.is_empty() || !rows.is_empty());
+    plan
 }
 
 /// The purge of an app (`super::provider::PurgeHook`): deletes every image of its repository
