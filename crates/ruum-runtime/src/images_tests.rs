@@ -28,12 +28,16 @@ struct State {
     reads: Vec<String>,
     /// Answers every list page with its first page (a broken registry).
     ignore_last: bool,
+    /// A repository that is deleted right before a catalog page that starts after it (its
+    /// name is that page's cursor), as a concurrent purge would.
+    vanish: Option<String>,
 }
 
 #[derive(Clone, Default)]
 struct Fake(Arc<std::sync::Mutex<State>>);
 
-fn page(names: Vec<String>, q: &HashMap<String, String>, ignore_last: bool) -> Vec<String> {
+/// A page of `names` and whether more follow (zot then sends a `Link` header).
+fn page(names: Vec<String>, q: &HashMap<String, String>, ignore_last: bool) -> (Vec<String>, bool) {
     let n: usize = q
         .get("n")
         .and_then(|n| n.parse().ok())
@@ -46,7 +50,18 @@ fn page(names: Vec<String>, q: &HashMap<String, String>, ignore_last: bool) -> V
         },
         _ => 0,
     };
-    names.into_iter().skip(start).take(n).collect()
+    let more = start.saturating_add(n) < names.len();
+    (names.into_iter().skip(start).take(n).collect(), more)
+}
+
+/// The answer of a list page, with a `Link` header when more follow.
+fn listed(body: serde_json::Value, more: bool) -> ResponseTemplate {
+    let r = ResponseTemplate::new(200).set_body_json(body);
+    if more {
+        r.insert_header("Link", "</v2/next>; rel=\"next\"")
+    } else {
+        r
+    }
 }
 
 impl Respond for Fake {
@@ -69,13 +84,19 @@ impl Respond for Fake {
         let path = req.url.path().to_owned();
         let method = req.method.as_str().to_owned();
         if path == "/v2/_catalog" && method == "GET" {
+            if let (Some(v), Some(l)) = (st.vanish.clone(), q.get("last"))
+                && &v == l
+            {
+                st.vanish = None;
+                st.manifests.retain(|(r, _), _| r != &v);
+                st.tags.retain(|(r, _), _| r != &v);
+            }
             let mut names: Vec<String> = st.manifests.keys().map(|(r, _)| r.clone()).collect();
             names.extend(st.extra_repos.iter().cloned());
             names.sort();
             names.dedup();
-            let p = page(names, &q, st.ignore_last);
-            return ResponseTemplate::new(200)
-                .set_body_json(serde_json::json!({ "repositories": p }));
+            let (p, more) = page(names, &q, st.ignore_last);
+            return listed(serde_json::json!({ "repositories": p }), more);
         }
         let Some(rest) = path.strip_prefix("/v2/") else {
             return ResponseTemplate::new(404);
@@ -97,9 +118,8 @@ impl Respond for Fake {
                 return ResponseTemplate::new(404);
             }
             tags.sort();
-            let p = page(tags, &q, st.ignore_last);
-            return ResponseTemplate::new(200)
-                .set_body_json(serde_json::json!({ "name": repo, "tags": p }));
+            let (p, more) = page(tags, &q, st.ignore_last);
+            return listed(serde_json::json!({ "name": repo, "tags": p }), more);
         }
         let Some((repo, reference)) = rest.split_once("/manifests/") else {
             return ResponseTemplate::new(404);
@@ -231,16 +251,48 @@ async fn the_catalog_pages_and_keeps_only_app_repositories() {
 }
 
 #[tokio::test]
-async fn a_registry_that_repeats_a_page_is_cut() {
+async fn a_registry_that_repeats_a_page_is_an_error() {
     let fake = Fake::default();
     for i in 0..4u8 {
         fake.put(&repo().name(), None, &[i]);
     }
     fake.0.lock().unwrap().ignore_last = true;
     let s = serve(&fake).await;
-    // The second page is the first again: the list ends instead of looping.
-    let got = client(&s).with_page(2).repositories().await.unwrap();
-    assert_eq!(got.len(), 4, "two pages, the second one the same: {got:?}");
+    // The second page is the first again: an error, never a part of the list.
+    assert!(matches!(
+        client(&s).with_page(2).repositories().await,
+        Err(RuntimeError::Unavailable { .. })
+    ));
+}
+
+#[tokio::test]
+async fn a_cursor_that_went_away_starts_the_listing_again() {
+    let fake = Fake::default();
+    let mut repos: Vec<ImageRepo> = (0..5).map(|_| repo()).collect();
+    for (i, r) in repos.iter().enumerate() {
+        fake.put(&r.name(), Some(&image_tag(Uuid::now_v7())), &[i as u8]);
+    }
+    repos.sort();
+    // The second page starts after the second name, which a purge deletes meanwhile: zot
+    // answers an empty page (it needs `last` to exist).
+    fake.0.lock().unwrap().vanish = Some(repos[1].name());
+    let s = serve(&fake).await;
+    let mut got = client(&s).with_page(2).repositories().await.unwrap();
+    got.sort();
+    repos.remove(1);
+    assert_eq!(got, repos, "the whole list but the deleted one");
+}
+
+#[tokio::test]
+async fn a_list_that_ends_on_a_full_page_is_whole() {
+    let fake = Fake::default();
+    let r = repo();
+    for i in 0..4u8 {
+        fake.put(&r.name(), Some(&image_tag(Uuid::now_v7())), &[i]);
+    }
+    let s = serve(&fake).await;
+    assert_eq!(client(&s).with_page(2).tagged(r).await.unwrap().len(), 4);
+    assert_eq!(client(&s).with_page(4).tagged(r).await.unwrap().len(), 4);
 }
 
 #[tokio::test]

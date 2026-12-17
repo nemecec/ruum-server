@@ -1557,6 +1557,13 @@ impl AppService {
                     .unwrap_or_else(|_| Err(super::rollback::release_took_too_long())),
                 None => prepared.await,
             }?;
+            // Card REG-CAP (Kimi review, finding 1): the image is still in the registry when
+            // the release commits; a publish that took longer than the sweep's grace time
+            // could have lost it.
+            if let Some(digest) = &image_digest {
+                self.check_image_present(ctx.tenant, app.node_id, digest)
+                    .await?;
+            }
             let now = crate::now();
             let d = NewDeployment {
                 image_digest: image_digest.clone(),

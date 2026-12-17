@@ -562,6 +562,8 @@ pub struct AppService {
     /// [`AppService::set_image_registry`] ran; without it no image quota is checked and no
     /// image is swept.
     images: std::sync::RwLock<Option<Arc<image_gc::Images>>>,
+    /// The apps may have images in a registry (card REG-CAP, `image_gc`).
+    images_required: std::sync::atomic::AtomicBool,
     /// The secret store and the tenant keys (card W-4), once [`AppService::set_secrets`] ran;
     /// without them a manifest with `secrets` is `secrets_not_ready`.
     secrets: std::sync::RwLock<Option<Arc<secrets::AppSecrets>>>,
@@ -677,6 +679,7 @@ impl AppService {
             db_bindings: Default::default(),
             node22: std::sync::RwLock::new(None),
             images: std::sync::RwLock::new(None),
+            images_required: std::sync::atomic::AtomicBool::new(false),
             secrets: std::sync::RwLock::new(None),
             api_key_touches: apis::LastUsedThrottle::default(),
             custom_domains_enabled,

@@ -35,12 +35,16 @@ async fn image_world(room: ImageRoom) -> (World, Arc<MemoryRegistry>) {
     (w, registry)
 }
 
-/// Room for everything (the limits are not what the test is about).
+/// Room for everything (the limits are not what the test is about), and no grace time: an
+/// ended deployment's image goes at the second sweep after it ended (the first starts the
+/// grace time).
 fn roomy() -> ImageRoom {
     ImageRoom {
         tenant_quota: u64::MAX / 4,
         budget: u64::MAX / 4,
         reserve: 1,
+        grace: Duration::ZERO,
+        ..ImageRoom::default()
     }
 }
 
@@ -216,12 +220,19 @@ async fn the_sweep_deletes_only_what_no_deployment_needs() {
     let theirs_digest = other.digest(theirs_app, theirs.id).await;
     other.end_preview(theirs.id, DeploymentState::Expired).await;
 
+    // The first sweep deletes the orphan (no row names it) and starts the grace time of the
+    // ended previews; the second deletes their images.
+    let r = w.s.apps.sweep_images(t).await.unwrap();
+    assert_eq!((r.deleted, r.marked), (1, 0), "{r:?}");
+    assert!(r.bytes >= 1000, "{r:?}");
+    for kept in ["v1", "v2", "open", "running", "expired", "failed"] {
+        assert!(has(&registry, t, app, &digests[kept]), "{kept} was deleted");
+    }
     let r = w.s.apps.sweep_images(t).await.unwrap();
     for kept in ["v1", "v2", "open", "running"] {
         assert!(has(&registry, t, app, &digests[kept]), "{kept} was deleted");
     }
-    assert_eq!(r.deleted, 3, "{r:?}");
-    assert!(r.bytes > 1000, "{r:?}");
+    assert_eq!((r.deleted, r.marked), (2, 2), "{r:?}");
     for gone in ["expired", "failed"] {
         assert!(!has(&registry, t, app, &digests[gone]), "{gone} stayed");
     }
@@ -231,9 +242,10 @@ async fn the_sweep_deletes_only_what_no_deployment_needs() {
         "another tenant's image was deleted"
     );
     // The released versions still run from their image: the live app answers.
-    assert_eq!(w.live(app).await.is_some(), true);
+    assert!(w.live(app).await.is_some());
     // Once the sandbox stops, the ended preview's image goes too; nothing else changes.
     w.idle(running.id).await;
+    assert_eq!(w.s.apps.sweep_images(t).await.unwrap().deleted, 0);
     let r = w.s.apps.sweep_images(t).await.unwrap();
     assert_eq!(r.deleted, 1, "{r:?}");
     assert!(!has(&registry, t, app, &digests["running"]));
@@ -243,6 +255,7 @@ async fn the_sweep_deletes_only_what_no_deployment_needs() {
     let r = w.s.apps.sweep_images(t).await.unwrap();
     assert_eq!((r.deleted, r.marked), (0, 0), "{r:?}");
     // The sweep of all tenants reaches the other tenant.
+    w.s.apps.sweep_images_all().await.unwrap();
     let r = w.s.apps.sweep_images_all().await.unwrap();
     assert_eq!((r.deleted, r.failed), (1, 0), "{r:?}");
     assert!(!has(&registry, other.team.id, theirs_app, &theirs_digest));
@@ -262,8 +275,8 @@ async fn the_image_quota_is_per_tenant_and_the_registry_has_headroom() {
     assert_eq!(other.s.apps.image_bytes(other.team.id).await.unwrap(), 0);
     let room = ImageRoom {
         tenant_quota: used + 100,
-        budget: u64::MAX / 4,
         reserve: 100,
+        ..roomy()
     };
     w.s.apps.set_image_registry(registry.clone(), room);
     let src = w
@@ -300,9 +313,9 @@ async fn the_image_quota_is_per_tenant_and_the_registry_has_headroom() {
     w.s.apps.set_image_registry(
         registry.clone(),
         ImageRoom {
-            tenant_quota: u64::MAX / 4,
             budget: total + 50,
             reserve: 100,
+            ..roomy()
         },
     );
     let src = other
@@ -532,4 +545,203 @@ impl crate::runtime::images::ImageRegistry for Flaky {
     ) -> Result<bool, crate::runtime::RuntimeError> {
         self.inner.delete(r, d).await
     }
+}
+
+/// The grace time (Kimi review of REG-CAP, findings 1 and 2): an ended preview keeps its image
+/// for the grace time after a sweep first saw it ended, so a publish or a sandbox wake that read
+/// it just before it ended still finds the image. A sandbox that starts within the grace time
+/// keeps the image from then on.
+#[tokio::test]
+async fn an_ended_preview_keeps_its_image_for_the_grace_time() {
+    let (w, registry) = image_world(ImageRoom {
+        grace: Duration::from_secs(3600),
+        ..roomy()
+    })
+    .await;
+    let t = w.team.id;
+    let app = w.app("Greeter").await;
+    let p = w.server_preview(app, "ended").await;
+    let d = w.digest(app, p.id).await;
+    w.end_preview(p.id, DeploymentState::Expired).await;
+    for _ in 0..3 {
+        let r = w.s.apps.sweep_images(t).await.unwrap();
+        assert_eq!(r.deleted, 0, "{r:?}");
+    }
+    assert!(has(&registry, t, app, &d));
+    // A wake within the grace time: the sandbox runs, and the image stays after the grace
+    // time too (the slot keeps it, and the grace time starts again when it stops).
+    w.serve(p.id).await;
+    w.s.apps.sweep_images(t).await.unwrap();
+    w.s.apps.set_image_registry(registry.clone(), roomy());
+    w.s.apps.sweep_images(t).await.unwrap();
+    assert!(
+        has(&registry, t, app, &d),
+        "a running sandbox lost its image"
+    );
+    w.idle(p.id).await;
+    assert_eq!(w.s.apps.sweep_images(t).await.unwrap().deleted, 0);
+    assert_eq!(w.s.apps.sweep_images(t).await.unwrap().deleted, 1);
+}
+
+/// A publish whose image is gone from the registry fails before the release commits (Kimi
+/// review of REG-CAP, finding 1), and the live release stays.
+#[tokio::test]
+async fn a_publish_checks_its_image_before_it_commits() {
+    let (w, registry) = image_world(roomy()).await;
+    let t = w.team.id;
+    let app = w.app("Greeter").await;
+    let p = w.server_preview(app, "first").await;
+    w.publish(&w.m(), app, p.id).await.unwrap();
+    let live = w.live(app).await;
+    let q = w.server_preview(app, "second").await;
+    let d = w.digest(app, q.id).await;
+    use crate::runtime::images::ImageRegistry as _;
+    assert!(
+        registry
+            .delete(ImageRepo { tenant: t, app }, &d)
+            .await
+            .unwrap()
+    );
+    // Refused before the release commits: by the start of its sandbox when the release starts
+    // one (the image is not found), else by the check of the image.
+    let e = w.publish(&w.m(), app, q.id).await.unwrap_err().to_api();
+    let reason = e
+        .details
+        .as_ref()
+        .and_then(|d| d.get("reason"))
+        .and_then(|r| r.as_str())
+        .unwrap_or_default()
+        .to_owned();
+    assert!(
+        ["image_gone", "runtime_refused"].contains(&reason.as_str()),
+        "{e:?}"
+    );
+    assert_eq!(w.live(app).await, live, "the live release changed");
+    // A registry that does not answer does not stop a publish (the grace time protects it).
+    let r = w.server_preview(app, "third").await;
+    w.s.apps.set_image_registry(Arc::new(Down), roomy());
+    w.publish(&w.m(), app, r.id).await.unwrap();
+}
+
+/// The purge of an app waits for its builds in flight (Kimi review of REG-CAP, finding 5), and
+/// a server that may have images but no client of the registry fails the purge instead of
+/// leaving images that no row names (finding 3).
+#[tokio::test]
+async fn the_purge_waits_for_builds_and_for_the_registry() {
+    let (w, registry) = image_world(roomy()).await;
+    let t = w.team.id;
+    let app = w.app("Gone").await;
+    let p = w.server_preview(app, "gone").await;
+    let store = w.s.apps.store();
+    assert!(
+        store
+            .set_deployment_state(t, p.id, DeploymentState::Running)
+            .await
+            .unwrap()
+    );
+    let e =
+        w.s.apps
+            .image_purge()
+            .app_purged(t, app)
+            .await
+            .unwrap_err()
+            .to_api();
+    assert_eq!(e.code, ErrorCode::Conflict, "{e:?}");
+    assert!(!registry.all_images().is_empty(), "nothing was deleted");
+    assert!(
+        store
+            .set_deployment_state(t, p.id, DeploymentState::Failed)
+            .await
+            .unwrap()
+    );
+    w.s.apps.image_purge().app_purged(t, app).await.unwrap();
+    assert!(registry.all_images().is_empty());
+
+    // A builder without the sweep user: an app with images cannot be purged yet.
+    let mut v = world().await;
+    let reg = MemoryRegistry::new();
+    let usage = Arc::new(MemoryUsage::new());
+    let mut parts = crate::apps::AppParts::memory(None);
+    parts.runtime = Arc::new(MemoryDriver::new(reg.clone(), usage.clone()));
+    crate::apps::install(&mut v.s, parts).unwrap();
+    v.s.apps.set_node22(Node22 {
+        builder: Arc::new(MemoryBuilder::new(reg.clone(), usage)),
+        settings: Node22Settings::default(),
+        tokens: None,
+    });
+    let plain = v.app("Plain").await;
+    let site = v
+        .folder(
+            "site",
+            &[("app.yaml", b"runtime: static\n"), ("index.html", b"hi")],
+        )
+        .await;
+    v.preview(plain, site, None).await;
+    let server = v.app("Server").await;
+    v.server_preview(server, "x").await;
+    // The laptop (no registry at all): nothing to do.
+    v.s.apps
+        .image_purge()
+        .app_purged(v.team.id, server)
+        .await
+        .unwrap();
+    v.s.apps.require_image_registry();
+    assert!(
+        v.s.apps
+            .image_purge()
+            .app_purged(v.team.id, server)
+            .await
+            .is_err()
+    );
+    // An app without images is purged.
+    v.s.apps
+        .image_purge()
+        .app_purged(v.team.id, plain)
+        .await
+        .unwrap();
+}
+
+/// The total of all tenants counts the untagged images that rows recorded (pushed before card
+/// REG-CAP), as the tenant's own measure does (Kimi review of REG-CAP, finding 7).
+#[tokio::test]
+async fn the_registry_total_counts_recorded_untagged_images() {
+    let (w, registry) = image_world(roomy()).await;
+    let t = w.team.id;
+    let app = w.app("Old").await;
+    let p = w.server_preview(app, "old").await;
+    let d = w.digest(app, p.id).await;
+    let used = w.s.apps.image_bytes(t).await.unwrap();
+    registry.untag(&ImageRepo { tenant: t, app }, &d);
+    assert_eq!(w.s.apps.image_bytes(t).await.unwrap(), used);
+    w.s.apps.set_image_registry(
+        registry.clone(),
+        ImageRoom {
+            budget: used,
+            reserve: 1,
+            ..roomy()
+        },
+    );
+    let src = w
+        .folder(
+            "more",
+            &[("app.yaml", SERVER), ("server.js", b"console.log(3)\n")],
+        )
+        .await;
+    let e = w.deploy(&w.m(), app, src, None).await.unwrap_err().to_api();
+    assert_eq!(
+        e.details.as_ref().unwrap()["reason"],
+        "registry_full",
+        "{e:?}"
+    );
+}
+
+#[test]
+fn the_room_of_a_build_follows_its_output() {
+    use crate::apps::image_gc::{BASE_ALLOWANCE, BUILD_RESERVE};
+    assert_eq!(ImageRoom::for_output(64 << 20).reserve, BUILD_RESERVE);
+    assert_eq!(
+        ImageRoom::for_output(256 << 20).reserve,
+        (256 << 20) + BASE_ALLOWANCE
+    );
+    assert_eq!(ImageRoom::for_output(u64::MAX).reserve, u64::MAX);
 }
