@@ -2706,14 +2706,26 @@ impl AppStore for PgAppStore {
             .collect()
     }
 
-    async fn image_deployments(&self, tenant: TenantId) -> Result<Vec<ImageDeployment>> {
+    async fn image_deployments(
+        &self,
+        tenant: TenantId,
+        clock: ImageClock,
+    ) -> Result<Vec<ImageDeployment>> {
         // Card REG-CAP. One read of the tenant's rows (`app_deployments` by its primary key's
         // tenant prefix) with the slot of each row (primary key of `sandbox_slots`). The
-        // database clock decides whether a slot still runs, as for the workspace limit.
+        // database clock decides whether a slot still runs (as for the workspace limit), whether
+        // the grace time passed and whether a build may still be in flight.
+        let grace = interval_secs(clock.grace);
+        let drain = interval_secs(clock.drain);
         let mut tx = begin_tenant(&self.pool, tenant).await?;
         let rows = sqlx::query(
-            "select id, app_node_id, image_digest, keep, image_swept_at is not null as swept \
+            "select id, app_node_id, image_digest, keep, image_swept_at is not null as swept, \
+              image_unkept_at is not null as unkept, \
+              coalesce(image_unkept_at < now() - make_interval(secs => $2), false) as ripe, \
+              (state in ('pending', 'running') \
+               and created_at > now() - make_interval(secs => $3)) as in_flight \
              from (select d.id, d.app_node_id, d.image_digest, d.image_swept_at, \
+              d.image_unkept_at, d.state, d.created_at, \
               ((d.environment = 'live' and (d.version_id is not null \
                  or d.state in ('pending', 'running'))) \
                or d.state in ('pending', 'running', 'ready') \
@@ -2725,6 +2737,8 @@ impl AppStore for PgAppStore {
              where keep or image_swept_at is null",
         )
         .bind(tenant)
+        .bind(grace)
+        .bind(drain)
         .fetch_all(&mut *tx)
         .await?;
         tx.commit().await?;
@@ -2736,6 +2750,9 @@ impl AppStore for PgAppStore {
                     image_digest: r.try_get("image_digest")?,
                     keep: r.try_get("keep")?,
                     swept: r.try_get("swept")?,
+                    unkept: r.try_get("unkept")?,
+                    ripe: r.try_get("ripe")?,
+                    in_flight: r.try_get("in_flight")?,
                 })
             })
             .collect()
@@ -2754,6 +2771,27 @@ impl AppStore for PgAppStore {
         .bind(ids)
         .execute(&mut *tx)
         .await?;
+        tx.commit().await?;
+        Ok(())
+    }
+
+    async fn mark_images_unkept(&self, tenant: TenantId, ids: &[Uuid], unkept: bool) -> Result<()> {
+        if ids.is_empty() {
+            return Ok(());
+        }
+        let mut tx = begin_tenant(&self.pool, tenant).await?;
+        let sql = if unkept {
+            "update app_deployments set image_unkept_at = now() \
+             where tenant_id = $1 and id = any($2) and image_unkept_at is null"
+        } else {
+            "update app_deployments set image_unkept_at = null \
+             where tenant_id = $1 and id = any($2) and image_unkept_at is not null"
+        };
+        sqlx::query(sql)
+            .bind(tenant)
+            .bind(ids)
+            .execute(&mut *tx)
+            .await?;
         tx.commit().await?;
         Ok(())
     }
@@ -3813,4 +3851,9 @@ fn retired_row((slug, app_name, moved_to): (String, Option<String>, Option<Uuid>
         app_name,
         moved_to: moved_to.map(NodeId),
     }
+}
+
+/// A duration as the seconds of a Postgres interval (`make_interval(secs => ...)`).
+fn interval_secs(d: std::time::Duration) -> f64 {
+    d.as_secs_f64()
 }

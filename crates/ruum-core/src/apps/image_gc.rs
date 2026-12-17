@@ -10,10 +10,14 @@
 //!
 //! An image stays while a deployment of its app that names it (by its digest, or by the tag of
 //! its build) is kept ([`ImageDeployment::keep`]): a live deployment of the release history (the
-//! versions that a rollback offers, `listVersions`, and a publish in progress), a preview that
+//! versions that a rollback offers, `listVersions`), a preview that
 //! has not ended (`pending`, `running`, `ready`), or a deployment whose sandbox slot still runs
 //! (so a live sandbox never loses its image, also after its preview ended). A trashed app keeps
-//! its images (it can be restored); a purge deletes them.
+//! its images (it can be restored); a purge deletes them. A row that is no longer kept still
+//! protects its image for the grace time ([`IMAGE_GRACE`]) after a sweep first saw it so: a
+//! publish or a sandbox wake that read it just before it ended finishes in that time (Kimi
+//! review of REG-CAP, findings 1 and 2), and a publish checks its image again right before the
+//! release commits.
 //!
 //! # The sweep
 //!
@@ -59,7 +63,7 @@
 //! tenant's repositories go at the next sweep.
 
 use super::AppService;
-use super::store::ImageDeployment;
+use super::store::{ImageClock, ImageDeployment};
 use crate::error::{ApiError, Error, ErrorCode, Result};
 use crate::ids::{NodeId, TenantId};
 use crate::runtime::images::{ImageRegistry, ImageRepo, StoredImage, repo_bytes};
@@ -92,12 +96,28 @@ pub const IMAGE_SWEEP_FIRST_DELAY: Duration = Duration::from_secs(5 * 60);
 /// How old the measure of all tenants' images may be when a build is admitted.
 pub const TOTAL_MAX_AGE: Duration = Duration::from_secs(60);
 
-/// The limits of the app images (see the module docs).
+/// The base layers a build may bring into a new repository (provisional: 64 MiB, the node22
+/// base image); with the largest build output it is the room a build needs.
+pub const BASE_ALLOWANCE: u64 = 64 * 1024 * 1024;
+
+/// How long a deployment must not have been kept before the sweep deletes its image: longer
+/// than a publish or a sandbox wake that read the deployment just before it ended needs
+/// (provisional: 1 hour; a publish checks the image again before it commits).
+pub const IMAGE_GRACE: Duration = Duration::from_secs(60 * 60);
+
+/// How long a `pending` or `running` deployment counts as a build that may still push (the
+/// build timeout is 10 minutes, the wait for a build slot shorter; provisional: 2 hours). The
+/// purge of an app waits for such builds.
+pub const BUILD_DRAIN: Duration = Duration::from_secs(2 * 60 * 60);
+
+/// The limits and times of the app images (see the module docs).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ImageRoom {
     pub tenant_quota: u64,
     pub budget: u64,
     pub reserve: u64,
+    pub grace: Duration,
+    pub drain: Duration,
 }
 
 impl Default for ImageRoom {
@@ -106,6 +126,26 @@ impl Default for ImageRoom {
             tenant_quota: TENANT_IMAGE_QUOTA,
             budget: REGISTRY_BUDGET,
             reserve: BUILD_RESERVE,
+            grace: IMAGE_GRACE,
+            drain: BUILD_DRAIN,
+        }
+    }
+}
+
+impl ImageRoom {
+    /// The defaults with the room of a build whose output may be `output_max` bytes (Kimi
+    /// review of REG-CAP, finding 8: `RUUM_BUILD_OUTPUT_MAX` can be raised).
+    pub fn for_output(output_max: u64) -> Self {
+        Self {
+            reserve: output_max.saturating_add(BASE_ALLOWANCE).max(BUILD_RESERVE),
+            ..Self::default()
+        }
+    }
+
+    fn clock(&self) -> ImageClock {
+        ImageClock {
+            grace: self.grace,
+            drain: self.drain,
         }
     }
 }
@@ -211,11 +251,27 @@ impl AppService {
     /// registry of the node22 builder. Without it (the laptop, tests) no quota is checked and
     /// nothing is swept; the server turns node22 deployments on only together with it.
     pub fn set_image_registry(&self, registry: Arc<dyn ImageRegistry>, room: ImageRoom) {
+        self.images_required
+            .store(true, std::sync::atomic::Ordering::SeqCst);
         *self.images.write().unwrap_or_else(|e| e.into_inner()) = Some(Arc::new(Images {
             registry,
             room,
             total: std::sync::Mutex::new(None),
         }));
+    }
+
+    /// Says that this server's apps may have images in a registry although it has no client
+    /// for it (a builder without the sweep user): the purge of an app with images then fails
+    /// and is delivered again, instead of leaving images that no row names any more (Kimi
+    /// review of REG-CAP, finding 3).
+    pub fn require_image_registry(&self) {
+        self.images_required
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    fn images_required(&self) -> bool {
+        self.images_required
+            .load(std::sync::atomic::Ordering::SeqCst)
     }
 
     /// Whether the app images have a registry ([`AppService::set_image_registry`]).
@@ -305,7 +361,7 @@ impl AppService {
             return Ok(0);
         }
         let rows = store
-            .image_deployments(tenant)
+            .image_deployments(tenant, images.room.clock())
             .await
             .map_err(Measure::Store)?;
         let mut total = 0u64;
@@ -318,18 +374,41 @@ impl AppService {
         Ok(total)
     }
 
-    /// The registry bytes of every tenant's tagged app images, measured at most every
-    /// [`TOTAL_MAX_AGE`] by this process.
-    async fn registry_bytes(images: &Images) -> std::result::Result<u64, RuntimeError> {
+    /// The registry bytes of every tenant's app images, measured at most every
+    /// [`TOTAL_MAX_AGE`] by this process: per tenant as [`Self::tenant_bytes`], so the untagged
+    /// images that rows recorded count too (Kimi review of REG-CAP, finding 7).
+    async fn registry_bytes(
+        images: &Images,
+        store: &dyn super::store::AppStore,
+    ) -> std::result::Result<u64, Measure> {
         if let Some((bytes, at)) = *images.total.lock().unwrap_or_else(|e| e.into_inner())
             && at.elapsed() < TOTAL_MAX_AGE
         {
             return Ok(bytes);
         }
+        let mut by_tenant: BTreeMap<TenantId, Vec<ImageRepo>> = BTreeMap::new();
+        for repo in images
+            .registry
+            .repositories()
+            .await
+            .map_err(Measure::Registry)?
+        {
+            by_tenant.entry(repo.tenant).or_default().push(repo);
+        }
         let mut total = 0u64;
-        for repo in images.registry.repositories().await? {
-            let found = images.registry.tagged(repo).await?;
-            total = total.saturating_add(repo_bytes(&found));
+        for (tenant, mut repos) in by_tenant {
+            repos.sort();
+            repos.dedup();
+            let rows = store
+                .image_deployments(tenant, images.room.clock())
+                .await
+                .map_err(Measure::Store)?;
+            for repo in repos {
+                let found = Self::repo_images(images, repo, &rows)
+                    .await
+                    .map_err(Measure::Registry)?;
+                total = total.saturating_add(repo_bytes(&found));
+            }
         }
         *images.total.lock().unwrap_or_else(|e| e.into_inner()) = Some((total, Instant::now()));
         Ok(total)
@@ -350,9 +429,11 @@ impl AppService {
         if used.saturating_add(room.reserve) > room.tenant_quota {
             return Err(image_quota_exceeded(used, &room));
         }
-        let total = Self::registry_bytes(&images)
-            .await
-            .map_err(|e| registry_unavailable(&e))?;
+        let total = match Self::registry_bytes(&images, &*self.deps.store).await {
+            Ok(n) => n,
+            Err(Measure::Registry(e)) => return Err(registry_unavailable(&e)),
+            Err(Measure::Store(e)) => return Err(e),
+        };
         if total.saturating_add(room.reserve) > room.budget {
             tracing::warn!(
                 total,
@@ -362,6 +443,44 @@ impl AppService {
             return Err(registry_full());
         }
         Ok(())
+    }
+
+    /// Refuses a release whose image is gone from the registry (`409 conflict`, reason
+    /// `image_gone`). A registry that does not answer does not stop the release: the grace
+    /// time of the sweep protects the image of a release in progress, and the start of its
+    /// sandbox fails anyway when the image is gone. Nothing without an image registry.
+    pub(crate) async fn check_image_present(
+        &self,
+        tenant: TenantId,
+        app: NodeId,
+        digest: &str,
+    ) -> Result<()> {
+        let Some(images) = self.images() else {
+            return Ok(());
+        };
+        let Ok(digest) = OciDigest::parse(digest) else {
+            return Ok(());
+        };
+        match images
+            .registry
+            .image(ImageRepo { tenant, app }, &digest)
+            .await
+        {
+            Ok(Some(_)) => Ok(()),
+            Ok(None) => Err(Error::Api(
+                ApiError::new(
+                    ErrorCode::Conflict,
+                    "the image of this deployment is no longer in the registry",
+                )
+                .with_hint("deploy a new preview and publish it")
+                .with_details(serde_json::json!({ "reason": "image_gone" })),
+            )),
+            Err(e) => {
+                tracing::warn!(%tenant, %app, error = %e,
+                    "the image of a release could not be checked");
+                Ok(())
+            }
+        }
     }
 
     /// The sweep of one tenant's app images (see the module docs).
@@ -394,21 +513,27 @@ impl AppService {
         for repo in repos {
             listed.push((repo, reg.tagged(repo).await.map_err(registry_error)?));
         }
-        let rows = store.image_deployments(tenant).await?;
+        let rows = store.image_deployments(tenant, images.room.clock()).await?;
+        // A row protects its image while it is kept, and for the grace time after a sweep first
+        // saw it not kept (a publish or a wake that read it just before it ended).
+        let protects = |r: &ImageDeployment| r.keep || !r.ripe;
         let by_id: HashMap<Uuid, &ImageDeployment> = rows.iter().map(|r| (r.id, r)).collect();
         let kept: HashSet<(NodeId, &str)> = rows
             .iter()
-            .filter(|r| r.keep)
+            .filter(|r| protects(r))
             .filter_map(|r| r.image_digest.as_deref().map(|d| (r.app_node_id, d)))
             .collect();
         let mut alive: HashMap<NodeId, bool> = HashMap::new();
         for (repo, found) in &listed {
-            if !alive.contains_key(&repo.app) {
-                let exists = store.get_app(tenant, repo.app).await?.is_some();
-                alive.insert(repo.app, exists);
-            }
-            let app_alive = alive[&repo.app];
-            // A digest stays when any of its tags (or a recorded row) is kept.
+            let app_alive = match alive.get(&repo.app) {
+                Some(a) => *a,
+                None => {
+                    let exists = store.get_app(tenant, repo.app).await?.is_some();
+                    alive.insert(repo.app, exists);
+                    exists
+                }
+            };
+            // A digest stays when any of its tags (or a recorded row) is protected.
             let keep_digest: HashSet<&OciDigest> = found
                 .iter()
                 .filter(|image| {
@@ -417,7 +542,7 @@ impl AppService {
                             || image
                                 .deployment()
                                 .and_then(|d| by_id.get(&d))
-                                .is_some_and(|r| r.keep))
+                                .is_some_and(|r| protects(r)))
                 })
                 .map(|image| &image.digest)
                 .collect();
@@ -443,10 +568,25 @@ impl AppService {
             tracing::info!(%tenant, app = %repo.app, images = gone.len(), app_alive,
                 "deleted app images that no deployment needs");
         }
-        // The recorded images of ended rows that no tag listed (an untagged image pushed
-        // before card REG-CAP), then each ended row once.
+        // The rows: a row seen not kept for the first time starts its grace time; a row kept
+        // again ends it; a row whose grace time passed has its recorded image deleted (also an
+        // untagged image pushed before card REG-CAP) and is marked once.
+        let first_unkept: Vec<Uuid> = rows
+            .iter()
+            .filter(|r| !r.keep && !r.unkept && !r.swept)
+            .map(|r| r.id)
+            .collect();
+        store
+            .mark_images_unkept(tenant, &first_unkept, true)
+            .await?;
+        let kept_again: Vec<Uuid> = rows
+            .iter()
+            .filter(|r| r.keep && r.unkept)
+            .map(|r| r.id)
+            .collect();
+        store.mark_images_unkept(tenant, &kept_again, false).await?;
         let mut marked: Vec<Uuid> = Vec::new();
-        for row in rows.iter().filter(|r| !r.keep && !r.swept) {
+        for row in rows.iter().filter(|r| !protects(r) && !r.swept) {
             if let Some(d) = row.image_digest.as_deref()
                 && !kept.contains(&(row.app_node_id, d))
                 && let Ok(digest) = OciDigest::parse(d)
@@ -545,24 +685,58 @@ impl AppService {
     }
 
     /// Deletes every image of `app` (the purge of the app): its tagged images and every image
-    /// its deployment rows recorded. Nothing without an image registry.
+    /// its deployment rows recorded, then checks that no tagged image is left. Fails (and the
+    /// platform delivers the purge again) while a build of the app may still push (Kimi review
+    /// of REG-CAP, finding 5), and when the app has images but the server has no client of the
+    /// registry (finding 3). Nothing on a server without image registry (the laptop, tests).
     pub async fn erase_app_images(&self, tenant: TenantId, app: NodeId) -> Result<u64> {
+        let room = self.images().map(|i| i.room).unwrap_or_default();
+        let rows: Vec<ImageDeployment> = if self.images_required() {
+            self.deps
+                .store
+                .image_deployments(tenant, room.clock())
+                .await?
+                .into_iter()
+                .filter(|r| r.app_node_id == app)
+                .collect()
+        } else {
+            Vec::new()
+        };
         let Some(images) = self.images() else {
+            if !rows.is_empty() {
+                return Err(Error::Api(
+                    ApiError::new(
+                        ErrorCode::Conflict,
+                        "the app has images in the registry, and this server cannot delete them",
+                    )
+                    .with_hint("set RUUM_BUILD_SWEEP_USER and RUUM_BUILD_SWEEP_PASSWORD_FILE")
+                    .with_retry_after(600),
+                ));
+            }
             return Ok(0);
         };
-        let rows: Vec<ImageDeployment> = self
-            .deps
-            .store
-            .image_deployments(tenant)
-            .await?
-            .into_iter()
-            .filter(|r| r.app_node_id == app)
-            .collect();
+        if rows.iter().any(|r| r.in_flight) {
+            return Err(Error::Api(
+                ApiError::new(
+                    ErrorCode::Conflict,
+                    "a build of this app may still push its image, so the purge waits",
+                )
+                .with_retry_after(60),
+            ));
+        }
         let repo = ImageRepo { tenant, app };
-        Ok(self
+        let deleted = self
             .erase_repos(&images, tenant, &[repo], &rows)
             .await?
-            .deleted)
+            .deleted;
+        let left = images.registry.tagged(repo).await.map_err(registry_error)?;
+        if !left.is_empty() {
+            return Err(Error::Internal(format!(
+                "{} images of a purged app are still in the registry",
+                left.len()
+            )));
+        }
+        Ok(deleted)
     }
 
     /// Runs [`AppService::sweep_images_all`] after [`IMAGE_SWEEP_FIRST_DELAY`] and then every

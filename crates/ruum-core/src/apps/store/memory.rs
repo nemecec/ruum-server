@@ -24,6 +24,8 @@ struct Inner {
     storage: HashMap<TenantId, StorageUsage>,
     /// The deployments whose images the sweep deleted (`app_deployments.image_swept_at`).
     images_swept: std::collections::HashSet<(TenantId, Uuid)>,
+    /// When a sweep first saw a deployment not kept (`app_deployments.image_unkept_at`).
+    images_unkept: HashMap<(TenantId, Uuid), OffsetDateTime>,
     /// The cursors of the purges of static sites (`app_purge_progress`).
     purge_cursors: HashMap<(TenantId, NodeId), Uuid>,
     /// The binding rows (card B-1), in ID order per tenant.
@@ -1814,8 +1816,13 @@ impl AppStore for MemoryAppStore {
         Ok(rows)
     }
 
-    async fn image_deployments(&self, tenant: TenantId) -> Result<Vec<ImageDeployment>> {
+    async fn image_deployments(
+        &self,
+        tenant: TenantId,
+        clock: ImageClock,
+    ) -> Result<Vec<ImageDeployment>> {
         let now = std::time::Instant::now();
+        let wall = crate::now();
         let rows: Vec<ImageDeployment> = {
             let st = self.st();
             st.deployments
@@ -1845,12 +1852,19 @@ impl AppStore for MemoryAppStore {
                                 | DeploymentState::Ready
                         )
                         || running_slot;
+                    let unkept = st.images_unkept.get(&(tenant, d.id)).copied();
                     ImageDeployment {
                         id: d.id,
                         app_node_id: d.app_node_id,
                         image_digest: d.image_digest.clone(),
                         keep,
                         swept: st.images_swept.contains(&(tenant, d.id)),
+                        unkept: unkept.is_some(),
+                        ripe: unkept.is_some_and(|t| t < wall - clock.grace),
+                        in_flight: matches!(
+                            d.state,
+                            DeploymentState::Pending | DeploymentState::Running
+                        ) && d.created_at > wall - clock.drain,
                     }
                 })
                 .filter(|d| d.keep || !d.swept)
@@ -1865,6 +1879,22 @@ impl AppStore for MemoryAppStore {
         for id in ids {
             if st.deployments.contains_key(&(tenant, *id)) {
                 st.images_swept.insert((tenant, *id));
+            }
+        }
+        Ok(())
+    }
+
+    async fn mark_images_unkept(&self, tenant: TenantId, ids: &[Uuid], unkept: bool) -> Result<()> {
+        let now = crate::now();
+        let mut st = self.st();
+        for id in ids {
+            if !st.deployments.contains_key(&(tenant, *id)) {
+                continue;
+            }
+            if unkept {
+                st.images_unkept.entry((tenant, *id)).or_insert(now);
+            } else {
+                st.images_unkept.remove(&(tenant, *id));
             }
         }
         Ok(())

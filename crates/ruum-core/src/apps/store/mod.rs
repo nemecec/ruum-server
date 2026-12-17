@@ -705,6 +705,23 @@ pub struct ImageDeployment {
     /// The sweep deleted its image (or found it gone) already
     /// ([`AppStore::mark_images_swept`]).
     pub swept: bool,
+    /// A sweep saw it not kept before ([`AppStore::mark_images_unkept`]).
+    pub unkept: bool,
+    /// It has not been kept for longer than [`ImageClock::grace`] (the store's clock): only
+    /// then may the sweep delete its image.
+    pub ripe: bool,
+    /// It is `pending` or `running` and younger than [`ImageClock::drain`]: a build of it may
+    /// still push an image.
+    pub in_flight: bool,
+}
+
+/// The times of [`AppStore::image_deployments`] (card REG-CAP).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ImageClock {
+    /// How long a deployment must not have been kept before its image may go.
+    pub grace: std::time::Duration,
+    /// How long a `pending` or `running` deployment counts as a build in flight.
+    pub drain: std::time::Duration,
 }
 
 /// The storage a tenant uses outside the apps area, for the quota of static sites
@@ -1635,12 +1652,21 @@ pub trait AppStore: Send + Sync {
     /// or its image was never recorded), for the sweep of app images (card REG-CAP; see
     /// [`ImageDeployment`]). Rows whose image the sweep deleted already and that are not kept
     /// are left out. No permission check.
-    async fn image_deployments(&self, tenant: TenantId) -> Result<Vec<ImageDeployment>>;
+    async fn image_deployments(
+        &self,
+        tenant: TenantId,
+        clock: ImageClock,
+    ) -> Result<Vec<ImageDeployment>>;
 
     /// Records that the images of these deployments of the tenant are gone from the registry
     /// (the sweep deleted them or found them gone), so later sweeps skip them. Rows of other
     /// tenants are never touched. No permission check.
     async fn mark_images_swept(&self, tenant: TenantId, ids: &[Uuid]) -> Result<()>;
+
+    /// `unkept`: records now (the store's clock) as the time a sweep first saw these
+    /// deployments not kept, where none is recorded; otherwise clears it (they are kept again).
+    /// Rows of other tenants are never touched. No permission check.
+    async fn mark_images_unkept(&self, tenant: TenantId, ids: &[Uuid], unkept: bool) -> Result<()>;
 
     /// The IDs of the deployments of `app` (only that app's), in ID order, after `after`
     /// (`None`: from the first), at most `limit`. A keyset page for the purge of the app's

@@ -403,6 +403,11 @@ pub fn install_apps(
         // The quota, the sweep and the erasure of app images (card REG-CAP) come first:
         // without them node22 deployments stay off (fail closed: unbounded images would fill
         // the registry for every tenant).
+        // With a builder the registry may hold app images (also of an earlier start): an app
+        // purge then waits for the sweep user instead of dropping the rows that name them.
+        if BUILDER.get().is_some() {
+            services.apps.require_image_registry();
+        }
         let builder = BUILDER.get().filter(|b| {
             if b.images.is_none() {
                 tracing::error!(
@@ -413,9 +418,10 @@ pub fn install_apps(
         });
         if let Some(b) = builder {
             if let Some(images) = &b.images {
+                // The room of a build follows RUUM_BUILD_OUTPUT_MAX.
                 services.apps.set_image_registry(
                     images.clone(),
-                    ruum_core::apps::image_gc::ImageRoom::default(),
+                    ruum_core::apps::image_gc::ImageRoom::for_output(b.output_max),
                 );
             }
             services
@@ -631,6 +637,7 @@ pub fn kube_driver(
         if let Some(n) = b.output_max {
             bc.output_max = n;
         }
+        let output_max = bc.output_max;
         if let Some(n) = b.max_parallel {
             bc.max_parallel = n;
             bc.per_tenant = bc.per_tenant.min(n);
@@ -688,6 +695,7 @@ pub fn kube_driver(
             tls: crate::supervisor::tls_acceptor(&identity)?,
             node22: b.node22(),
             images,
+            output_max,
         });
     }
     // The supervisor listener of this process serves this driver (main.rs starts it).
@@ -721,6 +729,8 @@ pub struct BuildChannel {
     /// The app images of the registry for their sweep, quota and erasure (card REG-CAP);
     /// `None` without `RUUM_BUILD_SWEEP_USER`.
     pub images: Option<Arc<ruum_runtime::images::RegistryImages>>,
+    /// The largest output of a build (`RUUM_BUILD_OUTPUT_MAX`), for the room of a build.
+    pub output_max: u64,
 }
 
 /// Set once by [`kube_driver`] with `RUUM_BUILDER=kubernetes`; `main` serves

@@ -32,6 +32,9 @@ pub const PAGE: usize = 1000;
 /// The most pages one listing reads (a million names).
 pub const MAX_PAGES: usize = 1000;
 
+/// How often a listing starts again when its cursor went away.
+pub const LIST_RESTARTS: usize = 3;
+
 /// The largest list page the client reads.
 pub const MAX_LIST_BYTES: usize = 2 * 1024 * 1024;
 
@@ -149,15 +152,16 @@ impl RegistryImages {
             .map_err(|e| unavailable(what, e.without_url()))
     }
 
-    /// One page of a list: the names under `key` (`repositories` or `tags`), or `None` for a
-    /// `404` (a repository that does not exist).
+    /// One page of a list: the names under `key` (`repositories` or `tags`) and whether the
+    /// registry says more follow (a `Link` header with `rel="next"`), or `None` for a `404` (a
+    /// repository that does not exist).
     async fn page(
         &self,
         what: &str,
         path: &str,
         key: &str,
         last: Option<&str>,
-    ) -> Result<Option<Vec<String>>, RuntimeError> {
+    ) -> Result<Option<(Vec<String>, bool)>, RuntimeError> {
         let n = self.page.to_string();
         let mut query = vec![("n", n.as_str())];
         if let Some(l) = last {
@@ -172,6 +176,12 @@ impl RegistryImages {
         if !r.status().is_success() {
             return Err(unavailable(what, r.status()));
         }
+        let more = r
+            .headers()
+            .get_all(reqwest::header::LINK)
+            .iter()
+            .filter_map(|v| v.to_str().ok())
+            .any(|v| v.contains("rel=\"next\""));
         let body = read_capped(r, MAX_LIST_BYTES).await?;
         let v: serde_json::Value =
             serde_json::from_slice(&body).map_err(|_| unavailable(what, "not a list"))?;
@@ -187,34 +197,54 @@ impl RegistryImages {
                 .collect::<Result<_, _>>()?,
             Some(_) => return Err(unavailable(what, "not a list")),
         };
-        Ok(Some(names))
+        Ok(Some((names, more)))
     }
 
-    /// Every name of a paged list (`None` for a `404`).
+    /// Every name of a paged list (`None` for a `404`). A listing is whole or an error, never a
+    /// part (Kimi review of REG-CAP, finding 6): a page that does not move on is an error, and
+    /// an empty page where the registry said more follow (its cursor was deleted meanwhile:
+    /// zot needs `last` to exist) starts the listing again, at most [`LIST_RESTARTS`] times.
     async fn list(
         &self,
         what: &str,
         path: &str,
         key: &str,
     ) -> Result<Option<Vec<String>>, RuntimeError> {
-        let mut all: Vec<String> = Vec::new();
-        let mut last: Option<String> = None;
-        for _ in 0..MAX_PAGES {
-            let Some(page) = self.page(what, path, key, last.as_deref()).await? else {
-                return Ok(if all.is_empty() { None } else { Some(all) });
-            };
-            let full = page.len() >= self.page;
-            let next = page.last().cloned();
-            all.extend(page);
-            match next {
-                // A page must move on: a registry that answers the same page again is cut.
-                Some(n) if full && last.as_deref() != Some(n.as_str()) => {
-                    last = Some(n);
+        'listing: for _ in 0..=LIST_RESTARTS {
+            let mut all: Vec<String> = Vec::new();
+            let mut last: Option<String> = None;
+            let mut said_more = false;
+            for _ in 0..MAX_PAGES {
+                let Some((page, more)) = self.page(what, path, key, last.as_deref()).await? else {
+                    // The repository went away (its images with it).
+                    return Ok(if all.is_empty() { None } else { Some(all) });
+                };
+                let Some(next) = page.last().cloned() else {
+                    if said_more {
+                        continue 'listing;
+                    }
+                    return Ok(Some(all));
+                };
+                if last
+                    .as_deref()
+                    .is_some_and(|l| page.iter().any(|n| n.as_str() <= l))
+                {
+                    return Err(unavailable(what, "a page did not move on"));
                 }
-                _ => return Ok(Some(all)),
+                let full = page.len() >= self.page;
+                all.extend(page);
+                if !(more || full) {
+                    return Ok(Some(all));
+                }
+                said_more = more;
+                last = Some(next);
             }
+            return Err(unavailable(what, "too many pages"));
         }
-        Err(unavailable(what, "too many pages"))
+        Err(unavailable(
+            what,
+            "the list kept changing while it was read",
+        ))
     }
 
     /// The manifest `reference` (a tag or a digest) of `repo`, parsed; `None` when absent.

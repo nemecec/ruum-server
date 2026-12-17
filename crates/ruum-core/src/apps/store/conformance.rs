@@ -4035,8 +4035,13 @@ pub(crate) async fn image_deployments_say_what_must_stay(h: &dyn Harness) {
         None
     );
     want.insert(slotted, (Some(digest(9)), true, false));
+    let hour = std::time::Duration::from_secs(3600);
+    let long = ImageClock {
+        grace: hour,
+        drain: hour,
+    };
     let read = |t: TenantId| async move {
-        s.image_deployments(t)
+        s.image_deployments(t, long)
             .await
             .unwrap()
             .into_iter()
@@ -4053,10 +4058,92 @@ pub(crate) async fn image_deployments_say_what_must_stay(h: &dyn Harness) {
         .await
         .unwrap()
         .unwrap();
-    assert!(s.image_deployments(b).await.unwrap().is_empty());
+    assert!(s.image_deployments(b, long).await.unwrap().is_empty());
     let all: Vec<Uuid> = want.keys().copied().collect();
     s.mark_images_swept(b, &all).await.unwrap();
     assert_eq!(read(a).await, want);
+    // Builds in flight: pending and running rows younger than the drain time.
+    let flights = |clock: ImageClock| async move {
+        s.image_deployments(a, clock)
+            .await
+            .unwrap()
+            .into_iter()
+            .filter(|d| d.in_flight)
+            .count()
+    };
+    assert_eq!(
+        flights(long).await,
+        4,
+        "pending, running preview, running live, bare"
+    );
+    let zero = std::time::Duration::ZERO;
+    assert_eq!(
+        flights(ImageClock {
+            grace: hour,
+            drain: zero
+        })
+        .await,
+        0
+    );
+    // The grace time: unmarked rows are not ripe; marked ones are once the grace time passed;
+    // a mark is cleared again; another tenant's marks change nothing.
+    let unkept_ids: Vec<Uuid> = want
+        .iter()
+        .filter(|(_, (_, keep, _))| !*keep)
+        .map(|(id, _)| *id)
+        .collect();
+    let states = |clock: ImageClock| async move {
+        s.image_deployments(a, clock)
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|d| (d.id, (d.unkept, d.ripe)))
+            .collect::<std::collections::HashMap<_, _>>()
+    };
+    let now_grace = ImageClock {
+        grace: zero,
+        drain: hour,
+    };
+    assert!(
+        states(now_grace)
+            .await
+            .values()
+            .all(|v| *v == (false, false))
+    );
+    s.mark_images_unkept(b, &unkept_ids, true).await.unwrap();
+    assert!(
+        states(now_grace)
+            .await
+            .values()
+            .all(|v| *v == (false, false))
+    );
+    s.mark_images_unkept(a, &unkept_ids, true).await.unwrap();
+    s.mark_images_unkept(a, &[], true).await.unwrap();
+    tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+    let st = states(now_grace).await;
+    for id in &unkept_ids {
+        assert_eq!(
+            st[id],
+            (true, true),
+            "a marked row is ripe at once with no grace"
+        );
+    }
+    assert!(
+        st.iter()
+            .filter(|(id, _)| !unkept_ids.contains(id))
+            .all(|(_, v)| *v == (false, false))
+    );
+    let st = states(long).await;
+    for id in &unkept_ids {
+        assert_eq!(st[id], (true, false), "not ripe within the grace time");
+    }
+    s.mark_images_unkept(a, &unkept_ids[..1], false)
+        .await
+        .unwrap();
+    assert_eq!(states(now_grace).await[&unkept_ids[0]], (false, false));
+    s.mark_images_unkept(a, &unkept_ids[..1], true)
+        .await
+        .unwrap();
     // Marked rows that are not kept are left out; kept ones stay, marked.
     s.mark_images_swept(a, &all).await.unwrap();
     s.mark_images_swept(a, &[]).await.unwrap();

@@ -1180,16 +1180,25 @@ bounds them (backlog T-287, I613-4; design 6, 18). The code is
   the deployment rows.
 - **What stays.** An image stays while a deployment of its app names it (by digest or by tag) and
   that deployment is kept: a live deployment of the release history (every version that a
-  rollback offers, and a publish in progress), a preview that has not ended (`pending`,
-  `running`, `ready`), or a deployment whose sandbox slot still counts as running (its time or
-  its start lease). So a live sandbox never loses its image, also after its preview ended. A
-  trashed app keeps its images, because it can be restored.
+  rollback offers), a preview that has not ended (`pending`, `running`, `ready`), or a
+  deployment whose sandbox slot still counts as running (its time or its start lease). So a
+  live sandbox never loses its image, also after its preview ended. A trashed app keeps its
+  images, because it can be restored.
+- **Grace time.** A deployment that is no longer kept protects its image for 1 hour after a
+  sweep first saw it so (`app_deployments.image_unkept_at`; a sweep that finds it kept again
+  clears it). A publish or a sandbox wake that read the preview just before it ended finishes
+  within that time; a sandbox that starts in it keeps the image by its slot. A publish also
+  checks that the image is still in the registry right before the release commits (`409
+  conflict`, reason `image_gone`; a registry that does not answer does not stop it).
 - **The sweep.** Every 15 minutes (first after 5 minutes) each server replica sweeps every tenant
   that has a repository. Per tenant it lists the registry first, then reads the deployment rows
   (`AppStore::image_deployments`). A row can only stop being kept, never start again, so a row
-  read after the list never needs an image the sweep deletes. It deletes by digest (a delete by
-  tag only untags). Ended rows are marked once (`app_deployments.image_swept_at`, migration
-  0043, expand only). A repository of an app that is gone, or of a tenant that is gone, is
+  read after the list never needs an image the sweep deletes. A tag that no row names (a purged
+  row) goes at once; an image that rows name goes when the grace time of every row that names it
+  passed. It deletes by digest (a delete by tag only untags). Ended rows are marked once
+  (`app_deployments.image_swept_at`; migration 0043 adds both columns, expand only). A listing of
+  the registry is whole or an error: the client follows zot's `Link` header and starts again
+  when a concurrent delete removed its cursor. A repository of an app that is gone, or of a tenant that is gone, is
   erased whole. The registry user `ruum-sweep` may read and delete app images (`ruum/**`) and
   nothing else: no push, no base images. zot's garbage collection then frees the blobs.
 - **Quota and headroom.** Before a node22 build is admitted (before the `202`, and again in the
@@ -1206,10 +1215,23 @@ bounds them (backlog T-287, I613-4; design 6, 18). The code is
   error. Static deployments never ask the registry. Two builds of one tenant at the same time
   can each pass the check, so a tenant can pass its quota by at most one build per build slot.
 - **Provisional limits** (constants in `image_gc.rs`, to be measured): the tenant quota 2 GiB,
-  the registry budget 14 GiB (of the 20 GiB staging volume), the room for one build 128 MiB
-  (the largest build output and the base layers), the sweep every 15 minutes.
+  the registry budget 14 GiB (of the 20 GiB staging volume), the room for one build
+  `RUUM_BUILD_OUTPUT_MAX` plus 64 MiB of base layers (at least 128 MiB), the sweep every 15
+  minutes, the grace time 1 hour, the drain time of builds 2 hours. The total of all tenants
+  counts, per tenant, the same images as the tenant's own measure.
+- **Known limit: untagged images that no row names.** Before this card the builder pushed by
+  digest only. An image of that time whose digest no row recorded (the server stopped between
+  the push and the stage `image`, or the preview had ended) has no tag, and the OCI API cannot
+  list it: the sweep and the purge do not see it, and zot keeps it (retention
+  `deleteUntagged: false`). Only staging has such images (no real tenant data). Backlog row
+  proposed in the card's notes: list untagged manifests through zot's own extension API, or
+  clear them once on the registry volume.
 - **Erasure.** The purge of an app deletes every image of its repository before the app rows go
-  (a purge hook; a registry error keeps the rows, and the platform delivers the hook again). The
+  (a purge hook; a registry error keeps the rows, and the platform delivers the hook again). It
+  waits while a build of the app may still push (a `pending` or `running` deployment younger
+  than 2 hours), and it checks that no tagged image is left. A server with a builder but without
+  the sweep user fails the purge of an app that has images, so no row that names an image goes
+  before the image. The
   repositories of a deleted tenant go at the next sweep. For an erasure request (GDPR) that
   cannot wait 15 minutes: `ruum-server registry-sweep <tenant>` (or without a tenant: all of
   them) in a server pod; it prints what it deleted and exits non-zero when a tenant failed.
