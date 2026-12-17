@@ -1177,8 +1177,11 @@ bounds them (backlog T-287, I613-4; design 6, 18). The code is
   sweep first saw it so (`app_deployments.image_unkept_at`; a sweep that finds it kept again
   clears it). A publish or a sandbox wake that read the preview just before it ended finishes
   within that time; a sandbox that starts in it keeps the image by its slot. A publish also
-  checks that the image is still in the registry right before the release commits (`409
-  conflict`, reason `image_gone`; a registry that does not answer does not stop it).
+  checks, under the app's live switch, that the image is still in the registry right before
+  the release commits (`409 conflict`, reason `image_gone`; a registry that does not answer
+  stops it too, `registry_unavailable`). The sweep deletes the images of an app only under the
+  same switch, with the app's rows read again under it, so no image goes between that check
+  and the release; an app whose switch stays busy for 2 seconds waits for the next sweep.
 - **The sweep.** Every 15 minutes (first after 5 minutes) each server replica sweeps every tenant
   that has a repository. Per tenant it lists the registry first, then reads the deployment rows
   (`AppStore::image_deployments`). A row can only stop being kept, never start again, so a row

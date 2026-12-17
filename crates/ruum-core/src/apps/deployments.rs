@@ -1124,17 +1124,22 @@ impl AppService {
         tenant: TenantId,
         app: NodeId,
     ) -> Result<LiveSwitch> {
-        let local = tokio::time::timeout(
-            LIVE_SWITCH_WAIT,
-            self.live_locks.of(tenant, app).lock_owned(),
-        )
-        .await
-        .map_err(|_| live_switch_busy())?;
-        let store = self
-            .deps
-            .store
-            .lock_live_switch(tenant, app, LIVE_SWITCH_WAIT)
-            .await?;
+        self.lock_live_switch_within(tenant, app, LIVE_SWITCH_WAIT)
+            .await
+    }
+
+    /// [`Self::lock_live_switch`] with a wait of its own (the image sweep waits briefly and
+    /// leaves the app to its next run).
+    pub(crate) async fn lock_live_switch_within(
+        &self,
+        tenant: TenantId,
+        app: NodeId,
+        wait: std::time::Duration,
+    ) -> Result<LiveSwitch> {
+        let local = tokio::time::timeout(wait, self.live_locks.of(tenant, app).lock_owned())
+            .await
+            .map_err(|_| live_switch_busy())?;
+        let store = self.deps.store.lock_live_switch(tenant, app, wait).await?;
         Ok(LiveSwitch {
             _store: store,
             _local: local,
