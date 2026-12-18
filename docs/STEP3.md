@@ -1220,9 +1220,10 @@ bounds them (backlog T-287, I613-4; design 6, 18). The code is
   repository in process memory): a new candidate and a digest whose delete failed go to the end,
   a skipped one keeps its place, so images that the registry refuses for good, and new
   candidates that fail, cannot hold back another image for ever (review change 1; Kimi rounds 4
-  to 6 at the integration). The queues forget the digests that are no longer candidates; past
-  10 000 digests they forget the other repositories; after a restart they start again from the
-  order of the candidates. The purge of an app, and the operator's erasure of a deleted tenant, still fail
+  to 7 at the integration). The queues forget the digests that are no longer candidates, and
+  the queue of a repository that no run asked for in a day (no queue is dropped while its
+  repository still has candidates); after a restart they start again from the order of the
+  candidates. The purge of an app, and the operator's erasure of a deleted tenant, still fail
   while one of their deletes fails. Only a repository can be "not there": a catalog that does
   not answer with success is an error, never an empty registry; a tag list whose later page says
   the repository is unknown is read again from the start, never taken as whole. zot also sends a

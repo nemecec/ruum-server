@@ -1348,38 +1348,53 @@ async fn a_new_slow_digest_in_every_run_does_not_starve_a_waiting_one() {
     assert!(!has(&registry, repo.tenant, repo.app, &good));
 }
 
-/// Kimi review of SWEEP-FIX, round 6, finding 2: the memory bound of the queues never resets
-/// the queue of the repository being deleted in. Past `DELETE_TURNS_MAX` the other
-/// repositories are forgotten; the good digest that waits keeps its turn and goes next run.
+/// Kimi review of SWEEP-FIX, round 7: the queue of one repository is not reset by the runs of
+/// another, however large. Runs of a repository with 10 000 candidates (the old bound of the
+/// queues) between the runs of a small one: the good digest that waits in the small one
+/// keeps its turn and goes in its second run.
 #[tokio::test]
-async fn the_bound_of_the_queues_keeps_the_repository_in_work() {
-    use crate::apps::image_gc::{
-        DELETE_BUDGET, DELETE_FAILURES_MAX, DELETE_TURNS_MAX, DeleteTurns, delete_images,
-    };
+async fn a_large_repository_does_not_reset_the_queue_of_another() {
+    use crate::apps::image_gc::{DELETE_BUDGET, DELETE_FAILURES_MAX, DeleteTurns, delete_images};
     let registry = MemoryRegistry::new();
     let (repo, digests) = pushed(&registry, DELETE_FAILURES_MAX + 1);
     let (refused, good) = digests.split_at(DELETE_FAILURES_MAX);
-    let refuses = Refuses::new(registry.clone(), refused);
+    let (other, many) = pushed(&registry, 10_000);
+    let mut refuse = refused.to_vec();
+    refuse.extend(many.iter().cloned());
+    let refuses = Refuses::new(registry.clone(), &refuse);
     let turns = DeleteTurns::default();
-    let other = ImageRepo {
-        tenant: TenantId(Uuid::now_v7()),
-        app: NodeId(Uuid::now_v7()),
-    };
-    let many: Vec<OciDigest> = (0..DELETE_TURNS_MAX)
-        .map(|i| OciDigest::of(format!("other image {i}").as_bytes()))
-        .collect();
-    turns.remember(other, &many);
     let first = delete_images(&refuses, repo, &digests, DELETE_BUDGET, &turns).await;
     assert_eq!(first.deleted, 0, "the good one waits");
-    assert_eq!(
-        turns.len(),
-        digests.len(),
-        "only the repository in work is kept"
-    );
-    assert!(!turns.knows(other, &many[0]));
+    delete_images(&refuses, other, &many, DELETE_BUDGET, &turns).await;
     let second = delete_images(&refuses, repo, &digests, DELETE_BUDGET, &turns).await;
     assert_eq!(second.deleted, 1, "the good one keeps its turn");
     assert!(!has(&registry, repo.tenant, repo.app, &good[0]));
+    assert!(turns.knows(other, &many[0]), "the large queue stays too");
+}
+
+/// The queue of a repository that no run asked for in `DELETE_TURNS_IDLE` is forgotten (its
+/// candidates are gone); a queue asked for within that time stays.
+#[test]
+fn an_idle_queue_is_forgotten() {
+    use crate::apps::image_gc::{DELETE_TURNS_IDLE, DeleteTurns};
+    let registry = MemoryRegistry::new();
+    let (repo, digests) = pushed(&registry, 2);
+    let (idle, old) = pushed(&registry, 2);
+    let turns = DeleteTurns::default();
+    turns.remember(idle, &old);
+    let now = std::time::Instant::now();
+    turns.order_at(repo, &digests, now + DELETE_TURNS_IDLE / 2);
+    assert!(turns.knows(idle, &old[0]), "asked for within the idle time");
+    turns.order_at(
+        repo,
+        &digests,
+        now + DELETE_TURNS_IDLE + Duration::from_secs(1),
+    );
+    assert!(
+        !turns.knows(idle, &old[0]),
+        "idle for longer than the idle time"
+    );
+    assert!(turns.knows(repo, &digests[0]));
 }
 
 /// Kimi review of SWEEP-FIX, round 3, finding 3: a delete that hangs does not hold the app's

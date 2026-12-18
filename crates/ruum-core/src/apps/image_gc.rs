@@ -120,10 +120,10 @@ pub const DELETE_FAILURES_MAX: usize = 3;
 /// SWEEP-FIX, round 3, finding 3); the rest wait for the next run.
 pub const DELETE_BUDGET: Duration = Duration::from_secs(120);
 
-/// The most digests whose turns a process remembers ([`DeleteTurns`]). Past it, it forgets the
-/// turns of every repository but the one it deletes in (that one keeps them: its list of
-/// candidates is in memory anyway).
-pub(crate) const DELETE_TURNS_MAX: usize = 10_000;
+/// How long [`DeleteTurns`] keeps the queue of a repository that no delete run asked for: the
+/// periodic sweep asks every 15 minutes for each repository that still has candidates, so a
+/// queue older than this has no candidates left (its app's images are gone or kept).
+pub(crate) const DELETE_TURNS_IDLE: Duration = Duration::from_secs(24 * 3600);
 
 /// The order in which [`delete_images`] tries the deletes of each repository: a queue per
 /// repository, in process memory. A digest gets a place at the end when it is first a
@@ -131,33 +131,57 @@ pub(crate) const DELETE_TURNS_MAX: usize = 10_000;
 /// takes it out; a digest skipped after the brake keeps its place. So every candidate comes to
 /// the front: digests that the registry refuses for good, and new candidates that fail, cannot
 /// keep another image from its delete for ever (review of SWEEP-FIX, change 1; Kimi review of
-/// SWEEP-FIX, rounds 4 to 6). A digest that is no longer a candidate of its repository is
-/// forgotten. After a restart the order starts again from the order of the candidates.
+/// SWEEP-FIX, rounds 4 to 7). The memory follows the candidates: a run forgets the digests of
+/// its repository that are no longer candidates, and the queue of a repository that no run
+/// asked for in [`DELETE_TURNS_IDLE`]. No queue is forgotten while its repository still has
+/// candidates (Kimi round 7: a bound that dropped other queues let two repositories reset each
+/// other). After a restart the order starts again from the order of the candidates.
 #[derive(Default)]
-pub(crate) struct DeleteTurns(std::sync::Mutex<HashMap<ImageRepo, HashMap<OciDigest, u64>>>);
+pub(crate) struct DeleteTurns(std::sync::Mutex<HashMap<ImageRepo, RepoTurns>>);
+
+/// The queue of one repository ([`DeleteTurns`]).
+struct RepoTurns {
+    /// When a delete run last asked for this repository.
+    asked: Instant,
+    /// The place of each candidate ([`next_turn`]): the smallest goes first.
+    places: HashMap<OciDigest, u64>,
+}
 
 impl DeleteTurns {
-    fn turns(&self) -> std::sync::MutexGuard<'_, HashMap<ImageRepo, HashMap<OciDigest, u64>>> {
+    fn turns(&self) -> std::sync::MutexGuard<'_, HashMap<ImageRepo, RepoTurns>> {
         self.0.lock().unwrap_or_else(|e| e.into_inner())
     }
 
     /// The order of this run for `digests` of `repo` (the front of the queue first). Remembers
     /// the new candidates at the end, in the order of `digests`.
     fn order<'a>(&self, repo: ImageRepo, digests: &'a [OciDigest]) -> Vec<&'a OciDigest> {
+        self.order_at(repo, digests, Instant::now())
+    }
+
+    /// [`Self::order`] at the time `now`.
+    pub(crate) fn order_at<'a>(
+        &self,
+        repo: ImageRepo,
+        digests: &'a [OciDigest],
+        now: Instant,
+    ) -> Vec<&'a OciDigest> {
         let mut all = self.turns();
-        let turns = all.entry(repo).or_default();
+        all.retain(|r, q| *r == repo || now.saturating_duration_since(q.asked) < DELETE_TURNS_IDLE);
+        let queue = all.entry(repo).or_insert_with(|| RepoTurns {
+            asked: now,
+            places: HashMap::new(),
+        });
+        queue.asked = now;
         let candidates: HashSet<&OciDigest> = digests.iter().collect();
-        turns.retain(|d, _| candidates.contains(d));
+        queue.places.retain(|d, _| candidates.contains(d));
         for d in digests {
-            if !turns.contains_key(d) {
-                turns.insert(d.clone(), next_turn());
+            if !queue.places.contains_key(d) {
+                queue.places.insert(d.clone(), next_turn());
             }
         }
-        let mut order: Vec<(u64, &OciDigest)> = digests.iter().map(|d| (turns[d], d)).collect();
-        order.sort_by_key(|(turn, _)| *turn);
-        if all.values().map(HashMap::len).sum::<usize>() > DELETE_TURNS_MAX {
-            all.retain(|r, _| *r == repo);
-        }
+        let mut order: Vec<(u64, &OciDigest)> =
+            digests.iter().map(|d| (queue.places[d], d)).collect();
+        order.sort_by_key(|(place, _)| *place);
         order.into_iter().map(|(_, d)| d).collect()
     }
 
@@ -165,15 +189,17 @@ impl DeleteTurns {
     /// leaves it. The digests that were not asked keep their place.
     fn record(&self, repo: ImageRepo, asked: Vec<(OciDigest, bool)>) {
         let mut all = self.turns();
-        let turns = all.entry(repo).or_default();
+        let Some(queue) = all.get_mut(&repo) else {
+            return;
+        };
         for (digest, failed) in asked {
             if failed {
-                turns.insert(digest, next_turn());
+                queue.places.insert(digest, next_turn());
             } else {
-                turns.remove(&digest);
+                queue.places.remove(&digest);
             }
         }
-        if turns.is_empty() {
+        if queue.places.is_empty() {
             all.remove(&repo);
         }
     }
@@ -182,16 +208,19 @@ impl DeleteTurns {
     #[cfg(test)]
     pub(crate) fn remember(&self, repo: ImageRepo, digests: &[OciDigest]) {
         let mut all = self.turns();
-        let turns = all.entry(repo).or_default();
+        let queue = all.entry(repo).or_insert_with(|| RepoTurns {
+            asked: Instant::now(),
+            places: HashMap::new(),
+        });
         for d in digests {
-            turns.insert(d.clone(), next_turn());
+            queue.places.insert(d.clone(), next_turn());
         }
     }
 
     /// How many digests the process remembers (tests).
     #[cfg(test)]
     pub(crate) fn len(&self) -> usize {
-        self.turns().values().map(HashMap::len).sum()
+        self.turns().values().map(|q| q.places.len()).sum()
     }
 
     /// Whether the process remembers `digest` of `repo` (tests).
@@ -199,7 +228,7 @@ impl DeleteTurns {
     pub(crate) fn knows(&self, repo: ImageRepo, digest: &OciDigest) -> bool {
         self.turns()
             .get(&repo)
-            .is_some_and(|turns| turns.contains_key(digest))
+            .is_some_and(|q| q.places.contains_key(digest))
     }
 }
 
