@@ -248,19 +248,22 @@ impl RegistryImages {
     }
 
     /// The manifest `reference` (a tag or a digest) of `repo`, parsed; `None` when absent.
+    /// `fresh` asks the registry also when the cache has it.
     async fn manifest(
         &self,
         repo: ImageRepo,
         reference: &str,
         tag: Option<&str>,
+        fresh: bool,
     ) -> Result<Option<StoredImage>, RuntimeError> {
         let name = repo.name();
         let key = (name.clone(), reference.to_owned());
-        if let Some(i) = self
-            .cache
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .get(&key)
+        if !fresh
+            && let Some(i) = self
+                .cache
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .get(&key)
         {
             return Ok(Some(i.clone()));
         }
@@ -273,6 +276,10 @@ impl RegistryImages {
             )
             .await?;
         if r.status() == reqwest::StatusCode::NOT_FOUND {
+            self.cache
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .remove(&key);
             return Ok(None);
         }
         if !r.status().is_success() {
@@ -371,7 +378,7 @@ impl ImageRegistry for RegistryImages {
         let mut out = Vec::new();
         for tag in tags.iter().filter(|t| valid_tag(t)) {
             // A tag deleted between the list and the read is skipped.
-            if let Some(i) = self.manifest(repo, tag, Some(tag)).await? {
+            if let Some(i) = self.manifest(repo, tag, Some(tag), false).await? {
                 out.push(i);
             }
         }
@@ -383,7 +390,14 @@ impl ImageRegistry for RegistryImages {
         repo: ImageRepo,
         digest: &OciDigest,
     ) -> Result<Option<StoredImage>, RuntimeError> {
-        self.manifest(repo, digest.as_str(), None).await
+        self.manifest(repo, digest.as_str(), None, false).await
+    }
+
+    async fn contains(&self, repo: ImageRepo, digest: &OciDigest) -> Result<bool, RuntimeError> {
+        Ok(self
+            .manifest(repo, digest.as_str(), None, true)
+            .await?
+            .is_some())
     }
 
     async fn delete(&self, repo: ImageRepo, digest: &OciDigest) -> Result<bool, RuntimeError> {

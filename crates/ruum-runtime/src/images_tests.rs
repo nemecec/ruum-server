@@ -375,6 +375,28 @@ async fn manifests_are_read_once_and_a_delete_forgets_them() {
     );
 }
 
+/// The last check before a release asks the registry, not the cache: an image that another
+/// server deleted is gone also where this server read it before (Kimi re-check 3 of REG-CAP).
+#[tokio::test]
+async fn contains_asks_the_registry_and_not_the_cache() {
+    let fake = Fake::default();
+    let r = repo();
+    let d = fake.put(&r.name(), None, b"one");
+    let s = serve(&fake).await;
+    let (a, b) = (client(&s), client(&s));
+    assert!(
+        a.image(r, &d).await.unwrap().is_some(),
+        "a caches the manifest"
+    );
+    assert!(a.contains(r, &d).await.unwrap());
+    assert!(b.delete(r, &d).await.unwrap(), "another server deletes it");
+    assert!(!a.contains(r, &d).await.unwrap(), "the registry is asked");
+    assert!(
+        a.image(r, &d).await.unwrap().is_none(),
+        "and the cache forgets it"
+    );
+}
+
 #[tokio::test]
 async fn a_large_answer_is_refused() {
     let s = MockServer::start().await;

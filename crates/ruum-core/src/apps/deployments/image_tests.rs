@@ -369,6 +369,13 @@ impl crate::runtime::images::ImageRegistry for Down {
     ) -> Result<Option<crate::runtime::images::StoredImage>, crate::runtime::RuntimeError> {
         Err(down())
     }
+    async fn contains(
+        &self,
+        _: ImageRepo,
+        _: &OciDigest,
+    ) -> Result<bool, crate::runtime::RuntimeError> {
+        Err(down())
+    }
     async fn delete(
         &self,
         _: ImageRepo,
@@ -537,6 +544,13 @@ impl crate::runtime::images::ImageRegistry for Flaky {
         d: &OciDigest,
     ) -> Result<Option<crate::runtime::images::StoredImage>, crate::runtime::RuntimeError> {
         self.inner.image(r, d).await
+    }
+    async fn contains(
+        &self,
+        r: ImageRepo,
+        d: &OciDigest,
+    ) -> Result<bool, crate::runtime::RuntimeError> {
+        crate::runtime::images::ImageRegistry::contains(&*self.inner, r, d).await
     }
     async fn delete(
         &self,
