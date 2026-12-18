@@ -962,3 +962,129 @@ async fn the_sweep_waits_for_a_publish_of_the_app() {
     let r = w.s.apps.sweep_images(t).await.unwrap();
     assert_eq!((r.deleted, r.marked), (1, 1), "{r:?}");
 }
+
+/// The memory registry, whose delete of the digests in `refuse` fails (as zot's 400 did on
+/// staging, card SWEEP-FIX).
+struct Refuses {
+    inner: Arc<MemoryRegistry>,
+    refuse: std::sync::Mutex<std::collections::HashSet<OciDigest>>,
+}
+
+#[async_trait::async_trait]
+impl crate::runtime::images::ImageRegistry for Refuses {
+    fn name(&self) -> &str {
+        "refuses"
+    }
+    async fn repositories(&self) -> Result<Vec<ImageRepo>, crate::runtime::RuntimeError> {
+        self.inner.repositories().await
+    }
+    async fn tagged(
+        &self,
+        r: ImageRepo,
+    ) -> Result<Vec<crate::runtime::images::StoredImage>, crate::runtime::RuntimeError> {
+        self.inner.tagged(r).await
+    }
+    async fn image(
+        &self,
+        r: ImageRepo,
+        d: &OciDigest,
+    ) -> Result<Option<crate::runtime::images::StoredImage>, crate::runtime::RuntimeError> {
+        self.inner.image(r, d).await
+    }
+    async fn contains(
+        &self,
+        r: ImageRepo,
+        d: &OciDigest,
+    ) -> Result<bool, crate::runtime::RuntimeError> {
+        crate::runtime::images::ImageRegistry::contains(&*self.inner, r, d).await
+    }
+    async fn delete(
+        &self,
+        r: ImageRepo,
+        d: &OciDigest,
+    ) -> Result<bool, crate::runtime::RuntimeError> {
+        if self.refuse.lock().unwrap().contains(d) {
+            return Err(down());
+        }
+        self.inner.delete(r, d).await
+    }
+}
+
+/// Card SWEEP-FIX: one failed delete does not stop the sweep of the tenant. The other images
+/// still go, the failure is counted (not as a failed tenant), the row of the image that stayed
+/// is not marked, and the next sweep deletes it once the registry lets it. The purge of an app
+/// whose delete fails still fails (the platform delivers it again).
+#[tokio::test]
+async fn one_failed_delete_does_not_stop_the_sweep() {
+    let (w, registry) = image_world(roomy()).await;
+    let t = w.team.id;
+    let a = w.app("Alpha").await;
+    let b = w.app("Beta").await;
+    let pa = w.server_preview(a, "alpha").await;
+    let pb = w.server_preview(b, "beta").await;
+    let keep = w.server_preview(b, "kept").await;
+    let (da, db, dk) = (
+        w.digest(a, pa.id).await,
+        w.digest(b, pb.id).await,
+        w.digest(b, keep.id).await,
+    );
+    w.end_preview(pa.id, DeploymentState::Expired).await;
+    w.end_preview(pb.id, DeploymentState::Expired).await;
+    let refuses = Arc::new(Refuses {
+        inner: registry.clone(),
+        refuse: std::sync::Mutex::new([da.clone()].into_iter().collect()),
+    });
+    w.s.apps.set_image_registry(refuses.clone(), roomy());
+    // The first sweep starts the grace time; the second deletes.
+    let r = w.s.apps.sweep_images_all().await.unwrap();
+    assert_eq!((r.deleted, r.delete_failed, r.failed), (0, 0, 0), "{r:?}");
+    let r = w.s.apps.sweep_images_all().await.unwrap();
+    assert_eq!(
+        (r.deleted, r.delete_failed, r.failed, r.marked),
+        (1, 1, 0, 1),
+        "{r:?}"
+    );
+    assert!(has(&registry, t, a, &da), "the refused image stays");
+    assert!(!has(&registry, t, b, &db), "the other app's image went");
+    assert!(has(&registry, t, b, &dk), "a kept image was deleted");
+    // Again: the refused image is tried again (its row was not marked).
+    let r = w.s.apps.sweep_images(t).await.unwrap();
+    assert_eq!((r.deleted, r.delete_failed, r.marked), (0, 1, 0), "{r:?}");
+    // The purge of the app fails while its delete fails.
+    assert!(w.s.apps.erase_app_images(t, a).await.is_err());
+    assert!(has(&registry, t, a, &da));
+    // The registry lets it go: the next sweep deletes it and marks its row.
+    refuses.refuse.lock().unwrap().clear();
+    let r = w.s.apps.sweep_images(t).await.unwrap();
+    assert_eq!((r.deleted, r.delete_failed, r.marked), (1, 0, 1), "{r:?}");
+    assert!(!has(&registry, t, a, &da));
+    assert!(has(&registry, t, b, &dk), "a kept image was deleted");
+}
+
+/// The check of the sweep (card SWEEP-FIX) on the memory registry; the real registry test of
+/// the staging config runs it against zot.
+#[tokio::test]
+async fn the_sweep_check_passes_on_the_memory_registry() {
+    struct Memory(Arc<MemoryRegistry>);
+    #[async_trait::async_trait]
+    impl crate::runtime::images::ImagesFixture for Memory {
+        fn registry(&self) -> &dyn crate::runtime::images::ImageRegistry {
+            &*self.0
+        }
+        async fn push(&self, repo: ImageRepo, deployment: Uuid, payload: &[u8]) -> OciDigest {
+            let digest = OciDigest::of(payload);
+            self.0.push_sized(
+                &WorkloadIdentity {
+                    tenant: repo.tenant,
+                    app: repo.app,
+                    deployment,
+                    environment: RtEnv::Preview,
+                },
+                &digest,
+                payload.len() as u64,
+            );
+            digest
+        }
+    }
+    crate::apps::image_gc::run_image_sweep_check(&Memory(MemoryRegistry::new())).await;
+}

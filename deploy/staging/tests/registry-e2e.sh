@@ -5,8 +5,11 @@
 #
 # Renders charts/platform, starts zot with the rendered config.json and an htpasswd of the three
 # users (random test passwords), and runs the e2e test of crates/ruum-runtime `src/images.rs`
-# against it: the sweep client passes the conformance suite of ruum_core::runtime::images, and
-# the access rules hold (the sweep user cannot see or delete a base image, the push user cannot
+# against it: the sweep client passes the conformance suite of ruum_core::runtime::images, the
+# sweep check passes (card SWEEP-FIX, ruum_core::apps::image_gc::run_image_sweep_check: on a test
+# repository the sweep deletes the unneeded manifest and keeps the needed one, and a recorded
+# digest of a repository zot does not have, which zot answers with 400 NAME_UNKNOWN, is no
+# error), and the access rules hold (the sweep user cannot see or delete a base image, the push user cannot
 # delete or move a tag, no anonymous access). The same zot version as the chart, for the
 # machine's architecture (the chart pins the amd64 image of staging's nodes). Needs docker, jq
 # and cargo (the build server); helm and htpasswd come from the tools image when not installed. Exit 0 when the test passed. The container is removed at exit.
