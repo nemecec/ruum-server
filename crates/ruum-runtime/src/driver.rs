@@ -19,7 +19,7 @@ use futures::StreamExt;
 use ruum_core::ids::TenantId;
 use ruum_core::runtime::peers::{MemoryPeerBook, PeerBook, PeerLookup};
 use ruum_core::runtime::redact::{MAX_KEPT_TOKENS, check_secret_set, check_secret_value, redact};
-use ruum_core::runtime::run_tokens::RunTokens;
+use ruum_core::runtime::run_tokens::{FRESH_FOR, RunTokens};
 use ruum_core::runtime::{
     Applied, EnvValue, ExitReason, ExitStatus, Health, ImageRef, InstanceId, InstanceState,
     InstanceStatus, Limits, LogLine, LogStream, NetworkId, OciDigest, Route, RuntimeDriver,
@@ -120,6 +120,9 @@ struct St {
     /// The run (its start) whose token renewal is in progress: a later run is not held up by
     /// a renewal of an earlier one.
     renewing: Option<Instant>,
+    /// When the driver wrote the current token (a run's, a renewal's or a rotation's); `None`
+    /// for the spec's token, made elsewhere.
+    token_made: Option<Instant>,
     redactors: Option<Arc<Mutex<Redactors>>>,
     supervisor: Option<JoinHandle<()>>,
     torn_down: bool,
@@ -1399,7 +1402,6 @@ impl Inner {
         }
     }
 
-    /// One run of the container: attach, start, then the supervisor.
     /// Makes `token` the instance's workload token (a rotation, or a run's fresh or renewed
     /// token, card RT-TOKEN): redacted first, before the process can read it (the oldest kept
     /// token goes when there are more than `MAX_KEPT_TOKENS`: it expired long before), then the
@@ -1417,6 +1419,7 @@ impl Inner {
                 r.lock().unwrap_or_else(|p| p.into_inner()).set(&all);
             }
             st.renew_at = Instant::now() + self.cfg.token_renew_after;
+            st.token_made = Some(Instant::now());
         }
         if let Some(dir) = &inst.token_dir {
             Inner::write_token(&dir.join("token"), token, false).map_err(|e| {
@@ -1500,6 +1503,32 @@ impl Inner {
         }
     }
 
+    /// The token of a run that starts now (card RT-TOKEN), before its container starts, under
+    /// the instance's operation lock: the source's new token is written unless the current
+    /// one was made by the driver less than [`FRESH_FOR`] (and the renewal interval) ago (quick wakes do not pile up
+    /// valid tokens past the kept ones; independent Kimi review, finding 2). A deployment that
+    /// no longer serves starts no run (finding 4). Without a source, nothing changes.
+    async fn run_token(&self, inst: &Instance) -> Result<(), RuntimeError> {
+        if self.run_tokens.get().is_none() {
+            return Ok(());
+        }
+        let Some(t) = self.mint_token(inst).await? else {
+            return Err(RuntimeError::InvalidState {
+                operation: "start a run of".to_owned(),
+                state: "a deployment that no longer serves".to_owned(),
+            });
+        };
+        let fresh = inst
+            .lock()
+            .token_made
+            .is_some_and(|m| m.elapsed() < FRESH_FOR.min(self.cfg.token_renew_after));
+        if fresh {
+            return Ok(());
+        }
+        self.install_token(inst, &t)
+    }
+
+    /// One run of the container: attach, start, then the supervisor.
     async fn begin_run(self: &Arc<Self>, inst: &Arc<Instance>) -> Result<(), RuntimeError> {
         let name = inst
             .container
@@ -2208,6 +2237,7 @@ impl RuntimeDriver for DockerDriver {
             tokens: VecDeque::from([token.clone()]),
             renew_at: Instant::now() + inner.cfg.token_renew_after,
             renewing: None,
+            token_made: None,
             redactors: None,
             supervisor: None,
             torn_down: false,
@@ -2287,6 +2317,7 @@ impl RuntimeDriver for DockerDriver {
                     token: None,
                     pids_limit: None,
                     token_poll_secs: None,
+                    token_key: None,
                 };
                 launch
                     .check()
@@ -2369,7 +2400,13 @@ impl RuntimeDriver for DockerDriver {
             return Err(e);
         }
         let _op = inst.op.lock().await;
-        if let Err(e) = inner.begin_run(&inst).await {
+        // The first run's token is made now too, after the image and the sandbox are ready
+        // (independent Kimi review of RT-TOKEN, finding 3): never only the spec's token.
+        let begun = match inner.run_token(&inst).await {
+            Ok(()) => inner.begin_run(&inst).await,
+            Err(e) => Err(e),
+        };
+        if let Err(e) = begun {
             inner.teardown(&inst).await;
             inst.lock().state = InstanceState::Exited(ExitStatus::of(ExitReason::Killed));
             return Err(e);
@@ -2508,10 +2545,7 @@ impl RuntimeDriver for DockerDriver {
         }
         // The new run starts with a token made now, never only the one of an earlier run
         // (card RT-TOKEN): a wake can come long after that token expired.
-        match inner.mint_token(&inst).await? {
-            Some(t) => inner.install_token(&inst, &t)?,
-            None => inst.lock().renew_at = Instant::now() + inner.cfg.token_renew_after,
-        }
+        inner.run_token(&inst).await?;
         inner.begin_run(&inst).await?;
         // The run started: its logs count to the live budget again (backlog I620-11). A failed
         // wake leaves the ring parked (Kimi review of I620-R, finding 2).

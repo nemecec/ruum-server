@@ -91,6 +91,12 @@ pub(crate) struct Sealed {
     /// it, and an unknown time counts as due).
     #[serde(default)]
     pub token_made_ms: Option<i64>,
+    /// The SHA-256 (hex) of the run's token key (card RT-TOKEN): a token request of the run's
+    /// pod gets a token only with that key, which only its supervisor holds. Set at each
+    /// launch. Absent in seals of the release before (expand: an older release ignores it; a
+    /// run without it is never renewed).
+    #[serde(default)]
+    pub token_key_sha256: Option<String>,
     /// The run whose pod may take the launch data, and that pod's uid (written after the driver
     /// created the pod; `None` until then).
     pub run: u32,
@@ -199,6 +205,7 @@ mod tests {
             launched: Vec::new(),
             earlier_tokens: vec!["tok-0".into()],
             token_made_ms: Some(1),
+            token_key_sha256: Some("k".into()),
         }
     }
 
@@ -264,8 +271,10 @@ mod tests {
     fn a_seal_without_the_token_time_opens() {
         let mut v = serde_json::to_value(sealed()).unwrap();
         v.as_object_mut().unwrap().remove("token_made_ms");
+        v.as_object_mut().unwrap().remove("token_key_sha256");
         let old: Sealed = serde_json::from_value(v).unwrap();
         assert_eq!(old.token_made_ms, None);
+        assert_eq!(old.token_key_sha256, None);
         #[derive(Deserialize)]
         #[allow(dead_code)]
         struct Before {

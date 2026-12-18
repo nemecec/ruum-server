@@ -140,15 +140,34 @@ pub fn post(
     max: usize,
     timeout: Duration,
 ) -> Result<Vec<u8>, HttpError> {
+    post_with(addr, pin, path, bearer, None, max, timeout)
+}
+
+/// [`post`] with one more header (`name`, `value`), such as the token key of a token request.
+pub fn post_with(
+    addr: SocketAddr,
+    pin: Option<[u8; 32]>,
+    path: &str,
+    bearer: &str,
+    header: Option<(&str, &str)>,
+    max: usize,
+    timeout: Duration,
+) -> Result<Vec<u8>, HttpError> {
     let t = |e: std::io::Error| HttpError::Transport(e.kind().to_string());
-    if bearer.contains(['\r', '\n']) || path.contains(['\r', '\n', ' ']) {
+    let bad_header = header.is_some_and(|(n, v)| {
+        n.is_empty()
+            || !n.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
+            || v.contains(['\r', '\n'])
+    });
+    if bearer.contains(['\r', '\n']) || path.contains(['\r', '\n', ' ']) || bad_header {
         return Err(HttpError::Transport("a bad header value".to_owned()));
     }
     let s = TcpStream::connect_timeout(&addr, timeout).map_err(t)?;
     s.set_read_timeout(Some(timeout)).map_err(t)?;
     s.set_write_timeout(Some(timeout)).map_err(t)?;
+    let extra = header.map_or_else(String::new, |(n, v)| format!("{n}: {v}\r\n"));
     let req = format!(
-        "POST {path} HTTP/1.1\r\nHost: {addr}\r\nAuthorization: Bearer {bearer}\r\nContent-Length: 0\r\nAccept: application/json\r\nConnection: close\r\n\r\n"
+        "POST {path} HTTP/1.1\r\nHost: {addr}\r\nAuthorization: Bearer {bearer}\r\n{extra}Content-Length: 0\r\nAccept: application/json\r\nConnection: close\r\n\r\n"
     );
     match pin {
         None => exchange(s, req.as_bytes(), max, false),

@@ -1,7 +1,8 @@
-//! The workload token of each run on the Docker driver (card RT-TOKEN, backlog T-277): a wake
-//! writes a token made now before the container starts again, a running service gets a new
-//! token before its token is old, and a run that scaled to zero, a stopped run and a run of a
-//! deployment that no longer serves get none. The token file on the engine's host is the one the
+//! The workload token of each run on the Docker driver (card RT-TOKEN, backlog T-277): the
+//! first start and a wake write a token made now before the container starts, a running service
+//! gets a new token before its token is old, a run that scaled to zero, a stopped run and a run
+//! of a deployment that no longer serves get none, and a deployment that no longer serves
+//! starts no run. The token file on the engine's host is the one the
 //! sandbox reads (`/var/run/ruum/token`, a read-only bind of it).
 
 mod common;
@@ -9,6 +10,7 @@ mod common;
 use common::{Harness, engine_or_skip, new_usage};
 use ruum_core::ids::{NodeId, TenantId};
 use ruum_core::runtime::program::{self, Step, token_sha};
+use ruum_core::runtime::redact::REDACTED;
 use ruum_core::runtime::run_tokens::TestRunTokens;
 use ruum_core::runtime::{
     Environment, InstanceId, InstanceState, Limits, RuntimeDriver, SecretValue, ServiceSpec,
@@ -57,6 +59,67 @@ async fn wait_line(d: &DockerDriver, tenant: TenantId, id: InstanceId, line: &st
     }
 }
 
+/// Every line of the log holds no token of `tokens`, and the program's raw token lines
+/// ([`Step::Token`]) are there as the redaction marker (independent Kimi review of RT-TOKEN,
+/// finding 6: the program prints the token itself, not only its hash).
+async fn assert_redacted(
+    d: &DockerDriver,
+    tenant: TenantId,
+    id: InstanceId,
+    tokens: &[String],
+    markers: usize,
+) {
+    let logs = d.logs(tenant, id, None, 10_000).await.expect("logs");
+    for t in tokens {
+        assert!(
+            logs.iter().all(|l| !l.text.contains(t.as_str())),
+            "a token in the log"
+        );
+    }
+    let seen = logs.iter().filter(|l| l.text == REDACTED).count();
+    assert!(
+        seen >= markers,
+        "{seen} redacted token lines, want {markers}"
+    );
+}
+
+/// A service spec of `identity` that prints its token and the token's hash, then serves.
+fn spec_of(
+    harness: &Harness,
+    identity: WorkloadIdentity,
+    stored: &str,
+    idle: Duration,
+) -> WorkloadSpec {
+    WorkloadSpec {
+        identity,
+        kind: WorkloadKind::Service(ServiceSpec {
+            port: 8080,
+            health: None,
+            idle_timeout: Some(idle),
+        }),
+        image: harness.push(&identity).expect("fixture image"),
+        command: program::command(&[Step::Token, Step::TokenSha, Step::Serve]),
+        env: Vec::new(),
+        previous_secrets: Vec::new(),
+        workload_token: SecretValue::new(stored.to_owned()),
+        limits: Limits {
+            cpu_millis: 500,
+            memory_bytes: 128 * 1024 * 1024,
+            disk_bytes: 16 * 1024 * 1024,
+        },
+        routes: Vec::new(),
+    }
+}
+
+fn identity() -> WorkloadIdentity {
+    WorkloadIdentity {
+        tenant: TenantId::new(),
+        app: NodeId::new(),
+        deployment: uuid::Uuid::now_v7(),
+        environment: Environment::Live,
+    }
+}
+
 /// Touches the service for `how_long` (keeps it awake past its idle time).
 async fn keep_awake(d: &DockerDriver, tenant: TenantId, id: InstanceId, how_long: Duration) {
     let until = Instant::now() + how_long;
@@ -81,40 +144,35 @@ async fn each_run_gets_a_fresh_token_and_only_a_live_run_renews() {
     let clock = Arc::new(AtomicI64::new(1_000));
     let tokens = Arc::new(TestRunTokens::new(clock));
     assert!(driver.set_run_tokens(tokens.clone()));
-    let identity = WorkloadIdentity {
-        tenant: TenantId::new(),
-        app: NodeId::new(),
-        deployment: uuid::Uuid::now_v7(),
-        environment: Environment::Live,
-    };
+    let identity = identity();
     let tenant = identity.tenant;
     let stored = format!("wt_{}", uuid::Uuid::now_v7().simple());
-    let spec = WorkloadSpec {
-        identity,
-        kind: WorkloadKind::Service(ServiceSpec {
-            port: 8080,
-            health: None,
-            idle_timeout: Some(Duration::from_secs(5)),
-        }),
-        image: harness.push(&identity).expect("fixture image"),
-        command: program::command(&[Step::TokenSha, Step::Serve]),
-        env: Vec::new(),
-        previous_secrets: Vec::new(),
-        workload_token: SecretValue::new(stored.clone()),
-        limits: Limits {
-            cpu_millis: 500,
-            memory_bytes: 128 * 1024 * 1024,
-            disk_bytes: 16 * 1024 * 1024,
-        },
-        routes: Vec::new(),
-    };
-    let s = driver.start(spec).await.expect("start");
-    wait_line(&driver, tenant, s.id, &token_sha(&stored)).await;
+    let s = driver
+        .start(spec_of(&harness, identity, &stored, Duration::from_secs(5)))
+        .await
+        .expect("start");
+    // The first run starts with a token made at its start, not the spec's (independent Kimi
+    // review of RT-TOKEN, finding 3).
+    let first = tokens.minted();
+    assert_eq!(
+        first.len(),
+        1,
+        "the first start takes a token of the source"
+    );
+    wait_line(&driver, tenant, s.id, &token_sha(&first[0])).await;
+    assert_redacted(
+        &driver,
+        tenant,
+        s.id,
+        &[stored.clone(), first[0].clone()],
+        1,
+    )
+    .await;
 
     // A live run: a new token once its token is RENEW old (kept awake past its idle time).
     keep_awake(&driver, tenant, s.id, RENEW * 3).await;
     let renewed = tokens.minted();
-    assert!(!renewed.is_empty(), "a live run renewed no token");
+    assert!(renewed.len() > 1, "a live run renewed no token");
     assert_eq!(token_file(&harness, s.id), *renewed.last().unwrap());
 
     // A run of a deployment that no longer serves gets none: the file keeps its token.
@@ -135,19 +193,28 @@ async fn each_run_gets_a_fresh_token_and_only_a_live_run_renews() {
         "a run that scaled to zero renewed"
     );
 
+    // A wake while the deployment no longer serves starts no run (independent Kimi review of
+    // RT-TOKEN, finding 4); the instance stays scaled to zero.
+    tokens.serving.store(false, Ordering::SeqCst);
+    assert!(
+        driver.wake(tenant, s.id).await.is_err(),
+        "a wake of a deployment that no longer serves"
+    );
+    assert_eq!(
+        driver.status(tenant, s.id).await.expect("status").state,
+        InstanceState::ScaledToZero
+    );
+    tokens.serving.store(true, Ordering::SeqCst);
+
     // The wake: a fresh token in the file before the program reads it, redacted in the log.
     driver.wake(tenant, s.id).await.expect("wake");
     let minted = tokens.minted();
     assert_eq!(minted.len(), parked + 1, "one fresh token for the new run");
     let fresh = minted.last().unwrap().clone();
+    assert_eq!(token_file(&harness, s.id), fresh);
     wait_line(&driver, tenant, s.id, &token_sha(&fresh)).await;
-    let logs = driver.logs(tenant, s.id, None, 10_000).await.expect("logs");
-    for t in std::iter::once(&stored).chain(minted.iter()) {
-        assert!(
-            logs.iter().all(|l| !l.text.contains(t.as_str())),
-            "a token in the log"
-        );
-    }
+    let all: Vec<String> = std::iter::once(stored.clone()).chain(minted).collect();
+    assert_redacted(&driver, tenant, s.id, &all, 2).await;
 
     // Stopped: no renewal any more.
     driver.stop(tenant, s.id).await.expect("stop");
@@ -173,48 +240,29 @@ async fn a_late_renewal_of_an_earlier_run_changes_nothing() {
         .await;
     let tokens = Arc::new(TestRunTokens::new(Arc::new(AtomicI64::new(1_000))));
     assert!(driver.set_run_tokens(tokens.clone()));
-    let identity = WorkloadIdentity {
-        tenant: TenantId::new(),
-        app: NodeId::new(),
-        deployment: uuid::Uuid::now_v7(),
-        environment: Environment::Live,
-    };
+    let identity = identity();
     let tenant = identity.tenant;
     let stored = format!("wt_{}", uuid::Uuid::now_v7().simple());
-    let spec = WorkloadSpec {
-        identity,
-        kind: WorkloadKind::Service(ServiceSpec {
-            port: 8080,
-            health: None,
-            idle_timeout: Some(Duration::from_secs(5)),
-        }),
-        image: harness.push(&identity).expect("fixture image"),
-        command: program::command(&[Step::TokenSha, Step::Serve]),
-        env: Vec::new(),
-        previous_secrets: Vec::new(),
-        workload_token: SecretValue::new(stored.clone()),
-        limits: Limits {
-            cpu_millis: 500,
-            memory_bytes: 128 * 1024 * 1024,
-            disk_bytes: 16 * 1024 * 1024,
-        },
-        routes: Vec::new(),
-    };
+    let s = driver
+        .start(spec_of(&harness, identity, &stored, Duration::from_secs(5)))
+        .await
+        .expect("start");
+    let first = tokens.minted();
+    assert_eq!(first.len(), 1, "the start's token");
     // The first run's renewal waits at the source.
     tokens.hold_next.store(true, Ordering::SeqCst);
-    let s = driver.start(spec).await.expect("start");
-    wait_line(&driver, tenant, s.id, &token_sha(&stored)).await;
+    wait_line(&driver, tenant, s.id, &token_sha(&first[0])).await;
     keep_awake(&driver, tenant, s.id, RENEW * 2).await;
-    assert!(tokens.minted().is_empty(), "the held mint answered");
-    assert_eq!(token_file(&harness, s.id), stored);
+    assert_eq!(tokens.minted(), first, "the held mint answered");
+    assert_eq!(token_file(&harness, s.id), first[0]);
     wait_state(&driver, tenant, s.id, InstanceState::ScaledToZero).await;
     // The second run: a fresh token, and its own renewals while the first run's still waits.
     driver.wake(tenant, s.id).await.expect("wake");
-    assert_eq!(tokens.minted().len(), 1);
+    assert_eq!(tokens.minted().len(), 2);
     keep_awake(&driver, tenant, s.id, RENEW * 3).await;
     let before = tokens.minted();
     assert!(
-        before.len() >= 2,
+        before.len() >= 3,
         "the second run renewed nothing: {before:?}"
     );
     assert_eq!(token_file(&harness, s.id), *before.last().unwrap());
@@ -246,4 +294,51 @@ async fn a_late_renewal_of_an_earlier_run_changes_nothing() {
 
 async fn d_touch(d: &DockerDriver, tenant: TenantId, id: InstanceId) {
     d.touch(tenant, id).await.expect("touch");
+}
+
+/// Quick wakes keep a token made moments before (independent Kimi review of RT-TOKEN, finding
+/// 2): the source is asked at each run start (a deployment that no longer serves starts no
+/// run), but a token younger than the renewal interval stays, so wakes do not pile up valid
+/// tokens past the ones the redactors keep. Every token the program saw stays redacted.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_quick_wake_keeps_the_fresh_token() {
+    if !engine_or_skip("run tokens") {
+        return;
+    }
+    let _serial = SERIAL.lock().await;
+    let harness = Harness::start();
+    let mut cfg = harness.config();
+    cfg.token_renew_after = Duration::from_secs(60);
+    let driver = harness
+        .driver_with(cfg, new_usage(), Arc::new(NoEgress))
+        .await;
+    let tokens = Arc::new(TestRunTokens::new(Arc::new(AtomicI64::new(1_000))));
+    assert!(driver.set_run_tokens(tokens.clone()));
+    let identity = identity();
+    let tenant = identity.tenant;
+    let stored = format!("wt_{}", uuid::Uuid::now_v7().simple());
+    let s = driver
+        .start(spec_of(&harness, identity, &stored, Duration::from_secs(1)))
+        .await
+        .expect("start");
+    let first = tokens.minted();
+    assert_eq!(first.len(), 1);
+    wait_line(&driver, tenant, s.id, &token_sha(&first[0])).await;
+    for wake in 1..=3usize {
+        wait_state(&driver, tenant, s.id, InstanceState::ScaledToZero).await;
+        driver.wake(tenant, s.id).await.expect("wake");
+        assert_eq!(
+            tokens.minted().len(),
+            1 + wake,
+            "each start asks the source"
+        );
+        assert_eq!(
+            token_file(&harness, s.id),
+            first[0],
+            "a token made moments before stays"
+        );
+    }
+    let all: Vec<String> = std::iter::once(stored).chain(tokens.minted()).collect();
+    assert_redacted(&driver, tenant, s.id, &all, 1).await;
+    driver.stop(tenant, s.id).await.expect("stop");
 }

@@ -14,6 +14,11 @@ use crate::redact::{
 use serde::{Deserialize, Serialize};
 use std::fmt;
 
+/// The header of `POST /v1/token` that carries [`Launch::token_key`] (card RT-TOKEN).
+pub const TOKEN_KEY_HEADER: &str = "ruum-token-key";
+/// The length of [`Launch::token_key`]: 32 random bytes as hex.
+pub const TOKEN_KEY_LEN: usize = 64;
+
 /// The version of [`Launch`] and [`TokenAnswer`]. A supervisor refuses another one.
 pub const LAUNCH_VERSION: u32 = 1;
 
@@ -72,6 +77,13 @@ pub struct Launch {
     /// How often the supervisor asks for the current token (Kubernetes), in seconds.
     #[serde(default)]
     pub token_poll_secs: Option<u64>,
+    /// The run's token key (Kubernetes; card RT-TOKEN, independent Kimi review finding 1): the
+    /// supervisor sends it with each token request ([`TOKEN_KEY_HEADER`]) and keeps it in its
+    /// own memory (non-dumpable), never in the app's environment or files. Only a request with
+    /// the key gets a token, so a new token reaches the supervisor's redactors before the app
+    /// can read it. `None` from a server of an earlier release.
+    #[serde(default)]
+    pub token_key: Option<String>,
 }
 
 impl fmt::Debug for Launch {
@@ -86,6 +98,7 @@ impl fmt::Debug for Launch {
             .field("redact", &self.redact.len())
             .field("token", &self.token.as_ref().map(|_| "<hidden>"))
             .field("pids_limit", &self.pids_limit)
+            .field("token_key", &self.token_key.as_ref().map(|_| "<hidden>"))
             .finish()
     }
 }
@@ -112,6 +125,11 @@ pub fn env_name_ok(name: &str) -> bool {
         .next()
         .is_some_and(|c| c.is_ascii_alphabetic() || c == '_')
         && chars.all(|c| c.is_ascii_alphanumeric() || c == '_')
+}
+
+/// Whether `key` has the shape of a token key ([`TOKEN_KEY_LEN`] lowercase hex digits).
+pub fn token_key_ok(key: &str) -> bool {
+    key.len() == TOKEN_KEY_LEN && key.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
 }
 
 /// Checks one value to redact against the redactor's limit.
@@ -192,6 +210,11 @@ impl Launch {
         if total > MAX_SECRET_TOTAL_BYTES + MAX_KEPT_TOKENS * MAX_SECRET_VALUE_BYTES {
             return Err("the values are too large together".to_owned());
         }
+        if self.token_key.as_ref().is_some_and(|k| !token_key_ok(k)) {
+            return Err(format!(
+                "the token key is not {TOKEN_KEY_LEN} lowercase hex digits"
+            ));
+        }
         if self.pids_limit.is_some_and(|p| p < 8) {
             return Err("a PID limit below 8 cannot run the supervisor".to_owned());
         }
@@ -227,6 +250,7 @@ mod tests {
             token: Some("tok".into()),
             pids_limit: None,
             token_poll_secs: None,
+            token_key: Some("ab".repeat(32)),
         }
     }
 
@@ -235,7 +259,10 @@ mod tests {
         let l = launch();
         let d = format!("{l:?}");
         assert!(
-            !d.contains("s3cr3t") && !d.contains("tok\"") && !d.contains("old"),
+            !d.contains("s3cr3t")
+                && !d.contains("tok\"")
+                && !d.contains("old")
+                && !d.contains(&"ab".repeat(32)),
             "{d}"
         );
         let t = TokenAnswer {
@@ -278,6 +305,16 @@ mod tests {
         let mut l = launch();
         l.argv.push("a\0b".into());
         assert!(l.check().is_err());
+        for bad in [
+            "",
+            "AB".repeat(32).as_str(),
+            "ab".repeat(31).as_str(),
+            "x\r\n",
+        ] {
+            let mut l = launch();
+            l.token_key = Some(bad.to_owned());
+            assert!(l.check().is_err(), "a token key of a bad shape");
+        }
     }
 
     /// The largest valid spec (255 previous values and its token) after 15 rotations: every
@@ -295,6 +332,7 @@ mod tests {
             token: Some("current-token".into()),
             pids_limit: None,
             token_poll_secs: None,
+            token_key: None,
         };
         assert_eq!(l.check(), Ok(()));
     }
