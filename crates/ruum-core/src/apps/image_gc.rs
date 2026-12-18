@@ -215,6 +215,9 @@ pub struct ImageSweepReport {
     pub erased: u64,
     /// Tenants whose sweep failed (left for the next run).
     pub failed: u64,
+    /// Manifest deletes that failed (logged; the others of the run still ran, and the rows
+    /// whose image they were stay unmarked, so the next run tries again; card SWEEP-FIX).
+    pub delete_failed: u64,
     /// Repositories that the sweep left although their tenant or app row is missing: a
     /// deleted tenant's (only `ruum-server registry-sweep <tenant>` erases them), an app's
     /// within its grace time, or all of them when the sweep found more than [`GHOST_BRAKE`].
@@ -228,6 +231,7 @@ impl std::ops::AddAssign for ImageSweepReport {
         self.marked += o.marked;
         self.erased += o.erased;
         self.failed += o.failed;
+        self.delete_failed += o.delete_failed;
         self.held += o.held;
     }
 }
@@ -671,26 +675,34 @@ impl AppService {
                 }
                 (all, ripe_rows)
             };
-            let mut seen: HashSet<&OciDigest> = HashSet::new();
-            let mut deleted = 0u64;
-            for digest in &gone {
-                if seen.insert(digest) && reg.delete(repo, digest).await.map_err(registry_error)? {
-                    deleted += 1;
-                }
-            }
+            let done = delete_images(reg.as_ref(), repo, &gone).await;
             if let Some(found) = &repo_found {
                 let before = repo_bytes(found.iter());
-                let after = repo_bytes(found.iter().filter(|i| !seen.contains(&i.digest)));
+                let after = repo_bytes(found.iter().filter(|i| !done.gone(&i.digest)));
                 report.bytes += before.saturating_sub(after);
             }
-            report.deleted += deleted;
-            if !app_alive && repo_found.is_some() {
+            report.deleted += done.deleted;
+            report.delete_failed += done.failed.len() as u64;
+            if !app_alive && repo_found.is_some() && done.failed.is_empty() {
                 report.erased += 1;
             }
-            if deleted > 0 {
-                tracing::info!(%tenant, %app, images = deleted, app_alive,
+            if done.deleted > 0 {
+                tracing::info!(%tenant, %app, images = done.deleted, app_alive,
                     "deleted app images that no deployment needs");
             }
+            // A row whose image could not be deleted stays unmarked: the next sweep tries again.
+            let marked: Vec<Uuid> = marked
+                .into_iter()
+                .filter(|id| {
+                    !rows.iter().any(|r| {
+                        r.id == *id
+                            && r.image_digest
+                                .as_deref()
+                                .and_then(|d| OciDigest::parse(d).ok())
+                                .is_some_and(|d| done.failed.contains(&d))
+                    })
+                })
+                .collect();
             store.mark_images_swept(tenant, &marked).await?;
             report.marked += marked.len() as u64;
         }
@@ -810,12 +822,13 @@ impl AppService {
                 }
             }
         }
-        if total.deleted > 0 || total.erased > 0 || total.held > 0 {
+        if total.deleted > 0 || total.erased > 0 || total.held > 0 || total.delete_failed > 0 {
             tracing::info!(
                 deleted = total.deleted,
                 bytes = total.bytes,
                 erased = total.erased,
                 held = total.held,
+                delete_failed = total.delete_failed,
                 "swept app images"
             );
         }
@@ -837,22 +850,16 @@ impl AppService {
             let found = Self::repo_images(images, *repo, rows)
                 .await
                 .map_err(registry_error)?;
-            let mut seen: HashSet<&OciDigest> = HashSet::new();
-            for image in &found {
-                if seen.insert(&image.digest)
-                    && images
-                        .registry
-                        .delete(*repo, &image.digest)
-                        .await
-                        .map_err(registry_error)?
-                {
-                    report.deleted += 1;
-                }
+            let digests: Vec<OciDigest> = found.iter().map(|i| i.digest.clone()).collect();
+            let done = delete_images(images.registry.as_ref(), *repo, &digests).await;
+            report.deleted += done.deleted;
+            report.delete_failed += done.failed.len() as u64;
+            report.bytes += repo_bytes(found.iter().filter(|i| done.gone(&i.digest)));
+            if done.failed.is_empty() {
+                report.erased += 1;
+                tracing::info!(%tenant, app = %repo.app, images = done.tried.len(),
+                    "erased the app images of a repository");
             }
-            report.bytes += repo_bytes(&found);
-            report.erased += 1;
-            tracing::info!(%tenant, app = %repo.app, images = seen.len(),
-                "erased the app images of a repository");
         }
         Ok(report)
     }
@@ -905,10 +912,15 @@ impl AppService {
             ));
         }
         let repo = ImageRepo { tenant, app };
-        let deleted = self
-            .erase_repos(&images, tenant, &[repo], &rows)
-            .await?
-            .deleted;
+        let erased = self.erase_repos(&images, tenant, &[repo], &rows).await?;
+        if erased.delete_failed > 0 {
+            // The rows stay, and the platform delivers the purge again.
+            return Err(Error::Internal(format!(
+                "{} images of a purged app could not be deleted from the registry",
+                erased.delete_failed
+            )));
+        }
+        let deleted = erased.deleted;
         let left = images.registry.tagged(repo).await.map_err(registry_error)?;
         if !left.is_empty() {
             return Err(Error::Internal(format!(
@@ -956,6 +968,52 @@ impl GhostApps<'_> {
             Self::Ripe(ripe) => ripe.contains(repo),
         }
     }
+}
+
+/// What [`delete_images`] did.
+struct Deleted {
+    /// Manifests deleted (a digest the registry did not hold is not counted).
+    deleted: u64,
+    /// Every digest it asked the registry to delete.
+    tried: HashSet<OciDigest>,
+    /// The digests whose delete failed.
+    failed: HashSet<OciDigest>,
+}
+
+impl Deleted {
+    /// The registry no longer holds `digest` of the repository (deleted, or not there).
+    fn gone(&self, digest: &OciDigest) -> bool {
+        self.tried.contains(digest) && !self.failed.contains(digest)
+    }
+}
+
+/// Deletes `digests` of `repo`, each once. A failed delete is logged and counted, and the others
+/// still run (card SWEEP-FIX: one failed delete stopped the sweep of the whole tenant, on every
+/// run, so nothing was ever reclaimed). The caller decides what a failure means: the sweep
+/// leaves the rows of a failed image unmarked, the purge of an app fails (and is delivered
+/// again).
+async fn delete_images(reg: &dyn ImageRegistry, repo: ImageRepo, digests: &[OciDigest]) -> Deleted {
+    let mut done = Deleted {
+        deleted: 0,
+        tried: HashSet::new(),
+        failed: HashSet::new(),
+    };
+    for digest in digests {
+        if !done.tried.insert(digest.clone()) {
+            continue;
+        }
+        match reg.delete(repo, digest).await {
+            Ok(true) => done.deleted += 1,
+            Ok(false) => {}
+            Err(e) => {
+                tracing::warn!(tenant = %repo.tenant, app = %repo.app, %digest, error = %e,
+                    "the delete of an app image failed: the sweep goes on, and tries it again \
+                     next time");
+                done.failed.insert(digest.clone());
+            }
+        }
+    }
+    done
 }
 
 /// A row protects its image while it is kept, and for the grace time after a sweep first saw
@@ -1031,6 +1089,92 @@ fn deletion_plan(listed: &[(ImageRepo, Vec<StoredImage>)], rows: &[ImageDeployme
     }
     plan.retain(|_, (_, candidates, rows)| !candidates.is_empty() || !rows.is_empty());
     plan
+}
+
+/// The check of the sweep against a registry (card SWEEP-FIX): the sweep's plan and its deletes
+/// ([`deletion_plan`], [`delete_images`]) on a test repository of a fresh tenant. Two images are
+/// pushed; a row that is kept names one (needed) and a row whose grace time passed names the
+/// other (not needed). A third row, whose grace time passed too, recorded a digest in a
+/// repository that does not exist (the staging failure: zot answers that delete with `400
+/// NAME_UNKNOWN`). The sweep deletes the unneeded image only, keeps the needed one, and no
+/// delete fails. The needed image is deleted at the end. The real registry test of the staging
+/// config runs it (`deploy/staging/tests/registry-e2e.sh`), and so do the memory and stand-in
+/// registries.
+pub async fn run_image_sweep_check(f: &dyn crate::runtime::images::ImagesFixture) {
+    let reg = f.registry();
+    let tenant = TenantId(Uuid::now_v7());
+    let repo = ImageRepo {
+        tenant,
+        app: NodeId(Uuid::now_v7()),
+    };
+    let missing = ImageRepo {
+        tenant,
+        app: NodeId(Uuid::now_v7()),
+    };
+    let (kept, ended, lost) = (Uuid::now_v7(), Uuid::now_v7(), Uuid::now_v7());
+    let needed = f.push(repo, kept, b"sweep check: needed").await;
+    let unneeded = f.push(repo, ended, b"sweep check: not needed").await;
+    let row = |id: Uuid, app: NodeId, digest: &OciDigest, keep: bool| ImageDeployment {
+        id,
+        app_node_id: app,
+        image_digest: Some(digest.to_string()),
+        keep,
+        swept: false,
+        unkept: !keep,
+        ripe: !keep,
+        in_flight: false,
+    };
+    let rows = vec![
+        row(kept, repo.app, &needed, true),
+        row(ended, repo.app, &unneeded, false),
+        row(lost, missing.app, &unneeded, false),
+    ];
+    let listed = vec![(
+        repo,
+        reg.tagged(repo).await.expect("list the test repository"),
+    )];
+    let plan = deletion_plan(&listed, &rows);
+    let (_, candidates, ripe) = plan.get(&repo.app).expect("a plan for the test repository");
+    assert!(
+        !candidates.contains(&needed),
+        "the sweep plans to delete a needed image"
+    );
+    assert!(
+        candidates.contains(&unneeded),
+        "the unneeded image is planned"
+    );
+    assert_eq!(ripe, &vec![ended]);
+    let done = delete_images(reg, repo, candidates).await;
+    assert!(done.failed.is_empty(), "a delete of the sweep failed");
+    assert_eq!(done.deleted, 1, "one image deleted");
+    let (_, candidates, ripe) = plan
+        .get(&missing.app)
+        .expect("a plan for the missing repository");
+    assert_eq!(ripe, &vec![lost]);
+    let done = delete_images(reg, missing, candidates).await;
+    assert!(
+        done.failed.is_empty(),
+        "a delete in a repository that does not exist failed"
+    );
+    assert_eq!(done.deleted, 0);
+    assert!(
+        !reg.contains(repo, &unneeded).await.unwrap(),
+        "the unneeded image is gone"
+    );
+    assert!(
+        reg.contains(repo, &needed).await.unwrap(),
+        "the needed image stays"
+    );
+    let left: Vec<OciDigest> = reg
+        .tagged(repo)
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|i| i.digest)
+        .collect();
+    assert_eq!(left, vec![needed.clone()]);
+    // The test repository goes.
+    assert!(reg.delete(repo, &needed).await.unwrap());
 }
 
 /// The purge of an app (`super::provider::PurgeHook`): deletes every image of its repository

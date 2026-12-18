@@ -50,7 +50,9 @@ fn page(names: Vec<String>, q: &HashMap<String, String>, ignore_last: bool) -> (
         },
         _ => 0,
     };
-    let more = start.saturating_add(n) < names.len();
+    // As zot v2.1.20 (measured, card SWEEP-FIX): a full page says more follow, also when it is
+    // the last one.
+    let more = start.saturating_add(n) <= names.len() && start < names.len();
     (names.into_iter().skip(start).take(n).collect(), more)
 }
 
@@ -142,6 +144,14 @@ impl Respond for Fake {
                 }
             }
             "DELETE" => {
+                // As zot: a repository it does not have is a 400 NAME_UNKNOWN (card SWEEP-FIX).
+                if !st.manifests.keys().any(|(r, _)| r == &repo) {
+                    return ResponseTemplate::new(400).set_body_json(serde_json::json!({
+                        "errors": [{ "code": "NAME_UNKNOWN",
+                                     "message": "repository name not known to registry",
+                                     "detail": { "name": repo } }]
+                    }));
+                }
                 if st
                     .manifests
                     .remove(&(repo.clone(), reference.clone()))
@@ -221,6 +231,16 @@ async fn the_registry_client_passes_the_images_suite() {
     // A small page, so the suite pages through the catalog and the tag lists.
     let client = client(&s).with_page(2);
     run_images(&Fixture { fake, client }).await;
+}
+
+/// The check of the sweep (card SWEEP-FIX) through the client, against the stand-in registry
+/// (which answers a delete in a repository it does not have as zot does).
+#[tokio::test]
+async fn the_registry_client_passes_the_sweep_check() {
+    let fake = Fake::default();
+    let s = serve(&fake).await;
+    let client = client(&s);
+    ruum_core::apps::image_gc::run_image_sweep_check(&Fixture { fake, client }).await;
 }
 
 fn repo() -> ImageRepo {
@@ -397,6 +417,63 @@ async fn contains_asks_the_registry_and_not_the_cache() {
     );
 }
 
+/// Card SWEEP-FIX: zot answers a `DELETE` in a repository it does not have with `400
+/// NAME_UNKNOWN`. That is "not there"; any other `400` is still an error (nothing is assumed
+/// gone).
+#[tokio::test]
+async fn an_unknown_repository_is_not_there_and_another_bad_request_is_an_error() {
+    let fake = Fake::default();
+    let s = serve(&fake).await;
+    let c = client(&s);
+    let d = OciDigest::of(b"recorded");
+    assert!(
+        !c.delete(repo(), &d).await.unwrap(),
+        "NAME_UNKNOWN is not there"
+    );
+    assert!(!c.contains(repo(), &d).await.unwrap());
+
+    let s = MockServer::start().await;
+    for (code, body) in [
+        (
+            "UNSUPPORTED",
+            serde_json::json!({ "errors": [{ "code": "UNSUPPORTED" }] }),
+        ),
+        (
+            "mixed",
+            serde_json::json!({ "errors": [{ "code": "NAME_UNKNOWN" }, { "code": "DENIED" }] }),
+        ),
+        ("empty", serde_json::json!({ "errors": [] })),
+        ("no body", serde_json::Value::Null),
+    ] {
+        s.reset().await;
+        let t = if body.is_null() {
+            ResponseTemplate::new(400)
+        } else {
+            ResponseTemplate::new(400).set_body_json(body)
+        };
+        Mock::given(wiremock::matchers::any())
+            .respond_with(t)
+            .mount(&s)
+            .await;
+        let c = client(&s);
+        assert!(c.delete(repo(), &d).await.is_err(), "delete, {code}");
+        assert!(c.contains(repo(), &d).await.is_err(), "contains, {code}");
+    }
+}
+
+#[test]
+fn only_name_unknown_errors_mean_absent() {
+    assert!(name_unknown(
+        br#"{"errors":[{"code":"NAME_UNKNOWN","message":"m","detail":{}}]}"#
+    ));
+    assert!(!name_unknown(
+        br#"{"errors":[{"code":"MANIFEST_UNKNOWN"}]}"#
+    ));
+    assert!(!name_unknown(br#"{"errors":[]}"#));
+    assert!(!name_unknown(b"NAME_UNKNOWN"));
+    assert!(!name_unknown(b""));
+}
+
 #[tokio::test]
 async fn a_large_answer_is_refused() {
     let s = MockServer::start().await;
@@ -517,8 +594,9 @@ impl ImagesFixture for RealFixture {
     }
 }
 
-/// The client and the access rules against a real zot with the staging chart's config (card
-/// REG-CAP; `ops/registry-sweep-e2e.sh` starts one and sets the variables). Skipped without
+/// The client, the sweep check (card SWEEP-FIX) and the access rules against a real zot with
+/// the staging chart's config (card REG-CAP; `deploy/staging/tests/registry-e2e.sh` starts one
+/// and sets the variables). Skipped without
 /// `RUUM_IMAGES_E2E_URL`.
 #[tokio::test]
 async fn a_real_registry_passes_the_images_suite_and_keeps_its_rules() {
@@ -539,6 +617,10 @@ async fn a_real_registry_passes_the_images_suite_and_keeps_its_rules() {
         client,
     };
     run_images(&fixture).await;
+    // The sweep's plan and deletes on a test repository (card SWEEP-FIX): the unneeded image
+    // goes, the needed one stays, a recorded digest of a repository that does not exist is
+    // not an error.
+    ruum_core::apps::image_gc::run_image_sweep_check(&fixture).await;
     // A base image: the sweep user can neither list, read nor delete it.
     let (status, base) = real_push(&http, &url, &push, "ruum-base/e2e", "v1", b"base").await;
     assert_eq!(status, 201);

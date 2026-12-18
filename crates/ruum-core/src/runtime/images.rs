@@ -243,6 +243,21 @@ pub async fn run_images(f: &dyn ImagesFixture) {
         "a digest of another repository"
     );
     assert!(r.image(a, &i2).await.unwrap().is_some());
+
+    // A repository that does not exist holds no image: a recorded digest of it is not there,
+    // and its delete finds nothing (zot answers 400 NAME_UNKNOWN; card SWEEP-FIX: that failed
+    // every sweep on staging).
+    let none = ImageRepo {
+        tenant: t1,
+        app: NodeId(Uuid::now_v7()),
+    };
+    assert!(r.image(none, &i1).await.unwrap().is_none());
+    assert!(!r.contains(none, &i1).await.unwrap());
+    assert!(
+        !r.delete(none, &i1).await.unwrap(),
+        "a delete in a repository that does not exist"
+    );
+    assert!(r.image(a, &i2).await.unwrap().is_some());
 }
 
 #[cfg(test)]

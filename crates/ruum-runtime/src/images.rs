@@ -13,6 +13,11 @@
 //! - [`ImageRegistry::image`] reads a manifest by digest and checks the body against it.
 //! - [`ImageRegistry::delete`] deletes a manifest by digest (`DELETE` by tag would only untag).
 //!
+//! A repository that does not exist means "not there", as a missing manifest does: a `404`, or
+//! a `400` whose only error code is `NAME_UNKNOWN` (zot answers a `DELETE` in a repository it
+//! does not have so; card SWEEP-FIX: every sweep on staging failed on the recorded digest of
+//! such a repository). Any other `400` stays an error.
+//!
 //! Every answer is read under a cap. A manifest is immutable under its digest, and a tag is
 //! never moved (the push user may create, not update), so the parsed manifests are cached
 //! ([`CACHE_ENTRIES`], cleared when full): a measure of all tenants reads each manifest once.
@@ -48,6 +53,41 @@ fn unavailable(what: &str, e: impl std::fmt::Display) -> RuntimeError {
     RuntimeError::Unavailable {
         reason: format!("the registry of app images ({what}): {e}"),
     }
+}
+
+/// The most bytes of an error answer the client reads (to find `NAME_UNKNOWN`).
+const MAX_ERROR_BYTES: usize = 64 * 1024;
+
+/// Whether an answer says that the repository does not exist: a `404`, or a `400` whose
+/// errors are all `NAME_UNKNOWN` (OCI distribution spec error codes; zot answers a `DELETE` of a
+/// manifest in a repository it does not have with `400 NAME_UNKNOWN`). The body of a `400` is
+/// read under [`MAX_ERROR_BYTES`]; a body that cannot be read or parsed is not "absent".
+async fn absent(r: reqwest::Response) -> bool {
+    match r.status() {
+        reqwest::StatusCode::NOT_FOUND => true,
+        reqwest::StatusCode::BAD_REQUEST => {
+            let Ok(body) = read_capped(r, MAX_ERROR_BYTES).await else {
+                return false;
+            };
+            name_unknown(&body)
+        }
+        _ => false,
+    }
+}
+
+/// Whether an OCI error body (`{"errors": [{"code": ...}, ...]}`) holds at least one error and
+/// only `NAME_UNKNOWN` ones.
+fn name_unknown(body: &[u8]) -> bool {
+    #[derive(serde::Deserialize)]
+    struct Item {
+        code: String,
+    }
+    #[derive(serde::Deserialize)]
+    struct Errors {
+        errors: Vec<Item>,
+    }
+    serde_json::from_slice::<Errors>(body)
+        .is_ok_and(|e| !e.errors.is_empty() && e.errors.iter().all(|i| i.code == "NAME_UNKNOWN"))
 }
 
 /// Whether `tag` is an OCI tag (`[A-Za-z0-9_][A-Za-z0-9._-]{0,127}`).
@@ -204,12 +244,16 @@ impl RegistryImages {
     /// part (Kimi review of REG-CAP, finding 6): a page that does not move on is an error, and
     /// an empty page where the registry said more follow (its cursor was deleted meanwhile:
     /// zot needs `last` to exist) starts the listing again, at most [`LIST_RESTARTS`] times.
+    /// zot also says more follow after a full last page (measured on v2.1.20, card SWEEP-FIX),
+    /// and then the next page is empty too: so a listing that, read again, gives the same
+    /// names is whole (nothing changed between the two reads).
     async fn list(
         &self,
         what: &str,
         path: &str,
         key: &str,
     ) -> Result<Option<Vec<String>>, RuntimeError> {
+        let mut before: Option<Vec<String>> = None;
         'listing: for _ in 0..=LIST_RESTARTS {
             let mut all: Vec<String> = Vec::new();
             let mut last: Option<String> = None;
@@ -220,7 +264,8 @@ impl RegistryImages {
                     return Ok(if all.is_empty() { None } else { Some(all) });
                 };
                 let Some(next) = page.last().cloned() else {
-                    if said_more {
+                    if said_more && before.as_ref() != Some(&all) {
+                        before = Some(all);
                         continue 'listing;
                     }
                     return Ok(Some(all));
@@ -275,15 +320,16 @@ impl RegistryImages {
                 self.http.get(url).header(reqwest::header::ACCEPT, accept),
             )
             .await?;
-        if r.status() == reqwest::StatusCode::NOT_FOUND {
-            self.cache
-                .lock()
-                .unwrap_or_else(|p| p.into_inner())
-                .remove(&key);
-            return Ok(None);
-        }
         if !r.status().is_success() {
-            return Err(unavailable("manifest", r.status()));
+            let status = r.status();
+            if absent(r).await {
+                self.cache
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .remove(&key);
+                return Ok(None);
+            }
+            return Err(unavailable("manifest", status));
         }
         let body = read_capped(r, MAX_MANIFEST_BYTES).await?;
         let digest = OciDigest::of(&body);
@@ -406,8 +452,12 @@ impl ImageRegistry for RegistryImages {
         let r = self.send("delete", self.http.delete(url)).await?;
         let found = match r.status() {
             reqwest::StatusCode::ACCEPTED | reqwest::StatusCode::OK => true,
-            reqwest::StatusCode::NOT_FOUND => false,
-            s => return Err(unavailable("delete", s)),
+            s => {
+                if !absent(r).await {
+                    return Err(unavailable("delete", s));
+                }
+                false
+            }
         };
         self.cache
             .lock()
