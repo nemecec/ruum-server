@@ -970,6 +970,22 @@ struct Refuses {
     refuse: std::sync::Mutex<std::collections::HashSet<OciDigest>>,
     /// Every delete asked of it.
     deletes: std::sync::atomic::AtomicUsize,
+    /// How long each delete takes (a slow registry).
+    delay: Duration,
+    /// The catalog fails (as a client that reads no catalog does).
+    catalog_down: std::sync::atomic::AtomicBool,
+}
+
+impl Refuses {
+    fn new(inner: Arc<MemoryRegistry>, refuse: &[OciDigest]) -> Self {
+        Self {
+            inner,
+            refuse: std::sync::Mutex::new(refuse.iter().cloned().collect()),
+            deletes: Default::default(),
+            delay: Duration::ZERO,
+            catalog_down: Default::default(),
+        }
+    }
 }
 
 #[async_trait::async_trait]
@@ -978,6 +994,9 @@ impl crate::runtime::images::ImageRegistry for Refuses {
         "refuses"
     }
     async fn repositories(&self) -> Result<Vec<ImageRepo>, crate::runtime::RuntimeError> {
+        if self.catalog_down.load(std::sync::atomic::Ordering::SeqCst) {
+            return Err(down());
+        }
         self.inner.repositories().await
     }
     async fn tagged(
@@ -1007,6 +1026,7 @@ impl crate::runtime::images::ImageRegistry for Refuses {
     ) -> Result<bool, crate::runtime::RuntimeError> {
         self.deletes
             .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        tokio::time::sleep(self.delay).await;
         if self.refuse.lock().unwrap().contains(d) {
             return Err(down());
         }
@@ -1034,11 +1054,7 @@ async fn one_failed_delete_does_not_stop_the_sweep() {
     );
     w.end_preview(pa.id, DeploymentState::Expired).await;
     w.end_preview(pb.id, DeploymentState::Expired).await;
-    let refuses = Arc::new(Refuses {
-        inner: registry.clone(),
-        refuse: std::sync::Mutex::new([da.clone()].into_iter().collect()),
-        deletes: Default::default(),
-    });
+    let refuses = Arc::new(Refuses::new(registry.clone(), std::slice::from_ref(&da)));
     w.s.apps.set_image_registry(refuses.clone(), roomy());
     // The first sweep starts the grace time; the second deletes.
     let r = w.s.apps.sweep_images_all().await.unwrap();
@@ -1112,11 +1128,7 @@ async fn a_registry_that_fails_every_delete_stops_the_app_soon() {
         digests.push(w.digest(app, p.id).await);
         w.end_preview(p.id, DeploymentState::Expired).await;
     }
-    let refuses = Arc::new(Refuses {
-        inner: registry.clone(),
-        refuse: std::sync::Mutex::new(digests.iter().cloned().collect()),
-        deletes: Default::default(),
-    });
+    let refuses = Arc::new(Refuses::new(registry.clone(), &digests));
     w.s.apps.set_image_registry(refuses.clone(), roomy());
     w.s.apps.sweep_images(t).await.unwrap();
     let r = w.s.apps.sweep_images(t).await.unwrap();
@@ -1158,4 +1170,122 @@ async fn a_registry_that_fails_every_delete_stops_the_app_soon() {
     let r = w.s.apps.sweep_images(ghost).await.unwrap();
     assert_eq!((r.erased, r.delete_failed), (1, 0), "{r:?}");
     assert!(!registry.all_images().iter().any(|(r, _)| r.tenant == ghost));
+}
+
+/// `n` images pushed to a new repository of `registry`, in push order.
+fn pushed(registry: &MemoryRegistry, n: usize) -> (ImageRepo, Vec<OciDigest>) {
+    let repo = ImageRepo {
+        tenant: TenantId(Uuid::now_v7()),
+        app: NodeId(Uuid::now_v7()),
+    };
+    let digests = (0..n)
+        .map(|i| {
+            let d = OciDigest::of(format!("image {i} of {}", repo.app.0).as_bytes());
+            registry.push_sized(
+                &WorkloadIdentity {
+                    tenant: repo.tenant,
+                    app: repo.app,
+                    deployment: Uuid::now_v7(),
+                    environment: RtEnv::Preview,
+                },
+                &d,
+                10,
+            );
+            d
+        })
+        .collect();
+    (repo, digests)
+}
+
+/// Review of SWEEP-FIX, change 1: digests that the registry refuses for good cannot trip the
+/// brake before the other images of the app on every run. `DELETE_FAILURES_MAX` refused
+/// digests come first; the good one is skipped in the first run and deleted in the second
+/// (the refused ones go last then).
+#[tokio::test]
+async fn refused_digests_do_not_starve_the_other_images() {
+    use crate::apps::image_gc::{DELETE_BUDGET, DELETE_FAILURES_MAX, FailedBefore, delete_images};
+    let registry = MemoryRegistry::new();
+    let (repo, digests) = pushed(&registry, DELETE_FAILURES_MAX + 1);
+    let (refused, good) = digests.split_at(DELETE_FAILURES_MAX);
+    let refuses = Refuses::new(registry.clone(), refused);
+    let failed_before = FailedBefore::default();
+    let first = delete_images(&refuses, repo, &digests, DELETE_BUDGET, &failed_before).await;
+    assert_eq!(first.deleted, 0);
+    assert_eq!(first.failed.len(), digests.len(), "the good one is skipped");
+    assert!(has(&registry, repo.tenant, repo.app, &good[0]));
+    let second = delete_images(&refuses, repo, &digests, DELETE_BUDGET, &failed_before).await;
+    assert_eq!(second.deleted, 1, "the good one goes in the second run");
+    assert!(!has(&registry, repo.tenant, repo.app, &good[0]));
+    assert_eq!(
+        second.failed,
+        refused
+            .iter()
+            .cloned()
+            .collect::<std::collections::HashSet<_>>()
+    );
+    // The registry lets them go: they go, and the process forgets them.
+    refuses.refuse.lock().unwrap().clear();
+    let third = delete_images(&refuses, repo, &digests, DELETE_BUDGET, &failed_before).await;
+    assert_eq!(
+        (third.deleted, third.failed.len()),
+        (refused.len() as u64, 0)
+    );
+    assert!(failed_before.lock().unwrap().is_empty());
+}
+
+/// Kimi review of SWEEP-FIX, round 3, finding 3: a delete that hangs does not hold the app's
+/// live switch past the budget. It is stopped when the budget ends and counts as failed, and
+/// the rest are skipped.
+#[tokio::test]
+async fn a_slow_delete_stops_at_the_end_of_the_budget() {
+    use crate::apps::image_gc::{FailedBefore, delete_images};
+    let registry = MemoryRegistry::new();
+    let (repo, digests) = pushed(&registry, 3);
+    let mut slow = Refuses::new(registry.clone(), &[]);
+    slow.delay = Duration::from_secs(30);
+    let start = std::time::Instant::now();
+    let done = delete_images(
+        &slow,
+        repo,
+        &digests,
+        Duration::from_millis(200),
+        &FailedBefore::default(),
+    )
+    .await;
+    assert!(
+        start.elapsed() < Duration::from_secs(10),
+        "the run outlived its budget: {:?}",
+        start.elapsed()
+    );
+    assert_eq!((done.deleted, done.failed.len()), (0, digests.len()));
+    assert_eq!(
+        slow.deletes.load(std::sync::atomic::Ordering::SeqCst),
+        1,
+        "only the first delete started"
+    );
+    for d in &digests {
+        assert!(has(&registry, repo.tenant, repo.app, d));
+    }
+}
+
+/// Kimi review of SWEEP-FIX, round 3, finding 2: a catalog that cannot be read never makes the
+/// erasure of a deleted tenant a silent success (the client no longer reads a catalog
+/// `NAME_UNKNOWN` as an empty catalog; this is the side of the service).
+#[tokio::test]
+async fn the_erasure_of_a_deleted_tenant_fails_without_a_catalog() {
+    let (w, registry) = image_world(roomy()).await;
+    let (repo, digests) = pushed(&registry, 1);
+    let refuses = Arc::new(Refuses::new(registry.clone(), &[]));
+    refuses
+        .catalog_down
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    w.s.apps.set_image_registry(refuses.clone(), roomy());
+    assert!(w.s.apps.sweep_images(repo.tenant).await.is_err());
+    assert!(has(&registry, repo.tenant, repo.app, &digests[0]));
+    refuses
+        .catalog_down
+        .store(false, std::sync::atomic::Ordering::SeqCst);
+    let r = w.s.apps.sweep_images(repo.tenant).await.unwrap();
+    assert_eq!((r.erased, r.delete_failed), (1, 0), "{r:?}");
+    assert!(!has(&registry, repo.tenant, repo.app, &digests[0]));
 }
