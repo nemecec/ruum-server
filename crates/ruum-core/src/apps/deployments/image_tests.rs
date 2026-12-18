@@ -433,8 +433,8 @@ async fn erasure_deletes_the_repository_of_an_app_and_of_a_tenant() {
     assert!(has(&registry, t, stays, &kept_digest));
     // Delivered again: nothing left to do.
     w.s.apps.image_purge().app_purged(t, gone).await.unwrap();
-    // A tenant that no longer exists: its repositories go whole at the sweep of all tenants;
-    // the sweep of one tenant does the same.
+    // A tenant that no longer exists: the periodic sweep keeps its repositories and says so
+    // (review of REG-CAP, change 3); the operator's sweep of that tenant erases them whole.
     let ghost = TenantId(Uuid::now_v7());
     for i in 0..2u8 {
         registry.push_sized(
@@ -448,31 +448,163 @@ async fn erasure_deletes_the_repository_of_an_app_and_of_a_tenant() {
             10,
         );
     }
+    let ghosts = || {
+        registry
+            .all_images()
+            .iter()
+            .filter(|(r, _)| r.tenant == ghost)
+            .count()
+    };
     let r = w.s.apps.sweep_images_all().await.unwrap();
+    assert_eq!((r.erased, r.held, r.failed), (0, 2, 0), "{r:?}");
+    assert_eq!(ghosts(), 2);
+    let r = w.s.apps.sweep_images(ghost).await.unwrap();
     assert_eq!((r.erased, r.failed), (2, 0), "{r:?}");
-    assert!(registry.all_images().iter().all(|(r, _)| r.tenant != ghost));
+    assert_eq!(ghosts(), 0);
     assert!(
         has(&registry, t, stays, &kept_digest),
         "a live tenant lost an image"
     );
-    let ghost2 = TenantId(Uuid::now_v7());
+}
+
+/// Pushes one image into the repository `ruum/<tenant>/<app>`.
+fn push_into(registry: &MemoryRegistry, tenant: TenantId, app: NodeId, seed: &[u8]) -> OciDigest {
+    let digest = OciDigest::of(seed);
     registry.push_sized(
         &WorkloadIdentity {
-            tenant: ghost2,
-            app: NodeId(Uuid::now_v7()),
+            tenant,
+            app,
             deployment: Uuid::now_v7(),
-            environment: RtEnv::Live,
+            environment: RtEnv::Preview,
         },
-        &OciDigest::of(b"x"),
+        &digest,
         10,
     );
-    assert_eq!(w.s.apps.sweep_images(ghost2).await.unwrap().erased, 1);
+    digest
+}
+
+/// A missing row alone erases little (review of REG-CAP, change 3): the periodic sweep erases
+/// the repository of an app whose row is missing (a build that pushed after the purge of its
+/// app) only after the grace time, and erases nothing when one run finds more than
+/// `GHOST_BRAKE` missing tenants and apps (a wrong or restored database). The operator's sweep
+/// of a tenant erases its missing apps at once.
+#[tokio::test]
+async fn a_missing_row_alone_erases_little() {
+    use crate::apps::image_gc::GHOST_BRAKE;
+    let (w, registry) = image_world(roomy()).await;
+    let t = w.team.id;
+    let app = w.app("Greeter").await;
+    let p = w.server_preview(app, "live").await;
+    w.publish(&w.m(), app, p.id).await.unwrap();
+    let live = w.digest(app, p.id).await;
+    // One app whose row is missing, no grace time: the periodic sweep erases it.
+    let late = NodeId(Uuid::now_v7());
+    let d = push_into(&registry, t, late, b"late");
+    let r = w.s.apps.sweep_images_all().await.unwrap();
+    assert_eq!((r.erased, r.held, r.failed), (1, 0, 0), "{r:?}");
+    assert!(!has(&registry, t, late, &d));
+    // Many missing apps and tenants in one run: nothing is erased.
+    let mut missing = Vec::new();
+    for i in 0..=GHOST_BRAKE {
+        let a = NodeId(Uuid::now_v7());
+        missing.push((t, a, push_into(&registry, t, a, &[b'a', i as u8])));
+        let g = TenantId(Uuid::now_v7());
+        let a = NodeId(Uuid::now_v7());
+        missing.push((g, a, push_into(&registry, g, a, &[b't', i as u8])));
+    }
+    for _ in 0..2 {
+        let r = w.s.apps.sweep_images_all().await.unwrap();
+        assert_eq!((r.deleted, r.erased), (0, 0), "{r:?}");
+        assert_eq!(r.held, missing.len() as u64, "{r:?}");
+    }
+    for (tenant, a, d) in &missing {
+        assert!(has(&registry, *tenant, *a, d), "a repository was erased");
+    }
+    // Many missing tenants alone hold their apps' erasure too.
+    let tenants_only: Vec<_> = missing.iter().filter(|(g, _, _)| *g != t).collect();
+    assert!(tenants_only.len() > GHOST_BRAKE);
+    // The operator's sweep of the tenant erases its missing apps; its live image stays.
+    let r = w.s.apps.sweep_images(t).await.unwrap();
+    assert_eq!(r.erased, (GHOST_BRAKE + 1) as u64, "{r:?}");
     assert!(
-        registry
-            .all_images()
+        missing
             .iter()
-            .all(|(r, _)| r.tenant != ghost2)
+            .all(|(g, a, d)| *g != t || !has(&registry, *g, *a, d))
     );
+    assert!(has(&registry, t, app, &live), "the live image was deleted");
+    // A missing app is erased only after the grace time.
+    w.s.apps.set_image_registry(
+        registry.clone(),
+        ImageRoom {
+            grace: Duration::from_secs(3600),
+            ..roomy()
+        },
+    );
+    for (g, _, _) in &tenants_only {
+        w.s.apps.sweep_images(*g).await.unwrap();
+    }
+    let later = NodeId(Uuid::now_v7());
+    let d = push_into(&registry, t, later, b"later");
+    for _ in 0..2 {
+        let r = w.s.apps.sweep_images_all().await.unwrap();
+        assert_eq!((r.erased, r.held), (0, 1), "{r:?}");
+    }
+    assert!(has(&registry, t, later, &d));
+    assert!(has(&registry, t, app, &live), "the live image was deleted");
+}
+
+/// Runs the provider hooks that wait for delivery (trash, restore).
+async fn deliver(w: &World) {
+    crate::providers::deliveries::DeliveryWorker::new(
+        w.s.typed_nodes.clone(),
+        w.s.providers.clone(),
+        crate::providers::deliveries::Backoff::default(),
+    )
+    .run_once(100)
+    .await
+    .unwrap();
+}
+
+/// A trashed app keeps its images (review of REG-CAP, change 4): it can be restored, so the
+/// sweeps leave its published versions, and after the restore a rollback to the superseded
+/// version still finds its image.
+#[tokio::test]
+async fn a_trashed_app_keeps_its_images() {
+    let (w, registry) = image_world(roomy()).await;
+    let t = w.team.id;
+    let app = w.app("Greeter").await;
+    let p1 = w.server_preview(app, "v1").await;
+    let Published::Live(l1) = w.publish(&w.m(), app, p1.id).await.unwrap() else {
+        panic!("not live")
+    };
+    let p2 = w.server_preview(app, "v2").await;
+    w.publish(&w.m(), app, p2.id).await.unwrap();
+    let d1 = w.digest(app, p1.id).await;
+    let d2 = w.digest(app, p2.id).await;
+    for id in [p1.id, p2.id] {
+        w.idle(id).await;
+    }
+    let live = w.live(app).await;
+    w.s.nodes.trash(&w.o(), app, None).await.unwrap();
+    deliver(&w).await;
+    for _ in 0..2 {
+        w.s.apps.sweep_images(t).await.unwrap();
+        w.s.apps.sweep_images_all().await.unwrap();
+    }
+    for d in [&d1, &d2] {
+        assert!(has(&registry, t, app, d), "a trashed app lost an image");
+    }
+    w.s.nodes
+        .restore(&w.o(), app, crate::nodes::RestoreRequest::default())
+        .await
+        .unwrap();
+    deliver(&w).await;
+    assert_eq!(w.live(app).await, live);
+    // The rollback target still runs: a publish of it checks its image.
+    let Published::Live(back) = w.publish(&w.m(), app, l1.id).await.unwrap() else {
+        panic!("not live")
+    };
+    assert_eq!(w.live(app).await, Some(back.id));
 }
 
 /// The stage `build` checks the room again once it holds a build slot: a build admitted

@@ -17,7 +17,9 @@
 //!
 //! `ruum-server registry-sweep [<tenant>]` sweeps the app images of one tenant (or of every
 //! tenant) now and exits: the step of an erasure request that cannot wait for the next sweep
-//! (card REG-CAP, see `ruum_core::apps::image_gc`).
+//! (card REG-CAP, see `ruum_core::apps::image_gc`). Only the form with a tenant erases the
+//! repositories of a deleted tenant (and of an app whose row is missing) at once; without one
+//! it follows the rules of the periodic sweep.
 
 mod app;
 mod build_channel;
@@ -154,8 +156,8 @@ async fn main() -> anyhow::Result<()> {
             None => services.apps.sweep_images_all().await?,
         };
         println!(
-            "{} images deleted ({} bytes), {} repositories erased, {} deployments marked, {} tenants failed",
-            r.deleted, r.bytes, r.erased, r.marked, r.failed
+            "{} images deleted ({} bytes), {} repositories erased, {} deployments marked, {} tenants failed, {} repositories held (missing tenant or app row; see the log)",
+            r.deleted, r.bytes, r.erased, r.marked, r.failed, r.held
         );
         anyhow::ensure!(
             r.failed == 0,

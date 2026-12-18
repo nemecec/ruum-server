@@ -403,11 +403,11 @@ pub fn install_apps(
         // The quota, the sweep and the erasure of app images (card REG-CAP) come first:
         // without them node22 deployments stay off (fail closed: unbounded images would fill
         // the registry for every tenant).
-        // With a builder the registry may hold app images (also of an earlier start): an app
-        // purge then waits for the sweep user instead of dropping the rows that name them.
-        if BUILDER.get().is_some() {
-            services.apps.require_image_registry();
-        }
+        // With the Kubernetes runtime the registry may hold app images (also of an earlier
+        // start, with the builder on): an app purge then waits for the sweep user instead of
+        // dropping the rows that name them, also while the builder is off (Kimi re-review of
+        // REG-CAP, finding 1). Apps without image rows are purged as before.
+        services.apps.require_image_registry();
         let builder = BUILDER.get().filter(|b| {
             if b.images.is_none() {
                 tracing::error!(

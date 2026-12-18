@@ -1722,7 +1722,9 @@ export interface paths {
          *     a later migration it needs `publishAppDeployment` with `force`). An agent cannot restore
          *     an app version here (`403 permission_denied`, hint `publishAppDeployment`, with the
          *     deployment of that version in `error.details.deployment_id`): its rollback goes through
-         *     `publishAppDeployment`, where it waits for a person.
+         *     `publishAppDeployment`, where it waits for a person. A rollback of a `node22` app
+         *     can fail as there: `409 conflict` with `error.details.reason` `image_gone` or
+         *     `registry_unavailable` (see `publishAppDeployment`).
          */
         post: operations["restoreVersion"];
         delete?: never;
@@ -3572,6 +3574,18 @@ export interface paths {
          *     characters of lower-case base32. It expires after 7 days without a request; a new preview
          *     with the same `draft` label supersedes the older ready one (state `superseded`).
          *
+         *     **Room for app images** (card REG-CAP): a `node22` deployment is admitted only when its
+         *     image has room in the cluster registry. Static deployments are not affected. The answer
+         *     is `403 quota_exceeded` when the space's app images and the room for one more build
+         *     pass the space's quota (`error.details.scope` is `app_images`, with `used_bytes`,
+         *     `quota_bytes` and `needed_bytes`; delete previews or apps to free room: the image of an
+         *     ended preview goes at the next sweep, published versions stay for a rollback). It is
+         *     `409 conflict` with `error.details.reason` `registry_full` (`Retry-After` 600) when the
+         *     registry of all spaces is nearly full, and `registry_unavailable` (`Retry-After` 30)
+         *     when the registry does not answer. The stage `build` checks again once it holds a build
+         *     slot and fails with the stage error reason `quota_exceeded`, `registry_full` or
+         *     `registry_unavailable` (the same details).
+         *
          *     `publishAppDeployment` makes a preview live.
          */
         post: operations["createAppDeployment"];
@@ -3674,7 +3688,11 @@ export interface paths {
          *     A node22 deployment starts once before the switch, in a build slot of the workspace
          *     (card LIM-1): when the workspace runs its most builds at once, the publish does not wait
          *     and fails with `429 workspace_limit_reached` (hint `builds`, `details.limit`, with
-         *     `Retry-After`).
+         *     `Retry-After`). Right before the release commits, the platform checks that the image of
+         *     a node22 deployment is still in the cluster registry (card REG-CAP): when it is gone the
+         *     answer is `409 conflict` with `error.details.reason` `image_gone` (deploy a new preview
+         *     and publish it); when the registry does not answer, `registry_unavailable` (with
+         *     `Retry-After`). Nothing changes in either case. Static deployments are not affected.
          */
         post: operations["publishAppDeployment"];
         delete?: never;
@@ -10272,6 +10290,7 @@ export interface operations {
             401: components["responses"]["Unauthenticated"];
             403: components["responses"]["PermissionDenied"];
             404: components["responses"]["NotFound"];
+            409: components["responses"]["Conflict"];
         };
     };
     setVersionLabel: {
