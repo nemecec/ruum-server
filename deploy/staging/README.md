@@ -967,8 +967,12 @@ chart values `registry.enabled`, `runtime.builder` and `runtime.registry`):
   `STG_REGISTRY_SWEEP_PASSWORD`) and `deploy/staging/secrets-push.sh platform`; the platform step
   then adds the user to the registry's htpasswd and restarts the registry. Until then the server
   starts with node22 deployments off and logs an error that names the two settings. An erasure
-  request: `ruum-server registry-sweep [<tenant>]` in a server pod deletes the images now
-  (`docs/STEP3.md`).
+  request: `ruum-server registry-sweep <tenant>` in a server pod deletes the tenant's image
+  manifests now, also those of a deleted tenant (the periodic sweep and the command without a
+  tenant never erase a tenant whose row is missing; they log an error that names it). The
+  bytes of the deleted images stay on the registry volume until zot's garbage collection
+  (`gcDelay` 24 h from the push, a run every `gcInterval` of 6 h): within about 30 hours. It
+  cannot be forced today (`docs/STEP3.md` "App images: sweep, quota, erasure").
 - **The containerd mirror** (`talos/registry-mirror.yaml.tmpl`, in `config_patches` of
   `tofu/cluster/talos.tf` with the sensitive variable `registry_pull_password` from
   `STG_REGISTRY_PULL_PASSWORD`): the image name `registry.ruum.internal:5000` goes to

@@ -172,8 +172,6 @@ fn build_slots_busy(limit: u32, waiting: bool) -> StageError {
     e
 }
 
-/// The error of a stage whose build slot was lost (its lease ran out: the store was out of
-/// reach, card LIM-1).
 /// The stage error of a refused image room (card REG-CAP): the code, hint and details of the
 /// direct answer.
 fn image_room_error(err: crate::error::Error) -> StageError {
@@ -201,6 +199,8 @@ fn image_room_error(err: crate::error::Error) -> StageError {
     }
 }
 
+/// The error of a stage whose build slot was lost (its lease ran out: the store was out of
+/// reach, card LIM-1).
 fn build_slot_lost(stage: &'static str) -> StageError {
     StageError::new(
         stage,
@@ -714,8 +714,9 @@ impl AppService {
             .await
             .map_err(|e| Box::new((e, None)))?;
         // The room for its image (card REG-CAP), checked again now that the build holds a
-        // slot: the check before the `202` may be minutes old.
-        self.check_image_room(tenant)
+        // slot: the check before the `202` may be minutes old. The total of all tenants is
+        // measured now, not taken from this process's last measure (Kimi re-review, finding 3).
+        self.check_image_room(tenant, true)
             .await
             .map_err(|err| Box::new((image_room_error(err), None)))?;
         // build: the archive as uploaded, no secret and no binding (the builder's input has

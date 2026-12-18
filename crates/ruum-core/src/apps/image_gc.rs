@@ -34,9 +34,14 @@
 //! exists), so a row read after the registry list never needs an image the sweep deletes.
 //!
 //! [`AppService::sweep_images_all`] runs the sweep for every tenant that has a repository, each
-//! tenant on its own. The repositories of a tenant whose row is gone (a deleted tenant) are
-//! erased whole. It runs every [`IMAGE_SWEEP_EVERY`] in a task of the preview sweeper, and on
-//! demand (`ruum-server registry-sweep`, the runbook of an erasure request).
+//! tenant on its own. It runs every [`IMAGE_SWEEP_EVERY`] in a task of the preview sweeper, and
+//! on demand (`ruum-server registry-sweep`). A missing row alone never erases much (review of
+//! REG-CAP, change 3; a server started against a wrong or restored database sees many rows
+//! missing): the repositories of a tenant whose row is missing stay, with an error log, until
+//! `ruum-server registry-sweep <tenant>` ([`AppService::sweep_images`], the runbook of an
+//! erasure request) erases them; the repository of an app whose row is missing (a build that
+//! pushed after the purge of its app) goes after the grace time, and only while one run finds
+//! at most [`GHOST_BRAKE`] missing tenants and apps together.
 //!
 //! # Quota and headroom
 //!
@@ -59,9 +64,11 @@
 //! # Erasure
 //!
 //! The purge of an app deletes every image of its repository ([`ImagePurge`], a purge hook of the
-//! provider; a registry error keeps the app rows, and the platform delivers the hook again). The
-//! registry's garbage collection then removes the blobs and the empty repository. A deleted
-//! tenant's repositories go at the next sweep.
+//! provider; a registry error keeps the app rows, and the platform delivers the hook again). A
+//! deleted tenant's repositories go with `ruum-server registry-sweep <tenant>`. Both delete
+//! manifests: the bytes of their layers stay on the registry volume until the registry's
+//! garbage collection removes the blobs that no manifest names (zot: `gcDelay` 24 h after the
+//! delete, checked every `gcInterval` of 6 h, so within about 30 hours; `docs/STEP3.md`).
 
 use super::AppService;
 use super::store::{ImageClock, ImageDeployment};
@@ -70,7 +77,7 @@ use crate::ids::{NodeId, TenantId};
 use crate::runtime::images::{ImageRegistry, ImageRepo, StoredImage, repo_bytes};
 use crate::runtime::{OciDigest, RuntimeError};
 use async_trait::async_trait;
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::{Arc, Weak};
 use std::time::{Duration, Instant};
 use uuid::Uuid;
@@ -101,13 +108,20 @@ pub const TOTAL_MAX_AGE: Duration = Duration::from_secs(60);
 /// base image); with the largest build output it is the room a build needs.
 pub const BASE_ALLOWANCE: u64 = 64 * 1024 * 1024;
 
-/// How long a deployment must not have been kept before the sweep deletes its image: longer
-/// than a publish or a sandbox wake that read the deployment just before it ended needs
-/// (provisional: 1 hour; a publish checks the image again before it commits).
 /// How long the sweep waits for the live switch of an app; a busy app waits for the next sweep.
 pub const SWEEP_SWITCH_WAIT: Duration = Duration::from_secs(2);
 
+/// How long a deployment must not have been kept before the sweep deletes its image: longer
+/// than a publish or a sandbox wake that read the deployment just before it ended needs
+/// (provisional: 1 hour; a publish checks the image again before it commits). The periodic
+/// sweep also waits this long before it erases the repository of an app whose row is missing.
 pub const IMAGE_GRACE: Duration = Duration::from_secs(60 * 60);
+
+/// The most repositories with a missing tenant or app row that one periodic sweep accepts as
+/// purged or deleted (provisional). When it finds more, it erases none of them and logs an
+/// error: so many missing rows point to a wrong or restored database, not to purges (review of
+/// REG-CAP, change 3).
+pub const GHOST_BRAKE: usize = 3;
 
 /// How long a `pending` or `running` deployment counts as a build that may still push (the
 /// build timeout is 10 minutes, the wait for a build slot shorter; provisional: 2 hours). The
@@ -159,6 +173,9 @@ pub(crate) struct Images {
     registry: Arc<dyn ImageRegistry>,
     room: ImageRoom,
     total: std::sync::Mutex<Option<(u64, Instant)>>,
+    /// The repositories of an app whose row is missing, with the time the periodic sweep of
+    /// this process first saw them so (their grace time, [`ImageRoom::grace`]).
+    ghosts: std::sync::Mutex<HashMap<ImageRepo, Instant>>,
 }
 
 /// What one sweep did.
@@ -175,6 +192,10 @@ pub struct ImageSweepReport {
     pub erased: u64,
     /// Tenants whose sweep failed (left for the next run).
     pub failed: u64,
+    /// Repositories that the sweep left although their tenant or app row is missing: a
+    /// deleted tenant's (only `ruum-server registry-sweep <tenant>` erases them), an app's
+    /// within its grace time, or all of them when the sweep found more than [`GHOST_BRAKE`].
+    pub held: u64,
 }
 
 impl std::ops::AddAssign for ImageSweepReport {
@@ -184,6 +205,7 @@ impl std::ops::AddAssign for ImageSweepReport {
         self.marked += o.marked;
         self.erased += o.erased;
         self.failed += o.failed;
+        self.held += o.held;
     }
 }
 
@@ -192,7 +214,7 @@ fn registry_unavailable(e: &RuntimeError) -> Error {
     Error::Api(
         ApiError::new(
             ErrorCode::Conflict,
-            "the registry of app images did not answer, so no build was started",
+            "the registry of app images did not answer, so nothing was started or changed",
         )
         .with_hint("try again in a minute")
         .with_retry_after(30)
@@ -261,13 +283,15 @@ impl AppService {
             registry,
             room,
             total: std::sync::Mutex::new(None),
+            ghosts: std::sync::Mutex::new(HashMap::new()),
         }));
     }
 
-    /// Says that this server's apps may have images in a registry although it has no client
-    /// for it (a builder without the sweep user): the purge of an app with images then fails
+    /// Says that this server's apps may have images in a registry although it may have no
+    /// client for it (a Kubernetes runtime: a builder without the sweep user, or with the
+    /// builder turned off after it built images): the purge of an app with images then fails
     /// and is delivered again, instead of leaving images that no row names any more (Kimi
-    /// review of REG-CAP, finding 3).
+    /// review of REG-CAP, finding 3, and Kimi re-review, finding 1).
     pub fn require_image_registry(&self) {
         self.images_required
             .store(true, std::sync::atomic::Ordering::SeqCst);
@@ -384,8 +408,10 @@ impl AppService {
     async fn registry_bytes(
         images: &Images,
         store: &dyn super::store::AppStore,
+        fresh: bool,
     ) -> std::result::Result<u64, Measure> {
-        if let Some((bytes, at)) = *images.total.lock().unwrap_or_else(|e| e.into_inner())
+        if !fresh
+            && let Some((bytes, at)) = *images.total.lock().unwrap_or_else(|e| e.into_inner())
             && at.elapsed() < TOTAL_MAX_AGE
         {
             return Ok(bytes);
@@ -419,8 +445,10 @@ impl AppService {
     }
 
     /// Refuses a new node22 build when the tenant's app images or the registry have no room
-    /// for it (see the module docs). Nothing is checked without an image registry.
-    pub(crate) async fn check_image_room(&self, tenant: TenantId) -> Result<()> {
+    /// for it (see the module docs). Nothing is checked without an image registry. `fresh`
+    /// measures all tenants now instead of using a measure up to [`TOTAL_MAX_AGE`] old: the
+    /// stage `build` asks so right before it pushes (Kimi re-review of REG-CAP, finding 3).
+    pub(crate) async fn check_image_room(&self, tenant: TenantId, fresh: bool) -> Result<()> {
         let Some(images) = self.images() else {
             return Ok(());
         };
@@ -433,7 +461,7 @@ impl AppService {
         if used.saturating_add(room.reserve) > room.tenant_quota {
             return Err(image_quota_exceeded(used, &room));
         }
-        let total = match Self::registry_bytes(&images, &*self.deps.store).await {
+        let total = match Self::registry_bytes(&images, &*self.deps.store, fresh).await {
             Ok(n) => n,
             Err(Measure::Registry(e)) => return Err(registry_unavailable(&e)),
             Err(Measure::Store(e)) => return Err(e),
@@ -487,14 +515,20 @@ impl AppService {
         }
     }
 
-    /// The sweep of one tenant's app images (see the module docs).
+    /// The sweep of one tenant's app images now (see the module docs), as the operator's
+    /// command `ruum-server registry-sweep <tenant>` runs it: the repositories of a deleted
+    /// tenant, and of an app of the tenant whose row is missing, go at once (the command names
+    /// the tenant, so no grace time and no brake).
     pub async fn sweep_images(&self, tenant: TenantId) -> Result<ImageSweepReport> {
         let Some(images) = self.images() else {
             return Ok(ImageSweepReport::default());
         };
         let repos = Self::tenant_repos(&images, tenant).await?;
         match self.deps.tenants.find(tenant).await {
-            Ok(_) => self.sweep_tenant(&images, tenant, repos).await,
+            Ok(_) => {
+                self.sweep_tenant(&images, tenant, repos, GhostApps::Now)
+                    .await
+            }
             // A deleted tenant: its repositories go whole.
             Err(e) if crate::nodes::rules::is_not_found(&e) => {
                 self.erase_repos(&images, tenant, &repos, &[]).await
@@ -508,6 +542,7 @@ impl AppService {
         images: &Images,
         tenant: TenantId,
         repos: Vec<ImageRepo>,
+        ghosts: GhostApps<'_>,
     ) -> Result<ImageSweepReport> {
         let reg = &images.registry;
         let store = &self.deps.store;
@@ -541,6 +576,14 @@ impl AppService {
         for (app, (repo_found, candidates, ripe_rows)) in plan {
             let repo = ImageRepo { tenant, app };
             let app_alive = store.get_app(tenant, app).await?.is_some();
+            // A missing app row: its repository goes only when the caller allows it (review of
+            // REG-CAP, change 3: a wrong or restored database must not erase live images).
+            if !app_alive && !ghosts.may_erase(&repo) {
+                if repo_found.is_some() {
+                    report.held += 1;
+                }
+                continue;
+            }
             // An app that exists: under its live switch, so no publish or rollback of it runs
             // meanwhile (Kimi re-check of REG-CAP, finding 1), and with its rows read again
             // under it: a release that committed since the first read keeps its image.
@@ -613,8 +656,15 @@ impl AppService {
         Ok(report)
     }
 
-    /// The sweep of every tenant that has a repository (see the module docs). A tenant whose
+    /// The sweep of every tenant that has a repository (see the module docs): the periodic
+    /// sweep, and the command `ruum-server registry-sweep` without a tenant. A tenant whose
     /// sweep fails is left for the next run (logged).
+    ///
+    /// It erases nothing only because a row is missing, unless the absence is plausible (review
+    /// of REG-CAP, change 3): a tenant whose row is missing is never erased here (an error log
+    /// names it; `registry-sweep <tenant>` erases it), and the repository of an app whose row
+    /// is missing goes only after this process saw it so for the grace time, and only when the
+    /// run finds at most [`GHOST_BRAKE`] such tenants and apps together.
     pub async fn sweep_images_all(&self) -> Result<ImageSweepReport> {
         let Some(images) = self.images() else {
             return Ok(ImageSweepReport::default());
@@ -629,15 +679,89 @@ impl AppService {
             by_tenant.entry(repo.tenant).or_default().push(repo);
         }
         let mut total = ImageSweepReport::default();
-        for (tenant, repos) in by_tenant {
-            let done = match self.deps.tenants.find(tenant).await {
-                Ok(_) => self.sweep_tenant(&images, tenant, repos).await,
+        // First the missing rows: the tenants and the apps that have a repository but no row.
+        let mut live: Vec<(TenantId, Vec<ImageRepo>)> = Vec::new();
+        let mut ghost_tenants: Vec<(TenantId, usize)> = Vec::new();
+        let mut ghost_apps: HashSet<ImageRepo> = HashSet::new();
+        for (tenant, mut repos) in by_tenant {
+            repos.sort();
+            repos.dedup();
+            match self.deps.tenants.find(tenant).await {
+                Ok(_) => {}
                 Err(e) if crate::nodes::rules::is_not_found(&e) => {
-                    self.erase_repos(&images, tenant, &repos, &[]).await
+                    ghost_tenants.push((tenant, repos.len()));
+                    continue;
                 }
-                Err(e) => Err(e),
-            };
-            match done {
+                Err(e) => {
+                    total.failed += 1;
+                    tracing::warn!(%tenant, error = %e, "the sweep of a tenant's app images failed");
+                    continue;
+                }
+            }
+            let mut ok = true;
+            for repo in &repos {
+                match self.deps.store.get_app(tenant, repo.app).await {
+                    Ok(Some(_)) => {}
+                    Ok(None) => {
+                        ghost_apps.insert(*repo);
+                    }
+                    Err(e) => {
+                        total.failed += 1;
+                        ok = false;
+                        tracing::warn!(%tenant, error = %e,
+                            "the sweep of a tenant's app images failed");
+                        break;
+                    }
+                }
+            }
+            if ok {
+                live.push((tenant, repos));
+            }
+        }
+        let missing = ghost_tenants.len() + ghost_apps.len();
+        let braked = missing > GHOST_BRAKE;
+        if braked {
+            tracing::error!(
+                tenants = ghost_tenants.len(),
+                apps = ghost_apps.len(),
+                brake = GHOST_BRAKE,
+                "many app image repositories have no tenant or app row: the sweep erases none of \
+                 them (a wrong or restored database?); check the database, then erase deleted \
+                 tenants with `ruum-server registry-sweep <tenant>`"
+            );
+        }
+        for (tenant, repos) in &ghost_tenants {
+            if !braked {
+                tracing::error!(%tenant, repositories = repos,
+                    "app images of a tenant whose row is missing: the periodic sweep keeps them; \
+                     erase them with `ruum-server registry-sweep <tenant>` once the tenant is \
+                     known to be deleted");
+            }
+            total.held += *repos as u64;
+        }
+        // The grace time of the missing apps, in this process's memory: a restart starts it
+        // again, which only delays an erasure.
+        let ripe: HashSet<ImageRepo> = {
+            let mut seen = images.ghosts.lock().unwrap_or_else(|e| e.into_inner());
+            seen.retain(|r, _| ghost_apps.contains(r));
+            let now = Instant::now();
+            for r in &ghost_apps {
+                seen.entry(*r).or_insert(now);
+            }
+            if braked {
+                HashSet::new()
+            } else {
+                seen.iter()
+                    .filter(|(_, at)| at.elapsed() >= images.room.grace)
+                    .map(|(r, _)| *r)
+                    .collect()
+            }
+        };
+        for (tenant, repos) in live {
+            match self
+                .sweep_tenant(&images, tenant, repos, GhostApps::Ripe(&ripe))
+                .await
+            {
                 Ok(r) => total += r,
                 Err(e) => {
                     total.failed += 1;
@@ -645,11 +769,12 @@ impl AppService {
                 }
             }
         }
-        if total.deleted > 0 || total.erased > 0 {
+        if total.deleted > 0 || total.erased > 0 || total.held > 0 {
             tracing::info!(
                 deleted = total.deleted,
                 bytes = total.bytes,
                 erased = total.erased,
+                held = total.held,
                 "swept app images"
             );
         }
@@ -711,12 +836,19 @@ impl AppService {
         };
         let Some(images) = self.images() else {
             if !rows.is_empty() {
+                tracing::error!(%tenant, %app,
+                    "the purge of an app with images waits: this server has no client of the \
+                     registry of app images (RUUM_BUILDER=kubernetes with RUUM_BUILD_SWEEP_USER \
+                     and RUUM_BUILD_SWEEP_PASSWORD_FILE)");
                 return Err(Error::Api(
                     ApiError::new(
                         ErrorCode::Conflict,
                         "the app has images in the registry, and this server cannot delete them",
                     )
-                    .with_hint("set RUUM_BUILD_SWEEP_USER and RUUM_BUILD_SWEEP_PASSWORD_FILE")
+                    .with_hint(
+                        "turn the node22 builder on with RUUM_BUILD_SWEEP_USER and \
+                         RUUM_BUILD_SWEEP_PASSWORD_FILE",
+                    )
                     .with_retry_after(600),
                 ));
             }
@@ -763,6 +895,24 @@ impl AppService {
     pub fn image_purge(self: &Arc<Self>) -> ImagePurge {
         ImagePurge {
             service: Arc::downgrade(self),
+        }
+    }
+}
+
+/// Which repositories of an app whose row is missing a sweep of one tenant may erase.
+#[derive(Clone, Copy)]
+enum GhostApps<'a> {
+    /// All of them (the operator's command names the tenant).
+    Now,
+    /// Only these (the periodic sweep: seen missing for the grace time, and below the brake).
+    Ripe(&'a HashSet<ImageRepo>),
+}
+
+impl GhostApps<'_> {
+    fn may_erase(&self, repo: &ImageRepo) -> bool {
+        match self {
+            Self::Now => true,
+            Self::Ripe(ripe) => ripe.contains(repo),
         }
     }
 }

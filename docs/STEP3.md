@@ -1201,12 +1201,24 @@ bounds them (backlog T-287, I613-4; design 6, 18). The code is
   passed. It deletes by digest (a delete by tag only untags). Ended rows are marked once
   (`app_deployments.image_swept_at`; migration 0043 adds both columns, expand only). A listing of
   the registry is whole or an error: the client follows zot's `Link` header and starts again
-  when a concurrent delete removed its cursor. A repository of an app that is gone, or of a tenant that is gone, is
-  erased whole. The registry user `ruum-sweep` may read and delete app images (`ruum/**`) and
-  nothing else: no push, no base images. zot's garbage collection then frees the blobs.
+  when a concurrent delete removed its cursor. The registry user `ruum-sweep` may read and delete
+  app images (`ruum/**`) and nothing else: no push, no base images. zot's garbage collection then
+  frees the blobs.
+- **Missing rows (a brake).** A repository whose tenant row or app row is missing is not proof
+  of a deletion: a server started against a wrong or restored database sees many rows missing,
+  and an erasure would take the live images of every tenant. So the periodic sweep (and
+  `ruum-server registry-sweep` without a tenant) never erases the repositories of a tenant
+  whose row is missing: it logs an error that names the tenant and counts them as `held`. It
+  erases the repository of an app whose row is missing (a build that pushed after the purge of
+  its app) only after the same process saw it missing for the grace time (1 hour; a restart
+  starts it again), and only when one run finds at most 3 missing tenants and apps together
+  (`GHOST_BRAKE`). When it finds more, it erases none of them and logs an error. Only
+  `ruum-server registry-sweep <tenant>` erases the repositories of a deleted tenant, and the
+  missing apps of the tenant it names, at once.
 - **Quota and headroom.** Before a node22 build is admitted (before the `202`, and again in the
   stage `build` once a build slot is held) the server measures the tenant's app images (each blob
-  once per repository) and all tenants' images (cached for 60 s per process):
+  once per repository) and all tenants' images (for the `202` a measure up to 60 s old of this
+  process; in the stage `build` a new measure):
   - the tenant's bytes plus the room for one build over the tenant quota: `403 quota_exceeded`
     (details `scope: app_images`, `used_bytes`, `quota_bytes`, `needed_bytes`);
   - all images plus that room over the registry budget: `409 conflict`, reason `registry_full`,
@@ -1217,6 +1229,11 @@ bounds them (backlog T-287, I613-4; design 6, 18). The code is
   In the stage `build` the same checks fail the deployment with the reason in the stage's
   error. Static deployments never ask the registry. Two builds of one tenant at the same time
   can each pass the check, so a tenant can pass its quota by at most one build per build slot.
+  Known limit (Kimi re-review, finding 3): there is no shared reservation of room. Builds that
+  hold build slots at the same time (on all replicas) can each pass the registry budget check,
+  so the registry can pass its budget by at most the room of one build per build slot held at
+  that time. The 6 GiB of the staging volume outside the budget covers that. Proposed backlog
+  row: an atomic reservation of build room across replicas.
 - **Provisional limits** (constants in `image_gc.rs`, to be measured): the tenant quota 2 GiB,
   the registry budget 14 GiB (of the 20 GiB staging volume), the room for one build
   `RUUM_BUILD_OUTPUT_MAX` plus 64 MiB of base layers (at least 128 MiB), the sweep every 15
@@ -1232,12 +1249,21 @@ bounds them (backlog T-287, I613-4; design 6, 18). The code is
 - **Erasure.** The purge of an app deletes every image of its repository before the app rows go
   (a purge hook; a registry error keeps the rows, and the platform delivers the hook again). It
   waits while a build of the app may still push (a `pending` or `running` deployment younger
-  than 2 hours), and it checks that no tagged image is left. A server with a builder but without
-  the sweep user fails the purge of an app that has images, so no row that names an image goes
-  before the image. The
-  repositories of a deleted tenant go at the next sweep. For an erasure request (GDPR) that
-  cannot wait 15 minutes: `ruum-server registry-sweep <tenant>` (or without a tenant: all of
-  them) in a server pod; it prints what it deleted and exits non-zero when a tenant failed.
+  than 2 hours), and it checks that no tagged image is left. A server with the Kubernetes
+  runtime but without a client of the registry (no sweep user, or the builder turned off after
+  it built images) fails the purge of an app that has images, so no row that names an image
+  goes before the image; it logs an error. The repositories of a deleted tenant go with
+  `ruum-server registry-sweep <tenant>` in a server pod (see "Missing rows"); the command
+  prints what it deleted and exits non-zero when a tenant failed.
+- **When the bytes are gone.** The purge and the sweep delete manifests. The layers (the
+  tenant's code and anything the build put into the image) stay on the registry volume as
+  blobs until zot's garbage collection removes the blobs that no manifest names: a blob goes
+  once it is older than `gcDelay` (24 hours, counted from its push) at a collection run, which
+  comes every `gcInterval` (6 hours) (`charts/platform` `registry.yaml`). So the bytes of an
+  erased image are gone within about 30 hours of the delete. The collection cannot be forced
+  through the registry's API today; an erasure request (GDPR) must allow for that time.
+  Proposed backlog row: a forced collection for erasure requests (for example a short
+  `gcDelay` for `ruum/**`, or an on-demand collection), with a check that the blobs are gone.
 - **Off without the sweep.** ruum-server turns node22 deployments on only together with the sweep
   user (`RUUM_BUILD_SWEEP_USER` and `RUUM_BUILD_SWEEP_PASSWORD_FILE`). Without them, or with the
   password file missing, it logs an error and keeps node22 off: unbounded images would fill the

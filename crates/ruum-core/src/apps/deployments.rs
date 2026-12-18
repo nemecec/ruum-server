@@ -805,7 +805,7 @@ impl AppService {
         // tenant's image quota and in the registry (`403 quota_exceeded`, `409 conflict`); the
         // stage `build` checks again once it holds a build slot.
         if server {
-            self.check_image_room(ctx.tenant).await?;
+            self.check_image_room(ctx.tenant, false).await?;
         }
         // Card O-2: the privacy file's suggestions go to the app's fields (per app, also from a
         // preview) before the deployment exists, so its code never runs with classes less
