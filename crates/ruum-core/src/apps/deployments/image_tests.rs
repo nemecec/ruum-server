@@ -974,6 +974,8 @@ struct Refuses {
     delay: Duration,
     /// The digests whose delete hangs (30 s).
     slow: std::sync::Mutex<std::collections::HashSet<OciDigest>>,
+    /// The digests asked to delete, in order.
+    order: std::sync::Mutex<Vec<OciDigest>>,
     /// The catalog fails (as a client that reads no catalog does).
     catalog_down: std::sync::atomic::AtomicBool,
 }
@@ -986,6 +988,7 @@ impl Refuses {
             deletes: Default::default(),
             delay: Duration::ZERO,
             slow: Default::default(),
+            order: Default::default(),
             catalog_down: Default::default(),
         }
     }
@@ -1029,6 +1032,7 @@ impl crate::runtime::images::ImageRegistry for Refuses {
     ) -> Result<bool, crate::runtime::RuntimeError> {
         self.deletes
             .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        self.order.lock().unwrap().push(d.clone());
         tokio::time::sleep(self.delay).await;
         let hangs = self.slow.lock().unwrap().contains(d);
         if hangs {
@@ -1204,197 +1208,142 @@ fn pushed(registry: &MemoryRegistry, n: usize) -> (ImageRepo, Vec<OciDigest>) {
     (repo, digests)
 }
 
-/// Review of SWEEP-FIX, change 1: digests that the registry refuses for good cannot trip the
-/// brake before the other images of the app on every run. `DELETE_FAILURES_MAX` refused
-/// digests come first; the good one is skipped in the first run and deleted in the second
-/// (the refused ones go last then).
-#[tokio::test]
-async fn refused_digests_do_not_starve_the_other_images() {
-    use crate::apps::image_gc::{DELETE_BUDGET, DELETE_FAILURES_MAX, DeleteTurns, delete_images};
-    let registry = MemoryRegistry::new();
-    let (repo, digests) = pushed(&registry, DELETE_FAILURES_MAX + 1);
-    let (refused, good) = digests.split_at(DELETE_FAILURES_MAX);
-    let refuses = Refuses::new(registry.clone(), refused);
-    let turns = DeleteTurns::default();
-    let first = delete_images(&refuses, repo, &digests, DELETE_BUDGET, &turns).await;
-    assert_eq!(first.deleted, 0);
-    assert_eq!(first.failed.len(), digests.len(), "the good one is skipped");
-    assert!(has(&registry, repo.tenant, repo.app, &good[0]));
-    let second = delete_images(&refuses, repo, &digests, DELETE_BUDGET, &turns).await;
-    assert_eq!(second.deleted, 1, "the good one goes in the second run");
-    assert!(!has(&registry, repo.tenant, repo.app, &good[0]));
-    assert_eq!(
-        second.failed,
-        refused
-            .iter()
-            .cloned()
-            .collect::<std::collections::HashSet<_>>()
-    );
-    // The registry lets them go: they go, and the process forgets them.
-    refuses.refuse.lock().unwrap().clear();
-    let third = delete_images(&refuses, repo, &digests, DELETE_BUDGET, &turns).await;
-    assert_eq!(
-        (third.deleted, third.failed.len()),
-        (refused.len() as u64, 0)
-    );
-    assert_eq!(turns.len(), 0);
+/// The runs of `delete_images` (at most `max`) until `digest` of `repo` is gone; panics past
+/// `max`. Each run draws a new order, so the bounds of the tests below fail by chance with a
+/// probability under 1e-15.
+async fn runs_until_gone(
+    reg: &Refuses,
+    registry: &MemoryRegistry,
+    repo: ImageRepo,
+    digests: impl Fn(usize) -> Vec<OciDigest>,
+    budget: Duration,
+    digest: &OciDigest,
+    max: usize,
+) -> usize {
+    use crate::apps::image_gc::delete_images;
+    let mut run = 0;
+    while has(registry, repo.tenant, repo.app, digest) {
+        run += 1;
+        assert!(run <= max, "the good image is still there after {max} runs");
+        delete_images(reg, repo, &digests(run), budget).await;
+    }
+    run
 }
 
-/// Kimi review of SWEEP-FIX, round 4: a good digest that failed once (a passing registry error)
-/// does not wait for ever behind digests that the registry refuses for good. All of them are
-/// in the queue, the good one last: the run tries the refused ones and skips the good one,
-/// which keeps its place; the next run tries it first and deletes it.
+/// Review of SWEEP-FIX, change 1: digests that the registry refuses for good cannot trip the
+/// brake before the other images of the app on every run. `DELETE_FAILURES_MAX` refused
+/// digests and a good one: the good one goes (each run tries it with a chance of 3 in 4), the
+/// refused ones fail in every run, and all go once the registry lets them.
 #[tokio::test]
-async fn a_digest_that_failed_once_is_not_starved_by_refused_ones() {
-    use crate::apps::image_gc::{DELETE_BUDGET, DELETE_FAILURES_MAX, DeleteTurns, delete_images};
+async fn refused_digests_do_not_starve_the_other_images() {
+    use crate::apps::image_gc::{DELETE_BUDGET, DELETE_FAILURES_MAX, delete_images};
     let registry = MemoryRegistry::new();
     let (repo, digests) = pushed(&registry, DELETE_FAILURES_MAX + 1);
     let (refused, good) = digests.split_at(DELETE_FAILURES_MAX);
     let refuses = Refuses::new(registry.clone(), refused);
-    let turns = DeleteTurns::default();
-    turns.remember(repo, &digests);
-    let first = delete_images(&refuses, repo, &digests, DELETE_BUDGET, &turns).await;
-    assert_eq!(first.deleted, 0);
-    assert_eq!(
-        refuses.deletes.load(std::sync::atomic::Ordering::SeqCst),
-        DELETE_FAILURES_MAX,
-        "the refused ones trip the brake first"
-    );
-    assert!(has(&registry, repo.tenant, repo.app, &good[0]));
-    let second = delete_images(&refuses, repo, &digests, DELETE_BUDGET, &turns).await;
-    assert_eq!(second.deleted, 1, "the good one goes in the next run");
-    assert!(!has(&registry, repo.tenant, repo.app, &good[0]));
-    assert_eq!(
-        second.failed,
-        refused
-            .iter()
-            .cloned()
-            .collect::<std::collections::HashSet<_>>()
-    );
+    let all = digests.clone();
+    runs_until_gone(
+        &refuses,
+        &registry,
+        repo,
+        |_| all.clone(),
+        DELETE_BUDGET,
+        &good[0],
+        40,
+    )
+    .await;
+    // The refused ones fail in every run (the good one, gone, may be skipped after them).
+    let again = delete_images(&refuses, repo, &digests, DELETE_BUDGET).await;
+    assert!(refused.iter().all(|d| again.failed.contains(d)));
+    refuses.refuse.lock().unwrap().clear();
+    let last = delete_images(&refuses, repo, &digests, DELETE_BUDGET).await;
+    assert_eq!((last.deleted, last.failed.len()), (refused.len() as u64, 0));
 }
 
 /// Kimi review of SWEEP-FIX, round 5: two groups of refused digests before a good one cannot
-/// take turns so that the good one is never tried. With `2 * DELETE_FAILURES_MAX` refused
-/// digests first and an empty queue, the good one goes in the third run.
+/// take turns so that the good one is never tried (a chance of 3 in 7 per run).
 #[tokio::test]
 async fn groups_of_refused_digests_do_not_starve_a_good_one() {
-    use crate::apps::image_gc::{DELETE_BUDGET, DELETE_FAILURES_MAX, DeleteTurns, delete_images};
+    use crate::apps::image_gc::{DELETE_BUDGET, DELETE_FAILURES_MAX};
     let registry = MemoryRegistry::new();
     let (repo, digests) = pushed(&registry, 2 * DELETE_FAILURES_MAX + 1);
     let (refused, good) = digests.split_at(2 * DELETE_FAILURES_MAX);
     let refuses = Refuses::new(registry.clone(), refused);
-    let turns = DeleteTurns::default();
-    let mut runs = 0;
-    while has(&registry, repo.tenant, repo.app, &good[0]) {
-        runs += 1;
-        assert!(runs <= 3, "the good image is still there after 3 runs");
-        delete_images(&refuses, repo, &digests, DELETE_BUDGET, &turns).await;
-    }
-    assert_eq!(runs, 3);
-    assert_eq!(turns.len(), refused.len(), "only the refused ones wait");
-    assert!(refused.iter().all(|d| turns.knows(repo, d)));
+    let all = digests.clone();
+    runs_until_gone(
+        &refuses,
+        &registry,
+        repo,
+        |_| all.clone(),
+        DELETE_BUDGET,
+        &good[0],
+        80,
+    )
+    .await;
 }
 
 /// Kimi review of SWEEP-FIX, round 6, finding 1: new candidates that fail cannot keep a waiting
-/// digest from its turn. The good digest waits behind refused ones; every run then brings
-/// `DELETE_FAILURES_MAX` new refused digests: they queue behind it, and it goes in the second
-/// run.
+/// digest from its turn. Every run brings `DELETE_FAILURES_MAX` new refused digests first in
+/// the list; the good one still goes.
 #[tokio::test]
 async fn new_refused_digests_do_not_starve_a_waiting_one() {
-    use crate::apps::image_gc::{DELETE_BUDGET, DELETE_FAILURES_MAX, DeleteTurns, delete_images};
+    use crate::apps::image_gc::{DELETE_BUDGET, DELETE_FAILURES_MAX};
     let registry = MemoryRegistry::new();
-    let (repo, mut digests) = pushed(&registry, DELETE_FAILURES_MAX + 1);
-    let good = digests[DELETE_FAILURES_MAX].clone();
-    let refuses = Refuses::new(registry.clone(), &digests[..DELETE_FAILURES_MAX]);
-    let turns = DeleteTurns::default();
-    let first = delete_images(&refuses, repo, &digests, DELETE_BUDGET, &turns).await;
-    assert_eq!(first.deleted, 0, "the good one waits");
-    for run in 0..DELETE_FAILURES_MAX {
-        let new = OciDigest::of(format!("new refused image {run} of {}", repo.app.0).as_bytes());
-        refuses.refuse.lock().unwrap().insert(new.clone());
-        digests.insert(0, new);
-    }
-    let second = delete_images(&refuses, repo, &digests, DELETE_BUDGET, &turns).await;
-    assert_eq!(
-        second.deleted, 1,
-        "the waiting one goes before the new ones"
-    );
-    assert!(!has(&registry, repo.tenant, repo.app, &good));
+    let (repo, digests) = pushed(&registry, 1);
+    let good = digests[0].clone();
+    let refuses = Refuses::new(registry.clone(), &[]);
+    let fresh = |run: usize| {
+        let mut list: Vec<OciDigest> = (0..DELETE_FAILURES_MAX)
+            .map(|i| {
+                OciDigest::of(format!("new refused image {run} {i} of {}", repo.app.0).as_bytes())
+            })
+            .collect();
+        refuses.refuse.lock().unwrap().extend(list.iter().cloned());
+        list.push(good.clone());
+        list
+    };
+    runs_until_gone(&refuses, &registry, repo, fresh, DELETE_BUDGET, &good, 40).await;
 }
 
 /// Kimi review of SWEEP-FIX, round 6, finding 1: a new candidate whose delete hangs until the
-/// end of the budget, in every run, cannot keep a waiting digest from its turn.
+/// end of the budget, in every run, cannot keep a waiting digest from its turn (a chance of 1
+/// in 2 per run).
 #[tokio::test]
 async fn a_new_slow_digest_in_every_run_does_not_starve_a_waiting_one() {
-    use crate::apps::image_gc::{DeleteTurns, delete_images};
     let registry = MemoryRegistry::new();
-    let (repo, mut digests) = pushed(&registry, 2);
-    let good = digests[1].clone();
+    let (repo, digests) = pushed(&registry, 1);
+    let good = digests[0].clone();
     let refuses = Refuses::new(registry.clone(), &[]);
-    refuses.slow.lock().unwrap().insert(digests[0].clone());
-    let turns = DeleteTurns::default();
-    let budget = Duration::from_millis(200);
-    let first = delete_images(&refuses, repo, &digests, budget, &turns).await;
-    assert_eq!(first.deleted, 0, "the slow one used the budget");
-    assert!(has(&registry, repo.tenant, repo.app, &good));
-    let new = OciDigest::of(format!("new slow image of {}", repo.app.0).as_bytes());
-    refuses.slow.lock().unwrap().insert(new.clone());
-    digests.insert(0, new);
-    let second = delete_images(&refuses, repo, &digests, budget, &turns).await;
-    assert_eq!(
-        second.deleted, 1,
-        "the waiting one goes before the new slow one"
-    );
-    assert!(!has(&registry, repo.tenant, repo.app, &good));
+    let fresh = |run: usize| {
+        let slow = OciDigest::of(format!("new slow image {run} of {}", repo.app.0).as_bytes());
+        refuses.slow.lock().unwrap().insert(slow.clone());
+        vec![slow, good.clone()]
+    };
+    let budget = Duration::from_millis(50);
+    runs_until_gone(&refuses, &registry, repo, fresh, budget, &good, 60).await;
 }
 
-/// Kimi review of SWEEP-FIX, round 7: the queue of one repository is not reset by the runs of
-/// another, however large. Runs of a repository with 10 000 candidates (the old bound of the
-/// queues) between the runs of a small one: the good digest that waits in the small one
-/// keeps its turn and goes in its second run.
+/// Kimi review of SWEEP-FIX, rounds 4 to 8: the order of a run is a random permutation, so
+/// every digest comes first in some run (no fixed place, no state across runs, callers or
+/// restarts).
 #[tokio::test]
-async fn a_large_repository_does_not_reset_the_queue_of_another() {
-    use crate::apps::image_gc::{DELETE_BUDGET, DELETE_FAILURES_MAX, DeleteTurns, delete_images};
+async fn every_digest_comes_first_in_some_run() {
+    use crate::apps::image_gc::{DELETE_BUDGET, delete_images};
     let registry = MemoryRegistry::new();
-    let (repo, digests) = pushed(&registry, DELETE_FAILURES_MAX + 1);
-    let (refused, good) = digests.split_at(DELETE_FAILURES_MAX);
-    let (other, many) = pushed(&registry, 10_000);
-    let mut refuse = refused.to_vec();
-    refuse.extend(many.iter().cloned());
-    let refuses = Refuses::new(registry.clone(), &refuse);
-    let turns = DeleteTurns::default();
-    let first = delete_images(&refuses, repo, &digests, DELETE_BUDGET, &turns).await;
-    assert_eq!(first.deleted, 0, "the good one waits");
-    delete_images(&refuses, other, &many, DELETE_BUDGET, &turns).await;
-    let second = delete_images(&refuses, repo, &digests, DELETE_BUDGET, &turns).await;
-    assert_eq!(second.deleted, 1, "the good one keeps its turn");
-    assert!(!has(&registry, repo.tenant, repo.app, &good[0]));
-    assert!(turns.knows(other, &many[0]), "the large queue stays too");
-}
-
-/// The queue of a repository that no run asked for in `DELETE_TURNS_IDLE` is forgotten (its
-/// candidates are gone); a queue asked for within that time stays.
-#[test]
-fn an_idle_queue_is_forgotten() {
-    use crate::apps::image_gc::{DELETE_TURNS_IDLE, DeleteTurns};
-    let registry = MemoryRegistry::new();
-    let (repo, digests) = pushed(&registry, 2);
-    let (idle, old) = pushed(&registry, 2);
-    let turns = DeleteTurns::default();
-    turns.remember(idle, &old);
-    let now = std::time::Instant::now();
-    turns.order_at(repo, &digests, now + DELETE_TURNS_IDLE / 2);
-    assert!(turns.knows(idle, &old[0]), "asked for within the idle time");
-    turns.order_at(
-        repo,
-        &digests,
-        now + DELETE_TURNS_IDLE + Duration::from_secs(1),
-    );
-    assert!(
-        !turns.knows(idle, &old[0]),
-        "idle for longer than the idle time"
-    );
-    assert!(turns.knows(repo, &digests[0]));
+    let (repo, digests) = pushed(&registry, 4);
+    let refuses = Refuses::new(registry.clone(), &digests);
+    let mut first = std::collections::HashSet::new();
+    for _ in 0..200 {
+        let before = refuses.order.lock().unwrap().len();
+        let done = delete_images(&refuses, repo, &digests, DELETE_BUDGET).await;
+        assert_eq!(
+            done.tried.len(),
+            digests.len(),
+            "a run is given every digest"
+        );
+        first.insert(refuses.order.lock().unwrap()[before].clone());
+    }
+    assert_eq!(first.len(), digests.len(), "a digest never came first");
 }
 
 /// Kimi review of SWEEP-FIX, round 3, finding 3: a delete that hangs does not hold the app's
@@ -1402,20 +1351,13 @@ fn an_idle_queue_is_forgotten() {
 /// the rest are skipped.
 #[tokio::test]
 async fn a_slow_delete_stops_at_the_end_of_the_budget() {
-    use crate::apps::image_gc::{DeleteTurns, delete_images};
+    use crate::apps::image_gc::delete_images;
     let registry = MemoryRegistry::new();
     let (repo, digests) = pushed(&registry, 3);
     let mut slow = Refuses::new(registry.clone(), &[]);
     slow.delay = Duration::from_secs(30);
     let start = std::time::Instant::now();
-    let done = delete_images(
-        &slow,
-        repo,
-        &digests,
-        Duration::from_millis(200),
-        &DeleteTurns::default(),
-    )
-    .await;
+    let done = delete_images(&slow, repo, &digests, Duration::from_millis(200)).await;
     assert!(
         start.elapsed() < Duration::from_secs(10),
         "the run outlived its budget: {:?}",

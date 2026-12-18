@@ -120,122 +120,22 @@ pub const DELETE_FAILURES_MAX: usize = 3;
 /// SWEEP-FIX, round 3, finding 3); the rest wait for the next run.
 pub const DELETE_BUDGET: Duration = Duration::from_secs(120);
 
-/// How long [`DeleteTurns`] keeps the queue of a repository that no delete run asked for: the
-/// periodic sweep asks every 15 minutes for each repository that still has candidates, so a
-/// queue older than this has no candidates left (its app's images are gone or kept).
-pub(crate) const DELETE_TURNS_IDLE: Duration = Duration::from_secs(24 * 3600);
-
-/// The order in which [`delete_images`] tries the deletes of each repository: a queue per
-/// repository, in process memory. A digest gets a place at the end when it is first a
-/// candidate, and again after each delete that failed; a delete that passed (or found nothing)
-/// takes it out; a digest skipped after the brake keeps its place. So every candidate comes to
-/// the front: digests that the registry refuses for good, and new candidates that fail, cannot
-/// keep another image from its delete for ever (review of SWEEP-FIX, change 1; Kimi review of
-/// SWEEP-FIX, rounds 4 to 7). The memory follows the candidates: a run forgets the digests of
-/// its repository that are no longer candidates, and the queue of a repository that no run
-/// asked for in [`DELETE_TURNS_IDLE`]. No queue is forgotten while its repository still has
-/// candidates (Kimi round 7: a bound that dropped other queues let two repositories reset each
-/// other). After a restart the order starts again from the order of the candidates.
-#[derive(Default)]
-pub(crate) struct DeleteTurns(std::sync::Mutex<HashMap<ImageRepo, RepoTurns>>);
-
-/// The queue of one repository ([`DeleteTurns`]).
-struct RepoTurns {
-    /// When a delete run last asked for this repository.
-    asked: Instant,
-    /// The place of each candidate ([`next_turn`]): the smallest goes first.
-    places: HashMap<OciDigest, u64>,
-}
-
-impl DeleteTurns {
-    fn turns(&self) -> std::sync::MutexGuard<'_, HashMap<ImageRepo, RepoTurns>> {
-        self.0.lock().unwrap_or_else(|e| e.into_inner())
+/// A new random order of `digests` for one delete run ([`delete_images`]). Each run draws its
+/// own order, so no digest has a fixed place behind others: digests that the registry refuses
+/// for good, new candidates that fail, or a delete that hangs until the budget ends cannot keep
+/// another image from its delete for ever. With `n` candidates, of which some always fail, each
+/// other one is tried in a run with a chance of at least `DELETE_FAILURES_MAX / n` (at least
+/// `1 / n` when a hanging delete ends the run). No state: nothing to keep across runs, replicas
+/// or restarts, and the same rule for the sweep, an app's purge and a tenant's erasure (review
+/// of SWEEP-FIX, change 1; Kimi review of SWEEP-FIX, rounds 4 to 8, where orders kept in memory
+/// were reset by restarts, other callers or memory bounds).
+fn shuffled(digests: &[OciDigest]) -> Vec<&OciDigest> {
+    let mut order: Vec<&OciDigest> = digests.iter().collect();
+    for i in (1..order.len()).rev() {
+        let j = (rand::random::<u64>() % (i as u64 + 1)) as usize;
+        order.swap(i, j);
     }
-
-    /// The order of this run for `digests` of `repo` (the front of the queue first). Remembers
-    /// the new candidates at the end, in the order of `digests`.
-    fn order<'a>(&self, repo: ImageRepo, digests: &'a [OciDigest]) -> Vec<&'a OciDigest> {
-        self.order_at(repo, digests, Instant::now())
-    }
-
-    /// [`Self::order`] at the time `now`.
-    pub(crate) fn order_at<'a>(
-        &self,
-        repo: ImageRepo,
-        digests: &'a [OciDigest],
-        now: Instant,
-    ) -> Vec<&'a OciDigest> {
-        let mut all = self.turns();
-        all.retain(|r, q| *r == repo || now.saturating_duration_since(q.asked) < DELETE_TURNS_IDLE);
-        let queue = all.entry(repo).or_insert_with(|| RepoTurns {
-            asked: now,
-            places: HashMap::new(),
-        });
-        queue.asked = now;
-        let candidates: HashSet<&OciDigest> = digests.iter().collect();
-        queue.places.retain(|d, _| candidates.contains(d));
-        for d in digests {
-            if !queue.places.contains_key(d) {
-                queue.places.insert(d.clone(), next_turn());
-            }
-        }
-        let mut order: Vec<(u64, &OciDigest)> =
-            digests.iter().map(|d| (queue.places[d], d)).collect();
-        order.sort_by_key(|(place, _)| *place);
-        order.into_iter().map(|(_, d)| d).collect()
-    }
-
-    /// Records the deletes of a run: a failed one goes to the end of the queue, one that passed
-    /// leaves it. The digests that were not asked keep their place.
-    fn record(&self, repo: ImageRepo, asked: Vec<(OciDigest, bool)>) {
-        let mut all = self.turns();
-        let Some(queue) = all.get_mut(&repo) else {
-            return;
-        };
-        for (digest, failed) in asked {
-            if failed {
-                queue.places.insert(digest, next_turn());
-            } else {
-                queue.places.remove(&digest);
-            }
-        }
-        if queue.places.is_empty() {
-            all.remove(&repo);
-        }
-    }
-
-    /// Remembers `digests` of `repo` at the end of its queue, in this order (tests).
-    #[cfg(test)]
-    pub(crate) fn remember(&self, repo: ImageRepo, digests: &[OciDigest]) {
-        let mut all = self.turns();
-        let queue = all.entry(repo).or_insert_with(|| RepoTurns {
-            asked: Instant::now(),
-            places: HashMap::new(),
-        });
-        for d in digests {
-            queue.places.insert(d.clone(), next_turn());
-        }
-    }
-
-    /// How many digests the process remembers (tests).
-    #[cfg(test)]
-    pub(crate) fn len(&self) -> usize {
-        self.turns().values().map(|q| q.places.len()).sum()
-    }
-
-    /// Whether the process remembers `digest` of `repo` (tests).
-    #[cfg(test)]
-    pub(crate) fn knows(&self, repo: ImageRepo, digest: &OciDigest) -> bool {
-        self.turns()
-            .get(&repo)
-            .is_some_and(|q| q.places.contains_key(digest))
-    }
-}
-
-/// A new place in a queue of [`DeleteTurns`]: after every place given before in this process.
-fn next_turn() -> u64 {
-    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
-    NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+    order
 }
 
 /// How long a deployment must not have been kept before the sweep deletes its image: longer
@@ -323,8 +223,6 @@ pub(crate) struct Images {
     /// The repositories of an app whose row is missing, with the time the periodic sweep of
     /// this process first saw them so (their grace time, [`ImageRoom::grace`]).
     ghosts: std::sync::Mutex<HashMap<ImageRepo, Instant>>,
-    /// The order of the deletes of each repository ([`DeleteTurns`]).
-    delete_turns: DeleteTurns,
     /// The builds of this server between their last room check and the end of their push
     /// ([`ImageRoom::pushes`] permits).
     gate: Arc<tokio::sync::Semaphore>,
@@ -440,7 +338,6 @@ impl AppService {
             room,
             total: std::sync::Mutex::new(None),
             ghosts: std::sync::Mutex::new(HashMap::new()),
-            delete_turns: DeleteTurns::default(),
             gate: Arc::new(tokio::sync::Semaphore::new(room.pushes.max(1) as usize)),
         }));
     }
@@ -813,14 +710,7 @@ impl AppService {
                 }
                 (all, ripe_rows)
             };
-            let done = delete_images(
-                reg.as_ref(),
-                repo,
-                &gone,
-                DELETE_BUDGET,
-                &images.delete_turns,
-            )
-            .await;
+            let done = delete_images(reg.as_ref(), repo, &gone, DELETE_BUDGET).await;
             if let Some(found) = &repo_found {
                 let before = repo_bytes(found.iter());
                 let after = repo_bytes(found.iter().filter(|i| !done.gone(&i.digest)));
@@ -996,14 +886,8 @@ impl AppService {
                 .await
                 .map_err(registry_error)?;
             let digests: Vec<OciDigest> = found.iter().map(|i| i.digest.clone()).collect();
-            let done = delete_images(
-                images.registry.as_ref(),
-                *repo,
-                &digests,
-                DELETE_BUDGET,
-                &images.delete_turns,
-            )
-            .await;
+            let done =
+                delete_images(images.registry.as_ref(), *repo, &digests, DELETE_BUDGET).await;
             report.deleted += done.deleted;
             report.delete_failed += done.failed.len() as u64;
             report.bytes += repo_bytes(found.iter().filter(|i| done.gone(&i.digest)));
@@ -1147,27 +1031,24 @@ impl Deleted {
 /// `budget` ([`DELETE_BUDGET`]), stops the rest (counted as failed, tried next time): the sweep
 /// holds the app's live switch meanwhile (Kimi review of SWEEP-FIX, 3). A delete still running
 /// when the budget ends is stopped and counts as failed (Kimi review of SWEEP-FIX, round 3,
-/// finding 3). The digests take turns ([`DeleteTurns`]): a digest whose delete failed goes to
-/// the end of the queue, so failed digests cannot starve the others (review of SWEEP-FIX,
-/// change 1; Kimi review of SWEEP-FIX, rounds 4 to 6).
+/// finding 3). Each run tries the digests in a new random order ([`shuffled`]), so failed
+/// digests cannot starve the others (review of SWEEP-FIX, change 1; Kimi review of SWEEP-FIX,
+/// rounds 4 to 8).
 pub(crate) async fn delete_images(
     reg: &dyn ImageRegistry,
     repo: ImageRepo,
     digests: &[OciDigest],
     budget: Duration,
-    turns: &DeleteTurns,
 ) -> Deleted {
     let mut done = Deleted {
         deleted: 0,
         tried: HashSet::new(),
         failed: HashSet::new(),
     };
-    let ordered = turns.order(repo, digests);
+    let ordered = shuffled(digests);
     let start = tokio::time::Instant::now();
     let mut in_a_row = 0usize;
     let mut skipped = 0usize;
-    // The digests asked of the registry: whether their delete failed.
-    let mut asked: Vec<(OciDigest, bool)> = Vec::new();
     for digest in ordered {
         if !done.tried.insert(digest.clone()) {
             continue;
@@ -1189,7 +1070,6 @@ pub(crate) async fn delete_images(
             Ok(Err(e)) => Some(e.to_string()),
             Err(_) => Some("it took longer than the budget of the run".to_owned()),
         };
-        asked.push((digest.clone(), error.is_some()));
         if let Some(error) = error {
             in_a_row += 1;
             tracing::warn!(tenant = %repo.tenant, app = %repo.app, %digest, %error,
@@ -1203,7 +1083,6 @@ pub(crate) async fn delete_images(
             "the registry failed too many deletes of an app's images in a row, or took too \
              long: the rest wait for the next sweep");
     }
-    turns.record(repo, asked);
     done
 }
 
@@ -1335,28 +1214,14 @@ pub async fn run_image_sweep_check(f: &dyn crate::runtime::images::ImagesFixture
         "the unneeded image is planned"
     );
     assert_eq!(ripe, &vec![ended]);
-    let done = delete_images(
-        reg,
-        repo,
-        candidates,
-        DELETE_BUDGET,
-        &DeleteTurns::default(),
-    )
-    .await;
+    let done = delete_images(reg, repo, candidates, DELETE_BUDGET).await;
     assert!(done.failed.is_empty(), "a delete of the sweep failed");
     assert_eq!(done.deleted, 1, "one image deleted");
     let (_, candidates, ripe) = plan
         .get(&missing.app)
         .expect("a plan for the missing repository");
     assert_eq!(ripe, &vec![lost]);
-    let done = delete_images(
-        reg,
-        missing,
-        candidates,
-        DELETE_BUDGET,
-        &DeleteTurns::default(),
-    )
-    .await;
+    let done = delete_images(reg, missing, candidates, DELETE_BUDGET).await;
     assert!(
         done.failed.is_empty(),
         "a delete in a repository that does not exist failed"
