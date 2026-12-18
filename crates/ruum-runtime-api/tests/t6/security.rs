@@ -939,6 +939,68 @@ async fn bound_content_only_at_every_edge() {
     assert!(!still, "the tuple of the dropped binding stayed");
 }
 
+/// Card PREV-START (Kimi review, finding 2): the run tokens that the server now makes before a
+/// deployment serves give no access. A preview whose stages run (state `running`) and the start
+/// before a release (a live token of a new deployment ID that has no row yet) are refused by
+/// the runtime API, also for a bound read; the preview is served once it is ready.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn tokens_before_a_deployment_serves_are_refused() {
+    let w = World::new().await.unwrap();
+    let app = w
+        .seed_app("acme", "garden", &[file("doc", false)])
+        .await
+        .unwrap();
+    let seed = w.seed(&app).unwrap();
+    let owner = World::ctx(seed.tenant, seed.owner);
+    let doc = node(&app, "doc");
+    let tok = |dep: Uuid, environment: ruum_core::runtime::Environment| {
+        let id = WorkloadIdentity {
+            tenant: seed.tenant,
+            app: seed.app,
+            deployment: dep,
+            environment,
+        };
+        w.issuer.issue(&id).unwrap().expose().to_string()
+    };
+    // The start before a release: a live token of a new ID with no row.
+    let releasing = tok(Uuid::now_v7(), ruum_core::runtime::Environment::Live);
+    let r = w.get("/v1/self", &releasing).await.unwrap();
+    refused_with(&r, 401, "unauthenticated", "the start before a release");
+    refused_with(
+        &content(&w, &doc, &releasing).await,
+        401,
+        "unauthenticated",
+        "the start before a release reads",
+    );
+    // A preview whose stages run.
+    let m = manifest(&[], "");
+    let preview = w.deploy(&owner, seed.app, &m, None).await.unwrap();
+    let t = tok(preview, ruum_core::runtime::Environment::Preview);
+    w.state
+        .services
+        .apps
+        .set_deployment_state(seed.tenant, preview, DeploymentState::Running)
+        .await
+        .unwrap();
+    let (wr, tr) = (&w, &t);
+    within_5s("the preview whose stages run refused", move || async move {
+        let r = wr.get("/v1/self", tr).await.unwrap();
+        r.status == 401 && code(&r) == "unauthenticated"
+    })
+    .await;
+    // Ready: served.
+    w.state
+        .services
+        .apps
+        .set_deployment_state(seed.tenant, preview, DeploymentState::Ready)
+        .await
+        .unwrap();
+    within_5s("the ready preview served", move || async move {
+        wr.get("/v1/self", tr).await.unwrap().status == 200
+    })
+    .await;
+}
+
 /// No stale principal: a superseded preview, an expired preview and a trashed app are refused
 /// within 5 s.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
