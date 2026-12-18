@@ -715,7 +715,22 @@ impl AppService {
             .map_err(|e| Box::new((e, None)))?;
         // The room for its image (card REG-CAP), checked again now that the build holds a
         // slot: the check before the `202` may be minutes old. The total of all tenants is
-        // measured now, not taken from this process's last measure (Kimi re-review, finding 3).
+        // measured now, not taken from this process's last measure (Kimi re-review, finding 3),
+        // and in one of this server's push places, held until the build ends: a build that
+        // passed the check does not wait behind other builds before it pushes.
+        let place = self
+            .image_push_place(crate::apps::image_gc::IMAGE_GATE_WAIT)
+            .await
+            .map_err(|()| {
+                Box::new((
+                    super::node22::build_error(&crate::runtime::RuntimeError::Unavailable {
+                        reason: "every build slot of this server is busy; try again in a few \
+                                 minutes"
+                            .into(),
+                    }),
+                    None,
+                ))
+            })?;
         self.check_image_room(tenant, true)
             .await
             .map_err(|err| Box::new((image_room_error(err), None)))?;
@@ -729,6 +744,8 @@ impl AppService {
             b = self.node22_build(identity, archive) => b,
             () = lost => Err(build_slot_lost("build")),
         };
+        // The build has pushed (or failed): the next build of this server may check its room.
+        drop(place);
         // The build has read the archive: free the slot that bounds the memory.
         run.slot = None;
         let digest = built.map_err(|e| Box::new((e, None)))?;

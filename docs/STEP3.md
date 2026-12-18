@@ -1229,11 +1229,14 @@ bounds them (backlog T-287, I613-4; design 6, 18). The code is
   In the stage `build` the same checks fail the deployment with the reason in the stage's
   error. Static deployments never ask the registry. Two builds of one tenant at the same time
   can each pass the check, so a tenant can pass its quota by at most one build per build slot.
-  Known limit (Kimi re-review, finding 3): there is no shared reservation of room. Builds that
-  hold build slots at the same time (on all replicas) can each pass the registry budget check,
-  so the registry can pass its budget by at most the room of one build per build slot held at
-  that time. The 6 GiB of the staging volume outside the budget covers that. Proposed backlog
-  row: an atomic reservation of build room across replicas.
+  The stage `build` holds one of the server's push places from its room check until its build
+  ended (as many places as the builder runs builds at once, `RUUM_BUILD_MAX_PARALLEL`, default
+  1; it waits up to 120 s for one, then fails as "try again"). So a build that passed the check
+  never waits behind other builds before it pushes. Known limit (Kimi re-review, finding 3):
+  there is no reservation of room shared by the replicas. The registry can pass its budget by
+  at most the room of one build per push place on each replica (staging: 2 replicas, 1 place,
+  128 MiB each), which the 6 GiB of the staging volume outside the budget covers. Proposed
+  backlog row: an atomic reservation of build room across replicas.
 - **Provisional limits** (constants in `image_gc.rs`, to be measured): the tenant quota 2 GiB,
   the registry budget 14 GiB (of the 20 GiB staging volume), the room for one build
   `RUUM_BUILD_OUTPUT_MAX` plus 64 MiB of base layers (at least 128 MiB), the sweep every 15
