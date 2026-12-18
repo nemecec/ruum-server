@@ -418,10 +418,12 @@ pub fn install_apps(
         });
         if let Some(b) = builder {
             if let Some(images) = &b.images {
-                // The room of a build follows RUUM_BUILD_OUTPUT_MAX.
+                // The room of a build follows RUUM_BUILD_OUTPUT_MAX; the builds between their
+                // room check and their push follow RUUM_BUILD_MAX_PARALLEL.
                 services.apps.set_image_registry(
                     images.clone(),
-                    ruum_core::apps::image_gc::ImageRoom::for_output(b.output_max),
+                    ruum_core::apps::image_gc::ImageRoom::for_output(b.output_max)
+                        .with_pushes(b.max_parallel),
                 );
             }
             services
@@ -636,6 +638,7 @@ pub fn kube_driver(
         if let Some(n) = b.tenant_max {
             bc.per_tenant = n;
         }
+        let max_parallel = u32::try_from(bc.max_parallel).unwrap_or(u32::MAX);
         if let Some((host, port)) = &k.egress_proxy {
             bc.egress_proxy = Some(SharedService {
                 address: host.clone(),
@@ -687,6 +690,7 @@ pub fn kube_driver(
             node22: b.node22(),
             images,
             output_max,
+            max_parallel,
         });
     }
     // The supervisor listener of this process serves this driver (main.rs starts it).
@@ -722,6 +726,9 @@ pub struct BuildChannel {
     pub images: Option<Arc<ruum_runtime::images::RegistryImages>>,
     /// The largest output of a build (`RUUM_BUILD_OUTPUT_MAX`), for the room of a build.
     pub output_max: u64,
+    /// The builds this builder runs at once (`RUUM_BUILD_MAX_PARALLEL`), for the builds
+    /// between their room check and their push (`ImageRoom::pushes`).
+    pub max_parallel: u32,
 }
 
 /// Set once by [`kube_driver`] with `RUUM_BUILDER=kubernetes`; `main` serves

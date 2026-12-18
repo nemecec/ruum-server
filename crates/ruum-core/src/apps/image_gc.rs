@@ -117,6 +117,11 @@ pub const SWEEP_SWITCH_WAIT: Duration = Duration::from_secs(2);
 /// sweep also waits this long before it erases the repository of an app whose row is missing.
 pub const IMAGE_GRACE: Duration = Duration::from_secs(60 * 60);
 
+/// How long the stage `build` waits for this server's room to check and push one more image
+/// ([`ImageRoom::pushes`]); then it fails as "try again", as the builder does when its own build
+/// slots stay busy (the same wait, 120 s).
+pub const IMAGE_GATE_WAIT: Duration = Duration::from_secs(120);
+
 /// The most repositories with a missing tenant or app row that one periodic sweep accepts as
 /// purged or deleted (provisional). When it finds more, it erases none of them and logs an
 /// error: so many missing rows point to a wrong or restored database, not to purges (review of
@@ -136,6 +141,11 @@ pub struct ImageRoom {
     pub reserve: u64,
     pub grace: Duration,
     pub drain: Duration,
+    /// The builds of this server that may be between their last room check and the end of
+    /// their push at the same time (the builder's `RUUM_BUILD_MAX_PARALLEL`, default 1): so
+    /// the registry budget can be passed by at most this many builds per server (Kimi
+    /// re-check of the REG-CAP fixes).
+    pub pushes: u32,
 }
 
 impl Default for ImageRoom {
@@ -146,6 +156,7 @@ impl Default for ImageRoom {
             reserve: BUILD_RESERVE,
             grace: IMAGE_GRACE,
             drain: BUILD_DRAIN,
+            pushes: 1,
         }
     }
 }
@@ -157,6 +168,15 @@ impl ImageRoom {
         Self {
             reserve: output_max.saturating_add(BASE_ALLOWANCE).max(BUILD_RESERVE),
             ..Self::default()
+        }
+    }
+
+    /// These limits with `pushes` builds of this server between their last room check and the
+    /// end of their push (at least 1).
+    pub fn with_pushes(self, pushes: u32) -> Self {
+        Self {
+            pushes: pushes.max(1),
+            ..self
         }
     }
 
@@ -176,6 +196,9 @@ pub(crate) struct Images {
     /// The repositories of an app whose row is missing, with the time the periodic sweep of
     /// this process first saw them so (their grace time, [`ImageRoom::grace`]).
     ghosts: std::sync::Mutex<HashMap<ImageRepo, Instant>>,
+    /// The builds of this server between their last room check and the end of their push
+    /// ([`ImageRoom::pushes`] permits).
+    gate: Arc<tokio::sync::Semaphore>,
 }
 
 /// What one sweep did.
@@ -284,6 +307,7 @@ impl AppService {
             room,
             total: std::sync::Mutex::new(None),
             ghosts: std::sync::Mutex::new(HashMap::new()),
+            gate: Arc::new(tokio::sync::Semaphore::new(room.pushes.max(1) as usize)),
         }));
     }
 
@@ -475,6 +499,23 @@ impl AppService {
             return Err(registry_full());
         }
         Ok(())
+    }
+
+    /// A place among the builds of this server between their last room check and the end of
+    /// their push ([`ImageRoom::pushes`]): the stage `build` holds it from its room check to
+    /// the end of the build, so a build that passed the check never waits in the builder's
+    /// queue while others push. `Ok(None)` without an image registry; `Err` after `wait`.
+    pub(crate) async fn image_push_place(
+        &self,
+        wait: Duration,
+    ) -> std::result::Result<Option<tokio::sync::OwnedSemaphorePermit>, ()> {
+        let Some(images) = self.images() else {
+            return Ok(None);
+        };
+        match tokio::time::timeout(wait, images.gate.clone().acquire_owned()).await {
+            Ok(Ok(p)) => Ok(Some(p)),
+            _ => Err(()),
+        }
     }
 
     /// Refuses a release whose image is gone from the registry (`409 conflict`, reason

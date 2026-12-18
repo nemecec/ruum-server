@@ -888,6 +888,48 @@ async fn the_registry_total_counts_recorded_untagged_images() {
     );
 }
 
+/// The builds of one server between their last room check and the end of their push are
+/// bounded (Kimi re-check of the REG-CAP fixes): a build that passed the check never waits
+/// behind other builds before it pushes, so the registry budget is passed by at most
+/// `ImageRoom::pushes` builds per server.
+#[tokio::test]
+async fn a_server_checks_and_pushes_a_bounded_number_of_builds() {
+    let (w, registry) = image_world(roomy().with_pushes(0)).await;
+    let wait = Duration::from_millis(20);
+    let first = w.s.apps.image_push_place(wait).await.unwrap();
+    assert!(first.is_some(), "at least one place");
+    assert!(
+        w.s.apps.image_push_place(wait).await.is_err(),
+        "a second place"
+    );
+    // A build of the stage waits for the place: while it is held, nothing is pushed.
+    let app = w.app("Greeter").await;
+    let before = registry.all_images().len();
+    let src = w
+        .folder(
+            "held",
+            &[("app.yaml", SERVER), ("server.js", b"console.log(1)\n")],
+        )
+        .await;
+    let d = w.deploy(&w.m(), app, src, None).await.unwrap();
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert_eq!(
+        registry.all_images().len(),
+        before,
+        "a build pushed without a place"
+    );
+    drop(first);
+    assert_eq!(w.settled(app, d.id).await.state, DeploymentState::Ready);
+    assert_eq!(registry.all_images().len(), before + 1);
+    // Two places: two at once.
+    w.s.apps
+        .set_image_registry(registry.clone(), roomy().with_pushes(2));
+    let a = w.s.apps.image_push_place(wait).await.unwrap();
+    let b = w.s.apps.image_push_place(wait).await.unwrap();
+    assert!(a.is_some() && b.is_some());
+    assert!(w.s.apps.image_push_place(wait).await.is_err());
+}
+
 #[test]
 fn the_room_of_a_build_follows_its_output() {
     use crate::apps::image_gc::{BASE_ALLOWANCE, BUILD_RESERVE};
