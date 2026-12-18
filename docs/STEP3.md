@@ -1150,7 +1150,8 @@ only. The registry volume was not lost and the digests on the deployments were r
   repository (`"**"`, `deleteUntagged: false`, `deleteReferrers: false`, no `keepTags`): no manifest
   and no tag is deleted; garbage collection of blobs that no manifest names stays on. The config
   file's hash is in the pod template, so a config change rolls the registry pod. Every manifest is
-  now kept for ever: the sweep and the per-tenant quota of I613-4 (T-287) are the next card.
+  kept until the platform's sweep deletes it: the sweep, the per-tenant quota and the erasure of
+  I613-4 (T-287) came in run 36 (see "App images: sweep, quota, erasure (REG-CAP, run 36)").
 - **Lost images.** A deleted image comes back only with a new deployment of the app (its owner;
   an agent has no sign-in). A rebuild from the stored archive is T-288.
 - **Content maintenance.** A separate bug: `prune` thinned all versions of an app node, also a
@@ -1163,8 +1164,10 @@ only. The registry volume was not lost and the digests on the deployments were r
   of the candidates; a catalog test fails when a new foreign key is not in the list.
 - **Checks.** `status.sh --checks` sets `RUUM_STAGING_SMOKE_NODE22_READY=1`, so the node22 smoke
   check and the sandbox part of `ops/runtime-api-check.sh` run for real (T-280); set and empty
-  turns them off. The sandbox check needs a sandbox younger than 15 minutes (workload tokens are
-  not renewed, T-277) and names T-277 on a `401`.
+  turns them off. The sandbox check needed a sandbox younger than 15 minutes (workload tokens were
+  not renewed, T-277) and names T-277 on a `401`. Since run 36 (card RT-TOKEN) every run gets a
+  new token at its launch and a renewed one every 5 minutes; a `401` now also names the runtime
+  API's logged reason (card OPS-8).
 
 ### App images: sweep, quota, erasure (REG-CAP, run 36)
 
@@ -2549,6 +2552,35 @@ end-to-end run with a real gateway is open (T-241) and the report widget stays o
 35 adds nothing to M4. M2 on staging works again once the person deploys the smoke app after the
 release (node22 apps had no image from 2026-12-02). Apps calling apps: unchanged; the release's
 sandbox checks run for real from this release (T-280).
+
+Choices of run 36 (OPS-8, RT-TOKEN, REG-CAP; provisional, `docs/digests/2026-12-20-run36.md`):
+
+- **Migration 0043** (REG-CAP, `0043_app_deployment_image_swept.sql`): two nullable columns on
+  `app_deployments` (`image_unkept_at`, `image_swept_at`), expand only; the previous release
+  neither reads nor writes them. The files are `0001` to `0043`, dense.
+- **OPS-8**: a cluster read that keeps failing is an `ERROR` line and the check ends
+  `INCOMPLETE` with exit 2 (it still stops the release); a check FAIL is never repeated by
+  `release.sh`, also next to a network error; fixed-name probe pods are deleted before they are
+  made; the token copy of `runtime-api-check.sh` is never repeated.
+- **RT-TOKEN**: closes T-277 in code (the live proof is the first release's
+  `ops/runtime-api-check.sh`). Renewal at 5 minutes of a 15-minute token; a run start keeps a
+  token made less than 2 minutes before; a per-run token key that only the supervisor holds; a
+  launch of a deployment that no longer serves is refused; runs launched before the release keep
+  their token without renewal until they end (T-297). See "The sandbox supervisor".
+- **REG-CAP**: closes T-287 and I613-4. The limits are provisional constants (P-222): tenant
+  quota 2 GiB, registry budget 14 GiB, grace 1 hour, build drain 2 hours, sweep every 15
+  minutes, `GHOST_BRAKE` 3. Every published version keeps its image (T-304); a missing tenant's
+  images go only with `ruum-server registry-sweep <tenant>`; node22 stays off without the sweep
+  user; erased bytes are gone within about 30 hours (T-299). See "App images: sweep, quota,
+  erasure (REG-CAP, run 36)".
+- **Not accepted**: none.
+
+Milestones after run 36: M1 and M2 are done. **M3**: unchanged (the M3 benchmark over MCP needs
+M-2b and a person, P-173). **M4 reports**: **8 of 8 parts built** (unchanged since run 30); the
+end-to-end run with a real gateway is open (T-241) and the report widget stays off (P-204); run
+36 adds nothing to M4. M2 on staging: node22 images are now bounded and erased (REG-CAP), and a
+sandbox older than 15 minutes keeps a valid workload token (RT-TOKEN). Apps calling apps: the
+token half of the sandbox checks is fixed in code; the first passing release closes T-280.
 
 Migrations go through the queue: 0011 is the only migration of the step; a change during step 3
 is made in place by a migration task (it is not released), as in step 2.
