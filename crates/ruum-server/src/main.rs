@@ -156,12 +156,12 @@ async fn main() -> anyhow::Result<()> {
             None => services.apps.sweep_images_all().await?,
         };
         println!(
-            "{} images deleted ({} bytes), {} repositories erased, {} deployments marked, {} tenants failed, {} repositories held (missing tenant or app row; see the log)",
-            r.deleted, r.bytes, r.erased, r.marked, r.failed, r.held
+            "{} images deleted ({} bytes), {} repositories erased, {} deployments marked, {} tenants failed, {} deletes failed, {} repositories held (missing tenant or app row; see the log)",
+            r.deleted, r.bytes, r.erased, r.marked, r.failed, r.delete_failed, r.held
         );
         anyhow::ensure!(
-            r.failed == 0,
-            "the sweep of some tenants failed (see the log)"
+            r.failed == 0 && r.delete_failed == 0,
+            "the sweep of some tenants or images failed (see the log)"
         );
         return Ok(());
     }

@@ -31,6 +31,9 @@ struct State {
     /// A repository that is deleted right before a catalog page that starts after it (its
     /// name is that page's cursor), as a concurrent purge would.
     vanish: Option<String>,
+    /// A repository that is gone whenever it is a cursor (an empty catalog page after it, and
+    /// its tag list answers 404) but is back in every listing (Kimi review of SWEEP-FIX, 2).
+    flap: Option<String>,
 }
 
 #[derive(Clone, Default)]
@@ -93,6 +96,9 @@ impl Respond for Fake {
                 st.manifests.retain(|(r, _), _| r != &v);
                 st.tags.retain(|(r, _), _| r != &v);
             }
+            if st.flap.is_some() && st.flap.as_ref() == q.get("last") {
+                return listed(serde_json::json!({ "repositories": [] }), false);
+            }
             let mut names: Vec<String> = st.manifests.keys().map(|(r, _)| r.clone()).collect();
             names.extend(st.extra_repos.iter().cloned());
             names.sort();
@@ -104,6 +110,9 @@ impl Respond for Fake {
             return ResponseTemplate::new(404);
         };
         if let Some(repo) = rest.strip_suffix("/tags/list") {
+            if st.flap.as_deref() == Some(repo) {
+                return ResponseTemplate::new(404);
+            }
             let mut tags: Vec<String> = st
                 .tags
                 .keys()
@@ -301,6 +310,51 @@ async fn a_cursor_that_went_away_starts_the_listing_again() {
     got.sort();
     repos.remove(1);
     assert_eq!(got, repos, "the whole list but the deleted one");
+}
+
+/// Kimi review of SWEEP-FIX, 2: a cursor that is gone at every read (and back in every listing)
+/// never makes a part of the list look whole: the listing fails.
+#[tokio::test]
+async fn a_cursor_that_is_gone_at_every_read_is_an_error() {
+    let fake = Fake::default();
+    let mut repos: Vec<ImageRepo> = (0..5).map(|_| repo()).collect();
+    for (i, r) in repos.iter().enumerate() {
+        fake.put(&r.name(), Some(&image_tag(Uuid::now_v7())), &[i as u8]);
+    }
+    repos.sort();
+    fake.0.lock().unwrap().flap = Some(repos[1].name());
+    let s = serve(&fake).await;
+    assert!(client(&s).with_page(2).repositories().await.is_err());
+    // A page size that never makes it a cursor: the whole list.
+    assert_eq!(client(&s).repositories().await.unwrap().len(), 5);
+}
+
+#[test]
+fn only_oci_repository_names_reach_a_url() {
+    for ok in ["ruum/a/b", "ruum-base/node22", "a.b_c__d---e/f", "x"] {
+        assert!(valid_name(ok), "{ok}");
+    }
+    for bad in [
+        "",
+        "/a",
+        "a/",
+        "a//b",
+        "../x",
+        "ruum/../x",
+        "a/./b",
+        "A",
+        "a_",
+        "-a",
+        "a___b",
+        "a b",
+        "a?b",
+        "a%2fb",
+        ".",
+        "..",
+    ] {
+        assert!(!valid_name(bad), "{bad}");
+    }
+    assert!(!valid_name(&"a".repeat(256)));
 }
 
 #[tokio::test]
@@ -626,7 +680,12 @@ async fn a_real_registry_passes_the_images_suite_and_keeps_its_rules() {
     assert_eq!(status, 201);
     let names = fixture
         .client
-        .list("catalog", "/v2/_catalog", "repositories")
+        .list(
+            "catalog",
+            "/v2/_catalog",
+            "repositories",
+            Cursor::Repository,
+        )
         .await;
     assert!(
         !names
