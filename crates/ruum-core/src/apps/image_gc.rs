@@ -127,7 +127,9 @@ const FAILED_BEFORE_MAX: usize = 10_000;
 /// The digests (with their repository) whose delete failed in an earlier run of this process.
 /// [`delete_images`] tries them after the others, so digests that the registry refuses for
 /// good cannot trip the brake ([`DELETE_FAILURES_MAX`]) before the other images of the app on
-/// every run (review of SWEEP-FIX, change 1).
+/// every run (review of SWEEP-FIX, change 1). A digest skipped after the brake leaves it, so it
+/// goes first in the next run: else a digest that failed once could wait behind refused ones
+/// for ever (Kimi review of SWEEP-FIX, round 4).
 pub(crate) type FailedBefore = std::sync::Mutex<HashSet<(ImageRepo, OciDigest)>>;
 
 /// How long a deployment must not have been kept before the sweep deletes its image: longer
@@ -1040,7 +1042,8 @@ impl Deleted {
 /// holds the app's live switch meanwhile (Kimi review of SWEEP-FIX, 3). A delete still running
 /// when the budget ends is stopped and counts as failed (Kimi review of SWEEP-FIX, round 3,
 /// finding 3). Digests that failed in an earlier run (`failed_before`) go last, so they cannot
-/// starve the others (review of SWEEP-FIX, change 1).
+/// starve the others (review of SWEEP-FIX, change 1); a digest skipped after the brake goes
+/// first in the next run (Kimi review of SWEEP-FIX, round 4).
 pub(crate) async fn delete_images(
     reg: &dyn ImageRegistry,
     repo: ImageRepo,
@@ -1069,6 +1072,8 @@ pub(crate) async fn delete_images(
     let mut skipped = 0usize;
     // The digests asked of the registry: whether their delete failed.
     let mut asked: Vec<(OciDigest, bool)> = Vec::new();
+    // The digests skipped after the brake: they go first in the next run.
+    let mut passed_over: Vec<OciDigest> = Vec::new();
     for digest in ordered {
         if !done.tried.insert(digest.clone()) {
             continue;
@@ -1076,6 +1081,7 @@ pub(crate) async fn delete_images(
         let left = budget.saturating_sub(start.elapsed());
         if in_a_row >= DELETE_FAILURES_MAX || left.is_zero() {
             done.failed.insert(digest.clone());
+            passed_over.push(digest.clone());
             skipped += 1;
             continue;
         }
@@ -1111,6 +1117,9 @@ pub(crate) async fn delete_images(
         } else {
             f.remove(&(repo, digest));
         }
+    }
+    for digest in passed_over {
+        f.remove(&(repo, digest));
     }
     if f.len() > FAILED_BEFORE_MAX {
         f.clear();

@@ -1233,6 +1233,50 @@ async fn refused_digests_do_not_starve_the_other_images() {
     assert!(failed_before.lock().unwrap().is_empty());
 }
 
+/// Kimi review of SWEEP-FIX, round 4: a good digest that failed once (a passing registry error)
+/// does not wait for ever behind digests that the registry refuses for good. With all of them
+/// remembered as failed before, the run tries the refused ones first and skips the good one;
+/// the skip makes it go first in the next run, which deletes it.
+#[tokio::test]
+async fn a_digest_that_failed_once_is_not_starved_by_refused_ones() {
+    use crate::apps::image_gc::{DELETE_BUDGET, DELETE_FAILURES_MAX, FailedBefore, delete_images};
+    let registry = MemoryRegistry::new();
+    let (repo, digests) = pushed(&registry, DELETE_FAILURES_MAX + 1);
+    let (refused, good) = digests.split_at(DELETE_FAILURES_MAX);
+    let refuses = Refuses::new(registry.clone(), &digests);
+    let failed_before = FailedBefore::default();
+    // Every digest failed in earlier runs: the refused ones for good, the good one once.
+    for d in &digests {
+        failed_before.lock().unwrap().insert((repo, d.clone()));
+    }
+    refuses.refuse.lock().unwrap().remove(&good[0]);
+    let first = delete_images(&refuses, repo, &digests, DELETE_BUDGET, &failed_before).await;
+    assert_eq!(first.deleted, 0);
+    assert_eq!(
+        refuses.deletes.load(std::sync::atomic::Ordering::SeqCst),
+        DELETE_FAILURES_MAX,
+        "the refused ones trip the brake first"
+    );
+    assert!(has(&registry, repo.tenant, repo.app, &good[0]));
+    assert!(
+        !failed_before
+            .lock()
+            .unwrap()
+            .contains(&(repo, good[0].clone())),
+        "a skipped digest goes first next time"
+    );
+    let second = delete_images(&refuses, repo, &digests, DELETE_BUDGET, &failed_before).await;
+    assert_eq!(second.deleted, 1, "the good one goes in the next run");
+    assert!(!has(&registry, repo.tenant, repo.app, &good[0]));
+    assert_eq!(
+        second.failed,
+        refused
+            .iter()
+            .cloned()
+            .collect::<std::collections::HashSet<_>>()
+    );
+}
+
 /// Kimi review of SWEEP-FIX, round 3, finding 3: a delete that hangs does not hold the app's
 /// live switch past the budget. It is stopped when the budget ends and counts as failed, and
 /// the rest are skipped.
