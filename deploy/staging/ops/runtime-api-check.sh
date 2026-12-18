@@ -283,7 +283,9 @@ since="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
 # run 36 release saw 'unknown'), so the kubelet's /etc/hosts line of the pod's hostname is the
 # fallback (it holds the pod IP).
 JS_ADDR='const os=require("os");const a=Object.values(os.networkInterfaces()).flat().find(i=>i.family==="IPv4"&&!i.internal);let ip=a?a.address:"";if(!ip){try{const h=os.hostname();const l=require("fs").readFileSync("/etc/hosts","utf8").split("\n").map(x=>x.trim().split(/\s+/)).find(f=>f.length>1&&f.slice(1).includes(h)&&/^[0-9.]+$/.test(f[0])&&f[0]!=="127.0.0.1");if(l)ip=l[0];}catch(e){}}console.log("addr "+ip);'
-standin_cmd="$NOPROXY; node -e '$JS_ADDR'; node -e '$JS' $RT_IP 80 -; node -e '$JS_TCP' $pod_ip 8080"
+# The address line comes after the token request: kubectl run -i attaches only after the container
+# started, so a line printed before the first read of stdin is lost (run 36 release: 'unknown').
+standin_cmd="$NOPROXY; node -e '$JS' $RT_IP 80 -; node -e '$JS_ADDR'; node -e '$JS_TCP' $pod_ip 8080"
 spec="$(jq -cn --arg img "$image" --arg cmd "$standin_cmd" '{spec: {
   restartPolicy: "Never", runtimeClassName: "gvisor", serviceAccountName: "ruum-sandbox", automountServiceAccountToken: false,
   securityContext: { runAsNonRoot: true, runAsUser: 65534, runAsGroup: 65534, seccompProfile: { type: "RuntimeDefault" } },
