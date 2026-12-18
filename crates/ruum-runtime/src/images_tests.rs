@@ -34,6 +34,21 @@ struct State {
     /// A repository that is gone whenever it is a cursor (an empty catalog page after it, and
     /// its tag list answers 404) but is back in every listing (Kimi review of SWEEP-FIX, 2).
     flap: Option<String>,
+    /// The catalog answers `400 NAME_UNKNOWN` (as a proxy might; Kimi review of SWEEP-FIX,
+    /// round 3, finding 2).
+    catalog_unknown: bool,
+    /// A repository whose tag list answers `400 NAME_UNKNOWN` to a page after the first, this
+    /// many times (Kimi review of SWEEP-FIX, round 3, finding 1).
+    unknown_later: Option<(String, usize)>,
+}
+
+/// zot's answer for a repository it does not have.
+fn name_unknown_answer(repo: &str) -> ResponseTemplate {
+    ResponseTemplate::new(400).set_body_json(serde_json::json!({
+        "errors": [{ "code": "NAME_UNKNOWN",
+                     "message": "repository name not known to registry",
+                     "detail": { "name": repo } }]
+    }))
 }
 
 #[derive(Clone, Default)]
@@ -89,6 +104,9 @@ impl Respond for Fake {
         let path = req.url.path().to_owned();
         let method = req.method.as_str().to_owned();
         if path == "/v2/_catalog" && method == "GET" {
+            if st.catalog_unknown {
+                return name_unknown_answer("_catalog");
+            }
             if let (Some(v), Some(l)) = (st.vanish.clone(), q.get("last"))
                 && &v == l
             {
@@ -112,6 +130,14 @@ impl Respond for Fake {
         if let Some(repo) = rest.strip_suffix("/tags/list") {
             if st.flap.as_deref() == Some(repo) {
                 return ResponseTemplate::new(404);
+            }
+            if q.contains_key("last")
+                && let Some((r, times)) = st.unknown_later.as_mut()
+                && r == repo
+                && *times > 0
+            {
+                *times -= 1;
+                return name_unknown_answer(repo);
             }
             let mut tags: Vec<String> = st
                 .tags
@@ -155,11 +181,7 @@ impl Respond for Fake {
             "DELETE" => {
                 // As zot: a repository it does not have is a 400 NAME_UNKNOWN (card SWEEP-FIX).
                 if !st.manifests.keys().any(|(r, _)| r == &repo) {
-                    return ResponseTemplate::new(400).set_body_json(serde_json::json!({
-                        "errors": [{ "code": "NAME_UNKNOWN",
-                                     "message": "repository name not known to registry",
-                                     "detail": { "name": repo } }]
-                    }));
+                    return name_unknown_answer(&repo);
                 }
                 if st
                     .manifests
@@ -327,6 +349,58 @@ async fn a_cursor_that_is_gone_at_every_read_is_an_error() {
     assert!(client(&s).with_page(2).repositories().await.is_err());
     // A page size that never makes it a cursor: the whole list.
     assert_eq!(client(&s).repositories().await.unwrap().len(), 5);
+}
+
+/// Kimi review of SWEEP-FIX, round 3, finding 1: a tag list whose later page says the
+/// repository is unknown is never taken as whole. The listing starts again; a repository that
+/// stays unknown after the first page at every read is an error, never a part of its tags.
+#[tokio::test]
+async fn a_later_page_of_an_unknown_repository_is_no_whole_list() {
+    let fake = Fake::default();
+    let r = repo();
+    for i in 0..5u8 {
+        fake.put(&r.name(), Some(&image_tag(Uuid::now_v7())), &[i]);
+    }
+    let s = serve(&fake).await;
+    // Once: the listing starts again and reads every tag.
+    fake.0.lock().unwrap().unknown_later = Some((r.name(), 1));
+    assert_eq!(client(&s).with_page(2).tagged(r).await.unwrap().len(), 5);
+    // Always: an error.
+    fake.0.lock().unwrap().unknown_later = Some((r.name(), usize::MAX));
+    assert!(matches!(
+        client(&s).with_page(2).tagged(r).await,
+        Err(RuntimeError::Unavailable { .. })
+    ));
+    // A repository that is unknown from its first page has no images.
+    assert!(
+        client(&s)
+            .with_page(2)
+            .tagged(repo())
+            .await
+            .unwrap()
+            .is_empty()
+    );
+}
+
+/// Kimi review of SWEEP-FIX, round 3, finding 2: only a repository can be unknown. A catalog
+/// that answers `NAME_UNKNOWN` (or `404`) is an error, never an empty registry (which would make
+/// the erasure of a deleted tenant a silent no-op and the quota measure 0).
+#[tokio::test]
+async fn a_catalog_that_is_not_there_is_an_error() {
+    let fake = Fake::default();
+    fake.put(&repo().name(), None, b"x");
+    fake.0.lock().unwrap().catalog_unknown = true;
+    let s = serve(&fake).await;
+    assert!(matches!(
+        client(&s).repositories().await,
+        Err(RuntimeError::Unavailable { .. })
+    ));
+    let s = MockServer::start().await;
+    Mock::given(wiremock::matchers::any())
+        .respond_with(ResponseTemplate::new(404))
+        .mount(&s)
+        .await;
+    assert!(client(&s).repositories().await.is_err());
 }
 
 #[test]

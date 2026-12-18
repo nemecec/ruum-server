@@ -116,8 +116,19 @@ pub const SWEEP_SWITCH_WAIT: Duration = Duration::from_secs(2);
 pub const DELETE_FAILURES_MAX: usize = 3;
 
 /// The longest time the sweep deletes one app's images in one run, under the app's live switch
-/// (card SWEEP-FIX; provisional). The rest wait for the next run.
+/// (card SWEEP-FIX; provisional). A delete still running at the end is stopped (Kimi review of
+/// SWEEP-FIX, round 3, finding 3); the rest wait for the next run.
 pub const DELETE_BUDGET: Duration = Duration::from_secs(120);
+
+/// The most digests a process remembers as failed in an earlier run ([`FailedBefore`]); past
+/// it, it forgets them all (the order of the next run is then the plain one again).
+const FAILED_BEFORE_MAX: usize = 10_000;
+
+/// The digests (with their repository) whose delete failed in an earlier run of this process.
+/// [`delete_images`] tries them after the others, so digests that the registry refuses for
+/// good cannot trip the brake ([`DELETE_FAILURES_MAX`]) before the other images of the app on
+/// every run (review of SWEEP-FIX, change 1).
+pub(crate) type FailedBefore = std::sync::Mutex<HashSet<(ImageRepo, OciDigest)>>;
 
 /// How long a deployment must not have been kept before the sweep deletes its image: longer
 /// than a publish or a sandbox wake that read the deployment just before it ended needs
@@ -204,6 +215,8 @@ pub(crate) struct Images {
     /// The repositories of an app whose row is missing, with the time the periodic sweep of
     /// this process first saw them so (their grace time, [`ImageRoom::grace`]).
     ghosts: std::sync::Mutex<HashMap<ImageRepo, Instant>>,
+    /// The digests whose delete failed in an earlier run ([`FailedBefore`]).
+    failed_before: FailedBefore,
     /// The builds of this server between their last room check and the end of their push
     /// ([`ImageRoom::pushes`] permits).
     gate: Arc<tokio::sync::Semaphore>,
@@ -319,6 +332,7 @@ impl AppService {
             room,
             total: std::sync::Mutex::new(None),
             ghosts: std::sync::Mutex::new(HashMap::new()),
+            failed_before: FailedBefore::default(),
             gate: Arc::new(tokio::sync::Semaphore::new(room.pushes.max(1) as usize)),
         }));
     }
@@ -691,7 +705,14 @@ impl AppService {
                 }
                 (all, ripe_rows)
             };
-            let done = delete_images(reg.as_ref(), repo, &gone).await;
+            let done = delete_images(
+                reg.as_ref(),
+                repo,
+                &gone,
+                DELETE_BUDGET,
+                &images.failed_before,
+            )
+            .await;
             if let Some(found) = &repo_found {
                 let before = repo_bytes(found.iter());
                 let after = repo_bytes(found.iter().filter(|i| !done.gone(&i.digest)));
@@ -867,7 +888,14 @@ impl AppService {
                 .await
                 .map_err(registry_error)?;
             let digests: Vec<OciDigest> = found.iter().map(|i| i.digest.clone()).collect();
-            let done = delete_images(images.registry.as_ref(), *repo, &digests).await;
+            let done = delete_images(
+                images.registry.as_ref(),
+                *repo,
+                &digests,
+                DELETE_BUDGET,
+                &images.failed_before,
+            )
+            .await;
             report.deleted += done.deleted;
             report.delete_failed += done.failed.len() as u64;
             report.bytes += repo_bytes(found.iter().filter(|i| done.gone(&i.digest)));
@@ -987,13 +1015,13 @@ impl GhostApps<'_> {
 }
 
 /// What [`delete_images`] did.
-struct Deleted {
+pub(crate) struct Deleted {
     /// Manifests deleted (a digest the registry did not hold is not counted).
-    deleted: u64,
-    /// Every digest it asked the registry to delete.
-    tried: HashSet<OciDigest>,
-    /// The digests whose delete failed.
-    failed: HashSet<OciDigest>,
+    pub(crate) deleted: u64,
+    /// Every digest it was given (asked of the registry, or skipped after the brake).
+    pub(crate) tried: HashSet<OciDigest>,
+    /// The digests whose delete failed (or were skipped after the brake).
+    pub(crate) failed: HashSet<OciDigest>,
 }
 
 impl Deleted {
@@ -1008,45 +1036,84 @@ impl Deleted {
 /// run, so nothing was ever reclaimed). The caller decides what a failure means: the sweep
 /// leaves the rows of a failed image unmarked, the purge of an app fails (and is delivered
 /// again). A registry that fails [`DELETE_FAILURES_MAX`] deletes in a row, or a run longer than
-/// [`DELETE_BUDGET`], stops the rest (counted as failed, tried next time): the sweep holds the
-/// app's live switch meanwhile (Kimi review of SWEEP-FIX, 3).
-async fn delete_images(reg: &dyn ImageRegistry, repo: ImageRepo, digests: &[OciDigest]) -> Deleted {
+/// `budget` ([`DELETE_BUDGET`]), stops the rest (counted as failed, tried next time): the sweep
+/// holds the app's live switch meanwhile (Kimi review of SWEEP-FIX, 3). A delete still running
+/// when the budget ends is stopped and counts as failed (Kimi review of SWEEP-FIX, round 3,
+/// finding 3). Digests that failed in an earlier run (`failed_before`) go last, so they cannot
+/// starve the others (review of SWEEP-FIX, change 1).
+pub(crate) async fn delete_images(
+    reg: &dyn ImageRegistry,
+    repo: ImageRepo,
+    digests: &[OciDigest],
+    budget: Duration,
+    failed_before: &FailedBefore,
+) -> Deleted {
     let mut done = Deleted {
         deleted: 0,
         tried: HashSet::new(),
         failed: HashSet::new(),
     };
-    let start = Instant::now();
+    let earlier: HashSet<&OciDigest> = {
+        let f = failed_before.lock().unwrap_or_else(|e| e.into_inner());
+        digests
+            .iter()
+            .filter(|d| f.contains(&(repo, (*d).clone())))
+            .collect()
+    };
+    let ordered = digests
+        .iter()
+        .filter(|d| !earlier.contains(d))
+        .chain(digests.iter().filter(|d| earlier.contains(d)));
+    let start = tokio::time::Instant::now();
     let mut in_a_row = 0usize;
     let mut skipped = 0usize;
-    for digest in digests {
+    // The digests asked of the registry: whether their delete failed.
+    let mut asked: Vec<(OciDigest, bool)> = Vec::new();
+    for digest in ordered {
         if !done.tried.insert(digest.clone()) {
             continue;
         }
-        if in_a_row >= DELETE_FAILURES_MAX || start.elapsed() >= DELETE_BUDGET {
+        let left = budget.saturating_sub(start.elapsed());
+        if in_a_row >= DELETE_FAILURES_MAX || left.is_zero() {
             done.failed.insert(digest.clone());
             skipped += 1;
             continue;
         }
-        match reg.delete(repo, digest).await {
-            Ok(true) => {
+        let error = match tokio::time::timeout(left, reg.delete(repo, digest)).await {
+            Ok(Ok(found)) => {
                 in_a_row = 0;
-                done.deleted += 1;
+                if found {
+                    done.deleted += 1;
+                }
+                None
             }
-            Ok(false) => in_a_row = 0,
-            Err(e) => {
-                in_a_row += 1;
-                tracing::warn!(tenant = %repo.tenant, app = %repo.app, %digest, error = %e,
-                    "the delete of an app image failed: the sweep goes on, and tries it again \
-                     next time");
-                done.failed.insert(digest.clone());
-            }
+            Ok(Err(e)) => Some(e.to_string()),
+            Err(_) => Some("it took longer than the budget of the run".to_owned()),
+        };
+        asked.push((digest.clone(), error.is_some()));
+        if let Some(error) = error {
+            in_a_row += 1;
+            tracing::warn!(tenant = %repo.tenant, app = %repo.app, %digest, %error,
+                "the delete of an app image failed: the sweep goes on, and tries it again \
+                 next time");
+            done.failed.insert(digest.clone());
         }
     }
     if skipped > 0 {
         tracing::warn!(tenant = %repo.tenant, app = %repo.app, failed = done.failed.len(), skipped,
             "the registry failed too many deletes of an app's images in a row, or took too \
              long: the rest wait for the next sweep");
+    }
+    let mut f = failed_before.lock().unwrap_or_else(|e| e.into_inner());
+    for (digest, failed) in asked {
+        if failed {
+            f.insert((repo, digest));
+        } else {
+            f.remove(&(repo, digest));
+        }
+    }
+    if f.len() > FAILED_BEFORE_MAX {
+        f.clear();
     }
     done
 }
@@ -1179,14 +1246,28 @@ pub async fn run_image_sweep_check(f: &dyn crate::runtime::images::ImagesFixture
         "the unneeded image is planned"
     );
     assert_eq!(ripe, &vec![ended]);
-    let done = delete_images(reg, repo, candidates).await;
+    let done = delete_images(
+        reg,
+        repo,
+        candidates,
+        DELETE_BUDGET,
+        &FailedBefore::default(),
+    )
+    .await;
     assert!(done.failed.is_empty(), "a delete of the sweep failed");
     assert_eq!(done.deleted, 1, "one image deleted");
     let (_, candidates, ripe) = plan
         .get(&missing.app)
         .expect("a plan for the missing repository");
     assert_eq!(ripe, &vec![lost]);
-    let done = delete_images(reg, missing, candidates).await;
+    let done = delete_images(
+        reg,
+        missing,
+        candidates,
+        DELETE_BUDGET,
+        &FailedBefore::default(),
+    )
+    .await;
     assert!(
         done.failed.is_empty(),
         "a delete in a repository that does not exist failed"

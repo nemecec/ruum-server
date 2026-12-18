@@ -1215,10 +1215,15 @@ bounds them (backlog T-287, I613-4; design 6, 18). The code is
   output), the other images still go, and the row of the image that stayed is not marked, so the
   next sweep tries again. After 3 failed deletes of one app in a row, or 2 minutes, the rest of
   the app's images wait for the next sweep (the sweep holds the app's live switch; provisional
-  `DELETE_FAILURES_MAX`, `DELETE_BUDGET`). The purge of an app, and the operator's erasure of a
-  deleted tenant, still fail while one of their deletes fails. zot also sends a `Link` header
-  after a full last page: after an empty page the client asks whether the cursor still exists
-  (then the list is whole) or not (then it reads the list again). `run_image_sweep_check` (the sweep's plan and deletes on a test
+  `DELETE_FAILURES_MAX`, `DELETE_BUDGET`). A delete still running at the end of the budget is
+  stopped and counts as failed. Digests whose delete failed in an earlier run of the process go
+  last, so images that the registry refuses for good cannot hold back the app's other images on
+  every run. The purge of an app, and the operator's erasure of a deleted tenant, still fail
+  while one of their deletes fails. Only a repository can be "not there": a catalog that does
+  not answer with success is an error, never an empty registry; a tag list whose later page says
+  the repository is unknown is read again from the start, never taken as whole. zot also sends a
+  `Link` header after a full last page: after an empty page the client asks whether the cursor
+  still exists (then the list is whole) or not (then it reads the list again). `run_image_sweep_check` (the sweep's plan and deletes on a test
   repository: the unneeded image goes, the needed one stays, a digest of a missing repository is
   no error) runs against zot with the staging config in `deploy/staging/tests/registry-e2e.sh`.
 - **Missing rows (a brake).** A repository whose tenant row or app row is missing is not proof

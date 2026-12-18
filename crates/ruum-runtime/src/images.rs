@@ -240,14 +240,18 @@ impl RegistryImages {
     }
 
     /// One page of a list: the names under `key` (`repositories` or `tags`) and whether the
-    /// registry says more follow (a `Link` header with `rel="next"`), or `None` for a `404` (a
-    /// repository that does not exist).
+    /// registry says more follow (a `Link` header with `rel="next"`), or `None` when the
+    /// repository does not exist (a `404`, or a `400 NAME_UNKNOWN`: [`absent`]). Only a list of
+    /// one repository (`scoped`, its tag list) can be absent: any other answer than success of
+    /// the catalog is an error (Kimi review of SWEEP-FIX, round 3, finding 2: a `NAME_UNKNOWN`
+    /// catalog read as empty made the erasure of a deleted tenant a silent no-op).
     async fn page(
         &self,
         what: &str,
         path: &str,
         key: &str,
         last: Option<&str>,
+        scoped: bool,
     ) -> Result<Option<(Vec<String>, bool)>, RuntimeError> {
         let n = self.page.to_string();
         let mut query = vec![("n", n.as_str())];
@@ -259,7 +263,7 @@ impl RegistryImages {
             .await?;
         if !r.status().is_success() {
             let status = r.status();
-            if absent(r).await {
+            if scoped && absent(r).await {
                 return Ok(None);
             }
             return Err(unavailable(what, status));
@@ -288,8 +292,12 @@ impl RegistryImages {
         Ok(Some((names, more)))
     }
 
-    /// Every name of a paged list (`None` for a `404`). A listing is whole or an error, never a
-    /// part (Kimi review of REG-CAP, finding 6): a page that does not move on is an error, and
+    /// Every name of a paged list (`None` when the repository of a tag list does not exist; the
+    /// catalog is never `None`). A listing is whole or an error, never a part (Kimi review of
+    /// REG-CAP, finding 6): a page that does not move on is an error, a later page whose
+    /// repository is gone starts the listing again (Kimi review of SWEEP-FIX, round 3, finding
+    /// 1: the names read so far are no whole list; the next first page tells whether the
+    /// repository is gone), and
     /// an empty page where the registry said more follow (its cursor was deleted meanwhile:
     /// zot needs `last` to exist) starts the listing again, at most [`LIST_RESTARTS`] times.
     /// zot also says more follow after a full last page (measured on v2.1.20, card SWEEP-FIX),
@@ -307,14 +315,21 @@ impl RegistryImages {
         key: &str,
         cursor: Cursor,
     ) -> Result<Option<Vec<String>>, RuntimeError> {
+        let scoped = matches!(cursor, Cursor::Tag(_));
         'listing: for _ in 0..=LIST_RESTARTS {
             let mut all: Vec<String> = Vec::new();
             let mut last: Option<String> = None;
             let mut said_more = false;
             for _ in 0..MAX_PAGES {
-                let Some((page, more)) = self.page(what, path, key, last.as_deref()).await? else {
-                    // The repository went away (its images with it).
-                    return Ok(if all.is_empty() { None } else { Some(all) });
+                let Some((page, more)) =
+                    self.page(what, path, key, last.as_deref(), scoped).await?
+                else {
+                    if last.is_none() {
+                        // The repository does not exist (its images went with it).
+                        return Ok(None);
+                    }
+                    // It went away after the first page: read again from the start.
+                    continue 'listing;
                 };
                 let Some(next) = page.last().cloned() else {
                     if said_more && !self.cursor_exists(cursor, last.as_deref()).await? {
@@ -361,7 +376,10 @@ impl RegistryImages {
                     return Ok(false);
                 }
                 let path = format!("/v2/{last}/tags/list");
-                Ok(self.page("cursor", &path, "tags", None).await?.is_some())
+                Ok(self
+                    .page("cursor", &path, "tags", None, true)
+                    .await?
+                    .is_some())
             }
             Cursor::Tag(repo) => {
                 if !valid_tag(last) {
@@ -497,7 +515,7 @@ impl ImageRegistry for RegistryImages {
                 Cursor::Repository,
             )
             .await?
-            .unwrap_or_default();
+            .ok_or_else(|| unavailable("catalog", "no catalog"))?;
         Ok(names.iter().filter_map(|n| ImageRepo::parse(n)).collect())
     }
 
