@@ -4,7 +4,7 @@
 
 use crate::http::{self, HttpError};
 use crate::protocol::{
-    EXIT_LAUNCH_FAILED, EXIT_NOT_STARTED, Launch, MAX_LAUNCH_BYTES, TokenAnswer,
+    EXIT_LAUNCH_FAILED, EXIT_NOT_STARTED, Launch, MAX_LAUNCH_BYTES, TOKEN_KEY_HEADER, TokenAnswer,
 };
 use crate::redact::{LineRedactor, MAX_KEPT_TOKENS, MAX_SECRET_VALUE_BYTES};
 use nix::sys::signal::{SigSet, Signal, kill};
@@ -105,12 +105,23 @@ fn fetch(
     pin: Option<[u8; 32]>,
     identity_file: &Path,
     path: &str,
+    token_key: Option<&str>,
     deadline: Instant,
 ) -> Result<Vec<u8>, String> {
     let mut wait = Duration::from_millis(200);
+    let header = token_key.map(|k| (TOKEN_KEY_HEADER, k));
     loop {
         let r = identity(identity_file).and_then(|tok| {
-            http::post(base, pin, path, &tok, MAX_LAUNCH_BYTES, HTTP_TIMEOUT).map_err(|e| match e {
+            http::post_with(
+                base,
+                pin,
+                path,
+                &tok,
+                header,
+                MAX_LAUNCH_BYTES,
+                HTTP_TIMEOUT,
+            )
+            .map_err(|e| match e {
                 HttpError::Status(s) if s != 429 && s < 500 => format!("refused: status {s}"),
                 other => format!("retry: {other}"),
             })
@@ -179,6 +190,7 @@ pub fn load(opts: &Options) -> Result<Launch, String> {
                 *pin,
                 identity,
                 "/v1/launch",
+                None,
                 Instant::now() + opts.launch_timeout,
             )?,
             true,
@@ -498,6 +510,10 @@ pub fn supervise(
     ) = (&opts.source, &launch.token)
     {
         let (base, identity, pin) = (*base, identity.clone(), *pin);
+        // The run's token key stays in this (non-dumpable) process only: it goes with each
+        // token request, so only this supervisor gets a new token, and it redacts the token
+        // before the app can read it (card RT-TOKEN).
+        let token_key = launch.token_key.clone();
         let path = opts.token_file.clone();
         let shared = shared.clone();
         let every = launch
@@ -511,12 +527,19 @@ pub fn supervise(
                 let mut current = String::new();
                 loop {
                     std::thread::sleep(every);
-                    let got = fetch(base, pin, &identity, "/v1/token", Instant::now() + every)
-                        .and_then(|raw| {
-                            serde_json::from_slice::<TokenAnswer>(&raw)
-                                .map_err(|_| "the token answer does not parse".to_owned())
-                        })
-                        .and_then(|a| a.check().map(|()| a.token));
+                    let got = fetch(
+                        base,
+                        pin,
+                        &identity,
+                        "/v1/token",
+                        token_key.as_deref(),
+                        Instant::now() + every,
+                    )
+                    .and_then(|raw| {
+                        serde_json::from_slice::<TokenAnswer>(&raw)
+                            .map_err(|_| "the token answer does not parse".to_owned())
+                    })
+                    .and_then(|a| a.check().map(|()| a.token));
                     match got {
                         Ok(t) if t != current => {
                             shared
@@ -718,6 +741,7 @@ mod tests {
             token: None,
             pids_limit: None,
             token_poll_secs: None,
+            token_key: None,
         }
     }
 
@@ -891,6 +915,79 @@ mod tests {
         let err = load(&opts).unwrap_err();
         assert!(err.contains("403"), "{err}");
         server.join().unwrap();
+    }
+
+    /// Card RT-TOKEN (independent Kimi review, finding 1): each token request carries the
+    /// run's token key, which the app never gets; a new token is redacted before it is in the
+    /// token file, so the app prints it only as the redaction marker.
+    #[test]
+    fn the_token_request_carries_the_key_and_a_new_token_is_redacted_first() {
+        use std::net::TcpListener;
+        let d = tmp("token-key");
+        let idf = d.join("id");
+        std::fs::write(&idf, "projected-token\n").unwrap();
+        let l = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = l.local_addr().unwrap();
+        let key = "7e".repeat(32);
+        let tf = d.join("token");
+        let mut first = launch(
+            "while [ \"$(cat \"$SUP_TEST_TOKEN_FILE\")\" != the-renewed-token ]; do sleep 0.1; done; \
+             cat \"$SUP_TEST_TOKEN_FILE\"; echo; env; echo done",
+            &[("SUP_TEST_TOKEN_FILE", &tf.display().to_string())],
+        );
+        first.token = Some("the-first-token".into());
+        first.token_poll_secs = Some(1);
+        first.token_key = Some(key.clone());
+        let renewed = serde_json::to_vec(&TokenAnswer {
+            v: LAUNCH_VERSION,
+            token: "the-renewed-token".into(),
+        })
+        .unwrap();
+        let want = key.clone();
+        let server = std::thread::spawn(move || {
+            let (mut s, _) = l.accept().unwrap();
+            let mut req = Vec::new();
+            let mut buf = [0u8; 1024];
+            while !req.windows(4).any(|w| w == b"\r\n\r\n") {
+                let n = s.read(&mut buf).unwrap();
+                req.extend_from_slice(&buf[..n]);
+            }
+            let req = String::from_utf8(req).unwrap();
+            assert!(req.starts_with("POST /v1/token "), "{req}");
+            assert!(
+                req.contains(&format!("{TOKEN_KEY_HEADER}: {want}\r\n")),
+                "the token request carries the run's key: {req}"
+            );
+            let head = format!(
+                "HTTP/1.1 200 OK\r\ncontent-length: {}\r\n\r\n",
+                renewed.len()
+            );
+            s.write_all(head.as_bytes()).unwrap();
+            s.write_all(&renewed).unwrap();
+        });
+        let opts = Options::new(
+            Source::Http {
+                base: addr,
+                identity: idf,
+                pin: None,
+            },
+            tf.clone(),
+        );
+        // As `load` gives it: the token file holds the launch's token before the app starts.
+        write_token_file(&tf, "the-first-token").unwrap();
+        let (o, e) = (Buf::default(), Buf::default());
+        let code = supervise(&opts, first, Box::new(o.clone()), Box::new(e.clone()));
+        server.join().unwrap();
+        assert_eq!(code, 0, "{}", e.text());
+        let out = o.text();
+        assert!(
+            !out.contains("the-renewed-token") && out.contains("done"),
+            "{out:?}"
+        );
+        assert!(
+            !out.contains(&key),
+            "the app never sees the token key: {out:?}"
+        );
     }
 
     /// A link the app planted at a name the supervisor might use is never followed: the token

@@ -122,10 +122,14 @@ async fn start_listener(slot: Arc<Mutex<Option<Arc<KubeDriver>>>>) -> u16 {
         let Some(d) = slot.lock().unwrap().clone() else {
             return StatusCode::SERVICE_UNAVAILABLE.into_response();
         };
+        let key = headers
+            .get(ruum_supervisor::protocol::TOKEN_KEY_HEADER)
+            .and_then(|v| v.to_str().ok())
+            .map(str::to_owned);
         let r = if launch {
             d.supervisor_launch(&bearer, peer).await
         } else {
-            d.supervisor_token(&bearer, peer).await
+            d.supervisor_token(&bearer, peer, key.as_deref()).await
         };
         match r {
             Ok(body) => {
@@ -1576,12 +1580,16 @@ async fn the_launch_is_once_per_pod_from_its_address_and_audience() {
         "a second launch"
     );
     assert!(
-        d.supervisor_token(&tok, ip).await.is_ok(),
+        d.supervisor_token(&tok, ip, kube_fake::key_for(&tok).as_deref())
+            .await
+            .is_ok(),
         "the token after the launch"
     );
     let elsewhere: std::net::IpAddr = "10.9.9.9".parse().unwrap();
     assert_eq!(
-        d.supervisor_token(&tok, elsewhere).await.unwrap_err(),
+        d.supervisor_token(&tok, elsewhere, kube_fake::key_for(&tok).as_deref())
+            .await
+            .unwrap_err(),
         LaunchRefusal::Forbidden,
         "another address"
     );
@@ -1600,13 +1608,21 @@ async fn the_launch_is_once_per_pod_from_its_address_and_audience() {
             exp: time::OffsetDateTime::now_utc().unix_timestamp() + 600,
         });
         assert_eq!(
-            d.supervisor_token(&bad, ip).await.unwrap_err(),
+            d.supervisor_token(&bad, ip, kube_fake::key_for(&bad).as_deref())
+                .await
+                .unwrap_err(),
             LaunchRefusal::Forbidden,
             "{what}"
         );
     }
     assert_eq!(
-        d.supervisor_token("not-a-token", ip).await.unwrap_err(),
+        d.supervisor_token(
+            "not-a-token",
+            ip,
+            kube_fake::key_for("not-a-token").as_deref()
+        )
+        .await
+        .unwrap_err(),
         LaunchRefusal::Forbidden
     );
 }
@@ -1628,13 +1644,19 @@ async fn a_changed_record_or_a_moved_seal_is_refused() {
     assert_eq!(wait_launched(&w, &pb).await, 200);
     let (ta, ia) = w.pod_token(&pa);
     let (tb, ib) = w.pod_token(&pb);
-    assert!(d.supervisor_token(&ta, ia).await.is_ok());
+    assert!(
+        d.supervisor_token(&ta, ia, kube_fake::key_for(&ta).as_deref())
+            .await
+            .is_ok()
+    );
     w.change_record(sa.id, |r| {
         r["image"] = serde_json::json!("registry.test:5000/ruum/evil/evil@sha256:00")
     })
     .await;
     assert_eq!(
-        d.supervisor_token(&ta, ia).await.unwrap_err(),
+        d.supervisor_token(&ta, ia, kube_fake::key_for(&ta).as_deref())
+            .await
+            .unwrap_err(),
         LaunchRefusal::Forbidden,
         "a changed image"
     );
@@ -1643,7 +1665,9 @@ async fn a_changed_record_or_a_moved_seal_is_refused() {
     w.change_record(sb.id, |r| r["sealed"] = sealed_a["sealed"].clone())
         .await;
     assert_eq!(
-        d.supervisor_token(&tb, ib).await.unwrap_err(),
+        d.supervisor_token(&tb, ib, kube_fake::key_for(&tb).as_deref())
+            .await
+            .unwrap_err(),
         LaunchRefusal::Forbidden,
         "a moved seal"
     );
@@ -1738,7 +1762,7 @@ async fn a_rotation_reseals_and_an_older_seal_is_refused() {
     );
     let (tok, ip) = w.pod_token(&pod_n);
     let answer = d
-        .supervisor_token(&tok, ip)
+        .supervisor_token(&tok, ip, kube_fake::key_for(&tok).as_deref())
         .await
         .expect("the current token");
     let answer: serde_json::Value = serde_json::from_slice(&answer).unwrap();
@@ -1746,7 +1770,9 @@ async fn a_rotation_reseals_and_an_older_seal_is_refused() {
     // The seal of before the rotation, put back (a writer of ConfigMaps): refused.
     w.put_record_data(s.id, before["data"].clone()).await;
     assert_eq!(
-        d.supervisor_token(&tok, ip).await.unwrap_err(),
+        d.supervisor_token(&tok, ip, kube_fake::key_for(&tok).as_deref())
+            .await
+            .unwrap_err(),
         LaunchRefusal::Forbidden
     );
 }
@@ -1778,7 +1804,12 @@ async fn launch_when_ready(
             Err(LaunchRefusal::NotReady) if Instant::now() < deadline => {
                 tokio::time::sleep(Duration::from_millis(50)).await;
             }
-            r => return r,
+            r => {
+                if let Ok(a) = &r {
+                    kube_fake::remember_key(tok, a);
+                }
+                return r;
+            }
         }
     }
 }
@@ -1818,7 +1849,10 @@ async fn a_rotation_that_read_before_a_launch_wrote_reads_again() {
         .expect("the rotation did not end")
         .unwrap()
         .expect("the rotation after a launch in the same process");
-    let answer = d.supervisor_token(&tok, ip).await.expect("the token");
+    let answer = d
+        .supervisor_token(&tok, ip, kube_fake::key_for(&tok).as_deref())
+        .await
+        .expect("the token");
     let answer: serde_json::Value = serde_json::from_slice(&answer).unwrap();
     assert_eq!(answer["token"], serde_json::json!(new));
     d.stop(id.tenant, s.id).await.unwrap();
@@ -2323,7 +2357,9 @@ async fn forged_tokens_cost_no_review_and_reviews_are_bounded() {
         ),
     ] {
         assert_eq!(
-            d.supervisor_token(&bearer, peer).await.unwrap_err(),
+            d.supervisor_token(&bearer, peer, kube_fake::key_for(&bearer).as_deref())
+                .await
+                .unwrap_err(),
             LaunchRefusal::Forbidden,
             "{what}"
         );
@@ -2364,9 +2400,13 @@ async fn forged_tokens_cost_no_review_and_reviews_are_bounded() {
         c.pod_uid = u.clone();
         let calls = w.fake.calls.lock().unwrap().len();
         assert_eq!(
-            d.supervisor_token(&kube_fake::unsigned_token(&c), ip)
-                .await
-                .unwrap_err(),
+            d.supervisor_token(
+                &kube_fake::unsigned_token(&c),
+                ip,
+                kube_fake::key_for(&kube_fake::unsigned_token(&c)).as_deref()
+            )
+            .await
+            .unwrap_err(),
             LaunchRefusal::Forbidden,
             "name {name:?} uid {u:?}"
         );
@@ -2379,9 +2419,13 @@ async fn forged_tokens_cost_no_review_and_reviews_are_bounded() {
     // The ghost claim above put `ip` in its quarantine on `d`: the claims of its own pod now get
     // 429 at once, with no review (Kimi, run 17, third re-check finding 1).
     assert_eq!(
-        d.supervisor_token(&kube_fake::unsigned_token(&good), ip)
-            .await
-            .unwrap_err(),
+        d.supervisor_token(
+            &kube_fake::unsigned_token(&good),
+            ip,
+            kube_fake::key_for(&kube_fake::unsigned_token(&good)).as_deref()
+        )
+        .await
+        .unwrap_err(),
         LaunchRefusal::TooMany
     );
     assert_eq!(
@@ -2404,9 +2448,13 @@ async fn forged_tokens_cost_no_review_and_reviews_are_bounded() {
     let mut answers = Vec::new();
     for _ in 0..6 {
         answers.push(
-            p.supervisor_token(&kube_fake::unsigned_token(&good), ip)
-                .await
-                .unwrap_err(),
+            p.supervisor_token(
+                &kube_fake::unsigned_token(&good),
+                ip,
+                kube_fake::key_for(&kube_fake::unsigned_token(&good)).as_deref(),
+            )
+            .await
+            .unwrap_err(),
         );
     }
     assert_eq!(
@@ -2446,9 +2494,13 @@ async fn forged_tokens_cost_no_review_and_reviews_are_bounded() {
     let mut answers = Vec::new();
     for _ in 0..5 {
         answers.push(
-            g.supervisor_token(&kube_fake::unsigned_token(&good), ip)
-                .await
-                .unwrap_err(),
+            g.supervisor_token(
+                &kube_fake::unsigned_token(&good),
+                ip,
+                kube_fake::key_for(&kube_fake::unsigned_token(&good)).as_deref(),
+            )
+            .await
+            .unwrap_err(),
         );
     }
     assert!(
@@ -2505,7 +2557,10 @@ async fn one_tenant_cannot_spend_every_tenants_reviews() {
         // the bound answers 503.
         let mut answers = Vec::new();
         for _ in 0..8 {
-            let a = g.supervisor_token(&flood, flood_ip).await.unwrap_err();
+            let a = g
+                .supervisor_token(&flood, flood_ip, kube_fake::key_for(&flood).as_deref())
+                .await
+                .unwrap_err();
             answers.push(a);
             if a == LaunchRefusal::NotReady {
                 break;
@@ -2517,7 +2572,10 @@ async fn one_tenant_cannot_spend_every_tenants_reviews() {
             "share {share}: no bound: {answers:?}"
         );
         let before = w.fake.token_reviews();
-        let a = g.supervisor_token(&other, other_ip).await.unwrap_err();
+        let a = g
+            .supervisor_token(&other, other_ip, kube_fake::key_for(&other).as_deref())
+            .await
+            .unwrap_err();
         if other_reviewed {
             assert_eq!(
                 (a, w.fake.token_reviews() - before),
@@ -2547,19 +2605,25 @@ async fn one_tenant_cannot_spend_every_tenants_reviews() {
         Arc::new(ruum_runtime::kube::ledger::MemoryLedger::new()),
     );
     assert_eq!(
-        g.supervisor_token(&flood, flood_ip).await.unwrap_err(),
+        g.supervisor_token(&flood, flood_ip, kube_fake::key_for(&flood).as_deref())
+            .await
+            .unwrap_err(),
         LaunchRefusal::Forbidden
     );
     for _ in 0..5 {
         assert_eq!(
-            g.supervisor_token(&flood, flood_ip).await.unwrap_err(),
+            g.supervisor_token(&flood, flood_ip, kube_fake::key_for(&flood).as_deref())
+                .await
+                .unwrap_err(),
             LaunchRefusal::NotReady,
             "a refused request spent the peer's allowance"
         );
     }
     tokio::time::sleep(Duration::from_millis(1100)).await;
     assert_eq!(
-        g.supervisor_token(&flood, flood_ip).await.unwrap_err(),
+        g.supervisor_token(&flood, flood_ip, kube_fake::key_for(&flood).as_deref())
+            .await
+            .unwrap_err(),
         LaunchRefusal::Forbidden,
         "the second review of the peer's two was not made"
     );
@@ -2617,7 +2681,9 @@ async fn one_tenant_cannot_spend_every_tenants_requests() {
         // The flood: the first tenant's valid token, until the bound answers 503.
         let mut answers = Vec::new();
         for _ in 0..10 {
-            let a = g.supervisor_token(&flood, flood_ip).await;
+            let a = g
+                .supervisor_token(&flood, flood_ip, kube_fake::key_for(&flood).as_deref())
+                .await;
             let stop = a == Err(LaunchRefusal::NotReady);
             answers.push(a.map(|_| ()));
             if stop {
@@ -2637,7 +2703,9 @@ async fn one_tenant_cannot_spend_every_tenants_requests() {
             // A forged token from the flooding pod's address: refused before any pod read.
             let before = pod_reads();
             assert_eq!(
-                g.supervisor_token(&forged, flood_ip).await.unwrap_err(),
+                g.supervisor_token(&forged, flood_ip, kube_fake::key_for(&forged).as_deref())
+                    .await
+                    .unwrap_err(),
                 LaunchRefusal::NotReady,
                 "a forged token past the tenant's share"
             );
@@ -2647,7 +2715,9 @@ async fn one_tenant_cannot_spend_every_tenants_requests() {
                 "a forged token past the share read the pod"
             );
         }
-        let a = g.supervisor_token(&other, other_ip).await;
+        let a = g
+            .supervisor_token(&other, other_ip, kube_fake::key_for(&other).as_deref())
+            .await;
         if other_answered {
             assert!(
                 a.is_ok(),
@@ -2724,7 +2794,11 @@ async fn requests_that_reveal_no_tenant_spend_no_other_tenants_share() {
     let before = pod_reads();
     let mut answers = Vec::new();
     for _ in 0..5 {
-        answers.push(g.supervisor_token(&ghost, a_ip).await.map(|_| ()));
+        answers.push(
+            g.supervisor_token(&ghost, a_ip, kube_fake::key_for(&ghost).as_deref())
+                .await
+                .map(|_| ()),
+        );
     }
     assert_eq!(
         answers,
@@ -2739,7 +2813,9 @@ async fn requests_that_reveal_no_tenant_spend_no_other_tenants_share() {
     );
     assert_eq!(pod_reads() - before, 1, "a held address read pods");
     assert!(
-        g.supervisor_token(&b_tok, b_ip).await.is_ok(),
+        g.supervisor_token(&b_tok, b_ip, kube_fake::key_for(&b_tok).as_deref())
+            .await
+            .is_ok(),
         "the other tenant was refused"
     );
     // 2. Addresses of no pod spend their whole share; the known tenants' bound stays.
@@ -2748,7 +2824,11 @@ async fn requests_that_reveal_no_tenant_spend_no_other_tenants_share() {
     let mut answers = Vec::new();
     for i in 1..=7 {
         let ip: std::net::IpAddr = format!("10.123.0.{i}").parse().unwrap();
-        answers.push(g.supervisor_token(&ghost, ip).await.map(|_| ()));
+        answers.push(
+            g.supervisor_token(&ghost, ip, kube_fake::key_for(&ghost).as_deref())
+                .await
+                .map(|_| ()),
+        );
     }
     assert_eq!(
         answers
@@ -2759,7 +2839,9 @@ async fn requests_that_reveal_no_tenant_spend_no_other_tenants_share() {
     );
     assert_eq!(answers.last(), Some(&Err(LaunchRefusal::NotReady)));
     assert!(
-        g.supervisor_token(&b_tok, b_ip).await.is_ok(),
+        g.supervisor_token(&b_tok, b_ip, kube_fake::key_for(&b_tok).as_deref())
+            .await
+            .is_ok(),
         "unknown addresses spent a known tenant's capacity"
     );
     // 3. The first tenant spends its share, its pod goes, and the second tenant's pod gets its
@@ -2768,7 +2850,10 @@ async fn requests_that_reveal_no_tenant_spend_no_other_tenants_share() {
     g.sweep().await;
     let mut answers = Vec::new();
     for _ in 0..6 {
-        let a = g.supervisor_token(&a_tok, a_ip).await.map(|_| ());
+        let a = g
+            .supervisor_token(&a_tok, a_ip, kube_fake::key_for(&a_tok).as_deref())
+            .await
+            .map(|_| ());
         let stop = a == Err(LaunchRefusal::NotReady);
         answers.push(a);
         if stop {
@@ -2782,14 +2867,18 @@ async fn requests_that_reveal_no_tenant_spend_no_other_tenants_share() {
         st["podIP"] = serde_json::json!(moved);
         st["podIPs"] = serde_json::json!([{ "ip": moved }]);
     });
-    let a = g.supervisor_token(&b_tok, a_ip).await;
+    let a = g
+        .supervisor_token(&b_tok, a_ip, kube_fake::key_for(&b_tok).as_deref())
+        .await;
     assert!(
         a.is_ok(),
         "a reused address was charged to its former tenant: {:?}",
         a.err()
     );
     g.sweep().await;
-    let a = g.supervisor_token(&b_tok, a_ip).await;
+    let a = g
+        .supervisor_token(&b_tok, a_ip, kube_fake::key_for(&b_tok).as_deref())
+        .await;
     assert!(a.is_ok(), "after the sweep: {:?}", a.err());
 }
 
@@ -3645,7 +3734,10 @@ async fn a_run_woken_long_after_the_start_gets_a_fresh_token() {
         "the replaced tokens are redacted"
     );
     // The seal holds it: the run's token request answers the same token (not due).
-    let again = d.supervisor_token(&tok, ip).await.expect("the token");
+    let again = d
+        .supervisor_token(&tok, ip, kube_fake::key_for(&tok).as_deref())
+        .await
+        .expect("the token");
     assert_eq!(token_of(&again), token);
     assert_eq!(tokens.minted().len(), 2);
     d.stop(id.tenant, s.id).await.unwrap();
@@ -3671,7 +3763,10 @@ async fn a_sandbox_older_than_the_token_life_keeps_a_valid_token() {
     for step in [0i64, 1, 9, 10, 11, 19, 20, 21, 29, 30, 31, 39, 40] {
         let now = start + step * 30_000;
         clock.store(now, Ordering::SeqCst);
-        let answer = d.supervisor_token(&tok, ip).await.expect("the token");
+        let answer = d
+            .supervisor_token(&tok, ip, kube_fake::key_for(&tok).as_deref())
+            .await
+            .expect("the token");
         let token = token_of(&answer);
         let made = ruum_core::runtime::run_tokens::TestRunTokens::made_ms(&token)
             .expect("a token of the source");
@@ -3693,7 +3788,9 @@ async fn a_sandbox_older_than_the_token_life_keeps_a_valid_token() {
 
 /// Card RT-TOKEN, the bound: a run of a deployment that no longer serves gets no new token (it
 /// keeps the old one until it expires), a failing source answers the sealed token, and a
-/// stopped run gets no token at all.
+/// stopped run gets no token at all. After a failed or empty ask, the requests of the next 30 s
+/// answer the sealed token without asking the source (review of RT-TOKEN, required change 2:
+/// the supervisor and the app could otherwise turn every request into store reads).
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_stopped_run_or_a_retired_deployment_gets_no_new_token() {
     let w = world(false).await;
@@ -3704,36 +3801,278 @@ async fn a_stopped_run_or_a_retired_deployment_gets_no_new_token() {
     let pod_n = ruum_runtime::kube::pod_name(s.id, 1);
     assert_eq!(wait_launched(&w, &pod_n).await, 200);
     let (tok, ip) = w.pod_token(&pod_n);
-    let launched = token_of(&d.supervisor_token(&tok, ip).await.unwrap());
+    let key = kube_fake::key_for(&tok);
+    assert!(key.is_some(), "the launch gave the supervisor a token key");
+    let ask = || async { d.supervisor_token(&tok, ip, key.as_deref()).await };
+    let asked = || tokens.asked.load(Ordering::SeqCst);
+    let launched = token_of(&ask().await.unwrap());
     assert_eq!(tokens.minted(), vec![launched.clone()]);
-    // Due, but the source fails: the sealed token, and the next request tries again.
+    // Due, but the source fails: the sealed token.
     clock.fetch_add(6 * 60 * 1000, Ordering::SeqCst);
     tokens.failing.store(true, Ordering::SeqCst);
-    assert_eq!(
-        token_of(&d.supervisor_token(&tok, ip).await.unwrap()),
-        launched
-    );
+    let n = asked();
+    assert_eq!(token_of(&ask().await.unwrap()), launched);
+    assert_eq!(asked(), n + 1);
     tokens.failing.store(false, Ordering::SeqCst);
-    // Due, but the deployment no longer serves: no new token.
+    // Within 30 s: no new ask of the source.
+    clock.fetch_add(29 * 1000, Ordering::SeqCst);
+    assert_eq!(token_of(&ask().await.unwrap()), launched);
+    assert_eq!(asked(), n + 1, "the source was asked again within 30 s");
+    // Due, but the deployment no longer serves: no new token, and again no ask for 30 s.
+    clock.fetch_add(2 * 1000, Ordering::SeqCst);
     tokens.serving.store(false, Ordering::SeqCst);
+    assert_eq!(token_of(&ask().await.unwrap()), launched);
+    assert_eq!(asked(), n + 2);
+    for _ in 0..3 {
+        assert_eq!(token_of(&ask().await.unwrap()), launched);
+    }
+    clock.fetch_add(29 * 1000, Ordering::SeqCst);
+    assert_eq!(token_of(&ask().await.unwrap()), launched);
     assert_eq!(
-        token_of(&d.supervisor_token(&tok, ip).await.unwrap()),
-        launched
+        asked(),
+        n + 2,
+        "a retired deployment's run asked the source within 30 s"
     );
     assert_eq!(tokens.minted().len(), 1);
-    // Serving again: renewed.
+    // Serving again, 30 s later: renewed.
+    clock.fetch_add(2 * 1000, Ordering::SeqCst);
     tokens.serving.store(true, Ordering::SeqCst);
-    let renewed = token_of(&d.supervisor_token(&tok, ip).await.unwrap());
+    let renewed = token_of(&ask().await.unwrap());
     assert_ne!(renewed, launched);
     assert_eq!(tokens.minted().len(), 2);
     // Stopped: its pod asks no more, and is refused.
     d.stop(id.tenant, s.id).await.unwrap();
     clock.fetch_add(6 * 60 * 1000, Ordering::SeqCst);
-    assert_eq!(
-        d.supervisor_token(&tok, ip).await.unwrap_err(),
-        LaunchRefusal::Forbidden
-    );
+    assert_eq!(ask().await.unwrap_err(), LaunchRefusal::Forbidden);
     assert_eq!(tokens.minted().len(), 2, "a stopped run renews nothing");
+}
+
+/// Independent Kimi review of RT-TOKEN, finding 1: the app can present its pod's projected
+/// token too, but a token request without the run's token key (only the supervisor holds it)
+/// gets nothing, so it can never fetch a new token before its supervisor redacts it. A wrong
+/// key is refused the same way, and the app's request does not renew either.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_token_request_without_the_supervisors_key_is_refused() {
+    let w = world(false).await;
+    let d = w.quiet_driver();
+    let (clock, tokens) = run_tokens(&d);
+    let id = identity();
+    let s = d.start(w.service(id, None)).await.unwrap();
+    let pod_n = ruum_runtime::kube::pod_name(s.id, 1);
+    assert_eq!(wait_launched(&w, &pod_n).await, 200);
+    let (tok, ip) = w.pod_token(&pod_n);
+    let key = kube_fake::key_for(&tok).expect("the supervisor's token key");
+    let launched = token_of(&d.supervisor_token(&tok, ip, Some(&key)).await.unwrap());
+    clock.fetch_add(6 * 60 * 1000, Ordering::SeqCst);
+    let wrong = "0".repeat(64);
+    for bad in [
+        None,
+        Some(wrong.as_str()),
+        Some("not-a-key"),
+        Some(&key[..63]),
+    ] {
+        assert_eq!(
+            d.supervisor_token(&tok, ip, bad).await.unwrap_err(),
+            LaunchRefusal::Forbidden,
+            "a token request without the run's key"
+        );
+    }
+    assert_eq!(tokens.minted(), vec![launched.clone()], "the app renewed");
+    let renewed = token_of(&d.supervisor_token(&tok, ip, Some(&key)).await.unwrap());
+    assert_ne!(renewed, launched);
+    let raw = w.fake.raw_log(NS, &pod_n);
+    assert!(!raw.contains(&key), "the key reached the pod's log");
+    d.stop(id.tenant, s.id).await.unwrap();
+}
+
+/// Independent Kimi review of RT-TOKEN, finding 5: a request that waited for the rotation lock
+/// while another request renewed, and then finds the run stopped, gets no token (not the
+/// winner's new one).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_request_that_waited_gets_no_token_of_a_stopped_run() {
+    let w = world(false).await;
+    let a = w.quiet_driver();
+    let (clock, tokens) = run_tokens(&a);
+    let id = identity();
+    let s = a.start(w.service(id, None)).await.unwrap();
+    let pod_n = ruum_runtime::kube::pod_name(s.id, 1);
+    assert_eq!(wait_launched(&w, &pod_n).await, 200);
+    let b = w.quiet_driver();
+    share_run_tokens(&b, &clock, &tokens);
+    let (tok, ip) = w.pod_token(&pod_n);
+    let key = kube_fake::key_for(&tok).expect("the supervisor's token key");
+    let launched = token_of(&a.supervisor_token(&tok, ip, Some(&key)).await.unwrap());
+    // Two intervals old: the other process may renew too.
+    clock.fetch_add(11 * 60 * 1000, Ordering::SeqCst);
+    // The first request on the follower holds the rotation lock (its source waits) ...
+    tokens.hold_next.store(true, Ordering::SeqCst);
+    let first = {
+        let (a, tok, key) = (a.clone(), tok.clone(), key.clone());
+        tokio::spawn(async move { a.supervisor_token(&tok, ip, Some(&key)).await })
+    };
+    while tokens.asked.load(Ordering::SeqCst) < 2 {
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    // ... the second passed its checks and waits for the lock ...
+    let second = {
+        let (a, tok, key) = (a.clone(), tok.clone(), key.clone());
+        tokio::spawn(async move { a.supervisor_token(&tok, ip, Some(&key)).await })
+    };
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    // ... another process renews (the winner), then the run is stopped.
+    let winner = token_of(&b.supervisor_token(&tok, ip, Some(&key)).await.unwrap());
+    assert_ne!(winner, launched);
+    a.stop(id.tenant, s.id).await.unwrap();
+    tokens.release.notify_one();
+    let first = first.await.unwrap();
+    let second = second.await.unwrap();
+    for (what, r) in [("the first", first), ("the second", second)] {
+        if let Ok(answer) = r {
+            assert_ne!(
+                token_of(&answer),
+                winner,
+                "{what} request of a stopped run got the new token"
+            );
+        }
+    }
+}
+
+/// Independent Kimi review of RT-TOKEN, findings 2 and 4: quick wakes keep a token made less
+/// than two minutes before (each launch still asks the source), so the tokens that are still
+/// valid never pass the kept tokens; and a wake of a deployment that no longer serves gets no
+/// launch at all.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn quick_wakes_keep_the_fresh_token_and_a_retired_deployment_starts_no_run() {
+    let w = world(false).await;
+    let d = w.driver(Arc::new(MemoryUsage::new()));
+    let (clock, tokens) = run_tokens(&d);
+    let id = identity();
+    let spec = w.service(id, Some(Duration::from_secs(1)));
+    let stored = spec.workload_token.expose().to_owned();
+    let s = d.start(spec).await.unwrap();
+    assert_eq!(
+        wait_launched(&w, &ruum_runtime::kube::pod_name(s.id, 1)).await,
+        200
+    );
+    let first = tokens.minted();
+    assert_eq!(first.len(), 1);
+    let given = [stored, first[0].clone()];
+    // Three wakes, 30 s apart: each asks the source, each keeps the first run's token. The
+    // woken pod's supervisor (the fake kubelet's) takes the launch.
+    let (wr, sid) = (&w, s.id);
+    let mut run = 1;
+    let mut wake = {
+        let (d, tokens) = (d.clone(), tokens.clone());
+        move |serving: bool| {
+            run += 1;
+            let (d, tokens) = (d.clone(), tokens.clone());
+            let pod_n = ruum_runtime::kube::pod_name(sid, run);
+            async move {
+                wait_state(&d, id.tenant, sid, |x| {
+                    matches!(x, InstanceState::ScaledToZero | InstanceState::Exited(_))
+                })
+                .await;
+                tokens.serving.store(serving, Ordering::SeqCst);
+                d.wake(id.tenant, sid).await.unwrap();
+                let code = wait_launched(wr, &pod_n).await;
+                tokens.serving.store(true, Ordering::SeqCst);
+                let answer = kube_fake::launch_answer(&wr.pod_token(&pod_n).0);
+                (code, answer)
+            }
+        }
+    };
+    for _ in 0..3 {
+        clock.fetch_add(30 * 1000, Ordering::SeqCst);
+        let n = tokens.asked.load(Ordering::SeqCst);
+        let (code, answer) = wake(true).await;
+        assert_eq!(code, 200);
+        assert_eq!(
+            tokens.asked.load(Ordering::SeqCst),
+            n + 1,
+            "each launch asks"
+        );
+        assert_eq!(
+            token_of(&answer.expect("the launch answer")),
+            first[0],
+            "a fresh token stays"
+        );
+    }
+    // Three minutes on: a new token, and every token given before is redacted.
+    clock.fetch_add(3 * 60 * 1000, Ordering::SeqCst);
+    let (code, answer) = wake(true).await;
+    assert_eq!(code, 200);
+    let answer = answer.expect("the launch answer");
+    let fresh = token_of(&answer);
+    assert_ne!(fresh, first[0]);
+    let v: serde_json::Value = serde_json::from_slice(&answer).unwrap();
+    let redact: Vec<String> = serde_json::from_value(v["redact"].clone()).unwrap();
+    for t in &given {
+        assert!(redact.contains(t), "a token given before is not redacted");
+    }
+    // A deployment that no longer serves: its woken pod gets no launch data.
+    clock.fetch_add(3 * 60 * 1000, Ordering::SeqCst);
+    let n = tokens.minted().len();
+    let (code, answer) = wake(false).await;
+    assert_eq!(code, 403, "a launch of a deployment that no longer serves");
+    assert!(answer.is_none());
+    assert_eq!(tokens.minted().len(), n);
+    d.stop(id.tenant, s.id).await.unwrap();
+}
+
+/// Review of RT-TOKEN, required change 1: the server's own log redaction knows every renewed
+/// token before a line can carry it. (a) The process that follows the run's log renews: it
+/// redacts the new token before the answer. (b) Another process renews (two intervals old): the
+/// follower learns the token at its next sweep. A line that holds the token past the
+/// supervisor (a value it did not know) is redacted in `logs`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_renewed_token_is_redacted_in_the_followed_log() {
+    let w = world(false).await;
+    let a = w.quiet_driver();
+    let (clock, tokens) = run_tokens(&a);
+    let id = identity();
+    let s = a.start(w.service(id, None)).await.unwrap();
+    let pod_n = ruum_runtime::kube::pod_name(s.id, 1);
+    assert_eq!(wait_launched(&w, &pod_n).await, 200);
+    let b = w.quiet_driver();
+    share_run_tokens(&b, &clock, &tokens);
+    let (tok, ip) = w.pod_token(&pod_n);
+    let key = kube_fake::key_for(&tok).expect("the supervisor's token key");
+    // The line `marker <token>` reaches `logs` with the token redacted.
+    let leak_and_check = |marker: &'static str, token: String| {
+        let (w, a, pod_n) = (&w, a.clone(), pod_n.clone());
+        async move {
+            w.fake
+                .write_past_supervisor(NS, &pod_n, &format!("{marker} {token}"));
+            let deadline = Instant::now() + Duration::from_secs(10);
+            loop {
+                let logs = a.logs(id.tenant, s.id, None, 1000).await.unwrap();
+                assert!(
+                    logs.iter().all(|l| !l.text.contains(&token)),
+                    "{marker}: a renewed token in the followed log"
+                );
+                if logs.iter().any(|l| l.text.starts_with(marker)) {
+                    return;
+                }
+                assert!(
+                    Instant::now() < deadline,
+                    "{marker}: the line did not arrive"
+                );
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        }
+    };
+    // (a) The follower renews.
+    clock.fetch_add(6 * 60 * 1000, Ordering::SeqCst);
+    let renewed = token_of(&a.supervisor_token(&tok, ip, Some(&key)).await.unwrap());
+    assert_eq!(tokens.minted().len(), 2, "the follower renewed");
+    leak_and_check("follower-renewal", renewed).await;
+    // (b) Another process renews; the follower's next sweep learns the token.
+    clock.fetch_add(11 * 60 * 1000, Ordering::SeqCst);
+    let late = token_of(&b.supervisor_token(&tok, ip, Some(&key)).await.unwrap());
+    assert_eq!(tokens.minted().len(), 3, "the other process renewed");
+    a.sweep().await;
+    leak_and_check("other-renewal", late).await;
+    a.stop(id.tenant, s.id).await.unwrap();
 }
 
 /// Card RT-TOKEN: a launch whose token cannot be made waits (`503`, the supervisor asks
@@ -3794,23 +4133,43 @@ async fn the_follower_renews_and_another_process_only_late() {
     let b = w.quiet_driver();
     share_run_tokens(&b, &clock, &tokens);
     let (tok, ip) = w.pod_token(&pod_n);
-    let launched = token_of(&a.supervisor_token(&tok, ip).await.unwrap());
+    let launched = token_of(
+        &a.supervisor_token(&tok, ip, kube_fake::key_for(&tok).as_deref())
+            .await
+            .unwrap(),
+    );
     // Due (6 minutes): the other process answers the sealed token, the follower renews.
     clock.fetch_add(6 * 60 * 1000, Ordering::SeqCst);
     assert_eq!(
-        token_of(&b.supervisor_token(&tok, ip).await.unwrap()),
+        token_of(
+            &b.supervisor_token(&tok, ip, kube_fake::key_for(&tok).as_deref())
+                .await
+                .unwrap()
+        ),
         launched
     );
     assert_eq!(tokens.minted().len(), 1);
-    let renewed = token_of(&a.supervisor_token(&tok, ip).await.unwrap());
+    let renewed = token_of(
+        &a.supervisor_token(&tok, ip, kube_fake::key_for(&tok).as_deref())
+            .await
+            .unwrap(),
+    );
     assert_ne!(renewed, launched);
     assert_eq!(
-        token_of(&b.supervisor_token(&tok, ip).await.unwrap()),
+        token_of(
+            &b.supervisor_token(&tok, ip, kube_fake::key_for(&tok).as_deref())
+                .await
+                .unwrap()
+        ),
         renewed
     );
     // Two intervals old (the follower missed it, or there is none): the other process renews.
     clock.fetch_add(11 * 60 * 1000, Ordering::SeqCst);
-    let late = token_of(&b.supervisor_token(&tok, ip).await.unwrap());
+    let late = token_of(
+        &b.supervisor_token(&tok, ip, kube_fake::key_for(&tok).as_deref())
+            .await
+            .unwrap(),
+    );
     assert_ne!(late, renewed);
     assert_eq!(tokens.minted().len(), 3);
     // Eight requests at once on each process, both processes together (two intervals old, so
@@ -3824,7 +4183,11 @@ async fn the_follower_renews_and_another_process_only_late() {
             let (d, tok, start) = (d.clone(), tok.clone(), start.clone());
             tasks.push(tokio::spawn(async move {
                 start.wait().await;
-                token_of(&d.supervisor_token(&tok, ip).await.unwrap())
+                token_of(
+                    &d.supervisor_token(&tok, ip, kube_fake::key_for(&tok).as_deref())
+                        .await
+                        .unwrap(),
+                )
             }));
         }
     }
@@ -3832,7 +4195,11 @@ async fn the_follower_renews_and_another_process_only_late() {
     for t in tasks {
         answers.push(t.await.unwrap());
     }
-    let current = token_of(&a.supervisor_token(&tok, ip).await.unwrap());
+    let current = token_of(
+        &a.supervisor_token(&tok, ip, kube_fake::key_for(&tok).as_deref())
+            .await
+            .unwrap(),
+    );
     let minted = tokens.minted();
     assert!(minted.len() > n, "nothing renewed");
     assert!(minted[n..].contains(&current), "the seal keeps a new token");
@@ -3882,7 +4249,11 @@ async fn a_sandbox_older_than_the_token_life_passes_the_runtime_api_check() {
     let until = Instant::now() + Duration::from_secs(8);
     let mut distinct: Vec<String> = Vec::new();
     while Instant::now() < until {
-        let token = token_of(&d.supervisor_token(&tok, ip).await.expect("the token"));
+        let token = token_of(
+            &d.supervisor_token(&tok, ip, kube_fake::key_for(&tok).as_deref())
+                .await
+                .expect("the token"),
+        );
         let cred = issuer
             .verify(&token, false)
             .unwrap_or_else(|e| panic!("the runtime API refuses the token: {e:?}"));

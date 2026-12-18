@@ -159,15 +159,20 @@ they run with plain Docker; without an engine they fail when `CI` is set.
   app's processes one by one: below about 64 the sandbox does not start.
 - The token file is rewritten in place (the same inode, which the bind mount pins); a read at the
   same moment can see a partial token. Apps read it again on an authentication failure.
-- With a token source (`DockerDriver::set_run_tokens`, card RT-TOKEN), a wake writes a token made
-  at the wake before the container starts again, and a running service gets a new token once its
-  token is `token_renew_after` old (5 minutes). A run that scaled to zero, ended or is being
-  stopped gets none, and the source gives none for a deployment that no longer serves. The
+- With a token source (`DockerDriver::set_run_tokens`, card RT-TOKEN), the first start and each
+  wake write a token made then before the container starts, and a running service gets a new
+  token once its token is `token_renew_after` old (5 minutes). A run that scaled to zero, ended
+  or is being stopped gets none, and the source gives none for a deployment that no longer
+  serves: such a deployment starts no run. The
   Kubernetes driver (`KubeDriver::set_run_tokens`) makes the token at each launch (on any server
   process) and renews it when the sandbox supervisor asks for the current token (every 30 s): the
   process that follows the run's log renews once the token is `token_renew_after` old (it redacts
   the new token first); another process only once it is twice that old (no follower renewed it,
   for example after a release), and the follower, if any, learns that token at its next sweep.
+  Only a token request with the run's token key (from the launch answer, held by the supervisor)
+  gets a token. After a failed or empty renewal, the requests of the next 30 s do not ask the
+  source again. On both drivers a run start keeps a token made less than 2 minutes before
+  (`run_tokens::FRESH_FOR`), so quick wakes never push a valid token out of the 16 kept tokens.
 - The sandbox finds the shared containers by `/etc/hosts` (`ExtraHosts`: alias and the address
   the engine gave on the app network), not by Docker's embedded DNS: under runsc the sandbox
   cannot reach 127.0.0.11, so there an app resolves no other name (under runc the embedded DNS

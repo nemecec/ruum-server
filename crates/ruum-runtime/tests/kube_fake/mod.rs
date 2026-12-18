@@ -117,6 +117,55 @@ pub struct Issued {
     pub exp: i64,
 }
 
+/// The token keys of the launches (card RT-TOKEN), by pod uid: what each pod's supervisor holds
+/// (the fake supervisor's, and the tests' own launches through [`remember_key`]).
+static TOKEN_KEYS: std::sync::LazyLock<Mutex<HashMap<String, String>>> =
+    std::sync::LazyLock::new(|| Mutex::new(HashMap::new()));
+/// The launch answers the fake supervisor got, by pod uid.
+static LAUNCH_ANSWERS: std::sync::LazyLock<Mutex<HashMap<String, Vec<u8>>>> =
+    std::sync::LazyLock::new(|| Mutex::new(HashMap::new()));
+
+/// The pod uid that a projected token of the fake names (`None` for another token).
+pub fn pod_uid_of(bearer: &str) -> Option<String> {
+    use base64::Engine;
+    let claims = bearer.split('.').nth(1)?;
+    let raw = base64::engine::general_purpose::URL_SAFE_NO_PAD
+        .decode(claims)
+        .ok()?;
+    let v: Value = serde_json::from_slice(&raw).ok()?;
+    v.pointer("/kubernetes.io/pod/uid")?
+        .as_str()
+        .map(str::to_owned)
+}
+
+/// Keeps the token key of a launch answer for the pod of `bearer` (the supervisor's memory).
+pub fn remember_key(bearer: &str, answer: &[u8]) {
+    let key = serde_json::from_slice::<Value>(answer)
+        .ok()
+        .and_then(|v| v["token_key"].as_str().map(str::to_owned));
+    if let (Some(uid), Some(key)) = (pod_uid_of(bearer), key) {
+        TOKEN_KEYS.lock().unwrap().insert(uid, key);
+    }
+}
+
+/// The launch answer the fake supervisor of the pod of `bearer` got, if it launched.
+pub fn launch_answer(bearer: &str) -> Option<Vec<u8>> {
+    LAUNCH_ANSWERS
+        .lock()
+        .unwrap()
+        .get(&pod_uid_of(bearer)?)
+        .cloned()
+}
+
+/// The token key the supervisor of the pod of `bearer` holds, if it launched.
+pub fn key_for(bearer: &str) -> Option<String> {
+    TOKEN_KEYS
+        .lock()
+        .unwrap()
+        .get(&pod_uid_of(bearer)?)
+        .cloned()
+}
+
 /// A token with the claims of `i` that the fake did not issue (its review answers "not
 /// authenticated"): what a sandbox can write by itself, since it knows its own pod.
 pub fn unsigned_token(i: &Issued) -> String {
@@ -499,6 +548,18 @@ impl Fake {
             .iter()
             .map(|(_, b)| String::from_utf8_lossy(b).into_owned())
             .collect()
+    }
+
+    /// Writes `line` to a pod's log as if it passed its supervisor unredacted (a value the
+    /// supervisor did not know): what the server's own log redaction must catch (review of
+    /// RT-TOKEN, required change 1).
+    pub fn write_past_supervisor(&self, ns: &str, name: &str, line: &str) {
+        let o = self.objs.lock().unwrap();
+        let p = o
+            .pods
+            .get(&(ns.to_owned(), name.to_owned()))
+            .expect("the pod");
+        p.log.push(1, format!("{line}\n").into_bytes());
     }
 
     /// Moves the start of a pod's app container `secs` into the past (as the kubelet reports it).
@@ -1468,6 +1529,8 @@ struct Sup {
     url: String,
     bearer: String,
     peer: String,
+    /// The run's token key (card RT-TOKEN), sent with each token request.
+    token_key: Option<String>,
 }
 
 impl Sup {
@@ -1508,12 +1571,14 @@ impl Sup {
 
     /// The current token from `/v1/token`, redacted before it is used (as the supervisor).
     async fn refresh(&mut self) {
-        let r = reqwest::Client::new()
+        let mut req = reqwest::Client::new()
             .post(format!("{}/v1/token", self.url))
             .bearer_auth(&self.bearer)
-            .header("x-fake-peer", &self.peer)
-            .send()
-            .await;
+            .header("x-fake-peer", &self.peer);
+        if let Some(k) = &self.token_key {
+            req = req.header(ruum_supervisor::protocol::TOKEN_KEY_HEADER, k);
+        }
+        let r = req.send().await;
         if let Ok(r) = r
             && r.status() == StatusCode::OK
             && let Ok(a) = r.json::<TokenAnswer>().await
@@ -1719,6 +1784,12 @@ async fn kubelet(f: Arc<Fake>, key: (String, String), log: Arc<LogBuf>) {
             break (code, body);
         };
         f.launches.lock().unwrap().push((key.1.clone(), code));
+        if code == 200 {
+            remember_key(&bearer, &body);
+            if let Some(uid) = pod_uid_of(&bearer) {
+                LAUNCH_ANSWERS.lock().unwrap().insert(uid, body.to_vec());
+            }
+        }
         let launch = match ruum_supervisor::run::parse_launch(&body, true) {
             Ok(l) if code == 200 => l,
             _ => {
@@ -1755,6 +1826,7 @@ async fn kubelet(f: Arc<Fake>, key: (String, String), log: Arc<LogBuf>) {
             url,
             bearer,
             peer: ip.clone(),
+            token_key: launch.token_key.clone(),
         };
         (Some(sup), launch.argv[1..].to_vec())
     } else {

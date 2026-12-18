@@ -267,7 +267,18 @@ async fn token(
     headers: HeaderMap,
 ) -> Response {
     let t = bearer(&headers);
-    answer(tokio::time::timeout(REQUEST_TIMEOUT, d.supervisor_token(&t, peer.ip())).await)
+    // The run's token key (card RT-TOKEN): only the supervisor holds it.
+    let key = headers
+        .get(ruum_runtime::kube::TOKEN_KEY_HEADER)
+        .and_then(|v| v.to_str().ok())
+        .map(str::to_owned);
+    answer(
+        tokio::time::timeout(
+            REQUEST_TIMEOUT,
+            d.supervisor_token(&t, peer.ip(), key.as_deref()),
+        )
+        .await,
+    )
 }
 
 #[cfg(test)]

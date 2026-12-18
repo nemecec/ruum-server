@@ -6,9 +6,10 @@
 //! has a [`RunTokens`] source:
 //!
 //! - **Every run start gets a fresh token.** The driver asks [`RunTokens::mint`] when a run
-//!   starts after a scale to zero (Docker: before the container starts again; Kubernetes: when
-//!   the new pod's supervisor takes its launch data), never only the token stored with the
-//!   instance.
+//!   starts (Docker: before the container starts, also the first time; Kubernetes: when the
+//!   new pod's supervisor takes its launch data), never only the token stored with the
+//!   instance. A run whose deployment no longer serves does not start. A token made less than
+//!   [`FRESH_FOR`] ago stays (quick wakes do not pile up valid tokens).
 //! - **A live run gets a new token before the old one ends.** Once the run's token is
 //!   [`RENEW_AFTER`] old ([`renewal_due`]), the driver asks for a new one (Docker: from the run's
 //!   own supervision task; Kubernetes: when the sandbox supervisor asks the supervisor listener
@@ -31,6 +32,22 @@ use std::time::Duration;
 /// ([`crate::apps::workload_tokens::RENEW_EVERY`]), so a run that misses one renewal (a store
 /// error, a busy listener) still has a valid token for two more tries.
 pub const RENEW_AFTER: Duration = crate::apps::workload_tokens::RENEW_EVERY;
+
+/// How recently a run's token was made for a new run to keep it (independent Kimi review of
+/// RT-TOKEN, finding 2). Every run start still asks the source (so a deployment that no longer
+/// serves starts no run), but a token made less than this long ago stays: it has at least
+/// 13 minutes to live. So the driver makes at most one token per [`FRESH_FOR`] (and per
+/// [`RENEW_AFTER`] while a run lives), and the tokens that are still valid always fit the
+/// kept tokens (`redact::MAX_KEPT_TOKENS`): many quick wakes never push a valid token out of
+/// the values to redact.
+pub const FRESH_FOR: Duration = Duration::from_secs(2 * 60);
+
+/// Whether a run's token made at `made_ms` is still fresh at `now_ms`: a new run keeps it. Fresh
+/// is younger than [`FRESH_FOR`], and than the driver's renewal interval `renew_after` (shorter
+/// in tests). An unknown time (the spec's token, a seal of an earlier release) is not fresh.
+pub fn is_fresh(made_ms: Option<i64>, now_ms: i64, renew_after: Duration) -> bool {
+    made_ms.is_some() && !renewal_due(made_ms, now_ms, FRESH_FOR.min(renew_after))
+}
 
 /// Where a driver gets the workload token of a run (see the module docs).
 #[async_trait]
@@ -66,6 +83,8 @@ pub struct TestRunTokens {
     pub failing: std::sync::atomic::AtomicBool,
     pub hold_next: std::sync::atomic::AtomicBool,
     pub release: tokio::sync::Notify,
+    /// How many times a driver asked [`RunTokens::mint`] (also the asks that made no token).
+    pub asked: std::sync::atomic::AtomicUsize,
     minted: std::sync::Mutex<Vec<(WorkloadIdentity, String)>>,
 }
 
@@ -78,6 +97,7 @@ impl TestRunTokens {
             failing: std::sync::atomic::AtomicBool::new(false),
             hold_next: std::sync::atomic::AtomicBool::new(false),
             release: tokio::sync::Notify::new(),
+            asked: std::sync::atomic::AtomicUsize::new(0),
             minted: std::sync::Mutex::new(Vec::new()),
         }
     }
@@ -102,6 +122,7 @@ impl TestRunTokens {
 impl RunTokens for TestRunTokens {
     async fn mint(&self, identity: &WorkloadIdentity) -> Result<Option<SecretValue>, RuntimeError> {
         use std::sync::atomic::Ordering;
+        self.asked.fetch_add(1, Ordering::SeqCst);
         let held = self.hold_next.swap(false, Ordering::SeqCst);
         if held {
             self.release.notified().await;
@@ -155,6 +176,28 @@ mod tests {
         assert!(
             RENEW_AFTER > Duration::from_secs(30),
             "more than one supervisor poll"
+        );
+    }
+
+    /// Tokens are made at least [`FRESH_FOR`] apart (the renewal is slower still), so the
+    /// tokens valid at one time, plus the spec's token of unknown age and the current one, fit
+    /// the kept tokens of the redactors.
+    #[test]
+    fn the_valid_tokens_fit_the_kept_tokens() {
+        let life = crate::apps::workload_tokens::WORKLOAD_TOKEN_LIFETIME;
+        assert!(FRESH_FOR <= RENEW_AFTER);
+        let made_in_one_life = (life.as_secs() / FRESH_FOR.as_secs()) as usize + 1;
+        assert!(made_in_one_life + 1 < crate::runtime::redact::MAX_KEPT_TOKENS);
+        assert!(
+            !is_fresh(None, 0, RENEW_AFTER),
+            "an unknown age is not fresh"
+        );
+        assert!(is_fresh(Some(1_000), 1_000, RENEW_AFTER));
+        assert!(is_fresh(Some(1_000), 120_999, RENEW_AFTER));
+        assert!(!is_fresh(Some(1_000), 121_000, RENEW_AFTER));
+        assert!(
+            !is_fresh(Some(1_000), 3_000, Duration::from_secs(2)),
+            "never past the renewal interval"
         );
     }
 
