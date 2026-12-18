@@ -342,3 +342,76 @@ async fn a_quick_wake_keeps_the_fresh_token() {
     assert_redacted(&driver, tenant, s.id, &all, 1).await;
     driver.stop(tenant, s.id).await.expect("stop");
 }
+
+/// Independent Kimi re-check of RT-TOKEN, finding 1: a wake whose token file cannot be written
+/// fails and leaves the instance scaled to zero; the token it could not write does not count as
+/// fresh, so the next wake writes a token of the source before the run starts.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_wake_after_a_failed_token_write_writes_a_new_token() {
+    use std::os::unix::fs::PermissionsExt;
+    if !engine_or_skip("run tokens") {
+        return;
+    }
+    if nix_is_root() {
+        eprintln!("a_wake_after_a_failed_token_write_writes_a_new_token: not run as root");
+        return;
+    }
+    let _serial = SERIAL.lock().await;
+    let harness = Harness::start();
+    let mut cfg = harness.config();
+    cfg.token_renew_after = RENEW;
+    let driver = harness
+        .driver_with(cfg, new_usage(), Arc::new(NoEgress))
+        .await;
+    let tokens = Arc::new(TestRunTokens::new(Arc::new(AtomicI64::new(1_000))));
+    assert!(driver.set_run_tokens(tokens.clone()));
+    let identity = identity();
+    let tenant = identity.tenant;
+    let stored = format!("wt_{}", uuid::Uuid::now_v7().simple());
+    let s = driver
+        .start(spec_of(&harness, identity, &stored, Duration::from_secs(1)))
+        .await
+        .expect("start");
+    let first = tokens.minted();
+    wait_line(&driver, tenant, s.id, &token_sha(&first[0])).await;
+    wait_state(&driver, tenant, s.id, InstanceState::ScaledToZero).await;
+    // The token in the file is no longer fresh: a wake writes a new one.
+    tokio::time::sleep(RENEW + Duration::from_secs(1)).await;
+    let written = token_file(&harness, s.id);
+    let file = harness
+        .state_dir
+        .join(s.id.0.simple().to_string())
+        .join("token");
+    std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o444)).unwrap();
+    assert!(
+        driver.wake(tenant, s.id).await.is_err(),
+        "a wake whose token was not written"
+    );
+    std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o644)).unwrap();
+    assert_eq!(
+        driver.status(tenant, s.id).await.expect("status").state,
+        InstanceState::ScaledToZero
+    );
+    assert_eq!(token_file(&harness, s.id), written);
+    let before = tokens.minted().len();
+    driver.wake(tenant, s.id).await.expect("wake");
+    let minted = tokens.minted();
+    assert_eq!(minted.len(), before + 1, "this wake asked the source");
+    let last = minted.last().unwrap().clone();
+    assert_eq!(
+        token_file(&harness, s.id),
+        last,
+        "the next wake writes a new token"
+    );
+    wait_line(&driver, tenant, s.id, &token_sha(&last)).await;
+    driver.stop(tenant, s.id).await.expect("stop");
+}
+
+/// Whether the tests run as root (who can write a read-only file).
+fn nix_is_root() -> bool {
+    std::process::Command::new("id")
+        .arg("-u")
+        .output()
+        .map(|o| String::from_utf8_lossy(&o.stdout).trim() == "0")
+        .unwrap_or(false)
+}

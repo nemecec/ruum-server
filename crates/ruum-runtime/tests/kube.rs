@@ -3886,8 +3886,8 @@ async fn a_token_request_without_the_supervisors_key_is_refused() {
 }
 
 /// Independent Kimi review of RT-TOKEN, finding 5: a request that waited for the rotation lock
-/// while another request renewed, and then finds the run stopped, gets no token (not the
-/// winner's new one).
+/// while another process renewed, and then finds the run stopped, gets `403`, not the
+/// winner's new token.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_request_that_waited_gets_no_token_of_a_stopped_run() {
     let w = world(false).await;
@@ -3904,6 +3904,7 @@ async fn a_request_that_waited_gets_no_token_of_a_stopped_run() {
     let launched = token_of(&a.supervisor_token(&tok, ip, Some(&key)).await.unwrap());
     // Two intervals old: the other process may renew too.
     clock.fetch_add(11 * 60 * 1000, Ordering::SeqCst);
+    let waits = a.renewal_lock_waits();
     // The first request on the follower holds the rotation lock (its source waits) ...
     tokens.hold_next.store(true, Ordering::SeqCst);
     let first = {
@@ -3913,28 +3914,83 @@ async fn a_request_that_waited_gets_no_token_of_a_stopped_run() {
     while tokens.asked.load(Ordering::SeqCst) < 2 {
         tokio::time::sleep(Duration::from_millis(10)).await;
     }
-    // ... the second passed its checks and waits for the lock ...
+    // ... the second passed every check and waits for the lock ...
     let second = {
         let (a, tok, key) = (a.clone(), tok.clone(), key.clone());
         tokio::spawn(async move { a.supervisor_token(&tok, ip, Some(&key)).await })
     };
-    tokio::time::sleep(Duration::from_millis(300)).await;
+    while a.renewal_lock_waits() < waits + 2 {
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
     // ... another process renews (the winner), then the run is stopped.
     let winner = token_of(&b.supervisor_token(&tok, ip, Some(&key)).await.unwrap());
     assert_ne!(winner, launched);
     a.stop(id.tenant, s.id).await.unwrap();
     tokens.release.notify_one();
-    let first = first.await.unwrap();
-    let second = second.await.unwrap();
-    for (what, r) in [("the first", first), ("the second", second)] {
-        if let Ok(answer) = r {
-            assert_ne!(
-                token_of(&answer),
-                winner,
-                "{what} request of a stopped run got the new token"
-            );
-        }
+    assert_eq!(
+        second.await.unwrap().unwrap_err(),
+        LaunchRefusal::Forbidden,
+        "the waiting request of a stopped run"
+    );
+    if let Ok(answer) = first.await.unwrap() {
+        assert_eq!(token_of(&answer), launched, "the first request's token");
     }
+}
+
+/// Review of RT-TOKEN, required change 2, and the independent Kimi re-check, findings 3 and 4:
+/// the 30 s without asking the source start when a failed renewal ends (not when it began),
+/// and the sweep drops the retries that passed.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_renewal_retry_counts_from_the_failure_and_the_sweep_drops_it() {
+    let w = world(false).await;
+    let d = w.quiet_driver();
+    let (clock, tokens) = run_tokens(&d);
+    let id = identity();
+    let s = d.start(w.service(id, None)).await.unwrap();
+    let pod_n = ruum_runtime::kube::pod_name(s.id, 1);
+    assert_eq!(wait_launched(&w, &pod_n).await, 200);
+    let (tok, ip) = w.pod_token(&pod_n);
+    let key = kube_fake::key_for(&tok).expect("the supervisor's token key");
+    let launched = token_of(&d.supervisor_token(&tok, ip, Some(&key)).await.unwrap());
+    clock.fetch_add(6 * 60 * 1000, Ordering::SeqCst);
+    // A renewal whose source fails after 40 s of the token clock.
+    tokens.failing.store(true, Ordering::SeqCst);
+    tokens.hold_next.store(true, Ordering::SeqCst);
+    let n = tokens.asked.load(Ordering::SeqCst);
+    let slow = {
+        let (d, tok, key) = (d.clone(), tok.clone(), key.clone());
+        tokio::spawn(async move { d.supervisor_token(&tok, ip, Some(&key)).await })
+    };
+    while tokens.asked.load(Ordering::SeqCst) < n + 1 {
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    clock.fetch_add(40 * 1000, Ordering::SeqCst);
+    tokens.release.notify_one();
+    assert_eq!(token_of(&slow.await.unwrap().unwrap()), launched);
+    tokens.failing.store(false, Ordering::SeqCst);
+    assert_eq!(d.renewal_backoffs(), 1);
+    // Right after the failure and 29 s later: no new ask.
+    for step in [0, 29 * 1000] {
+        clock.fetch_add(step, Ordering::SeqCst);
+        assert_eq!(
+            token_of(&d.supervisor_token(&tok, ip, Some(&key)).await.unwrap()),
+            launched
+        );
+        assert_eq!(tokens.asked.load(Ordering::SeqCst), n + 1, "asked again");
+    }
+    // The sweep keeps a retry that has not passed, and drops it once it passed.
+    d.sweep().await;
+    assert_eq!(d.renewal_backoffs(), 1);
+    clock.fetch_add(2 * 1000, Ordering::SeqCst);
+    d.sweep().await;
+    assert_eq!(
+        d.renewal_backoffs(),
+        0,
+        "the sweep kept a retry that passed"
+    );
+    let renewed = token_of(&d.supervisor_token(&tok, ip, Some(&key)).await.unwrap());
+    assert_ne!(renewed, launched);
+    d.stop(id.tenant, s.id).await.unwrap();
 }
 
 /// Independent Kimi review of RT-TOKEN, findings 2 and 4: quick wakes keep a token made less
