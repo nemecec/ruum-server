@@ -120,21 +120,91 @@ pub const DELETE_FAILURES_MAX: usize = 3;
 /// SWEEP-FIX, round 3, finding 3); the rest wait for the next run.
 pub const DELETE_BUDGET: Duration = Duration::from_secs(120);
 
-/// The most digests a process remembers as failed in an earlier run ([`FailedBefore`]); past
-/// it, it forgets them all (the order of the next run is then the plain one again).
-const FAILED_BEFORE_MAX: usize = 10_000;
+/// The most digests whose turns a process remembers ([`DeleteTurns`]). Past it, it forgets the
+/// turns of every repository but the one it deletes in (that one keeps them: its list of
+/// candidates is in memory anyway).
+pub(crate) const DELETE_TURNS_MAX: usize = 10_000;
 
-/// The digests (with their repository) whose delete failed in an earlier run of this process,
-/// each with the stamp ([`attempt_stamp`]) of its last failed delete. [`delete_images`] tries
-/// them after the others, so digests that the registry refuses for good cannot trip the brake
-/// ([`DELETE_FAILURES_MAX`]) before the other images of the app on every run (review of
-/// SWEEP-FIX, change 1). Among them the one tried longest ago goes first, and a digest skipped
-/// after the brake keeps its old stamp: so the failed digests take turns, and one that failed
-/// once cannot wait behind refused ones for ever (Kimi review of SWEEP-FIX, rounds 4 and 5).
-pub(crate) type FailedBefore = std::sync::Mutex<HashMap<(ImageRepo, OciDigest), u64>>;
+/// The order in which [`delete_images`] tries the deletes of each repository: a queue per
+/// repository, in process memory. A digest gets a place at the end when it is first a
+/// candidate, and again after each delete that failed; a delete that passed (or found nothing)
+/// takes it out; a digest skipped after the brake keeps its place. So every candidate comes to
+/// the front: digests that the registry refuses for good, and new candidates that fail, cannot
+/// keep another image from its delete for ever (review of SWEEP-FIX, change 1; Kimi review of
+/// SWEEP-FIX, rounds 4 to 6). A digest that is no longer a candidate of its repository is
+/// forgotten. After a restart the order starts again from the order of the candidates.
+#[derive(Default)]
+pub(crate) struct DeleteTurns(std::sync::Mutex<HashMap<ImageRepo, HashMap<OciDigest, u64>>>);
 
-/// A new stamp for [`FailedBefore`]: larger than every stamp before it in this process.
-pub(crate) fn attempt_stamp() -> u64 {
+impl DeleteTurns {
+    fn turns(&self) -> std::sync::MutexGuard<'_, HashMap<ImageRepo, HashMap<OciDigest, u64>>> {
+        self.0.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// The order of this run for `digests` of `repo` (the front of the queue first). Remembers
+    /// the new candidates at the end, in the order of `digests`.
+    fn order<'a>(&self, repo: ImageRepo, digests: &'a [OciDigest]) -> Vec<&'a OciDigest> {
+        let mut all = self.turns();
+        let turns = all.entry(repo).or_default();
+        let candidates: HashSet<&OciDigest> = digests.iter().collect();
+        turns.retain(|d, _| candidates.contains(d));
+        for d in digests {
+            if !turns.contains_key(d) {
+                turns.insert(d.clone(), next_turn());
+            }
+        }
+        let mut order: Vec<(u64, &OciDigest)> = digests.iter().map(|d| (turns[d], d)).collect();
+        order.sort_by_key(|(turn, _)| *turn);
+        if all.values().map(HashMap::len).sum::<usize>() > DELETE_TURNS_MAX {
+            all.retain(|r, _| *r == repo);
+        }
+        order.into_iter().map(|(_, d)| d).collect()
+    }
+
+    /// Records the deletes of a run: a failed one goes to the end of the queue, one that passed
+    /// leaves it. The digests that were not asked keep their place.
+    fn record(&self, repo: ImageRepo, asked: Vec<(OciDigest, bool)>) {
+        let mut all = self.turns();
+        let turns = all.entry(repo).or_default();
+        for (digest, failed) in asked {
+            if failed {
+                turns.insert(digest, next_turn());
+            } else {
+                turns.remove(&digest);
+            }
+        }
+        if turns.is_empty() {
+            all.remove(&repo);
+        }
+    }
+
+    /// Remembers `digests` of `repo` at the end of its queue, in this order (tests).
+    #[cfg(test)]
+    pub(crate) fn remember(&self, repo: ImageRepo, digests: &[OciDigest]) {
+        let mut all = self.turns();
+        let turns = all.entry(repo).or_default();
+        for d in digests {
+            turns.insert(d.clone(), next_turn());
+        }
+    }
+
+    /// How many digests the process remembers (tests).
+    #[cfg(test)]
+    pub(crate) fn len(&self) -> usize {
+        self.turns().values().map(HashMap::len).sum()
+    }
+
+    /// Whether the process remembers `digest` of `repo` (tests).
+    #[cfg(test)]
+    pub(crate) fn knows(&self, repo: ImageRepo, digest: &OciDigest) -> bool {
+        self.turns()
+            .get(&repo)
+            .is_some_and(|turns| turns.contains_key(digest))
+    }
+}
+
+/// A new place in a queue of [`DeleteTurns`]: after every place given before in this process.
+fn next_turn() -> u64 {
     static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
     NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
 }
@@ -224,8 +294,8 @@ pub(crate) struct Images {
     /// The repositories of an app whose row is missing, with the time the periodic sweep of
     /// this process first saw them so (their grace time, [`ImageRoom::grace`]).
     ghosts: std::sync::Mutex<HashMap<ImageRepo, Instant>>,
-    /// The digests whose delete failed in an earlier run ([`FailedBefore`]).
-    failed_before: FailedBefore,
+    /// The order of the deletes of each repository ([`DeleteTurns`]).
+    delete_turns: DeleteTurns,
     /// The builds of this server between their last room check and the end of their push
     /// ([`ImageRoom::pushes`] permits).
     gate: Arc<tokio::sync::Semaphore>,
@@ -341,7 +411,7 @@ impl AppService {
             room,
             total: std::sync::Mutex::new(None),
             ghosts: std::sync::Mutex::new(HashMap::new()),
-            failed_before: FailedBefore::default(),
+            delete_turns: DeleteTurns::default(),
             gate: Arc::new(tokio::sync::Semaphore::new(room.pushes.max(1) as usize)),
         }));
     }
@@ -719,7 +789,7 @@ impl AppService {
                 repo,
                 &gone,
                 DELETE_BUDGET,
-                &images.failed_before,
+                &images.delete_turns,
             )
             .await;
             if let Some(found) = &repo_found {
@@ -902,7 +972,7 @@ impl AppService {
                 *repo,
                 &digests,
                 DELETE_BUDGET,
-                &images.failed_before,
+                &images.delete_turns,
             )
             .await;
             report.deleted += done.deleted;
@@ -1048,35 +1118,22 @@ impl Deleted {
 /// `budget` ([`DELETE_BUDGET`]), stops the rest (counted as failed, tried next time): the sweep
 /// holds the app's live switch meanwhile (Kimi review of SWEEP-FIX, 3). A delete still running
 /// when the budget ends is stopped and counts as failed (Kimi review of SWEEP-FIX, round 3,
-/// finding 3). Digests that failed in an earlier run (`failed_before`) go last, so they cannot
-/// starve the others (review of SWEEP-FIX, change 1); among them, the one whose delete was tried
-/// longest ago goes first (Kimi review of SWEEP-FIX, rounds 4 and 5).
+/// finding 3). The digests take turns ([`DeleteTurns`]): a digest whose delete failed goes to
+/// the end of the queue, so failed digests cannot starve the others (review of SWEEP-FIX,
+/// change 1; Kimi review of SWEEP-FIX, rounds 4 to 6).
 pub(crate) async fn delete_images(
     reg: &dyn ImageRegistry,
     repo: ImageRepo,
     digests: &[OciDigest],
     budget: Duration,
-    failed_before: &FailedBefore,
+    turns: &DeleteTurns,
 ) -> Deleted {
     let mut done = Deleted {
         deleted: 0,
         tried: HashSet::new(),
         failed: HashSet::new(),
     };
-    let mut earlier: Vec<(u64, &OciDigest)> = {
-        let f = failed_before.lock().unwrap_or_else(|e| e.into_inner());
-        digests
-            .iter()
-            .filter_map(|d| f.get(&(repo, d.clone())).map(|stamp| (*stamp, d)))
-            .collect()
-    };
-    // The one tried longest ago first; equal stamps keep the order of `digests`.
-    earlier.sort_by_key(|(stamp, _)| *stamp);
-    let known: HashSet<&OciDigest> = earlier.iter().map(|(_, d)| *d).collect();
-    let ordered = digests
-        .iter()
-        .filter(|d| !known.contains(d))
-        .chain(earlier.iter().map(|(_, d)| *d));
+    let ordered = turns.order(repo, digests);
     let start = tokio::time::Instant::now();
     let mut in_a_row = 0usize;
     let mut skipped = 0usize;
@@ -1117,18 +1174,7 @@ pub(crate) async fn delete_images(
             "the registry failed too many deletes of an app's images in a row, or took too \
              long: the rest wait for the next sweep");
     }
-    // A skipped digest keeps its stamp (or stays unknown): it was not tried.
-    let mut f = failed_before.lock().unwrap_or_else(|e| e.into_inner());
-    for (digest, failed) in asked {
-        if failed {
-            f.insert((repo, digest), attempt_stamp());
-        } else {
-            f.remove(&(repo, digest));
-        }
-    }
-    if f.len() > FAILED_BEFORE_MAX {
-        f.clear();
-    }
+    turns.record(repo, asked);
     done
 }
 
@@ -1265,7 +1311,7 @@ pub async fn run_image_sweep_check(f: &dyn crate::runtime::images::ImagesFixture
         repo,
         candidates,
         DELETE_BUDGET,
-        &FailedBefore::default(),
+        &DeleteTurns::default(),
     )
     .await;
     assert!(done.failed.is_empty(), "a delete of the sweep failed");
@@ -1279,7 +1325,7 @@ pub async fn run_image_sweep_check(f: &dyn crate::runtime::images::ImagesFixture
         missing,
         candidates,
         DELETE_BUDGET,
-        &FailedBefore::default(),
+        &DeleteTurns::default(),
     )
     .await;
     assert!(
