@@ -179,6 +179,18 @@ impl super::images::ImageRegistry for MemoryRegistry {
             .map(|image| Self::stored(digest, None, image)))
     }
 
+    async fn contains(
+        &self,
+        repo: super::images::ImageRepo,
+        digest: &OciDigest,
+    ) -> Result<bool, RuntimeError> {
+        Ok(self.images.lock().expect("registry lock").contains_key(&(
+            repo.tenant,
+            repo.app,
+            digest.clone(),
+        )))
+    }
+
     async fn delete(
         &self,
         repo: super::images::ImageRepo,

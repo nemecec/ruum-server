@@ -465,13 +465,15 @@ impl AppService {
         let Ok(digest) = OciDigest::parse(digest) else {
             return Ok(());
         };
+        // Asks the registry, not a cache: another server may have deleted the image since this
+        // one read it.
         match images
             .registry
-            .image(ImageRepo { tenant, app }, &digest)
+            .contains(ImageRepo { tenant, app }, &digest)
             .await
         {
-            Ok(Some(_)) => Ok(()),
-            Ok(None) => Err(Error::Api(
+            Ok(true) => Ok(()),
+            Ok(false) => Err(Error::Api(
                 ApiError::new(
                     ErrorCode::Conflict,
                     "the image of this deployment is no longer in the registry",

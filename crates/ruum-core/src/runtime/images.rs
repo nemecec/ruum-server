@@ -132,6 +132,11 @@ pub trait ImageRegistry: Send + Sync {
         digest: &OciDigest,
     ) -> Result<Option<StoredImage>, RuntimeError>;
 
+    /// Whether the registry holds the manifest `digest` in the repository now: always asks the
+    /// registry, never a cache (the last check before a release commits, Kimi re-check 3 of
+    /// REG-CAP: another server may have deleted the image since this one read it).
+    async fn contains(&self, repo: ImageRepo, digest: &OciDigest) -> Result<bool, RuntimeError>;
+
     /// Deletes the manifest `digest` of the repository, and so its tags. False when it was not
     /// there. Only this repository changes, also when another one holds the same digest.
     async fn delete(&self, repo: ImageRepo, digest: &OciDigest) -> Result<bool, RuntimeError>;
@@ -209,6 +214,8 @@ pub async fn run_images(f: &dyn ImagesFixture) {
     let got = r.image(a, &i1).await.unwrap().expect("image one");
     assert_eq!(got.digest, i1);
     assert!(r.image(b, &i1).await.unwrap().is_none());
+    assert!(r.contains(a, &i1).await.unwrap());
+    assert!(!r.contains(b, &i1).await.unwrap());
 
     // A delete removes the manifest and its tag, in this repository only.
     assert!(r.delete(a, &i1).await.unwrap());
@@ -217,6 +224,7 @@ pub async fn run_images(f: &dyn ImagesFixture) {
         "a second delete finds nothing"
     );
     assert!(r.image(a, &i1).await.unwrap().is_none());
+    assert!(!r.contains(a, &i1).await.unwrap());
     let left: Vec<OciDigest> = r
         .tagged(a)
         .await
