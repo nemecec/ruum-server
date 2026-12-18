@@ -22,7 +22,9 @@
 //! token until it expires and the sandbox directory stops it.
 //!
 //! The source is [`crate::apps::sandboxes::ServingRunTokens`] in the server: the workload token
-//! issuer behind a check of the deployment record.
+//! issuer behind a check of the deployment record. There, "serves" also takes in a preview
+//! whose stages run (card PREV-START, [`crate::apps::sandboxes::may_run`]): the pipeline's
+//! `start` stage launches a new preview before it is ready.
 
 use super::{RuntimeError, SecretValue, WorkloadIdentity};
 use async_trait::async_trait;

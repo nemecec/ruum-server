@@ -2164,6 +2164,10 @@ async fn the_static_quota_counts_files_members_and_static_objects() {
 #[path = "image_tests.rs"]
 mod image_tests;
 
+// Card PREV-START: a fresh preview through the pipeline with the run tokens on.
+#[path = "run_token_tests.rs"]
+mod run_token_tests;
+
 mod node22_pipeline {
     use super::*;
     use crate::apps::deployments::node22::{self as n22, Node22, Node22Settings};
