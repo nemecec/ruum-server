@@ -279,7 +279,10 @@ fi
 # projected token). The token goes from the sandbox's file through the pipe to the stand-in's
 # stdin; it is never printed or written.
 since="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
-JS_ADDR='const a=Object.values(require("os").networkInterfaces()).flat().find(i=>i.family==="IPv4"&&!i.internal);console.log("addr "+(a?a.address:""));'
+# The stand-in's own address: under gVisor os.networkInterfaces() may list no outside IPv4 (the
+# run 36 release saw 'unknown'), so the kubelet's /etc/hosts line of the pod's hostname is the
+# fallback (it holds the pod IP).
+JS_ADDR='const os=require("os");const a=Object.values(os.networkInterfaces()).flat().find(i=>i.family==="IPv4"&&!i.internal);let ip=a?a.address:"";if(!ip){try{const h=os.hostname();const l=require("fs").readFileSync("/etc/hosts","utf8").split("\n").map(x=>x.trim().split(/\s+/)).find(f=>f.length>1&&f.slice(1).includes(h)&&/^[0-9.]+$/.test(f[0])&&f[0]!=="127.0.0.1");if(l)ip=l[0];}catch(e){}}console.log("addr "+ip);'
 standin_cmd="$NOPROXY; node -e '$JS_ADDR'; node -e '$JS' $RT_IP 80 -; node -e '$JS_TCP' $pod_ip 8080"
 spec="$(jq -cn --arg img "$image" --arg cmd "$standin_cmd" '{spec: {
   restartPolicy: "Never", runtimeClassName: "gvisor", serviceAccountName: "ruum-sandbox", automountServiceAccountToken: false,
