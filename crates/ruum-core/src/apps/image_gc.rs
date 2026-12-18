@@ -111,6 +111,14 @@ pub const BASE_ALLOWANCE: u64 = 64 * 1024 * 1024;
 /// How long the sweep waits for the live switch of an app; a busy app waits for the next sweep.
 pub const SWEEP_SWITCH_WAIT: Duration = Duration::from_secs(2);
 
+/// How many deletes of one app's images may fail in a row before the sweep stops the rest of the
+/// app for this run (card SWEEP-FIX; provisional): the sweep holds the app's live switch.
+pub const DELETE_FAILURES_MAX: usize = 3;
+
+/// The longest time the sweep deletes one app's images in one run, under the app's live switch
+/// (card SWEEP-FIX; provisional). The rest wait for the next run.
+pub const DELETE_BUDGET: Duration = Duration::from_secs(120);
+
 /// How long a deployment must not have been kept before the sweep deletes its image: longer
 /// than a publish or a sandbox wake that read the deployment just before it ended needs
 /// (provisional: 1 hour; a publish checks the image again before it commits). The periodic
@@ -574,9 +582,17 @@ impl AppService {
                 self.sweep_tenant(&images, tenant, repos, GhostApps::Now)
                     .await
             }
-            // A deleted tenant: its repositories go whole.
+            // A deleted tenant: its repositories go whole. An erasure that left images is an
+            // error, never a success (Kimi review of SWEEP-FIX, 1).
             Err(e) if crate::nodes::rules::is_not_found(&e) => {
-                self.erase_repos(&images, tenant, &repos, &[]).await
+                let report = self.erase_repos(&images, tenant, &repos, &[]).await?;
+                if report.delete_failed > 0 {
+                    return Err(Error::Internal(format!(
+                        "{} images of a deleted tenant could not be deleted from the registry",
+                        report.delete_failed
+                    )));
+                }
+                Ok(report)
             }
             Err(e) => Err(e),
         }
@@ -991,27 +1007,46 @@ impl Deleted {
 /// still run (card SWEEP-FIX: one failed delete stopped the sweep of the whole tenant, on every
 /// run, so nothing was ever reclaimed). The caller decides what a failure means: the sweep
 /// leaves the rows of a failed image unmarked, the purge of an app fails (and is delivered
-/// again).
+/// again). A registry that fails [`DELETE_FAILURES_MAX`] deletes in a row, or a run longer than
+/// [`DELETE_BUDGET`], stops the rest (counted as failed, tried next time): the sweep holds the
+/// app's live switch meanwhile (Kimi review of SWEEP-FIX, 3).
 async fn delete_images(reg: &dyn ImageRegistry, repo: ImageRepo, digests: &[OciDigest]) -> Deleted {
     let mut done = Deleted {
         deleted: 0,
         tried: HashSet::new(),
         failed: HashSet::new(),
     };
+    let start = Instant::now();
+    let mut in_a_row = 0usize;
+    let mut skipped = 0usize;
     for digest in digests {
         if !done.tried.insert(digest.clone()) {
             continue;
         }
+        if in_a_row >= DELETE_FAILURES_MAX || start.elapsed() >= DELETE_BUDGET {
+            done.failed.insert(digest.clone());
+            skipped += 1;
+            continue;
+        }
         match reg.delete(repo, digest).await {
-            Ok(true) => done.deleted += 1,
-            Ok(false) => {}
+            Ok(true) => {
+                in_a_row = 0;
+                done.deleted += 1;
+            }
+            Ok(false) => in_a_row = 0,
             Err(e) => {
+                in_a_row += 1;
                 tracing::warn!(tenant = %repo.tenant, app = %repo.app, %digest, error = %e,
                     "the delete of an app image failed: the sweep goes on, and tries it again \
                      next time");
                 done.failed.insert(digest.clone());
             }
         }
+    }
+    if skipped > 0 {
+        tracing::warn!(tenant = %repo.tenant, app = %repo.app, failed = done.failed.len(), skipped,
+            "the registry failed too many deletes of an app's images in a row, or took too \
+             long: the rest wait for the next sweep");
     }
     done
 }

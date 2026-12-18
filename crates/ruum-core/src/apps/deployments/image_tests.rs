@@ -968,6 +968,8 @@ async fn the_sweep_waits_for_a_publish_of_the_app() {
 struct Refuses {
     inner: Arc<MemoryRegistry>,
     refuse: std::sync::Mutex<std::collections::HashSet<OciDigest>>,
+    /// Every delete asked of it.
+    deletes: std::sync::atomic::AtomicUsize,
 }
 
 #[async_trait::async_trait]
@@ -1003,6 +1005,8 @@ impl crate::runtime::images::ImageRegistry for Refuses {
         r: ImageRepo,
         d: &OciDigest,
     ) -> Result<bool, crate::runtime::RuntimeError> {
+        self.deletes
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         if self.refuse.lock().unwrap().contains(d) {
             return Err(down());
         }
@@ -1033,6 +1037,7 @@ async fn one_failed_delete_does_not_stop_the_sweep() {
     let refuses = Arc::new(Refuses {
         inner: registry.clone(),
         refuse: std::sync::Mutex::new([da.clone()].into_iter().collect()),
+        deletes: Default::default(),
     });
     w.s.apps.set_image_registry(refuses.clone(), roomy());
     // The first sweep starts the grace time; the second deletes.
@@ -1087,4 +1092,70 @@ async fn the_sweep_check_passes_on_the_memory_registry() {
         }
     }
     crate::apps::image_gc::run_image_sweep_check(&Memory(MemoryRegistry::new())).await;
+}
+
+/// Kimi review of SWEEP-FIX, 3: a registry that fails every delete does not hold an app's live
+/// switch for long. After `DELETE_FAILURES_MAX` failures in a row the rest of the app's images
+/// wait for the next sweep (counted as failed, their rows stay unmarked). Kimi review of
+/// SWEEP-FIX, 1: the erasure of a deleted tenant whose deletes fail is an error, never a
+/// success.
+#[tokio::test]
+async fn a_registry_that_fails_every_delete_stops_the_app_soon() {
+    use crate::apps::image_gc::DELETE_FAILURES_MAX;
+    use std::sync::atomic::Ordering;
+    let (w, registry) = image_world(roomy()).await;
+    let t = w.team.id;
+    let app = w.app("Many").await;
+    let mut digests = Vec::new();
+    for i in 0..(DELETE_FAILURES_MAX + 2) {
+        let p = w.server_preview(app, &format!("p{i}")).await;
+        digests.push(w.digest(app, p.id).await);
+        w.end_preview(p.id, DeploymentState::Expired).await;
+    }
+    let refuses = Arc::new(Refuses {
+        inner: registry.clone(),
+        refuse: std::sync::Mutex::new(digests.iter().cloned().collect()),
+        deletes: Default::default(),
+    });
+    w.s.apps.set_image_registry(refuses.clone(), roomy());
+    w.s.apps.sweep_images(t).await.unwrap();
+    let r = w.s.apps.sweep_images(t).await.unwrap();
+    assert_eq!(
+        (r.deleted, r.delete_failed, r.marked),
+        (0, digests.len() as u64, 0),
+        "{r:?}"
+    );
+    assert_eq!(refuses.deletes.load(Ordering::SeqCst), DELETE_FAILURES_MAX);
+    for d in &digests {
+        assert!(has(&registry, t, app, d));
+    }
+    // The registry recovers: all go at the next sweep.
+    refuses.refuse.lock().unwrap().clear();
+    let r = w.s.apps.sweep_images(t).await.unwrap();
+    assert_eq!(
+        (r.deleted, r.delete_failed),
+        (digests.len() as u64, 0),
+        "{r:?}"
+    );
+
+    // A deleted tenant: the operator's erasure fails while a delete fails, and succeeds after.
+    let ghost = TenantId(Uuid::now_v7());
+    let gone = OciDigest::of(b"ghost image");
+    registry.push_sized(
+        &WorkloadIdentity {
+            tenant: ghost,
+            app: NodeId(Uuid::now_v7()),
+            deployment: Uuid::now_v7(),
+            environment: RtEnv::Live,
+        },
+        &gone,
+        10,
+    );
+    refuses.refuse.lock().unwrap().insert(gone.clone());
+    assert!(w.s.apps.sweep_images(ghost).await.is_err());
+    assert!(registry.all_images().iter().any(|(r, _)| r.tenant == ghost));
+    refuses.refuse.lock().unwrap().clear();
+    let r = w.s.apps.sweep_images(ghost).await.unwrap();
+    assert_eq!((r.erased, r.delete_failed), (1, 0), "{r:?}");
+    assert!(!registry.all_images().iter().any(|(r, _)| r.tenant == ghost));
 }

@@ -90,6 +90,53 @@ fn name_unknown(body: &[u8]) -> bool {
         .is_ok_and(|e| !e.errors.is_empty() && e.errors.iter().all(|i| i.code == "NAME_UNKNOWN"))
 }
 
+/// What the cursor of a listing names ([`RegistryImages::list`]).
+#[derive(Clone, Copy, Debug)]
+enum Cursor {
+    /// A repository of the catalog.
+    Repository,
+    /// A tag of this repository.
+    Tag(ImageRepo),
+}
+
+/// Whether `name` is a repository name of the OCI grammar
+/// (`[a-z0-9]+((\.|_|__|-+)[a-z0-9]+)*(/[a-z0-9]+((\.|_|__|-+)[a-z0-9]+)*)*`, at most 255
+/// bytes): no `..`, no empty part, so it is safe in a URL path.
+fn valid_name(name: &str) -> bool {
+    fn component(c: &str) -> bool {
+        let b = c.as_bytes();
+        if b.is_empty() || !b[0].is_ascii_alphanumeric() || !b[b.len() - 1].is_ascii_alphanumeric()
+        {
+            return false;
+        }
+        let mut i = 0;
+        while i < b.len() {
+            let x = b[i];
+            if x.is_ascii_lowercase() || x.is_ascii_digit() {
+                i += 1;
+                continue;
+            }
+            // A separator: `.`, `_`, `__` or a run of `-`, between alphanumerics.
+            let sep = match x {
+                b'.' => 1,
+                b'_' if b.get(i + 1) == Some(&b'_') => 2,
+                b'_' => 1,
+                b'-' => b[i..].iter().take_while(|&&y| y == b'-').count(),
+                _ => return false,
+            };
+            i += sep;
+            if !b
+                .get(i)
+                .is_some_and(|y| y.is_ascii_lowercase() || y.is_ascii_digit())
+            {
+                return false;
+            }
+        }
+        true
+    }
+    name.len() <= 255 && name.split('/').all(component)
+}
+
 /// Whether `tag` is an OCI tag (`[A-Za-z0-9_][A-Za-z0-9._-]{0,127}`).
 fn valid_tag(tag: &str) -> bool {
     tag.len() <= 128
@@ -210,11 +257,12 @@ impl RegistryImages {
         let r = self
             .send(what, self.http.get(self.url(path, &query)))
             .await?;
-        if r.status() == reqwest::StatusCode::NOT_FOUND {
-            return Ok(None);
-        }
         if !r.status().is_success() {
-            return Err(unavailable(what, r.status()));
+            let status = r.status();
+            if absent(r).await {
+                return Ok(None);
+            }
+            return Err(unavailable(what, status));
         }
         let more = r
             .headers()
@@ -245,15 +293,20 @@ impl RegistryImages {
     /// an empty page where the registry said more follow (its cursor was deleted meanwhile:
     /// zot needs `last` to exist) starts the listing again, at most [`LIST_RESTARTS`] times.
     /// zot also says more follow after a full last page (measured on v2.1.20, card SWEEP-FIX),
-    /// and then the next page is empty too: so a listing that, read again, gives the same
-    /// names is whole (nothing changed between the two reads).
+    /// and then the next page is empty too. So after an empty page the client asks whether the
+    /// cursor still exists ([`Cursor`]): if it does, the empty page was the end and the list
+    /// is whole; if it does not (or cannot be asked), the listing starts again. (Kimi review
+    /// of SWEEP-FIX, 2: a repeated equal listing is no proof.) What remains is a cursor that is
+    /// deleted and made again between two requests: a tag is never made again (the push user
+    /// cannot update, and a tag names one deployment), and a repository comes back only by a
+    /// new push of its app.
     async fn list(
         &self,
         what: &str,
         path: &str,
         key: &str,
+        cursor: Cursor,
     ) -> Result<Option<Vec<String>>, RuntimeError> {
-        let mut before: Option<Vec<String>> = None;
         'listing: for _ in 0..=LIST_RESTARTS {
             let mut all: Vec<String> = Vec::new();
             let mut last: Option<String> = None;
@@ -264,8 +317,7 @@ impl RegistryImages {
                     return Ok(if all.is_empty() { None } else { Some(all) });
                 };
                 let Some(next) = page.last().cloned() else {
-                    if said_more && before.as_ref() != Some(&all) {
-                        before = Some(all);
+                    if said_more && !self.cursor_exists(cursor, last.as_deref()).await? {
                         continue 'listing;
                     }
                     return Ok(Some(all));
@@ -290,6 +342,34 @@ impl RegistryImages {
             what,
             "the list kept changing while it was read",
         ))
+    }
+
+    /// Whether the cursor `last` of a listing still exists: a repository of the catalog (its tag
+    /// list answers), or a tag of a repository (its manifest answers). A name outside the OCI
+    /// grammar never reaches a URL and counts as gone.
+    async fn cursor_exists(
+        &self,
+        cursor: Cursor,
+        last: Option<&str>,
+    ) -> Result<bool, RuntimeError> {
+        let Some(last) = last else {
+            return Ok(false);
+        };
+        match cursor {
+            Cursor::Repository => {
+                if !valid_name(last) {
+                    return Ok(false);
+                }
+                let path = format!("/v2/{last}/tags/list");
+                Ok(self.page("cursor", &path, "tags", None).await?.is_some())
+            }
+            Cursor::Tag(repo) => {
+                if !valid_tag(last) {
+                    return Ok(false);
+                }
+                Ok(self.manifest(repo, last, Some(last), true).await?.is_some())
+            }
+        }
     }
 
     /// The manifest `reference` (a tag or a digest) of `repo`, parsed; `None` when absent.
@@ -410,7 +490,12 @@ impl ImageRegistry for RegistryImages {
 
     async fn repositories(&self) -> Result<Vec<ImageRepo>, RuntimeError> {
         let names = self
-            .list("catalog", "/v2/_catalog", "repositories")
+            .list(
+                "catalog",
+                "/v2/_catalog",
+                "repositories",
+                Cursor::Repository,
+            )
             .await?
             .unwrap_or_default();
         Ok(names.iter().filter_map(|n| ImageRepo::parse(n)).collect())
@@ -418,7 +503,7 @@ impl ImageRegistry for RegistryImages {
 
     async fn tagged(&self, repo: ImageRepo) -> Result<Vec<StoredImage>, RuntimeError> {
         let path = format!("/v2/{}/tags/list", repo.name());
-        let Some(tags) = self.list("tags", &path, "tags").await? else {
+        let Some(tags) = self.list("tags", &path, "tags", Cursor::Tag(repo)).await? else {
             return Ok(Vec::new());
         };
         let mut out = Vec::new();

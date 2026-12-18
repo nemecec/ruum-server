@@ -1207,6 +1207,20 @@ bounds them (backlog T-287, I613-4; design 6, 18). The code is
   when a concurrent delete removed its cursor. The registry user `ruum-sweep` may read and delete
   app images (`ruum/**`) and nothing else: no push, no base images. zot's garbage collection then
   frees the blobs.
+- **Failed deletes (SWEEP-FIX, run 36b).** zot answers a `DELETE` of a manifest in a repository
+  it does not have with `400 NAME_UNKNOWN` (not `404`). The client reads a `400` whose errors are
+  all `NAME_UNKNOWN` as "not there"; any other `400` is an error. On staging every sweep of the
+  test tenant failed on such a recorded digest, so nothing was reclaimed. Each delete now stands
+  alone: a failed one is logged and counted (`delete_failed` in the report and the command's
+  output), the other images still go, and the row of the image that stayed is not marked, so the
+  next sweep tries again. After 3 failed deletes of one app in a row, or 2 minutes, the rest of
+  the app's images wait for the next sweep (the sweep holds the app's live switch; provisional
+  `DELETE_FAILURES_MAX`, `DELETE_BUDGET`). The purge of an app, and the operator's erasure of a
+  deleted tenant, still fail while one of their deletes fails. zot also sends a `Link` header
+  after a full last page: after an empty page the client asks whether the cursor still exists
+  (then the list is whole) or not (then it reads the list again). `run_image_sweep_check` (the sweep's plan and deletes on a test
+  repository: the unneeded image goes, the needed one stays, a digest of a missing repository is
+  no error) runs against zot with the staging config in `deploy/staging/tests/registry-e2e.sh`.
 - **Missing rows (a brake).** A repository whose tenant row or app row is missing is not proof
   of a deletion: a server started against a wrong or restored database sees many rows missing,
   and an erasure would take the live images of every tenant. So the periodic sweep (and
