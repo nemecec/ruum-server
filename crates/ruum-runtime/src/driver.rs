@@ -1418,8 +1418,6 @@ impl Inner {
             if let Some(r) = &st.redactors {
                 r.lock().unwrap_or_else(|p| p.into_inner()).set(&all);
             }
-            st.renew_at = Instant::now() + self.cfg.token_renew_after;
-            st.token_made = Some(Instant::now());
         }
         if let Some(dir) = &inst.token_dir {
             Inner::write_token(&dir.join("token"), token, false).map_err(|e| {
@@ -1428,6 +1426,11 @@ impl Inner {
                 }
             })?;
         }
+        // Only a written token counts as the current one (independent Kimi re-check of
+        // RT-TOKEN, finding 1): after a failed write the next start makes a token again.
+        let mut st = inst.lock();
+        st.renew_at = Instant::now() + self.cfg.token_renew_after;
+        st.token_made = Some(Instant::now());
         Ok(())
     }
 

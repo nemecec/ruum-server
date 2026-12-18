@@ -655,8 +655,10 @@ struct Inner {
     token_clock: Mutex<Option<TokenClock>>,
     /// Per instance, the time (of [`Inner::token_now`]) before which a token request does not
     /// ask the source again, after a renewal whose source failed or gave no token (review of
-    /// RT-TOKEN, required change 2).
+    /// RT-TOKEN, required change 2). The sweep drops the entries that passed.
     mint_after: Mutex<HashMap<InstanceId, i64>>,
+    /// How many token requests reached the rotation lock of their instance (tests).
+    renewal_lock_waits: std::sync::atomic::AtomicUsize,
 }
 
 /// A clock of milliseconds since the Unix epoch.
@@ -785,6 +787,7 @@ impl KubeDriver {
             run_tokens: std::sync::OnceLock::new(),
             token_clock: Mutex::new(None),
             mint_after: Mutex::new(HashMap::new()),
+            renewal_lock_waits: std::sync::atomic::AtomicUsize::new(0),
         });
         let sweeper = tokio::runtime::Handle::try_current()
             .ok()
@@ -845,6 +848,22 @@ impl KubeDriver {
     #[doc(hidden)]
     pub fn set_token_clock(&self, clock: Arc<dyn Fn() -> i64 + Send + Sync>) {
         *self.inner.token_clock.lock().expect("token clock lock") = Some(clock);
+    }
+
+    /// How many token requests reached the rotation lock of their instance to renew (tests of
+    /// the renewal order).
+    #[doc(hidden)]
+    pub fn renewal_lock_waits(&self) -> usize {
+        self.inner
+            .renewal_lock_waits
+            .load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    /// How many instances wait out a renewal retry (tests: the sweep drops the entries that
+    /// passed).
+    #[doc(hidden)]
+    pub fn renewal_backoffs(&self) -> usize {
+        self.inner.mint_after.lock().expect("mint_after lock").len()
     }
 
     /// `POST /v1/launch` of the supervisor listener (backlog S-89; `docs/STEP3.md` "The sandbox
@@ -2289,6 +2308,7 @@ impl Inner {
     /// One round: every instance of this driver (by its labels), the state changes their pods
     /// show, cleanup of what a failed step or a crash left, and the retention.
     async fn sweep(self: &Arc<Self>) {
+        self.drop_passed_backoffs();
         let mut sel: Vec<(&str, &str)> = vec![(LABEL_MANAGED, MANAGED)];
         for (k, v) in &self.cfg.extra_labels {
             sel.push((k.as_str(), v.as_str()));
@@ -3124,7 +3144,11 @@ impl Inner {
         }
         let local = self.local(rec.instance);
         let _one = match &local {
-            Some(l) => Some(l.rotating.lock().await),
+            Some(l) => {
+                self.renewal_lock_waits
+                    .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                Some(l.rotating.lock().await)
+            }
             None if renewal_due(s.token_made_ms, now, after * 2) => None,
             None => return Ok(s.token),
         };
@@ -3161,12 +3185,12 @@ impl Inner {
         let new = match self.mint_token(&rec.identity).await {
             Ok(Some(t)) => t,
             Ok(None) => {
-                self.mint_later(rec.instance, now);
+                self.mint_later(rec.instance);
                 return Ok(s.token);
             }
             Err(e) => {
                 tracing::warn!(target: "ruum::runtime", pod = %pod_n, code = e.code(), "a workload token could not be renewed; the supervisor asks again");
-                self.mint_later(rec.instance, now);
+                self.mint_later(rec.instance);
                 return Ok(s.token);
             }
         };
@@ -3206,12 +3230,25 @@ impl Inner {
         }
     }
 
-    /// No new token of the source for `instance` before [`RENEW_RETRY_MS`] from `now` (a
-    /// renewal failed, or the deployment no longer serves). Entries that passed go.
-    fn mint_later(&self, instance: InstanceId, now: i64) {
-        let mut m = self.mint_after.lock().expect("mint_after lock");
-        m.retain(|_, t| *t > now);
-        m.insert(instance, now.saturating_add(RENEW_RETRY_MS));
+    /// No new token of the source for `instance` before [`RENEW_RETRY_MS`] from now, the end of
+    /// a renewal that failed or got no token (the deployment no longer serves). The sweep drops
+    /// the entries that passed ([`Inner::drop_passed_backoffs`]).
+    fn mint_later(&self, instance: InstanceId) {
+        let until = self.token_now().saturating_add(RENEW_RETRY_MS);
+        self.mint_after
+            .lock()
+            .expect("mint_after lock")
+            .insert(instance, until);
+    }
+
+    /// Drops the renewal retries that passed (each sweep): the map holds at most the instances
+    /// whose renewal failed in the last 30 s.
+    fn drop_passed_backoffs(&self) {
+        let now = self.token_now();
+        self.mint_after
+            .lock()
+            .expect("mint_after lock")
+            .retain(|_, t| *t > now);
     }
 
     /// The body of [`Inner::supervisor`] after the review: `claim` is set once this request
@@ -4250,7 +4287,8 @@ impl RuntimeDriver for KubeDriver {
                 if !matches!(
                     now.state,
                     InstanceState::Starting | InstanceState::Running | InstanceState::ScaledToZero
-                ) {
+                ) || !may_rotate(s)
+                {
                     return false;
                 }
                 swap_token(s, &new, made);
@@ -4258,6 +4296,18 @@ impl RuntimeDriver for KubeDriver {
             })
             .await
     }
+}
+
+/// Whether a rotation may put a new token into `s` (independent Kimi re-check of RT-TOKEN,
+/// finding 2): not while the run's pod was launched by an earlier release (no token key in the
+/// seal). Such a run answers a token request without a key, so its app could fetch the new
+/// token before its supervisor redacts it; its next launch gets a key and a fresh token.
+fn may_rotate(s: &Sealed) -> bool {
+    let launched = s
+        .pod_uid
+        .as_ref()
+        .is_some_and(|u| s.launched.iter().any(|l| l == u));
+    s.token_key_sha256.is_some() || !launched
 }
 
 /// What a request of the supervisor listener asks for: the launch data, or the current token
@@ -4840,5 +4890,32 @@ mod tests {
                 );
             }
         }
+    }
+
+    /// Independent Kimi re-check of RT-TOKEN, finding 2: a run launched without a token key
+    /// (an earlier release) gets no rotated token; a keyed run, or a run not launched yet, does.
+    #[test]
+    fn a_run_launched_without_a_key_is_not_rotated() {
+        let mut s = largest("tok", &[]);
+        s.pod_uid = Some("uid-a".into());
+        assert!(may_rotate(&s), "not launched yet: its launch gets a key");
+        s.launched = vec!["uid-a".into()];
+        assert!(!may_rotate(&s), "launched by an earlier release");
+        s.token_key_sha256 = Some(key_digest(&"7e".repeat(32)));
+        assert!(may_rotate(&s), "launched with a key");
+        s.token_key_sha256 = None;
+        s.launched = vec!["uid-old".into()];
+        assert!(may_rotate(&s), "only an earlier pod launched");
+    }
+
+    #[test]
+    fn a_token_key_matches_only_itself() {
+        let key = "7e".repeat(32);
+        let sealed = key_digest(&key);
+        assert!(token_key_matches(&sealed, Some(&key)));
+        assert!(!token_key_matches(&sealed, None));
+        assert!(!token_key_matches(&sealed, Some(&"7f".repeat(32))));
+        assert!(!token_key_matches(&sealed, Some(&key[..63])));
+        assert!(!token_key_matches(&sealed, Some(&key.to_uppercase())));
     }
 }
