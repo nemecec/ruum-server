@@ -1218,8 +1218,9 @@ bounds them (backlog T-287, I613-4; design 6, 18). The code is
   `DELETE_FAILURES_MAX`, `DELETE_BUDGET`). A delete still running at the end of the budget is
   stopped and counts as failed. Digests whose delete failed in an earlier run of the process go
   last, so images that the registry refuses for good cannot hold back the app's other images on
-  every run; a digest skipped after the brake goes first in the next run, so one that failed once
-  cannot wait behind refused ones for ever (Kimi round 4 at the integration). The purge of an app, and the operator's erasure of a deleted tenant, still fail
+  every run; among those, the one whose delete was tried longest ago goes first (a skipped one
+  keeps its turn), so the failed digests take turns and one that failed once cannot wait behind
+  refused ones for ever (Kimi rounds 4 and 5 at the integration). The purge of an app, and the operator's erasure of a deleted tenant, still fail
   while one of their deletes fails. Only a repository can be "not there": a catalog that does
   not answer with success is an error, never an empty registry; a tag list whose later page says
   the repository is unknown is read again from the start, never taken as whole. zot also sends a

@@ -1234,22 +1234,26 @@ async fn refused_digests_do_not_starve_the_other_images() {
 }
 
 /// Kimi review of SWEEP-FIX, round 4: a good digest that failed once (a passing registry error)
-/// does not wait for ever behind digests that the registry refuses for good. With all of them
-/// remembered as failed before, the run tries the refused ones first and skips the good one;
-/// the skip makes it go first in the next run, which deletes it.
+/// does not wait for ever behind digests that the registry refuses for good. All of them are
+/// remembered as failed before, the good one last: the run tries the refused ones and skips the
+/// good one, which keeps its old stamp; the next run tries it first and deletes it.
 #[tokio::test]
 async fn a_digest_that_failed_once_is_not_starved_by_refused_ones() {
-    use crate::apps::image_gc::{DELETE_BUDGET, DELETE_FAILURES_MAX, FailedBefore, delete_images};
+    use crate::apps::image_gc::{
+        DELETE_BUDGET, DELETE_FAILURES_MAX, FailedBefore, attempt_stamp, delete_images,
+    };
     let registry = MemoryRegistry::new();
     let (repo, digests) = pushed(&registry, DELETE_FAILURES_MAX + 1);
     let (refused, good) = digests.split_at(DELETE_FAILURES_MAX);
-    let refuses = Refuses::new(registry.clone(), &digests);
+    let refuses = Refuses::new(registry.clone(), refused);
     let failed_before = FailedBefore::default();
-    // Every digest failed in earlier runs: the refused ones for good, the good one once.
+    // Every digest failed in earlier runs: the refused ones for good, the good one once (last).
     for d in &digests {
-        failed_before.lock().unwrap().insert((repo, d.clone()));
+        failed_before
+            .lock()
+            .unwrap()
+            .insert((repo, d.clone()), attempt_stamp());
     }
-    refuses.refuse.lock().unwrap().remove(&good[0]);
     let first = delete_images(&refuses, repo, &digests, DELETE_BUDGET, &failed_before).await;
     assert_eq!(first.deleted, 0);
     assert_eq!(
@@ -1258,13 +1262,6 @@ async fn a_digest_that_failed_once_is_not_starved_by_refused_ones() {
         "the refused ones trip the brake first"
     );
     assert!(has(&registry, repo.tenant, repo.app, &good[0]));
-    assert!(
-        !failed_before
-            .lock()
-            .unwrap()
-            .contains(&(repo, good[0].clone())),
-        "a skipped digest goes first next time"
-    );
     let second = delete_images(&refuses, repo, &digests, DELETE_BUDGET, &failed_before).await;
     assert_eq!(second.deleted, 1, "the good one goes in the next run");
     assert!(!has(&registry, repo.tenant, repo.app, &good[0]));
@@ -1274,6 +1271,34 @@ async fn a_digest_that_failed_once_is_not_starved_by_refused_ones() {
             .iter()
             .cloned()
             .collect::<std::collections::HashSet<_>>()
+    );
+}
+
+/// Kimi review of SWEEP-FIX, round 5: two groups of refused digests before a good one cannot
+/// take turns so that the good one is never tried. With `2 * DELETE_FAILURES_MAX` refused
+/// digests first and nothing remembered, the good one goes in the third run at the latest, and
+/// every refused digest is tried within two runs.
+#[tokio::test]
+async fn groups_of_refused_digests_do_not_starve_a_good_one() {
+    use crate::apps::image_gc::{DELETE_BUDGET, DELETE_FAILURES_MAX, FailedBefore, delete_images};
+    let registry = MemoryRegistry::new();
+    let (repo, digests) = pushed(&registry, 2 * DELETE_FAILURES_MAX + 1);
+    let (refused, good) = digests.split_at(2 * DELETE_FAILURES_MAX);
+    let refuses = Refuses::new(registry.clone(), refused);
+    let failed_before = FailedBefore::default();
+    let mut runs = 0;
+    while has(&registry, repo.tenant, repo.app, &good[0]) {
+        runs += 1;
+        assert!(runs <= 3, "the good image is still there after 3 runs");
+        delete_images(&refuses, repo, &digests, DELETE_BUDGET, &failed_before).await;
+    }
+    assert_eq!(runs, 3);
+    let known = failed_before.lock().unwrap();
+    assert_eq!(known.len(), refused.len(), "every refused digest was tried");
+    assert!(
+        refused
+            .iter()
+            .all(|d| known.contains_key(&(repo, d.clone())))
     );
 }
 

@@ -124,13 +124,20 @@ pub const DELETE_BUDGET: Duration = Duration::from_secs(120);
 /// it, it forgets them all (the order of the next run is then the plain one again).
 const FAILED_BEFORE_MAX: usize = 10_000;
 
-/// The digests (with their repository) whose delete failed in an earlier run of this process.
-/// [`delete_images`] tries them after the others, so digests that the registry refuses for
-/// good cannot trip the brake ([`DELETE_FAILURES_MAX`]) before the other images of the app on
-/// every run (review of SWEEP-FIX, change 1). A digest skipped after the brake leaves it, so it
-/// goes first in the next run: else a digest that failed once could wait behind refused ones
-/// for ever (Kimi review of SWEEP-FIX, round 4).
-pub(crate) type FailedBefore = std::sync::Mutex<HashSet<(ImageRepo, OciDigest)>>;
+/// The digests (with their repository) whose delete failed in an earlier run of this process,
+/// each with the stamp ([`attempt_stamp`]) of its last failed delete. [`delete_images`] tries
+/// them after the others, so digests that the registry refuses for good cannot trip the brake
+/// ([`DELETE_FAILURES_MAX`]) before the other images of the app on every run (review of
+/// SWEEP-FIX, change 1). Among them the one tried longest ago goes first, and a digest skipped
+/// after the brake keeps its old stamp: so the failed digests take turns, and one that failed
+/// once cannot wait behind refused ones for ever (Kimi review of SWEEP-FIX, rounds 4 and 5).
+pub(crate) type FailedBefore = std::sync::Mutex<HashMap<(ImageRepo, OciDigest), u64>>;
+
+/// A new stamp for [`FailedBefore`]: larger than every stamp before it in this process.
+pub(crate) fn attempt_stamp() -> u64 {
+    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+    NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+}
 
 /// How long a deployment must not have been kept before the sweep deletes its image: longer
 /// than a publish or a sandbox wake that read the deployment just before it ended needs
@@ -1042,8 +1049,8 @@ impl Deleted {
 /// holds the app's live switch meanwhile (Kimi review of SWEEP-FIX, 3). A delete still running
 /// when the budget ends is stopped and counts as failed (Kimi review of SWEEP-FIX, round 3,
 /// finding 3). Digests that failed in an earlier run (`failed_before`) go last, so they cannot
-/// starve the others (review of SWEEP-FIX, change 1); a digest skipped after the brake goes
-/// first in the next run (Kimi review of SWEEP-FIX, round 4).
+/// starve the others (review of SWEEP-FIX, change 1); among them, the one whose delete was tried
+/// longest ago goes first (Kimi review of SWEEP-FIX, rounds 4 and 5).
 pub(crate) async fn delete_images(
     reg: &dyn ImageRegistry,
     repo: ImageRepo,
@@ -1056,24 +1063,25 @@ pub(crate) async fn delete_images(
         tried: HashSet::new(),
         failed: HashSet::new(),
     };
-    let earlier: HashSet<&OciDigest> = {
+    let mut earlier: Vec<(u64, &OciDigest)> = {
         let f = failed_before.lock().unwrap_or_else(|e| e.into_inner());
         digests
             .iter()
-            .filter(|d| f.contains(&(repo, (*d).clone())))
+            .filter_map(|d| f.get(&(repo, d.clone())).map(|stamp| (*stamp, d)))
             .collect()
     };
+    // The one tried longest ago first; equal stamps keep the order of `digests`.
+    earlier.sort_by_key(|(stamp, _)| *stamp);
+    let known: HashSet<&OciDigest> = earlier.iter().map(|(_, d)| *d).collect();
     let ordered = digests
         .iter()
-        .filter(|d| !earlier.contains(d))
-        .chain(digests.iter().filter(|d| earlier.contains(d)));
+        .filter(|d| !known.contains(d))
+        .chain(earlier.iter().map(|(_, d)| *d));
     let start = tokio::time::Instant::now();
     let mut in_a_row = 0usize;
     let mut skipped = 0usize;
     // The digests asked of the registry: whether their delete failed.
     let mut asked: Vec<(OciDigest, bool)> = Vec::new();
-    // The digests skipped after the brake: they go first in the next run.
-    let mut passed_over: Vec<OciDigest> = Vec::new();
     for digest in ordered {
         if !done.tried.insert(digest.clone()) {
             continue;
@@ -1081,7 +1089,6 @@ pub(crate) async fn delete_images(
         let left = budget.saturating_sub(start.elapsed());
         if in_a_row >= DELETE_FAILURES_MAX || left.is_zero() {
             done.failed.insert(digest.clone());
-            passed_over.push(digest.clone());
             skipped += 1;
             continue;
         }
@@ -1110,16 +1117,14 @@ pub(crate) async fn delete_images(
             "the registry failed too many deletes of an app's images in a row, or took too \
              long: the rest wait for the next sweep");
     }
+    // A skipped digest keeps its stamp (or stays unknown): it was not tried.
     let mut f = failed_before.lock().unwrap_or_else(|e| e.into_inner());
     for (digest, failed) in asked {
         if failed {
-            f.insert((repo, digest));
+            f.insert((repo, digest), attempt_stamp());
         } else {
             f.remove(&(repo, digest));
         }
-    }
-    for digest in passed_over {
-        f.remove(&(repo, digest));
     }
     if f.len() > FAILED_BEFORE_MAX {
         f.clear();
