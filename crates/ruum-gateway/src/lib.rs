@@ -349,6 +349,21 @@ impl Gateway {
         self.reports = self.reports.with_code_ttl(ttl);
         self
     }
+
+    /// Tests: a shorter life of the report sessions (card GW-SHARED).
+    pub fn with_report_session_ttl(mut self, ttl: std::time::Duration) -> Self {
+        self.reports = self.reports.with_session_ttl(ttl);
+        self
+    }
+
+    /// Where the report codes, sessions and limit windows live (card GW-SHARED, backlog T-235):
+    /// a store that every gateway replica shares (`reports::PgReportStore` in production).
+    /// Without it they live in this process (`reports::MemoryReportStore`). Call it after
+    /// [`Gateway::with_reports`].
+    pub fn with_report_store(mut self, store: Arc<dyn reports::ReportStore>) -> Self {
+        self.reports = self.reports.with_store(store);
+        self
+    }
 }
 
 /// The router of a gateway: every request goes to [`handle`].

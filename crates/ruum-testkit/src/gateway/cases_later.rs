@@ -100,7 +100,8 @@ async fn handoff_code(
     state: &str,
 ) -> Result<String, Fail> {
     let req = Req::get(host, &format!("/.ruum/v1/reports/handoff?state={state}"))
-        .header("Sec-Fetch-Mode", "navigate");
+        .header("Sec-Fetch-Mode", "navigate")
+        .header("Sec-Fetch-Dest", "document");
     let label = req.label();
     let resp = cx.send_jar(jar, req).await?;
     gw_check!(
@@ -660,7 +661,8 @@ pub fn cases() -> Vec<GatewayCase> {
         case!(
             "the_handoff_needs_a_top_level_navigation",
             "/.ruum/v1/reports/handoff refuses a request whose Sec-Fetch-Mode is not navigate \
-             (an app script cannot collect a code)",
+             (an app script cannot collect a code), and a navigation whose Sec-Fetch-Dest is \
+             not document (a frame cannot collect a code; backlog T-235)",
             "gateway.openapi.yaml /.ruum/v1/reports/handoff; decision 0006-15",
             ["handOffAppReport"],
             |cx| {
@@ -671,6 +673,24 @@ pub fn cases() -> Vec<GatewayCase> {
                         Req::get(&s.host, &format!("/.ruum/v1/reports/handoff?state={state}"))
                             .header("Sec-Fetch-Mode", mode);
                     let label = format!("{} with Sec-Fetch-Mode {mode}", req.label());
+                    let resp = cx.send_jar(&mut s.jar.clone(), req).await?;
+                    expect_refusal(&label, &resp, &[400])?;
+                }
+                // A navigation of a frame, an embed or without a destination (card GW-SHARED).
+                for dest in [
+                    Some("iframe"),
+                    Some("frame"),
+                    Some("embed"),
+                    Some("empty"),
+                    None,
+                ] {
+                    let mut req =
+                        Req::get(&s.host, &format!("/.ruum/v1/reports/handoff?state={state}"))
+                            .header("Sec-Fetch-Mode", "navigate");
+                    if let Some(d) = dest {
+                        req = req.header("Sec-Fetch-Dest", d);
+                    }
+                    let label = format!("{} with Sec-Fetch-Dest {dest:?}", req.label());
                     let resp = cx.send_jar(&mut s.jar.clone(), req).await?;
                     expect_refusal(&label, &resp, &[400])?;
                 }

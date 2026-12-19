@@ -88,6 +88,9 @@ pub struct UserTokenSigner {
     encoding: EncodingKey,
     decoding: DecodingKey,
     jwk: Jwk,
+    /// The key that seals the report state in the shared store (card GW-SHARED), derived from
+    /// the seed, so every replica with the same key file has it.
+    report_state_key: [u8; 32],
 }
 
 impl std::fmt::Debug for UserTokenSigner {
@@ -131,6 +134,7 @@ impl UserTokenSigner {
             encoding,
             decoding,
             jwk,
+            report_state_key: blake3::derive_key("ruum-gateway 2026-12 report state v1", &seed),
         })
     }
 
@@ -158,6 +162,11 @@ impl UserTokenSigner {
             .try_into()
             .map_err(|_| KeyError("the user token key file must hold 32 bytes".into()))?;
         Self::from_seed(issuer, seed)
+    }
+
+    /// The key that seals the report state (card GW-SHARED): never the signing key itself.
+    pub(crate) fn report_state_key(&self) -> [u8; 32] {
+        self.report_state_key
     }
 
     pub fn issuer(&self) -> &str {

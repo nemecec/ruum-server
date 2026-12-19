@@ -62,6 +62,13 @@ const REPORT_CODE_TTL: std::time::Duration = std::time::Duration::from_secs(2);
 pub const APPS_DOMAIN: &str = "ruumapps.net";
 pub const ISSUER: &str = "https://ruum.localhost";
 
+/// A random 32-byte seed of the gateways' user-token key.
+fn rand_seed() -> [u8; 32] {
+    let mut seed = [0u8; 32];
+    rand::fill(&mut seed[..]);
+    seed
+}
+
 pub fn failed(what: &str, e: impl std::fmt::Display) -> WorldError {
     WorldError::Failed(format!("{what}: {e}"))
 }
@@ -104,6 +111,9 @@ pub struct World {
     pub gw: Arc<Gateway>,
     pub platform: SocketAddr,
     pub gateway: SocketAddr,
+    /// The second gateway replica (card GW-SHARED, `Opts::replica_store`).
+    pub gw2: Option<Arc<Gateway>>,
+    pub gateway2: Option<SocketAddr>,
     pub http: reqwest::Client,
     pub seeds: Mutex<Seeds>,
     pub tasks: Mutex<Vec<tokio::task::JoinHandle<()>>>,
@@ -137,6 +147,14 @@ pub struct Opts {
     pub custom_domains: bool,
     /// Card G-4: the limits of the report origin (the defaults when `None`).
     pub report_limits: Option<ruum_gateway::reports::ReportLimits>,
+    /// Card GW-SHARED: the report store of the world's gateway (in its process when `None`).
+    pub report_store: Option<Arc<dyn ruum_gateway::reports::ReportStore>>,
+    /// Card GW-SHARED: a second gateway replica (`World::gw2`, `World::gateway2`) with the same
+    /// key and settings and this report store (the same store as the first replica, or another
+    /// handle of the same database).
+    pub replica_store: Option<Arc<dyn ruum_gateway::reports::ReportStore>>,
+    /// Card GW-SHARED: the life of a report session (15 minutes when `None`).
+    pub report_session_ttl: Option<Duration>,
 }
 
 /// The memory driver, with counters of starts and wakes and a delay before each.
@@ -592,57 +610,79 @@ impl World {
         if !opts.no_static_links {
             sites.set_links(Arc::new(objects.signer()));
         }
-        let site_files =
-            ruum_gateway::static_files::HttpSiteFiles::new(&format!("http://{internal}"))
-                .map_err(|e| failed("the static file client", e))?;
-        let core = ruum_gateway::core_api::HttpCore::new(&format!("http://{internal}"))
-            .map_err(|e| failed("the core client", e))?;
-        let sandboxes = HttpSandboxes::new(&format!("http://{internal}"))
-            .map_err(|e| failed("the sandbox client", e))?;
-        let report_core = ruum_gateway::reports::HttpReportCore::new(
-            &format!("http://{internal}"),
-            Some(SecretValue::new(gw_telemetry_token.clone())),
-        )
-        .map_err(|e| failed("the report client", e))?;
-        let telemetry_sink = HttpTelemetrySink::new(
-            &format!("http://{internal}"),
-            Some(SecretValue::new(gw_telemetry_token)),
-        )
-        .map_err(|e| failed("the telemetry sink", e))?;
-        let mut gateway_value = Gateway::new(
-            Config {
-                apps_domain: APPS_DOMAIN.into(),
-                platform_url: format!("http://{platform}"),
-                ui_origin: ISSUER.into(),
-            },
-            hosts.clone(),
-            Arc::new(core),
-            UserTokenSigner::generate(ISSUER),
-            Arc::new(site_files),
-        )
-        .with_partner_keys(partner_keys.clone())
-        .with_sandboxes(Arc::new(sandboxes), opts.hold)
-        .with_proxy(opts.proxy)
-        .with_telemetry(Arc::new(telemetry_sink), opts.telemetry)
-        // The report origin (card G-4) on the platform host of the cases, with a short code
-        // life so a case can see an expired code.
-        .with_reports(
-            ruum_gateway::reports::ReportConfig {
-                platform_host: PLATFORM_HOST.into(),
-                platform_origin: format!("https://{PLATFORM_HOST}"),
-                limits: opts.report_limits.unwrap_or_default(),
-            },
-            Arc::new(report_core),
-        )
-        .with_report_code_ttl(REPORT_CODE_TTL);
+        // One gateway replica: the same key (seed) and settings on every replica (card
+        // GW-SHARED), each with its own clients and its report store.
+        let seed: [u8; 32] = rand_seed();
+        let build =
+            |store: Option<Arc<dyn ruum_gateway::reports::ReportStore>>| -> WorldResult<Gateway> {
+                let site_files =
+                    ruum_gateway::static_files::HttpSiteFiles::new(&format!("http://{internal}"))
+                        .map_err(|e| failed("the static file client", e))?;
+                let core = ruum_gateway::core_api::HttpCore::new(&format!("http://{internal}"))
+                    .map_err(|e| failed("the core client", e))?;
+                let sandboxes = HttpSandboxes::new(&format!("http://{internal}"))
+                    .map_err(|e| failed("the sandbox client", e))?;
+                let report_core = ruum_gateway::reports::HttpReportCore::new(
+                    &format!("http://{internal}"),
+                    Some(SecretValue::new(gw_telemetry_token.clone())),
+                )
+                .map_err(|e| failed("the report client", e))?;
+                let telemetry_sink = HttpTelemetrySink::new(
+                    &format!("http://{internal}"),
+                    Some(SecretValue::new(gw_telemetry_token.clone())),
+                )
+                .map_err(|e| failed("the telemetry sink", e))?;
+                let tokens = UserTokenSigner::from_seed(ISSUER, seed)
+                    .map_err(|e| failed("the user token key", e))?;
+                let mut gateway_value = Gateway::new(
+                    Config {
+                        apps_domain: APPS_DOMAIN.into(),
+                        platform_url: format!("http://{platform}"),
+                        ui_origin: ISSUER.into(),
+                    },
+                    hosts.clone(),
+                    Arc::new(core),
+                    tokens,
+                    Arc::new(site_files),
+                )
+                .with_partner_keys(partner_keys.clone())
+                .with_sandboxes(Arc::new(sandboxes), opts.hold.clone())
+                .with_proxy(opts.proxy.clone())
+                .with_telemetry(Arc::new(telemetry_sink), opts.telemetry)
+                // The report origin (card G-4) on the platform host of the cases, with a short code
+                // life so a case can see an expired code.
+                .with_reports(
+                    ruum_gateway::reports::ReportConfig {
+                        platform_host: PLATFORM_HOST.into(),
+                        platform_origin: format!("https://{PLATFORM_HOST}"),
+                        limits: opts.report_limits.unwrap_or_default(),
+                    },
+                    Arc::new(report_core),
+                )
+                .with_report_code_ttl(REPORT_CODE_TTL);
+                if let Some(ttl) = opts.report_session_ttl {
+                    gateway_value = gateway_value.with_report_session_ttl(ttl);
+                }
+                if let Some(store) = store {
+                    gateway_value = gateway_value.with_report_store(store);
+                }
+                if opts.custom_domains {
+                    gateway_value = gateway_value.with_custom_domains(Arc::new(
+                        ruum_gateway::domains::StoreCustomDomainLookup::new(
+                            state.services.apps.domains().clone(),
+                        ),
+                    ));
+                }
+                Ok(gateway_value)
+            };
         if opts.custom_domains {
             state.services.apps.set_custom_domains_enabled(true);
-            gateway_value = gateway_value.with_custom_domains(Arc::new(
-                ruum_gateway::domains::StoreCustomDomainLookup::new(
-                    state.services.apps.domains().clone(),
-                ),
-            ));
         }
+        let gateway_value = build(opts.report_store.clone())?;
+        let replica = match opts.replica_store.clone() {
+            Some(store) => Some(Arc::new(build(Some(store))?)),
+            None => None,
+        };
         let gw = Arc::new(gateway_value);
         let mut tasks = Vec::new();
         tasks.push(tokio::spawn(async move {
@@ -659,6 +699,18 @@ impl World {
         tasks.push(tokio::spawn(async move {
             let _ = ruum_gateway::serve(gateway_l, g).await;
         }));
+        let gateway2 = match &replica {
+            Some(g2) => {
+                let l = listen().await;
+                let addr = l.local_addr().expect("addr");
+                let g2 = g2.clone();
+                tasks.push(tokio::spawn(async move {
+                    let _ = ruum_gateway::serve(l, g2).await;
+                }));
+                Some(addr)
+            }
+            None => None,
+        };
         let router = objects.router();
         tasks.push(tokio::spawn(async move {
             let _ = axum::serve(objects_l, router.into_make_service()).await;
@@ -672,6 +724,8 @@ impl World {
             gw,
             platform,
             gateway,
+            gw2: replica,
+            gateway2,
             http: reqwest::Client::builder()
                 .redirect(reqwest::redirect::Policy::none())
                 .build()

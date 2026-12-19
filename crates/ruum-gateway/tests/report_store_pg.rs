@@ -1,0 +1,309 @@
+//! The shared report store on Postgres (card GW-SHARED, backlog T-235; migration 0044): two
+//! [`PgReportStore`]s on two pools of one database stand for two gateway replicas. They run the
+//! conformance suite of `reports::store`, as the gateway's role `ruum_gateway` when the cluster
+//! has it (CI: `RUUM_REQUIRE_GATEWAY_ROLE=1`). The table holds no code, cookie, secret or visit,
+//! and the gateway's role reads no table. `#[sqlx::test]`: one database per test
+//! (`DATABASE_URL`).
+
+use ruum_core::TenantId;
+use ruum_gateway::reports::store::conformance;
+use ruum_gateway::reports::{Kind, PgReportStore, ReportStore};
+use ruum_gateway::token::UserTokenSigner;
+use sqlx::PgPool;
+use sqlx::postgres::PgPoolOptions;
+use std::time::Duration;
+
+fn require_role() -> bool {
+    std::env::var("RUUM_REQUIRE_GATEWAY_ROLE").is_ok_and(|v| v == "1")
+}
+
+/// A second pool of the test database; with `as_gateway`, its connections act as
+/// `ruum_gateway`. `None` when the role cannot be used (and it is not required).
+async fn pool_of(pool: &PgPool, as_gateway: bool) -> Option<PgPool> {
+    if as_gateway {
+        // A quick probe: can this test role act as the gateway's role at all?
+        let mut tx = pool.begin().await.unwrap();
+        let probe = sqlx::query("set local role ruum_gateway")
+            .execute(&mut *tx)
+            .await;
+        tx.rollback().await.unwrap();
+        if let Err(e) = probe {
+            assert!(
+                !require_role(),
+                "RUUM_REQUIRE_GATEWAY_ROLE=1, but the role ruum_gateway is not usable: {e}"
+            );
+            return None;
+        }
+    }
+    let options = PgPoolOptions::new().max_connections(4);
+    let options = if as_gateway {
+        options.after_connect(|conn, _| {
+            Box::pin(async move {
+                sqlx::query("set role ruum_gateway").execute(conn).await?;
+                Ok(())
+            })
+        })
+    } else {
+        options
+    };
+    match options
+        .connect_with((*pool.connect_options()).clone())
+        .await
+    {
+        Ok(p) => {
+            if as_gateway {
+                // The first connection is made here: a role that cannot be used fails now.
+                if let Err(e) = sqlx::query("select 1").execute(&p).await {
+                    assert!(
+                        !require_role(),
+                        "RUUM_REQUIRE_GATEWAY_ROLE=1, but the role ruum_gateway is not usable: {e}"
+                    );
+                    return None;
+                }
+            }
+            Some(p)
+        }
+        Err(e) => {
+            assert!(
+                !require_role(),
+                "RUUM_REQUIRE_GATEWAY_ROLE=1, but the role ruum_gateway is not usable: {e}"
+            );
+            None
+        }
+    }
+}
+
+/// Two replicas: two pools, two stores, one key (the same user-token key file).
+async fn replicas(pool: &PgPool) -> (PgReportStore, PgReportStore, bool) {
+    let tokens = UserTokenSigner::from_seed("https://ruum.localhost", [9u8; 32]).unwrap();
+    let (a, b, as_gateway) = match (pool_of(pool, true).await, pool_of(pool, true).await) {
+        (Some(a), Some(b)) => (a, b, true),
+        _ => {
+            println!(
+                "the role ruum_gateway is not usable on this cluster; the stores use the test role"
+            );
+            (
+                pool_of(pool, false).await.unwrap(),
+                pool_of(pool, false).await.unwrap(),
+                false,
+            )
+        }
+    };
+    (
+        PgReportStore::new(a, &tokens),
+        PgReportStore::new(b, &tokens),
+        as_gateway,
+    )
+}
+
+/// A pool that reads across row-level security (the owner with the system flag).
+async fn system_pool(pool: &PgPool) -> PgPool {
+    PgPoolOptions::new()
+        .max_connections(2)
+        .after_connect(|conn, _| {
+            Box::pin(async move {
+                sqlx::query("select set_config('ruum.system', 'on', false)")
+                    .execute(conn)
+                    .await?;
+                Ok(())
+            })
+        })
+        .connect_with((*pool.connect_options()).clone())
+        .await
+        .unwrap()
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn two_replicas_share_the_report_state(pool: PgPool) {
+    let (a, b, _) = replicas(&pool).await;
+    conformance::all(&a, &b).await;
+}
+
+/// The rows hold hashes and sealed payloads only; a payload moved to another row does not open;
+/// the gateway's role executes the functions and reads, writes or deletes no row itself.
+#[sqlx::test(migrations = "../../migrations")]
+async fn the_store_keeps_no_value_and_the_role_no_table(pool: PgPool) {
+    let (a, b, as_gateway) = replicas(&pool).await;
+    let t = TenantId::new();
+    let code = "the-code-value-never-stored";
+    let key = ruum_gateway::core_api::credential_key(code);
+    let payload = "{\"session\":\"app-session-secret-xyz\",\"visit\":\"visit-cookie-abc\"}";
+    assert!(
+        a.put(
+            Kind::Code,
+            key,
+            t,
+            payload.into(),
+            Duration::from_secs(60),
+            100,
+            10
+        )
+        .await
+        .unwrap()
+    );
+    let system = system_pool(&pool).await;
+    let rows: Vec<(Vec<u8>, String, uuid::Uuid, Vec<u8>)> =
+        sqlx::query_as("select key, kind, tenant_id, payload from gateway_report_pending")
+            .fetch_all(&system)
+            .await
+            .unwrap();
+    assert_eq!(rows.len(), 1);
+    let (k, kind, tenant, sealed) = &rows[0];
+    assert_eq!(k.as_slice(), &key[..], "the key is the hash of the code");
+    assert_eq!(kind, "code");
+    assert_eq!(*tenant, t.0);
+    let text = String::from_utf8_lossy(sealed);
+    for value in [
+        code,
+        "app-session-secret-xyz",
+        "visit-cookie-abc",
+        "session",
+    ] {
+        assert!(!text.contains(value), "the row holds {value:?}");
+    }
+    // The payload of the row moved to another key does not open there.
+    let other = ruum_gateway::core_api::credential_key("another-code");
+    sqlx::query("update gateway_report_pending set key = $1 where key = $2")
+        .bind(&other[..])
+        .bind(&key[..])
+        .execute(&system)
+        .await
+        .unwrap();
+    assert_eq!(b.take_code(other).await.unwrap(), None);
+    // Without the system flag and a tenant, nobody reads the rows (forced row-level security).
+    a.put(
+        Kind::Session,
+        key,
+        t,
+        payload.into(),
+        Duration::from_secs(60),
+        100,
+        10,
+    )
+    .await
+    .unwrap();
+    let mut tx = pool.begin().await.unwrap();
+    let seen: i64 = sqlx::query_scalar("select count(*) from gateway_report_pending")
+        .fetch_one(&mut *tx)
+        .await
+        .unwrap();
+    assert_eq!(seen, 0, "a transaction without a tenant reads report state");
+    tx.rollback().await.unwrap();
+    // As the gateway's role: no table of the report state (or any other) to read or write.
+    if as_gateway {
+        let mut tx = pool.begin().await.unwrap();
+        sqlx::query("set local role ruum_gateway")
+            .execute(&mut *tx)
+            .await
+            .unwrap();
+        for sql in [
+            "select 1 from gateway_report_pending limit 1",
+            "select 1 from gateway_report_windows limit 1",
+            "delete from gateway_report_pending",
+            "update gateway_report_windows set count = 0",
+            "insert into gateway_report_windows (tenant_id, kind, bucket, map, window_start, count) \
+             values (gen_random_uuid(), 1, '\\x00', 0, now(), 0)",
+            "select 1 from tenants limit 1",
+        ] {
+            sqlx::query("savepoint t").execute(&mut *tx).await.unwrap();
+            let r = sqlx::query(sqlx::AssertSqlSafe(sql.to_string()))
+                .execute(&mut *tx)
+                .await;
+            assert!(r.is_err(), "the gateway's role ran: {sql}");
+            sqlx::query("rollback to savepoint t")
+                .execute(&mut *tx)
+                .await
+                .unwrap();
+        }
+        tx.rollback().await.unwrap();
+    }
+    // PUBLIC may execute none of the functions.
+    for f in [
+        "ruum_gateway_report_put(text, bytea, uuid, bytea, integer, integer, integer)",
+        "ruum_gateway_report_take(bytea)",
+        "ruum_gateway_report_session(bytea)",
+        "ruum_gateway_report_preview(bytea, integer)",
+        "ruum_gateway_report_end(bytea)",
+        "ruum_gateway_report_admit(uuid, smallint[], bytea[], integer[], smallint[], integer, integer)",
+        "ruum_gateway_report_sweep(integer)",
+    ] {
+        let public: bool =
+            sqlx::query_scalar("select has_function_privilege('public', $1, 'execute')")
+                .bind(f)
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        assert!(!public, "PUBLIC may execute {f}");
+    }
+    // The functions put the caller's system flag back.
+    let mut tx = pool.begin().await.unwrap();
+    sqlx::query("select ruum_gateway_report_session($1)")
+        .bind(&key[..])
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+    let flag: Option<String> = sqlx::query_scalar("select current_setting('ruum.system', true)")
+        .fetch_one(&mut *tx)
+        .await
+        .unwrap();
+    assert_ne!(flag.as_deref(), Some("on"));
+    tx.rollback().await.unwrap();
+}
+
+/// The functions bound their inputs: a caller cannot ask for more than 100,000 entries of a
+/// kind, a life over an hour, a payload over 8 KiB or a bucket that is not a hash.
+#[sqlx::test(migrations = "../../migrations")]
+async fn the_functions_bound_their_inputs(pool: PgPool) {
+    let t = uuid::Uuid::now_v7();
+    let key = vec![1u8; 32];
+    let put = |payload: Vec<u8>, ttl: i32, key: Vec<u8>| {
+        let pool = pool.clone();
+        async move {
+            sqlx::query_scalar::<_, bool>(
+                "select ruum_gateway_report_put('code', $1, $2, $3, $4, 1000000, 1000000)",
+            )
+            .bind(key)
+            .bind(t)
+            .bind(payload)
+            .bind(ttl)
+            .fetch_one(&pool)
+            .await
+        }
+    };
+    assert!(put(vec![1; 10], 3_600_001, key.clone()).await.is_err());
+    assert!(put(vec![1; 8193], 1000, key.clone()).await.is_err());
+    assert!(put(vec![1; 10], 1000, vec![1u8; 31]).await.is_err());
+    assert!(put(vec![1; 10], 0, key.clone()).await.is_err());
+    assert!(put(vec![1; 10], 1000, key.clone()).await.unwrap());
+    let admit = |buckets: Vec<Vec<u8>>, window: i32| {
+        let pool = pool.clone();
+        async move {
+            let n = buckets.len();
+            sqlx::query_scalar::<_, bool>(
+                "select ruum_gateway_report_admit($1, $2, $3, $4, $5, $6, 1000000)",
+            )
+            .bind(t)
+            .bind(vec![1i16; n])
+            .bind(buckets)
+            .bind(vec![5i32; n])
+            .bind(vec![1i16; n])
+            .bind(window)
+            .fetch_one(&pool)
+            .await
+        }
+    };
+    assert!(admit(vec![vec![2u8; 16]], 1000).await.is_err());
+    assert!(admit(vec![vec![2u8; 32]; 9], 1000).await.is_err());
+    assert!(admit(vec![vec![2u8; 32]], 0).await.is_err());
+    assert!(admit(vec![vec![2u8; 32]], 1000).await.unwrap());
+    // Mismatched arrays are refused.
+    let r = sqlx::query_scalar::<_, bool>(
+        "select ruum_gateway_report_admit($1, array[1, 2]::smallint[], array[$2]::bytea[], \
+         array[5]::int[], array[0]::smallint[], 1000, 10)",
+    )
+    .bind(t)
+    .bind(vec![3u8; 32])
+    .fetch_one(&pool)
+    .await;
+    assert!(r.is_err());
+}
