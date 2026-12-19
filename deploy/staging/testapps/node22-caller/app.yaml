@@ -12,4 +12,7 @@ health:
   path: /healthz
 access: public
 bindings:
-  hello: { node: ../rtdeploy-api, api: hello, scopes: [hello.read] }
+# The binding's node is the called app's node, not its folder: an app made in the web UI from a
+# folder is a node inside that folder (/rtdeploy-api/rtdeploy-api), and a relative path starts at
+# the caller's app node (/rtdeploy-caller/rtdeploy-caller), so `..` is the caller's folder.
+  hello: { node: ../../rtdeploy-api/rtdeploy-api, api: hello, scopes: [hello.read] }
