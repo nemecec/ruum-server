@@ -128,6 +128,8 @@ export interface paths {
          *        `plan_lower_limits` and `details.lower` (`PlanLimitChange` items): the limits that act
          *        later (older versions go at the next save of each file; app limits apply at the next
          *        publish). The admin reads them and sends the change again with the confirmation.
+         *        A larger plan can have one too (from `free`, the version count per file of
+         *        `personal` and `team`).
          *
          *     A plan that changed between the check and the write is `409 conflict` with the hint
          *     `plan_changed`; read the tenant and try again.
