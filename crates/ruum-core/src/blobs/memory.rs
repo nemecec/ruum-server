@@ -183,10 +183,12 @@ impl MemoryContentStore {
     /// The storage quota again just before a commit, under the tenant's limit lock (card
     /// PLAN-2, as the Postgres store's commit): the caller keeps the returned hold until the
     /// commit is done. A tenant store without the lock (test fakes) gives no hold.
+    /// `replaces` is the file whose head the new content replaces (`None` for a new file):
+    /// its size is read under the lock, with the usage (Kimi review of PLAN-2, round 2).
     async fn recheck_storage(
         &self,
         tenant: TenantId,
-        old_size: i64,
+        replaces: Option<NodeId>,
         new_size: u64,
     ) -> Result<Option<crate::tenants::LimitHold>> {
         let hold = match &self.deps.tenants {
@@ -194,7 +196,13 @@ impl MemoryContentStore {
             None => None,
         };
         let limits = self.limits(tenant).await;
-        let used = self.lock().used_bytes(tenant);
+        let (used, old_size) = {
+            let st = self.lock();
+            let old = replaces
+                .and_then(|n| st.head(n))
+                .map_or(0, |h| h.version.size_bytes);
+            (st.used_bytes(tenant), old)
+        };
         logic::check_storage(&limits, used, old_size, new_size)?;
         Ok(hold)
     }
@@ -678,14 +686,11 @@ impl Transfers for MemoryContentStore {
             }
             return Err(e);
         }
-        let old_size = match &u.target {
-            UploadTarget::NewVersion { node_id, .. } => self
-                .lock()
-                .head(*node_id)
-                .map_or(0, |h| h.version.size_bytes),
-            UploadTarget::NewFile { .. } => 0,
+        let replaces = match &u.target {
+            UploadTarget::NewVersion { node_id, .. } => Some(*node_id),
+            UploadTarget::NewFile { .. } => None,
         };
-        let _limits = self.recheck_storage(ctx.tenant, old_size, u.size).await?;
+        let _limits = self.recheck_storage(ctx.tenant, replaces, u.size).await?;
         let written = match &u.target {
             UploadTarget::NewVersion {
                 node_id,
@@ -808,7 +813,7 @@ impl Transfers for MemoryContentStore {
         .await?;
         self.record_chunks(ctx.tenant, &stored);
         let _limits = self
-            .recheck_storage(ctx.tenant, old_size, data.len() as u64)
+            .recheck_storage(ctx.tenant, Some(node), data.len() as u64)
             .await?;
         self.commit(ctx, n, manifest, content_type, None, coalesce)
             .await
