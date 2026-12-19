@@ -6199,6 +6199,11 @@
       "tone": "calm",
       "maxLength": 260
     },
+    "platform.plan.lower.versionsNow": {
+      "description": "Ruum admin console, plan dialog. After a lower version limit in the list, when the server keeps no grace period (an older server): older versions go at the next save.",
+      "tone": "neutral",
+      "maxLength": 120
+    },
     "platform.plan.lower.when": {
       "description": "Ruum admin console, plan dialog. After one lower limit in the list: when that limit starts to act. {limit} is the limit name key; {date} is the end of the grace period of version history (a date, for example 18 Jan 2027).",
       "tone": "neutral",

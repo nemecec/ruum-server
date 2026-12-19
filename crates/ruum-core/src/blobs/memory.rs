@@ -180,6 +180,25 @@ impl MemoryContentStore {
         }
     }
 
+    /// The storage quota again just before a commit, under the tenant's limit lock (card
+    /// PLAN-2, as the Postgres store's commit): the caller keeps the returned hold until the
+    /// commit is done. A tenant store without the lock (test fakes) gives no hold.
+    async fn recheck_storage(
+        &self,
+        tenant: TenantId,
+        old_size: i64,
+        new_size: u64,
+    ) -> Result<Option<crate::tenants::LimitHold>> {
+        let hold = match &self.deps.tenants {
+            Some(t) => t.hold_limits(tenant).await.ok(),
+            None => None,
+        };
+        let limits = self.limits(tenant).await;
+        let used = self.lock().used_bytes(tenant);
+        logic::check_storage(&limits, used, old_size, new_size)?;
+        Ok(hold)
+    }
+
     async fn policy(&self, tenant: TenantId) -> VersionPolicy {
         VersionPolicy::from_limits(&self.limits(tenant).await)
     }
@@ -659,6 +678,14 @@ impl Transfers for MemoryContentStore {
             }
             return Err(e);
         }
+        let old_size = match &u.target {
+            UploadTarget::NewVersion { node_id, .. } => self
+                .lock()
+                .head(*node_id)
+                .map_or(0, |h| h.version.size_bytes),
+            UploadTarget::NewFile { .. } => 0,
+        };
+        let _limits = self.recheck_storage(ctx.tenant, old_size, u.size).await?;
         let written = match &u.target {
             UploadTarget::NewVersion {
                 node_id,
@@ -780,6 +807,9 @@ impl Transfers for MemoryContentStore {
         )
         .await?;
         self.record_chunks(ctx.tenant, &stored);
+        let _limits = self
+            .recheck_storage(ctx.tenant, old_size, data.len() as u64)
+            .await?;
         self.commit(ctx, n, manifest, content_type, None, coalesce)
             .await
     }

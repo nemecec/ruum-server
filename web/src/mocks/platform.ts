@@ -24,6 +24,8 @@ type State = {
   tenants: AdminTenant[]
   changes: { tenant: string; change: Change }[]
   planChanges: { tenant: string; change: PlanChange }[]
+  /** The server keeps no grace of version history (a release before card PLAN-2; tests). */
+  noVersionGrace: boolean
 }
 
 const states = new WeakMap<MockDb, State>()
@@ -89,7 +91,7 @@ function state(): State {
         owner_count: 1,
       },
     )
-    s = { admin: false, staleSignIn: false, tenants: tenants.sort((a, b) => a.id.localeCompare(b.id)), changes: [], planChanges: [] }
+    s = { admin: false, staleSignIn: false, tenants: tenants.sort((a, b) => a.id.localeCompare(b.id)), changes: [], planChanges: [], noVersionGrace: false }
     states.set(db, s)
   }
   return s
@@ -113,6 +115,11 @@ export function platformChanges(): { tenant: string; change: Change }[] {
 /** The plan changes the console sent and the server made, oldest first (tests). */
 export function platformPlanChanges(): { tenant: string; change: PlanChange }[] {
   return state().planChanges
+}
+
+/** The server answers as a release before card PLAN-2: no `versions_kept_days` (tests). */
+export function setNoVersionGrace(none: boolean): void {
+  state().noVersionGrace = none
 }
 
 /** Another admin changed the plan of a space behind the console's back (tests). */
@@ -224,7 +231,7 @@ export function platformHandlers(): HttpHandler[] {
       const confirmation = `${t.plan}>${body.plan}:${lower.map((l) => `${l.limit}=${l.from}>${l.to}`).join(',')}`
       if (lower.length > 0 && body.confirmation !== confirmation) {
         // A lower version limit keeps the old history for 30 days (card PLAN-2).
-        const versions = lower.some((l) => l.limit === 'version_days' || l.limit === 'version_count')
+        const versions = !state().noVersionGrace && lower.some((l) => l.limit === 'version_days' || l.limit === 'version_count')
         return fail(409, 'conflict', 'The new plan has lower limits; read them and confirm the change.', 'plan_lower_limits', {
           lower,
           confirmation,

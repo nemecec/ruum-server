@@ -39,10 +39,7 @@ function limitValue(limit: string, v: number | boolean | null | undefined): stri
   return formatNumber(v)
 }
 
-/** How many days lower version limits keep the old history when the server does not say. */
-const VERSIONS_KEPT_DAYS = 30
-
-function lowerOf(e: unknown): { items: LowerLimit[]; confirmation: string; keptDays: number } | null {
+function lowerOf(e: unknown): { items: LowerLimit[]; confirmation: string; keptDays?: number } | null {
   if (!(e instanceof RuumApiError) || e.hint !== 'plan_lower_limits') return null
   const lower = e.details?.lower
   const confirmation = e.details?.confirmation
@@ -50,13 +47,17 @@ function lowerOf(e: unknown): { items: LowerLimit[]; confirmation: string; keptD
   return {
     items: Array.isArray(lower) ? (lower as LowerLimit[]) : [],
     confirmation: typeof confirmation === 'string' ? confirmation : '',
-    keptDays: typeof kept === 'number' && kept >= 0 ? kept : VERSIONS_KEPT_DAYS,
+    // Only the server's own number: a server without the grace (an older release) deletes
+    // older versions at the next save, and the dialog must say so (Kimi review of PLAN-2, 3).
+    ...(typeof kept === 'number' && kept >= 0 ? { keptDays: kept } : {}),
   }
 }
 
-/** When a lower limit acts, in plain words; `keptDays` dates the version history. */
-function limitWhen(limit: string, keptDays: number): string {
-  const date = new Date(Date.now() + keptDays * 24 * 60 * 60 * 1000)
+/** When a lower limit acts, in plain words; `keptDays` (from the server) dates the version history. */
+function limitWhen(limit: string, keptDays: number | undefined): string {
+  const versions = limit === 'version_days' || limit === 'version_count'
+  if (versions && keptDays === undefined) return t('platform.plan.lower.versionsNow')
+  const date = new Date(Date.now() + (keptDays ?? 0) * 24 * 60 * 60 * 1000)
   return t('platform.plan.lower.when', { limit: limit.replace(/\./g, '_'), date: formatDay(date) })
 }
 
@@ -73,7 +74,7 @@ export function PlanDialog({ space, onClose, onSaved }: { space: AdminTenant; on
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState<unknown>()
   // The lower limits the server listed for this plan: shown, and "Change anyway" confirms them.
-  const [lower, setLower] = useState<{ plan: Plan; items: LowerLimit[]; confirmation: string; keptDays: number } | null>(null)
+  const [lower, setLower] = useState<{ plan: Plan; items: LowerLimit[]; confirmation: string; keptDays?: number } | null>(null)
   const over = overOf(error)
   const confirming = lower !== null && lower.plan === plan
   const planName = (p: Plan) => t('limits.plan.name', { plan: p })

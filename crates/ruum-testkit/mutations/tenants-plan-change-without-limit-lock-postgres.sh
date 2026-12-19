@@ -5,6 +5,6 @@
 # Needs DATABASE_URL (eval "$(scripts/dev.sh env)").
 DESCRIPTION="accepting an invitation counts members without the limit lock"
 FILE="crates/ruum-core/src/tenants/postgres.rs"
-PERL='s/let plan = hold::lock_for_count\(&mut tx, t\)\.await\?;/let plan = tenant.plan;/'
+PERL='s/let plan = hold::lock_for_count\(&mut tx, t\)\.await\?;/let plan = tenant_row(&mut tx, t).await?.plan;/'
 TESTS="-p ruum-core --lib tenants::tests::postgres_impl::new_members_wait_for_the_limit_lock -- --exact"
 PLACEHOLDER=0

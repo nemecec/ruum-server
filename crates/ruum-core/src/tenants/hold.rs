@@ -43,7 +43,9 @@
 //! change names the date. Why a grace period and not a notice that the change waits for: the
 //! space's people see the entry at once, nothing is lost before the date, and named versions
 //! are never removed, so they can name what they want to keep (design 21.7: "never deletion
-//! without notice").
+//! without notice"). A server of the release before this one ignores the grace (migration
+//! 0044 has the release rule: no such plan change during the rollout, no rollback while a
+//! grace is active).
 
 use super::Plan;
 use crate::error::Result;
@@ -100,37 +102,91 @@ impl std::fmt::Debug for LimitHold {
     }
 }
 
-/// Sets the `lock_timeout` of the transaction to [`LIMIT_LOCK_WAIT`] (transaction-local).
-async fn bound_wait(conn: &mut PgConnection) -> Result<()> {
-    sqlx::query("select set_config('lock_timeout', $1, true)")
-        .bind(format!("{}ms", LIMIT_LOCK_WAIT.as_millis()))
-        .execute(&mut *conn)
+/// Runs `sql` (a row lock of the tenant row, `$1` the tenant) with a `lock_timeout` of
+/// [`LIMIT_LOCK_WAIT`] when the transaction has none (a shorter one, as on the public query path,
+/// stays), and puts the transaction's setting back after it, so the rest of the caller's
+/// transaction waits as before. `404` when the tenant has no row. Returns the row.
+async fn lock_row(
+    conn: &mut PgConnection,
+    tenant: TenantId,
+    sql: &'static str,
+) -> Result<sqlx::postgres::PgRow> {
+    let before: String = sqlx::query_scalar("select current_setting('lock_timeout')")
+        .fetch_one(&mut *conn)
         .await?;
-    Ok(())
-}
-
-/// Locks the tenant row for an operation that adds to a counted item, and returns the plan
-/// read under the lock (`404` for an unknown tenant). Sets the transaction's `lock_timeout`
-/// to [`LIMIT_LOCK_WAIT`]. The caller counts and writes in the same transaction.
-pub async fn lock_for_count(conn: &mut PgConnection, tenant: TenantId) -> Result<Plan> {
-    bound_wait(conn).await?;
-    sqlx::query_scalar("select plan from tenants where id = $1 for no key update")
-        .bind(tenant)
-        .fetch_optional(&mut *conn)
-        .await?
-        .ok_or_else(|| crate::error::Error::not_found("tenant"))
-}
-
-/// Locks the tenant row shared for a write of file content (the storage quota). Sets the
-/// transaction's `lock_timeout` to [`LIMIT_LOCK_WAIT`]. The caller reads the plan and the usage
-/// after it, in the same transaction.
-pub async fn lock_for_storage(conn: &mut PgConnection, tenant: TenantId) -> Result<()> {
-    bound_wait(conn).await?;
-    sqlx::query("select 1 from tenants where id = $1 for share")
+    let unbounded = before == "0";
+    if unbounded {
+        sqlx::query("select set_config('lock_timeout', $1, true)")
+            .bind(format!("{}ms", LIMIT_LOCK_WAIT.as_millis()))
+            .execute(&mut *conn)
+            .await?;
+    }
+    let row = sqlx::query(sql)
         .bind(tenant)
         .fetch_optional(&mut *conn)
         .await?
         .ok_or_else(|| crate::error::Error::not_found("tenant"))?;
+    if unbounded {
+        sqlx::query("select set_config('lock_timeout', '0', true)")
+            .execute(&mut *conn)
+            .await?;
+    }
+    Ok(row)
+}
+
+/// Locks the tenant row for an operation that adds to a counted item, and returns the plan
+/// read under the lock (`404` for an unknown tenant). Waits at most [`LIMIT_LOCK_WAIT`]. The
+/// caller counts and writes in the same transaction.
+pub async fn lock_for_count(conn: &mut PgConnection, tenant: TenantId) -> Result<Plan> {
+    use sqlx::Row;
+    let row = lock_row(
+        conn,
+        tenant,
+        "select plan from tenants where id = $1 for no key update",
+    )
+    .await?;
+    Ok(row.try_get("plan")?)
+}
+
+/// Tries to lock the tenant row as [`lock_for_count`] does, without waiting (`nowait`):
+/// `None` when another transaction holds a conflicting lock (the transaction is then aborted;
+/// the caller rolls it back). `404` for an unknown tenant.
+pub async fn try_lock_for_count(conn: &mut PgConnection, tenant: TenantId) -> Result<Option<Plan>> {
+    let r = sqlx::query_scalar("select plan from tenants where id = $1 for no key update nowait")
+        .bind(tenant)
+        .fetch_optional(&mut *conn)
+        .await;
+    match r {
+        Ok(Some(plan)) => Ok(Some(plan)),
+        Ok(None) => Err(crate::error::Error::not_found("tenant")),
+        Err(sqlx::Error::Database(d)) if d.code().as_deref() == Some("55P03") => Ok(None),
+        Err(e) => Err(e.into()),
+    }
+}
+
+/// `409 conflict`: the limit lock of the space was not free within [`LIMIT_LOCK_WAIT`] (a plan
+/// change or many new items at the same time). Retryable.
+pub fn limits_busy() -> crate::error::Error {
+    crate::error::Error::Api(
+        crate::error::ApiError::new(
+            crate::error::ErrorCode::Conflict,
+            "the space is busy with another change of its items or its plan",
+        )
+        .with_hint("try again in a moment")
+        .with_retry_after(5),
+    )
+}
+
+/// Locks the tenant row shared for a write of file content (the storage quota). Waits at most
+/// [`LIMIT_LOCK_WAIT`]. The caller reads the plan and the usage after it, in the same
+/// transaction.
+pub async fn lock_for_storage(conn: &mut PgConnection, tenant: TenantId) -> Result<()> {
+    lock_row(
+        conn,
+        tenant,
+        "select 1 as one from tenants where id = $1 for share",
+    )
+    .await?;
     Ok(())
 }
 

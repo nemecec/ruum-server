@@ -24,11 +24,30 @@ use uuid::Uuid;
 #[derive(Clone)]
 pub struct PgTenantStore {
     area: PgArea,
+    /// The places of the limit locks ([`TenantStore::hold_limits`]) of this store: each hold
+    /// has a connection of its own, not one of the core pool, because it stays open while its
+    /// holder works on the core pool (Kimi review of PLAN-2, finding 1).
+    holds: std::sync::Arc<tokio::sync::Semaphore>,
+}
+
+/// The most limit locks ([`TenantStore::hold_limits`]) that one store holds at a time; more
+/// wait for a place, at most [`hold::LIMIT_LOCK_WAIT`].
+pub(crate) const LIMIT_LOCK_CONNECTIONS: usize = 8;
+
+/// A held limit lock: its own connection, in a transaction that holds the tenant row
+/// `for no key update`. Dropping it closes the connection, which ends the transaction and
+/// frees the row.
+struct PgHold {
+    conn: PgConnection,
+    _place: tokio::sync::OwnedSemaphorePermit,
 }
 
 impl PgTenantStore {
     pub fn new(area: PgArea) -> Self {
-        Self { area }
+        Self {
+            area,
+            holds: std::sync::Arc::new(tokio::sync::Semaphore::new(LIMIT_LOCK_CONNECTIONS)),
+        }
     }
 }
 
@@ -856,6 +875,10 @@ impl TenantStore for PgTenantStore {
     ) -> Result<Member> {
         let caller = require_user_actor(ctx)?;
         let mut tx = self.area.ctx(ctx).await?;
+        // The limit lock first, before any role is read: two changes of one membership, a
+        // new member and a plan change wait for each other, so the count check below sees
+        // the current roles (card PLAN-2, T-314; Kimi review of PLAN-2, finding 4).
+        let plan = hold::lock_for_count(&mut tx, ctx.tenant).await?;
         let caller_role = require_role(
             role_in(&mut tx, ctx.tenant, caller).await?,
             MemberRole::Admin,
@@ -871,8 +894,6 @@ impl TenantStore for PgTenantStore {
         )?;
         let content = content_role_after(old, old_content, role, content_role)?;
         if old == MemberRole::Guest && role != MemberRole::Guest {
-            // Under the limit lock: a plan change or another new member waits (card PLAN-2).
-            let plan = hold::lock_for_count(&mut tx, ctx.tenant).await?;
             let members = member_count(&mut tx, ctx.tenant).await?;
             check_member_limit(tenant_limits(plan, members).members, members)?;
         }
@@ -1316,6 +1337,10 @@ impl TenantStore for PgTenantStore {
         let accepted_by: Option<UserId> = r.try_get("accepted_by")?;
         let t = inv.tenant_id;
         leave_system(&mut tx, t, user).await?;
+        // The limit lock before the membership is read: a change of this membership, another
+        // new member or a plan change waits, so the count check below sees the current role
+        // (card PLAN-2, T-314; Kimi review of PLAN-2, finding 4).
+        let plan = hold::lock_for_count(&mut tx, t).await?;
         if inv.accepted_at.is_some() {
             if accepted_by != Some(user) {
                 return Err(Error::Api(
@@ -1347,9 +1372,6 @@ impl TenantStore for PgTenantStore {
             ));
         }
         if new != MemberRole::Guest && old.is_none_or(|o| o == MemberRole::Guest) {
-            // Under the limit lock, with the plan read under it: a plan change or another new
-            // member waits (card PLAN-2, T-314).
-            let plan = hold::lock_for_count(&mut tx, t).await?;
             let members = member_count(&mut tx, t).await?;
             check_member_limit(tenant_limits(plan, members).members, members)?;
         }
@@ -1473,11 +1495,44 @@ impl TenantStore for PgTenantStore {
     }
 
     async fn hold_limits(&self, tenant: TenantId) -> Result<LimitHold> {
-        // In the tenant (row-level security on `ruum.tenant_id`): the lock and, for a plan
-        // change, the update and the audit entry can reach only this tenant's rows.
-        let mut tx = self.area.tenant(tenant, None).await?;
-        let plan = hold::lock_for_count(&mut tx, tenant).await?;
-        Ok(LimitHold::new(tenant, plan, Box::new(tx)))
+        use sqlx::ConnectOptions;
+        // A connection of its own, tried with `nowait` in a loop, so a waiter holds no lock
+        // and no connection of the core pool while it waits. In the tenant (row-level security
+        // on `ruum.tenant_id`): the lock and, for a plan change, the update and the audit entry
+        // can reach only this tenant's rows.
+        let deadline = tokio::time::Instant::now() + hold::LIMIT_LOCK_WAIT;
+        let place = tokio::time::timeout_at(deadline, self.holds.clone().acquire_owned())
+            .await
+            .map_err(|_| hold::limits_busy())?
+            .map_err(|_| Error::Internal("the limit locks are closed".into()))?;
+        let mut conn =
+            tokio::time::timeout_at(deadline, self.area.pool.connect_options().connect())
+                .await
+                .map_err(|_| hold::limits_busy())??;
+        loop {
+            sqlx::query("begin").execute(&mut conn).await?;
+            sqlx::query("select set_config('ruum.tenant_id', $1, true)")
+                .bind(tenant.to_string())
+                .execute(&mut conn)
+                .await?;
+            if let Some(plan) = hold::try_lock_for_count(&mut conn, tenant).await? {
+                return Ok(LimitHold::new(
+                    tenant,
+                    plan,
+                    Box::new(PgHold {
+                        conn,
+                        _place: place,
+                    }),
+                ));
+            }
+            sqlx::query("rollback").execute(&mut conn).await?;
+            let now = tokio::time::Instant::now();
+            if now >= deadline {
+                return Err(hold::limits_busy());
+            }
+            tokio::time::sleep_until(deadline.min(now + std::time::Duration::from_millis(20)))
+                .await;
+        }
     }
 
     async fn version_grace(&self, tenant: TenantId) -> Result<Option<VersionGrace>> {
@@ -1513,10 +1568,12 @@ impl TenantStore for PgTenantStore {
         }
         let expected = hold.plan;
         // The transaction of the hold: the tenant row is locked `for no key update` since the
-        // caller read the plan and the counts.
-        let mut tx = *hold
-            .into_inner::<sqlx::Transaction<'static, sqlx::Postgres>>()
+        // caller read the plan and the counts. An error below drops the connection, which
+        // ends the transaction without a change.
+        let PgHold { conn, _place } = *hold
+            .into_inner::<PgHold>()
             .ok_or_else(|| Error::Internal("a limit lock of another store".into()))?;
+        let mut tx = conn;
         sqlx::query("select set_config('ruum.user_id', $1, true)")
             .bind(
                 ctx.actor
@@ -1524,11 +1581,11 @@ impl TenantStore for PgTenantStore {
                     .map(|u| u.to_string())
                     .unwrap_or_default(),
             )
-            .execute(&mut *tx)
+            .execute(&mut tx)
             .await?;
         let now: Option<Plan> = sqlx::query_scalar("select plan from tenants where id = $1")
             .bind(ctx.tenant)
-            .fetch_optional(&mut *tx)
+            .fetch_optional(&mut tx)
             .await?;
         match now {
             None => return Err(Error::not_found("tenant")),
@@ -1538,7 +1595,7 @@ impl TenantStore for PgTenantStore {
         sqlx::query("update tenants set plan = $2, updated_at = now() where id = $1")
             .bind(ctx.tenant)
             .bind(plan)
-            .execute(&mut *tx)
+            .execute(&mut tx)
             .await?;
         if let Some(g) = grace {
             let to_i32 = |v: Option<u32>| v.map(|v| i32::try_from(v).unwrap_or(i32::MAX));
@@ -1550,12 +1607,14 @@ impl TenantStore for PgTenantStore {
             .bind(g.until)
             .bind(to_i32(g.days))
             .bind(to_i32(g.count))
-            .execute(&mut *tx)
+            .execute(&mut tx)
             .await?;
         }
         let t = tenant_row(&mut tx, ctx.tenant).await?;
         crate::audit::postgres::record_in(&mut tx, ctx, with_plans(entry, expected, plan)).await?;
-        tx.commit().await?;
+        sqlx::query("commit").execute(&mut tx).await?;
+        use sqlx::Connection;
+        let _ = tx.close().await;
         Ok(t)
     }
 }

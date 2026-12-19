@@ -1936,3 +1936,39 @@ mod personal_space_names {
         assert_eq!(name_of(&a, neeme2.home_tenant_id).await, "Neeme Praks");
     }
 }
+
+/// Card PLAN-2 (Kimi review, finding 1): a limit lock takes no connection of the core pool, so
+/// a plan change, which holds it while it counts on the core pool, works with a core pool of
+/// one connection.
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_limit_lock_needs_no_core_connection(
+    opts: sqlx::postgres::PgPoolOptions,
+    connect: sqlx::postgres::PgConnectOptions,
+) {
+    use std::time::Duration;
+    let pool = crate::identity::tests::test_pool(opts.max_connections(1), connect).await;
+    let a = crate::identity::tests::postgres(pool.clone());
+    let solo = user(&a, "solo").await;
+    let tenant = solo.home_tenant_id;
+    let c = ctx(tenant, solo.id);
+    let hold = a.tenants.hold_limits(tenant).await.unwrap();
+    // Counting on the core pool while the lock is held.
+    let usage = tokio::time::timeout(Duration::from_secs(10), a.tenants.usage_of(tenant))
+        .await
+        .expect("the core pool has its connection")
+        .unwrap();
+    assert_eq!(usage.members, 1);
+    let entry = crate::audit::NewAuditEntry::new("platform.plan_changed")
+        .target("tenant", tenant)
+        .data(serde_json::json!({}));
+    tokio::time::timeout(
+        Duration::from_secs(10),
+        a.tenants
+            .set_plan_audited(&c, hold, Plan::Personal, None, entry),
+    )
+    .await
+    .expect("the change ends")
+    .unwrap();
+    assert_eq!(a.tenants.find(tenant).await.unwrap().plan, Plan::Personal);
+    crate::identity::tests::close_test_pool(pool).await;
+}

@@ -9,7 +9,7 @@ import { http, HttpResponse } from 'msw'
 import { describe, expect, it } from 'vitest'
 import { db } from '../../mocks/db'
 import { server } from '../../mocks/node'
-import { MOCK_SIGN_IN_ID, platformChanges, platformPlanChanges, setPlatformAdmin, setPlatformTenantPlan, setStaleSignIn } from '../../mocks/platform'
+import { MOCK_SIGN_IN_ID, platformChanges, platformPlanChanges, setNoVersionGrace, setPlatformAdmin, setPlatformTenantPlan, setStaleSignIn } from '../../mocks/platform'
 import { dialog, ids, personal, renderApp } from '../render'
 import { recordRequests } from '../requests'
 
@@ -253,6 +253,22 @@ describe('Ruum admin console', () => {
         change: { plan: 'personal', reason: 'Pays for Personal', confirmation: expect.stringMatching(/^team>personal:/) },
       },
     ])
+  })
+
+  it('names no grace date when the server keeps none (an older release)', async () => {
+    setPlatformAdmin(true)
+    setNoVersionGrace(true)
+    const { user } = renderApp(`${personal}/platform`)
+    const table = await screen.findByRole('table', { name: 'All spaces' })
+    const jaan = within(table).getByRole('rowheader', { name: /^Jaan Kask/ }).closest('tr')!
+    await user.click(within(jaan).getAllByRole('button', { name: 'Change plan for Jaan Kask' })[0])
+    const d = await dialog('Plan of Jaan Kask')
+    await user.selectOptions(within(d).getByRole('combobox', { name: 'Plan' }), 'personal')
+    await user.type(within(d).getByRole('textbox', { name: 'Reason' }), 'Pays for Personal')
+    await user.click(within(d).getByRole('button', { name: 'Save' }))
+    const alert = await within(d).findByRole('alert')
+    expect(within(alert).getByText('Older versions over the new limit are deleted at the next save of each file.')).toBeInTheDocument()
+    expect(alert).not.toHaveTextContent('stay until')
   })
 
   it('shows the plan dialog in Estonian', async () => {
