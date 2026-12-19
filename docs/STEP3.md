@@ -1472,7 +1472,9 @@ agent limit (`guest_agents`: the most live agents of one guest, read under the h
 re-check of PLAN-2 on the run 38 main, finding 1). **Release gate (migration 0044, finding 2):**
 a server of the release before PLAN-2 reads the plan before its lock, re-enables agents without
 a check and prunes versions without the grace, so while one may run, no change with a lower
-limit is safe. The server setting `RUUM_PLAN_DOWNGRADES` (unset: `paused`) refuses every such
+limit is safe. Old servers serve the plan route too: a trigger of migration 0044 refuses every
+change of `tenants.plan` by a transaction that did not set `ruum.plan_change` (only this
+release's gated plan change does), so an old server changes no plan at all. The server setting `RUUM_PLAN_DOWNGRADES` (unset: `paused`) refuses every such
 change with `409 plan_downgrades_paused`; a change with no lower limit (Personal to Team) still
 goes through. The operator sets `on` after the rollout of this release has ended and `paused`
 before a rollback to the release before it; no rollback to that release while a grace is

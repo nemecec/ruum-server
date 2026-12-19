@@ -49,16 +49,24 @@
 //! re-enables agents without a limit check, and it prunes versions by the plan alone (no
 //! grace). While such a server runs (the rollout of the release with PLAN-2, or a rollback to
 //! the release before it), a change that lowers any limit can leave a space above its new
-//! plan or lose versions before the stated date, whatever this release locks. So the server
-//! setting `RUUM_PLAN_DOWNGRADES` ([`downgrades_setting`]) gates every change with a lower
-//! limit: unset or `paused` refuses it with `409 conflict` and the hint
-//! `plan_downgrades_paused` ([`downgrades_paused`]); `on` allows it. A change with no lower
-//! limit (an upgrade from Personal to Team) always goes through: an old server that read the
-//! plan before it only refuses more than the new plan would. The operator sets `on` only when
-//! no server of the release before PLAN-2 runs any more (the release rule of migration 0044),
-//! and sets it back to `paused` before a rollback to that release. Every later release has the
-//! limit lock and the grace, so a rollout from this release on needs no pause (Kimi re-check
-//! of PLAN-2 on the run 38 main, finding 2).
+//! plan or lose versions before the stated date, whatever this release locks. Two gates:
+//!
+//! - The old servers serve this admin route too, without any gate in their code. So migration
+//!   0044 adds a trigger that refuses every change of `tenants.plan` by a transaction that did
+//!   not set `ruum.plan_change` to `gated`; only this release's `set_plan_audited` sets it, after
+//!   the gate below. An old server can change no plan at all once the migration ran (Kimi
+//!   re-check of card PLAN-2c).
+//! - This release's servers: the server setting `RUUM_PLAN_DOWNGRADES`
+//!   ([`downgrades_setting`]) gates every change with a lower limit. Unset or `paused` refuses
+//!   it with `409 conflict` and the hint `plan_downgrades_paused` ([`downgrades_paused`]); `on`
+//!   allows it.
+//!
+//! A change with no lower limit (an upgrade from Personal to Team) passes this release's gate:
+//! an old server that read the plan before it only refuses more than the new plan would. The
+//! operator sets `on` only when no server of the release before PLAN-2 runs any more (the
+//! release rule of migration 0044), and sets it back to `paused` before a rollback to that
+//! release. Every later release has the limit lock and the grace, so a rollout from this
+//! release on needs no pause (Kimi re-check of PLAN-2 on the run 38 main, finding 2).
 //!
 //! A lower version limit (`version_days`, `version_count`) does not remove versions at once:
 //! the history of the plan before stays for [`crate::tenants::hold::VERSION_GRACE_DAYS`] days

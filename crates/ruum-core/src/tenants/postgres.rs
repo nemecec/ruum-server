@@ -1658,6 +1658,12 @@ impl TenantStore for PgTenantStore {
             Some(p) if p != expected => return Err(plan_changed()),
             Some(_) => {}
         }
+        // The database gate of migration 0044 (`tenants_plan_gate`): only a plan change that
+        // passed the gate of `admin::plan` (`RUUM_PLAN_DOWNGRADES`) writes the plan, and a server
+        // of the release before card PLAN-2 never sets this, so it changes no plan.
+        sqlx::query("select set_config('ruum.plan_change', 'gated', true)")
+            .execute(&mut tx)
+            .await?;
         sqlx::query("update tenants set plan = $2, updated_at = now() where id = $1")
             .bind(ctx.tenant)
             .bind(plan)
