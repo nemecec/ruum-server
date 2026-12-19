@@ -295,6 +295,79 @@ async fn typed_nodes(w: &World, b: &dyn Backend) {
             .is_err()
     );
     assert_eq!(s.get(&m, chosen).await.unwrap().name, "Chosen");
+    // `discard_created` (card REPORT-4, backlog T-231): a type's own service removes a node it
+    // made with `create_typed_checked` and could not finish, with no role (an app as actor),
+    // through the trash and the purge; any node that someone else made or changed stays.
+    let app_ctx = |app: NodeId| Context {
+        tenant: w.a,
+        actor: Actor {
+            actor: crate::actor::PrincipalRef {
+                kind: crate::actor::PrincipalKind::App,
+                id: crate::ids::PrincipalId(app.0),
+            },
+            on_behalf_of: None,
+        },
+        scope: None,
+        idempotency_key: None,
+    };
+    let (app1, app2) = (app_ctx(NodeId::new()), app_ctx(NodeId::new()));
+    let made = |c: Context, name: &'static str| {
+        let req = req(name, OnConflict::Fail);
+        async move {
+            s.create_typed_checked(&c, NodeId::new(), req, w.member)
+                .await
+                .unwrap()
+                .value
+                .id
+        }
+    };
+    let gone = made(app1.clone(), "Unfinished").await;
+    let before = b.events(w).await.len();
+    // Another actor, a person with `manage` included, cannot discard it.
+    assert_eq!(code(s.discard_created(&app2, gone).await), "409");
+    assert_eq!(code(s.discard_created(&w.user(w.owner), gone).await), "409");
+    assert_eq!(
+        code(s.discard_created(&w.user(w.owner_b), gone).await),
+        "404"
+    );
+    s.discard_created(&app1, gone).await.unwrap();
+    assert_eq!(code(s.get(&m, gone).await), "404");
+    let events = b.events(w).await;
+    assert_eq!(&events[before..], ["node.trashed", "node.purged"]);
+    // Gone already: nothing more.
+    assert!(s.discard_created(&app1, gone).await.is_err());
+    // A node that a person changed (renamed) stays.
+    let renamed = made(app1.clone(), "Touched").await;
+    s.rename(
+        &w.user(w.owner),
+        renamed,
+        "Touched by a person".into(),
+        OnConflict::Fail,
+        None,
+    )
+    .await
+    .unwrap();
+    assert_eq!(code(s.discard_created(&app1, renamed).await), "409");
+    assert_eq!(
+        s.get(&m, renamed).await.unwrap().name,
+        "Touched by a person"
+    );
+    // A node in the trash (someone trashed it) is not purged by a discard.
+    let trashed = made(app1.clone(), "Trashed").await;
+    s.trash(&w.user(w.owner), trashed, None).await.unwrap();
+    assert_eq!(code(s.discard_created(&app1, trashed).await), "409");
+    assert!(
+        s.get(&w.user(w.owner), trashed)
+            .await
+            .unwrap()
+            .trashed_at
+            .is_some()
+    );
+    // Not a typed node: a folder the same actor would not have made this way.
+    assert_eq!(code(s.discard_created(&m, dbs.id).await), "409");
+    assert!(s.get(&m, dbs.id).await.is_ok());
+    // The hooks of the discards and of the trash above go out now, not into later checks.
+    let _ = drain(b).await;
     // `edit` on the parent folder: a guest without a grant does not see it; another tenant
     // neither; a viewer gets 403.
     assert_eq!(

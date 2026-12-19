@@ -176,6 +176,26 @@ pub struct IssueService {
     mailer: RwLock<Option<Arc<dyn Mailer>>>,
     limiter: RwLock<Arc<FilingLimiter>>,
     scan_page: AtomicUsize,
+    /// Tests: the `issue_reports` row of a new report fails while set (backlog T-231).
+    #[cfg(test)]
+    pub(crate) fail_report_rows: std::sync::atomic::AtomicBool,
+}
+
+/// The context of the platform's own issues of `app` (`monitoring` and `report`): the app is
+/// the actor (card X-1).
+pub(crate) fn platform_ctx(tenant: TenantId, app: NodeId) -> Context {
+    Context {
+        tenant,
+        actor: Actor {
+            actor: PrincipalRef {
+                kind: PrincipalKind::App,
+                id: PrincipalId(app.0),
+            },
+            on_behalf_of: None,
+        },
+        scope: None,
+        idempotency_key: None,
+    }
 }
 
 fn refuse_share_link(ctx: &Context) -> Result<()> {
@@ -490,6 +510,8 @@ impl IssueService {
             mailer: RwLock::new(None),
             limiter: RwLock::new(Arc::new(FilingLimiter::new(FilingLimits::default()))),
             scan_page: AtomicUsize::new(SCAN_PAGE),
+            #[cfg(test)]
+            fail_report_rows: std::sync::atomic::AtomicBool::new(false),
         }
     }
 
@@ -801,6 +823,21 @@ impl IssueService {
         app: NodeId,
         req: PlatformIssue,
     ) -> Result<Written<Issue>> {
+        self.file_platform_issue_as(s, tenant, app, None, req).await
+    }
+
+    /// [`Self::file_platform_issue`] with the node ID `node` that the caller chose (a fresh
+    /// [`NodeId::new`]) for a `report` issue, so the caller can remove the node when it cannot
+    /// finish the report (card REPORT-4, backlog T-231). A `monitoring` issue keeps the node of
+    /// its fingerprint.
+    pub(crate) async fn file_platform_issue_as(
+        &self,
+        s: &Services,
+        tenant: TenantId,
+        app: NodeId,
+        node: Option<NodeId>,
+        req: PlatformIssue,
+    ) -> Result<Written<Issue>> {
         if !matches!(req.source, IssueSource::Monitoring | IssueSource::Report) {
             return Err(Error::Internal(
                 "the platform files only monitoring and report issues".into(),
@@ -817,18 +854,7 @@ impl IssueService {
             .app_owner(tenant, app)
             .await?
             .ok_or_else(|| Error::not_found("app"))?;
-        let ctx = Context {
-            tenant,
-            actor: Actor {
-                actor: PrincipalRef {
-                    kind: PrincipalKind::App,
-                    id: PrincipalId(app.0),
-                },
-                on_behalf_of: None,
-            },
-            scope: None,
-            idempotency_key: None,
-        };
+        let ctx = platform_ctx(tenant, app);
         let title = check_title(&req.title)?;
         check_body(&req.body)?;
         let bundled: Option<&[u8]> = match (req.source, req.template_id.as_str()) {
@@ -886,6 +912,7 @@ impl IssueService {
                 deployment_id: req.deployment_id,
                 session_ids: Vec::new(),
                 error_reference: req.error_reference,
+                later: Default::default(),
             },
             muted_until: None,
         };
@@ -893,7 +920,7 @@ impl IssueService {
             (IssueSource::Monitoring, Some(fp)) => {
                 self.store.monitoring_node(tenant, app, fp).await?
             }
-            _ => NodeId::new(),
+            _ => node.unwrap_or_default(),
         };
         let written = self
             .make(s, &ctx, req.parent_id, node, &content, owner)

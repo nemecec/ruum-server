@@ -267,6 +267,9 @@ struct MemoryRawCopyInner {
     releases: HashMap<(TenantId, NodeId), usize>,
     /// Tests: every `hold` call fails while set.
     fail_holds: bool,
+    /// Tests: visits whose raw copy is erased right after their next `exists` (an erasure that
+    /// wins between `exists` and `reveal`).
+    erase_after_exists: HashSet<VisitKey>,
 }
 
 /// In-memory [`RawCopy`] for unit and integration tests: stores per-visit `personal` field values
@@ -344,6 +347,13 @@ impl MemoryRawCopy {
         inner.gone.insert(key);
     }
 
+    /// Tests: the next `exists` of this visit still finds the raw copy, and then it is erased,
+    /// as an erasure that comes between `exists` and `reveal` (backlog T-231).
+    pub fn erase_after_exists(&self, tenant: TenantId, visit_id: &str, reporter: &str) {
+        let key = memory_key(tenant, visit_id, reporter);
+        self.lock().erase_after_exists.insert(key);
+    }
+
     /// Tests: makes every `hold` call fail (`true`) or work again (`false`).
     pub fn fail_holds(&self, fail: bool) {
         self.lock().fail_holds = fail;
@@ -355,6 +365,15 @@ impl MemoryRawCopy {
             .holds
             .get(&(tenant, issue))
             .and_then(|(t, _)| *t)
+    }
+
+    /// How many holds of the tenant are on now (tests of backlog T-231).
+    pub fn active_holds(&self, tenant: TenantId) -> usize {
+        self.lock()
+            .holds
+            .iter()
+            .filter(|((t, _), (until, _))| *t == tenant && until.is_some())
+            .count()
     }
 
     /// How many times the hold of an issue was released.
@@ -392,7 +411,13 @@ impl RawCopy for MemoryRawCopy {
 
     async fn exists(&self, r: &ReportRawCopy) -> Result<bool> {
         let key = (r.tenant, r.visit.visit, r.subject.clone());
-        Ok(!self.lock().gone.contains(&key))
+        let mut inner = self.lock();
+        let found = !inner.gone.contains(&key);
+        if inner.erase_after_exists.remove(&key) {
+            inner.records.remove(&key);
+            inner.gone.insert(key);
+        }
+        Ok(found)
     }
 
     async fn reveal(
@@ -498,6 +523,15 @@ pub struct ReportSweep {
     pub holds_synced: u64,
 }
 
+/// Whether a failed filing may have made the issue node (backlog T-231): a refusal (`4xx`) comes
+/// before it; any other error may come after its commit.
+fn may_have_made_the_issue(e: &Error) -> bool {
+    match e {
+        Error::Api(_) => e.http_status() >= 500,
+        _ => true,
+    }
+}
+
 fn check_visit_id(v: &str) -> Result<()> {
     if v.len() == 32 && v.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')) {
         Ok(())
@@ -534,6 +568,13 @@ impl IssueService {
     ///   when `req.hold_raw_copy` is true.
     /// - Decrypts any field the reporter chose to `include` at report time into this issue's
     ///   report row only.
+    ///
+    /// All or nothing (card REPORT-4, backlog T-231): the issue's ID is chosen first, the raw
+    /// copy is held and read before anything is written, and when the issue or its report row
+    /// cannot be written, the issue node is removed again ([`crate::nodes::NodeStore::discard_created`])
+    /// and the hold released, so no issue stays without its report and the same report can be
+    /// sent again. The writes and their undoing run in a task of their own: a request dropped
+    /// meanwhile (a timeout, a closed connection) never stops between them.
     pub async fn file_report(
         &self,
         s: &Services,
@@ -551,26 +592,29 @@ impl IssueService {
                 )
             })?;
         }
-        let written = self
-            .file_platform_issue(
-                s,
-                tenant,
-                app,
-                PlatformIssue {
-                    parent_id: req.parent_id,
-                    source: IssueSource::Report,
-                    template_id: req.template_id,
-                    title: req.title.clone(),
-                    fields: req.fields,
-                    body: req.body,
-                    fingerprint: req.fingerprint,
-                    parent_issue_id: None,
-                    deployment_id: req.deployment_id,
-                    error_reference: req.error_reference.clone(),
-                },
-            )
-            .await?;
-        let issue_id = written.value.node.id;
+        let visit = Uuid::try_parse(&req.visit_id)
+            .map_err(|_| invalid_at("visit_id must be 32 hex characters", "/visit_id"))?;
+        let services = s.clone();
+        tokio::spawn(async move {
+            let issues = services.issues.clone();
+            issues
+                .file_report_whole(&services, tenant, app, visit, req)
+                .await
+        })
+        .await
+        .map_err(|e| Error::Internal(format!("filing the report stopped: {e}")))?
+    }
+
+    /// The part of [`Self::file_report`] that writes, in its own task.
+    async fn file_report_whole(
+        &self,
+        s: &Services,
+        tenant: TenantId,
+        app: NodeId,
+        visit: Uuid,
+        req: FileReport,
+    ) -> Result<FiledReport> {
+        let issue_id = NodeId::new();
         let now = crate::now();
         let (receipt_token, receipt_token_hash, receipt_expires_at) = if req.reporter_member {
             (None, None, None)
@@ -588,22 +632,43 @@ impl IssueService {
             app,
             subject: format!("pairwise:{}", req.reporter),
             visit: ReportVisit {
-                visit: Uuid::try_parse(&req.visit_id)
-                    .map_err(|_| invalid_at("visit_id must be 32 hex characters", "/visit_id"))?,
+                visit,
                 report: issue_id.0,
                 filed_at: now,
             },
             records: req.raw_records.clone(),
             generation: 0,
         };
-        let raw_copy_hold_until = if req.hold_raw_copy {
-            let until = capped_hold_until(now, None);
-            let rc = self.raw_copy(s);
-            rc.hold(&raw, Some(until)).await?;
-            rc.exists(&raw).await?.then_some(until)
-        } else {
-            None
+        // The raw copy first, before the issue exists: a failure here leaves nothing but a hold
+        // on an issue ID that is never used, and that hold is released.
+        let rc = self.raw_copy(s);
+        let mut held = false;
+        let undo_hold = |held: bool| {
+            let (rc, raw) = (rc.clone(), raw.clone());
+            async move {
+                if held && let Err(e) = rc.hold(&raw, None).await {
+                    tracing::warn!(%tenant, report = %raw.visit.report,
+                        error = %crate::providers::store::error_text(&e),
+                        "could not release the raw-copy hold of a report that was not filed; it ends by itself");
+                }
+            }
         };
+        let mut raw_copy_hold_until = None;
+        if req.hold_raw_copy {
+            let until = capped_hold_until(now, None);
+            held = true;
+            let exists = match rc.hold(&raw, Some(until)).await {
+                Ok(()) => rc.exists(&raw).await,
+                Err(e) => Err(e),
+            };
+            match exists {
+                Ok(e) => raw_copy_hold_until = e.then_some(until),
+                Err(e) => {
+                    undo_hold(held).await;
+                    return Err(e);
+                }
+            }
+        }
         let included: Vec<String> = req
             .choices
             .iter()
@@ -611,26 +676,32 @@ impl IssueService {
             .map(|(f, _)| f.clone())
             .collect();
         let mut revealed_map = Map::new();
-        let mut raw_copy_hold_until = raw_copy_hold_until;
         if !included.is_empty() && raw_copy_hold_until.is_some() {
             // The raw copy can go between `exists` and `reveal` (an erasure wins): then the
             // report is filed without the values and without a hold, never left half filed
             // (Kimi review of G-4, draft 4).
-            let decrypted = match self.raw_copy(s).reveal(&raw, &included).await {
+            let decrypted = match rc.reveal(&raw, &included).await {
                 Ok(d) => d,
                 Err(e) if crate::telemetry::issue_reveal::is_gone(&e) => {
                     raw_copy_hold_until = None;
                     BTreeMap::new()
                 }
-                Err(e) => return Err(e),
+                Err(e) => {
+                    undo_hold(held).await;
+                    return Err(e);
+                }
             };
             for (field, entries) in decrypted {
                 let stored = StoredReveal::from_entries(entries, false);
-                revealed_map.insert(
-                    field,
-                    serde_json::to_value(&stored)
-                        .map_err(|e| Error::Internal(format!("revealed entry: {e}")))?,
-                );
+                match serde_json::to_value(&stored) {
+                    Ok(v) => {
+                        revealed_map.insert(field, v);
+                    }
+                    Err(e) => {
+                        undo_hold(held).await;
+                        return Err(Error::Internal(format!("revealed entry: {e}")));
+                    }
+                }
             }
         }
         let choices_json = Value::Object(
@@ -639,36 +710,124 @@ impl IssueService {
                 .map(|(k, v)| (k.clone(), Value::String(v.as_str().to_string())))
                 .collect(),
         );
-        self.store()
-            .insert_full_report(
+        let raw_records = match serde_json::to_value(&req.raw_records) {
+            Ok(v) => v,
+            Err(e) => {
+                undo_hold(held).await;
+                return Err(Error::Internal(format!("record locators: {e}")));
+            }
+        };
+        let written = match self
+            .file_platform_issue_as(
+                s,
                 tenant,
-                issue_id,
-                NewFullReport {
-                    visit_id: req.visit_id,
-                    reporter: req.reporter,
-                    reporter_member: req.reporter_member,
-                    reporter_email: req.reporter_email,
-                    reporter_email_delete_at: None,
-                    choices: choices_json,
-                    context: req.context,
-                    report_title: req.title,
-                    screenshot_node_id: req.screenshot_node_id,
-                    records: req.records,
-                    raw_records: serde_json::to_value(&req.raw_records)
-                        .map_err(|e| Error::Internal(format!("record locators: {e}")))?,
-                    raw_copy_hold_until,
-                    receipt_token_hash,
-                    receipt_expires_at,
-                    revealed: Value::Object(revealed_map),
-                    refused_fields: Vec::new(),
-                    created_at: now,
+                app,
+                Some(issue_id),
+                PlatformIssue {
+                    parent_id: req.parent_id,
+                    source: IssueSource::Report,
+                    template_id: req.template_id,
+                    title: req.title.clone(),
+                    fields: req.fields,
+                    body: req.body,
+                    fingerprint: req.fingerprint,
+                    parent_issue_id: None,
+                    deployment_id: req.deployment_id,
+                    error_reference: req.error_reference.clone(),
                 },
             )
-            .await?;
+            .await
+        {
+            Ok(w) => w,
+            Err(e) => {
+                // A refusal before the node (a `4xx`) made nothing; any other failure may come
+                // after the node's commit.
+                if may_have_made_the_issue(&e) {
+                    self.discard_report_issue(s, tenant, app, issue_id).await;
+                }
+                undo_hold(held).await;
+                return Err(e);
+            }
+        };
+        let row = NewFullReport {
+            visit_id: req.visit_id,
+            reporter: req.reporter,
+            reporter_member: req.reporter_member,
+            reporter_email: req.reporter_email,
+            reporter_email_delete_at: None,
+            choices: choices_json,
+            context: req.context,
+            report_title: req.title,
+            screenshot_node_id: req.screenshot_node_id,
+            records: req.records,
+            raw_records,
+            raw_copy_hold_until,
+            receipt_token_hash,
+            receipt_expires_at,
+            revealed: Value::Object(revealed_map),
+            refused_fields: Vec::new(),
+            created_at: now,
+        };
+        if let Err(e) = self.insert_report_row(tenant, issue_id, row).await {
+            self.discard_report_issue(s, tenant, app, issue_id).await;
+            undo_hold(held).await;
+            return Err(e);
+        }
         Ok(FiledReport {
             issue: written,
             receipt_token,
         })
+    }
+
+    /// Writes the `issue_reports` row of a new report issue.
+    async fn insert_report_row(
+        &self,
+        tenant: TenantId,
+        issue: NodeId,
+        row: NewFullReport,
+    ) -> Result<()> {
+        #[cfg(test)]
+        if self
+            .fail_report_rows
+            .load(std::sync::atomic::Ordering::SeqCst)
+        {
+            return Err(Error::Internal(
+                "test: the issue_reports row was not written".into(),
+            ));
+        }
+        self.store().insert_full_report(tenant, issue, row).await
+    }
+
+    /// Removes the issue node of a report that could not be filed (backlog T-231), as the app
+    /// that made it. A passing failure gets five more tries over about three seconds; then the
+    /// node stays and a warning names it (no data of the report is in it: the title and fields
+    /// that the reporter typed only).
+    async fn discard_report_issue(
+        &self,
+        s: &Services,
+        tenant: TenantId,
+        app: NodeId,
+        issue: NodeId,
+    ) {
+        let ctx = super::service::platform_ctx(tenant, app);
+        let mut tries = 0u64;
+        loop {
+            match s.nodes.discard_created(&ctx, issue).await {
+                Ok(()) => return,
+                // Never made, or gone already.
+                Err(Error::Api(a)) if a.code == ErrorCode::NotFound => return,
+                Err(e) => {
+                    tries += 1;
+                    if tries >= 6 {
+                        tracing::warn!(%tenant, %issue,
+                            error = %crate::providers::store::error_text(&e),
+                            "could not remove the issue of a report that was not filed");
+                        return;
+                    }
+                    tokio::time::sleep(std::time::Duration::from_millis(200 * tries)).await;
+                }
+            }
+        }
     }
 
     /// Computes the `issue_reports` hold/email update when an issue's status changes (card X-2):

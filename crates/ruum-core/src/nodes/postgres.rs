@@ -416,6 +416,130 @@ impl PgNodeStore {
         Ok(r)
     }
 
+    /// [`NodeStore::trash`] after its role check (also [`NodeStore::discard_created`]).
+    async fn trash_unchecked(
+        &self,
+        ctx: &Context,
+        id: NodeId,
+        if_revision: Option<i64>,
+    ) -> Result<Written<Node>> {
+        let row = self.row(ctx, id).await?;
+        if row.node.parent_id.is_none() {
+            return Err(Error::Api(
+                ApiError::new(
+                    ErrorCode::PermissionDenied,
+                    "the root folder cannot be trashed",
+                )
+                .with_hint("trash the nodes inside it"),
+            ));
+        }
+        if row.node.trashed_at.is_some() {
+            return Ok(Written {
+                value: self.out(ctx, row.node).await?,
+                change: super::memory::no_change(ctx),
+            });
+        }
+        let windows = self.windows(ctx).await?;
+        let mut t = self.begin(ctx).await?;
+        // The shared publication lock before any node lock (see `move_node`).
+        crate::publication::postgres::lock_publications_shared(&mut t.tx, ctx.tenant).await?;
+        let row = load(&mut t.tx, ctx.tenant, id, true).await?;
+        if row.node.trashed_at.is_some() {
+            drop(t);
+            return Ok(Written {
+                value: self.out(ctx, row.node).await?,
+                change: super::memory::no_change(ctx),
+            });
+        }
+        rules::check_revision(&row.node, if_revision)?;
+        let now = crate::now();
+        let purge_after = windows.purge_after(now);
+        #[allow(clippy::type_complexity)]
+        let rows: Vec<(
+            Uuid,
+            Option<Uuid>,
+            NodeKind,
+            Option<LinkKind>,
+            Option<Uuid>,
+            Option<String>,
+        )> = sqlx::query_as(
+            "with recursive sub(id, depth) as ( \
+                     select id, 0 from nodes where tenant_id = $1 and id = $2 \
+                     union all \
+                     select c.id, sub.depth + 1 from nodes c join sub on c.parent_id = sub.id \
+                     where c.tenant_id = $1 and c.trashed_at is null and sub.depth < 10000) \
+                 update nodes set trashed_at = $3, trash_root = $2, purge_after = $4, \
+                     trashed_kind = $5, trashed_by = $6, trashed_obo = $7, \
+                     revision = revision + 1, updated_at = $3, updated_kind = $5, \
+                     updated_by = $6, updated_obo = $7 \
+                 where tenant_id = $1 and id in (select id from sub) and trashed_at is null \
+                 returning id, parent_id, kind, link_kind, link_target, type",
+        )
+        .bind(ctx.tenant.0)
+        .bind(id.0)
+        .bind(now)
+        .bind(purge_after)
+        .bind(ctx.actor.actor.kind)
+        .bind(ctx.actor.actor.id.0)
+        .bind(ctx.actor.on_behalf_of.map(|u| u.0))
+        .fetch_all(&mut *t.tx)
+        .await?;
+        for (_, parent, kind, lk, target, _) in &rows {
+            if let (NodeKind::Link, Some(LinkKind::Member), Some(tg), Some(p)) =
+                (kind, lk, target, parent)
+                && !has_member_link(&mut t.tx, ctx.tenant, NodeId(*p), NodeId(*tg)).await?
+            {
+                t.updates
+                    .push(RelationshipUpdate::Delete(tuples::member_link(
+                        NodeId(*tg),
+                        NodeId(*p),
+                    )));
+            }
+        }
+        // Before the trash's journal entry: the publication lock comes before the tenant's
+        // journal counter in every transaction (`crate::publication` module docs, "Lock order").
+        let trashed_ids: Vec<NodeId> = rows.iter().map(|r| NodeId(r.0)).collect();
+        crate::publication::postgres::cleanup_after_trash(
+            &mut t.tx,
+            ctx,
+            &trashed_ids,
+            &mut t.updates,
+        )
+        .await?;
+        let node = load(&mut t.tx, ctx.tenant, id, false).await?.node;
+        let data = rules::trashed_data(node.parent_id, &node.name, rows.len(), purge_after);
+        let change = Self::journal(
+            &mut t,
+            ctx,
+            id,
+            Some(node.revision),
+            EventType::NodeTrashed,
+            data.clone(),
+        )
+        .await?;
+        // Each typed node of the subtree gets its own `trashed` (decision 0004-18).
+        let refs: Vec<(NodeId, String)> = rows
+            .iter()
+            .filter(|r| r.2 == NodeKind::Typed)
+            .filter_map(|r| r.5.clone().map(|t| (NodeId(r.0), t)))
+            .collect();
+        let ds = typed::deliveries(
+            self.hooks(),
+            ctx,
+            HookKind::Trashed,
+            &refs,
+            change.seq,
+            change.at,
+            &data,
+        );
+        Self::enqueue(&mut t, ds).await?;
+        self.commit(ctx, t).await?;
+        Ok(Written {
+            value: self.out(ctx, node).await?,
+            change,
+        })
+    }
+
     async fn require(
         &self,
         ctx: &Context,
@@ -1545,122 +1669,33 @@ impl NodeStore for PgNodeStore {
         id: NodeId,
         if_revision: Option<i64>,
     ) -> Result<Written<Node>> {
-        let row = self.row(ctx, id).await?;
+        self.row(ctx, id).await?;
         self.require(ctx, id, Role::Manage).await?;
-        if row.node.parent_id.is_none() {
-            return Err(Error::Api(
-                ApiError::new(
-                    ErrorCode::PermissionDenied,
-                    "the root folder cannot be trashed",
-                )
-                .with_hint("trash the nodes inside it"),
-            ));
-        }
-        if row.node.trashed_at.is_some() {
-            return Ok(Written {
-                value: self.out(ctx, row.node).await?,
-                change: super::memory::no_change(ctx),
-            });
-        }
-        let windows = self.windows(ctx).await?;
-        let mut t = self.begin(ctx).await?;
-        // The shared publication lock before any node lock (see `move_node`).
-        crate::publication::postgres::lock_publications_shared(&mut t.tx, ctx.tenant).await?;
-        let row = load(&mut t.tx, ctx.tenant, id, true).await?;
-        if row.node.trashed_at.is_some() {
-            drop(t);
-            return Ok(Written {
-                value: self.out(ctx, row.node).await?,
-                change: super::memory::no_change(ctx),
-            });
-        }
-        rules::check_revision(&row.node, if_revision)?;
-        let now = crate::now();
-        let purge_after = windows.purge_after(now);
-        #[allow(clippy::type_complexity)]
-        let rows: Vec<(
-            Uuid,
-            Option<Uuid>,
-            NodeKind,
-            Option<LinkKind>,
-            Option<Uuid>,
-            Option<String>,
-        )> = sqlx::query_as(
-            "with recursive sub(id, depth) as ( \
-                     select id, 0 from nodes where tenant_id = $1 and id = $2 \
-                     union all \
-                     select c.id, sub.depth + 1 from nodes c join sub on c.parent_id = sub.id \
-                     where c.tenant_id = $1 and c.trashed_at is null and sub.depth < 10000) \
-                 update nodes set trashed_at = $3, trash_root = $2, purge_after = $4, \
-                     trashed_kind = $5, trashed_by = $6, trashed_obo = $7, \
-                     revision = revision + 1, updated_at = $3, updated_kind = $5, \
-                     updated_by = $6, updated_obo = $7 \
-                 where tenant_id = $1 and id in (select id from sub) and trashed_at is null \
-                 returning id, parent_id, kind, link_kind, link_target, type",
+        self.trash_unchecked(ctx, id, if_revision).await
+    }
+
+    async fn discard_created(&self, ctx: &Context, id: NodeId) -> Result<()> {
+        let row = self.row(ctx, id).await?;
+        let mut c = self.conn(ctx).await?;
+        let has_children: bool = sqlx::query_scalar(
+            "select exists (select 1 from nodes where tenant_id = $1 and parent_id = $2)",
         )
         .bind(ctx.tenant.0)
         .bind(id.0)
-        .bind(now)
-        .bind(purge_after)
-        .bind(ctx.actor.actor.kind)
-        .bind(ctx.actor.actor.id.0)
-        .bind(ctx.actor.on_behalf_of.map(|u| u.0))
-        .fetch_all(&mut *t.tx)
+        .fetch_one(&mut *c)
         .await?;
-        for (_, parent, kind, lk, target, _) in &rows {
-            if let (NodeKind::Link, Some(LinkKind::Member), Some(tg), Some(p)) =
-                (kind, lk, target, parent)
-                && !has_member_link(&mut t.tx, ctx.tenant, NodeId(*p), NodeId(*tg)).await?
-            {
-                t.updates
-                    .push(RelationshipUpdate::Delete(tuples::member_link(
-                        NodeId(*tg),
-                        NodeId(*p),
-                    )));
-            }
+        c.commit().await?;
+        rules::check_discard(&row.node, ctx, has_children)?;
+        // The revision read here: a change in between refuses the trash (`412`), and a node
+        // that someone else trashed in between is not purged here.
+        let trashed = self
+            .trash_unchecked(ctx, id, Some(row.node.revision))
+            .await?;
+        if trashed.change.seq.is_none() {
+            return Err(rules::not_discardable());
         }
-        // Before the trash's journal entry: the publication lock comes before the tenant's
-        // journal counter in every transaction (`crate::publication` module docs, "Lock order").
-        let trashed_ids: Vec<NodeId> = rows.iter().map(|r| NodeId(r.0)).collect();
-        crate::publication::postgres::cleanup_after_trash(
-            &mut t.tx,
-            ctx,
-            &trashed_ids,
-            &mut t.updates,
-        )
-        .await?;
-        let node = load(&mut t.tx, ctx.tenant, id, false).await?.node;
-        let data = rules::trashed_data(node.parent_id, &node.name, rows.len(), purge_after);
-        let change = Self::journal(
-            &mut t,
-            ctx,
-            id,
-            Some(node.revision),
-            EventType::NodeTrashed,
-            data.clone(),
-        )
-        .await?;
-        // Each typed node of the subtree gets its own `trashed` (decision 0004-18).
-        let refs: Vec<(NodeId, String)> = rows
-            .iter()
-            .filter(|r| r.2 == NodeKind::Typed)
-            .filter_map(|r| r.5.clone().map(|t| (NodeId(r.0), t)))
-            .collect();
-        let ds = typed::deliveries(
-            self.hooks(),
-            ctx,
-            HookKind::Trashed,
-            &refs,
-            change.seq,
-            change.at,
-            &data,
-        );
-        Self::enqueue(&mut t, ds).await?;
-        self.commit(ctx, t).await?;
-        Ok(Written {
-            value: self.out(ctx, node).await?,
-            change,
-        })
+        self.purge_root(ctx, id, false).await?;
+        Ok(())
     }
 
     async fn restore(

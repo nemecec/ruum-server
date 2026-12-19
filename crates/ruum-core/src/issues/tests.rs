@@ -3477,3 +3477,408 @@ mod report_origin {
         assert!(app_reports::file(&sc.w.s, r, &reporter).await.is_err());
     }
 }
+
+/// Writes `manifest` straight into the store as the head of `id`, as another release would.
+async fn write_raw_manifest(w: &World, id: NodeId, manifest: Value) {
+    let (_, head) =
+        w.s.issues
+            .store()
+            .content(w.team.id, id)
+            .await
+            .unwrap()
+            .unwrap();
+    let content = IssueContent::from_manifest(&manifest).expect("this release reads it");
+    let row = store::IssueRow::new(w.team.id, id, &content, crate::now());
+    w.s.issues
+        .store()
+        .write_version(
+            &w.m(),
+            store::VersionWrite {
+                node: id,
+                manifest,
+                row,
+                expected_head: Some(head),
+                if_revision: None,
+                status_change: None,
+                report_hold: None,
+            },
+        )
+        .await
+        .unwrap();
+}
+
+/// Backlog T-239 (card REPORT-4; design 12.7, expand then contract): an issue written by the
+/// release after (with `links.error_reference` and a `links` key this release does not know) is
+/// rewritten by this release, the release before of the next one (a status change during a
+/// rolling deploy or after a rollback, a title change, a mute): every link stays as it was.
+#[tokio::test]
+async fn the_release_before_keeps_the_links_of_the_release_after() {
+    let w = world().await;
+    let i = w.file(&w.m(), w.req("later links")).await.unwrap();
+    let id = i.node.id;
+    let (manifest, _) =
+        w.s.issues
+            .store()
+            .content(w.team.id, id)
+            .await
+            .unwrap()
+            .unwrap();
+    let mut later = manifest.clone();
+    let later_links = json!({
+        "error_reference": "7K3QX9M2AB",
+        "evidence_id": "0190f0e2-7c1d-7a00-8000-000000000001",
+        "seen_in": ["web", "ios"],
+        "triage": { "score": 3 },
+    });
+    later["links"] = later_links.clone();
+    write_raw_manifest(&w, id, later).await;
+
+    // The answer shows them too: the contract's `links` allows more keys.
+    let read = w.s.issues.get(&w.s, &w.m(), id).await.unwrap();
+    assert_eq!(
+        read.content.links.error_reference.as_deref(),
+        Some("7K3QX9M2AB")
+    );
+    assert_eq!(
+        serde_json::to_value(&read.content.links).unwrap(),
+        later_links
+    );
+
+    for change in [
+        json!({ "status": "closed" }),
+        json!({ "status": "open", "title": "later links, renamed" }),
+        json!({ "muted": true }),
+    ] {
+        w.update(&w.m(), id, change).await.unwrap();
+        let (stored, _) =
+            w.s.issues
+                .store()
+                .content(w.team.id, id)
+                .await
+                .unwrap()
+                .unwrap();
+        assert_eq!(stored["links"], later_links, "a rewrite dropped a link");
+    }
+    let (stored, _) =
+        w.s.issues
+            .store()
+            .content(w.team.id, id)
+            .await
+            .unwrap()
+            .unwrap();
+    assert_eq!(stored["title"], json!("later links, renamed"));
+    assert_eq!(stored["status"], json!("open"));
+}
+
+/// Backlog T-239: keys of a later release are kept, but only in a bounded form; the keys this
+/// release knows are still checked against its schema.
+#[test]
+fn later_links_are_bounded_and_known_links_still_checked() {
+    let base = json!({
+        "title": "t",
+        "status": "open",
+        "source": "person",
+        "template_ref": { "template_id": "gallery:bug", "version": "1.0.0" },
+        "fields": {},
+        "body": "",
+        "assignee": null,
+        "links": {},
+        "muted_until": null,
+    });
+    let with = |links: Value| {
+        let mut m = base.clone();
+        m["links"] = links;
+        m
+    };
+    check_schema(&base).unwrap();
+    check_schema(&with(
+        json!({ "error_reference": "7K3QX9M2AB", "next_link": "x" }),
+    ))
+    .unwrap();
+    // The known keys keep their rules next to later ones.
+    assert_eq!(
+        code(check_schema(&with(
+            json!({ "error_reference": "bad", "next_link": "x" })
+        ))),
+        ErrorCode::ValidationFailed
+    );
+    assert_eq!(
+        code(check_schema(&with(
+            json!({ "fingerprint": 7, "next_link": "x" })
+        ))),
+        ErrorCode::ValidationFailed
+    );
+    // Not snake_case.
+    for k in ["Next", "next-link", "1st", "", "näme", &"k".repeat(65)] {
+        let mut l = Map::new();
+        l.insert(k.to_string(), json!("x"));
+        assert_eq!(
+            code(check_schema(&with(Value::Object(l)))),
+            ErrorCode::ValidationFailed,
+            "key {k:?}"
+        );
+    }
+    // At most MAX_LATER_LINKS keys.
+    let many = |n: usize| {
+        Value::Object(
+            (0..n)
+                .map(|i| (format!("later_{i}"), json!(i)))
+                .collect::<Map<_, _>>(),
+        )
+    };
+    check_schema(&with(many(MAX_LATER_LINKS))).unwrap();
+    assert_eq!(
+        code(check_schema(&with(many(MAX_LATER_LINKS + 1)))),
+        ErrorCode::ValidationFailed
+    );
+    // At most MAX_LATER_LINKS_BYTES in all.
+    check_schema(&with(
+        json!({ "big": "x".repeat(MAX_LATER_LINKS_BYTES - 10) }),
+    ))
+    .unwrap();
+    assert_eq!(
+        code(check_schema(&with(
+            json!({ "big": "x".repeat(MAX_LATER_LINKS_BYTES) })
+        ))),
+        ErrorCode::ValidationFailed
+    );
+    // A content of this release has no later keys and writes none.
+    let c = IssueContent::from_manifest(&with(json!({ "app_id": Uuid::now_v7() }))).unwrap();
+    assert!(c.links.later.is_empty());
+    assert!(c.to_manifest().unwrap()["links"].get("later").is_none());
+}
+
+/// A report of `reporter` on `visit_id` that includes the field `customer` and holds the raw copy.
+fn t231_report(w: &World, visit_id: &str, reporter: &str) -> FileReport {
+    let mut fields = Map::new();
+    fields.insert("steps".into(), json!("Click buy"));
+    fields.insert("actual".into(), json!("Error 500"));
+    let mut choices = std::collections::BTreeMap::new();
+    choices.insert("customer".into(), FieldChoice::Include);
+    FileReport {
+        parent_id: w.folder,
+        template_id: "gallery:issue-bug".into(),
+        title: "Atomic report".into(),
+        fields,
+        body: String::new(),
+        fingerprint: None,
+        deployment_id: None,
+        visit_id: visit_id.into(),
+        reporter: reporter.into(),
+        reporter_member: false,
+        reporter_email: Some("buyer@example.test".into()),
+        choices,
+        context: json!({ "route": "/buy" }),
+        screenshot_node_id: None,
+        records: 1,
+        raw_records: vec![crate::telemetry::raw_copy::RecordId {
+            id: uuid::Uuid::now_v7(),
+            time: crate::now(),
+            trace_id: None,
+            available_fields: vec!["customer".into()],
+        }],
+        hold_raw_copy: true,
+        error_reference: None,
+    }
+}
+
+/// The names of the nodes in the world's folder.
+async fn folder_names(w: &World) -> Vec<String> {
+    w.s.nodes
+        .list_children(
+            &w.o(),
+            w.folder,
+            crate::nodes::ChildOrder::Name,
+            PageRequest::default(),
+        )
+        .await
+        .unwrap()
+        .items
+        .into_iter()
+        .map(|n| n.name)
+        .collect()
+}
+
+/// Backlog T-231 (card REPORT-4): a database failure after the issue insert leaves no issue
+/// without its report and no hold: the issue node goes again (as the app, through the trash and
+/// the purge) and the hold is released; the same report sent again is filed once.
+#[tokio::test]
+async fn a_report_whose_row_fails_leaves_no_issue_and_no_hold() {
+    let w = world().await;
+    let raw = Arc::new(MemoryRawCopy::new());
+    w.s.issues.set_raw_copy(raw.clone());
+    let app = w.app().await;
+    let visit = "0123456789abcdef0123456789abcdef";
+    let reporter = "Reporter_231231-abcdef";
+    raw.insert(
+        w.team.id,
+        Some(app),
+        visit,
+        reporter,
+        "customer",
+        RevealedEntry {
+            value: json!("buyer-231@example.test"),
+            pseudonym: crate::privacy::Pseudonym::parse("p_aabbccddeeff").unwrap(),
+        },
+    );
+    let before = folder_names(&w).await;
+
+    w.s.issues
+        .fail_report_rows
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    let err =
+        w.s.issues
+            .file_report(&w.s, w.team.id, app, t231_report(&w, visit, reporter))
+            .await
+            .unwrap_err();
+    assert!(matches!(err, Error::Internal(_)), "{err:?}");
+    assert_eq!(
+        folder_names(&w).await,
+        before,
+        "an issue stayed without its report"
+    );
+    assert_eq!(
+        raw.active_holds(w.team.id),
+        0,
+        "a hold stayed without its report"
+    );
+    // The issue was made and removed again, in the journal, with the app as actor.
+    let entries = w.s.journal.read(&w.o(), None, 1000).await.unwrap().items;
+    let gone: Vec<_> = entries
+        .iter()
+        .filter(|e| {
+            e.actor.actor.kind == PrincipalKind::App
+                && matches!(
+                    e.event,
+                    crate::journal::EventType::NodeTrashed | crate::journal::EventType::NodePurged
+                )
+        })
+        .collect();
+    assert_eq!(gone.len(), 2, "{entries:?}");
+
+    // The same report again, with the row working: one issue, with its report and its hold.
+    w.s.issues
+        .fail_report_rows
+        .store(false, std::sync::atomic::Ordering::SeqCst);
+    let filed =
+        w.s.issues
+            .file_report(&w.s, w.team.id, app, t231_report(&w, visit, reporter))
+            .await
+            .unwrap();
+    let id = filed.issue.value.node.id;
+    assert_eq!(
+        folder_names(&w)
+            .await
+            .iter()
+            .filter(|n| n.starts_with("Atomic report"))
+            .count(),
+        1
+    );
+    assert!(raw.hold_until(w.team.id, id).is_some());
+    assert_eq!(raw.active_holds(w.team.id), 1);
+    let rep =
+        w.s.issues
+            .get(&w.s, &w.m(), id)
+            .await
+            .unwrap()
+            .report
+            .unwrap();
+    assert_eq!(rep.revealed.len(), 1);
+}
+
+/// Backlog T-231: a failure before the issue (the raw-copy store) writes no issue either.
+#[tokio::test]
+async fn a_report_whose_hold_fails_writes_no_issue() {
+    let w = world().await;
+    let raw = Arc::new(MemoryRawCopy::new());
+    w.s.issues.set_raw_copy(raw.clone());
+    let app = w.app().await;
+    let before = folder_names(&w).await;
+    raw.fail_holds(true);
+    let r =
+        w.s.issues
+            .file_report(
+                &w.s,
+                w.team.id,
+                app,
+                t231_report(
+                    &w,
+                    "0123456789abcdef0123456789abcde2",
+                    "Reporter_231232-abcdef",
+                ),
+            )
+            .await;
+    assert!(r.is_err());
+    assert_eq!(folder_names(&w).await, before);
+}
+
+/// Backlog T-231 (G-4, Kimi draft 4): the raw copy erased between `exists` and `reveal` files the
+/// report without the values and without a hold, never half filed.
+#[tokio::test]
+async fn a_raw_copy_erased_between_exists_and_reveal_files_without_values() {
+    let w = world().await;
+    let raw = Arc::new(MemoryRawCopy::new());
+    w.s.issues.set_raw_copy(raw.clone());
+    let app = w.app().await;
+    let visit = "0123456789abcdef0123456789abcde3";
+    let reporter = "Reporter_231233-abcdef";
+    raw.insert(
+        w.team.id,
+        Some(app),
+        visit,
+        reporter,
+        "customer",
+        RevealedEntry {
+            value: json!("erased-231@example.test"),
+            pseudonym: crate::privacy::Pseudonym::parse("p_aabbccddeeff").unwrap(),
+        },
+    );
+    raw.erase_after_exists(w.team.id, visit, reporter);
+    let filed =
+        w.s.issues
+            .file_report(&w.s, w.team.id, app, t231_report(&w, visit, reporter))
+            .await
+            .unwrap();
+    let id = filed.issue.value.node.id;
+    let rep =
+        w.s.issues
+            .get(&w.s, &w.m(), id)
+            .await
+            .unwrap()
+            .report
+            .unwrap();
+    assert!(
+        rep.revealed.is_empty(),
+        "values of an erased raw copy were stored"
+    );
+    let receipt =
+        w.s.issues
+            .resolve_receipt(filed.receipt_token.as_deref().unwrap())
+            .await
+            .unwrap();
+    assert!(
+        receipt.raw_copy_until.is_none(),
+        "a hold was shown on an erased copy"
+    );
+    let full =
+        w.s.issues
+            .store()
+            .report_full(w.team.id, id)
+            .await
+            .unwrap()
+            .unwrap();
+    assert!(full.raw_copy_hold_until.is_none());
+    // The erasure won: the copy is gone for later reads too.
+    assert_eq!(
+        code(
+            w.s.issues
+                .raw_copy(&w.s)
+                .reveal(
+                    &reports::report_raw_copy(w.team.id, Some(app), &full).unwrap(),
+                    &["customer".to_string()]
+                )
+                .await
+        ),
+        ErrorCode::Conflict
+    );
+}
