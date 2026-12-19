@@ -1,0 +1,360 @@
+//! The plan change of the platform admin console (card PLAN-ADMIN, design 4.3 and 12.3).
+//!
+//! A platform admin sets a space's plan (`free`, `personal` or `team`) with a reason. The change
+//! and its audit entry ([`PLAN_CHANGED`]) are written in one transaction
+//! ([`crate::tenants::TenantStore::set_plan_audited`]). Every limit check reads the plan of the
+//! tenant row when it runs, so the new limits apply at once.
+//!
+//! # A smaller plan
+//!
+//! A change can make limits lower (a smaller plan, or a table of `RUUM_PLAN_LIMITS` where a
+//! limit of the new plan is lower). The rules, and why:
+//!
+//! - **Over a count: refused.** When the space holds more than a lower limit of the new plan
+//!   allows (apps, members, agents, storage, databases or branches), the change is
+//!   `409 conflict` with the hint `plan_over_limits` and `details.over` (each `limit`, `used`
+//!   and `max`). There is no override. The code has no state "over the plan": nothing would be
+//!   deleted, but the space would hold what its plan does not allow, with no notice to its
+//!   people and no way out but deletion. Design 21.7 (dunning: "read-only, never deletion
+//!   without notice") and the rule that user data is never dropped silently ask for the
+//!   space's people to choose what goes, first. A limit that does not get lower never refuses:
+//!   an upgrade of a space that is already over its plan goes through.
+//! - **Other lower limits: confirmed.** Lower limits that act later (version history and the
+//!   trash: older versions go at the next save of each file; the largest file and database;
+//!   memory, instances, archive size, previews and telemetry of apps: at the next publish or
+//!   the next clean-up) make the change `409 conflict` with the hint `plan_lower_limits` and
+//!   `details.lower` (each `limit`, `from` and `to`; `null` is no limit). The admin reads the
+//!   list and sends the change again with `confirm_lower_limits: true`. The audit entry lists
+//!   them (`data.lower_limits`), so the space's people see what got smaller. A larger plan can
+//!   have one too: Free keeps versions for 30 days with no count, Personal and Team at most 100
+//!   or 500 per file, so a move from Free lists `version_count`.
+//!
+//! The counts are read before the write; the write checks only that the plan did not change in
+//! between (`409`, hint `plan_changed`). A space can add an item in that moment and be over its
+//! new plan by that item: it keeps it (nothing is deleted), and the limit checks refuse new ones.
+
+use super::{OWNERS_SHOWN, PlatformAdmin, REASON_MAX, WRITE_SIGN_IN_MINUTES, sign_in_again};
+use crate::Services;
+use crate::actor::{Actor, Context};
+use crate::apps::plan::AppPlanLimits;
+use crate::audit::NewAuditEntry;
+use crate::error::{ApiError, Error, ErrorCode, Result};
+use crate::identity::check_name;
+use crate::ids::TenantId;
+use crate::tenants::{DatabaseUsage, MemberRole, Plan, Usage, database_limits, tenant_limits};
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+
+/// The audit action of a plan change.
+pub const PLAN_CHANGED: &str = "platform.plan_changed";
+
+/// A change of plan (`PlanChange` of the admin contract).
+#[derive(Clone, Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PlanRequest {
+    pub plan: Plan,
+    pub reason: String,
+    /// The admin read the lower limits of the new plan (`details.lower` of the refusal).
+    #[serde(default)]
+    pub confirm_lower_limits: bool,
+}
+
+/// A limit that the new plan makes lower. `from` and `to` are numbers (bytes, days or counts,
+/// as the name says), booleans (`app_always_on`) or `null` (no limit).
+#[derive(Clone, Debug, PartialEq, Serialize)]
+pub struct LowerLimit {
+    pub limit: &'static str,
+    pub from: Value,
+    pub to: Value,
+}
+
+/// A count of the space that is over a lower limit of the new plan.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+pub struct OverLimit {
+    pub limit: &'static str,
+    pub used: i64,
+    pub max: i64,
+}
+
+/// What a space holds, for [`over_limits`].
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Counts {
+    pub apps: u32,
+    pub usage_members: u32,
+    pub agents: u32,
+    pub storage_bytes: i64,
+    pub databases: DatabaseUsage,
+}
+
+impl Counts {
+    fn of(usage: &Usage, apps: u32, databases: DatabaseUsage) -> Self {
+        Self {
+            apps,
+            usage_members: usage.members,
+            agents: usage.agents,
+            storage_bytes: usage.storage_bytes,
+            databases,
+        }
+    }
+}
+
+/// One limit of both plans: `None` is no limit.
+struct Pair {
+    limit: &'static str,
+    from: Option<i64>,
+    to: Option<i64>,
+}
+
+fn pair(limit: &'static str, from: Option<impl Into<i64>>, to: Option<impl Into<i64>>) -> Pair {
+    Pair {
+        limit,
+        from: from.map(Into::into),
+        to: to.map(Into::into),
+    }
+}
+
+impl Pair {
+    /// The new limit is lower: a limit where there was none, or a smaller one.
+    fn lower(&self) -> bool {
+        match (self.from, self.to) {
+            (_, None) => false,
+            (None, Some(_)) => true,
+            (Some(f), Some(t)) => t < f,
+        }
+    }
+}
+
+/// Every numeric limit of `from` and `to` for a tenant with `members` members (team limits grow
+/// per member), by name. The names of `details.lower`, `details.over` and the audit entry.
+fn pairs(from: Plan, to: Plan, members: u32) -> Vec<Pair> {
+    let (o, n) = (tenant_limits(from, members), tenant_limits(to, members));
+    let (od, nd) = (database_limits(from, members), database_limits(to, members));
+    let (oa, na) = (AppPlanLimits::of(from), AppPlanLimits::of(to));
+    vec![
+        pair(
+            "storage_bytes",
+            Some(o.storage_bytes),
+            Some(n.storage_bytes),
+        ),
+        pair(
+            "max_file_bytes",
+            Some(o.max_file_bytes),
+            Some(n.max_file_bytes),
+        ),
+        pair("version_days", o.version_days, n.version_days),
+        pair("version_count", o.version_count, n.version_count),
+        pair("trash_days", Some(o.trash_days), Some(n.trash_days)),
+        pair(
+            "admin_restore_days",
+            Some(o.admin_restore_days),
+            Some(n.admin_restore_days),
+        ),
+        pair("agents", Some(o.agents), Some(n.agents)),
+        pair("members", o.members, n.members),
+        pair(
+            "databases.postgres.count",
+            od.postgres.count,
+            nd.postgres.count,
+        ),
+        pair(
+            "databases.postgres.size_bytes",
+            od.postgres.size_bytes,
+            nd.postgres.size_bytes,
+        ),
+        pair("databases.sqlite.count", od.sqlite.count, nd.sqlite.count),
+        pair(
+            "databases.sqlite.size_bytes",
+            od.sqlite.size_bytes,
+            nd.sqlite.size_bytes,
+        ),
+        pair("databases.branches", od.branches, nd.branches),
+        pair("apps", oa.apps, na.apps),
+        pair(
+            "app_preview_days",
+            Some(oa.preview_days),
+            Some(na.preview_days),
+        ),
+        pair(
+            "app_max_archive_bytes",
+            Some(oa.max_archive_bytes),
+            Some(na.max_archive_bytes),
+        ),
+        pair(
+            "app_max_archive_files",
+            Some(oa.max_archive_files),
+            Some(na.max_archive_files),
+        ),
+        pair("app_memory_mb", Some(oa.memory_mb), Some(na.memory_mb)),
+        pair(
+            "app_max_instances",
+            Some(oa.max_instances),
+            Some(na.max_instances),
+        ),
+        pair(
+            "app_telemetry_days",
+            Some(oa.telemetry_days),
+            Some(na.telemetry_days),
+        ),
+    ]
+}
+
+/// The limits that a change from `from` to `to` makes lower, for a tenant with `members`
+/// members. Empty for the same plan and for a plan whose every limit is the same or higher.
+pub fn lower_limits(from: Plan, to: Plan, members: u32) -> Vec<LowerLimit> {
+    let mut v: Vec<LowerLimit> = pairs(from, to, members)
+        .into_iter()
+        .filter(Pair::lower)
+        .map(|p| LowerLimit {
+            limit: p.limit,
+            from: json!(p.from),
+            to: json!(p.to),
+        })
+        .collect();
+    let (oa, na) = (AppPlanLimits::of(from), AppPlanLimits::of(to));
+    if oa.always_on && !na.always_on {
+        v.push(LowerLimit {
+            limit: "app_always_on",
+            from: json!(true),
+            to: json!(false),
+        });
+    }
+    v
+}
+
+/// The counts of the space that are over a limit that the change from `from` to `to` makes
+/// lower. A count at the limit is not over; a limit that does not get lower is never checked.
+pub fn over_limits(from: Plan, to: Plan, c: &Counts) -> Vec<OverLimit> {
+    let used = |limit: &str| -> Option<i64> {
+        Some(match limit {
+            "apps" => i64::from(c.apps),
+            "members" => i64::from(c.usage_members),
+            "agents" => i64::from(c.agents),
+            "storage_bytes" => c.storage_bytes,
+            "databases.postgres.count" => i64::from(c.databases.postgres.count),
+            "databases.sqlite.count" => i64::from(c.databases.sqlite.count),
+            "databases.branches" => i64::from(c.databases.branches),
+            _ => return None,
+        })
+    };
+    pairs(from, to, c.usage_members)
+        .into_iter()
+        .filter(Pair::lower)
+        .filter_map(|p| {
+            let max = p.to?;
+            let used = used(p.limit)?;
+            (used > max).then_some(OverLimit {
+                limit: p.limit,
+                used,
+                max,
+            })
+        })
+        .collect()
+}
+
+/// `409 conflict`, hint `plan_over_limits`: the space holds more than the new plan allows.
+fn over_error(over: &[OverLimit]) -> Error {
+    let names: Vec<&str> = over.iter().map(|o| o.limit).collect();
+    Error::Api(
+        ApiError::new(
+            ErrorCode::Conflict,
+            format!(
+                "the space holds more than the new plan allows ({}); its people must remove \
+                 some first",
+                names.join(", ")
+            ),
+        )
+        .with_hint("plan_over_limits")
+        .with_details(json!({ "over": over })),
+    )
+}
+
+/// `409 conflict`, hint `plan_lower_limits`: the new plan has lower limits; send the change
+/// again with `confirm_lower_limits: true`.
+fn lower_error(lower: &[LowerLimit]) -> Error {
+    Error::Api(
+        ApiError::new(
+            ErrorCode::Conflict,
+            "the new plan has lower limits; read them and confirm the change",
+        )
+        .with_hint("plan_lower_limits")
+        .with_details(json!({ "lower": lower })),
+    )
+}
+
+/// Sets the plan of `tenant`, with a reason (see the module docs). Platform admins only; the
+/// admin's sign-in must be at most [`WRITE_SIGN_IN_MINUTES`] old (`403`, hint
+/// `platform_admin_sign_in_again`); an unknown tenant is `404`; a reason that is empty, longer
+/// than [`REASON_MAX`] or holds control characters is `422`. The same plan again changes
+/// nothing and writes no entry (a retry is safe). `client` is for the server log line only.
+pub async fn set_plan(
+    services: &Services,
+    admin: &PlatformAdmin,
+    tenant: TenantId,
+    req: PlanRequest,
+    client: &crate::audit::events::ClientInfo,
+) -> Result<super::AdminTenant> {
+    if crate::now() - admin.signed_in_at > time::Duration::minutes(WRITE_SIGN_IN_MINUTES) {
+        return Err(sign_in_again());
+    }
+    let reason = check_name("the reason", &req.reason, REASON_MAX)?;
+    let t = services.tenants.find(tenant).await?;
+    if t.plan == req.plan {
+        let owners = services
+            .tenants
+            .owners_of(&[t.id], OWNERS_SHOWN)
+            .await?
+            .remove(&t.id);
+        return super::admin_tenant(services, t, owners).await;
+    }
+    let usage = services.tenants.usage_of(t.id).await?;
+    let lower = lower_limits(t.plan, req.plan, usage.members);
+    if !lower.is_empty() {
+        let apps = services.apps.store().count_apps(t.id).await?;
+        let databases = services.databases.usage(t.id).await?;
+        let over = over_limits(t.plan, req.plan, &Counts::of(&usage, apps, databases));
+        if !over.is_empty() {
+            return Err(over_error(&over));
+        }
+        if !req.confirm_lower_limits {
+            return Err(lower_error(&lower));
+        }
+    }
+    // Recorded, not refused, as for approvals: the only admin may change a space they belong to.
+    let role: Option<MemberRole> = services.tenants.role_of(t.id, admin.user).await?;
+    let ctx = Context {
+        tenant: t.id,
+        actor: Actor::user(admin.user),
+        scope: None,
+        idempotency_key: None,
+    };
+    // No `.client(..)` and no sign-in identity: the tenant reads the entry (design 8.5).
+    let entry = NewAuditEntry::new(PLAN_CHANGED)
+        .target("tenant", t.id)
+        .data(json!({
+            "plan": req.plan,
+            "reason": reason,
+            "admin_role_in_tenant": role,
+            "lower_limits": lower,
+        }));
+    let after = services
+        .tenants
+        .set_plan_audited(&ctx, t.plan, req.plan, entry)
+        .await?;
+    tracing::info!(
+        tenant = %t.id,
+        admin = %admin.user,
+        ip = client.ip.as_deref().unwrap_or("-"),
+        before = ?t.plan,
+        after = ?after.plan,
+        "a platform admin changed the plan of a tenant"
+    );
+    let owners = services
+        .tenants
+        .owners_of(&[after.id], OWNERS_SHOWN)
+        .await?
+        .remove(&after.id);
+    super::admin_tenant(services, after, owners).await
+}
+
+#[cfg(test)]
+mod tests;

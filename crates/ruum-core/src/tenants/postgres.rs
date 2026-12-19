@@ -1454,26 +1454,71 @@ impl TenantStore for PgTenantStore {
             role_in(&mut tx, ctx.tenant, user).await?,
             MemberRole::Member,
         )?;
-        // `agents`: the agents counted against the tenant's limit (not those of guests,
-        // `agents::guest_agent_limit`).
-        let member_agent = crate::agents::postgres::MEMBER_AGENT;
-        let r = sqlx::query(sqlx::AssertSqlSafe(format!(
-            "select (select coalesce(sum(size_bytes), 0)::bigint from nodes where tenant_id = $1) \
-             as storage, (select count(*) from nodes where tenant_id = $1) as nodes, \
-             (select count(*) from agents a where a.tenant_id = $1 and a.disabled_at is null \
-             and {member_agent}) as agents"
-        )))
-        .bind(ctx.tenant)
-        .fetch_one(&mut *tx)
-        .await?;
-        let members = member_count(&mut tx, ctx.tenant).await?;
+        let u = usage_in(&mut tx, ctx.tenant).await?;
         tx.commit().await?;
-        Ok(Usage {
-            storage_bytes: r.try_get("storage")?,
-            nodes: r.try_get("nodes")?,
-            agents: r.try_get::<i64, _>("agents")? as u32,
-            members,
-            databases: None,
-        })
+        Ok(u)
     }
+
+    async fn usage_of(&self, tenant: TenantId) -> Result<Usage> {
+        // A system lookup of one tenant: every query of `usage_in` filters by its ID.
+        let mut tx = self.area.system().await?;
+        tenant_row(&mut tx, tenant).await?;
+        let u = usage_in(&mut tx, tenant).await?;
+        tx.commit().await?;
+        Ok(u)
+    }
+
+    async fn set_plan_audited(
+        &self,
+        ctx: &Context,
+        expected: Plan,
+        plan: Plan,
+        entry: crate::audit::NewAuditEntry,
+    ) -> Result<Tenant> {
+        // In the tenant (row-level security on `ruum.tenant_id`), not a system transaction: the
+        // update and the audit entry can reach only this tenant's rows.
+        let mut tx = self.area.ctx(ctx).await?;
+        let now: Option<Plan> =
+            sqlx::query_scalar("select plan from tenants where id = $1 for update")
+                .bind(ctx.tenant)
+                .fetch_optional(&mut *tx)
+                .await?;
+        match now {
+            None => return Err(Error::not_found("tenant")),
+            Some(p) if p != expected => return Err(plan_changed()),
+            Some(_) => {}
+        }
+        sqlx::query("update tenants set plan = $2, updated_at = now() where id = $1")
+            .bind(ctx.tenant)
+            .bind(plan)
+            .execute(&mut *tx)
+            .await?;
+        let t = tenant_row(&mut tx, ctx.tenant).await?;
+        crate::audit::postgres::record_in(&mut tx, ctx, with_plans(entry, expected, plan)).await?;
+        tx.commit().await?;
+        Ok(t)
+    }
+}
+
+/// The usage of `tenant` (`databases` stays `None`). `agents`: the agents counted against the
+/// tenant's limit (not those of guests, `agents::guest_agent_limit`).
+async fn usage_in(conn: &mut PgConnection, tenant: TenantId) -> Result<Usage> {
+    let member_agent = crate::agents::postgres::MEMBER_AGENT;
+    let r = sqlx::query(sqlx::AssertSqlSafe(format!(
+        "select (select coalesce(sum(size_bytes), 0)::bigint from nodes where tenant_id = $1) \
+         as storage, (select count(*) from nodes where tenant_id = $1) as nodes, \
+         (select count(*) from agents a where a.tenant_id = $1 and a.disabled_at is null \
+         and {member_agent}) as agents"
+    )))
+    .bind(tenant)
+    .fetch_one(&mut *conn)
+    .await?;
+    let members = member_count(&mut *conn, tenant).await?;
+    Ok(Usage {
+        storage_bytes: r.try_get("storage")?,
+        nodes: r.try_get("nodes")?,
+        agents: r.try_get::<i64, _>("agents")? as u32,
+        members,
+        databases: None,
+    })
 }

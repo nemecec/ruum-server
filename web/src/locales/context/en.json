@@ -2619,6 +2619,11 @@
       "tone": "calm",
       "maxLength": 80
     },
+    "audit.action.platform_plan_changed": {
+      "description": "Activity log. Action words after the actor's name: a Ruum admin changed the plan of the space; followed by the new plan name.",
+      "tone": "neutral",
+      "maxLength": 40
+    },
     "audit.action.version_created": {
       "description": "Activity log of the space (Space settings): one line per event, \"<who> <verb phrase> <object>\". Neutral and exact: it is a security record. Verb phrase before an item name: saved a new version of.",
       "tone": "calm",
@@ -6158,6 +6163,76 @@
       "description": "Ruum admin console. Second line of a space row when the space has no owner.",
       "tone": "neutral",
       "maxLength": 24
+    },
+    "platform.plan.change": {
+      "description": "Ruum admin console, row of a space. Button that opens the plan dialog of the space.",
+      "tone": "neutral",
+      "maxLength": 20
+    },
+    "platform.plan.change.label": {
+      "description": "Ruum admin console. Accessible name of the Change plan button of one space; {space} is its name. Must start with the visible text of the button (axe label-content-name-mismatch).",
+      "tone": "neutral",
+      "maxLength": 80
+    },
+    "platform.plan.changed": {
+      "description": "Ruum admin console, plan dialog. Warning when another change of the plan came first.",
+      "tone": "warning",
+      "maxLength": 120
+    },
+    "platform.plan.confirm": {
+      "description": "Ruum admin console, plan dialog. Submit button after the list of lower limits is shown: confirms the smaller plan.",
+      "tone": "neutral",
+      "maxLength": 20
+    },
+    "platform.plan.intro": {
+      "description": "Ruum admin console, plan dialog. First line; {plan} is the plan name (Free, Personal, Team).",
+      "tone": "neutral",
+      "maxLength": 100
+    },
+    "platform.plan.limit": {
+      "description": "Ruum admin console, plan dialog. The name of one plan limit in the lists of lower and exceeded limits.",
+      "tone": "neutral",
+      "maxLength": 40
+    },
+    "platform.plan.lower": {
+      "description": "Ruum admin console, plan dialog. Warning above the list of limits that the smaller plan makes lower; the admin can still confirm.",
+      "tone": "warning",
+      "maxLength": 260
+    },
+    "platform.plan.lower.item": {
+      "description": "Ruum admin console, plan dialog. One lower limit: its name, the old value and the new value (for example Apps: 10 → 3).",
+      "tone": "neutral",
+      "maxLength": 80
+    },
+    "platform.plan.noLimit": {
+      "description": "Ruum admin console, plan dialog. The value of a limit that has no limit.",
+      "tone": "neutral",
+      "maxLength": 20
+    },
+    "platform.plan.over": {
+      "description": "Ruum admin console, plan dialog. Error above the list of counts over the smaller plan; the change is refused.",
+      "tone": "error",
+      "maxLength": 160
+    },
+    "platform.plan.over.item": {
+      "description": "Ruum admin console, plan dialog. One count over the new plan: its name, what the space has, what the plan allows.",
+      "tone": "neutral",
+      "maxLength": 80
+    },
+    "platform.plan.reason.hint": {
+      "description": "Ruum admin console, plan dialog. Hint under the field Reason.",
+      "tone": "neutral",
+      "maxLength": 120
+    },
+    "platform.plan.saved": {
+      "description": "Ruum admin console. Toast after a plan change; {space} is the space name, {plan} the plan name.",
+      "tone": "neutral",
+      "maxLength": 100
+    },
+    "platform.plan.title": {
+      "description": "Ruum admin console, plan dialog. Title; {space} is the name of the space.",
+      "tone": "neutral",
+      "maxLength": 60
     },
     "platform.publicApps": {
       "description": "Ruum admin console. Column heading and checkbox label: apps of the space may be open to everyone, without sign-in.",

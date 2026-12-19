@@ -8,6 +8,9 @@
 //
 // Card APP-1 (backlog P-153): on a phone the approvals, the copy button and Change move into the
 // row's second line, so nothing is off screen and the page never scrolls sideways.
+//
+// Card PLAN-ADMIN: each row's plan has a "Change plan" button that opens the plan dialog
+// (`PlanDialog.tsx`).
 
 import { useState, type FormEvent } from 'react'
 import { RuumApiError, unwrap } from '../../api/client'
@@ -47,6 +50,7 @@ import {
   VisuallyHidden,
 } from '../../ui'
 import { t } from '../../i18n'
+import { PlanDialog } from './PlanDialog'
 
 /** The longest reason, as in the contract (`AppApprovalChange.reason`). */
 const REASON_MAX = 500
@@ -127,6 +131,7 @@ function CopyId({ space }: { space: AdminTenant }) {
 
 function Spaces() {
   const [editing, setEditing] = useState<AdminTenant | null>(null)
+  const [planOf, setPlanOf] = useState<AdminTenant | null>(null)
   const spaces = usePagedApi(
     (cursor) => unwrap(adminClient.GET('/v1/platform/tenants', { params: { query: cursor ? { cursor } : {} } })),
     [],
@@ -197,6 +202,14 @@ function Spaces() {
                           {t('platform.change')}
                         </Button>
                       </NarrowLine>
+                      <NarrowLine>
+                        <Text as="span" size="sm">
+                          {t('limits.plan.name', { plan: s.plan })}
+                        </Text>
+                        <Button size="sm" aria-label={t('platform.plan.change.label', { space: s.name })} onClick={() => setPlanOf(s)}>
+                          {t('platform.plan.change')}
+                        </Button>
+                      </NarrowLine>
                     </Th>
                     <Td hideNarrow>
                       {s.app_slug ? (
@@ -217,7 +230,14 @@ function Spaces() {
                         <CopyId space={s} />
                       </Row>
                     </Td>
-                    <Td hideNarrow>{t('limits.plan.name', { plan: s.plan })}</Td>
+                    <Td hideNarrow>
+                      <Row gap={1} nowrap>
+                        <Text as="span">{t('limits.plan.name', { plan: s.plan })}</Text>
+                        <Button size="sm" aria-label={t('platform.plan.change.label', { space: s.name })} onClick={() => setPlanOf(s)}>
+                          {t('platform.plan.change')}
+                        </Button>
+                      </Row>
+                    </Td>
                     <Td hideNarrow>{formatDay(s.created_at)}</Td>
                     <Td hideNarrow>
                       <OnOff on={s.app_approval.public_apps} />
@@ -244,6 +264,16 @@ function Spaces() {
           onClose={() => setEditing(null)}
           onSaved={() => {
             setEditing(null)
+            spaces.reload()
+          }}
+        />
+      )}
+      {planOf && (
+        <PlanDialog
+          space={planOf}
+          onClose={() => setPlanOf(null)}
+          onSaved={() => {
+            setPlanOf(null)
             spaces.reload()
           }}
         />

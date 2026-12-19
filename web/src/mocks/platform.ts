@@ -11,11 +11,20 @@ import { db, type MockDb } from './db'
 type AdminTenant = components['schemas']['AdminTenant']
 type Access = components['schemas']['AdminAccess']
 type Change = components['schemas']['AppApprovalChange']
+type PlanChange = components['schemas']['PlanChange']
+type Plan = AdminTenant['plan']
+type LowerLimit = components['schemas']['PlanLimitChange']
 
 /** The `<issuer>#<subject>` of the mock sign-in. */
 export const MOCK_SIGN_IN_ID = 'https://id.ruum.localhost#ada-google'
 
-type State = { admin: boolean; staleSignIn: boolean; tenants: AdminTenant[]; changes: { tenant: string; change: Change }[] }
+type State = {
+  admin: boolean
+  staleSignIn: boolean
+  tenants: AdminTenant[]
+  changes: { tenant: string; change: Change }[]
+  planChanges: { tenant: string; change: PlanChange }[]
+}
 
 const states = new WeakMap<MockDb, State>()
 
@@ -80,7 +89,7 @@ function state(): State {
         owner_count: 1,
       },
     )
-    s = { admin: false, staleSignIn: false, tenants: tenants.sort((a, b) => a.id.localeCompare(b.id)), changes: [] }
+    s = { admin: false, staleSignIn: false, tenants: tenants.sort((a, b) => a.id.localeCompare(b.id)), changes: [], planChanges: [] }
     states.set(db, s)
   }
   return s
@@ -101,8 +110,31 @@ export function platformChanges(): { tenant: string; change: Change }[] {
   return state().changes
 }
 
-function fail(status: number, code: string, message: string, hint?: string) {
-  return HttpResponse.json({ error: { code, message, ...(hint ? { hint } : {}) } }, { status })
+/** The plan changes the console sent and the server made, oldest first (tests). */
+export function platformPlanChanges(): { tenant: string; change: PlanChange }[] {
+  return state().planChanges
+}
+
+function fail(status: number, code: string, message: string, hint?: string, details?: Record<string, unknown>) {
+  return HttpResponse.json({ error: { code, message, ...(hint ? { hint } : {}), ...(details ? { details } : {}) } }, { status })
+}
+
+/**
+ * A few limits of each plan, for the mock's lower-limit list (the server compares every limit of
+ * `RUUM_PLAN_LIMITS`; ruum_core::admin::plan).
+ */
+const mockLimits: Record<Plan, { apps: number; version_days: number; version_count: number | null; members: number | null; storage_bytes: number }> = {
+  free: { apps: 3, version_days: 30, version_count: null, members: 1, storage_bytes: 5 * 1024 ** 3 },
+  personal: { apps: 10, version_days: 180, version_count: 100, members: 1, storage_bytes: 200 * 1024 ** 3 },
+  team: { apps: 50, version_days: 365, version_count: 500, members: null, storage_bytes: 1024 * 1024 ** 3 },
+}
+
+function lowerLimits(from: Plan, to: Plan): LowerLimit[] {
+  const o = mockLimits[from]
+  const n = mockLimits[to]
+  return (Object.keys(n) as (keyof typeof n)[])
+    .filter((k) => n[k] !== null && (o[k] === null || (n[k] as number) < (o[k] as number)))
+    .map((k) => ({ limit: k, from: o[k], to: n[k] }))
 }
 
 function csrfOk(request: Request): boolean {
@@ -154,6 +186,39 @@ export function platformHandlers(): HttpHandler[] {
       if (body.public_apps !== undefined) t.app_approval.public_apps = body.public_apps
       if (body.custom_domains !== undefined) t.app_approval.custom_domains = body.custom_domains
       state().changes.push({ tenant: t.id, change: body })
+      return HttpResponse.json(t)
+    }),
+    // Card PLAN-ADMIN: a smaller plan is refused while the space holds more than it allows (the
+    // mock: a team space keeps its owner count as members), and needs the confirmation of its
+    // lower limits otherwise.
+    http.put('/v1/platform/tenants/:tenantId/plan', async ({ request, params }) => {
+      if (!db.signedIn) return fail(401, 'unauthenticated', 'Sign in first.')
+      if (!state().admin) return notAdmin()
+      if (!csrfOk(request)) return fail(403, 'permission_denied', 'The Ruum-Csrf header is missing or wrong.')
+      if (request.headers.has('Ruum-Tenant')) return fail(422, 'validation_failed', 'The console takes no Ruum-Tenant header.')
+      if (state().staleSignIn)
+        return fail(403, 'permission_denied', 'Changes in the admin console need a sign-in from the last hour.', 'platform_admin_sign_in_again')
+      const body = (await request.json()) as PlanChange
+      const allowed = new Set(['plan', 'reason', 'confirm_lower_limits'])
+      const reason = typeof body.reason === 'string' ? body.reason.trim() : ''
+      if (Object.keys(body).some((k) => !allowed.has(k)) || !(body.plan in mockLimits) || !reason || reason.length > 500) {
+        return fail(422, 'validation_failed', 'Give a plan and a reason.')
+      }
+      const t = state().tenants.find((x) => x.id === params.tenantId)
+      if (!t) return fail(404, 'not_found', 'Tenant not found.')
+      if (t.plan === body.plan) return HttpResponse.json(t)
+      const lower = lowerLimits(t.plan, body.plan)
+      const max = mockLimits[body.plan].members
+      if (lower.some((l) => l.limit === 'members') && max !== null && t.owner_count > max) {
+        return fail(409, 'conflict', 'The space holds more than the new plan allows.', 'plan_over_limits', {
+          over: [{ limit: 'members', used: t.owner_count, max }],
+        })
+      }
+      if (lower.length > 0 && !body.confirm_lower_limits) {
+        return fail(409, 'conflict', 'The new plan has lower limits; read them and confirm the change.', 'plan_lower_limits', { lower })
+      }
+      t.plan = body.plan
+      state().planChanges.push({ tenant: t.id, change: body })
       return HttpResponse.json(t)
     }),
   ]

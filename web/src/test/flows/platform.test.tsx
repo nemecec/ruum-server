@@ -1,13 +1,15 @@
 // The Ruum admin console (card ADMIN-1): only platform admins see it; an admin changes the
 // approvals of a space with a reason. Card ADMIN-2: each row tells its space apart (the owner's
-// verified email, the app address, the space ID with a copy button).
+// verified email, the app address, the space ID with a copy button). Card PLAN-ADMIN: an admin
+// sets a space's plan with a reason; a smaller plan is refused over a limit and needs the
+// confirmation of its lower limits.
 
 import { screen, waitFor, within } from '@testing-library/react'
 import { http, HttpResponse } from 'msw'
 import { describe, expect, it } from 'vitest'
 import { db } from '../../mocks/db'
 import { server } from '../../mocks/node'
-import { MOCK_SIGN_IN_ID, platformChanges, setPlatformAdmin, setStaleSignIn } from '../../mocks/platform'
+import { MOCK_SIGN_IN_ID, platformChanges, platformPlanChanges, setPlatformAdmin, setStaleSignIn } from '../../mocks/platform'
 import { dialog, ids, personal, renderApp } from '../render'
 import { recordRequests } from '../requests'
 
@@ -144,5 +146,88 @@ describe('Ruum admin console', () => {
     expect(screen.getByRole('columnheader', { name: 'Rakenduste aadress' })).toBeInTheDocument()
     const jaan = screen.getByRole('rowheader', { name: /^Jaan Kask/ })
     expect(within(jaan).getByText('Isiklik ruum · Jaan Kask (e-post kinnitamata)')).toBeInTheDocument()
+  })
+
+  it('lets a platform admin set a larger plan, with a reason', async () => {
+    setPlatformAdmin(true)
+    const { user } = renderApp(`${personal}/platform`)
+    const table = await screen.findByRole('table', { name: 'All spaces' })
+    const jaan = within(table).getByRole('rowheader', { name: /^Jaan Kask/ }).closest('tr')!
+    await user.click(within(jaan).getAllByRole('button', { name: 'Change plan for Jaan Kask' })[0])
+    const d = await dialog('Plan of Jaan Kask')
+    expect(within(d).getByText('Current plan: Free. The new limits apply at once.')).toBeInTheDocument()
+    const save = within(d).getByRole('button', { name: 'Save' })
+    expect(save).toBeDisabled()
+    await user.selectOptions(within(d).getByRole('combobox', { name: 'Plan' }), 'personal')
+    expect(save).toBeDisabled()
+    await user.type(within(d).getByRole('textbox', { name: 'Reason' }), ' Pays for Personal ')
+    await user.click(save)
+    // Free keeps versions without a count; Personal keeps at most 100 per file: the dialog says so first.
+    const alert = await within(d).findByRole('alert')
+    expect(within(alert).getByText('Versions kept per file: no limit → 100')).toBeInTheDocument()
+    expect(platformPlanChanges()).toEqual([])
+    await user.click(within(d).getByRole('button', { name: 'Change anyway' }))
+    expect(await screen.findByText('Saved: Jaan Kask is on the Personal plan now.')).toBeInTheDocument()
+    expect(platformPlanChanges()).toEqual([
+      { tenant: '0190a000-0000-7000-8000-00000000b7c3', change: { plan: 'personal', reason: 'Pays for Personal', confirm_lower_limits: true } },
+    ])
+    await waitFor(() => {
+      const row = within(screen.getByRole('table', { name: 'All spaces' })).getByRole('rowheader', { name: /^Jaan Kask/ }).closest('tr')!
+      expect(within(row).getAllByText('Personal').length).toBeGreaterThan(0)
+    })
+  })
+
+  it('refuses a smaller plan while the space holds more than it allows', async () => {
+    setPlatformAdmin(true)
+    const { user } = renderApp(`${personal}/platform`)
+    const table = await screen.findByRole('table', { name: 'All spaces' })
+    const bakery = within(table).getByRole('rowheader', { name: /^Tallinn Bakery/ }).closest('tr')!
+    await user.click(within(bakery).getAllByRole('button', { name: 'Change plan for Tallinn Bakery' })[0])
+    const d = await dialog('Plan of Tallinn Bakery')
+    await user.selectOptions(within(d).getByRole('combobox', { name: 'Plan' }), 'free')
+    await user.type(within(d).getByRole('textbox', { name: 'Reason' }), 'stopped paying')
+    await user.click(within(d).getByRole('button', { name: 'Save' }))
+    const alert = await within(d).findByRole('alert')
+    expect(alert).toHaveTextContent('Tallinn Bakery holds more than the Free plan allows.')
+    expect(within(alert).getByText('Members: 3, the plan allows 1')).toBeInTheDocument()
+    // No way past it: Save stays off until another plan is chosen.
+    expect(within(d).getByRole('button', { name: 'Save' })).toBeDisabled()
+    expect(within(d).queryByRole('button', { name: 'Change anyway' })).not.toBeInTheDocument()
+    expect(platformPlanChanges()).toEqual([])
+  })
+
+  it('lists the lower limits of a smaller plan and changes it only when confirmed', async () => {
+    setPlatformAdmin(true)
+    const { user } = renderApp(`${personal}/platform`)
+    const table = await screen.findByRole('table', { name: 'All spaces' })
+    const team = within(table).getByRole('rowheader', { name: /^Analytical Engines/ }).closest('tr')!
+    await user.click(within(team).getAllByRole('button', { name: 'Change plan for Analytical Engines' })[0])
+    const d = await dialog('Plan of Analytical Engines')
+    await user.selectOptions(within(d).getByRole('combobox', { name: 'Plan' }), 'personal')
+    await user.type(within(d).getByRole('textbox', { name: 'Reason' }), 'one person left')
+    await user.click(within(d).getByRole('button', { name: 'Save' }))
+    const alert = await within(d).findByRole('alert')
+    expect(alert).toHaveTextContent('The Personal plan has lower limits.')
+    expect(within(alert).getByText('Apps: 50 → 10')).toBeInTheDocument()
+    expect(within(alert).getByText('Version history: 365 days → 180 days')).toBeInTheDocument()
+    expect(within(alert).getByText('Members: no limit → 1')).toBeInTheDocument()
+    expect(platformPlanChanges()).toEqual([])
+    await user.click(within(d).getByRole('button', { name: 'Change anyway' }))
+    expect(await screen.findByText('Saved: Analytical Engines is on the Personal plan now.')).toBeInTheDocument()
+    expect(platformPlanChanges()).toEqual([
+      { tenant: ids.team, change: { plan: 'personal', reason: 'one person left', confirm_lower_limits: true } },
+    ])
+  })
+
+  it('shows the plan dialog in Estonian', async () => {
+    setPlatformAdmin(true)
+    db.preferences = { locale: 'et' }
+    const { user } = renderApp(`${personal}/platform`)
+    const table = await screen.findByRole('table', { name: 'Kõik ruumid' })
+    const jaan = within(table).getByRole('rowheader', { name: /^Jaan Kask/ }).closest('tr')!
+    await user.click(within(jaan).getAllByRole('button', { name: 'Muuda paketti: Jaan Kask' })[0])
+    const d = await dialog('Pakett: Jaan Kask')
+    expect(within(d).getByText('Praegune pakett: Free. Uued piirangud kehtivad kohe.')).toBeInTheDocument()
+    expect(within(d).getByRole('combobox', { name: 'Pakett' })).toBeInTheDocument()
   })
 })

@@ -523,4 +523,56 @@ pub trait TenantStore: Send + Sync {
     async fn preview_invitation(&self, token: &str) -> Result<InvitationPreview>;
     /// The current usage. Needs the tenant role `member`.
     async fn usage(&self, ctx: &Context) -> Result<Usage>;
+    /// The current usage of `tenant` without an access check (`databases` stays `None`), for
+    /// the plan change of the platform admin console only (`crate::admin`, card PLAN-ADMIN).
+    /// The default refuses (`501`), so a store without it can never let a smaller plan pass
+    /// its check.
+    async fn usage_of(&self, tenant: TenantId) -> Result<Usage> {
+        let _ = tenant;
+        Err(crate::error::Error::not_implemented(
+            "the usage of a tenant",
+        ))
+    }
+    /// Sets the plan of `ctx.tenant` to `plan`, for the platform admin console only
+    /// (`crate::admin`, card PLAN-ADMIN). No access check: the caller checked the platform
+    /// admin. The tenant row is locked; when its plan is no longer `expected` (another change
+    /// came first), nothing changes and the answer is `409 conflict` with the hint
+    /// `plan_changed`. `entry` goes into the tenant's audit log, with `before` and `after` (the
+    /// plans) added to its data, in the same transaction as the change. The default refuses
+    /// (`501`).
+    async fn set_plan_audited(
+        &self,
+        ctx: &Context,
+        expected: Plan,
+        plan: Plan,
+        entry: crate::audit::NewAuditEntry,
+    ) -> Result<Tenant> {
+        let _ = (ctx, expected, plan, entry);
+        Err(crate::error::Error::not_implemented("the plan change"))
+    }
+}
+
+/// `409 conflict`, hint `plan_changed`: the plan changed between the check and the write of a
+/// plan change (`TenantStore::set_plan_audited`).
+pub fn plan_changed() -> crate::error::Error {
+    crate::error::Error::Api(
+        crate::error::ApiError::new(
+            crate::error::ErrorCode::Conflict,
+            "the plan of the space changed during this change",
+        )
+        .with_hint("plan_changed"),
+    )
+}
+
+/// Adds the plans before and after a plan change to the data of its audit entry.
+pub fn with_plans(
+    mut entry: crate::audit::NewAuditEntry,
+    before: Plan,
+    after: Plan,
+) -> crate::audit::NewAuditEntry {
+    if let Some(d) = entry.data.as_object_mut() {
+        d.insert("before".into(), serde_json::json!(before));
+        d.insert("after".into(), serde_json::json!(after));
+    }
+    entry
 }
