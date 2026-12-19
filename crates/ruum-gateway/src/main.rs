@@ -14,7 +14,7 @@
 //! - `RUUM_GATEWAY_DATABASE_URL` (required): Postgres as the gateway's role, which may only
 //!   execute `ruum_app_host_lookup`, `ruum_app_moved_lookup` (migration 0029),
 //!   `ruum_partner_key_lookup` (migration 0034), `ruum_app_domain_lookup` (migration 0038) and
-//!   the seven `ruum_gateway_report_*` functions of the report state (migration 0044).
+//!   the nine `ruum_gateway_report_*` functions of the report state (migration 0044).
 //! - `RUUM_GATEWAY_TOKEN_KEY_FILE` (required): the user-token key, a file with the Ed25519 seed as
 //!   base64url (never an environment value). `RUUM_GATEWAY_JWKS_FILE` (optional): where to write
 //!   the public key set at start, for the runtime and the SDK.

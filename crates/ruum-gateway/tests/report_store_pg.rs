@@ -223,6 +223,8 @@ async fn the_store_keeps_no_value_and_the_role_no_table(pool: PgPool) {
         "ruum_gateway_report_take(bytea)",
         "ruum_gateway_report_session(bytea)",
         "ruum_gateway_report_preview(bytea, integer)",
+        "ruum_gateway_report_claim(bytea)",
+        "ruum_gateway_report_release(bytea)",
         "ruum_gateway_report_end(bytea)",
         "ruum_gateway_report_admit(uuid, smallint[], bytea[], integer[], smallint[], integer, integer)",
         "ruum_gateway_report_sweep(integer)",
@@ -251,7 +253,7 @@ async fn the_store_keeps_no_value_and_the_role_no_table(pool: PgPool) {
 }
 
 /// The functions bound their inputs: a caller cannot ask for more than 100,000 entries of a
-/// kind, a life over an hour, a payload over 8 KiB or a bucket that is not a hash.
+/// kind, a life over an hour, a payload over 4 KiB or a bucket that is not a hash.
 #[sqlx::test(migrations = "../../migrations")]
 async fn the_functions_bound_their_inputs(pool: PgPool) {
     let t = uuid::Uuid::now_v7();
@@ -271,7 +273,7 @@ async fn the_functions_bound_their_inputs(pool: PgPool) {
         }
     };
     assert!(put(vec![1; 10], 3_600_001, key.clone()).await.is_err());
-    assert!(put(vec![1; 8193], 1000, key.clone()).await.is_err());
+    assert!(put(vec![1; 4097], 1000, key.clone()).await.is_err());
     assert!(put(vec![1; 10], 1000, vec![1u8; 31]).await.is_err());
     assert!(put(vec![1; 10], 0, key.clone()).await.is_err());
     assert!(put(vec![1; 10], 1000, key.clone()).await.unwrap());

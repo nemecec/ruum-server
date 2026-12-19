@@ -1143,6 +1143,19 @@ async fn create_report(gw: &Gateway, req: Request) -> Response {
         Some("false") => false,
         Some(_) => return invalid("attach_logs is true or false."),
     };
+    // The session is claimed for this filing first (Kimi review of GW-SHARED, finding 1): no
+    // second filing and no preview meanwhile, on any replica, even when the session's end after
+    // the filing fails.
+    match gw.reports.store.claim_session(key).await {
+        Ok(true) => {}
+        Ok(false) => return unauthenticated(),
+        Err(e) => return store_failed(e),
+    }
+    let release = || async move {
+        if let Err(e) = gw.reports.store.release_session(key).await {
+            tracing::warn!(target: "ruum::gateway", error = %e, "a report session was not released");
+        }
+    };
     // Limits: per tenant and per app for anonymous visitors of a public app (counted first),
     // and per visitor; a refused report counts nowhere.
     let limits = gw.reports.limits();
@@ -1168,6 +1181,7 @@ async fn create_report(gw: &Gateway, req: Request) -> Response {
     match admitted {
         Ok(true) => {}
         Ok(false) => {
+            release().await;
             let mut r = error(
                 StatusCode::TOO_MANY_REQUESTS,
                 "rate_limited",
@@ -1178,7 +1192,10 @@ async fn create_report(gw: &Gateway, req: Request) -> Response {
             }
             return r;
         }
-        Err(e) => return store_failed(e),
+        Err(e) => {
+            release().await;
+            return store_failed(e);
+        }
     }
     let report = AppReportWire {
         visit: visit_wire(gw, &visit),
@@ -1191,8 +1208,8 @@ async fn create_report(gw: &Gateway, req: Request) -> Response {
     };
     match gw.reports.core.file(&report).await {
         Ok(Ok(filed)) => {
-            // The report session ends with the report (the report is filed: a failure to end
-            // the session is logged, and the session ends with its life).
+            // The report session ends with the report. A failure to end it leaves it claimed
+            // (unusable) until it expires.
             if let Err(e) = gw.reports.store.end_session(key).await {
                 tracing::warn!(target: "ruum::gateway", error = %e, "a filed report's session did not end");
             }
@@ -1204,14 +1221,21 @@ async fn create_report(gw: &Gateway, req: Request) -> Response {
             set_cookie(&mut r, REPORT_COOKIE, "", 0);
             r
         }
+        // The core refused the report: nothing was filed, so the reporter may try again.
         Ok(Err((422, body))) => {
+            release().await;
             let message = body
                 .pointer("/error/message")
                 .and_then(Value::as_str)
                 .unwrap_or("The report is not valid.");
             invalid(message)
         }
-        Ok(Err(_)) => unauthenticated(),
+        Ok(Err(_)) => {
+            release().await;
+            unauthenticated()
+        }
+        // No answer: the report may be filed. The session stays claimed (unusable) until it
+        // expires, so it is never filed twice; the reporter starts a new report.
         Err(e) => core_failed(e),
     }
 }

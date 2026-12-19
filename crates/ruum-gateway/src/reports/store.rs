@@ -104,11 +104,20 @@ pub trait ReportStore: Send + Sync {
     /// Removes the code `key` (spent by any try): its tenant and payload when it was live.
     async fn take_code(&self, key: [u8; 32]) -> StoreResult<Option<(TenantId, String)>>;
 
-    /// The tenant and payload of the live session `key`.
+    /// The tenant and payload of the live session `key` (not while it is claimed).
     async fn session(&self, key: [u8; 32]) -> StoreResult<Option<(TenantId, String)>>;
 
     /// Counts one preview of the live session `key`, when it had fewer than `max`.
     async fn count_preview(&self, key: [u8; 32], max: u32) -> StoreResult<Preview>;
+
+    /// Claims the live session `key` for the filing of its report: `false` when it is not live
+    /// or already claimed. A claimed session gives no payload ([`ReportStore::session`]) and no
+    /// preview until it is released, so a report is filed once even when the session's end
+    /// after the filing fails (Kimi review of GW-SHARED, finding 1).
+    async fn claim_session(&self, key: [u8; 32]) -> StoreResult<bool>;
+
+    /// Releases the claim of the session `key` (the core refused the report).
+    async fn release_session(&self, key: [u8; 32]) -> StoreResult<()>;
 
     /// Ends the session `key`.
     async fn end_session(&self, key: [u8; 32]) -> StoreResult<()>;
@@ -384,7 +393,8 @@ impl Windows {
 #[derive(Default)]
 pub struct MemoryReportStore {
     codes: Mutex<Pending<String>>,
-    sessions: Mutex<Pending<(String, u32)>>,
+    /// The payload, the previews and whether the session is claimed for a filing.
+    sessions: Mutex<Pending<(String, u32, bool)>>,
     windows: Mutex<Windows>,
 }
 
@@ -415,7 +425,7 @@ impl ReportStore for MemoryReportStore {
             Kind::Session => self.sessions.lock().expect("report sessions").insert(
                 key,
                 tenant,
-                (payload, 0),
+                (payload, 0, false),
                 ttl,
                 max,
                 tenant_max,
@@ -433,6 +443,7 @@ impl ReportStore for MemoryReportStore {
         let mut sessions = self.sessions.lock().expect("report sessions");
         Ok(sessions
             .live_mut(&key)
+            .filter(|e| !e.value.2)
             .map(|e| (e.tenant, e.value.0.clone())))
     }
 
@@ -440,12 +451,36 @@ impl ReportStore for MemoryReportStore {
         let mut sessions = self.sessions.lock().expect("report sessions");
         Ok(match sessions.live_mut(&key) {
             None => Preview::Missing,
+            Some(e) if e.value.2 => Preview::Missing,
             Some(e) if e.value.1 >= max => Preview::Limited,
             Some(e) => {
                 e.value.1 += 1;
                 Preview::Counted
             }
         })
+    }
+
+    async fn claim_session(&self, key: [u8; 32]) -> StoreResult<bool> {
+        let mut sessions = self.sessions.lock().expect("report sessions");
+        Ok(match sessions.live_mut(&key) {
+            Some(e) if !e.value.2 => {
+                e.value.2 = true;
+                true
+            }
+            _ => false,
+        })
+    }
+
+    async fn release_session(&self, key: [u8; 32]) -> StoreResult<()> {
+        if let Some(e) = self
+            .sessions
+            .lock()
+            .expect("report sessions")
+            .live_mut(&key)
+        {
+            e.value.2 = false;
+        }
+        Ok(())
     }
 
     async fn end_session(&self, key: [u8; 32]) -> StoreResult<()> {
@@ -633,6 +668,23 @@ impl ReportStore for PgReportStore {
         })
     }
 
+    async fn claim_session(&self, key: [u8; 32]) -> StoreResult<bool> {
+        sqlx::query_scalar::<_, bool>("select ruum_gateway_report_claim($1)")
+            .bind(&key[..])
+            .fetch_one(&self.pool)
+            .await
+            .map_err(|e| db_error("claim", e))
+    }
+
+    async fn release_session(&self, key: [u8; 32]) -> StoreResult<()> {
+        sqlx::query("select ruum_gateway_report_release($1)")
+            .bind(&key[..])
+            .execute(&self.pool)
+            .await
+            .map_err(|e| db_error("release", e))?;
+        Ok(())
+    }
+
     async fn end_session(&self, key: [u8; 32]) -> StoreResult<()> {
         sqlx::query("select ruum_gateway_report_end($1)")
             .bind(&key[..])
@@ -707,6 +759,7 @@ pub mod conformance {
         a_code_made_on_one_replica_is_redeemed_on_another(a, b).await;
         codes_and_sessions_expire(a, b).await;
         a_session_is_shared_with_its_previews(a, b).await;
+        a_claimed_session_is_used_once(a, b).await;
         entries_are_bounded_per_tenant_and_in_all(a, b).await;
         limits_are_shared_across_replicas(a, b).await;
         a_full_window_map_never_refuses_everybody(a, b).await;
@@ -801,6 +854,40 @@ pub mod conformance {
         assert_eq!(a.session(k).await.unwrap(), None);
         assert_eq!(a.count_preview(k, 3).await.unwrap(), Preview::Missing);
         assert_eq!(a.count_preview(key(21), 3).await.unwrap(), Preview::Missing);
+    }
+
+    /// Kimi review of GW-SHARED, finding 1: a session claimed for a filing on one replica gives
+    /// no payload, no preview and no second claim on any replica until it is released; a
+    /// released session works again; an ended one is gone.
+    pub async fn a_claimed_session_is_used_once(a: &dyn ReportStore, b: &dyn ReportStore) {
+        let t = TenantId::new();
+        let k = key(25);
+        assert!(
+            a.put(Kind::Session, k, t, "filing".into(), MINUTE, 100, 10)
+                .await
+                .unwrap()
+        );
+        assert!(a.claim_session(k).await.unwrap());
+        assert!(!b.claim_session(k).await.unwrap(), "a second claim");
+        assert_eq!(b.session(k).await.unwrap(), None, "a claimed session read");
+        assert_eq!(b.count_preview(k, 10).await.unwrap(), Preview::Missing);
+        b.release_session(k).await.unwrap();
+        assert_eq!(a.session(k).await.unwrap(), Some((t, "filing".to_string())));
+        assert_eq!(a.count_preview(k, 10).await.unwrap(), Preview::Counted);
+        assert!(b.claim_session(k).await.unwrap());
+        a.end_session(k).await.unwrap();
+        assert!(!b.claim_session(k).await.unwrap(), "an ended session");
+        b.release_session(k).await.unwrap();
+        assert_eq!(b.session(k).await.unwrap(), None);
+        // A code or an unknown key is never claimed.
+        assert!(!a.claim_session(key(26)).await.unwrap());
+        assert!(
+            a.put(Kind::Code, key(27), t, "code".into(), MINUTE, 100, 10)
+                .await
+                .unwrap()
+        );
+        assert!(!b.claim_session(key(27)).await.unwrap());
+        b.take_code(key(27)).await.unwrap();
     }
 
     /// Review of G-4, finding 2, and backlog T-234: the per-tenant share and the full map hold

@@ -4,9 +4,9 @@
 -- Before this migration the handoff codes, the report sessions and the report limit windows
 -- lived in each gateway process. With two replicas, a code made on one replica was unknown to
 -- the other, and each replica kept its own limits. Now they live in two tables that only the
--- gateway uses, through seven narrow functions.
+-- gateway uses, through nine narrow functions.
 --
--- Expand only (design 12.7, decision 42): two new tables and seven new functions. The previous
+-- Expand only (design 12.7, decision 42): two new tables and nine new functions. The previous
 -- release reads and writes none of them.
 --
 -- 1. `gateway_report_pending`: the handoff codes (`kind = 'code'`, 60 seconds) and the report
@@ -18,7 +18,8 @@
 --    visit. Per kind the store is bounded in all (`p_max`) and per tenant (`p_tenant_max`), as
 --    the gateway's map was: a tenant that holds its share is refused; a full map lets go only the
 --    requesting tenant's own oldest entry, or refuses that tenant when it holds none (backlog
---    T-234). A code is spent by any try.
+--    T-234). A code is spent by any try. A session is claimed (`filing`) while its report is
+--    filed, so it cannot be used twice even when its deletion after the filing fails.
 -- 2. `gateway_report_windows`: the fixed-window counters of the report limits (per visitor, per
 --    app and per tenant). `bucket` is a BLAKE3 hash (of the visit, the pairwise subject, the app
 --    or the tenant), never a cookie or subject. Two maps (`map` 0: apps and tenants, 1:
@@ -31,7 +32,7 @@
 -- for their own body only (as `ruum_app_host_lookup`, migration 0013). The time is the
 -- database's (`clock_timestamp()`), so all replicas use one clock.
 --
--- The gateway's role (`ruum_gateway`) may execute the seven functions and still reads or writes
+-- The gateway's role (`ruum_gateway`) may execute the nine functions and still reads or writes
 -- no table (`deploy/staging/k8s/sql/ruum-gateway-grants.sql` checks it). Each function bounds
 -- its inputs, so the role cannot grow the tables past the limits below.
 
@@ -43,8 +44,12 @@ create table gateway_report_pending (
     seq         bigint generated always as identity,
     created_at  timestamptz not null,
     expires_at  timestamptz not null,
-    payload     bytea not null check (octet_length(payload) between 1 and 8192),
-    previews    integer not null default 0 check (previews >= 0)
+    payload     bytea not null check (octet_length(payload) between 1 and 4096),
+    previews    integer not null default 0 check (previews >= 0),
+    -- A session whose report is being filed: no preview and no second filing meanwhile; it is
+    -- deleted when the report is filed, released when the core refused it, and kept (unusable)
+    -- until it expires when the answer is unknown (Kimi review of GW-SHARED, finding 1).
+    filing      boolean not null default false
 );
 
 create index gateway_report_pending_expiry_idx on gateway_report_pending (kind, expires_at);
@@ -95,7 +100,7 @@ set search_path = pg_catalog, pg_temp
 as $$
 declare
     v_before text := current_setting('ruum.system', true);
-    v_now timestamptz := clock_timestamp();
+    v_now timestamptz;
     v_max integer;
     v_tenant_max integer;
     v_all integer;
@@ -105,7 +110,7 @@ begin
     if p_kind is null or p_kind not in ('code', 'session')
        or p_key is null or octet_length(p_key) <> 32
        or p_tenant is null
-       or p_payload is null or octet_length(p_payload) not between 1 and 8192
+       or p_payload is null or octet_length(p_payload) not between 1 and 4096
        or p_ttl_ms is null or p_ttl_ms not between 1 and 3600000
        or p_max is null or p_tenant_max is null then
         raise exception 'ruum_gateway_report_put: bad input' using errcode = '22023';
@@ -116,6 +121,8 @@ begin
     perform set_config('ruum.system', 'on', true);
     -- One writer of a kind at a time, so the counts below hold for the insert.
     perform pg_advisory_xact_lock(7262401, case p_kind when 'code' then 1 else 2 end);
+    -- The time after the wait for the lock (Kimi review of GW-SHARED, finding 2).
+    v_now := clock_timestamp();
     delete from public.gateway_report_pending
         where kind = p_kind and expires_at <= v_now;
     select count(*) into v_mine from public.gateway_report_pending
@@ -181,7 +188,8 @@ exception when others then
 end
 $$;
 
--- A live report session: its tenant and sealed payload. An expired session is deleted.
+-- A live report session that is not being filed: its tenant and sealed payload. An expired
+-- session is deleted.
 create function ruum_gateway_report_session(p_key bytea)
 returns table (tenant_id uuid, payload bytea)
 language plpgsql
@@ -200,7 +208,8 @@ begin
         where p.key = p_key and p.kind = 'session' and p.expires_at <= clock_timestamp();
     return query
         select p.tenant_id, p.payload from public.gateway_report_pending p
-        where p.key = p_key and p.kind = 'session' and p.expires_at > clock_timestamp();
+        where p.key = p_key and p.kind = 'session' and p.expires_at > clock_timestamp()
+          and not p.filing;
     perform set_config('ruum.system', coalesce(v_before, ''), true);
 exception when others then
     perform set_config('ruum.system', coalesce(v_before, ''), true);
@@ -228,19 +237,72 @@ begin
     perform set_config('ruum.system', 'on', true);
     update public.gateway_report_pending p set previews = p.previews + 1
         where p.key = p_key and p.kind = 'session' and p.expires_at > clock_timestamp()
+          and not p.filing
           and p.previews < p_max;
     get diagnostics v_n = row_count;
     if v_n = 1 then
         v_answer := 'counted';
     elsif exists (select 1 from public.gateway_report_pending p
                   where p.key = p_key and p.kind = 'session'
-                    and p.expires_at > clock_timestamp()) then
+                    and p.expires_at > clock_timestamp() and not p.filing) then
         v_answer := 'limited';
     else
         v_answer := 'missing';
     end if;
     perform set_config('ruum.system', coalesce(v_before, ''), true);
     return v_answer;
+exception when others then
+    perform set_config('ruum.system', coalesce(v_before, ''), true);
+    raise;
+end
+$$;
+
+-- Claims a live session for the filing of its report: `true` when it was live and not claimed.
+create function ruum_gateway_report_claim(p_key bytea)
+returns boolean
+language plpgsql
+volatile
+security definer
+set search_path = pg_catalog, pg_temp
+as $$
+declare
+    v_before text := current_setting('ruum.system', true);
+    v_n integer;
+begin
+    if p_key is null or octet_length(p_key) <> 32 then
+        return false;
+    end if;
+    perform set_config('ruum.system', 'on', true);
+    update public.gateway_report_pending p set filing = true
+        where p.key = p_key and p.kind = 'session' and p.expires_at > clock_timestamp()
+          and not p.filing;
+    get diagnostics v_n = row_count;
+    perform set_config('ruum.system', coalesce(v_before, ''), true);
+    return v_n = 1;
+exception when others then
+    perform set_config('ruum.system', coalesce(v_before, ''), true);
+    raise;
+end
+$$;
+
+-- Releases the claim of a session whose report the core refused (the reporter may try again).
+create function ruum_gateway_report_release(p_key bytea)
+returns void
+language plpgsql
+volatile
+security definer
+set search_path = pg_catalog, pg_temp
+as $$
+declare
+    v_before text := current_setting('ruum.system', true);
+begin
+    if p_key is null or octet_length(p_key) <> 32 then
+        return;
+    end if;
+    perform set_config('ruum.system', 'on', true);
+    update public.gateway_report_pending p set filing = false
+        where p.key = p_key and p.kind = 'session';
+    perform set_config('ruum.system', coalesce(v_before, ''), true);
 exception when others then
     perform set_config('ruum.system', coalesce(v_before, ''), true);
     raise;
@@ -292,7 +354,7 @@ set search_path = pg_catalog, pg_temp
 as $$
 declare
     v_before text := current_setting('ruum.system', true);
-    v_now timestamptz := clock_timestamp();
+    v_now timestamptz;
     v_n integer := coalesce(array_length(p_kinds, 1), 0);
     v_since timestamptz;
     v_cap integer;
@@ -316,11 +378,13 @@ begin
             raise exception 'ruum_gateway_report_admit: bad input' using errcode = '22023';
         end if;
     end loop;
-    v_since := v_now - make_interval(secs => p_window_ms::double precision / 1000);
     -- At most 100,000 windows in each map, whatever the caller asks.
     v_cap := least(greatest(p_cap, 1), 100000);
     perform set_config('ruum.system', 'on', true);
     perform pg_advisory_xact_lock(7262401, 3);
+    -- The time after the wait for the lock (Kimi review of GW-SHARED, finding 2).
+    v_now := clock_timestamp();
+    v_since := v_now - make_interval(secs => p_window_ms::double precision / 1000);
     -- Room in every bucket first: a refused request counts nowhere.
     for i in 1 .. v_n loop
         select w.window_start, w.count into v_start, v_count
@@ -408,11 +472,13 @@ revoke all on function ruum_gateway_report_put(text, bytea, uuid, bytea, integer
 revoke all on function ruum_gateway_report_take(bytea) from public;
 revoke all on function ruum_gateway_report_session(bytea) from public;
 revoke all on function ruum_gateway_report_preview(bytea, integer) from public;
+revoke all on function ruum_gateway_report_claim(bytea) from public;
+revoke all on function ruum_gateway_report_release(bytea) from public;
 revoke all on function ruum_gateway_report_end(bytea) from public;
 revoke all on function ruum_gateway_report_admit(uuid, smallint[], bytea[], integer[], smallint[], integer, integer) from public;
 revoke all on function ruum_gateway_report_sweep(integer) from public;
 
--- The gateway's role may execute the seven functions (and still no table). A migration runner
+-- The gateway's role may execute the nine functions (and still no table). A migration runner
 -- without the role skips the grants; the deployment grants them (as for 0013 and 0029).
 do $$
 begin
@@ -421,6 +487,8 @@ begin
         execute 'grant execute on function ruum_gateway_report_take(bytea) to ruum_gateway';
         execute 'grant execute on function ruum_gateway_report_session(bytea) to ruum_gateway';
         execute 'grant execute on function ruum_gateway_report_preview(bytea, integer) to ruum_gateway';
+        execute 'grant execute on function ruum_gateway_report_claim(bytea) to ruum_gateway';
+        execute 'grant execute on function ruum_gateway_report_release(bytea) to ruum_gateway';
         execute 'grant execute on function ruum_gateway_report_end(bytea) to ruum_gateway';
         execute 'grant execute on function ruum_gateway_report_admit(uuid, smallint[], bytea[], integer[], smallint[], integer, integer) to ruum_gateway';
         execute 'grant execute on function ruum_gateway_report_sweep(integer) to ruum_gateway';
