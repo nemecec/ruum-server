@@ -536,6 +536,7 @@
     "audit.agent.keyUsed": "used an agent key",
     "audit.agent.token": "started working",
     "audit.anItem": "an item",
+    "audit.plan.versionsKept": "{plan}; older versions stay until {date}",
     "audit.app.movedAdded": "added {slugs}",
     "audit.app.movedRemoved": "removed {slugs}",
     "audit.appPassword.used": "connected with the app password {name}",

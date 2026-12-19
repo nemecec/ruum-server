@@ -542,8 +542,9 @@ pub trait TenantStore: Send + Sync {
     /// (in memory), with the plan read under it. Every operation that adds to a counted item
     /// and writes through more than one store (apps, databases, branches) holds it from its
     /// count to its write; the plan change holds it from its counts to its write. Waits at most
-    /// [`hold::LIMIT_LOCK_WAIT`]. `404` for an unknown tenant. The default refuses (`501`), so
-    /// a store without it never lets a counted write pass unlocked.
+    /// [`hold::LIMIT_LOCK_WAIT`], then `409` ([`hold::limits_busy`], `Retry-After`). `404` for
+    /// an unknown tenant. The default refuses (`501`), so a store without it never lets a
+    /// counted write pass unlocked.
     async fn hold_limits(&self, tenant: TenantId) -> Result<LimitHold> {
         let _ = tenant;
         Err(crate::error::Error::not_implemented(

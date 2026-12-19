@@ -28,7 +28,24 @@ pub struct PgTenantStore {
     /// has a connection of its own, not one of the core pool, because it stays open while its
     /// holder works on the core pool (Kimi review of PLAN-2, finding 1).
     holds: std::sync::Arc<tokio::sync::Semaphore>,
+    /// The turn of each tenant for a limit lock in this process: a waiter takes its tenant's
+    /// turn before a place of `holds`, so the waiters of one tenant use at most one place and
+    /// never keep other tenants out (Kimi review of PLAN-2, finding 2). Entries go when no
+    /// waiter or holder keeps them.
+    turns: std::sync::Arc<
+        std::sync::Mutex<HashMap<TenantId, std::sync::Weak<tokio::sync::Mutex<()>>>>,
+    >,
 }
+
+/// The longest time a limit lock may sit idle in its transaction (Postgres
+/// `idle_in_transaction_session_timeout` of the hold's connection): a holder that stalls or
+/// whose network path is lost frees the tenant row after this time, not after the TCP
+/// keepalive (review of PLAN-2, required change 2).
+pub(crate) const LIMIT_HOLD_IDLE: std::time::Duration = std::time::Duration::from_secs(60);
+
+/// The longest statement on the connection of a limit lock (`statement_timeout`); longer than
+/// [`hold::LIMIT_LOCK_WAIT`], so the wait for the lock ends by `lock_timeout` first.
+pub(crate) const LIMIT_HOLD_STATEMENT: std::time::Duration = std::time::Duration::from_secs(30);
 
 /// The most limit locks ([`TenantStore::hold_limits`]) that one store holds at a time; more
 /// wait for a place, at most [`hold::LIMIT_LOCK_WAIT`].
@@ -40,6 +57,7 @@ pub(crate) const LIMIT_LOCK_CONNECTIONS: usize = 8;
 struct PgHold {
     conn: PgConnection,
     _place: tokio::sync::OwnedSemaphorePermit,
+    _turn: tokio::sync::OwnedMutexGuard<()>,
 }
 
 impl PgTenantStore {
@@ -47,7 +65,20 @@ impl PgTenantStore {
         Self {
             area,
             holds: std::sync::Arc::new(tokio::sync::Semaphore::new(LIMIT_LOCK_CONNECTIONS)),
+            turns: Default::default(),
         }
+    }
+
+    /// The turn of `tenant` for a limit lock in this process (see `turns`).
+    fn turn_of(&self, tenant: TenantId) -> std::sync::Arc<tokio::sync::Mutex<()>> {
+        let mut turns = self.turns.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(t) = turns.get(&tenant).and_then(std::sync::Weak::upgrade) {
+            return t;
+        }
+        turns.retain(|_, t| t.strong_count() > 0);
+        let t = std::sync::Arc::new(tokio::sync::Mutex::new(()));
+        turns.insert(tenant, std::sync::Arc::downgrade(&t));
+        t
     }
 }
 
@@ -1496,11 +1527,13 @@ impl TenantStore for PgTenantStore {
 
     async fn hold_limits(&self, tenant: TenantId) -> Result<LimitHold> {
         use sqlx::ConnectOptions;
-        // A connection of its own, tried with `nowait` in a loop, so a waiter holds no lock
-        // and no connection of the core pool while it waits. In the tenant (row-level security
-        // on `ruum.tenant_id`): the lock and, for a plan change, the update and the audit entry
-        // can reach only this tenant's rows.
+        // First the tenant's turn in this process (a fair queue), then a place, then a
+        // connection of its own, so a waiter holds no connection of the core pool and the
+        // waiters of one tenant hold at most one place (Kimi review of PLAN-2, finding 2).
         let deadline = tokio::time::Instant::now() + hold::LIMIT_LOCK_WAIT;
+        let turn = tokio::time::timeout_at(deadline, self.turn_of(tenant).lock_owned())
+            .await
+            .map_err(|_| hold::limits_busy())?;
         let place = tokio::time::timeout_at(deadline, self.holds.clone().acquire_owned())
             .await
             .map_err(|_| hold::limits_busy())?
@@ -1509,30 +1542,40 @@ impl TenantStore for PgTenantStore {
             tokio::time::timeout_at(deadline, self.area.pool.connect_options().connect())
                 .await
                 .map_err(|_| hold::limits_busy())??;
-        loop {
-            sqlx::query("begin").execute(&mut conn).await?;
-            sqlx::query("select set_config('ruum.tenant_id', $1, true)")
-                .bind(tenant.to_string())
-                .execute(&mut conn)
-                .await?;
-            if let Some(plan) = hold::try_lock_for_count(&mut conn, tenant).await? {
-                return Ok(LimitHold::new(
-                    tenant,
-                    plan,
-                    Box::new(PgHold {
-                        conn,
-                        _place: place,
-                    }),
-                ));
-            }
-            sqlx::query("rollback").execute(&mut conn).await?;
-            let now = tokio::time::Instant::now();
-            if now >= deadline {
-                return Err(hold::limits_busy());
-            }
-            tokio::time::sleep_until(deadline.min(now + std::time::Duration::from_millis(20)))
-                .await;
-        }
+        // In the tenant (row-level security on `ruum.tenant_id`): the lock and, for a plan
+        // change, the update and the audit entry can reach only this tenant's rows. Postgres
+        // ends a hold that stalls (`idle_in_transaction_session_timeout`) or a statement that
+        // hangs (`statement_timeout`), so a lost holder frees the row (review of PLAN-2,
+        // required change 2).
+        sqlx::query("begin").execute(&mut conn).await?;
+        let left = deadline
+            .saturating_duration_since(tokio::time::Instant::now())
+            .max(std::time::Duration::from_millis(1));
+        sqlx::query(
+            "select set_config('ruum.tenant_id', $1, true), \
+             set_config('idle_in_transaction_session_timeout', $2, true), \
+             set_config('statement_timeout', $3, true), set_config('lock_timeout', $4, true)",
+        )
+        .bind(tenant.to_string())
+        .bind(format!("{}ms", LIMIT_HOLD_IDLE.as_millis()))
+        .bind(format!("{}ms", LIMIT_HOLD_STATEMENT.as_millis()))
+        .bind(format!("{}ms", left.as_millis()))
+        .execute(&mut conn)
+        .await?;
+        // A blocking wait in the lock queue of the row (until the deadline): new share lockers
+        // (file commits) queue behind it, so a stream of them cannot keep the hold out (review of
+        // PLAN-2, note on starvation). A wait that ends is `limits_busy`; dropping the
+        // connection ends the aborted transaction.
+        let plan = hold::lock_for_count(&mut conn, tenant).await?;
+        Ok(LimitHold::new(
+            tenant,
+            plan,
+            Box::new(PgHold {
+                conn,
+                _place: place,
+                _turn: turn,
+            }),
+        ))
     }
 
     async fn version_grace(&self, tenant: TenantId) -> Result<Option<VersionGrace>> {
@@ -1570,7 +1613,11 @@ impl TenantStore for PgTenantStore {
         // The transaction of the hold: the tenant row is locked `for no key update` since the
         // caller read the plan and the counts. An error below drops the connection, which
         // ends the transaction without a change.
-        let PgHold { conn, _place } = *hold
+        let PgHold {
+            conn,
+            _place,
+            _turn,
+        } = *hold
             .into_inner::<PgHold>()
             .ok_or_else(|| Error::Internal("a limit lock of another store".into()))?;
         let mut tx = conn;

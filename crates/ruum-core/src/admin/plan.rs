@@ -367,6 +367,17 @@ pub async fn set_plan(
     } else {
         None
     };
+    // The bytes of the static sites, read under the site lock (it keeps them as they are) and
+    // before the limit lock: a listing of the object store can take seconds, and every file
+    // commit of the space waits for the limit lock (review of PLAN-2, required change 3). The
+    // listing runs only when the storage limit gets lower (Kimi review of PLAN-ADMIN, round 2):
+    // a move from Free lowers only the version count, and an object store that does not
+    // answer must not block it.
+    let site_bytes = if sites_lower {
+        Some(services.apps.sites().stored_bytes(t.id).await?)
+    } else {
+        None
+    };
     // The limit lock (card PLAN-2, T-314): no count of the space grows, and no other plan
     // change runs, from here to the write. The plan read under it must be the one read above
     // (the confirmation names it).
@@ -387,11 +398,7 @@ pub async fn set_plan(
         let mut counts = Counts::of(&usage, apps, databases);
         // The storage quota counts files and the objects of static sites, as
         // `AppService::static_free_bytes` does (Kimi review of PLAN-ADMIN, round 1, finding 2).
-        // The listing of the objects runs only when the storage limit gets lower (round 2): a
-        // move from Free lowers only the version count, and an object store that does not
-        // answer must not block it.
-        if sites_lower {
-            let sites = services.apps.sites().stored_bytes(t.id).await?;
+        if let Some(sites) = site_bytes {
             counts.storage_bytes = counts
                 .storage_bytes
                 .saturating_add(i64::try_from(sites).unwrap_or(i64::MAX));

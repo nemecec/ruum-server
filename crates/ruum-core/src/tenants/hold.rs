@@ -33,7 +33,18 @@
 //! The lock is the first row lock of each transaction that takes it in its own work (storage
 //! and the one-transaction counts), and the holder of a [`LimitHold`] takes no other lock that
 //! such a transaction holds before it, so the lock cannot be part of a cycle. A wait for the
-//! lock ends after [`LIMIT_LOCK_WAIT`] with an error, never longer.
+//! lock ends after [`LIMIT_LOCK_WAIT`] with the retryable `409` of [`limits_busy`]
+//! (`Retry-After`), never longer and never as an internal error.
+//!
+//! A [`LimitHold`] of the Postgres store waits for its turn first: one waiter or holder per
+//! tenant in a process (a fair queue), then a place among a few connections of its own (not of
+//! the core pool), then the row lock in the lock queue of Postgres, so a stream of file commits
+//! cannot keep it out and one busy tenant cannot take the places of the others. Its connection
+//! has `idle_in_transaction_session_timeout` ([`super::postgres`] `LIMIT_HOLD_IDLE`, 60 s) and a
+//! `statement_timeout` (30 s): a holder that stalls or loses its network path frees the tenant
+//! row after that time, and the hold's next statement fails. A holder therefore does only
+//! short work under the hold: counts and row writes, never a call to an object store or a
+//! runtime (the plan change reads the bytes of static sites before it takes the hold).
 //!
 //! # The grace period of versions
 //!
@@ -57,6 +68,10 @@ use time::OffsetDateTime;
 /// How long a wait for the limit lock of a tenant may take, then the operation fails
 /// (`lock_timeout`).
 pub const LIMIT_LOCK_WAIT: std::time::Duration = std::time::Duration::from_secs(20);
+
+/// The Postgres error code of a row lock that was not free in time (`lock_timeout`):
+/// `lock_not_available`.
+const LOCK_NOT_AVAILABLE: &str = "55P03";
 
 /// How many days a smaller plan keeps the version history of the plan before it.
 pub const VERSION_GRACE_DAYS: i64 = 30;
@@ -121,11 +136,20 @@ async fn lock_row(
             .execute(&mut *conn)
             .await?;
     }
-    let row = sqlx::query(sql)
+    // A wait that ends (`55P03 lock_not_available`) is the retryable `409` of
+    // [`limits_busy`], not an internal error (review of PLAN-2, required change 1). The
+    // transaction is aborted then; the caller's error path rolls it back.
+    let row = match sqlx::query(sql)
         .bind(tenant)
         .fetch_optional(&mut *conn)
-        .await?
-        .ok_or_else(|| crate::error::Error::not_found("tenant"))?;
+        .await
+    {
+        Ok(row) => row.ok_or_else(|| crate::error::Error::not_found("tenant"))?,
+        Err(sqlx::Error::Database(d)) if d.code().as_deref() == Some(LOCK_NOT_AVAILABLE) => {
+            return Err(limits_busy());
+        }
+        Err(e) => return Err(e.into()),
+    };
     if unbounded {
         sqlx::query("select set_config('lock_timeout', '0', true)")
             .execute(&mut *conn)
@@ -146,22 +170,6 @@ pub async fn lock_for_count(conn: &mut PgConnection, tenant: TenantId) -> Result
     )
     .await?;
     Ok(row.try_get("plan")?)
-}
-
-/// Tries to lock the tenant row as [`lock_for_count`] does, without waiting (`nowait`):
-/// `None` when another transaction holds a conflicting lock (the transaction is then aborted;
-/// the caller rolls it back). `404` for an unknown tenant.
-pub async fn try_lock_for_count(conn: &mut PgConnection, tenant: TenantId) -> Result<Option<Plan>> {
-    let r = sqlx::query_scalar("select plan from tenants where id = $1 for no key update nowait")
-        .bind(tenant)
-        .fetch_optional(&mut *conn)
-        .await;
-    match r {
-        Ok(Some(plan)) => Ok(Some(plan)),
-        Ok(None) => Err(crate::error::Error::not_found("tenant")),
-        Err(sqlx::Error::Database(d)) if d.code().as_deref() == Some("55P03") => Ok(None),
-        Err(e) => Err(e.into()),
-    }
 }
 
 /// `409 conflict`: the limit lock of the space was not free within [`LIMIT_LOCK_WAIT`] (a plan

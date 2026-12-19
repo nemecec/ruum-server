@@ -1972,3 +1972,210 @@ async fn a_limit_lock_needs_no_core_connection(
     assert_eq!(a.tenants.find(tenant).await.unwrap().plan, Plan::Personal);
     crate::identity::tests::close_test_pool(pool).await;
 }
+
+/// The limit lock on Postgres with real concurrency (review of PLAN-2, required changes 1 and
+/// 4; Kimi review of PLAN-2, finding 2): a wait that ends is a retryable `409`, a hold waits for
+/// a hold and reads the plan written under it, holders that count and write never end over the
+/// limit of a smaller plan, and the waiters of one tenant leave room for the holds of another.
+mod limit_locks {
+    use super::*;
+    use crate::identity::tests::postgres;
+    use crate::tenants::hold;
+    use std::time::Duration;
+
+    fn plan_entry(tenant: TenantId) -> crate::audit::NewAuditEntry {
+        crate::audit::NewAuditEntry::new("platform.plan_changed")
+            .target("tenant", tenant)
+            .data(serde_json::json!({}))
+    }
+
+    /// A transaction of the system with a short `lock_timeout`, as the one-transaction lockers
+    /// (agents, members, file commits) run them, but with a wait that ends soon.
+    async fn short_wait(pool: &sqlx::PgPool) -> sqlx::Transaction<'static, sqlx::Postgres> {
+        let mut tx = pool.begin().await.unwrap();
+        sqlx::query("set local ruum.system = 'on'")
+            .execute(&mut *tx)
+            .await
+            .unwrap();
+        sqlx::query("set local lock_timeout = '200ms'")
+            .execute(&mut *tx)
+            .await
+            .unwrap();
+        tx
+    }
+
+    #[sqlx::test(migrations = "../../migrations")]
+    async fn a_lock_wait_that_ends_is_a_retryable_conflict(pool: sqlx::PgPool) {
+        let a = postgres(pool.clone());
+        let solo = user(&a, "solo").await;
+        let tenant = solo.home_tenant_id;
+        let held = a.tenants.hold_limits(tenant).await.unwrap();
+        for storage in [false, true] {
+            let mut tx = short_wait(&pool).await;
+            let e = if storage {
+                hold::lock_for_storage(&mut tx, tenant).await.unwrap_err()
+            } else {
+                hold::lock_for_count(&mut tx, tenant)
+                    .await
+                    .map(|_| ())
+                    .unwrap_err()
+            };
+            assert_eq!(e.http_status(), 409, "storage {storage}: {e:?}");
+            let api = e.to_api();
+            assert_eq!(api.retry_after, Some(5), "storage {storage}");
+            tx.rollback().await.unwrap();
+        }
+        drop(held);
+        // Free again: the same locks are taken at once.
+        let mut tx = short_wait(&pool).await;
+        assert_eq!(
+            hold::lock_for_count(&mut tx, tenant).await.unwrap(),
+            Plan::Free
+        );
+        tx.rollback().await.unwrap();
+    }
+
+    #[sqlx::test(migrations = "../../migrations")]
+    async fn a_hold_waits_for_a_hold_and_reads_the_plan_under_it(pool: sqlx::PgPool) {
+        let a = postgres(pool.clone());
+        let owner = user(&a, "owner").await;
+        let team = a
+            .tenants
+            .create_team(&Actor::user(owner.id), "Holds".into())
+            .await
+            .unwrap();
+        let first = a.tenants.hold_limits(team.id).await.unwrap();
+        assert_eq!(first.plan, Plan::Team);
+        let (tenants, t) = (a.tenants.clone(), team.id);
+        let second = tokio::spawn(async move { tenants.hold_limits(t).await.map(|h| h.plan) });
+        tokio::time::sleep(Duration::from_millis(400)).await;
+        assert!(!second.is_finished(), "a second hold waits for the first");
+        a.tenants
+            .set_plan_audited(
+                &ctx(team.id, owner.id),
+                first,
+                Plan::Personal,
+                None,
+                plan_entry(team.id),
+            )
+            .await
+            .unwrap();
+        let plan = tokio::time::timeout(Duration::from_secs(10), second)
+            .await
+            .expect("the second hold goes on")
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            plan,
+            Plan::Personal,
+            "the plan written under the first hold"
+        );
+    }
+
+    /// A counted item of the test (a table of its own), with a limit by plan: holders count and
+    /// insert under a [`LimitHold`] as apps, databases and branches do, while a move to a smaller
+    /// plan counts and writes under its own.
+    fn item_limit(plan: Plan) -> i64 {
+        if plan == Plan::Personal { 2 } else { 6 }
+    }
+
+    async fn items(pool: &sqlx::PgPool, tenant: TenantId) -> i64 {
+        sqlx::query_scalar("select count(*) from plan2_items where tenant_id = $1")
+            .bind(tenant)
+            .fetch_one(pool)
+            .await
+            .unwrap()
+    }
+
+    #[sqlx::test(migrations = "../../migrations")]
+    async fn holders_that_count_and_a_smaller_plan_never_end_over_the_limit(pool: sqlx::PgPool) {
+        let a = postgres(pool.clone());
+        sqlx::query("create table plan2_items (tenant_id uuid not null, id uuid not null)")
+            .execute(&pool)
+            .await
+            .unwrap();
+        for round in 0..6u64 {
+            let owner = user(&a, &format!("owner{round}")).await;
+            let team = a
+                .tenants
+                .create_team(&Actor::user(owner.id), "Race".into())
+                .await
+                .unwrap();
+            let mut tasks: Vec<tokio::task::JoinHandle<crate::error::Result<bool>>> = Vec::new();
+            for _ in 0..5 {
+                let (tenants, pool, t) = (a.tenants.clone(), pool.clone(), team.id);
+                tasks.push(tokio::spawn(async move {
+                    let hold = tenants.hold_limits(t).await?;
+                    if items(&pool, t).await >= item_limit(hold.plan) {
+                        return Ok(false);
+                    }
+                    // Room for the other side to run between the count and the write.
+                    tokio::time::sleep(Duration::from_millis(15)).await;
+                    sqlx::query("insert into plan2_items (tenant_id, id) values ($1, $2)")
+                        .bind(t)
+                        .bind(Uuid::now_v7())
+                        .execute(&pool)
+                        .await?;
+                    drop(hold);
+                    Ok(true)
+                }));
+            }
+            let (tenants, pool2, c) = (a.tenants.clone(), pool.clone(), ctx(team.id, owner.id));
+            let change = tokio::spawn(async move {
+                // Started with the holders, after a few of them.
+                tokio::time::sleep(Duration::from_millis(5 * round)).await;
+                let hold = tenants.hold_limits(c.tenant).await?;
+                if items(&pool2, c.tenant).await > item_limit(Plan::Personal) {
+                    return Ok(false);
+                }
+                tenants
+                    .set_plan_audited(&c, hold, Plan::Personal, None, plan_entry(c.tenant))
+                    .await
+                    .map(|_| true)
+            });
+            for t in tasks {
+                t.await.unwrap().unwrap();
+            }
+            let changed = change.await.unwrap().unwrap();
+            let plan = a.tenants.find(team.id).await.unwrap().plan;
+            assert_eq!(plan == Plan::Personal, changed);
+            let n = items(&pool, team.id).await;
+            assert!(
+                n <= item_limit(plan),
+                "round {round}: {n} items on {plan:?}"
+            );
+        }
+    }
+
+    #[sqlx::test(migrations = "../../migrations")]
+    async fn the_waiters_of_one_tenant_leave_room_for_another(pool: sqlx::PgPool) {
+        let a = postgres(pool.clone());
+        let busy = user(&a, "busy").await.home_tenant_id;
+        let other = user(&a, "other").await.home_tenant_id;
+        let held = a.tenants.hold_limits(busy).await.unwrap();
+        // More waiters than the store has places for limit locks.
+        let waiters: Vec<_> = (0..crate::tenants::postgres::LIMIT_LOCK_CONNECTIONS + 4)
+            .map(|_| {
+                let tenants = a.tenants.clone();
+                tokio::spawn(async move { tenants.hold_limits(busy).await.map(|h| h.plan) })
+            })
+            .collect();
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        let theirs = tokio::time::timeout(Duration::from_secs(3), a.tenants.hold_limits(other))
+            .await
+            .expect("another tenant gets its hold at once")
+            .unwrap();
+        assert_eq!(theirs.plan, Plan::Free);
+        drop(theirs);
+        assert!(waiters.iter().all(|w| !w.is_finished()), "they wait");
+        drop(held);
+        for w in waiters {
+            let plan = tokio::time::timeout(Duration::from_secs(15), w)
+                .await
+                .expect("each waiter gets its turn")
+                .unwrap()
+                .unwrap();
+            assert_eq!(plan, Plan::Free);
+        }
+    }
+}

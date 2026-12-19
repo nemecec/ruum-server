@@ -49,7 +49,8 @@ function lowerOf(e: unknown): { items: LowerLimit[]; confirmation: string; keptD
     confirmation: typeof confirmation === 'string' ? confirmation : '',
     // Only the server's own number: a server without the grace (an older release) deletes
     // older versions at the next save, and the dialog must say so (Kimi review of PLAN-2, 3).
-    ...(typeof kept === 'number' && kept >= 0 ? { keptDays: kept } : {}),
+    // A sane range only (the server sends 30), so the date is always valid (review of PLAN-2).
+    ...(typeof kept === 'number' && Number.isFinite(kept) && kept >= 0 && kept <= 3650 ? { keptDays: kept } : {}),
   }
 }
 

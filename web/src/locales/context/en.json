@@ -2659,6 +2659,11 @@
       "tone": "calm",
       "maxLength": 25
     },
+    "audit.plan.versionsKept": {
+      "description": "Activity log, after \"changed the plan:\" (a Ruum admin moved the space to a smaller plan). {plan} is the new plan name; {date} is the day until which the older file versions of the plan before stay (for example 18 Jan 2027). The space's people read it as the notice before older versions are deleted.",
+      "tone": "neutral",
+      "maxLength": 100
+    },
     "audit.app.movedAdded": {
       "description": "Activity log of the space, after \"changed the moved pages at old app addresses:\". {slugs} is a comma-separated list of old app addresses (short slugs) that now show a moved page.",
       "tone": "calm",

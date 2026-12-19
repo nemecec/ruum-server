@@ -636,7 +636,7 @@ export interface paths {
          *     count against a per-guest limit (one member's allowance), not against the tenant's agent
          *     limit; each limit fails with `plan_limit_reached`. A guest gets `permission_denied` while
          *     the tenant policy has `allow_guests: false`. The agents of a guest who leaves or is
-         *     removed are disabled (`owner_left`).
+         *     removed are disabled (`owner_left`). `409 conflict` (`Retry-After`) when the limit lock of the space stays busy for 20 seconds (a plan change or other new items at the same time); try again.
          */
         post: operations["registerAgent"];
         delete?: never;
@@ -721,7 +721,7 @@ export interface paths {
         put?: never;
         /**
          * Enable an agent
-         * @description Users only (agents get `user_required`). Only the owner. An agent that was disabled because its user left the tenant cannot be enabled.
+         * @description Users only (agents get `user_required`). Only the owner. An agent that was disabled because its user left the tenant cannot be enabled. A disabled agent counts again against the agent limit when it is enabled (`403 plan_limit_reached`; a guest's agents against the per-guest limit). `409 conflict` (`Retry-After`) when the limit lock of the space stays busy for 20 seconds (a plan change or other new items at the same time); try again.
          */
         post: operations["enableAgent"];
         delete?: never;
@@ -961,7 +961,8 @@ export interface paths {
          * @description Users only (agents get `user_required`). The consent screen of the web UI calls it with the
          *     `request` value from `oauthAuthorize`. On approval the server creates a new agent of the
          *     user in `tenant_id` with `new_agent` (the rules of `registerAgent` apply: the agent limits,
-         *     and a guest gets `permission_denied` while the tenant policy has `allow_guests: false`),
+         *     and a guest gets `permission_denied` while the tenant policy has `allow_guests: false`;
+         *     `409 conflict` with `Retry-After` when the limit lock of the space stays busy),
          *     or binds the client to the existing agent `agent_id` of the user, and stores the binding
          *     (table `agent_oauth_grants`). It returns the client's `redirect_uri` with a one-time code
          *     (valid 60 seconds). On denial it returns the `redirect_uri` with `error=access_denied`.
@@ -1588,6 +1589,11 @@ export interface paths {
          *     A typed node (step 2: a database) fails with `409 conflict`, also for an `edit` share
          *     link: the manifest of a typed node changes only through the type's own operations
          *     (`updateDatabaseManifest`, `confirmColumnClasses`, `restoreVersion`).
+         *
+         *     The storage quota is checked again at the commit, under the limit lock of the space
+         *     (`403 quota_exceeded` when a smaller plan was set meanwhile); `409 conflict`
+         *     (`Retry-After`) when that lock stays busy for 20 seconds (a plan change at the same
+         *     time); try again.
          */
         put: operations["putContent"];
         post?: never;
@@ -8768,6 +8774,7 @@ export interface operations {
             };
             401: components["responses"]["Unauthenticated"];
             403: components["responses"]["PermissionDenied"];
+            409: components["responses"]["Conflict"];
             422: components["responses"]["ValidationFailed"];
         };
     };
@@ -8912,6 +8919,7 @@ export interface operations {
             401: components["responses"]["Unauthenticated"];
             403: components["responses"]["PermissionDenied"];
             404: components["responses"]["NotFound"];
+            409: components["responses"]["Conflict"];
         };
     };
     listAgentKeys: {
@@ -9223,6 +9231,7 @@ export interface operations {
             401: components["responses"]["Unauthenticated"];
             403: components["responses"]["PermissionDenied"];
             404: components["responses"]["NotFound"];
+            409: components["responses"]["Conflict"];
             422: components["responses"]["ValidationFailed"];
         };
     };
@@ -10149,6 +10158,7 @@ export interface operations {
             401: components["responses"]["Unauthenticated"];
             403: components["responses"]["PermissionDenied"];
             404: components["responses"]["NotFound"];
+            409: components["responses"]["Conflict"];
             412: components["responses"]["PreconditionFailed"];
             413: components["responses"]["PayloadTooLarge"];
         };

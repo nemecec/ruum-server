@@ -1,5 +1,5 @@
 import type { Schemas } from '../../api/client'
-import { memberRoleLabels } from '../../components/format'
+import { formatDay, memberRoleLabels } from '../../components/format'
 import { t, type MessageKey } from '../../i18n'
 
 /** Readable names of the activity log's actions (ia.md: "Activity log"; never the dotted name). */
@@ -100,13 +100,22 @@ const joined = new Set([
   'version.restored',
 ])
 
+/** "Personal", or "Personal; older versions stay until 18 Jan 2027" when the change keeps older versions until a day. */
+function planText(after: string, keptUntil: string | null): string {
+  const plan = t('limits.plan.name', { plan: after })
+  if (!keptUntil || Number.isNaN(Date.parse(keptUntil))) return plan
+  return t('audit.plan.versionsKept', { plan, date: formatDay(keptUntil) })
+}
+
 /** "moved Plan.pdf", "invited ann@example.com": the action and its object in plain words. */
 export function auditText(a: Schemas['AuditEntry']): string {
   const key = actions[a.action]
   const verb = key ? t(key) : a.action.replace(/[._]/g, ' ')
   const d = a.data ?? {}
-  // A Ruum admin's plan change (card PLAN-ADMIN): the new plan by its name.
-  const plan = a.action === 'platform.plan_changed' && str(d.after) ? t('limits.plan.name', { plan: str(d.after)! }) : null
+  // A Ruum admin's plan change (card PLAN-ADMIN): the new plan by its name, and the day until
+  // which older versions stay when the plan keeps fewer (card PLAN-2, T-316: the notice before
+  // versions are deleted).
+  const plan = a.action === 'platform.plan_changed' && str(d.after) ? planText(str(d.after)!, str(d.versions_kept_until)) : null
   const object =
     plan ??
     addressObject(a, d as Record<string, unknown>) ??
