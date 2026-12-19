@@ -352,6 +352,17 @@ async fn typed_nodes(w: &World, b: &dyn Backend) {
         s.get(&m, renamed).await.unwrap().name,
         "Touched by a person"
     );
+    // A node that a person tagged (a journal entry of the node by someone else) stays.
+    let tagged = made(app1.clone(), "Tagged").await;
+    let tag = b
+        .tags()
+        .create(&m, "Discard check".into(), None)
+        .await
+        .unwrap()
+        .value;
+    b.tags().attach(&m, tagged, tag.id).await.unwrap();
+    assert_eq!(code(s.discard_created(&app1, tagged).await), "409");
+    assert!(s.get(&m, tagged).await.unwrap().trashed_at.is_none());
     // A node in the trash (someone trashed it) is not purged by a discard.
     let trashed = made(app1.clone(), "Trashed").await;
     s.trash(&w.user(w.owner), trashed, None).await.unwrap();

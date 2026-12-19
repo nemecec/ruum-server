@@ -21,7 +21,7 @@
 
 use super::rules::{self, ChildKey, TrashWindows};
 use super::*;
-use crate::actor::{PrincipalKind, PrincipalRef};
+use crate::actor::{Actor, PrincipalKind, PrincipalRef};
 use crate::authz::{self, Authz, ObjectRef, Permission, RelationshipUpdate, outbox, tuples};
 use crate::error::{ApiError, Error, ErrorCode};
 use crate::ids::PrincipalId;
@@ -416,12 +416,16 @@ impl PgNodeStore {
         Ok(r)
     }
 
-    /// [`NodeStore::trash`] after its role check (also [`NodeStore::discard_created`]).
+    /// [`NodeStore::trash`] after its role check (also [`NodeStore::discard_created`], with
+    /// `discard`: then, in the trash's transaction with the node locked, the node must still be
+    /// untouched by anyone but `ctx.actor`: [`rules::check_discard`], nothing inside it, and no
+    /// journal entry of the node by another actor, such as a grant, a share link or a tag).
     async fn trash_unchecked(
         &self,
         ctx: &Context,
         id: NodeId,
         if_revision: Option<i64>,
+        discard: bool,
     ) -> Result<Written<Node>> {
         let row = self.row(ctx, id).await?;
         if row.node.parent_id.is_none() {
@@ -444,6 +448,24 @@ impl PgNodeStore {
         // The shared publication lock before any node lock (see `move_node`).
         crate::publication::postgres::lock_publications_shared(&mut t.tx, ctx.tenant).await?;
         let row = load(&mut t.tx, ctx.tenant, id, true).await?;
+        if discard {
+            let (has_children, touched): (bool, bool) = sqlx::query_as(
+                "select exists (select 1 from nodes where tenant_id = $1 and parent_id = $2), \
+                 exists (select 1 from journal where tenant_id = $1 and node_id = $2 \
+                 and (actor_kind <> $3 or actor <> $4 or on_behalf_of is distinct from $5))",
+            )
+            .bind(ctx.tenant.0)
+            .bind(id.0)
+            .bind(ctx.actor.actor.kind)
+            .bind(ctx.actor.actor.id.0)
+            .bind(ctx.actor.on_behalf_of.map(|u| u.0))
+            .fetch_one(&mut *t.tx)
+            .await?;
+            rules::check_discard(&row.node, ctx, has_children)?;
+            if touched {
+                return Err(rules::not_discardable());
+            }
+        }
         if row.node.trashed_at.is_some() {
             drop(t);
             return Ok(Written {
@@ -664,6 +686,18 @@ impl PgNodeStore {
 
     /// Purges a trashed root and everything below it, in one transaction.
     async fn purge_root(&self, ctx: &Context, id: NodeId, expired: bool) -> Result<ChangeInfo> {
+        self.purge_root_as(ctx, id, expired, None).await
+    }
+
+    /// [`Self::purge_root`]; with `trashed_by`, only a root that this actor trashed and nobody
+    /// changed since (not restored and trashed again; [`NodeStore::discard_created`]).
+    async fn purge_root_as(
+        &self,
+        ctx: &Context,
+        id: NodeId,
+        expired: bool,
+        trashed_by: Option<Actor>,
+    ) -> Result<ChangeInfo> {
         let mut t = self.begin(ctx).await?;
         let root = load(&mut t.tx, ctx.tenant, id, true).await?;
         if root.trash_root != Some(id) {
@@ -671,6 +705,9 @@ impl PgNodeStore {
                 "the node is not a trashed root",
                 "read the trash again",
             ));
+        }
+        if trashed_by.is_some_and(|a| root.node.updated_by != a) {
+            return Err(rules::not_discardable());
         }
         let rows = subtree(&mut t.tx, ctx.tenant, id, false).await?;
         let ids: Vec<Uuid> = rows.iter().map(|r| r.node.id.0).collect();
@@ -1671,7 +1708,7 @@ impl NodeStore for PgNodeStore {
     ) -> Result<Written<Node>> {
         self.row(ctx, id).await?;
         self.require(ctx, id, Role::Manage).await?;
-        self.trash_unchecked(ctx, id, if_revision).await
+        self.trash_unchecked(ctx, id, if_revision, false).await
     }
 
     async fn discard_created(&self, ctx: &Context, id: NodeId) -> Result<()> {
@@ -1689,12 +1726,12 @@ impl NodeStore for PgNodeStore {
         // The revision read here: a change in between refuses the trash (`412`), and a node
         // that someone else trashed in between is not purged here.
         let trashed = self
-            .trash_unchecked(ctx, id, Some(row.node.revision))
+            .trash_unchecked(ctx, id, Some(row.node.revision), true)
             .await?;
         if trashed.change.seq.is_none() {
             return Err(rules::not_discardable());
         }
-        self.purge_root(ctx, id, false).await?;
+        self.purge_root_as(ctx, id, false, Some(ctx.actor)).await?;
         Ok(())
     }
 

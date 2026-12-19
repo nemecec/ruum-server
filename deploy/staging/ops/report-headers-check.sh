@@ -75,7 +75,8 @@ for p in /report /report/callback /r; do
 done
 
 fetch /.ruum-report/v1/preview
-ctype="$(values Content-Type | head -n 1)"
+# Printable characters only: the value comes from the network (Kimi review of REPORT-4).
+ctype="$(values Content-Type | head -n 1 | tr -cd '[:print:]' | head -c 200)"
 if [[ "$code" =~ ^(401|404|503)$ && "$ctype" == application/json* ]] && grep -q '"error"' "$TMP/b"; then
   pass "/.ruum-report/v1/preview: the app gateway answers ($code, a JSON error)"
 else

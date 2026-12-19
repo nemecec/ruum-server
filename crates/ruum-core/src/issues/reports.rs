@@ -521,7 +521,13 @@ pub struct ReportSweep {
     pub holds_expired: u64,
     /// Reports of the last 30 days whose O-3b hold the sweep set to their issue's status.
     pub holds_synced: u64,
+    /// `report` issues without their report row that the sweep removed (backlog T-231).
+    pub unfinished_removed: u64,
 }
+
+/// How old a `report` issue without its report row must be before the sweep removes it: far
+/// longer than a filing takes (backlog T-231).
+pub const UNFINISHED_REPORT_AGE: Duration = Duration::minutes(15);
 
 /// Whether a failed filing may have made the issue node (backlog T-231): a refusal (`4xx`) comes
 /// before it; any other error may come after its commit.
@@ -799,30 +805,38 @@ impl IssueService {
     }
 
     /// Removes the issue node of a report that could not be filed (backlog T-231), as the app
-    /// that made it. A passing failure gets five more tries over about three seconds; then the
-    /// node stays and a warning names it (no data of the report is in it: the title and fields
-    /// that the reporter typed only).
+    /// that made it; true when it is gone now. A passing failure gets five more tries over about
+    /// three seconds; then the node stays for the next report sweep ([`Self::sweep_reports`]),
+    /// and a warning names it (no data of the report is in it: the title and fields that the
+    /// reporter typed only). A node that someone else touched meanwhile (`409`) stays.
     async fn discard_report_issue(
         &self,
         s: &Services,
         tenant: TenantId,
         app: NodeId,
         issue: NodeId,
-    ) {
+    ) -> bool {
         let ctx = super::service::platform_ctx(tenant, app);
         let mut tries = 0u64;
         loop {
             match s.nodes.discard_created(&ctx, issue).await {
-                Ok(()) => return,
+                Ok(()) => return true,
                 // Never made, or gone already.
-                Err(Error::Api(a)) if a.code == ErrorCode::NotFound => return,
+                Err(Error::Api(a)) if a.code == ErrorCode::NotFound => return false,
+                Err(Error::Api(a))
+                    if matches!(a.code, ErrorCode::Conflict | ErrorCode::PreconditionFailed) =>
+                {
+                    tracing::info!(%tenant, %issue,
+                        "the issue of a report that was not filed stays: someone changed it");
+                    return false;
+                }
                 Err(e) => {
                     tries += 1;
                     if tries >= 6 {
                         tracing::warn!(%tenant, %issue,
                             error = %crate::providers::store::error_text(&e),
-                            "could not remove the issue of a report that was not filed");
-                        return;
+                            "could not remove the issue of a report that was not filed; the report sweep tries again");
+                        return false;
                     }
                     tokio::time::sleep(std::time::Duration::from_millis(200 * tries)).await;
                 }
@@ -970,10 +984,24 @@ impl IssueService {
                 _ => break,
             }
         }
+        // Report issues whose filing stopped between the issue and its row (backlog T-231): the
+        // undoing of `file_report` did not run or did not reach the database. Only issues older
+        // than a filing can take, and only those nobody else touched (`discard_created`).
+        let mut unfinished_removed = 0;
+        for (tenant, issue, app) in self
+            .store()
+            .unfinished_reports(now - UNFINISHED_REPORT_AGE, SYNC_PAGE)
+            .await?
+        {
+            if self.discard_report_issue(s, tenant, app, issue).await {
+                unfinished_removed += 1;
+            }
+        }
         Ok(ReportSweep {
             emails_deleted: res.emails_deleted,
             holds_expired: res.expired_holds.len() as u64,
             holds_synced,
+            unfinished_removed,
         })
     }
 }
