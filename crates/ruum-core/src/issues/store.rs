@@ -620,8 +620,10 @@ pub trait IssueStore: Send + Sync {
     /// `raw_copy_hold_until` values (`<= now`).
     async fn sweep_reports(&self, now: OffsetDateTime) -> Result<SweepResult>;
 
-    /// `report` issues of every tenant that have no `issue_reports` row and that their app made
-    /// before `before`, not in the trash, oldest first, at most `limit`: `(tenant, issue, app)`.
+    /// `report` issues of every tenant that have no `issue_reports` row, that their app made
+    /// before `before` and that nobody else changed (the node, its journal), oldest first, at
+    /// most `limit`: `(tenant, issue, app)`. Not in the trash, or in the app's own trash (a
+    /// discard that stopped before its purge).
     /// A filing that stopped between the issue and its row (a crash, an outage that its own
     /// undoing could not reach) leaves them (card REPORT-4, backlog T-231).
     async fn unfinished_reports(
